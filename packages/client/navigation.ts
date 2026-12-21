@@ -7,6 +7,7 @@ interface Position {
   owner: string;
   position: number;
   page?: true;
+  draft?: true;
   taskID?: string;
 }
 function position(history: Pick<History, "state">): Position | undefined {
@@ -20,6 +21,8 @@ export interface NavigationEntry {
   hash: string;
   /** A deliberate project page, not a pending project default. */
   page?: true;
+  /** Explicit client-side draft route, excluded from project-default lookup. */
+  draft?: true;
   taskID?: string;
   title?: string;
   project?: string;
@@ -40,7 +43,7 @@ export interface Navigation {
   open(
     hash: string,
     mode?: Mode,
-    entry?: Pick<NavigationEntry, "page" | "taskID">,
+    entry?: Pick<NavigationEntry, "page" | "draft" | "taskID">,
   ): boolean;
   go(delta: -1 | 1): boolean;
   /** Resolves after route acceptance or after returning from a declined guard. */
@@ -58,6 +61,7 @@ function validEntry(value: unknown): value is NavigationEntry {
   const entry = value as Partial<NavigationEntry>;
   return typeof entry.hash === "string" &&
     (entry.page === undefined || entry.page === true) &&
+    (entry.draft === undefined || entry.draft === true) &&
     (entry.taskID === undefined || typeof entry.taskID === "string") &&
     (entry.title === undefined || typeof entry.title === "string") &&
     (entry.project === undefined || typeof entry.project === "string");
@@ -105,13 +109,17 @@ export function createNavigation(
   const storageKey = () => `otk.navigation.v1:${owner}`;
   const state = (
     index: number,
-    { page, taskID }: Pick<NavigationEntry, "page" | "taskID"> = {},
+    { page, draft, taskID }: Pick<
+      NavigationEntry,
+      "page" | "draft" | "taskID"
+    > = {},
   ) => ({
     ...history.state,
     otkNavigation: {
       owner,
       position: index,
       ...(page ? { page } : {}),
+      ...(draft ? { draft } : {}),
       ...(taskID ? { taskID } : {}),
     },
   });
@@ -141,36 +149,41 @@ export function createNavigation(
   const open: Navigation["open"] = (
     hash,
     mode = "push",
-    { page, taskID } = {},
+    { page, draft, taskID } = {},
   ) => {
     if (stopped) return false;
     // Re-selecting an already accepted entry must not invalidate its pending
     // destination lookup. This is not a second route change.
     if (
       !restoring && hash === current && entries.get(at)?.page === page &&
+      entries.get(at)?.draft === draft &&
       entries.get(at)?.taskID === taskID
     ) {
       return true;
     }
     options.intent();
     if (restoring) {
-      queued = [hash, mode, { page, taskID }];
+      queued = [hash, mode, { page, draft, taskID }];
       return false;
     }
-    if (hash === current && entries.get(at)?.taskID === taskID) {
+    if (
+      hash === current && entries.get(at)?.taskID === taskID &&
+      entries.get(at)?.draft === draft
+    ) {
       // Home (or a project click) can change the intent of the same URL.
       mode = "replace";
     } else if (!options.accept(hash)) return false;
     const url = location.pathname + location.search + hash;
     if (mode === "push") {
-      history.pushState(state(at + 1, { page, taskID }), "", url);
+      history.pushState(state(at + 1, { page, draft, taskID }), "", url);
       truncate(at);
       at++;
-    } else history.replaceState(state(at, { page, taskID }), "", url);
+    } else history.replaceState(state(at, { page, draft, taskID }), "", url);
     current = hash;
     const entry = {
       hash,
       ...(page ? { page } : {}),
+      ...(draft ? { draft } : {}),
       ...(taskID ? { taskID } : {}),
     };
     entries.set(at, entry);
@@ -215,15 +228,18 @@ export function createNavigation(
     }
     current = hash;
     at = next;
-    const recorded = entries.get(at), page = owned && target.page === true;
+    const recorded = entries.get(at),
+      page = owned && target.page === true,
+      draft = owned && target.draft === true;
     const taskID = owned ? target.taskID : undefined;
     const entry =
       owned && recorded?.hash === hash && !!recorded.page === page &&
-        recorded.taskID === taskID
+        !!recorded.draft === draft && recorded.taskID === taskID
         ? recorded
         : {
           hash,
           ...(page ? { page: true as const } : {}),
+          ...(draft ? { draft: true as const } : {}),
           ...(taskID ? { taskID } : {}),
         };
     entries.set(at, entry);
@@ -318,14 +334,17 @@ export function createNavigation(
       } catch {
         // Blocked or corrupt storage must not prevent routing.
       }
-      const recorded = entries.get(at), page = previous?.page === true;
+      const recorded = entries.get(at),
+        page = previous?.page === true,
+        draft = previous?.draft === true;
       const taskID = previous?.taskID;
       const entry = recorded?.hash === current && !!recorded.page === page &&
-          recorded.taskID === taskID
+          !!recorded.draft === draft && recorded.taskID === taskID
         ? recorded
         : {
           hash: current,
           ...(page ? { page: true as const } : {}),
+          ...(draft ? { draft: true as const } : {}),
           ...(taskID ? { taskID } : {}),
         };
       entries.set(at, entry);

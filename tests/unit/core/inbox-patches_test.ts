@@ -107,7 +107,7 @@ Deno.test("projects.add reports failed order admission and publishes the saved p
     await bounded("saved project rank recovery", published);
     assertEquals(frames, ["order", "row"]);
     assertEquals(inbox.get().projects, [added]);
-    assertEquals(calls, [["create", { directory: path }]]);
+    assertEquals(calls, []);
   } finally {
     stop();
     inbox.close();

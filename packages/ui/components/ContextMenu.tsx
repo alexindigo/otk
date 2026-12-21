@@ -11,6 +11,7 @@ import {
   registerBrowserContextCommands,
 } from "../features/context-menu.ts";
 import {
+  contextMenuAtPoint,
   contextMenuOrigin,
   contextTargets,
   declaresContextTarget,
@@ -26,16 +27,7 @@ import {
 /** Translate a completed long press into the same mouse-context intent. */
 export function contextMenuAtCenter(origin: HTMLElement) {
   const { left, top, width, height } = anchorBounds(origin);
-  origin.dispatchEvent(
-    new MouseEvent("contextmenu", {
-      bubbles: true,
-      composed: true,
-      cancelable: true,
-      button: 2,
-      clientX: left + width / 2,
-      clientY: top + height / 2,
-    }),
-  );
+  contextMenuAtPoint(origin, left + width / 2, top + height / 2);
 }
 
 /** One listener owner per shell. Targets declare data; commands own behavior. */

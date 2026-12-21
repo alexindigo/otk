@@ -14,11 +14,17 @@ import type { IndexMetadata, RpcResult, SessionListPage } from "@otk/protocol";
 import { startApplication } from "../../../application.ts";
 import { register as registerSessions } from "../../../core/features/sessions.ts";
 import { InstanceRegistry } from "../../../core/instances.ts";
+import { bindReportedReads } from "../../../core/reports/reads.ts";
+import type { ReportBridge } from "../../../core/reports/bridge.ts";
 import { startInstance } from "../../../core/service.ts";
 import { InstanceDigest } from "../../../core/digest/runtime.ts";
 import { OwnershipMap } from "../../../core/index/ownership.ts";
 import { SessionHierarchy } from "../../../core/index/session-hierarchy.ts";
-import { SessionReads } from "../../../core/index/session-reads.ts";
+import {
+  isProviderAuthFailure,
+  isUnavailableListFailure,
+  SessionReads,
+} from "../../../core/index/session-reads.ts";
 import { ExecutionFailure } from "../../../core/requests/failures.ts";
 import { RpcRegistry } from "../../../core/ws/registry.ts";
 import { fixturePage } from "../../support/message-pages.ts";
@@ -811,6 +817,195 @@ test("sole host serves a read during restart indexing and publishes diagnosed fa
     assertEquals(app.ownership.get(id("absent")), undefined);
   } finally {
     known.resolve();
+    await app.stop();
+  }
+});
+
+test("multi-instance session listing isolates per-source provider-auth and unavailable failures", async () => {
+  assertEquals(
+    isProviderAuthFailure(
+      new OperationFailure("rejected", "provider-auth", undefined),
+    ),
+    true,
+  );
+  assertEquals(
+    isProviderAuthFailure(
+      new OperationFailure("unavailable", "native.unavailable", undefined),
+    ),
+    false,
+  );
+  assertEquals(
+    isUnavailableListFailure(
+      new OperationFailure("rejected", "provider-auth", undefined),
+    ),
+    true,
+  );
+  assertEquals(
+    isUnavailableListFailure(
+      new OperationFailure("unavailable", "native.unavailable", undefined),
+    ),
+    true,
+  );
+  assertEquals(
+    isUnavailableListFailure(new HarnessError("unavailable", "down")),
+    true,
+  );
+  assertEquals(
+    isUnavailableListFailure(
+      new OperationFailure("rejected", "native.rejected", undefined),
+    ),
+    false,
+  );
+
+  const config = await settings();
+  const host = backend("host", [row("a", 3), row("b", 2), row("c", 1)]);
+  const authFailing = backend("auth", []);
+  const authFailure = () =>
+    new OperationFailure("rejected", "provider-auth", undefined, {
+      reason: "Sign in to provider in Settings > Providers",
+    });
+  let authCalls = 0;
+  authFailing.harness.core.listSessions = () => {
+    authCalls++;
+    return Promise.reject(authFailure());
+  };
+  const unavailable = backend("down", []);
+  unavailable.harness.core.listSessions = () =>
+    Promise.reject(
+      new OperationFailure("unavailable", "native.unavailable", undefined, {
+        reason: "The agent is unavailable.",
+      }),
+    );
+
+  const instances = new InstanceRegistry(
+    { id: "host", kind: "fixture" },
+    host.harness,
+  );
+  const second = instances.add(
+    { id: "auth", kind: "fixture" },
+    authFailing.harness,
+  );
+  const third = instances.add(
+    { id: "down", kind: "fixture" },
+    unavailable.harness,
+  );
+  const app = await startApplication(config, instances, config.state.path);
+  try {
+    await startInstance(second, app.index, app.ownership, app.connections);
+    await startInstance(third, app.index, app.ownership, app.connections);
+    const rpc = app.connections.rpc;
+    const firstPage = await rpc.dispatch("sessions.list", {
+      directory,
+      limit: 2,
+    }) as SessionListPage;
+    assertEquals(firstPage.items.map((item) => item.title), ["a", "b"]);
+    assert(firstPage.older !== null);
+    const secondPage = await rpc.dispatch("sessions.list", {
+      directory,
+      limit: 2,
+      before: firstPage.older,
+    }) as SessionListPage;
+    assertEquals(secondPage.items.map((item) => item.title), ["c"]);
+    assertEquals(secondPage.older, null);
+    assertEquals(authCalls, 1);
+  } finally {
+    await app.stop();
+  }
+
+  // When every serving source fails with provider-auth (multi-source and
+  // single-source), project listing settles empty instead of throwing per project.
+  const onlyAuthA = backend("auth-a", []);
+  onlyAuthA.harness.core.listSessions = () => Promise.reject(authFailure());
+  const onlyAuthB = backend("auth-b", []);
+  onlyAuthB.harness.core.listSessions = () => Promise.reject(authFailure());
+  const db = new OtkDb(await fixture(), [sessionOwnersMigrations], {
+    busyms: 0,
+  });
+  try {
+    const solo = new InstanceRegistry(
+      { id: "auth-a", kind: "fixture" },
+      onlyAuthA.harness,
+    );
+    const ownership = new OwnershipMap(new SessionOwners(db), () => {});
+    const diagnostics: string[] = [];
+    const reads = new SessionReads(
+      () => ({ core: onlyAuthA.harness.core }),
+      solo,
+      ownership,
+      undefined,
+      (_level, message) => diagnostics.push(message),
+    );
+    await solo.default.start({} as HarnessSink);
+    const singleEmpty = await reads.listSessions({ directory, limit: 5 });
+    assertEquals(singleEmpty.items, []);
+    assertEquals(singleEmpty.older, null);
+    // Repeated project reads deduplicate the per-instance diagnostic.
+    await reads.listSessions({ directory: "/project-2", limit: 5 });
+    assertEquals(diagnostics.length, 1);
+
+    const extra = solo.add(
+      { id: "auth-b", kind: "fixture" },
+      onlyAuthB.harness,
+    );
+    await extra.start({} as HarnessSink);
+    const multiEmpty = await reads.listSessions({ directory, limit: 5 });
+    assertEquals(multiEmpty.items, []);
+    assertEquals(multiEmpty.older, null);
+    assertEquals(diagnostics.length, 2);
+    await extra.stop();
+    await solo.default.stop();
+  } finally {
+    db.close();
+  }
+});
+
+test("aggregate pagination keeps native cursor order when mergeListed advances timeUpdated", async () => {
+  const config = await settings();
+  const a = backend("a", [row("a1", 10), row("a2", 9)]);
+  const b = backend("b", [row("b1", 8)]);
+  let mergedA2 = false;
+  bindReportedReads(a.harness.core, () =>
+    ({
+      mergeListed(items: readonly IndexMetadata[]) {
+        return items.map((item: IndexMetadata) => {
+          if (item.id === id("a2")) {
+            mergedA2 = true;
+            return { ...item, timeUpdated: 20 };
+          }
+          return item;
+        });
+      },
+    }) as unknown as ReportBridge);
+  const instances = new InstanceRegistry(
+    { id: "a", kind: "fixture" },
+    a.harness,
+  );
+  const second = instances.add({ id: "b", kind: "fixture" }, b.harness);
+  const app = await startApplication(config, instances, config.state.path);
+  try {
+    await startInstance(second, app.index, app.ownership, app.connections);
+    const ws = await socket(app.server.addr.port);
+    const p1 = await ws.rpc<SessionListPage>("sessions.list", {
+      directory,
+      limit: 1,
+    });
+    assertEquals(p1.items.map((item) => item.id), [id("a1")]);
+    assert(p1.older);
+    const p2 = await ws.rpc<SessionListPage>("sessions.list", {
+      directory,
+      limit: 1,
+      before: p1.older,
+    });
+    assert(mergedA2);
+    assertEquals(p2.items.map((item) => item.id), [id("a2")]);
+    assert(p2.older);
+    const p3 = await ws.rpc<SessionListPage>("sessions.list", {
+      directory,
+      limit: 1,
+      before: p2.older,
+    });
+    assertEquals(p3.items.map((item) => item.id), [id("b1")]);
+  } finally {
     await app.stop();
   }
 });

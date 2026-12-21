@@ -26,6 +26,7 @@ import {
 import type { ModelsCapabilities } from "./capabilities/models.ts";
 import type { SessionActionsCapabilities } from "./capabilities/session-actions.ts";
 import type { UsageCapabilities } from "./capabilities/usage.ts";
+import type { SessionTransferCapabilities } from "./capabilities/session-transfer.ts";
 import type { SourceCapabilities } from "./capabilities/source.ts";
 import type { RestoreCapabilities } from "./capabilities/restore.ts";
 import type { DigestsCapabilities } from "./capabilities/digests.ts";
@@ -80,7 +81,8 @@ export interface CapabilityContracts
     ProvidersCapabilities,
     CallbacksCapabilities,
     TerminalCapabilities,
-    ImagesCapabilities {}
+    ImagesCapabilities,
+    SessionTransferCapabilities {}
 export type CapabilityName = Extract<keyof CapabilityContracts, string>;
 export type Capabilities = Partial<CapabilityContracts>;
 
@@ -136,3 +138,14 @@ export type {
 } from "./capabilities/revert.ts";
 export type { RestoreCapability } from "./capabilities/restore.ts";
 export type { SessionActionsCapability } from "./capabilities/session-actions.ts";
+export type {
+  AvailableModelEntry,
+  NativeSessionSummary,
+  SessionExportResult,
+  SessionImportOutcome,
+  SessionImportResult,
+  SessionQuiescenceResult,
+  SessionTransferCapabilities,
+  SessionTransferCapability,
+  SessionTransferWitness,
+} from "./capabilities/session-transfer.ts";

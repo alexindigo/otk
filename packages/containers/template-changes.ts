@@ -8,7 +8,11 @@ import type { GitConfig } from "./git-config.ts";
 import type { PathOverride } from "./path-overrides.ts";
 import { legacyCompatibilityMount } from "./signing.ts";
 import type { LaunchSnapshot } from "./snapshot.ts";
-import type { LoadedContainerTemplate, ReleaseArtifact } from "./template.ts";
+import {
+  type LoadedContainerTemplate,
+  type ReleaseArtifact,
+  templateKind,
+} from "./template.ts";
 
 export type TemplateUpdate =
   | { readonly config: DockerConfig; readonly changes: readonly string[] }
@@ -18,6 +22,7 @@ export type TemplateUpdate =
 export function templateChanges(
   before: DockerConfig,
   after: DockerConfig,
+  imageDrifted?: boolean,
 ): string[] {
   const changes: string[] = [];
   const displayPath = (path: string) =>
@@ -51,6 +56,7 @@ export function templateChanges(
     changes.push(`Working directory: ${displayPath(after.mounts[0])}`);
   }
   if (before.image !== after.image) changes.push(`Image: ${after.image}`);
+  else if (imageDrifted) changes.push("Image updated");
   if (before.network !== after.network) {
     changes.push(`Network: ${after.network}`);
   }
@@ -68,11 +74,16 @@ export function templateChanges(
     return a?.version === b?.version && a?.url === b?.url &&
       a?.sha256 === b?.sha256;
   }
-  if (!sameRelease(before.opencode, after.opencode)) {
-    changes.push("OpenCode release pin changed");
-  }
-  if (!sameRelease(before.claude, after.claude)) {
-    changes.push("Claude Code release pin changed");
+  const kind = templateKind(after);
+  if (templateKind(before) !== kind) {
+    changes.push(`Template kind: ${kind}`);
+  } else {
+    if (!sameRelease(before.opencode, after.opencode)) {
+      changes.push("OpenCode release pin changed");
+    }
+    if (!sameRelease(before.claude, after.claude)) {
+      changes.push("Claude Code release pin changed");
+    }
   }
   return changes;
 }
@@ -101,6 +112,7 @@ export async function templateUpdate(
   catalog: readonly LoadedContainerTemplate[],
   wrapperVersion?: number,
   overrides?: readonly PathOverride[],
+  checkImage?: (id: string, image: string) => Promise<boolean>,
 ): Promise<TemplateUpdate | undefined> {
   if (!snapshot) return;
   const { name, instance, home, data, releases, install } = snapshot.config;
@@ -120,7 +132,10 @@ export async function templateUpdate(
       install,
     };
     await validateMounts(config);
-    const changes = templateChanges(snapshot.config, config);
+    const imageDrifted = snapshot.id && snapshot.config.image === config.image
+      ? await checkImage?.(snapshot.id, snapshot.config.image)
+      : undefined;
+    const changes = templateChanges(snapshot.config, config, imageDrifted);
     if (
       wrapperVersion !== undefined && snapshot.wrapperVersion !== wrapperVersion
     ) {

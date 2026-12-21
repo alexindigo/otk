@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
 import type { HarnessInstance } from "@otk/protocol";
-import { sessionAdapterOffers } from "../task-navigation.ts";
+import { placeDraftInstances } from "../task-navigation.ts";
 
-Deno.test("new session offers only the connected adapters in the placed profile", function offersForPlace() {
+Deno.test("placeDraftInstances offers only the connected adapters in the placed profile", function offersForPlace() {
   const base: HarnessInstance = {
     id: "profile",
     label: "Project",
@@ -29,10 +29,19 @@ Deno.test("new session offers only the connected adapters in the placed profile"
     id: "foreign",
     profileID: "elsewhere",
   };
-  assertEquals(sessionAdapterOffers(base.id, [base, offline, foreign]), []);
-  assertEquals(sessionAdapterOffers(base.id, [base, offline, extra, foreign]), [
-    { instance: "profile", label: "New session (First)" },
-    { instance: "extra", label: "New session (Second)" },
-  ]);
-  assertEquals(sessionAdapterOffers(undefined, [base, extra]), []);
+  assertEquals(
+    placeDraftInstances(base.id, [base, offline, foreign]).map((t) => t.id),
+    ["profile"],
+  );
+  assertEquals(
+    placeDraftInstances(base.id, [base, offline, extra, foreign]).map((t) => ({
+      id: t.id,
+      displayName: t.displayName,
+    })),
+    [
+      { id: "profile", displayName: "First" },
+      { id: "extra", displayName: "Second" },
+    ],
+  );
+  assertEquals(placeDraftInstances(undefined, [base, extra]), []);
 });

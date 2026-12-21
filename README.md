@@ -162,7 +162,7 @@ existing profile keeps its launch snapshot; edits to its template do not change
 recovery. If a running container cannot be verified, Settings shows **Needs
 recovery** and OTK leaves it untouched.
 
-The shipped Docker template uses Debian, OpenCode 2.2.6 and Claude Code.
+The shipped Docker template uses Debian, OpenCode 2.5.1 and Claude Code.
 Settings lists templates without editing them. Add TOML files to
 `$XDG_CONFIG_HOME/otk/templates/` (or `~/.config/otk/templates/`). See the
 [template example and fields](packages/containers/README.md). Workspaces and
@@ -187,24 +187,46 @@ any remaining `otk.db-wal`/`otk.db-shm` as one consistent set. The default state
 directory is `~/.local/state/otk/1502`; honor your configured XDG/state path and
 port. Do not copy only a live database file and leave its WAL behind.
 
-Install beta.2 through your chosen channel, then run:
+Install the new OTK binary through your chosen channel. If the state still uses
+bare beta.1 session IDs, run the legacy-ID migration before restarting OTK:
+
+```sh
+otk migrate opencode-v1-legacy-ids --state /path/to/otk-state
+otk migrate opencode-v1-legacy-ids --state /path/to/otk-state --apply
+```
+
+Then run:
 
 ```sh
 systemctl --user daemon-reload
 systemctl --user restart otk.service
 ```
 
-Reload browser tabs for protocol 17. User-data session references migrate
-atomically to `opcv1-` ids, retaining task order, preferences/layout,
-seen/finish marks and approval history. New receipt storage and a tasks index
-are applied through feature migrations; there is no historical receipt backfill.
-The digest backfills in the background, showing **Digesting…** alongside usable
-metadata and live activity. New config leaves come from the complete defaults;
-explicit operator/environment overrides win and neither operator nor auth files
-are rewritten. Never delete `otk.db`, recreate tasks or edit ids by hand to
-upgrade. Downgrade after id migration is unsupported; restore the consistent
-pre-upgrade state/config backup together with beta.1 if you need to return to
-it.
+Reload browser tabs for protocol 17. The explicit migration converts user-data
+session references atomically to `opcv1-` ids, retaining task order,
+preferences/layout, seen/finish marks and approval history. New receipt storage
+and a tasks index are applied through feature migrations; there is no historical
+receipt backfill. The digest backfills in the background, showing **Digesting…**
+alongside usable metadata and live activity. New config leaves come from the
+complete defaults; explicit operator/environment overrides win and neither
+operator nor auth files are rewritten. Never delete `otk.db`, recreate tasks or
+edit ids by hand to upgrade. Downgrade after id migration is unsupported;
+restore the consistent pre-upgrade state/config backup together with beta.1 if
+you need to return to it.
+
+### Move OpenCode V1 references to V2
+
+After OpenCode migrates its native database to V2, stop OTK and preview the
+reference migration. Use the actual state directory and native database path:
+
+```sh
+otk migrate opencode-v1-to-v2 --state /path/to/otk-state --opencode-db /path/to/opencode.db
+```
+
+Check the project roots and the example ID pairs, then repeat with `--apply` to
+write the changes. OTK does not run this migration at startup. The command
+prints the backup path and leaves unproven references unchanged. See
+[offline migration tools](tools/migrations/README.md) for details.
 
 Before uninstalling, run `systemctl --user disable --now otk.service`. Removing
 the executable and unit preserves your user config and state.
@@ -220,9 +242,9 @@ A missing registration permits fallback to the configured V1 URL; a broken
 registration or bad credentials does not. Explicit `opencode-v1` keeps the
 existing V1 adapter and URL/auth settings. Explicit `opencode-v2-server`
 requires local service discovery, with no remote URL/password settings. The V2
-client is pinned to 2.2.6; other 2.x versions warn. This branch's V2 foundation
-is qualified separately from parity areas as they are added; see
-`packages/harness-opencode-v2-server/README.md`.
+client is pinned to 2.5.1, and the adapter supports the OpenCode 2.x API line.
+This branch's V2 foundation is qualified separately from parity areas as they
+are added; see `packages/harness-opencode-v2-server/README.md`.
 
 The adapter/package is now `opencode-v1` / `@otk/harness-opencode-v1`.
 `harness.type = "opencode1"` remains a deprecated config alias and logs a
@@ -234,12 +256,13 @@ wire protocol 17. An older browser is rejected with a protocol mismatch and must
 reload. Old bare-ID bookmarks show a compatibility notice; choose the session
 again from Sessions or its task to obtain the canonical URL.
 
-Before backend startup, existing `otk.db` task membership, seen/finish marks,
-approval references/journal and saved project locations migrate together in one
-transaction. A conflicting task membership stops startup with the database
-unchanged. The upgrade is repeat-safe and preserves unrelated metadata; a
-downgrade to beta.1 after this migration is unsupported. Back up your OTK state
-before upgrading if you need to retain a beta.1 installation.
+In the explicit legacy-ID migration, existing `otk.db` task membership,
+seen/finish marks, approval references/journal and saved project locations
+migrate together in one transaction. Conflicting task membership stops the
+migration with the references unchanged. The upgrade is repeat-safe and
+preserves unrelated metadata; a downgrade to beta.1 after this migration is
+unsupported. Back up your OTK state before upgrading if you need to retain a
+beta.1 installation.
 
 Session and turn summaries now come from a background worker's independent
 `digest.db` beside `otk.db`. It contains rebuildable metadata, never transcripts
@@ -429,34 +452,34 @@ directories have none. Their persisted disclosure keeps working, blocked and
 unseen-finished projects visible even when collapsed. Templates default to
 `~/Projects/{project}` and exclude linked Git worktrees. Viewing discovery does
 not track it; creating a session or interacting with one does. Add servers and
-path templates in Settings; Add project creates an initial session. The centre
-provides ordered task tabs. A task starts with one session. + Session creates
-and selects another session in the current task. Opening a task member selects
-its task, including when the member runs in another checkout. Proven unassigned
-sessions retain the legacy preview and mandatory-visibility policy. Tasks share
-one row equally down to 90px, then scroll sideways. Wheel over the strip to
-scroll; edge triangles page with the last fully visible tab becoming the first
-(mirrored going back). Selection and resizing keep the active tab in view. Task
-order changes only through explicit moves. Task breadcrumbs show only the open
-session's complete ancestry, with every title clickable. Crowding compacts
-titles to a whole first word and a fitting tail. The composer header's Subagents
-control lists working, blocked and finished but undelivered helpers, with lamps,
-navigable titles and running times. The meter shows reported token usage and
-whole-session reported cost. The collapsible right panel hosts
-feature-registered views; its collapsed rail keeps their icons available and
-clicking an icon opens that view. Sessions shows the selected project's
-task-grouped parent/child tree with status lights and title search. Switching
-projects restores a valid remembered session in the owning task. Project
-defaults do not reopen a closed task; explicit helper URLs retain the exact
-helper. Click to open an exact session in its task. Panel width (280–480px) and
-selected view persist with its collapsed state per user. Close session releases
-only the view; it keeps membership, the session, and drafts. Closing a helper
-returns to its parent. Close task closes all its member views and hides the tab
-without deleting the saved task. A later explicit open or new supervision event
-reopens that same task and targets the real member. Open a session to stream its
-transcript, send prompts, or press Esc twice to interrupt. Recently visited
-message bodies remain warm until their scope cools. Web assets and fonts are
-bundled locally; no dev server or CDN is used.
+path templates in Settings; Add project tracks the directory and opens a draft
+composer. The centre provides ordered task tabs. A task starts with one
+session. + Session creates and selects another session in the current task.
+Opening a task member selects its task, including when the member runs in
+another checkout. Proven unassigned sessions retain the legacy preview and
+mandatory-visibility policy. Tasks share one row equally down to 90px, then
+scroll sideways. Wheel over the strip to scroll; edge triangles page with the
+last fully visible tab becoming the first (mirrored going back). Selection and
+resizing keep the active tab in view. Task order changes only through explicit
+moves. Task breadcrumbs show only the open session's complete ancestry, with
+every title clickable. Crowding compacts titles to a whole first word and a
+fitting tail. The composer header's Subagents control lists working, blocked and
+finished but undelivered helpers, with lamps, navigable titles and running
+times. The meter shows reported token usage and whole-session reported cost. The
+collapsible right panel hosts feature-registered views; its collapsed rail keeps
+their icons available and clicking an icon opens that view. Sessions shows the
+selected project's task-grouped parent/child tree with status lights and title
+search. Switching projects restores a valid remembered session in the owning
+task. Project defaults do not reopen a closed task; explicit helper URLs retain
+the exact helper. Click to open an exact session in its task. Panel width
+(280–480px) and selected view persist with its collapsed state per user. Close
+session releases only the view; it keeps membership, the session, and drafts.
+Closing a helper returns to its parent. Close task closes all its member views
+and hides the tab without deleting the saved task. A later explicit open or new
+supervision event reopens that same task and targets the real member. Open a
+session to stream its transcript, send prompts, or press Esc twice to interrupt.
+Recently visited message bodies remain warm until their scope cools. Web assets
+and fonts are bundled locally; no dev server or CDN is used.
 
 Text fields retain the browser's native context menu for spelling corrections
 and dictionary lookup, including ContextMenu and Shift+F10. Elsewhere right

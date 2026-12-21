@@ -4,8 +4,10 @@ import type { NativeReadLane } from "@otk/harness";
 
 function nativeLane({ lane }: AdmissionAcquireInput): NativeReadLane {
   switch (lane) {
+    case "activity":
     case "background":
     case "bulk":
+    case "catalog":
     case "control":
     case "isolated":
       return lane as NativeReadLane;

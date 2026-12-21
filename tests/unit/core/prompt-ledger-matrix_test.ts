@@ -24,6 +24,7 @@ import type {
 } from "@otk/protocol";
 import { IndexStore, RpcRegistry } from "../../../core/mod.ts";
 import { InstanceRegistry } from "../../../core/instances.ts";
+import { submissionCorrelation } from "../../../core/reports/capability-data.ts";
 import { OwnershipMap } from "../../../core/index/ownership.ts";
 import { PromptLedger } from "../../../core/features/prompt-ledger/ledger.ts";
 import type { RequestCoordinator } from "../../../core/requests/coordinator.ts";
@@ -173,7 +174,10 @@ function v1Port(world: World): Port {
   const port = v1Prompt(client, directory, () => {});
   return async (input) => {
     world.attempts++;
-    return (await port.prompt(input))!;
+    return (await port.prompt({
+      ...input,
+      messageID: submissionCorrelation(input.messageID),
+    }))!;
   };
 }
 
@@ -255,6 +259,9 @@ async function compose(kind: PortKind, world: World) {
   const ledger = new PromptLedger(rpc, index);
   rpc.bindSessions(instances, ownership);
   const lane = {
+    listenSessionEffectSettled() {
+      return function unlistenSessionEffectSettled() {};
+    },
     sessionEffectPending: () => false,
     sessionEffect: (
       _principal: string,

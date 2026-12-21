@@ -237,6 +237,7 @@ export default function ListPicker<T = string>(props: {
       triggerAttributes={props.triggerAttributes}
       class={pickerClass(props.class)}
       size={props.compact ? "picker" : undefined}
+      scroll={props.replaceList ? "surface" : "content"}
       control={(control) => {
         bindPopover(control);
         props.control?.({ open: control.open, close: control.close });
@@ -260,7 +261,9 @@ export default function ListPicker<T = string>(props: {
           when={props.replaceList}
           fallback={
             <div
-              class={["otk-picker-content", { "is-compact": props.compact }]}
+              class={["otk-picker-content has-list", {
+                "is-compact": props.compact,
+              }]}
               aria-busy={props.loading ? "true" : "false"}
               onKeyDown={(event) => {
                 if (event.isComposing) return;
@@ -311,6 +314,7 @@ export default function ListPicker<T = string>(props: {
               {props.status}
               <VirtualList
                 id={id}
+                frameClass="otk-picker-list"
                 class="otk-picker-groups"
                 listRole="listbox"
                 activeDescendant={props.search ? undefined : activeDescendant()}

@@ -31,9 +31,7 @@ test(
     await expect(promptBox(page)).toBeVisible();
     await expect(page).toHaveURL(new RegExp(`${seed.id}$`));
     await newSessionInTask(page).click();
-    await expect(page).toHaveURL(new RegExp(`#/local/${state.sessionID("")}`));
-    await expect(page).not.toHaveURL(new RegExp(`${seed.id}$`));
-    const id = new URL(page.url()).hash.split("/").at(-1)!;
+    await expect(page).toHaveURL(/#project\/.+\/new\/.+/);
     const prompt = `Trusted native smoke ${state.lease.lease}`;
     const prefix = "A visible incremental prefix";
     const final = `${prefix}\nand its final suffix.`;
@@ -44,6 +42,9 @@ test(
     const composer = promptBox(page);
     await composer.fill(prompt);
     await composer.press("Enter");
+    await expect(page).toHaveURL(new RegExp(`#/local/${state.sessionID("")}`));
+    await expect(page).not.toHaveURL(new RegExp(`${seed.id}$`));
+    const id = new URL(page.url()).hash.split("/").at(-1)!;
     await expect.poll(async () => {
       const observation = await state.observe<{ requests: unknown[] }>();
       return receivedPrompt(observation.requests, prompt);

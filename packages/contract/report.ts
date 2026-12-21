@@ -31,6 +31,8 @@ export type ReportedCapabilityName = string & {
 /** Design section 2: optional diagnostic label. @implementedBy adapter */
 export interface ReportOpenInput {
   label?: string;
+  /** This opens a new native instance epoch within the current adapter start. */
+  instanceRestarted?: true;
 }
 
 /** Design section 2: the only result returned by the port. @implementedBy otk */
@@ -77,6 +79,8 @@ export interface SessionsReport {
   remove?: SessionID[];
   complete?: SessionsComplete;
   activity?: ActivityFact[];
+  /** Current means activity lists every non-idle session of this instance. */
+  activityComplete?: { authority: ReportAuthority };
   bootstrapped?: true;
 }
 
@@ -117,6 +121,12 @@ export interface TranscriptInvalid {
   kind?: OpenValue<"edit" | "tail" | "compaction">;
 }
 
+/** Native reply timing corrected independently of the message body. @implementedBy adapter */
+export interface TranscriptClockFact {
+  message: string;
+  lastOutput: number;
+}
+
 /** Design section 2.3: updates for one session on one stream. @implementedBy adapter */
 export interface TranscriptReport {
   stream: StreamID;
@@ -133,6 +143,9 @@ export interface TranscriptReport {
     text: string;
     kind?: OpenValue<"text" | "reasoning">;
   }[];
+  clocks?: TranscriptClockFact[];
+  /** Native reply timing or interactive step coverage changed outside this cut. */
+  metadataIncomplete?: true;
   /** Native bodies changed even though their full values are not available. */
   changed?: string[];
   /** The native producer observed a gap for these exact body parts. */

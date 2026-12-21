@@ -6,6 +6,35 @@ import type { AgentOption } from "./rpc.ts";
 import type { ModelCatalog } from "./models.ts";
 import type { SignInTerminal, SignInTerminalLaunch } from "./terminals.ts";
 
+export interface ProviderAccountIdentity {
+  email?: string;
+  plan?: string;
+  org?: string;
+}
+
+function accountField(value: unknown): string | undefined {
+  // deno-lint-ignore no-control-regex -- Display metadata excludes ASCII controls.
+  if (typeof value !== "string" || /[\x00-\x1f\x7f]/.test(value)) return;
+  return value.trim().slice(0, 256) || undefined;
+}
+
+export function normalizeProviderAccount(
+  raw: unknown,
+): ProviderAccountIdentity | undefined {
+  if (typeof raw !== "object" || raw === null) return;
+  const prototype = Object.getPrototypeOf(raw);
+  if (prototype !== Object.prototype && prototype !== null) return;
+  const fields = raw as Record<string, unknown>;
+  const account: ProviderAccountIdentity = {};
+  for (const field of ["email", "plan", "org"] as const) {
+    const text = accountField(
+      Object.hasOwn(fields, field) ? fields[field] : undefined,
+    );
+    if (text) account[field] = text;
+  }
+  return Object.keys(account).length ? account : undefined;
+}
+
 export interface ExternalProviderSource {
   description: string;
   state:
@@ -18,6 +47,8 @@ export interface ExternalProviderSource {
   toolID?: string;
   reason?: string;
   signIn?: boolean;
+  signOut?: boolean;
+  account?: ProviderAccountIdentity;
 }
 
 export interface ExternalToolRow {
@@ -26,10 +57,36 @@ export interface ExternalToolRow {
   source: ExternalProviderSource;
 }
 
+export type SignInGuidedState =
+  | { kind: "starting" }
+  | {
+    kind: "ready";
+    url: string;
+    inputKind: "code" | "callback-url";
+    error?: string;
+  }
+  | {
+    kind: "submitting";
+    url: string;
+    inputKind: "code" | "callback-url";
+  }
+  | { kind: "interactive"; reason?: string };
+
+export type SignInPromptRecognizer = (
+  text: string,
+  links: readonly string[],
+) => SignInGuidedState;
+
 export interface ExternalToolsCapability {
   list(): ExternalToolRow[];
-  refresh(id: string): void;
+  refresh(id: string): void | Promise<void>;
+  verify?(
+    id: string,
+    signal?: AbortSignal,
+  ): Promise<"signed-in" | "signed-out" | "unavailable">;
   launch(id: string): SignInTerminalLaunch | undefined;
+  recognizer?(id: string): SignInPromptRecognizer | undefined;
+  signOut?(id: string, signal?: AbortSignal): Promise<void>;
 }
 
 export type ToolSignIn = { kind: "tool"; toolID: string };
@@ -58,6 +115,7 @@ export type ProviderConnection =
     method: string;
     recordedMethod?: string;
     needsAuth: boolean;
+    account?: ProviderAccountIdentity;
   }
   | { kind: "environment"; label: string; needsAuth: boolean };
 export interface ProviderIntegration {
@@ -99,7 +157,7 @@ export type ProviderAccountAction = ProviderLocation & {
   connectionID: string;
 } & ({ kind: "rename"; label: string } | { kind: "activate" | "remove" });
 export type ProviderAttemptInfo =
-  | { kind: "terminal"; terminal: SignInTerminal }
+  | { kind: "terminal"; terminal: SignInTerminal; guided?: true }
   | (
     & { expires: number }
     & (
@@ -124,6 +182,7 @@ export interface ProviderAttemptHandle {
   /** The native generation that created the attempt, never a reconnecting facade. */
   signal: AbortSignal;
   status(signal?: AbortSignal): Promise<ProviderAttemptState>;
+  guided?(): SignInGuidedState | undefined;
   complete(code: string, operation?: OperationContext): Promise<void>;
   cancel(operation?: OperationContext): Promise<void>;
 }
@@ -132,6 +191,10 @@ export interface ProvidersCapability {
   signIn?(input: Extract<ProviderStart, { kind: "external" }>):
     | SignInTerminalLaunch
     | undefined;
+  signInToolID?(input: Extract<ProviderStart, { kind: "external" }>):
+    | string
+    | undefined
+    | Promise<string | undefined>;
   list(
     target: ProviderLocation,
     signal?: AbortSignal,
@@ -176,7 +239,15 @@ export interface ProviderRpcMethods {
     params: ProviderInstanceSelector & { toolID: string };
     result: null;
   };
+  "providers.tool.signOut": {
+    params: ProviderDialogTarget & { toolID: string };
+    result: null;
+  };
   "providers.status": { params: { id: string }; result: ProviderAttemptState };
+  "providers.guided": {
+    params: { id: string };
+    result: SignInGuidedState | null;
+  };
   "providers.complete": { params: { id: string; code: string }; result: null };
   "providers.cancel": { params: { id: string }; result: null };
   "providers.account": {
@@ -198,6 +269,12 @@ export const providerRequestMetadata: Readonly<
     pending: "Checking sign-in",
     presentation: "feature-owned",
   },
+  "providers.tool.signOut": {
+    kind: "mutation",
+    pending: "Signing out",
+    presentation: "feature-owned",
+    privatePayload: true,
+  },
   "providers.list": {
     kind: "read",
     pending: "Loading providers",
@@ -215,6 +292,11 @@ export const providerRequestMetadata: Readonly<
     privatePayload: true,
   },
   "providers.status": {
+    kind: "read",
+    pending: "Checking sign-in",
+    presentation: "feature-owned",
+  },
+  "providers.guided": {
     kind: "read",
     pending: "Checking sign-in",
     presentation: "feature-owned",

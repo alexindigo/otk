@@ -11,6 +11,16 @@ import type { IndexStore } from "../index/store.ts";
 import type { FrameSource } from "../ws/connections.ts";
 import type { SessionFormFact } from "./forms.ts";
 
+export type { AttentionEntry, AttentionKind };
+
+interface AttentionFacts {
+  manualPermissionKeys?(id: string, keys: readonly string[]): readonly string[];
+  approvalEnabled?(id: string): boolean;
+  sessionForms?(id?: string): Iterable<SessionFormFact>;
+  transcriptFinish?(id: string, after: number): number | undefined;
+  finishedIDs?(): Iterable<string>;
+}
+
 interface DirectRequests {
   permissions: readonly string[];
   inputs: readonly string[];
@@ -29,12 +39,20 @@ interface ChildRequests {
   unknown: number;
 }
 
+interface ActivityAuthority {
+  value: IndexEntry["activityAuthority"];
+  reported: boolean;
+}
+
 /** Materializes reported request evidence on admitted rows, never legacy rows. */
 class ReportedRequestAttention {
   #requests = new Map<string, { facts: DirectRequests; path: string[] }>();
   #child = new Map<string, ChildRequests>();
-  #authority = new Map<string, IndexEntry["activityAuthority"]>();
-  constructor(private readonly index?: SessionIndexView) {}
+  #authority = new Map<string, ActivityAuthority>();
+  constructor(
+    private readonly index?: SessionIndexView,
+    private readonly preserveStaleActivity = false,
+  ) {}
 
   update(id: string, facts: DirectRequests): void {
     this.#replace(id, facts);
@@ -45,9 +63,20 @@ class ReportedRequestAttention {
     this.#authority.delete(id);
   }
 
+  recordAuthority(
+    id: string,
+    authority: IndexEntry["activityAuthority"],
+  ): void {
+    this.#authority.set(id, { value: authority, reported: true });
+  }
+
   refresh(id: string, authority: IndexEntry["activityAuthority"]): void {
-    this.#authority.set(id, authority);
+    this.recordAuthority(id, authority);
     this.reproject(id);
+  }
+
+  streamClosed(id: string): void {
+    this.#authority.set(id, { value: "stale", reported: false });
   }
 
   /** Restore request evidence after a row write, without recording authority. */
@@ -101,16 +130,14 @@ class ReportedRequestAttention {
     const direct = this.#requests.get(id)?.facts;
     const unknown = child?.unknown ||
       direct && (!direct.permissionsFresh || !direct.inputsFresh);
-    const hasAuthority = this.#authority.has(id);
-    if (
-      recordAuthority && (!hasAuthority || row.activityAuthority !== "unknown")
-    ) {
-      this.#authority.set(id, row.activityAuthority);
-    }
-    const authority = hasAuthority
-      ? this.#authority.get(id)
-      : row.activityAuthority;
-    const activityAuthority = unknown ? "unknown" : authority;
+    const saved = this.#authority.get(id);
+    const authority = saved ??
+      { value: row.activityAuthority, reported: false };
+    if (!saved && recordAuthority) this.#authority.set(id, authority);
+    // Only a native report establishes stale activity despite missing requests.
+    const stale = authority.value === "stale" &&
+      (authority.reported || this.preserveStaleActivity);
+    const activityAuthority = unknown && !stale ? "unknown" : authority.value;
     const attention = {
       ...row.attention,
       permissions: direct?.permissions.length ?? 0,
@@ -144,16 +171,6 @@ class ReportedRequestAttention {
       index.upsertMetadata({ ...row, activityAuthority, activity, attention });
     }
   }
-}
-
-export type { AttentionEntry, AttentionKind };
-
-interface AttentionFacts {
-  manualPermissionKeys?(id: string, keys: readonly string[]): readonly string[];
-  approvalEnabled?(id: string): boolean;
-  sessionForms?(id?: string): Iterable<SessionFormFact>;
-  transcriptFinish?(id: string, after: number): number | undefined;
-  finishedIDs?(): Iterable<string>;
 }
 
 /** Session attention kinds and the separate legacy cross-project route projection. */

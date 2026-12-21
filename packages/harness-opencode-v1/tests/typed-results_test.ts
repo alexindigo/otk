@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
+import { partFactToPart } from "../../../core/reports/bridge.ts";
+import { mapPart, toolFact } from "../map.ts";
 import { mapTool } from "../map-tools.ts";
+import { transcriptPartFact } from "../transcript-facts.ts";
 import type { RawPart } from "../types.ts";
-import { markdown } from "@otk/content";
 
 Deno.test("recorded native tool envelopes become user results, with complete raw fallback", async () => {
   const parts: RawPart[] = JSON.parse(
@@ -13,7 +15,12 @@ Deno.test("recorded native tool envelopes become user results, with complete raw
       ),
     ),
   );
-  const result = (part: RawPart) => mapTool(part).outputContent;
+  const result = (part: RawPart) => {
+    if (part.tool !== "task") return mapTool(part).outputContent;
+    const hosted = partFactToPart(transcriptPartFact(mapPart(part), part));
+    assert(hosted.kind === "tool");
+    return hosted.call.outputContent;
+  };
   assertEquals(result(parts[1]), {
     kind: "file",
     text: "otk_marker",
@@ -70,10 +77,22 @@ Deno.test("recorded native tool envelopes become user results, with complete raw
   const task = tasks.parent.flatMap((m) => m.parts).find((p) =>
     p.tool === "task"
   )!;
-  assertEquals(result(task), {
-    kind: "blocks",
-    blocks: markdown("First child completed."),
+  const expected = partFactToPart({
+    id: task.id,
+    kind: "text",
+    text: "First child completed.",
   });
+  assert(expected.kind === "text");
+  assertEquals(result(task), { kind: "blocks", blocks: expected.blocks });
+  const mapped = mapTool(task);
+  const hosted = partFactToPart(transcriptPartFact({
+    id: task.id,
+    kind: "tool",
+    call: toolFact(mapped),
+  }));
+  assert(hosted.kind === "tool");
+  assertEquals(hosted.call.outputContent, result(task));
+  assertEquals(hosted.call.output, task.state!.output);
 });
 Deno.test("read preserves literal markup and blank lines, native numbering, empty files and capped ranges", () => {
   const read = (body: string, note: string) =>

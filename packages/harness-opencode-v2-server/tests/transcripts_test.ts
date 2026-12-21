@@ -11,7 +11,11 @@ import {
 import { referenced } from "../native-source.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { mapMessage, mapTool, partID } from "../map.ts";
-import { factsFrom, scalarMessage } from "../transcript-reads.ts";
+import {
+  factsFrom,
+  resolveTurnSelection,
+  scalarMessage,
+} from "../transcript-reads.ts";
 import { Messages, type NativeMessage } from "../messages.ts";
 import { toolImagePartID } from "../image-reads.ts";
 import { MessagePrefetchCache } from "../prefetch.ts";
@@ -759,6 +763,10 @@ Deno.test("V2 all native message kinds are context or controls, never fake real 
   );
 });
 Deno.test("V2 real-user anchors and selection follow seq, not copied clocks or fork IDs", () => {
+  const planAssistant = (key: string) => ({
+    ...assistant(key),
+    agent: "plan",
+  });
   const rows = [
     {
       type: "agent-switched",
@@ -767,16 +775,16 @@ Deno.test("V2 real-user anchors and selection follow seq, not copied clocks or f
       time: { created: 1 },
     } as NativeMessage,
     user("msg_fork_9"),
-    assistant("msg_fork_10"),
+    planAssistant("msg_fork_10"),
     {
       type: "synthetic",
       id: "msg_fork_11",
       text: "generated",
       time: { created: 1 },
     } as NativeMessage,
-    assistant("msg_fork_12"),
+    planAssistant("msg_fork_12"),
     user("msg_fork_13"),
-    assistant("msg_fork_14"),
+    planAssistant("msg_fork_14"),
   ];
   const facts = factsFrom(
     rows.map((r, i) => scalarMessage(r, i)),
@@ -801,6 +809,109 @@ Deno.test("V2 real-user anchors and selection follow seq, not copied clocks or f
     "msg_fork_13",
     "msg_fork_14",
   ]);
+});
+Deno.test("resolveTurnSelection prefers actual following assistant turn and falls back to prior switch", () => {
+  const switched = {
+    agent: "plan",
+    model: { providerID: "google", id: "gemini-4-neon", variant: "high" },
+  };
+  const following = {
+    agent: "build",
+    model: { providerID: "openrouter", id: "~google/gemini-neon-latest" },
+  };
+  assertEquals(resolveTurnSelection(switched, following), following);
+  assertEquals(resolveTurnSelection(switched, undefined), switched);
+  assertEquals(resolveTurnSelection(switched, { agent: "build" }), {
+    agent: "build",
+    model: switched.model,
+  });
+});
+
+Deno.test("V2 fallback factsFrom prefers actual assistant turn model/agent over older switch rows", () => {
+  const rows: NativeMessage[] = [
+    {
+      type: "agent-switched",
+      id: "msg_sw_agent",
+      agent: "plan",
+      time: { created: 1 },
+    },
+    {
+      type: "model-switched",
+      id: "msg_sw_model",
+      model: { providerID: "google", id: "gemini-4-neon", variant: "high" },
+      time: { created: 2 },
+    },
+    user("msg_user_actual"),
+    {
+      ...assistant("msg_asst_actual", 3),
+      agent: "build",
+      model: {
+        providerID: "openrouter",
+        id: "~google/gemini-neon-latest",
+      },
+    },
+  ];
+  const facts = factsFrom(
+    rows.map((r, i) => scalarMessage(r, i)),
+    ["msg_user_actual", "msg_asst_actual"],
+  );
+  assertEquals(facts.contexts.msg_user_actual.agent, "build");
+  assertEquals(facts.contexts.msg_user_actual.model, {
+    providerID: "openrouter",
+    id: "~google/gemini-neon-latest",
+    variant: undefined,
+  });
+  assertEquals(facts.metadata.prompt, {
+    id: "msg_user_actual",
+    agent: "build",
+    model: {
+      provider: "openrouter",
+      model: "~google/gemini-neon-latest",
+    },
+    variant: undefined,
+  });
+
+  // Switch after the assistant turn updates metadata.prompt, not the completed turn context.
+  const withPostSwitch: NativeMessage[] = [
+    ...rows,
+    {
+      type: "model-switched",
+      id: "msg_sw_post",
+      model: { providerID: "anthropic", id: "claude-4", variant: "low" },
+      time: { created: 4 },
+    },
+  ];
+  const afterSwitch = factsFrom(
+    withPostSwitch.map((r, i) => scalarMessage(r, i)),
+    ["msg_user_actual"],
+  );
+  assertEquals(afterSwitch.contexts.msg_user_actual.model, {
+    providerID: "openrouter",
+    id: "~google/gemini-neon-latest",
+    variant: undefined,
+  });
+  assertEquals(afterSwitch.metadata.prompt, {
+    id: "msg_user_actual",
+    agent: "build",
+    model: { provider: "anthropic", model: "claude-4" },
+    variant: "low",
+  });
+
+  // Pending user turn without an assistant falls back to the latest prior switch.
+  const withPending: NativeMessage[] = [
+    ...withPostSwitch,
+    user("msg_user_pending"),
+  ];
+  const pending = factsFrom(
+    withPending.map((r, i) => scalarMessage(r, i)),
+    ["msg_user_pending"],
+  );
+  assertEquals(pending.contexts.msg_user_pending.agent, "plan");
+  assertEquals(pending.contexts.msg_user_pending.model, {
+    providerID: "anthropic",
+    id: "claude-4",
+    variant: "low",
+  });
 });
 Deno.test("V2 cursor native reader omits order on continuation and bounds every request", async () => {
   const requests: unknown[] = [];
@@ -1907,6 +2018,297 @@ Deno.test("V2 reported step.ended without a live baseline reports activity ended
       reply: "msg_unseeded",
       at: 4,
     }]);
+  } finally {
+    await t.stop();
+  }
+});
+
+Deno.test("V2 contract page aligns replyRanges and questionSteps with mapped explicit native parent replyTo", async () => {
+  const id = "opcv2-ses_parent_align";
+  const rows: NativeMessage[] = [
+    {
+      id: "msg_u1",
+      type: "user",
+      time: { created: 1 },
+      text: "First prompt",
+      files: [],
+    },
+    {
+      id: "msg_u2",
+      type: "user",
+      time: { created: 2 },
+      text: "Second prompt",
+      files: [],
+    },
+    {
+      id: "msg_a1",
+      type: "assistant",
+      agent: "build",
+      model: { id: "m", providerID: "p" },
+      time: { created: 3, completed: 4 },
+      content: [{
+        type: "tool",
+        id: "call_q",
+        name: "question",
+        executed: false,
+        time: { created: 3, ran: 3, completed: 4 },
+        state: {
+          status: "completed",
+          input: {},
+          content: [{ type: "text", text: "ok" }],
+        },
+      }],
+    },
+  ];
+  const api = {
+    session: {
+      inbox: { list: () => Promise.resolve([]) },
+      get: () =>
+        Promise.resolve({
+          id: "ses_parent_align",
+          projectID: "p",
+          location: { directory: "/project" },
+          time: { created: 1, updated: 4 },
+        }),
+    },
+    message: {
+      list: () => Promise.resolve({ data: [...rows].reverse(), cursor: {} }),
+    },
+  };
+  const client = {
+    service: { version: "2.2.6" },
+    failureFacts: requestFailureFacts,
+    read: <T>(run: (api: unknown) => Promise<T>) => run(api),
+  } as unknown as V2Client;
+  const t = legacyTranscriptFixture({
+    publication: testPublication(),
+    client: () => client,
+    policy: { ...policy, prefetchbytes: 0 },
+    diagnostic() {},
+    content() {},
+    invalidated() {},
+    facts: () =>
+      Promise.resolve({
+        source: "sql:fixture",
+        contexts: {
+          msg_u1: { order: 1 },
+          msg_u2: { order: 2 },
+          // Explicit native parent is msg_u1, while scalar boundary keyed msg_a1 to msg_u2.
+          msg_a1: { order: 3, replyTo: "msg_u1", nativeParent: "msg_u1" },
+        },
+        questionSteps: [{
+          messageID: "msg_a1",
+          turnID: "msg_u2",
+          timing: {
+            start: 3,
+            end: 4,
+            terminal: true,
+            source: "native",
+            busy: [{ start: 3, end: 4 }],
+            waits: [],
+          },
+          questions: [{ callID: "call_q", askedAt: 3 }],
+        }],
+        metadata: {
+          boundaries: [{
+            turnID: "msg_u2",
+            firstID: "msg_a1",
+            lastID: "msg_a1",
+            complete: true,
+          }],
+        },
+      }),
+  });
+  try {
+    t.start();
+    const page = await t.listFacts(
+      id,
+      undefined,
+      new AbortController().signal,
+    );
+    const ranges = page.page?.replyRanges ?? [];
+    assertEquals(
+      ranges.find((r) => r.turnID === "msg_u1")?.firstID,
+      "msg_a1",
+    );
+    assertEquals(
+      ranges.some((r) => r.turnID === "msg_u2" && r.firstID === "msg_a1"),
+      false,
+    );
+    assertEquals(page.page?.questionSteps?.[0]?.turnID, "msg_u1");
+  } finally {
+    await t.stop();
+  }
+});
+
+Deno.test("V2 page read rechecks session presentation if observe clears it during final revision read", async () => {
+  const id = "opcv2-ses_pres_race";
+  const rawSession = {
+    id: "ses_pres_race",
+    title: "Initial",
+    projectID: "p",
+    location: { directory: "/project" },
+    time: { created: 1, updated: 4 },
+    cost: 0,
+    tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+  };
+  const api = {
+    session: {
+      inbox: { list: () => Promise.resolve([]) },
+      get: () => Promise.resolve(rawSession),
+    },
+    message: {
+      list: () => Promise.resolve({ data: [], cursor: {} }),
+    },
+  };
+  const client = {
+    service: { version: "2.2.6" },
+    failureFacts: requestFailureFacts,
+    read: <T>(run: (api: unknown) => Promise<T>) => run(api),
+  } as unknown as V2Client;
+  const t = legacyTranscriptFixture({
+    publication: testPublication(),
+    client: () => client,
+    policy: { ...policy, prefetchbytes: 0 },
+    diagnostic() {},
+    content() {},
+    invalidated() {},
+    facts: () =>
+      Promise.resolve({
+        source: "sql:fixture",
+        contexts: {},
+        metadata: { boundaries: [] },
+      }),
+  });
+  let revisionCalls = 0;
+  const origRevision = t.requests.revision.bind(t.requests);
+  t.requests.revision = async (sessionID: string) => {
+    const rev = await origRevision(sessionID);
+    revisionCalls++;
+    // Second call is the final revision check after owner.presentation was populated.
+    if (revisionCalls === 2) {
+      t.observe({
+        ...rawSession,
+        title: "Updated Title",
+        time: { created: 1, updated: 5 },
+      });
+    }
+    return rev;
+  };
+  try {
+    t.start();
+    const page = await t.listFacts(
+      id,
+      undefined,
+      new AbortController().signal,
+    );
+    assertEquals(page.page?.session?.id, id);
+    assertEquals(page.page?.session?.title, "Updated Title");
+  } finally {
+    await t.stop();
+  }
+});
+
+Deno.test("V2 cancelled page read does not map or repopulate #live when there are no pending child lookups", async () => {
+  const id = "opcv2-ses_abort_map";
+  const rows: NativeMessage[] = [
+    {
+      id: "msg_a1",
+      type: "assistant",
+      agent: "build",
+      model: { id: "m", providerID: "p" },
+      time: { created: 2 },
+      content: [{
+        type: "tool",
+        id: "call_1",
+        name: "task",
+        executed: false,
+        time: { created: 2 },
+        state: { status: "running", input: {}, metadata: {} },
+      }],
+    },
+    {
+      id: "msg_a2",
+      type: "assistant",
+      agent: "build",
+      model: { id: "m", providerID: "p" },
+      time: { created: 3 },
+      content: [{ type: "text", text: "still streaming" }],
+    },
+  ];
+  const api = {
+    session: {
+      inbox: { list: () => Promise.resolve([]) },
+      get: () =>
+        Promise.resolve({
+          id: "ses_abort_map",
+          projectID: "p",
+          location: { directory: "/project" },
+          time: { created: 1, updated: 4 },
+        }),
+    },
+    message: {
+      list: () => Promise.resolve({ data: [...rows].reverse(), cursor: {} }),
+    },
+  };
+  const client = {
+    service: { version: "2.2.6" },
+    failureFacts: requestFailureFacts,
+    read: <T>(run: (api: unknown) => Promise<T>) => run(api),
+  } as unknown as V2Client;
+  const t = legacyTranscriptFixture({
+    publication: testPublication(),
+    client: () => client,
+    policy: { ...policy, prefetchbytes: 0 },
+    diagnostic() {},
+    content() {},
+    invalidated() {},
+    facts: () =>
+      Promise.resolve({
+        source: "sql:fixture",
+        contexts: {
+          msg_a1: { order: 1 },
+          msg_a2: { order: 2 },
+        },
+        metadata: { boundaries: [] },
+      }),
+  });
+  const abortController = new AbortController();
+  let childCalls = 0;
+  t.helperEdges.child = () => {
+    childCalls++;
+    return Promise.resolve(undefined);
+  };
+  try {
+    t.start();
+    const origFacts = t.options.facts!;
+    t.options.facts = async (...args) => {
+      const result = await origFacts(...args);
+      abortController.abort(new DOMException("Cancelled", "AbortError"));
+      return result;
+    };
+    await assertRejects(() =>
+      t.listFacts(id, undefined, abortController.signal)
+    );
+    assertEquals(childCalls, 0);
+    // Delayed delta for msg_a2 must NOT find msg_a2 in #live (must not emit part.upsert).
+    const ops: { op: string; messageID?: string }[] = [];
+    t.publication.bind((_sid, op) => ops.push(op), (part) => part);
+    t.subscriptions(id, 1);
+    await t.event({
+      type: "session.message.content.updated",
+      created: 10,
+      data: {
+        sessionID: "ses_abort_map",
+        messageID: "msg_a2",
+        index: 0,
+        text: "stale delta",
+      },
+    });
+    assertEquals(
+      ops.some((op) => op.op === "part.upsert" && op.messageID === "msg_a2"),
+      false,
+    );
   } finally {
     await t.stop();
   }

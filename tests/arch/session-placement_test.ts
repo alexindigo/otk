@@ -4,7 +4,6 @@ import { productionSources, Source } from "./analysis.ts";
 import { parse, property, type t } from "./syntax.ts";
 
 const creation = new Map([
-  ["core/features/inbox.ts", "projects.add"],
   ["core/features/sessions.ts", "session.create"],
   ["core/features/task-create.ts", "tasks.createSession"],
 ]);

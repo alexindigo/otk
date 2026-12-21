@@ -56,6 +56,7 @@ import {
   contractCheckpointKind,
   decodeContractCheckpoint,
 } from "../reports/checkpoint.ts";
+export { MigratingSessions } from "./migrating.ts";
 
 export type RequestRepository = Pick<
   Requests,
@@ -181,6 +182,9 @@ export class RequestCoordinator {
   >();
   // Semantic effect ordering is distinct from the yielded executing turn.
   #nativeEffects = new Map<string, Promise<void>>();
+  #sessionEffectListeners = new Set<
+    (principal: string, sessionID: string) => void
+  >();
   #targets = new Map<string, Set<Entry>>();
   #run = crypto.randomUUID();
   #started = false;
@@ -1155,6 +1159,24 @@ export class RequestCoordinator {
   sessionEffectPending(principal: string, sessionID: string): boolean {
     return this.#nativeEffects.has(JSON.stringify([principal, sessionID]));
   }
+  listenSessionEffectSettled(
+    listener: (principal: string, sessionID: string) => void,
+  ): () => void {
+    this.#sessionEffectListeners.add(listener);
+    return () => this.#sessionEffectListeners.delete(listener);
+  }
+  #settleSessionEffect(
+    key: string,
+    work: Promise<void>,
+    principal: string,
+    sessionID: string,
+  ): void {
+    if (this.#nativeEffects.get(key) !== work) return;
+    this.#nativeEffects.delete(key);
+    for (const listener of this.#sessionEffectListeners) {
+      listener(principal, sessionID);
+    }
+  }
   /** A durable feature can own its own receipt. It still takes the same
    * native ordering permission and yields the same executing turn on I/O. */
   sessionEffect<T>(
@@ -1186,12 +1208,11 @@ export class RequestCoordinator {
     const work = result.then(() => {}, () => {});
     this.#nativeEffects.set(key, work);
     this.#jobs.add(work);
-    void work.then(() => {
+    const finish = () => {
       this.#jobs.delete(work);
-      if (this.#nativeEffects.get(key) === work) {
-        this.#nativeEffects.delete(key);
-      }
-    });
+      this.#settleSessionEffect(key, work, principal, sessionID);
+    };
+    void work.then(finish);
     return result;
   }
   #execution(
@@ -1598,6 +1619,25 @@ export class RequestCoordinator {
         if (!scheduled) startTimer();
         try {
           ownership?.throwIfAborted();
+          const migratingSession = this.options.registry.shouldParkForMigration(
+              entry.policy.kind,
+            )
+            ? this.options.registry.resolveSessionID({
+              sessionID: entry.record.scope_session ?? undefined,
+              resource: entry.record.scope_resource ?? undefined,
+            })
+            : undefined;
+          while (
+            migratingSession &&
+            this.options.registry.migrating.isMigrating(migratingSession)
+          ) {
+            await execution.wait!(
+              this.options.registry.migrating.wait(
+                migratingSession,
+                entry.controller.signal,
+              ),
+            );
+          }
           if (recover) {
             const recovery = entry.policy.recover(
               this.options.registry.context,
@@ -1791,8 +1831,8 @@ export class RequestCoordinator {
       entry.work = undefined;
       entry.owner = undefined;
       entry.ownerAbort = undefined;
-      if (order && this.#nativeEffects.get(order) === work) {
-        this.#nativeEffects.delete(order);
+      if (order && scope) {
+        this.#settleSessionEffect(order, work, entry.record.principal, scope);
       }
       this.#releaseTarget(entry);
       this.#retire(entry);
@@ -2028,6 +2068,7 @@ export class RequestCoordinator {
   async stop(): Promise<void> {
     this.#stopped = true;
     this.#shutdown.abort();
+    this.#sessionEffectListeners.clear();
     for (const owners of this.#leases.values()) {
       for (const lease of owners.values()) {
         lease.close();

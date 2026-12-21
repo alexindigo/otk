@@ -19,7 +19,11 @@ path = ""
 [storage]
 busyms = 5000
 [adapters]
-disabled = []
+override = false
+enabled = []
+
+[rag]
+url = ""
 
 [harness]
 type = "test"

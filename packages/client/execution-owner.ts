@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
+  type ContainerDrainSummary,
   type ExecutionOwnerKind,
   type ExecutionProfileStatus,
   instanceLabel,
@@ -12,7 +13,10 @@ import type { SidecarState } from "./sidecars.ts";
 export interface ExecutionIndicator {
   kind: Exclude<ExecutionOwnerKind, "host-default">;
   name: string;
+  instance?: string;
+  generation?: number;
   status?: ExecutionProfileStatus;
+  drain?: ContainerDrainSummary;
   count?: number;
   source?: string;
 }
@@ -60,7 +64,12 @@ export function executionIndicator(
         },
         profile,
       ),
+    instance: kind === "host-custom"
+      ? undefined
+      : (session?.owner ?? profile?.instance),
+    generation: kind === "host-custom" ? undefined : profile?.generation,
     status: resolveExecutionOwnerStatus(kind, status, profile?.status),
+    drain: kind === "host-custom" ? undefined : profile?.drain,
     count: kind === "host-custom"
       ? project?.explicitHostSessions
       : profile?.sessions,

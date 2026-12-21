@@ -14,7 +14,7 @@ test("attention.transient-help-releases-the-neighboring-control", {
 }, async ({ isolatedState: state, page }, info) => {
   const current = await seed(state, "Transient help next to Add project");
   await openSession(state, page, current.id);
-  const search = page.getByRole("button", { name: "Search commands" });
+  const search = page.locator(".otk-inbox-search");
   const add = page.getByRole("button", { name: "Add project", exact: true });
   const help = page.locator(".otk-popover-tooltip:popover-open");
   await search.hover();
@@ -173,7 +173,7 @@ test("attention.floating-surfaces-own-clicks-on-their-copy-and-padding", {
   const updateServer = await stageServerUpdate(page);
   const current = await seed(state, "Underlying conversation");
   await openSession(state, page, current.id);
-  const search = page.getByRole("button", { name: "Search commands" });
+  const search = page.locator(".otk-inbox-search");
   const tooltip = page.locator(
     ".otk-popover-tooltip:popover-open .otk-surface",
   );
@@ -181,7 +181,7 @@ test("attention.floating-surfaces-own-clicks-on-their-copy-and-padding", {
     await search.hover();
     await expect(tooltip).toBeVisible();
     await expect(tooltip).toHaveText(
-      /Command search - open the searchable list/,
+      "Search indexed sessions, notes, added documents and logs.",
     );
     await page.screenshot({
       path: info.outputPath("help-over-conversation.png"),

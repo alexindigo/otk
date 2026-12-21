@@ -89,14 +89,32 @@ function unconfirmedSession(): OperationFailure {
   return new OperationFailure("unavailable", "session.unconfirmed", undefined);
 }
 
+/** Whether a failure is a provider sign-in refusal. */
+export function isProviderAuthFailure(error: unknown): boolean {
+  return error instanceof OperationFailure && error.code === "provider-auth";
+}
+
+/** Instance-level auth or unavailability errors do not invalidate sibling sources. */
+export function isUnavailableListFailure(error: unknown): boolean {
+  if (error instanceof OperationFailure) {
+    return error.code === "provider-auth" || error.outcome === "unavailable";
+  }
+  if (error instanceof HarnessError) {
+    return error.code === "unavailable";
+  }
+  return false;
+}
+
 /** Session reads bound to one routed target, through the Directory. */
 export type GuardedReads =
   & Pick<HarnessCore, "getSession" | "listMessages" | "identities">
   & Partial<Pick<HarnessCore, "snapshotMessages">>;
-type SubscriptionOwner = Pick<
-  HarnessCore,
-  "subscriptions" | "resumeTranscript"
->;
+type SubscriptionOwner =
+  & Pick<
+    HarnessCore,
+    "subscriptions" | "resumeTranscript"
+  >
+  & { readonly instanceID?: string };
 
 /** The Session Directory's refusal: the session was deleted, or native said
  * it does not exist. Terminal for the read; nothing retries it. The verdict's
@@ -125,13 +143,50 @@ export class SessionReads {
     HarnessCore,
     { ids: Set<string>; found: Promise<Set<string>> }
   >();
+  #reportedListFailures = new Set<string>();
 
   constructor(
     readonly standalone: () => Source,
     readonly instances?: InstanceRegistry,
     readonly ownership?: OwnershipMap,
     readonly directory?: SessionDirectory,
+    readonly diagnostic?: (
+      level: "info" | "warn" | "error",
+      message: string,
+    ) => void,
   ) {}
+
+  #listFailureKey(source: Source, error: unknown): string {
+    const id = source.admission?.instanceID ?? "standalone";
+    const code = error instanceof OperationFailure ||
+        error instanceof HarnessError
+      ? error.code
+      : "unavailable";
+    return `${id}:${code}`;
+  }
+
+  #recordListFailure(source: Source, error: unknown): void {
+    const key = this.#listFailureKey(source, error);
+    if (this.#reportedListFailures.has(key)) return;
+    this.#reportedListFailures.add(key);
+    const id = source.admission?.instanceID ?? "standalone";
+    const detail = error instanceof OperationFailure
+      ? error.facts?.reason ?? error.code
+      : error instanceof Error
+      ? error.message
+      : String(error);
+    this.diagnostic?.(
+      "warn",
+      `Session list source ${id} unavailable: ${detail}`,
+    );
+  }
+
+  #clearListFailure(source: Source): void {
+    const prefix = `${source.admission?.instanceID ?? "standalone"}:`;
+    for (const key of this.#reportedListFailures) {
+      if (key.startsWith(prefix)) this.#reportedListFailures.delete(key);
+    }
+  }
 
   #recordMissing(
     source: Source,
@@ -394,6 +449,7 @@ export class SessionReads {
     if (!source?.admission) return source?.core;
     const { core, admission: { instanceID } } = source;
     return {
+      instanceID,
       subscriptions: (id, count, resumed) =>
         core.subscriptions(id, count, resumed),
       ...(core.resumeTranscript && {
@@ -661,7 +717,11 @@ export class SessionReads {
       source: Source,
       before: string | undefined,
       signal?: AbortSignal,
-    ) => {
+    ): Promise<
+      SessionListResult & {
+        sortKeys: Map<string, SortKey>;
+      }
+    > => {
       const listing = () =>
         readSource(
           source,
@@ -673,9 +733,17 @@ export class SessionReads {
       signal?.throwIfAborted();
       const reports = reportedReads(source.core);
       if (!source.admission) {
-        return reports
-          ? { ...page, items: reports.mergeListed(page.items) }
-          : page;
+        const sortKeys = new Map<string, SortKey>(
+          page.items.map((row) => [
+            row.id,
+            { id: row.id, timeUpdated: row.timeUpdated },
+          ]),
+        );
+        return {
+          ...page,
+          items: reports ? reports.mergeListed(page.items) : page.items,
+          sortKeys,
+        };
       }
       if (!source.admission.active()) {
         throw new Error(
@@ -691,11 +759,18 @@ export class SessionReads {
         }
       }
       for (const row of items) await this.#found(source, row.id);
+      const sortKeys = new Map<string, SortKey>(
+        items.map((row) => [
+          row.id,
+          { id: row.id, timeUpdated: row.timeUpdated },
+        ]),
+      );
       return {
         ...page,
         items: (reports?.mergeListed(items) ?? items).map((row) =>
           owned(row, source.admission)
         ),
+        sortKeys,
       };
     };
     return {
@@ -708,7 +783,26 @@ export class SessionReads {
         const aggregate = sources.length > 1;
         const combined = input.before?.startsWith("owners:");
         if (input.before && aggregate !== combined) this.#cursorChanged();
-        if (!aggregate) return await read(sources[0], input.before, signal);
+        if (!aggregate) {
+          try {
+            const { sortKeys: _sortKeys, ...page } = await read(
+              sources[0],
+              input.before,
+              signal,
+            );
+            this.#clearListFailure(sources[0]);
+            return page;
+          } catch (error) {
+            if (
+              !signal?.aborted && typeof parent !== "string" &&
+              isProviderAuthFailure(error)
+            ) {
+              this.#recordListFailure(sources[0], error);
+              return { items: [], older: null, generation: "provider-auth" };
+            }
+            throw error;
+          }
+        }
         return await this.#merged(input, scope, sources, read, signal);
       },
     };
@@ -733,7 +827,7 @@ export class SessionReads {
       source: Source,
       before?: string,
       signal?: AbortSignal,
-    ) => Promise<SessionListResult>,
+    ) => Promise<SessionListResult & { sortKeys: Map<string, SortKey> }>,
     signal?: AbortSignal,
   ): Promise<SessionListResult> {
     const prior = input.before
@@ -744,13 +838,25 @@ export class SessionReads {
       source,
       position: { ...prior?.positions[index] } as Position,
       next: null as string | null,
-      items: [] as SessionListResult["items"],
+      items: [] as { row: SessionListResult["items"][number]; key: SortKey }[],
       visited: new Set<string>(),
+      failed: undefined as unknown,
     }));
     const fill = async (shard: typeof shards[number]) => {
       while (!shard.items.length && shard.position.before !== null) {
         const { before, generation } = shard.position;
-        const page = await read(shard.source, before, signal);
+        let page: SessionListResult & { sortKeys: Map<string, SortKey> };
+        try {
+          page = await read(shard.source, before, signal);
+          this.#clearListFailure(shard.source);
+        } catch (error) {
+          if (signal?.aborted || !isUnavailableListFailure(error)) throw error;
+          shard.failed = error;
+          shard.position.before = null;
+          shard.next = null;
+          this.#recordListFailure(shard.source, error);
+          break;
+        }
         if (generation !== undefined && generation !== page.generation) {
           this.#cursorChanged();
         }
@@ -764,24 +870,43 @@ export class SessionReads {
           );
         }
         if (before !== undefined) shard.visited.add(before);
-        shard.items = page.items.filter((row) =>
-          !prior || order(row, prior.last) > 0
-        ).sort(order);
+        shard.items = page.items.map((row) => ({
+          row,
+          key: page.sortKeys.get(row.id) ??
+            { id: row.id, timeUpdated: row.timeUpdated },
+        })).filter(({ key }) => !prior || order(key, prior.last) > 0).sort(
+          (a, b) => order(a.key, b.key),
+        );
         shard.next = page.older;
         if (!shard.items.length) shard.position.before = shard.next;
       }
     };
     await Promise.all(shards.map(fill));
+    if (shards.every((shard) => shard.failed !== undefined)) {
+      if (shards.every((shard) => isProviderAuthFailure(shard.failed))) {
+        return {
+          items: [],
+          older: null,
+          generation: JSON.stringify(
+            shards.map(({ position }) => position.generation),
+          ),
+        };
+      }
+      throw shards[0].failed;
+    }
     const items: SessionListResult["items"] = [];
+    let lastKey: SortKey | undefined;
     const limit = input.limit ?? SESSION_LIST_SIZE;
     while (items.length < limit) {
       const shard = shards.filter(({ items }) =>
         items.length
-      ).sort((a, b) => order(a.items[0], b.items[0]))[0];
+      ).sort((a, b) => order(a.items[0].key, b.items[0].key))[0];
       if (!shard) {
         break;
       }
-      items.push(shard.items.shift()!);
+      const next = shard.items.shift()!;
+      items.push(next.row);
+      lastKey = next.key;
       if (!shard.items.length) {
         shard.position.before = shard.next;
         if (items.length < limit) {
@@ -790,14 +915,13 @@ export class SessionReads {
       }
     }
     const positions = shards.map(({ position }) => position);
-    const last = items.at(-1);
     let older = null;
-    if (last && positions.some(({ before }) => before !== null)) {
+    if (lastKey && positions.some(({ before }) => before !== null)) {
       // A partial shard is read again from its opaque cursor. The global key
       // skips already emitted rows without relying on a mutable shard offset.
       const state = {
         scope,
-        last: { id: last.id, timeUpdated: last.timeUpdated },
+        last: lastKey,
         positions,
       };
       older = `owners:${await requestFingerprint(JSON.stringify(state))}`;

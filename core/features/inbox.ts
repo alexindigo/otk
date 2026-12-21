@@ -80,8 +80,6 @@ import {
   localResultExecution,
   localWrite,
   metadataReceipt,
-  nativeEffect,
-  nativeExecution,
   preparedLocalExecution,
   readExecution,
 } from "../requests/policies.ts";
@@ -103,11 +101,7 @@ import {
   registerInboxTasks,
 } from "./inbox-tasks.ts";
 import { taskCreate } from "./task-create.ts";
-import {
-  admitCreated,
-  createdReceipt,
-  requireSessionSource,
-} from "./session-receipts.ts";
+import { createdReceipt, requireSessionSource } from "./session-receipts.ts";
 import type { ContentSession } from "@otk/protocol";
 import { SigningFeature } from "./signing.ts";
 
@@ -552,7 +546,8 @@ export class InboxFeature implements FrameSource {
       listen: (listener) => this.listen(listener),
       keys: (view) => this.keys(view),
       hydrate: this.hydrate &&
-        ((ids, signal, selected) => this.hydrate!(ids, signal, selected)),
+        ((ids, signal, selected) =>
+          this.hydrate!(ids, signal, { mode: "view", selected })),
     });
   }
   #publication = new InboxPublisher({
@@ -836,7 +831,7 @@ export class InboxFeature implements FrameSource {
     readonly hydrate?: (
       ids: readonly string[],
       signal?: AbortSignal,
-      selected?: string,
+      options?: { mode?: "view"; selected?: string },
     ) => Promise<void>,
     readonly discoveryProject?: (directory: string, active: boolean) => void,
     entityClock?: EntityStates["clock"],
@@ -2003,6 +1998,30 @@ export class InboxFeature implements FrameSource {
     }
   }
 
+  async #addTrackedProject(
+    ctx: RpcContext,
+    directory: string,
+  ): Promise<ProjectRecord> {
+    const execution = ctx.execution;
+    const principal = execution?.principal ?? this.user;
+    const needsRank = !this.projectOrder.committedDirectory(
+      principal,
+      directory,
+    );
+    if (needsRank) {
+      const ready = this.#saveProjectAndRank(ctx, principal, directory);
+      await (execution?.wait?.(ready) ?? ready);
+    }
+    const { projects } = this.stores;
+    function save(tx: StoreWrite): ProjectRecord {
+      if (!needsRank) projects.activate(principal, directory, tx);
+      return projects.get(principal, directory);
+    }
+    return execution
+      ? execution.local(save, projectReceipt.encode)
+      : ctx.directStore().write(save);
+  }
+
   async #completeAddedProject(ctx: RpcContext, session: ContentSession) {
     if (session.parentID) {
       throw new HarnessError(
@@ -2104,22 +2123,36 @@ export class InboxFeature implements FrameSource {
     });
     rpc.register("projects.add", {
       execution: {
-        ...nativeExecution(
+        ...localExecution(
           (directory: string) => ({ directory }),
-          projectSessionReceipt,
+          projectReceipt,
         ),
         checkpoint: (receipt) =>
           receipt.kind === createdReceipt.kind
             ? createdReceipt.validate(receipt)
-            : projectSessionReceipt.validate(receipt),
+            : receipt.kind === projectSessionReceipt.kind
+            ? projectSessionReceipt.validate(receipt)
+            : projectReceipt.validate(receipt),
+        completion: (receipt) =>
+          receipt.kind === projectSessionReceipt.kind
+            ? projectSessionReceipt.validate(receipt)
+            : projectReceipt.validate(receipt),
         recover: async (ctx, record, execution) => {
+          if (record.receipt_kind === projectReceipt.kind) {
+            return {
+              state: "complete",
+              result: projectReceipt.restore(record),
+            };
+          }
+          // Pre-upgrade recovery: preserve receipt handling for native-session
+          // projects.add rows written before project-only Add project.
           if (record.receipt_kind === projectSessionReceipt.kind) {
             const value = projectSessionReceipt.restore(record);
             requireSessionSource(receiptTarget(ctx, record), value.sessionID);
-            return Promise.resolve({
+            return {
               state: "complete",
               result: value,
-            });
+            };
           }
           if (record.receipt_kind === createdReceipt.kind) {
             const value = createdReceipt.restore(record);
@@ -2128,37 +2161,24 @@ export class InboxFeature implements FrameSource {
               value.id,
               value.parentID,
             );
-            return Promise.resolve({
+            return {
               state: "complete",
               result: await this.#completeAddedProject(
                 { ...ctx, execution },
                 value,
               ),
-            });
+            };
           }
-          return Promise.resolve({
+          return {
             state: "pending",
             progress: { phase: "reconciling", code: "checking-outcome" },
-          });
+          };
         },
       },
       params: (p) => projectDirectoryParam(p.directory),
       handler: async (ctx, directory) => {
         await assertProjectDirectory(directory);
-        const target = ctx.preparePlacedTarget
-          ? await ctx.preparePlacedTarget({ directory }, ctx.execution)
-          : ctx.placedTarget({ directory }, ctx.execution);
-        // The existing Add project entry creates its initial session; empty
-        // directory-only tracking is no longer a product operation.
-        const session = await nativeEffect(
-          ctx,
-          (operation) =>
-            target.harness.core.createSession({ directory }, operation).then((
-              value,
-            ) => admitCreated(target, value)),
-          createdReceipt,
-        );
-        return this.#completeAddedProject(ctx, session);
+        return await this.#addTrackedProject(ctx, directory);
       },
     });
     rpc.register("projects.inactive", {

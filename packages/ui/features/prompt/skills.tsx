@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { tooltip } from "../../components/tooltip.ts";
 import "./skills.css" with { type: "text" };
-import { createSignal, Show } from "solid-js";
-import { skillChoices } from "@otk/client";
+import { Show } from "solid-js";
 import type { SkillOption } from "@otk/protocol";
 import ListPicker, {
   type ListPickerControl,
@@ -11,9 +10,11 @@ import ListPicker, {
 } from "../../components/ListPicker.tsx";
 import { ownedCommand } from "../../keyboard/context.tsx";
 import type { PromptContext, PromptRegistry } from "../../registries/prompt.ts";
+import { bindSkillCatalog } from "./skill-catalog.ts";
 import { submitPromptCommand } from "./slash.ts";
 
 const skillPorts = [
+  "activeDirectoryCatalog",
   "directoryCatalog",
   "active",
   "props",
@@ -54,17 +55,8 @@ export function createSkillPicker(
   ctx: PromptContext<typeof skillPorts[number]>,
   activate: (skill: SkillOption) => Promise<void>,
 ) {
-  const [revision, setRevision] = createSignal(0);
+  const catalog = bindSkillCatalog(ctx);
   let picker: ListPickerControl | undefined, anchor: HTMLDivElement | undefined;
-  const values = () => {
-    revision();
-    return ctx.directoryCatalog?.state.catalog?.values;
-  };
-  const choices = () =>
-    skillChoices(
-      values()?.skills?.value ?? [],
-      values()?.commands?.value ?? [],
-    );
   const enabled = () =>
     ctx.active() && ctx.props.connected && !ctx.props.suspended &&
     ctx.supports("commands");
@@ -101,7 +93,7 @@ export function createSkillPicker(
       if (!enabled()) {
         return { available: false, reason: "Session is not connected" };
       }
-      const choice = choices().find((choice) =>
+      const choice = catalog.choices().find((choice) =>
         skill?.id ? choice.id === skill.id : choice.name === skill?.name
       );
       return choice?.unavailable
@@ -112,9 +104,6 @@ export function createSkillPicker(
     },
     run: (_context, skill: SkillOption) => activate(skill),
   });
-  ctx.mount(() =>
-    ctx.directoryCatalog?.subscribe(() => setRevision((value) => value + 1))
-  );
   return () => (
     <div
       class="otk-skill-anchor"
@@ -132,7 +121,7 @@ export function createSkillPicker(
         search="Search skills"
         groups={[{
           key: "skills",
-          items: choices().map((skill) => ({
+          items: catalog.choices().map((skill) => ({
             key: skill.id ?? skill.name,
             value: skill,
             label: skill.name,
@@ -140,19 +129,14 @@ export function createSkillPicker(
             unavailable: skill.unavailable,
           })),
         }]}
-        loading={!values()?.skills || values()?.skills?.state === "digesting"}
-        error={values()?.skills?.state === "unavailable"
-          ? "Skills are unavailable"
-          : undefined}
+        loading={catalog.loading()}
+        error={catalog.unavailable() ? "Skills are unavailable" : undefined}
         status={
           <>
-            <Show
-              when={!values()?.skills ||
-                values()?.skills?.state === "digesting"}
-            >
+            <Show when={catalog.loading()}>
               <PickerStatus role="status">Loading skills...</PickerStatus>
             </Show>
-            <Show when={values()?.skills?.state === "unavailable"}>
+            <Show when={catalog.unavailable()}>
               <PickerStatus role="status">
                 Skills are unavailable
               </PickerStatus>
@@ -163,22 +147,14 @@ export function createSkillPicker(
                   "Skill list - fetch a fresh copy of this directory's skills.",
                 )}
                 type="button"
-                onClick={() =>
-                  void ctx.directoryCatalog?.view("skills").refresh().catch(
-                    ctx.fail,
-                  )}
+                onClick={() => void catalog.refresh()?.catch(ctx.fail)}
               >
                 Refresh
               </button>
             </PickerStatus>
           </>
         }
-        onOpen={() => {
-          void Promise.all([
-            ctx.directoryCatalog?.ready("skills"),
-            ctx.directoryCatalog?.ready("commands"),
-          ]).catch(ctx.fail);
-        }}
+        onOpen={() => void catalog.ready().catch(ctx.fail)}
         control={(control) => {
           picker = control;
         }}

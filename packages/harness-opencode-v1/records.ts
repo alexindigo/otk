@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  type ContextMessage,
-  type ExternalPart,
-  type NativeSource,
-  referenceSources,
-} from "@otk/protocol";
-import { markdown } from "@otk/content";
-import { HarnessError } from "@otk/harness";
+import type {
+  MessageFact,
+  NativeSourceFact,
+  PartFact,
+  ToolCallFact,
+} from "@otk/contract";
+import { NativeError as HarnessError } from "./native-failures.ts";
 import { createHash } from "node:crypto";
 import type { Info, RawPart } from "./types.ts";
 import { preview } from "./previews.ts";
@@ -14,6 +13,12 @@ import type { NativeMessage } from "./messages.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
 import { taskEnvelope } from "./tool-results.ts";
 import { helperFailure } from "./request-failure.ts";
+
+export type NativeContextRecord = MessageFact & {
+  role: "context";
+  sessionID: string;
+};
+export type NativeExternalPart = PartFact & { kind: "external" };
 
 /** Native content evidence, not a header's declared user role, establishes a prompt. */
 const promptTypes = ["text", "file", "agent"] as const;
@@ -84,17 +89,132 @@ export function sourceFailure(kind: keyof typeof sourceFailures): HarnessError {
   return new HarnessError(`source.${kind}`, reason, { reason, recovery });
 }
 /** A loaded copy of a retained record; the retained value keeps its source. */
-export function recordReference<T extends ContextMessage>(message: T): T {
+export function recordReference<T extends NativeContextRecord>(message: T): T {
   return referenceSources(
     structuredClone(message),
     (path) => sourceRef({ origin: "record", id: message.id, path }),
   );
 }
+
+type SourceHolder = { source?: NativeSourceFact };
+
+function* toolSources(call: ToolCallFact, path: string): Generator<{
+  path: string;
+  owner: SourceHolder;
+}> {
+  yield { path, owner: call };
+  for (const child of call.children ?? []) {
+    yield* toolSources(child, `${path}/${child.callID}`);
+  }
+}
+
+function* partSources(part: PartFact) {
+  const path = `p:${part.id}`;
+  yield { path, owner: part, part };
+  if (part.call) yield* toolSources(part.call, `${path}/c`);
+}
+
+function* sources(value: MessageFact | PartFact): Generator<{
+  path: string;
+  owner: SourceHolder;
+  part?: PartFact;
+}> {
+  if ("role" in value) {
+    yield { path: "", owner: value };
+    for (const part of value.parts) yield* partSources(part);
+  } else yield* partSources(value);
+}
+
+/** The source locator remains stable for already published references. */
+export function referenceSources<T extends MessageFact | PartFact>(
+  value: T,
+  ref: (path: string) => string,
+): T {
+  for (const { path, owner, part } of sources(value)) {
+    const source = owner.source;
+    if (!source) continue;
+    if (source.ref === undefined) {
+      owner.source = {
+        kind: source.kind,
+        ref: ref(path),
+        ...(source.revision === undefined ? {} : { revision: source.revision }),
+        ...(part?.kind === "external" && part.content &&
+            source.payload !== undefined
+          ? { payload: source.payload }
+          : {}),
+      };
+    }
+    if (part?.kind === "external") delete part.data;
+  }
+  return value;
+}
+
+/** Existing version-one rows held wire parts and rendered event paragraphs. */
+export function retainedMessage(
+  message: NativeContextRecord,
+): NativeContextRecord {
+  const status = message.runStatus as
+    | (Omit<NonNullable<MessageFact["runStatus"]>, "failure"> & {
+      failure?: PartFact["publicFailure"];
+    })
+    | undefined;
+  if (status?.failure) {
+    const { failure, ...runStatus } = status;
+    message.runStatus = runStatus;
+    message.runFailure = failure;
+  }
+  for (const part of message.parts) {
+    if (part.kind !== "external") continue;
+    if (part.failure) {
+      part.publicFailure = part.failure as unknown as PartFact["publicFailure"];
+      delete part.failure;
+    }
+    const activity = part.activity;
+    if (!activity || !Array.isArray(activity.body)) continue;
+    delete activity.body;
+    if (!part.source?.payload) continue;
+    try {
+      const { data } = JSON.parse(part.source.payload);
+      activity.body = eventBody(data?.message, data?.action?.message);
+      const links = eventLinks(data?.action);
+      if (links) activity.bodyLinks = links;
+    } catch { /* A retained row still carries its exact Source. */ }
+  }
+  return message;
+}
+
+export function sourceAt(value: MessageFact | PartFact, path: string) {
+  for (const entry of sources(value)) {
+    const source = entry.owner.source;
+    if (entry.path !== path || source?.preview === undefined) continue;
+    return {
+      kind: source.kind,
+      preview: source.preview,
+      bytes: source.bytes ?? new TextEncoder().encode(source.preview).length,
+      truncated: !!source.truncated,
+    };
+  }
+}
+
+function eventBody(message: unknown, action: unknown): string {
+  return [message, action].filter(function text(value) {
+    return typeof value === "string" && value !== "";
+  }).join("\n\n");
+}
+
+function eventLinks(action?: Record<string, unknown>) {
+  return typeof action?.link === "string"
+    ? [{
+      href: action.link,
+      label: typeof action.label === "string" ? action.label : action.link,
+    }]
+    : undefined;
+}
 export function nativeSource(
   kind: string,
   raw: unknown,
   payload?: string,
-): NativeSource {
+): NativeSourceFact {
   const value = preview(raw);
   const text = typeof raw === "string" ? raw : JSON.stringify(raw) ?? "";
   return {
@@ -106,7 +226,7 @@ export function nativeSource(
     payload: payload ?? text,
   };
 }
-export function recordPart(part: RawPart): ExternalPart {
+export function recordPart(part: RawPart): NativeExternalPart {
   const source = nativeSource(
     part.type,
     part,
@@ -138,7 +258,7 @@ export function recordPart(part: RawPart): ExternalPart {
     label: key,
     value: typeof value === "string" ? value : JSON.stringify(value),
   }));
-  const activity: ExternalPart["activity"] = {
+  const activity: NonNullable<PartFact["activity"]> = {
     kindLabel: part.type,
     summary: { kind: part.type, noun: "record", plural: "records" },
     layout: "row",
@@ -164,7 +284,7 @@ export function recordPart(part: RawPart): ExternalPart {
             : undefined;
           return {
             ...common,
-            ...(failure ? { failure } : {}),
+            ...(failure ? { publicFailure: failure } : {}),
             activity: {
               ...activity,
               category: "delegation",
@@ -192,9 +312,7 @@ export function recordPart(part: RawPart): ExternalPart {
                   terminal: task.state !== "running",
                 },
               },
-              body: failure?.facts?.helperStart
-                ? undefined
-                : markdown(task.text),
+              body: failure?.facts?.helperStart ? undefined : task.text,
             },
           };
         }
@@ -206,7 +324,7 @@ export function recordPart(part: RawPart): ExternalPart {
           title: "Outgoing context",
           direction: "outgoing",
           category: "outgoing",
-          body: markdown(part.text ?? ""),
+          body: part.text ?? "",
         },
       };
     case "snapshot":
@@ -228,13 +346,13 @@ export function recordPart(part: RawPart): ExternalPart {
       activity.title = `Retry ${part.attempt ?? ""}`.trim();
       activity.tone = "error";
       activity.detail = nativeError(Reflect.get(part, "error"));
-      activity.body = markdown(activity.detail ?? "");
+      activity.body = activity.detail ?? "";
       break;
     case "subtask":
       activity.title = "Delegate";
       activity.detail = part.description;
       activity.category = "delegation";
-      activity.body = markdown(part.prompt ?? "");
+      activity.body = part.prompt ?? "";
       break;
     case "compaction":
       activity.title = "Compacting context";
@@ -327,7 +445,7 @@ function requestSummary(
 function retryAttempt(
   number: unknown,
   cause: unknown,
-): ExternalPart["runAttempt"] {
+): PartFact["runAttempt"] {
   return typeof number === "number" && Number.isSafeInteger(number) &&
       number > 0 &&
       typeof cause === "string"
@@ -343,7 +461,7 @@ export function eventRecord(
   data: Record<string, unknown>,
   request?: Record<string, unknown>,
   turnID?: string,
-): ContextMessage {
+): NativeContextRecord {
   const permission = type.startsWith("permission.");
   const retry = type === "session.retry";
   const rejected = type === "question.rejected" || data.reply === "reject";
@@ -357,10 +475,7 @@ export function eventRecord(
   const action = data.action && typeof data.action === "object"
     ? data.action as Record<string, unknown>
     : undefined;
-  const body = [
-    typeof data.message === "string" ? data.message : "",
-    action && typeof action.message === "string" ? action.message : "",
-  ].filter(Boolean).join("\n\n");
+  const body = eventBody(data.message, action?.message);
   const parameters = Object.entries(data).filter(([key]) => key !== "sessionID")
     .map(([key, value]) => ({
       key,
@@ -368,20 +483,7 @@ export function eventRecord(
       value: typeof value === "string" ? value : JSON.stringify(value),
     }));
   const source = nativeSource(type, { data, request });
-  const blocks = markdown(body);
-  if (action && typeof action.link === "string") {
-    blocks.push({
-      b: "paragraph",
-      inline: [{
-        i: "link",
-        href: action.link,
-        inline: [{
-          i: "text",
-          text: typeof action.label === "string" ? action.label : action.link,
-        }],
-      }],
-    });
-  }
+  const bodyLinks = eventLinks(action);
   return {
     id,
     sessionID: ids.encode(sessionID),
@@ -429,7 +531,8 @@ export function eventRecord(
           label: title,
           facts: { active: false, terminal: true },
         },
-        body: blocks,
+        body,
+        ...(bodyLinks && { bodyLinks }),
       },
     }],
   };

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { OtkDb } from "../db.ts";
+import type { OtkDb, StoreWrite } from "../db.ts";
 import type { FeatureMigrations } from "../migrations.ts";
+import { key } from "./metadata.ts";
 import {
   SessionDirectory,
   type SessionDirectoryKey,
@@ -135,6 +136,32 @@ export class HeldTranscripts {
          WHERE instance_id = ? AND session_id = ?`,
       ).run(instanceID, sessionID);
     });
+  }
+
+  /** Drop rebuildable cached transcript bodies for sessions leaving an instance
+   * without marking them deleted in the directory. */
+  deleteSessions(
+    sessionIDs: readonly string[],
+    instanceID: string,
+    tx?: StoreWrite,
+  ): number {
+    const instance = key(instanceID);
+    const ids = [...new Set(sessionIDs.map(key))];
+    if (!ids.length) return 0;
+    return this.db.write(() => {
+      const encoded = JSON.stringify(ids);
+      const result = this.db.connection.prepare(
+        `DELETE FROM held_transcript_messages
+         WHERE instance_id = ?
+           AND session_id IN (SELECT value FROM json_each(?))`,
+      ).run(instance, encoded);
+      this.db.connection.prepare(
+        `DELETE FROM held_transcript_sessions
+         WHERE instance_id = ?
+           AND session_id IN (SELECT value FROM json_each(?))`,
+      ).run(instance, encoded);
+      return Number(result.changes);
+    }, tx);
   }
 
   read({ instanceID, sessionID }: HeldTranscriptKey): HeldTranscriptBody[] {

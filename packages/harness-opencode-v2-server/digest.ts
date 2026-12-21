@@ -358,7 +358,6 @@ export class OpencodeV2DigestSink {
           if (!client) throw new Error("V2 worker is not connected");
           return apiImageAttachment(
             new Messages(() => client),
-            client.service.version,
             input,
             config.attachments.maxbytes,
             signal,
@@ -543,14 +542,16 @@ export class OpencodeV2DigestSink {
         registration: this.#registration!,
       };
     }
-    return await this.#scanDeliveryWork(cut.native, limit, signal);
+    return await this.#scanDeliveryWork(cut, limit, signal, sourceChanged);
   }
 
   async #scanDeliveryWork(
-    native: V2NativeDb,
+    cut: ReaderSource,
     limit: number,
     signal: AbortSignal,
+    sourceChanged: () => void,
   ): Promise<{ report?: ReaderReportInput; done: boolean }> {
+    const { native } = cut;
     const next = this.#deliveryWork.entries().next();
     if (next.done) return { done: true };
     const [parentID, work] = next.value;
@@ -581,8 +582,18 @@ export class OpencodeV2DigestSink {
       work.refresh;
     if (pending) {
       this.#deliveryWork.set(parentID, work);
-    } else {
-      await this.#deliveryObservations.retire(work.observations ?? [], signal);
+    } else if (work.observations?.length) {
+      const affected = [
+        ...new Set([
+          ...page.updates.map(({ id }) => id),
+          ...(page.invalidated ?? []),
+        ]),
+      ];
+      if (affected.length) {
+        this.storage.transaction(() => this.#rememberRevocations(affected));
+      }
+      await this.#deliveryObservations.retire(work.observations, signal);
+      await this.#proveReaderSource(cut, signal, sourceChanged);
     }
     return {
       done: this.#deliveryWork.size === 0 && !work.observations?.length,
@@ -647,12 +658,12 @@ export class OpencodeV2DigestSink {
     let rows: NativeMetadata[];
     if (cut.preferDelivery && !cut.ancestors.size) {
       await this.#loadDeliveryObservations(limit, signal);
-      this.#check(signal, cut.connection);
+      await this.#proveReaderSource(cut, signal, sourceChanged);
     }
     if (cut.preferDelivery && this.#deliveryWork.size && !cut.ancestors.size) {
       cut.preferDelivery = false;
       return {
-        ...await this.#scanDeliveryWork(native, limit, signal),
+        ...await this.#scanDeliveryWork(cut, limit, signal, sourceChanged),
         done: false,
       };
     }
@@ -1199,18 +1210,50 @@ export class OpencodeV2DigestSink {
     return { items };
   }
   /** Commit one bounded metadata page, then publish its new identities once. */
+  readonly #pendingCacheForgets = new Set<string>();
+  async #flushCacheForgets(signal: AbortSignal): Promise<void> {
+    if (
+      !this.#pendingCacheForgets.size || !this.readiness.records ||
+      !this.#client
+    ) {
+      return;
+    }
+    const cache = hydratedFacts(
+      this.readiness.records,
+      sessionFactsSource(this.#client.service),
+    );
+    for (const id of [...this.#pendingCacheForgets]) {
+      try {
+        await cache.forget(id, signal);
+        this.#pendingCacheForgets.delete(id);
+      } catch (error) {
+        signal.throwIfAborted();
+        this.storage.diagnostic(id, error);
+        break;
+      }
+    }
+  }
   async #remember(
     rows: readonly NativeMetadata[],
     signal: AbortSignal,
     apiFacts: readonly SessionFacts[] = [],
   ): Promise<void> {
     this.#check(signal);
+    await this.#flushCacheForgets(signal);
     if (this.readiness.records && this.#client && rows.length) {
-      const facts = this.#native?.facts(rows.map((row) => row.id)) ?? apiFacts;
-      await hydratedFacts(
-        this.readiness.records,
-        sessionFactsSource(this.#client.service),
-      ).remember(facts, signal);
+      const facts = (this.#native?.facts(rows.map((row) => row.id)) ?? apiFacts)
+        .filter((row) => !this.#pendingCacheForgets.has(ids.encode(row.id)));
+      if (facts.length) {
+        try {
+          await hydratedFacts(
+            this.readiness.records,
+            sessionFactsSource(this.#client.service),
+          ).remember(facts, signal);
+        } catch (error) {
+          signal.throwIfAborted();
+          this.storage.diagnostic(undefined, error);
+        }
+      }
     }
     const added: DigestPublication[] = [];
     this.storage.transaction(() => {
@@ -1519,12 +1562,6 @@ export class OpencodeV2DigestSink {
     metadata?: NativeMetadata,
   ): Promise<void> {
     if (connection === this.#connection) {
-      if (this.#client) {
-        await hydratedFacts(
-          this.readiness.records,
-          sessionFactsSource(this.#client.service),
-        ).forget(id, this.#lifetime.signal);
-      }
       this.#deliveryWork.set(id, {
         witnesses: new Map(),
         refresh: true,
@@ -1538,7 +1575,23 @@ export class OpencodeV2DigestSink {
         ).run(id);
       });
     }
-    return this.#transcripts.deleted(connection, id, revision, metadata);
+    await this.#transcripts.deleted(connection, id, revision, metadata);
+    if (
+      connection === this.#connection && this.#client && this.readiness.records
+    ) {
+      this.#pendingCacheForgets.add(id);
+      try {
+        await hydratedFacts(
+          this.readiness.records,
+          sessionFactsSource(this.#client.service),
+        ).forget(id, this.#lifetime.signal);
+        this.#pendingCacheForgets.delete(id);
+      } catch (error) {
+        if (!this.#lifetime.signal.aborted) {
+          this.storage.diagnostic(id, error);
+        }
+      }
+    }
   }
   deleteIntent(
     id: string,
@@ -1635,41 +1688,6 @@ export class OpencodeV2TranscriptDigestSink {
         if (!complete) this.readiness.requestTranscript?.(input.id);
         return Promise.resolve(this.#images.page(input, complete));
       },
-    };
-  }
-  async helperProgress(
-    sessionID: string,
-    signal: AbortSignal,
-  ): Promise<HelperSummary> {
-    const raw = await this.#ensure(sessionID, signal);
-    const source = this.#source, connection = this.#connection;
-    const result = await this.transcript.helperProgress(
-      sessionID,
-      signal,
-    );
-    this.source.check(signal);
-    if (source !== this.#source || connection !== this.#connection) {
-      throw new Error("V2 helper source changed");
-    }
-    return {
-      ...result,
-      progress: result.progress.state !== "known"
-        ? result.progress
-        : knownDerived(
-          {
-            ...result.progress.value,
-            time: {
-              start: millis(raw.time.created),
-              ...(raw.time.idle &&
-                  millis(raw.time.idle) >= millis(raw.time.busy)
-                ? { end: millis(raw.time.idle) }
-                : {}),
-            },
-          },
-          `${sessionID}@${source}`,
-          0,
-          !!raw.time.idle && millis(raw.time.idle) >= millis(raw.time.busy),
-        ),
     };
   }
   async getMessage(

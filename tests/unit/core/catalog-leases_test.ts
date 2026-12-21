@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals } from "@std/assert";
+import { createDirectoryCatalogs } from "@otk/client";
 import type { Harness } from "@otk/harness";
 import {
   OtkDb,
@@ -10,9 +11,13 @@ import {
 } from "@otk/store";
 import { RpcRegistry } from "../../../core/ws/registry.ts";
 import { RequestCoordinator } from "../../../core/requests/coordinator.ts";
-import { registerCatalogs } from "../../../core/features/catalogs.ts";
+import {
+  decideCatalogPublication,
+  registerCatalogs,
+} from "../../../core/features/catalogs.ts";
 import {
   createCatalogCodecs,
+  type DirectoryCatalog,
   type RequestEvent,
   type ServerFrame,
 } from "@otk/protocol";
@@ -328,6 +333,461 @@ test("2.214: a lease scoped to an instance publishes that instance beside unavai
       ),
       [["catalog.snapshot", "host"], ["catalog.chunk", "host"]],
     );
+  } finally {
+    controller.abort();
+    db.close();
+  }
+});
+
+test("initial ready models and agents catalog from port.watch publishes chunks without listener invocation", async () => {
+  const db = new OtkDb(await fixture(), [requestsMigrations], { busyms: 5000 });
+  const modelsValue = {
+    providers: [{
+      id: "prov",
+      name: "Provider",
+      models: [{
+        id: "m-1",
+        name: "Model One",
+        variants: [],
+        status: "active" as const,
+        free: false,
+      }],
+    }],
+    defaultState: "unknown" as const,
+  };
+  const agentsValue = [{
+    id: "build",
+    name: "Build",
+    primary: true,
+    mention: true,
+  }];
+  let demands = 0;
+  const backend = {
+    capabilities: {
+      catalogs: {
+        watch: (directory: string): Promise<DirectoryCatalog> =>
+          Promise.resolve({
+            directory,
+            generation: "g-ready",
+            revision: 1,
+            paths: { style: "posix", separator: "/" },
+            values: {
+              models: {
+                state: "ready",
+                revision: 1,
+                value: modelsValue,
+              },
+              agents: {
+                state: "ready",
+                revision: 1,
+                value: agentsValue,
+              },
+            },
+          }),
+        demand: () => {
+          demands++;
+          return Promise.resolve();
+        },
+        refresh: () => Promise.resolve(),
+      },
+    },
+  } as unknown as Harness;
+  const codecs = createCatalogCodecs();
+  const rpc = new RpcRegistry(backend, db);
+  registerCatalogs(rpc, backend, codecs, 100);
+  const coordinator = new RequestCoordinator({
+    registry: rpc,
+    receipts: new Requests(db),
+    policy: cfg().requests,
+  });
+  await coordinator.start();
+  const frames: ServerFrame[] = [];
+  const pending = new Map<
+    string,
+    PromiseWithResolvers<DirectoryCatalog>
+  >();
+  const socket = new AbortController();
+  const client = createDirectoryCatalogs({
+    codecs,
+    watch: (directory) => {
+      const ref = {
+        clientID: crypto.randomUUID(),
+        key: crypto.randomUUID(),
+        id: crypto.randomUUID(),
+        window: coordinator.window().id,
+      };
+      const deferred = Promise.withResolvers<DirectoryCatalog>();
+      pending.set(ref.key, deferred);
+      void coordinator.accept("local", {
+        t: "request",
+        ref,
+        method: "catalogs.watch",
+        params: { directory },
+      }, recipient);
+      return {
+        result: deferred.promise,
+        release: () => {
+          void coordinator.accept("local", {
+            t: "request.release",
+            refs: [ref],
+          }, recipient);
+        },
+      };
+    },
+    demand: async (directory, kinds, intent) => {
+      await rpc.dispatch("catalogs.demand", { directory, kinds, intent });
+    },
+    refresh: () => Promise.resolve(),
+  });
+  const recipient = {
+    send: (event: RequestEvent) => {
+      if (event.t === "request.result" && event.outcome.ok) {
+        const resolver = pending.get(event.ref.key);
+        if (resolver) {
+          pending.delete(event.ref.key);
+          resolver.resolve(event.outcome.result as DirectoryCatalog);
+        }
+      }
+    },
+    lease: {
+      id: "socket",
+      signal: socket.signal,
+      publish: (frame: ServerFrame) => {
+        frames.push(frame);
+        client.receive(frame);
+      },
+      defer: () => () => {},
+    },
+  };
+  const lease = client.acquire("/p");
+  try {
+    await coordinator.idle();
+    await lease.ready();
+    const models = lease.view("models");
+    const agents = lease.view("agents");
+    assertEquals(models.state, { tag: "ready", value: modelsValue });
+    assertEquals(agents.state, { tag: "ready", value: agentsValue });
+    assertEquals(
+      frames.filter((frame) =>
+        frame.t === "catalog.chunk" && frame.last &&
+        (frame.kind === "models" || frame.kind === "agents")
+      ).map((frame) => frame.t === "catalog.chunk" ? frame.kind : ""),
+      ["models", "agents"],
+    );
+    await lease.ready("models");
+    await lease.ready("agents");
+    assertEquals(models.state, { tag: "ready", value: modelsValue });
+    assertEquals(agents.state, { tag: "ready", value: agentsValue });
+    assertEquals(demands, 2);
+  } finally {
+    lease.release();
+    client.stop();
+    socket.abort();
+    await coordinator.stop();
+    db.close();
+  }
+});
+
+test("older initial port.watch return does not clobber or duplicate a newer listener publication", async () => {
+  const db = new OtkDb(await fixture(), [requestsMigrations], { busyms: 5000 });
+  const modelCatalog = (id: string) => ({
+    providers: [{
+      id: "prov",
+      name: "Provider",
+      models: [{
+        id,
+        name: id,
+        variants: [],
+        status: "active" as const,
+        free: false,
+      }],
+    }],
+    defaultState: "unknown" as const,
+  });
+  const olderCatalog = (directory: string): DirectoryCatalog => ({
+    directory,
+    generation: "g-race",
+    revision: 1,
+    paths: { style: "posix", separator: "/" },
+    values: {
+      models: { state: "ready", revision: 1, value: modelCatalog("m-old") },
+    },
+  });
+  const newerCatalog = (directory: string): DirectoryCatalog => ({
+    directory,
+    generation: "g-race",
+    revision: 2,
+    paths: { style: "posix", separator: "/" },
+    values: {
+      models: { state: "ready", revision: 2, value: modelCatalog("m-new") },
+    },
+  });
+  const nextCatalog = (directory: string): DirectoryCatalog => ({
+    directory,
+    generation: "g-race",
+    revision: 3,
+    paths: { style: "posix", separator: "/" },
+    values: {
+      models: { state: "ready", revision: 3, value: modelCatalog("m-next") },
+    },
+  });
+  let notify: ((catalog: DirectoryCatalog) => void) | undefined;
+  const backend = {
+    capabilities: {
+      catalogs: {
+        watch: (
+          directory: string,
+          listener: (catalog: DirectoryCatalog) => void,
+        ): Promise<DirectoryCatalog> => {
+          notify = listener;
+          listener(newerCatalog(directory));
+          return Promise.resolve(olderCatalog(directory));
+        },
+        demand: () => Promise.resolve(),
+        refresh: () => Promise.resolve(),
+      },
+    },
+  } as unknown as Harness;
+  const codecs = createCatalogCodecs();
+  const rpc = new RpcRegistry(backend, db);
+  registerCatalogs(rpc, backend, codecs, 100);
+  const coordinator = new RequestCoordinator({
+    registry: rpc,
+    receipts: new Requests(db),
+    policy: cfg().requests,
+  });
+  await coordinator.start();
+  const frames: ServerFrame[] = [];
+  const pending = new Map<
+    string,
+    PromiseWithResolvers<DirectoryCatalog>
+  >();
+  const socket = new AbortController();
+  let receipt: DirectoryCatalog | undefined;
+  const client = createDirectoryCatalogs({
+    codecs,
+    watch: (directory) => {
+      const ref = {
+        clientID: crypto.randomUUID(),
+        key: crypto.randomUUID(),
+        id: crypto.randomUUID(),
+        window: coordinator.window().id,
+      };
+      const deferred = Promise.withResolvers<DirectoryCatalog>();
+      pending.set(ref.key, deferred);
+      void coordinator.accept("local", {
+        t: "request",
+        ref,
+        method: "catalogs.watch",
+        params: { directory },
+      }, recipient);
+      return {
+        result: deferred.promise,
+        release: () => {
+          void coordinator.accept("local", {
+            t: "request.release",
+            refs: [ref],
+          }, recipient);
+        },
+      };
+    },
+    demand: () => Promise.resolve(),
+    refresh: () => Promise.resolve(),
+  });
+  const recipient = {
+    send: (event: RequestEvent) => {
+      if (event.t === "request.result" && event.outcome.ok) {
+        const resolver = pending.get(event.ref.key);
+        if (resolver) {
+          pending.delete(event.ref.key);
+          receipt = event.outcome.result as DirectoryCatalog;
+          resolver.resolve(receipt);
+        }
+      }
+    },
+    lease: {
+      id: "socket",
+      signal: socket.signal,
+      publish: (frame: ServerFrame) => {
+        frames.push(frame);
+        client.receive(frame);
+      },
+      defer: () => () => {},
+    },
+  };
+  const lease = client.acquire("/p");
+  try {
+    await coordinator.idle();
+    await lease.ready();
+    assertEquals(receipt?.revision, 2);
+    assertEquals(
+      frames.map((frame) =>
+        frame.t === "catalog.snapshot"
+          ? [frame.t, frame.catalog.revision]
+          : frame.t === "catalog.chunk"
+          ? [frame.t, frame.revision, frame.last]
+          : [frame.t]
+      ),
+      [
+        ["catalog.snapshot", 2],
+        ["catalog.chunk", 2, true],
+      ],
+    );
+    assertEquals(lease.view("models").state, {
+      tag: "ready",
+      value: modelCatalog("m-new"),
+    });
+    notify!(nextCatalog("/p"));
+    assertEquals(lease.view("models").state, {
+      tag: "ready",
+      value: modelCatalog("m-next"),
+    });
+  } finally {
+    lease.release();
+    client.stop();
+    socket.abort();
+    await coordinator.stop();
+    db.close();
+  }
+});
+
+test("decideCatalogPublication classifies initial watch results, duplicates, and stale revisions", () => {
+  const modelsValue = {
+    providers: [{ id: "p", name: "P", models: [] }],
+    defaultState: "unknown" as const,
+  };
+  const make = (
+    generation: string,
+    revision: number,
+    values: DirectoryCatalog["values"],
+  ): DirectoryCatalog => ({
+    directory: "/p",
+    generation,
+    revision,
+    paths: { style: "posix", separator: "/" },
+    values,
+  });
+  const readyV1 = make("g1", 1, {
+    models: { state: "ready", revision: 1, value: modelsValue },
+  });
+  const refreshingV0 = make("g1", 0, {
+    models: {
+      state: "digesting",
+      transferState: "refreshing",
+      revision: 0,
+      value: modelsValue,
+    },
+  });
+  const digestingV0 = make("g1", 0, {
+    models: { state: "digesting", revision: 0 },
+  });
+  const readyV2 = make("g1", 2, {
+    models: { state: "ready", revision: 2, value: modelsValue },
+  });
+  const resetG2 = make("g2", 0, {
+    models: { state: "ready", revision: 0, value: modelsValue },
+  });
+
+  assertEquals(
+    decideCatalogPublication(undefined, readyV1, "initial"),
+    "publish",
+  );
+  assertEquals(
+    decideCatalogPublication(undefined, refreshingV0, "initial"),
+    "publish",
+  );
+  assertEquals(
+    decideCatalogPublication(undefined, digestingV0, "initial"),
+    "receipt-only",
+  );
+  assertEquals(decideCatalogPublication(readyV1, readyV1, "listener"), "skip");
+  assertEquals(decideCatalogPublication(readyV1, readyV1, "initial"), "skip");
+  assertEquals(decideCatalogPublication(readyV2, readyV1, "initial"), "skip");
+  assertEquals(decideCatalogPublication(readyV2, readyV1, "listener"), "skip");
+  assertEquals(decideCatalogPublication(resetG2, readyV2, "initial"), "skip");
+  assertEquals(
+    decideCatalogPublication(readyV2, resetG2, "listener"),
+    "publish",
+  );
+  assertEquals(
+    decideCatalogPublication(readyV1, readyV2, "listener"),
+    "publish",
+  );
+  assertEquals(
+    decideCatalogPublication(digestingV0, readyV1, "initial"),
+    "publish",
+  );
+  assertEquals(
+    decideCatalogPublication(
+      readyV1,
+      make("g1", 1, { models: { state: "digesting", revision: 0 } }),
+      "initial",
+    ),
+    "skip",
+  );
+});
+
+test("files-only catalogs.watch returns an explicit retain acknowledgement without fake digesting values", async () => {
+  const db = new OtkDb(await fixture(), [requestsMigrations], { busyms: 5000 });
+  const frames: ServerFrame[] = [];
+  const backend = {
+    capabilities: {
+      catalogs: {
+        watch: (
+          directory: string,
+          _listener: (catalog: DirectoryCatalog) => void,
+          _signal: AbortSignal,
+          files?: true,
+        ): Promise<DirectoryCatalog> => {
+          assertEquals(files, true);
+          return Promise.resolve({
+            directory,
+            generation: "g-files",
+            revision: 3,
+            paths: { style: "posix", separator: "/" },
+            values: {
+              models: {
+                state: "ready",
+                revision: 2,
+                value: {
+                  providers: [{ id: "p", name: "P", models: [] }],
+                  defaultState: "unknown",
+                },
+              },
+              files: {
+                state: "digesting",
+                revision: 1,
+              },
+            },
+          });
+        },
+        demand: () => Promise.resolve(),
+        refresh: () => Promise.resolve(),
+      },
+    },
+  } as unknown as Harness;
+  const rpc = new RpcRegistry(backend, db);
+  registerCatalogs(rpc, backend, createCatalogCodecs(), 100);
+  const controller = new AbortController();
+  try {
+    const result = await rpc.dispatch("catalogs.watch", {
+      directory: "/p",
+      files: true,
+    }, {
+      id: "socket",
+      signal: controller.signal,
+      defer() {},
+      publish: (frame: ServerFrame) => frames.push(frame),
+      view: () => ({ epoch: 1, crumbs: [], rows: [] }),
+    });
+    assertEquals(result, {
+      retained: "files",
+      directory: "/p",
+      instance: "host",
+      generation: "g-files",
+      revision: 3,
+    });
+    assertEquals(frames, []);
   } finally {
     controller.abort();
     db.close();

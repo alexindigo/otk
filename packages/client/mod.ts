@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+export { adaptersNeedRestart, noAppliedAdapters } from "./adapter-settings.ts";
+export { adapterInstanceStatuses } from "./harnesses.ts";
 export {
   type PlaceInstanceStatus,
   placeInstanceStatuses,
@@ -341,9 +343,19 @@ export {
   type SigningPickerView,
 } from "./signing.ts";
 export {
+  createTargets,
+  type TargetFormDraft,
+  type TargetGrantView,
+  type TargetRowView,
+  type Targets,
+  type TargetScopeChoice,
+  type TargetSettingsView,
+} from "./targets.ts";
+export {
   type ExecutionIndicator,
   resolveExecutionOwnerStatus,
 } from "./execution-owner.ts";
+export * from "./container-drain.ts";
 export type {
   PendingCreationTarget,
   PendingTaskMember,

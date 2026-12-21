@@ -219,6 +219,18 @@ export const RadioMarkIcon = (props: { checked: boolean; class?: string }) => (
     </Show>
   </Icon>
 );
+export const CheckboxMarkIcon = (
+  props: { checked: boolean; class?: string },
+) => (
+  <Icon class={props.class}>
+    <rect x="3" y="3" width="18" height="18" rx="2" />
+    <Show when={props.checked}>
+      <g>
+        <circle class="otk-checkbox-dot" cx="12" cy="12" r="5" stroke="none" />
+      </g>
+    </Show>
+  </Icon>
+);
 export const TaskStatusIcon = (props: { checked: boolean; class?: string }) => (
   <Icon class={props.class}>
     <rect x="3" y="3" width="18" height="18" rx="2" />
@@ -326,8 +338,7 @@ export const QuestionIcon = () => (
 );
 export const SkillIcon = () => (
   <Icon>
-    <path d="M3.5 8.5 8.5 3.5 11 6 6 11ZM8.5 8.5 20 20" />
-    <path d="M17.2 3.4 15.5 5.1 18.9 8.5 20.6 6.8a3.82 3.82 0 1 1-3.4-3.4ZM14.1 9.9 4 20" />
+    <path d="m12 3 9 9-9 9-9-9ZM12 7v10M7 12h10" />
   </Icon>
 );
 export const DelegateIcon = () => (

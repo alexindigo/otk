@@ -1,20 +1,24 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { HarnessError, type PermissionsCapability } from "@otk/harness";
+import {
+  NativeError as HarnessError,
+  NativeOperationFailure,
+} from "./native-failures.ts";
 import {
   belongsToSession,
-  OperationFailure,
-  type PendingReplyIdentity,
-  type PermissionOption,
   type PermissionRequest,
-  samePendingReply,
   type SessionLookup,
-} from "@otk/protocol";
+} from "./pending-facts.ts";
 import type { Client } from "./client.ts";
 import type { Directory } from "./directory.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
-import { mapPermission } from "./map.ts";
+import type {
+  ApprovalOptionFact,
+  PermissionReplyInput,
+  PermissionsCapability as ContractPermissions,
+} from "@otk/contract";
+import type { NativeRequestOptions } from "./client.ts";
+import { permissionFact } from "./report-facts.ts";
 import type { RawPermission } from "./types.ts";
-import { replyIdentity, replyTerminal } from "./pending-reply.ts";
 
 export const permissionOptions = Object.freeze(
   [
@@ -25,7 +29,7 @@ export const permissionOptions = Object.freeze(
       kind: "allow_always",
     }),
     Object.freeze({ id: "reject", label: "Reject", kind: "reject_once" }),
-  ] as const satisfies readonly PermissionOption[],
+  ] as const satisfies readonly ApprovalOptionFact[],
 );
 
 export function permissionDecision(optionId: string) {
@@ -45,109 +49,117 @@ export function permissions(
   directory: Directory,
   entry: SessionLookup,
   pending: () => Iterable<PendingPermission>,
-  generation: () => number,
-): PermissionsCapability {
-  const identifyRow = (row: PendingPermission) =>
-    replyIdentity(
-      row.request.id,
-      row.request.sessionID,
-      row.directory ?? directory.cached(row.request.sessionID),
-      row.tool,
+) {
+  async function replyPermission(
+    input: Pick<PermissionReplyInput, "requestID" | "optionId"> & {
+      sessionID: string;
+      message?: string;
+    },
+    operation?: NativeRequestOptions["operation"],
+    signal = operation?.signal,
+    verifySettlement?: boolean,
+  ): Promise<void> {
+    ids.decode(input.sessionID);
+    const reply = permissionDecision(input.optionId);
+    const asking = [...pending()].find(({ request }) =>
+      request.id === input.requestID && request.sessionID === input.sessionID
     );
-  function observed(identity: PendingReplyIdentity) {
-    for (const row of pending()) {
-      if (row.generation !== generation()) continue;
-      const route = identifyRow(row);
-      if (route && samePendingReply(route, identity)) {
-        return structuredClone(row.request);
+    const target = asking?.directory ??
+      await directory.resolve(input.sessionID, signal);
+    await client.json(
+      `/permission/${encodeURIComponent(input.requestID)}/reply`,
+      {
+        lane: "interactive",
+        method: "POST",
+        operation,
+        signal,
+        query: { directory: target },
+        body: { reply, message: input.message },
+      },
+    );
+    if (verifySettlement) {
+      let offered: RawPermission | undefined;
+      try {
+        if (!target) throw new Error("Missing pending permission location");
+        const rows = await client.json<RawPermission[]>("/permission", {
+          lane: "control",
+          query: { directory: target },
+          signal,
+        });
+        const tool = asking?.tool;
+        offered = rows.find((row) =>
+          row.id === input.requestID &&
+          ids.encode(row.sessionID) === input.sessionID &&
+          (!tool ||
+            row.tool?.callID === tool.callID &&
+              row.tool?.messageID === tool.messageID)
+        );
+      } catch (cause) {
+        throw new NativeOperationFailure(
+          "unknown",
+          "permission.unconfirmed",
+          cause,
+        );
+      }
+      if (offered) {
+        throw new NativeOperationFailure(
+          "rejected",
+          "permission.still-pending",
+          undefined,
+          { reason: "The native request is still pending after the reply." },
+        );
       }
     }
   }
-  async function current(identity: PendingReplyIdentity, signal?: AbortSignal) {
-    const rows = await client.json<RawPermission[]>("/permission", {
-      lane: "control",
-      query: { directory: identity.directory },
-      signal,
-    });
-    const raw = rows.find((row) =>
-      row.id === identity.requestID &&
-      ids.encode(row.sessionID) === identity.sessionID &&
-      (!identity.tool ||
-        row.tool?.callID === identity.tool.callID &&
-          row.tool?.messageID === identity.tool.messageID)
-    );
-    return raw && mapPermission(raw);
-  }
   return {
-    pendingReply: {
-      identify(id) {
-        const row = [...pending()].find(({ request }) => request.id === id);
-        return row && identifyRow(row);
+    replyPermission,
+    contract: {
+      list({ id }, { signal }) {
+        signal.throwIfAborted();
+        ids.decode(id);
+        return Promise.resolve({
+          items: [...pending()].flatMap(function owned({ request }) {
+            return request.sessionID === id
+              ? [permissionFact(request, true)]
+              : [];
+          }),
+        });
       },
-      observed,
-      current,
-      terminal: (identity, signal) => replyTerminal(client, identity, signal),
-    },
-    async currentPermissions(sessionID, signal) {
-      ids.decode(sessionID);
-      const location = await directory.resolve(sessionID, signal);
-      const rows = await client.json<RawPermission[]>("/permission", {
-        lane: "control",
-        query: { directory: location },
-        signal,
-      });
-      const times = new Map(
-        [...pending()].map(({ request }) => [request.id, request.time]),
-      );
-      return rows.map((row) => mapPermission(row, times.get(row.id))).filter((
-        request,
-      ) => belongsToSession(request.sessionID, sessionID, entry));
-    },
-    async replyPermission(input, operation, verifySettlement) {
-      ids.decode(input.sessionID);
-      const reply = permissionDecision(input.optionId);
-      const asking = [...pending()].find(({ request }) =>
-        request.id === input.requestID && request.sessionID === input.sessionID
-      );
-      const target = asking?.directory ??
-        await directory.resolve(input.sessionID);
-      const identity = verifySettlement &&
-        replyIdentity(input.requestID, input.sessionID, target, asking?.tool);
-      await client.json(
-        `/permission/${encodeURIComponent(input.requestID)}/reply`,
-        {
-          lane: "interactive",
-          method: "POST",
-          ...(operation
-            ? { classification: "effect" as const, operation }
-            : {}),
-          query: { directory: target },
-          body: { reply, message: input.message },
-        },
-      );
-      if (verifySettlement) {
-        let offered: PermissionRequest | undefined;
-        try {
-          if (!identity) throw new Error("Missing pending permission location");
-          offered = await current(identity, operation?.signal);
-        } catch (cause) {
-          throw new OperationFailure(
-            "unknown",
-            "permission.unconfirmed",
-            cause,
-          );
+      async reply(
+        { ownerSessionID, requestID, optionId, note, verifySettlement },
+        { signal, operation },
+      ) {
+        const matches = [...pending()].filter(function matches({ request }) {
+          return request.id === requestID &&
+            (ownerSessionID === undefined ||
+              ownerSessionID === request.sessionID);
+        });
+        const sessionID = ownerSessionID ??
+          (matches.length === 1 ? matches[0].request.sessionID : undefined);
+        if (!sessionID) {
+          throw new HarnessError("permission", "Permission owner unavailable");
         }
-        if (offered) {
-          throw new OperationFailure(
-            "rejected",
-            "permission.still-pending",
-            undefined,
-            { reason: "The native request is still pending after the reply." },
-          );
-        }
-      }
-    },
-    listPermissions(sessionID, signal) {
+        await replyPermission(
+          { sessionID, requestID, optionId, message: note },
+          operation && {
+            signal,
+            beforeEffect: function beforeEffect() {
+              return operation.beforeEffect();
+            },
+            wait: function wait<T>(until: Promise<T>) {
+              return operation.wait({ until });
+            },
+          },
+          signal,
+          verifySettlement,
+        );
+        return {};
+      },
+    } satisfies ContractPermissions,
+    listPermissions(
+      sessionID: string,
+      signal?: AbortSignal,
+    ): Promise<PermissionRequest[]> {
       ids.decode(sessionID);
       return new Promise((resolve) => {
         signal?.throwIfAborted();

@@ -145,7 +145,9 @@ export class Connections {
   #counts = new Map<string, number>();
   #bound = new Map<
     string,
-    Pick<HarnessCore, "subscriptions" | "resumeTranscript">
+    Pick<HarnessCore, "subscriptions" | "resumeTranscript"> & {
+      readonly instanceID?: string;
+    }
   >();
   #paintWitnesses = new Set<string>();
   /** Last-subscriber transport handover; explicit unsubscribe is immediate. */
@@ -331,6 +333,77 @@ export class Connections {
       }, (c) => c.welcomed && c.sessions.has(sessionID));
     }
   }
+  /** Move live transcript subscriptions, handovers and browser baselines from
+   * `fromInstance` to `toInstance` after an atomic ownership transfer commits. */
+  transferSessionOwner(
+    ids: readonly string[],
+    fromInstance: string,
+    toInstance: string,
+  ): void {
+    if (
+      this.#closed || !fromInstance || !toInstance ||
+      fromInstance === toInstance
+    ) return;
+    const unique = [...new Set(ids)].filter(Boolean);
+    if (!unique.length) return;
+    const registry = this.rpc.context.sessionReads.instances;
+    const fromRuntime = registry?.get(fromInstance);
+    const toRuntime = registry?.get(toInstance);
+    const fromCore = fromRuntime?.harness.core;
+    const toCore = toRuntime?.publication().active()
+      ? toRuntime.harness.core
+      : undefined;
+    // Deliver the in-place index.patch upsert BEFORE transcript.invalidated.
+    this.index.flush();
+    for (const id of unique) {
+      const bound = this.#bound.get(id);
+      const count = this.#counts.get(id) ?? 0;
+      const inHandover = this.#handovers.has(id);
+      if (bound && (bound === fromCore || bound.instanceID === fromInstance)) {
+        this.#bound.delete(id);
+        try {
+          bound.subscriptions(id, 0);
+        } catch (cause) {
+          this.#subscriptionFailure(cause);
+        }
+      }
+      fromRuntime?.releaseSessionTranscript(id);
+      const version = toRuntime?.transcript?.invalidate?.(id)?.version ??
+        { generation: 0, revision: 0 };
+      const toOwner = toCore
+        ? this.rpc.context.sessionReads.subscribedOwner(id) ?? toCore
+        : undefined;
+      if (inHandover) {
+        if (toOwner?.resumeTranscript) {
+          this.#bound.set(id, toOwner);
+          try {
+            toOwner.subscriptions(id, count || 1);
+          } catch (cause) {
+            this.#subscriptionFailure(cause);
+          }
+        } else {
+          clearTimeout(this.#handovers.get(id));
+          this.#handovers.delete(id);
+          this.#counts.delete(id);
+        }
+      } else if (count > 0 && toOwner) {
+        this.#bound.set(id, toOwner);
+        try {
+          toOwner.subscriptions(id, count);
+        } catch (cause) {
+          this.#subscriptionFailure(cause);
+        }
+      }
+      this.#fanout({
+        t: "transcript.invalidated",
+        sessionID: id,
+        instanceID: toInstance,
+        fromInstanceID: fromInstance,
+        reason: "owner-changed",
+        version,
+      }, (c) => c.welcomed && c.sessions.has(id));
+    }
+  }
   #fanout(
     frame: ServerFrame,
     accepts: (connection: Connection) => boolean,
@@ -371,6 +444,8 @@ export class Connections {
     if (target && target !== registry?.default) this.publishHarness(instance);
   }
   publishHarness(instance?: string): void {
+    const registry = this.rpc.context.sessionReads.instances;
+    if (instance !== undefined && registry && !registry.get(instance)) return;
     this.broadcast(this.#harnessFrame(instance));
   }
   #describe(instance: InstanceRuntime): HarnessInstance {
@@ -385,6 +460,9 @@ export class Connections {
       ...(descriptor.profileID === undefined
         ? {}
         : { profileID: descriptor.profileID }),
+      ...(descriptor.adapterKind === undefined
+        ? {}
+        : { adapterKind: descriptor.adapterKind }),
       ...(instance.container
         ? { place: descriptor.profileID ?? descriptor.id }
         : {}),

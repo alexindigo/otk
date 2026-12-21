@@ -61,7 +61,7 @@ function AddProject(props: DialogProps) {
       shell.connection(id).rpc.call("projects.scan", {}, signal),
     add: (id, directory) =>
       shell.connection(id).rpc.call("projects.add", { directory }),
-    open: shell.openProject,
+    open: shell.openProjectDraft ?? shell.openProject,
     openSession: (target) => {
       void commands.run("session.open", target);
     },
@@ -74,9 +74,9 @@ function AddProject(props: DialogProps) {
     <>
       <Form
         title="Project directory"
-        submitLabel="Create session"
-        tooltip="Project directory - add the directory and create its first session."
-        pendingLabel="Creating project session..."
+        submitLabel="Add project"
+        tooltip="Project directory - add the directory to your tracked projects."
+        pendingLabel="Adding project..."
         onSubmit={(data) =>
           picker.add({
             sidecarId: String(data.get("server")),
@@ -84,7 +84,7 @@ function AddProject(props: DialogProps) {
           })}
       >
         <p class="otk-muted">
-          Create the first session to start tracking this project.
+          Add a directory to start tracking this project.
         </p>
         <label>
           Server<FormSelect

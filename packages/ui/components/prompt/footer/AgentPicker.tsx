@@ -23,7 +23,14 @@ export interface AgentModelGroup {
     subtitle?: string;
     free: boolean | null;
     favourite: boolean;
+    slot?: string;
+    defaultOffer?: true;
   }[];
+}
+export interface AgentModelPick {
+  ref: ModelRef;
+  slot?: string;
+  defaultOffer?: true;
 }
 export default function AgentPicker(props: {
   provider?: string;
@@ -37,7 +44,7 @@ export default function AgentPicker(props: {
   choices: readonly AgentModelGroup[];
   selected?: string;
   openIntent?: ComponentProps<typeof ListPicker>["openIntent"];
-  onChoose(model: ModelRef): void;
+  onChoose(model: ModelRef, slot?: string, defaultOffer?: true): void;
   onStar(model: ModelRef): void;
   onRetry(): void;
   onFocusInput(): void;
@@ -50,26 +57,34 @@ export default function AgentPicker(props: {
       onRetry={props.onRetry}
     />
   );
-  const groups = (): readonly PickerGroup<ModelRef>[] =>
+  const groups = (): readonly PickerGroup<AgentModelPick>[] =>
     props.choices.map((group) => ({
       ...group,
       items: group.items.map((item) => ({
         key: item.key,
-        value: item.ref,
+        value: {
+          ref: item.ref,
+          ...(item.slot ? { slot: item.slot } : {}),
+          ...(item.defaultOffer ? { defaultOffer: item.defaultOffer } : {}),
+        },
         label: item.name,
         description: item.subtitle,
-        search: `${item.providerName} ${item.ref.provider} ${item.ref.model}`,
+        search: `${item.providerName} ${item.ref.provider} ${item.ref.model} ${
+          item.subtitle ?? ""
+        }`,
         tag: item.free ? "Free" : undefined,
-        action: {
-          label: `${item.favourite ? "Remove" : "Add"} ${item.name} ${
-            item.favourite ? "from" : "to"
-          } favourites`,
-          tooltip: `Model favorite - ${
-            item.favourite ? "remove" : "add"
-          } ${item.name} ${item.favourite ? "from" : "to"} Favorites.`,
-          content: <StarIcon filled={item.favourite} />,
-          run: () => props.onStar(item.ref),
-        },
+        ...(item.defaultOffer ? {} : {
+          action: {
+            label: `${item.favourite ? "Remove" : "Add"} ${item.name} ${
+              item.favourite ? "from" : "to"
+            } favourites`,
+            tooltip: `Model favorite - ${
+              item.favourite ? "remove" : "add"
+            } ${item.name} ${item.favourite ? "from" : "to"} Favorites.`,
+            content: <StarIcon filled={item.favourite} />,
+            run: () => props.onStar(item.ref),
+          },
+        }),
       })),
     }));
   return (
@@ -81,7 +96,7 @@ export default function AgentPicker(props: {
         </PromptSetting>
       }
     >
-      <ListPicker<ModelRef>
+      <ListPicker<AgentModelPick>
         label="Choose model"
         tooltip={props.hint}
         optionTooltip={(item) =>
@@ -112,7 +127,8 @@ export default function AgentPicker(props: {
           </Show>
         }
         openIntent={props.openIntent}
-        onPick={props.onChoose}
+        onPick={(pick) =>
+          props.onChoose(pick.ref, pick.slot, pick.defaultOffer)}
         focusAfterPick={props.onFocusInput}
       />
     </Show>

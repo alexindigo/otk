@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
+import { cfg } from "../../../tests/support/config.ts";
+import { Client } from "../client.ts";
+import { Messages, type NativeMessage } from "../messages.ts";
 import {
   MessagePrefetchCache,
-  messagePrefetchCodec,
   type PrefetchPage,
+  readPrefetchedPage,
 } from "../message-prefetch.ts";
 
 Deno.test("@load @messages prefetch FIFO charges complete payloads, expires from insertion and rejects oversize", () => {
@@ -45,15 +48,70 @@ Deno.test("@load @messages prefetch FIFO charges complete payloads, expires from
   cache.clear();
   assertEquals(cache.bytes, 0);
 });
-Deno.test("native prefetch transport bounds fragments and roundtrips multibyte payload and metadata", () => {
-  const value: PrefetchPage = {
-    page: { items: [], next: "\u00e9".repeat(70000) },
-    metadata: { boundaries: [] },
+Deno.test("V1 prefetch uses background admission and joins metadata for the same native page", async function testNativePrefetch() {
+  const sessionID = "opcv1-s";
+  const admissions: string[] = [];
+  let releases = 0;
+  const body: NativeMessage = {
+    info: {
+      id: "reply",
+      sessionID: "s",
+      role: "assistant",
+      agent: "build",
+      parentID: "prompt",
+      time: { created: 10 },
+    },
+    parts: [{
+      id: "text",
+      sessionID: "s",
+      messageID: "reply",
+      type: "text",
+      text: "\u00e9".repeat(70_000),
+    }],
   };
-  const builder = messagePrefetchCodec.create();
-  for (const chunk of messagePrefetchCodec.chunks(value, 1)) {
-    assertEquals(chunk.length <= 43692, true);
-    builder.append(chunk);
-  }
-  assertEquals(builder.finish(), value);
+  const settings = cfg();
+  const client = new Client(
+    settings.harness,
+    function fetchPage(input) {
+      const url = new URL(String(input));
+      assertEquals(url.pathname, "/session/s/message");
+      assertEquals(url.searchParams.get("before"), "continuation");
+      assertEquals(url.searchParams.get("directory"), "/worktree");
+      return Promise.resolve(Response.json([body]));
+    },
+    undefined,
+    function admit(_signal, lane) {
+      admissions.push(lane);
+      return Promise.resolve(function release() {
+        releases++;
+      });
+    },
+  );
+  const reader = new Messages(client, () => undefined);
+  const signal = new AbortController().signal;
+  const metadata = { boundaries: [] };
+  const result = await readPrefetchedPage(
+    reader,
+    {
+      sessionID,
+      directory: "/worktree",
+      before: "continuation",
+      limit: 10,
+      cutoff: "rollback",
+    },
+    signal,
+    function readMetadata(id, turns, owned, cutoff, boundary) {
+      assertEquals([id, turns, owned, cutoff, boundary], [
+        sessionID,
+        ["prompt"],
+        signal,
+        "rollback",
+        { messageID: "reply", created: 10 },
+      ]);
+      assertEquals(releases, 1);
+      return Promise.resolve(metadata);
+    },
+  );
+  assertEquals(admissions, ["background"]);
+  assertEquals(result, { page: { items: [body], next: undefined }, metadata });
 });

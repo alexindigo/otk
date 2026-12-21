@@ -35,6 +35,7 @@ export * from "./usage.ts";
 export * from "./prefs.ts";
 export * from "./preferences.ts";
 export * from "./rpc.ts";
+export * from "./adapters.ts";
 export * from "./prompt-outbox.ts";
 export * from "./prompt-ledger.ts";
 export * from "./selection-plan.ts";
@@ -72,6 +73,7 @@ export * from "./providers.ts";
 export * from "./callbacks.ts";
 export * from "./terminals.ts";
 export * from "./local-files.ts";
+export * from "./rag.ts";
 export * from "./image-signatures.ts";
 export * from "./task-images.ts";
 export type {
@@ -81,6 +83,7 @@ export type {
   ProjectOrderFrame,
 } from "./project-order.ts";
 export {
+  type ContainerDrainSummary,
   type ContainerTemplateStatus,
   type DesiredExecution,
   type ExecutionConflict,
@@ -119,6 +122,8 @@ export type {
   SigningSelection,
   SigningSet,
   SigningSource,
+  SigningSshHost,
+  SigningSshHostRemove,
   SigningVolunteer,
 } from "./signing.ts";
 export type {
@@ -136,3 +141,4 @@ export { containerPathFields } from "./programs.ts";
 export * from "./saved-branches.ts";
 export * from "./branch-archive-codec.ts";
 export * from "./pending-reply.ts";
+export * from "./targets.ts";

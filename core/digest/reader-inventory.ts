@@ -18,10 +18,11 @@ export function missingReaderSessions(
   present: ReadonlySet<string>,
   admitted: ReadonlyMap<string, number>,
   rows: readonly Pick<DigestSessionRecord, "id" | "revision" | "deleted_at">[],
+  observed?: ReadonlySet<string>,
 ): string[] {
   return rows.filter(function absent(row) {
     return row.deleted_at === null && admitted.get(row.id) === row.revision &&
-      !present.has(row.id);
+      !present.has(row.id) && !observed?.has(row.id);
   }).map(function identity(row) {
     return row.id;
   });

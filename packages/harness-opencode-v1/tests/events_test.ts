@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import {
+  type HostedContentOp as ContentOp,
+  hostedRegistration,
+  type HostedSessionMetadata as IndexEntry,
+} from "../../../tests/support/hosted-registration.ts";
 import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { opencodeV1SessionID } from "@otk/harness-opencode-v1";
-import { bounded, tempDir, test } from "../../../tests/support/resources.ts";
+import { tempDir, test } from "../../../tests/support/resources.ts";
 import { assert, assertEquals } from "@std/assert";
 import { fromFileUrl, join } from "@std/path";
-import type { ContentOp } from "@otk/protocol";
-import type { SessionMetadata as IndexEntry } from "@otk/protocol";
 import { loadServiceConfig } from "../../../core/config/loader.ts";
-import { OpencodeV1Adapter as Opencode1Adapter } from "../adapter.ts";
+import { IndexStore } from "../../../core/index/store.ts";
+import { registration } from "../registration.ts";
 import type { Envelope } from "../types.ts";
 import { cfg, fixture } from "../../../tests/support/config.ts";
 
@@ -185,22 +189,27 @@ test("adapter maps legacy event chain while ignoring its captured durable sync c
     });
     return Promise.resolve(new Response(stream));
   };
-  const adapter = new Opencode1Adapter(
-    cfg,
-    testPublication(cfg.messages),
-    fetcher,
+  const adapter = hostedRegistration(
+    registration(cfg, fetcher),
+    cfg.messages,
   );
   const ops: ContentOp[] = [], entries: IndexEntry[] = [];
+  const index = new IndexStore();
+  const stopObserving = index.observe(function record(entry) {
+    entries.push(structuredClone(entry));
+  });
   let removed = false, reconnects = 0;
   adapter.core.subscriptions(opencodeV1SessionID.encode(session.id), 1);
   try {
     await adapter.core.start({
+      index,
       connection: (state) => {
         if (state === "reconnecting") reconnects++;
       },
-      indexReset() {},
-      indexUpsert: (entry) => entries.push(structuredClone(entry)),
-      indexRemove: () => {
+      indexReset: index.resetMetadata.bind(index),
+      indexUpsert: index.upsertMetadata.bind(index),
+      indexRemove: (id) => {
+        index.remove(id);
         removed = true;
       },
       content: (_id, op) => ops.push(op),
@@ -323,6 +332,7 @@ test("adapter maps legacy event chain while ignoring its captured durable sync c
       errorState: { revision: 3, observations: [] },
     });
     assert(entries.some((entry) => entry.attention.error === "fixture error"));
+    stopObserving();
   } finally {
     await adapter.core.stop();
   }
@@ -340,8 +350,6 @@ test("adapter replays bootstrap events and invalidates streaming ownership on in
   };
   let controller!: ReadableStreamDefaultController<Uint8Array>;
   let release!: (response: Response) => void, queries = 0, resyncs = 0;
-  const bootstrap = Promise.withResolvers<void>();
-  const resync = Promise.withResolvers<void>();
   const initialSnapshot = new Promise<Response>((resolve) => {
     release = resolve;
   });
@@ -377,7 +385,11 @@ test("adapter replays bootstrap events and invalidates streaming ownership on in
     );
   };
   const buffers = testPublication(settings.messages),
-    adapter = new Opencode1Adapter(settings, buffers, fetcher);
+    adapter = hostedRegistration(
+      registration(settings, fetcher),
+      settings.messages,
+      buffers,
+    );
   const snapshots: IndexEntry[][] = [], updates: IndexEntry[] = [];
   const send = (type: string, properties: Record<string, unknown>) =>
     controller.enqueue(
@@ -408,8 +420,6 @@ test("adapter replays bootstrap events and invalidates streaming ownership on in
       invalidate() {},
       bootstrapComplete: () => {
         resyncs++;
-        if (resyncs === 1) bootstrap.resolve();
-        if (resyncs === 2) resync.resolve();
       },
     });
     await wait(() => !!controller);
@@ -439,12 +449,8 @@ test("adapter replays bootstrap events and invalidates streaming ownership on in
         entry.status === "busy"
       ),
     );
-    // Owning a replay buffer precedes completion of the history serving pass.
-    // Dispose the completed generation, not one whose completion is still due.
-    await bounded("initial bootstrap", bootstrap.promise, 2000);
     send("server.instance.disposed", {});
-    await bounded("bootstrap after disposal", resync.promise, 2000);
-    assertEquals(resyncs, 2);
+    await wait(() => resyncs === 2);
     assertEquals(snapshots[1][0].title, "After reload");
     assertEquals(snapshots[1][0].status, "idle");
     assertEquals(

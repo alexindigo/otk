@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { isOpencodeV2Version } from "./native-compatibility.ts";
 import type { NativeMetadata } from "./native-metadata.ts";
 import type { PublicFailureFact as PublicFailure } from "@otk/contract";
 import type { NativeSessionView } from "./session-view.ts";
@@ -27,7 +28,6 @@ import {
   nativeProjectMetadata,
   type ProjectSeedsWirePayload,
   reportedProject,
-  reportedProjects,
   unpackProjectSeedsPayload,
   V2ProjectInventory,
 } from "./project-presentation.ts";
@@ -94,7 +94,12 @@ import {
   readNativeTranscriptPosition,
 } from "./native-transcript-position.ts";
 import { readNativeTranscriptFacts } from "./native-transcript-facts.ts";
-import { type TranscriptInput, TranscriptReads } from "./transcript-reads.ts";
+import {
+  readNativeImages,
+  readNativeUsage,
+  type TranscriptInput,
+  TranscriptReads,
+} from "./transcript-reads.ts";
 import { errorText } from "./classify.ts";
 import { revertSession, sessionActions } from "./session-actions.ts";
 import {
@@ -107,6 +112,7 @@ import { commands } from "./commands.ts";
 import { pendingReport, type PendingRoute, V2Pending } from "./pending.ts";
 import { V2Prompt } from "./prompt.ts";
 import { parkedShellResult, V2Shells } from "./shells.ts";
+import { createSessionTransfer } from "./transfer.ts";
 import { requestFailureRecord } from "./request-failure.ts";
 import { V2SessionCache } from "./session-cache.ts";
 import { sessionCreation } from "./session-create.ts";
@@ -337,6 +343,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
     readonly phase?: (phase: string) => void,
   ) {
     this.#version = initial?.version ?? "";
+    let diagnosed: string | undefined;
     this.stream = new V2Stream(
       {
         admission: async function acquire(signal, lane) {
@@ -350,10 +357,15 @@ export class OpencodeV2ServerAdapter implements Adapter {
         },
         discover: async (signal) => {
           const service = await discoverV2(config.serviceFile, signal);
-          if (service.version !== "2.2.6") {
+          const identity =
+            `${service.endpoint.url}\n${service.pid}\n${service.version}`;
+          if (!isOpencodeV2Version(service.version) && diagnosed !== identity) {
+            diagnosed = identity;
             diagnostic(
               new Error(
-                `Opencode ${service.version} is untested; qualified V2 version is 2.2.6.`,
+                service.version
+                  ? `OpenCode ${service.version} is outside the 2.x API line; trying the V2 adapter.`
+                  : "OpenCode did not report a version; trying the V2 adapter.",
               ),
             );
           }
@@ -556,6 +568,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
       (id, messageID, origin) =>
         this.transcript.submission(id, messageID, origin),
       this.transcript.reader,
+      diagnostic,
     );
     this.providers = new V2Providers(
       () => this.stream.client,
@@ -575,14 +588,48 @@ export class OpencodeV2ServerAdapter implements Adapter {
     );
     const stream = this.stream;
     const nativeReads = !!config.nativeDbPath;
+    const usage: Parameters<typeof contractReads>[2] = nativeReads
+      ? {
+        detail: async (id, turnID, signal) => {
+          const native = this.#nativeTranscript(signal);
+          if (!native) {
+            throw new HarnessError(
+              "unavailable",
+              "The native usage index is unavailable.",
+            );
+          }
+          return await readNativeUsage(
+            native.source,
+            new Messages(() => stream.readClient),
+            id,
+            turnID,
+            native.signal,
+          );
+        },
+      }
+      : undefined;
     const images: Parameters<typeof contractReads>[3] =
       config.attachments || nativeReads
         ? {
+          list: async (input, signal) => {
+            const native = this.#nativeTranscript(signal);
+            if (!native) {
+              throw new HarnessError(
+                "unavailable",
+                "The native image index is unavailable.",
+              );
+            }
+            return await readNativeImages(
+              native.source,
+              new Messages(() => stream.readClient),
+              input,
+              native.signal,
+            );
+          },
           async attachment(input, signal) {
             const client = stream.readClient;
             const [item] = await apiImageAttachment(
               new Messages(() => client),
-              client.service.version,
               input,
               config.attachments?.maxbytes ?? input.maxBytes,
               signal,
@@ -730,7 +777,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
         ...contractReads(
           this.transcript,
           this.catalogs,
-          nativeReads,
+          usage,
           images,
           config.nativeDbPath && config.attachments
             ? localHistory(
@@ -748,6 +795,12 @@ export class OpencodeV2ServerAdapter implements Adapter {
           hold: ({ ids }, { signal }) => liveDemand(ids, signal, true),
           release: ({ ids }, { signal }) => liveDemand(ids, signal, false),
         },
+        "sessions.transfer": createSessionTransfer({
+          client: () => this.stream.client,
+          catalogs: () => this.catalogs,
+          messages: () => this.transcript.reader,
+          shells: () => this.#shells,
+        }),
         "projects.native": {
           ...projectEdit,
           list: (_, call) =>
@@ -870,6 +923,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
   async #readProjectScope(
     signal: AbortSignal,
     directory?: string,
+    lane: "activity" | "background" = "background",
   ): Promise<LocalProjectsResult> {
     if (this.config.reader) {
       const result = await this.config.reader(
@@ -886,20 +940,18 @@ export class OpencodeV2ServerAdapter implements Adapter {
       }
     }
     const path = this.config.nativeDbPath;
-    if (path) {
-      const native = this.#nativeTranscript(signal);
-      return await readLocalProjects(
-        this.#projectSeeds,
-        this.stream.readClient,
-        path,
-        native?.source,
-        signal,
-        this.config.digest?.batch ?? 64,
-        this.diagnostic,
-        directory,
-      );
-    }
-    return { ...reportedProjects([]), observed: [] };
+    const native = path ? this.#nativeTranscript(signal) : undefined;
+    return await readLocalProjects(
+      this.#projectSeeds,
+      this.stream.readClient,
+      path ?? this.config.serviceFile,
+      native?.source,
+      signal,
+      this.config.digest?.batch ?? 64,
+      this.diagnostic,
+      directory,
+      lane,
+    );
   }
 
   async readReportedSession(
@@ -1694,7 +1746,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
       );
       let projects: LocalProjectsResult | undefined;
       try {
-        projects = await this.#readProjectScope(signal, undefined);
+        projects = await this.#readProjectScope(signal, undefined, "activity");
       } catch (error) {
         signal.throwIfAborted();
         this.diagnostic(error);
@@ -1984,7 +2036,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
           event.data,
           this.#projectInventory.directoriesFor(update.presentation.id),
         );
-        if (affected.length && this.config.nativeDbPath) {
+        if (affected.length) {
           this.#queueProjects(affected, signal, generation);
         } else {
           this.#queueInventory(client, signal, generation);
@@ -2177,8 +2229,14 @@ export class OpencodeV2ServerAdapter implements Adapter {
   ): void {
     for (const directory of new Set(directories)) {
       this.#refresh?.request(`project:${directory}`, async (current) => {
-        if (!this.config.nativeDbPath) return;
-        const result = await this.#readProjectScope(signal, directory);
+        let result: LocalProjectsResult;
+        try {
+          result = await this.#readProjectScope(signal, directory);
+        } catch (error) {
+          signal.throwIfAborted();
+          this.diagnostic(error);
+          return;
+        }
         if (current() && generation === this.#generation) {
           this.#reportProjects(result, directory);
         }

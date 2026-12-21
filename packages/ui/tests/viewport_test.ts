@@ -254,9 +254,8 @@ for (const supersede of ["input", "retire", "navigation"]) {
             measured: true,
           }), { intent: "user" });
         } else {
-          const event = new Event("wheel");
-          Object.defineProperty(event, "deltaY", { value: -48 });
-          pane.dispatchEvent(event);
+          pane.scrollTop = 48;
+          pane.dispatchEvent(new Event("scroll"));
         }
         assertEquals(signal.aborted, true);
         prepare.resolve();
@@ -388,11 +387,7 @@ for (const input of ["wheel", "keydown"]) {
       });
       const move = (top: number) => {
         if (input === "wheel") {
-          const event = new Event("wheel");
-          Object.defineProperty(event, "deltaY", {
-            value: top - pane.scrollTop,
-          });
-          pane.dispatchEvent(event);
+          pane.scrollTop = top;
         } else {
           const steps = (top - pane.scrollTop) / pane.clientHeight;
           for (let i = 0; i < steps; i++) {
@@ -1321,6 +1316,71 @@ Deno.test("a paged list's end is a reader position, not a tail to follow", () =>
       lease.release();
     }
   }, { tail: false });
+});
+
+Deno.test("native scrolling moves a standalone window past its retained anchor while measurements are pending", async () => {
+  await viewportFixture(async ({ pane, flush, writes }) => {
+    const lease = acquireViewport(pane), owner = lease.owner;
+    const unregister = owner.register({
+      id: "options",
+      depth: 1,
+      anchor: () => {
+        const start = pane.scrollTop < 400 ? 0 : 400;
+        return {
+          key: start ? "later" : "first",
+          offset: pane.scrollTop - start,
+        };
+      },
+      resolve: ({ key, offset }) => (key === "later" ? 400 : 0) + offset,
+    });
+    const demanded: number[] = [];
+    const unsubscribe = owner.subscribe(() => {
+      demanded.push(pane.scrollTop);
+    });
+    try {
+      owner.keepAnchor();
+      flush();
+      await Promise.resolve();
+      const release = owner.hold();
+      const wheel = new Event("wheel", { cancelable: true });
+      Object.defineProperty(wheel, "deltaY", { value: 400 });
+      pane.dispatchEvent(wheel);
+      assertEquals(wheel.defaultPrevented, false);
+      pane.scrollTop = 400;
+      const nativeWrites = writes();
+      pane.dispatchEvent(new Event("scroll"));
+      await Promise.resolve();
+      assert(
+        demanded.includes(400),
+        "native movement must demand its visible range",
+      );
+      release();
+      flush();
+      await Promise.resolve();
+      assertEquals(owner.snapshot().scrollTop, 400);
+      assertEquals(
+        writes(),
+        nativeWrites,
+        "do not replay the native displacement",
+      );
+    } finally {
+      unsubscribe();
+      unregister();
+      lease.release();
+    }
+  }, { tail: false });
+});
+
+Deno.test("a transcript without a vertical scroll range leaves wheel input unclaimed", () => {
+  viewportFixture(({ pane, height, flush }) => {
+    height(pane.clientHeight);
+    const wheel = new Event("wheel", { cancelable: true });
+    Object.defineProperty(wheel, "deltaY", { value: 480 });
+    pane.dispatchEvent(wheel);
+    flush();
+    assertEquals(wheel.defaultPrevented, false);
+    assertEquals(pane.scrollTop, 0);
+  });
 });
 
 /** Controlled native event/frame order; assertions observe viewport position. */

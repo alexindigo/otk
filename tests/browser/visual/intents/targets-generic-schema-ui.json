@@ -1,0 +1,46 @@
+{
+  "issue": "compute-target-broker/pr3-generic-schema-ui",
+  "frames": {
+    "cta-activate-account@1280": {
+      "scrollbar-thumb": {
+        "expect": "Replacing the hardcoded Targets form with provider-descriptor fields and per-capability toggles increases Settings height, shortening the scrollbar thumb."
+      }
+    },
+    "cta-add-server@1280": {
+      "scrollbar-thumb": {
+        "expect": "Replacing the hardcoded Targets form with provider-descriptor fields and per-capability toggles increases Settings height, shortening the scrollbar thumb."
+      },
+      "settings-scroll-content": {
+        "expect": "The generic Targets section renders provider selection, dynamic descriptor fields, and updated subtitle text below Add server."
+      },
+      "primary-cta": {
+        "expect": "Increased height of the generic Targets section shifts the scrolled Add server button position slightly within the Settings viewport."
+      }
+    },
+    "cta-complete-sign-in@1280": {
+      "scrollbar-thumb": {
+        "expect": "Replacing the hardcoded Targets form with provider-descriptor fields and per-capability toggles increases Settings height, shortening the scrollbar thumb."
+      }
+    },
+    "cta-connect-provider@1280": {
+      "scrollbar-thumb": {
+        "expect": "Replacing the hardcoded Targets form with provider-descriptor fields and per-capability toggles increases Settings height, shortening the scrollbar thumb."
+      }
+    },
+    "cta-remove-account@1280": {
+      "scrollbar-thumb": {
+        "expect": "Replacing the hardcoded Targets form with provider-descriptor fields and per-capability toggles increases Settings height, shortening the scrollbar thumb."
+      }
+    },
+    "cta-rename-account@1280": {
+      "scrollbar-thumb": {
+        "expect": "Replacing the hardcoded Targets form with provider-descriptor fields and per-capability toggles increases Settings height, shortening the scrollbar thumb."
+      }
+    },
+    "cta-start-sign-in@1280": {
+      "scrollbar-thumb": {
+        "expect": "Replacing the hardcoded Targets form with provider-descriptor fields and per-capability toggles increases Settings height, shortening the scrollbar thumb."
+      }
+    }
+  }
+}

@@ -7,6 +7,7 @@ import {
   type MessagePolicy,
   messagePolicy,
   type ServerFrame,
+  shouldApplyFormsPendingRevision,
 } from "@otk/protocol";
 import type { SidecarConnection } from "./connection.ts";
 import { sessionKey } from "./index.ts";
@@ -68,6 +69,9 @@ export interface TranscriptsOwner {
     sidecarId: string,
     receipt: import("@otk/protocol").ContentSession,
   ): void;
+  createdInfo?(
+    target: BodyTarget,
+  ): import("@otk/protocol").ContentSession | undefined;
   setDemand(value: TranscriptDemand): void;
   interact(scope: ScopeRef): void;
   preload(
@@ -159,11 +163,16 @@ export function createTranscripts(o: {
     string,
     { target: BodyTarget; owner: TranscriptOwner }
   >();
+  const createdReceipts = new Map<
+    string,
+    import("@otk/protocol").ContentSession
+  >();
   const scopes = new Map<string, Scope>(),
     policies = new Map<string, MessagePolicy>();
   const attentionSessions = new Map<string, string[]>(),
     attentionSet = new Map<string, Set<string>>(),
-    principals = new Map<string, string>();
+    principals = new Map<string, string>(),
+    formsRevisions = new Map<string, number>();
   const queue: Job[] = [],
     active = new Map<string, number>(),
     activeAttention = new Map<string, number>(),
@@ -579,8 +588,13 @@ export function createTranscripts(o: {
   return {
     created(sidecarId, receipt) {
       if (!stopped) {
-        resource({ sidecarId, sessionID: receipt.id }).created(receipt);
+        const target = { sidecarId, sessionID: receipt.id };
+        createdReceipts.set(key(target), receipt);
+        resource(target).created(receipt);
       }
+    },
+    createdInfo(target) {
+      return createdReceipts.get(key(target));
     },
     attachServer,
     setDemand(value) {
@@ -629,12 +643,26 @@ export function createTranscripts(o: {
       resource(target).snapshotPage(before, signal, scope),
     receive(server, frame, accepted) {
       if (stopped || !accepted) return;
-      if (frame.t === "welcome") attachServer(server);
+      if (frame.t === "welcome") {
+        formsRevisions.delete(server);
+        attachServer(server);
+      }
       const requests = o.connection(server).attention;
       if (frame.t === "content" && isAttentionOp(frame.event)) {
         requests.receive(frame.event);
       }
-      if (frame.t === "forms.pending") requests.replace("form", frame.requests);
+      if (
+        frame.t === "forms.pending" &&
+        shouldApplyFormsPendingRevision(
+          formsRevisions.get(server),
+          frame.revision,
+        )
+      ) {
+        if (frame.revision !== undefined) {
+          formsRevisions.set(server, frame.revision);
+        }
+        requests.replace("form", frame.requests);
+      }
       const indexed = frame.t === "index.snapshot" || frame.t === "index.patch";
       if (indexed) {
         requests.retireSessions((id) => !!o.entry(server, id)?.deleted);
@@ -706,12 +734,14 @@ export function createTranscripts(o: {
       attentionSessions.delete(server);
       attentionSet.delete(server);
       principals.delete(server);
+      formsRevisions.delete(server);
       activeAttention.delete(server);
       activeSelected.delete(server);
       for (const [id, value] of resources) {
         if (value.target.sidecarId === server) {
           value.owner.stop();
           resources.delete(id);
+          createdReceipts.delete(id);
         }
       }
       for (const [id, scope] of scopes) {
@@ -732,12 +762,14 @@ export function createTranscripts(o: {
       attentionSessions.clear();
       attentionSet.clear();
       principals.clear();
+      formsRevisions.clear();
       activeAttention.clear();
       activeSelected.clear();
       scopeWarm.clear();
       if (timer !== undefined) clock.clear(timer);
       for (const value of resources.values()) value.owner.stop();
       resources.clear();
+      createdReceipts.clear();
       scopes.clear();
       policies.clear();
       priorities.clear();

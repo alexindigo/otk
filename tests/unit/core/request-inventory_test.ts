@@ -2,6 +2,8 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import type { Harness } from "@otk/harness";
 import {
+  computeTargetsMigrations,
+  ComputeTargetsStore,
   Finishes,
   finishesMigrations,
   Frecency,
@@ -63,6 +65,7 @@ import { cfg, fixture } from "./support.ts";
 import { registerTerminals } from "../../../core/features/terminals.ts";
 import { TerminalHost } from "../../../core/terminals/host.ts";
 import { registerTaskImages } from "../../../core/features/task-images.ts";
+import { TargetsFeature } from "../../../core/features/targets.ts";
 import { SigningPeers } from "../../../core/peers/pool.ts";
 import { WebSocketPeerTransport } from "../../../core/peers/websocket.ts";
 import {
@@ -83,6 +86,8 @@ const programMethods = [
   "signing.peers.add",
   "signing.peers.remove",
   "signing.set",
+  "signing.sshHosts.remove",
+  "signing.sshHosts.upsert",
   "signing.volunteer",
 ] as const;
 
@@ -111,6 +116,7 @@ async function composition(withContainerLifecycle = false) {
     prefsMigrations,
     frecencyMigrations,
     permissionMigrations,
+    computeTargetsMigrations,
   ], { busyms: 5000 });
   let now = 100;
   const signing = new SigningStore(db);
@@ -213,6 +219,7 @@ test("metadata feature registrations declare local atomic recovery and volatile 
     "tasks.close",
     "tasks.open",
     "tasks.removeSession",
+    "projects.add",
     "projects.inactive",
     "projects.move",
     "projects.visit",
@@ -278,7 +285,6 @@ test("metadata feature registrations declare local atomic recovery and volatile 
         ...local,
         ...prepared,
         ...reads,
-        "projects.add",
         "tasks.createSession",
       ]),
       new Set(f.registry.methods()),
@@ -458,6 +464,8 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     }),
   );
   registerTaskImages(rpc);
+  const targets = new TargetsFeature(new ComputeTargetsStore(f.db));
+  targets.register(rpc);
   const rows = [
     "storage.reconcile",
     "tasks.create",
@@ -560,6 +568,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     "providers.list",
     "providers.tools",
     "providers.tool.refresh",
+    "providers.tool.signOut",
     "providers.watch",
     "providers.start",
     "providers.status",
@@ -577,6 +586,9 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     "programs.container.start",
     "programs.container.stop",
     "programs.container.applyTemplate",
+    "programs.container.upgrade",
+    "programs.container.drain",
+    "programs.container.cancelDrain",
     "execution.paths.edit",
     "templates.paths.edit",
     "sessions.seen",
@@ -591,6 +603,11 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     "file.stat",
     "file.preview",
     "file.images",
+    "targets.list",
+    "targets.upsert",
+    "targets.remove",
+    "targets.grant",
+    "targets.revoke",
   ];
   // These are speculative/acquisition-only, not the result of a user control.
   const background = new Set([
@@ -650,13 +667,14 @@ test("the shipped registry inventory matches all feature conformance rows and ev
       );
     }
     assertEquals(counts, {
-      read: 55,
-      native: 33,
-      local: 39,
+      read: 56,
+      native: 34,
+      local: 48,
       "prepared-local": 13,
       lease: 3,
     });
   } finally {
+    targets.close();
     await terminals.stop();
     approvals.close();
     outbox.close();

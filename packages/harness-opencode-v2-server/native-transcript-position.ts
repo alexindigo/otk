@@ -118,27 +118,32 @@ export async function readNativeTranscriptHead(
   signal.throwIfAborted();
   const sid = ids.decode(sessionID);
   return await withNativeTranscriptDb(source, signal, function head(sql) {
+    const hasUpdated = sql.prepare("PRAGMA table_info(session_message)").all()
+      .some((column) => column.name === "time_updated");
+    const columns = hasUpdated ? "id,seq,time_updated" : "id,seq";
     // The cutoff must exist in this session; NULL from the subquery matches no rows.
     const row = messageID !== undefined
       ? cutoff !== undefined
         ? sql.prepare(
-          "SELECT id,seq,time_updated FROM session_message WHERE session_id=? AND id=? AND seq<(SELECT seq FROM session_message WHERE session_id=? AND id=?)",
+          `SELECT ${columns} FROM session_message WHERE session_id=? AND id=? AND seq<(SELECT seq FROM session_message WHERE session_id=? AND id=?)`,
         ).get(sid, messageID, sid, cutoff)
         : sql.prepare(
-          "SELECT id,seq,time_updated FROM session_message WHERE session_id=? AND id=?",
+          `SELECT ${columns} FROM session_message WHERE session_id=? AND id=?`,
         ).get(sid, messageID)
       : cutoff !== undefined
       ? sql.prepare(
-        "SELECT id,seq,time_updated FROM session_message WHERE session_id=? AND seq<(SELECT seq FROM session_message WHERE session_id=? AND id=?) ORDER BY seq DESC LIMIT 1",
+        `SELECT ${columns} FROM session_message WHERE session_id=? AND seq<(SELECT seq FROM session_message WHERE session_id=? AND id=?) ORDER BY seq DESC LIMIT 1`,
       ).get(sid, sid, cutoff)
       : sql.prepare(
-        "SELECT id,seq,time_updated FROM session_message WHERE session_id=? ORDER BY seq DESC LIMIT 1",
+        `SELECT ${columns} FROM session_message WHERE session_id=? ORDER BY seq DESC LIMIT 1`,
       ).get(sid);
     return row
       ? {
         id: String(row.id),
         seq: Number(row.seq),
-        updated: Number(row.time_updated),
+        ...(hasUpdated && row.time_updated != null
+          ? { updated: Number(row.time_updated) }
+          : {}),
       }
       : null;
   }, function unavailable(error) {

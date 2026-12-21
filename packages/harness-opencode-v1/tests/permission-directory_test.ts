@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../../../tests/support/transcript-publication.ts";
+import { hostedRegistration } from "../../../tests/support/hosted-registration.ts";
 import { test } from "../../../tests/support/resources.ts";
 import { assertEquals } from "@std/assert";
 import { Client } from "../client.ts";
@@ -7,9 +7,10 @@ import { permissions } from "../permissions.ts";
 import { cfg, fixture } from "../../../tests/support/config.ts";
 import { join } from "@std/path";
 import { DatabaseSync } from "node:sqlite";
-import { OpencodeV1Adapter as Opencode1Adapter } from "../adapter.ts";
-import { requireCapability } from "@otk/harness";
+import { registration } from "../registration.ts";
+import { requireHostedCapability as requireCapability } from "../../../tests/support/hosted-registration.ts";
 import { waitFor } from "../../../tests/support/opencode.ts";
+import type { SessionID } from "@otk/contract";
 
 test("permission reply without pending instance resolves and always sends a directory", async () => {
   let resolved = 0;
@@ -35,7 +36,6 @@ test("permission reply without pending instance resolves and always sends a dire
     },
     () => undefined,
     () => [],
-    () => 0,
   );
   await port.replyPermission({
     sessionID: "opcv1-missing-index-row",
@@ -43,6 +43,46 @@ test("permission reply without pending instance resolves and always sends a dire
     optionId: "once",
   });
   assertEquals(resolved, 1);
+});
+
+test("contract permission reply retains the caller's native owner for a cold request", async function testContractPermissionOwner() {
+  const id = "opcv1-cold" as SessionID;
+  const signal = new AbortController().signal;
+  const client = new Client(
+    { ...cfg().harness, url: "http://native" },
+    function reply(input) {
+      const url = new URL(String(input));
+      assertEquals([url.pathname, url.searchParams.get("directory")], [
+        "/permission/cold/reply",
+        "/cold",
+      ]);
+      return Promise.resolve(Response.json(true));
+    },
+  );
+  const { contract } = permissions(client, {
+    cached() {
+      return undefined;
+    },
+    validate() {
+      return Promise.resolve([]);
+    },
+    resolve(wanted, owned) {
+      assertEquals([wanted, owned], [id, signal]);
+      return Promise.resolve("/cold");
+    },
+  }, function missing() {
+    return undefined;
+  }, function pending() {
+    return [];
+  });
+  assertEquals(
+    await contract.reply!({
+      ownerSessionID: id,
+      requestID: "cold",
+      optionId: "once",
+    }, { signal }),
+    {},
+  );
 });
 
 test("bootstrap permission reply retains its listing instance even when session metadata names another directory", async () => {
@@ -64,9 +104,8 @@ test("bootstrap permission reply retains its listing instance even when session 
   db.close();
   settings.harness.db = path;
   let connected = false, replies = 0;
-  const adapter = new Opencode1Adapter(
+  const declared = registration(
     settings,
-    testPublication(settings.messages),
     (input, options) => {
       const url = new URL(String(input));
       if (url.pathname === "/global/health") {
@@ -137,6 +176,7 @@ test("bootstrap permission reply retains its listing instance even when session 
       );
     },
   );
+  const adapter = hostedRegistration(declared, settings.messages);
   try {
     await adapter.core.start({
       connection: (s) => {

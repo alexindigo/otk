@@ -1,65 +1,85 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { projectEditor } from "./project-edit.ts";
+import { contractProjectEditor, projectEditor } from "./project-edit.ts";
 import { nativeProjectMetadata } from "./project-presentation.ts";
-import { DeliveryBackfill, DeliveryJoin, reviewActivity } from "@otk/harness";
+import { reviewActivity } from "./activity-review.ts";
 import {
-  type DiagnosticSink,
-  errorMessage,
-  isAssistantTerminal,
-  isCancellation,
-  latestTerminal,
-  normalizeError,
-  OperationFailure,
-  sourceAt,
-  type TerminalEvidence,
-} from "@otk/protocol";
-import type { ContentOp, Part, RevertInfo, Todo } from "@otk/protocol";
-import type { SessionMetadata as IndexEntry } from "@otk/protocol";
+  type DeliveryObservation,
+  DeliveryObservations,
+} from "./delivery-observations.ts";
+import { latestTerminal, type TerminalEvidence } from "./terminal-evidence.ts";
+import type {
+  NativeRevertInfo,
+  NativeSessionMetadata as IndexEntry,
+} from "./session-metadata.ts";
+import type {
+  Adapter,
+  AdapterCapabilities,
+  Call,
+  Files,
+  ImagesCapability,
+  MessageFact,
+  MessageReads,
+  NativeProjectListResult,
+  Operation,
+  PermissionsCapability,
+  ProjectsNativeCapability,
+  QuestionsCapability,
+  RetireResult,
+  SessionFact,
+  SessionFailureFact,
+  SessionID,
+  SessionReads,
+  SessionsCreateCapability,
+  SessionsLiveCapability,
+  SessionsLiveInput,
+  SessionsLiveOutcomesResult,
+  SourceCapability,
+  StartInput,
+  StartResult,
+  StopResult,
+  StreamID,
+  TodoFact,
+  TranscriptAppend,
+  UsageCapability,
+} from "@otk/contract";
 import { harnessDb, type OpencodeV1AdapterConfig } from "./config.ts";
+import { indexBackground } from "./digest.ts";
+import { readNativeScalars } from "./native-scalars.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
-import { parseDiff } from "@otk/content";
+import { nativeDiff } from "./native-diff.ts";
 import {
-  type Capabilities,
-  CapabilityRegistry,
-  type DigestPort,
-  EventRefresh,
-  type Harness,
-  type HarnessCore,
-  HarnessError,
-  type HarnessSink,
-  type ProviderReadOptions,
-  SessionIndex,
-  type TranscriptIngress,
-} from "@otk/harness";
-import { Client, HttpFailure, NativeRequestFailure } from "./client.ts";
-import { type ErrorRequest, SessionErrors } from "./errors.ts";
-import { FailureAttempts } from "./failure-attempts.ts";
+  errorMessage,
+  NativeError as HarnessError,
+  NativeOperationFailure as OperationFailure,
+} from "./native-failures.ts";
 import {
-  sessionAncestors,
+  Client,
+  HttpFailure,
+  type NativeOperation,
+  NativeRequestFailure,
+} from "./client.ts";
+import {
+  type ErrorRequest,
   sessionErrorMessage,
-  type SessionErrorState,
-} from "@otk/protocol";
+  SessionErrors,
+} from "./errors.ts";
+import { FailureAttempts } from "./failure-attempts.ts";
 import { BootstrapDb } from "./db.ts";
 import { terminalFacts, terminalToken } from "./db-hints.ts";
 import { History } from "./history.ts";
-import {
-  applyStartupChunks,
-  imageReads,
-  runServingTurn,
-  StartupTerminalOrder,
-} from "@otk/harness";
+import type { NativeReadPriority } from "./readiness.ts";
+import { readV1ImageAttachment } from "./task-images.ts";
 import { consumeEvents } from "./events.ts";
 import {
   assistantSettled,
   deriveMessage,
+  isAssistantTerminal,
   mapDiffs,
   mapIndex,
   mapMessage,
   mapPart,
   mapSession,
   mapStreamingShell,
-  referencePart,
-  textCheckpoint,
 } from "./map.ts";
 import { MessageClocks } from "./message-clocks.ts";
 import {
@@ -68,12 +88,13 @@ import {
   parseSourceRef,
   RecordProjection,
   recordReference,
+  sourceAt,
   sourceFailure,
 } from "./records.ts";
 import { V1RecordRetention } from "./record-retention.ts";
 import { requestFailureRecord } from "./request-failure.ts";
 import { SelectionIntents } from "./selection-intent.ts";
-import { messageOutput } from "./message-clock.ts";
+import { ReplyOutput } from "./reply-output.ts";
 import { mapPermission } from "./map.ts";
 import type {
   Envelope,
@@ -85,15 +106,14 @@ import type {
   Session,
 } from "./types.ts";
 import { Backoff, Watchdog, type WatchdogTimers } from "./watchdog.ts";
-import { TaskProgress } from "./tasks.ts";
 import { prompt, v1PromptDelivery } from "./prompt.ts";
-import { submissionID } from "./submission-id.ts";
+import { readPrefetchedPage } from "./message-prefetch.ts";
 import { files } from "./files.ts";
 import { mapQuestion, questions } from "./questions.ts";
-import { sessions } from "./sessions.ts";
-import { AgentColors, agents } from "./agents.ts";
+import { type SessionListReader, sessionReads } from "./sessions.ts";
+import { agents } from "./agents.ts";
 import { modelCatalogOrigin, models } from "./models.ts";
-import { usage } from "./usage.ts";
+import { readUsage } from "./usage.ts";
 import { resources } from "./resources.ts";
 import { commands } from "./commands.ts";
 import { type Launch, shell } from "./shell.ts";
@@ -102,19 +122,44 @@ import { restore, revert } from "./revert.ts";
 import { BoundaryIdle } from "./boundary-idle.ts";
 import { historyEntry } from "./history.ts";
 import { sessionActions } from "./session-actions.ts";
+import { sessionCreation } from "./session-creation.ts";
 import { sessionDirectory } from "./directory.ts";
 import { Messages } from "./messages.ts";
-import { Attention } from "./attention.ts";
-import { MessageRecovery } from "./recovery.ts";
+import { readLocalProjects } from "./local-projects.ts";
 import { connectionPublication } from "./publication.ts";
-import { Transcript } from "./transcript.ts";
+import { historyEntryFact } from "./history-mapping.ts";
+import { NativeTextReports } from "./transcript-reports.ts";
+import {
+  messageChange,
+  partChange,
+  transcriptMessageFact,
+  transcriptPartFact,
+} from "./transcript-facts.ts";
+import { partClocks, questionStep } from "./turn-timing.ts";
+import {
+  permissionFact,
+  projectFacts,
+  questionFact,
+  sessionFact,
+} from "./report-facts.ts";
+import { V1SessionCache } from "./session-cache.ts";
+import { hydratedFacts } from "./hydrated-facts.ts";
+import { MESSAGE_PAGE_SIZE, Transcript } from "./transcript.ts";
 import { catalogEventTypes, DirectoryCatalogs } from "./catalogs.ts";
 import { CatalogExecutor } from "./catalog-executor.ts";
+import { contractReads, directoryCatalog } from "./contract-reads.ts";
+import { contractActions, type NativePorts } from "./contract-actions.ts";
 import { type PendingQuestion, PendingQuestions } from "./pending-questions.ts";
+import type { QuestionRequest } from "./pending-facts.ts";
 const BOOTSTRAP_EVENT_LIMIT = 128;
 const BOOTSTRAP_TEXT_BUDGET = 4 * 1024 * 1024;
-
 type ObservedExecution = { key: string; generation: number; startedAt: number };
+type Publication = ReturnType<typeof connectionPublication>;
+type DiagnosticSink = (
+  level: "warn" | "info" | "debug",
+  message: string,
+  cause?: unknown,
+) => void;
 const contentEvents = new Set([
   ...catalogEventTypes,
   "session.created",
@@ -137,8 +182,8 @@ const contentEvents = new Set([
   "todo.updated",
   "session.diff",
 ]);
-export class OpencodeV1Adapter implements Harness {
-  #retention = new V1RecordRetention();
+export class OpencodeV1Adapter implements Adapter {
+  #retention = new V1RecordRetention(() => this.cfg.context?.storage);
   #failureAttempts = new FailureAttempts();
   #failureTurns = new Map<
     string,
@@ -149,38 +194,183 @@ export class OpencodeV1Adapter implements Harness {
       retryRecord?: string;
     }
   >();
-  storage(storage: import("@otk/harness").PluginStorage): void {
-    this.#retention.bind(storage);
-  }
-  catalogSnapshots: NonNullable<Harness["catalogSnapshots"]> = (snapshots) => {
-    this.catalogs.bindSnapshots(snapshots);
+  readonly sessions: SessionReads;
+  readonly creation: SessionsCreateCapability;
+  readonly source: SourceCapability;
+  readonly usage: UsageCapability;
+  readonly images?: ImagesCapability;
+  readonly permissions: PermissionsCapability;
+  readonly questions: QuestionsCapability;
+  readonly #nativeActions: NativePorts;
+  readonly projectEditor: ProjectsNativeCapability;
+  readonly messages: MessageReads = {
+    list: async ({ id, before }, { signal }) => {
+      await this.#errors.retryHistory(id);
+      return await this.#transcript.readPageFacts(id, before, signal);
+    },
+    get: async ({ id, messageID }, { signal }) => ({
+      message: await this.readReportedMessage(id, messageID, signal),
+    }),
+    scalars: (input, { signal }) =>
+      this.#transcript.readPageScalars(input, signal),
   };
-  readonly core: HarnessCore;
-  readonly capabilities: Readonly<Capabilities>;
-  readonly warmSelectedModels?: Harness["warmSelectedModels"];
-  readonly kind = "opencode-v1";
-  version = "unknown";
+  readonly capabilities: AdapterCapabilities;
+  readonly #warmSelectedModels?: (
+    id: string,
+    directory: string,
+  ) => (() => void) | undefined;
   readonly client: Client;
-  #sink!: HarnessSink;
-  #target!: HarnessSink;
-  #index: import("@otk/harness").SessionIndexView = new SessionIndex();
-  #attention = new Attention(
-    (id) => this.#index.getMetadata(id),
-    (entry) => this.#sink.indexUpsert(entry),
-    (id) => this.#sink.indexRemove(id),
-    (id) => this.#index.descendants(id),
-  );
+  #sink!: Publication;
+  readonly #replyOutput = new ReplyOutput();
+  #textReports = new NativeTextReports((session, facts) => {
+    this.#sink?.transcript(session, facts);
+  });
+  readonly #viewers = new Set<string>();
+  #files?: Files;
+  readonly #unknownAppendBase = new Set<string>();
+  readonly #modelLeases = new Map<string, () => void>();
+  readonly #held = new Map<string, object>();
+  #cutLive?: (id: string, owner: object) => Promise<void>;
+  readonly live: SessionsLiveCapability = {
+    retainedInventory: true,
+    hold: ({ ids: wanted }, { signal }) => {
+      if (signal.aborted) return Promise.reject(signal.reason);
+      for (const id of wanted) ids.decode(id);
+      const pending: Promise<void>[] = [];
+      for (const id of wanted) {
+        if (this.#held.has(id)) continue;
+        const owner = {};
+        this.#held.set(id, owner);
+        this.#viewers.add(id);
+        const cut = this.#cutLive?.(id, owner);
+        if (cut) pending.push(cut);
+      }
+      return Promise.all(pending).then(function finishHold() {
+        signal.throwIfAborted();
+        return {};
+      });
+    },
+    release: ({ ids: released }, { signal }) => {
+      signal.throwIfAborted();
+      for (const id of released) ids.decode(id);
+      for (const id of released) {
+        if (!this.#held.delete(id)) continue;
+        this.#releaseView(id);
+      }
+      return Promise.resolve({});
+    },
+    outcomes: (input, call) => this.liveOutcomes(input, call),
+  };
+  async start(
+    { environment, retainedSessions }: StartInput,
+    { signal }: Call,
+  ): Promise<StartResult> {
+    signal.throwIfAborted();
+    if (this.#run || this.#stopping) {
+      throw new HarnessError("started", "Harness is already started");
+    }
+    const opening = this.#start(retainedSessions, environment.facets.files);
+    const stop = this.#stop.bind(this);
+    let closing: Promise<void> | undefined;
+    function abortOpening() {
+      closing ??= stop();
+      // The start call joins cleanup below even if opening rejects first.
+      void closing.catch(function joinAtStart() {});
+    }
+    signal.addEventListener("abort", abortOpening, { once: true });
+    if (signal.aborted) abortOpening();
+    try {
+      await opening;
+      signal.throwIfAborted();
+      return {};
+    } catch (error) {
+      await (closing ?? stop());
+      throw error;
+    } finally {
+      signal.removeEventListener("abort", abortOpening);
+    }
+  }
+
+  async stop(): Promise<StopResult> {
+    await this.#stop();
+    return {};
+  }
+
+  async retire(): Promise<RetireResult> {
+    await this.#stop();
+    return {};
+  }
+
+  #contractCapabilities(
+    reads: ReturnType<typeof contractReads>,
+  ): AdapterCapabilities {
+    return {
+      "index.background": indexBackground({
+        harness: this.cfg.harness,
+        index: this.cfg.index,
+        attachments: this.cfg.attachments,
+      }),
+      ...reads,
+      "catalogs.directory": directoryCatalog(this.catalogs, () => {
+        if (!this.#stopped) {
+          this.cfg.report.status({ changed: ["catalogs.directory"] });
+        }
+      }),
+      ...contractActions(this.#nativeActions),
+      "sessions.live": this.live,
+      "sessions.create": this.creation,
+      "messages.snapshot": {
+        snapshot: ({ id, before, scope }, { signal }) =>
+          this.#transcript.readSnapshotFacts(id, before, scope, signal),
+        metadata: ({ id }, { signal }) =>
+          this.#transcript.readSnapshotMetadata(id, signal),
+      },
+      "projects.native": {
+        ...this.projectEditor,
+        list: (_input, { signal }) => this.readProjects(signal),
+      },
+      source: this.source,
+      usage: this.usage,
+      images: this.images,
+      permissions: this.permissions,
+      questions: this.questions,
+      ...(this.#warmSelectedModels && {
+        "models.warm": {
+          warm: ({ id, workspace }, { signal }) => {
+            signal.throwIfAborted();
+            if (workspace.kind !== "directory" || !workspace.path) {
+              throw new HarnessError(
+                "params",
+                "A native directory is required",
+              );
+            }
+            const leaseID = crypto.randomUUID();
+            const release = this.#warmSelectedModels?.(id, workspace.path);
+            if (release) this.#modelLeases.set(leaseID, release);
+            return Promise.resolve({ leaseID });
+          },
+          release: ({ leaseID }) => {
+            const release = this.#modelLeases.get(leaseID);
+            this.#modelLeases.delete(leaseID);
+            release?.();
+            return Promise.resolve({});
+          },
+        },
+      }),
+    };
+  }
+  readonly #cache = new V1SessionCache();
+  #stream?: StreamID;
   #permissions = new Map<string, PendingPermission>();
   #questions: PendingQuestions;
   readonly catalogs: DirectoryCatalogs;
-  #catalogExecutor?: CatalogExecutor;
-  #catalogReads: import("@otk/harness").ProviderReadPort;
+  readonly #catalogExecutor: CatalogExecutor;
   #clocks: MessageClocks;
   #selectionIntents = new SelectionIntents();
   #revertReads = new Map<string, AbortController>();
   #revertRecords = new Map<string, {
     boundaryID: string;
-    record: Promise<RevertInfo>;
+    record: Promise<NativeRevertInfo>;
   }>();
   get #stopped(): boolean {
     return !this.#run || this.#run.controller.signal.aborted;
@@ -193,31 +383,26 @@ export class OpencodeV1Adapter implements Harness {
     (id, state) => this.#publishErrors(id, state),
     (id) =>
       !this.#stopped &&
-      (!!this.#index.getMetadata(id) || this.publication.subscribed(id)),
+      (!!this.#cache.row(id) || this.#viewers.has(id)),
     (id) =>
-      this.#stopped
-        ? undefined
-        : this.#index.getMetadata(id)?.attention.errorState,
+      this.#stopped ? undefined : this.#cache.row(id)?.attention.errorState,
   );
   #controller?: AbortController;
+  #inventoryReferences: readonly SessionID[] = [];
   #run?: { controller: AbortController; task: Promise<void> };
   #stopping?: Promise<void>;
   #watchdogTimers?: WatchdogTimers;
   #db: BootstrapDb;
   #history: History;
-  #tasks: TaskProgress;
-  #helperObservation?: () => void;
   #messages: Messages;
-  #colors: AgentColors;
   #transcript: Transcript;
-  #recovery: MessageRecovery;
   #records: RecordProjection;
   #reverts = new Map<string, string>();
   #connection = 0;
-  #digestRevision = 0;
-  #recoveryRevision = 0;
+  #readerConnection = 0;
   #retired = new Set<string>();
   #hydrated = new Set<string>();
+  #routingSample?: Pick<Session, "id" | "directory">;
   #ignoredEvents = new Map<string, number>();
   get ignoredEvents(): ReadonlyMap<string, number> {
     return new Map(this.#ignoredEvents);
@@ -229,28 +414,17 @@ export class OpencodeV1Adapter implements Harness {
   }
   constructor(
     readonly cfg: OpencodeV1AdapterConfig,
-    readonly publication: TranscriptIngress,
     fetcher = fetch,
-    readonly digest?: DigestPort,
     readonly diagnostic: DiagnosticSink = () => {},
     watchdogTimers?: WatchdogTimers,
   ) {
     this.#watchdogTimers = watchdogTimers;
     this.#records = new RecordProjection(cfg.messages);
-    publication.bind((id, event, clock) => {
-      if (!this.#stopped && !this.#controller?.signal.aborted) {
-        this.#target?.content(id, event, clock);
-      }
-    });
     this.client = new Client(
       cfg.harness,
       fetcher,
       undefined,
-      digest?.admission
-        ? (signal, lane) => digest.admission!(signal, lane)
-        : !digest
-        ? (signal, lane) => this.#catalogExecutor!.admission(signal, lane)
-        : undefined,
+      (signal, lane) => this.#catalogExecutor.admission(signal, lane),
     );
     this.#questions = new PendingQuestions(
       cfg.catalogs.pending,
@@ -260,9 +434,16 @@ export class OpencodeV1Adapter implements Harness {
         }
         if (after) this.#questionFresh.set(after.request.id, this.#connection);
         const old = before?.request.sessionID, next = after?.request.sessionID;
-        if (old !== next) {
-          if (old) this.#attention.change(old, "questions", -1);
-          if (next) this.#attention.change(next, "questions", 1);
+        if (old && old !== next) {
+          this.#sink?.requests(old, {
+            view: "question",
+            remove: [before!.request.id],
+          });
+        }
+        if (after) {
+          this.#sink?.requests(after.request.sessionID, {
+            upsert: [questionFact(after.request, true)],
+          });
         }
         for (
           const directory of new Set([before?.directory, after?.directory])
@@ -283,7 +464,7 @@ export class OpencodeV1Adapter implements Harness {
           request.sessionID,
           `question.observe:${request.id}`,
           () =>
-            this.#retention.observe(
+            this.#retention.retainObservation(
               request.sessionID,
               `question:${request.id}`,
               { ...request },
@@ -293,30 +474,27 @@ export class OpencodeV1Adapter implements Harness {
           this.diagnostic("warn", "pending question history", error)
         ),
     );
-    const catalogReads = digest ??
-      (this.#catalogExecutor = new CatalogExecutor(
-        cfg,
-        cfg.digest,
-        cfg.catalogs.concurrency,
-        cfg.catalogs.statconcurrency,
-        fetcher,
-        (id) => this.#directory(id),
-      ));
-    this.#catalogReads = catalogReads;
+    const executor = this.#catalogExecutor = new CatalogExecutor(
+      cfg,
+      cfg.digest,
+      cfg.catalogs.concurrency,
+      cfg.catalogs.statconcurrency,
+      fetcher,
+      (id) => this.#directory(id),
+      (id, message, directory) => this.#db.messageClock(id, message, directory),
+      () => this.#files,
+    );
     this.#clocks = new MessageClocks(
-      catalogReads,
+      executor.clock.bind(executor),
       cfg.messages.recoverypending,
       (id) => {
-        if (!this.#stopped && this.publication.subscribed(id)) {
-          this.#sink.content(
-            id,
-            { op: "stream.reconcile" },
-          );
+        if (!this.#stopped && this.#viewers.has(id)) {
+          this.#sink.transcript(id, { metadataIncomplete: true });
         }
       },
       (error) => this.diagnostic("warn", "message clock", error),
     );
-    this.catalogs = new DirectoryCatalogs(catalogReads, {
+    this.catalogs = new DirectoryCatalogs(executor, {
       pending: cfg.catalogs.pending,
       requestms: cfg.harness.requestms,
       questions: this.#questions,
@@ -324,197 +502,86 @@ export class OpencodeV1Adapter implements Harness {
       diagnostic: (error) =>
         this.diagnostic("warn", "directory catalog", error),
     });
+    const context = cfg.context;
+    if (context) {
+      this.catalogs.bindSnapshots({
+        read(directory, kind) {
+          return context.catalogSnapshots?.read({ directory, kind });
+        },
+        save(directory, kind, value) {
+          context.catalogSnapshots?.save({ directory, kind, value });
+        },
+      });
+    }
     if (modelCatalogOrigin(cfg.harness)) {
-      this.warmSelectedModels = (id, directory) => {
+      this.#warmSelectedModels = function warmSelectedModels(
+        this: OpencodeV1Adapter,
+        id: string,
+        directory: string,
+      ) {
         // The shared index can store other providers' qualified IDs.
         if (!ids.owns(id) || this.#stopped) return;
         return this.catalogs.warmModels(directory);
-      };
+      }.bind(this);
     }
-    this.#db = new BootstrapDb(harnessDb(cfg), this.diagnostic);
-    this.#history = new History(catalogReads, cfg.attachments, this.diagnostic);
+    this.#db = new BootstrapDb(harnessDb(cfg), this.diagnostic, {
+      deferOpen: true,
+    });
+    this.#history = new History(executor, cfg.attachments, this.diagnostic);
     this.#messages = new Messages(this.client, (id) => this.#directory(id));
-    this.#colors = new AgentColors(
-      this.client,
-      (colors, sessions) => {
-        const controller = this.#controller;
-        if (!controller || !this.#current(controller)) return;
-        for (const [id, owner] of sessions) {
-          if (owner === controller && this.publication.subscribed(id)) {
-            this.#sink.content(id, {
-              op: "agent.colors",
-              colors: Object.fromEntries(colors),
-            });
-          }
-        }
-      },
-      () => this.#controller,
-      this.catalogs,
-      this.diagnostic,
-    );
-    this.#recovery = new MessageRecovery({
-      concurrency: cfg.messages.recoveryconcurrency,
-      pending: cfg.messages.recoverypending,
-      wanted: (id) => this.publication.subscribed(id),
-      read: (session, message, signal) =>
-        this.#messages.get(session, message, signal),
-      emit: (session, snapshot, parts, _generation, terminal) => {
-        if (this.#stopped || !this.publication.subscribed(session)) return;
-        const cutoff = this.#reverts.get(session);
-        if (cutoff && snapshot.info.id >= cutoff) return;
-        if (ids.encode(snapshot.info.sessionID) !== session) {
-          throw new Error("Recovery session identity mismatch");
-        }
-        this.#records.seed(snapshot);
-        if (snapshot.info.role === "user" || snapshot.info.summary === true) {
-          this.#sink.content(session, {
-            op: "message.upsert",
-            message: mapMessage(snapshot.info, snapshot.parts),
-          });
-          return;
-        }
-        // A point read may discover the header for the first time. Publish it
-        // before its parts; HTTP observations never advance native output clocks.
-        const message = mapMessage(
-          snapshot.info,
-          [],
-          messageOutput(snapshot.parts).lastOutput ?? undefined,
-          mapPart,
-          snapshot.parts,
-        );
-        this.#sink.content(session, {
-          op: "message.upsert",
-          message: { ...message, parts: [] },
-        });
-        for (const part of message.parts) {
-          this.#sink.content(session, {
-            op: "part.upsert",
-            messageID: message.id,
-            part,
-          });
-        }
-        for (const raw of snapshot.parts) {
-          if (!parts.has(raw.id)) continue;
-          const part = (raw.type === "text" || raw.type === "reasoning") &&
-              !raw.synthetic && raw.time?.start !== undefined
-            ? terminal || isAssistantTerminal(message) ||
-                raw.time.end !== undefined
-              ? this.publication.observePart(
-                session,
-                raw.messageID,
-                mapStreamingShell(raw),
-                () => textCheckpoint(raw),
-                true,
-              )
-              : this.publication.observePart(
-                session,
-                raw.messageID,
-                mapStreamingShell(raw),
-                () => textCheckpoint(raw),
-              )
-            : mapPart(raw);
-          this.#sink.content(session, {
-            op: "part.upsert",
-            messageID: snapshot.info.id,
-            part,
-          });
-          if (!terminal && raw.time?.end !== undefined) {
-            this.#recovery.part(snapshot.info.id, raw.id, session);
-          }
-        }
-        if (!terminal && isAssistantTerminal(message)) {
-          this.#recovery.message(snapshot.info.id, session);
-        }
-      },
-      state: (session, messageID, partID, generation, state) => {
-        if (!this.#stopped && this.publication.subscribed(session)) {
-          this.#sink.content(session, {
-            op: "stream.recovery",
-            messageID,
-            partID,
-            generation,
-            state,
-          });
-        }
-      },
-      reconcile: (session) => {
-        if (!this.#stopped && this.publication.subscribed(session)) {
-          this.#sink.content(session, { op: "stream.reconcile" });
-        }
-      },
-      failed: (error) => this.diagnostic("warn", "message recovery", error),
-    });
-    this.#tasks = new TaskProgress({
-      peek: (id) => this.#index.helper(id),
-      ...(digest
-        ? {
-          request: (id: string) =>
-            digest.observe(this.#connection, [{
-              sessionID: id,
-              revision: ++this.#digestRevision,
-              reason: "helper-hint",
-            }]),
-        }
-        : {}),
-      subscribed: (id) => this.publication.subscribed(id),
-      emit: (parent, event) => {
-        const cutoff = this.#reverts.get(parent);
-        if (
-          !this.#stopped &&
-          (!cutoff || !("messageID" in event) || !event.messageID ||
-            event.messageID < cutoff)
-        ) this.#sink.content(parent, event);
-      },
-    });
     const directory = sessionDirectory(
       (id) => this.#directory(id),
-      (id, signal, priority) =>
+      (id, signal) =>
         this.client.json<Session>(
           `/session/${encodeURIComponent(ids.decode(id))}`,
-          {
-            lane: priority === "background" ? "background" : "interactive",
-            signal,
-          },
+          { lane: "interactive", signal },
         ),
-      digest
-        ? (wanted, signal, priority = "user", purpose) =>
-          this.#readIdentities(digest, wanted, priority, signal, purpose)
-        : undefined,
     );
-    const version = () => this.version;
+    const hostedScalars = this.#usesBackgroundIndex;
     this.#transcript = new Transcript({
-      publication,
-      invalidated: (value) => this.#sink.invalidate(value),
       retire: (id) => {
-        this.#tasks.release(id);
-        this.#recovery.release(id);
         this.#clocks.release(id);
         this.#records.release(id === undefined ? undefined : ids.decode(id));
         if (id === undefined) this.#selectionIntents.clear();
         else this.#selectionIntents.release(ids.decode(id));
         this.#releaseRevert(id);
       },
-      recovering: (id) => this.#recovery.snapshot(id),
-      scopedRecovery: (id) => this.#recovery.scoped(id),
-      reconciled: (id, messageID, partID) => {
-        if (partID === undefined) this.#recovery.message(messageID, id);
-        else this.#recovery.part(messageID, partID, id);
-      },
       reader: this.#messages,
+      openText: (session, message, part) =>
+        this.#textReports.openSource(session, message, part),
       policy: cfg.messages,
-      requested: () => this.#catalogExecutor?.requested(),
+      requested: () => executor.requested(),
       prefetch: (input, signal) =>
-        this.#catalogReads.read("opcv1.message.prefetch", input, {
-          owner: `message-prefetch:${crypto.randomUUID()}`,
-          priority: "background",
-          optional: true,
+        executor.prefetch(
           signal,
-        }),
-      raw: (id, signal, foreground) =>
+          (owned) =>
+            readPrefetchedPage(
+              this.#messages,
+              input,
+              owned,
+              hostedScalars
+                ? (id, turns, signal, cutoff, boundary) =>
+                  this.client.readiness.run(
+                    signal,
+                    () =>
+                      Promise.resolve(
+                        this.#db.transcriptMetadata(
+                          id,
+                          turns,
+                          cutoff,
+                          boundary,
+                        ),
+                      ),
+                    "background",
+                  )
+                : undefined,
+            ),
+        ),
+      raw: (id, signal) =>
         this.client.json<Session>(
           `/session/${encodeURIComponent(ids.decode(id))}`,
           {
-            lane: foreground ? "control" : "interactive",
+            lane: "interactive",
             query: { directory: this.#directory(id) },
             signal,
           },
@@ -527,347 +594,249 @@ export class OpencodeV1Adapter implements Harness {
         };
       },
       errorState: (id) => this.#errors.snapshot(id),
-      metadata: digest
-        ? (id, turns, signal, cutoff, foreground) =>
-          digest.transcriptMetadata(
+      ...(hostedScalars && {
+        metadata: async (id, turns, signal, cutoff, boundary) => {
+          const stored = await this.client.readiness.run(
+            signal,
+            () =>
+              Promise.resolve(
+                this.#db.transcriptMetadata(id, turns, cutoff, boundary),
+              ),
+            "interactive",
+          );
+          return stored ?? await readNativeScalars(
+            this.#messages,
             id,
             turns,
             signal,
+            cfg.digest.batch,
             cutoff,
-            undefined,
-            foreground,
-          )
-        : undefined,
-      requestCoverage: digest?.requestTranscriptCoverage?.bind(digest),
-      decorate: (message, raw, directory, snapshot) => {
-        if (!snapshot && this.publication.subscribed(message.sessionID)) {
+          );
+        },
+      }),
+      cutoffCreated: (raw, boundary, signal) =>
+        this.client.readiness.run(
+          signal,
+          () => Promise.resolve(this.#db.revertBoundaryCreated(raw, boundary)),
+          "interactive",
+        ),
+      decorate: (message, raw, _directory, snapshot) => {
+        if (!snapshot && this.#viewers.has(message.sessionID)) {
           this.#records.seed(raw);
-        }
-        const colors = this.#colors.peek(
-          directory,
-          !snapshot && this.publication.subscribed(message.sessionID)
-            ? message.sessionID
-            : undefined,
-        );
-        if (message.role !== "context" && message.agent !== undefined) {
-          message.agentColor = colors?.get(message.agent);
-        }
-        if (snapshot) return message;
-        for (const [i, part] of raw.parts.entries()) {
-          if (part.type === "tool" && part.tool === "task") {
-            message.parts[i] = referencePart({
-              kind: "tool",
-              id: part.id,
-              call: this.#tasks.shape(part),
-            }, part.messageID);
-          }
         }
         return message;
       },
-      summaries: (id, turns) => {
-        const known = this.#index.get(id)?.digest.turns;
-        return Object.fromEntries(
-          turns.filter((turn) => known?.[turn]).map((
-            turn,
-          ) => [turn, known![turn]]),
-        );
-      },
-      retained: (id, before, limit) =>
-        this.#retention.page(id, before, limit).map(recordReference),
+      retained: async (id, before, limit) =>
+        (await this.#retention.readPage(id, before, limit)).map(
+          recordReference,
+        ),
     });
-    this.core = sessions(
+    const listSessions: SessionListReader = async (input, signal) => {
+      const value = await executor.read("sessions.list", input, {
+        owner: `session-list:${crypto.randomUUID()}`,
+        priority: "user",
+        signal,
+      });
+      for (const entry of value.items) {
+        const current = this.#cache.row(entry.id);
+        this.#sink.session(
+          current
+            ? {
+              ...entry,
+              status: current.status,
+              retry: current.retry,
+              attention: current.attention,
+            }
+            : entry,
+        );
+      }
+      return value;
+    };
+    this.sessions = sessionReads(
       this.client,
       directory,
-      {
-        kind: this.kind,
-        get version() {
-          return version();
-        },
-        start: (sink) => this.#start(sink),
-        stop: () => this.#stop(),
-        subscriptions: (id, count, resumed) =>
-          this.#subscriptions(id, count, resumed),
-        resumeTranscript: (id, from) => this.publication.replay.since(id, from),
-      },
       this.#transcript,
-      async (input, signal) => {
-        const handoff = this.#nativeResult(signal);
-        const value = await this.#catalogReads.read("sessions.list", input, {
-          owner: `session-list:${crypto.randomUUID()}`,
-          priority: "user",
-          signal,
-        });
-        for (const entry of value.items) {
-          await handoff.publish(entry, () => {
-            const current = handoff.index.getMetadata(entry.id);
-            handoff.sink?.indexUpsert(
-              current
-                ? {
-                  ...entry,
-                  status: current.status,
-                  retry: current.retry,
-                  attention: current.attention,
-                }
-                : entry,
-            );
-          });
-        }
-        handoff.requireCurrent();
-        return value;
-      },
-      (id, signal) => this.#destinationSession(id, signal),
+      listSessions,
     );
-    const listMessages = this.core.listMessages.bind(this.core);
-    this.core.listMessages = async (id, input, signal) => {
-      if (input.retryRecovery) this.#recovery.retry(id);
-      await this.#errors.retryHistory(id);
-      return await listMessages(id, input, signal);
-    };
-    this.core.hydrate = async (
-      wanted,
-      signal = new AbortController().signal,
-    ) => {
-      const handoff = this.#nativeResult(signal);
-      const remaining = new Set(wanted);
-      const done = new Set<string>();
-      while (remaining.size) {
-        signal.throwIfAborted();
-        const keys = [...remaining].filter((id) => !done.has(id));
-        remaining.clear();
-        if (!keys.length) break;
-        const missing = keys.filter((id) => !this.#hydrated.has(id));
-        if (missing.length && digest?.hydrate) {
-          await digest.hydrate(missing, signal);
-        } else if (missing.length) {
-          for (const id of missing) {
-            const raw = await this.client.json<Session>(
-              `/session/${encodeURIComponent(ids.decode(id))}`,
-              { lane: "interactive", signal },
-            );
-            const metadata = mapIndex(raw),
-              current = handoff.index.getMetadata(id);
-            await handoff.publish(metadata, () => {
-              handoff.sink?.indexUpsert(
-                current
-                  ? {
-                    ...metadata,
-                    status: current.status,
-                    attention: current.attention,
-                  }
-                  : metadata,
-              );
-            });
-          }
-        }
-        handoff.requireCurrent();
-        for (const id of keys) {
-          done.add(id);
-          if (this.#index.getMetadata(id)) this.#hydrated.add(id);
-          const parent = this.#index.getMetadata(id)?.parentID;
-          if (parent && !done.has(parent)) remaining.add(parent);
-        }
-      }
-    };
-    const registry = new CapabilityRegistry();
+    this.creation = sessionCreation(this.client);
     const launch: Launch = (...args) => this.#launch(...args);
-    registry.register(
-      "prompt",
-      (() => {
-        const capability = prompt(
-          this.client,
-          directory,
-          (id) => {
-            this.#abortCommands(id);
-            this.#errors.cancel(id);
-          },
-          cfg.attachments,
-          (sessionID, messageID, origin) => {
-            const pending = this.#pendingPrompts.get(sessionID) ??
-              new Set<string>();
-            pending.add(messageID);
-            this.#pendingPrompts.set(sessionID, pending);
-            this.#completionChanged(sessionID);
-            return this.#retention.observe(
-              sessionID,
-              `submission:${messageID}`,
-              {
-                ...(origin ? { origin } : {}),
-              },
-              Date.now(),
-            );
-          },
-          this.#messages,
-          (id, messageID) =>
-            !!this.#retention.get(id, `submission:${messageID}`),
-        );
-        return {
-          ...capability,
-          delivery: v1PromptDelivery,
-          abort: async (id, operation) => {
-            const pending = [...this.#pendingPrompts.get(id) ?? []];
-            await capability.abort(id, operation);
-            for (const message of pending) {
-              this.#consumePrompt(id, message, false);
-            }
-            this.#completionChanged(id);
+    const nativePrompt: NativePorts["prompt"] = (() => {
+      const capability = prompt(
+        this.client,
+        directory,
+        (id) => {
+          this.#abortCommands(id);
+          this.#errors.cancel(id);
+        },
+        cfg.attachments,
+        async (sessionID, messageID, origin) => {
+          const pending = this.#pendingPrompts.get(sessionID) ??
+            new Set<string>();
+          pending.add(messageID);
+          this.#pendingPrompts.set(sessionID, pending);
+          this.#completionChanged(sessionID);
+          await this.#retention.retainObservation(
+            sessionID,
+            `submission:${messageID}`,
+            {
+              ...(origin ? { origin } : {}),
+            },
+            Date.now(),
+          );
+        },
+        this.#messages,
+        async (id, messageID) =>
+          !!(await this.#retention.read(id, `submission:${messageID}`)),
+      );
+      return {
+        ...capability,
+        delivery: v1PromptDelivery,
+        abort: async (id, operation) => {
+          const pending = [...this.#pendingPrompts.get(id) ?? []];
+          await capability.abort(id, operation);
+          for (const message of pending) {
+            this.#consumePrompt(id, message, false);
+          }
+          this.#completionChanged(id);
+          this.#confirmCompletion(id);
+        },
+        withdraw: async (id, messageID, operation) => {
+          const receipt = await capability.withdraw!(
+            id,
+            messageID,
+            operation,
+          );
+          if (receipt.state === "withdrawn" || receipt.state === "absent") {
+            this.#consumePrompt(id, messageID, false);
             this.#confirmCompletion(id);
-          },
-          withdraw: async (id, messageID, operation) => {
-            const receipt = await capability.withdraw!(
-              id,
-              messageID,
-              operation,
-            );
-            if (receipt.state === "withdrawn" || receipt.state === "absent") {
-              this.#consumePrompt(id, messageID, false);
-              this.#confirmCompletion(id);
+          }
+          return receipt;
+        },
+        prompt: async (
+          input: Parameters<typeof capability.prompt>[0],
+          operation?: Parameters<typeof capability.prompt>[1],
+        ) => {
+          const { messageID } = input;
+          this.#admitFailureTurn(input.sessionID);
+          const token = this.#errors.begin(
+            input.sessionID,
+            undefined,
+            operation?.key?.key,
+          );
+          try {
+            const receipt = await capability.prompt(input, operation);
+            // Nothing was posted: release the turn as for a refusal, but
+            // record no failure; core decides what the blocker means.
+            if (receipt?.state === "blocked") {
+              this.#consumePrompt(input.sessionID, messageID, false);
+              this.#completionChanged(input.sessionID);
+              this.#confirmCompletion(input.sessionID);
             }
             return receipt;
-          },
-          prompt: async (
-            input: Parameters<typeof capability.prompt>[0],
-            operation?: Parameters<typeof capability.prompt>[1],
-          ) => {
-            const messageID = input.messageID ?? submissionID();
-            this.#admitFailureTurn(input.sessionID);
-            const token = this.#errors.begin(
-              input.sessionID,
-              undefined,
-              operation?.key.key,
-            );
-            try {
-              const receipt = await capability.prompt(
-                { ...input, messageID },
-                operation,
-              );
-              // Nothing was posted: release the turn as for a refusal, but
-              // record no failure; core decides what the blocker means.
-              if (receipt?.state === "blocked") {
-                this.#consumePrompt(input.sessionID, messageID, false);
-                this.#completionChanged(input.sessionID);
-                this.#confirmCompletion(input.sessionID);
-              }
-              return receipt;
-            } catch (error) {
-              if (
-                error instanceof OperationFailure &&
-                error.outcome === "rejected"
-              ) {
-                this.#consumePrompt(input.sessionID, messageID, false);
-                this.#completionChanged(input.sessionID);
-                this.#confirmCompletion(input.sessionID);
-              }
-              if (!operation?.signal.aborted) {
-                await this.#requestFailure(
-                  input.sessionID,
-                  "prompt",
-                  error,
-                  undefined,
-                  operation?.key.origin,
-                  token,
-                );
-              }
-              throw error;
-            } finally {
-              this.#errors.settled(token);
+          } catch (error) {
+            if (
+              error instanceof OperationFailure &&
+              error.outcome === "rejected"
+            ) {
+              this.#consumePrompt(input.sessionID, messageID, false);
+              this.#completionChanged(input.sessionID);
+              this.#confirmCompletion(input.sessionID);
             }
-          },
-        };
-      })(),
-    );
+            if (!operation?.signal.aborted) {
+              await this.#requestFailure(
+                input.sessionID,
+                "prompt",
+                error,
+                undefined,
+                operation?.key?.origin,
+                token,
+              );
+            }
+            throw error;
+          } finally {
+            this.#errors.settled(token);
+          }
+        },
+      };
+    })();
     // V1 shell tools run inside a turn, outside the native PTY registry.
     // V1 can run a shell command, but cannot advertise shell.terminate.
-    registry.register("shell", shell(this.client, directory, launch));
-    registry.register(
-      "commands",
-      commands(
+    const nativeShell = shell(this.client, directory, launch);
+    const nativeCommands: NativePorts["commands"] = (() => {
+      const capability = commands(
         this.client,
         directory,
         launch,
         this.catalogs,
         cfg.attachments,
-        (sessionID, error, operation) =>
-          this.#requestFailure(
-            sessionID,
-            "command",
-            error,
-            undefined,
-            operation?.key.origin,
-            undefined,
-            operation?.key.key,
-          ),
-      ),
-    );
-    registry.register("history", this.#history);
-    if (digest) registry.register("images", imageReads(digest));
-    registry.register("catalogs", {
-      watch: (directory, listener, signal, files) => {
-        if (files) {
-          return Promise.resolve(this.catalogs.retainFiles(directory, signal));
-        }
-        signal.throwIfAborted();
-        const lease = this.catalogs.acquire(directory, true);
-        const stop = lease.subscribe(() => listener(lease.snapshot()));
-        const release = () => {
-          stop();
-          lease.release();
-        };
-        signal.addEventListener("abort", release, { once: true });
-        const value = lease.snapshot();
-        queueMicrotask(() => {
-          if (!signal.aborted) listener(lease.snapshot());
-        });
-        return Promise.resolve(value);
-      },
-      demand: (directory, demand, signal) =>
-        this.catalogs.demand(directory, demand, signal),
-      refresh: async (directory, signal, kinds) => {
-        signal?.throwIfAborted();
-        const lease = this.catalogs.acquire(directory, false, "read");
-        try {
-          await lease.refresh(signal, kinds);
-          signal?.throwIfAborted();
-        } finally {
-          lease.release();
-        }
-      },
-    });
-    registry.register("files", files(this.client, directory, this.catalogs));
-    registry.register("agents", agents(this.client, directory, this.catalogs));
-    registry.register("models", models(this.client, directory, this.catalogs));
-    registry.register(
-      "usage",
-      digest
-        ? {
-          getUsage: async (id, turnID, signal) => {
-            const clock = this.publication.replay.clock(id);
-            const version = this.publication.replay.version(id);
-            const detail = await digest.detail(
-              id,
-              turnID,
-              signal ?? new AbortController().signal,
-            );
-            return { ...detail, clock, version };
-          },
-        }
-        : {
-          getUsage: async (id, turnID, signal) => {
-            const clock = this.publication.replay.clock(id);
-            const version = this.publication.replay.version(id);
-            return {
-              ...await usage(this.#db, this.#messages, directory).getUsage(
-                id,
-                turnID,
-                signal,
-              ),
-              clock,
-              version,
-            };
-          },
+      );
+      return {
+        ...capability,
+        command: async (
+          input: Parameters<typeof capability.command>[0],
+          operation?: Parameters<typeof capability.command>[1],
+        ) => {
+          try {
+            return await capability.command(input, operation);
+          } catch (error) {
+            if (!operation?.signal.aborted) {
+              await this.#requestFailure(
+                input.sessionID,
+                "command",
+                error,
+                undefined,
+                operation?.key?.origin,
+                undefined,
+                operation?.key?.key,
+              );
+            }
+            throw error;
+          }
         },
-    );
-    registry.register("source", {
-      getSource: async (id, ref, signal) => {
+      };
+    })();
+    if (this.#usesBackgroundIndex) {
+      const messages = this.#messages;
+      const attachmentBudget = cfg.attachments.maxbytes;
+      this.images = {
+        list(_input, { signal }) {
+          signal.throwIfAborted();
+          // Only the worker can establish the gallery's contents and coverage.
+          return Promise.resolve({
+            items: [],
+            count: 0,
+            complete: false,
+            unsupported: true,
+          });
+        },
+        async attachment({ id, ref, maxBytes }, { signal }) {
+          const [item] = await readV1ImageAttachment(
+            messages,
+            {
+              sessionID: id,
+              messageID: ref.message,
+              partID: ref.part,
+              maxBytes,
+            },
+            attachmentBudget,
+            signal,
+          );
+          if (!item) return {};
+          const { name, mime, dataBase64 } = item.part;
+          return { attachment: { name, mime, dataBase64 } };
+        },
+      };
+    }
+    const db = this.#db, messages = this.#messages;
+    this.usage = {
+      async get({ id, turnID }, { signal }) {
+        signal.throwIfAborted();
+        ids.decode(id);
+        return await readUsage(db, messages, directory, id, turnID, signal);
+      },
+    };
+    const source = {
+      getSource: async (id: string, ref: string, signal: AbortSignal) => {
         let value: ReturnType<typeof parseSourceRef>;
         try {
           value = parseSourceRef(ref);
@@ -876,7 +845,7 @@ export class OpencodeV1Adapter implements Harness {
         }
         let derived;
         if (value.origin === "record") {
-          derived = this.#retention.get(id, value.id)?.message;
+          derived = (await this.#retention.read(id, value.id))?.message;
           if (!derived) throw sourceFailure("record");
         } else {
           try {
@@ -888,11 +857,10 @@ export class OpencodeV1Adapter implements Harness {
                     part.type !== "text" && part.type !== "reasoning" ||
                     part.time?.end !== undefined
                   ) return part;
-                  const text = this.publication.source(
-                    part.id,
+                  const text = this.#textReports.source(
                     id,
                     raw.info.id,
-                    part.text ?? "",
+                    part.id,
                   );
                   return text === undefined ? part : { ...part, text };
                 })
@@ -916,17 +884,12 @@ export class OpencodeV1Adapter implements Harness {
         if (!view) throw sourceFailure("item");
         return view;
       },
-    });
-    if (digest) {
-      registry.register("digests", {
-        scope: (owner, value) => digest.scope(owner, value),
-        release: (owner) => digest.release(owner),
-      });
-    }
-    registry.register(
-      "resources",
-      resources(this.client, directory, this.catalogs),
-    );
+    };
+    this.source = {
+      read: async function readSource({ id, ref }, { signal }) {
+        return { source: await source.getSource(id, ref, signal) };
+      },
+    };
     const nativeActions = sessionActions(
       this.client,
       directory,
@@ -942,269 +905,275 @@ export class OpencodeV1Adapter implements Harness {
         )).revert?.messageID,
       launch,
     );
-    registry.register(
-      "sessionActions",
-      {
-        ...nativeActions,
-        remove: async (id, operation) => {
-          ids.decode(id);
-          if (!digest) return await nativeActions.remove(id, operation);
-          const handoff = this.#nativeResult(
-            operation?.signal,
-            operation?.wait,
+    const nativeSessionActions: NativePorts["sessionActions"] = {
+      ...nativeActions,
+      remove: async (id, operation?: NativeOperation) => {
+        ids.decode(id);
+        const connection = this.#connection;
+        let metadata = this.#metadata(id);
+        if (!metadata && this.#usesBackgroundIndex) {
+          metadata = mapIndex(
+            await this.client.json<Session>(
+              `/session/${encodeURIComponent(ids.decode(id))}`,
+              { lane: "interactive", signal: operation?.signal },
+            ),
           );
-          let metadata = this.#metadata(id);
-          if (!metadata) {
-            metadata = mapIndex(
-              await handoff.wait(this.client.json<Session>(
-                `/session/${encodeURIComponent(ids.decode(id))}`,
-                { lane: "interactive", signal: operation?.signal },
-              )),
+          if (metadata.id !== id) {
+            throw new HarnessError(
+              "session",
+              "Session metadata does not match the requested session.",
             );
-            if (metadata.id !== id) {
-              throw new HarnessError(
-                "session",
-                "Session metadata does not match the requested session.",
-              );
-            }
-            const row = metadata;
-            if (
-              !handoff.publish(row, () => {
-                this.#errors.register(id);
-                this.#errorEntry(row);
-                this.#attention.upsert(row);
-              })
-            ) {
-              throw new OperationFailure(
-                "unavailable",
-                "session.unconfirmed",
-                undefined,
-              );
-            }
           }
-          handoff.requireCurrent();
-          const intent = crypto.randomUUID(), connection = this.#connection;
-          await handoff.wait(
-            digest.deleteIntent(id, intent, "begin", connection),
-          );
-          handoff.requireCurrent();
-          try {
-            await nativeActions.remove(id, operation);
-          } catch (error) {
-            if (handoff.current()) {
-              await handoff.wait(
-                digest.deleteIntent(id, intent, "failed", connection),
-              );
-            }
-            throw error;
+          operation?.signal.throwIfAborted();
+          if (connection !== this.#connection) {
+            throw new HarnessError("unavailable", "Session connection changed");
           }
-          if (!handoff.current()) return;
-          await handoff.wait(
-            digest.deleteIntent(id, intent, "confirmed", connection),
-          );
-          if (!handoff.current()) return;
-          await handoff.wait(
-            digest.deleted(connection, id, ++this.#digestRevision, metadata),
-          );
-        },
-      },
-    );
-    registry.register(
-      "permissions",
-      permissions(
-        this.client,
-        directory,
-        (id) => this.#index.getMetadata(id),
-        () => this.#permissions.values(),
-        () => this.#connection,
-      ),
-    );
-    registry.register(
-      "questions",
-      questions(
-        this.client,
-        directory,
-        (id) => this.#index.getMetadata(id),
-        this.#questions,
-        (directory, signal) =>
-          this.catalogs.get(directory, "questions", signal),
-      ),
-    );
-    registry.register(
-      "revert",
-      revert(
-        this.client,
-        directory,
-        (id, signal) => this.core.getSession(id, signal),
-        (id) => this.#observeBoundaryIdle(id),
-      ),
-    );
-    registry.register(
-      "restore",
-      restore(
-        this.client,
-        directory,
-        (id, signal) => this.core.getSession(id, signal),
-        (id) => this.#observeBoundaryIdle(id),
-      ),
-    );
-    registry.register(
-      "projectEdit",
-      projectEditor(
-        this.client,
-        (project) => {
-          this.catalogs.invalidateProject(project.id);
-          const update = nativeProjectMetadata({ ...project });
-          if (update) this.#sink?.projectMetadata?.(update, "reply");
-        },
-        () => this.#connection,
-      ),
-    );
-    this.capabilities = registry.capabilities;
-  }
-  async #readIdentities(
-    digest: DigestPort,
-    wanted: readonly string[],
-    priority: "user" | "background",
-    signal?: AbortSignal,
-    purpose?: "destination",
-  ) {
-    const handoff = this.#nativeResult(signal);
-    const destination = purpose === "destination" && wanted.length === 1;
-    const rows = await digest.read("identity.batch", {
-      ids: [...wanted],
-      ...(destination && { destination }),
-    }, { owner: `identity:${crypto.randomUUID()}`, priority, signal });
-    if (!destination) return rows;
-    for (const { id, metadata } of rows) {
-      if (id === wanted[0] && metadata?.id === id) {
-        handoff.fillMetadata(metadata);
-      }
-    }
-    handoff.requireCurrent();
-    return rows.map(function stripMetadataWitness({ metadata: _row, ...id }) {
-      return id;
-    });
-  }
-  async #destinationSession(id: string, signal?: AbortSignal) {
-    const native = ids.decode(id);
-    const handoff = this.#nativeResult(signal);
-    const raw = await this.client.json<Session>(
-      `/session/${encodeURIComponent(native)}`,
-      { lane: "control", signal },
-    );
-    signal?.throwIfAborted();
-    if (raw.id !== native) throw new Error("Native identity mismatch");
-    const accepted = handoff.fillMetadata(mapIndex(raw));
-    signal?.throwIfAborted();
-    handoff.requireCurrent();
-    if (!accepted) {
-      throw new OperationFailure(
-        "unavailable",
-        "session.unconfirmed",
-        undefined,
-      );
-    }
-    return mapSession(raw);
-  }
-  #nativeResult(
-    signal?: AbortSignal,
-    wait: import("@otk/protocol").OperationContext["wait"] = (value) => value,
-  ) {
-    const sink = this.#sink, index = this.#index, generation = this.#connection;
-    const controller = this.#controller;
-    const current = () =>
-      !this.#stopped && this.#sink === sink && this.#index === index &&
-      this.#connection === generation && !controller?.signal.aborted &&
-      !signal?.aborted;
-    return {
-      index,
-      sink,
-      current,
-      wait,
-      requireCurrent() {
-        if (!current()) {
-          throw new OperationFailure(
-            "unavailable",
-            "native.unavailable",
-            undefined,
-          );
+          // Native action routing can reuse this read. The host only sees it
+          // as routing evidence on the removal report.
+          this.#cache.remember(metadata, sessionFact(metadata));
         }
-      },
-      publish(row: IndexEntry, apply: () => void): boolean {
-        if (!current()) return false;
-        apply();
-        return current() && !!index.getMetadata(row.id);
-      },
-      fillMetadata(row: IndexEntry): boolean {
-        if (!current()) return false;
-        if (index.getMetadata(row.id)) return true;
-        sink?.indexUpsert(row);
-        return current() && !!index.getMetadata(row.id);
+        await nativeActions.remove(id, operation);
+        await this.#reportNativeRemoval(id, connection, metadata);
       },
     };
+    const permission = permissions(
+      this.client,
+      directory,
+      (id) => this.#cache.row(id),
+      () => this.#permissions.values(),
+    );
+    this.permissions = permission.contract;
+    const question = questions(
+      this.client,
+      directory,
+      (id) => this.#cache.row(id),
+      this.#questions,
+      (directory, signal) => this.catalogs.get(directory, "questions", signal),
+    );
+    this.questions = question.contract;
+    const nativeRevert = revert(
+      this.client,
+      directory,
+      this.#transcript.session.bind(this.#transcript),
+      (id) => this.#observeBoundaryIdle(id),
+    );
+    const nativeRestore = restore(
+      this.client,
+      directory,
+      this.#transcript.session.bind(this.#transcript),
+      (id) => this.#observeBoundaryIdle(id),
+    );
+    this.#nativeActions = {
+      prompt: nativePrompt,
+      shell: nativeShell,
+      commands: nativeCommands,
+      sessionActions: nativeSessionActions,
+      revert: nativeRevert,
+      restore: nativeRestore,
+    };
+    const nativeProjectEdit = projectEditor(
+      this.client,
+      (project) => {
+        this.catalogs.invalidateProject(project.id);
+        const update = nativeProjectMetadata({ ...project });
+        if (update) this.#sink?.projectMetadata(update, "edit");
+      },
+      () => this.#connection,
+    );
+    this.projectEditor = contractProjectEditor(nativeProjectEdit);
+    this.capabilities = this.#contractCapabilities(contractReads({
+      agents: agents(this.client, directory, this.catalogs),
+      files: files(this.client, directory, this.catalogs),
+      history: this.#history,
+      models: models(this.client, directory, this.catalogs),
+      resources: resources(this.client, directory, this.catalogs),
+    }));
   }
-  #start(sink: HarnessSink): Promise<void> {
+  async #hydrate(
+    wanted: readonly string[],
+    signal: AbortSignal,
+    publish = false,
+    finishRow?: () => Promise<void> | undefined,
+  ): Promise<void> {
+    const connection = this.#connection;
+    const remaining = new Set(wanted);
+    const done = new Set<string>();
+    const facts = hydratedFacts(this.cfg.context?.storage);
+    while (remaining.size) {
+      signal.throwIfAborted();
+      const keys = [...remaining].filter(function unvisited(id) {
+        return !done.has(id);
+      });
+      remaining.clear();
+      if (!keys.length) break;
+      const missing = keys.filter((id) =>
+        !this.#hydrated.has(id) && !this.#retired.has(id)
+      );
+      for (
+        let offset = 0;
+        offset < missing.length;
+        offset += this.cfg.digest.batch
+      ) {
+        const requested = missing.slice(offset, offset + this.cfg.digest.batch);
+        const entries = await this.#readRoutingMetadata(requested, signal);
+        const rows = new Map(entries.map(function indexed(row) {
+          return [row.id, row] as const;
+        }));
+        for (const id of requested) {
+          if (this.#retired.has(id)) continue;
+          const row = rows.get(id);
+          const current = this.#cache.row(id);
+          // A status-only placeholder cannot establish a prior native identity.
+          const previous = row || current?.timeCreated
+            ? current
+            : await facts.read(id, signal);
+          signal.throwIfAborted();
+          if (connection !== this.#connection) {
+            throw new HarnessError("unavailable", "Session connection changed");
+          }
+          if (this.#retired.has(id)) continue;
+          if (row) {
+            const value = this.#mergeRoutingMetadata(row, current);
+            if (publish) this.#sink.session(value);
+            else this.#remember(value);
+          } else if (previous) {
+            await this.#reportNativeRemoval(id, connection, previous);
+          }
+          const pause = finishRow?.();
+          if (pause) await pause;
+        }
+      }
+      for (const id of keys) {
+        done.add(id);
+        if (this.#cache.row(id)) this.#hydrated.add(id);
+        const parent = this.#cache.row(id)?.parentID;
+        if (parent && !done.has(parent)) remaining.add(parent);
+      }
+    }
+  }
+
+  async #readRoutingMetadata(
+    wanted: readonly string[],
+    signal: AbortSignal,
+  ): Promise<IndexEntry[]> {
+    const connection = this.#connection;
+    const assertCurrent = () => {
+      signal.throwIfAborted();
+      if (connection !== this.#connection) {
+        throw new HarnessError("unavailable", "Session connection changed");
+      }
+    };
+    try {
+      const sample = this.#routingSample;
+      if (sample && this.#db.routingReadable) {
+        const readRouting = () =>
+          Promise.resolve(this.#db.routingMetadata(wanted, [sample]));
+        const entries = await this.client.readiness.run(
+          signal,
+          readRouting,
+          "background",
+        );
+        assertCurrent();
+        if (entries) return entries;
+      }
+      this.#routingSample = undefined;
+      // A routing acquisition proves only demanded IDs, even after restart.
+      // The first positive native result authorizes later bounded file reads.
+      let witness: Pick<Session, "id" | "directory"> | undefined;
+      const entries: IndexEntry[] = [];
+      for (const id of wanted) {
+        try {
+          const raw = await this.client.json<Session>(
+            `/session/${encodeURIComponent(ids.decode(id))}`,
+            { lane: "background", signal },
+          );
+          assertCurrent();
+          if (ids.encode(raw.id) !== id) {
+            throw new HarnessError(
+              "session",
+              "Native routing ID did not match the requested session",
+            );
+          }
+          witness ??= { id: raw.id, directory: raw.directory };
+          entries.push(mapIndex(raw));
+        } catch (error) {
+          signal.throwIfAborted();
+          if (
+            !(error instanceof NativeRequestFailure) ||
+            !(error.original instanceof HttpFailure) ||
+            error.original.status !== 404
+          ) throw error;
+        }
+      }
+      assertCurrent();
+      this.#routingSample = witness;
+      return entries;
+    } catch (error) {
+      signal.throwIfAborted();
+      if (
+        !(error instanceof NativeRequestFailure) ||
+        error.outcome !== "unavailable"
+      ) {
+        throw error;
+      }
+      const facts = hydratedFacts(this.cfg.context?.storage);
+      const rows = await Promise.all(wanted.map(function retained(id) {
+        return facts.read(id, signal);
+      }));
+      assertCurrent();
+      if (
+        rows.every(function recorded(row): row is IndexEntry {
+          return row !== undefined;
+        })
+      ) {
+        return rows;
+      }
+      throw error;
+    }
+  }
+
+  #mergeRoutingMetadata(row: IndexEntry, current?: IndexEntry): IndexEntry {
+    return current
+      ? {
+        ...row,
+        status: current.status,
+        retry: current.retry,
+        activity: current.activity,
+        activityAuthority: current.activityAuthority,
+        attention: current.attention,
+      }
+      : row;
+  }
+
+  #start(
+    retainedSessions: readonly SessionID[] = [],
+    files?: Files,
+  ): Promise<void> {
     if (this.#run || this.#stopping) {
       return Promise.reject(
         new HarnessError("started", "Harness is already started"),
       );
     }
-    this.#index = sink.index ?? new SessionIndex();
-    this.#helperObservation = this.#index.observeDigest((id) => {
-      const summary = this.#index.helper(id);
-      if (summary) this.#tasks.update(id, summary);
-    });
-    // Standalone consumers need no index implementation. In core, callbacks
-    // already mutate the injected owner; never maintain a mirrored map.
-    this.#target = sink.index ? sink : {
-      ...sink,
-      indexReset: (entries) => {
-        this.#index.reset(entries);
-        sink.indexReset(entries);
-      },
-      indexUpsert: (entry) => {
-        this.#index.upsert(entry);
-        sink.indexUpsert(entry);
-      },
-      indexRemove: (id) => {
-        this.#index.remove(id);
-        sink.indexRemove(id);
-      },
-    };
+    this.#files = files;
+    this.#inventoryReferences = retainedSessions.filter(ids.owns);
+    this.#stream = this.#openNativeReport(true);
     const run = this.#run = {
       controller: new AbortController(),
       task: Promise.resolve(),
     };
     this.#sink = this.#publication(run.controller.signal);
-    if (this.digest) {
-      this.#deliveryJoin = new DeliveryJoin(
-        this.digest,
-        (id, fact) => this.#applyDelivered(id, fact),
-        (error) =>
-          this.diagnostic("warn", "delivery evidence unavailable", error),
-        this.digest.publishrows ?? this.cfg.digest.publishrows,
-        (id) => {
-          const entry = this.#index.getMetadata(id);
-          const runID = entry?.activity?.runID;
-          return entry?.parentID && runID
-            ? { parentID: entry.parentID, runID }
-            : undefined;
-        },
-      );
-    }
-    const opening = this.digest?.start() ?? Promise.resolve();
+    const opening = this.#retention.open();
     run.task = opening.then(async () => {
       if (!run.controller.signal.aborted) {
+        this.#db.open();
         await this.#loop(run.controller.signal);
       }
     });
-    sink.connection("connecting");
+    this.cfg.report.status({ state: "connecting" });
     return opening;
   }
   #stop(): Promise<void> {
     if (this.#stopping) return this.#stopping;
-    this.publication.ownerLost();
     this.#run?.controller.abort();
     this.#controller?.abort();
     this.#stopping = this.#shutdown().finally(() => {
@@ -1213,7 +1182,167 @@ export class OpencodeV1Adapter implements Harness {
     });
     return this.#stopping;
   }
-  #publication(signal: AbortSignal): HarnessSink {
+  #remember(entry: IndexEntry): SessionFact {
+    const fact = sessionFact(entry);
+    this.#cache.remember(entry, fact);
+    return fact;
+  }
+  async #rememberHydrated(
+    ids: Iterable<string>,
+    signal: AbortSignal,
+    finishRow: () => Promise<void> | undefined,
+  ): Promise<void> {
+    const facts = hydratedFacts(this.cfg.context?.storage);
+    for (const id of ids) {
+      const row = await facts.read(id, signal);
+      signal.throwIfAborted();
+      if (!row || this.#retired.has(id)) continue;
+      this.#remember(this.#mergeRoutingMetadata(row, this.#cache.row(id)));
+      const pause = finishRow();
+      if (pause) await pause;
+    }
+  }
+  #reportSessions(entries: IndexEntry[], complete = false): void {
+    const stream = this.#stream;
+    if (stream) {
+      const upsert = entries.filter((entry) => !this.#retired.has(entry.id))
+        .map(this.#remember.bind(this));
+      this.cfg.report.sessions({
+        stream,
+        upsert,
+        ...(complete
+          ? {
+            complete: {
+              authority: "current",
+              scope: {},
+              ids: upsert.map(function id(fact) {
+                return fact.id;
+              }),
+            },
+          }
+          : {}),
+      });
+    }
+  }
+  #closeReport(): void {
+    const stream = this.#stream;
+    this.#stream = undefined;
+    if (stream) this.cfg.report.close({ stream });
+  }
+  async readReportedMessage(
+    session: SessionID,
+    messageID: string,
+    signal: AbortSignal,
+  ): Promise<MessageFact | undefined> {
+    const raw = await this.#messages.get(session, messageID, signal);
+    signal.throwIfAborted();
+    const cutoff = this.#reverts.get(session);
+    if (
+      ids.encode(raw.info.sessionID) !== session || raw.info.id !== messageID ||
+      cutoff && raw.info.id >= cutoff
+    ) return;
+    const parts = raw.info.role === "assistant" && !assistantSettled(raw.info)
+      ? raw.parts.map((part) =>
+        (part.type === "text" || part.type === "reasoning") &&
+          part.time?.start !== undefined && part.time.end === undefined
+          ? {
+            ...part,
+            text: this.#textReports.checkpoint(
+              session,
+              messageID,
+              part.id,
+              part.text ?? "",
+            ),
+          }
+          : part
+      )
+      : raw.parts;
+    if (this.#viewers.has(session)) this.#records.seed(raw);
+    const message = mapMessage(raw.info, parts);
+    return transcriptMessageFact(
+      message,
+      parts,
+      raw.info.role === "assistant" && !raw.info.summary
+        ? questionStep(raw.info, partClocks(raw.parts))
+        : undefined,
+    );
+  }
+  async readProjects(signal: AbortSignal): Promise<NativeProjectListResult> {
+    const result = await this.#readProjectScope(signal);
+    if (!result) {
+      if (this.#usesBackgroundIndex) return projectFacts([]);
+      throw new HarnessError("unavailable", "Native projects unavailable");
+    }
+    return projectFacts(result.projects);
+  }
+
+  async #readProjectScope(
+    signal: AbortSignal,
+    directory?: string,
+    publish?: Parameters<typeof readLocalProjects>[3]["publish"],
+  ): ReturnType<typeof readLocalProjects> {
+    const connection = this.#connection;
+    const assertCurrent = () => {
+      signal.throwIfAborted();
+      if (connection !== this.#connection) {
+        throw new Error("Native project connection was replaced");
+      }
+    };
+    const inventory = await readLocalProjects(
+      this.client,
+      harnessDb(this.cfg),
+      signal,
+      {
+        directory,
+        batch: this.cfg.digest.batch,
+        assertCurrent,
+        publish,
+        yieldTurn: () => new Promise((resolve) => setTimeout(resolve, 0)),
+      },
+      (error) => this.diagnostic("warn", "native projects unavailable", error),
+      this.cfg.context?.admission,
+    );
+    assertCurrent();
+    return inventory;
+  }
+
+  get #usesBackgroundIndex(): boolean {
+    return this.cfg.context?.admission !== undefined;
+  }
+
+  async #refreshProjectScope(
+    controller: AbortController,
+    directory?: string,
+  ): Promise<void> {
+    const inventory = await this.#readProjectScope(
+      controller.signal,
+      directory,
+    );
+    if (inventory && this.#current(controller)) {
+      this.#sink.projectSeeds(inventory.projects);
+    }
+  }
+  liveOutcomes(
+    input: SessionsLiveInput,
+    call: Call,
+  ): Promise<SessionsLiveOutcomesResult> {
+    call.signal.throwIfAborted();
+    const items: SessionsLiveOutcomesResult["items"][number][] = [];
+    const parents = new Set<SessionID>();
+    for (const id of new Set(input.ids)) {
+      const fact = this.#cache.fact(id);
+      if (!fact || this.#retired.has(id)) continue;
+      if (fact.parentID) parents.add(fact.parentID);
+      items.push({
+        id,
+        parentID: fact.parentID,
+        terminal: fact.activity?.terminal,
+      });
+    }
+    for (const parentID of parents) this.#observeDelivery({ parentID });
+    return Promise.resolve({ items });
+  }
+  #publication(signal: AbortSignal): Publication {
     const evidence = (entry: IndexEntry): IndexEntry => {
       if (this.#idle.get(entry.id) === this.#connection && !signal.aborted) {
         this.#terminals.set(
@@ -1231,21 +1360,8 @@ export class OpencodeV1Adapter implements Harness {
       const permissions = [...this.#permissions.values()].filter((p) =>
         p.request.sessionID === entry.id && p.generation === this.#connection
       ).map((p) => p.request.id);
-      // Delivery is the digest store's durable fact. A published entry
-      // carries the last fact joined from that store; rows never replace it.
-      const published = this.#index.getMetadata(entry.id);
-      const delivered = published
-        ? published.activity?.delivered
-        : entry.activity?.delivered;
       const terminal = this.#terminals.get(entry.id);
       const execution = this.#liveWork.get(entry.id);
-      if (
-        entry.parentID && terminal?.terminal &&
-        (!delivered || delivered.parentID !== entry.parentID ||
-          (terminal.runID
-            ? terminal.runID !== delivered.runID
-            : terminal.terminal !== delivered.terminal))
-      ) this.#deliveryJoin?.request([entry.id]);
       return ({
         ...entry,
         activity: {
@@ -1259,7 +1375,6 @@ export class OpencodeV1Adapter implements Harness {
               entry.activity.terminalOrigin === "historical"
             ? { terminalOrigin: "historical" as const }
             : {}),
-          delivered,
           work: {
             keys: execution ? [execution.key] : [],
             fresh: !signal.aborted &&
@@ -1289,19 +1404,19 @@ export class OpencodeV1Adapter implements Harness {
         },
       });
     };
-    return connectionPublication({
-      ...this.#target,
-      indexUpsert: (entry) => this.#target.indexUpsert(evidence(entry)),
-      indexReset: (entries) => this.#target.indexReset(entries.map(evidence)),
-      content: (id, event) => {
-        if (event.op === "part.blocks") {
-          throw new Error(
-            "Numbered text must originate in transcript publication",
-          );
-        }
-        this.publication.publish(id, event);
+    return connectionPublication(
+      {
+        session: (entry) => this.#reportSessions([evidence(entry)]),
+        packet: (entries) =>
+          this.#reportSessions(
+            entries.map(evidence),
+            !this.#usesBackgroundIndex,
+          ),
       },
-    }, signal);
+      this.cfg.report,
+      () => this.#stream,
+      signal,
+    );
   }
   #liveWork = new Map<string, ObservedExecution>();
   /** V1 has no busy timestamp. Keep the first positive observation until idle. */
@@ -1317,7 +1432,7 @@ export class OpencodeV1Adapter implements Harness {
     const connection = this.#connection;
     const byDirectory = new Map<string, Map<string, ObservedExecution>>();
     for (const [id, work] of this.#liveWork) {
-      const directory = this.#index.getMetadata(id)?.directory;
+      const directory = this.#cache.row(id)?.directory;
       if (!directory || work.generation !== connection) continue;
       const group = byDirectory.get(directory) ?? new Map();
       group.set(id, work);
@@ -1326,7 +1441,7 @@ export class OpencodeV1Adapter implements Harness {
     for (const [directory, owners] of byDirectory) {
       if (!this.#current(controller) || connection !== this.#connection) return;
       try {
-        const rows = await this.#catalogReads.read("activity.status", {
+        const rows = await this.#catalogExecutor.read("activity.status", {
           directory,
         }, {
           owner: JSON.stringify(["activity", directory, connection]),
@@ -1336,11 +1451,11 @@ export class OpencodeV1Adapter implements Harness {
         if (!this.#current(controller) || connection !== this.#connection) {
           return;
         }
-        const running = new Set(
+        const running = new Set<string>(
           rows.filter((row) => row.status !== "idle").map((row) => row.id),
         );
         for (const [id, owner] of owners) {
-          const entry = this.#index.getMetadata(id);
+          const entry = this.#cache.row(id);
           if (
             running.has(id) || this.#liveWork.get(id) !== owner ||
             entry?.directory !== directory
@@ -1348,9 +1463,8 @@ export class OpencodeV1Adapter implements Harness {
           this.#liveWork.delete(id);
           this.#idle.set(id, connection);
           this.#pendingPrompts.delete(id);
-          this.publication.sessionEnded(id, "idle");
-          this.#recovery.terminal(id);
-          this.#sink.indexUpsert({
+          this.#sink.activity(id, { state: "idle" });
+          this.#sink.session({
             ...entry,
             status: "idle",
             retry: undefined,
@@ -1381,8 +1495,8 @@ export class OpencodeV1Adapter implements Harness {
   #completionChanged(id: string): void {
     this.#completionReads.delete(id);
     this.#confirmedIdle.delete(id);
-    const entry = this.#index.getMetadata(id);
-    if (entry) this.#sink.indexUpsert(entry);
+    const entry = this.#cache.row(id);
+    if (entry) this.#sink.session(entry);
   }
   #consumePrompt(id: string, message: string, causal: boolean): void {
     const pending = this.#pendingPrompts.get(id);
@@ -1396,7 +1510,7 @@ export class OpencodeV1Adapter implements Harness {
   }
   #confirmCompletion(id: string): void {
     const controller = this.#controller, generation = this.#connection;
-    const entry = this.#index.getMetadata(id);
+    const entry = this.#cache.row(id);
     const terminal = entry?.activity?.terminal;
     if (
       !controller || !this.#current(controller) ||
@@ -1408,7 +1522,7 @@ export class OpencodeV1Adapter implements Harness {
     ) return;
     const read = {};
     this.#completionReads.set(id, read);
-    this.#sink.indexUpsert(entry);
+    this.#sink.session(entry);
     const current = () =>
       this.#current(controller) && this.#connection === generation &&
       this.#completionReads.get(id) === read;
@@ -1434,15 +1548,15 @@ export class OpencodeV1Adapter implements Harness {
     }).finally(() => {
       if (!current()) return;
       this.#completionReads.delete(id);
-      const entry = this.#index.getMetadata(id);
-      if (entry) this.#sink.indexUpsert(entry);
+      const entry = this.#cache.row(id);
+      if (entry) this.#sink.session(entry);
     });
   }
   #terminals = new Map<string, TerminalEvidence>();
-  #resumeRetry(sessionID: string): void {
+  async #resumeRetry(sessionID: string): Promise<void> {
     const turn = this.#failureTurns.get(sessionID);
     if (!turn?.retryRecord) return;
-    const record = this.#retention.get(sessionID, turn.retryRecord);
+    const record = await this.#retention.read(sessionID, turn.retryRecord);
     turn.retryRecord = undefined;
     const retry = record?.message?.runStatus;
     if (!record?.message || retry?.state !== "retrying") return;
@@ -1454,72 +1568,51 @@ export class OpencodeV1Adapter implements Harness {
         at: Math.max(Date.now(), retry.at + 1),
       },
     };
-    this.#retention.put({ ...record, message: resumed });
-    if (this.publication.subscribed(sessionID)) {
-      this.#sink?.content(sessionID, {
-        op: "message.upsert",
-        message: recordReference(resumed),
-      });
+    await this.#retention.retain({ ...record, message: resumed });
+    if (this.#viewers.has(sessionID)) {
+      this.#sink?.transcript(
+        sessionID,
+        messageChange(recordReference(resumed)),
+      );
     }
   }
-  #deliveries?: DeliveryBackfill;
-  #deliveryJoin?: DeliveryJoin;
-  #applyDelivered(
-    id: string,
-    fact: import("@otk/protocol").DeliveredEvidence | undefined,
-  ): void {
-    const entry = this.#index.getMetadata(id);
-    if (
-      !this.#run || !entry ||
-      JSON.stringify(entry.activity?.delivered) === JSON.stringify(fact)
-    ) return;
-    this.#target.indexUpsert({
-      ...entry,
-      activity: {
-        ...entry.activity,
-        delivered: fact,
-        terminalOrigin: "historical",
-      },
-    });
+  readonly #deliveryObservations = new DeliveryObservations(
+    () => this.cfg.context?.storage,
+  );
+  readonly #deliveryWrites = new Set<Promise<void>>();
+  #observeDelivery(observation: DeliveryObservation): void {
+    const signal = this.#controller?.signal;
+    if (!signal || signal.aborted) return;
+    const write = this.#deliveryObservations.remember(observation, signal)
+      .catch((error) => {
+        if (!signal.aborted) {
+          this.diagnostic("warn", "delivery evidence unavailable", error);
+        }
+      })
+      .finally(() => this.#deliveryWrites.delete(write));
+    this.#deliveryWrites.add(write);
   }
   #terminalCandidates = new Map<string, TerminalEvidence>();
   #idle = new Map<string, number>();
-  #boundaryIdle = new Map<string, Set<BoundaryIdle>>();
-  #observeBoundaryIdle(id: string) {
-    const signal = this.#controller?.signal;
-    if (!signal) return undefined;
-    signal.throwIfAborted();
-    const idle = new BoundaryIdle(signal);
-    const observations = this.#boundaryIdle.get(id) ?? new Set<BoundaryIdle>();
-    observations.add(idle);
-    this.#boundaryIdle.set(id, observations);
-    return {
-      idle,
-      close: () => {
-        observations.delete(idle);
-        if (!observations.size) this.#boundaryIdle.delete(id);
-      },
-    };
-  }
   #questionFresh = new Map<string, number>();
   #permissionInventories = new Map<string, number>();
   async #shutdown(): Promise<void> {
-    await this.#deliveries?.stop();
-    this.#deliveries = undefined;
-    await this.#deliveryJoin?.stop();
-    this.#deliveryJoin = undefined;
+    this.#textReports.release();
+    for (const release of this.#modelLeases.values()) release();
+    this.#modelLeases.clear();
+    this.#unknownAppendBase.clear();
+    this.#replyOutput.release();
+    this.#held.clear();
+    this.#cutLive = undefined;
+    this.#viewers.clear();
     this.#failureTurns.clear();
     this.#failureAttempts.clear();
-    this.#helperObservation?.();
-    this.#helperObservation = undefined;
     this.#abortCommands();
-    this.publication.stop();
     this.#errors.reset();
-    await this.#tasks.stop();
-    await this.#recovery.stop();
-    this.#colors.clear();
+    this.#transcript.release();
     await this.catalogs.stop();
-    await this.#catalogExecutor?.stop();
+    await this.#catalogExecutor.stop();
+    this.#files = undefined;
     this.#permissions.clear();
     this.#questions.clear();
     this.#questionFresh.clear();
@@ -1531,24 +1624,27 @@ export class OpencodeV1Adapter implements Harness {
     this.#terminals.clear();
     this.#terminalCandidates.clear();
     this.#idle.clear();
+    this.#boundaryIdle.clear();
     this.#selectionIntents.clear();
     this.#reverts.clear();
     this.#revertRecords.clear();
-    this.#transcript.release();
     this.#retired.clear();
-    this.#attention.reset([], [], []);
-    // Stop the digest before joining opening: its retired startup gate wakes
-    // the adapter's run task, including when a signal arrived during startup.
-    const digestStop = this.digest?.stop();
+    this.#closeReport();
+    this.#cache.clear();
     const completed = await Promise.allSettled([
       this.#run?.task,
-      digestStop,
       ...[...this.#commands.values()].map((request) => request.task),
     ]);
+    await Promise.all(this.#deliveryWrites);
+    await this.#retention.drain();
     this.#db.close();
     this.#history.close();
-    const failed = completed.filter((result): result is PromiseRejectedResult =>
-      result.status === "rejected" && !isCancellation(result.reason)
+    const failed = completed.filter(
+      function failed(result): result is PromiseRejectedResult {
+        return result.status === "rejected" &&
+          !(result.reason instanceof DOMException &&
+            result.reason.name === "AbortError");
+      },
     );
     if (failed.length) {
       throw new AggregateError(
@@ -1557,28 +1653,19 @@ export class OpencodeV1Adapter implements Harness {
       );
     }
   }
-  #subscriptions(id: string, count: number, resumed = false): void {
-    this.publication.subscriptions(id, count);
-    if (count && !resumed && !this.#stopped) {
-      this.publication.checkpoint(
-        id,
-        (sessionID, messageID, partID) =>
-          this.#recovery.touch(sessionID, messageID, partID),
-      );
-    }
-    if (!count) this.#errors.release(id);
-    if (!count) this.#tasks.release(id);
-    if (!count) this.#colors.release(id);
-    if (!count) this.#reverts.delete(id);
-    if (!count) this.#recovery.release(id);
-    if (!count) this.#clocks.release(id);
-    if (!count) this.#records.release(ids.decode(id));
-    if (!count) this.#selectionIntents.release(ids.decode(id));
-    if (!count) this.#releaseRevert(id);
-    if (!count) this.#transcript.releaseView(id);
+  #releaseView(id: string): void {
+    this.#viewers.delete(id);
+    this.#unknownAppendBase.delete(id);
+    this.#errors.release(id);
+    this.#reverts.delete(id);
+    this.#clocks.release(id);
+    this.#records.release(ids.decode(id));
+    this.#selectionIntents.release(ids.decode(id));
+    this.#releaseRevert(id);
+    this.#transcript.release(id);
   }
   #directory(id: string): string | undefined {
-    return this.#index.getMetadata(id)?.directory;
+    return this.#cache.row(id)?.directory;
   }
   #releaseRevert(id?: string): void {
     for (const [key, controller] of this.#revertReads) {
@@ -1590,22 +1677,21 @@ export class OpencodeV1Adapter implements Harness {
   async #revertInfo(
     session: Session,
     signal = this.#controller?.signal,
-    priority: ProviderReadOptions["priority"] = "user",
-  ): Promise<RevertInfo | undefined> {
+    priority: NativeReadPriority = "user",
+  ): Promise<NativeRevertInfo | undefined> {
     const id = ids.encode(session.id);
     if (!session.revert) {
       this.#reverts.delete(id);
       this.#revertRecords.delete(id);
       return;
     }
-    if (this.publication.subscribed(id)) {
+    if (this.#viewers.has(id)) {
       this.#reverts.set(id, session.revert.messageID);
-      this.#tasks.cutoff(id, session.revert.messageID);
     }
     const previous = this.#revertRecords.get(id);
     if (previous?.boundaryID === session.revert.messageID) {
       const files = session.revert.diff
-        ? parseDiff(session.revert.diff)
+        ? nativeDiff(session.revert.diff)
         : mapDiffs(session.summary?.diffs || []);
       return {
         ...await previous.record,
@@ -1633,24 +1719,31 @@ export class OpencodeV1Adapter implements Harness {
   async #resolveRevert(
     session: Session,
     signal: AbortSignal | undefined,
-    priority: ProviderReadOptions["priority"],
-  ): Promise<RevertInfo> {
+    priority: NativeReadPriority,
+  ): Promise<NativeRevertInfo> {
     const id = ids.encode(session.id), boundaryID = session.revert!.messageID;
-    let messageIDs = this.#db.revertedMessageIDs(id, boundaryID);
-    if (!messageIDs?.includes(boundaryID)) messageIDs = undefined;
-    let prompt: import("@otk/protocol").HistoryEntry | undefined;
-    try {
-      prompt = await this.#history.entry(
-        id,
-        boundaryID,
-        signal,
-        priority,
+    const connection = this.#connection;
+    const owned = signal ?? new AbortController().signal;
+    const readNativeRevert = () => {
+      if (connection !== this.#connection) {
+        throw new HarnessError("unavailable", "Session connection changed");
+      }
+      return Promise.resolve(
+        this.#db.revertEvidence(
+          session,
+          boundaryID,
+          this.cfg.attachments,
+          owned,
+        ),
       );
-    } catch (error) {
-      signal?.throwIfAborted();
-      // An unavailable native DB retains the existing API fallback boundary.
-      if (messageIDs !== undefined) throw error;
-    }
+    };
+    const evidence = await this.client.readiness.run(
+      owned,
+      readNativeRevert,
+      priority === "background" ? "background" : "interactive",
+    );
+    let messageIDs = evidence?.messageIDs;
+    let prompt = evidence?.prompt;
     if (messageIDs === undefined) {
       messageIDs = [];
       let boundary: import("./messages.ts").NativeMessage | undefined;
@@ -1689,7 +1782,7 @@ export class OpencodeV1Adapter implements Harness {
       }
     }
     const files = session.revert!.diff
-      ? parseDiff(session.revert!.diff)
+      ? nativeDiff(session.revert!.diff)
       : mapDiffs(session.summary?.diffs || []);
     return {
       boundaryID,
@@ -1702,27 +1795,28 @@ export class OpencodeV1Adapter implements Harness {
       })),
     };
   }
-  #failureCreated(sessionID: string, recordID?: string): number {
-    const previous = recordID && this.#retention.get(sessionID, recordID);
+  async #failureCreated(sessionID: string, recordID?: string): Promise<number> {
+    const previous = recordID &&
+      await this.#retention.read(sessionID, recordID);
     if (previous) return previous.created;
     // Retained timestamps are the transcript's ordering keys. Allocate once at
     // receipt, including equal/backward clocks; updates keep their original key.
-    const latest = this.#retention.page(sessionID, undefined, 1)[0];
+    const latest = (await this.#retention.readPage(sessionID, undefined, 1))[0];
     return Math.max(
       Date.now(),
       this.#failureTurns.get(sessionID)?.created ?? 0,
       latest ? latest.time.created + 1 : 0,
     );
   }
-  #requestFailure(
+  async #requestFailure(
     sessionID: string,
     action: string,
     error: unknown,
     recordID?: string,
-    origin?: import("@otk/protocol").RequestOrigin,
+    origin?: Operation["origin"],
     request?: ErrorRequest,
     requestID?: string,
-  ): void {
+  ): Promise<void> {
     if (!this.#errors.accepts(sessionID)) return;
     if (
       !(error instanceof OperationFailure) ||
@@ -1731,7 +1825,8 @@ export class OpencodeV1Adapter implements Harness {
     ) {
       return;
     }
-    // A failure already carrying a retained reference needs no new record.
+    // Launch failures may already have been retained before the capability's
+    // admission promise rejects; preparation failures reach this owner here.
     if (error.facts?.record) return;
     const failure = {
       code: error.code,
@@ -1743,23 +1838,21 @@ export class OpencodeV1Adapter implements Harness {
         ...error.facts,
         action: `session.${action}`,
         origin,
-        target: { sessionID, label: this.#index.getMetadata(sessionID)?.title },
+        target: { sessionID, label: this.#cache.row(sessionID)?.title },
         outcome: error.outcome,
       },
     };
     const message = requestFailureRecord(
       sessionID,
       failure,
-      this.#failureCreated(sessionID, recordID),
+      await this.#failureCreated(sessionID, recordID),
       undefined,
       recordID,
     );
     // Keep the original native failure class/certainty and diagnostic identity;
     // annotate its producer-selected facts only after the retained record exists.
-    const record = message.parts[0].kind === "external"
-      ? message.parts[0].failure?.facts?.record
-      : undefined;
-    this.#retention.put({
+    const record = message.parts[0].publicFailure?.facts?.record;
+    await this.#retention.retain({
       id: message.id,
       sessionID,
       created: message.time.created,
@@ -1769,8 +1862,8 @@ export class OpencodeV1Adapter implements Harness {
       error.facts.record = record;
       error.facts.origin = failure.facts.origin;
     }
-    if (this.publication.subscribed(sessionID)) {
-      this.#sink.content(sessionID, { op: "message.upsert", message });
+    if (this.#viewers.has(sessionID)) {
+      this.#sink.transcript(sessionID, messageChange(message));
     }
     // Retained failure and inline observation borrow one diagnostic. Launch
     // failures consume their existing token; preparation failures have no launch.
@@ -1787,9 +1880,12 @@ export class OpencodeV1Adapter implements Harness {
     this.#errors.http(token, {
       ...(cause instanceof HttpFailure
         ? { ...cause.detail, status: cause.status }
-        : { message: errorMessage(error), kind: normalizeError(error).name }),
+        : {
+          message: errorMessage(error),
+          kind: error instanceof Error ? error.name : "Error",
+        }),
       ...(message.parts[0].kind === "external"
-        ? { failure: message.parts[0].failure }
+        ? { failure: message.parts[0].publicFailure }
         : {}),
     });
   }
@@ -1803,7 +1899,7 @@ export class OpencodeV1Adapter implements Harness {
     sessionID: string,
     operation: Parameters<Launch>[1],
     path: string,
-    options: Parameters<Client["request"]>[1],
+    options: Parameters<Launch>[3],
   ): ReturnType<Launch> {
     if (this.#stopped) throw new HarnessError("stopped", "Harness is stopped");
     this.#admitFailureTurn(sessionID);
@@ -1811,25 +1907,27 @@ export class OpencodeV1Adapter implements Harness {
     const token = this.#errors.begin(
       sessionID,
       operation,
-      options?.operation?.key.key,
+      options?.operation?.key?.key,
     );
     // V1 session.error has no request key. Only this HTTP continuation owns
     // the launch record; the event path can only borrow observed prompt facts.
     const recordID = `request:failure:launch:${token.id}`;
-    const response = this.client.json<void>(path, {
+    const native = this.client.json<void>(path, {
       ...options,
       signal: controller.signal,
       classification: "effect",
     });
-    const request = response.catch(
-      async (error) => {
+    // The effect owner settles its diagnostic before the caller can handle
+    // the same rejection as a preparation failure.
+    const settled = native.catch(
+      async (error: unknown) => {
         if (!this.#stopped && !controller.signal.aborted) {
           await this.#requestFailure(
             sessionID,
             operation,
             error,
             recordID,
-            options?.operation?.key.origin,
+            options?.operation?.key?.origin,
             token,
           );
           const cause = error instanceof NativeRequestFailure
@@ -1847,24 +1945,18 @@ export class OpencodeV1Adapter implements Harness {
               }
               : {
                 message: errorMessage(error),
-                kind: normalizeError(error).name,
+                kind: error instanceof Error ? error.name : "Error",
               },
           );
         }
+        throw error;
       },
     ).finally(() => {
       this.#errors.settled(token);
       this.#commands.delete(controller);
     });
+    const request = settled.then(function succeeded() {}, function failed() {});
     this.#commands.set(controller, { sessionID, task: request });
-    // The launch owns HTTP failure retention. Do not hand the rejection to a
-    // caller before its record exists, or annotate it after a failed commit.
-    const settled = response.catch(async function rejectAfterRetention(error) {
-      await request;
-      throw error;
-    });
-    // Unscoped compact callers start the launch without joining it.
-    void settled.catch(() => {});
     return { admitted: settled, settled };
   }
   #abortCommands(sessionID?: string): void {
@@ -1876,18 +1968,14 @@ export class OpencodeV1Adapter implements Harness {
       }
     }
   }
-  #publishErrors(sessionID: string, errorState: SessionErrorState): void {
+  #publishErrors(sessionID: string, errorState: SessionFailureFact): void {
     if (this.#stopped) return;
-    const error = sessionErrorMessage(errorState);
-    if (error) this.publication.sessionEnded(sessionID, "error");
-    const entry = this.#index.getMetadata(sessionID);
+    const entry = this.#cache.row(sessionID);
     if (entry) {
       this.#errorEntry(entry, errorState);
-      this.#sink.indexUpsert(entry);
+      this.#sink.session(entry);
     }
-    if (this.publication.subscribed(sessionID)) {
-      this.#sink.content(sessionID, { op: "session.error", error, errorState });
-    }
+    this.#sink.transcript(sessionID, { state: { failure: errorState } });
   }
   #errorEntry(
     entry: IndexEntry,
@@ -1902,26 +1990,56 @@ export class OpencodeV1Adapter implements Harness {
     return !this.#stopped && this.#controller === controller &&
       !controller.signal.aborted;
   }
-  #projectRefresh?: EventRefresh;
-  #projectDiscovery = new Map<string, symbol>();
   #disconnect(controller: AbortController): void {
     if (this.#controller === controller && !controller.signal.aborted) {
-      this.publication.disconnect();
+      this.#textReports.disconnect();
     }
     controller.abort();
   }
+  #boundaryIdle = new Map<string, Set<BoundaryIdle>>();
+  #observeBoundaryIdle(id: string) {
+    const signal = this.#controller?.signal;
+    if (!signal) return undefined;
+    signal.throwIfAborted();
+    const idle = new BoundaryIdle(signal);
+    const observations = this.#boundaryIdle.get(id) ?? new Set<BoundaryIdle>();
+    observations.add(idle);
+    this.#boundaryIdle.set(id, observations);
+    return {
+      idle,
+      close: () => {
+        observations.delete(idle);
+        if (!observations.size) this.#boundaryIdle.delete(id);
+      },
+    };
+  }
+  #openNativeReport(_restarted: boolean): StreamID {
+    return this.cfg.report.open({
+      label: "opencode-v1",
+      instanceRestarted: true,
+    }).stream;
+  }
+  #readyReader(controller: AbortController): void {
+    if (
+      !this.#current(controller) || this.#readerConnection === this.#connection
+    ) return;
+    const replaced = this.#readerConnection > 0;
+    this.#readerConnection = this.#connection;
+    if (replaced) this.cfg.report.status({ readerSetupChanged: true });
+  }
   async #loop(signal: AbortSignal): Promise<void> {
     const backoff = new Backoff(this.cfg.harness.reconnectmax);
+    let first = true;
     while (!signal.aborted) {
       const controller = this.#controller = new AbortController();
+      this.#stream ??= this.#openNativeReport(!first);
+      first = false;
       const sink = this.#sink = this.#publication(controller.signal);
       this.#transcript.invalidate();
       controller.signal.addEventListener("abort", () => {
-        this.#recovery.release();
         this.#clocks.release();
         this.#selectionIntents.clear();
         this.#releaseRevert();
-        this.#tasks.release();
       }, { once: true });
       const watchdog = new Watchdog(
         this.cfg.harness.heartbeattimeout * 1000,
@@ -1929,18 +2047,25 @@ export class OpencodeV1Adapter implements Harness {
         this.#watchdogTimers,
       );
       let chain = Promise.resolve(), bootstrapping = false, ready = false;
+      this.#cutLive = (id, owner) => {
+        // Before readiness the bootstrap cut owns all demands. Once ready,
+        // serialize a new hold with the same queue that owns native events.
+        if (!ready || !this.#current(controller)) return Promise.resolve();
+        const held = () => this.#held.get(id) === owner;
+        return chain = chain.then(() =>
+          this.#snapshotHeldTranscript(id, held, controller)
+        );
+      };
       let review: Promise<void> | undefined;
-      let history: Promise<void> | undefined;
       const buffered: Envelope[] = [];
       let bufferedBytes = 0;
-      const current = () => this.#current(controller);
       try {
         const health = await this.client.json<{ version: string }>(
           "/global/health",
           { lane: "interactive", signal: controller.signal },
         );
         controller.signal.throwIfAborted();
-        this.version = health.version;
+        this.cfg.report.status({ runtimeVersion: health.version });
         watchdog.touch();
         const response = await this.client.request("/global/event", {
           lane: "interactive",
@@ -1955,37 +2080,32 @@ export class OpencodeV1Adapter implements Harness {
           response,
           () => watchdog.touch(),
           (event, textLength) => {
-            if (!current()) return;
+            if (!this.#current(controller)) return;
             if (event.payload.type === "server.connected") {
               if (bootstrapping) return;
               bootstrapping = true;
               this.#questions.uncertain();
               this.catalogs.reset();
-              this.#colors.reset();
               backoff.connected();
-              chain = this.#bootstrap(controller).then(
-                async (publishHistory) => {
-                  if (!this.#current(controller)) return;
-                  while (buffered.length) {
-                    if (!this.#current(controller)) return;
-                    await this.#handle(buffered.shift()!, controller);
-                  }
-                  if (!this.#current(controller)) return;
-                  bufferedBytes = 0;
-                  ready = true;
-                  sink.connection("connected");
-                  if (!this.#current(controller)) return;
-                  history = publishHistory?.().catch((error) => {
-                    if (this.#current(controller)) {
-                      this.diagnostic("warn", "history", error);
-                    }
-                  });
-                  review = reviewActivity(
-                    controller.signal,
-                    () => this.#reviewActivity(controller),
-                  );
-                },
-              ).catch((error) => {
+              chain = this.#bootstrap(controller).then(async () => {
+                if (!this.#current(controller)) return;
+                await this.#snapshotHeldTranscripts(controller);
+                if (!this.#current(controller)) return;
+                ready = true;
+                sink.connection("connected");
+                if (!this.#current(controller)) return;
+                sink.bootstrapComplete();
+                bufferedBytes = 0;
+                for (const pending of buffered.splice(0)) {
+                  if (!this.#current(controller)) break;
+                  await this.#handle(pending, controller);
+                }
+                this.#readyReader(controller);
+                review = reviewActivity(
+                  controller.signal,
+                  () => this.#reviewActivity(controller),
+                );
+              }).catch((error) => {
                 if (this.#current(controller)) {
                   this.diagnostic("warn", "bootstrap", error);
                 }
@@ -2013,7 +2133,7 @@ export class OpencodeV1Adapter implements Harness {
                   });
                 return chain;
               }
-              chain = chain.then(() => this.#handle(event, controller, true));
+              chain = chain.then(() => this.#handle(event, controller));
               // Once bootstrap is ready, the parser owns at most the event being
               // forwarded, rather than accumulating content in a promise queue.
               return chain;
@@ -2029,12 +2149,9 @@ export class OpencodeV1Adapter implements Harness {
           },
           (error) => this.diagnostic("warn", "harness event", error),
           () => {
-            if (current() && bootstrapping && !ready) {
-              this.#disconnect(controller);
-            }
+            if (bootstrapping && !ready) this.#disconnect(controller);
           },
         );
-        watchdog.stop();
       } catch (error) {
         if (this.#current(controller)) {
           this.diagnostic("warn", "harness stream", error);
@@ -2042,20 +2159,15 @@ export class OpencodeV1Adapter implements Harness {
       } finally {
         watchdog.stop();
         this.#disconnect(controller);
-        await this.#projectRefresh?.stop();
-        this.#projectRefresh = undefined;
-        this.#projectDiscovery.clear();
         await chain;
-        await history;
         await review;
         buffered.length = 0;
-        await this.#tasks.stop();
-        this.#recovery.release();
         this.#controller = undefined;
+        this.#cutLive = undefined;
       }
       if (signal.aborted) break;
-      for (const entry of this.#index.snapshotEntries()) {
-        this.#target.indexUpsert({
+      for (const entry of this.#cache.entries()) {
+        this.#remember({
           ...entry,
           activity: {
             ...entry.activity,
@@ -2069,7 +2181,8 @@ export class OpencodeV1Adapter implements Harness {
           activityAuthority: "stale",
         });
       }
-      this.#target.connection("reconnecting");
+      this.#closeReport();
+      this.cfg.report.status({ state: "reconnecting" });
       await new Promise<void>((resolve) => {
         const wake = () => {
           clearTimeout(timer);
@@ -2082,35 +2195,99 @@ export class OpencodeV1Adapter implements Harness {
       });
     }
   }
-  async #bootstrap(
-    controller: AbortController,
-  ): Promise<(() => Promise<void>) | undefined> {
-    if (!this.#current(controller)) return;
-    if (this.#projectRefresh) {
-      // Instance disposal can replace the native generation on the same SSE.
-      await this.#projectRefresh.stop();
+  async #snapshotHeldTranscripts(controller: AbortController): Promise<void> {
+    // Iterate the live map: holds registered during an awaited cut must be
+    // included before buffered updates are applied.
+    for (const [id, owner] of this.#held) {
       if (!this.#current(controller)) return;
+      await this.#snapshotHeldTranscript(
+        id,
+        () => this.#held.get(id) === owner,
+        controller,
+      );
     }
-    this.#projectDiscovery.clear();
-    this.#projectRefresh = new EventRefresh(
-      controller.signal,
-      (error) => {
-        if (this.#current(controller)) {
-          this.diagnostic("warn", "harness event project refresh", error);
+  }
+  async #snapshotHeldTranscript(
+    id: string,
+    held: () => boolean,
+    controller: AbortController,
+  ): Promise<void> {
+    if (!this.#current(controller) || !held()) return;
+    try {
+      const page = await this.#messages.page(
+        id,
+        MESSAGE_PAGE_SIZE,
+        undefined,
+        this.#directory(id),
+        controller.signal,
+      );
+      if (!this.#current(controller) || !held()) return;
+      const cutoff = this.#reverts.get(id);
+      const facts: MessageFact[] = [];
+      const open: (Omit<TranscriptAppend, "offset"> & { unaligned?: true })[] =
+        [];
+      for (const row of page.items) {
+        const { info, parts } = row;
+        if (ids.encode(info.sessionID) !== id) {
+          throw new Error("Snapshot session identity mismatch");
         }
-      },
-    );
+        if (cutoff && info.id >= cutoff) continue;
+        this.#records.seed(row);
+        const assistant = info.role === "assistant" && !info.summary;
+        const fact = transcriptMessageFact(
+          mapMessage(info, parts),
+          parts,
+          assistant ? questionStep(info, partClocks(parts)) : undefined,
+        );
+        facts.push(fact);
+        if (!assistant || assistantSettled(info)) continue;
+        for (const part of parts) {
+          if (
+            (part.type === "text" || part.type === "reasoning") &&
+            !part.synthetic &&
+            part.time?.start !== undefined && part.time.end === undefined
+          ) {
+            // Stock V1 persists the empty start, but not the deltas. An empty
+            // pull therefore proves no alignment with this event connection.
+            const unaligned = !part.text;
+            const text = this.#textReports.checkpoint(
+              id,
+              info.id,
+              part.id,
+              part.text ?? "",
+            );
+            if (unaligned) {
+              const reported = fact.parts.find(function same(value) {
+                return value.id === part.id;
+              });
+              if (reported) reported.text = text;
+            }
+            open.push({
+              message: info.id,
+              part: part.id,
+              text,
+              ...(unaligned ? { unaligned: true as const } : {}),
+            });
+          }
+        }
+      }
+      this.#textReports.snapshot(id, { messages: facts }, open);
+    } catch (error) {
+      if (!this.#current(controller)) return;
+      // A failed page is not an empty cut. Keep this session suspended.
+      this.diagnostic("warn", "held transcript snapshot", error);
+    }
+  }
+
+  async #bootstrap(controller: AbortController): Promise<void> {
+    if (!this.#current(controller)) return;
     const sink = this.#sink;
-    sink.historyStarted?.();
     this.#hydrated.clear();
-    this.#recovery.release();
+    this.#routingSample = undefined;
+    this.#unknownAppendBase.clear();
     this.#records.release();
     this.#reverts.clear();
     this.#selectionIntents.clear();
-    this.#tasks.release();
-    this.publication.rebind(
-      (id, messageID, partID) => this.#recovery.touch(id, messageID, partID),
-    );
     // Transport replacement retains last-good event source. Actual instance
     // disposal retires that source at its explicit event boundary instead.
     const since = Date.now() - this.cfg.index.days * 86_400_000;
@@ -2118,93 +2295,85 @@ export class OpencodeV1Adapter implements Harness {
     // Catalog preparation and live publication share one cooperative budget.
     // Bounding only the final writes leaves error/attention reconciliation as
     // an inventory-sized synchronous section on reconnect.
-    const budget = this.digest?.publishrows ?? this.cfg.digest.publishrows;
+    const budget = this.cfg.digest.publishrows;
+    const slice = this.cfg.digest.slicems;
     let quota = budget;
+    let until = performance.now() + slice;
+    function finishRow(): Promise<void> | undefined {
+      if (--quota !== 0 && performance.now() < until) return;
+      return new Promise<void>(function yieldTurn(resolve) {
+        setTimeout(function resume() {
+          quota = budget;
+          until = performance.now() + slice;
+          resolve();
+        }, 0);
+      });
+    }
     const each = async <T>(values: Iterable<T>, apply: (value: T) => void) => {
-      const rows = values[Symbol.iterator]();
-      let done = false;
-      try {
-        while (!done && this.#current(controller)) {
-          await runServingTurn(() => {
-            if (!this.#current(controller)) return;
-            const until = performance.now() + this.cfg.digest.slicems;
-            for (let row = rows.next(); !row.done; row = rows.next()) {
-              apply(row.value);
-              if (--quota === 0 || performance.now() >= until) {
-                quota = budget;
-                return;
-              }
-            }
-            done = true;
-          });
-        }
-      } finally {
-        if (!done) rows.return?.();
+      for (const value of values) {
+        if (!this.#current(controller)) return;
+        apply(value);
+        const pause = finishRow();
+        if (pause) await pause;
       }
     };
     const connection = ++this.#connection;
     this.#completionReads.clear();
     this.#confirmedIdle.clear();
     this.#pendingPrompts.clear();
-    await this.#deliveries?.stop();
-    this.#deliveries = undefined;
-    const currentSeeds = () =>
-      this.#current(controller) && connection === this.#connection;
-    const seeds = await this.digest?.projects?.(
-      connection,
-      controller.signal,
-      (values) => sink.projectSeeds?.(values, currentSeeds),
-    );
-    if (seeds) await sink.projectSeeds?.(seeds.projects, currentSeeds);
-    controller.signal.throwIfAborted();
-    const retained = this.#target.retainedSessions ?? [];
+    function publishProjects(values: Parameters<typeof sink.projectSeeds>[0]) {
+      sink.projectSeeds(values);
+    }
+    const seeds = this.#usesBackgroundIndex
+      ? await this.#readProjectScope(
+        controller.signal,
+        undefined,
+        publishProjects,
+      ) ??
+        { projects: [], hints: undefined }
+      : undefined;
+    if (seeds) sink.projectSeeds?.(seeds.projects);
     // A connected generation must refresh both the pending server queue and
     // open transcripts, which can submit a held draft as soon as it connects.
-    const demanded = new Set(retained);
-    for (const entry of this.#index.snapshotEntries()) {
-      if (this.publication.subscribed(entry.id)) demanded.add(entry.id);
+    const demanded = new Set(this.#held.keys());
+    for (const entry of this.#cache.entries()) {
+      if (this.#viewers.has(entry.id)) demanded.add(entry.id);
     }
-    if (seeds && demanded.size) {
-      await this.digest?.hydrate?.(
-        [...demanded],
-        controller.signal,
-        true,
-      );
-      for (const id of demanded) {
-        const entry = this.#index.getMetadata(id);
+    const retained = new Set([...demanded, ...this.#inventoryReferences]);
+    if (seeds && retained.size) {
+      await this.#rememberHydrated(retained, controller.signal, finishRow);
+      if (!this.#current(controller)) return;
+      for (const id of retained) {
+        const entry = this.#cache.row(id);
         if (entry) entries.set(id, entry);
       }
     }
-    const catalog = seeds
-      ? { entries: [], authoritative: true, hints: seeds.hints }
-      : await this.digest?.catalog(
-        connection,
-        controller.signal,
-      );
-    if (catalog) {
-      await each(catalog.entries, (entry) => entries.set(entry.id, entry));
-    }
+    const pendingOwners = new Set([
+      ...[...this.#permissions.values()].map(function permission(value) {
+        return value.request.sessionID;
+      }),
+      ...[...this.#questions.values()].map(function question(value) {
+        return value.request.sessionID;
+      }),
+    ]);
     if (seeds) {
       // Reconcile already-observed activity without replaying ordinary sessions.
       // Current empty candidates prove a formerly busy session idle; unavailable
       // authority retains its previous status in the reconciliation below.
-      await each(this.#index.snapshotEntries(), (entry) => {
-        const a = entry.attention;
+      await each(this.#cache.entries(), (entry) => {
         if (
-          entry.deleted || entry.status === "idle" && !a.error &&
-            a.permissions + a.questions + a.childPermissions +
-                  a.childQuestions === 0
+          entry.status === "idle" && !entry.attention.error &&
+          !pendingOwners.has(entry.id)
         ) return;
-        const metadata = this.#index.getMetadata(entry.id)!;
         entries.set(entry.id, {
-          ...metadata,
+          ...entry,
           status: "idle",
           retry: undefined,
         });
       });
     }
     let cursor: string | undefined;
-    if (!catalog) {
+    if (!seeds) {
       do {
         const response = await this.client.request("/experimental/session", {
           lane: "background",
@@ -2229,42 +2398,83 @@ export class OpencodeV1Adapter implements Harness {
       } while (cursor);
     }
     const previousPermissions = new Map(this.#permissions);
+    // A hosted instance gets historical terminal evidence through its A10 scan.
+    // Standalone reads have only their local candidate and native API catalog.
+    let after = "";
+    const terminalParents = new Set<string>();
+    while (!this.#usesBackgroundIndex) {
+      if (!this.#current(controller)) return;
+      let rows: IndexEntry[];
+      try {
+        rows = this.#db.terminals(after, budget);
+      } catch (error) {
+        if (!this.#current(controller)) return;
+        this.diagnostic("warn", "terminal evidence unavailable", error);
+        break;
+      }
+      if (!rows.length) break;
+      await each(rows, (row) => {
+        const previous = entries.get(row.id);
+        if (
+          !previous || previous.directory !== row.directory ||
+          previous.timeCreated !== row.timeCreated
+        ) return;
+        if (row.parentID) terminalParents.add(row.parentID);
+        // Source-proven durable completions are terminal evidence themselves.
+        // They do not demand a live native instance in every historical directory.
+        // Fresh work/input inventories and subscribed events remain independent.
+        this.#terminals.set(
+          row.id,
+          latestTerminal(this.#terminals.get(row.id), row.activity),
+        );
+        entries.set(row.id, {
+          ...row,
+          ...previous,
+          activity: previous?.activity,
+        });
+      });
+      after = rows.at(-1)!.id;
+    }
     const nextPermissions = new Map<string, PendingPermission>();
     const nextQuestions = new Map<string, PendingQuestion>();
     const knownQuestionDirectories = new Set<string>();
     // Native directory reads create retained instances and touch project clocks.
     // Without native scalar authority only previously observed activity is a
     // candidate. A catalog directory is never itself permission to load an instance.
-    const hints = catalog ? catalog.hints : await this.#db.activityCandidates(
+    const hints = seeds ? seeds.hints : await this.#db.activityCandidates(
       since,
       this.cfg.digest.batch,
       controller.signal,
     );
     const directories = new Set<string>();
     if (hints) await each(hints, (directory) => directories.add(directory));
-    else {await each(this.#index.snapshotEntries(), (entry) => {
-        const a = entry.attention;
+    else {
+      for (const id of this.#inventoryReferences) {
+        const directory = (entries.get(id) ?? this.#cache.row(id))?.directory;
+        if (directory) directories.add(directory);
+      }
+      await each(this.#cache.entries(), (entry) => {
         if (
-          entry.status !== "idle" || a.error ||
-          a.permissions + a.questions + a.childPermissions + a.childQuestions >
-            0
+          entry.status !== "idle" || entry.attention.error ||
+          pendingOwners.has(entry.id)
         ) {
           directories.add(entry.directory);
         }
-      });}
+      });
+    }
     // Native hints prioritize cold discovery; they are not authority to omit a
     // directory whose work was already observed on the preceding connection.
     for (const id of this.#liveWork.keys()) {
-      const directory = this.#index.getMetadata(id)?.directory;
+      const directory = this.#cache.row(id)?.directory;
       if (directory) directories.add(directory);
     }
     for (const id of demanded) {
-      const directory = (entries.get(id) ?? this.#index.getMetadata(id))
+      const directory = (entries.get(id) ?? this.#cache.row(id))
         ?.directory;
       if (directory) directories.add(directory);
     }
     await each(entries.values(), (entry) => {
-      const previous = this.#index.getMetadata(entry.id);
+      const previous = this.#cache.row(entry.id);
       entry.activityAuthority = hints
         ? "current"
         : previous
@@ -2281,7 +2491,8 @@ export class OpencodeV1Adapter implements Harness {
       local.push(entry);
       byDirectory.set(entry.directory, local);
     });
-    const routing = new Set<string>();
+    const routing = new Set<string>(terminalParents);
+    let activityInventoryCurrent = !!hints;
     const inventory = async (directory: string) => {
       const options = {
         owner: JSON.stringify(["activity", directory, this.#connection]),
@@ -2295,7 +2506,7 @@ export class OpencodeV1Adapter implements Harness {
           | "catalog.questions",
       >(kind: K) => {
         try {
-          return await this.#catalogReads.read(kind, { directory }, options);
+          return await this.#catalogExecutor.read(kind, { directory }, options);
         } catch (error) {
           if (!this.#current(controller)) return;
           this.diagnostic(
@@ -2314,17 +2525,18 @@ export class OpencodeV1Adapter implements Harness {
       const permissions = await read("activity.permissions");
       const questions = await read("catalog.questions");
       if (!this.#current(controller)) return;
+      if (!statuses) activityInventoryCurrent = false;
       // Each native inventory qualifies only its own facts. A failed question
       // inventory cannot discard fresh status or permission evidence.
       if (statuses) {
-        const running = new Set(
+        const running = new Set<string>(
           statuses.filter(({ status }) => status !== "idle").map(({ id }) =>
             id
           ),
         );
         for (const id of this.#liveWork.keys()) {
           if (
-            this.#index.getMetadata(id)?.directory === directory &&
+            this.#cache.row(id)?.directory === directory &&
             !running.has(id)
           ) {
             this.#liveWork.delete(id);
@@ -2351,12 +2563,12 @@ export class OpencodeV1Adapter implements Harness {
       }
       if (permissions) {
         this.#permissionInventories.set(directory, this.#connection);
-        await each(permissions, ({ tool, ...request }) => {
+        await each(permissions, (request) => {
           void this.#errors.retainHistory(
             request.sessionID,
             `permission.observe:${request.id}`,
             () =>
-              this.#retention.observe(
+              this.#retention.retainObservation(
                 request.sessionID,
                 `permission:${request.id}`,
                 { ...request },
@@ -2377,7 +2589,6 @@ export class OpencodeV1Adapter implements Harness {
             {
               directory,
               generation: this.#connection,
-              tool,
               request: {
                 ...request,
                 time: previousPermissions.get(request.id)?.request.time ??
@@ -2419,7 +2630,7 @@ export class OpencodeV1Adapter implements Harness {
           ? "current"
           : "stale";
         if (!statuses) {
-          const previous = this.#index.getMetadata(entry.id);
+          const previous = this.#cache.row(entry.id);
           if (previous) {
             entry.status = previous.status;
             entry.retry = previous.retry;
@@ -2437,23 +2648,22 @@ export class OpencodeV1Adapter implements Harness {
       }),
     );
     if (!this.#current(controller)) return;
+    this.#inventoryReferences = [];
     if (seeds) {
       // Activity inventories identify real blocked/running work independently
       // of view demand. Acquire its routing ancestry before deriving family
       // counts; placeholder entries cannot establish family membership.
       const active = [...routing];
-      await this.core.hydrate!(active, controller.signal);
+      await this.#hydrate(active, controller.signal, false, finishRow);
       if (!this.#current(controller)) return;
-      const family = function* (
-        index: import("@otk/harness").SessionIndexView,
-      ) {
+      const family = function* (cache: V1SessionCache) {
         for (const id of active) {
           yield id;
-          yield* index.ancestors(id);
+          yield* cache.ancestors(id);
         }
       };
-      await each(family(this.#index), (id) => {
-        const metadata = this.#index.getMetadata(id);
+      await each(family(this.#cache), (id) => {
+        const metadata = this.#cache.row(id);
         if (!metadata) return;
         const activity = entries.get(id);
         entries.set(id, {
@@ -2482,173 +2692,105 @@ export class OpencodeV1Adapter implements Harness {
         this.#questionFresh.set(pending.request.id, this.#connection);
       }
     }
-    const permissions = function* () {
-      for (const { request } of nextPermissions.values()) {
-        yield request.sessionID;
-      }
-    };
-    await each(
-      this.#attention.reconcile(
-        entries,
-        permissions(),
-        [...this.#questions.values()].map((pending) =>
-          pending.request.sessionID
-        ),
-      ),
-      () => {},
-    );
     if (!this.#current(controller)) return;
-    if (this.digest && sink.index) {
+    if (this.#usesBackgroundIndex) {
       // The scoped sink reconciles catalog packets without replacing absent
       // rows. Admit terminal facts together before observing individual rows.
-      await applyStartupChunks(
-        entries.values(),
-        {
-          maxRows: Math.min(8, budget),
-          budgetMs: this.cfg.digest.slicems,
-          cpu: this.cfg.digest.cpu,
-        },
-        controller.signal,
-        (packet) =>
-          this.#index.startupPacket(() => {
-            if (!this.#current(controller)) return;
-            for (const entry of packet) sink.indexUpsert(entry);
-          }),
-      );
-    } else if (this.digest) {
-      await each(entries.values(), (entry) => sink.indexUpsert(entry));
-    } else sink.indexReset([...entries.values()]);
-    if (this.digest) {
-      this.#deliveries = new DeliveryBackfill(
-        this.digest,
-        (parent, updates, reset) => {
-          if (
-            !this.#current(controller) || connection !== this.#connection
-          ) return;
-          const dirty = new Set(updates.map((row) => row.id));
-          if (reset) {
-            for (const entry of this.#index.snapshotEntries()) {
-              if (entry.parentID === parent) dirty.add(entry.id);
-            }
-          }
-          this.#deliveryJoin?.request(dirty);
-        },
-        (error) =>
-          this.diagnostic("warn", "delivery evidence unavailable", error),
-      );
-    }
-    sink.projectAuthority?.(hints ? "current" : "unknown");
-    return () =>
-      this.#publishHistory(controller, sink, connection, budget, demanded);
-  }
-
-  #requestRetainedDeliveries(
-    sink: HarnessSink,
-    candidates: readonly string[],
-  ): void {
-    for (
-      const id of sink.retainedTerminalSessions?.(candidates) ?? candidates
-    ) {
-      const parent = this.#index.getMetadata(id)?.parentID;
-      if (parent) this.#deliveries?.request(parent);
-    }
-  }
-
-  async #publishHistory(
-    controller: AbortController,
-    sink: HarnessSink,
-    connection: number,
-    maxRows: number,
-    demanded: ReadonlySet<string>,
-  ): Promise<void> {
-    const current = () =>
-      this.#current(controller) && this.#connection === connection;
-    const signal = controller.signal;
-    const budget = {
-      maxRows,
-      budgetMs: this.cfg.digest.slicems,
-      cpu: this.cfg.digest.cpu,
+      let packet: IndexEntry[] = [];
+      await each(entries.values(), (entry) => {
+        packet.push(entry);
+        if (packet.length >= Math.min(8, budget)) {
+          sink.packet(packet);
+          packet = [];
+        }
+      });
+      if (packet.length && this.#current(controller)) sink.packet(packet);
+    } else sink.packet([...entries.values()]);
+    const inventoryBySession = new Map<
+      string,
+      {
+        permission: ReturnType<typeof permissionFact>[];
+        question: ReturnType<typeof questionFact>[];
+      }
+    >();
+    const group = function group(id: string) {
+      let value = inventoryBySession.get(id);
+      if (!value) {
+        inventoryBySession.set(id, value = { permission: [], question: [] });
+      }
+      return value;
     };
-    // A retained helper with an independent early demand may already have
-    // routing metadata even when the native terminal inventory omits it.
-    if (this.#deliveries) {
-      await applyStartupChunks(demanded, budget, signal, (ids) => {
-        if (current()) this.#requestRetainedDeliveries(sink, ids);
-      });
-    }
-    const digest = this.digest;
-    const order = new StartupTerminalOrder({
-      current,
-      signal,
-      batch: maxRows,
-      snapshot: (id) => this.#index.snapshotEntry(id),
-      read: digest &&
-        ((ids) =>
-          digest.read("supervision.terminalsByID", { ids }, {
-            owner: `supervision:${connection}`,
-            priority: "background",
-            signal,
-          })),
+    await each(this.#permissions.values(), ({ request, generation }) => {
+      group(request.sessionID).permission.push(
+        permissionFact(request, generation === connection),
+      );
     });
-    let after = "";
-    while (current()) {
-      const rows = digest
-        ? await digest.read("supervision.terminals", { after }, {
-          owner: `supervision:${connection}`,
-          priority: "background",
-          signal,
-        })
-        : await runServingTurn(
-          () => current() ? this.#db.terminals(after, maxRows) : [],
-          signal,
-        );
-      if (!current()) return;
-      if (!rows.length) break;
-      const ordered = await order.page(rows);
-      if (!current()) return;
-      await applyStartupChunks(ordered, budget, signal, (page) => {
-        if (!current()) return;
-        this.#index.startupPacket(() => {
-          for (const row of page) {
-            const live = this.#index.getMetadata(row.id);
-            if (live?.deleted || !this.#errors.accepts(row.id)) continue;
-            // Only the worker's source is already proven. Standalone lookup
-            // still requires identity agreement with the live API catalog.
-            if (
-              !this.digest && (!live || live.directory !== row.directory ||
-                live.timeCreated !== row.timeCreated)
-            ) continue;
-            this.#terminals.set(
-              row.id,
-              latestTerminal(this.#terminals.get(row.id), row.activity),
-            );
-            sink.indexUpsert(live ?? row);
-            if (row.parentID) this.#deliveries?.request(row.parentID);
-          }
+    await each(this.#questions.values(), ({ request }) => {
+      group(request.sessionID).question.push(
+        questionFact(
+          request,
+          this.#questionFresh.get(request.id) === connection,
+        ),
+      );
+    });
+    await each(entries.values(), (entry) => {
+      const stream = this.#stream;
+      if (!stream) return;
+      for (const kind of ["permission", "question"] as const) {
+        const items = group(entry.id)[kind];
+        const authority = kind === "permission"
+          ? this.#permissionInventories.get(entry.directory) === connection
+          : knownQuestionDirectories.has(entry.directory);
+        this.cfg.report.requests({
+          stream,
+          session: entry.id as SessionID,
+          upsert: items,
+          complete: {
+            kind,
+            ids: items.map(function id(item) {
+              return item.id;
+            }),
+            authority:
+              authority || (!!hints && !directories.has(entry.directory))
+                ? "current"
+                : "unknown",
+          },
         });
-      });
-      after = rows.at(-1)!.id;
-    }
-    if (current()) sink.bootstrapComplete();
-  }
-  #hasProvenPendingRoute(id: string, directory?: string): boolean {
-    let reachedRoot = false;
-    sessionAncestors(id, (key) => {
-      const entry = this.#index.getMetadata(key);
-      if (
-        !entry?.directory || !entry.projectID || entry.deleted ||
-        this.#retired.has(key) ||
-        key === id && directory !== undefined && entry.directory !== directory
-      ) return;
-      // A stopped walk is not proof unless it actually saw a native root.
-      reachedRoot = entry.parentID === undefined;
-      return entry;
+      }
     });
-    return reachedRoot;
+    this.#reportActivityInventory(
+      entries.values(),
+      activityInventoryCurrent,
+      controller,
+    );
+    sink.projectAuthority?.(hints ? "current" : "unknown");
+  }
+  #reportActivityInventory(
+    rows: Iterable<IndexEntry>,
+    current: boolean,
+    controller: AbortController,
+  ): void {
+    const stream = this.#stream;
+    if (!stream || !current || !this.#current(controller)) return;
+    const activity: NonNullable<
+      Parameters<OpencodeV1AdapterConfig["report"]["sessions"]>[0]["activity"]
+    > = [];
+    for (const row of rows) {
+      if (row.status === "idle") continue;
+      activity.push({
+        session: row.id as SessionID,
+        state: row.status === "retry" ? "retrying" : row.status,
+      });
+    }
+    this.cfg.report.sessions({
+      stream,
+      activity,
+      activityComplete: { authority: "current" },
+    });
   }
   /** Scalar routing/activity facts for IDs outside the demanded metadata window. */
   #activityEntry(id: string, directory: string): IndexEntry {
-    return this.#index.getMetadata(id) ?? {
+    return this.#cache.row(id) ?? {
       id,
       directory,
       projectID: "",
@@ -2668,7 +2810,7 @@ export class OpencodeV1Adapter implements Harness {
   }
   #question(
     id: string,
-    request?: import("@otk/protocol").QuestionRequest,
+    request?: QuestionRequest,
     directory?: string,
   ): void {
     if (request) {
@@ -2680,7 +2822,9 @@ export class OpencodeV1Adapter implements Harness {
   }
   #disposeSession(id: string): Promise<void> {
     const sink = this.#sink;
-    this.publication.sessionEnded(id, "deleted");
+    this.#textReports.release(id);
+    this.#unknownAppendBase.delete(id);
+    this.#replyOutput.release(id);
     this.#pendingPrompts.delete(id);
     this.#completionReads.delete(id);
     this.#confirmedIdle.delete(id);
@@ -2693,133 +2837,51 @@ export class OpencodeV1Adapter implements Harness {
     for (const [key, pending] of this.#permissions) {
       if (pending.request.sessionID !== id) continue;
       this.#permissions.delete(key);
-      this.#attention.change(id, "permissions", -1);
-      {
-        sink.content(id, {
-          op: "permission.remove",
-          requestID: key,
-          sessionID: id,
-        });
-      }
+      sink.requests(id, { remove: [key] });
     }
     for (const { request } of this.#questions.values()) {
       if (request.sessionID !== id) continue;
       const key = request.id;
       this.#question(key);
-      {
-        sink.content(id, {
-          op: "question.remove",
-          requestID: key,
-          sessionID: id,
-        });
-      }
+      sink.requests(id, { remove: [key], view: "question" });
     }
-    this.#attention.dispose(id, !!this.digest);
-    this.#tasks.dispose(id);
-    this.#colors.release(id);
     this.#reverts.delete(id);
     this.#revertRecords.delete(id);
-    this.#recovery.release(id);
     this.#clocks.release(id);
     this.#releaseRevert(id);
     this.#selectionIntents.release(ids.decode(id));
     this.#transcript.release(id);
     return history;
   }
-  /** Read the shared metadata identity for an accepted native authority fact. */
+  /** Read the last native metadata for an accepted authority fact. */
   #metadata(id: string): IndexEntry | undefined {
-    const entry = this.#index.getMetadata(id);
-    if (!entry) return;
-    const { deleted: _deleted, ...metadata } = entry;
-    return metadata;
+    return this.#cache.row(id);
   }
-  /** End native ownership while retaining the authoritative metadata identity. */
-  retireSession(id: string): void {
-    this.#retired.add(id);
-    void this.#disposeSession(id);
-    const entry = this.#index.getMetadata(id);
-    if (entry) {
-      entry.status = "idle";
-      delete entry.retry;
-      entry.attention = {
-        permissions: 0,
-        questions: 0,
-        childPermissions: 0,
-        childQuestions: 0,
-      };
-      this.#sink.indexUpsert(entry);
-    }
-  }
-  restoreSession(id: string): void {
-    this.#retired.delete(id);
-  }
-  async #handle(
-    event: Envelope,
-    controller: AbortController,
-    live = false,
+  async #reportNativeRemoval(
+    id: string,
+    connection: number,
+    metadata?: IndexEntry,
   ): Promise<void> {
+    if (this.#connection !== connection || this.#retired.has(id)) return;
+    this.#retired.add(id);
+    this.#cache.remove(id);
+    this.#failureTurns.delete(id);
+    this.#failureAttempts.remove(id);
+    const disposal = this.#disposeSession(id);
+    this.#sink?.remove(id, metadata);
+    await Promise.all([disposal, this.#retention.retire(id)]);
+  }
+
+  async #handle(event: Envelope, controller: AbortController): Promise<void> {
     try {
-      await this.#event(event, controller, live);
+      await this.#event(event, controller);
     } catch (error) {
       if (this.#current(controller)) {
         this.diagnostic("warn", `harness event ${event.payload?.type}`, error);
       }
     }
   }
-  #queueProjects(
-    controller: AbortController,
-    directory?: string,
-    discover = false,
-  ): void {
-    const refresh = this.#projectRefresh, digest = this.digest;
-    if (!refresh || !digest?.projects) return;
-    const discovery = this.#projectDiscovery;
-    let attempt: { directory: string; token: symbol } | undefined;
-    if (directory === undefined) discovery.clear();
-    else if (!discover) discovery.delete(directory);
-    else {
-      if (discovery.has(directory)) return;
-      attempt = { directory, token: Symbol() };
-      discovery.set(directory, attempt.token);
-    }
-    const connection = this.#connection, sink = this.#sink;
-    // Live seed reads share one owner so a held older read cannot publish
-    // after a newer create/delete refresh or an inventory fallback.
-    refresh.request(
-      directory === undefined ? "inventory" : `project:${directory}`,
-      async (latest) => {
-        const current = () =>
-          latest() && this.#current(controller) &&
-          connection === this.#connection &&
-          (!attempt || discovery.get(attempt.directory) === attempt.token);
-        let settled = false;
-        try {
-          if (!current()) return;
-          const seeds = await digest.projects!(
-            connection,
-            refresh.signal,
-            undefined,
-            directory,
-          );
-          if (!current()) return;
-          await sink.projectSeeds?.(seeds.projects, current);
-          settled = current();
-        } finally {
-          if (
-            !settled && attempt &&
-            discovery.get(attempt.directory) === attempt.token
-          ) {
-            discovery.delete(attempt.directory);
-          }
-        }
-      },
-    );
-  }
-  async #event(
-    event: Envelope,
-    controller: AbortController,
-    live: boolean,
-  ): Promise<void> {
+  async #event(event: Envelope, controller: AbortController): Promise<void> {
     if (!this.#current(controller)) return;
     const sink = this.#sink;
     const { type, properties: p } = event.payload;
@@ -2831,13 +2893,18 @@ export class OpencodeV1Adapter implements Harness {
     }
     const catalogKinds = this.catalogs.event(event);
     if (catalogKinds) {
-      if (catalogKinds.includes("agents")) this.#colors.reset();
-      if (catalogKinds.includes("project") && this.digest?.projects) {
+      if (catalogKinds.includes("agents")) {
+        this.cfg.report.status({ changed: ["catalogs.session.agents"] });
+      }
+      if (catalogKinds.includes("project") && this.#usesBackgroundIndex) {
         if (type === "project.updated" && p) {
           const update = nativeProjectMetadata(p);
-          if (update && sink.projectMetadata?.(update, "event")) return;
+          if (update) {
+            sink.projectMetadata(update, "event");
+            return;
+          }
         }
-        this.#queueProjects(controller);
+        await this.#refreshProjectScope(controller);
       }
       return;
     }
@@ -2849,135 +2916,67 @@ export class OpencodeV1Adapter implements Harness {
       ? (p.info as Session)?.id
       : p.sessionID ?? (p.info as Info)?.sessionID ??
         (p.part as RawPart)?.sessionID;
-    if (typeof nativeID === "string" && type.startsWith("message.")) {
-      const id = ids.encode(nativeID);
-      this.#transcript.changed(id);
-      const messageID = type === "message.updated"
-        ? (p.info as Info | undefined)?.id
-        : (p.part as RawPart | undefined)?.messageID ?? p.messageID;
-      if (typeof messageID === "string") {
-        this.publication.replay.observeWitness(id, messageID);
-      }
-    }
-    if (this.digest && typeof nativeID === "string") {
-      const id = ids.encode(nativeID), revision = ++this.#digestRevision;
-      if (type === "session.deleted") {
-        this.#retired.add(id);
-        this.#selectionIntents.release(nativeID);
-        this.#clocks.release(id);
-        this.#releaseRevert(id);
-        const metadata = this.#metadata(id) ?? mapIndex(p.info as Session);
-        void this.digest.deleted(
-          this.#connection,
-          id,
-          revision,
-          metadata,
-        ).catch((error) => this.diagnostic("warn", "digest deletion", error));
-      } else if (
-        [
-          "session.created",
-          "session.updated",
-          "message.updated",
-          "message.removed",
-          "message.part.updated",
-          "message.part.removed",
-          "session.status",
-          "session.idle",
-          "session.error",
-          "permission.asked",
-          "question.asked",
-        ].includes(type)
-      ) {
-        this.digest.observe(this.#connection, [{
-          sessionID: id,
-          ...(event.directory
-            ? {
-              metadata: {
-                ...(type === "session.created" || type === "session.updated"
-                  ? mapIndex(p.info as Session)
-                  : this.#activityEntry(id, event.directory)),
-                status: "idle" as const,
-                retry: undefined,
-                attention: {
-                  permissions: 0,
-                  questions: 0,
-                  childPermissions: 0,
-                  childQuestions: 0,
-                },
-              },
-            }
-            : {}),
-          revision,
-          reason: type === "session.created" || type === "session.updated"
-            ? "metadata"
-            : type.startsWith("message.")
-            ? "messages"
-            : "attention",
-          ...(type === "message.updated"
-            ? { messages: [(p.info as Info).id] }
-            : type === "message.removed"
-            ? { messages: [String(p.messageID)] }
-            : type.startsWith("message.part.")
-            ? {
-              messages: [String((p.part as RawPart)?.messageID ?? p.messageID)],
-            }
-            : {}),
-        }]);
-      }
-      if (
-        [
-          "message.updated",
-          "message.removed",
-          "message.part.updated",
-          "message.part.removed",
-        ].includes(type) &&
-        (this.#index.getMetadata(id)?.parentID || this.#index.helper(id))
-      ) {
-        this.digest.observe(this.#connection, [{
-          sessionID: id,
-          revision,
-          reason: "helper",
-          messages: [
-            String(
-              p.messageID ?? (p.info as Info)?.id ??
-                (p.part as RawPart)?.messageID ?? "",
-            ),
-          ],
-        }]);
-      }
-    }
+    const sessionID = typeof nativeID === "string" ? ids.encode(nativeID) : "";
     if (type === "server.instance.disposed") {
-      this.publication.ownerLost();
-      this.publication.release();
+      this.#textReports.release();
+      this.#replyOutput.release();
       this.#transcript.invalidate();
+      // Native instance disposal replaces the inventory cut, not the SSE connection.
+      this.#closeReport();
+      this.#stream = this.#openNativeReport(true);
       this.#abortCommands();
       this.#errors.reset();
       this.#questions.uncertain();
       this.catalogs.reset(event.directory);
-      this.#colors.reset();
       try {
-        const publishHistory = await this.#bootstrap(controller);
-        await publishHistory?.();
+        await this.#bootstrap(controller);
+        await this.#snapshotHeldTranscripts(controller);
       } catch (error) {
         // A failed authoritative bootstrap remains a connection-level failure.
         this.#disconnect(controller);
         throw error;
       }
+      if (this.#current(controller)) {
+        sink.bootstrapComplete();
+        this.#readyReader(controller);
+      }
       return;
     }
     const info = p.info as Info | undefined;
     const raw = p.part as RawPart | undefined;
-    const sessionID = typeof nativeID === "string" ? ids.encode(nativeID) : "";
+    // A retired session cannot reopen through a message or an activity report.
+    if (
+      this.#retired.has(sessionID) &&
+      type !== "session.created" && type !== "session.updated" &&
+      type !== "session.deleted"
+    ) return;
+    if (sessionID && type.startsWith("message.")) {
+      this.#transcript.changed(sessionID);
+      const messageID = type === "message.updated"
+        ? info?.id
+        : raw?.messageID ?? p.messageID;
+      if (typeof messageID === "string") {
+        sink.transcript(sessionID, { changed: [messageID] });
+      }
+    }
     if (
       sessionID && type === "message.part.updated" && raw &&
       (raw.tool === "task" && raw.state?.status === "completed" ||
         raw.type === "text" && raw.synthetic)
-    ) this.#deliveries?.record(sessionID, { id: raw.id });
+    ) {
+      this.#observeDelivery({
+        parentID: sessionID as SessionID,
+        witness: { id: raw.id },
+      });
+    }
     if (
       sessionID &&
       (type === "message.part.removed" || type === "message.removed")
     ) {
-      this.#deliveries?.request(sessionID, true);
+      this.#observeDelivery({
+        parentID: sessionID as SessionID,
+        refresh: true,
+      });
     }
     if (sessionID) {
       const turn = this.#failureTurns.get(sessionID) ?? {};
@@ -3004,29 +3003,24 @@ export class OpencodeV1Adapter implements Harness {
       if (turn.candidate || turn.prompt) {
         this.#failureTurns.set(sessionID, turn);
       }
-      if (type === "session.deleted") {
-        this.#failureTurns.delete(sessionID);
-        this.#failureAttempts.remove(sessionID);
-      }
     }
     if (
-      sessionID && this.digest?.projects &&
-      (type === "permission.asked" || type === "question.asked") &&
-      !this.#hasProvenPendingRoute(sessionID, event.directory)
+      sessionID && this.#usesBackgroundIndex &&
+      (type === "permission.asked" || type === "question.asked")
     ) {
-      // Unknown routes still use keyed hydration, even without view demand.
-      // Proven routes need no read before publishing mandatory pending input.
+      // Pending input is mandatory demand even when no view has acquired the
+      // asking session. Use the same keyed routing owner as cold inventory.
       try {
-        await this.core.hydrate!([sessionID], controller.signal);
+        await this.#hydrate([sessionID], controller.signal, true);
       } catch (error) {
         if (!this.#current(controller)) return;
         // Unavailable routing cannot discard an authoritative received request.
         // Retain its direct attention/actions while native metadata recovers.
         this.diagnostic("warn", "pending input routing", error);
       }
-      if (!this.#current(controller)) return;
+      if (!this.#current(controller) || this.#retired.has(sessionID)) return;
     }
-    let entry = this.#index.getMetadata(sessionID);
+    let entry = this.#cache.row(sessionID);
     if (
       !entry && sessionID && event.directory &&
       [
@@ -3037,30 +3031,22 @@ export class OpencodeV1Adapter implements Harness {
         "question.asked",
       ].includes(type)
     ) {
-      entry = this.#index.getMetadata(sessionID);
-      if (!entry) {
-        entry = this.#activityEntry(sessionID, event.directory);
-        sink.indexUpsert(entry);
-      }
+      entry = this.#activityEntry(sessionID, event.directory);
+      sink.session(entry);
     }
-    if (
-      (entry?.deleted || this.#retired.has(sessionID)) &&
-      type !== "session.created" && type !== "session.updated" &&
-      type !== "session.deleted"
-    ) return;
     if (type === "session.created" || type === "session.updated") {
-      this.#catalogExecutor?.invalidateSessionLists();
+      this.#catalogExecutor.invalidateSessionLists();
       if (typeof info?.id !== "string" || !info.id) {
         throw new Error(`Malformed ${type}: session id missing`);
       }
       const session = p.info as Session,
         mapped = mapIndex(session),
-        old = this.#index.getMetadata(mapped.id);
+        old = this.#cache.row(mapped.id);
+      this.#retired.delete(mapped.id);
       const previousCutoff = this.#reverts.get(mapped.id);
       if (session.revert && previousCutoff !== session.revert.messageID) {
-        sink.heldRepair?.(mapped.id, {
-          kind: "revert",
-          boundaryID: session.revert.messageID,
+        sink.transcript(mapped.id, {
+          invalid: { kind: "tail", from: session.revert.messageID },
         });
       }
       this.#transcript.observe(session);
@@ -3071,9 +3057,12 @@ export class OpencodeV1Adapter implements Harness {
         mapped.attention = old.attention;
       }
       this.#errorEntry(mapped);
-      this.#attention.upsert(mapped);
+      this.#sink.session(mapped);
+      if (type === "session.created" && this.#usesBackgroundIndex) {
+        await this.#refreshProjectScope(controller, mapped.directory);
+      }
       if (
-        this.publication.subscribed(mapped.id) &&
+        this.#viewers.has(mapped.id) &&
         (session.revert || previousCutoff) &&
         previousCutoff !== session.revert?.messageID
       ) {
@@ -3081,7 +3070,6 @@ export class OpencodeV1Adapter implements Harness {
         this.#releaseRevert(mapped.id);
         if (session.revert) {
           this.#reverts.set(mapped.id, session.revert.messageID);
-          this.#tasks.cutoff(mapped.id, session.revert.messageID);
         } else {
           this.#reverts.delete(mapped.id);
           this.#revertRecords.delete(mapped.id);
@@ -3089,20 +3077,23 @@ export class OpencodeV1Adapter implements Harness {
         const local = new AbortController();
         this.#revertReads.set(mapped.id, local);
         const signal = AbortSignal.any([controller.signal, local.signal]);
-        const epoch = this.publication.replay.clock(mapped.id).epoch;
         void this.#revertInfo(session, signal, "visible").then((revert) => {
           if (
             signal.aborted || !this.#current(controller) ||
-            !this.publication.subscribed(mapped.id) ||
-            this.publication.replay.clock(mapped.id).epoch !== epoch ||
+            !this.#viewers.has(mapped.id) ||
             this.#revertReads.get(mapped.id) !== local
           ) return;
-          sink.content(mapped.id, {
-            op: "session.revert",
-            boundaryID: revert?.boundaryID,
-            messageIDs: revert?.messageIDs ?? [],
-            files: revert?.files || [],
-            prompt: revert?.prompt,
+          sink.transcript(mapped.id, {
+            state: revert?.boundaryID
+              ? {
+                revert: {
+                  boundaryID: revert.boundaryID,
+                  messageIDs: revert.messageIDs ?? [],
+                  files: revert.files || [],
+                  prompt: revert.prompt && historyEntryFact(revert.prompt),
+                },
+              }
+              : { cleared: ["revert"] },
           });
         }).catch((error) => {
           if (!signal.aborted) {
@@ -3114,13 +3105,6 @@ export class OpencodeV1Adapter implements Harness {
           }
         });
       }
-      if (type === "session.created") {
-        this.#queueProjects(
-          controller,
-          mapped.directory,
-          live,
-        );
-      }
       return;
     }
     if (type === "session.deleted") {
@@ -3128,9 +3112,18 @@ export class OpencodeV1Adapter implements Harness {
       if (typeof id !== "string" || !id) {
         throw new Error("Malformed session.deleted: session id missing");
       }
-      await this.#disposeSession(ids.encode(id));
-      await this.#retention.remove(ids.encode(id));
-      this.#queueProjects(controller, (p.info as Session).directory);
+      const session = ids.encode(id);
+      await this.#reportNativeRemoval(
+        session,
+        this.#connection,
+        this.#metadata(session) ?? mapIndex(p.info as Session),
+      );
+      if (this.#usesBackgroundIndex) {
+        await this.#refreshProjectScope(
+          controller,
+          (p.info as Session).directory,
+        );
+      }
       return;
     }
     if (!sessionID) throw new Error(`Malformed ${type}: session id missing`);
@@ -3154,7 +3147,7 @@ export class OpencodeV1Adapter implements Harness {
         const key = `retry:${
           event.payload.id ?? `${status.attempt}:${status.next}`
         }`;
-        const previous = this.#retention.get(sessionID, key);
+        const previous = await this.#retention.read(sessionID, key);
         const created = previous?.created ?? Date.now();
         const message = eventRecord(
           ids.decode(sessionID),
@@ -3168,25 +3161,22 @@ export class OpencodeV1Adapter implements Harness {
               ? previous.message.runStatus?.turnID
               : undefined),
         );
-        await this.#retention.put({ id: key, sessionID, created, message });
+        await this.#retention.retain({ id: key, sessionID, created, message });
         const turn = this.#failureTurns.get(sessionID);
         if (turn && message.runStatus?.state === "retrying") {
           turn.retryRecord = key;
         }
-        if (this.publication.subscribed(sessionID)) {
-          sink.content(sessionID, {
-            op: "message.upsert",
-            message: recordReference(message),
-          });
+        if (this.#viewers.has(sessionID)) {
+          sink.transcript(sessionID, messageChange(recordReference(message)));
         }
       } else if (status.type === "busy") {
         await this.#resumeRetry(sessionID);
       }
       if (status.type === "idle") {
-        for (const observation of this.#boundaryIdle.get(sessionID) ?? []) {
-          if (observation.signal === controller.signal) observation.observe();
+        for (const idle of this.#boundaryIdle.get(sessionID) ?? []) {
+          idle.observe();
         }
-        this.publication.sessionEnded(sessionID, "idle");
+        sink.activity(sessionID, { state: "idle" });
       }
       if (entry) {
         if (status.type === "idle") this.#idle.set(sessionID, this.#connection);
@@ -3209,10 +3199,9 @@ export class OpencodeV1Adapter implements Harness {
       }
       // Index reads are detached values: commit status before the error owner
       // publishes its independent clear observation against that same record.
-      if (entry) sink.indexUpsert(entry);
+      if (entry) sink.session(entry);
       if (status.type === "busy") this.#errors.clear(sessionID);
       if (status.type === "idle") {
-        this.#recovery.terminal(sessionID);
         this.#confirmCompletion(sessionID);
       }
       return;
@@ -3221,10 +3210,9 @@ export class OpencodeV1Adapter implements Harness {
       if (!this.#errors.accepts(sessionID)) return;
       if (this.#failureAttempts.replay(sessionID, event.payload.id)) return;
       const error = p.error as Info["error"];
-      this.publication.sessionEnded(
-        sessionID,
-        error?.name === "MessageAbortedError" ? "aborted" : "error",
-      );
+      if (error?.name === "MessageAbortedError") {
+        sink.activity(sessionID, { state: "ended", outcome: "aborted" });
+      }
       // Native cancellation belongs to NT4's Interrupted record, not a failed
       // submission/execution. Keep its existing independent diagnostic channel.
       if (error?.name === "MessageAbortedError") {
@@ -3246,11 +3234,11 @@ export class OpencodeV1Adapter implements Harness {
         facts: {
           ...this.client.failureFacts(error),
           actionLabel: "Running session",
-          origin: this.#retention.get(
+          origin: (await this.#retention.read(
             sessionID,
             `submission:${this.#failureTurns.get(sessionID)?.prompt}`,
-          )?.request?.origin as
-            | import("@otk/protocol").RequestOrigin
+          ))?.request?.origin as
+            | Operation["origin"]
             | undefined,
           target: { sessionID, label: entry?.title },
           outcome: "rejected" as const,
@@ -3268,17 +3256,17 @@ export class OpencodeV1Adapter implements Harness {
       const message = requestFailureRecord(
         sessionID,
         failure,
-        this.#failureCreated(sessionID, recordID),
+        await this.#failureCreated(sessionID, recordID),
         this.#failureTurns.get(sessionID)?.prompt,
         recordID,
         terminal,
       );
-      const previous = this.#retention.get(sessionID, message.id);
+      const previous = await this.#retention.read(sessionID, message.id);
       const priorPart = previous?.message?.parts.find((part) =>
-        part.kind === "external" && part.failure
+        part.kind === "external" && part.publicFailure
       );
       const priorFailure = priorPart?.kind === "external"
-        ? priorPart.failure
+        ? priorPart.publicFailure
         : undefined;
       const priorReason = priorFailure?.facts?.reason,
         nextReason = failure.facts.reason;
@@ -3306,19 +3294,16 @@ export class OpencodeV1Adapter implements Harness {
       );
       const retainedPart = retained.parts[0];
       const retainedFailure = retainedPart.kind === "external"
-        ? retainedPart.failure
+        ? retainedPart.publicFailure
         : undefined;
-      await this.#retention.put({
+      await this.#retention.retain({
         id: message.id,
         sessionID,
         created: previous?.created ?? message.time.created,
         message: retained,
       });
-      if (this.publication.subscribed(sessionID)) {
-        sink.content(sessionID, {
-          op: "message.upsert",
-          message: retained,
-        });
+      if (this.#viewers.has(sessionID)) {
+        sink.transcript(sessionID, messageChange(retained));
       }
       this.#errors.native(sessionID, {
         failure: retainedFailure,
@@ -3340,26 +3325,20 @@ export class OpencodeV1Adapter implements Harness {
       this.#permissions.set(request.id, {
         request: mapped,
         directory: event.directory,
-        tool: request.tool,
         generation: this.#connection,
+        tool: request.tool,
       });
       if (previous !== sessionID) {
-        if (previous) this.#attention.change(previous, "permissions", -1);
-        this.#attention.change(sessionID, "permissions", 1);
-      } else if (entry) {
-        // Changed request metadata must wake the same server index observer even
-        // when the number of pending requests did not change.
-        sink.indexUpsert(entry);
+        if (previous) {
+          sink.requests(previous, { remove: [request.id] });
+        }
       }
-      sink.content(sessionID, {
-        op: "permission.upsert",
-        request: mapped,
-      });
+      sink.requests(sessionID, { upsert: [permissionFact(mapped, true)] });
       await this.#errors.retainHistory(
         sessionID,
         `permission.ask:${request.id}`,
         () =>
-          this.#retention.observe(
+          this.#retention.retainObservation(
             sessionID,
             `permission:${request.id}`,
             p,
@@ -3372,17 +3351,11 @@ export class OpencodeV1Adapter implements Harness {
     if (type === "permission.replied") {
       const previous = this.#permissions.get(String(p.requestID));
       this.#permissions.delete(String(p.requestID));
-      if (previous) {
-        this.#attention.change(previous.request.sessionID, "permissions", -1);
-      }
-      sink.content(sessionID, {
-        op: "permission.remove",
-        requestID: String(p.requestID),
-        sessionID,
-      });
+      const owner = previous?.request.sessionID ?? sessionID;
+      sink.requests(owner, { remove: [String(p.requestID)] });
       const key = `permission:${String(p.requestID)}`;
       await this.#errors.retainHistory(sessionID, key, async () => {
-        const retained = this.#retention.get(sessionID, key);
+        const retained = await this.#retention.read(sessionID, key);
         const created = retained?.created ?? Date.now();
         const message = eventRecord(
           ids.decode(sessionID),
@@ -3392,18 +3365,15 @@ export class OpencodeV1Adapter implements Harness {
           p,
           retained?.request,
         );
-        await this.#retention.put({
+        await this.#retention.retain({
           id: key,
           sessionID,
           created,
           request: retained?.request,
           message,
         });
-        if (this.publication.subscribed(sessionID)) {
-          sink.content(sessionID, {
-            op: "message.upsert",
-            message: recordReference(message),
-          });
+        if (this.#viewers.has(sessionID)) {
+          sink.transcript(sessionID, messageChange(recordReference(message)));
         }
       });
       return;
@@ -3414,16 +3384,12 @@ export class OpencodeV1Adapter implements Harness {
       }
       const request = mapQuestion(p as unknown as RawQuestion);
       this.#question(String(p.id), request, event.directory);
-      sink.content(sessionID, {
-        op: "question.upsert",
-        request,
-      });
       const created = Date.now();
       await this.#errors.retainHistory(
         sessionID,
         `question.ask:${String(p.id)}`,
         () =>
-          this.#retention.observe(
+          this.#retention.retainObservation(
             sessionID,
             `question:${String(p.id)}`,
             p,
@@ -3435,14 +3401,9 @@ export class OpencodeV1Adapter implements Harness {
     }
     if (type === "question.replied" || type === "question.rejected") {
       this.#question(String(p.requestID));
-      sink.content(sessionID, {
-        op: "question.remove",
-        requestID: String(p.requestID),
-        sessionID,
-      });
       const key = `question:${String(p.requestID)}`;
       await this.#errors.retainHistory(sessionID, key, async () => {
-        const retained = this.#retention.get(sessionID, key);
+        const retained = await this.#retention.read(sessionID, key);
         const created = retained?.created ?? Date.now();
         const message = eventRecord(
           ids.decode(sessionID),
@@ -3452,18 +3413,15 @@ export class OpencodeV1Adapter implements Harness {
           p,
           retained?.request,
         );
-        await this.#retention.put({
+        await this.#retention.retain({
           id: key,
           sessionID,
           created,
           request: retained?.request,
           message,
         });
-        if (this.publication.subscribed(sessionID)) {
-          sink.content(sessionID, {
-            op: "message.upsert",
-            message: recordReference(message),
-          });
+        if (this.#viewers.has(sessionID)) {
+          sink.transcript(sessionID, messageChange(recordReference(message)));
         }
       });
       return;
@@ -3474,34 +3432,30 @@ export class OpencodeV1Adapter implements Harness {
     if (
       type === "message.updated" && info?.role === "assistant" &&
       !assistantSettled(info)
-    ) this.publication.replyOpened(sessionID, info.id);
+    ) {
+      this.#replyOutput.open(sessionID, info.id);
+      sink.activity(sessionID, {
+        state: "busy",
+        reply: info.id,
+        at: info.time.created,
+      });
+    }
     const completedOutput =
       type === "message.updated" && info?.role === "assistant" &&
         assistantSettled(info)
-        ? this.publication.outputEnd(info.id)
+        ? this.#replyOutput.end(sessionID, info.id)
         : undefined;
     if (
       type === "message.updated" && info?.role === "assistant" &&
       assistantSettled(info)
     ) {
-      this.publication.replyEnded(sessionID, info.id);
-    }
-    if (
-      type === "message.updated" && info?.role === "assistant" &&
-      assistantSettled(info)
-    ) {
-      this.#recovery.checkpoint(
-        sessionID,
-        info.id,
-        String(++this.#recoveryRevision),
-      );
-      this.#recovery.terminal(sessionID, info.id);
-    } else if (type === "message.updated" && info) {
-      this.#recovery.checkpoint(
-        sessionID,
-        info.id,
-        String(++this.#recoveryRevision),
-      );
+      sink.activity(sessionID, {
+        state: "ended",
+        reply: info.id,
+        at: info.time.completed,
+      });
+      this.#textReports.release(sessionID, info.id);
+      this.#replyOutput.release(sessionID, info.id);
     }
     if (type === "message.updated" && info) {
       this.#clocks.release(sessionID, info.id);
@@ -3520,61 +3474,68 @@ export class OpencodeV1Adapter implements Harness {
           { ...terminalFacts(info), terminalOrigin: "live" },
         ),
       );
-      const parent = this.#index.getMetadata(sessionID)?.parentID;
-      if (parent) this.#deliveries?.request(parent, true);
-      const current = this.#index.getMetadata(sessionID);
+      const parent = this.#cache.row(sessionID)?.parentID;
+      if (parent) {
+        this.#observeDelivery({ parentID: parent as SessionID, refresh: true });
+      }
+      const current = this.#cache.row(sessionID) ??
+        (event.directory
+          ? this.#activityEntry(sessionID, event.directory)
+          : undefined);
       if (current) {
         current.timeUpdated = Math.max(
           current.timeUpdated,
           terminalToken(info),
         );
-        sink.indexUpsert(current);
+        sink.session(current);
         this.#confirmCompletion(sessionID);
       }
     }
     if (type === "message.removed") {
+      this.#textReports.release(sessionID, String(p.messageID));
+      this.#replyOutput.release(sessionID, String(p.messageID));
       this.#records.remove(ids.decode(sessionID), String(p.messageID));
       this.#clocks.release(sessionID, String(p.messageID));
       this.#selectionIntents.release(ids.decode(sessionID));
-      this.#recovery.message(String(p.messageID), sessionID);
-      this.publication.replyRemoved(sessionID, String(p.messageID));
     }
     if (type === "message.part.removed") {
+      this.#replyOutput.release(
+        sessionID,
+        String(p.messageID),
+        String(p.partID),
+      );
+      this.#textReports.release(
+        sessionID,
+        String(p.messageID),
+        String(p.partID),
+      );
       this.#records.remove(
         ids.decode(sessionID),
         String(p.messageID),
         String(p.partID),
       );
       this.#clocks.release(sessionID, String(p.messageID));
-      this.#recovery.part(String(p.messageID), String(p.partID), sessionID);
-      this.publication.partRemoved(
-        sessionID,
-        String(p.messageID),
-        String(p.partID),
-      );
-    }
-    if (type === "message.part.updated" && raw && raw.tool !== "task") {
-      this.#tasks.remove(sessionID, raw.messageID, raw.id);
     }
     const record = type === "message.part.updated" && raw &&
-        this.publication.subscribed(sessionID)
+        this.#viewers.has(sessionID)
       ? this.#records.part(raw)
       : undefined;
-    let finishedPart: Part | undefined;
+    let reportedText = false;
     if (type === "message.part.updated" && raw) {
       this.#clocks.release(sessionID, raw.messageID);
-      this.#recovery.part(raw.messageID, raw.id, sessionID);
       if (
         raw.type === "tool" ||
         ((raw.type === "text" || raw.type === "reasoning") &&
           raw.time?.start !== undefined)
       ) {
-        this.publication.observeOutput(
+        const observed = Date.now();
+        const end = raw.type === "tool" ? raw.state?.time?.end : raw.time?.end;
+        this.#replyOutput.observe(
           sessionID,
           raw.messageID,
-          Date.now(),
-          raw.type === "tool" ? raw.state?.time?.end : raw.time?.end,
           raw.id,
+          observed,
+          end,
         );
       }
       if (
@@ -3583,32 +3544,27 @@ export class OpencodeV1Adapter implements Harness {
         !record?.info.summary &&
         raw.time?.start !== undefined && raw.time.end === undefined
       ) {
-        const part = this.publication.open(
+        this.#textReports.start(
           sessionID,
           raw.messageID,
-          mapStreamingShell(raw),
+          transcriptPartFact(mapStreamingShell(raw)),
           raw.text || "",
         );
-        if (
-          part.stream?.recovering
-        ) {
-          this.#recovery.touch(sessionID, raw.messageID, raw.id);
-        }
+        reportedText = true;
       } else if (
         (raw.type === "text" || raw.type === "reasoning") &&
         !raw.synthetic && record?.info.role !== "user" &&
         !record?.info.summary &&
         raw.time?.end !== undefined
       ) {
-        if (this.publication.subscribed(sessionID)) {
-          finishedPart = this.publication.partEnded(
-            sessionID,
-            raw.messageID,
-            mapStreamingShell(raw),
-            raw.text || "",
-          );
-        } else this.publication.discardText(sessionID, raw.messageID, raw.id);
-      } else this.publication.discardText(sessionID, raw.messageID, raw.id);
+        this.#textReports.end(
+          sessionID,
+          raw.messageID,
+          transcriptPartFact(mapPart(raw), raw),
+          raw.text || "",
+        );
+        reportedText = true;
+      } else this.#textReports.release(sessionID, raw.messageID, raw.id);
     }
     if (
       type === "message.part.delta" && p.field === "text" &&
@@ -3616,45 +3572,35 @@ export class OpencodeV1Adapter implements Harness {
         .some((part) =>
           part.id === p.partID && (part.synthetic || part.time === undefined)
         ) &&
-      this.publication.append(
+      this.#textReports.append(
         sessionID,
         String(p.messageID),
         String(p.partID),
         String(p.delta),
       )
     ) return;
-    if (type === "message.removed") {
-      this.#tasks.remove(sessionID, String(p.messageID));
-    }
-    if (type === "message.part.removed") {
-      this.#tasks.remove(sessionID, String(p.messageID), String(p.partID));
-    }
-    if (!this.publication.subscribed(sessionID)) {
+    if (!this.#viewers.has(sessionID)) {
       if (type === "message.removed") {
-        sink.heldContent?.(sessionID, {
-          op: "message.remove",
-          messageID: String(p.messageID),
+        sink.transcript(sessionID, {
+          remove: { messages: [String(p.messageID)] },
         });
       } else if (type === "message.part.removed") {
-        sink.heldContent?.(sessionID, {
-          op: "part.remove",
-          messageID: String(p.messageID),
-          partID: String(p.partID),
+        sink.transcript(sessionID, {
+          remove: {
+            parts: [{ message: String(p.messageID), part: String(p.partID) }],
+          },
         });
-      } else if (type === "message.part.updated" && raw) {
-        sink.heldContent?.(sessionID, {
-          op: "part.upsert",
-          messageID: raw.messageID,
-          part: finishedPart ??
-            this.publication.part(sessionID, raw.messageID, raw.id) ??
-            mapPart(raw),
-        });
+      } else if (type === "message.part.updated" && raw && !reportedText) {
+        sink.transcript(
+          sessionID,
+          partChange(raw.messageID, mapPart(raw), raw),
+        );
       }
       return;
     }
-    const content = (op: ContentOp) => {
-      if (this.#current(controller) && this.publication.subscribed(sessionID)) {
-        sink.content(sessionID, op);
+    const report = (change: Parameters<Publication["transcript"]>[1]) => {
+      if (this.#current(controller) && this.#viewers.has(sessionID)) {
+        sink.transcript(sessionID, change);
       }
     };
     switch (type) {
@@ -3663,59 +3609,41 @@ export class OpencodeV1Adapter implements Harness {
           this.#selectionIntents.header(info!);
           const native = this.#records.header(info!);
           const message = mapMessage(
-              info!,
-              info!.role === "user" || info!.summary ? native.parts : [],
-              completedOutput ?? this.publication.outputTime(info!.id),
-              undefined,
-              native.parts,
-            ),
-            colors = this.#colors.peek(this.#directory(sessionID), sessionID);
+            info!,
+            info!.role === "user" || info!.summary ? native.parts : [],
+            completedOutput ?? this.#replyOutput.time(sessionID, info!.id),
+            undefined,
+            native.parts,
+          );
           if (!this.#current(controller)) return;
-          if (message.role !== "context" && message.agent !== undefined) {
-            message.agentColor = colors?.get(message.agent);
-          }
           const boundaries = message.role === "assistant" ? message.parts : [];
-          content({
-            op: "message.upsert",
-            message: message.role === "assistant"
-              ? { ...message, parts: [] }
-              : message,
-          });
+          report(messageChange(
+            message.role === "assistant" ? { ...message, parts: [] } : message,
+            native.parts,
+          ));
           if (
             message.role === "assistant" &&
             this.#transcript.questionEdge(sessionID, message.replyTo)
           ) {
-            content({ op: "stream.reconcile" });
+            report({ metadataIncomplete: true });
           }
           for (const part of boundaries) {
-            content({ op: "part.upsert", messageID: message.id, part });
+            report(partChange(message.id, part));
           }
           if (
             message.role === "assistant" &&
             isAssistantTerminal(message) &&
             completedOutput === undefined &&
-            !this.#recovery.scoped(sessionID) &&
-            !this.#recovery.snapshot(sessionID).some((p) =>
-              p.messageID === message.id
-            )
+            !this.#unknownAppendBase.has(sessionID)
           ) {
-            const epoch = this.publication.replay.clock(sessionID).epoch;
             const messageID = message.id;
             this.#clocks.request(
               sessionID,
               messageID,
               controller.signal,
               (lastOutput) => {
-                if (
-                  this.#current(controller) &&
-                  this.publication.subscribed(sessionID) &&
-                  this.publication.replay.clock(sessionID).epoch === epoch
-                ) {
-                  content({
-                    op: "message.clock",
-                    messageID,
-                    lastOutput,
-                  });
+                if (this.#current(controller) && this.#viewers.has(sessionID)) {
+                  report({ clocks: [{ message: messageID, lastOutput }] });
                 }
               },
             );
@@ -3723,7 +3651,7 @@ export class OpencodeV1Adapter implements Harness {
         }
         break;
       case "message.removed":
-        content({ op: "message.remove", messageID: String(p.messageID) });
+        report({ remove: { messages: [String(p.messageID)] } });
         break;
       case "message.part.updated": {
         if (!raw) break;
@@ -3731,28 +3659,16 @@ export class OpencodeV1Adapter implements Harness {
         // approval part inside plan_exit's agent-bearing user record.
         const intent = this.#selectionIntents.part(raw);
         if (record && (record.info.role === "user" || record.info.summary)) {
-          content({
-            op: "message.upsert",
-            message: mapMessage(record.info, record.parts),
-          });
+          report(
+            messageChange(mapMessage(record.info, record.parts), record.parts),
+          );
           break;
         }
-        const part = finishedPart ||
-          this.publication.part(sessionID, raw.messageID, raw.id) ||
-          mapPart(raw);
-        if (part.kind === "tool" && intent) part.call.selectionIntent = intent;
-        if (part.kind === "tool" && raw.tool === "task") {
-          part.call = this.#tasks.shape(raw);
-          referencePart(part, raw.messageID);
-          if (!this.#current(controller)) return;
-        }
-        const lastOutput = this.publication.outputTime(raw.messageID);
-        content({
-          op: "part.upsert",
-          messageID: raw.messageID,
-          part,
-          ...(lastOutput === undefined ? {} : { lastOutput }),
-        });
+        if (reportedText) break;
+        const part = mapPart(raw);
+        if (part.call && intent) part.call.selectionIntent = intent;
+        const lastOutput = this.#replyOutput.time(sessionID, raw.messageID);
+        report(partChange(raw.messageID, part, raw, lastOutput));
         if (
           raw.tool === "question" && raw.state?.status !== "pending" &&
           this.#transcript.questionEdge(
@@ -3761,7 +3677,7 @@ export class OpencodeV1Adapter implements Harness {
             true,
           )
         ) {
-          content({ op: "stream.reconcile" });
+          report({ metadataIncomplete: true });
         }
         break;
       }
@@ -3777,34 +3693,37 @@ export class OpencodeV1Adapter implements Harness {
         if (changed) {
           const { message: record, part: raw } = changed;
           if (record.info.role === "user" || record.info.summary) {
-            content({
-              op: "message.upsert",
-              message: mapMessage(record.info, record.parts),
-            });
-          } else {content({
-              op: "part.upsert",
-              messageID: raw.messageID,
-              part: mapPart(raw),
-            });}
+            report(
+              messageChange(
+                mapMessage(record.info, record.parts),
+                record.parts,
+              ),
+            );
+          } else {
+            report(partChange(raw.messageID, mapPart(raw), raw));
+          }
           break;
         }
         if (
-          p.field !== "text" || !this.publication.append(
+          p.field !== "text" || !this.#textReports.append(
             sessionID,
             String(p.messageID),
             id,
             String(p.delta),
           )
         ) {
-          this.#recovery.touch(sessionID, String(p.messageID), id);
+          this.#unknownAppendBase.add(sessionID);
+          sink.transcript(sessionID, {
+            repair: [{ message: String(p.messageID), part: id }],
+          });
         }
         break;
       }
       case "message.part.removed":
-        content({
-          op: "part.remove",
-          messageID: String(p.messageID),
-          partID: String(p.partID),
+        report({
+          remove: {
+            parts: [{ message: String(p.messageID), part: String(p.partID) }],
+          },
         });
         {
           const record = this.#records.get(
@@ -3812,25 +3731,28 @@ export class OpencodeV1Adapter implements Harness {
             String(p.messageID),
           );
           if (record && (record.info.role === "user" || record.info.summary)) {
-            content({
-              op: "message.upsert",
-              message: mapMessage(record.info, record.parts),
-            });
+            report(
+              messageChange(
+                mapMessage(record.info, record.parts),
+                record.parts,
+              ),
+            );
           }
         }
         break;
       case "todo.updated":
-        content({
-          op: "todo.set",
-          items: (p.todos as Todo[]).map((todo) => ({
-            content: todo.content,
-            status: todo.status,
-            priority: todo.priority,
-          })),
+        report({
+          state: {
+            todos: (p.todos as TodoFact[]).map((todo) => ({
+              content: todo.content,
+              status: todo.status,
+              priority: todo.priority,
+            })),
+          },
         });
         break;
       case "session.diff":
-        content({ op: "diff.set", files: mapDiffs(p.diff as RawDiff[]) });
+        report({ state: { diff: mapDiffs(p.diff as RawDiff[]) } });
         break;
       default:
         this.#ignored(type);

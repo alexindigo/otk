@@ -25,7 +25,8 @@ export const SERVICE_SCHEMA: Schema = {
   },
   state: { path: "string" },
   storage: { busyms: "int" },
-  adapters: { disabled: "list" },
+  adapters: { override: "bool", enabled: "list" },
+  rag: { url: "string" },
   harness: {
     type: "string",
     url: "string",
@@ -111,7 +112,8 @@ export interface ServiceConfig {
   };
   state: { path: string };
   storage: { busyms: number };
-  adapters: { disabled: string[] };
+  adapters: { override: boolean; enabled: string[] };
+  rag: { url: string };
   harness: {
     type: string;
     url: string;

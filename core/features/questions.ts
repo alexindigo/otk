@@ -68,7 +68,17 @@ export function register(
     params: (p) => sessionID(p)!,
     handler: async (ctx, id) => {
       const target = ctx.sessionTarget(id);
-      const retained = reportedReads(target.harness.core)?.requestViews(id);
+      const bridge = reportedReads(target.harness.core);
+      await bridge?.refreshQuestions(
+        id as Parameters<NonNullable<typeof bridge>["refreshQuestions"]>[0],
+        ctx.execution?.signal,
+      );
+      await bridge?.ensureRequestCoverage?.(
+        id,
+        "question",
+        ctx.execution?.signal,
+      );
+      const retained = bridge?.requestViews(id);
       const rows = retained
         ? retained.flatMap(function question(op) {
           return op.op === "question.upsert" ? [op.request] : [];
@@ -82,7 +92,7 @@ export function register(
       return handles?.qualified && owner
         ? rows.filter((row) => owner.owns(row.sessionID)).map((row) => ({
           ...row,
-          id: handles.id(owner, "question", row.id),
+          id: handles.id(owner, "question", row.id, row.sessionID),
         }))
         : rows;
     },

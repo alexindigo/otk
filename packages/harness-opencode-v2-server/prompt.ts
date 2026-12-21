@@ -28,6 +28,13 @@ import { applySelection } from "./selection.ts";
 type NativeInput = Parameters<OpenCodeClient["session"]["prompt"]>[0];
 type Prepared = Pick<NativeInput, "text" | "files" | "agents">;
 
+/** Bound best-effort post-admission work to the client's finite request budget. */
+export function postAdmissionBudget(
+  client: Pick<V2Client, "requestms">,
+): number {
+  return client.requestms;
+}
+
 /** All input validation/preparation precedes every native selection effect. */
 export async function preparePrompt(
   parts: readonly PromptPart[],
@@ -362,6 +369,7 @@ export class V2Prompt {
       origin: RequestOrigin,
     ) => Promise<void>,
     readonly reader: Messages = new Messages(client),
+    readonly diagnostic: (error: unknown) => void = () => {},
   ) {}
   async prompt(
     input: PromptInput & { messageID: string },
@@ -418,7 +426,7 @@ export class V2Prompt {
       const delivery = input.delivery === "idle" && await busy()
         ? "queue"
         : effective;
-      const response = await client.effect(
+      const admitted = await client.effect(
         (api) =>
           api.session.prompt({
             sessionID: native,
@@ -428,9 +436,11 @@ export class V2Prompt {
           }),
         promptPost(operation),
       );
+      if (delivery === "steer" && admitted?.delivery === "steer") {
+        await this.#backgroundBlockingWork(client, native, operation);
+      }
       // The native prompt endpoint durably enqueues this identity. Delivery into
       // its conversation is a later event, not an RPC completion fact.
-      const admitted = response;
       return {
         messageID: admitted?.id ?? id,
         state: "queued" as const,
@@ -443,6 +453,28 @@ export class V2Prompt {
       return await work;
     } finally {
       if (this.#tails.get(native) === tail) this.#tails.delete(native);
+    }
+  }
+  /** OpenCode promotes steers between model steps. The native endpoint
+   * releases blocking tools without cancelling them and is a no-op otherwise. */
+  async #backgroundBlockingWork(
+    client: V2Client,
+    sessionID: string,
+    operation?: ActionOperation,
+  ): Promise<void> {
+    try {
+      await client.boundedEffect(
+        (api) => api.session.background({ sessionID }),
+        postAdmissionBudget(client),
+        operation,
+      );
+    } catch (cause) {
+      // Admission already succeeded: do not fail or replay the steer.
+      this.diagnostic(
+        new Error("Could not background blocking work after steer admission", {
+          cause,
+        }),
+      );
     }
   }
   /** Apply the prompt's planned selection. A Queue or idle handoff changes

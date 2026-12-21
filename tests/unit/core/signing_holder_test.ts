@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertRejects } from "@std/assert";
-import type { Harness } from "@otk/harness";
+import { type Harness, HarnessError } from "@otk/harness";
 import type { ServerFrame, SigningFrame } from "@otk/protocol";
 import { fingerprint, verifySshSignature } from "@otk/signing";
 import {
@@ -50,6 +50,24 @@ function preimage(namespace = "git", hash = "sha512", size = 64) {
     sshString(new Uint8Array()),
     sshString(encoder.encode(hash)),
     sshString(new Uint8Array(size)),
+  );
+}
+
+function userauth(key: Uint8Array, serverKey?: Uint8Array) {
+  const text = new TextEncoder();
+  const method = serverKey
+    ? "publickey-hostbound-v00@openssh.com"
+    : "publickey";
+  return concat(
+    sshString(new Uint8Array(32)),
+    Uint8Array.of(50),
+    sshString(text.encode("git")),
+    sshString(text.encode("ssh-connection")),
+    sshString(text.encode(method)),
+    Uint8Array.of(1),
+    sshString(text.encode("ssh-ed25519")),
+    sshString(key),
+    ...(serverKey ? [sshString(serverKey)] : []),
   );
 }
 
@@ -202,6 +220,17 @@ Deno.test("signing RPCs publish revisioned policy, holder rejects unsafe or with
       1,
     );
     assertEquals(store.keys(), []);
+    const host = {
+      alias: "aur-work",
+      hostname: "aur.example",
+      user: "aur",
+      fingerprint: ref.fingerprint,
+    };
+    await assertRejects(
+      () => rpc.dispatch("signing.sshHosts.upsert", host),
+      HarnessError,
+      "volunteered",
+    );
     await assertRejects(
       () => rpc.dispatch("signing.set", { scope: project, key: ref }),
       Error,
@@ -213,6 +242,57 @@ Deno.test("signing RPCs publish revisioned policy, holder rejects unsafe or with
       feature.snapshot().pool.map(({ fingerprint }) => fingerprint),
       [ref.fingerprint],
     );
+    for (
+      const [field, values] of Object.entries({
+        alias: [
+          "",
+          "-option",
+          "user@host",
+          "two words",
+          "a".repeat(129),
+          "a\n",
+        ],
+        hostname: ["-option", "two words", "user@host", "a".repeat(254)],
+        user: ["-option", "two words", "a".repeat(65)],
+        port: [0, 1.5, 65536, "22", null],
+        fingerprint: ["wrong", `SHA256:${"A".repeat(43)}`],
+      })
+    ) {
+      for (const value of values) {
+        const rejected = await assertRejects(
+          () =>
+            rpc.dispatch("signing.sshHosts.upsert", {
+              ...host,
+              [field]: value,
+            }),
+          HarnessError,
+        );
+        assertEquals(rejected.code, "params");
+      }
+    }
+    assertEquals(feature.snapshot().sshHosts, []);
+    const aliasSaved = await rpc.dispatch("signing.sshHosts.upsert", {
+      ...host,
+      alias: " aur-work ",
+    });
+    const aliasFrame = feature.snapshot();
+    assertEquals(aliasSaved, { revision: aliasFrame.revision });
+    assertEquals(aliasFrame.sshHosts, [{ ...host, port: 22 }]);
+    assertEquals(feature.sshHost(host.alias), { ...host, port: 22 });
+    assert(frames.includes(aliasFrame));
+    await assertRejects(
+      () => rpc.dispatch("signing.sshHosts.remove", { alias: "--invalid" }),
+      HarnessError,
+      "Invalid SSH host alias",
+    );
+    const aliasRemoved = await rpc.dispatch("signing.sshHosts.remove", {
+      alias: host.alias,
+    });
+    const removedFrame = feature.snapshot();
+    assertEquals(aliasRemoved, { revision: removedFrame.revision });
+    assertEquals(removedFrame.sshHosts, []);
+    assertEquals(feature.sshHost(host.alias), undefined);
+    assert(frames.includes(removedFrame));
     await assertRejects(
       () =>
         rpc.dispatch("signing.set", {
@@ -266,6 +346,32 @@ Deno.test("signing RPCs publish revisioned policy, holder rejects unsafe or with
       "not volunteered",
     );
     assertEquals(calls, 0);
+    for (
+      const data of [
+        userauth(agent.publicKey),
+        userauth(agent.publicKey, other.publicKey),
+      ]
+    ) {
+      await assertRejects(() => holder.sign(ref, data, 0), Error, "SSHSIG");
+      const signature = await holder.sign(ref, data, 0, "ssh-userauth");
+      assert(await verifySshSignature(agent.publicKey, data, signature));
+    }
+    await assertRejects(
+      () => holder.sign(ref, preimage(), 0, "ssh-userauth"),
+      Error,
+      "SSH userauth",
+    );
+    await assertRejects(
+      () =>
+        feature.sign(
+          { ...ref, holderID: "peer" },
+          userauth(agent.publicKey),
+          0,
+          "ssh-userauth",
+        ),
+      Error,
+      "SSH transport auth requires a key held on this OTK instance",
+    );
     const sign = () => holder.sign(ref, preimage(), 0);
     assert(await verifySshSignature(agent.publicKey, preimage(), await sign()));
     reply = other.sign;

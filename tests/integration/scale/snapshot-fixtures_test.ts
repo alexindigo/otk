@@ -307,7 +307,13 @@ v1Test(
       "run",
       "-A",
       "tests/support/fixture-controller.ts",
-    ], { detached: true, stdio: ["pipe", "pipe", "pipe"] });
+    ], {
+      env: {
+        DBUS_SESSION_BUS_ADDRESS: Deno.env.get("DBUS_SESSION_BUS_ADDRESS"),
+      },
+      detached: true,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
     owner.child.stderr!.on(
       "data",
       (chunk) =>

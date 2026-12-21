@@ -14,6 +14,18 @@ export const profileInstancesMigrations: FeatureMigrations = {
 export class ProfileInstancesStore {
   constructor(readonly db: OtkDb) {}
 
+  occupiedSlots(instances: ReadonlySet<string>): ReadonlySet<string> {
+    const slots = new Set<string>();
+    for (
+      const row of this.db.connection.prepare(
+        "SELECT slot, instance FROM profile_instances",
+      ).all()
+    ) {
+      if (instances.has(String(row.instance))) slots.add(String(row.slot));
+    }
+    return slots;
+  }
+
   instanceFor(profile: string, slot: string): string {
     const db = this.db;
     return db.write(function getOrRecord() {
@@ -27,5 +39,14 @@ export class ProfileInstancesStore {
       ).run(profile, slot, id, Date.now());
       return id;
     });
+  }
+
+  slotsFor(profile: string): ReadonlyMap<string, string> {
+    const rows = this.db.connection.prepare(
+      "SELECT slot, instance FROM profile_instances WHERE profile=? ORDER BY slot ASC",
+    ).all(profile);
+    return new Map(
+      rows.map((row) => [String(row.slot), String(row.instance)] as const),
+    );
   }
 }

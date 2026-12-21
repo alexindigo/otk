@@ -1,9 +1,16 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../../../tests/support/transcript-publication.ts";
+import {
+  hostedRegistration,
+  testAdmission,
+} from "../../../tests/support/hosted-registration.ts";
+import { V1SessionCache } from "../session-cache.ts";
+import { opencodeV1SessionID as ids } from "../ids.ts";
+import { openReaderStorage } from "../../../core/digest/reader-storage.ts";
+import { hydratedFacts } from "../hydrated-facts.ts";
 import { assertEquals } from "@std/assert";
-import { type DigestPort, SessionIndex } from "@otk/harness";
-import type { SessionMetadata } from "@otk/protocol";
-import { OpencodeV1Adapter } from "../adapter.ts";
+import { hostedIndex } from "../../../tests/support/hosted-registration.ts";
+import type { NativeSessionMetadata } from "../session-metadata.ts";
+import { registration } from "../registration.ts";
 import { cfg } from "../../../tests/support/config.ts";
 import { bounded, tempDir, test } from "../../../tests/support/resources.ts";
 
@@ -11,17 +18,8 @@ test("selected digest bootstrap prepares attention and publishes metadata within
   const root = await tempDir("metadata-budget-");
   const settings = cfg();
   settings.harness.db = root + "/absent.db";
-  const packets: number[] = [];
-  const published: string[] = [];
-  let packetRows = 0;
-  const index = new class extends SessionIndex {
-    override startupPacket(apply: () => void) {
-      packetRows = 0;
-      const result = super.startupPacket(apply);
-      if (packetRows) packets.push(packetRows);
-      return result;
-    }
-  }();
+  settings.digest.publishrows = 2;
+  const index = hostedIndex();
   let tick = 0, preparing = false, historyReads = 0;
   const prepared = new Map<number, Set<string>>();
   const clone = globalThis.structuredClone;
@@ -31,24 +29,37 @@ test("selected digest bootstrap prepares attention and publishes metadata within
     }
     return clone(value, options);
   };
-  const entries: SessionMetadata[] = Array.from({ length: 8 }, (_, n) => ({
-    id: `opcv1-ses_${n}`,
-    ...(n ? { parentID: `opcv1-ses_${n - 1}` } : {}),
-    title: `Row ${n}`,
-    directory: "/p",
-    projectID: "p",
-    archived: false,
-    timeCreated: 1,
-    timeUpdated: 2,
-    status: "idle",
-    attention: {
-      permissions: 0,
-      questions: 0,
-      childPermissions: 0,
-      childQuestions: 0,
-    },
-  }));
-  for (const entry of entries) {
+  const entries: NativeSessionMetadata[] = Array.from(
+    { length: 8 },
+    (_, n) => ({
+      id: `opcv1-ses_${n}`,
+      ...(n ? { parentID: `opcv1-ses_${n - 1}` } : {}),
+      title: `Row ${n}`,
+      directory: "/p",
+      projectID: "p",
+      archived: false,
+      timeCreated: 1,
+      timeUpdated: 2,
+      status: "idle",
+      attention: {
+        permissions: 0,
+        questions: 0,
+        childPermissions: 0,
+        childQuestions: 0,
+      },
+    }),
+  );
+  const native = new Map(entries.map((entry) => [ids.decode(entry.id), entry]));
+  const records = openReaderStorage(root);
+  await hydratedFacts(records.storage).remember(
+    entries,
+    new AbortController().signal,
+  );
+  for (const entry of entries) index.upsertMetadata(entry);
+  const readRow = V1SessionCache.prototype.row;
+  V1SessionCache.prototype.row = function observePreparation(id) {
+    const entry = readRow.call(this, id);
+    if (!entry) return;
     const attention = entry.attention;
     Object.defineProperty(entry, "attention", {
       enumerable: true,
@@ -61,45 +72,30 @@ test("selected digest bootstrap prepares attention and publishes metadata within
         return attention;
       },
     });
-  }
-  const digest = {
-    publishrows: 2,
-    start: () => Promise.resolve(),
-    catalog: () => {
-      for (const entry of entries) index.upsertMetadata(entry);
-      preparing = true;
-      return Promise.resolve({ entries, authoritative: true, hints: ["/p"] });
-    },
-    observe() {},
-    deleted: () => Promise.resolve(),
-    detail: () => Promise.reject(new Error("Not requested")),
-    transcriptMetadata: () => Promise.reject(new Error("Not requested")),
-    read: ((kind: string) => {
-      if (kind === "supervision.terminals") return Promise.resolve([]);
-      if (kind === "activity.status" || kind === "activity.permissions") {
-        return Promise.resolve([]);
-      }
-      assertEquals(kind, "catalog.questions");
-      return Promise.resolve([{
-        id: "q",
-        sessionID: "opcv1-ses_7",
-        questions: [],
-      }]);
-    }) as DigestPort["read"],
-    deleteIntent: () => Promise.resolve(),
-    scope() {},
-    release() {},
-    stop: () => Promise.resolve(),
+    return entry;
   };
-  const adapter = new OpencodeV1Adapter(
+  const declared = registration(
     settings,
-    testPublication(settings.messages),
     (input, init) => {
       const path = new URL(String(input)).pathname;
       if (path === "/global/health") {
         return Promise.resolve(Response.json({ version: "1" }));
       }
-      if (path === "/session/status") return Promise.resolve(Response.json({}));
+      if (path === "/session/status") {
+        preparing = true;
+        return Promise.resolve(Response.json({}));
+      }
+      const raw = native.get(path.slice("/session/".length));
+      if (path.startsWith("/session/") && raw) {
+        return Promise.resolve(Response.json({
+          id: ids.decode(raw.id),
+          parentID: raw.parentID && ids.decode(raw.parentID),
+          title: raw.title,
+          directory: raw.directory,
+          projectID: raw.projectID,
+          time: { created: raw.timeCreated, updated: raw.timeUpdated },
+        }));
+      }
       if (path === "/permission") return Promise.resolve(Response.json([]));
       if (path === "/question") {
         return Promise.resolve(
@@ -132,27 +128,53 @@ test("selected digest bootstrap prepares attention and publishes metadata within
         ),
       );
     },
-    digest,
   );
   const rows = new Map<number, number>(), ready = Promise.withResolvers<void>();
+  const packets: number[] = [];
+  const adapter = hostedRegistration(
+    {
+      ...declared,
+      create(context) {
+        const report = context.report;
+        return declared.create({
+          ...context,
+          get storage() {
+            return context.storage;
+          },
+          get catalogSnapshots() {
+            return context.catalogSnapshots;
+          },
+          report: {
+            ...report,
+            sessions(packet) {
+              if (packet.upsert?.length) packets.push(packet.upsert.length);
+              report.sessions(packet);
+            },
+          },
+        });
+      },
+    },
+    settings.messages,
+    undefined,
+    records.storage,
+    undefined,
+    testAdmission,
+  );
   const pulse = setInterval(() => tick++, 0);
   const record = (count: number) =>
     rows.set(tick, (rows.get(tick) ?? 0) + count);
   try {
     await adapter.core.start({
       index,
+      retainedTerminalSessions: () => entries.map((entry) => entry.id),
       connection() {},
       indexReset: (entries) => {
         preparing = false;
-        packets.push(entries.length);
-        published.push(...entries.map(({ id }) => id));
         record(entries.length);
         index.resetMetadata(entries);
       },
       indexUpsert: (entry) => {
         preparing = false;
-        packetRows++;
-        published.push(entry.id);
         record(1);
         index.upsertMetadata(entry);
       },
@@ -179,13 +201,7 @@ test("selected digest bootstrap prepares attention and publishes metadata within
       "Catalog preparation must yield within its row budget without copying turn history",
     );
     assertEquals([...rows.values()].reduce((a, b) => a + b, 0), 8);
-    assertEquals(published, entries.map(({ id }) => id));
-    assertEquals(packets.reduce((total, count) => total + count, 0), 8);
-    assertEquals(
-      packets.every((count) => count <= 2),
-      true,
-      JSON.stringify(packets),
-    );
+    assertEquals(packets, [2, 2, 2, 2]);
     assertEquals(
       Math.max(...rows.values()) <= 2,
       true,
@@ -194,7 +210,12 @@ test("selected digest bootstrap prepares attention and publishes metadata within
   } finally {
     preparing = false;
     globalThis.structuredClone = clone;
+    V1SessionCache.prototype.row = readRow;
     clearInterval(pulse);
-    await adapter.core.stop();
+    try {
+      await adapter.core.stop();
+    } finally {
+      records.close();
+    }
   }
 });

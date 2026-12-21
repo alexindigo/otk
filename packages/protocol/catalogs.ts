@@ -95,6 +95,14 @@ export interface DirectoryCatalog {
 export interface CatalogPublication extends DirectoryCatalog {
   instance: string;
 }
+/** Explicit acknowledgement for a retain-only files watch lease (never a catalog payload). */
+export interface CatalogFilesRetainReceipt {
+  retained: "files";
+  directory: string;
+  instance: string;
+  generation: string;
+  revision: number;
+}
 /** Routing identity of untagged catalog publications from older servers. */
 export const LEGACY_CATALOG_INSTANCE = "host";
 /** Subscription retains values; only an explicit per-kind intent admits acquisition. */
@@ -113,7 +121,7 @@ interface CatalogLocation {
 export interface CatalogRpcMethods {
   "catalogs.watch": {
     params: CatalogLocation & { files?: true };
-    result: CatalogPublication;
+    result: CatalogPublication | CatalogFilesRetainReceipt;
   };
   "catalogs.demand": {
     params: CatalogLocation & CatalogDemand;

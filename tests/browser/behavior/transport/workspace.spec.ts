@@ -36,7 +36,9 @@ isolatedTest("transport.workspace-projects", {
       title: "Root session",
     },
   );
-  if (info.project.name === "oc-2.2.6") expect(root.projectID).toBe("global");
+  if (info.project.name.startsWith("oc-2.")) {
+    expect(root.projectID).toBe("global");
+  }
   const child = await state.native<{ id: string }>("/session", "POST", {
     title: "Child session",
     parentID: root.id,
@@ -105,13 +107,15 @@ test("transport.incremental-markdown", {
   await seedSessionTask(state, seed.id, "Streaming task");
   await openSession(state, page, seed.id);
   await newSessionInTask(page).click();
-  await expect(page).not.toHaveURL(new RegExp(`${seed.id}$`));
-  const id = new URL(page.url()).hash.split("/").at(-1)!;
+  await expect(page).toHaveURL(/#project\/.+\/new\/.+/);
   const gate = await state.queue(markdown, "stepped");
   await promptBox(page).fill(
     "Show the scripted markdown",
   );
   await promptBox(page).press("Enter");
+  await expect(page).toHaveURL(/#\/local\/(?!.*\/new\/)/);
+  await expect(page).not.toHaveURL(new RegExp(`${seed.id}$`));
+  const id = new URL(page.url()).hash.split("/").at(-1)!;
   const lengths = new Set<number>();
   for (let i = 0; i < markdown.length; i++) {
     await state.release(gate.gate);
@@ -275,7 +279,7 @@ isolatedTest.describe("native stream recovery", () => {
     await expect(page.locator(".otk-text pre")).toHaveCount(0);
     await expect(page.locator(".otk-server-status[data-connection=local]"))
       .toHaveAttribute("aria-label", /agent service reconnecting/, {
-        timeout: info.project.name === "oc-2.2.6" ? 55_000 : 10_000,
+        timeout: info.project.name.startsWith("oc-2.") ? 55_000 : 10_000,
       });
     expect(
       frames.received.slice(beforeFreeze).some((frame) =>

@@ -14,6 +14,7 @@ import {
   type ProgramContainerStatus,
   type ProgramsFrame,
   type ServerFrame,
+  type SessionListPage,
   type SigningFrame,
   type SigningKeyRef,
   type TaskRecord,
@@ -55,6 +56,11 @@ import { ownedProcess } from "../support/process.ts";
 import { encodeBase64 } from "@std/encoding/base64";
 import { WebSocketPeerTransport } from "../../core/peers/websocket.ts";
 import { fakeAcp } from "./fake-acp.ts";
+import {
+  adapterSettingsMigrations,
+  AdapterSettingsStore,
+  OtkDb,
+} from "@otk/store";
 import composition from "../fixtures/adapter-composition.json" with {
   type: "json",
 };
@@ -466,6 +472,39 @@ function answered(page: MessagePage) {
   return JSON.stringify(page).includes(acpReply);
 }
 
+function startFixtureNative(hostModel: FakeLlm) {
+  return nativeVersion.startsWith("1.")
+    ? OpencodeTest.start(hostModel)
+    : OpencodeV2Test.start(hostModel);
+}
+
+async function writeFixtureTemplate(
+  templateFile: string,
+  templateName: string,
+  image: string,
+  mounts: readonly string[],
+  overlay: string,
+  createNew = false,
+) {
+  const { claude: _claude, ...template } = SHIPPED_TEMPLATE;
+  await Deno.writeTextFile(
+    templateFile,
+    stringify({
+      ...template,
+      image,
+      name: templateName,
+      mounts: [...mounts],
+      shared: [],
+      opencode_config: overlay,
+    }).replace(
+      /^mounts = .*$/m,
+      `mounts = [${mounts.map((m) => JSON.stringify(m)).join(", ")}]`,
+    ),
+    createNew ? { createNew: true } : undefined,
+  );
+  return template;
+}
+
 function readPlaceEpoch(statePath: string, place: string) {
   using db = new DatabaseSync(join(statePath, "otk.db"), { readOnly: true });
   const row = db.prepare("SELECT epoch, marker FROM place_epochs WHERE place=?")
@@ -529,7 +568,7 @@ async function restartWithStoredHandle(input: {
 function mixedCheckout(
   remembered: boolean,
   test: Deno.TestContext,
-  adapterCase?: "present" | "missing" | "disabled" | "transcript",
+  adapterCase?: "present" | "missing" | "disabled" | "transcript" | "toggle",
 ): Promise<void> {
   return withResources("multi-harness docker lifetime", async () => {
     assertEquals(Deno.env.get("OTK_DOCKER_TEST_DISPOSABLE"), "1");
@@ -541,9 +580,7 @@ function mixedCheckout(
     )?.[1];
     assert(lan);
     const hostModel = new FakeLlm(), model = new FakeLlm(lan);
-    const native = nativeVersion.startsWith("1.")
-      ? await OpencodeTest.start(hostModel)
-      : await OpencodeV2Test.start(hostModel);
+    const native = await startFixtureNative(hostModel);
     const project = native.directory;
     // Native discovery has already captured its private state and DB. Both
     // Podman callers must use the guest's actual rootless store; this fixture
@@ -591,11 +628,11 @@ function mixedCheckout(
         },
       }),
     );
-    const { claude: _claude, ...template } = SHIPPED_TEMPLATE;
-    let image: string = template.image;
+    const baseTemplate = SHIPPED_TEMPLATE;
+    let image: string = baseTemplate.image;
     if (
       adapterCase === "present" || adapterCase === "disabled" ||
-      adapterCase === "transcript"
+      adapterCase === "transcript" || adapterCase === "toggle"
     ) {
       image = `localhost/otk-acp-test:${crypto.randomUUID()}`;
       const root = await tempDir("otk-acp-test-image-");
@@ -603,7 +640,7 @@ function mixedCheckout(
       await Deno.writeTextFile(join(root, entry), fakeAcp, { mode: 0o755 });
       await Deno.writeTextFile(
         join(root, "Containerfile"),
-        `FROM ${template.image}\nCOPY ${entry} /usr/local/bin/${entry}\n`,
+        `FROM ${baseTemplate.image}\nCOPY ${entry} /usr/local/bin/${entry}\n`,
       );
       await dockerPodman("build", "--tag", image, root);
       resources().defer(
@@ -615,20 +652,13 @@ function mixedCheckout(
     }
     const templateName = `many-${crypto.randomUUID()}`;
     const templateFile = join(config, `${templateName}.toml`);
-    await Deno.writeTextFile(
+    const template = await writeFixtureTemplate(
       templateFile,
-      stringify({
-        ...template,
-        image,
-        name: templateName,
-        mounts: [project, shared],
-        shared: [],
-        opencode_config: overlay,
-      }).replace(
-        /^mounts = .*$/m,
-        `mounts = [${JSON.stringify(project)}, ${JSON.stringify(shared)}]`,
-      ),
-      { createNew: true },
+      templateName,
+      image,
+      [project, shared],
+      overlay,
+      true,
     );
     resources().defer(
       "remove the test's unique template",
@@ -636,10 +666,34 @@ function mixedCheckout(
     );
     const app = await SidecarTest.start(
       native,
-      adapterCase === "disabled"
-        ? { adapters: { disabled: [composition.secondary.kind] } }
-        : {},
-      { container: true },
+      {
+        adapters: {
+          override: adapterCase !== "toggle",
+          enabled: [
+            ...composition.hostKinds,
+            ...(adapterCase === "disabled" ? [] : [composition.secondary.kind]),
+          ],
+        },
+      },
+      {
+        container: true,
+        beforeStart(statePath) {
+          if (adapterCase !== "toggle") return;
+          const db = new OtkDb(statePath, [adapterSettingsMigrations], {
+            busyms: 5000,
+          });
+          try {
+            new AdapterSettingsStore(db).initialize(
+              new Map(composition.hostKinds.map(function hostKind(kind) {
+                return [kind, true];
+              })),
+              1,
+            );
+          } finally {
+            db.close();
+          }
+        },
+      },
     );
     const install = createHash("sha256").update(app.statePath).digest("hex");
     const podman = dockerPodman;
@@ -900,6 +954,74 @@ function mixedCheckout(
         JSON.stringify(page.items).includes("ACP unfinished disconnect tail"),
       );
       await ws.close();
+      return;
+    }
+    if (adapterCase === "toggle") {
+      const kind = composition.secondary.kind;
+      const list = () =>
+        ws.rpc<SessionListPage>("sessions.list", {
+          directory: project,
+          parentID: null,
+        });
+      const restart = async function restart() {
+        await ws.close();
+        await app.restart();
+        ws = await connect();
+      };
+      const expectAdapterAbsent = async function expectAdapterAbsent() {
+        const welcome = await ws.wait(function roster(frame) {
+          return frame.t === "welcome";
+        });
+        assert(welcome.t === "welcome");
+        assert(
+          !welcome.roster?.instances.some(function secondary(row) {
+            return row.kind === kind;
+          }),
+        );
+      };
+      await expectAdapterAbsent();
+      await ws.rpc("adapters.set", { kind, enabled: true });
+      await restart();
+      const adapter = await adapterReady(ws, one.owner);
+      const { session } = await ws.rpc<{ session: ContentSession }>(
+        "tasks.createSession",
+        {
+          directory: project,
+          instance: adapter.id,
+        },
+      );
+      await ws.rpc("session.prompt", {
+        sessionID: session.id,
+        mode: "normal",
+        parts: [{ kind: "text", text: "Persistent ACP session" }],
+      });
+      await waitFor(
+        readPrompt.bind(undefined, ws, session.id),
+        answered,
+        10_000,
+      );
+      await ws.rpc("adapters.set", { kind, enabled: false });
+      await restart();
+      await expectAdapterAbsent();
+      await waitFor(list, function primaryListed(page) {
+        return page.items.some(function matches(row) {
+          return row.id === one.id;
+        });
+      });
+      assert(
+        !(await list()).items.some(function matches(row) {
+          return row.id === session.id;
+        }),
+      );
+      await ws.rpc("adapters.set", { kind, enabled: true });
+      await restart();
+      assertEquals((await adapterReady(ws, one.owner)).id, adapter.id);
+      const restored = await waitFor(
+        readPrompt.bind(undefined, ws, session.id),
+        answered,
+        10_000,
+      );
+      assertEquals(restored.session.id, session.id);
       return;
     }
     if (adapterCase === "present") {
@@ -1483,6 +1605,13 @@ Deno.test(
 );
 
 Deno.test(
+  "the container adapter returns the same session after off and on restarts",
+  function adapterToggle(test) {
+    return mixedCheckout(false, test, "toggle");
+  },
+);
+
+Deno.test(
   "one running profile reports the missing adapter dependency",
   function unavailableAdapter(test) {
     return mixedCheckout(false, test, "missing");
@@ -1732,7 +1861,7 @@ Deno.test("Two profiles from one template launch together on distinct published 
         createDockerProfile(template, { kind: "program", id }, 1, state, env)
       ),
     );
-    const cache = join(root, "otk/releases/2.2.6-2.1.323");
+    const cache = join(root, "otk/releases/2.5.1-2.1.323");
     resources().defer("make the fixture cache removable", async () => {
       try {
         await Deno.chmod(cache, 0o700);
@@ -1754,7 +1883,7 @@ Deno.test("Two profiles from one template launch together on distinct published 
         makeInner: () => ({
           core: {
             kind: "stock",
-            version: "2.2.6",
+            version: "2.5.1",
             start: () => Promise.resolve(),
             stop: () => Promise.resolve(),
             subscriptions: uncalled,
@@ -1817,7 +1946,7 @@ Deno.test("Two profiles from one template launch together on distinct published 
             authorization: `Basic ${btoa(`opencode:${service.password}`)}`,
           },
         }).then((response) => response.json())).version,
-        "2.2.6",
+        "2.5.1",
       );
       assertEquals(
         JSON.parse(
@@ -2001,11 +2130,6 @@ Deno.test("Docker V2 reattach retries temporary registration failure after OTK r
         log: { level: "info" },
       }),
     );
-    const env = Object.fromEntries(
-      Object.entries(Deno.env.toObject()).filter(([key]) =>
-        !key.startsWith("OTK_")
-      ),
-    );
     const { child, stop } = ownedProcess(
       Deno.execPath(),
       [
@@ -2017,7 +2141,12 @@ Deno.test("Docker V2 reattach retries temporary registration failure after OTK r
       ],
       {
         cwd: fromFileUrl(new URL("../../", import.meta.url)),
-        env: { ...env, OTK_CONFIG: overlay, TMPDIR: root },
+        env: {
+          OTK_CONFIG: overlay,
+          TMPDIR: root,
+          XDG_RUNTIME_DIR: Deno.env.get("XDG_RUNTIME_DIR"),
+          DBUS_SESSION_BUS_ADDRESS: Deno.env.get("DBUS_SESSION_BUS_ADDRESS"),
+        },
         stdio: ["pipe", "pipe", "pipe"],
       },
     );
@@ -2626,6 +2755,7 @@ Deno.test("Other starts on explicit use with live shared config and private reta
           directory: project,
           db: "",
           url: "http://127.0.0.1:1",
+          discoveryEnv: a.discoveryEnv,
         },
         {},
         { container: true },
@@ -2966,3 +3096,395 @@ Deno.test(
   "Docker V2 owner-loss: fresh Chromium renders Right's held assistant tail",
   proveDockerOwnerLoss,
 );
+
+Deno.test("rolling container upgrade drains", () =>
+  withResources("rolling container upgrade drains", async () => {
+    assertEquals(Deno.env.get("OTK_DOCKER_TEST_DISPOSABLE"), "1");
+    const links = await new Deno.Command("ip", {
+      args: ["-o", "-4", "addr", "show", "scope", "global"],
+    }).output();
+    const lan = new TextDecoder().decode(links.stdout).match(
+      /\binet (10\.\d+\.\d+\.\d+)\//,
+    )?.[1];
+    assert(lan);
+    const hostModel = new FakeLlm();
+    const model = new FakeLlm(lan);
+    const native = await startFixtureNative(hostModel);
+    const project = native.directory;
+    const environment = Deno.env.toObject();
+    const home = environment.HOME!;
+    native.discoveryEnv.HOME = home;
+    native.discoveryEnv.XDG_DATA_HOME = environment.XDG_DATA_HOME ||
+      join(home, ".local/share");
+    const configDir = join(
+      environment.XDG_CONFIG_HOME || join(home, ".config"),
+      "otk/templates",
+    );
+    const shared = join(native.root, "drain-config");
+    const extraMount = join(native.root, "drain-extra-mount");
+    await Deno.mkdir(configDir, { recursive: true });
+    await Deno.mkdir(shared, { recursive: true });
+    await Deno.mkdir(extraMount, { recursive: true });
+
+    const overlayA = join(shared, "overlay-a.json");
+    const overlayB = join(shared, "overlay-b.json");
+    const writeOverlay = (path: string, includeOpenAI: boolean) =>
+      Deno.writeTextFile(
+        path,
+        JSON.stringify({
+          model: "fake/scripted",
+          providers: {
+            fake: {
+              package: "aisdk:@ai-sdk/openai-compatible",
+              settings: {
+                baseURL: `http://${lan}:${model.port}/v1`,
+                apiKey: "fixture",
+              },
+              models: { scripted: { name: "scripted" } },
+            },
+            ...(includeOpenAI
+              ? {
+                openai: {
+                  package: "aisdk:@ai-sdk/openai-compatible",
+                  settings: {
+                    baseURL: `http://${lan}:${model.port}/v1`,
+                    apiKey: "fixture",
+                  },
+                  models: { "gpt-6.3-astra": { name: "gpt-6.3-astra" } },
+                },
+              }
+              : {}),
+          },
+        }),
+      );
+    await writeOverlay(overlayA, true);
+    await writeOverlay(overlayB, false);
+
+    const templateName = `drain-${crypto.randomUUID()}`;
+    const templateFile = join(configDir, `${templateName}.toml`);
+    await writeFixtureTemplate(
+      templateFile,
+      templateName,
+      SHIPPED_TEMPLATE.image,
+      [project, shared],
+      overlayA,
+    );
+    resources().defer(
+      "remove drain template",
+      () => Deno.remove(templateFile),
+    );
+
+    const app = await SidecarTest.start(
+      native,
+      {
+        adapters: {
+          override: true,
+          enabled: [...composition.hostKinds],
+        },
+      },
+      { container: true },
+    );
+    const install = createHash("sha256").update(app.statePath).digest("hex");
+    const containerIDs = async () =>
+      (await dockerPodman(
+        "ps",
+        "-aq",
+        "--no-trunc",
+        "--filter",
+        `label=otk.install=${install}`,
+      )).split("\n").filter(Boolean);
+    resources().defer("remove drain test containers", async () => {
+      await app.stop();
+      const profiles = await recordedDockerProfiles(
+        app.statePath,
+        environment,
+        () => {},
+      );
+      for (const id of await containerIDs()) {
+        await dockerPodman("rm", "-f", id);
+      }
+      assertEquals(await containerIDs(), []);
+      for (const profile of profiles) {
+        await Deno.remove(profile.dataDir, { recursive: true });
+      }
+    }, 30_000);
+
+    const ws = new WsClient(app.url);
+    await ws.connect(project);
+    const viewer = new WsClient(app.url);
+    await viewer.connect(project);
+
+    try {
+      const orderFrame = await ws.wait((f) =>
+        f.t === "projects.order" &&
+        f.projects.some((item) => item.directories.includes(project))
+      );
+      assert(orderFrame.t === "projects.order");
+      const projectID = orderFrame.projects.find((item) =>
+        item.directories.includes(project)
+      )!.id;
+      const { id: programID } = await ws.rpc<{ id: string }>(
+        "programs.create",
+        { name: "Rolling" },
+      );
+      await ws.rpc("execution.set", {
+        scope: { kind: "program", id: programID },
+        mode: "container",
+        template: templateName,
+      });
+      await ws.rpc("programs.assign", {
+        project: projectID,
+        program: programID,
+      });
+
+      const create = async (title: string, parentID?: string) => {
+        const created = await ws.rpc<ContentSession>("session.create", {
+          directory: project,
+          title,
+          ...(parentID ? { parentID } : {}),
+        });
+        const page = await ws.rpc<MessagePage>("session.messages", {
+          sessionID: created.id,
+        });
+        return page.session;
+      };
+      const sendPrompt = (
+        sessionID: string,
+        text: string,
+        selectedModel: { provider: string; model: string } = {
+          provider: "fake",
+          model: "scripted",
+        },
+      ) =>
+        ws.rpc("session.prompt", {
+          sessionID,
+          mode: "normal",
+          parts: [{ kind: "text", text }],
+          model: selectedModel,
+        });
+      const waitReply = (sessionID: string, token: string) =>
+        waitFor(
+          () => ws.rpc<MessagePage>("session.messages", { sessionID }),
+          ({ items }) =>
+            JSON.stringify(items).includes(token) &&
+            items.some((m) =>
+              m.role === "assistant" && m.time.completed !== undefined
+            ),
+          60_000,
+        );
+
+      // 1. Create idle session, parent/child tree, missing-model session, and busy session on Container A.
+      const idleSess = await create("Drain idle");
+      const containerA = idleSess.owner!;
+      assert(containerA && containerA !== "host");
+
+      model.queue({ forPrompt: "idle turn", chunks: ["idle-reply-ok"] });
+      await sendPrompt(idleSess.id, "idle turn");
+      await waitReply(idleSess.id, "idle-reply-ok");
+
+      const treeParent = await create("Drain tree parent");
+      assertEquals(treeParent.owner, containerA);
+      model.queue({ forPrompt: "parent turn", chunks: ["parent-reply-ok"] });
+      await sendPrompt(treeParent.id, "parent turn");
+      await waitReply(treeParent.id, "parent-reply-ok");
+
+      const treeChild = await create("Drain tree child", treeParent.id);
+      assertEquals(treeChild.owner, containerA);
+      model.queue({ forPrompt: "child turn", chunks: ["child-reply-ok"] });
+      await sendPrompt(treeChild.id, "child turn");
+      await waitReply(treeChild.id, "child-reply-ok");
+
+      const missingSess = await create("Drain missing model");
+      assertEquals(missingSess.owner, containerA);
+      model.queue({
+        forPrompt: "special model turn",
+        chunks: ["special-reply-ok"],
+      });
+      await sendPrompt(missingSess.id, "special model turn", {
+        provider: "openai",
+        model: "gpt-6.3-astra",
+      });
+      await waitReply(missingSess.id, "special-reply-ok");
+
+      // Subscribe viewer WS to idleSess before upgrading so we verify live owner-changed rebind.
+      viewer.send({ t: "subscribe", sessionID: idleSess.id });
+      const viewerLoaded = await viewer.rpc<MessagePage>("session.messages", {
+        sessionID: idleSess.id,
+      });
+      assertEquals(viewerLoaded.session.owner, containerA);
+
+      // Start a held busy turn on Container A before launching the upgrade.
+      const busySess = await create("Drain busy");
+      assertEquals(busySess.owner, containerA);
+      const held = model.queueHeld({
+        forPrompt: "busy held turn",
+        chunks: ["busy-reply-finished"],
+      });
+      const beforeBusyReqs = model.requests.length;
+      await sendPrompt(busySess.id, "busy held turn");
+      await waitFor(
+        () => Promise.resolve(model.requests.length),
+        (count) => count > beforeBusyReqs,
+        60_000,
+      );
+
+      let released = false;
+      try {
+        // 2. Edit template (add extra mount & point to overlayB lacking `extra` apiKey).
+        await writeFixtureTemplate(
+          templateFile,
+          templateName,
+          SHIPPED_TEMPLATE.image,
+          [project, shared, extraMount],
+          overlayB,
+        );
+
+        const beforeUpgradeFrames = viewer.frames.length;
+        const upgraded = await ws.rpc<
+          { drainID: string; targetInstance?: string }
+        >("programs.container.upgrade", { instance: containerA });
+        assert(upgraded.drainID);
+
+        // 3. Wait for Container B to start, promote, and enter active draining.
+        const activePrograms = await ws.wait(
+          (f): f is ProgramsFrame =>
+            f.t === "programs" &&
+            f.profiles?.some((p) =>
+                p.instance === containerA && p.drain?.state === "active" &&
+                p.drain.peerInstance.length > 0
+              ) === true,
+          120_000,
+        );
+        assert(activePrograms.t === "programs");
+        const sourceRow = activePrograms.profiles!.find((p) =>
+          p.instance === containerA
+        )!;
+        const containerB = sourceRow.drain!.peerInstance;
+        assert(containerB && containerB !== containerA);
+        await dockerPodman(
+          "exec",
+          `otk-oc-${containerB}`,
+          "test",
+          "-d",
+          extraMount,
+        );
+
+        // 4. New session lands on Container B.
+        const freshOnB = await create("Fresh on B");
+        assertEquals(freshOnB.owner, containerB);
+
+        // 5. Idle session and parent/child tree drain to Container B; viewer gets owner-changed!
+        for (
+          const [id, token] of [
+            [idleSess.id, "idle-reply-ok"],
+            [treeParent.id, "parent-reply-ok"],
+            [treeChild.id, "child-reply-ok"],
+          ] as const
+        ) {
+          const moved = await waitFor(
+            () => ws.rpc<MessagePage>("session.messages", { sessionID: id }),
+            (page) =>
+              page.session.owner === containerB &&
+              JSON.stringify(page.items).includes(token),
+            90_000,
+          );
+          assertEquals(moved.session.owner, containerB);
+        }
+
+        const ownerChanged = await viewer.wait(
+          (f) =>
+            viewer.frames.indexOf(f) >= beforeUpgradeFrames &&
+            f.t === "transcript.invalidated" &&
+            f.sessionID === idleSess.id &&
+            f.reason === "owner-changed",
+          30_000,
+        );
+        assert(ownerChanged.t === "transcript.invalidated");
+        assertEquals(ownerChanged.instanceID, containerB);
+        assertEquals(ownerChanged.fromInstanceID, containerA);
+
+        // 6. Missing-model session stays on A and drain reports missingModels (red light)!
+        const blockedFrame = await ws.wait(
+          (f): f is ProgramsFrame =>
+            f.t === "programs" &&
+            f.profiles?.some((p) =>
+                p.instance === containerA &&
+                p.drain?.missingModels?.includes("openai/gpt-6.3-astra") ===
+                  true
+              ) === true,
+          60_000,
+        );
+        assert(blockedFrame.t === "programs");
+        assert(
+          blockedFrame.profiles!.find((p) => p.instance === containerB)?.drain
+            ?.missingModels?.includes("openai/gpt-6.3-astra"),
+        );
+        const stillOnA = await ws.rpc<MessagePage>("session.messages", {
+          sessionID: missingSess.id,
+        });
+        assertEquals(stillOnA.session.owner, containerA);
+        const busyStillOnA = await ws.rpc<MessagePage>("session.messages", {
+          sessionID: busySess.id,
+        });
+        assertEquals(busyStillOnA.session.owner, containerA);
+
+        // 7. Release held busy session -> finishes uninterrupted on A, then drains to B!
+        held.release();
+        released = true;
+        await waitReply(busySess.id, "busy-reply-finished");
+        await waitFor(
+          () =>
+            ws.rpc<MessagePage>("session.messages", { sessionID: busySess.id }),
+          (page) =>
+            page.session.owner === containerB &&
+            JSON.stringify(page.items).includes("busy-reply-finished"),
+          90_000,
+        );
+
+        // 8. Sign in `openai` on Container B -> clears red light, drains last session, stops A!
+        const beforeSignInFrames = ws.frames.length;
+        await ws.rpc("providers.start", {
+          instance: containerB,
+          kind: "key",
+          integrationID: "openai",
+          key: "sk-fixture",
+        });
+
+        await waitFor(
+          () =>
+            ws.rpc<MessagePage>("session.messages", {
+              sessionID: missingSess.id,
+            }),
+          (page) =>
+            page.session.owner === containerB &&
+            JSON.stringify(page.items).includes("special-reply-ok"),
+          90_000,
+        );
+
+        // Container A stops automatically once all sessions have drained!
+        await ws.wait(
+          (f): f is ProgramsFrame =>
+            ws.frames.indexOf(f) >= beforeSignInFrames &&
+            f.t === "programs" &&
+            f.profiles?.some((p) =>
+                p.instance === containerA && p.status === "stopped"
+              ) === true,
+          60_000,
+        );
+        assertEquals(
+          await dockerPodman(
+            "inspect",
+            "--format",
+            "{{.State.Running}}",
+            `otk-oc-${containerA}`,
+          ),
+          "false",
+        );
+      } finally {
+        if (!released) held.release();
+      }
+    } finally {
+      await viewer.close();
+      await ws.close();
+    }
+  }));

@@ -1,0 +1,109 @@
+{
+  "issue": "checkbox-checked-white-dot",
+  "frames": {
+    "display-dialog@1280": {
+      "display-dialog": {
+        "expect": "Render checked Display preferences checkboxes with orange accent fill and a centered pure white dot."
+      }
+    },
+    "display-dialog@600": {
+      "display-dialog": {
+        "expect": "Render checked Display preferences checkboxes with orange accent fill and a centered pure white dot."
+      }
+    },
+    "settings-program-auto-held@1280": {
+      "project-settings": {
+        "expect": "Render the checked Auto group programs by owner checkbox with orange accent fill and a centered pure white dot."
+      },
+      "settings-rows": {
+        "expect": "Render the checked Animations off checkbox in Appearance with orange accent fill and a centered pure white dot.",
+        "rects": [
+          [
+            260,
+            73,
+            960,
+            185
+          ]
+        ]
+      }
+    },
+    "settings-program-auto-held@600": {
+      "project-settings": {
+        "expect": "Render the checked Auto group programs by owner checkbox with orange accent fill and a centered pure white dot."
+      },
+      "settings-rows": {
+        "expect": "Render the checked Animations off checkbox in Appearance with orange accent fill and a centered pure white dot.",
+        "rects": [
+          [
+            60,
+            73,
+            480,
+            205
+          ]
+        ]
+      }
+    },
+    "settings-program-execution-held@1280": {
+      "settings-rows": {
+        "expect": "Render the checked Animations off checkbox in Appearance with orange accent fill and a centered pure white dot.",
+        "rects": [
+          [
+            260,
+            73,
+            960,
+            185
+          ]
+        ]
+      }
+    },
+    "settings-program-execution-held@600": {
+      "settings-rows": {
+        "expect": "Render the checked Animations off checkbox in Appearance with orange accent fill and a centered pure white dot.",
+        "rects": [
+          [
+            60,
+            73,
+            480,
+            205
+          ]
+        ]
+      }
+    },
+    "settings-rows@1280": {
+      "settings-rows": {
+        "expect": "Render the checked Animations off checkbox in Appearance with orange accent fill and a centered pure white dot."
+      }
+    },
+    "settings-rows@600": {
+      "settings-rows": {
+        "expect": "Render the checked Animations off checkbox in Appearance with orange accent fill and a centered pure white dot."
+      }
+    },
+    "settings-templates-held@1280": {
+      "settings-rows": {
+        "expect": "Render the checked Animations off checkbox in Appearance with orange accent fill and a centered pure white dot.",
+        "rects": [
+          [
+            260,
+            73,
+            960,
+            185
+          ]
+        ]
+      }
+    },
+    "settings-templates-held@600": {
+      "settings-rows": {
+        "expect": "Render the checked Animations off checkbox in Appearance with orange accent fill and a centered pure white dot.",
+        "rects": [
+          [
+            60,
+            73,
+            480,
+            205
+          ]
+        ]
+      }
+    }
+  }
+}

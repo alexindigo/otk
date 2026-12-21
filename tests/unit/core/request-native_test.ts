@@ -255,7 +255,6 @@ test("every native feature fences its backend effect, checkpoints only metadata 
     }],
     ["question.reject", { requestID: "other-question" }],
     ["session.delete", { sessionID: base.id }],
-    ["projects.add", { directory: root }],
   ] as const;
   let coordinator = new RequestCoordinator({
     registry,
@@ -303,7 +302,7 @@ test("every native feature fences its backend effect, checkpoints only metadata 
         result?.t === "request.result" && result.outcome.ok,
         JSON.stringify({ method, events }),
       );
-      const counter = method === "projects.add" ? "session.create" : method;
+      const counter = method;
       assertEquals(calls.get(counter), (before.get(counter) ?? 0) + 1, method);
       const record = receipts.get({
         principal: "local",
@@ -366,7 +365,7 @@ test("every native feature fences its backend effect, checkpoints only metadata 
           defer() {},
         },
       };
-      const counter = method === "projects.add" ? "session.create" : method;
+      const counter = method;
       const before = calls.get(counter) ?? 0;
       await coordinator.accept(
         "local",
@@ -417,3 +416,154 @@ function assertUncertainEvents(method: string, events: RequestEvent[]): void {
     );
   }
 }
+
+test("projects.add uses local execution and recovers pre-upgrade createdReceipt and projectSessionReceipt rows", async () => {
+  const root = await fixture();
+  const db = new OtkDb(root, [
+    requestsMigrations,
+    projectsMigrations,
+    tasksMigrations,
+    seenMigrations,
+    finishesMigrations,
+    projectTemplatesMigrations,
+  ], { busyms: 5000 });
+  const receipts = new Requests(db);
+  const index = new IndexStore();
+  let createCalls = 0;
+  const backend = {
+    capabilities: [],
+    core: {
+      createSession() {
+        createCalls++;
+        throw new Error("projects.add must not create a native session");
+      },
+    },
+  } as unknown as Harness;
+  const registry = new RpcRegistry(backend, db);
+  const inbox = new InboxFeature(
+    {
+      projects: new Projects(db),
+      tasks: new Tasks(db),
+      seen: new Seen(db),
+      finishes: new Finishes(db),
+      templates: new ProjectTemplates(db),
+    },
+    index,
+    "local",
+    () => Promise.resolve([]),
+  );
+  inbox.register(registry);
+  const policy = registry.policy("projects.add")!;
+  assertEquals(policy.kind, "local");
+
+  const coordinator = new RequestCoordinator({
+    registry,
+    receipts,
+    policy: cfg().requests,
+  });
+  await coordinator.start();
+  try {
+    // 1. Fresh local execution adds the project with zero native session.create calls.
+    const ref = {
+      id: crypto.randomUUID(),
+      clientID: crypto.randomUUID(),
+      key: crypto.randomUUID(),
+      window: coordinator.window().id,
+    };
+    const events: RequestEvent[] = [];
+    const recipient = {
+      send: (event: RequestEvent) => events.push(event),
+      lease: {
+        id: "socket",
+        signal: new AbortController().signal,
+        defer() {},
+      },
+    };
+    await coordinator.accept(
+      "local",
+      {
+        t: "request",
+        ref,
+        method: "projects.add",
+        params: { directory: root },
+      },
+      recipient,
+    );
+    await coordinator.idle();
+    const res = events.at(-1);
+    assert(res?.t === "request.result" && res.outcome.ok);
+    const added = res.outcome.result as {
+      directory: string;
+      added: boolean;
+      sessionID?: string;
+    };
+    assertEquals(added.directory, root);
+    assertEquals(added.added, true);
+    assertEquals(added.sessionID, undefined);
+    assertEquals(createCalls, 0);
+
+    // 2. Pre-upgrade projectSessionReceipt row recovers cleanly.
+    const preSession = {
+      directory: root,
+      added: true,
+      inactive: false,
+      lastVisit: 1,
+      sessionID: "tstv1-pre-session",
+    };
+    const recoveredSession = await policy.recover!(
+      {
+        directStore: () => ({
+          write: (fn: (tx: unknown) => unknown) => db.write(fn as never),
+        }),
+        instanceTarget: () => ({ harness: backend }),
+        placedTarget: () => ({ harness: backend }),
+      } as never,
+      {
+        principal: "local",
+        receipt_kind: "project-session",
+        receipt_json: JSON.stringify(preSession),
+      } as never,
+      undefined as never,
+    );
+    assertEquals(recoveredSession, { state: "complete", result: preSession });
+
+    // 3. Pre-upgrade createdReceipt row completes project & task placement.
+    const preCreated = {
+      id: "tstv1-pre-created",
+      directory: root,
+      projectID: "proj-1",
+      title: "Pre-upgrade session",
+      archived: false,
+      timeCreated: 1,
+      timeUpdated: 1,
+    };
+    const recoveredCreated = await policy.recover!(
+      {
+        directStore: () => ({
+          write: (fn: (tx: unknown) => unknown) => db.write(fn as never),
+        }),
+        instanceTarget: () => ({ harness: backend }),
+        placedTarget: () => ({ harness: backend }),
+      } as never,
+      {
+        principal: "local",
+        receipt_kind: "session-created",
+        receipt_json: JSON.stringify(preCreated),
+      } as never,
+      undefined as never,
+    );
+    assertEquals(recoveredCreated.state, "complete");
+    assertEquals(
+      (recoveredCreated as {
+        state: "complete";
+        result: { sessionID?: string };
+      }).result.sessionID,
+      "tstv1-pre-created",
+    );
+    assertEquals(createCalls, 0);
+  } finally {
+    await coordinator.stop();
+    inbox.close();
+    db.close();
+  }
+});

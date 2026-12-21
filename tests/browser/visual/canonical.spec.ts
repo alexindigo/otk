@@ -159,6 +159,8 @@ async function captureCanonical(
   const regions = {
     "connect-dialog": () =>
       page.getByRole("dialog", { name: "Connect Visual provider" }),
+    "add-project-dialog": () =>
+      page.getByRole("dialog", { name: "Add project", exact: true }),
     "primary-cta": () => {
       if (!canonicalCta(scene)) throw new Error(`No CTA locator for ${scene}`);
       return ctaControl(page, scene);
@@ -320,10 +322,14 @@ async function captureCanonical(
     const registered = registry.frames[`${scene}@${width}`];
     const ids: Region[] = ["primary-cta"];
     if (registered["connect-dialog"]) ids.push("connect-dialog");
+    if (registered["add-project-dialog"]) ids.push("add-project-dialog");
     if (registered["settings-scroll-content"]) {
       ids.push("settings-scroll-content");
     }
     if (registered["scrollbar-thumb"]) ids.push("scrollbar-thumb");
+    if (registered.sidebar) ids.push("sidebar");
+    if (registered["task-crumbs"]) ids.push("task-crumbs");
+    if (registered["composer-frame"]) ids.push("composer-frame");
     return await shot(ids, () =>
       openCtaScene(
         page,
@@ -491,7 +497,7 @@ async function captureCanonical(
       });
     case "settings-program-auto-held":
     case "settings-templates-held":
-      return await shot(["project-settings"], async () => {
+      return await shot(["project-settings", "settings-rows"], async () => {
         const auto = scene === "settings-program-auto-held";
         const held = await holdChoice(
           page,

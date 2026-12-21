@@ -275,16 +275,20 @@ indicators; their state definitions name shapes rather than font glyphs.
 
 SessionView never renders acquisition status inside its message flow. Shell
 routes the published transcript readout to PaneHero on initial acquisition or to
-its reserved header slot while paging and refreshing. PaneHero also owns the
-welcome and project landing presentations. Its grid reserves the context track
-without mounting a paragraph unless context exists. A known empty session uses
-equal transcript and spacer tracks around the same composer dock. A read failure
-notifies separately from the neutral pane state. Permission scope and failure
-Details use the same `Disclosure`, which owns its tracks, gap and inline
-padding. Tree guides end at the junction cell; no box/artwork paints a
-background mask. Folded interval meta borrows ChromeMeta's shared metaList join,
-also used by tool/footer meta. All metadata stays plain muted; failure breakouts
-own the signal.
+its reserved header slot while paging and refreshing. Shell's digest readout
+uses the viewed project directory, borrowing server-wide progress only during
+enumeration before a directory record arrives. PaneHero also owns the welcome
+and project landing presentations. An unselected project with items uses the
+client's rest copy and, when offered, the guarded Open Discovered action in the
+hero's action slot. Known items keep the hero hidden during a pending default
+lookup. The grid reserves the context track without mounting a paragraph unless
+context exists. A known empty session uses equal transcript and spacer tracks
+around the same composer dock. A read failure notifies separately from the
+neutral pane state. Permission scope and failure Details use the same
+`Disclosure`, which owns its tracks, gap and inline padding. Tree guides end at
+the junction cell; no box/artwork paints a background mask. Folded interval meta
+borrows ChromeMeta's shared metaList join, also used by tool/footer meta. All
+metadata stays plain muted; failure breakouts own the signal.
 
 FailureContent also renders FP1's short retained-record reference without
 repeating the full facts. The session composer injects the existing transcript
@@ -1378,10 +1382,10 @@ marks retain the same geometry. The row's selection binding still owns ARIA.
 Binary buttons use the same state-binding module's `toggle({on, class?})`, which
 owns `is-on` and `aria-pressed` together. Shared theme paint supplies the
 on-state accent, without selection classes, orientation, pointer or underline.
-Checkbox borrows TaskMarker's artwork over a native input, keeping the same
-checked/focus semantics in settings and typed forms; disclosures retain expanded
-semantics. Panel tabs and question choices remain collection selections with
-their marks.
+Checkbox shares CheckboxMarkIcon with multi-select ChoiceFrame over a native
+input, keeping the same checked/focus semantics in settings and typed forms;
+disclosures retain expanded semantics. Panel tabs and question choices remain
+collection selections with their marks.
 
 Package units live in `tests/`; real browser/app tests remain at repository
 level. Builds/tests run inside the project's assigned VM. License: LGPL-3.0-only

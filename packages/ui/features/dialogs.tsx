@@ -14,10 +14,12 @@ import {
   type Confirmation,
   endConfirmation,
 } from "./confirm-action.ts";
+import { registerContainerDrainDialog } from "./container-drain-dialog.tsx";
 
 export { confirmAction } from "./confirm-action.ts";
 
 export function registerCommandDialogs(dialogs: DialogRegistry): void {
+  registerContainerDrainDialog(dialogs);
   dialogs.register<Confirmation>({
     id: "confirm-action",
     title: (input) => input.title ?? "Confirm action",
@@ -62,6 +64,7 @@ export function registerCommandDialogs(dialogs: DialogRegistry): void {
   dialogs.register({
     id: "palette",
     title: "Commands",
+    contentScroll: true,
     component: (props) => {
       const shell = useShellPorts();
       return (

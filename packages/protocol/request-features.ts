@@ -15,6 +15,8 @@ import { projectEditRequestMetadata } from "./project-edit.ts";
 import { providerRequestMetadata } from "./providers.ts";
 import { terminalRequestMetadata } from "./terminals.ts";
 import { localFileRequestMetadata } from "./local-files.ts";
+import { ragRequestMetadata } from "./rag.ts";
+import { targetsRequestMetadata } from "./targets.ts";
 /** Shipped composition; the registry itself imports no features. */
 export function createRequestMetadata(): RequestMetadataRegistry {
   const registry = new RequestMetadataRegistry();
@@ -35,6 +37,8 @@ export function createRequestMetadata(): RequestMetadataRegistry {
       providerRequestMetadata,
       terminalRequestMetadata,
       localFileRequestMetadata,
+      ragRequestMetadata,
+      targetsRequestMetadata,
     ]
   ) {
     for (const [method, metadata] of Object.entries(feature)) {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { isolatedTest as test } from "../fixtures/isolated.ts";
 import { expect } from "../fixtures/evidence.ts";
+import { promptBox } from "../support/prompt.ts";
 
 test.use({ profile: "contract-scale-request" });
 test(
@@ -19,22 +20,15 @@ test(
     await page.locator(".otk-task-new").click();
     await page.locator('input[name="taskName"]').fill("perf");
     await page.locator('.otk-form button[type="submit"]').click();
+    await expect(page.locator("dialog[open]")).toHaveCount(0);
+    await promptBox(page).fill("Run scale task");
+    await promptBox(page).press("Enter");
     await expect.poll(async () =>
       (await state.observe<{ effects: number }>()).effects
     ).toBe(1);
-    await expect(page.locator(".otk-form")).toHaveAttribute(
-      "aria-busy",
-      "true",
-    );
-    await expect(page.locator('input[name="taskName"]')).toHaveJSProperty(
-      "readOnly",
-      true,
-    );
-    await expect(page.locator('.otk-form [role="alert"],.otk-form [disabled]'))
-      .toHaveCount(0);
-    await page.evaluate(
-      "document.querySelector('.otk-form').requestSubmit();window.requestSockets.at(-1).close()",
-    );
+    await expect(page.getByRole("button", { name: "Send", exact: true }))
+      .toBeDisabled();
+    await page.evaluate("window.requestSockets.at(-1).close()");
     await expect.poll(() =>
       page.evaluate(
         "window.requestFrames.some(frame=>frame.t==='request.resume')",
@@ -47,7 +41,6 @@ test(
       lease: state.lease.lease,
       action: "release",
     });
-    await expect(page.locator('input[name="taskName"]')).toHaveCount(0);
     const tasks = await state.product("tasks.list", {
       directory: state.directory,
     });

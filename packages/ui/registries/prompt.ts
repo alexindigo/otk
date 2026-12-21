@@ -19,6 +19,7 @@ export type { PromptCompletion, PromptSource } from "@otk/client";
 /** Consumer-owned prompt data and operations. Features never import a consumer. */
 export interface PromptProps {
   owner?: import("@otk/client").ExecutionIndicator;
+  onOpenOwnerDrain?(owner: import("@otk/client").ExecutionIndicator): void;
   sendingUnavailable?: boolean;
   /** Whether normal prompt sends can enter the durable Prompt Ledger while reconnecting. */
   canEnqueue?: boolean;
@@ -147,6 +148,21 @@ export type ComposerCapability =
   | "permissions"
   | "attach"
   | "terminal";
+
+/** Compose prompt ports without evaluating the owner's live getters. */
+export function mergePromptPorts<
+  Base extends object,
+  Extensions extends object,
+>(
+  base: Base | undefined,
+  extensions: Extensions,
+): Omit<Base, keyof Extensions> & Extensions {
+  return Object.defineProperties({}, {
+    ...(base && Object.getOwnPropertyDescriptors(base)),
+    ...Object.getOwnPropertyDescriptors(extensions),
+  }) as Omit<Base, keyof Extensions> & Extensions;
+}
+
 export class PromptRegistry {
   #features = new Map<string, (context: FeaturePorts) => PromptFeature>();
   #composer = new Set<ComposerCapability>();
@@ -164,14 +180,19 @@ export class PromptRegistry {
     }
     this.#features.set(feature.id, (context) => {
       const selected = {} as PromptContext<K>;
-      for (const key of feature.ports) selected[key] = context[key];
+      for (const key of feature.ports) {
+        Object.defineProperty(selected, key, {
+          enumerable: true,
+          configurable: true,
+          get: () => context[key],
+        });
+      }
       return feature.create(selected);
     });
   }
   create(context: ComposerBindings): PromptFeature[] {
     const props = context.props;
-    const ports = {
-      ...context,
+    const ports = mergePromptPorts(context, {
       props: {
         get value() {
           return props.value;
@@ -183,7 +204,7 @@ export class PromptRegistry {
           return props.suspended;
         },
       },
-    };
+    });
     return [...this.#features.values()].map((create) => create(ports));
   }
 }

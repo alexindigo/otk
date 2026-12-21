@@ -127,8 +127,9 @@ test("sessions.empty-composer-centres-and-docks-without-remounting", {
   await expect(pane).toHaveClass(/\bis-empty\b/);
   await expectPrompt(input, "Draft kept across sessions");
 
-  // A new tab lifetime has no create receipt. Its real page is the only
-  // evidence for emptiness, even if the session's title is known immediately.
+  // Reloading an unsent client-side draft restores the centered empty composer
+  // directly with zero native session reads; line 179 covers coldEmpty for an
+  // existing native empty session.
   const coldEmpty = async (open: () => Promise<unknown>) => {
     holdPage();
     try {
@@ -149,7 +150,17 @@ test("sessions.empty-composer-centres-and-docks-without-remounting", {
       return Math.abs(above - below);
     }).toBeLessThanOrEqual(1);
   };
-  await coldEmpty(() => page.reload());
+  const messagesBeforeReload = traffic.sent.filter(({ frame }) =>
+    frame.method === "session.messages"
+  ).length;
+  await page.reload();
+  await expect(page).toHaveURL(emptyURL);
+  await expect(pane).toHaveClass(/\bis-empty\b/);
+  await expectPrompt(input, "Draft kept across sessions");
+  expect(
+    traffic.sent.filter(({ frame }) => frame.method === "session.messages")
+      .length,
+  ).toBe(messagesBeforeReload);
 
   await state.queue(["First reply"]);
   await input.fill("Hello from the centred composer");

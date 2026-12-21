@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals, assertRejects } from "@std/assert";
+import { assertEquals } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
 import type { NativeMetadata } from "../native-metadata.ts";
 import {
@@ -131,32 +131,22 @@ Deno.test("V2 helper revalidation publishes only semantic changes, not scan gene
     assertEquals(saved?.helper?.revision, 5);
     const progress = saved?.helper?.progress;
     assertEquals(
-      progress?.state === "known" ? progress.value.time?.end : undefined,
-      5,
-    );
-    const viewed = await sink.helperProgress(
-      "opcv2-ses_helper",
-      new AbortController().signal,
-    );
-    assertEquals(
-      viewed.progress.state === "known"
-        ? viewed.progress.value.time
-        : undefined,
+      progress?.state === "known" ? progress.value.time : undefined,
       { start: 1, end: 5 },
     );
     assertEquals(
-      viewed.progress.state === "known" && viewed.progress.final,
+      progress?.state === "known" && progress.final,
       true,
     );
     assertEquals(
-      viewed.progress.state === "known" &&
-        viewed.progress.witness.source.endsWith("connection:0"),
-      true,
-    );
-    assertEquals(
-      "time" in viewed,
+      "time" in saved!.helper!,
       false,
       "Helper time belongs inside the result, not beside it",
+    );
+    assertEquals(
+      "opcv2.helper.progress" in sink.readers,
+      false,
+      "Helper progress uses adapter-owned TranscriptReads instead of a digest reader channel",
     );
     await scan();
     assertEquals(publications.length, 5);
@@ -187,18 +177,6 @@ Deno.test("V2 helper revalidation publishes only semantic changes, not scan gene
     );
     await scan();
     assertEquals(publications.length, 8);
-    const sourceRetained = structuredClone(saved?.helper?.progress);
-    sink.transcript.helperProgress = () => {
-      sink.connection(1);
-      return Promise.resolve(saved!.helper!);
-    };
-    await assertRejects(
-      () =>
-        sink.helperProgress("opcv2-ses_helper", new AbortController().signal),
-      Error,
-      "V2 helper source changed",
-    );
-    assertEquals(saved?.helper?.progress, sourceRetained);
     for (const publication of publications) {
       if (!publication.helper) continue;
       assertEquals(

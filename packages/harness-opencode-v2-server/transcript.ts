@@ -110,6 +110,7 @@ import { sessionEventSequence, type V2Event } from "./stream.ts";
 import { revertSession } from "./session-actions.ts";
 import { AgentColors } from "./agent-colors.ts";
 import {
+  alignedPageTurns,
   nativeMessageFact,
   nativePageResult,
   nativePageSession,
@@ -533,8 +534,8 @@ export class Transcript {
   >();
   /** Sessions whose held running compaction preview is already invalidated. */
   #staleCompactions = new Set<string>();
-  #helperChildren = new Set<string>();
   #holds = new Map<string, AbortController>();
+  #helperChildren = new Set<string>();
   /** Live lifecycle authority, never replaced by historical mapping. */
   #compactions = new Map<
     string,
@@ -813,8 +814,7 @@ export class Transcript {
           }
           if (
             scan && (!anchor ||
-              (this.#client ?? this.options.client()).service.version !==
-                "2.2.6")
+              !await this.reader.supportsAnchoredPaging(id, signal))
           ) {
             let cursor: string | undefined = cutoff !== undefined
               ? nativeCursor(cutoff)
@@ -1050,12 +1050,19 @@ export class Transcript {
       signal.throwIfAborted();
       return message && nativeMessageFact(message);
     }
-    const reads = new TranscriptReads(this.reader, () => undefined);
-    const message = await reads.readRepair(id, messageID, signal, async () => {
-      const baseline = await this.#baseline(id, signal);
-      return baseline.raw.revert?.messageID;
-    });
-    return message && nativeMessageFact(message);
+    const point = await this.reader.exact(id, messageID, signal);
+    signal.throwIfAborted();
+    if (point.state === "absent") return;
+    const baseline = await this.#baseline(id, signal);
+    signal.throwIfAborted();
+    const { contexts } = await this.#facts({
+      sessionID: id,
+      messages: [messageID],
+      cutoff: baseline.raw.revert?.messageID,
+    }, signal);
+    signal.throwIfAborted();
+    const context = contexts[messageID];
+    return context && nativeMessageFact(mapMessage(point.message, id, context));
   }
 
   #sourcePart<T extends { text: string }>(
@@ -1419,7 +1426,7 @@ export class Transcript {
       input.before,
       signal,
       undefined,
-      "history",
+      "background",
     );
     const facts = await this.options.facts!(
       { ...input, messages: page.items.map((message) => message.id) },
@@ -1855,9 +1862,9 @@ export class Transcript {
       });
       if (reads.length) {
         await Promise.all(reads);
-        signal.throwIfAborted();
       }
     }
+    signal.throwIfAborted();
     return this.#map(raw, id, context, terminal, fromRecovery, children);
   }
   #map(
@@ -2357,8 +2364,8 @@ export class Transcript {
       ]);
       const boundary = owner.raw.revert?.messageID,
         cutoff = snapshot ? undefined : boundary,
-        compatible =
-          (this.#client ?? this.options.client()).service.version === "2.2.6",
+        compatible = cutoff && !token &&
+          await this.reader.supportsAnchoredPaging(id, signal),
         native = token
           ? token.native || undefined
           : (cutoff && compatible ? nativeCursor(cutoff) : undefined);
@@ -2447,6 +2454,7 @@ export class Transcript {
       }
       let items: Message[] = [];
       for (const raw of page.items) {
+        signal.throwIfAborted();
         const context = facts.contexts[raw.id];
         if (!context) {
           throw new HarnessError(
@@ -2653,6 +2661,11 @@ export class Transcript {
             { turnID, complete: false }
         );
         if (contract) {
+          const aligned = alignedPageTurns(
+            items,
+            replyRanges,
+            facts.questionSteps,
+          );
           return nativePageResult({
             items,
             older: older ?? undefined,
@@ -2660,8 +2673,8 @@ export class Transcript {
               ...session,
               revertCommitted: this.revertCommit.latest(id),
             },
-            questionSteps: facts.questionSteps,
-            replyRanges,
+            questionSteps: aligned.questionSteps,
+            replyRanges: aligned.replyRanges,
           });
         }
         const sealed = capture!.seal();
@@ -2741,34 +2754,42 @@ export class Transcript {
       ) throw new HarnessError("cursor-stale", "Message baseline was replaced");
       // Session notices belong to the baseline, not only its newest page.
       if (!token) owner.notices = notices;
-      // A metadata observation can replace raw while previews are in flight.
-      // Only cache a presentation derived from the still-current raw snapshot.
-      while (!owner.presentation) {
-        const raw = owner.raw;
-        const presentation = await revertSession(
-          this.reader.client(),
-          raw,
-          signal,
-        );
+      // A metadata observation can replace raw and clear owner.presentation
+      // while previews or the final revision read are in flight. Resolve the
+      // presentation and validate the revision together before returning.
+      let basePresentation: NonNullable<Baseline["presentation"]>;
+      for (;;) {
+        while (!owner.presentation) {
+          const raw = owner.raw;
+          const resolved = await revertSession(
+            this.reader.client(),
+            raw,
+            signal,
+          );
+          signal.throwIfAborted();
+          if (raw === owner.raw) owner.presentation = resolved;
+        }
+        const finalRevision = await this.requests.revision(id);
         signal.throwIfAborted();
-        if (raw === owner.raw) owner.presentation = presentation;
-      }
-      const finalRevision = await this.requests.revision(id);
-      signal.throwIfAborted();
-      if (
-        owner !== this.#baselines.get(id) ||
-        revision !== finalRevision
-      ) {
-        throw new HarnessError(
-          "cursor-stale",
-          "Retained message placement changed. Refresh messages.",
-        );
+        if (
+          owner !== this.#baselines.get(id) ||
+          revision !== finalRevision
+        ) {
+          throw new HarnessError(
+            "cursor-stale",
+            "Retained message placement changed. Refresh messages.",
+          );
+        }
+        if (owner.presentation) {
+          basePresentation = owner.presentation;
+          break;
+        }
       }
       if (!token && this.#subscriptions.has(id)) {
         this.#reports?.snapshot(id, items);
       }
       const presentation = {
-        ...owner.presentation,
+        ...basePresentation,
         revertCommitted: this.revertCommit.latest(id),
         ...(owner.notices
           ? {
@@ -2797,6 +2818,11 @@ export class Transcript {
         if (!token) this.#seedHistory(id, page.items.at(-1)?.id);
         this.#next(id, owner, page.next);
         if (contract) {
+          const aligned = alignedPageTurns(
+            items,
+            facts.metadata.boundaries,
+            facts.questionSteps,
+          );
           return nativePageResult({
             items,
             older: older ?? undefined,
@@ -2806,8 +2832,8 @@ export class Transcript {
               ? { boundaryID: cutoff, order: facts.cutoffOrder }
               : undefined,
             prompt,
-            questionSteps: facts.questionSteps,
-            replyRanges: facts.metadata.boundaries,
+            questionSteps: aligned.questionSteps,
+            replyRanges: aligned.replyRanges,
           });
         }
         return {
@@ -3011,7 +3037,7 @@ export class Transcript {
               }
             }
           };
-          if (client.service.version === "2.2.6") {
+          if (await reader.supportsAnchoredPaging(id, signal)) {
             let first: NativeMessage;
             try {
               first = await reader.get(id, start, signal);

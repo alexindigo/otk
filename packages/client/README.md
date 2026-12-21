@@ -120,6 +120,11 @@ or released. Transcript request owners supply queued/reading stages through that
 same owner. A 45-second no-advancement fallback reports elapsed/last progress
 and the real wait reason, never a failure or invented ETA.
 
+Digest progress follows the viewed directory's record, including a silent
+`ready` record. Until that record arrives, only server-wide `enumerating`
+progress can stand in for it. An unscoped read still uses the server-wide
+record.
+
 Session/list replies carry boundary-specific `load` coverage. Atomic page pushes
 paint through the ordinary content-clock reducer and acknowledge first paint;
 their final result advances scalar coverage without replaying bodies or clocks.
@@ -1106,6 +1111,12 @@ View observations record first visits after content readiness; subsequent finish
 observations mark seen only while focused and visible. Browser confirmation,
 history and presence remain injectable. `shellTitle` is the pure
 session/project/application title projection.
+
+`ProjectLandingState` distinguishes loading, empty, unavailable, and items
+without a selection. Known items suppress the hero while the default selection
+lookup is pending. After a null result or on an explicit project page,
+`projectLandingPresentation` uses the project's tasks and Discovered count to
+choose the rest copy and whether to offer Open Discovered.
 
 Project clicks and cold/reloaded project routes call `navigation.default` on the
 selected server. One core resolver uses SessionHierarchy membership and the

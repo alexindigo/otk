@@ -1,17 +1,70 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { NativeOperationFailure } from "./native-failures.ts";
+import type {
+  NativeProjectSettingsFact,
+  ProjectsNativeCapability,
+  ProjectsNativeEditInput,
+  WorkspaceFact,
+} from "@otk/contract";
 import {
-  assertProjectEditBase,
-  OperationFailure,
-  type ProjectEditCapability,
-  type ProjectEditField,
-  type ProjectEditSnapshot,
-} from "@otk/protocol";
-import type { Client } from "./client.ts";
+  callAction,
+  type Client,
+  type NativeOperation,
+  refuseAction,
+} from "./client.ts";
 import {
   type NativeProject,
   projectColors,
   readNativeProject,
 } from "./project-presentation.ts";
+
+type ProjectEditField = "name" | "icon" | "color" | "startScript";
+type ProjectEditTarget = { directory: string; projectID: string };
+type ProjectEditSnapshot = ProjectEditTarget & {
+  iconSource?: string;
+  values: Record<ProjectEditField, string>;
+  fields: ProjectEditField[];
+  colors: NonNullable<NativeProjectSettingsFact["colors"]>;
+  hints: NonNullable<NativeProjectSettingsFact["hints"]>;
+};
+type ProjectPatch = ProjectsNativeEditInput["patch"];
+
+/** Stock native PATCH is unconditional, so check the base before dispatch. */
+function assertProjectEditBase(
+  target: ProjectEditTarget,
+  current:
+    & Pick<ProjectEditSnapshot, "projectID" | "directory" | "fields">
+    & { values?: ProjectEditSnapshot["values"] },
+  patch: ProjectPatch,
+  expected?: ProjectPatch,
+): void {
+  const fields = Object.keys(patch) as ProjectEditField[];
+  if (
+    current.projectID !== target.projectID ||
+    current.directory !== target.directory ||
+    fields.some((field) => !current.fields.includes(field))
+  ) {
+    refuseAction(
+      "project.target",
+      "The project or its writable fields changed. Reopen project settings.",
+    );
+  }
+  if (
+    expected &&
+    fields.some((field) => current.values?.[field] !== expected[field])
+  ) {
+    throw new NativeOperationFailure(
+      "rejected",
+      "project.conflict",
+      undefined,
+      {
+        reason: "A setting changed elsewhere before it could be saved.",
+        recovery: "Review the current value before saving again.",
+      },
+    );
+  }
+}
+
 /** Capabilities come from this installed server's API schema, not the V1 label. */
 export function writableProjectFields(
   doc: {
@@ -43,7 +96,15 @@ export function projectEditor(
   client: Client,
   changed: (project: NativeProject) => void,
   generation: () => number = () => 0,
-): ProjectEditCapability {
+): {
+  read(directory: string, signal?: AbortSignal): Promise<ProjectEditSnapshot>;
+  prepare(
+    target: ProjectEditTarget,
+    patch: ProjectPatch,
+    signal?: AbortSignal,
+    expected?: ProjectPatch,
+  ): Promise<(operation?: NativeOperation) => Promise<ProjectEditSnapshot>>;
+} {
   let schema: { generation: number; fields: ProjectEditField[] } | undefined;
   async function fields(signal?: AbortSignal) {
     const current = generation();
@@ -112,7 +173,7 @@ export function projectEditor(
       assertProjectEditBase(target, baseline, patch, expected);
       return async (operation) => {
         if (current !== generation()) {
-          throw new OperationFailure(
+          throw new NativeOperationFailure(
             "unavailable",
             "native.unavailable",
             new Error("Native connection changed"),
@@ -148,7 +209,7 @@ export function projectEditor(
             result.values[field as ProjectEditField] !== value
           )
         ) {
-          throw new OperationFailure(
+          throw new NativeOperationFailure(
             "unknown",
             "project.readback",
             new Error("Native project PATCH result differs"),
@@ -158,5 +219,54 @@ export function projectEditor(
         return result;
       };
     },
+  };
+}
+
+function projectWorkspace(workspace: WorkspaceFact): string {
+  if (workspace.kind !== "directory" || !workspace.path) {
+    return refuseAction("params", "A native directory is required.");
+  }
+  return workspace.path;
+}
+
+function projectSettings(
+  value: ProjectEditSnapshot,
+): NativeProjectSettingsFact {
+  return {
+    project: {
+      id: value.projectID,
+      name: value.values.name,
+      color: value.values.color,
+    },
+    workspace: { kind: "directory", path: value.directory },
+    iconSource: value.iconSource,
+    values: value.values,
+    fields: value.fields,
+    colors: value.colors,
+    hints: value.hints,
+  };
+}
+
+export function contractProjectEditor(
+  port: ReturnType<typeof projectEditor>,
+): ProjectsNativeCapability {
+  return {
+    async read({ workspace }, { signal }) {
+      return {
+        settings: projectSettings(
+          await port.read(projectWorkspace(workspace), signal),
+        ),
+      };
+    },
+    edit: ({ workspace, projectID, patch, expected }, call) =>
+      callAction(call, async (operation) => {
+        const run = await port.prepare(
+          { directory: projectWorkspace(workspace), projectID },
+          patch,
+          operation.signal,
+          expected,
+        );
+        return { settings: projectSettings(await run(operation)) };
+      }),
   };
 }

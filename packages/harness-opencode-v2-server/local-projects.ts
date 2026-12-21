@@ -27,12 +27,13 @@ export async function readLocalProjects(
   batch: number,
   diagnostic: (error: unknown) => void,
   directory?: string,
+  lane: "activity" | "background" = "background",
 ): Promise<LocalProjectsResult> {
   const signal = AbortSignal.any([client.signal, lifetime]);
   const reported = await client.read(
     (api) => api.project.list({ archived: true }, { signal }),
     signal,
-    "background",
+    lane,
   );
   let identity: string | undefined;
   async function read<T>(

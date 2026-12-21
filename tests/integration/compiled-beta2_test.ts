@@ -3,6 +3,7 @@ import { derivedValue } from "@otk/protocol";
 import { assert, assertEquals } from "@std/assert";
 import { join } from "@std/path";
 import { preparedBinary } from "../support/prepared-binaries.ts";
+import { nativeCommand } from "../support/native-environment.ts";
 import { createDirectoryCatalogs } from "@otk/client";
 import {
   createCatalogCodecs,
@@ -36,10 +37,13 @@ const test = v1NativeTests(
     "tests/integration/v2-actions_test.ts#OC2P3",
   ],
 );
-import { cfg } from "../support/config.ts";
+import { cfg, nativeAdapterEnv } from "../support/config.ts";
 import { AuthState } from "../../core/auth/state.ts";
 import { WsClient } from "../support/ws-client.ts";
 import { RemainingMeasurements } from "../support/remaining-measurements.ts";
+import migrationFixture from "../fixtures/reference-migration.json" with {
+  type: "json",
+};
 
 test("compiled beta.2 contracts upgrade beta.1 off-source and publish real catalogs, keyed tasks and prompt outcomes", async () => {
   const root = await tempDir("compiled-beta2-");
@@ -82,6 +86,11 @@ test("compiled beta.2 contracts upgrade beta.1 off-source and publish real catal
   await native.restart();
   const state = join(root, "state");
   const original = await beta1State(state, session.nativeID);
+  const migration = await nativeCommand(binary, {
+    args: ["migrate", migrationFixture.legacy, "--state", state, "--apply"],
+    cwd: root,
+  }).output();
+  assertEquals(migration.code, 0, new TextDecoder().decode(migration.stderr));
   const authPath = join(state, "auth.toml"), authConfig = cfg();
   authConfig.state.path = state;
   authConfig.auth.type = "";
@@ -98,17 +107,13 @@ test("compiled beta.2 contracts upgrade beta.1 off-source and publish real catal
   );
   const operatorText = await Deno.readTextFile(overlay);
   const run = async () => {
-    const env = Object.fromEntries(
-      Object.entries(Deno.env.toObject()).filter(([key]) =>
-        !key.startsWith("OTK_")
-      ),
-    );
-    Object.assign(env, {
+    const env = {
+      ...nativeAdapterEnv,
       OTK_CONFIG: overlay,
       DENO_DIR: join(root, `empty-${crypto.randomUUID()}`),
       DENO_NO_REMOTE: "1",
       TMPDIR: Deno.env.get("TMPDIR")!,
-    });
+    };
     let log = "";
     const logPath = join(root, `runtime-${crypto.randomUUID()}.log`);
     resources().evidence(

@@ -9,25 +9,38 @@ import {
   type ServiceConfig,
 } from "./core/mod.ts";
 import {
+  AdapterSettingsStore,
+  openApplicationStore,
+  type OtkDb,
   type PlaceEpochsStore,
-  type ProfileInstancesStore,
+  ProfileInstancesStore,
   readProgramContainer,
   readStartupPathMaterializations,
+  SessionOwners,
   startApplication,
 } from "./application.ts";
-import { registration as containerAdapter } from "@otk/harness-antigravity-acp";
-import type { EnvironmentView, InstanceID } from "@otk/contract";
+import {
+  firstStartAdapterSettings,
+  resolveAdapterEnabled,
+} from "./core/adapter-settings.ts";
+import { InstanceRuntime } from "./core/instances.ts";
+import {
+  agyArgv as standaloneSignInCommand,
+  registration as containerAdapter,
+} from "@otk/harness-antigravity-acp";
+import type {
+  BackgroundIndexCapability,
+  EnvironmentView,
+  InstanceID,
+} from "@otk/contract";
 import { hostEnvironmentFiles } from "./core/files/environment.ts";
 import { hostContractAdapter } from "./core/reports/host.ts";
 import { hostedAdmission } from "./core/reports/admission.ts";
 import {
-  indexBackground as v1BackgroundIndex,
-  OpencodeV1Adapter,
-  opencodeV1ReadCodecs,
-  opencodeV1SessionID,
+  registration as v1Registration,
+  settingsIdentity as v1SettingsIdentity,
 } from "@otk/harness-opencode-v1";
-import { createOpencodeV1Upgrade } from "./core/features/session-ids.ts";
-import { createOpencodeV2Upgrade } from "./core/features/opencode-v2-upgrade.ts";
+import { v1ReadCodecs } from "./core/digest/v1-read-codecs.ts";
 import { TranscriptPublication } from "./core/transcript-publication.ts";
 import { IndexStore } from "./core/index/store.ts";
 import { InstanceDigest } from "./core/digest/runtime.ts";
@@ -35,8 +48,8 @@ import { v2DigestBinding } from "./core/digest/providers.ts";
 import type { ServingDiagnostics } from "./core/diagnostics.ts";
 import { diagnosticsLog } from "./core/diagnostics-log.ts";
 import {
-  opencodeV2SessionID,
   registration as v2Registration,
+  settingsIdentity as v2SettingsIdentity,
 } from "@otk/harness-opencode-v2-server";
 import {
   hostExternalTools,
@@ -50,6 +63,7 @@ import {
   createDockerHarness,
   createMaterializedDockerProfile,
   dockerConfigForProfile,
+  dockerPaths,
   type DockerProfile,
   editPathOverrides,
   effectiveContainerPaths,
@@ -58,6 +72,7 @@ import {
   loadContainerTemplates,
   type LoadedContainerTemplate,
   mergePathOverrides,
+  promoteDockerProfile,
   protectedContainerPaths,
   recordedDockerConfig,
   recordedDockerProfiles,
@@ -74,17 +89,25 @@ import {
   OTHER_CONTAINER_PROGRAM,
   type ProgramTemplate,
 } from "@otk/protocol";
-import type { SigningBroker } from "./core/features/signing-broker.ts";
+import {
+  containerSshAuthScope,
+  type SigningBroker,
+} from "./core/features/signing-broker.ts";
+import { defaultSigningScope } from "./core/features/signing-policy.ts";
+import type { TargetBroker } from "./core/features/target-broker.ts";
 import {
   installSigning,
   renderGitSigningWrapper,
   signingProcessOwner,
   signingWrapperVersion,
 } from "@otk/signing";
+import { installTargets, renderTargetsCliWrapper } from "@otk/targets";
+import { createLibvirtLocalProvider } from "@otk/target-libvirt-local";
 import {
   describeContainer,
   describeInstance,
   type InstanceDescriptor,
+  noHarness,
   selectHarness,
 } from "./harness-selection.ts";
 import {
@@ -92,12 +115,46 @@ import {
   ProgramContainerRuntime,
 } from "./core/features/program-container-runtime.ts";
 import { operationDiagnostic } from "./core/requests/failures.ts";
+import { tryStateLock } from "./core/state-lock.ts";
 import {
   startupDigestIdle,
   type StartupPhase,
   startupPhases,
   startupSlices,
 } from "./core/startup-phases.ts";
+
+export const hostAdapterKinds = {
+  first: v1SettingsIdentity,
+  second: v2SettingsIdentity,
+} as const;
+
+export function configuredHostKind(type: string): string | undefined {
+  return Object.values(hostAdapterKinds).find(function matches(row) {
+    return (row.runtimeKinds as readonly string[]).includes(type);
+  })?.kind;
+}
+
+export async function usedAdapterKinds(
+  owners: ReadonlySet<string>,
+  slots: ReadonlySet<string>,
+  type: string,
+  discover: () => Promise<string | undefined>,
+): Promise<ReadonlySet<string>> {
+  const used = new Set(slots);
+  if (owners.size > Number(owners.has("host"))) {
+    used.add(hostAdapterKinds.second.kind);
+  }
+  if (owners.has("host")) {
+    const host = configuredHostKind(type) ??
+      (type === "auto" ? await discover() : undefined);
+    if (host) used.add(host);
+    else if (type === "auto") {
+      used.add(hostAdapterKinds.first.kind);
+      used.add(hostAdapterKinds.second.kind);
+    }
+  }
+  return used;
+}
 
 async function startHostSigning(
   broker: SigningBroker,
@@ -109,12 +166,15 @@ async function startHostSigning(
   try {
     await broker.open({
       directory: await installSigning(home, "host", uid),
+      scope: defaultSigningScope,
     });
   } catch (cause) {
     operationDiagnostic(diagnostic, "signing.host", crypto.randomUUID(), cause);
   }
 }
 let memo: ServiceConfig | undefined;
+export { standaloneSignInCommand };
+
 export function config(): ServiceConfig {
   return memo ??= loadConfig({
     defaultsPath: fromFileUrl(new URL("./defaults/otk.toml", import.meta.url)),
@@ -158,6 +218,27 @@ export async function start(
   signal?: AbortSignal,
   diagnostic: DiagnosticSink = diagnosticsLog(cfg.log.level),
   phase?: StartupPhase,
+): Promise<CoreServer> {
+  const store = openApplicationStore(cfg.state.path, {
+    ...cfg.storage,
+    diagnostic: (message) => diagnostic("info", message),
+  });
+  try {
+    phase?.("otk-store-open-migrated");
+    return await compose(cfg, store, diagnostics, signal, diagnostic, phase);
+  } catch (error) {
+    if (store.connection.isOpen) await store.closeAsync();
+    throw error;
+  }
+}
+
+async function compose(
+  cfg: ServiceConfig,
+  store: OtkDb,
+  diagnostics: ServingDiagnostics | undefined,
+  signal: AbortSignal | undefined,
+  diagnostic: DiagnosticSink,
+  phase: StartupPhase | undefined,
 ): Promise<CoreServer> {
   const env = Deno.env.toObject();
   let templates = await loadContainerTemplates(env);
@@ -237,37 +318,105 @@ export async function start(
           : "Cannot resolve container paths";
       }
     },
+    normalize: normalizePath,
   };
   phase?.("templates-loaded");
-  const selected = await selectHarness(cfg.harness, env, signal);
+  const registrations = [
+    hostAdapterKinds.first,
+    hostAdapterKinds.second,
+    {
+      kind: containerAdapter.kind,
+      label: containerAdapter.displayName,
+      description: containerAdapter.description,
+      runtimeKinds: [containerAdapter.kind],
+    },
+  ];
+  const settings = new AdapterSettingsStore(store);
+  const profiles = new ProfileInstancesStore(store);
+  async function upgradeEvidence() {
+    const owners = new SessionOwners(store).instances();
+    return await usedAdapterKinds(
+      owners,
+      profiles.occupiedSlots(owners),
+      cfg.harness.type,
+      discoverLegacyHost,
+    );
+  }
+  async function discoverLegacyHost() {
+    try {
+      const selected = await selectHarness(cfg.harness, env, signal);
+      return registrations.find(function matches(entry) {
+        return "runtimeKinds" in entry &&
+          (entry.runtimeKinds as readonly string[]).includes(selected.kind);
+      })?.kind;
+    } catch (error) {
+      signal?.throwIfAborted();
+      diagnostic("warn", "Could not discover the previous host adapter", error);
+    }
+  }
+  const saved = await firstStartAdapterSettings(
+    settings,
+    cfg.adapters,
+    registrations.map(function kind(entry) {
+      return entry.kind;
+    }),
+    upgradeEvidence,
+  );
+  function enabled(kind: string): boolean {
+    return resolveAdapterEnabled(kind, cfg.adapters, saved);
+  }
+  const selected = await selectHarness(cfg.harness, env, signal, {
+    registered: enabled(hostAdapterKinds.second.kind),
+    fallback: enabled(hostAdapterKinds.first.kind),
+  });
   phase?.("harness-selected");
-  const instance = describeInstance(cfg, selected, env);
+  const primaryContainerEnabled = enabled(hostAdapterKinds.second.kind);
+  const secondaryContainerEnabled = enabled(containerAdapter.kind);
+  const containersEnabled = primaryContainerEnabled ||
+    secondaryContainerEnabled;
+  const instance = selected && describeInstance(cfg, selected, env);
+  const applied = new Set<string>();
+  for (const row of registrations) if (enabled(row.kind)) applied.add(row.kind);
   const index = new IndexStore(diagnostics?.section);
   type ProfileAdapterDescriptor = {
     id: string;
     kind: typeof containerAdapter.kind;
+    adapterKind?: string;
     label: string;
     displayName: string;
     profileID: string;
     upgradeOwner: null;
   };
+  type NoHost = { id: "host"; kind: "none" };
+  type AdapterInstanceDescriptor = InstanceDescriptor & {
+    adapterKind?: string;
+  };
   let instances: InstanceRegistry<
-    InstanceDescriptor | ProfileAdapterDescriptor
+    AdapterInstanceDescriptor | ProfileAdapterDescriptor | NoHost
   >;
   let profileInstances: ProfileInstancesStore;
   let placeEpochs: PlaceEpochsStore;
   let signing: SigningBroker;
   let signingUid: number;
+  let targetBroker: TargetBroker;
   function bindProfile(profile: DockerProfile, recorded = false) {
-    const descriptor = describeContainer(cfg.state.path, profile, env);
-    const { digest, attach, transcript } = v2(descriptor);
+    const scope: ExecutionScope = profile.owner.kind === "other"
+      ? { kind: "other", id: OTHER_CONTAINER_PROGRAM }
+      : profile.owner;
+    const descriptor = {
+      ...describeContainer(cfg.state.path, profile, env),
+      adapterKind: hostAdapterKinds.second.kind,
+    };
+    const primary = primaryContainerEnabled ? v2(descriptor) : undefined;
     let hosted: ReturnType<typeof hostContractAdapter> | undefined;
     const lifecycle = createDockerHarness({
       config: descriptor.docker,
       statePath: cfg.state.path,
+      credentialCommand: standaloneSignInCommand,
       attachOnly: true,
       recordPlaceEpoch: placeEpochs.record.bind(placeEpochs),
       async initialConfig() {
+        templates = await loadContainerTemplates(env);
         const choice = findTemplate(profile.templateSnapshot.name);
         const overrides = programContainers.pathOverrides({
           instance: profile.key,
@@ -284,9 +433,12 @@ export async function start(
         );
         return dockerConfigForProfile(profile, env, effective);
       },
-      makeInner(_paths, externalTools, environment) {
-        return attach(() => environment(descriptor.id), externalTools);
-      },
+      makeInner: primary
+        ? (_paths, externalTools, environment) =>
+          primary.attach(() => environment(descriptor.id), externalTools)
+        : function noInnerAdapter() {
+          return noHarness;
+        },
       loadTemplates: () => loadContainerTemplates(env),
       pathOverrides: () =>
         programContainers.pathOverrides({ instance: descriptor.id }),
@@ -306,7 +458,18 @@ export async function start(
         async open({ home, ...placement }) {
           return signing.open({
             ...placement,
+            scope: containerSshAuthScope(scope),
             directory: await installSigning(home, "container", signingUid),
+          });
+        },
+      },
+      targets: {
+        wrapper: renderTargetsCliWrapper(),
+        async open({ home }) {
+          const dir = await installTargets(home, signingUid);
+          return await targetBroker.open({
+            scope,
+            socketPath: dir.socketPath,
           });
         },
       },
@@ -323,12 +486,11 @@ export async function start(
         });
       },
     });
-    const scope: ExecutionScope = profile.owner.kind === "other"
-      ? { kind: "other", id: OTHER_CONTAINER_PROGRAM }
-      : profile.owner;
-    const instance = instances.add(descriptor, lifecycle, digest, transcript);
+    const instance = primary
+      ? instances.add(descriptor, lifecycle, primary.digest, primary.transcript)
+      : new InstanceRuntime(descriptor, lifecycle);
     const additional = [];
-    if (!cfg.adapters.disabled.includes(containerAdapter.kind)) {
+    if (secondaryContainerEnabled) {
       const id = profileInstances.instanceFor(
         profile.key,
         containerAdapter.kind,
@@ -367,6 +529,7 @@ export async function start(
         {
           id,
           kind: containerAdapter.kind,
+          adapterKind: containerAdapter.kind,
           label: `${
             instanceLabel(descriptor)
           }: ${containerAdapter.displayName}`,
@@ -381,12 +544,20 @@ export async function start(
     }
     return programContainers.add({
       instance,
+      placeOnly: !primary,
       additional,
       lifecycle,
       scope,
       generation: profile.generation,
       template: profile.templateSnapshot.name,
       templateLabel: profile.templateSnapshot.label,
+      staged: profile.staged,
+      privateHome: dockerPaths(descriptor.docker).home,
+      ...(profile.key === OTHER_CONTAINER_PROGRAM ? {} : {
+        promoteProfile: async () => {
+          await promoteDockerProfile(profile);
+        },
+      }),
     }, recorded);
   }
   const programContainers: ProgramContainerRuntime =
@@ -394,38 +565,45 @@ export async function start(
       SHIPPED_TEMPLATE.name,
       templates.map(programTemplate),
       undefined,
-      async ({ scope, template }, generation, signal, paths) => {
-        if (!paths) throw new Error("Container path storage is not ready");
-        const choice = findTemplate(template);
-        let recipe = choice.template;
-        try {
-          const candidate = applyPathOverrides(
+      containersEnabled
+        ? async ({ scope, template }, generation, signal, paths, options) => {
+          if (!paths) throw new Error("Container path storage is not ready");
+          templates = await loadContainerTemplates(env);
+          const choice = findTemplate(template);
+          let recipe = choice.template;
+          try {
+            const candidate = applyPathOverrides(
+              recipe,
+              paths.overrides,
+              normalizePath,
+            );
+            await validateContainerPaths(
+              candidate,
+              home,
+              protectedContainerPaths(home, env, cfg.state.path),
+            );
+            recipe = candidate;
+          } catch {
+            // Keep the new profile and its inherited intents even if the file
+            // disappeared or the new template conflicts. Explicit Start reports
+            // the current validation error before launch or Podman mutation.
+          }
+          const profile = await createMaterializedDockerProfile(
             recipe,
-            paths.overrides,
-            normalizePath,
+            scope,
+            generation,
+            cfg.state.path,
+            env,
+            {
+              signal,
+              materialize: paths.materialize,
+              ...(options?.staged ? { staged: true } : {}),
+            },
           );
-          await validateContainerPaths(
-            candidate,
-            home,
-            protectedContainerPaths(home, env, cfg.state.path),
-          );
-          recipe = candidate;
-        } catch {
-          // Keep the new profile and its inherited intents even if the file
-          // disappeared or the new template conflicts. Explicit Start reports
-          // the current validation error before launch or Podman mutation.
+          signal.throwIfAborted();
+          return bindProfile(profile);
         }
-        const profile = await createMaterializedDockerProfile(
-          recipe,
-          scope,
-          generation,
-          cfg.state.path,
-          env,
-          { signal, materialize: paths.materialize },
-        );
-        signal.throwIfAborted();
-        return bindProfile(profile);
-      },
+        : undefined,
       diagnostic,
       pathPort,
       function readEpoch(place) {
@@ -468,7 +646,8 @@ export async function start(
       let hostedReport:
         | Parameters<Parameters<typeof hostContractAdapter>[0]["adapter"]>[0]
         | undefined;
-      const toolDefinitions = externalTools ?? hostExternalTools();
+      const toolDefinitions = externalTools ??
+        hostExternalTools(standaloneSignInCommand);
       const toolSignIns = placeToolSignIns(
         toolDefinitions,
         function epoch() {
@@ -590,76 +769,115 @@ export async function start(
   function descriptorPhase(id: string): StartupPhase | undefined {
     return id === "host" ? phase : undefined;
   }
-  const upgrades = instance.kind === "opencode-v1"
-    ? (() => {
-      const digest = new InstanceDigest(
-        instance,
-        {
-          reads: opencodeV1ReadCodecs,
-          provider: "opencode-v1",
-          background: v1BackgroundIndex({
-            harness: instance.native,
-            index: cfg.index,
-            attachments: cfg.attachments,
-          }),
-          policy: cfg.digest,
-          deletionChanged: (id, deleted) => {
-            if (deleted) backend.retireSession(id);
-            else backend.restoreSession(id);
+  if (!instance) {
+    instances = new InstanceRegistry<
+      AdapterInstanceDescriptor | ProfileAdapterDescriptor | NoHost
+    >({ id: "host", kind: "none" }, noHarness, undefined, true);
+  } else if (instance.kind === "opencode-v1") {
+    let background: BackgroundIndexCapability;
+    const digest = new InstanceDigest(
+      instance,
+      {
+        reads: v1ReadCodecs,
+        provider: "opencode-v1",
+        managedReader: true,
+        background: {
+          setup(input, call) {
+            return background.setup(input, call);
+          },
+          get reads() {
+            return background.reads;
           },
         },
-        diagnostic,
-        diagnostics,
-      );
-      const transcript = new TranscriptPublication(cfg.messages);
-      const backend = new OpencodeV1Adapter(
-        { ...cfg, harness: instance.native },
-        transcript,
-        fetch,
-        digest.bridge,
-        diagnostic,
-      );
-      instances = new InstanceRegistry<
-        InstanceDescriptor | ProfileAdapterDescriptor
-      >(
-        instance,
-        backend,
-        digest,
-        true,
-        transcript,
-      );
-      return [createOpencodeV1Upgrade(opencodeV1SessionID.legacy)];
-    })()
-    : (() => {
-      const { digest, attach, transcript } = v2(instance);
-      const environment: EnvironmentView = {
+        policy: cfg.digest,
+        deletionChanged: (id, deleted): void => {
+          if (deleted) hosted.observeDurableRemoval(id);
+        },
+      },
+      diagnostic,
+      diagnostics,
+    );
+    const transcript = new TranscriptPublication(cfg.messages);
+    const registration = v1Registration(
+      { ...cfg, harness: instance.native },
+      fetch,
+      diagnostic,
+    );
+    const hosted = hostContractAdapter({
+      registration,
+      environment: {
         id: instance.id,
         epoch: 0,
         facets: {
           ...(home && isAbsolute(home) && { home: { path: home } }),
           files: hostEnvironmentFiles(),
         },
-      };
-      instances = new InstanceRegistry<
-        InstanceDescriptor | ProfileAdapterDescriptor
-      >(
-        instance,
-        attach(environment),
-        digest,
-        true,
-        transcript,
-      );
-      return [createOpencodeV2Upgrade(digest.bridge, {
-        source: (value) => {
-          try {
-            return opencodeV1SessionID.decode(value);
-          } catch {
-            return undefined;
-          }
+      },
+      settings: {},
+      publication: transcript,
+      digest: digest.bridge,
+      async startDigest() {
+        await digest.bridge.start();
+        descriptorPhase(instance.id)?.("digest-worker-online");
+      },
+      adapterStorage: () => digest.bridge.adapterStorage,
+      adapter(report, ports) {
+        const adapter = registration.create({
+          instanceID: instance.id as InstanceID,
+          report,
+          get storage() {
+            return ports.storage;
+          },
+          get catalogSnapshots() {
+            return ports.catalogSnapshots;
+          },
+          admission: hostedAdmission(
+            digest.bridge.admission.bind(digest.bridge),
+          ),
+          log({ text }) {
+            diagnostic("info", text);
+          },
+        });
+        background = adapter.capabilities!["index.background"]!;
+        return adapter;
+      },
+      bridgeDeps: {
+        recoveryPolicy: cfg.messages,
+        now: Date.now,
+        diagnostic(value) {
+          diagnostic("warn", `adapter reports (${instance.id})`, value);
         },
-        target: opencodeV2SessionID.encode,
-      }, signal)];
-    })();
+      },
+    });
+    instances = new InstanceRegistry<
+      AdapterInstanceDescriptor | ProfileAdapterDescriptor | NoHost
+    >(
+      { ...instance, adapterKind: hostAdapterKinds.first.kind },
+      hosted,
+      digest,
+      true,
+      transcript,
+    );
+  } else {
+    const { digest, attach, transcript } = v2(instance);
+    const environment: EnvironmentView = {
+      id: instance.id,
+      epoch: 0,
+      facets: {
+        ...(home && isAbsolute(home) && { home: { path: home } }),
+        files: hostEnvironmentFiles(),
+      },
+    };
+    instances = new InstanceRegistry<
+      AdapterInstanceDescriptor | ProfileAdapterDescriptor | NoHost
+    >(
+      { ...instance, adapterKind: hostAdapterKinds.second.kind },
+      attach(environment),
+      digest,
+      true,
+      transcript,
+    );
+  }
   const invalid = (id: string, cause: unknown) =>
     operationDiagnostic(
       diagnostic,
@@ -667,53 +885,54 @@ export async function start(
       crypto.randomUUID(),
       cause,
     );
-  const recorded: DockerProfile[] = await recordedDockerProfiles(
-    cfg.state.path,
-    env,
-    invalid,
-    (keys) => readStartupPathMaterializations(cfg, keys),
-  ).catch((error) => {
-    invalid("profiles", error);
-    return [];
-  });
-  try {
-    const custody = await legacyOtherCustody(cfg.state.path, env);
-    if (custody === "owned") {
-      const legacy = await recordedDockerConfig(OTHER_CONTAINER_PROGRAM, env);
-      if (legacy) recorded.push(legacyDockerProfile(legacy));
-      else {
-        const setting = await readProgramContainer(
-          cfg,
-          OTHER_CONTAINER_PROGRAM,
-        );
-        const choice = templates.find(({ name }) =>
-          name === (setting?.template ?? SHIPPED_TEMPLATE.name)
-        );
-        if (choice && "template" in choice) {
-          recorded.push(
-            legacyDockerProfile(
-              resolveDockerConfig(
-                choice.template,
-                OTHER_CONTAINER_PROGRAM,
-                env,
+  const recorded: DockerProfile[] = containersEnabled
+    ? await recordedDockerProfiles(
+      cfg.state.path,
+      env,
+      invalid,
+      (keys) => readStartupPathMaterializations(cfg, keys),
+    ).catch((error) => {
+      invalid("profiles", error);
+      return [];
+    })
+    : [];
+  if (containersEnabled) {
+    try {
+      const custody = await legacyOtherCustody(cfg.state.path, env);
+      if (custody === "owned") {
+        const legacy = await recordedDockerConfig(OTHER_CONTAINER_PROGRAM, env);
+        if (legacy) recorded.push(legacyDockerProfile(legacy));
+        else {
+          const setting = readProgramContainer(cfg, OTHER_CONTAINER_PROGRAM);
+          const choice = templates.find(({ name }) =>
+            name === (setting?.template ?? SHIPPED_TEMPLATE.name)
+          );
+          if (choice && "template" in choice) {
+            recorded.push(
+              legacyDockerProfile(
+                resolveDockerConfig(
+                  choice.template,
+                  OTHER_CONTAINER_PROGRAM,
+                  env,
+                ),
               ),
-            ),
-          );
-        } else {
-          programContainers.legacyNeedsRecovery(
-            new Error(
-              "No verified legacy Other launch snapshot or usable template",
-            ),
-          );
+            );
+          } else {
+            programContainers.legacyNeedsRecovery(
+              new Error(
+                "No verified legacy Other launch snapshot or usable template",
+              ),
+            );
+          }
         }
+      } else if (custody === "unbound") {
+        programContainers.legacyNeedsRecovery(
+          new Error("Legacy Other does not have a verified OTK state binding"),
+        );
       }
-    } else if (custody === "unbound") {
-      programContainers.legacyNeedsRecovery(
-        new Error("Legacy Other does not have a verified OTK state binding"),
-      );
+    } catch (error) {
+      programContainers.legacyNeedsRecovery(error);
     }
-  } catch (error) {
-    programContainers.legacyNeedsRecovery(error);
   }
   phase?.("instances-discovered");
   return await startApplication(
@@ -721,6 +940,16 @@ export async function start(
     instances!,
     fromFileUrl(new URL("./web/dist/", import.meta.url)),
     {
+      store,
+      adapterSettings: {
+        store: settings,
+        registrations: registrations.map(
+          function adapterRow({ kind, label, description }) {
+            return { kind, label, description };
+          },
+        ),
+        applied,
+      },
       programContainers,
       bindPlaceEpochs(epochs) {
         placeEpochs = epochs;
@@ -734,9 +963,10 @@ export async function start(
             invalid(profile.key, error);
           }
         }
-        programContainers.projectLegacyFailure(instances);
+        if (primaryContainerEnabled) {
+          programContainers.projectLegacyFailure(instances);
+        }
       },
-      upgrades,
       index,
       diagnostics: diagnostics?.section,
       diagnostic,
@@ -747,10 +977,22 @@ export async function start(
         signingUid = await signingProcessOwner(cfg.state.path);
         await startHostSigning(broker, env.HOME, signingUid, diagnostic);
       },
+      targetProviders: [createLibvirtLocalProvider()],
+      targetBroker(broker) {
+        targetBroker = broker;
+      },
     },
   );
 }
-if (import.meta.main && Deno.args[0] === "bind-legacy-other") {
+if (import.meta.main && Deno.args[0] === "migrate") {
+  try {
+    const { runMigrationCommand } = await import("./tools/migrations/cli.ts");
+    Deno.exitCode = await runMigrationCommand(Deno.args.slice(1));
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    Deno.exitCode = 1;
+  }
+} else if (import.meta.main && Deno.args[0] === "bind-legacy-other") {
   try {
     if (Deno.args.length !== 2) {
       throw new Error("Usage: otk bind-legacy-other <absolute-state-dir>");
@@ -789,6 +1031,11 @@ if (import.meta.main && Deno.args[0] === "bind-legacy-other") {
     const cfg = config();
     diagnostic = diagnosticsLog(cfg.log.level);
     phase("config-loaded");
+    await Deno.mkdir(cfg.state.path, { recursive: true, mode: 0o700 });
+    using stateLock = await tryStateLock(cfg.state.path);
+    if (!stateLock) {
+      throw new Error(`Another OTK is already using ${cfg.state.path}`);
+    }
     const diagnostics = cfg.log.level === "debug"
       ? { section: startupSlices(diagnostic) }
       : undefined;

@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { PromptRegistry } from "../../registries/prompt.ts";
-import { catalogReadFeedback } from "@otk/client";
+import {
+  type CatalogOwner,
+  catalogReadFeedback,
+  type DirectoryCatalogLease,
+  resolveActiveDirectoryCatalog,
+} from "@otk/client";
 import { editDraft, insertChip } from "../../components/prompt/model.ts";
 import {
   mentionOptions,
@@ -12,6 +17,7 @@ export function registerMentionsPrompt(prompt: PromptRegistry): void {
     ports: [
       "supports",
       "directoryCatalog",
+      "activeDirectoryCatalog",
       "frecencyCatalog",
       "fail",
       "change",
@@ -20,39 +26,95 @@ export function registerMentionsPrompt(prompt: PromptRegistry): void {
       "focus",
     ],
     create: (ctx) => {
-      const files = ctx.directoryCatalog?.view("files");
-      const agents = ctx.directoryCatalog?.view("agents");
-      const resources = ctx.directoryCatalog?.view("resources");
+      const views = new WeakMap<
+        DirectoryCatalogLease,
+        {
+          files: CatalogOwner<
+            import("@otk/protocol").DirectoryCatalogKinds["files"]
+          >;
+          agents: CatalogOwner<
+            import("@otk/protocol").DirectoryCatalogKinds["agents"]
+          >;
+          resources: CatalogOwner<
+            import("@otk/protocol").DirectoryCatalogKinds["resources"]
+          >;
+        }
+      >();
+      const activeLease = () => resolveActiveDirectoryCatalog(ctx);
+      let retainingFiles = false;
+      let retainedLease: DirectoryCatalogLease | undefined;
+      let releaseFiles: (() => void) | undefined;
+      function syncFileRetain(lease: DirectoryCatalogLease | undefined) {
+        if (lease === retainedLease) return;
+        releaseFiles?.();
+        retainedLease = lease;
+        releaseFiles = lease?.retainFiles?.();
+      }
+      const leaseViews = () => {
+        const lease = activeLease();
+        if (!lease) return undefined;
+        let cached = views.get(lease);
+        if (!cached) {
+          cached = {
+            files: lease.view("files"),
+            agents: lease.view("agents"),
+            resources: lease.view("resources"),
+          };
+          views.set(lease, cached);
+        }
+        return cached;
+      };
       return {
         source: {
-          feedback: () =>
-            [
-              catalogReadFeedback(files, "files", ctx.fail),
-              catalogReadFeedback(agents, "agents", ctx.fail),
+          feedback: () => {
+            const current = leaseViews();
+            return [
+              catalogReadFeedback(current?.files, "files", ctx.fail),
+              catalogReadFeedback(current?.agents, "agents", ctx.fail),
               ...(ctx.supports("resources")
-                ? [catalogReadFeedback(resources, "resources", ctx.fail)]
+                ? [
+                  catalogReadFeedback(
+                    current?.resources,
+                    "resources",
+                    ctx.fail,
+                  ),
+                ]
                 : []),
-            ].filter((value) => value !== undefined),
+            ].filter((value) => value !== undefined);
+          },
           trigger(input, caret) {
             const token = trigger(input, caret);
             return token?.kind === "mention" ? token : undefined;
           },
           revision: () => [
             ctx.supports("resources"),
-            ctx.directoryCatalog?.state.catalog?.revision,
+            activeLease()?.state.catalog?.revision,
             ctx.frecencyCatalog?.revision,
           ],
-          retain: () => ctx.directoryCatalog?.retainFiles?.(),
+          retain() {
+            retainingFiles = true;
+            syncFileRetain(activeLease());
+            return () => {
+              retainingFiles = false;
+              syncFileRetain(undefined);
+            };
+          },
           options: (token) => {
+            const lease = activeLease();
+            // A typed mention can stay open while its directory lease changes.
+            if (retainingFiles) syncFileRetain(lease);
+            const current = leaseViews();
             // File discovery belongs to an actual mention, never composer mount.
             // Kind publications advance the source revision independently, so a
             // slow resource catalog cannot hold completed file/agent suggestions.
             void Promise.all([
-              files?.settle(),
-              agents?.settle(),
-              ...(ctx.supports("resources") ? [resources?.settle()] : []),
+              current?.files.settle(),
+              current?.agents.settle(),
+              ...(ctx.supports("resources")
+                ? [current?.resources.settle()]
+                : []),
             ]).catch(ctx.fail);
-            const catalog = ctx.directoryCatalog?.state.catalog;
+            const catalog = lease?.state.catalog;
             return Promise.resolve(mentionOptions({
               files: catalog?.values.files?.value ?? [],
               agents: catalog?.values.agents?.value?.filter((agent) =>

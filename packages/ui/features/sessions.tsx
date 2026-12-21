@@ -147,6 +147,8 @@ export function registerSessionsPanel(
                 entry={(id) => shell.entry(project.sidecarId, id)}
                 executionOwner={(entry) =>
                   shell.executionOwner?.(sidecarId, entry)}
+                onOpenOwnerDrain={(owner) =>
+                  shell.openContainerDrain?.(sidecarId, owner)}
                 interaction={shell.listInteraction(project)}
                 selected={shell.selection()}
                 rename={shell.rename}

@@ -25,7 +25,7 @@ import {
 import type { InputGuard } from "./input-guard.ts";
 import { actionSuperseded } from "./commands.ts";
 import { RequestFailure } from "./failures.ts";
-import { draftHasInput, type Drafts } from "./drafts.ts";
+import { type Draft, draftHasInput, type Drafts } from "./drafts.ts";
 import type { LocalPromptRecord } from "./prompt-record.ts";
 import type { ReloadOwner } from "./reload.ts";
 import { sessionKey } from "./index.ts";
@@ -37,12 +37,18 @@ import {
 } from "./navigation.ts";
 import {
   discoveredPageHash,
+  draftHash,
+  draftRoute,
   isDiscoveredPage,
   projectHash,
   projectRoute,
   type ProjectSelection,
   rememberedProjectAction,
 } from "./project-navigation.ts";
+import {
+  type DraftOfferCapabilities,
+  draftOfferIssues,
+} from "./prompt-selection.ts";
 import { folderName } from "./project-names.ts";
 import type { ServerResources } from "./server-resources.ts";
 import type { SessionActions } from "./session-actions.ts";
@@ -56,12 +62,13 @@ import {
 import { createState, type StateFactory } from "./state.ts";
 import { LOCAL_SIDECAR } from "./sidecars.ts";
 import {
+  buildDraftCreateParams,
   type CreateSessionIntent,
   createTaskNavigation,
   pendingCreationKey,
   type PendingCreationTarget,
   type PendingTaskMember,
-  sessionAdapterOffers,
+  placeDraftInstances,
   sessionCreationOffer,
   type TaskNavigation,
 } from "./task-navigation.ts";
@@ -259,7 +266,21 @@ export interface ShellNavigation {
   confirmFork(target: Selection, through?: ForkReplyBoundary): Promise<void>;
   available(input?: ProjectSelection): boolean;
   create(input?: ProjectSelection): Promise<void>;
+  createDraft(input?: ProjectSelection): Promise<void>;
   dispatchCreate(intent: CreateSessionIntent): Promise<void>;
+  openDraft(
+    intent: CreateSessionIntent,
+    options?: { slot?: string; mode?: "push" | "replace" },
+  ): PendingTaskMember;
+  renameDraft(draftID: string, name: string): boolean;
+  discardDraft(draftID: string): Promise<boolean>;
+  sendDraft(
+    draftID: string,
+    deliver?: (selection: Selection, draft: Draft) => Promise<void>,
+    capabilities?: DraftOfferCapabilities,
+  ): Promise<Selection | undefined>;
+  scopeKeyFor(selection: Selection): string;
+  readonly draftReload: ReloadOwner;
   recoverDeletedPrompt(
     target: Selection,
     source: LocalPromptRecord,
@@ -272,7 +293,6 @@ export interface ShellNavigation {
   createOffer(): {
     intent: CreateSessionIntent;
     label: string;
-    adapters?: ReturnType<typeof sessionAdapterOffers>;
   } | undefined;
   showSettings(): void;
   closeSettings(): void;
@@ -322,14 +342,20 @@ export function createShellNavigation(o: {
   type PendingCreation = {
     row: PendingTaskMember;
     controller?: AbortController;
-    waitFor: NonNullable<
+    waitFor?: NonNullable<
       import("@otk/protocol").RpcParams<"tasks.createSession">["waitFor"]
     >;
     at: number;
     dismiss?: void | (() => void);
     recovery?: DeletedRecovery;
+    lastSend?: {
+      deliver?: (selection: Selection, draft: Draft) => Promise<void>;
+      capabilities?: DraftOfferCapabilities;
+    };
   };
   const creations = new Map<string, PendingCreation>();
+  const draftRedirects = new Map<string, Selection>();
+  const adoptedScopeKeys = new Map<string, string>();
   let recoveryController: AbortController | undefined;
   // History can reopen a task without recording a new explicit D76 open.
   type RouteCause = "default" | "explicit" | "history" | "restore";
@@ -435,7 +461,8 @@ export function createShellNavigation(o: {
   resources.bindTaskNavigation?.(taskNavigation);
   const pendingProject = (): ProjectSelection | undefined => {
     const entry = navigation.current();
-    return entry && !entry.page && !isDiscoveredPage(entry.hash)
+    return entry && !entry.page && !entry.draft &&
+        !isDiscoveredPage(entry.hash) && !draftRoute(entry.hash)
       ? projectRoute(entry.hash)
       : undefined;
   };
@@ -851,6 +878,26 @@ export function createShellNavigation(o: {
     resolveSessionRoute(attempt);
     return attempt.completion.promise;
   }
+  function findDraftByID(draftID: string): PendingCreation | undefined {
+    for (const pending of creations.values()) {
+      if (pending.row.id === draftID) return pending;
+    }
+  }
+  function dropEmptyDrafts(keepDraftID?: string): void {
+    for (const [key, pending] of [...creations]) {
+      if (pending.row.phase !== "draft" || pending.row.id === keepDraftID) {
+        continue;
+      }
+      const draftKey = sessionKey(
+        pending.row.target.sidecarId,
+        pending.row.id,
+      );
+      if (draftHasInput(o.drafts.current(draftKey))) continue;
+      creations.delete(key);
+      taskNavigation.waiting(pending.row.target);
+      o.drafts.drop(draftKey);
+    }
+  }
   function applyRoute(
     hash: string,
     entry: NavigationEntry,
@@ -861,13 +908,16 @@ export function createShellNavigation(o: {
       ? routeOpen
       : undefined;
     if (opening) routeOpen = undefined;
+    const draftTarget = draftRoute(hash);
+    dropEmptyDrafts(draftTarget?.draftID);
     const discovered = isDiscoveredPage(hash);
     store.update((draft) => {
       draft.discoveredPage = discovered ? true : undefined;
       draft.projectSelection = projectSelectionTransition(
         draft.projectSelection,
         {
-          type: projectRoute(hash) && !entry.page && !discovered
+          type: projectRoute(hash) && !entry.page && !entry.draft &&
+              !discovered && !draftTarget
             ? "lookup"
             : "route-away",
         },
@@ -879,12 +929,56 @@ export function createShellNavigation(o: {
       previous = session.state.selection;
     const changes = target?.sidecarId !== previous?.sidecarId ||
       target?.sessionID !== previous?.sessionID;
-    const server = target?.sidecarId ?? projectTarget?.sidecarId;
+    const server = target?.sidecarId ?? projectTarget?.sidecarId ??
+      draftTarget?.sidecarId;
     store.update((draft) => {
       draft.pendingSelection = target && server && resources.server(server)
         ? target
         : undefined;
     });
+    if (draftTarget) {
+      if (!resources.server(draftTarget.sidecarId)) {
+        fail(errorFeedback(
+          "The URL refers to an unknown server. Add it in Settings.",
+          { actionLabel: "Opening draft session" },
+        ));
+        openSelection();
+        taskNavigation.accept();
+        project();
+      } else {
+        const redirected = draftRedirects.get(draftTarget.draftID);
+        if (redirected) {
+          navigate(redirected, "replace");
+          return;
+        }
+        const pending = findDraftByID(draftTarget.draftID);
+        const draftProject = presentation({
+          sidecarId: draftTarget.sidecarId,
+          directory: draftTarget.directory,
+        });
+        if (!pending) {
+          projectPage(draftProject, "replace");
+          fail(errorFeedback(
+            "That draft session is no longer open.",
+            { actionLabel: "Opening draft session", target: draftProject },
+          ));
+          return;
+        }
+        clearError();
+        pendingRoute = undefined;
+        const t = pending.row.target;
+        taskNavigation.accept(
+          t.kind === "task"
+            ? { ...draftProject, kind: "task", taskID: t.taskID }
+            : { ...draftProject, kind: "project" },
+        );
+        taskNavigation.selectWaiting(pending.row.id);
+        openSelection();
+        project(draftProject);
+      }
+      if (changes) guard.clear();
+      return;
+    }
     if (!target && !projectTarget && /^#\/[^/]+\//.test(hash)) {
       fail(errorFeedback(
         "This session link is from an older version. Open Sessions to choose a session.",
@@ -1767,7 +1861,9 @@ export function createShellNavigation(o: {
       !resources.server(identity.sidecarId)
     ) return;
     const target = row.target;
-    if (target.kind === "project") return { pending, target };
+    if (target.kind === "project" || target.kind === "new-task") {
+      return { pending, target };
+    }
     const task = findTask(target, target.taskID);
     if (task && !task.closed) {
       return { pending, target: { ...target, directory: task.directory } };
@@ -1782,8 +1878,30 @@ export function createShellNavigation(o: {
       !follow || follow.kind === "discovered" ||
       pendingCreationKey(follow) !== identity.creationKey
     ) {
+      if (pending.row.phase === "draft") {
+        navigation.open(
+          draftHash(presentation(target), pending.row.id),
+          undefined,
+          { draft: true },
+        );
+        closeSettings();
+        return true;
+      }
       if (!projectPage(presentation(target))) return false;
-      taskNavigation.accept(target);
+      taskNavigation.accept(
+        target.kind === "task"
+          ? {
+            sidecarId: target.sidecarId,
+            directory: target.directory,
+            kind: "task",
+            taskID: target.taskID,
+          }
+          : {
+            sidecarId: target.sidecarId,
+            directory: target.directory,
+            kind: "project",
+          },
+      );
     }
     // The exact record and its destination are already admitted. The task
     // projection can be temporarily empty while the project outlet rebinds.
@@ -1792,6 +1910,391 @@ export function createShellNavigation(o: {
     closeSettings();
     return true;
   };
+  function openDraft(
+    intent: CreateSessionIntent,
+    options?: { slot?: string; mode?: "push" | "replace" },
+  ): PendingTaskMember {
+    const normalized: CreateSessionIntent = {
+      ...intent,
+      directory: presentation(intent).directory,
+    };
+    const key = pendingCreationKey(normalized);
+    const existing = creations.get(key);
+    if (existing) {
+      navigation.open(
+        draftHash(normalized, existing.row.id),
+        options?.mode,
+        { draft: true },
+      );
+      closeSettings();
+      return existing.row;
+    }
+    const draftID = normalized.kind === "new-task"
+      ? normalized.draftID
+      : randomID();
+    const execution = resources.projectExecutionTarget(normalized);
+    const profile = resources.programs(normalized.sidecarId).profile(
+      execution?.targetProfile,
+    );
+    const row: PendingTaskMember = {
+      id: draftID,
+      target: normalized,
+      label: normalized.kind === "new-task"
+        ? normalized.name
+        : profile?.label ?? "New session",
+      profile: profile?.key,
+      phase: "draft",
+      ...(normalized.kind === "new-task" ? { name: normalized.name } : {}),
+      ...(options?.slot ?? normalized.slot
+        ? { slot: options?.slot ?? normalized.slot }
+        : {}),
+      correlationKey: draftID,
+    };
+    const pending: PendingCreation = {
+      row,
+      ...(execution?.desired.mode === "container"
+        ? { waitFor: execution.desired }
+        : {}),
+      at: revision,
+    };
+    creations.set(key, pending);
+    taskNavigation.waiting(normalized, row, true);
+    if (row.slot) {
+      const draftKey = sessionKey(normalized.sidecarId, draftID);
+      o.drafts.writer(draftKey)((current) => ({ ...current, slot: row.slot }));
+    }
+    navigation.open(draftHash(normalized, draftID), options?.mode, {
+      draft: true,
+    });
+    closeSettings();
+    return row;
+  }
+
+  function renameDraft(draftID: string, name: string): boolean {
+    const trimmed = name.trim();
+    if (!trimmed) return false;
+    const pending = findDraftByID(draftID);
+    if (!pending || pending.row.phase !== "draft") return false;
+    if (pending.row.target.kind === "new-task") {
+      pending.row = {
+        ...pending.row,
+        name: trimmed,
+        label: trimmed,
+        target: { ...pending.row.target, name: trimmed },
+      };
+    } else {
+      pending.row = { ...pending.row, name: trimmed, label: trimmed };
+    }
+    taskNavigation.waiting(pending.row.target, pending.row);
+    return true;
+  }
+
+  async function discardDraft(draftID: string): Promise<boolean> {
+    const pending = findDraftByID(draftID);
+    if (!pending) return false;
+    const { target } = pending.row;
+    const draftKey = sessionKey(target.sidecarId, draftID);
+    const discard = await guard.release({
+      draft: "dropped",
+      keys: () => [draftKey],
+    });
+    if (discard === false) return false;
+    if (!discard.current()) return false;
+    const key = pendingCreationKey(target);
+    creations.delete(key);
+    pending.controller?.abort();
+    pending.dismiss?.();
+    taskNavigation.waiting(target);
+    discard.discard();
+    const currentHash = navigation.current()?.hash ?? "";
+    if (draftRoute(currentHash)?.draftID === draftID) {
+      projectPage(presentation(target), "replace");
+    }
+    return true;
+  }
+
+  async function sendDraft(
+    draftID: string,
+    deliver?: (selection: Selection, draft: Draft) => Promise<void>,
+    capabilities?: DraftOfferCapabilities,
+  ): Promise<Selection | undefined> {
+    const pending = findDraftByID(draftID);
+    if (!pending) return undefined;
+    // Double-Send gate: only one `creating` transition per draft.
+    if (pending.row.phase === "creating" || pending.row.phase === "waiting") {
+      return undefined;
+    }
+    const { target } = pending.row;
+    const key = pendingCreationKey(target);
+    const { sidecarId, directory } = target;
+    const draftKey = sessionKey(sidecarId, draftID);
+    const draft = o.drafts.current(draftKey);
+    if (capabilities) {
+      const issues = draftOfferIssues(draft, capabilities);
+      if (issues.length) {
+        pending.row = { ...pending.row, reason: issues[0] };
+        taskNavigation.waiting(target, pending.row);
+        return undefined;
+      }
+    }
+    if (target.kind === "task") {
+      const currentTask = findTask(target, target.taskID);
+      if (!currentTask || currentTask.closed) {
+        pending.row = {
+          ...pending.row,
+          phase: "failed",
+          reason: "The task is closed.",
+        };
+        taskNavigation.waiting(target, pending.row);
+        return undefined;
+      }
+    }
+    if (!resources.connected(sidecarId)) {
+      pending.row = {
+        ...pending.row,
+        phase: "failed",
+        reason: "Reconnect to the server and try again.",
+      };
+      taskNavigation.waiting(target, pending.row);
+      return undefined;
+    }
+    const execution = resources.projectExecutionTarget(target);
+    const profile = resources.programs(sidecarId).profile(
+      execution?.targetProfile,
+    );
+    const roster = resources.sidecars.state.list.find(
+      (server) => server.id === sidecarId,
+    )?.roster;
+    const connectedInstances =
+      roster?.instances.filter((item) => item.status === "connected") ?? [];
+    const slotOf = (item: import("@otk/protocol").HarnessInstance) =>
+      item.adapterKind ?? item.kind;
+    const hostSlots = connectedInstances
+      .filter((item) => !item.container && !item.profileID && !item.place)
+      .map(slotOf);
+    const containerSlots = profile?.status === "running"
+      ? placeDraftInstances(profile.instance, roster?.instances ?? []).map(
+        slotOf,
+      )
+      : undefined;
+    const slot = draft.slot ?? pending.row.slot;
+    const built = buildDraftCreateParams({
+      target,
+      slot,
+      correlationKey: pending.row.correlationKey ?? draftID,
+      execution: execution
+        ? { desired: execution.desired, running: profile?.status === "running" }
+        : undefined,
+      hostSlots: hostSlots.length ? hostSlots : undefined,
+      containerSlots,
+    });
+    if (!built.ok) {
+      pending.row = { ...pending.row, phase: "failed", reason: built.reason };
+      taskNavigation.waiting(target, pending.row);
+      return undefined;
+    }
+    const at = revision;
+    const messageID = o.drafts.prompts?.draft(draftKey)?.messageID;
+    const controller = pending.controller = new AbortController();
+    pending.lastSend = { deliver, capabilities };
+    pending.dismiss?.();
+    const containerLabel = profile
+      ? profile.label && profile.templateLabel
+        ? `${profile.label}: ${profile.templateLabel}`
+        : profile.label || profile.templateLabel || pending.row.label
+      : pending.row.label;
+    pending.row = {
+      ...pending.row,
+      ...(built.waitForContainer
+        ? { label: containerLabel, profile: profile?.key }
+        : {}),
+      phase: built.waitForContainer ? "waiting" : "creating",
+      reason: undefined,
+      ...(slot ? { slot } : {}),
+      ...(messageID ? { messageID } : {}),
+    };
+    if (built.waitForContainer && execution?.desired.mode === "container") {
+      pending.waitFor = execution.desired;
+    }
+    taskNavigation.waiting(target, pending.row);
+    const taskID = target.kind === "task" ? target.taskID : undefined;
+    const rpc = resources.sidecars.connection(sidecarId).rpc;
+    try {
+      const result = await rpc.call(
+        "tasks.createSession",
+        built.params,
+        {
+          owner: taskID ?? directory,
+          signal: controller.signal,
+          presentation: "feature-owned",
+        },
+      );
+      if (creations.get(key) !== pending || controller.signal.aborted) {
+        return undefined;
+      }
+      if (result.task.closed) {
+        pending.row = {
+          ...pending.row,
+          phase: "failed",
+          reason: "The task closed before creation.",
+        };
+        taskNavigation.waiting(target, pending.row);
+        return undefined;
+      }
+      const created = result.session;
+      const selection: Selection = { sidecarId, sessionID: created.id };
+      const targetSessionKey = sessionKey(sidecarId, created.id);
+      o.drafts.rehome?.(draftKey, targetSessionKey);
+      adoptedScopeKeys.set(targetSessionKey, draftKey);
+      draftRedirects.set(draftID, selection);
+      creations.delete(key);
+      taskNavigation.waiting(target);
+      session.created(sidecarId, created);
+      if (at === revision) {
+        navigate(selection, "replace", true);
+      }
+      if (deliver) {
+        await deliver(selection, o.drafts.current(targetSessionKey));
+      }
+      return selection;
+    } catch (cause) {
+      if (creations.get(key) !== pending || controller.signal.aborted) {
+        return undefined;
+      }
+      const unknownOutcome = cause instanceof RequestFailure &&
+        (cause.failure.facts?.outcome === "unknown" ||
+          cause.failure.code === "native.unknown");
+      if (unknownOutcome) {
+        // Contract A12 row 1: hold with explicit status, disable Send, never auto-retry.
+        pending.row = {
+          ...pending.row,
+          phase: "creating",
+          reason: "Checking whether the session was created",
+        };
+        taskNavigation.waiting(target, pending.row);
+        return undefined;
+      }
+      const failure = failureValue(cause);
+      const reason = (cause instanceof RequestFailure
+        ? cause.failure.facts?.reason
+        : failure
+        ? failure.text
+        : undefined) ??
+        (built.waitForContainer
+          ? "The container is unavailable."
+          : "Couldn't create the session.");
+      pending.row = { ...pending.row, phase: "failed", reason };
+      taskNavigation.waiting(target, pending.row);
+      if (built.waitForContainer) {
+        pending.dismiss = o.reportOperation?.(
+          operationNotice(
+            "error",
+            `Couldn't start the ${pending.row.label} container`,
+            {
+              cause,
+              facts: {
+                actionLabel: "Creating session",
+                target: { sidecarId, directory, label: "New session" },
+                reason:
+                  `${reason} Nothing ran on the host; the new session waits for Retry.`,
+              },
+              taskID,
+              pendingCreation: {
+                sidecarId,
+                creationKey: key,
+                pendingID: pending.row.id,
+              },
+            },
+          ),
+        );
+      } else if (o.reportOperation) {
+        pending.dismiss = o.reportOperation(operationFailure(cause, {
+          facts: {
+            actionLabel: "Creating session",
+            target: { sidecarId, directory },
+          },
+          taskID,
+        }));
+      } else if (at === revision) {
+        fail(cause);
+      }
+      return undefined;
+    }
+  }
+
+  type SavedDraftEntry = {
+    row: PendingTaskMember;
+    waitFor?: PendingCreation["waitFor"];
+  };
+  const draftReload: ReloadOwner = {
+    snapshot() {
+      const items: SavedDraftEntry[] = [];
+      for (const pending of creations.values()) {
+        if (
+          pending.row.phase === "draft" || pending.row.phase === "creating" ||
+          pending.row.phase === "waiting" || pending.row.phase === "failed"
+        ) {
+          items.push({
+            row: pending.row,
+            ...(pending.waitFor ? { waitFor: pending.waitFor } : {}),
+          });
+        }
+      }
+      return {
+        drafts: items,
+        redirects: [...draftRedirects.entries()],
+      };
+    },
+    restore(value) {
+      const saved = value as {
+        drafts?: SavedDraftEntry[];
+        redirects?: [string, Selection][];
+      };
+      if (!saved || typeof saved !== "object") {
+        throw new Error("Invalid draft sessions checkpoint");
+      }
+      const ownedDraftKeys = new Set<string>();
+      for (const [id, selection] of saved.redirects ?? []) {
+        if (
+          typeof id === "string" && selection?.sidecarId && selection?.sessionID
+        ) {
+          draftRedirects.set(id, selection);
+        }
+      }
+      for (const item of saved.drafts ?? []) {
+        if (!item?.row?.id || !item.row.target) continue;
+        const key = pendingCreationKey(item.row.target);
+        const draftKey = sessionKey(item.row.target.sidecarId, item.row.id);
+        ownedDraftKeys.add(draftKey);
+        const pending: PendingCreation = {
+          row: item.row,
+          waitFor: item.waitFor,
+          at: revision,
+        };
+        creations.set(key, pending);
+        taskNavigation.waiting(item.row.target, item.row, false);
+      }
+      // On restore, park any ownerless draft-session PromptRecords in orphan
+      // recovery so bytes are never leaked.
+      const prompts = o.drafts.prompts;
+      if (prompts) {
+        for (const row of prompts.snapshot()) {
+          if (row.phase !== "draft" || row.orphanSource) continue;
+          const sep = row.session.indexOf("/");
+          const id = sep >= 0 ? row.session.slice(sep + 1) : row.session;
+          // Draft IDs are UUIDs (not native session IDs with `prefix-` codes).
+          if (
+            /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+              .test(id) &&
+            !ownedDraftKeys.has(row.session)
+          ) {
+            prompts.parkOrphan(row, "Unsent draft session");
+          }
+        }
+      }
+    },
+  };
+
   async function runWaiting(pending: PendingCreation, select = false) {
     const target = pending.row.target;
     const key = pendingCreationKey(target);
@@ -2158,7 +2661,16 @@ export function createShellNavigation(o: {
     },
     retryCreation(waiting) {
       const pending = activeCreation(waiting);
-      if (pending?.row.phase === "failed") void runWaiting(pending);
+      if (pending?.row.phase !== "failed") return;
+      if (pending.lastSend) {
+        void sendDraft(
+          pending.row.id,
+          pending.lastSend.deliver,
+          pending.lastSend.capabilities,
+        );
+      } else {
+        void runWaiting(pending);
+      }
     },
     composer,
     composerReload: {
@@ -2245,27 +2757,27 @@ export function createShellNavigation(o: {
     forward: () => navigation.go(1),
     traverse: (direction) => navigation.traverse(direction === "back" ? -1 : 1),
     dispatchCreate,
+    openDraft,
+    renameDraft,
+    discardDraft,
+    sendDraft,
+    scopeKeyFor(selection: Selection): string {
+      const key = sessionKey(selection.sidecarId, selection.sessionID);
+      return adoptedScopeKeys.get(key) ?? key;
+    },
+    draftReload,
     recoverDeletedPrompt,
     cancelDeletedRecovery,
     createOffer() {
       if (store.state.pendingSelection) return;
       const intent = taskNavigation.creation();
       if (!intent || !resources.connected(intent.sidecarId)) return;
-      const execution = resources.projectExecutionTarget(intent);
-      const profile = resources.programs(intent.sidecarId).profile(
-        execution?.targetProfile,
-      );
-      const roster = resources.sidecars.state.list.find(
-        function sameServer(server) {
-          return server.id === intent.sidecarId;
-        },
-      )?.roster;
-      const adapters = sessionAdapterOffers(
-        profile?.status === "running" ? profile.instance : undefined,
-        roster?.instances ?? [],
-      );
-      const offer = sessionCreationOffer(intent);
-      return adapters.length ? { ...offer, adapters } : offer;
+      if (
+        resources.adapterSettings(intent.sidecarId)?.every(function off(item) {
+          return !item.applied;
+        })
+      ) return;
+      return sessionCreationOffer(intent);
     },
     fail,
     clearError,
@@ -2328,6 +2840,25 @@ export function createShellNavigation(o: {
       if (!input && store.state.destinationLoad) return false;
       const target = taskNavigation.creation(input) ?? creationTarget(input);
       return !!target && resources.connected(target.sidecarId);
+    },
+    async createDraft(input) {
+      if (!input && store.state.destinationLoad) return;
+      const captured = taskNavigation.creation(input);
+      if (captured) {
+        if (!resources.connected(captured.sidecarId)) return;
+        openDraft(captured);
+        return;
+      }
+      if (taskNavigation.follow()?.kind === "task") return;
+      const target = creationTarget(input);
+      if (!target || !resources.connected(target.sidecarId)) return;
+      const sidecarId = target.sidecarId, intent = revision;
+      const directory = "directory" in target
+        ? target.directory
+        : await actions.directory(target);
+      if (intent === revision) {
+        openDraft({ kind: "project", sidecarId, directory });
+      }
     },
     async create(input) {
       if (!input && store.state.destinationLoad) return;

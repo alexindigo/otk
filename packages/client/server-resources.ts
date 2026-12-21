@@ -4,6 +4,7 @@ import {
   instanceLabel,
   resolveHydrationSettings,
   SESSION_LIST_SIZE,
+  shouldApplyFormsPendingRevision,
 } from "@otk/protocol";
 import {
   bindProjectSigning,
@@ -11,7 +12,9 @@ import {
   type ProjectSigning,
   type Signing,
 } from "./signing.ts";
+import { createTargets, type Targets, targetScopeChoices } from "./targets.ts";
 import type {
+  AdapterSetting,
   CapabilityName,
   IndexEntry,
   Preferences,
@@ -73,7 +76,11 @@ import {
 } from "./project-projection.ts";
 import { route, type Selection } from "./session.ts";
 import { instance } from "./harnesses.ts";
-import { projectRoute, type ProjectSelection } from "./project-navigation.ts";
+import {
+  draftRoute,
+  projectRoute,
+  type ProjectSelection,
+} from "./project-navigation.ts";
 import {
   type ClientSidecars,
   LOCAL_SIDECAR,
@@ -161,7 +168,17 @@ export interface ProjectSettingsSession {
   readonly signing?: ProjectSigning;
   dispose(): void;
 }
+export interface DraftCatalogBorrower {
+  readonly leases: ReadonlyMap<string, DirectoryCatalogLease>;
+  selected(): DirectoryCatalogLease | undefined;
+  select(instanceID: string | undefined): void;
+  dispose(): void;
+}
+
 export interface ServerResources {
+  adapterSettings(id: string): readonly AdapterSetting[] | undefined;
+  pendingAdapter(kind: string): boolean | undefined;
+  setAdapter(kind: string, enabled: boolean): Promise<void>;
   providerControls(
     id: string,
     scope?: ProviderDialogTarget,
@@ -244,6 +261,12 @@ export interface ServerResources {
     directory: string,
     sessionID?: string,
   ): DirectoryCatalogLease;
+  draftCatalogs?(
+    id: string,
+    directory: string,
+    instanceIDs: readonly string[],
+    selectedInstance?: string,
+  ): DraftCatalogBorrower;
   canOpenProjectSettings(target: ProjectSelection): boolean;
   openProjectSettings(
     target: ProjectSettingsTarget,
@@ -253,6 +276,7 @@ export interface ServerResources {
     target: ProjectSelection & { label: string; projectID?: string },
   ): ExecutionEditor | undefined;
   signing(id: string): Signing;
+  targets(id: string): Targets;
   projectSigning(
     target: ProjectSelection & { projectID?: string },
   ): ProjectSigning | undefined;
@@ -412,6 +436,16 @@ export interface ServerResources {
     target: import("@otk/protocol").ProgramContainerAction,
   ): Promise<void>;
   applyExecutionTemplate(sidecarId: string, instance: string): Promise<void>;
+  upgradeExecutionContainer(
+    sidecarId: string,
+    instance: string,
+  ): Promise<{ drainID: string; targetInstance?: string }>;
+  drainExecutionContainer(
+    sidecarId: string,
+    instance: string,
+    target?: string,
+  ): Promise<{ drainID: string; targetInstance: string }>;
+  cancelExecutionDrain(sidecarId: string, instance: string): Promise<void>;
   setPreference(
     key: keyof Preferences,
     value: unknown,
@@ -522,6 +556,8 @@ export function selectEagerCacheDirectories(input: {
   if (input.hash) {
     const project = projectRoute(input.hash);
     if (project?.sidecarId === input.sidecarId) addKnown(project.directory);
+    const draft = draftRoute(input.hash);
+    if (draft?.sidecarId === input.sidecarId) addKnown(draft.directory);
     const selected = route(input.hash);
     if (selected?.sidecarId === input.sidecarId) {
       addKnown(
@@ -579,6 +615,44 @@ export function createServerResources(o: {
   ) => void | (() => void);
 }): ServerResources {
   const factory = o.factory ?? createState;
+  const adapters = factory({
+    servers: {} as Record<string, readonly AdapterSetting[] | undefined>,
+    pending: {} as Record<string, boolean | undefined>,
+  });
+  function adapterSettings(id: string) {
+    return adapters.state.servers[id];
+  }
+  function pendingAdapter(kind: string) {
+    return adapters.state.pending[kind];
+  }
+  async function setAdapter(kind: string, enabled: boolean) {
+    const row = adapterSettings(LOCAL_SIDECAR)?.find(function matches(item) {
+      return item.kind === kind;
+    });
+    if (
+      !row || row.locked || pendingAdapter(kind) !== undefined ||
+      !connected(LOCAL_SIDECAR)
+    ) return;
+    adapters.update(function request(draft) {
+      draft.pending[kind] = enabled;
+    });
+    try {
+      await sidecars.connection(LOCAL_SIDECAR).rpc.call("adapters.set", {
+        kind,
+        enabled,
+      });
+    } catch (cause) {
+      o.reportOperation?.(
+        operationFailure(cause, {
+          facts: { actionLabel: "Saving adapter setting" },
+        }),
+      );
+    } finally {
+      adapters.update(function settle(draft) {
+        delete draft.pending[kind];
+      });
+    }
+  }
   const shellLayout = createShellLayout({
     factory,
     storage: o.layoutStorage,
@@ -870,18 +944,21 @@ export function createServerResources(o: {
         historyPending: isHistoryPending(id),
         rpc: {
           taskSessions: (taskID, signal) =>
-            conn.rpc.call("tasks.sessionsList", { taskID }, signal),
+            conn.rpc.call("tasks.sessionsList", { taskID }, {
+              signal,
+              presentation: "background",
+            }),
           projectSessions: (directory, limit, signal) =>
             conn.rpc.call(
               "sessions.list",
               { directory, parentID: null, limit },
-              signal,
+              { signal, presentation: "background" },
             ),
           projectTasks: (directory, cursor, limit, signal) =>
             conn.rpc.call(
               "tasks.list",
               { directory, ...(cursor !== undefined ? { cursor } : {}), limit },
-              signal,
+              { signal, presentation: "background" },
             ),
         },
         onProjectTasks: (directory, tasks) =>
@@ -1039,8 +1116,28 @@ export function createServerResources(o: {
       add: (input) => rpc().call("signing.peers.add", input),
       remove: (input) => rpc().call("signing.peers.remove", input),
       accept: (input) => rpc().call("signing.peers.accept", input),
+      upsertSshHost: (input) => rpc().call("signing.sshHosts.upsert", input),
+      removeSshHost: (input) => rpc().call("signing.sshHosts.remove", input),
     });
     signingReplicas.set(id, replica);
+    return replica;
+  }
+  const targetReplicas = new Map<string, Targets>();
+  function targets(id: string): Targets {
+    const existing = targetReplicas.get(id);
+    if (existing) return existing;
+    const rpc = () => sidecars.connection(id).rpc;
+    const replica = createTargets({
+      factory,
+      connected: () => attached(id),
+      scopes: () => targetScopeChoices(programs(id).programs),
+      read: () => rpc().call("targets.list", {}),
+      upsert: (input) => rpc().call("targets.upsert", input),
+      remove: (input) => rpc().call("targets.remove", input),
+      grant: (input) => rpc().call("targets.grant", input),
+      revoke: (input) => rpc().call("targets.revoke", input),
+    });
+    targetReplicas.set(id, replica);
     return replica;
   }
   function programs(id: string) {
@@ -1097,6 +1194,7 @@ export function createServerResources(o: {
   };
   const inboxes = new Map<string, InboxModel>();
   const fileFactOwners = new Map<string, FileFacts>();
+  const formsRevisions = new Map<string, number>();
   const fileFacts = (id: string) => {
     let owner = fileFactOwners.get(id);
     if (!owner) {
@@ -1563,6 +1661,7 @@ export function createServerResources(o: {
         }
       },
       inbox: () => inbox(id).state.inbox,
+      inboxReady: () => inbox(id).state.ready,
       entities: () => inbox(id).entities,
       entry: (sessionID) => o.index.getMetadata(id, sessionID),
     });
@@ -1835,9 +1934,22 @@ export function createServerResources(o: {
   );
   const receive = (id: string, frame: ServerFrame): boolean => {
     if (stopped) return false;
-    if (frame.t === "welcome") sentScopes.delete(id);
+    if (frame.t === "adapters") {
+      const items = frame.items;
+      adapters.update(function replace(draft) {
+        draft.servers[id] = items;
+      });
+    } else if (frame.t === "welcome") {
+      sentScopes.delete(id);
+      adapters.update(function reset(draft) {
+        delete draft.servers[id];
+      });
+    }
     if (frame.t === "signing" || frame.t === "welcome") {
       signing(id).receive(frame);
+    }
+    if (frame.t === "targets" || frame.t === "welcome") {
+      targets(id).receive(frame);
     }
     if (id === LOCAL_SIDECAR && frame.t === "prefs") {
       shellLayout.receive(frame);
@@ -1854,7 +1966,15 @@ export function createServerResources(o: {
       projectOrder(id).receive(frame);
     }
     approvals(id).receive(frame);
-    if (frame.t === "forms.pending") {
+    if (frame.t === "welcome") {
+      formsRevisions.delete(id);
+      fileFactOwners.get(id)?.reconnect();
+    }
+    if (
+      frame.t === "forms.pending" &&
+      shouldApplyFormsPendingRevision(formsRevisions.get(id), frame.revision)
+    ) {
+      if (frame.revision !== undefined) formsRevisions.set(id, frame.revision);
       requests(id).replace("form", frame.requests);
     }
     if (frame.t === "content") requests(id).receive(frame.event);
@@ -1903,6 +2023,10 @@ export function createServerResources(o: {
     if (frame.t === "harness") {
       updateHistoryPending(id, frame);
       persistRoster(id);
+      if (frame.target?.status === "connected") {
+        hydrators.get(id)?.clearAuthBlock();
+        listOwners.get(id)?.clearAuthBlock();
+      }
     }
     if (frame.t === "approvals" || frame.t === "harness") projection(id);
     replica.receive(frame);
@@ -1937,7 +2061,7 @@ export function createServerResources(o: {
       ) listOwners.get(id)?.receive({ ...frame, directory });
     } else listOwners.get(id)?.receive(frame);
     if (frame.t === "welcome" || frame.t === "bootstrap.complete") {
-      listOwners.get(id)?.refresh();
+      listOwners.get(id)?.refresh(frame.t === "welcome");
     }
     if (frame.t === "welcome" && visible?.project.sidecarId === id) {
       sendScope(id, {
@@ -2027,6 +2151,9 @@ export function createServerResources(o: {
       : undefined;
   }
   const api: ServerResources = {
+    adapterSettings,
+    pendingAdapter,
+    setAdapter,
     projectExecutionTarget({ sidecarId, directory }) {
       const id = projectOrder(sidecarId).slot(directory)?.id;
       const replica = programs(sidecarId);
@@ -2044,6 +2171,7 @@ export function createServerResources(o: {
       );
     },
     signing,
+    targets,
     projectSigning({ sidecarId, directory, projectID: expected }) {
       const order = projectOrder(sidecarId);
       const liveID = () => order.slot(directory)?.id;
@@ -2400,6 +2528,41 @@ export function createServerResources(o: {
       if (target === undefined) throw new Error("Session harness is unknown");
       return catalogs.directoryOwner(id, target).acquire(directory);
     },
+    draftCatalogs: (id, directory, instanceIDs, selectedInstance) => {
+      live();
+      const leases = new Map<string, DirectoryCatalogLease>();
+      let current = selectedInstance;
+      let disposed = false;
+      for (const instanceID of new Set(instanceIDs)) {
+        const lease = catalogs.directoryOwner(id, instanceID).acquire(
+          directory,
+        );
+        leases.set(instanceID, lease);
+        if (instanceID !== current) {
+          void lease.warm(["models", "agents"]).catch(() => {});
+        }
+      }
+      return {
+        leases,
+        selected: () => (current ? leases.get(current) : undefined),
+        select(instanceID) {
+          if (disposed || current === instanceID) return;
+          current = instanceID;
+          if (current && !leases.has(current)) {
+            leases.set(
+              current,
+              catalogs.directoryOwner(id, current).acquire(directory),
+            );
+          }
+        },
+        dispose() {
+          if (disposed) return;
+          disposed = true;
+          for (const lease of leases.values()) lease.release();
+          leases.clear();
+        },
+      };
+    },
     frecencyCatalog: (id, directory) => {
       live();
       return catalogs.frecencyOwner(id).acquire(directory);
@@ -2716,6 +2879,8 @@ export function createServerResources(o: {
       historyPendingByServer.delete(id);
       signingReplicas.get(id)?.stop();
       signingReplicas.delete(id);
+      targetReplicas.get(id)?.stop();
+      targetReplicas.delete(id);
       programReplicas.get(id)?.stop();
       programReplicas.delete(id);
       orders.get(id)?.stop();
@@ -2739,6 +2904,7 @@ export function createServerResources(o: {
       }
       fileFactOwners.get(id)?.stop();
       fileFactOwners.delete(id);
+      formsRevisions.delete(id);
       catalogs.remove(id);
       o.index.remove(id);
       for (const observer of observers) observer.removed?.(id);
@@ -2820,6 +2986,24 @@ export function createServerResources(o: {
         { instance },
       );
     },
+    upgradeExecutionContainer(sidecarId, instance) {
+      return sidecars.connection(sidecarId).rpc.call(
+        "programs.container.upgrade",
+        { instance },
+      );
+    },
+    drainExecutionContainer(sidecarId, instance, target) {
+      return sidecars.connection(sidecarId).rpc.call(
+        "programs.container.drain",
+        target ? { instance, target } : { instance },
+      );
+    },
+    async cancelExecutionDrain(sidecarId, instance) {
+      await sidecars.connection(sidecarId).rpc.call(
+        "programs.container.cancelDrain",
+        { instance },
+      );
+    },
     setPreference(key, value, options) {
       return sidecars.connection(LOCAL_SIDECAR).rpc.call("prefs.set", {
         key,
@@ -2888,6 +3072,8 @@ export function createServerResources(o: {
       programReplicas.clear();
       for (const replica of signingReplicas.values()) replica.stop();
       signingReplicas.clear();
+      for (const replica of targetReplicas.values()) replica.stop();
+      targetReplicas.clear();
       for (const order of orders.values()) order.stop();
       orders.clear();
       for (const release of requestSubscriptions.values()) release();
@@ -2911,6 +3097,7 @@ export function createServerResources(o: {
       catalogs.releaseVisible();
       for (const owner of fileFactOwners.values()) owner.stop();
       fileFactOwners.clear();
+      formsRevisions.clear();
       catalogs.stop();
       for (const [id, model] of approvalModels) {
         model.stop();

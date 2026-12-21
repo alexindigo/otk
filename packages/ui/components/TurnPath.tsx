@@ -7,7 +7,6 @@ import {
   ShieldAlertIcon,
   ShieldCheckIcon,
   ShieldXIcon,
-  SkillIcon,
 } from "./ChromeIcons.tsx";
 import { clockText } from "./Clock.tsx";
 import { BoundDisclosure, useDisclosure } from "./Disclosure.tsx";
@@ -15,7 +14,6 @@ import { transcriptDisclosureIdentity } from "../features/transcript-context.tsx
 import {
   formatTurnPathTiming,
   type TurnPathKind,
-  type TurnPathSkill,
   type TurnPathStop,
 } from "./turn-path.ts";
 
@@ -33,9 +31,6 @@ function stopAction(run?: () => void): ActionControl {
 function StopGlyph(props: { kind: TurnPathKind }): Element {
   return (
     <Switch>
-      <Match when={props.kind === "skill"}>
-        <SkillIcon />
-      </Match>
       <Match when={props.kind === "permission-allowed"}>
         <ShieldCheckIcon />
       </Match>
@@ -224,42 +219,6 @@ export function TurnPathChipStop(props: {
         </div>
       )}
     </BoundDisclosure>
-  );
-}
-
-/** Dedicated Variant C skill-loading stop: yellow hammer+wrench icon on the
- * spine with a quiet "Load skill" prefix and direct link button opening the
- * skill preview view (no pill box, chevron, or inline expander). */
-export function TurnPathSkillStop(props: {
-  stop: TurnPathStop;
-  first?: boolean;
-  last?: boolean;
-  tailGap?: "message" | "milestone";
-  onOpenSkill?(skill: TurnPathSkill): void;
-}): Element {
-  const open = () => {
-    if (props.stop.skill) props.onOpenSkill?.(props.stop.skill);
-  };
-  return (
-    <TurnPathRow
-      kind="skill"
-      stop={props.stop}
-      first={props.first}
-      last={props.last}
-      tailGap={props.tailGap}
-      onBeadClick={open}
-    >
-      <div class="otk-turn-path-skill-row">
-        <span class="otk-turn-path-skill-prefix">Load skill</span>
-        <ActionButton
-          class="otk-turn-path-skill-link"
-          tooltip={`Load skill ${props.stop.label} - open skill view.`}
-          action={stopAction(open)}
-        >
-          <span class="otk-control-label">{props.stop.label}</span>
-        </ActionButton>
-      </div>
-    </TurnPathRow>
   );
 }
 

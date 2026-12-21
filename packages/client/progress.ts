@@ -47,6 +47,9 @@ export class ProgressEstimate {
   #last?: ProgressFacts;
   #rate?: number;
   #variance = 0;
+  get phase(): ProgressFacts["phase"] | undefined {
+    return this.#last?.phase;
+  }
   update(facts: ProgressFacts): void {
     const last = this.#last;
     if (
@@ -132,15 +135,33 @@ export interface ProgressOwner {
   subscribe(listener: () => void): () => void;
   reset(key: string): void;
   receive(key: string, facts: ProgressFacts): void;
-  display(key: string, label: string): ProgressDisplay;
+  has(directory: string): boolean;
+  phase(directory: string): ProgressFacts["phase"] | undefined;
+  display(key: string, label: string, at?: number): ProgressDisplay;
   stop(): void;
 }
+
+export function scopedProgressDisplay(
+  owner: ProgressOwner,
+  directory: string | undefined,
+  label: string,
+  at?: number,
+): ProgressDisplay {
+  if (!directory) return owner.display("", label, at);
+  if (owner.has(directory)) return owner.display(directory, label, at);
+  if (owner.phase("") === "enumerating") return owner.display("", label, at);
+  return { busy: false, text: "" };
+}
+
 export function createProgress(
   factory: StateFactory = createState,
 ): ProgressOwner {
   const state = factory({ keys: {} as Record<string, number> });
   const estimates = new Map<string, ProgressEstimate>();
-  const published = new Map<string, ProgressDisplay>();
+  const published = new Map<
+    string,
+    ProgressDisplay & { phase: ProgressFacts["phase"] | undefined }
+  >();
   const active = new Set<string>();
   let timer: ReturnType<typeof setInterval> | undefined;
   const tick = () => {
@@ -149,7 +170,10 @@ export function createProgress(
     for (const [key, estimate] of estimates) {
       // The caller supplies its own label. Compare the changing presentation
       // with a fixed label so that clock time alone is never an invalidation.
-      const next = estimate.display("Loading progress", now);
+      const next = {
+        ...estimate.display("Loading progress", now),
+        phase: estimate.phase,
+      };
       if (equalRecordContent(published.get(key), next)) continue;
       published.set(key, next);
       changed.push(key);
@@ -169,11 +193,16 @@ export function createProgress(
       timer = undefined;
     }
   };
+  function phase(directory: string): ProgressFacts["phase"] | undefined {
+    void state.state.keys[directory];
+    return estimates.get(directory)?.phase;
+  }
   return {
     subscribe: state.subscribe,
     reset(key: string) {
       estimates.delete(key);
       active.delete(key);
+      if (published.has(key)) timer ??= setInterval(tick, 1000);
     },
     receive(key: string, facts: ProgressFacts) {
       let estimate = estimates.get(key);
@@ -183,9 +212,11 @@ export function createProgress(
       else active.add(key);
       timer ??= setInterval(tick, 1000);
     },
-    display(key: string, label: string): ProgressDisplay {
+    has: (directory) => phase(directory) !== undefined,
+    phase,
+    display(key: string, label: string, at = Date.now()): ProgressDisplay {
       void state.state.keys[key];
-      return estimates.get(key)?.display(label, Date.now()) ??
+      return estimates.get(key)?.display(label, at) ??
         { busy: false, text: "" };
     },
     stop() {

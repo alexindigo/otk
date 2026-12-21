@@ -6,7 +6,8 @@ export class AdapterFailure extends Error implements ContractFailure {
   constructor(
     readonly code: string,
     readonly text: string,
-    readonly outcome = "rejected",
+    readonly outcome: ContractFailure["outcome"] = "rejected",
+    readonly facts?: ContractFailure["facts"],
   ) {
     super(text);
   }
@@ -20,6 +21,22 @@ export const initialize = {
     terminal: false,
   },
 };
+
+export function requestBudget(
+  method: string,
+  requestms: number,
+  coldms: number,
+): number {
+  switch (method) {
+    case "initialize":
+    case "session/new":
+    case "session/resume":
+    case "session/load":
+      return coldms;
+    default:
+      return requestms;
+  }
+}
 
 export function object(value: unknown): ObjectValue | undefined {
   if (value && typeof value === "object" && !Array.isArray(value)) {
@@ -62,16 +79,28 @@ export function agentCapabilities(value: unknown) {
   };
 }
 
+export const PROVIDER_AUTH_PROBLEM: ContractFailure = {
+  outcome: "unavailable",
+  code: "provider-auth",
+  text: "Sign in to Antigravity in Settings > Providers",
+};
+
+export function isProviderAuthError(error: unknown): boolean {
+  return (error instanceof AcpError && error.code === -32000) ||
+    (error instanceof AdapterFailure && error.code === "provider-auth");
+}
+
+export function isSessionNotFoundError(error: unknown): boolean {
+  return error instanceof AcpError && error.code === -32002;
+}
+
 export function nativeFailure(
   error: unknown,
   dispatched: boolean,
 ): AdapterFailure {
   if (error instanceof AdapterFailure) return error;
   if (error instanceof AcpError && error.code === -32000) {
-    return new AdapterFailure(
-      "provider-auth",
-      "Sign in to Antigravity in Settings > Providers",
-    );
+    return new AdapterFailure("provider-auth", PROVIDER_AUTH_PROBLEM.text);
   }
   if (
     error instanceof AcpError && [-32601, -32602, -32002].includes(error.code)

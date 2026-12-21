@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type * as Contract from "@otk/contract";
 import { HarnessError } from "@otk/harness";
+import { normalizeProviderAccount } from "@otk/protocol";
 import type * as Legacy from "@otk/protocol";
 import { directoryWorkspace, omitUndefined } from "./capability-data.ts";
 import { formField } from "./hosted-forms.ts";
@@ -15,6 +16,7 @@ type ModelView = NonNullable<Legacy.ProvidersCapability["readAgentModels"]>;
 
 function providerMethod(
   fact: Contract.ProviderMethodFact,
+  tools?: ProviderHost["tools"],
 ): Legacy.ProviderMethod {
   const { kind, label, command, source } = fact;
   const fields = fact.fields?.map(formField);
@@ -28,13 +30,21 @@ function providerMethod(
   if (kind === "external" && fact.id) {
     const state = source?.state;
     const lastGood = source?.lastGood;
+    const advertisedSignIn = source?.signIn && tools && !!source.toolID
+      ? true
+      : undefined;
+    const advertisedSignOut =
+      source?.signOut && tools?.signOut && !!source.toolID ? true : undefined;
     return omitUndefined({
       kind: "external",
       id: fact.id,
       label,
       fields,
-      source: source && {
+      source: source && omitUndefined({
         ...source,
+        account: normalizeProviderAccount(source.account),
+        signIn: advertisedSignIn,
+        signOut: advertisedSignOut,
         state: state === "checking"
           ? "checking"
           : state === "signed-in"
@@ -49,7 +59,7 @@ function providerMethod(
           : lastGood === "signed-out"
           ? "signed-out"
           : undefined,
-      },
+      }),
     });
   }
   return {
@@ -80,6 +90,7 @@ function providerConnection(
         method,
         recordedMethod,
         needsAuth,
+        account: normalizeProviderAccount(fact.account),
       }),
     ];
   }
@@ -88,10 +99,11 @@ function providerConnection(
 
 function providerIntegration(
   fact: Contract.ProviderIntegrationFact,
+  tools?: ProviderHost["tools"],
 ): Legacy.ProviderIntegration {
   return omitUndefined({
     ...fact,
-    methods: fact.methods.map(providerMethod),
+    methods: fact.methods.map((method) => providerMethod(method, tools)),
     connections: fact.connections.flatMap(providerConnection),
   });
 }
@@ -144,7 +156,10 @@ function attemptState(
 }
 
 interface ProviderHost {
-  tools?: Pick<NonNullable<Legacy.Capabilities["externalTools"]>, "launch">;
+  tools?: Pick<
+    NonNullable<Legacy.Capabilities["externalTools"]>,
+    "launch" | "signOut"
+  >;
   signal(): AbortSignal;
   call(
     signal?: AbortSignal,
@@ -240,15 +255,12 @@ export function hostedProviders(
     !declared("providers.attempt") || !declared("providers.complete") ||
     !declared("providers.cancel") || !declared("providers.account")
   ) return undefined;
+  const listPort = list;
   // A native method may refer to a registered place tool, but the place owns its launch.
-  let toolRoutes = new Map<string, string>();
+  let toolRoutes = new Map<string | undefined, Map<string, string>>();
   let routeLife: AbortSignal | undefined;
-  function routeKey(
-    directory: string | undefined,
-    integrationID: string,
-    methodID: string,
-  ) {
-    return JSON.stringify([directory, integrationID, methodID]);
+  function methodKey(integrationID: string, methodID: string) {
+    return JSON.stringify([integrationID, methodID]);
   }
   function observeTools(
     directory: string | undefined,
@@ -259,38 +271,65 @@ export function hostedProviders(
       routeLife = life;
       toolRoutes = new Map();
     }
+    const entries = new Map<string, string>();
     for (const row of rows) {
       for (const method of row.methods) {
         if (method.kind !== "external" || !method.id) continue;
-        const key = routeKey(directory, row.id, method.id);
         if (method.source?.signIn && method.source.toolID) {
-          toolRoutes.set(key, method.source.toolID);
-        } else toolRoutes.delete(key);
+          entries.set(methodKey(row.id, method.id), method.source.toolID);
+        }
       }
     }
+    if (entries.size) toolRoutes.set(directory, entries);
+    else toolRoutes.delete(directory);
+  }
+  function cachedToolID(
+    directory: string | undefined,
+    integrationID: string,
+    methodID: string,
+  ): string | undefined {
+    if (host.signal() !== routeLife || routeLife?.aborted) return undefined;
+    return toolRoutes.get(directory)?.get(methodKey(integrationID, methodID));
+  }
+  async function readList(
+    { directory }: Legacy.ProviderLocation,
+    signal?: AbortSignal,
+  ): Promise<Legacy.ProviderIntegration[]> {
+    const call = providerCall(host, host.signal(), signal);
+    const { items } = await host.result(
+      listPort.call(
+        ports,
+        omitUndefined({ workspace: providerWorkspace(directory) }),
+        call,
+      ),
+    );
+    call.signal.throwIfAborted();
+    if (host.tools) observeTools(directory, items);
+    return items.map((item) => providerIntegration(item, host.tools));
   }
   return {
     ...(host.tools && {
       signIn({ directory, integrationID, methodID }) {
-        if (host.signal() !== routeLife || routeLife?.aborted) return;
-        const id = toolRoutes.get(routeKey(directory, integrationID, methodID));
+        const id = cachedToolID(directory, integrationID, methodID);
         return id ? host.tools!.launch(id) : undefined;
       },
+      async signInToolID({ directory, integrationID, methodID }) {
+        const cached = cachedToolID(directory, integrationID, methodID);
+        if (cached) return cached;
+        await readList({ directory });
+        return cachedToolID(directory, integrationID, methodID);
+      },
     }),
-    async list({ directory }, signal) {
-      const call = providerCall(host, host.signal(), signal);
-      const { items } = await host.result(
-        list.call(
-          ports,
-          omitUndefined({ workspace: providerWorkspace(directory) }),
-          call,
-        ),
-      );
-      call.signal.throwIfAborted();
-      if (host.tools) observeTools(directory, items);
-      return items.map(providerIntegration);
-    },
+    list: readList,
     start(input, operation) {
+      if (input.kind === "external" && input.signIn) {
+        if (
+          host.tools &&
+          cachedToolID(input.directory, input.integrationID, input.methodID)
+        ) {
+          return Promise.resolve(null);
+        }
+      }
       return providerAttempt(
         {
           start: start.bind(ports),

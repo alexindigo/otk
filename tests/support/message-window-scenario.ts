@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { type Message, MESSAGE_PAGE_SIZE } from "@otk/protocol";
 import { mapPart } from "@otk/harness-opencode-v1";
+import { partFactToPart } from "../../core/reports/bridge.ts";
 import { fixture } from "./config.ts";
 import { inboxBrowserFixture } from "./inbox-browser.ts";
 import { WsClient } from "./ws-client.ts";
@@ -329,13 +330,13 @@ export async function messageWindowScenario(profile: Profile) {
                 role: "context",
                 time: { created: n + 3 },
                 parts: [
-                  mapPart({
+                  partFactToPart(mapPart({
                     id: `context-part-${n}`,
                     type,
                     messageID: `context-${n}`,
                     sessionID,
                     snapshot: "sha",
-                  }),
+                  })),
                 ],
               });
             }
@@ -343,14 +344,14 @@ export async function messageWindowScenario(profile: Profile) {
           }
           if (disclosure && frame.params.action === "hold") {
             const native = (type: string, n: number) =>
-              mapPart({
+              partFactToPart(mapPart({
                 id: `bookkeeping-${n}`,
                 type,
                 messageID: "reply",
                 sessionID,
                 snapshot: "native-snapshot-sha",
                 reason: "stop",
-              });
+              }));
             const tool = messages[0].parts[0];
             messages[0].parts = [
               native("step-start", 1),

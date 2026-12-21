@@ -5,6 +5,8 @@ import type {
   CatalogModelCostTierFact,
   CatalogProvenanceFact,
   CatalogProviderFact,
+  DirectoryCatalogCapability,
+  DirectoryCatalogValues,
 } from "./catalogs.ts";
 import type {
   FormsCapability,
@@ -13,7 +15,6 @@ import type {
   RevertCommitCapability,
   UsageCapability,
 } from "./hosted-capabilities.ts";
-import type { DirectoryCatalogCapability } from "./catalogs.ts";
 import type {
   ActivityCapability,
   CommandsCapability,
@@ -34,6 +35,7 @@ import type {
   RevertCapability,
   RevertCodeCapability,
   SessionsActionsCapability,
+  SessionTransferCapability,
   ShellCapability,
   ShellTerminateCapability,
   SourceCapability,
@@ -46,6 +48,7 @@ import type {
   RequestFact,
   SelectionFact,
   SessionFact,
+  TerminalEvidenceFact,
   WorkspaceFact,
 } from "./facts.ts";
 import type { SessionID } from "./ids.ts";
@@ -135,6 +138,8 @@ export interface MessagesListResult {
   items: readonly MessageFact[];
   older?: string;
   page?: MessagePageFacts;
+  /** Opaque witness for the optional scalar read of this body page. */
+  scalarWitness?: string;
 }
 
 /** Native evidence acquired with the bodies, including evidence outside the page. @implementedBy adapter */
@@ -158,10 +163,25 @@ export interface MessagesGetResult {
   message?: MessageFact;
 }
 
+/** Draft 9 A5. @implementedBy otk */
+export interface MessagesScalarsInput {
+  id: SessionID;
+  witness: string;
+}
+
+/** Draft 9 A5. Native scalar evidence for an acquired body page. @implementedBy adapter */
+export interface MessagesScalarsResult {
+  page?: MessagePageFacts;
+}
+
 /** Draft 9 A5. @implementedBy adapter */
 export interface MessageReads {
   list(input: MessagesListInput, call: Call): Promise<MessagesListResult>;
   get?(input: MessagesGetInput, call: Call): Promise<MessagesGetResult>;
+  scalars?(
+    input: MessagesScalarsInput,
+    call: Call,
+  ): Promise<MessagesScalarsResult>;
 }
 
 /** Draft 9 A6 row 1. @implementedBy otk */
@@ -181,6 +201,7 @@ export interface SessionCreateResult {
 /** Draft 9 A6 row 1. @implementedBy otk */
 export interface SessionCreateFindInput {
   idempotencyKey: string;
+  workspace?: WorkspaceFact;
 }
 
 /** Draft 9 A6 row 1. @implementedBy adapter */
@@ -209,12 +230,28 @@ export interface SessionsLiveInput {
 // deno-lint-ignore no-empty-interface -- additional result fields are optional.
 export interface SessionsLiveResult {}
 
+/** Existing terminal evidence for one requested session. @implementedBy adapter */
+export interface SessionLiveOutcome {
+  id: SessionID;
+  parentID?: SessionID;
+  terminal?: TerminalEvidenceFact;
+}
+
+/** Draft 9 A6 row 2. @implementedBy adapter */
+export interface SessionsLiveOutcomesResult {
+  items: readonly SessionLiveOutcome[];
+}
+
 /** Draft 9 A6 row 2. When absent OTK re-reads open sessions with bounded backoff. @implementedBy adapter */
 export interface SessionsLiveCapability {
   /** Include host-retained references in the initial native inventory. */
   retainedInventory?: true;
   hold?(input: SessionsLiveInput, call: Call): Promise<SessionsLiveResult>;
   release?(input: SessionsLiveInput, call: Call): Promise<SessionsLiveResult>;
+  outcomes?(
+    input: SessionsLiveInput,
+    call: Call,
+  ): Promise<SessionsLiveOutcomesResult>;
 }
 
 /** Draft 9 A6 row 4. An unrecognized part cannot be silently dropped. @implementedBy otk */
@@ -313,8 +350,12 @@ export interface PermissionsListResult {
 /** Draft 9 A13. @implementedBy otk */
 export interface PermissionReplyInput {
   requestID: string;
+  /** Original request owner, when known to the caller. */
+  ownerSessionID?: SessionID;
   optionId: string;
   note?: string;
+  /** Confirm the native inventory no longer offers the request after replying. */
+  verifySettlement?: boolean;
 }
 
 /** Draft 9 A6 row 6. @implementedBy adapter */
@@ -386,10 +427,19 @@ export interface SessionAgentsResult {
   items: readonly SessionAgentFact[];
 }
 
+/** Native resource offers for this session's directory. @implementedBy adapter */
+export interface SessionResourcesResult {
+  items: NonNullable<NonNullable<DirectoryCatalogValues["resources"]>["value"]>;
+}
+
 /** Draft 9 A6 row 9. An absent list is not offered. @implementedBy adapter */
 export interface SessionCatalogCapability {
   models?(input: SessionCatalogInput, call: Call): Promise<SessionModelsResult>;
   agents?(input: SessionCatalogInput, call: Call): Promise<SessionAgentsResult>;
+  resources?(
+    input: SessionCatalogInput,
+    call: Call,
+  ): Promise<SessionResourcesResult>;
 }
 
 /** Draft 9 A6. Optional; detect each member separately. @implementedBy adapter */
@@ -412,6 +462,7 @@ export interface AdapterCapabilities {
   readonly usage?: UsageCapability;
   readonly providers?: ProvidersCapability;
   readonly "sessions.actions"?: SessionsActionsCapability;
+  readonly "sessions.transfer"?: SessionTransferCapability;
   readonly revert?: RevertCapability;
   readonly "revert.code"?: RevertCodeCapability;
   readonly restore?: RestoreCapability;

@@ -11,6 +11,10 @@ export {
   WalCheckpointController,
 } from "./wal-checkpoint.ts";
 export {
+  adapterSettingsMigrations,
+  AdapterSettingsStore,
+} from "./features/adapter-settings.ts";
+export {
   type LedgerInput,
   type LedgerRow,
   promptLedgerMigrations,
@@ -140,9 +144,26 @@ export {
   type SigningKeyRecord,
   signingMigrations,
   type SigningSourceRecord,
+  type SigningSshHostRecord,
   SigningStore,
 } from "./features/signing.ts";
 export * from "./features/catalog-snapshots.ts";
+export * from "./features/container-drains.ts";
 export * from "./features/held-transcripts.ts";
 export * from "./features/session-directory.ts";
 export * from "./features/provider-signins.ts";
+export {
+  computeTargetsMigrations,
+  ComputeTargetsStore,
+  type ListForksFilter,
+  type ReserveForkIntentInput,
+  type ReserveForkIntentResult,
+  type StoredComputeTarget,
+  type StoredForkState,
+  type StoredTargetFork,
+  type StoredTargetMode,
+  type StoredTargetScope,
+  type StoredTargetScopeGrant,
+  type StoredTargetScopeKind,
+  type StoredTargetUpsertInput,
+} from "./features/compute-targets.ts";

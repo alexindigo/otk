@@ -22,6 +22,7 @@ import {
   dockerPaths,
   observedContainerExit,
 } from "../instance.ts";
+import { launchTargetsProgram } from "../targets.ts";
 import type { PodmanRunner } from "../podman.ts";
 import { launchFingerprint, saveSnapshot } from "../snapshot.ts";
 
@@ -29,7 +30,8 @@ const newID = "a".repeat(64);
 const oldID = "b".repeat(64);
 const ok = (stdout = "") => ({ code: 0, stdout, stderr: "" });
 const failed = (stderr = "", code = 125) => ({ code, stdout: "", stderr });
-const info = (version = "2.2.6", pid = 1) => Response.json({ version, pid });
+const info = (version: string = SHIPPED_TEMPLATE.opencode.version, pid = 1) =>
+  Response.json({ version, pid });
 const sink = {} as HarnessSink;
 const binaries = { opencode: "/verified/opencode", claude: "/verified/claude" };
 const releases = () => Promise.resolve(binaries);
@@ -194,6 +196,59 @@ Deno.test("docker restores signing before registering a live named container", (
     assertSigningFiles();
   }));
 
+Deno.test("docker mounts /usr/local/bin/otk-target on launch and attaches target broker live on reattach", () =>
+  withFixture(async ({ config, paths }) => {
+    const { runner, calls } = fakeContainer(config);
+    const signal = new AbortController().signal;
+    const wrapper = "#!/usr/bin/env python3\n# otk-target-cli-v1\n";
+    const leases: string[] = [];
+    const ports = {
+      releases,
+      runner,
+      choosePort: () => 41415,
+      fetcher: () => Promise.resolve(info()),
+      targets: {
+        wrapper,
+        open({ home }: { home: string }) {
+          assertEquals(home, paths.home);
+          leases.push("open");
+          return Promise.resolve({
+            close() {
+              leases.push("close");
+              return Promise.resolve();
+            },
+          });
+        },
+      },
+    };
+    const first = new DockerInstance(config, ports);
+    try {
+      await first.start(signal);
+      assert(first.running);
+      const runCall = calls.find(([verb]) => verb === "run");
+      assert(
+        runCall?.includes(
+          `${join(paths.control, "otk-target")}:${launchTargetsProgram}:ro`,
+        ),
+      );
+      assertEquals(leases, ["open"]);
+    } finally {
+      await first.stop();
+    }
+    assertEquals(leases, ["open", "close"]);
+
+    const second = new DockerInstance(config, ports);
+    try {
+      await second.start(signal, false, true);
+      assert(second.running);
+      assertEquals(leases, ["open", "close", "open"]);
+      assertEquals(calls.filter(([verb]) => verb === "run").length, 1);
+    } finally {
+      await second.stop();
+    }
+    assertEquals(leases, ["open", "close", "open", "close"]);
+  }));
+
 Deno.test("legacy Other reattaches to its original single-port launch without Podman relaunch", () =>
   withFixture(async ({ resolve }) => {
     const config = await resolve({}, "other");
@@ -214,7 +269,7 @@ Deno.test("legacy Other reattaches to its original single-port launch without Po
       JSON.stringify({
         id: crypto.randomUUID(),
         url,
-        version: "2.2.6",
+        version: config.opencode.version,
         password: snapshot.password,
         pid: 1,
       }),
@@ -408,7 +463,7 @@ function inner(core: Partial<Harness["core"]> = {}): Harness {
     storage() {},
     core: {
       kind: "stock",
-      version: "2.2.6",
+      version: SHIPPED_TEMPLATE.opencode.version,
       start: () => Promise.resolve(),
       stop: () => Promise.resolve(),
       ...core,
@@ -694,7 +749,7 @@ for (const network of ["host", "pasta"] as const) {
           trace.push("inner.start");
           const record = JSON.parse(await Deno.readTextFile(paths.serviceFile));
           assertEquals(record.url, "http://127.0.0.1:41414");
-          assertEquals(record.version, "2.2.6");
+          assertEquals(record.version, SHIPPED_TEMPLATE.opencode.version);
           assertEquals(record.pid, 1);
           assertEquals(record.password, password);
           assert(record.id.length > 20);

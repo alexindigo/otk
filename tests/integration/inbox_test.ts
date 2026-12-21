@@ -237,12 +237,16 @@ test("inbox RPCs broadcast persisted projects, task ordering, seen and same-batc
     assertEquals(await rpc.call("sessions.finishes", {}), {});
     const empty = join(root, "empty");
     await Deno.mkdir(empty);
-    await rpc.call("projects.add", { directory: empty });
+    const addedEmpty = await rpc.call("projects.add", { directory: empty });
+    assertEquals(addedEmpty.directory, empty);
+    assertEquals(addedEmpty.added, true);
+    assertEquals(addedEmpty.sessionID, undefined);
     await waitFor(() => b.inbox().projects.length === 2, Boolean);
     assertEquals(
       (await rpc.call("projects.list", {})).map((p) => p.directory),
       [root, empty],
     );
+    assertEquals(await rpc.call("tasks.list", { directory: empty }), []);
     const first = await rpc.call("tasks.create", {
       directory: root,
       name: "plan",
@@ -629,7 +633,10 @@ test("first-run setup and restart retain the same user's inbox metadata", async 
     projectCreation(seeded);
     const empty = join(root, "private");
     await Deno.mkdir(empty);
-    await first.rpc("projects.add", { directory: empty });
+    const addedPrivate = await first.rpc<
+      { directory: string; added: boolean; sessionID?: string }
+    >("projects.add", { directory: empty });
+    assertEquals(addedPrivate.sessionID, undefined);
     const seen = await first.rpc<number>("sessions.seen", {
       sessionID: "tstv1-core",
       terminal: 0,

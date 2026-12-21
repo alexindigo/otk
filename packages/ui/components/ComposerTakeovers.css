@@ -21,6 +21,12 @@
 .otk-composer-dock[hidden] {
   display: none;
 }
+.otk-composer-dock[data-waiting-execution] {
+  --composer-bottom-inset: 0px;
+}
+.otk-composer-dock[data-waiting-execution] > .otk-composer-activity-slot {
+  display: none;
+}
 /* Reserve the transcript's share against the whole in-flow dock, including
    activity, notice slots and padding. The Surface body absorbs the remainder. */
 .otk-composer-dock[data-composer-layout="takeover"] {

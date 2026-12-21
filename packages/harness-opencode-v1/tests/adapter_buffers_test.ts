@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import {
+  type HostedContentOp as ContentOp,
+  hostedRegistration,
+} from "../../../tests/support/hosted-registration.ts";
 import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { opencodeV1SessionID } from "@otk/harness-opencode-v1";
 import { tempDir, test } from "../../../tests/support/resources.ts";
 import { assert, assertEquals } from "@std/assert";
 import { fromFileUrl, join } from "@std/path";
-import type { ContentOp } from "@otk/protocol";
 import { loadServiceConfig } from "../../../core/config/loader.ts";
-import { OpencodeV1Adapter as Opencode1Adapter } from "../adapter.ts";
+import { registration } from "../registration.ts";
 import type { Envelope, Info, RawPart, Session } from "../types.ts";
 
 async function waitFor(read: () => boolean): Promise<void> {
@@ -90,7 +93,11 @@ for (
       return Promise.resolve(new Response(body));
     };
     const buffers = testPublication(cfg.messages),
-      adapter = new Opencode1Adapter(cfg, buffers, fetcher);
+      adapter = hostedRegistration(
+        registration(cfg, fetcher),
+        cfg.messages,
+        buffers,
+      );
     const ops: ContentOp[] = [];
     let ready = false,
       barrier = 0,

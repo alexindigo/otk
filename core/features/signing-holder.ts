@@ -12,6 +12,8 @@ import {
   checkSignFlags,
   fingerprint,
   parseSshsigPreimage,
+  parseSshUserauthPreimage,
+  type RestrictedAgentPurpose,
   signingKeyType,
   verifySshSignature,
 } from "@otk/signing";
@@ -240,10 +242,13 @@ export class SigningHolder {
     ref: SigningKeyRef,
     data: Uint8Array,
     flags: number,
+    purpose: RestrictedAgentPurpose = "sshsig",
   ): Promise<Uint8Array> {
     const key = this.volunteered(ref);
     if (!key) throw new Error("Signing key is not volunteered by this holder");
-    parseSshsigPreimage(data);
+    if (purpose === "ssh-userauth") {
+      parseSshUserauthPreimage(data, key.publicKey);
+    } else parseSshsigPreimage(data);
     const keyType = signingKeyType(key.publicKey);
     if (!checkSignFlags(keyType, flags)) {
       throw new Error("Invalid SSH signing flags");

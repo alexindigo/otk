@@ -1,4 +1,7 @@
 {
+  "hostKinds": ["opencode-v1", "opencode-v2"],
+  "hostV2RuntimeKind": "opencode-v2-server",
+  "hostServiceRecord": "opencode/service.json",
   "primary": {
     "displayName": "OpenCode",
     "menuLabel": "New session (OpenCode)"

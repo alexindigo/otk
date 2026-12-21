@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { type Harness, HarnessError } from "@otk/harness";
+import {
+  createGuidedPromptTracker,
+  type Harness,
+  HarnessError,
+} from "@otk/harness";
 import type { ProviderSignIns } from "@otk/store";
 import {
+  type ExternalToolsCapability,
   formAnswer,
+  type OperationContext,
   OperationFailure,
   type ProviderAccountAction,
   type ProviderAttemptHandle,
@@ -13,6 +19,8 @@ import {
   type ProviderStart,
   randomID,
   requestFingerprint,
+  type SignInPromptRecognizer,
+  type SignInTerminal,
   type SignInTerminalLaunch,
   type ToolSignIn,
 } from "@otk/protocol";
@@ -25,6 +33,7 @@ import { projectPath } from "./project-scan.ts";
 import { capability } from "./session-capability.ts";
 import { pinTarget } from "./placed-target.ts";
 import {
+  type SignInExitOutcome,
   TerminalHost,
   TerminalRejected,
   TerminalUnavailable,
@@ -35,6 +44,10 @@ import {
   otherSignInMethod,
   providerMethodID,
 } from "./provider-signin-method.ts";
+import {
+  deliverLoopbackCallback,
+  loopbackRedirectTarget,
+} from "./oauth-callback-relay.ts";
 
 function instanceSelector(
   p: Record<string, unknown>,
@@ -118,6 +131,7 @@ function effect<P, R>(lifetime?: "request"): RpcExecutionPolicy<P, R> {
 
 interface Attempt {
   handle: ProviderAttemptHandle;
+  loopbackRelay: boolean;
   owner: string | undefined;
   target: SessionTarget;
   current(): boolean;
@@ -131,12 +145,187 @@ function unavailable(): never {
   });
 }
 
+export interface TerminalSignInAttemptOptions {
+  terminal: SignInTerminal;
+  lifetime: AbortController;
+  current: () => boolean;
+  waitExit: (
+    signal: AbortSignal,
+    onOutput?: (bytes: Uint8Array) => void,
+  ) => Promise<SignInExitOutcome>;
+  closeTerminal: () => Promise<void>;
+  verifyTool: (
+    signal: AbortSignal,
+  ) => Promise<"signed-in" | "signed-out" | "unavailable">;
+  bindProvider?: (signal: AbortSignal) => Promise<void>;
+  recognize?: SignInPromptRecognizer;
+  writeInput?: (text: string, signal?: AbortSignal) => Promise<void>;
+  startingTimeoutMs?: number;
+}
+
+export function createTerminalSignInAttempt(
+  options: TerminalSignInAttemptOptions,
+): ProviderAttemptHandle {
+  const {
+    terminal,
+    lifetime,
+    current,
+    waitExit,
+    closeTerminal,
+    verifyTool,
+    bindProvider,
+    recognize,
+    writeInput,
+    startingTimeoutMs,
+  } = options;
+  let phase: "pending" | "complete" | "failed" = "pending";
+  let failureReason: string | undefined;
+  let closing: Promise<void> | undefined;
+  const closeOnce = () => closing ??= Promise.resolve().then(closeTerminal);
+  const tracker = recognize
+    ? createGuidedPromptTracker(recognize, { startingTimeoutMs })
+    : undefined;
+  if (tracker) {
+    lifetime.signal.addEventListener("abort", () => tracker.dispose(), {
+      once: true,
+    });
+  }
+
+  void (async () => {
+    let exit: SignInExitOutcome;
+    try {
+      exit = await waitExit(
+        lifetime.signal,
+        tracker ? (bytes) => tracker.push(bytes) : undefined,
+      ).catch(
+        (): SignInExitOutcome => ({ reason: "disconnected", exitCode: null }),
+      );
+    } finally {
+      tracker?.dispose();
+    }
+    if (lifetime.signal.aborted || !current()) return;
+    await closeOnce().catch(() => {});
+    if (lifetime.signal.aborted || !current()) return;
+    let evidence: "signed-in" | "signed-out" | "unavailable" = "unavailable";
+    try {
+      evidence = await verifyTool(lifetime.signal);
+    } catch {
+      evidence = "unavailable";
+    }
+    if (lifetime.signal.aborted || !current()) return;
+    if (evidence !== "signed-in") {
+      phase = "failed";
+      failureReason = exit.reason === "disconnected"
+        ? "The sign-in terminal disconnected before sign-in finished. Start sign-in again."
+        : "Sign-in did not complete in the terminal. Review the terminal output and try again.";
+      return;
+    }
+    if (bindProvider) {
+      try {
+        await bindProvider(lifetime.signal);
+      } catch {
+        if (lifetime.signal.aborted || !current()) return;
+        phase = "failed";
+        failureReason =
+          "Signed in to the CLI, but connecting the provider failed. Click Connect to retry.";
+        return;
+      }
+    }
+    if (!lifetime.signal.aborted && current()) {
+      phase = "complete";
+    }
+  })();
+
+  return {
+    signal: lifetime.signal,
+    info: tracker
+      ? { kind: "terminal", terminal, guided: true }
+      : { kind: "terminal", terminal },
+    status() {
+      if (phase === "failed") {
+        return Promise.reject(
+          new OperationFailure("rejected", "providers.attempt", undefined, {
+            reason: failureReason!,
+          }),
+        );
+      }
+      return Promise.resolve(phase);
+    },
+    ...(tracker ? { guided: () => tracker.state() } : {}),
+    async complete(code, operation) {
+      if (!tracker) {
+        throw new Error("Sign in in the terminal");
+      }
+      const currentState = tracker.state();
+      if (currentState.kind !== "ready") {
+        throw new OperationFailure("rejected", "providers.code", undefined, {
+          reason:
+            "The sign-in prompt is not waiting for a code. Use the terminal below.",
+        });
+      }
+      const trimmed = code.trim();
+      // deno-lint-ignore no-control-regex
+      if (!trimmed || /[\r\n\x00-\x1f]/.test(trimmed)) {
+        throw new OperationFailure("rejected", "providers.code", undefined, {
+          reason: "Paste the single-line code or callback URL.",
+        });
+      }
+      if (!writeInput) {
+        tracker.markInteractive();
+        throw new OperationFailure("rejected", "providers.code", undefined, {
+          reason:
+            "Could not send the code to the sign-in terminal. Use the terminal below.",
+        });
+      }
+      tracker.markSubmitting(currentState.url, currentState.inputKind);
+      try {
+        await writeInput(`${trimmed}\r`, operation?.signal);
+      } catch (cause) {
+        tracker.markInteractive();
+        throw new OperationFailure("rejected", "providers.code", cause, {
+          reason:
+            "Could not send the code to the sign-in terminal. Use the terminal below.",
+        });
+      }
+    },
+    cancel() {
+      tracker?.dispose();
+      lifetime.abort();
+      return closeOnce();
+    },
+  };
+}
+
+async function verifyExternalToolEvidence(
+  tools: ExternalToolsCapability | undefined,
+  toolID: string | undefined,
+  signal: AbortSignal,
+  fallback?: (
+    signal: AbortSignal,
+  ) => Promise<"signed-in" | "signed-out" | "unavailable">,
+): Promise<"signed-in" | "signed-out" | "unavailable"> {
+  if (tools && toolID) {
+    if (tools.verify) return await tools.verify(toolID, signal);
+    const pending = tools.refresh(toolID);
+    if (pending) await pending;
+    const state = tools.list().find((row) => row.id === toolID)?.source.state;
+    if (state === "signed-in" || state === "signed-out") return state;
+    if (!fallback) return "unavailable";
+  }
+  return fallback ? await fallback(signal) : "unavailable";
+}
+
 async function prepareSignInTerminal(
   host: TerminalHost | undefined,
   ctx: RpcContext,
   target: SessionTarget,
   launch: SignInTerminalLaunch | undefined,
   current: () => boolean,
+  verifyTool: (
+    signal: AbortSignal,
+  ) => Promise<"signed-in" | "signed-out" | "unavailable">,
+  bindProvider?: (signal: AbortSignal) => Promise<void>,
+  recognize?: SignInPromptRecognizer,
 ) {
   const request = ctx.request;
   const instance = target.sessionAdmission?.instanceID;
@@ -150,23 +339,24 @@ async function prepareSignInTerminal(
   const spawn = await (ctx.execution?.wait?.(prepared) ?? prepared);
   return async function startSignInTerminal(): Promise<ProviderAttemptHandle> {
     try {
-      const terminal = await spawn();
+      const session = await spawn();
       const lifetime = new AbortController();
-      const close = function close() {
-        lifetime.abort();
-        return host!.closeSignIn(terminal);
-      };
       if (!live()) {
-        await close();
+        lifetime.abort();
+        await session.close();
         unavailable();
       }
-      return {
-        signal: lifetime.signal,
-        info: { kind: "terminal", terminal },
-        status: () => Promise.resolve("pending"),
-        complete: () => Promise.reject(new Error("Sign in in the terminal")),
-        cancel: close,
-      };
+      return createTerminalSignInAttempt({
+        terminal: session.terminal,
+        lifetime,
+        current: live,
+        waitExit: session.observe,
+        closeTerminal: session.close,
+        verifyTool,
+        bindProvider,
+        recognize,
+        writeInput: recognize ? session.write : undefined,
+      });
     } catch (cause) {
       if (
         !(cause instanceof TerminalRejected ||
@@ -298,10 +488,47 @@ export function registerProviders(
     legacyCapability: "externalTools",
     params: (p) => ({ ...instanceSelector(p), toolID: text(p, "toolID")! }),
     execution: read(),
-    handler(ctx, { instance, toolID }) {
-      capability(providerTarget(ctx, instance), "externalTools").refresh(
-        toolID,
-      );
+    async handler(ctx, { instance, toolID }) {
+      const pending = capability(
+        providerTarget(ctx, instance),
+        "externalTools",
+      ).refresh(toolID);
+      if (pending) await (ctx.execution?.wait?.(pending) ?? pending);
+      return null;
+    },
+  });
+  rpc.register("providers.tool.signOut", {
+    legacyCapability: "externalTools",
+    execution: effect(),
+    params: (p) => ({ ...dialogSelector(p), toolID: text(p, "toolID")! }),
+    async handler(ctx, { toolID, ...selector }) {
+      const { target, check } = await providerDialog(ctx, selector);
+      const tools = capability(target, "externalTools");
+      if (!tools.signOut) {
+        throw new OperationFailure(
+          "rejected",
+          "providers.tool.signOut",
+          undefined,
+          { reason: "This tool cannot sign out from Settings." },
+        );
+      }
+      await ctx.execution?.beforeEffect();
+      check();
+      try {
+        const pending = tools.signOut(toolID, ctx.execution?.signal);
+        await (ctx.execution?.wait?.(pending) ?? pending);
+      } catch (cause) {
+        if (cause instanceof OperationFailure) throw cause;
+        throw new OperationFailure(
+          "rejected",
+          "providers.tool.signOut",
+          undefined,
+          {
+            reason:
+              "Could not sign out of this tool. Check its status and try again.",
+          },
+        );
+      }
       return null;
     },
   });
@@ -398,18 +625,74 @@ export function registerProviders(
         }
       };
       const port = capability(target, "providers");
-      const terminal =
-        input.kind === "tool" || input.kind === "external" && input.signIn
-          ? await prepareSignInTerminal(
-            terminals,
-            ctx,
-            target,
-            input.kind === "tool"
-              ? capability(target, "externalTools").launch(input.toolID)
-              : port.signIn?.(input),
-            current,
-          )
+      let terminal: (() => Promise<ProviderAttemptHandle>) | undefined;
+      if (input.kind === "tool") {
+        const tools = capability(target, "externalTools");
+        terminal = await prepareSignInTerminal(
+          terminals,
+          ctx,
+          target,
+          tools.launch(input.toolID),
+          current,
+          (signal) => verifyExternalToolEvidence(tools, input.toolID, signal),
+          undefined,
+          tools.recognizer?.(input.toolID),
+        );
+      } else if (input.kind === "external" && input.signIn) {
+        const tools = target.harness.capabilities.externalTools;
+        const resolved = port.signInToolID?.(input);
+        const toolID = resolved !== undefined
+          ? await (ctx.execution?.wait?.(Promise.resolve(resolved)) ?? resolved)
           : undefined;
+        const launch = (toolID ? tools?.launch(toolID) : undefined) ??
+          port.signIn?.(input);
+        const externalInput = input;
+        terminal = await prepareSignInTerminal(
+          terminals,
+          ctx,
+          target,
+          launch,
+          current,
+          (signal) =>
+            verifyExternalToolEvidence(tools, toolID, signal, async (sig) => {
+              const rows = await port.list(
+                externalInput.directory
+                  ? { directory: externalInput.directory }
+                  : {},
+                sig,
+              );
+              const method = rows.find((row) =>
+                row.id === externalInput.integrationID
+              )?.methods.find((item) =>
+                item.kind === "external" && item.id === externalInput.methodID
+              );
+              const state = method?.kind === "external"
+                ? method.source?.state
+                : undefined;
+              return state === "signed-in" || state === "signed-out"
+                ? state
+                : "unavailable";
+            }),
+          async (signal) => {
+            const bindOperation: OperationContext = {
+              signal,
+              key: {
+                clientID: "providers.sign-in",
+                key: randomID(),
+                window: "providers.sign-in",
+              },
+              progress() {},
+              beforeEffect: () => Promise.resolve(),
+              checkpoint: () => Promise.resolve(),
+            };
+            await port.start(
+              { ...externalInput, signIn: undefined },
+              bindOperation,
+            );
+          },
+          toolID ? tools?.recognizer?.(toolID) : undefined,
+        );
+      }
       await ctx.execution?.beforeEffect();
       check();
       const pending = input.kind === "tool"
@@ -455,15 +738,23 @@ export function registerProviders(
         if (typeof release === "function") release();
       }
       handle.signal.addEventListener("abort", retire, { once: true });
+      const loopbackRelay = handle.info.kind === "oauth" &&
+        handle.info.mode === "auto" &&
+        !handle.info.paste &&
+        !!loopbackRedirectTarget(handle.info.url);
+      const info = loopbackRelay && handle.info.kind === "oauth"
+        ? { ...handle.info, paste: true as const }
+        : handle.info;
       attempts.set(id, {
         handle,
+        loopbackRelay,
         target,
         current,
         record,
         owner: ctx.execution?.principal,
         retire,
       });
-      return { id, info: handle.info };
+      return { id, info };
     },
   });
   rpc.register("providers.status", {
@@ -472,11 +763,30 @@ export function registerProviders(
     execution: read(),
     async handler(ctx, p) {
       const entry = owned(ctx, p.id);
-      const status = await entry.handle.status(ctx.execution?.signal);
+      let status;
+      try {
+        status = await entry.handle.status(ctx.execution?.signal);
+      } catch (cause) {
+        if (
+          cause instanceof OperationFailure &&
+          cause.code === "providers.attempt"
+        ) {
+          entry.retire();
+        }
+        throw cause;
+      }
       if (!entry.current()) unavailable();
       if (status === "complete") entry.record();
       if (status !== "pending") entry.retire();
       return status;
+    },
+  });
+  rpc.register("providers.guided", {
+    legacyCapability: "providers",
+    params: id,
+    execution: read(),
+    handler(ctx, p) {
+      return owned(ctx, p.id).handle.guided?.() ?? null;
     },
   });
   rpc.register("providers.complete", {
@@ -484,10 +794,13 @@ export function registerProviders(
     params: (p) => ({ ...id(p), code: text(p, "code")! }),
     execution: effect(),
     async handler(ctx, p) {
-      const { handle, target } = owned(ctx, p.id);
+      const { handle, target, loopbackRelay } = owned(ctx, p.id);
+      const guidedTerminal = handle.info.kind === "terminal" &&
+        handle.info.guided === true;
       if (
-        handle.info.kind !== "oauth" ||
-        (handle.info.mode !== "code" && !handle.info.paste)
+        !guidedTerminal &&
+        (handle.info.kind !== "oauth" ||
+          (handle.info.mode !== "code" && !handle.info.paste && !loopbackRelay))
       ) {
         throw new OperationFailure("rejected", "providers.code", undefined, {
           reason: "This sign-in method does not accept a code.",
@@ -498,7 +811,14 @@ export function registerProviders(
       }
       await ctx.execution?.beforeEffect();
       owned(ctx, p.id);
-      const complete = handle.complete(p.code, ctx.execution);
+      const complete = loopbackRelay && handle.info.kind === "oauth"
+        ? deliverLoopbackCallback(
+          handle.info.url,
+          p.code,
+          undefined,
+          ctx.execution?.signal,
+        )
+        : handle.complete(p.code, ctx.execution);
       await (ctx.execution?.wait ? ctx.execution.wait(complete) : complete);
       return null;
     },
@@ -513,8 +833,8 @@ export function registerProviders(
       if (entry.target.sessionAdmission) {
         ctx.execution?.pinInstance?.(entry.target.sessionAdmission.instanceID);
       }
-      entry.retire();
       await ctx.execution?.beforeEffect();
+      entry.retire();
       const cancel = entry.handle.cancel(ctx.execution);
       await (ctx.execution?.wait ? ctx.execution.wait(cancel) : cancel);
       return null;

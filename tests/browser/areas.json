@@ -96,6 +96,7 @@
       "picker-scale_test.ts",
       "v2-catalogs_test.ts"
     ],
+    "rag": ["request-contract_test.ts"],
     "visual": ["prefs_test.ts", "compiled-static_test.ts"],
     "transport": [
       "approval-startup_test.ts",
@@ -167,12 +168,23 @@
     "revert",
     "attention",
     "menus",
+    "rag",
     "visual",
     "transport",
     "harness",
     "terminal"
   ],
   "browserOwners": [
+    {
+      "area": "rag",
+      "owners": [
+        "core/features/rag.ts",
+        "packages/client/knowledge-search.ts",
+        "packages/ui/features/knowledge-search.tsx",
+        "packages/ui/features/knowledge-search.css"
+      ],
+      "specs": ["tests/browser/behavior/rag/knowledge-search.spec.ts"]
+    },
     {
       "area": "composer",
       "owners": ["packages/client/prompt-ledger-view.ts"],
@@ -198,10 +210,15 @@
         "packages/client/prompt-selection.ts",
         "packages/client/server-resources.ts",
         "packages/harness-antigravity-acp/catalogs.ts",
+        "packages/harness-antigravity-acp/directory-catalog.ts",
         "packages/harness-opencode-v1/catalog-executor.ts",
+        "packages/harness-opencode-v1/catalog-facts.ts",
+        "packages/harness-opencode-v1/catalog-file-tree.ts",
+        "packages/harness-opencode-v1/catalog-file-watch.ts",
         "packages/harness-opencode-v1/catalog-files.ts",
         "packages/harness-opencode-v1/catalog-reads.ts",
         "packages/harness-opencode-v1/catalogs.ts",
+        "packages/harness-opencode-v1/directory-catalogs.ts",
         "packages/harness-opencode-v2-server/catalog-facts.ts",
         "packages/harness-opencode-v2-server/catalog-file-watch.ts",
         "packages/harness-opencode-v2-server/catalog-files.ts",
@@ -225,7 +242,10 @@
       "owners": [
         "core/features/catalogs.ts",
         "packages/client/directory-catalogs.ts",
+        "packages/harness-opencode-v1/catalog-file-tree.ts",
+        "packages/harness-opencode-v1/catalog-file-watch.ts",
         "packages/harness-opencode-v1/catalog-files.ts",
+        "packages/harness-opencode-v1/directory-catalogs.ts",
         "packages/harness-opencode-v2-server/catalog-file-watch.ts",
         "packages/harness-opencode-v2-server/catalog-files.ts",
         "packages/harness-opencode-v2-server/catalog-readers.ts",

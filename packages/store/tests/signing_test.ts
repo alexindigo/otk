@@ -130,3 +130,61 @@ Deno.test("peer migration retains installation, enrollment and last seen across 
     await Deno.remove(dir, { recursive: true });
   }
 });
+
+Deno.test("SSH host migration upgrades version 3 and persists transactional alias changes", async function () {
+  const dir = await Deno.makeTempDir({ prefix: "signing-hosts-" });
+  const options = { busyms: 5000 };
+  let db = new OtkDb(dir, [{
+    ...signingMigrations,
+    migrations: signingMigrations.migrations.slice(0, 3),
+  }], options);
+  const host = {
+    alias: "aur-work",
+    hostname: "aur.example",
+    user: "aur",
+    port: 22,
+    fingerprint: "SHA256:key",
+  };
+  const other = { ...host, alias: "another-host" };
+  const edited = { ...host, hostname: "new.example", port: 2222 };
+  try {
+    const id = new SigningStore(db).installation();
+    db.close();
+    db = new OtkDb(dir, [signingMigrations], options);
+    const store = new SigningStore(db);
+    assertEquals(store.installation(), id);
+    assertEquals(store.sshHosts(), []);
+    assertEquals(store.sshHost(host.alias), undefined);
+    const publications: unknown[] = [];
+    store.listen(() => publications.push(store.sshHosts()));
+    db.write((tx) => {
+      store.upsertSshHost(host, tx);
+      store.upsertSshHost(other, tx);
+      assertEquals(publications, []);
+    });
+    assertEquals(store.sshHosts(), [other, host]);
+    assertEquals(publications, [[other, host]]);
+    assertThrows(() =>
+      db.write((tx) => {
+        store.removeSshHost(host.alias, tx);
+        throw new Error("abort");
+      })
+    );
+    assertEquals(publications, [[other, host]]);
+    store.upsertSshHost(edited);
+    assertEquals(store.sshHost(host.alias), edited);
+    db.close();
+    db = new OtkDb(dir, [signingMigrations], options);
+    const reopened = new SigningStore(db);
+    assertEquals(reopened.sshHosts(), [other, edited]);
+    reopened.removeSshHost(host.alias);
+    assertEquals(reopened.sshHosts(), [other]);
+    const removals: unknown[] = [];
+    reopened.listen(() => removals.push(reopened.sshHosts()));
+    reopened.removeSshHost(host.alias);
+    assertEquals(removals, []);
+  } finally {
+    db.close();
+    await Deno.remove(dir, { recursive: true });
+  }
+});

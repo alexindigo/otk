@@ -12,6 +12,7 @@ import { otkEndpoint } from "../support/bound-endpoint.ts";
 import { ownedProcess } from "../support/process.ts";
 import { tempDir } from "../support/resources.ts";
 import { v1NativeTests } from "../support/native-contract.ts";
+import { nativeAdapterEnv } from "../support/config.ts";
 const test = v1NativeTests(
   "V1 historical message/part SQL and explicit-URL offline binary startup",
   [
@@ -41,17 +42,13 @@ test("shipped binary digests off-source with empty caches, follows SSE, retains 
     }\n[digest]\nretryms=10\ncpu=1\nmemoryreserve=1\n`,
   );
   const run = async (deleted = false) => {
-    const env = Object.fromEntries(
-      Object.entries(Deno.env.toObject()).filter(([key]) =>
-        !key.startsWith("OTK_")
-      ),
-    );
-    Object.assign(env, {
+    const env = {
+      ...nativeAdapterEnv,
       OTK_CONFIG: config,
       DENO_DIR: join(root, `empty-${crypto.randomUUID()}`),
       DENO_NO_REMOTE: "1",
       TMPDIR: Deno.env.get("TMPDIR")!,
-    });
+    };
     const process = ownedProcess(binary, [], {
       cwd: root,
       env,

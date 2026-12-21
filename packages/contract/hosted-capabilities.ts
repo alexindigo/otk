@@ -138,6 +138,27 @@ export interface UsageCapability {
   get?(input: UsageReadInput, call: Call): Promise<UsageReadResult>;
 }
 
+/** Non-secret display metadata. @implementedBy adapter */
+export interface ProviderAccountIdentity {
+  email?: string;
+  plan?: string;
+  org?: string;
+}
+
+/** Draft 9 A6 row 10. @implementedBy adapter */
+export interface ProviderSourceFact {
+  description: string;
+  state: OpenValue<
+    "checking" | "signed-in" | "signed-out" | "sign-in-needed" | "unavailable"
+  >;
+  lastGood?: OpenValue<"signed-in" | "signed-out">;
+  toolID?: string;
+  reason?: string;
+  signIn?: boolean;
+  signOut?: boolean;
+  account?: ProviderAccountIdentity;
+}
+
 /** Draft 9 A6 row 10. An unknown kind requires a newer host. @implementedBy adapter */
 export interface ProviderMethodFact {
   kind: OpenValue<"key" | "oauth" | "external" | "command">;
@@ -145,16 +166,7 @@ export interface ProviderMethodFact {
   label: string;
   fields?: FormFieldFact[];
   command?: string[];
-  source?: {
-    description: string;
-    state: OpenValue<
-      "checking" | "signed-in" | "signed-out" | "sign-in-needed" | "unavailable"
-    >;
-    lastGood?: OpenValue<"signed-in" | "signed-out">;
-    toolID?: string;
-    reason?: string;
-    signIn?: boolean;
-  };
+  source?: ProviderSourceFact;
 }
 /** Draft 9 A6 row 10. @implementedBy adapter */
 export interface ProviderConnectionFact {
@@ -164,6 +176,7 @@ export interface ProviderConnectionFact {
   method?: string;
   recordedMethod?: string;
   needsAuth: boolean;
+  account?: ProviderAccountIdentity;
 }
 /** Draft 9 A6 row 10. @implementedBy adapter */
 export interface ProviderIntegrationFact {

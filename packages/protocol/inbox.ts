@@ -19,7 +19,7 @@ export const inboxRequestMetadata: Readonly<Record<string, RequestMetadata>> = {
   },
   "inbox.get": { kind: "read", pending: "Loading projects" },
   "projects.list": { kind: "read", pending: "Loading projects" },
-  "projects.add": { kind: "mutation", pending: "Creating project session" },
+  "projects.add": { kind: "mutation", pending: "Adding project" },
   "projects.inactive": { kind: "mutation", pending: "Saving project" },
   "projects.move": {
     kind: "mutation",
@@ -62,6 +62,14 @@ export const inboxRequestMetadata: Readonly<Record<string, RequestMetadata>> = {
     pending: "Removing signing peer",
   },
   "signing.peers.accept": { kind: "mutation", pending: "Saving peer access" },
+  "signing.sshHosts.upsert": {
+    kind: "mutation",
+    pending: "Saving SSH host alias",
+  },
+  "signing.sshHosts.remove": {
+    kind: "mutation",
+    pending: "Removing SSH host alias",
+  },
   "execution.set": { kind: "mutation", pending: "Saving execution setting" },
   "execution.paths.edit": {
     kind: "mutation",
@@ -86,6 +94,18 @@ export const inboxRequestMetadata: Readonly<Record<string, RequestMetadata>> = {
   "programs.container.applyTemplate": {
     kind: "mutation",
     pending: "Applying template changes",
+  },
+  "programs.container.upgrade": {
+    kind: "mutation",
+    pending: "Upgrading container",
+  },
+  "programs.container.drain": {
+    kind: "mutation",
+    pending: "Draining container",
+  },
+  "programs.container.cancelDrain": {
+    kind: "mutation",
+    pending: "Cancelling container drain",
   },
   "projects.visit": {
     kind: "mutation",
@@ -443,7 +463,7 @@ export interface InboxRpcMethods {
   "projects.list": { params: Record<string, never>; result: ProjectRecord[] };
   "projects.add": {
     params: { directory: string };
-    result: ProjectRecord & { sessionID: string };
+    result: ProjectRecord & { sessionID?: string };
   };
   "projects.inactive": {
     params: { directory: string; inactive: boolean };
@@ -521,6 +541,14 @@ export interface InboxRpcMethods {
     params: { accept: boolean };
     result: { revision: number };
   };
+  "signing.sshHosts.upsert": {
+    params: import("./signing.ts").SigningSshHost;
+    result: { revision: number };
+  };
+  "signing.sshHosts.remove": {
+    params: import("./signing.ts").SigningSshHostRemove;
+    result: { revision: number };
+  };
   "programs.container": {
     params: import("./programs.ts").ProgramContainer;
     result: { revision: number };
@@ -534,6 +562,18 @@ export interface InboxRpcMethods {
     result: true;
   };
   "programs.container.applyTemplate": {
+    params: { instance: string };
+    result: true;
+  };
+  "programs.container.upgrade": {
+    params: { instance: string };
+    result: { drainID: string; targetInstance?: string };
+  };
+  "programs.container.drain": {
+    params: { instance: string; target?: string };
+    result: { drainID: string; targetInstance: string };
+  };
+  "programs.container.cancelDrain": {
     params: { instance: string };
     result: true;
   };
@@ -587,6 +627,8 @@ export interface InboxRpcMethods {
   "tasks.createSession": {
     params: ({ taskID: string } | { directory: string; name?: string }) & {
       instance?: string;
+      slot?: string;
+      correlationKey?: string;
       waitFor?: Extract<
         import("./programs.ts").DesiredExecution,
         { mode: "container" }
@@ -657,6 +699,8 @@ export interface InboxRequestReceipts {
   "project-order-move": true;
   "program-created": string;
   "program-changed": true;
+  "container-drain-started": { drainID: string; targetInstance?: string };
+  "container-drain-resumed": { drainID: string; targetInstance: string };
   "template-paths-edited": { revision: string };
   "signing-changed": true;
   "project-templates": string[];

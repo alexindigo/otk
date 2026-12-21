@@ -42,6 +42,7 @@ import {
   failureValue,
   type InboxTab,
   type MergedEntry,
+  type PendingTaskMember,
   type ProjectSelection,
   type ProjectStripTab,
   projectTabStrip,
@@ -206,7 +207,14 @@ export default function ProjectTabs(props: {
     target: import("@otk/client").Selection,
   ): ReturnType<import("@otk/client").SessionActions["taskEdit"]>;
   createOffer: import("@otk/client").ShellNavigation["createOffer"];
+  openAdapterSettings?: import("@otk/client").ActionControl;
   onCreateSession: import("@otk/client").ShellNavigation["dispatchCreate"];
+  draftTabs?: readonly PendingTaskMember[];
+  selectedDraftID?: string;
+  onCreateDraftTask?(name: string): void;
+  onSelectDraft?(draft: PendingTaskMember): void;
+  onRenameDraft?(draftID: string, name: string): boolean;
+  onDiscardDraft?(draftID: string): Promise<boolean>;
   actions:
     & Pick<TaskActions, "create" | "rename" | "reorder" | "close" | "add">
     & Partial<
@@ -230,8 +238,16 @@ export default function ProjectTabs(props: {
   const active = () => taskNavigation().task;
   const entry = (id: string) => props.model.entry(id);
   const select = ownedAction("tabs.select", async (tab: InboxTab) => {
-    if (tab.kind === "discovered") await props.onSelectDiscovered?.();
-    else await props.onSelectTask(tab.task.id);
+    if (tab.kind === "discovered") {
+      await props.onSelectDiscovered?.();
+      return;
+    }
+    const draft = props.draftTabs?.find((item) => item.id === tab.id);
+    if (draft) {
+      props.onSelectDraft?.(draft);
+      return;
+    }
+    await props.onSelectTask(tab.task.id);
   }, {
     arguments: {
       type: "object",
@@ -268,17 +284,28 @@ export default function ProjectTabs(props: {
     onEmpty: () => props.onEmpty(),
     onOpen: (id) =>
       props.onFollow?.({ sidecarId: props.project.sidecarId, sessionID: id }),
+    onCreateDraftTask: props.onCreateDraftTask,
+    onRenameDraft: props.onRenameDraft,
+    onDiscardDraft: props.onDiscardDraft,
   });
   const run = controls.run;
+  const draftTabFor = (id: string) =>
+    props.draftTabs?.find((item) => item.id === id);
   const taskAvailable = (target: TaskContextTarget) =>
     target.sidecarId === props.project.sidecarId &&
-    tasks().some((task) =>
-      task.id === target.taskID && task.directory === target.directory
+    (!!draftTabFor(target.taskID) ||
+      tasks().some((task) =>
+        task.id === target.taskID && task.directory === target.directory
+      ));
+  const renameTask = (target: TaskContextTarget | undefined) => {
+    const draft = target && draftTabFor(target.taskID);
+    return controls.rename(
+      target && !draft
+        ? tasks().find((task) => task.id === target.taskID)!
+        : undefined,
+      draft ? { id: draft.id, name: draft.name ?? draft.label } : undefined,
     );
-  const renameTask = (target: TaskContextTarget | undefined) =>
-    controls.rename(
-      target ? tasks().find((task) => task.id === target.taskID)! : undefined,
-    );
+  };
   const rename = ownedAction("task.rename", renameTask, {
     arguments: {
       type: "object",
@@ -306,7 +333,7 @@ export default function ProjectTabs(props: {
     },
   });
   const closeTask = (target: TaskContextTarget) =>
-    controls.close(target.taskID);
+    controls.close(target.taskID, !!draftTabFor(target.taskID));
   ownedAction("task.close", closeTask, {
     arguments: {
       type: "object",
@@ -440,10 +467,35 @@ export default function ProjectTabs(props: {
   );
   const taskTabs = () => strip().tasks;
   const discovered = createMemo(() => props.model.discovered());
-  const tabs = () => strip().tabs;
+  const tabs = createMemo((): readonly ProjectStripTab[] => {
+    const base = strip().tabs;
+    const drafts = props.draftTabs ?? [];
+    if (!drafts.length) return base;
+    const draftItems: ProjectStripTab[] = drafts.map((draft, index) => ({
+      kind: "task" as const,
+      id: draft.id,
+      title: draft.name ?? draft.label,
+      sessions: [],
+      status: "none" as const,
+      lamp: { state: "none" as const },
+      task: {
+        id: draft.id,
+        directory: draft.target.directory,
+        name: draft.name ?? draft.label,
+        order: base.length + index,
+        sessions: [],
+      },
+    }));
+    const discIndex = base.findIndex((item) => item.kind === "discovered");
+    return discIndex < 0
+      ? [...base, ...draftItems]
+      : [...base.slice(0, discIndex), ...draftItems, ...base.slice(discIndex)];
+  });
   const discoveredSelected = () =>
+    !props.selectedDraftID &&
     props.model.state.selected?.kind === "discovered";
   function tabSelected(item: InboxTab) {
+    if (props.selectedDraftID) return item.id === props.selectedDraftID;
     return item.kind === "discovered"
       ? discoveredSelected()
       : active()?.id === item.id;
@@ -466,6 +518,7 @@ export default function ProjectTabs(props: {
     JSON.stringify([
       props.project.sidecarId,
       props.project.directory,
+      props.selectedDraftID,
       props.model.state.selected?.kind,
       active()?.id,
     ])
@@ -675,55 +728,37 @@ export default function ProjectTabs(props: {
         ref={(node) => pickerAnchor = node}
       >
         <div class="otk-crumb-primary">
+          <Show when={!discoveredSelected() && props.openAdapterSettings}>
+            {(control) => (
+              <Menu
+                label="New session"
+                title="New session"
+                triggerLabel="New session"
+                triggerClass="otk-icon-button otk-new-session"
+                trigger={<PlusIcon />}
+                dismissOnAction
+              >
+                <MenuItem
+                  kind="plain"
+                  label="Turn on an adapter in Settings"
+                  action={control()}
+                />
+              </Menu>
+            )}
+          </Show>
           <Show when={!discoveredSelected() && props.createOffer()}>
             {(offer) => (
-              <Show
-                when={offer().adapters}
-                fallback={
-                  <ActionButton
-                    class="otk-icon-button otk-new-session"
-                    label={offer().label}
-                    tooltip={hints.title("session.new", offer().label)}
-                    action={action(() => props.onCreateSession(offer().intent))}
-                    onFeedback={taskNavigation().pending
-                      ? (outcome) => report(outcome.feedback)
-                      : undefined}
-                  >
-                    <PlusIcon />
-                  </ActionButton>
-                }
+              <ActionButton
+                class="otk-icon-button otk-new-session"
+                label={offer().label}
+                tooltip={hints.title("session.new", offer().label)}
+                action={action(() => props.onCreateSession(offer().intent))}
+                onFeedback={taskNavigation().pending
+                  ? (outcome) => report(outcome.feedback)
+                  : undefined}
               >
-                <Menu
-                  label="New session"
-                  title="New session"
-                  triggerLabel={offer().label}
-                  triggerClass="otk-icon-button otk-new-session"
-                  trigger={<PlusIcon />}
-                  dismissOnAction
-                >
-                  <For
-                    each={offer().adapters}
-                    keyed={function adapterID(choice) {
-                      return choice.instance;
-                    }}
-                  >
-                    {function adapter(choice) {
-                      return (
-                        <MenuItem
-                          kind="plain"
-                          label={choice().label}
-                          action={action(function chooseAdapter() {
-                            return props.onCreateSession({
-                              ...offer().intent,
-                              instance: choice().instance,
-                            });
-                          })}
-                        />
-                      );
-                    }}
-                  </For>
-                </Menu>
-              </Show>
+                <PlusIcon />
+              </ActionButton>
             )}
           </Show>
           <Show

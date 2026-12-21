@@ -68,6 +68,9 @@ test.describe("real operation owner", () => {
     });
     await openSession(state, page, "tstv1-core");
     await newSessionInTask(page).click();
+    await expect(page).toHaveURL(/#project\/.+\/new\/.+/);
+    await promptBox(page).fill("Trigger create refusal toast");
+    await promptBox(page).press("Enter");
     await expect.poll(() => {
       const request = frames.sent.find(({ frame }) =>
         frame.t === "request" && frame.method === create

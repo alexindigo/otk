@@ -28,36 +28,110 @@ export type TaskLocation =
   );
 export type CreateSessionIntent =
   & ProjectSelection
-  & { instance?: string }
+  & { instance?: string; slot?: string }
   & (
     | { kind: "task"; taskID: string }
+    | { kind: "new-task"; draftID: string; name: string }
     | { kind: "project" }
   );
 
-export function sessionAdapterOffers(
+/** Connected instances belonging to a placed profile, in roster order. */
+export function placeDraftInstances(
   profile: string | undefined,
   instances: readonly import("@otk/protocol").HarnessInstance[],
-): { instance: string; label: string }[] {
+): import("@otk/protocol").HarnessInstance[] {
   if (!profile) return [];
-  const available = instances.filter(function connectedHere(target) {
+  return instances.filter(function connectedHere(target) {
     return target.status === "connected" &&
       (target.place ?? target.profileID ?? target.id) === profile;
   });
-  return available.length > 1
-    ? available.map(function offer(target) {
-      return {
-        instance: target.id,
-        label: `New session (${target.displayName ?? target.label})`,
-      };
-    })
-    : [];
 }
+
 export function pendingCreationKey(target: CreateSessionIntent): string {
   return JSON.stringify([
     target.sidecarId,
     target.directory,
-    target.kind === "task" ? ["task", target.taskID] : "project",
+    target.kind === "task"
+      ? ["task", target.taskID]
+      : target.kind === "new-task"
+      ? ["new-task", target.draftID]
+      : "project",
   ]);
+}
+
+export type DraftCreateParamsResult =
+  | {
+    ok: true;
+    params: import("@otk/protocol").RpcParams<"tasks.createSession">;
+    waitForContainer: boolean;
+  }
+  | { ok: false; reason: string };
+
+/** Build exact XOR `tasks.createSession` params for a draft Send with live
+ * place resolution and zero Host fallback (Contract A14). */
+export function buildDraftCreateParams(input: {
+  target: CreateSessionIntent;
+  slot?: string;
+  correlationKey?: string;
+  execution?: {
+    desired: import("@otk/protocol").DesiredExecution;
+    running?: boolean;
+  };
+  hostSlots?: readonly string[];
+  containerSlots?: readonly string[];
+}): DraftCreateParamsResult {
+  const { target, slot, correlationKey, execution, hostSlots, containerSlots } =
+    input;
+  const destination:
+    | { taskID: string }
+    | { directory: string; name?: string } = target.kind === "task"
+      ? { taskID: target.taskID }
+      : target.kind === "new-task"
+      ? { directory: target.directory, name: target.name }
+      : { directory: target.directory };
+
+  if (execution?.desired.mode === "container") {
+    const running = !!execution.running;
+    if (
+      running && slot !== undefined && containerSlots !== undefined &&
+      !containerSlots.includes(slot)
+    ) {
+      return {
+        ok: false,
+        reason: "The selected adapter is not available right now.",
+      };
+    }
+    return {
+      ok: true,
+      waitForContainer: !running,
+      params: {
+        ...destination,
+        ...(!running ? { waitFor: execution.desired } : {}),
+        ...(slot !== undefined ? { slot } : {}),
+        ...(correlationKey !== undefined ? { correlationKey } : {}),
+      },
+    };
+  }
+
+  // Host projects never accept an explicit `instance` and never fall back when
+  // the chosen adapter slot is absent on Host.
+  if (
+    slot !== undefined && hostSlots !== undefined && !hostSlots.includes(slot)
+  ) {
+    return {
+      ok: false,
+      reason: "The selected adapter is not available right now.",
+    };
+  }
+  return {
+    ok: true,
+    waitForContainer: false,
+    params: {
+      ...destination,
+      ...(slot !== undefined ? { slot } : {}),
+      ...(correlationKey !== undefined ? { correlationKey } : {}),
+    },
+  };
 }
 export function sessionCreationOffer(
   intent: CreateSessionIntent,
@@ -86,8 +160,15 @@ export interface PendingTaskMember {
   target: CreateSessionIntent;
   label: string;
   profile?: string;
-  phase: "pending" | "failed" | "ready";
+  phase: "draft" | "creating" | "waiting" | "pending" | "failed" | "ready";
   reason?: string;
+  /** Optional display name for a client-side draft tab (New task `+`). */
+  name?: string;
+  /** Selected adapter slot kind (never a raw instanceID). */
+  slot?: string;
+  correlationKey?: string;
+  requestRef?: string;
+  messageID?: string;
 }
 /** A local creation intent, never a session selection or URL. */
 export interface PendingCreationTarget {
@@ -171,6 +252,7 @@ export interface TaskNavigation {
   ): void;
   selectWaiting(id?: string): void;
   selectedWaiting(): PendingTaskMember | undefined;
+  draftTabs?(project: ProjectSelection): readonly PendingTaskMember[];
   creation(project?: ProjectSelection): CreateSessionIntent | undefined;
 }
 export function createTaskNavigation(
@@ -199,15 +281,27 @@ export function createTaskNavigation(
   const follow = () => route.state.location;
   const taskAt = (location?: TaskLocation) =>
     location?.kind === "task" ? tasks(location, location.taskID) : undefined;
-  const waitingAt = (location?: TaskLocation, task?: TaskRecord) =>
-    location && location.kind !== "discovered"
-      ? route.state.waiting[
-        pendingCreationKey({
-          ...location,
-          directory: task?.directory ?? location.directory,
-        })
-      ]
-      : undefined;
+  const waitingAt = (location?: TaskLocation, task?: TaskRecord) => {
+    if (!location || location.kind === "discovered") return undefined;
+    const selectedID = route.state.selectedWaiting;
+    if (selectedID) {
+      for (const entry of Object.values(route.state.waiting)) {
+        if (
+          entry && entry.id === selectedID &&
+          entry.target.sidecarId === location.sidecarId &&
+          entry.target.directory === (task?.directory ?? location.directory)
+        ) {
+          return entry;
+        }
+      }
+    }
+    return route.state.waiting[
+      pendingCreationKey({
+        ...location,
+        directory: task?.directory ?? location.directory,
+      })
+    ];
+  };
   const selectedWaiting = (pending?: PendingTaskMember) =>
     pending && pending.id === route.state.selectedWaiting ? pending : undefined;
   let published = emptyTaskNavigation;
@@ -412,6 +506,15 @@ export function createTaskNavigation(
     selectedWaiting() {
       const location = follow();
       return selectedWaiting(waitingAt(location, taskAt(location)));
+    },
+    draftTabs(project: ProjectSelection) {
+      return Object.values(route.state.waiting).filter(
+        (entry): entry is PendingTaskMember =>
+          !!entry &&
+          entry.target.kind === "new-task" &&
+          entry.target.sidecarId === project.sidecarId &&
+          entry.target.directory === project.directory,
+      );
     },
     accept(location?: TaskLocation) {
       route.update((draft) => {

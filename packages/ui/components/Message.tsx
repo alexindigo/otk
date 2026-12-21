@@ -55,19 +55,12 @@ import { replyCopyTarget, reportAction } from "../features/content-target.ts";
 import { bindReplyCopy } from "../features/reply-copy.ts";
 import { promptView as historyPromptView } from "@otk/client";
 import PromptBubble from "./PromptBubble.tsx";
-import { useCommandPorts } from "../keyboard/context.tsx";
-import { usePathSemantics } from "./PathProvider.tsx";
 import TurnPath, {
   TurnPathChipStop,
   TurnPathEmpty,
   TurnPathRow,
-  TurnPathSkillStop,
 } from "./TurnPath.tsx";
-import {
-  projectReplyTurnPath,
-  turnPathErrorStop,
-  type TurnPathSkill,
-} from "./turn-path.ts";
+import { projectReplyTurnPath, turnPathErrorStop } from "./turn-path.ts";
 export interface MessageControl {
   reveal(): void;
   revealFooter(): Promise<void>;
@@ -163,8 +156,6 @@ export default function Message(
   },
 ): import("solid-js").Element {
   const { parts } = useUiRegistries();
-  const { commands } = useCommandPorts();
-  const pathSemantics = usePathSemantics();
   const layout = createMessageLayout();
   const sourceID = (part: Part) => layout.source(part.id) ?? props.message.id;
   const partFailure = (part: Part) => {
@@ -397,17 +388,6 @@ export default function Message(
   );
   const hasFailedRuns = () =>
     !!(props.work?.runs.showStrip && props.work.runs.failed.length);
-  const openSkill = (skill: TurnPathSkill) => {
-    void commands.run("dialog.open", {
-      id: "skill-preview",
-      input: {
-        ...skill,
-        sessionDirectory: props.directory,
-        pathSemantics: pathSemantics(),
-        identity: identity(),
-      },
-    });
-  };
   const showEmptyProsePlaceholder = () => {
     const path = turnPath();
     if (!path || streaming() || progress()) return false;
@@ -567,22 +547,11 @@ export default function Message(
             <TurnPath>
               <For each={path().before} keyed={(stop) => stop.id}>
                 {(stop, index) => (
-                  <Show
-                    when={stop().kind === "skill"}
-                    fallback={
-                      <TurnPathChipStop
-                        stop={stop()}
-                        first={!props.connectAbove && index() === 0}
-                        onOpenChild={props.onOpenChild}
-                      />
-                    }
-                  >
-                    <TurnPathSkillStop
-                      stop={stop()}
-                      first={!props.connectAbove && index() === 0}
-                      onOpenSkill={openSkill}
-                    />
-                  </Show>
+                  <TurnPathChipStop
+                    stop={stop()}
+                    first={!props.connectAbove && index() === 0}
+                    onOpenChild={props.onOpenChild}
+                  />
                 )}
               </For>
               <TurnPathRow
@@ -599,24 +568,12 @@ export default function Message(
               </TurnPathRow>
               <For each={path().after} keyed={(stop) => stop.id}>
                 {(stop, index) => (
-                  <Show
-                    when={stop().kind === "skill"}
-                    fallback={
-                      <TurnPathChipStop
-                        stop={stop()}
-                        last={!props.connectBelow && !hasFailedRuns() &&
-                          !path().end && index() === path().after.length - 1}
-                        onOpenChild={props.onOpenChild}
-                      />
-                    }
-                  >
-                    <TurnPathSkillStop
-                      stop={stop()}
-                      last={!props.connectBelow && !hasFailedRuns() &&
-                        !path().end && index() === path().after.length - 1}
-                      onOpenSkill={openSkill}
-                    />
-                  </Show>
+                  <TurnPathChipStop
+                    stop={stop()}
+                    last={!props.connectBelow && !hasFailedRuns() &&
+                      !path().end && index() === path().after.length - 1}
+                    onOpenChild={props.onOpenChild}
+                  />
                 )}
               </For>
             </TurnPath>

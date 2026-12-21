@@ -2,12 +2,16 @@
 import { assertEquals } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
 import {
+  adapterSettingsMigrations,
+  AdapterSettingsStore,
   OtkDb,
   SessionOwners,
   sessionOwnersMigrations,
   Tasks,
   tasksMigrations,
 } from "@otk/store";
+import { firstStartAdapterSettings } from "../../core/adapter-settings.ts";
+import { hostAdapterKinds, usedAdapterKinds } from "../../main.ts";
 import {
   browserOperationErrorLines,
   seedSyntheticUpgradeOtkDb,
@@ -47,7 +51,7 @@ test("seedSyntheticUpgradeOtkDb writes v3 tasks + host owners that migrate to v4
   // Opening via OtkDb migrates tasks to v4 (task_versions) and preserves seeded rows.
   const store = new OtkDb(
     statePath,
-    [tasksMigrations, sessionOwnersMigrations],
+    [tasksMigrations, sessionOwnersMigrations, adapterSettingsMigrations],
     { busyms: 5000, backgroundCheckpoint: false },
   );
   try {
@@ -75,9 +79,24 @@ test("seedSyntheticUpgradeOtkDb writes v3 tasks + host owners that migrate to v4
     tasks.rename("synth-task-a", "synth-task-a-renamed");
     assertEquals(tasks.taskVersion(directory), 1);
 
-    const owners = new SessionOwners(store);
-    assertEquals(owners.get("sess-alpha-a"), "host");
-    assertEquals(owners.get("sess-alpha-b"), "host");
+    const owners = new SessionOwners(store).instances();
+    assertEquals(owners, new Set(["host"]));
+
+    const settings = new AdapterSettingsStore(store);
+    const saved = await firstStartAdapterSettings(
+      settings,
+      { override: false, enabled: [] },
+      [hostAdapterKinds.first.kind, hostAdapterKinds.second.kind],
+      () =>
+        usedAdapterKinds(
+          owners,
+          new Set(),
+          "auto",
+          () => Promise.resolve(hostAdapterKinds.second.kind),
+        ),
+    );
+    assertEquals(saved.get(hostAdapterKinds.second.kind), true);
+    assertEquals(saved.get(hostAdapterKinds.first.kind), false);
   } finally {
     store.close();
   }

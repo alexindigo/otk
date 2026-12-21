@@ -176,6 +176,65 @@ test.describe("project catalog", () => {
     frames.release();
   });
 
+  test("sessions.untasked-project-landing-and-scoped-progress", {
+    tag: ["@load", "@sessions", "@isolated"],
+  }, async ({ isolatedState: state, page }) => {
+    const id = "tstv1-discovered-finish";
+    const { directory } = await state.product("session.get", { sessionID: id });
+    const frames = await wire(page);
+    await openSession(state, page, id);
+    await page.keyboard.press("Control+k");
+    await page.locator('[data-command="session.close"]').click();
+    await expect(page).toHaveURL(/#project\//);
+
+    const hero = page.locator('.otk-pane-hero[data-signal="rest"]');
+    await expect(hero.getByRole("status")).toHaveText(
+      "No active tasks yet. Start a new session or open Discovered sessions.",
+    );
+    const openDiscovered = hero.getByRole("button", {
+      name: "Open Discovered",
+      exact: true,
+    });
+    await expect(openDiscovered).toBeVisible();
+
+    frames.hold((frame) => frame.t === "digest.progress");
+    const now = await page.evaluate(() => Date.now());
+    const global = {
+      generation: "project-landing-scope",
+      phase: "summaries",
+      eligible: 11,
+      completed: 5,
+      queued: 6,
+      chunks: 1,
+      messages: 5,
+      activeMs: 0,
+      started: now,
+      advanced: now,
+    };
+    const local = {
+      ...global,
+      directory,
+      eligible: 3,
+      completed: 1,
+      queued: 2,
+    };
+    const progress = page.locator(".otk-shell-progress");
+    frames.fault({ t: "digest.progress", values: [global, local] });
+    await expect(progress).toHaveText("Indexing sessions: 1 of 3");
+    frames.fault({
+      t: "digest.progress",
+      values: [global, { ...local, phase: "ready", completed: 3, queued: 0 }],
+    });
+    await expect(progress).toHaveText("");
+
+    await openDiscovered.click();
+    await expect(page).toHaveURL(/\/discovered$/);
+    await expect(
+      page.getByRole("navigation", { name: "Discovered sessions", exact: true })
+        .getByText("Unseen discovery", { exact: true }),
+    ).toBeVisible();
+  });
+
   test("sessions.project-catalog-discovery-activity-creation-and-collapse", {
     tag: ["@load", "@sessions", "@contracts", "@isolated"],
   }, async ({ isolatedState: state, page }, info) => {
@@ -371,6 +430,8 @@ test.describe("project catalog", () => {
       await expect(page.getByRole("menuitem", { name })).toBeDisabled();
     }
     await page.getByRole("menuitem", { name: "New session" }).click();
+    await expect(page).toHaveURL(/#project\/.+\/new\/.+/);
+    await prompt(page, "Track this discovered project");
     await expect(row(empty)).toHaveAttribute("data-source", "tracked");
     expect(
       (await state.observe<{ entries: { directory: string }[] }>()).entries
@@ -433,6 +494,7 @@ test("sessions.project-scan-retires-disconnected-work-current-connection-add", {
   await page.locator(".otk-template-paths button").click();
   await page.locator("dialog[open] button[type=submit]").click();
   await expect(page.locator("dialog[open]")).toHaveCount(0);
+  await expect(page).toHaveURL(/#project\/.+\/new\/.+/);
   await expect(page.locator(".otk-session-view")).toBeVisible();
   await expect(
     page.locator(
@@ -444,4 +506,8 @@ test("sessions.project-scan-retires-disconnected-work-current-connection-add", {
       p.directory === directory
     ),
   ).toBe(true);
+  expect(
+    (await state.observe<{ entries: { id: string; directory: string }[] }>())
+      .entries.filter((e) => e.directory === directory),
+  ).toHaveLength(0);
 });

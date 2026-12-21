@@ -45,8 +45,8 @@ export class OpencodeV2Test implements NativeFixture {
     hostname?: "127.0.0.1" | "0.0.0.0";
     prepare?(fixture: OpencodeV2Test): Promise<void>;
   } = {}): Promise<OpencodeV2Test> {
-    if (nativeVersion !== "2.2.6") {
-      throw new Error(`V2 fixture requires 2.2.6, selected ${nativeVersion}`);
+    if (!nativeVersion.startsWith("2.")) {
+      throw new Error(`V2 fixture requires 2.x, selected ${nativeVersion}`);
     }
     return await acquire("V2 native fixture", async () => {
       const test = new OpencodeV2Test();
@@ -54,7 +54,6 @@ export class OpencodeV2Test implements NativeFixture {
       test.root = await tempDir("oc-v2-");
       test.directory = join(test.root, "project");
       const env: Record<string, string> = {
-        ...Deno.env.toObject(),
         OPENCODE_CONFIG_PROJECT_DISABLE: "1",
         OPENCODE_DISABLE_CLAUDE_CODE_SKILLS: "1",
         OPENCODE_DISABLE_EXTERNAL_SKILLS: "1",
@@ -80,6 +79,7 @@ export class OpencodeV2Test implements NativeFixture {
       await Deno.mkdir(test.directory);
       const git = await new Deno.Command("git", {
         args: ["init", "-b", "master", test.directory],
+        clearEnv: true,
         env,
         stdout: "null",
         stderr: "piped",

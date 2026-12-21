@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { testPublication } from "../../../tests/support/transcript-publication.ts";
+import { hostedRegistration } from "../../../tests/support/hosted-registration.ts";
 import { assertEquals, assertRejects } from "@std/assert";
 import { cfg } from "../../../tests/support/config.ts";
 import { Client } from "../client.ts";
@@ -46,7 +47,6 @@ function fixture() {
   };
   const infoReads: string[] = [];
   const t = new Transcript({
-    publication,
     reader,
     raw: () => Promise.resolve(native),
     info: (raw) => {
@@ -54,56 +54,109 @@ function fixture() {
       return Promise.resolve(mapSession(raw));
     },
     decorate: (message) => message,
-    summaries: () => ({}),
   });
-  return { t, id, reads, infoReads };
+  function unexpectedRead(): Promise<never> {
+    return Promise.reject(new Error("Unexpected read outside archive"));
+  }
+  function lifecycle() {
+    return Promise.resolve({});
+  }
+  const host = hostedRegistration(
+    {
+      core: 1,
+      kind: "opencode-v1",
+      displayName: "OpenCode",
+      sessionCodes: { mint: "opcv1", accept: ["opcv1"] },
+      create() {
+        return {
+          start: lifecycle,
+          stop: lifecycle,
+          retire: lifecycle,
+          sessions: {
+            get: unexpectedRead,
+            list: unexpectedRead,
+            children: unexpectedRead,
+            identities: unexpectedRead,
+          },
+          messages: { list: unexpectedRead },
+          capabilities: {
+            "messages.snapshot": {
+              snapshot(input, { signal }) {
+                return t.readSnapshotFacts(
+                  input.id,
+                  input.before,
+                  input.scope,
+                  signal,
+                );
+              },
+              metadata(input, { signal }) {
+                return t.readSnapshotMetadata(input.id, signal);
+              },
+            },
+          },
+        };
+      },
+    },
+    settings.messages,
+    publication,
+  );
+  return {
+    t,
+    id,
+    reads,
+    infoReads,
+    snapshot: host.core.snapshotMessages!,
+    stop: host.core.stop,
+  };
 }
 
 Deno.test("V1 scoped archive reads only requested bodies and validates without bodies despite unrelated activity", async () => {
-  const { t, id, reads } = fixture();
+  const { t, id, reads, snapshot, stop } = fixture();
   try {
     const signal = new AbortController().signal;
-    const page = await t.snapshot(id, undefined, signal, { messageIDs: ["p"] });
+    const page = await snapshot(id, { scope: { messageIDs: ["p"] } }, signal);
     assertEquals(page.items.map((m) => m.id), ["p"]);
     assertEquals(page.revisions, { p: 0 });
     assertEquals(page.clock.seq > page.from.seq, true);
-    const validation = await t.snapshot(id, undefined, signal, {
-      messageIDs: ["p"],
-      validate: true,
-    });
+    const validation = await snapshot(
+      id,
+      { scope: { messageIDs: ["p"], validate: true } },
+      signal,
+    );
     assertEquals(validation.items, []);
     assertEquals(validation.revisions, { p: 0 });
     assertEquals(reads, ["p"]);
   } finally {
     t.release();
+    await stop();
   }
 });
 
 Deno.test("V1 archive cannot use a cached baseline retired before the scoped read resumes", async () => {
-  const { t, id, reads } = fixture();
+  const { t, id, reads, snapshot, stop } = fixture();
   try {
     await t.session(id);
-    const scoped = t.snapshot(id, undefined, undefined, { messageIDs: ["p"] });
+    const scoped = snapshot(id, { scope: { messageIDs: ["p"] } });
     t.invalidate(id);
     await assertRejects(() => scoped);
     assertEquals(reads, []);
     assertEquals(
-      (await t.snapshot(id, undefined, undefined, {
-        messageIDs: ["p"],
+      (await snapshot(id, {
+        scope: { messageIDs: ["p"] },
       })).items.map((m) => m.id),
       ["p"],
     );
   } finally {
     t.release();
+    await stop();
   }
 });
 
 Deno.test("a cold V1 witness-only snapshot reads the staged boundary without acquiring presentation", async () => {
-  const { t, id, reads, infoReads } = fixture();
+  const { t, id, reads, infoReads, snapshot, stop } = fixture();
   try {
-    const validation = await t.snapshot(id, undefined, undefined, {
-      messageIDs: ["p"],
-      validate: true,
+    const validation = await snapshot(id, {
+      scope: { messageIDs: ["p"], validate: true },
     });
     assertEquals(infoReads, []);
     assertEquals(reads, []);
@@ -112,5 +165,6 @@ Deno.test("a cold V1 witness-only snapshot reads the staged boundary without acq
     assertEquals(validation.revisions, { p: 0 });
   } finally {
     t.release();
+    await stop();
   }
 });

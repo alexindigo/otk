@@ -30,7 +30,7 @@ test("attention.native-failure-toast-identifies-the-background-session", {
   await expect(page.locator(`[data-session="${other.id}"]`)).toBeVisible();
   await openSession(state, page, other.id);
   await focusNotifications(page);
-  if (info.project.name === "oc-2.2.6") {
+  if (info.project.name.startsWith("oc-2.")) {
     await state.native(`/session/${failed.id}/prompt_async`, "POST", {
       parts: [{ type: "text", text: "Fail before producing a message" }],
       agent: "missing-failure-fixture-agent",
@@ -91,7 +91,7 @@ test("attention.native-failure-toast-identifies-the-background-session", {
     }] .otk-status-light`,
   );
   const tab = taskTab(page, "discovered");
-  if (info.project.name === "oc-2.2.6") {
+  if (info.project.name.startsWith("oc-2.")) {
     await expect(project).toHaveAttribute("data-state", "blocked");
     await expect(session).toHaveAttribute("data-state", "blocked");
     await expect(tab.locator(".otk-status-light")).toHaveAttribute(
@@ -119,7 +119,7 @@ test("attention.native-failure-toast-identifies-the-background-session", {
     });
   }
   // A real visit acknowledges the terminal the browser actually received.
-  if (info.project.name === "oc-2.2.6") {
+  if (info.project.name.startsWith("oc-2.")) {
     await target.click();
     await expect(page).toHaveURL(new RegExp(`${failed.id}$`));
     await openSession(state, page, other.id);

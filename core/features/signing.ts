@@ -7,8 +7,11 @@ import type {
   SigningScope,
   SigningSelection,
   SigningSet,
+  SigningSshHost,
+  SigningSshHostRemove,
   SigningVolunteer,
 } from "@otk/protocol";
+import type { RestrictedAgentPurpose } from "@otk/signing";
 import type { StoreWrite } from "@otk/store";
 import {
   localResultExecution,
@@ -120,6 +123,46 @@ function peerAddressParams(p: Record<string, unknown>): string {
   }
 }
 
+function sshHostText(
+  p: Record<string, unknown>,
+  field: "alias" | "hostname" | "user",
+  limit: number,
+  pattern: RegExp,
+): string {
+  const value = text(p, field)!.replace(/^ +| +$/g, "");
+  if (value.length > limit || !pattern.test(value)) {
+    throw new HarnessError("params", `Invalid SSH host ${field}`);
+  }
+  return value;
+}
+
+const sshHostName = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+function sshHostRemoveParams(p: Record<string, unknown>): SigningSshHostRemove {
+  return { alias: sshHostText(p, "alias", 128, sshHostName) };
+}
+
+function validateSshHostInput(p: Record<string, unknown>): SigningSshHost {
+  const { alias } = sshHostRemoveParams(p);
+  const hostname = sshHostText(p, "hostname", 253, sshHostName);
+  const user = sshHostText(p, "user", 64, /^(?!-)[A-Za-z0-9._-]+$/);
+  const port = p.port === undefined ? 22 : p.port;
+  if (
+    typeof port !== "number" || !Number.isInteger(port) || port < 1 ||
+    port > 65535
+  ) {
+    throw new HarnessError(
+      "params",
+      "SSH host port must be an integer from 1 to 65535",
+    );
+  }
+  const fingerprint = text(p, "fingerprint")!;
+  if (!/^SHA256:[A-Za-z0-9+/]{43}$/.test(fingerprint)) {
+    throw new HarnessError("params", "Invalid SSH host key fingerprint");
+  }
+  return { alias, hostname, user, port, fingerprint };
+}
+
 /** Server-owned signing publication. No browser request can ask for a signature. */
 export class SigningFeature implements FrameSource {
   #frame?: SigningFrame;
@@ -164,6 +207,7 @@ export class SigningFeature implements FrameSource {
       installation: { id: this.holder.id, label },
       acceptPeers: this.policy.store.acceptsPeers(),
       peers: this.peers?.peers() ?? [],
+      sshHosts: this.policy.store.sshHosts(),
       keys,
       sources,
       pool: [
@@ -187,6 +231,10 @@ export class SigningFeature implements FrameSource {
 
   snapshot(): SigningFrame {
     return this.#frame ?? this.#publish(false);
+  }
+
+  sshHost(alias: string): SigningSshHost | undefined {
+    return this.policy.store.sshHost(alias);
   }
 
   listen(listener: (frame: ServerFrame) => void): () => void {
@@ -244,9 +292,15 @@ export class SigningFeature implements FrameSource {
     ref: SigningKeyRef,
     data: Uint8Array,
     flags: number,
+    purpose: RestrictedAgentPurpose = "sshsig",
   ): Promise<Uint8Array> {
     if (ref.holderID === this.holder.id) {
-      return await this.holder.sign(ref, data, flags);
+      return await this.holder.sign(ref, data, flags, purpose);
+    }
+    if (purpose === "ssh-userauth") {
+      throw new Error(
+        "SSH transport auth requires a key held on this OTK instance",
+      );
     }
     if (!this.peers) throw new Error(offlineHolder);
     return await this.peers.sign(ref, data, flags);
@@ -273,9 +327,39 @@ export class SigningFeature implements FrameSource {
     });
   }
 
+  #registerSshHosts(rpc: RpcRegistry, saved: () => { revision: number }): void {
+    const store = this.policy.store;
+    rpc.register("signing.sshHosts.upsert", {
+      execution: localResultExecution(signingResource, changed, saved),
+      params: validateSshHostInput,
+      handler: (ctx, host) =>
+        this.#save(ctx, (tx) => {
+          if (
+            !this.holder.volunteered({
+              holderID: this.holder.id,
+              fingerprint: host.fingerprint,
+            })
+          ) {
+            throw new HarnessError(
+              "params",
+              "SSH host key must be volunteered by this OTK",
+            );
+          }
+          store.upsertSshHost(host, tx);
+        }),
+    });
+    rpc.register("signing.sshHosts.remove", {
+      execution: localResultExecution(signingResource, changed, saved),
+      params: sshHostRemoveParams,
+      handler: (ctx, { alias }) =>
+        this.#save(ctx, (tx) => store.removeSshHost(alias, tx)),
+    });
+  }
+
   register(rpc: RpcRegistry): void {
     const saved = () => ({ revision: this.#publish().revision });
     if (this.peers) this.#registerPeers(rpc, saved);
+    this.#registerSshHosts(rpc, saved);
     rpc.register("signing.state", {
       execution: readExecution(signingResource),
       params: () => null,

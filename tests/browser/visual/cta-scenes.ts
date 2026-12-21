@@ -8,11 +8,12 @@ import {
   rightClick,
 } from "../pages/menus.ts";
 import { newSessionInTask, taskCrumb } from "../pages/crumbs.ts";
+import { promptBox } from "../support/prompt.ts";
 import { wire } from "../fixtures/wire.ts";
 import { seed } from "../pages/attention.ts";
 
 const poses = {
-  "cta-add-project": "Create session",
+  "cta-add-project": "Add project",
   "cta-save-task": "Save task",
   "cta-add-server": "Add server",
   "cta-save-project": "Save changes",
@@ -40,6 +41,8 @@ export function canonicalCta(scene: string): scene is CtaScene {
 export function ctaControl(page: Page, scene: CtaScene) {
   const scope = scene === "cta-retry-execution"
     ? page.getByRole("region", { name: "New session", exact: true })
+    : scene === "cta-add-project"
+    ? page.getByRole("dialog", { name: "Add project", exact: true })
     : page;
   return scope.getByRole("button", { name: poses[scene], exact: true });
 }
@@ -97,7 +100,10 @@ async function prepareFailedExecution(page: Page, state: TestState) {
       mode: "host",
     });
     await newSessionInTask(page).click();
+    await promptBox(page).fill("Start container for retry scene");
+    await promptBox(page).press("Enter");
     await expect(ctaControl(page, "cta-retry-execution")).toBeEnabled();
+    await promptBox(page).blur();
   };
 }
 

@@ -58,7 +58,7 @@ export default function Palette(
     }
   };
   return (
-    <>
+    <div class="otk-palette">
       <SearchField
         textInput
         name="command-search"
@@ -116,6 +116,6 @@ export default function Palette(
       <Show when={!rows().length && !status()}>
         <PaneState message="No matching commands." />
       </Show>
-    </>
+    </div>
   );
 }

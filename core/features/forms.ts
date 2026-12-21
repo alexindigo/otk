@@ -21,6 +21,34 @@ import { completionReceipt } from "./session-receipts.ts";
 import { capability as requirePort } from "./session-capability.ts";
 import type { RequestHandles } from "./request-handles.ts";
 import { hostsReportedReads, reportedReads } from "../reports/reads.ts";
+import type { SessionAdmission } from "../index/ownership.ts";
+
+function reportedFormRows(
+  operations: ReturnType<
+    NonNullable<ReturnType<typeof reportedReads>>["requestViews"]
+  >,
+  directory: string | undefined,
+  handles?: RequestHandles,
+  owner?: SessionAdmission,
+): FormRequest[] {
+  return operations.flatMap(function form(operation) {
+    if (
+      operation.op !== "form.upsert" ||
+      directory && operation.request.directory !== directory
+    ) return [];
+    if (
+      owner &&
+      (!owner.active() ||
+        (operation.request.owner.kind !== "location" &&
+          !owner.owns(operation.request.owner.sessionID)))
+    ) return [];
+    return [
+      handles && owner
+        ? handles.form(owner, operation.request)
+        : operation.request,
+    ];
+  });
+}
 
 type Partition = {
   runtime?: InstanceRuntime;
@@ -38,6 +66,7 @@ export class FormsFeature implements FrameSource {
   #owners = new Map<string, Partition>();
   #listeners = new Set<(frame: ServerFrame) => void>();
   #controller = new AbortController();
+  #revision = 0;
   constructor(
     capability: FormsCapability | undefined,
     readonly diagnostic: (error: unknown) => void,
@@ -66,6 +95,9 @@ export class FormsFeature implements FrameSource {
     partition.stop = capability.watch(() => {
       void this.#refresh(partition).catch(this.diagnostic);
     });
+    if (partition.ready) {
+      void this.#refresh(partition).catch(this.diagnostic);
+    }
   }
   instanceConnection(instance: string, state: HarnessState): void {
     const partition = this.#owners.get(instance);
@@ -79,6 +111,7 @@ export class FormsFeature implements FrameSource {
         ...row,
         fresh: false,
       }));
+      this.#revision++;
       this.#publish();
     }
   }
@@ -98,6 +131,7 @@ export class FormsFeature implements FrameSource {
       partition.requests = owner && this.handles
         ? requests.map((request) => this.handles!.form(owner, request))
         : requests;
+      this.#revision++;
       this.#publish();
     } catch (error) {
       if (this.#controller.signal.aborted || version !== partition.version) {
@@ -110,6 +144,7 @@ export class FormsFeature implements FrameSource {
   #snapshot(): Extract<ServerFrame, { t: "forms.pending" }> {
     return {
       t: "forms.pending",
+      revision: this.#revision,
       requests: [...this.#owners.values()].flatMap((owner) => owner.requests),
     };
   }
@@ -118,6 +153,21 @@ export class FormsFeature implements FrameSource {
     for (const listener of this.#listeners) {
       listener(frame);
     }
+  }
+  /** Whether any fresh pending form belongs to this session. */
+  hasPendingForSession(sessionID: string): boolean {
+    for (const { requests } of this.#owners.values()) {
+      for (const request of requests) {
+        if (
+          request.owner.kind === "session" &&
+          request.owner.sessionID === sessionID &&
+          request.fresh !== false
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
   locations(): Record<string, number> {
     const result: Record<string, number> = {};
@@ -195,22 +245,20 @@ export function register(
       const target = session && handles?.qualified
         ? ctx.sessionTarget(session)
         : undefined;
-      const retained = session &&
-        reportedReads(target?.harness.core ?? harness.core)?.requestViews(
+      const retained = session
+        ? reportedReads(target?.harness.core ?? harness.core)?.requestViews(
           session,
-        );
+        )
+        : !handles?.qualified
+        ? reportedReads(harness.core)?.requestViews()
+        : undefined;
       if (retained) {
-        return retained.flatMap(function form(operation) {
-          if (
-            operation.op !== "form.upsert" ||
-            input.directory && operation.request.directory !== input.directory
-          ) return [];
-          return [
-            handles && target?.sessionAdmission
-              ? handles.form(target.sessionAdmission, operation.request)
-              : operation.request,
-          ];
-        });
+        return reportedFormRows(
+          retained,
+          input.directory,
+          handles,
+          target?.sessionAdmission,
+        );
       }
       if (!handles?.qualified) {
         return await requirePort({ harness }, "forms").list(
@@ -222,10 +270,20 @@ export function register(
       const lists = await Promise.all(targets.map(async (target) => {
         const owner = target.sessionAdmission!;
         const port = target.harness.capabilities.forms;
-        if (
-          !port && !input.sessionID || !owner.active() ||
-          target.available === false
-        ) return [];
+        if (!owner.active() || target.available === false) return [];
+        if (!port) {
+          const targetRetained = reportedReads(target.harness.core)
+            ?.requestViews(session);
+          if (targetRetained) {
+            return reportedFormRows(
+              targetRetained,
+              input.directory,
+              handles,
+              owner,
+            );
+          }
+          if (!input.sessionID) return [];
+        }
         const rows = await withHarnessFailure(
           owner.instanceID,
           () =>

@@ -1,8 +1,10 @@
 # @otk/harness-opencode-v2-server
 
 Local, read-only discovery of the stock opencode V2 background service. The
-Promise client is pinned to 2.2.6. This package never starts/stops the service,
-signals its process, or writes its database. Native session IDs use `opcv2-`.
+Promise client is pinned to 2.5.1. The adapter supports the OpenCode 2.x API
+line and uses the running server's observed capabilities. This package never
+starts/stops the service, signals its process, or writes its database. Native
+session IDs use `opcv2-`.
 
 `discoverV2(file)` preserves missing, unreadable/malformed, stale identity,
 unreachable, incompatible JSON and authentication failures before calling
@@ -458,7 +460,8 @@ path. Helper refresh and source outage retain the coherent count/current/time
 result independently of refresh state. Helper summaries use SQL count/current
 aggregates, at most one scalar row per admitted message, never the on-intent
 tool-detail reader or body API pages. Viewer-acquired parent/helper links
-separately borrow the transient `opcv2.helper.progress` read channel. Its
+separately read transient progress directly through
+`TranscriptReads.helperProgress` on the adapter's transcript reader. Its
 cancellable, bounded pages may use the API when SQL is unavailable; only scalar
 progress survives each page. Tool events refresh existing demand, never acquire
 an unviewed helper. The last parent viewer releases that read and fences late

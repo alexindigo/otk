@@ -67,6 +67,13 @@ test.describe("task tabs", () => {
         await page.locator("input[name=taskName]").fill(name);
         await page.locator("dialog button[type=submit]").click();
         await expect(page.locator("dialog[open]")).toHaveCount(0);
+        await expect(page.getByRole("tab", { name })).toHaveAttribute(
+          "aria-selected",
+          "true",
+        );
+        await promptBox(page).fill(`Start ${name}`);
+        await promptBox(page).press("Enter");
+        await expect(page).toHaveURL(/#\/local\/(?!.*\/new\/)/);
       }
       const tasks = await state.product("tasks.list", {
           directory: state.directory,
@@ -230,6 +237,9 @@ test.describe("task tabs", () => {
       )
         .toHaveCount(0);
       await newSessionInTask(page).click();
+      await expect(page).toHaveURL(/#project\/.+\/new\/.+/);
+      await promptBox(page).fill("Materialize fourth member");
+      await promptBox(page).press("Enter");
       await expect(path).toHaveCount(1);
       await expect(path).toHaveAttribute("aria-current", "page");
       await expect(retained).toHaveCount(2);

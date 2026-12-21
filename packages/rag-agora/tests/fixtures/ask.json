@@ -1,0 +1,22 @@
+{
+  "answer": "Look in the synthetic manual. [1]",
+  "found": true,
+  "warnings": [],
+  "model": "sample-model",
+  "citations": [
+    {
+      "id": 1,
+      "source": "added",
+      "title": "Synthetic manual",
+      "location": "Manual, page 8",
+      "snippet": "A passage",
+      "reader_link": "/api/read/addition?id=manual&page=3",
+      "passage": {
+        "id": "manual-passage",
+        "source": "added",
+        "addition_id": "manual",
+        "reader_page": 3
+      }
+    }
+  ]
+}

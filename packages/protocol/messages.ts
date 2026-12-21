@@ -62,6 +62,7 @@ export interface HarnessInstance {
   displayName?: string;
   profileID?: string;
   place?: string;
+  adapterKind?: string;
   status: HarnessState;
   problem?: HarnessProblem;
   container?: import("./programs.ts").ContainerTemplateStatus & {
@@ -122,9 +123,11 @@ type ServerMessage =
   | import("./programs.ts").ExecutionConflict
   | import("./signing.ts").SigningFrame
   | import("./signing.ts").SigningConflict
+  | import("./targets.ts").TargetsFrame
   | import("./session-list.ts").LoadChunk
   | { t: "sessions.changed"; directory: string }
   | { t: "providers.changed"; instance?: string }
+  | ({ t: "adapters" } & import("./adapters.ts").AdapterSettingsSnapshot)
   | {
     t: "welcome";
     protocol: number;
@@ -221,7 +224,11 @@ type ServerMessage =
     remove: string[];
   }
   | { t: "approvals"; approvals: ApprovalSnapshot }
-  | { t: "forms.pending"; requests: import("./forms.ts").FormRequest[] }
+  | {
+    t: "forms.pending";
+    revision?: number;
+    requests: import("./forms.ts").FormRequest[];
+  }
   | { t: "approval.activity"; sessions: string[] }
   | { t: "index.snapshot"; rev: number; entries: IndexEntry[]; epoch?: number }
   | {

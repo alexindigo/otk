@@ -1082,3 +1082,26 @@ Deno.test("list lifetime: superseding a read during pruning preserves the next r
     f.socket.stop();
   }
 });
+
+Deno.test("sign-in terminal attachment publishes disconnected meta on error and terminated detach", () => {
+  const f = fixture();
+  const signIn = { id: "1", instance: "host", token: "tok" };
+  const errSink = sink();
+  const termSink = sink();
+  try {
+    f.socket.attach(signIn, "1", errSink);
+    f.socket.attach({ ...signIn, id: "2", token: "tok2" }, "2", termSink);
+    const socket = f.sockets[0];
+    socket.open();
+    socket.snapshot(1);
+    socket.snapshot(2);
+    errSink.metas.length = 0;
+    termSink.metas.length = 0;
+    socket.message({ t: "error", ch: 1, code: "not-found" });
+    assertEquals(errSink.metas, [{ connected: false }]);
+    socket.message({ t: "detached", ch: 2, reason: "terminated" });
+    assertEquals(termSink.metas, [{ connected: false }]);
+  } finally {
+    f.socket.stop();
+  }
+});

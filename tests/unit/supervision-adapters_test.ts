@@ -1,13 +1,20 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { testPublication } from "../support/transcript-publication.ts";
-import { hostedFixture } from "../support/hosted-registration.ts";
+import {
+  hostedFixture,
+  hostedRegistration,
+} from "../support/hosted-registration.ts";
 import { assertEquals } from "@std/assert";
-import { type DigestPort, SessionIndex } from "@otk/harness";
+import { SessionIndex } from "@otk/harness";
 import { registration } from "@otk/harness-opencode-v2-server";
 import type { SessionID } from "@otk/contract";
-import { OpencodeV1Adapter } from "@otk/harness-opencode-v1";
+import {
+  indexBackground as v1BackgroundIndex,
+  registration as v1Registration,
+} from "@otk/harness-opencode-v1";
 import { DatabaseSync } from "node:sqlite";
-import type { SessionMetadata } from "@otk/protocol";
+import { DigestBridge } from "../../core/digest/bridge.ts";
+import { v1ReadCodecs } from "../../core/digest/v1-read-codecs.ts";
 import { SessionSupervision } from "../../core/index/supervision.ts";
 import { cfg } from "../support/config.ts";
 import { bounded, tempDir, test } from "../support/resources.ts";
@@ -285,9 +292,9 @@ test("V1 native status owns work; disconnect and candidate absence cannot refres
     },
   );
   settings.harness.url = `http://127.0.0.1:${server.addr.port}`;
-  const adapter = new OpencodeV1Adapter(
-    settings,
-    testPublication(settings.messages),
+  const adapter = hostedRegistration(
+    v1Registration(settings),
+    settings.messages,
   );
   const owner = new SessionSupervision();
   const lamp = () => owner.session(index.getMetadata(id)!, 50).state;
@@ -368,39 +375,51 @@ test("V1 native status owns work; disconnect and candidate absence cannot refres
 test("V1 terminal history publishes eligible ancestors before the child across scan pages", async () => {
   const root = await tempDir("terminal-order-v1-");
   const settings = cfg(), index = new SessionIndex();
-  settings.harness.db = root + "/unused.db";
-  settings.harness.url = "http://127.0.0.1:1";
-  const parent: SessionMetadata = {
-    id: "opcv1-ses_z",
-    directory: "/fixture",
-    projectID: "p",
-    title: "Parent",
-    timeCreated: 1,
-    timeUpdated: 2,
-    archived: false,
-    status: "idle",
-    activity: { terminal: 2, terminalOrigin: "historical" },
-    attention: {
-      permissions: 0,
-      questions: 0,
-      childPermissions: 0,
-      childQuestions: 0,
-    },
-  };
-  const child = { ...parent, id: "opcv1-ses_a", parentID: parent.id };
-  const cursor: string[] = [], published: string[] = [];
+  const dbPath = root + "/native.db";
+  const db = new DatabaseSync(dbPath);
+  db.exec(`
+    CREATE TABLE project (id TEXT, worktree TEXT, name TEXT, time_updated INTEGER);
+    CREATE TABLE session (id TEXT, project_id TEXT, parent_id TEXT, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER, time_archived INTEGER);
+    CREATE TABLE message (id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+    CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, data TEXT);
+    INSERT INTO project VALUES ('p','/fixture',NULL,2);
+    INSERT INTO session VALUES
+      ('ses_z','p',NULL,'/fixture','Parent',1,2,NULL),
+      ('ses_a','p','ses_z','/fixture','Child',1,2,NULL);
+    INSERT INTO message VALUES
+      ('m_z','ses_z',2,'{"role":"assistant","time":{"created":1,"completed":2}}'),
+      ('m_a','ses_a',2,'{"role":"assistant","time":{"created":1,"completed":2}}');
+  `);
+  const parentID = "opcv1-ses_z", childID = "opcv1-ses_a";
+  const published: string[] = [];
   const complete = Promise.withResolvers<void>();
-  const fetcher: typeof fetch = (input, init) => {
-    const request = new Request(input, init);
-    const path = new URL(request.url).pathname;
-    if (path === "/global/health") {
-      return Promise.resolve(
-        Response.json({ healthy: true, version: "1.19.3" }),
-      );
-    }
-    if (path === "/global/event") {
-      return Promise.resolve(
-        new Response(
+  const server = Deno.serve(
+    { hostname: "127.0.0.1", port: 0, onListen() {} },
+    (request) => {
+      const url = new URL(request.url);
+      const path = url.pathname;
+      if (path === "/global/health") {
+        return Response.json({ healthy: true, version: "1.19.3" });
+      }
+      if (path === "/experimental/session") {
+        return Response.json(
+          url.searchParams.get("limit") === "1"
+            ? [{
+              id: "ses_z",
+              projectID: "p",
+              directory: "/fixture",
+              title: "Parent",
+              time: { created: 1, updated: 2 },
+            }]
+            : [],
+        );
+      }
+      if (path === "/session/status") return Response.json({});
+      if (path === "/permission" || path === "/question") {
+        return Response.json([]);
+      }
+      if (path === "/global/event") {
+        return new Response(
           new ReadableStream({
             start(controller) {
               controller.enqueue(new TextEncoder().encode(
@@ -414,48 +433,53 @@ test("V1 terminal history publishes eligible ancestors before the child across s
             },
           }),
           { headers: { "content-type": "text/event-stream" } },
-        ),
-      );
-    }
-    return Promise.resolve(new Response(null, { status: 404 }));
-  };
-  const digest = {
-    start: () => Promise.resolve(),
-    stop: () => Promise.resolve(),
-    projects: () => Promise.resolve({ projects: [], hints: [] }),
-    release() {},
-    read(kind: string, input: { after?: string; ids?: string[] }) {
-      if (kind === "supervision.terminals") {
-        cursor.push(input.after!);
-        return Promise.resolve(
-          !input.after ? [child] : input.after === child.id ? [parent] : [],
         );
       }
-      if (kind === "supervision.terminalsByID") {
-        assertEquals(input.ids, [parent.id]);
-        return Promise.resolve([parent]);
-      }
-      if (kind === "supervision.deliveries") {
-        return Promise.resolve({ updates: [] });
-      }
-      if (kind === "supervision.delivered") return Promise.resolve([]);
-      throw new Error(`Unexpected digest read: ${kind}`);
+      return new Response(null, { status: 404 });
     },
-  } as unknown as DigestPort;
-  const adapter = new OpencodeV1Adapter(
-    settings,
+  );
+  settings.harness.db = dbPath;
+  settings.harness.url = `http://127.0.0.1:${server.addr.port}`;
+  const digest = new DigestBridge({
+    statePath: root + "/state",
+    provider: "opencode-v1",
+    managedReader: true,
+    reads: v1ReadCodecs,
+    background: v1BackgroundIndex({
+      harness: settings.harness,
+      index: settings.index,
+      attachments: settings.attachments,
+    }),
+    native: {
+      harness: settings.harness,
+      index: settings.index,
+      attachments: settings.attachments,
+    },
+    policy: { ...settings.digest, publishrows: 1 },
+    publish() {},
+    metadata(entries) {
+      for (const row of entries) {
+        if (!published.includes(row.id)) published.push(row.id);
+        index.upsertMetadata(row);
+      }
+    },
+  });
+  const adapter = hostedRegistration(
+    v1Registration(settings),
+    settings.messages,
     testPublication(settings.messages),
-    fetcher,
+    undefined,
     digest,
   );
   try {
+    await digest.start();
     await adapter.core.start({
       index,
       connection() {},
       indexReset: (rows) => index.resetMetadata(rows),
       indexUpsert(row) {
         index.upsertMetadata(row);
-        published.push(row.id);
+        if (!published.includes(row.id)) published.push(row.id);
       },
       indexRemove() {},
       content() {},
@@ -463,10 +487,12 @@ test("V1 terminal history publishes eligible ancestors before the child across s
       bootstrapComplete: complete.resolve,
     });
     await bounded("historical catch-up", complete.promise);
-    assertEquals(published, [parent.id, child.id]);
-    assertEquals(cursor, ["", child.id, parent.id]);
+    assertEquals(published, [parentID, childID]);
   } finally {
     await adapter.core.stop();
+    await digest.stop();
+    await server.shutdown();
+    db.close();
   }
 });
 

@@ -87,7 +87,7 @@ test("composer.2.229 D105: failure and Details stay in the reply footer", {
           id,
         );
         await page.evaluate(() => document.fonts.ready);
-        if (info.project.name === "oc-2.2.6") {
+        if (info.project.name.startsWith("oc-2.")) {
           await page.screenshot({
             path: info.outputPath(`${name}-${theme}-${width}-${scale}.png`),
             animations: "disabled",

@@ -178,7 +178,7 @@ type DemandListener = (demand?: WindowDemand) => unknown;
 type Measurement = () => unknown;
 export interface ViewportPosition {
   following(): boolean;
-  acceptsVerticalInput(): boolean;
+  acceptsVerticalInput(overflowOnly?: boolean): boolean;
   input(top: number | { delta: number }): void;
   /** Reveal the range's caret rectangle in this scrollport, without following. */
   revealCaret(caret: Range): void;
@@ -352,6 +352,7 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
   let newMessages = false;
   let onEnd: (() => boolean) | undefined;
   const initial = capture();
+  let observedTop = initial.top;
   let sampled:
     | { revision: number; facts: ReturnType<typeof capture> }
     | undefined;
@@ -524,6 +525,7 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
     const value = Math.round(Math.max(0, Math.min(top, facts.maximum)));
     if (facts.top === value) return false;
     viewport.scrollTop = value;
+    observedTop = viewport.scrollTop;
     return true;
   }
   function compensateViewportResize() {
@@ -899,13 +901,15 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
   };
   // Actual events supply displacement, not an inferred scrollTop mismatch or
   // a flag waiting for an unrelated native scroll/scrollend notification.
-  const scoped = (event: Event) => {
+  const scoped = (event: Event, overflowOnly = false) => {
     if (event.defaultPrevented) return false;
     for (const element of event.composedPath()) {
-      if (element === viewport) return owner.acceptsVerticalInput();
-      if (positions.get(element as HTMLElement)?.owner.acceptsVerticalInput()) {
-        return false;
-      }
+      const port = element as HTMLElement;
+      const position = positions.get(port)?.owner;
+      if (!position) continue;
+      const accepts = position.acceptsVerticalInput(overflowOnly);
+      if (port === viewport) return accepts;
+      if (accepts) return false;
     }
     return false;
   };
@@ -913,9 +917,10 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
     editableContent(event.target) ||
     (event.target instanceof Element &&
       !!event.target.closest("input,textarea,select"));
-  const wheel = (event: WheelEvent) => {
+  const transcriptWheel = (event: WheelEvent) => {
     if (
-      !scoped(event) || editable(event) || event.ctrlKey || event.metaKey ||
+      !scoped(event, true) || editable(event) || event.ctrlKey ||
+      event.metaKey ||
       !event.deltaY ||
       Math.abs(event.deltaX) > Math.abs(event.deltaY)
     ) return;
@@ -994,14 +999,35 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
     input({ delta }, delta > 0);
   };
   const touchEnd = () => gesture = undefined;
-  // Native notices report geometry only. A focus scroll or a clamp may not
-  // transfer an attachment or cancel an acquired navigation.
+  function adoptNativePosition() {
+    const { top, maximum } = capture();
+    const before = Math.min(observedTop, maximum);
+    observedTop = top;
+    // Layout clamps and the owner's own writes aren't new positions.
+    if (top === before) return;
+    const previous = anchored();
+    const source = (pending ? undefined : captureAnchor()) ?? (previous && {
+      id: previous.id,
+      anchor: {
+        key: previous.anchor.key,
+        offset: previous.anchor.offset + top - before,
+      },
+    });
+    cancel();
+    supersedeRange();
+    intent = { kind: "Read", source, top };
+    retain();
+    layout();
+  }
   const scroll = () => {
-    // A native scroll/focus clamp can change top without a layout revision.
     sampled = undefined;
-    if (pending) return;
-    if (!tail && !anchored()) {
-      for (const change of listeners.keys()) change();
+    if (!transcript && !tail) {
+      adoptNativePosition();
+      // Materialize the new visible range even with measurements pending.
+      materializing = true;
+    } else if (pending) {
+      // Transcript input already handles intent; wait for its own settlement.
+      return;
     }
     notify();
   };
@@ -1037,7 +1063,6 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
   };
   observer.observe(viewport);
   viewport.addEventListener("scroll", scroll, { passive: true });
-  viewport.addEventListener("wheel", wheel, { passive: false });
   viewport.addEventListener("keydown", key);
   viewport.addEventListener("touchstart", touchStart, { passive: true });
   viewport.addEventListener("touchmove", touchMove, { passive: false });
@@ -1045,8 +1070,8 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
   viewport.addEventListener("touchcancel", touchEnd);
 
   const owner: ViewportPosition = {
-    acceptsVerticalInput: () =>
-      tail || geometries.size > 0 || capture().maximum > 0,
+    acceptsVerticalInput: (overflowOnly = false) =>
+      (!overflowOnly && (tail || geometries.size > 0)) || capture().maximum > 0,
     following: () =>
       intent.kind === "Follow" ||
       intent.kind === "Navigate" && intent.command.kind === "latest" &&
@@ -1182,15 +1207,19 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
       retain();
       layout();
     },
-    bindTranscript(flow, readInsertion) {
+    bindTranscript: (flow, readInsertion) => {
       const binding = { flow, insertion: readInsertion };
       transcript = binding;
       committedTail = undefined;
       consumed = readInsertion?.()?.revision ?? 0;
+      // Transcript insertion and tail-follow transactions need displacement
+      // before native geometry can clamp or change their retained read source.
+      viewport.addEventListener("wheel", transcriptWheel, { passive: false });
       const release = owner.observe(flow);
       return () => {
         release();
         if (transcript === binding) {
+          viewport.removeEventListener("wheel", transcriptWheel);
           transcript = undefined;
           committedTail = undefined;
         }
@@ -1342,7 +1371,7 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
       snapshotListeners.clear();
       flows.clear();
       viewport.removeEventListener("scroll", scroll);
-      viewport.removeEventListener("wheel", wheel);
+      viewport.removeEventListener("wheel", transcriptWheel);
       viewport.removeEventListener("keydown", key);
       viewport.removeEventListener("touchstart", touchStart);
       viewport.removeEventListener("touchmove", touchMove);

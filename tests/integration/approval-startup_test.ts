@@ -2,8 +2,12 @@
 import { assert, assertEquals } from "@std/assert";
 import { fromFileUrl, join } from "@std/path";
 import { createInbox, lamp, permissionVisible } from "@otk/client";
-import { OpencodeV1Adapter } from "@otk/harness-opencode-v1";
+import { registration as v1Registration } from "@otk/harness-opencode-v1";
 import { registration } from "@otk/harness-opencode-v2-server";
+import {
+  hostedFixture,
+  hostedRegistration,
+} from "../support/hosted-registration.ts";
 import { OtkDb, permissionMigrations, PermissionStore } from "@otk/store";
 import { entityKey, type PermissionActivityPage } from "@otk/protocol";
 import { startApplication } from "../../application.ts";
@@ -17,7 +21,6 @@ import { ManualClock } from "../support/manual-clock.ts";
 import { nativeFixture } from "../support/native-fixture.ts";
 import { waitFor } from "../support/opencode.ts";
 import { resources, test } from "../support/resources.ts";
-import { hostedFixture } from "../support/hosted-registration.ts";
 import { testPublication } from "../support/transcript-publication.ts";
 import { WsClient } from "../support/ws-client.ts";
 
@@ -280,7 +283,11 @@ for (const outcome of [false, true, "rejected", "ack-pending"] as const) {
         undefined,
         fetcher,
       )
-      : new OpencodeV1Adapter(settings, publication, fetcher);
+      : hostedRegistration(
+        v1Registration(settings, fetcher),
+        settings.messages,
+        publication,
+      );
     const start = adapter.core.start.bind(adapter.core);
     let begin!: () => Promise<void>;
     let ready: (() => void) | undefined;

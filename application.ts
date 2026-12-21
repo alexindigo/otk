@@ -3,12 +3,15 @@ import { RequestHandles } from "./core/features/request-handles.ts";
 import { directoryCatalogSnapshots } from "./core/reports/catalog-snapshots.ts";
 import { registerTaskImages } from "./core/features/task-images.ts";
 import {
+  AdapterSettingsStore,
   CatalogSnapshots,
   Checkouts,
+  ComputeTargetsStore,
+  ContainerDrainsStore,
   Finishes,
   Frecency,
   HeldTranscripts,
-  OtkDb,
+  type OtkDb,
   PermissionStore,
   PlaceEpochsStore,
   PluginStore,
@@ -26,6 +29,7 @@ import {
   SigningStore,
   Tasks,
 } from "@otk/store";
+import { openApplicationStore } from "./core/application-store.ts";
 import {
   type CoreServer,
   type DiagnosticSink,
@@ -84,7 +88,10 @@ import {
 import type { SectionObserver } from "./core/diagnostics.ts";
 import { diagnosticsLog } from "./core/diagnostics-log.ts";
 import type { ProgramContainerRuntime } from "./core/features/program-container-runtime.ts";
+import { ContainerDrainCoordinator } from "./core/features/container-drain.ts";
 import { SigningBroker } from "./core/features/signing-broker.ts";
+import { TargetBroker } from "./core/features/target-broker.ts";
+import { TargetsFeature } from "./core/features/targets.ts";
 import { SigningPeers } from "./core/peers/pool.ts";
 import { WebSocketPeerTransport } from "./core/peers/websocket.ts";
 import { TerminalHost } from "./core/terminals/host.ts";
@@ -98,20 +105,32 @@ import {
   terminalTransportFailure,
 } from "./core/features/terminals.ts";
 import { operationDiagnostic } from "./core/requests/failures.ts";
-import type { SessionReferenceUpgrade } from "./core/features/session-ids.ts";
 import { bindInstanceDigests } from "./core/digest/runtime.ts";
 import { digestProgressSource } from "./core/features/digest-progress.ts";
 import { OwnershipMap } from "./core/index/ownership.ts";
-import { PlacementResolver, selectCreateInstance } from "./core/placement.ts";
+import {
+  PlacementResolver,
+  selectCreateInstance,
+  selectCreateSlot,
+} from "./core/placement.ts";
 import { unavailableContainer } from "./core/features/program-container-runtime.ts";
 import type { StartupPhase } from "./core/startup-phases.ts";
-import { applicationMigrations } from "./core/storage/migrations.ts";
+import {
+  type AdapterRegistration,
+  registerAdapterSettings,
+} from "./core/features/adapters.ts";
 
-export type { PlaceEpochsStore, ProfileInstancesStore };
+export {
+  AdapterSettingsStore,
+  openApplicationStore,
+  ProfileInstancesStore,
+  SessionOwners,
+};
+export type { OtkDb, PlaceEpochsStore };
 
 /** Read startup policy before selecting a backend; release before serving opens storage. */
 export function readProgramContainer(cfg: ServiceConfig, program: string) {
-  const store = new OtkDb(cfg.state.path, applicationMigrations, {
+  const store = openApplicationStore(cfg.state.path, {
     ...cfg.storage,
     backgroundCheckpoint: false,
   });
@@ -127,7 +146,7 @@ export function readStartupPathMaterializations(
   cfg: ServiceConfig,
   instances: readonly string[],
 ): ReadonlySet<string> {
-  const store = new OtkDb(cfg.state.path, applicationMigrations, {
+  const store = openApplicationStore(cfg.state.path, {
     ...cfg.storage,
     backgroundCheckpoint: false,
   });
@@ -147,7 +166,12 @@ export async function startApplication(
   instances: InstanceRegistry,
   staticRoot: string,
   options: {
-    upgrades?: readonly SessionReferenceUpgrade[];
+    store?: OtkDb;
+    adapterSettings?: {
+      store: AdapterSettingsStore;
+      registrations: readonly AdapterRegistration[];
+      applied: ReadonlySet<string>;
+    };
     index?: IndexStore;
     diagnostics?: SectionObserver;
     diagnostic?: DiagnosticSink;
@@ -159,6 +183,8 @@ export async function startApplication(
     bindPlaceEpochs?: (epochs: PlaceEpochsStore) => void;
     phase?: StartupPhase;
     signingBroker?: (broker: SigningBroker) => Promise<void>;
+    targetProviders?: ConstructorParameters<typeof TargetsFeature>[1];
+    targetBroker?: (broker: TargetBroker) => Promise<void> | void;
   } = {},
 ): Promise<CoreServer> {
   const diagnostic = options.diagnostic ?? diagnosticsLog(cfg.log.level);
@@ -170,6 +196,7 @@ export async function startApplication(
   let closePreparedStorage: (() => Promise<void>) | undefined;
   let terminals: TerminalHost | undefined;
   let terminalSockets: TerminalMux | undefined;
+  let drains: ContainerDrainCoordinator | undefined;
   let core: CoreServer | undefined;
   type Attempt = (release: () => unknown) => Promise<void>;
   // Owned by composition until passed to startCore, which joins its own rollback.
@@ -182,18 +209,15 @@ export async function startApplication(
       await attempt(() => closePreparedStorage?.());
     };
   try {
-    const store = new OtkDb(
-      cfg.state.path,
-      applicationMigrations,
-      {
-        ...cfg.storage,
-        diagnostic: (message) => diagnostic("info", message),
-      },
-    );
+    const store = options.store ?? openApplicationStore(cfg.state.path, {
+      ...cfg.storage,
+      diagnostic: (message) => diagnostic("info", message),
+    });
     closePreparedStorage = () => store.closeAsync();
-    options.phase?.("otk-store-open-migrated");
+    if (!options.store) options.phase?.("otk-store-open-migrated");
     options.bindPlaceEpochs?.(new PlaceEpochsStore(store));
-    options.bindProfileInstances?.(new ProfileInstancesStore(store));
+    const profileInstancesStore = new ProfileInstancesStore(store);
+    options.bindProfileInstances?.(profileInstancesStore);
     const index = options.index ?? new IndexStore();
     const ownership = new OwnershipMap(new SessionOwners(store), diagnostic);
     const heldTranscripts = new HeldTranscriptWindow(
@@ -218,16 +242,6 @@ export async function startApplication(
     index.requestID = (session, kind, id) =>
       requestHandles.observedID(index.sessionInstance(session), kind, id);
     options.signal?.throwIfAborted();
-    for (const upgrade of options.upgrades ?? []) {
-      const owner = instances.get(upgrade.owner);
-      if (
-        owner?.descriptor.upgradeOwner !== upgrade.owner ||
-        owner.descriptor.kind !== upgrade.kind
-      ) continue;
-      await upgrade.run(store, owner);
-      options.signal?.throwIfAborted();
-    }
-    options.phase?.("reference-upgrades-complete");
     const pluginStorage = new PluginStore(store);
     const catalogSnapshots = new CatalogSnapshots(store);
     const helperStartLabels = new HelperStartLabels(
@@ -266,6 +280,18 @@ export async function startApplication(
       digests.interactive,
       (id) => index.getMetadata(id),
     );
+    const adapterSettings = options.adapterSettings;
+    if (adapterSettings) {
+      sources.push(
+        registerAdapterSettings(
+          rpc,
+          adapterSettings.store,
+          cfg.adapters,
+          adapterSettings.registrations,
+          adapterSettings.applied,
+        ),
+      );
+    }
     const principal = () => cfg.auth.username.toLowerCase() || "local";
     const tasks = new Tasks(store);
     const seen = new Seen(store);
@@ -379,10 +405,60 @@ export async function startApplication(
               return id;
             }
             if (desired?.mode === "container") {
-              return await containers.start(
+              const startedID = await containers.start(
                 desired,
-                (id) => execution?.pinInstance?.(id),
+                scope.slot === undefined
+                  ? (id) => execution?.pinInstance?.(id)
+                  : undefined,
               );
+              if (scope.slot !== undefined) {
+                const candidates = containers.instancesFor(desired).flatMap(
+                  function describe(id) {
+                    const runtime = instances.get(id);
+                    return runtime
+                      ? [{
+                        id,
+                        kind: runtime.descriptor.kind,
+                        adapterKind: runtime.descriptor.adapterKind,
+                      }]
+                      : [];
+                  },
+                );
+                const chosen = selectCreateSlot(
+                  scope.slot,
+                  startedID,
+                  candidates,
+                  function usable(id) {
+                    const status = instances.get(id)?.container?.status;
+                    return status !== "error" && status !== "needs-recovery";
+                  },
+                );
+                if (chosen !== startedID) {
+                  return await containers.start(
+                    chosen,
+                    (id) => execution?.pinInstance?.(id),
+                  );
+                }
+                await execution?.pinInstance?.(chosen);
+                return chosen;
+              }
+              return startedID;
+            }
+            if (scope.slot !== undefined && !pinned) {
+              const chosen = selectCreateSlot(
+                scope.slot,
+                instance.descriptor.id,
+                [{
+                  id: instance.descriptor.id,
+                  kind: instance.descriptor.kind,
+                  adapterKind: instance.descriptor.adapterKind,
+                }],
+                function connected(target) {
+                  return instances.get(target)?.nativeReady === true;
+                },
+              );
+              await execution?.pinInstance?.(chosen);
+              return chosen;
             }
             if (!pinned) await execution?.pinInstance?.(instance.descriptor.id);
             return instance.descriptor.id;
@@ -409,6 +485,26 @@ export async function startApplication(
       }
     }
     inbox.register(rpc);
+    const targets = new TargetsFeature(
+      new ComputeTargetsStore(store),
+      options.targetProviders ?? [],
+      {
+        scopeActive(scope) {
+          if (scope.kind !== "program") return true;
+          return inbox.programs?.store.hasActive(principal(), scope.id) ?? true;
+        },
+      },
+    );
+    targets.register(rpc);
+    sources.push(targets);
+    if (options.targetBroker) {
+      const targetBroker = new TargetBroker(targets);
+      sources.push({
+        listen: () => () => {},
+        close: () => targetBroker.close(),
+      });
+      await options.targetBroker(targetBroker);
+    }
     registerPrefs(rpc, backend, prefs);
     registerLayout(
       rpc,
@@ -523,11 +619,12 @@ export async function startApplication(
     if (catalogs) sources.push(catalogs);
     registerResources(rpc);
     const runtimes = [...instances.values()];
+    const permissionStore = new PermissionStore(store);
     const approvals = instances.expandable || runtimes.some((owner) =>
         owner.harness.capabilities.permissions
       )
       ? new PermissionFeature(
-        new PermissionStore(store),
+        permissionStore,
         index,
         backend.capabilities.permissions,
         instances,
@@ -660,6 +757,41 @@ export async function startApplication(
             operationDiagnostic(diagnostic, "terminal.attach", id, error),
         ),
     );
+    if (containers?.configured()) {
+      drains = new ContainerDrainCoordinator({
+        store: new ContainerDrainsStore(store),
+        runtime: containers,
+        instances,
+        ownership,
+        index,
+        migrating: rpc.migrating,
+        directory: heldTranscripts.directory,
+        heldTranscripts: heldTranscripts.store,
+        permissions: permissionStore,
+        profileInstances: profileInstancesStore,
+        promptLedger,
+        requests: new Requests(store),
+        forms,
+        terminals: terminals.tracking,
+        hydrateTarget: (instanceID, ids, signal) => {
+          const bridge = digests.bridges.get(instanceID);
+          if (bridge) {
+            return bridge.hydrate(
+              ids,
+              signal ?? new AbortController().signal,
+              true,
+            );
+          }
+          return instances.get(instanceID)?.harness.core.hydrate?.(
+            ids,
+            signal,
+          ) ?? Promise.resolve();
+        },
+        diagnostic,
+      });
+      inbox.programs?.bindDrains(drains);
+      await drains.resume();
+    }
     const legacyTextSize = readRetiredPreference(store.connection, "textSize");
     const starting = startCore({
       cfg,
@@ -725,6 +857,7 @@ export async function startApplication(
           const failures: unknown[] = [];
           for (
             const release of [
+              () => drains?.close(),
               () => terminalSockets!.stop(),
               () => terminals!.tracking.stop(),
               () => inbox.stopDependencies(),
@@ -752,6 +885,7 @@ export async function startApplication(
         failures.push(failure);
       }
     };
+    await attempt(() => drains?.close());
     await attempt(() => terminalSockets?.stop());
     await attempt(() => terminals?.stop());
     await rollbackPrepared?.(attempt);

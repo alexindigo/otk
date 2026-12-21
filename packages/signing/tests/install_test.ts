@@ -12,6 +12,10 @@ import {
   signingWrapperMarker,
 } from "../git-wrapper.ts";
 import {
+  renderGitSshAuthWrapper,
+  sshAuthWrapperMarker,
+} from "../ssh-auth-wrapper.ts";
+import {
   captureOwnedSocket,
   checkDirectoryOwner,
   installSigning,
@@ -124,6 +128,129 @@ Deno.test("managed wrappers upgrade atomically without replacing an already curr
     );
     await installSigning(home, "container", uid);
     assertEquals((await Deno.lstat(path)).ino, after.ino);
+  } finally {
+    await Deno.remove(home, { recursive: true });
+  }
+});
+
+Deno.test("SSH auth wrappers install in the bin directory and protect existing user files", async () => {
+  for (const target of ["host", "container"] as const) {
+    const home = await Deno.makeTempDir({ dir: Deno.env.get("TMPDIR") });
+    const path = join(home, ".local/bin/git-ssh-auth");
+    try {
+      const uid = await signingProcessOwner(home);
+      const directory = await installSigning(home, target, uid);
+      assertEquals(
+        await Deno.readTextFile(join(home, ".local/bin/git-ssh-sign")),
+        renderGitSigningWrapper(target),
+      );
+      if (target === "host") {
+        assertEquals(
+          await Deno.readTextFile(join(directory.path, "git-ssh-sign")),
+          renderGitSigningWrapper("host"),
+        );
+      }
+      assertEquals(
+        await Deno.readTextFile(path),
+        renderGitSshAuthWrapper(target),
+      );
+      assertEquals((await Deno.lstat(path)).mode! & 0o777, 0o700);
+      const previous = `#!/bin/sh\n${sshAuthWrapperMarker}\nexit 0\n`;
+      await Deno.writeTextFile(path, previous);
+      using opened = await Deno.open(path, { read: true });
+      await installSigning(home, target, uid);
+      assertNotEquals((await Deno.lstat(path)).ino, (await opened.stat()).ino);
+      assertEquals((await opened.stat()).size, previous.length);
+      await Deno.writeTextFile(path, "#!/bin/sh\n# user wrapper\n");
+      if (target === "host") {
+        const warnings: string[] = [];
+        const installed = await installSigning(
+          home,
+          target,
+          uid,
+          (warning: string) => warnings.push(warning),
+        );
+        await installed.validate();
+        assertEquals(warnings.length, 1);
+        assertEquals(warnings[0].includes(path), true);
+      } else {
+        await assertRejects(
+          () => installSigning(home, target, uid),
+          Error,
+          "conflicts",
+        );
+      }
+      assertEquals(
+        await Deno.readTextFile(path),
+        "#!/bin/sh\n# user wrapper\n",
+      );
+    } finally {
+      await Deno.remove(home, { recursive: true });
+    }
+  }
+});
+
+Deno.test("host signing reports a linked bin directory and never writes through it", async () => {
+  const home = await Deno.makeTempDir({ dir: Deno.env.get("TMPDIR") });
+  try {
+    const uid = await signingProcessOwner(home);
+    const bin = join(home, ".local/bin");
+    const linked = join(home, "other-bin");
+    await Deno.mkdir(join(home, ".local"));
+    await Deno.mkdir(linked);
+    await Deno.symlink(linked, bin);
+    const warnings: string[] = [];
+    const directory = await installSigning(
+      home,
+      "host",
+      uid,
+      (warning: string) => warnings.push(warning),
+    );
+    await directory.validate();
+    assertEquals(
+      await Deno.readTextFile(join(directory.path, "git-ssh-sign")),
+      renderGitSigningWrapper("host"),
+    );
+    assertEquals(warnings.length, 1);
+    assertEquals(warnings[0].includes(bin), true);
+    for (const name of ["git-ssh-sign", "git-ssh-auth"]) {
+      await assertRejects(
+        () => Deno.lstat(join(linked, name)),
+        Deno.errors.NotFound,
+      );
+    }
+  } finally {
+    await Deno.remove(home, { recursive: true });
+  }
+});
+
+Deno.test("a host bin signer conflict preserves the user's signer and still installs SSH auth", async () => {
+  const home = await Deno.makeTempDir({ dir: Deno.env.get("TMPDIR") });
+  try {
+    const uid = await signingProcessOwner(home);
+    const bin = join(home, ".local/bin");
+    const signer = join(bin, "git-ssh-sign");
+    const userWrapper = "#!/bin/sh\n# User wrapper\n";
+    await Deno.mkdir(bin, { recursive: true });
+    await Deno.writeTextFile(signer, userWrapper, { mode: 0o700 });
+    const warnings: string[] = [];
+    const directory = await installSigning(
+      home,
+      "host",
+      uid,
+      (warning: string) => warnings.push(warning),
+    );
+    assertEquals(warnings.length, 1);
+    assertEquals(warnings[0].includes(signer), true);
+    assertEquals(await Deno.readTextFile(signer), userWrapper);
+    assertEquals(
+      await Deno.readTextFile(join(directory.path, "git-ssh-sign")),
+      renderGitSigningWrapper("host"),
+    );
+    assertEquals(
+      await Deno.readTextFile(join(bin, "git-ssh-auth")),
+      renderGitSshAuthWrapper("host"),
+    );
   } finally {
     await Deno.remove(home, { recursive: true });
   }

@@ -332,8 +332,16 @@ export interface ExternalActivityFact {
   tokenRange?: { from: number; to: number };
   parameters?: ActivityParameterFact[];
   body?: string;
+  /** Separate native action links shown after the body. */
+  bodyLinks?: ActivityBodyLinkFact[];
   child?: ChildFact;
   icon?: { name: string; label?: string };
+}
+
+/** A labelled link independent of raw body markup. @implementedBy adapter */
+export interface ActivityBodyLinkFact {
+  href: string;
+  label: string;
 }
 
 /** Design section 3: link to a native child. @implementedBy adapter */
@@ -535,6 +543,8 @@ export interface PromptPartFact {
   size?: number;
   sidecarID?: string;
   mention?: { start: number; end: number; text: string };
+  /** Start-only range: without `range`, read from this line to the end. */
+  from?: number;
 }
 
 /** Design section 2.3: only supplied state fields replace their values.

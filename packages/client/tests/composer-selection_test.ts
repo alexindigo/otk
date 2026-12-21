@@ -1,14 +1,25 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertRejects, assertStrictEquals } from "@std/assert";
-import type { AgentOption, ModelCatalog, ModelRef } from "@otk/protocol";
+import {
+  type AgentOption,
+  type CatalogPublication,
+  createCatalogCodecs,
+  type ModelCatalog,
+  type ModelRef,
+} from "@otk/protocol";
 import {
   type ComposerConnection,
   createComposerSelection,
+  createDirectoryCatalogs,
   createDrafts,
   createModelCatalog,
   emptyDraft,
   type StateFactory,
 } from "../mod.ts";
+import {
+  type ComposerSelectionOptions,
+  createActiveDirectoryViews,
+} from "../composer-selection.ts";
 
 Deno.test("opening effort promotes the first catalog read without changing the draft", async () => {
   const drafts = createDrafts(), key = "s";
@@ -208,6 +219,10 @@ function fixture(
   },
   initialConnection?: ComposerConnection,
   factory?: StateFactory,
+  directories?: Pick<
+    ComposerSelectionOptions,
+    "directoryCatalog" | "activeDirectoryCatalog"
+  >,
 ) {
   const drafts = createDrafts(), write = drafts.writer("server/session");
   let connection: ComposerConnection = initialConnection ??
@@ -218,6 +233,7 @@ function fixture(
   };
   const writes: { key: string; value: ModelRef[] }[] = [];
   const owner = createComposerSelection({
+    ...directories,
     factory,
     draft: () => drafts.get("server/session"),
     change: write,
@@ -248,6 +264,213 @@ function fixture(
     },
   };
 }
+
+function directoryFixture(directory: string) {
+  const digesting = {
+    directory,
+    instance: "instance",
+    generation: directory,
+    revision: 0,
+    paths: { style: "posix", separator: "/" },
+    values: {
+      models: { state: "digesting", revision: 0 },
+      agents: { state: "digesting", revision: 0 },
+    },
+  } satisfies CatalogPublication;
+  const directories = createDirectoryCatalogs({
+    codecs: createCatalogCodecs(),
+    watch: () => ({ result: Promise.resolve(digesting), release() {} }),
+    demand: () => Promise.resolve(),
+    refresh: () => Promise.resolve(),
+  });
+  const lease = directories.acquire(directory);
+  return {
+    lease,
+    publish(values: CatalogPublication["values"], revision = 1) {
+      directories.receive({
+        t: "catalog.snapshot",
+        catalog: { ...digesting, revision, values },
+      });
+    },
+    dispose() {
+      lease.release();
+      directories.stop();
+    },
+  };
+}
+
+function readyDirectoryValues(): CatalogPublication["values"] {
+  return {
+    models: { state: "ready", revision: 1, value: catalog },
+    agents: {
+      state: "ready",
+      revision: 1,
+      value: [
+        { name: "build", primary: true, mention: false },
+        { name: "helper", primary: false, mention: true },
+      ],
+    },
+  };
+}
+
+Deno.test("active directory views read the next lease before sync without changing subscriptions", async () => {
+  const first = directoryFixture("/view-first");
+  const second = directoryFixture("/view-second");
+  let active: typeof first.lease | undefined = first.lease;
+  let changes = 0;
+  const binding = createActiveDirectoryViews(() => active, () => changes++);
+  try {
+    await Promise.resolve();
+    assertStrictEquals(binding.sync(), first.lease);
+    assertEquals(changes, 1);
+    assertStrictEquals(binding.sync(), first.lease);
+    assertEquals(changes, 1);
+
+    active = second.lease;
+    second.publish(readyDirectoryValues());
+    const models = binding.models;
+    assertStrictEquals(models?.state.value, catalog);
+    assertEquals(binding.agents?.state.value?.map((agent) => agent.name), [
+      "build",
+    ]);
+    assertStrictEquals(binding.lease, first.lease);
+    assertEquals(changes, 1, "reading the next view must not notify");
+
+    assertStrictEquals(binding.sync(), second.lease);
+    assertStrictEquals(binding.models, models);
+    assertEquals(changes, 2);
+    first.publish(readyDirectoryValues());
+    assertEquals(changes, 2, "the old view must no longer notify");
+    active = undefined;
+    assertStrictEquals(binding.sync(), undefined);
+    assertEquals(changes, 3);
+    assertStrictEquals(binding.models, undefined);
+    second.publish({}, 2);
+    assertEquals(changes, 3);
+  } finally {
+    binding.dispose();
+    first.dispose();
+    second.dispose();
+  }
+  active = second.lease;
+  assertStrictEquals(binding.sync(), undefined);
+  assertStrictEquals(binding.models, undefined);
+});
+
+Deno.test("composer observes a late-bound directory catalog without reconnecting", async () => {
+  const directory = directoryFixture("/late");
+  let active: typeof directory.lease | undefined;
+  const f = fixture(
+    {
+      models: () => new Promise(() => {}),
+    },
+    undefined,
+    undefined,
+    { activeDirectoryCatalog: () => active },
+  );
+  const views: string[] = [];
+  const stop = f.owner.subscribe((state) => views.push(state.models.tag));
+  try {
+    assertEquals(f.owner.state.models.tag, "first-loading");
+    active = directory.lease;
+    f.owner.connect();
+    await Promise.resolve();
+    assertEquals(f.owner.state.models.tag, "first-loading");
+    const waiting = f.owner.ready();
+    directory.publish(readyDirectoryValues());
+    assertEquals(views.at(-1), "ready");
+    await waiting;
+    assertEquals(f.owner.state.pending, false);
+    assertEquals(f.owner.modelPicker().tag, "choices");
+    assertEquals(f.owner.agentPicker().rows?.map((agent) => agent.name), [
+      "build",
+    ]);
+  } finally {
+    stop();
+    f.owner.dispose();
+    directory.dispose();
+  }
+});
+
+Deno.test("composer releases retired directory subscriptions and finishes readiness on the replacement", async () => {
+  const first = directoryFixture("/first");
+  const second = directoryFixture("/second");
+  let active = first.lease;
+  let fallbackLoads = 0;
+  const f = fixture(
+    {
+      agents: () => {
+        fallbackLoads++;
+        return Promise.resolve([]);
+      },
+      models: () => {
+        fallbackLoads++;
+        return Promise.resolve(catalog);
+      },
+    },
+    undefined,
+    undefined,
+    {
+      directoryCatalog: first.lease,
+      activeDirectoryCatalog: () => active,
+    },
+  );
+  let notices = 0;
+  const stop = f.owner.subscribe(() => notices++);
+  try {
+    await Promise.resolve();
+    const waiting = f.owner.ready();
+    active = second.lease;
+    f.owner.connect();
+    second.publish(readyDirectoryValues());
+    await waiting;
+    const before = notices;
+    first.publish(readyDirectoryValues());
+    assertEquals(notices, before, "the retired lease still has a subscriber");
+    assertEquals(f.owner.state.models.value, catalog);
+    assertEquals(fallbackLoads, 0);
+    f.owner.dispose();
+    const afterDispose = notices;
+    second.publish({}, 2);
+    assertEquals(notices, afterDispose);
+  } finally {
+    stop();
+    f.owner.dispose();
+    first.dispose();
+    second.dispose();
+  }
+});
+
+Deno.test("composer shows a late directory failure instead of staying first-loading", async () => {
+  const directory = directoryFixture("/failed");
+  let active: typeof directory.lease | undefined;
+  const f = fixture(
+    {
+      agents: () => new Promise(() => {}),
+      models: () => new Promise(() => {}),
+    },
+    undefined,
+    undefined,
+    { activeDirectoryCatalog: () => active },
+  );
+  try {
+    active = directory.lease;
+    f.owner.connect();
+    await Promise.resolve();
+    directory.publish({
+      models: { state: "unavailable", revision: 1 },
+      agents: { state: "unavailable", revision: 1 },
+    });
+    assertEquals(f.owner.state.models.tag, "failed");
+    assertEquals(f.owner.state.agents.tag, "failed");
+    assertEquals(f.owner.state.pending, false);
+    assertEquals(f.owner.modelPicker().tag, "status");
+    await f.owner.ready();
+  } finally {
+    f.owner.dispose();
+    directory.dispose();
+  }
+});
 
 Deno.test("composer cycles agent identities independently of display labels", async () => {
   const f = fixture({

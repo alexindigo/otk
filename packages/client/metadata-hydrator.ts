@@ -13,6 +13,7 @@ import {
   type LocalCache,
   patchCachedProject,
 } from "./local-cache.ts";
+import { isNonRetryableAuthFailure } from "./failures.ts";
 
 export type HydrationStep =
   | { kind: "task-sessions"; directory: string; taskID: string }
@@ -35,9 +36,10 @@ export interface HydrationPlanInput {
   attemptedTaskSessions?: ReadonlyMap<string, string>;
   attemptedSessions?: ReadonlyMap<string, string>;
   attemptedTasks?: ReadonlyMap<string, string>;
+  /** True after a non-retryable provider-auth failure paused session hydration. */
+  sessionsAuthBlocked?: boolean;
   /** Task version whose complete list an inbox snapshot already delivered. */
   deliveredTaskVersion?: (directory: string) => number | undefined;
-  sessionsAuthBlocked?: boolean;
   inFlightKey?: string;
 }
 
@@ -322,6 +324,7 @@ export class MetadataHydrator {
   #attemptedTaskSessions = new Map<string, string>();
   #attemptedSessions = new Map<string, string>();
   #attemptedTasks = new Map<string, string>();
+  #authBlockedSessions = false;
   #deliveredTasks = new Map<string, number>();
   #inFlight: { key: string; promise: Promise<void> } | undefined;
   #controller = new AbortController();
@@ -382,8 +385,16 @@ export class MetadataHydrator {
     this.#attemptedTaskSessions.clear();
     this.#attemptedSessions.clear();
     this.#attemptedTasks.clear();
+    this.#authBlockedSessions = false;
     this.#deliveredTasks.clear();
     this.#loadedProjects.clear();
+  }
+
+  clearAuthBlock(): void {
+    if (!this.#authBlockedSessions) return;
+    this.#authBlockedSessions = false;
+    this.#attemptedSessions.clear();
+    this.#schedule();
   }
 
   /** Record task lists an inbox snapshot delivered, so no `tasks.list`
@@ -459,6 +470,7 @@ export class MetadataHydrator {
       attemptedTaskSessions: this.#attemptedTaskSessions,
       attemptedSessions: this.#attemptedSessions,
       attemptedTasks: this.#attemptedTasks,
+      sessionsAuthBlocked: this.#authBlockedSessions,
       deliveredTaskVersion: (dir) => this.#deliveredTasks.get(dir),
       inFlightKey: this.#inFlight?.key,
     });
@@ -566,7 +578,12 @@ export class MetadataHydrator {
         });
         this.#callbacks.onProjectTasks?.(step.directory, tasks);
       }
-    } catch {
+    } catch (error) {
+      if (
+        step.kind === "project-sessions" && isNonRetryableAuthFailure(error)
+      ) {
+        this.#authBlockedSessions = true;
+      }
       // Background metadata hydration is best-effort and never surfaces notices.
     }
   }

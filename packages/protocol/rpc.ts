@@ -7,6 +7,7 @@ import type {
   QuestionRequest,
 } from "./content.ts";
 import type { HistoryEntry } from "./history.ts";
+import type { AdapterRpcMethods } from "./adapters.ts";
 import type { Preferences } from "./prefs.ts";
 import type { InboxRpcMethods } from "./inbox.ts";
 import type { LayoutRpcMethods } from "./preferences/layout.ts";
@@ -25,6 +26,7 @@ import type { ProjectEditRpcMethods } from "./project-edit.ts";
 import type { ProviderRpcMethods } from "./providers.ts";
 import type { TerminalRpcMethods } from "./terminals.ts";
 import type { LocalFileRpcMethods } from "./local-files.ts";
+import type { TargetsRpcMethods } from "./targets.ts";
 import type {
   HistoryAttachment,
   HistoryAttachmentRef,
@@ -376,6 +378,7 @@ export interface CommandInput {
 /** Wire contracts. Features extend this interface through module augmentation. */
 export interface RpcMethods
   extends
+    AdapterRpcMethods,
     InboxRpcMethods,
     LayoutRpcMethods,
     ModelsRpcMethods,
@@ -391,7 +394,8 @@ export interface RpcMethods
     TerminalRpcMethods,
     LocalFileRpcMethods,
     FormsRpcMethods,
-    SavedBranchesRpcMethods {
+    SavedBranchesRpcMethods,
+    TargetsRpcMethods {
   "storage.reconcile": {
     params: { probes: import("./storage-reconciliation.ts").StorageProbe[] };
     result: import("./storage-reconciliation.ts").StorageReconcileState[];

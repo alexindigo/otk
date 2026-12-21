@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
+  adapterSettingsMigrations,
   catalogSnapshotsMigrations,
   checkoutsMigrations,
+  computeTargetsMigrations,
+  containerDrainsMigrations,
   finishesMigrations,
   frecencyMigrations,
   heldTranscriptsMigrations,
@@ -26,6 +29,7 @@ import {
 
 /** Feature order for the application-owned otk.db, including legacy adoption. */
 export const applicationMigrations = [
+  adapterSettingsMigrations,
   prefsMigrations,
   frecencyMigrations,
   projectsMigrations,
@@ -48,4 +52,6 @@ export const applicationMigrations = [
   savedBranchesMigrations,
   catalogSnapshotsMigrations,
   heldTranscriptsMigrations,
+  containerDrainsMigrations,
+  computeTargetsMigrations,
 ] as const;

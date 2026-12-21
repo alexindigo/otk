@@ -42,6 +42,7 @@ export interface DockerProfile {
   readonly dataDir: string;
   readonly generation: number;
   readonly install?: string;
+  readonly staged?: boolean;
 }
 
 const profileKey = /^p-[a-f0-9]{20}$/;
@@ -103,6 +104,7 @@ export function createDockerProfile(
   env: DockerEnvironment,
   runner: PodmanRunner = runPodman,
   nextID: () => string = shortID,
+  options?: { staged?: boolean },
 ): Promise<DockerProfile> {
   return writeDockerProfile(
     template,
@@ -113,6 +115,7 @@ export function createDockerProfile(
     profileFile,
     runner,
     nextID,
+    options,
   );
 }
 
@@ -129,9 +132,11 @@ export async function createMaterializedDockerProfile(
     materialize(instance: string): void | Promise<void>;
     runner?: PodmanRunner;
     nextID?: () => string;
+    staged?: boolean;
   },
 ): Promise<DockerProfile> {
-  const { signal, materialize, runner = runPodman, nextID = shortID } = options;
+  const { signal, materialize, runner = runPodman, nextID = shortID, staged } =
+    options;
   signal.throwIfAborted();
   const profile = await writeDockerProfile(
     template,
@@ -142,6 +147,7 @@ export async function createMaterializedDockerProfile(
     stagedProfileFile,
     runner,
     nextID,
+    staged ? { staged: true } : undefined,
   );
   signal.throwIfAborted();
   await materialize(profile.key);
@@ -168,8 +174,10 @@ async function writeDockerProfile(
   filename: typeof profileFile | typeof stagedProfileFile,
   runner: PodmanRunner,
   nextID: () => string,
+  options?: { staged?: boolean },
 ): Promise<DockerProfile> {
   const record = profileRecord(owner, generation);
+  const staged = options?.staged === true ? { staged: true as const } : {};
   const home = absolute("HOME", env.HOME ?? "");
   const root = join(storageRoot(home, env), "instances");
   const templateSnapshot = resolveTemplatePaths(
@@ -208,11 +216,12 @@ async function writeDockerProfile(
         schema: 1,
         key,
         ...record,
+        ...staged,
         install,
         templateSnapshot,
       }),
     );
-    return { key, ...record, install, templateSnapshot, dataDir };
+    return { key, ...record, ...staged, install, templateSnapshot, dataDir };
   }
 }
 
@@ -262,7 +271,10 @@ async function readDockerProfile(
   const saved = JSON.parse(await Deno.readTextFile(file));
   const install = installation(statePath);
   if (saved.install !== install) return "foreign";
-  if (saved.schema !== 1 || saved.key !== key) {
+  if (
+    saved.schema !== 1 || saved.key !== key ||
+    (saved.staged !== undefined && typeof saved.staged !== "boolean")
+  ) {
     throw new Error(
       "Cannot verify the private container profile for this installation",
     );
@@ -270,6 +282,7 @@ async function readDockerProfile(
   return {
     key,
     ...profileRecord(saved.owner, saved.generation),
+    ...(typeof saved.staged === "boolean" ? { staged: saved.staged } : {}),
     install,
     dataDir,
     templateSnapshot: validateContainerTemplate(
@@ -278,6 +291,42 @@ async function readDockerProfile(
       true,
     ),
   };
+}
+
+/** Atomically clear the staged flag on a verified private profile record. */
+export async function promoteDockerProfile(
+  profile: DockerProfile,
+): Promise<DockerProfile> {
+  if (!profileKey.test(profile.key)) {
+    throw new Error("Invalid container profile key");
+  }
+  const control = join(profile.dataDir, "otk");
+  const file = join(control, profileFile);
+  let saved: Record<string, unknown>;
+  try {
+    if (
+      !(await Deno.lstat(profile.dataDir)).isDirectory ||
+      !(await Deno.lstat(control)).isDirectory
+    ) {
+      throw new Error();
+    }
+    const stat = await Deno.lstat(file);
+    if (!stat.isFile || (stat.mode! & 0o077) !== 0) throw new Error();
+    saved = JSON.parse(await Deno.readTextFile(file));
+    if (
+      saved.schema !== 1 || saved.key !== profile.key ||
+      (profile.install !== undefined && saved.install !== profile.install) ||
+      (saved.staged !== undefined && typeof saved.staged !== "boolean")
+    ) {
+      throw new Error();
+    }
+  } catch {
+    throw new Error(
+      "Cannot verify the private container profile for this installation",
+    );
+  }
+  await writePrivate(file, JSON.stringify({ ...saved, staged: false }));
+  return { ...profile, staged: false };
 }
 
 /** Only this installation's private records can contribute runtime descriptors. */
@@ -521,6 +570,10 @@ export async function validateContainerPath(
     [
       join(home, ".local/share/opencode"),
       "would replace part of the private home or database",
+    ],
+    [
+      join(home, ".local/share/otk-targets"),
+      "would replace the compute target broker directory",
     ],
     [join(home, ".otk-antigravity"), "would replace the private tool profile"],
     [protectedPaths.control, "would expose the instance control directory"],

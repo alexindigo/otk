@@ -3,7 +3,7 @@ import { tooltip } from "./tooltip.ts";
 import { type Element, Show } from "solid-js";
 import { selection } from "./selection.ts";
 import SelectionContent from "./SelectionContent.tsx";
-import { RadioMarkIcon, TaskStatusIcon } from "./ChromeIcons.tsx";
+import { CheckboxMarkIcon, RadioMarkIcon } from "./ChromeIcons.tsx";
 import "./ChoiceFrame.css" with { type: "text" };
 
 /** Owns the same label/detail, selection and accessory frame for every choice. */
@@ -24,7 +24,7 @@ export function ChoiceFrame(props: {
   });
   const marker = () =>
     props.multiple
-      ? <TaskStatusIcon checked={props.selected} class="otk-choice-mark" />
+      ? <CheckboxMarkIcon checked={props.selected} class="otk-choice-mark" />
       : <RadioMarkIcon checked={props.selected} class="otk-choice-mark" />;
   const help = () =>
     props.editor

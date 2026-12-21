@@ -117,11 +117,12 @@ test(
     const before =
       (await state.observe<{ entries: unknown[] }>()).entries.length;
     await page.keyboard.press("Enter");
+    await expect(page).toHaveURL(/#project\/.+\/new\/.+/);
     await expect(
       page.locator(".otk-session-crumb[aria-current] .otk-crumb-title"),
     ).toHaveText("New session");
     expect((await state.observe<{ entries: unknown[] }>()).entries)
-      .toHaveLength(before + 1);
+      .toHaveLength(before);
     const size = page.viewportSize()!;
     for (
       const [x, y] of [[1, 1], [size.width - 1, 1], [1, size.height - 1], [

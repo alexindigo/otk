@@ -2,6 +2,7 @@
 import type { IndexEntry } from "@otk/protocol";
 import { OtkDb, permissionMigrations, PermissionStore } from "@otk/store";
 import { PermissionFeature } from "../../core/features/approvals.ts";
+import { hostedFailure } from "../../core/reports/contract-failure.ts";
 import { IndexStore } from "../../core/index/store.ts";
 import { fixture } from "./config.ts";
 
@@ -46,7 +47,16 @@ export async function permissionHost(): Promise<{
     store,
     index,
     attach(port) {
-      return new PermissionFeature(store, index, port);
+      return new PermissionFeature(store, index, {
+        ...port,
+        replyPermission: async (...args) => {
+          try {
+            return await port.replyPermission(...args);
+          } catch (error) {
+            throw hostedFailure(error);
+          }
+        },
+      });
     },
   };
 }

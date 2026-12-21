@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
   CapabilityRegistry,
+  type CredentialCommand,
   externalToolCommands,
   type ExternalToolRegistration,
   type Harness,
@@ -30,6 +31,7 @@ export interface DockerLifecycle {
   currentTemplateChanges(): Promise<
     import("@otk/protocol").ContainerTemplateStatus
   >;
+  activeMounts(): readonly string[] | undefined;
 }
 
 export const dockerDisplayName = "OpenCode";
@@ -42,6 +44,7 @@ export function createDockerHarness(
     loadTemplates?: () => Promise<readonly LoadedContainerTemplate[]>;
     templateStatus?: (update: TemplateUpdate | undefined) => void;
     pathOverrides?: () => readonly import("./path-overrides.ts").PathOverride[];
+    credentialCommand?: CredentialCommand;
     makeInner(
       paths: { serviceFile: string; db: string; statePath: string },
       externalTools: readonly ExternalToolRegistration[],
@@ -93,6 +96,7 @@ export function createDockerHarness(
       "container",
       instance.externalStatus.bind(instance),
       instance.externalSignIn.bind(instance),
+      options.credentialCommand,
     ),
     environmentView,
   );
@@ -455,6 +459,7 @@ export function createDockerHarness(
     stopContainer: () => change("stop"),
     applyContainerTemplate: () => change("apply"),
     currentTemplateChanges,
+    activeMounts: () => instance.activeMounts,
     storage: inner.storage?.bind(inner),
     catalogSnapshots: inner.catalogSnapshots?.bind(inner),
     capabilities: Object.freeze({ ...inherited, ...registry.capabilities }),

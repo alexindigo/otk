@@ -450,6 +450,7 @@ async function startFixture(
         name: template.name,
         label: template.label,
         network: template.network,
+        kind: "injected",
         opencode: template.opencode.version,
         mounts: template.mounts,
       }],

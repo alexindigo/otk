@@ -12,7 +12,7 @@ import { fromFileUrl, relative, resolve, toFileUrl } from "@std/path";
 import type { ActionOperation, OpenCodeClient, V2Client } from "./client.ts";
 import { opencodeV2SessionID as ids } from "./ids.ts";
 import { selectAction } from "./session-actions.ts";
-import { mapCommands, mapSkills, mergeCommands } from "./catalog-readers.ts";
+import { mapSkills, mergeCommands, readCommands } from "./catalog-readers.ts";
 type Files = NonNullable<
   Parameters<OpenCodeClient["session"]["command"]>[0]["files"]
 >;
@@ -143,11 +143,7 @@ export function commands(
     const location = raw.location;
     if (list) return { raw, options: await list(id, signal) };
     const [commands, skills] = await Promise.all([
-      c.read(
-        (api) => api.command.list({ location }, { signal }),
-        signal,
-        "interactive",
-      ),
+      readCommands(c, { location }, signal),
       c.read(
         (api) => api.skill.list({ location }, { signal }),
         signal,
@@ -157,7 +153,7 @@ export function commands(
     return {
       raw,
       options: mergeCommands(
-        mapCommands(commands.data),
+        commands,
         mapSkills(skills.data),
       ),
     };

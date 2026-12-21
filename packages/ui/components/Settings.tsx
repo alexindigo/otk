@@ -49,6 +49,8 @@ export default function Settings(props: {
     onSave(next: HydrationSettings): Promise<void> | void;
   };
   signing?: import("solid-js").Element;
+  targets?: import("solid-js").Element;
+  adapters?: import("solid-js").Element;
 }): import("solid-js").Element {
   const defaults = () =>
     props.sidecars.find((item) => item.id === LOCAL_SIDECAR)?.defaults;
@@ -74,6 +76,7 @@ export default function Settings(props: {
       />
       <ScrollRegion class="otk-settings-body">
         <div class="otk-settings-content">
+          {props.adapters}
           {props.appearance}
           <Show when={props.composer}>
             <section
@@ -286,6 +289,7 @@ export default function Settings(props: {
               </ol>
             </Show>
           </Form>
+          {props.targets}
           {props.signing}
         </div>
       </ScrollRegion>

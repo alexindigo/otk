@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { createEffect } from "solid-js";
+import { createEffect, untrack } from "solid-js";
 import {
   type ComposerConnection,
   type ComposerSelection,
@@ -25,7 +25,12 @@ export function bindComposerSelection(
     connection,
     onToolCompleted: ctx.onToolCompleted,
     modelCatalog: ctx.modelCatalog,
-    directoryCatalog: ctx.directoryCatalog,
+    get directoryCatalog() {
+      return ctx.directoryCatalog;
+    },
+    activeDirectoryCatalog: () => ctx.activeDirectoryCatalog?.(),
+    slottedModels: ctx.slottedModels,
+    activeSlot: ctx.activeSlot,
     load: {
       agents: (signal) =>
         ctx.rpc(
@@ -43,7 +48,15 @@ export function bindComposerSelection(
     },
     factory: solidState,
   });
-  createEffect(connection, owner.connect);
+  createEffect(
+    () =>
+      [
+        connection(),
+        ctx.activeDirectoryCatalog?.(),
+        ctx.directoryCatalog,
+      ] as const,
+    ([conn]) => untrack(() => owner.connect(conn)),
+  );
   ctx.own(owner.dispose);
   return owner;
 }

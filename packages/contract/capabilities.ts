@@ -654,3 +654,136 @@ export interface ModelsWarmCapability {
     call: Call,
   ): Promise<ModelsWarmReleaseResult>;
 }
+
+/** Exact native transcript/tree fingerprint checked across transfer handoff. @implementedBy adapter */
+export interface SessionTransferWitness {
+  messageCount: number;
+  lastMessageID: string | null;
+  timeUpdated: number;
+  childIDs: readonly string[];
+}
+
+/** Native session summary returned when enumerating a live instance. @implementedBy adapter */
+export interface NativeSessionSummary {
+  id: string;
+  parentID?: string;
+  directory: string;
+  title?: string;
+  timeCreated: number;
+  timeUpdated: number;
+  archived?: boolean;
+}
+
+/** Available provider/model entry with its supported effort/variant names. @implementedBy adapter */
+export interface AvailableModelEntry {
+  provider: string;
+  model: string;
+  variants: readonly string[];
+}
+
+/** Input for listing live native sessions on an instance. @implementedBy otk */
+// deno-lint-ignore no-empty-interface -- additional input fields are optional.
+export interface SessionTransferListInput {}
+
+/** Result of listing live native sessions on an instance. @implementedBy adapter */
+export interface SessionTransferListResult {
+  items: readonly NativeSessionSummary[];
+}
+
+/** Input for checking quiescence, effective selection and witness of one session. @implementedBy otk */
+export interface SessionQuiescenceInput {
+  sessionID: string;
+}
+
+/** Native quiescence, effective selection and witness for one session. @implementedBy adapter */
+export interface SessionQuiescenceResult {
+  idle: boolean;
+  blocked: boolean;
+  reason?: string;
+  directory: string;
+  parentID?: string;
+  effectiveSelection: SelectionFact;
+  witness: SessionTransferWitness;
+}
+
+/** Input for reading available provider/model/variant entries for a directory. @implementedBy otk */
+export interface SessionAvailableModelsInput {
+  directory: string;
+}
+
+/** Available provider/model entries on a target instance. @implementedBy adapter */
+export interface SessionAvailableModelsResult {
+  items: readonly AvailableModelEntry[];
+}
+
+/** Input for exporting one native session payload. @implementedBy otk */
+export interface SessionExportInput {
+  sessionID: string;
+}
+
+/** Exported session payload together with its directory and witness. @implementedBy adapter */
+export interface SessionExportResult {
+  payload: unknown;
+  directory: string;
+  witness: SessionTransferWitness;
+}
+
+/** Typed classification of one session import attempt on a target instance. */
+export type SessionImportOutcome = OpenValue<
+  | "imported"
+  | "conflict-existing"
+  | "conflict-message"
+  | "rejected"
+  | "unknown"
+>;
+
+/** Input for importing one exported session onto a target instance. @implementedBy otk */
+export interface SessionImportInput {
+  sessionID: string;
+  payload: unknown;
+  directory: string;
+}
+
+/** Result of importing one exported session onto a target instance. @implementedBy adapter */
+export interface SessionImportResult {
+  outcome: SessionImportOutcome;
+  reason?: string;
+}
+
+/** Input for removing an unowned target copy after failed/cancelled transfer. @implementedBy otk */
+export interface SessionRemoveUnownedCopyInput {
+  sessionID: string;
+}
+
+/** Result of removing an unowned target copy. @implementedBy adapter */
+export interface SessionRemoveUnownedCopyResult {
+  removed: boolean;
+}
+
+/** Adapter-owned session export/import, quiescence and catalog checks. @implementedBy adapter */
+export interface SessionTransferCapability {
+  listNativeSessions?(
+    input: SessionTransferListInput,
+    call: Call,
+  ): Promise<SessionTransferListResult>;
+  quiescence?(
+    input: SessionQuiescenceInput,
+    call: Call,
+  ): Promise<SessionQuiescenceResult>;
+  availableModels?(
+    input: SessionAvailableModelsInput,
+    call: Call,
+  ): Promise<SessionAvailableModelsResult>;
+  exportSession?(
+    input: SessionExportInput,
+    call: Call,
+  ): Promise<SessionExportResult>;
+  importSession?(
+    input: SessionImportInput,
+    call: Call,
+  ): Promise<SessionImportResult>;
+  removeUnownedCopy?(
+    input: SessionRemoveUnownedCopyInput,
+    call: Call,
+  ): Promise<SessionRemoveUnownedCopyResult>;
+}

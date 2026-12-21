@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertRejects } from "@std/assert";
+import { OperationFailure, requestFingerprint } from "@otk/protocol";
 import type {
+  ExternalToolsCapability,
   ModelCatalog,
   ProviderIntegration,
   ProviderMethod,
@@ -17,6 +19,7 @@ import { registerProviders } from "../../../core/features/providers.ts";
 import { OwnershipMap } from "../../../core/index/ownership.ts";
 import { InstanceRegistry } from "../../../core/instances.ts";
 import { RpcRegistry } from "../../../core/ws/registry.ts";
+import type { RequestExecution } from "../../../core/requests/types.ts";
 import { test } from "../../support/resources.ts";
 import { stub } from "./rpc_test.ts";
 import { fixture } from "./support.ts";
@@ -30,6 +33,123 @@ const key = { kind: "key", label: "API key" } as const;
 const browser = { kind: "oauth", id: "browser", label: "Browser" } as const;
 const device = { kind: "oauth", id: "device", label: "Device code" } as const;
 const methods: ProviderMethod[] = [key, browser, device];
+
+test("tool sign-out is fenced to the selected provider dialog and keeps command errors private", async () => {
+  const db = new OtkDb(await fixture(), [sessionOwnersMigrations], {
+    busyms: 0,
+  });
+  const basic = { list: () => [], refresh() {}, launch: () => undefined };
+  const host = stub({ externalTools: basic });
+  const instances = new InstanceRegistry({ id: "host", kind: "stub" }, host);
+  const effects: string[] = [];
+  const pinned: string[] = [];
+  const signal = new AbortController().signal;
+  let failure: Error | undefined;
+  const tools: ExternalToolsCapability = {
+    ...basic,
+    signOut(id, active) {
+      assertEquals(active, signal);
+      effects.push(id);
+      return failure ? Promise.reject(failure) : Promise.resolve();
+    },
+  };
+  const dev = instances.add(
+    { id: "dev", kind: "stub" },
+    stub({ externalTools: tools }),
+  );
+  const rpc = new RpcRegistry(host, db);
+  rpc.bindSessions(
+    instances,
+    new OwnershipMap(new SessionOwners(db), () => {}),
+  );
+  registerProviders(rpc);
+  const execution: RequestExecution = {
+    signal,
+    key: { clientID: "test", key: "test", window: "test" },
+    principal: "owner",
+    pinInstance: (id) => {
+      pinned.push(id);
+    },
+    progress() {},
+    checkpoint: () => Promise.resolve(),
+    beforeEffect: () => {
+      effects.push("fenced");
+      return Promise.resolve();
+    },
+    local() {
+      throw new Error("Expected a native effect");
+    },
+  };
+  try {
+    for (const owner of [instances.default, dev]) {
+      await owner.start({} as HarnessSink);
+      owner.connectionState = "connected";
+    }
+    const method = "providers.tool.signOut";
+    const params = {
+      instance: "dev",
+      generation: dev.providerGeneration,
+      principal: await requestFingerprint("principal:owner"),
+      toolID: "fixture-tool",
+    };
+    for (const invalid of [{ generation: "old" }, { principal: "other" }]) {
+      const rejected = await assertRejects(
+        () => rpc.prepare(method, { ...params, ...invalid }).run(execution),
+        OperationFailure,
+      );
+      assertEquals(rejected.code, "providers.dialog");
+    }
+    assertEquals(effects, []);
+    const unsupported = await assertRejects(
+      () =>
+        rpc.prepare(method, {
+          ...params,
+          instance: "host",
+          generation: instances.default.providerGeneration,
+        }).run(execution),
+      OperationFailure,
+    );
+    assertEquals(
+      unsupported.facts?.reason,
+      "This tool cannot sign out from Settings.",
+    );
+    assertEquals(effects, []);
+
+    pinned.length = 0;
+    assertEquals(await rpc.prepare(method, params).run(execution), null);
+    assertEquals([...new Set(pinned)], ["dev"]);
+    assertEquals(effects, ["fenced", "fixture-tool"]);
+
+    failure = new Error("/private/path: private tool output");
+    const rejected = await assertRejects(
+      () => rpc.prepare(method, params).run(execution),
+      OperationFailure,
+    );
+    assertEquals(rejected.code, method);
+    assertEquals(
+      rejected.facts?.reason,
+      "Could not sign out of this tool. Check its status and try again.",
+    );
+    assertEquals(rejected.cause, undefined);
+
+    await assertRejects(
+      () =>
+        rpc.prepare(method, params).run({
+          ...execution,
+          beforeEffect() {
+            dev.connectionState = "reconnecting";
+            return Promise.resolve();
+          },
+        }),
+      OperationFailure,
+    );
+    assertEquals(effects, ["fenced", "fixture-tool", "fenced", "fixture-tool"]);
+  } finally {
+    await dev.stop();
+    await instances.default.stop();
+    db.close();
+  }
+});
 
 Deno.test("provider sign-in prefers recorded host method, then first OAuth", () => {
   assertEquals(chooseSignInMethod("device", methods), device);

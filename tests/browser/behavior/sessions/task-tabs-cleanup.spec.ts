@@ -194,6 +194,11 @@ for (const action of ["first", "additional", "legacy-empty"]) {
         await page.locator("input[name=taskName]").fill("Podman");
         await page.locator("dialog button[type=submit]").click();
         await expect(page.locator("dialog[open]")).toHaveCount(0);
+        await expect(page.getByRole("tab", { name: "Podman" }))
+          .toHaveAttribute("aria-selected", "true");
+        await state.queue(["ok"]);
+        await promptBox(page).fill("Materialize Podman task");
+        await promptBox(page).press("Enter");
       } else {
         const task = await state.product("tasks.create", {
           name: "Podman",
@@ -208,6 +213,10 @@ for (const action of ["first", "additional", "legacy-empty"]) {
         );
         before = await tabIDs();
         await newSessionInTask(page).click();
+        await expect(page).toHaveURL(/#project\/.+\/new\/.+/);
+        await state.queue(["ok"]);
+        await promptBox(page).fill("Materialize session in Podman");
+        await promptBox(page).press("Enter");
       }
       const record = async () =>
         (await state.product("tasks.list", { directory: state.directory }))

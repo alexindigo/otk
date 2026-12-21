@@ -38,21 +38,13 @@ export function relayProviders(
     return {
       ...attempt,
       async status(signal) {
-        try {
-          const status = await attempt.status(signal);
-          if (status !== "pending") close();
-          return status;
-        } catch (error) {
-          if (!signal?.aborted) close();
-          throw error;
-        }
+        const status = await attempt.status(signal);
+        if (status !== "pending") close();
+        return status;
       },
       async complete(code, operation) {
-        try {
-          await attempt.complete(code, operation);
-        } finally {
-          close();
-        }
+        await attempt.complete(code, operation);
+        close();
       },
       async cancel(operation) {
         close();
@@ -60,9 +52,11 @@ export function relayProviders(
       },
     };
   };
-  return {
+  // Require every key without making its optional value non-undefined.
+  const relayed = {
     list: inner.list.bind(inner),
     signIn: inner.signIn?.bind(inner),
+    signInToolID: inner.signInToolID?.bind(inner),
     observe: inner.observe.bind(inner),
     account: inner.account.bind(inner),
     readAgentModels: inner.readAgentModels?.bind(inner),
@@ -70,5 +64,6 @@ export function relayProviders(
       const attempt = await inner.start(input, operation);
       return attempt ? wrap(attempt) : null;
     },
-  };
+  } satisfies ProvidersCapability & Record<keyof ProvidersCapability, unknown>;
+  return relayed;
 }

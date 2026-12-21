@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
-import type { Call, InstanceID, PipeInput, Process } from "@otk/contract";
+import type {
+  Call,
+  InstanceID,
+  PipeInput,
+  Process,
+  Storage,
+} from "@otk/contract";
 import {
   type ContentOp,
   type HarnessSink,
@@ -10,6 +16,16 @@ import {
 } from "../../../tests/support/contract-host.ts";
 import { AcpError, AcpPeer } from "../rpc.ts";
 import { AntigravityAdapter, registration } from "../adapter.ts";
+import {
+  configCatalog,
+  configCatalogEqual,
+  directoryAgentCatalog,
+  mergeCliModels,
+  mergeConfigCatalog,
+  parseCliModels,
+  parseConfigCatalog,
+  serializeConfigCatalog,
+} from "../catalogs.ts";
 import { acpArgv } from "../profile.ts";
 import { antigravitySessionID as ids } from "../ids.ts";
 import { permissionResponse } from "../permissions.ts";
@@ -41,10 +57,27 @@ const updateText = (sessionUpdate: string, text: string) => ({
   content: { type: "text", text },
 });
 
-function fake(signedOut = false) {
+function fake(
+  signedOut = false,
+  options: { persistOnPrompt?: boolean; extraModels?: string[] } = {},
+) {
   let created = false;
   let saved = false;
+  let authOut = signedOut;
+  let currentModel = "fixture-base";
+  const currentConfig = () => [
+    {
+      ...nativeConfig[0],
+      currentValue: currentModel,
+      options: [
+        ...nativeConfig[0].options,
+        ...(options.extraModels ?? []).map((value) => ({ value, name: value })),
+      ],
+    },
+    nativeConfig[1],
+  ];
   const methods: string[] = [], replies: unknown[] = [];
+  const configCalls: { configId: string; value: string }[] = [];
   let cancelled = Promise.withResolvers<void>();
   let started = 0;
   function pipe(input: PipeInput, call: Call) {
@@ -70,29 +103,41 @@ function fake(signedOut = false) {
             },
           };
         }
-        if (signedOut) throw new AcpError(-32000);
+        if (authOut) throw new AcpError(-32000);
         switch (method) {
           case "session/new":
             assertEquals(params.cwd, directory);
             created = true;
-            return { sessionId, configOptions: nativeConfig };
+            return { sessionId, configOptions: currentConfig() };
+          case "session/set_config_option": {
+            const set = raw as { configId: string; value: string };
+            configCalls.push({ configId: set.configId, value: set.value });
+            if (set.configId === "selected-model") currentModel = set.value;
+            return { configOptions: currentConfig() };
+          }
           case "session/list":
             return {
-              sessions: created
+              sessions: (options.persistOnPrompt ? saved : created)
                 ? [{ sessionId, cwd: directory, title: "Fixture" }]
                 : [],
             };
           case "session/load":
+            if (options.persistOnPrompt && !saved) throw new AcpError(-32002);
             if (saved) {
               await update(
                 updateText("user_message_chunk", "Use the fixture tool"),
               );
               await update(updateText("agent_message_chunk", "Fixture end"));
             }
-            return { configOptions: nativeConfig };
+            return { configOptions: currentConfig() };
           case "session/resume":
-            return { configOptions: nativeConfig };
+            return { configOptions: currentConfig() };
           case "session/prompt": {
+            if (params.prompt?.[0]?.text === "No tool") {
+              await update(updateText("agent_message_chunk", "ok"));
+              saved = true;
+              return { stopReason: "end_turn" };
+            }
             if (params.prompt?.[0]?.text === "Wait for cancel") {
               await update(updateText("agent_message_chunk", "Waiting"));
               await cancelled.promise;
@@ -154,26 +199,109 @@ function fake(signedOut = false) {
       }),
     });
   }
-  return { pipe, methods, replies };
+  return {
+    pipe,
+    methods,
+    replies,
+    configCalls,
+    pipes() {
+      return started;
+    },
+    setSaved(value: boolean) {
+      saved = value;
+    },
+    setSignedOut(value: boolean) {
+      authOut = value;
+    },
+  };
 }
 
-function fixture(peer: ReturnType<typeof fake>) {
+function memoryStorage(initial = new Map<string, unknown>()): {
+  storage: Storage;
+  entries: Map<string, unknown>;
+} {
+  const entries = new Map(initial);
+  const storage: Storage = {
+    get({ key }) {
+      return Promise.resolve({ value: entries.get(key) });
+    },
+    put({ key, value }) {
+      entries.set(key, structuredClone(value));
+      return Promise.resolve({});
+    },
+    delete({ key }) {
+      entries.delete(key);
+      return Promise.resolve({});
+    },
+    scan({ prefix }) {
+      const items = [...entries.entries()]
+        .filter(([key]) => !prefix || key.startsWith(prefix))
+        .map(([key, value]) => ({ key, value }));
+      return Promise.resolve({ items });
+    },
+    batch({ writes }) {
+      for (const write of writes) {
+        if (write.kind === "put") {
+          entries.set(write.key, structuredClone(write.value));
+        } else entries.delete(write.key);
+      }
+      return Promise.resolve({});
+    },
+  };
+  return { storage, entries };
+}
+
+function cliProcess(stdout: () => string | Promise<string>) {
+  const calls: string[][] = [];
+  const process: Pick<Process, "run" | "output"> = {
+    run({ argv }, { signal }) {
+      signal.throwIfAborted();
+      const [program, flag, , action, path] = argv;
+      calls.push([program, flag, action, path]);
+      return Promise.resolve({ handle: "models" });
+    },
+    async output({ handle }, { signal }) {
+      assertEquals(handle, "models");
+      signal.throwIfAborted();
+      return {
+        stdout: new Response(await stdout()).body!,
+        stderr: new Response("Loading models...").body!,
+      };
+    },
+  };
+  return { process, calls };
+}
+
+function fixture(
+  peer: ReturnType<typeof fake>,
+  storage?: Storage,
+  cli?: Pick<Process, "run" | "output">,
+) {
   const ingress = new TranscriptPublication({
     replayops: 128,
     replaybytes: 64 * 1024,
   });
-  const states: string[] = [], events: ContentOp[] = [];
+  const states: string[] = [], events: ContentOp[] = [], upserts: string[] = [];
+  const problems: Array<{ code: string; text: string } | undefined> = [];
+  const errors: Array<{ code: string; message: string }> = [];
   let arrival = Promise.withResolvers<void>();
   const sink: HarnessSink = {
-    connection(state) {
+    connection(state, problem) {
       states.push(state);
+      problems.push(problem);
+    },
+    error(value) {
+      errors.push(value);
     },
     content(_id, op) {
       events.push(op);
       arrival.resolve();
     },
     indexReset() {},
-    indexUpsert() {},
+    indexUpsert(meta) {
+      upserts.push(meta.id);
+      arrival.resolve();
+    },
     indexRemove() {},
     bootstrapComplete() {},
     invalidate() {},
@@ -183,12 +311,12 @@ function fixture(peer: ReturnType<typeof fake>) {
     return Promise.reject(new Error("Unexpected fake process operation"));
   }
   const process: Process = {
-    run: unexpectedProcessCall,
+    run: cli?.run ?? unexpectedProcessCall,
     spawn: unexpectedProcessCall,
     adopt: unexpectedProcessCall,
     state: unexpectedProcessCall,
     signal: unexpectedProcessCall,
-    output: unexpectedProcessCall,
+    output: cli?.output ?? unexpectedProcessCall,
     owned: unexpectedProcessCall,
     env: unexpectedProcessCall,
     pipe: peer.pipe,
@@ -202,6 +330,7 @@ function fixture(peer: ReturnType<typeof fake>) {
         instanceID: "fake" as InstanceID,
         report,
         log() {},
+        ...(storage ? { storage } : {}),
         clock: {
           now() {
             return { now: 100 };
@@ -231,7 +360,23 @@ function fixture(peer: ReturnType<typeof fake>) {
       arrival = Promise.withResolvers<void>();
     }
   }
-  return { adapter, sink, events, states, observe };
+  async function waitFor(predicate: () => boolean) {
+    while (!predicate()) {
+      await arrival.promise;
+      arrival = Promise.withResolvers<void>();
+    }
+  }
+  return {
+    adapter,
+    sink,
+    events,
+    upserts,
+    states,
+    problems,
+    errors,
+    observe,
+    waitFor,
+  };
 }
 
 Deno.test("ACP adapter creates, lists, streams, accepts the chosen permission and reopens native history", async () => {
@@ -326,29 +471,146 @@ Deno.test("ACP adapter creates, lists, streams, accepts the chosen permission an
   }
 });
 
-Deno.test("ACP signed-out listing and creation fail without disconnecting the adapter", async () => {
-  const f = fixture(fake(true)), { core } = f.adapter;
+Deno.test("ACP signed-out adapter reports unavailable quietly instead of failing session lists and recovers on sign-in", async () => {
+  const peer = fake(true), f = fixture(peer), { core } = f.adapter;
   await core.start(f.sink);
   try {
-    for (
-      const read of [
-        () => core.listSessions({ directory }),
-        () => core.createSession({ directory }),
-      ]
-    ) {
-      const error = await assertRejects(async () => {
-        await read();
-      }, OperationFailure);
-      assertEquals(error.code, "provider-auth");
-      assertEquals(error.outcome, "rejected");
-      assertEquals(error.cause, undefined);
-      assertEquals(JSON.stringify(error).includes("ProviderAuthError"), false);
-      assertEquals(
-        error.facts?.reason,
-        "Sign in to Antigravity in Settings > Providers",
-      );
-    }
-    assertEquals(f.states, ["connecting", "connected"]);
+    assertEquals(f.states, ["connecting", "unavailable"]);
+    assertEquals(f.problems, [undefined, {
+      code: "provider-auth",
+      text: "Sign in to Antigravity in Settings > Providers",
+    }]);
+    assertEquals(f.errors, []);
+
+    const listed = await core.listSessions({ directory });
+    assertEquals(listed.items, []);
+    assertEquals(listed.older, null);
+    assertEquals(await core.identities([id]), []);
+    assertEquals(f.states, ["connecting", "unavailable"]);
+    assertEquals(f.errors, []);
+
+    const error = await assertRejects(
+      () => core.createSession({ directory }),
+      OperationFailure,
+    );
+    assertEquals(error.code, "provider-auth");
+    assertEquals(error.outcome, "rejected");
+    assertEquals(error.cause, undefined);
+    assertEquals(JSON.stringify(error).includes("ProviderAuthError"), false);
+    assertEquals(
+      error.facts?.reason,
+      "Sign in to Antigravity in Settings > Providers",
+    );
+    assertEquals(f.states, ["connecting", "unavailable"]);
+
+    // Once signed in, the next session list transitions cleanly back to connected.
+    peer.setSignedOut(false);
+    assertEquals((await core.listSessions({ directory })).items, []);
+    assertEquals(f.states, ["connecting", "unavailable", "connected"]);
+    assertEquals(f.problems.at(-1), undefined);
+    const created = await core.createSession({ directory });
+    assertEquals(created.id, id);
+    assertEquals(
+      (await core.listSessions({ directory })).items.map((row) => row.id),
+      [id],
+    );
+
+    // Mid-session auth expiry transitions quietly back to unavailable on listing.
+    peer.setSignedOut(true);
+    assertEquals((await core.listSessions({ directory })).items, []);
+    assertEquals(f.states, [
+      "connecting",
+      "unavailable",
+      "connected",
+      "unavailable",
+    ]);
+    assertEquals(f.problems.at(-1), {
+      code: "provider-auth",
+      text: "Sign in to Antigravity in Settings > Providers",
+    });
+    assertEquals(f.errors, []);
+  } finally {
+    await core.stop();
+  }
+});
+
+Deno.test("ACP adapter serves identity, list entry, and empty history for fresh unpersisted sessions until first turn persists", async () => {
+  const peer = fake(false, { persistOnPrompt: true }),
+    f = fixture(peer),
+    { core } = f.adapter;
+  await core.start(f.sink);
+  try {
+    const created = await core.createSession({ directory });
+    assertEquals(created.id, id);
+
+    // Before first turn persists, session/list omits the session and session/load returns -32002.
+    assertEquals(await core.identities([id, "opcv2-other"]), [{
+      id,
+      directory,
+    }]);
+    assertEquals(
+      (await core.listSessions({ directory })).items.map((row) => row.id),
+      [id],
+    );
+    assertEquals(
+      (await core.listSessions({ directory: "/guest/other" })).items,
+      [],
+    );
+
+    // Fresh empty session must return empty history without spawning a second ACP peer or session/load.
+    const emptyPage = await core.listMessages(id, {});
+    assertEquals(emptyPage.items, []);
+    assertEquals(peer.methods.includes("session/load"), false);
+    assertEquals(peer.pipes(), 1);
+
+    // Holding a fresh session must snapshot empty history without spawning a second ACP peer.
+    const upsertsBeforeHold = f.upserts.length;
+    core.subscriptions(id, 1);
+    await f.waitFor(() => f.upserts.length > upsertsBeforeHold);
+    assertEquals(f.errors, []);
+    assertEquals(peer.methods.includes("session/load"), false);
+    assertEquals(peer.pipes(), 1);
+
+    // Starting a prompt clears fresh; while the first turn is still unpersisted (-32002),
+    // listMessages returns [] instead of failing the live session.
+    const call = f.adapter.capabilities.prompt!.prompt({
+      sessionID: id,
+      mode: "normal",
+      messageID: "first-turn",
+      parts: [{ kind: "text", text: "Use the fixture tool" }],
+    });
+    await f.observe((op) => op.op === "permission.upsert");
+    const midTurnPage = await core.listMessages(id, {});
+    assertEquals(midTurnPage.items, []);
+    assertEquals(peer.methods.includes("session/load"), true);
+
+    const [request] = await f.adapter.capabilities.permissions!.listPermissions(
+      id,
+    );
+    await f.adapter.capabilities.permissions!.replyPermission({
+      sessionID: id,
+      requestID: request.id,
+      optionId: "one",
+    });
+    assertEquals(await call, { messageID: "first-turn", state: "started" });
+
+    // Once the turn persists, session/list returns it once (no duplicate) and session/load replays history.
+    assertEquals(
+      (await core.listSessions({ directory })).items.map((row) => row.id),
+      [id],
+    );
+    const persistedPage = await core.listMessages(id, {});
+    assertEquals(
+      persistedPage.items.map((item) => item.role),
+      ["user", "assistant"],
+    );
+
+    // After persistence was confirmed, a later -32002 indicates a genuinely missing session and must reject.
+    peer.setSaved(false);
+    await assertRejects(
+      () => core.listMessages(id, {}),
+      OperationFailure,
+    );
   } finally {
     await core.stop();
   }
@@ -383,4 +645,395 @@ Deno.test("content and tool mapping preserve native text, media and partial stat
     "completed",
     "done",
   ]);
+});
+
+Deno.test("ACP directory catalog helpers merge, serialize, parse, compare, and mark primary modes", () => {
+  const full = configCatalog({ configOptions: nativeConfig });
+  assertEquals(directoryAgentCatalog(full), [{
+    id: "ode",
+    name: "Ode",
+    description: undefined,
+    primary: true,
+    mention: false,
+  }]);
+  const modelOnly = configCatalog({ configOptions: [nativeConfig[0]] });
+  const modeOnly = configCatalog({ configOptions: [nativeConfig[1]] });
+  const merged = mergeConfigCatalog(modelOnly, modeOnly);
+  assert(configCatalogEqual(merged, full));
+  const roundTripped = parseConfigCatalog(serializeConfigCatalog(merged));
+  assert(configCatalogEqual(roundTripped, full));
+  assertEquals(parseConfigCatalog(null), undefined);
+  assertEquals(
+    parseConfigCatalog({ model: { configId: "x", values: [] } }),
+    undefined,
+  );
+});
+
+Deno.test("ACP CLI model parser trims TSV, skips malformed rows, and keeps the first name per ID", () => {
+  const stdout = [
+    "",
+    "Loading models...",
+    " \tMissing ID",
+    "missing-name\t ",
+    "extra\tcolumn\tignored",
+    " first\t First model \r",
+    "first\tDuplicate",
+    "second\tSecond model",
+  ].join("\n");
+  const values = [
+    { id: "first", name: "First model" },
+    { id: "second", name: "Second model" },
+  ];
+  assertEquals(parseCliModels(stdout, "native-option", "second"), {
+    model: { configId: "native-option", selected: "second", values },
+    mode: undefined,
+  });
+  assertEquals(parseCliModels(stdout, undefined, "missing"), {
+    model: { configId: "model", values },
+    mode: undefined,
+  });
+  assertEquals(parseCliModels("\nNot signed in\r\n\t\n"), undefined);
+});
+
+Deno.test("ACP CLI model merge preserves native controls and only retains a selection that is still offered", () => {
+  const previous = configCatalog({ configOptions: nativeConfig });
+  const fresh = parseCliModels(
+    "fixture-base\tRenamed model\nnew\tNew model\n",
+  )!;
+  assertEquals(mergeCliModels(undefined, fresh), fresh);
+  assertEquals(mergeCliModels(previous, fresh), {
+    model: {
+      configId: "selected-model",
+      selected: "fixture-base",
+      values: fresh.model!.values,
+    },
+    mode: previous.mode,
+  });
+  const replacement = parseCliModels("new\tNew model\n")!;
+  assertEquals(mergeCliModels(previous, replacement), {
+    model: {
+      configId: "selected-model",
+      values: replacement.model!.values,
+    },
+    mode: previous.mode,
+  });
+});
+
+Deno.test("ACP catalogs.directory serves cached configOptions from storage without session/new probes and retains capability across updates", async () => {
+  const store = memoryStorage();
+  const peer = fake();
+  const first = fixture(peer, store.storage);
+  await first.adapter.core.start(first.sink);
+  const controller = new AbortController();
+  const updates: unknown[] = [];
+  try {
+    const catalogs = first.adapter.capabilities.catalogs;
+    assert(catalogs, "Expected hosted directory catalogs capability");
+    const initial = await catalogs.watch(
+      directory,
+      (value) => updates.push(value),
+      controller.signal,
+    );
+    await catalogs.demand(
+      directory,
+      { kinds: ["models", "agents"], intent: "consumer" },
+      controller.signal,
+    );
+    await catalogs.refresh(directory, controller.signal, ["models"]);
+    assertEquals(peer.methods.includes("session/new"), false);
+    assertEquals(initial.values.models?.state, "ready");
+    assertEquals(initial.values.models?.value?.providers, []);
+    assertEquals(initial.values.agents?.state, "ready");
+    assertEquals(initial.values.agents?.value, []);
+
+    // Creating a real session observes configOptions, updates watched catalogs, persists to storage, and retains catalogs.directory.
+    await first.adapter.core.createSession({ directory });
+    assertEquals(
+      peer.methods.filter((method) => method === "session/new").length,
+      1,
+    );
+    assert(
+      first.adapter.capabilities.catalogs,
+      "catalogs.directory retained after status.capabilities update",
+    );
+    await first.adapter.capabilities.catalogs.refresh(
+      directory,
+      controller.signal,
+      ["models", "agents"],
+    );
+    const afterCreate = await first.adapter.capabilities.catalogs.watch(
+      directory,
+      () => {},
+      controller.signal,
+    );
+    assertEquals(afterCreate.values.models?.state, "ready");
+    assertEquals(
+      afterCreate.values.models?.value?.providers[0]?.models.map((m) => m.id),
+      ["fixture-base"],
+    );
+    assertEquals(afterCreate.values.agents?.state, "ready");
+    assertEquals(
+      afterCreate.values.agents?.value?.map((a) => ({
+        id: a.id,
+        primary: a.primary,
+      })),
+      [{ id: "ode", primary: true }],
+    );
+    assert(store.entries.size > 0, "Expected catalog saved to Context.storage");
+  } finally {
+    controller.abort();
+    await first.adapter.core.stop();
+  }
+
+  // Fresh adapter instance hydrates persisted catalog from Context.storage with zero session/new calls.
+  const secondPeer = fake();
+  const second = fixture(secondPeer, store.storage);
+  await second.adapter.core.start(second.sink);
+  const secondController = new AbortController();
+  try {
+    const hydrated = await second.adapter.capabilities.catalogs!.watch(
+      directory,
+      () => {},
+      secondController.signal,
+    );
+    assertEquals(secondPeer.methods.includes("session/new"), false);
+    assertEquals(hydrated.values.models?.state, "ready");
+    assertEquals(
+      hydrated.values.models?.value?.providers[0]?.models.map((m) => m.id),
+      ["fixture-base"],
+    );
+    assertEquals(hydrated.values.agents?.value?.[0]?.primary, true);
+  } finally {
+    secondController.abort();
+    await second.adapter.core.stop();
+  }
+});
+
+type HostedCatalogs = NonNullable<
+  ReturnType<typeof fixture>["adapter"]["capabilities"]["catalogs"]
+>;
+type DirectoryCatalog = Awaited<ReturnType<HostedCatalogs["watch"]>>;
+
+function directoryModelIDs(value: DirectoryCatalog): string[] {
+  return value.values.models?.value?.providers.flatMap((provider) =>
+    provider.models.map((model) => model.id)
+  ) ?? [];
+}
+
+Deno.test("ACP discovers draft models before the first native session and shares the in-flight CLI read", async () => {
+  const peer = fake(), store = memoryStorage();
+  const stdout = Promise.withResolvers<string>();
+  const cli = cliProcess(() => stdout.promise);
+  const f = fixture(peer, store.storage, cli.process);
+  const controller = new AbortController();
+  await f.adapter.core.start(f.sink);
+  try {
+    const catalogs = f.adapter.capabilities.catalogs!;
+    const updated = Promise.withResolvers<DirectoryCatalog>();
+    const initial = await catalogs.watch(directory, (value) => {
+      if (directoryModelIDs(value).length) updated.resolve(value);
+    }, controller.signal);
+    assertEquals(directoryModelIDs(initial), []);
+    assertEquals(cli.calls, [["python3", "-c", "models", home]]);
+
+    const abandoned = new AbortController();
+    const cancelled = assertRejects(
+      () => catalogs.refresh(directory, abandoned.signal, ["models"]),
+      DOMException,
+    );
+    await Promise.resolve();
+    abandoned.abort();
+    await cancelled;
+
+    const demand = catalogs.demand(
+      directory,
+      { kinds: ["models"], intent: "consumer" },
+      controller.signal,
+    );
+    const refresh = catalogs.refresh(directory, controller.signal, ["models"]);
+    stdout.resolve("fixture-base\tFixture model\nfixture-new\tNew model\n");
+    await Promise.all([demand, refresh]);
+    assertEquals(cli.calls.length, 1);
+    assertEquals(directoryModelIDs(await updated.promise), [
+      "fixture-base",
+      "fixture-new",
+    ]);
+    assertEquals(store.entries.get("catalogs.directory.config"), {
+      model: {
+        configId: "model",
+        values: [
+          { id: "fixture-base", name: "Fixture model" },
+          { id: "fixture-new", name: "New model" },
+        ],
+      },
+    });
+    assertEquals(peer.methods, ["initialize", "session/list"]);
+  } finally {
+    stdout.resolve("");
+    controller.abort();
+    await f.adapter.core.stop();
+  }
+});
+
+Deno.test("ACP consumer demand discovers models without a watch", async () => {
+  const peer = fake(), store = memoryStorage();
+  const cli = cliProcess(() => "fixture-base\tFixture model\n");
+  const f = fixture(peer, store.storage, cli.process);
+  await f.adapter.core.start(f.sink);
+  try {
+    await f.adapter.capabilities.catalogs!.demand(directory, {
+      kinds: ["models"],
+      intent: "consumer",
+    });
+    assertEquals(cli.calls, [["python3", "-c", "models", home]]);
+    assertEquals(store.entries.get("catalogs.directory.config"), {
+      model: {
+        configId: "model",
+        values: [{ id: "fixture-base", name: "Fixture model" }],
+      },
+    });
+    assertEquals(peer.methods, ["initialize", "session/list"]);
+  } finally {
+    await f.adapter.core.stop();
+  }
+});
+
+Deno.test("ACP refresh replaces cached free-tier models and publishes all 14 Team Standard choices", async () => {
+  const free = {
+    id: "gemini-4-hydrogen-high",
+    name: "Gemini 4 Hydrogen (High)",
+  };
+  const mode = {
+    configId: "selected-mode",
+    selected: "ode",
+    values: [{ id: "ode", name: "Ode" }],
+  };
+  const cached = {
+    configId: "selected-model",
+    selected: free.id,
+    values: [free],
+  };
+  const key = "catalogs.directory.config";
+  const store = memoryStorage(new Map([[key, { model: cached, mode }]]));
+  const models = [
+    free,
+    { id: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
+    { id: "gemini-4-carbon-medium", name: "Gemini 4 Carbon (Medium)" },
+    { id: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+    ...Array.from({ length: 10 }, (_, i) => ({
+      id: `team-fixture-${i + 1}`,
+      name: `Team fixture ${i + 1}`,
+    })),
+  ];
+  const cli = cliProcess(() =>
+    models.map(({ id, name }) => `${id}\t${name}\n`).join("")
+  );
+  const peer = fake(), f = fixture(peer, store.storage, cli.process);
+  const controller = new AbortController();
+  await f.adapter.core.start(f.sink);
+  try {
+    const catalogs = f.adapter.capabilities.catalogs!;
+    const updated = Promise.withResolvers<DirectoryCatalog>();
+    const initial = await catalogs.watch(directory, (value) => {
+      if (directoryModelIDs(value).length > 1) updated.resolve(value);
+    }, controller.signal);
+    assertEquals(directoryModelIDs(initial), [free.id]);
+    assertEquals(cli.calls, []);
+
+    await catalogs.refresh(directory, controller.signal, ["models"]);
+    assertEquals(cli.calls, [["python3", "-c", "models", home]]);
+    assertEquals(store.entries.get(key), {
+      model: { ...cached, values: models },
+      mode,
+    });
+    const latest = await updated.promise;
+    assertEquals(directoryModelIDs(latest), models.map(({ id }) => id));
+    assertEquals(latest.values.agents?.value, initial.values.agents?.value);
+    assertEquals(peer.methods, ["initialize", "session/list"]);
+  } finally {
+    controller.abort();
+    await f.adapter.core.stop();
+  }
+});
+
+Deno.test("ACP catalogs.directory reports quiet unavailable when signed out and fetches models on sign-in", async () => {
+  const peer = fake(true);
+  const cli = cliProcess(() => "fixture-base\tFixture model\n");
+  const f = fixture(peer, undefined, cli.process);
+  await f.adapter.core.start(f.sink);
+  const controller = new AbortController();
+  try {
+    const signedOut = await f.adapter.capabilities.catalogs!.watch(
+      directory,
+      () => {},
+      controller.signal,
+    );
+    assertEquals(signedOut.values.models?.state, "unavailable");
+    assertEquals(signedOut.values.models?.failure, undefined);
+    assertEquals(signedOut.values.agents?.state, "unavailable");
+    assertEquals(signedOut.values.agents?.failure, undefined);
+    assertEquals(f.errors, []);
+    assertEquals(peer.methods.includes("session/new"), false);
+    assertEquals(cli.calls, []);
+
+    peer.setSignedOut(false);
+    await f.adapter.core.listSessions({ directory });
+    assertEquals(cli.calls, [["python3", "-c", "models", home]]);
+    await f.adapter.capabilities.catalogs!.demand(
+      directory,
+      { kinds: ["models"], intent: "consumer" },
+      controller.signal,
+    );
+    const signedIn = await f.adapter.capabilities.catalogs!.watch(
+      directory,
+      () => {},
+      controller.signal,
+    );
+    assertEquals(signedIn.values.models?.state, "ready");
+    assertEquals(directoryModelIDs(signedIn), ["fixture-base"]);
+    assertEquals(signedIn.values.agents?.state, "ready");
+    assertEquals(cli.calls.length, 1);
+    assertEquals(peer.methods.includes("session/new"), false);
+    assertEquals(f.errors, []);
+  } finally {
+    controller.abort();
+    await f.adapter.core.stop();
+  }
+});
+
+Deno.test("ACP adapter honors selectionEdits and skips unedited composer fields", async () => {
+  const peer = fake(false, { extraModels: ["fixture-next"] });
+  const f = fixture(peer);
+  await f.adapter.core.start(f.sink);
+  try {
+    await f.adapter.core.createSession({ directory });
+    // Full composer payload with selectionEdits: [] never calls session/set_config_option,
+    // even when stale/different values are carried in selection.
+    await f.adapter.capabilities.prompt!.prompt({
+      sessionID: id,
+      mode: "normal",
+      messageID: "msg-unedited",
+      agent: "stale-agent",
+      model: { provider: "antigravity", model: "fixture-next" },
+      selectionEdits: [],
+      parts: [{ kind: "text", text: "No tool" }],
+    });
+    assertEquals(peer.configCalls, []);
+
+    // Explicit model edit calls session/set_config_option for model only.
+    await f.adapter.capabilities.prompt!.prompt({
+      sessionID: id,
+      mode: "normal",
+      messageID: "msg-edited",
+      agent: "stale-agent",
+      model: { provider: "antigravity", model: "fixture-next" },
+      selectionEdits: ["model"],
+      parts: [{ kind: "text", text: "No tool" }],
+    });
+    assertEquals(peer.configCalls, [
+      { configId: "selected-model", value: "fixture-next" },
+    ]);
+  } finally {
+    await f.adapter.core.stop();
+  }
 });

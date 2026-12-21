@@ -103,6 +103,21 @@ export type ExecutionProfileStatus =
   | Exclude<ProgramContainerStatus, "restarting">
   | "reconnecting";
 
+export interface ContainerDrainSummary {
+  id: string;
+  role: "source" | "target";
+  peerInstance: string;
+  state: "starting" | "active" | "completed" | "cancelled" | "failed";
+  moved: number;
+  busy: number;
+  blocked: number;
+  remaining: number;
+  missingModels?: readonly string[];
+  blockedReason?: string;
+  warning?: string;
+  error?: string;
+}
+
 export interface ExecutionProfile extends ContainerTemplateStatus {
   key: string;
   instance?: string;
@@ -113,6 +128,9 @@ export interface ExecutionProfile extends ContainerTemplateStatus {
   scope: ExecutionScope;
   scopes: readonly ExecutionScope[];
   status: ExecutionProfileStatus;
+  generation?: number;
+  staged?: boolean;
+  drain?: ContainerDrainSummary;
   sessions: number;
   projectSessions?: Readonly<Record<string, number>>;
   fact?: string;
@@ -138,7 +156,8 @@ export type ProgramTemplate =
   & ({
     name: string;
     label: string;
-    opencode: string;
+    readonly kind: "bundled" | "injected";
+    opencode?: string;
     claude?: string;
     network: "host" | "pasta";
     mounts: readonly string[];

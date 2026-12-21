@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 /** Native selection for non-browser consumers; protocol shapes stay at this seam. */
-import { hostedFixture } from "./hosted-registration.ts";
+import { hostedFixture, hostedRegistration } from "./hosted-registration.ts";
 import { testPublication } from "./transcript-publication.ts";
 import type { Harness } from "@otk/harness";
 import {
-  OpencodeV1Adapter,
-  opencodeV1ReadCodecs,
+  indexBackground,
+  registration as v1Registration,
 } from "@otk/harness-opencode-v1";
+import { v1ReadCodecs } from "../../core/digest/v1-read-codecs.ts";
 import {
   type NativeMessage,
   registration,
@@ -173,8 +174,13 @@ export function nativeBehavior(options?: Parameters<typeof selectedNative>[1]) {
 }
 export function nativeDigest(
   native: TestNative,
-): Pick<DigestBridgeOptions, "provider" | "native" | "reads"> {
+  withReader = false,
+): Pick<DigestBridgeOptions, "provider" | "native" | "reads" | "background"> {
   const settings = cfg();
+  const config = {
+    ...settings,
+    harness: { ...settings.harness, url: native.url, db: native.db },
+  };
   return native.kind === "opencode-v2-server"
     ? {
       provider: native.kind,
@@ -188,11 +194,9 @@ export function nativeDigest(
     }
     : {
       provider: native.kind,
-      reads: opencodeV1ReadCodecs,
-      native: {
-        ...settings,
-        harness: { ...settings.harness, url: native.url, db: native.db },
-      },
+      reads: v1ReadCodecs,
+      native: config,
+      ...(withReader && { background: indexBackground(config) }),
     };
 }
 export function nativeHarness(native: TestNative): Harness {
@@ -208,10 +212,13 @@ export function nativeHarness(native: TestNative): Harness {
       {},
       testPublication(settings.messages),
     )
-    : new OpencodeV1Adapter({
-      ...settings,
-      harness: { ...settings.harness, url: native.url, db: native.db },
-    }, testPublication());
+    : hostedRegistration(
+      v1Registration({
+        ...settings,
+        harness: { ...settings.harness, url: native.url, db: native.db },
+      }),
+      settings.messages,
+    );
 }
 export async function startHarness(harness: Harness): Promise<void> {
   await harness.core.start({

@@ -190,13 +190,24 @@ export class V2Pending {
             permissionFact,
           ),
         })),
-      reply: ({ requestID, optionId, note }, call) =>
+      reply: ({
+        requestID,
+        ownerSessionID,
+        optionId,
+        note,
+        verifySettlement,
+      }, call) =>
         callAction(call, async (operation) => {
-          await this.permissions.replyPermission({
-            requestID,
-            optionId,
-            message: note,
-          }, operation);
+          await this.permissions.replyPermission(
+            {
+              requestID,
+              ...(ownerSessionID ? { sessionID: ownerSessionID } : {}),
+              optionId,
+              message: note,
+            },
+            operation,
+            verifySettlement,
+          );
           return {};
         }),
     },

@@ -8,6 +8,8 @@ import { attachRenderProbe } from "../../fixtures/render-probe.ts";
 import { receivedPrompt } from "../../fixtures/provider.ts";
 import type { TestState } from "../../fixtures/test-state.ts";
 import { type Frame, openSession, wire } from "../../fixtures/wire.ts";
+import { newSessionInTask } from "../../pages/crumbs.ts";
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { prompt, settledNativeReply } from "../../pages/transcript.ts";
 import { cleanup, tabs, viewport } from "../../pages/terminal.ts";
 
@@ -297,7 +299,7 @@ test("composer.ledger-events-preserve-other-rendered-records", {
   );
   await state.release(childWork.gate);
   await settledNativeReply(state, helper, helperAnswer);
-  const v2 = state.controller.info!.version === "2.2.6";
+  const v2 = state.controller.info!.version.startsWith("2.");
   if (v2) {
     await state.native(`/session/${id}/synthetic`, "POST", {
       text: "Helper completion: no source boundary violations.",
@@ -887,6 +889,15 @@ async function eventMatrix(
       discarded: { holderID: "isolated-render-test", fingerprint: "test-key" },
     };
   });
+  add("targets", function targetsFrame(i) {
+    const current = captured("targets").at(-1);
+    return {
+      t: "targets",
+      revision: (current?.revision ?? 0) + i + 1,
+      targets: [],
+      grants: [],
+    };
+  });
   add(
     "execution.conflict",
     (i) => ({
@@ -1127,6 +1138,23 @@ async function eventMatrix(
     }),
   );
 
+  const adapterItems = captured("adapters").at(-1)?.items ?? [];
+  // Change a saved adapter choice while Settings is closed. The running
+  // adapters stay unchanged until restart, so no transcript nodes are owned.
+  add("adapters", function adaptersFrame(i) {
+    return {
+      t: "adapters",
+      items: [...adapterItems, {
+        kind: "busy-witness-adapter",
+        label: "Render witness adapter",
+        description: "Exercises saved adapter settings.",
+        enabled: i % 2 === 0,
+        applied: false,
+        locked: false,
+      }],
+    };
+  });
+
   const expected = {
     "session.outbox": true,
     "index.patch": true,
@@ -1160,9 +1188,11 @@ async function eventMatrix(
     "frecency.patch": true,
     "projects.order": true,
     "programs": true,
+    "adapters": true,
     "execution.conflict": true,
     "signing": true,
     "signing.conflict": true,
+    "targets": true,
     "storage": true,
     "catalog.snapshot": true,
     "catalog.chunk": true,
@@ -1357,6 +1387,65 @@ function paint(page: Page) {
     )
   );
 }
+
+test("composer.draft-retains-focus-across-live-updates", {
+  tag: ["@composer", "@sessions", "@isolated"],
+}, async ({ isolatedState: state, page }) => {
+  const { id } = await state.native<{ id: string }>("/session", "POST", {
+    title: "Draft focus seed",
+  });
+  await state.product("tasks.create", {
+    directory: state.directory,
+    name: "Focus task",
+    sessions: [id],
+  });
+  const socket = await wire(page);
+  await openSession(state, page, id);
+  await newSessionInTask(page).click();
+  await expect(page).toHaveURL(/#project\/.+\/new\/.+/);
+  const input = promptBox(page);
+  await input.focus();
+  await input.fill("Keep focus across live updates");
+  const handle = await input.elementHandle();
+
+  // Push roster, program, and catalog snapshot updates while user is typing in draft.
+  const programs = socket.received.filter((f) => f.t === "programs").at(-1) as
+    | Extract<ServerFrame, { t: "programs" }>
+    | undefined;
+  if (programs) {
+    socket.fault({ ...programs, revision: programs.revision + 1 });
+  }
+  socket.fault({
+    t: "harness",
+    state: "connected",
+    target: {
+      id: "draft-extra-witness",
+      kind: "witness-secondary",
+      adapterKind: "witness-secondary",
+      label: "Witness Adapter",
+      displayName: "Witness Adapter",
+      version: "1",
+      status: "connected",
+      capabilities: ["prompt", "models", "catalogs"],
+    },
+  });
+  socket.fault({
+    t: "catalog.snapshot",
+    catalog: {
+      directory: state.directory,
+      instance: "draft-extra-witness",
+      generation: "gen-1",
+      revision: 1,
+      paths: { style: "posix", separator: "/" },
+      values: {},
+    },
+  });
+  await paint(page);
+  expect(await input.evaluate((now, before) => now === before, handle))
+    .toBe(true);
+  await expect(input).toBeFocused();
+  await expectPrompt(input, "Keep focus across live updates");
+});
 
 declare global {
   // Installed before the app attaches its WebSocket message handler.

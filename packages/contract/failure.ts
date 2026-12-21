@@ -8,6 +8,8 @@ export interface ContractFailure {
   outcome: FailureOutcome;
   code: FailureCode;
   text: string;
+  /** Correlates this refusal with a retained diagnostic, when there is one. */
+  diagnosticID?: string;
   retry?: boolean;
   /** A rejected `session` failure may carry `sessionAbsent: true` only when
    * the native producer proved the exact session does not exist. */

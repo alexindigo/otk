@@ -6,7 +6,9 @@ import {
   type FailureTarget,
   isCancellation,
   type ProviderAccountAction,
+  type ProviderAccountIdentity,
   type ProviderAttemptInfo,
+  type ProviderConnection,
   type ProviderDialogTarget,
   type ProviderInstanceSelector,
   type ProviderIntegration,
@@ -15,13 +17,14 @@ import {
   type ProviderStart,
   type ProviderStartResult,
   type RpcMethod,
+  type SignInGuidedState,
   type SignInTerminal,
   type ToolSignIn,
 } from "@otk/protocol";
 import { createState, type StateFactory } from "./state.ts";
 import type { Operation } from "./requests.ts";
 import type { Rpc } from "./rpc.ts";
-import { RequestReleased } from "./failures.ts";
+import { RequestFailure, RequestReleased } from "./failures.ts";
 import {
   operationFailure,
   type OperationReportPort,
@@ -59,6 +62,86 @@ export interface ProviderRow {
   otherAccounts: ProviderIntegration["connections"];
   connected: boolean;
   connectionLabel: string;
+}
+
+export function formatProviderAccount(
+  account?: ProviderAccountIdentity,
+): string | undefined {
+  if (!account) return;
+  const { email, plan, org } = account;
+  return email && plan ? `${email} (${plan})` : email ?? org;
+}
+
+export function providerAccountParts(
+  label: string,
+  integrationName: string,
+  account?: ProviderAccountIdentity,
+): { primary: string; secondary?: string; title: string } {
+  const identity = formatProviderAccount(account);
+  if (!identity) return { primary: label, title: label };
+  if (!label || label === integrationName) {
+    return {
+      primary: identity,
+      title: account?.org ? `${identity} (${account.org})` : identity,
+    };
+  }
+  return {
+    primary: label,
+    secondary: identity,
+    title: `${label} - ${identity}`,
+  };
+}
+
+/** The sign-in result cannot use identity from the dialog's opening inventory. */
+export function newlyConnectedProviderAccount(
+  before: readonly ProviderConnection[],
+  active: ProviderConnection | undefined,
+): ProviderAccountIdentity | undefined {
+  if (active?.kind !== "credential" || active.needsAuth || !active.account) {
+    return;
+  }
+  const prior = before.find((row) =>
+    row.kind === "credential" && row.id === active.id
+  );
+  if (prior?.kind !== "credential" || prior.needsAuth) return active.account;
+  const { email, plan, org } = active.account;
+  if (
+    email !== prior.account?.email || plan !== prior.account?.plan ||
+    org !== prior.account?.org
+  ) return active.account;
+}
+
+export function projectProgramAccounts(
+  list: ProviderListState,
+  tools: ProviderTools["state"],
+): {
+  tag: "loading" | "ready" | "failed" | "unavailable";
+  items: Array<{ key: string; name: string; account: string }>;
+} {
+  if (list.tag === "unsupported") return { tag: "unavailable", items: [] };
+  if (list.tag === "failed") return { tag: "failed", items: [] };
+  if (list.tag !== "ready") return { tag: "loading", items: [] };
+
+  const items = list.value.visible.flatMap(({ integration, active }) =>
+    active && !active.needsAuth
+      ? [{
+        key: `provider:${integration.id}`,
+        name: integration.name,
+        account: formatProviderAccount(
+          active.kind === "credential" ? active.account : undefined,
+        ) ?? active.label,
+      }]
+      : []
+  );
+  for (const tool of tools.rows) {
+    if (tool.source.state !== "signed-in") continue;
+    items.push({
+      key: `tool:${tool.id}`,
+      name: tool.name,
+      account: formatProviderAccount(tool.source.account) ?? "Signed in",
+    });
+  }
+  return { tag: "ready", items };
 }
 
 function providerRow(integration: ProviderIntegration): ProviderRow {
@@ -106,6 +189,7 @@ export interface ExternalProviderView {
   complete: boolean;
   action?: "Sign in" | "Connect" | "Retry";
   signIn: boolean;
+  source?: ExternalProviderSource;
 }
 
 export function externalStatusLabel(source?: ExternalProviderSource): string {
@@ -138,6 +222,13 @@ export function externalToolAction(
   if (source.state === "unavailable") return "Retry";
 }
 
+export function externalToolMenuActions(
+  source?: ExternalProviderSource,
+): { signOut: boolean; switchAccount: boolean } {
+  const signOut = source?.state === "signed-in" && source.signOut === true;
+  return { signOut, switchAccount: signOut && source.signIn === true };
+}
+
 export function externalProviderView(
   method: Extract<ProviderMethod, { kind: "external" }>,
   integration: ProviderIntegration,
@@ -166,6 +257,61 @@ export function externalProviderView(
       ? undefined
       : "Connect",
     signIn,
+    source,
+  };
+}
+
+export interface ProviderWatchSubscription {
+  ensure(): Promise<boolean>;
+  isSettled(): boolean;
+  dispose(): void;
+}
+
+/** Own a re-subscribable providers.watch lease that settles registration before initial reads. */
+export function createProviderWatchSubscription(
+  startWatch: () => { result: Promise<unknown>; release(): void },
+  signal: AbortSignal,
+  onFailure: (cause: unknown) => void,
+): ProviderWatchSubscription {
+  let active: { result: Promise<unknown>; release(): void } | undefined;
+  let ready: Promise<boolean> | undefined;
+  let failed = false;
+  let settled = false;
+  function ensure(): Promise<boolean> {
+    if (signal.aborted) return Promise.resolve(false);
+    if (!active || failed) {
+      active?.release();
+      failed = false;
+      settled = false;
+      const lease = active = startWatch();
+      ready = lease.result.then(
+        () => {
+          if (active === lease) settled = true;
+          return true;
+        },
+        (cause) => {
+          if (active === lease) {
+            failed = true;
+            settled = false;
+            active = undefined;
+            ready = undefined;
+          }
+          if (!signal.aborted) onFailure(cause);
+          return false;
+        },
+      );
+    }
+    return ready!;
+  }
+  return {
+    ensure,
+    isSettled: () => settled && !failed && active !== undefined,
+    dispose() {
+      active?.release();
+      active = undefined;
+      ready = undefined;
+      settled = false;
+    },
   };
 }
 
@@ -175,6 +321,7 @@ function createProviderList(
   factory: StateFactory,
   fail: ReportFailure,
   unavailable?: string,
+  onWatchReady?: (ensure: (() => Promise<boolean>) | undefined) => void,
 ): ProviderList {
   const store = factory<{ current: ProviderListState }>({
     current: unavailable
@@ -186,13 +333,19 @@ function createProviderList(
       s.current = state;
     });
   const controller = new AbortController();
-  const watch = unavailable ? undefined : rpc.start(
-    "providers.watch",
-    target.instance === undefined ? {} : { instance: target.instance },
+  const watch = unavailable ? undefined : createProviderWatchSubscription(
+    () =>
+      rpc.start(
+        "providers.watch",
+        target.instance === undefined ? {} : { instance: target.instance },
+      ),
+    controller.signal,
+    (cause) => fail("providers.watch", cause),
   );
-  void watch?.result.catch((cause) => {
-    if (!controller.signal.aborted) fail("providers.watch", cause);
-  });
+  if (watch) {
+    onWatchReady?.(() => watch.ensure());
+    void watch.ensure();
+  }
   function snapshot() {
     const state = store.state.current;
     return state.tag === "ready"
@@ -213,6 +366,10 @@ function createProviderList(
       const before = store.state.current;
       if (notify && before.tag !== "first-loading") {
         publish({ tag: "refreshing", lastGood });
+      }
+      if (watch && !watch.isSettled()) {
+        await watch.ensure();
+        if (controller.signal.aborted) return;
       }
       let rows: ProviderIntegration[];
       try {
@@ -263,7 +420,8 @@ function createProviderList(
     },
     dispose() {
       controller.abort();
-      watch?.release();
+      watch?.dispose();
+      onWatchReady?.(undefined);
     },
   };
 }
@@ -272,18 +430,59 @@ interface AttemptView {
   pending: boolean;
   attempt?: ProviderAttemptInfo;
   terminal?: SignInTerminal;
-  externalConnected?: true;
+  guided?: SignInGuidedState;
+  guidedCapable?: true;
   phase: "idle" | "waiting" | "complete" | "failed" | "expired";
+}
+
+function sameGuidedState(
+  a: SignInGuidedState | undefined,
+  b: SignInGuidedState | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.kind !== b.kind) return false;
+  switch (a.kind) {
+    case "starting":
+      return true;
+    case "ready":
+      return b.kind === "ready" && a.url === b.url &&
+        a.inputKind === b.inputKind && a.error === b.error;
+    case "submitting":
+      return b.kind === "submitting" && a.url === b.url &&
+        a.inputKind === b.inputKind;
+    case "interactive":
+      return b.kind === "interactive" && a.reason === b.reason;
+  }
 }
 export interface ProviderSignIn {
   state: Readonly<AttemptView>;
   connect(input: ProviderStart | ToolSignIn): Promise<void>;
   complete(code: string): Promise<void>;
-  external(methodID?: string): void;
   externalView(
     method: ProviderMethod,
   ): ReturnType<typeof externalProviderView> | undefined;
   dispose(): void;
+}
+
+/** Retry transient OAuth/command status polling errors until terminal state or expiry. */
+export function statusPollRetryDelay(
+  cause: unknown,
+  attempt: ProviderAttemptInfo | undefined,
+  now: number = Date.now(),
+): number | undefined {
+  if (
+    cause instanceof RequestFailure &&
+    cause.failure.code === "providers.attempt"
+  ) {
+    return undefined;
+  }
+  const expires = attempt && attempt.kind !== "terminal"
+    ? attempt.expires
+    : undefined;
+  if (expires !== undefined && now >= expires) {
+    return undefined;
+  }
+  return 1_500;
 }
 
 function createProviderSignIn(
@@ -293,7 +492,6 @@ function createProviderSignIn(
   factory: StateFactory,
   fail: ReportFailure,
   external?: { list: ProviderList; integration: ProviderIntegration },
-  refreshTool?: (toolID: string) => Promise<void>,
 ): ProviderSignIn {
   const store = factory<AttemptView>({
     pending: false,
@@ -303,13 +501,8 @@ function createProviderSignIn(
   let start:
     | Operation<ProviderStartResult>
     | undefined;
-  let finish: Operation<ProviderStartResult> | undefined;
-  let terminalInput: Extract<ProviderStart, { kind: "external" }> | undefined;
   let id: string | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let externalTimer: ReturnType<typeof setTimeout> | undefined;
-  let externalMethod: string | undefined;
-  let externalGeneration = 0;
   function externalIntegration(): ProviderIntegration | undefined {
     return external?.list.snapshot()?.choices.find((row) =>
       row.integration.id === target.integrationID
@@ -322,92 +515,19 @@ function createProviderSignIn(
     const live = integration.methods.find((item) =>
       item.kind === "external" && item.id === method.id
     );
+    const activeTerminal = store.state.phase === "waiting"
+      ? store.state.terminal
+      : undefined;
     const view = externalProviderView(
       live?.kind === "external" ? live : method,
       integration,
-      store.state.terminal,
+      activeTerminal,
     );
-    return store.state.terminal && !store.state.externalConnected
+    return store.state.phase === "complete"
+      ? { ...view, complete: true }
+      : activeTerminal
       ? { ...view, complete: false }
       : view;
-  }
-  function externalSignedIn(methodID: string): boolean {
-    return externalIntegration()?.methods.some((method) =>
-      method.kind === "external" && method.id === methodID &&
-      method.source?.state === "signed-in"
-    ) === true;
-  }
-  async function finishExternalSignIn(methodID: string) {
-    const input = terminalInput;
-    if (
-      input?.methodID !== methodID || !target.integrationID || finish ||
-      store.state.externalConnected
-    ) {
-      return;
-    }
-    await run("providers.start", async () => {
-      const request = rpc.start("providers.start", {
-        ...target,
-        integrationID: target.integrationID!,
-        kind: "external",
-        methodID: input.methodID,
-        answer: input.answer,
-      });
-      finish = request;
-      try {
-        await request.result;
-        if (controller.signal.aborted) return;
-        store.update((state) => {
-          state.externalConnected = true;
-        });
-        changed();
-      } catch (cause) {
-        if (controller.signal.aborted) return;
-        if (id) cancel(id);
-        id = undefined;
-        terminalInput = undefined;
-        store.update((state) => {
-          delete state.terminal;
-        });
-        throw cause;
-      } finally {
-        request.release();
-        finish = undefined;
-      }
-    });
-  }
-  function watchExternal(methodID?: string): void {
-    if (methodID === externalMethod) return;
-    externalMethod = methodID;
-    const generation = ++externalGeneration;
-    clearTimeout(externalTimer);
-    if (!methodID || !external) return;
-    async function checkExternal() {
-      if (
-        controller.signal.aborted || generation !== externalGeneration ||
-        !methodID
-      ) return;
-      if (!externalSignedIn(methodID)) {
-        const method = externalIntegration()?.methods.find((value) =>
-          value.kind === "external" && value.id === methodID
-        );
-        if (
-          terminalInput && method?.kind === "external" && method.source?.toolID
-        ) {
-          await refreshTool?.(method.source.toolID);
-        }
-        await external!.list.refresh(true);
-      }
-      if (generation !== externalGeneration || controller.signal.aborted) {
-        return;
-      }
-      if (externalSignedIn(methodID) && !store.state.pending) {
-        await finishExternalSignIn(methodID);
-        return;
-      }
-      externalTimer = setTimeout(checkExternal, 1_500);
-    }
-    externalTimer = setTimeout(checkExternal, 1_500);
   }
   const cancel = (attempt: string) => {
     void rpc.call("providers.cancel", { id: attempt }).catch((cause) =>
@@ -424,7 +544,29 @@ function createProviderSignIn(
       );
       if (controller.signal.aborted) return;
       if (status === "pending") {
-        timer = setTimeout(() => void poll(), 750);
+        if (store.state.guidedCapable) {
+          try {
+            const nextGuided = await rpc.call(
+              "providers.guided",
+              { id },
+              controller.signal,
+            );
+            if (controller.signal.aborted) return;
+            if (
+              nextGuided &&
+              !sameGuidedState(store.state.guided, nextGuided)
+            ) {
+              store.update((s) => {
+                s.guided = nextGuided;
+              });
+            }
+          } catch {
+            /* Gracefully ignore transient errors while polling guided state. */
+          }
+        }
+        if (controller.signal.aborted) return;
+        const delay = store.state.guided?.kind === "starting" ? 400 : 750;
+        timer = setTimeout(() => void poll(), delay);
         return;
       }
       id = undefined;
@@ -432,9 +574,15 @@ function createProviderSignIn(
       store.update((s) => {
         s.phase = status;
         delete s.attempt;
+        if (status === "failed" && s.guidedCapable) {
+          s.guided = { kind: "interactive" };
+        } else {
+          delete s.guided;
+        }
       });
       if (status === "complete") changed();
       else {
+        if (store.state.terminal) changed();
         const reason = status === "expired"
           ? "The provider sign-in attempt expired."
           : "The provider reported that the sign-in attempt failed.";
@@ -447,16 +595,37 @@ function createProviderSignIn(
         );
       }
     } catch (cause) {
-      if (!controller.signal.aborted) {
-        const failed = id;
-        id = undefined;
-        if (failed) cancel(failed);
-        start?.release();
-        store.update((s) => {
-          s.phase = "failed";
-          delete s.attempt;
-        });
+      if (controller.signal.aborted) return;
+      const delay = statusPollRetryDelay(cause, store.state.attempt);
+      if (delay !== undefined) {
+        timer = setTimeout(() => void poll(), delay);
+        return;
+      }
+      id = undefined;
+      start?.release();
+      const terminal = cause instanceof RequestFailure &&
+        cause.failure.code === "providers.attempt";
+      store.update((s) => {
+        s.phase = terminal ? "failed" : "expired";
+        delete s.attempt;
+        if (terminal && s.guidedCapable) {
+          s.guided = { kind: "interactive" };
+        } else {
+          delete s.guided;
+        }
+      });
+      if (terminal) {
+        if (store.state.terminal) changed();
         fail("providers.status", cause);
+      } else {
+        const reason = "The provider sign-in attempt expired.";
+        fail(
+          "providers.status",
+          new FailureCause(reason, {
+            reason,
+            recovery: "Start sign-in again.",
+          }),
+        );
       }
     }
   };
@@ -482,12 +651,18 @@ function createProviderSignIn(
   }
   return {
     state: store.state,
-    external: watchExternal,
     externalView: currentExternalView,
     connect(input: ProviderStart | ToolSignIn) {
       return run("providers.start", async () => {
-        if (id || store.state.terminal) return;
+        if (id) return;
         start?.release();
+        store.update((s) => {
+          delete s.terminal;
+          delete s.attempt;
+          delete s.guided;
+          delete s.guidedCapable;
+          s.phase = "idle";
+        });
         start = input.kind === "tool"
           ? rpc.start("providers.start", {
             kind: "tool",
@@ -508,12 +683,17 @@ function createProviderSignIn(
         }
         if (result?.info.kind === "terminal") {
           id = result.id;
-          if (input.kind === "external") terminalInput = input;
           const terminal = result.info.terminal;
+          const guided = result.info.guided;
           store.update((s) => {
             s.terminal = terminal;
+            s.phase = "waiting";
+            if (guided) {
+              s.guidedCapable = true;
+              s.guided = { kind: "starting" };
+            }
           });
-          changed();
+          void poll();
         } else if (result) {
           id = result.id;
           store.update((s) => {
@@ -522,27 +702,32 @@ function createProviderSignIn(
           });
           void poll();
         } else {
-          if (input.kind !== "external") {
-            store.update((s) => {
-              s.phase = "complete";
-            });
-          } else start.release();
+          store.update((s) => {
+            s.phase = "complete";
+          });
+          start.release();
           changed();
         }
       });
     },
     complete(code: string) {
       return run("providers.complete", async () => {
-        if (id) await rpc.call("providers.complete", { id, code });
+        if (!id) return;
+        await rpc.call("providers.complete", { id, code });
+        if (controller.signal.aborted) return;
+        if (store.state.guided?.kind === "ready") {
+          const { url, inputKind } = store.state.guided;
+          store.update((s) => {
+            s.guided = { kind: "submitting", url, inputKind };
+          });
+        }
       });
     },
     dispose() {
       clearTimeout(timer);
-      clearTimeout(externalTimer);
       controller.abort();
       if (id) cancel(id);
       start?.release();
-      finish?.release();
     },
   };
 }
@@ -602,6 +787,12 @@ export interface ProviderControls {
   list(target: ProviderLocation): ProviderList;
   tools(): ProviderTools;
   refreshTool(id: string): Promise<void>;
+  toolSignOutPending(toolID: string): boolean;
+  signOutTool(
+    toolID: string,
+    label: string,
+    changed: () => Promise<void> | void,
+  ): Promise<boolean>;
   signIn(
     target: ProviderLocation & { integrationID?: string },
     changed: () => void,
@@ -626,27 +817,31 @@ function createProviderTools(
   factory: StateFactory,
   target: ProviderInstanceSelector,
   supported: boolean,
+  waitForWatch?: () => Promise<boolean> | undefined,
 ): ProviderTools {
   const controller = new AbortController();
   const store = factory({ rows: [] as ExternalToolRow[] });
   let serial = 0;
+  let pending: Promise<void> | undefined;
+  async function readTools(request: number): Promise<void> {
+    if (waitForWatch) await waitForWatch();
+    if (controller.signal.aborted) return;
+    if (request !== serial) return pending;
+    try {
+      const rows = await rpc.call("providers.tools", target, controller.signal);
+      if (controller.signal.aborted) return;
+      if (request === serial) store.update((state) => state.rows = rows);
+    } catch {
+      /* A tools refresh never reports transient RPC loss as a toast. */
+    }
+    // Sign-out waits for the visible inventory, including a concurrent watch refresh.
+    if (request !== serial) await pending;
+  }
   return {
     state: store.state,
-    async refresh() {
-      if (!supported || controller.signal.aborted) return;
-      const request = ++serial;
-      try {
-        const rows = await rpc.call(
-          "providers.tools",
-          target,
-          controller.signal,
-        );
-        if (request === serial && !controller.signal.aborted) {
-          store.update((state) => state.rows = rows);
-        }
-      } catch {
-        /* A tools refresh never reports transient RPC loss as a toast. */
-      }
+    refresh() {
+      if (!supported || controller.signal.aborted) return Promise.resolve();
+      return pending = readTools(++serial);
     },
     dispose() {
       controller.abort();
@@ -687,6 +882,10 @@ export function createProviderControls(
       },
     }));
   };
+  const toolActions = factory({ signingOut: [] as string[] });
+  const toolSignOutPending = (toolID: string) =>
+    toolActions.state.signingOut.includes(toolID);
+  let activeWatchReady: (() => Promise<boolean>) | undefined;
   return {
     tools: () =>
       createProviderTools(
@@ -694,8 +893,28 @@ export function createProviderControls(
         factory,
         toolScope,
         context.externalTools === true && !context.unavailable,
+        () => activeWatchReady?.(),
       ),
     refreshTool,
+    toolSignOutPending,
+    async signOutTool(toolID, label, changed) {
+      if (toolSignOutPending(toolID)) return false;
+      toolActions.update((state) => {
+        state.signingOut = [...state.signingOut, toolID];
+      });
+      try {
+        await rpc.call("providers.tool.signOut", { ...pinned, toolID });
+        await changed();
+        return true;
+      } catch (cause) {
+        report(label)("providers.tool.signOut", cause);
+        return false;
+      } finally {
+        toolActions.update((state) => {
+          state.signingOut = state.signingOut.filter((id) => id !== toolID);
+        });
+      }
+    },
     list: (target) =>
       createProviderList(
         rpc,
@@ -703,6 +922,9 @@ export function createProviderControls(
         factory,
         report(),
         context.unavailable,
+        (ensure) => {
+          activeWatchReady = ensure;
+        },
       ),
     signIn: (target, changed, label, external) =>
       createProviderSignIn(
@@ -712,7 +934,6 @@ export function createProviderControls(
         factory,
         report(label),
         external,
-        refreshTool,
       ),
     account: (target, changed, label) =>
       createProviderAccount(

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type {
+  ExecutionProfile,
+  ExecutionScope,
   HarnessInstance,
   ProgramsFrame,
   ProjectOrderFrame,
@@ -14,7 +16,7 @@ import { promisify } from "node:util";
 import { expect } from "../fixtures/evidence.ts";
 import { isolatedTest as test } from "../fixtures/isolated.ts";
 import type { TestState } from "../fixtures/test-state.ts";
-import { openSession, wire } from "../fixtures/wire.ts";
+import { type Frame, openSession, wire } from "../fixtures/wire.ts";
 
 // Reuse the isolated profile's dedicated sidecar HOME rather than changing
 // the stock native fixtures or depending on directories in the runner's HOME.
@@ -120,6 +122,200 @@ function projectIDFor(
     ?.id;
 }
 
+test("settings.program-account-identity", { tag: ["@menus"] }, async ({
+  isolatedState,
+  page,
+}) => {
+  const hostScope = { kind: "program", id: "host-work" } as const;
+  const workScope = { kind: "program", id: "container-work" } as const;
+  const otherScope = { kind: "other", id: "other" } as const;
+  const stoppedScope = { kind: "program", id: "stopped-work" } as const;
+  const projectScope = { kind: "project", id: "override" } as const;
+  const container = { mode: "container", template: "debian" } as const;
+  const host = { mode: "host" } as const;
+  function profile(
+    place: string,
+    label: string,
+    scope: ExecutionScope,
+    status: ExecutionProfile["status"],
+    retained = false,
+  ): ExecutionProfile {
+    return {
+      key: place,
+      instance: place,
+      label,
+      scope,
+      scopes: retained ? [] : [scope],
+      template: "debian",
+      templateLabel: "Debian",
+      status,
+      sessions: retained ? 1 : 0,
+      controls: false,
+    };
+  }
+  const profiles = [
+    profile("running", "Container work", workScope, "running"),
+    profile("retained", "Previous container", workScope, "running", true),
+    profile("stopped", "Stopped work", stoppedScope, "stopped"),
+  ];
+  const instances = ["host", "running", "retained", "stopped"].map((
+    place,
+  ): HarnessInstance => ({
+    id: place === "host" ? "host" : `${place}-adapter`,
+    place,
+    label: place,
+    kind: "external",
+    version: "fixture",
+    status: "connected",
+    capabilities: ["providers", "externalTools"],
+  }));
+  const pending = new Map<string, () => void>();
+  const requests: { method: string; target: string; directory: unknown }[] = [];
+  await page.routeWebSocket("**/api/ws", (socket) => {
+    const server = socket.connectToServer();
+    server.onMessage((message) => {
+      const frame = JSON.parse(message.toString()) as ServerFrame;
+      if (frame.t === "welcome") {
+        socket.send(JSON.stringify({
+          ...frame,
+          roster: { default: "host", instances },
+        }));
+      } else if (frame.t === "programs") {
+        socket.send(JSON.stringify({
+          ...frame,
+          programs: [
+            {
+              id: hostScope.id,
+              name: "Host work",
+              named: true,
+              origin: "user",
+            },
+            {
+              id: workScope.id,
+              name: "Container work",
+              named: true,
+              origin: "user",
+            },
+            {
+              id: stoppedScope.id,
+              name: "Stopped work",
+              named: true,
+              origin: "user",
+            },
+          ],
+          execution: [
+            { scope: hostScope, setting: host, desired: host },
+            { scope: otherScope, setting: host, desired: host },
+            {
+              scope: workScope,
+              setting: container,
+              desired: { ...container, scope: workScope },
+              targetProfile: "running",
+            },
+            {
+              scope: stoppedScope,
+              setting: container,
+              desired: { ...container, scope: stoppedScope },
+              targetProfile: "stopped",
+            },
+            {
+              scope: projectScope,
+              setting: host,
+              desired: host,
+              label: "Project override",
+              parentScope: workScope,
+            },
+          ],
+          profiles,
+        }));
+      } else if (frame.t !== "harness") socket.send(message);
+    });
+    socket.onMessage((message) => {
+      const frame = JSON.parse(message.toString()) as Frame;
+      if (frame.t !== "request" || !frame.method?.startsWith("providers.")) {
+        server.send(message);
+        return;
+      }
+      const target = String(frame.params?.instance ?? "host");
+      requests.push({
+        method: frame.method,
+        target,
+        directory: frame.params?.directory,
+      });
+      const respond = (result: unknown) =>
+        socket.send(JSON.stringify({
+          t: "request.result",
+          ref: frame.ref,
+          seq: 1,
+          outcome: { ok: true, result },
+        }));
+      if (frame.method === "providers.watch") respond(null);
+      if (frame.method === "providers.tools") respond([]);
+      if (frame.method === "providers.list") {
+        pending.set(target, () =>
+          respond([{
+            id: "fixture",
+            name: "Example provider",
+            methods: [],
+            connections: [{
+              kind: "credential",
+              method: "oauth",
+              id: "account",
+              label: "Example provider",
+              needsAuth: false,
+              account: { email: `${target}@example.test` },
+            }],
+          }]));
+      }
+    });
+  });
+  await page.goto(isolatedState.url);
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  const programs = page.getByRole("table", { name: "Programs", exact: true });
+  const row = (name: string) =>
+    programs.getByRole("row").filter({
+      has: page.getByRole("rowheader", { name, exact: true }),
+    });
+  await expect(
+    row("Host work").getByText("Loading accounts...", { exact: true }),
+  ).toBeVisible();
+  await expect.poll(() => [...pending.keys()].sort()).toEqual([
+    "host",
+    "retained-adapter",
+    "running-adapter",
+  ]);
+  for (const respond of pending.values()) respond();
+  for (
+    const [name, target] of [
+      ["Host work", "host"],
+      ["Other", "host"],
+      ["Project override", "host"],
+      ["Container work", "running-adapter"],
+      ["Previous container: Debian", "retained-adapter"],
+    ]
+  ) {
+    await expect(
+      row(name).getByText(`${target}@example.test`, { exact: false }),
+    ).toBeVisible();
+  }
+  await expect(row("Stopped work").getByText("@example.test", { exact: false }))
+    .toHaveCount(0);
+  for (const target of ["host", "running-adapter", "retained-adapter"]) {
+    expect(
+      requests.filter((request) => request.target === target).map((
+        { method },
+      ) => method).sort(),
+    )
+      .toEqual(["providers.list", "providers.tools", "providers.watch"]);
+  }
+  expect(requests.every((request) => request.directory === undefined)).toBe(
+    true,
+  );
+  expect(requests.some((request) => request.target === "stopped-adapter")).toBe(
+    false,
+  );
+});
+
 test(
   "settings.container-paths",
   { tag: ["@menus"] },
@@ -128,7 +324,7 @@ test(
     const templateFile = `.config/otk/templates/${template}.toml`;
     const captureSettings = process.env.OTK_CAPTURE_CONTAINER_SETTINGS === "1";
     const content =
-      `name = "${template}"\nlabel = "Path fixture"\nimage = "debian:stable"\nnetwork = "host"\nmounts = ["~/Projects", "~/Sources"]\nshared = ["~/.config/opencode"]\nreadonly = ["~/Reference.md"]\n[opencode]\nversion = "2.2.6"\nurl = "https://example.test/opencode"\nsha256 = "${
+      `name = "${template}"\nlabel = "Path fixture"\nimage = "debian:stable"\nnetwork = "host"\nmounts = ["~/Projects", "~/Sources"]\nshared = ["~/.config/opencode"]\nreadonly = ["~/Reference.md"]\n[opencode]\nversion = "2.5.1"\nurl = "https://example.test/opencode"\nsha256 = "${
         "a".repeat(64)
       }"\n`;
     const write = (files: Record<string, string>) =>
@@ -426,11 +622,11 @@ realContainerTest?.(
     // exact image and OpenCode pins in packages/containers/templates.ts;
     // omit Claude, and bind the actual checkout at its own absolute path.
     const template = "project-path-witness";
-    const containerVersion = "2.2.6";
+    const containerVersion = "2.5.1";
     const image =
       "docker.io/library/buildpack-deps@sha256:43871fe79d288129dd83926d17113fc25c44a1ef5aef1244cea470c2cf7457a7";
     const sha256 =
-      "08bb21d6326ce740d91cce7ebe88a6536933f6e1e30353b91a06b01f25da306c";
+      "44fb9fb3de611c98ea42a1f5b5fc016952044f69afafd392b86f867b64291def";
     const content = [
       `name = "${template}"`,
       'label = "Project path witness"',
@@ -476,9 +672,16 @@ realContainerTest?.(
     expect(await ownedIDs()).toEqual([]);
     expect(await podman("images", "-aq")).toBe("");
     await seedGitProject(state.directory);
-    const { sessionID } = await state.product("projects.add", {
+    await state.product("projects.add", {
       directory: state.directory,
     });
+    const { session: { id: sessionID } } = await state.product(
+      "tasks.createSession",
+      {
+        directory: state.directory,
+        name: "Container execution fixture",
+      },
+    );
     await state.product("prefs.set", { key: "animationsOff", value: true });
     const observed = await wire(page);
     await openSession(state, page, sessionID);
@@ -688,13 +891,18 @@ realContainerTest?.(
   },
 );
 
+const defaultHomeFiles = {
+  "Projects/.keep": "Cg==",
+  ".config/opencode/.keep": "Cg==",
+};
+
 test(
   "settings.execution-program-list",
   { tag: ["@menus"] },
   async ({ isolatedState: state, page }) => {
     await state.controller.call("writeHomeFiles", {
       lease: state.lease.lease,
-      files: { "Projects/.keep": "Cg==", ".config/opencode/.keep": "Cg==" },
+      files: defaultHomeFiles,
     });
     await state.controller.call("restart", {
       lease: state.lease.lease,
@@ -761,7 +969,7 @@ test(
       name: /^New sessions run on:/,
     });
     await expect(templates).toContainText(
-      "OpenCode 2.2.6, Claude Code 2.1.323",
+      "OpenCode 2.5.1, Claude Code 2.1.323",
     );
     await expect(templates).toContainText("Network: pasta");
     await expect(templates).toContainText("Mounts:");
@@ -829,5 +1037,532 @@ test(
     await page.getByText("Host", { exact: true }).last().click();
     await expect(picker).toHaveAccessibleName("New sessions run on: Host");
     await expect.poll(() => setting()?.container).toBe(false);
+  },
+);
+
+test(
+  "settings.container-upgrade-drain",
+  { tag: ["@menus"] },
+  async ({ isolatedState: state, page }, info) => {
+    const captureDrain = process.env.OTK_CAPTURE_CONTAINER_DRAIN === "1";
+    await state.controller.call("writeHomeFiles", {
+      lease: state.lease.lease,
+      files: defaultHomeFiles,
+    });
+    await state.controller.call("restart", {
+      lease: state.lease.lease,
+      target: "sidecar",
+    });
+    await state.product("prefs.set", { key: "animationsOff", value: true });
+    await state.product("projects.add", { directory: state.directory });
+    const { session } = await state.product("tasks.createSession", {
+      directory: state.directory,
+      name: "Container drain session",
+    });
+    const { id: programID } = await state.product("programs.create", {
+      name: "Workspace",
+    });
+
+    const stream = await wire(page);
+    await openSession(state, page, session.id);
+
+    const latestPrograms = () =>
+      stream.received.filter((frame) => frame.t === "programs").at(-1) as
+        | ProgramsFrame
+        | undefined;
+    await expect.poll(() =>
+      latestPrograms()?.containerSettings?.templates.find((entry) =>
+        !("error" in entry)
+      )?.name
+    ).toBeTruthy();
+    const template = latestPrograms()!.containerSettings!.templates.find((
+      entry,
+    ) => !("error" in entry))!.name;
+    await state.product("execution.set", {
+      scope: { kind: "program", id: programID },
+      mode: "container",
+      template,
+    });
+    await expect.poll(() =>
+      latestPrograms()?.profiles?.find((profile) =>
+        profile.scope.kind === "program" && profile.scope.id === programID
+      )
+    ).toBeTruthy();
+    const published = latestPrograms()!;
+    const waiting = published.profiles!.find((profile) =>
+      profile.scope.kind === "program" && profile.scope.id === programID
+    )!;
+    const latestIndexRev = () => {
+      let rev = 0;
+      for (const frame of stream.received) {
+        if (
+          (frame.t === "index.snapshot" || frame.t === "index.patch") &&
+          typeof frame.rev === "number"
+        ) {
+          rev = Math.max(rev, frame.rev);
+        }
+      }
+      return rev;
+    };
+    const indexSnapshot = stream.received.find((frame) =>
+      frame.t === "index.snapshot"
+    ) as { entries?: { id: string; [key: string]: unknown }[] } | undefined;
+    const sessionEntry =
+      indexSnapshot?.entries?.find((entry) => entry.id === session.id) ?? {
+        id: session.id,
+        directory: state.directory,
+        title: "Container drain session",
+        time: { created: Date.now(), updated: Date.now() },
+        status: "idle",
+        attention: { permissions: 0, questions: 0 },
+      };
+
+    const gen1 = "p-11111111111111111111";
+    const gen2 = "p-22222222222222222222";
+    const missingModel = "openai/gpt-6.1-sol (high)";
+
+    const publishHarness = (
+      id: string,
+      status: "running" | "starting" | "stopped" = "running",
+    ) => {
+      stream.fault({
+        t: "harness",
+        status: status === "running" ? "connected" : "connecting",
+        target: {
+          id,
+          kind: "container",
+          version: "2.2.6",
+          label: "Workspace: Debian",
+          status: status === "running" ? "connected" : "connecting",
+          capabilities: ["prompt", "providers"],
+          container: { status },
+        },
+      });
+    };
+
+    let revision = published.revision;
+    let indexRev = latestIndexRev();
+    const indexEpoch =
+      (stream.received.filter((frame) =>
+        frame.t === "index.snapshot" || frame.t === "index.patch"
+      ).at(-1) as { epoch?: number } | undefined)?.epoch;
+
+    // Hold real index/programs updates and mocked drain RPC responses so
+    // background digest or resnapshot frames cannot overwrite injected state.
+    stream.hold((frame, request) =>
+      frame.t === "index.patch" ||
+      frame.t === "index.snapshot" ||
+      frame.t === "programs" ||
+      request?.method === "programs.container.upgrade" ||
+      request?.method === "programs.container.cancelDrain" ||
+      request?.method === "programs.container.drain"
+    );
+
+    const publishSessionOwner = (owner: string) => {
+      indexRev++;
+      stream.fault({
+        t: "index.patch",
+        ...(indexEpoch !== undefined ? { epoch: indexEpoch } : {}),
+        rev: indexRev,
+        ops: [{
+          op: "upsert",
+          entry: {
+            ...sessionEntry,
+            owner,
+            ownerKind: "container-default",
+            ownerSource: "From program Workspace",
+          },
+        }],
+      });
+    };
+
+    publishHarness(gen1, "running");
+    publishSessionOwner(gen1);
+
+    // (a) Running Gen 1 with templateChanged -> Upgrade & drain alongside Apply template changes.
+    revision++;
+    stream.fault({
+      ...published,
+      revision,
+      execution: published.execution?.map((row) =>
+        row.targetProfile === waiting.key
+          ? { ...row, targetProfile: gen1 }
+          : row
+      ),
+      profiles: published.profiles?.map((row) =>
+        row.key === waiting.key
+          ? {
+            ...row,
+            key: gen1,
+            instance: gen1,
+            generation: 1,
+            status: "running",
+            sessions: 4,
+            templateChanged: ["+ mount ~/Builds", "runtime 2.2.6 -> 2.5.1"],
+          }
+          : row
+      ),
+    });
+
+    // Non-red OwnerIndicator remains <span role="img"> (not a button).
+    const composerOwner = page.locator(
+      ".otk-prompt-context .otk-owner-indicator",
+    );
+    await expect(composerOwner).toBeVisible();
+    await expect(composerOwner).toHaveAttribute("role", "img");
+    expect(
+      await composerOwner.evaluate((el) => el.tagName.toLowerCase()),
+    ).toBe("span");
+
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    const programsTable = page.getByRole("table", {
+      name: "Programs",
+      exact: true,
+    });
+    const workspaceRow = programsTable.getByRole("row").filter({
+      hasText: "Workspace",
+    }).first();
+    await expect(workspaceRow.getByText("Gen 1", { exact: true }))
+      .toBeVisible();
+    const upgradeButton = workspaceRow.getByRole("button", {
+      name: "Upgrade & drain",
+      exact: true,
+    });
+    const applyButton = workspaceRow.getByRole("button", {
+      name: "Apply template changes (restarts the container)",
+      exact: true,
+    });
+    await expect(upgradeButton).toBeEnabled();
+    await expect(applyButton).toBeEnabled();
+
+    await upgradeButton.click();
+    await expect.poll(() =>
+      stream.sent.find(({ frame }) =>
+        frame.method === "programs.container.upgrade"
+      )?.frame.params
+    ).toEqual({ instance: gen1 });
+
+    // Staged Gen 2 hides Start/Stop and "Existing sessions only", shows "Starting upgrade...".
+    publishHarness(gen2, "starting");
+    revision++;
+    stream.fault({
+      ...published,
+      revision,
+      execution: published.execution?.map((row) =>
+        row.targetProfile === waiting.key
+          ? { ...row, targetProfile: gen1 }
+          : row
+      ),
+      profiles: [
+        ...(published.profiles?.filter((row) => row.key !== waiting.key) ?? []),
+        {
+          ...waiting,
+          key: gen1,
+          instance: gen1,
+          generation: 1,
+          status: "running",
+          sessions: 4,
+          templateChanged: ["+ mount ~/Builds", "runtime 2.2.6 -> 2.5.1"],
+          drain: {
+            id: "drain-1",
+            role: "source",
+            peerInstance: gen2,
+            state: "starting",
+            moved: 0,
+            busy: 1,
+            blocked: 0,
+            remaining: 4,
+          },
+        },
+        {
+          ...waiting,
+          key: gen2,
+          instance: gen2,
+          scopes: [],
+          generation: 2,
+          staged: true,
+          status: "starting",
+          sessions: 0,
+          drain: {
+            id: "drain-1",
+            role: "target",
+            peerInstance: gen1,
+            state: "starting",
+            moved: 0,
+            busy: 1,
+            blocked: 0,
+            remaining: 4,
+          },
+        },
+      ],
+    });
+    const stagedRow = programsTable.getByRole("row").filter({
+      hasText: "Gen 2",
+    });
+    await expect(
+      stagedRow.getByText("Starting upgrade...", { exact: true }).first(),
+    ).toBeVisible();
+    await expect(
+      stagedRow.getByText("Existing sessions only", { exact: true }),
+    ).toHaveCount(0);
+    await expect(
+      stagedRow.getByRole("button", { name: /^(Start|Stop)$/ }),
+    ).toHaveCount(0);
+
+    // (b) Active draining progress with Gen 1 (source, blocked on missing model) and Gen 2 (target, current).
+    publishHarness(gen2, "running");
+    const activeSourceDrain = {
+      id: "drain-1",
+      role: "source" as const,
+      peerInstance: gen2,
+      state: "active" as const,
+      moved: 2,
+      busy: 1,
+      blocked: 1,
+      remaining: 2,
+      missingModels: [missingModel],
+      blockedReason:
+        `Missing on new container: ${missingModel} -- sign in on the new container`,
+    };
+    const activeTargetDrain = {
+      id: "drain-1",
+      role: "target" as const,
+      peerInstance: gen1,
+      state: "active" as const,
+      moved: 2,
+      busy: 1,
+      blocked: 1,
+      remaining: 2,
+      missingModels: [missingModel],
+      blockedReason:
+        `Missing on new container: ${missingModel} -- sign in on the new container`,
+    };
+    const genOther = "p-33333333333333333333";
+    publishHarness(genOther, "running");
+    revision++;
+    stream.fault({
+      ...published,
+      revision,
+      execution: published.execution?.map((row) =>
+        row.targetProfile === waiting.key
+          ? { ...row, targetProfile: gen2 }
+          : row.scope.kind === "other"
+          ? {
+            ...row,
+            setting: { mode: "container", template },
+            desired: {
+              mode: "container",
+              scope: { kind: "other", id: "other" },
+              template,
+            },
+            targetKind: "container-default",
+            targetProfile: genOther,
+          }
+          : row
+      ),
+      profiles: [
+        ...(published.profiles?.filter((row) => row.key !== waiting.key) ?? []),
+        {
+          ...waiting,
+          key: gen2,
+          instance: gen2,
+          generation: 2,
+          staged: false,
+          status: "running",
+          sessions: 2,
+          drain: activeTargetDrain,
+        },
+        {
+          ...waiting,
+          key: gen1,
+          instance: gen1,
+          scopes: [],
+          generation: 1,
+          status: "running",
+          sessions: 2,
+          drain: activeSourceDrain,
+        },
+        {
+          ...waiting,
+          key: genOther,
+          instance: genOther,
+          label: "Other",
+          scope: { kind: "other", id: "other" },
+          scopes: [{ kind: "other", id: "other" }],
+          generation: 1,
+          status: "running",
+          sessions: 3,
+          templateChanged: ["+ mount ~/Builds", "runtime 2.2.6 -> 2.5.1"],
+        },
+      ],
+    });
+
+    const targetRow = programsTable.getByRole("row").filter({
+      hasText: "Gen 2",
+    });
+    const sourceRow = programsTable.getByRole("row").filter({
+      hasText: "Existing sessions only",
+    });
+    await expect(targetRow.getByText("Gen 2", { exact: true })).toBeVisible();
+    await expect(
+      targetRow.getByText("Receiving drained sessions (2 moved)", {
+        exact: true,
+      }),
+    ).toBeVisible();
+    await expect(sourceRow.getByText("Gen 1", { exact: true })).toBeVisible();
+    await expect(
+      sourceRow.getByText("Draining: 2 moved, 1 busy, 1 held back", {
+        exact: true,
+      }),
+    ).toBeVisible();
+    await expect(
+      sourceRow.getByRole("button", { name: "Cancel drain", exact: true }),
+    ).toBeEnabled();
+
+    const captureThemes = async (
+      label: string,
+      target?: typeof programsTable,
+    ) => {
+      if (!captureDrain) return;
+      await page.mouse.move(0, 0);
+      for (
+        const [theme, id] of [["dark", "otk-dark"], ["linen", "otk-light"]]
+      ) {
+        await state.product("prefs.set", { key: "theme", value: id });
+        await expect(page.locator("html")).toHaveAttribute(
+          "data-otk-theme",
+          id,
+        );
+        await page.evaluate(() => document.fonts.ready);
+        if (target) {
+          await target.evaluate((node) =>
+            node.scrollIntoView({ block: "start" })
+          );
+        }
+        await page.screenshot({
+          fullPage: false,
+          caret: "hide",
+          path: info.outputPath(`container-drain-${label}-${theme}.png`),
+        });
+      }
+      await state.product("prefs.set", { key: "theme", value: "otk-dark" });
+      await expect(page.locator("html")).toHaveAttribute(
+        "data-otk-theme",
+        "otk-dark",
+      );
+    };
+
+    await captureThemes("settings", programsTable);
+
+    // (c1) Clicking red-light Settings row status ("Blocked") opens Container Drain explanation dialog.
+    const blockedStatusButton = sourceRow.locator(
+      'button.otk-execution-status-button[data-status="drain-blocked"]',
+    );
+    await expect(blockedStatusButton).toBeVisible();
+    await blockedStatusButton.click();
+    const drainDialog = page.getByRole("dialog", {
+      name: "Container upgrade needs attention",
+      exact: true,
+    });
+    await expect(drainDialog).toBeVisible();
+    await expect(drainDialog.getByText(missingModel, { exact: true }))
+      .toBeVisible();
+    await expect(
+      drainDialog.getByText("2 moved, 1 busy, 1 held back", { exact: true })
+        .first(),
+    ).toBeVisible();
+    await expect(
+      drainDialog.getByRole("button", { name: "Open Settings", exact: true }),
+    ).toBeVisible();
+    await expect(
+      drainDialog.getByRole("button", { name: "Cancel drain", exact: true }),
+    ).toBeVisible();
+    await drainDialog.getByRole("button", { name: "Close", exact: true })
+      .click();
+    await expect(drainDialog).toBeHidden();
+
+    // Cancel drain button in Settings sends programs.container.cancelDrain.
+    await sourceRow.getByRole("button", { name: "Cancel drain", exact: true })
+      .click();
+    await expect.poll(() =>
+      stream.sent.find(({ frame }) =>
+        frame.method === "programs.container.cancelDrain"
+      )?.frame.params
+    ).toEqual({ instance: gen1 });
+
+    // (c2) Close Settings and click the red-light OwnerIndicator button in the composer footer!
+    await page.getByRole("button", { name: "Close settings", exact: true })
+      .click();
+    const redOwnerButton = page.locator(
+      'button.otk-owner-indicator[data-drain-blocked="true"]',
+    ).first();
+    await expect(redOwnerButton).toBeVisible();
+    await redOwnerButton.click();
+    await expect(drainDialog).toBeVisible();
+    await expect(drainDialog.getByText(missingModel, { exact: true }))
+      .toBeVisible();
+    await captureThemes("dialog");
+    await drainDialog.getByRole("button", { name: "Close", exact: true })
+      .click();
+    await expect(drainDialog).toBeHidden();
+
+    // (d) Cancelled/failed existingSessionsOnly profile offers Resume drain -> calls programs.container.drain.
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    revision++;
+    stream.fault({
+      ...published,
+      revision,
+      execution: published.execution?.map((row) =>
+        row.targetProfile === waiting.key
+          ? { ...row, targetProfile: gen2 }
+          : row
+      ),
+      profiles: [
+        ...(published.profiles?.filter((row) => row.key !== waiting.key) ?? []),
+        {
+          ...waiting,
+          key: gen2,
+          instance: gen2,
+          generation: 2,
+          staged: false,
+          status: "running",
+          sessions: 2,
+        },
+        {
+          ...waiting,
+          key: gen1,
+          instance: gen1,
+          scopes: [],
+          generation: 1,
+          status: "running",
+          sessions: 2,
+          drain: {
+            ...activeSourceDrain,
+            state: "failed",
+            error: "Session export failed after 3 attempts",
+          },
+        },
+      ],
+    });
+    const failedRow = programsTable.getByRole("row").filter({
+      hasText: "Gen 1",
+    });
+    await expect(
+      failedRow.getByText(
+        "Upgrade failed: Session export failed after 3 attempts",
+        { exact: true },
+      ),
+    ).toBeVisible();
+    const resumeButton = failedRow.getByRole("button", {
+      name: "Resume drain",
+      exact: true,
+    });
+    await expect(resumeButton).toBeEnabled();
+    await resumeButton.click();
+    await expect.poll(() =>
+      stream.sent.find(({ frame }) =>
+        frame.method === "programs.container.drain"
+      )?.frame.params
+    ).toEqual({ instance: gen1 });
   },
 );

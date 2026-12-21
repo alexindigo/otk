@@ -33,4 +33,6 @@ export interface Operation {
   progress(input: ProgressInput): void;
   wait<T>(input: WaitInput<T>): Promise<T>;
   readonly intent: string;
+  /** Submitting surface when captured with the intent. */
+  readonly origin?: "composer" | "palette" | "api";
 }

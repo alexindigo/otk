@@ -13,6 +13,7 @@ import { registration } from "@otk/harness-opencode-v2-server";
 import { startApplication } from "../../application.ts";
 import { config } from "../../core/config/loader.ts";
 import { InstanceRegistry } from "../../core/instances.ts";
+import { standaloneSignInCommand } from "../../main.ts";
 import { dockerPodman } from "../support/opencode-docker.ts";
 import { waitFor } from "../support/opencode.ts";
 import { resources, tempDir } from "../support/resources.ts";
@@ -155,6 +156,7 @@ export async function verifyExternalProvider() {
     return createDockerHarness({
       config: instance,
       statePath: cfg.state.path,
+      credentialCommand: standaloneSignInCommand,
       makeInner({ serviceFile }, externalTools, environment) {
         return hostedFixture(
           registration,
@@ -218,7 +220,7 @@ export async function verifyExternalProvider() {
           container,
           "sh",
           "-c",
-          'rm -f "$HOME/.fixture-claude-signed-in" "$HOME/.otk-antigravity/profile/antigravity-cli/antigravity-oauth-token"',
+          'rm -f "$HOME/.fixture-claude-signed-in" "$HOME/.otk-antigravity/profile/.gemini/antigravity-cli/antigravity-oauth-token"',
         );
         backend.capabilities.externalTools?.refresh("claude");
         backend.capabilities.externalTools?.refresh("antigravity");

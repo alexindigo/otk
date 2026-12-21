@@ -122,6 +122,8 @@ export interface Draft {
   input: string;
   chips: Chip[];
   mode: "normal" | "shell";
+  /** Adapter kind selected for a client-side draft (never a raw instanceID). */
+  slot?: string;
   agent?: string;
   model?: ModelRef;
   /** Missing means inherit; an own undefined value means explicitly Default. */
@@ -271,6 +273,8 @@ export interface Drafts {
   adoptLegacySends(): void;
   orphanRecoveries(): readonly DraftRecovery[];
   serverKeys(sidecarId: string): string[];
+  /** Move draft state and prompt custody in place, preserving messageID and retainedFrom. */
+  rehome?(fromKey: string, toKey: string): boolean;
   /** Destructive consent can release only this version of the key's custody. */
   captureDiscard(key: string): DraftDiscard;
   drop(key: string): void;
@@ -903,6 +907,31 @@ export function createDrafts(
     serverKeys(sidecarId) {
       const prefix = sessionKey(sidecarId, "");
       return [...values.keys()].filter((key) => key.startsWith(prefix));
+    },
+    rehome(fromKey, toKey) {
+      if (!fromKey || !toKey || fromKey === toKey) return false;
+      const movedPrompts = prompts?.rehome(fromKey, toKey) ?? false;
+      const source = values.get(fromKey);
+      if (source) {
+        const destination = values.get(toKey) ?? newOwner(source.draft, toKey);
+        if (!movedPrompts) {
+          destination.draft = source.draft;
+          destination.revision++;
+        }
+        for (const [id, capture] of source.captures) {
+          destination.captures.set(id, capture);
+        }
+        values.set(toKey, destination);
+        values.delete(fromKey);
+        reverts.drop(fromKey);
+        changed();
+        return true;
+      }
+      if (movedPrompts) {
+        changed();
+        return true;
+      }
+      return false;
     },
     captureDiscard(key) {
       const owner = values.get(key);

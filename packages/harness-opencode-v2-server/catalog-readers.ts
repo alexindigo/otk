@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { basename, isAbsolute, relative, resolve } from "@std/path";
 import type { Files } from "@otk/contract";
-import type { NativeCatalogReaders } from "./catalog-facts.ts";
+import { V2OperationFailure as OperationFailure } from "./native-failures.ts";
 import type {
   AgentColor,
   CatalogAgent,
@@ -11,9 +11,10 @@ import type {
   ModelCatalog,
   ModelCostTier,
   ModelRef,
+  NativeCatalogReaders,
   SkillOption,
 } from "./catalog-facts.ts";
-import type { OpenCodeClient, V2Client } from "./client.ts";
+import { errorTag, type OpenCodeClient, type V2Client } from "./client.ts";
 import { nativeCommands } from "./command-vocabulary.ts";
 import { readProject, readRepository } from "./project-presentation.ts";
 
@@ -70,18 +71,39 @@ export function mapSkills(rows: readonly NativeSkill[]): SkillOption[] {
     path,
   }));
 }
-export function mapCommands(rows: readonly NativeCommand[]): CommandOption[] {
+export function mapCommands(rows?: readonly NativeCommand[]): CommandOption[] {
+  if (rows === undefined) return nativeCommands();
   // The native API does not report command origin. Do not infer it from names.
-  return [
-    ...rows.map(({ name, description }): CommandOption => ({
-      name,
-      description,
-      aliases: [],
-      source: "unknown",
-      priority: 20,
-    })),
-    ...nativeCommands(),
-  ];
+  return rows.map(({ name, description }) => ({
+    name,
+    description,
+    aliases: [],
+    source: "unknown",
+    priority: 20,
+  }));
+}
+
+export async function readCommands(
+  client: V2Client,
+  input: Parameters<OpenCodeClient["command"]["list"]>[0],
+  signal?: AbortSignal,
+): Promise<CommandOption[]> {
+  try {
+    return mapCommands(
+      (await client.read(
+        (api) => api.command.list(input, { signal }),
+        signal,
+        "interactive",
+      )).data,
+    );
+  } catch (cause) {
+    signal?.throwIfAborted();
+    if (
+      cause instanceof OperationFailure &&
+      [404, 405, 501].includes(cause.facts?.status ?? 0) && !errorTag(cause)
+    ) return mapCommands();
+    throw cause;
+  }
 }
 export function mergeCommands(
   commands: CommandOption[],
@@ -316,15 +338,8 @@ export function catalogReaders(
         ))
           .data,
       ),
-    "catalog.commands": async ({ directory }, signal) =>
-      mapCommands(
-        (await client().read(
-          (api) => api.command.list({ location: { directory } }, { signal }),
-          signal,
-          "interactive",
-        ))
-          .data,
-      ),
+    "catalog.commands": ({ directory }, signal) =>
+      readCommands(client(), { location: { directory } }, signal),
     "catalog.skills": async ({ directory }, signal) =>
       mapSkills(
         (await client().read(

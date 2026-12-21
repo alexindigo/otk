@@ -350,6 +350,25 @@ const missingMessage = () =>
     retry: "none",
     diagnosticID: randomID(),
   });
+export type SupersededReadResolution =
+  | { kind: "schedule-successor" }
+  | { kind: "clear-loading-retained" }
+  | { kind: "clear-loading-missing" }
+  | { kind: "noop" };
+
+/** Decide how a superseded transcript read settles so loading is never orphaned without a successor. */
+export function decideSupersededReadResolution(input: {
+  witnessAdvanced: boolean;
+  loading: boolean;
+  hasContentOrBaseline: boolean;
+}): SupersededReadResolution {
+  if (input.witnessAdvanced) return { kind: "schedule-successor" };
+  if (!input.loading) return { kind: "noop" };
+  return input.hasContentOrBaseline
+    ? { kind: "clear-loading-retained" }
+    : { kind: "clear-loading-missing" };
+}
+
 /** A read failure's notice cause: what failed, whatever the attempt. The
  * Session Directory's refusal carries its revision, and a dismissal is stored
  * on the Directory against it. */
@@ -1022,10 +1041,12 @@ export function createTranscript(
   // boundary captures its own witness and never rewrites it from later events.
   let observedWitness: TranscriptReadWitness | undefined;
   let scheduledWake: { request: number } | undefined;
+  let ownerMismatchRetried = false;
 
   function witnessOwner(): TranscriptOwnerKey {
-    const key = readOwner(state.info?.owner);
-    return key.instanceID !== undefined ? key : observedWitness?.owner ?? key;
+    const observed = observedWitness?.owner;
+    if (observed?.instanceID !== undefined) return observed;
+    return readOwner(state.info?.owner);
   }
 
   function witnessVersionOrder(
@@ -1100,9 +1121,30 @@ export function createTranscript(
       version: result.version,
     }, witnessOwner());
     if (key) observeWitness({ ...result, owner: key });
-    // Even an identical or stale reply can settle a read that never consumed
-    // an invalidation already seen while it was in flight.
-    if (!observedWitness || !witnessAdvanced(observedWitness, consumed)) return;
+    const advanced = !!(observedWitness &&
+      witnessAdvanced(observedWitness, consumed));
+    const resolution = decideSupersededReadResolution({
+      witnessAdvanced: advanced,
+      loading: state.loading,
+      hasContentOrBaseline: hasBaseline || state.messageIDs.length > 0,
+    });
+    if (resolution.kind === "noop") return;
+    if (resolution.kind === "clear-loading-retained") {
+      setState((draft) => {
+        draft.loading = false;
+        draft.continuity = "ready";
+      });
+      return;
+    }
+    if (resolution.kind === "clear-loading-missing") {
+      missing = true;
+      setState((draft) => {
+        draft.loading = false;
+        draft.continuity = "missing";
+        draft.load = undefined;
+      });
+      return;
+    }
     const request = load;
     if (scheduledWake?.request === request) return;
     const wake = scheduledWake = { request };
@@ -1417,6 +1459,7 @@ export function createTranscript(
       version: authority,
       clock,
     };
+    ownerMismatchRetried = false;
     baseline(items);
     buffer = [];
     bufferBytes = 0;
@@ -1591,10 +1634,28 @@ export function createTranscript(
         owner: readOwner(page.session.owner),
         version: page.version,
       };
+      const ownerMismatch = observedWitness?.owner.instanceID !== undefined &&
+        witness.owner.instanceID !== undefined &&
+        witness.owner.instanceID !== observedWitness.owner.instanceID;
       if (
         observedWitness &&
-        (witnessVersionOrder(witness, observedWitness) ?? 0) < 0
+        (ownerMismatch ||
+          (witnessVersionOrder(witness, observedWitness) ?? 0) < 0)
       ) {
+        if (ownerMismatch) {
+          if (!ownerMismatchRetried) {
+            ownerMismatchRetried = true;
+            fetching = false;
+            reconcileSuperseded(
+              supersededTranscript(observedWitness),
+              undefined,
+            );
+            return;
+          }
+          throw new Error(
+            `Transcript page returned stale session owner ${witness.owner.instanceID}; expected ${observedWitness.owner.instanceID}`,
+          );
+        }
         replaced(supersededTranscript(observedWitness));
         return;
       }
@@ -1791,6 +1852,7 @@ export function createTranscript(
     resuming = false;
     authority = undefined;
     observedWitness = scheduledWake = undefined;
+    ownerMismatchRetried = false;
     acquired.clear();
     // Body acquisition can reset without retiring the tab's interaction scope.
     // Deletion and stop own retirement of disclosure choices and anchors.
@@ -2466,6 +2528,22 @@ export function createTranscript(
       if (frame.t === "transcript.invalidated") {
         const key = transcriptInvalidationOwner(frame, witnessOwner());
         if (!key) return;
+        const ownerChanged = frame.reason === "owner-changed" &&
+          (observedWitness?.owner.instanceID !== key.instanceID ||
+            state.info?.owner !== key.instanceID);
+        if (ownerChanged) {
+          authority = undefined;
+          observedWitness = { owner: key, version: frame.version };
+          scheduledWake = undefined;
+          ownerMismatchRetried = false;
+          clock = lastClock = undefined;
+          resetMutations();
+          uninterruptedLive = false;
+          sources.invalidate();
+          missing = true;
+          void reacquireNewest("invalidated");
+          return;
+        }
         if (!observeWitness({ owner: key, version: frame.version })) return;
         if (
           authority && (compareOwnedTranscriptVersion(
@@ -2491,6 +2569,7 @@ export function createTranscript(
         retireAttention();
         uninterruptedLive = false;
         observedWitness = scheduledWake = undefined;
+        ownerMismatchRetried = false;
         resuming =
           connection(sidecarId).resumingTranscript?.(target.sessionID) ?? false;
         if (!resuming) {

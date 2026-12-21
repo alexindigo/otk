@@ -1,61 +1,140 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { HarnessSink } from "@otk/harness";
+import type {
+  ActivityFact,
+  ReportPort,
+  RequestsReport,
+  SessionID,
+  StreamID,
+  TranscriptReport,
+} from "@otk/contract";
+import { projectFacts, sessionFact } from "./report-facts.ts";
+import type { nativeProjectMetadata } from "./project-presentation.ts";
+
+type SessionMetadata = Parameters<
+  typeof import("./report-facts.ts").sessionFact
+>[0];
+
+type TranscriptChange = Omit<TranscriptReport, "stream" | "session">;
+
+interface Observations {
+  session(entry: SessionMetadata): void;
+  packet(entries: SessionMetadata[]): void;
+}
 
 /** Async work captures this connection's port, never a replacement's sink. */
 export function connectionPublication(
-  sink: HarnessSink,
+  target: Observations,
+  report: ReportPort,
+  activeStream: () => StreamID | undefined,
   signal: AbortSignal,
-): HarnessSink {
+) {
+  function stream(): StreamID | undefined {
+    if (!signal.aborted) return activeStream();
+  }
+  function transcript(id: string, change: TranscriptChange): void {
+    const active = stream();
+    if (active) {
+      report.transcript({
+        stream: active,
+        session: id as SessionID,
+        ...change,
+      });
+    }
+  }
   return {
-    index: sink.index,
-    retainedSessions: sink.retainedSessions,
-    ...(sink.retainedTerminalSessions && {
-      retainedTerminalSessions(candidates: readonly string[]) {
-        return signal.aborted ? [] : sink.retainedTerminalSessions!(candidates);
-      },
-    }),
-    error: (value) => {
-      if (!signal.aborted) sink.error?.(value);
-    },
-    projectSeeds: (values, current = () => true) => {
-      if (!signal.aborted && current()) {
-        return sink.projectSeeds?.(values, () => !signal.aborted && current());
+    transcript,
+    activity(id: string, fact: Omit<ActivityFact, "session">) {
+      const active = stream();
+      if (active) {
+        report.sessions({
+          stream: active,
+          activity: [{ session: id as SessionID, ...fact }],
+        });
       }
     },
-    projectMetadata: (project, source) =>
-      !signal.aborted && (sink.projectMetadata?.(project, source) ?? false),
-    projectAuthority: (activity) => {
-      if (!signal.aborted) sink.projectAuthority?.(activity);
+    error(value: { code: string; message: string }) {
+      if (!signal.aborted) {
+        report.status({
+          problem: {
+            code: value.code,
+            outcome: "unknown",
+            text: value.message,
+          },
+        });
+      }
     },
-    connection: (state) => {
-      if (!signal.aborted) sink.connection(state);
+    projectSeeds(
+      values: Parameters<typeof projectFacts>[0],
+      directory?: string,
+    ) {
+      const active = stream();
+      if (!active) return;
+      const { projects, directories } = projectFacts(values);
+      const authoritative = directories.every(function known(item) {
+        return !item.populationUnknown;
+      });
+      report.projects({
+        stream: active,
+        upsert: projects,
+        directories: {
+          items: directories,
+          complete: { authority: authoritative ? "current" : "unknown" },
+        },
+        ...(directory ? { directoryScope: [directory] } : {}),
+      });
     },
-    indexReset: (entries) => {
-      if (!signal.aborted) sink.indexReset(entries);
+    projectMetadata(
+      project: NonNullable<ReturnType<typeof nativeProjectMetadata>>,
+      origin: "event" | "edit",
+    ) {
+      const active = stream();
+      if (!active) return;
+      report.projects({
+        stream: active,
+        origin,
+        upsert: [{
+          ...project.presentation,
+          updated: project.updated,
+          topology: project.topology,
+        }],
+      });
     },
-    indexUpsert: (entry) => {
-      if (!signal.aborted) sink.indexUpsert(entry);
+    projectAuthority(authority: "current" | "unknown") {
+      const active = stream();
+      if (active) report.projects({ stream: active, authority });
     },
-    indexRemove: (id) => {
-      if (!signal.aborted) sink.indexRemove(id);
+    connection(state: "connected" | "reconnecting") {
+      if (!signal.aborted) report.status({ state });
     },
-    content: (id, event, clock) => {
-      if (!signal.aborted) sink.content(id, event, clock);
+    session(entry: SessionMetadata) {
+      if (stream()) target.session(entry);
     },
-    heldContent: (id, event) => {
-      if (!signal.aborted) sink.heldContent?.(id, event);
+    packet(entries: SessionMetadata[]) {
+      if (stream()) target.packet(entries);
     },
-    heldRepair: (id, target) => {
-      if (!signal.aborted) sink.heldRepair?.(id, target);
+    remove(id: string, metadata?: SessionMetadata) {
+      const active = stream();
+      if (active) {
+        report.sessions({
+          stream: active,
+          ...(metadata && { upsert: [sessionFact(metadata)] }),
+          remove: [id as SessionID],
+        });
+      }
     },
-    historyStarted: () => {
-      if (!signal.aborted) sink.historyStarted?.();
+    requests(id: string, change: Omit<RequestsReport, "stream" | "session">) {
+      const active = stream();
+      if (active) {
+        report.requests({
+          stream: active,
+          session: id as SessionID,
+          ...change,
+        });
+      }
     },
-    bootstrapComplete: () => {
-      if (!signal.aborted) sink.bootstrapComplete();
-    },
-    invalidate: (value) => {
-      if (!signal.aborted) sink.invalidate(value);
+    bootstrapComplete() {
+      const active = stream();
+      if (active) report.sessions({ stream: active, bootstrapped: true });
     },
   };
 }

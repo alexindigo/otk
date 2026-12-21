@@ -427,6 +427,13 @@ export function contextualFailure(
   });
 }
 
+/** A non-retryable provider sign-in refusal should stop automatic retries. */
+export function isNonRetryableAuthFailure(cause: unknown): boolean {
+  return cause instanceof RequestFailure &&
+    cause.failure.code === "provider-auth" &&
+    cause.failure.retry === "none";
+}
+
 /** One entry for definite failures and local exceptions; release is silent. */
 export function failureFeedback(
   cause: unknown,

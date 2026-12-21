@@ -1,17 +1,20 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../../../tests/support/transcript-publication.ts";
+import {
+  type HostedContentOp as ContentOp,
+  hostedRegistration,
+  type HostedSink as HarnessSink,
+} from "../../../tests/support/hosted-registration.ts";
 import { test } from "../../../tests/support/resources.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { DatabaseSync } from "node:sqlite";
-import type { HarnessSink } from "@otk/harness";
-import { SessionIndex } from "@otk/harness";
+import { hostedIndex } from "../../../tests/support/hosted-registration.ts";
 import { cfg, fixture } from "../../../tests/support/config.ts";
 import { ManualClock } from "../../../tests/support/manual-clock.ts";
 import { OpencodeV1Adapter as Opencode1Adapter } from "../adapter.ts";
 import { Client } from "../client.ts";
+import { registration } from "../registration.ts";
 import type { Session } from "../types.ts";
-import type { ContentOp } from "@otk/protocol";
 
 const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 async function wait(predicate: () => boolean) {
@@ -76,7 +79,7 @@ async function recording(
   const paths: string[] = [], published: string[] = [];
   const content: { at: number; id: string; event: ContentOp }[] = [];
   const colorGenerations: number[] = [];
-  const index = new SessionIndex();
+  const index = hostedIndex();
   let pages = 0, streamAborts = 0, health = 0;
   const fetcher: typeof fetch = async (input, options) => {
     const url = new URL(String(input)), path = url.pathname;
@@ -185,14 +188,22 @@ async function recording(
       }),
     );
   };
-  const adapter = new Opencode1Adapter(
-    settings,
-    testPublication(settings.messages),
-    fetcher,
-    undefined,
-    undefined,
-    watchdogClock,
-  );
+  const declared = registration(settings, fetcher);
+  if (watchdogClock) {
+    declared.create = function create(context) {
+      return new Opencode1Adapter(
+        {
+          ...settings,
+          report: context.report,
+          context,
+        },
+        fetcher,
+        undefined,
+        watchdogClock,
+      );
+    };
+  }
+  const adapter = hostedRegistration(declared, settings.messages);
   const sink: HarnessSink = {
     index,
     connection: (state) => published.push(state),

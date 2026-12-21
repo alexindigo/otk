@@ -282,7 +282,7 @@ test.describe("approved full toolbar", () => {
       };
       await checkOrder(false);
 
-      const canSteer = state.controller.info!.version === "2.2.6";
+      const canSteer = state.controller.info!.version.startsWith("2.");
       const first = "Prepare the release checklist.";
       const answer = "The checklist is ready.";
       const held = await state.controller.call<{ gate: string }>(

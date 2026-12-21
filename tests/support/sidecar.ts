@@ -8,6 +8,9 @@ import {
   type ServiceConfig,
   type Tree,
 } from "../../core/mod.ts";
+import composition from "../fixtures/adapter-composition.json" with {
+  type: "json",
+};
 import { waitFor } from "./opencode.ts";
 import { otkEndpoint } from "./bound-endpoint.ts";
 import { FreezeProxy } from "./freeze-proxy.ts";
@@ -86,6 +89,12 @@ export class SidecarTest {
       const root = fromFileUrl(new URL("../../", import.meta.url));
       const overlay: Tree = {
         server: { port: 0 },
+        ...(options.overrideAdapters === false ? {} : {
+          adapters: {
+            override: true,
+            enabled: composition.hostKinds,
+          },
+        }),
         auth: {
           type: "none",
           ...(instance.#proxy
@@ -117,12 +126,16 @@ export class SidecarTest {
       }).config;
       instance.statePath = config.state.path;
       options.beforeStart?.(instance.statePath);
-      const env: Record<string, string> = {};
-      for (const [key, value] of Object.entries(Deno.env.toObject())) {
-        if (!key.startsWith("OTK_")) env[key] = value;
+      const env: Record<
+        string,
+        string | undefined
+      > = { OTK_CONFIG: file, ...oc.discoveryEnv };
+      if (options.container) {
+        // Podman needs the disposable guest's user bus. Do not pass discovery
+        // or configuration paths from the runner.
+        env.XDG_RUNTIME_DIR = Deno.env.get("XDG_RUNTIME_DIR");
+        env.DBUS_SESSION_BUS_ADDRESS = Deno.env.get("DBUS_SESSION_BUS_ADDRESS");
       }
-      env.OTK_CONFIG = file;
-      Object.assign(env, oc.discoveryEnv ?? {});
       if (options.home !== undefined) {
         await Deno.mkdir(options.home, { recursive: true, mode: 0o700 });
         env.HOME = options.home;

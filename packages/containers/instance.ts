@@ -33,6 +33,7 @@ import {
   launchSigningProgram,
   legacySigningEnvironment,
 } from "./signing.ts";
+import { type DockerTargets, launchTargetsProgram } from "./targets.ts";
 import { mergeGitConfig, renderGitConfigEnv } from "./git-config.ts";
 import {
   launchFingerprint,
@@ -180,6 +181,7 @@ export interface InstancePorts {
   ) => void;
   recordPlaceEpoch?: (place: string, marker: string) => number;
   signing?: DockerSigning;
+  targets?: DockerTargets;
 }
 
 async function exists(path: string): Promise<boolean> {
@@ -223,6 +225,7 @@ export class DockerInstance {
   #port?: number;
   readonly #signIns = new Set<SignInTerminalLaunch>();
   #signing?: Awaited<ReturnType<DockerSigning["open"]>>;
+  #targets?: Awaited<ReturnType<DockerTargets["open"]>>;
 
   constructor(config: DockerConfig, ports: InstancePorts) {
     this.#config = config;
@@ -263,6 +266,13 @@ export class DockerInstance {
 
   get runningContainerID(): string | undefined {
     return this.running ? this.#snapshot?.id : undefined;
+  }
+
+  /** Verified host bind paths for the currently running container launch. */
+  get activeMounts(): readonly string[] | undefined {
+    if (!this.running || !this.#snapshot) return undefined;
+    const { mounts, shared, readonly } = this.#snapshot.config;
+    return [...mounts, ...shared, ...readonly];
   }
 
   get network(): DockerConfig["network"] {
@@ -438,12 +448,32 @@ export class DockerInstance {
     );
     await removeFile(this.#paths.activeServiceFile);
     await this.#closeSigning();
+    await this.#closeTargets();
   }
 
   async #closeSigning() {
     const lease = this.#signing;
     this.#signing = undefined;
     await lease?.close();
+  }
+
+  async #closeTargets() {
+    const lease = this.#targets;
+    this.#targets = undefined;
+    await lease?.close();
+  }
+
+  async #attachTargets() {
+    const targets = this.#ports.targets;
+    if (!targets) return;
+    await this.#closeTargets();
+    try {
+      this.#targets = await targets.open({
+        home: this.#paths.home,
+      });
+    } catch (error) {
+      this.#warn(error);
+    }
   }
 
   async #attachSigning(snapshot: LaunchSnapshot) {
@@ -793,6 +823,7 @@ export class DockerInstance {
       this.#paths.serviceFile,
       openCodeRouteURL(snapshot, "host"),
       snapshot.password,
+      snapshot.config.opencode.version,
       signal,
       this.#ports.readyTimeout ?? (verify ? 5_000 : 60_000),
       this.#ports.fetcher ?? fetch,
@@ -834,8 +865,9 @@ export class DockerInstance {
     mode: "reattach" | "reuse" | "launch",
   ): Promise<void> {
     signal.throwIfAborted();
-    // Restore the verified container's signing endpoint before probing OpenCode.
+    // Restore the verified container's signing and target endpoints before probing OpenCode.
     await this.#attachSigning(snapshot);
+    await this.#attachTargets();
     try {
       signal.throwIfAborted();
       const registration = mode === "reattach"
@@ -854,6 +886,7 @@ export class DockerInstance {
     } catch (error) {
       // A recovery failure can leave the harness running without a later stop.
       await this.#closeSigning().catch((cleanup) => this.#warn(cleanup));
+      await this.#closeTargets().catch((cleanup) => this.#warn(cleanup));
       throw error;
     }
   }
@@ -1007,6 +1040,15 @@ export class DockerInstance {
           0o700,
         );
         mount(wrapper, launchSigningProgram, "ro");
+      }
+      if (this.#ports.targets) {
+        const wrapper = join(paths.control, "otk-target");
+        await writePrivate(
+          wrapper,
+          this.#ports.targets.wrapper,
+          0o700,
+        );
+        mount(wrapper, launchTargetsProgram, "ro");
       }
       if (releases.claude) {
         mount(releases.claude, "/usr/local/bin/claude", "ro");

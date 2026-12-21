@@ -228,3 +228,62 @@ Deno.test("a settled repair point is ready without a terminal edge", async funct
   assertEquals(fixture.repair.snapshot(session), []);
   await fixture.repair.stop();
 });
+
+Deno.test("completed repairs release recoverypending budget and allow later repairs of the same part", async function testCompletedRepairRetired() {
+  let reads = 0;
+  let reconciles = 0;
+  let readyWait = Promise.withResolvers<void>();
+  const repair = new TranscriptRepair({
+    policy: { recoveryconcurrency: 1, recoverypending: 2 },
+    wanted: () => true,
+    read: ({ messageID }) => {
+      reads++;
+      return Promise.resolve({
+        id: messageID,
+        role: "assistant",
+        time: { created: 1 },
+        parts: [],
+      });
+    },
+    apply: () => true,
+    publish: (_key, _part, _gen, state) => {
+      if (state === "ready") readyWait.resolve();
+    },
+    reconcile: () => {
+      reconciles++;
+    },
+    failed: () => {},
+  });
+  try {
+    for (
+      const [messageID, partID] of [["m1", "p1"], ["m2", "p2"], ["m3", "p3"], [
+        "m1",
+        "p1",
+      ]]
+    ) {
+      readyWait = Promise.withResolvers<void>();
+      repair.request(session, messageID, partID);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          readyWait.promise,
+          new Promise<never>((_resolve, reject) => {
+            timer = setTimeout(
+              () =>
+                reject(
+                  new Error(`repair did not finish for ${messageID}/${partID}`),
+                ),
+              200,
+            );
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    assertEquals(reconciles, 0);
+    assertEquals(reads, 4);
+  } finally {
+    await repair.stop();
+  }
+});

@@ -1,18 +1,25 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../../../tests/support/transcript-publication.ts";
+import {
+  hostedRegistration,
+  type HostedSessionMetadata as IndexEntry,
+  testAdmission,
+} from "../../../tests/support/hosted-registration.ts";
 import { test } from "../../../tests/support/resources.ts";
 import { assertEquals } from "@std/assert";
 import { join } from "@std/path";
 import { DatabaseSync } from "node:sqlite";
-import { requireCapability, SessionIndex } from "@otk/harness";
-import type { SessionMetadata as IndexEntry } from "@otk/protocol";
+import {
+  hostedIndex,
+  requireHostedCapability as requireCapability,
+} from "../../../tests/support/hosted-registration.ts";
 import { cfg, fixture } from "../../../tests/support/config.ts";
 import { waitFor } from "../../../tests/support/opencode.ts";
-import { OpencodeV1Adapter as Opencode1Adapter } from "../adapter.ts";
-import type { DigestPort } from "@otk/harness";
+import { registration } from "../registration.ts";
+import { openReaderStorage } from "../../../core/digest/reader-storage.ts";
+import { hydratedFacts } from "../hydrated-facts.ts";
 
 test("seed-only reconciliation clears previously observed busy activity using detached metadata on restart", async () => {
-  const index = new SessionIndex();
+  const index = hostedIndex();
   const entry: IndexEntry = {
     id: "opcv1-observed",
     directory: "/observed",
@@ -30,43 +37,70 @@ test("seed-only reconciliation clears previously observed busy activity using de
     },
   };
   index.upsertMetadata(entry);
+  const settings = cfg();
+  const root = await fixture();
+  settings.harness.db = join(root, "native.db");
+  const native = new DatabaseSync(settings.harness.db);
+  try {
+    native.exec(`
+      CREATE TABLE project(id TEXT PRIMARY KEY, worktree TEXT);
+      CREATE TABLE session(id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT,
+        project_id TEXT, title TEXT, time_created INTEGER, time_updated INTEGER,
+        time_archived INTEGER);
+      CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, data TEXT);
+      CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, data TEXT);
+    `);
+    native.prepare("INSERT INTO project VALUES (?, ?)").run(
+      entry.projectID,
+      entry.directory,
+    );
+    native.prepare("INSERT INTO session VALUES (?, NULL, ?, ?, ?, ?, ?, NULL)")
+      .run(
+        "observed",
+        entry.directory,
+        entry.projectID,
+        entry.title,
+        entry.timeCreated,
+        entry.timeUpdated,
+      );
+  } finally {
+    native.close();
+  }
+  const records = openReaderStorage(root);
+  await hydratedFacts(records.storage).remember(
+    [entry],
+    new AbortController().signal,
+  );
   const errors: unknown[] = [];
   let stream!: ReadableStreamDefaultController<Uint8Array>, complete = 0;
-  const digest: DigestPort = {
-    start: () => Promise.resolve(),
-    projects: () =>
-      Promise.resolve({
-        projects: [{
-          directory: "/observed",
-          hasSessions: true,
-          sessionCount: 1,
-          lastActivity: 2,
-          authority: "current",
-        }],
-        hints: [],
-      }),
-    catalog: () => Promise.reject(new Error("No startup session catalog")),
-    read: (kind) =>
-      kind === "supervision.terminals"
-        ? Promise.resolve([])
-        : Promise.reject(new Error("No native activity candidate")),
-    detail: () => Promise.reject(new Error("Not requested")),
-    transcriptMetadata: () => Promise.reject(new Error("Not requested")),
-    observe() {},
-    scope() {},
-    release() {},
-    deleted: () => Promise.resolve(),
-    deleteIntent: () => Promise.resolve(),
-    stop: () => Promise.resolve(),
-  };
-  const adapter = new Opencode1Adapter(
-    cfg(),
-    testPublication(cfg().messages),
+  const declared = registration(
+    settings,
     (input, init) => {
-      if (new URL(String(input)).pathname === "/global/health") {
+      const path = new URL(String(input)).pathname;
+      if (path === "/global/health") {
         return Promise
           .resolve(Response.json({ healthy: true, version: "1.18.34" }));
       }
+      if (path === "/session/observed") {
+        return Promise.resolve(Response.json({
+          id: "observed",
+          directory: entry.directory,
+          projectID: entry.projectID,
+          title: entry.title,
+          time: { created: entry.timeCreated, updated: entry.timeUpdated },
+        }));
+      }
+      if (path === "/project") {
+        return Promise.resolve(Response.json([{
+          id: entry.projectID,
+          worktree: entry.directory,
+        }]));
+      }
+      if (path === "/session/status") return Promise.resolve(Response.json({}));
+      if (path === "/permission" || path === "/question") {
+        return Promise.resolve(Response.json([]));
+      }
+      assertEquals(path, "/global/event");
       return Promise.resolve(
         new Response(
           new ReadableStream<Uint8Array>({
@@ -87,12 +121,19 @@ test("seed-only reconciliation clears previously observed busy activity using de
         ),
       );
     },
-    digest,
     (_level, message, cause) => {
       if (
         message === "bootstrap" || message.startsWith("harness event")
       ) errors.push({ message, cause });
     },
+  );
+  const adapter = hostedRegistration(
+    declared,
+    settings.messages,
+    undefined,
+    records.storage,
+    undefined,
+    testAdmission,
   );
   try {
     await adapter.core.start({
@@ -158,7 +199,11 @@ test("seed-only reconciliation clears previously observed busy activity using de
     );
     assertEquals(index.getMetadata(entry.id)?.activity?.terminalOrigin, "live");
   } finally {
-    await adapter.core.stop();
+    try {
+      await adapter.core.stop();
+    } finally {
+      records.close();
+    }
   }
 });
 
@@ -232,7 +277,7 @@ for (
       ready = 0,
       resets = 0;
     const reads: string[] = [], snapshots: IndexEntry[][] = [];
-    const index = new SessionIndex();
+    const index = hostedIndex();
     const fetcher: typeof fetch = (input, options) => {
       const url = new URL(String(input)),
         directory = url.searchParams.get("directory");
@@ -280,10 +325,9 @@ for (
         ),
       );
     };
-    const adapter = new Opencode1Adapter(
-      settings,
-      testPublication(settings.messages),
-      fetcher,
+    const adapter = hostedRegistration(
+      registration(settings, fetcher),
+      settings.messages,
     );
     try {
       await adapter.core.start({
@@ -413,7 +457,7 @@ for (const failed of ["/session/status", "/permission", "/question"]) {
     }
     db.close();
     const started = new Set<string>();
-    const index = new SessionIndex();
+    const index = hostedIndex();
     const inventoryErrors: { code: string; message: string }[] = [];
     let stream!: ReadableStreamDefaultController<Uint8Array>,
       round = 0,
@@ -482,13 +526,11 @@ for (const failed of ["/session/status", "/permission", "/question"]) {
           : [],
       );
     };
-    const adapter = new Opencode1Adapter(
-      settings,
-      testPublication(settings.messages),
-      fetcher,
+    const adapter = hostedRegistration(
+      registration(settings, fetcher),
+      settings.messages,
     );
     try {
-      let bootstraps = 0;
       await adapter.core.start({
         index,
         error: (value) => inventoryErrors.push(value),
@@ -502,9 +544,7 @@ for (const failed of ["/session/status", "/permission", "/question"]) {
         indexUpsert: (entry) => index.upsert(entry),
         indexRemove: (id) => index.remove(id),
         content() {},
-        bootstrapComplete() {
-          bootstraps++;
-        },
+        bootstrapComplete() {},
         invalidate() {},
       });
       await waitFor(() => started.size, (count) => count === 1);
@@ -519,7 +559,6 @@ for (const failed of ["/session/status", "/permission", "/question"]) {
       assertEquals(ready, 0, "Readiness preceded all inventories");
       for (const gate of gates) gate.resolve();
       await waitFor(() => ready, (count) => count === 1);
-      await waitFor(() => bootstraps, (count) => count === 1);
       assertEquals(started.size, 8, "Fallback silently dropped a directory");
       assertEquals(index.get("opcv1-s0")?.status, "busy");
       assertEquals(index.get("opcv1-s0")?.attention.permissions, 1);
@@ -529,8 +568,7 @@ for (const failed of ["/session/status", "/permission", "/question"]) {
           'data: {"payload":{"type":"server.instance.disposed","properties":{}}}\n\n',
         ),
       );
-      await waitFor(() => bootstraps, (count) => count === 2);
-      assertEquals(resets, 2);
+      await waitFor(() => resets, (count) => count === 2);
       assertEquals(
         index.get("opcv1-s0")?.status,
         "busy",

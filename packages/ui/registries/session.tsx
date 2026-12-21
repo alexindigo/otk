@@ -44,6 +44,12 @@ export interface SessionPorts {
   onToolCompleted?: ToolCompletionSource;
   modelCatalog?: ModelCatalogOwner;
   directoryCatalog?: DirectoryCatalogLease;
+  /** Reactive directory catalog accessor (survives draft slot switches & draft->session). */
+  activeDirectoryCatalog?(): DirectoryCatalogLease | undefined;
+  /** Unified U10 slotted model catalogs for draft sessions. */
+  slottedModels?(): readonly import("@otk/client").SlottedModelCatalog[];
+  /** Currently selected adapter slot kind for draft sessions. */
+  activeSlot?(): string | undefined;
   frecencyCatalog?: FrecencyCatalogLease;
   approvals?: ApprovalModel;
   /** The explicit approval policy controls this whole session family. */

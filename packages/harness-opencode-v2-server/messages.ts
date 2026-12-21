@@ -11,8 +11,8 @@ import {
   V2HttpFailure,
   V2MissingSession,
 } from "./client.ts";
-import { opencodeV2SessionID as ids } from "./ids.ts";
 import type { NativeReadLane } from "./read-admission.ts";
+import { opencodeV2SessionID as ids } from "./ids.ts";
 import type { V2Event } from "./stream.ts";
 export type NativeMessage = Awaited<
   ReturnType<OpenCodeClient["message"]["list"]>
@@ -55,6 +55,7 @@ const nativeSessionEvents = new Set([
   "inbox.cancelled",
   "inbox.delivery.changed",
   "step.started",
+  "step.first-token",
   "step.streamed",
   "step.ended",
   "step.failed",
@@ -220,7 +221,18 @@ export class Messages {
   /** Capability absence belongs to one endpoint generation, not one page. */
   #unsupportedInbox = new WeakMap<V2Client, OperationFailure>();
   #inboxProbe = new WeakMap<V2Client, Promise<void>>();
+  #anchoredPaging = new WeakMap<V2Client, boolean>();
   constructor(readonly client: () => V2Client) {}
+  async supportsAnchoredPaging(
+    id: string,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    const client = this.client();
+    const known = this.#anchoredPaging.get(client);
+    if (known !== undefined) return known;
+    await this.page(id, 1, undefined, signal);
+    return this.#anchoredPaging.get(client) ?? false;
+  }
   async inbox(
     id: string,
     signal: AbortSignal,
@@ -320,12 +332,13 @@ export class Messages {
     cursor?: string,
     signal?: AbortSignal,
     type?: NativeMessage["type"],
-    purpose?: MessageReadPurpose,
+    purposeOrLane?: MessageReadPurpose | "bulk" | "background",
   ): Promise<NativePage> {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > SCAN_ROWS) {
       throw new RangeError("Invalid message page size");
     }
-    const result = await this.client().read(
+    const client = this.client();
+    const result = await client.read(
       (api) =>
         api.message.list({
           sessionID: ids.decode(id),
@@ -334,8 +347,19 @@ export class Messages {
           ...(type ? { type } : {}),
         }, { signal }),
       signal,
-      messageReadLane(purpose, "bulk"),
+      purposeOrLane === "bulk" || purposeOrLane === "background"
+        ? purposeOrLane
+        : messageReadLane(purposeOrLane, "bulk"),
     );
+    // Only synthesize anchored cursors when a real first page exhibits the
+    // stock dialect. Otherwise keep following the server's opaque tokens.
+    const last = result.data.at(-1);
+    if (!cursor && last && result.cursor.next) {
+      this.#anchoredPaging.set(
+        client,
+        result.cursor.next === nativeCursor(last.id),
+      );
+    }
     return {
       items: [...result.data].reverse(),
       next: result.data.length === limit

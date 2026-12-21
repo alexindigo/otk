@@ -31,6 +31,7 @@ import {
   PlacementResolver,
   type PlacementScope,
   selectCreateInstance,
+  selectCreateSlot,
 } from "../placement.ts";
 import { OperationFailure } from "@otk/protocol";
 import {
@@ -44,6 +45,7 @@ import {
   type InstanceRuntime,
   resolveSessionInstance,
 } from "../instances.ts";
+import { MigratingSessions } from "../requests/migrating.ts";
 
 interface PlacementActivation {
   place(scope: PlacementScope, execution?: RequestExecution): Promise<string>;
@@ -124,6 +126,8 @@ export interface RpcDefinition<P, R> {
 /** Dispatch has no knowledge of feature implementations or method names. */
 export class RpcRegistry {
   readonly capabilities = new Set<CapabilityName>();
+  readonly migrating: MigratingSessions;
+  #resourceSessions = new Set<(resource: string) => string | undefined>();
   attentionKinds: (
     sessionID: string,
     watermark?: number,
@@ -171,7 +175,9 @@ export class RpcRegistry {
     readonly availability: StorageAvailability = store?.availability ??
       processStorage,
     receiptReads?: Pick<Requests, "superseded">,
+    migrating: MigratingSessions = new MigratingSessions(),
   ) {
+    this.migrating = migrating;
     const sessionAdmission = () => this.sessionAdmission;
     const sessionReads = () => this.#sessionReads;
     this.#sessionReads = new SessionReads(() => ({
@@ -203,6 +209,25 @@ export class RpcRegistry {
         }
         const id = execution?.instanceID ??
           this.#sessions?.placement.resolve(scope);
+        if (scope.slot !== undefined && !execution?.instanceID) {
+          const runtime = id !== undefined
+            ? this.#sessions?.instances.get(id)
+            : undefined;
+          const candidates = runtime
+            ? [{
+              id: runtime.descriptor.id,
+              kind: runtime.descriptor.kind,
+              adapterKind: runtime.descriptor.adapterKind,
+            }]
+            : [];
+          selectCreateSlot(
+            scope.slot,
+            id ?? "",
+            candidates,
+            (candidate) =>
+              this.#sessions?.instances.get(candidate)?.nativeReady === true,
+          );
+        }
         return this.#namedTarget(id, !!execution?.requireNativeReady);
       },
       preparePlacedTarget: async (scope, execution) => {
@@ -228,6 +253,10 @@ export class RpcRegistry {
         return owner ? { ...target, executionOwner: owner } : target;
       },
       prepareSessionTarget: async (id, execution) => {
+        while (this.migrating.isMigrating(id)) {
+          const waiting = this.migrating.wait(id, execution?.signal);
+          await (execution?.wait?.(waiting) ?? waiting);
+        }
         const sessions = this.#sessions;
         const lookup = sessions?.ownership.get(id);
         const owner = execution?.instanceID ?? lookup;
@@ -277,6 +306,30 @@ export class RpcRegistry {
     };
     this.sessionAdmission = ownership.scope(instances.default.publication());
     this.#bindReads();
+  }
+  /** Map resource-only RPCs (e.g. question/form replies) to their session ID. */
+  bindResourceSessionResolver(
+    resolve: (resource: string) => string | undefined,
+  ): () => void {
+    this.#resourceSessions.add(resolve);
+    return () => this.#resourceSessions.delete(resolve);
+  }
+  /** Native and prepared-local RPCs touch the native owner and must wait out
+   * an active session migration; pure local writes (e.g. PromptLedger outbox
+   * enqueue/recall) and local reads remain responsive during migration. */
+  shouldParkForMigration(kind?: string): boolean {
+    return kind === "native" || kind === "prepared-local";
+  }
+  resolveSessionID(
+    scope: { sessionID?: string; resource?: string },
+  ): string | undefined {
+    if (scope.sessionID) return scope.sessionID;
+    if (!scope.resource) return undefined;
+    for (const resolve of this.#resourceSessions) {
+      const id = resolve(scope.resource);
+      if (id) return id;
+    }
+    return undefined;
   }
   /** The Session Directory guards every read through `sessionReads`. */
   bindDirectory(directory: SessionDirectory): void {
@@ -527,6 +580,18 @@ export class RpcRegistry {
               }
               : undefined;
             try {
+              const migratingSession = this.shouldParkForMigration(
+                  definition.execution?.kind,
+                )
+                ? this.resolveSessionID(scope)
+                : undefined;
+              while (
+                migratingSession &&
+                this.migrating.isMigrating(migratingSession)
+              ) {
+                const signal = scoped?.signal ?? request?.signal;
+                await wait(this.migrating.wait(migratingSession, signal));
+              }
               const result = definition.handler({
                 ...this.context,
                 request,

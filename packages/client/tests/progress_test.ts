@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
-import { createProgress, ProgressEstimate } from "../progress.ts";
+import {
+  createProgress,
+  ProgressEstimate,
+  scopedProgressDisplay,
+} from "../progress.ts";
 import type { ProgressFacts } from "@otk/protocol";
 import { ManualClock } from "../../../tests/support/manual-clock.ts";
 const facts = (completed = 0, activeMs = 0): ProgressFacts => ({
@@ -152,6 +156,48 @@ Deno.test("progress does not publish a tick with the same display", () => {
     owner.receive("scope", facts(1, 100));
     clock.runNext();
     assertEquals(publications, 2);
+  } finally {
+    release();
+    owner.stop();
+  }
+});
+
+Deno.test("scoped progress follows directory evidence and publishes phase changes", () => {
+  const clock = new ManualClock();
+  using _timers = clock.install();
+  const owner = createProgress();
+  const label = "Indexing sessions";
+  const silent = { busy: false, text: "" };
+  const now = Date.now();
+  const display = (directory?: string) =>
+    scopedProgressDisplay(owner, directory, label, now);
+  const observed: boolean[] = [];
+  const release = owner.subscribe(() => observed.push(display("/unseen").busy));
+  try {
+    const global = { ...facts(12), started: now, advanced: now };
+    owner.receive("", { ...global, phase: "enumerating" });
+    assertEquals(display("/unseen").text, `${label}: 12 of 100`);
+    clock.runNext();
+    owner.receive("", global);
+    clock.runNext(); // The global copy is unchanged, but the fallback ends.
+    assertEquals(observed, [true, false]);
+    assertEquals(display("/unseen"), silent);
+    assertEquals(display().text, `${label}: 12 of 100`);
+    assertEquals(display("").text, `${label}: 12 of 100`);
+
+    owner.receive("/busy", { ...global, completed: 3, eligible: 5 });
+    assertEquals(display("/busy").text, `${label}: 3 of 5`);
+    owner.receive("/ready", { ...facts(), phase: "ready" });
+    assert(owner.has("/ready"));
+    assertEquals(owner.phase("/ready"), "ready");
+    assertEquals(display("/ready"), silent);
+
+    owner.receive("", { ...global, phase: "enumerating" });
+    assertEquals(display("/ready"), silent);
+    owner.reset("/ready");
+    assertEquals(owner.has("/ready"), false);
+    assertEquals(owner.phase("/ready"), undefined);
+    assertEquals(display("/ready").text, `${label}: 12 of 100`);
   } finally {
     release();
     owner.stop();

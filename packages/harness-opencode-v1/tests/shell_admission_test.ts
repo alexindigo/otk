@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../../../tests/support/transcript-publication.ts";
+import {
+  type HostedContentOp as ContentOp,
+  hostedRegistration,
+} from "../../../tests/support/hosted-registration.ts";
 import { opencodeV1SessionID } from "@otk/harness-opencode-v1";
 import { tempDir, test } from "../../../tests/support/resources.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { fromFileUrl, join } from "@std/path";
 import { loadServiceConfig } from "../../../core/config/loader.ts";
-import { OpencodeV1Adapter as Opencode1Adapter } from "../adapter.ts";
-import { requireCapability } from "@otk/harness";
+import { registration } from "../registration.ts";
+import { requireHostedCapability as requireCapability } from "../../../tests/support/hosted-registration.ts";
 import type { Session } from "../types.ts";
-import type { ContentOp } from "@otk/protocol";
 
 async function wait(read: () => boolean) {
   const deadline = Date.now() + 2000;
@@ -36,7 +38,7 @@ for (const method of ["shell", "command"] as const) {
     };
     let ready = false, started = false, settled = false;
     let release!: (response: Response) => void;
-    const fetcher: typeof fetch = (input, options) => {
+    const fetcher: typeof fetch = async (input, options) => {
       const url = new URL(String(input));
       if (url.pathname === "/global/health") {
         return Promise.resolve(Response.json({ version: "1.18.34" }));
@@ -76,16 +78,18 @@ for (const method of ["shell", "command"] as const) {
         );
       }
       assertEquals(url.pathname, `/session/pending-command/${method}`);
-      assertEquals(JSON.parse(String(options?.body)).command, "held command");
+      assertEquals(
+        (await new Response(options?.body).json()).command,
+        "held command",
+      );
       started = true;
       return new Promise<Response>((resolve) => {
         release = resolve;
       });
     };
-    const adapter = new Opencode1Adapter(
-      cfg,
-      testPublication(cfg.messages),
-      fetcher,
+    const adapter = hostedRegistration(
+      registration(cfg, fetcher),
+      cfg.messages,
     );
     try {
       await adapter.core.start({
@@ -207,10 +211,9 @@ for (const method of ["shell", "command"] as const) {
           }, { once: true });
         });
       };
-      const adapter = new Opencode1Adapter(
-        cfg,
-        testPublication(cfg.messages),
-        fetcher,
+      const adapter = hostedRegistration(
+        registration(cfg, fetcher),
+        cfg.messages,
       );
       const ops: ContentOp[] = [];
       try {

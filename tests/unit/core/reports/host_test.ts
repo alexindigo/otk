@@ -10,8 +10,12 @@ import type {
   ReportPort,
   SessionID,
 } from "@otk/contract";
-import type { Harness, HarnessSink } from "@otk/harness";
-import { isSessionNotFound } from "@otk/harness";
+import {
+  type Harness,
+  HarnessError,
+  type HarnessSink,
+  isSessionNotFound,
+} from "@otk/harness";
 import {
   type ContentOp,
   derivedValue,
@@ -27,9 +31,11 @@ import { decideDelivery } from "../../../../core/features/prompt-ledger/schedule
 import { IndexStore } from "../../../../core/index/store.ts";
 import {
   type ContractHostOptions,
+  createReaderHistoryGate,
   hostContractAdapter,
 } from "../../../../core/reports/host.ts";
 import { usageReadFacts } from "../../../../core/reports/hosted-reads.ts";
+import { declaredMembers } from "../../../../core/reports/legacy-capabilities.ts";
 import { reportedReads } from "../../../../core/reports/reads.ts";
 import { TranscriptPublication } from "../../../../core/transcript-publication.ts";
 
@@ -59,6 +65,7 @@ function fixture(
   reads?: {
     session?: Adapter["sessions"]["get"];
     message?: Adapter["messages"]["get"];
+    scalars?: Adapter["messages"]["scalars"];
   },
   reader?: Parameters<typeof hostContractAdapter>[0]["reader"],
   digest?: ContractHostOptions["digest"],
@@ -154,6 +161,7 @@ function fixture(
       },
       messages: {
         get: reads?.message,
+        scalars: reads?.scalars,
         async list(input, call) {
           calls.push(["messages", input]);
           if (beforeMessages) await beforeMessages();
@@ -545,7 +553,11 @@ Deno.test("Hosted failed keyed repair stays unavailable on normal page reads unt
   };
   const repaired: MessageFact = {
     ...prefix,
-    parts: [...prefix.parts, { id: "missing", kind: "text", text: "repaired" }],
+    parts: [...prefix.parts, {
+      id: "missing",
+      kind: "text",
+      text: "repaired line\nunfinished tail",
+    }],
   };
   const first = Promise.withResolvers<{ message: MessageFact }>();
   const retry = Promise.withResolvers<{ message: MessageFact }>();
@@ -2903,7 +2915,14 @@ for (const { name, group, members, input, expected, invoke } of readCases) {
     f.declare(members);
     const { signal } = new AbortController();
     assertEquals(await invoke(f, signal), expected);
-    assertEquals(f.captured, [{ name, input, signal }]);
+    if (name === "questions.list") {
+      assertEquals(f.captured.length, 1);
+      assertEquals(f.captured[0].name, name);
+      assertEquals(f.captured[0].input, input);
+      assertEquals(f.captured[0].signal.aborted, false);
+    } else {
+      assertEquals(f.captured, [{ name, input, signal }]);
+    }
     await f.harness.core.stop();
   });
 }
@@ -3365,7 +3384,7 @@ Deno.test("contract hosting: creation and marker witness use the same task key",
     },
     {
       name: "sessions.create.find",
-      input: { idempotencyKey: "task-marker" },
+      input: { idempotencyKey: "task-marker", workspace },
       signal: op.signal,
     },
   ]);
@@ -3652,6 +3671,62 @@ Deno.test("the instance reader is parked on detach and replaced once for a new p
   } finally {
     await f.harness.core.stop();
   }
+});
+
+Deno.test("createReaderHistoryGate defers bootstrapComplete until initial reader scan settles", function testReaderHistoryGate() {
+  const events: string[] = [];
+  const gate = createReaderHistoryGate({
+    historyStarted: () => events.push("historyStarted"),
+    bootstrapComplete: () => events.push("bootstrapComplete"),
+  });
+
+  // Unmanaged path completes immediately.
+  gate.bootstrapped();
+  assertEquals(events, ["bootstrapComplete"]);
+  events.length = 0;
+
+  // Normal async ordering: begin -> bootstrapped -> initial complete.
+  let complete: (() => void) | undefined;
+  let unsubscribed = 0;
+  gate.begin((listener) => {
+    complete = listener;
+    return () => {
+      unsubscribed++;
+    };
+  });
+  gate.bootstrapped();
+  assertEquals(events, ["historyStarted"]);
+  complete!();
+  assertEquals(events, ["historyStarted", "bootstrapComplete"]);
+  assertEquals(unsubscribed, 1);
+  events.length = 0;
+
+  // Synchronous completion before bootstrapped still waits for bootstrapped.
+  gate.begin((listener) => {
+    listener();
+    return () => {
+      unsubscribed++;
+    };
+  });
+  assertEquals(events, ["historyStarted"]);
+  assertEquals(unsubscribed, 2);
+  gate.bootstrapped();
+  assertEquals(events, ["historyStarted", "bootstrapComplete"]);
+  events.length = 0;
+
+  // Disconnect resets pending state and ignores stale completion.
+  let stale: (() => void) | undefined;
+  gate.begin((listener) => {
+    stale = listener;
+    return () => {
+      unsubscribed++;
+    };
+  });
+  gate.bootstrapped();
+  gate.reset();
+  stale!();
+  assertEquals(events, ["historyStarted"]);
+  assertEquals(unsubscribed, 3);
 });
 
 Deno.test("host preserves the native session list cursor and only falls back when the reader declines", async function testSessionListReader() {
@@ -3978,6 +4053,7 @@ Deno.test("host maps prompt, permissions, model and agent lists, creation and su
   });
   assertEquals(calls.at(-1), ["reply", {
     requestID: "request",
+    ownerSessionID: id,
     optionId: "option",
     note: "exact",
   }]);
@@ -4004,4 +4080,1062 @@ Deno.test("host maps prompt, permissions, model and agent lists, creation and su
     idempotencyKey: '["client","intent-key"]',
   }]);
   await core.stop();
+});
+
+Deno.test("unscoped snapshotMessages succeeds with catchup when seq advances on same version and epoch", async function testUnscopedSnapshotSeqAdvance() {
+  const f = fixture(undefined, true, environment, {
+    "messages.snapshot": {
+      snapshot() {
+        // Advance seq via a live part update while snapshot is in flight.
+        f.reporter.transcript({
+          stream: f.liveStream(),
+          session: id,
+          upsert: {
+            parts: [{
+              message: "record",
+              part: { id: "p1", kind: "text", text: "live update" },
+            }],
+          },
+        });
+        return Promise.resolve({
+          items: [{
+            id: "record",
+            role: "assistant",
+            time: { created: 1 },
+            parts: [{ id: "p1", kind: "text", text: "old" }],
+          }],
+          page: { session },
+        });
+      },
+    },
+  });
+  await f.harness.core.start(f.sink);
+  try {
+    const liveStream = f.liveStream();
+    f.harness.core.subscriptions(id, 1);
+    f.reporter.transcript({
+      stream: liveStream,
+      session: id,
+      snapshot: {
+        messages: [{
+          id: "record",
+          role: "assistant",
+          time: { created: 1 },
+          parts: [{ id: "p1", kind: "text", text: "old" }],
+        }],
+      },
+    });
+    const page = await f.harness.core.snapshotMessages!(id, {});
+    assertEquals(page.items.map((m) => m.id), ["record"]);
+    assert(page.clock.seq > page.from.seq);
+    assert(page.catchup.length > 0);
+  } finally {
+    await f.harness.core.stop();
+  }
+});
+
+Deno.test("reportedPageRead keeps already-published body page when scalar enrichment fails", async function testScalarFailureAfterPublish() {
+  const published = Promise.withResolvers<void>();
+  const { harness, sink } = fixture(
+    undefined,
+    true,
+    environment,
+    undefined,
+    undefined,
+    function list() {
+      return Promise.resolve({
+        items: [{
+          id: "reply",
+          role: "assistant" as const,
+          time: { created: 1 },
+          parts: [{ id: "p", kind: "text" as const, text: "body" }],
+        }],
+        page: { session },
+        scalarWitness: "failing-scalars",
+      });
+    },
+    {
+      scalars() {
+        return Promise.reject(new Error("scalar backend failed"));
+      },
+    },
+  );
+  await harness.core.start(sink);
+  try {
+    const page = await harness.core.listMessages(id, {
+      publish() {
+        published.resolve();
+      },
+    });
+    await published.promise;
+    assertEquals(page.items.map((row) => row.id), ["reply"]);
+  } finally {
+    await harness.core.stop();
+  }
+});
+
+Deno.test("unsupported revert prompt mode does not fail session reads or mutations while explicit history replay rejects", async function testUnsupportedRevertPrompt() {
+  const unsupportedPrompt = {
+    input: "hi",
+    time: 1,
+    mode: "future" as const,
+    parts: [],
+  };
+  const revertedSession = {
+    ...session,
+    revert: {
+      boundaryID: "m1",
+      messageIDs: ["m1"],
+      files: [],
+      prompt: unsupportedPrompt,
+    },
+  };
+  const harness = hostContractAdapter({
+    adapter(report) {
+      return {
+        start() {
+          report.status({
+            capabilities: [
+              "sessions.actions.rename",
+              "sessions.actions.remove",
+              "sessions.actions.fork",
+              "sessions.actions.compact",
+              "history.entry",
+              "history.list",
+              "history.attachment",
+              "history.attachments",
+            ],
+          });
+          return Promise.resolve({});
+        },
+        stop: () => Promise.resolve({}),
+        retire: () => Promise.resolve({}),
+        sessions: {
+          get: () => Promise.resolve({ session: revertedSession }),
+          identities: () => Promise.resolve({ items: [] }),
+          list: () => Promise.resolve({ items: [] }),
+          children: () => Promise.resolve({ items: [] }),
+        },
+        messages: {
+          list: () => Promise.resolve({ items: [] }),
+        },
+        capabilities: {
+          "sessions.actions": {
+            rename: () => Promise.resolve({ session: revertedSession }),
+            remove: () => Promise.resolve({}),
+            fork: () => Promise.resolve({ session: revertedSession }),
+            compact: () => Promise.resolve({}),
+          },
+          history: {
+            entry: () => Promise.resolve({ entry: unsupportedPrompt }),
+            list: () => Promise.resolve({ items: [unsupportedPrompt] }),
+            attachment: () =>
+              Promise.resolve({
+                attachment: { name: "a", mime: "text/plain", dataBase64: "" },
+              }),
+            attachments: () => Promise.resolve({ items: [] }),
+          },
+        },
+      };
+    },
+    registration: {
+      kind: "test",
+      sessionCodes: { mint: "tstv1", accept: ["tstv1"] },
+    },
+    environment,
+    settings,
+    publication: new TranscriptPublication({
+      replayops: 30,
+      replaybytes: 30000,
+    }),
+    bridgeDeps: { now: () => 10, diagnostic: () => {} },
+  });
+  try {
+    await harness.core.start({
+      connection() {},
+      indexReset() {},
+      indexRemove() {},
+      content() {},
+      bootstrapComplete() {},
+      invalidate() {},
+      indexUpsert() {},
+    });
+    const read = await harness.core.getSession(id);
+    assertEquals(read.revert?.boundaryID, "m1");
+    assertEquals(read.revert?.prompt, undefined);
+    const page = await harness.core.listMessages(id, {});
+    assertEquals(page.session.revert?.boundaryID, "m1");
+    const renamed = await harness.capabilities.sessionActions!.rename(
+      id,
+      "Renamed",
+    );
+    assertEquals(renamed.revert?.boundaryID, "m1");
+    assertEquals(renamed.revert?.prompt, undefined);
+    const err = await assertRejects(
+      () => harness.capabilities.history!.entry(id, "m1"),
+      HarnessError,
+    );
+    assertEquals(err.code, "unsupported");
+  } finally {
+    await harness.core.stop();
+  }
+});
+
+Deno.test("cancelling the first permission pull caller does not abort or suppress a live second caller", async function testSharedPermissionPullCancellation() {
+  const index = new IndexStore();
+  const deferred = Promise.withResolvers<{
+    items: readonly { id: string; kind: "permission" }[];
+  }>();
+  let listCalls = 0;
+  let observedSignal: AbortSignal | undefined;
+  let reportPort!: ReportPort;
+  let stream!: string;
+  const harness = hostContractAdapter({
+    adapter(report) {
+      reportPort = report;
+      return {
+        start() {
+          report.status({
+            capabilities: ["permissions.list", "permissions.reply"],
+          });
+          stream = report.open({}).stream;
+          return Promise.resolve({});
+        },
+        stop: () => Promise.resolve({}),
+        retire: () => Promise.resolve({}),
+        sessions: {
+          get: () => Promise.resolve({ session }),
+          identities: () => Promise.resolve({ items: [] }),
+          list: () => Promise.resolve({ items: [] }),
+          children: () => Promise.resolve({ items: [] }),
+        },
+        messages: {
+          list: () => Promise.resolve({ items: [] }),
+        },
+        capabilities: {
+          permissions: {
+            list(_input, call) {
+              listCalls++;
+              observedSignal = call.signal;
+              return new Promise((resolve, reject) => {
+                call.signal.addEventListener(
+                  "abort",
+                  () => reject(call.signal.reason),
+                  { once: true },
+                );
+                deferred.promise.then(resolve, reject);
+              });
+            },
+            reply: () => Promise.resolve({}),
+          },
+        },
+      };
+    },
+    registration: {
+      kind: "test",
+      sessionCodes: { mint: "tstv1", accept: ["tstv1"] },
+    },
+    environment,
+    settings,
+    publication: new TranscriptPublication({
+      replayops: 30,
+      replaybytes: 30000,
+    }),
+    bridgeDeps: { now: () => 10, diagnostic: () => {} },
+  });
+  try {
+    await harness.core.start({
+      index,
+      connection() {},
+      indexReset() {},
+      indexRemove() {},
+      content() {},
+      bootstrapComplete() {},
+      invalidate() {},
+      indexUpsert: (row) => index.upsertMetadata(row),
+    });
+    reportPort.sessions({ stream, upsert: [session] });
+    const controllerA = new AbortController();
+    const controllerB = new AbortController();
+    const first = harness.capabilities.permissions!.listPermissions(
+      id,
+      controllerA.signal,
+    );
+    const second = harness.capabilities.permissions!.listPermissions(
+      id,
+      controllerB.signal,
+    );
+    assertEquals(listCalls, 1);
+    controllerA.abort(new Error("caller A cancelled"));
+    await assertRejects(() => first);
+    assertEquals(observedSignal?.aborted, false);
+    deferred.resolve({ items: [{ id: "per_live", kind: "permission" }] });
+    const rows = await second;
+    assertEquals(rows.map((row) => row.id), ["per_live"]);
+  } finally {
+    await harness.core.stop();
+  }
+});
+
+Deno.test("legacyCapabilitiesFor invalidates cache when prompt.delivery values change and reuses when unchanged", async function testPromptDeliveryCacheInvalidation() {
+  const delivery: { queue: "native" | "after-idle" } = { queue: "native" };
+  const harness = hostContractAdapter({
+    adapter(report) {
+      return {
+        start() {
+          report.status({
+            capabilities: ["prompt.send", "prompt.abort", "prompt.delivery"],
+          });
+          return Promise.resolve({});
+        },
+        stop: () => Promise.resolve({}),
+        retire: () => Promise.resolve({}),
+        sessions: {
+          get: () => Promise.resolve({ session }),
+          identities: () => Promise.resolve({ items: [] }),
+          list: () => Promise.resolve({ items: [] }),
+          children: () => Promise.resolve({ items: [] }),
+        },
+        messages: {
+          list: () => Promise.resolve({ items: [] }),
+        },
+        capabilities: {
+          prompt: {
+            send: ({ correlation }) =>
+              Promise.resolve({ correlation, state: "accepted" }),
+            abort: () => Promise.resolve({}),
+          },
+          "prompt.delivery": delivery,
+        },
+      };
+    },
+    registration: {
+      kind: "test",
+      sessionCodes: { mint: "tstv1", accept: ["tstv1"] },
+    },
+    environment,
+    settings,
+    publication: new TranscriptPublication({
+      replayops: 30,
+      replaybytes: 30000,
+    }),
+    bridgeDeps: { now: () => 10, diagnostic: () => {} },
+  });
+  try {
+    await harness.core.start({
+      connection() {},
+      indexReset() {},
+      indexRemove() {},
+      content() {},
+      bootstrapComplete() {},
+      invalidate() {},
+      indexUpsert() {},
+    });
+    const first = harness.capabilities;
+    const second = harness.capabilities;
+    assertEquals(first, second);
+    assertEquals(first.prompt?.delivery?.queue, "native");
+    delivery.queue = "after-idle";
+    const third = harness.capabilities;
+    assert(third !== first);
+    assertEquals(third.prompt?.delivery?.queue, "after-idle");
+    assertEquals(harness.capabilities, third);
+  } finally {
+    await harness.core.stop();
+  }
+});
+
+Deno.test("prompt port remains available when prompt.send is declared without prompt.abort", async function testPromptWithoutAbort() {
+  let abortCalls = 0;
+  const harness = hostContractAdapter({
+    adapter(report) {
+      return {
+        start() {
+          report.status({ capabilities: ["prompt.send"] });
+          return Promise.resolve({});
+        },
+        stop: () => Promise.resolve({}),
+        retire: () => Promise.resolve({}),
+        sessions: {
+          get: () => Promise.resolve({ session }),
+          identities: () => Promise.resolve({ items: [] }),
+          list: () => Promise.resolve({ items: [] }),
+          children: () => Promise.resolve({ items: [] }),
+        },
+        messages: {
+          list: () => Promise.resolve({ items: [] }),
+        },
+        capabilities: {
+          prompt: {
+            send: ({ correlation }) =>
+              Promise.resolve({ correlation, state: "accepted" }),
+            abort() {
+              abortCalls++;
+              return Promise.resolve({});
+            },
+          },
+        },
+      };
+    },
+    registration: {
+      kind: "test",
+      sessionCodes: { mint: "tstv1", accept: ["tstv1"] },
+    },
+    environment,
+    settings,
+    publication: new TranscriptPublication({
+      replayops: 30,
+      replaybytes: 30000,
+    }),
+    bridgeDeps: { now: () => 10, diagnostic: () => {} },
+  });
+  try {
+    await harness.core.start({
+      connection() {},
+      indexReset() {},
+      indexRemove() {},
+      content() {},
+      bootstrapComplete() {},
+      invalidate() {},
+      indexUpsert() {},
+    });
+    const prompt = harness.capabilities.prompt;
+    assert(prompt);
+    assertEquals(
+      await prompt.prompt({
+        sessionID: id,
+        messageID: "c1",
+        mode: "normal",
+        parts: [{ kind: "text", text: "Hi" }],
+      }),
+      { messageID: "c1", state: "accepted" },
+    );
+    const err = await assertRejects(() => prompt.abort(id), HarnessError);
+    assertEquals(err.code, "unsupported");
+    assertEquals(err.message, "Interrupt is not offered");
+    assertEquals(abortCalls, 0);
+  } finally {
+    await harness.core.stop();
+  }
+});
+
+Deno.test("declaredMembers and host capabilities discover non-enumerable class prototype methods", async function testClassPrototypeCapabilities() {
+  class ClassFiles {
+    find({ query }: { id: SessionID; query: string }) {
+      return Promise.resolve({ items: [{ path: query, directory: false }] });
+    }
+  }
+  const files = new ClassFiles();
+  assertEquals(
+    declaredMembers({ files }, new Set(["files.find"])),
+    ["files.find"],
+  );
+  const harness = hostContractAdapter({
+    adapter(report) {
+      return {
+        start() {
+          report.status({ capabilities: ["files.find"] });
+          return Promise.resolve({});
+        },
+        stop: () => Promise.resolve({}),
+        retire: () => Promise.resolve({}),
+        sessions: {
+          get: () => Promise.resolve({ session }),
+          identities: () => Promise.resolve({ items: [] }),
+          list: () => Promise.resolve({ items: [] }),
+          children: () => Promise.resolve({ items: [] }),
+        },
+        messages: {
+          list: () => Promise.resolve({ items: [] }),
+        },
+        capabilities: { files },
+      };
+    },
+    registration: {
+      kind: "test",
+      sessionCodes: { mint: "tstv1", accept: ["tstv1"] },
+    },
+    environment,
+    settings,
+    publication: new TranscriptPublication({
+      replayops: 30,
+      replaybytes: 30000,
+    }),
+    bridgeDeps: { now: () => 10, diagnostic: () => {} },
+  });
+  try {
+    await harness.core.start({
+      connection() {},
+      indexReset() {},
+      indexRemove() {},
+      content() {},
+      bootstrapComplete() {},
+      invalidate() {},
+      indexUpsert() {},
+    });
+    assert(harness.capabilities.files);
+    assertEquals(
+      await harness.capabilities.files.findFiles(id, "src/app.ts"),
+      [{ path: "src/app.ts", directory: false }],
+    );
+  } finally {
+    await harness.core.stop();
+  }
+});
+
+Deno.test("in-flight reader-backed history.entry falls back when reader generation is replaced", async function testReaderReplaceFallback() {
+  const reading = Promise.withResolvers<void>();
+  const never = Promise.withResolvers<{ served: false }>();
+  let fallbackCalls = 0;
+  let triggerSourceChanged: (() => void) | undefined;
+  const f = fixture(
+    undefined,
+    true,
+    environment,
+    {
+      "index.background": {
+        setup: () => Promise.resolve({ setup: null }),
+        reads: ["history.entry"],
+      },
+      history: {
+        entry() {
+          fallbackCalls++;
+          return Promise.resolve({
+            entry: {
+              input: "fallback-text",
+              time: 5,
+              mode: "normal",
+              parts: [],
+            },
+          });
+        },
+        list: () => Promise.resolve({ items: [] }),
+        attachment: () =>
+          Promise.resolve({
+            attachment: { name: "a", mime: "text/plain", dataBase64: "" },
+          }),
+        attachments: () => Promise.resolve({ items: [] }),
+      },
+    },
+    undefined,
+    undefined,
+    undefined,
+    {
+      spawn({ sourceChanged }) {
+        triggerSourceChanged = sourceChanged;
+        return {
+          read(_input, signal) {
+            reading.resolve();
+            return new Promise((resolve, reject) => {
+              signal.addEventListener("abort", () => reject(signal.reason), {
+                once: true,
+              });
+              never.promise.then(resolve, reject);
+            });
+          },
+          close: () => Promise.resolve(),
+          terminate() {},
+        };
+      },
+      report() {},
+    },
+  );
+  try {
+    await f.harness.core.start(f.sink);
+    const history = f.harness.capabilities.history!;
+    const controller = new AbortController();
+    const pending = history.entry(id, "m1", controller.signal);
+    await reading.promise;
+    triggerSourceChanged!();
+    const entry = await pending;
+    assertEquals(entry?.input, "fallback-text");
+    assertEquals(fallbackCalls, 1);
+  } finally {
+    await f.harness.core.stop();
+  }
+});
+
+Deno.test("native live demand reconciles and retries after failed hold or release", async function testLiveDemandRetry() {
+  let holdAttempts = 0;
+  let releaseAttempts = 0;
+  const f = fixture(undefined, true, environment, {
+    "sessions.live": {
+      hold() {
+        holdAttempts++;
+        if (holdAttempts === 1) {
+          return Promise.reject(new Error("transient hold failure"));
+        }
+        return Promise.resolve({});
+      },
+      release() {
+        releaseAttempts++;
+        if (releaseAttempts === 1) {
+          return Promise.reject(new Error("transient release failure"));
+        }
+        return Promise.resolve({});
+      },
+    },
+  });
+  try {
+    await f.harness.core.start({ ...f.sink, retainedSessions: [] });
+    f.declare(["sessions.live.hold", "sessions.live.release"]);
+    f.harness.core.subscriptions(id, 1);
+    await new Promise((r) => setTimeout(r, 10));
+    assertEquals(holdAttempts, 1);
+    // Failed hold must not block a subsequent hold attempt.
+    f.harness.core.subscriptions(id, 1);
+    await new Promise((r) => setTimeout(r, 10));
+    assertEquals(holdAttempts, 2);
+    // Successful hold still deduplicates repeated positive demand.
+    f.harness.core.subscriptions(id, 2);
+    await new Promise((r) => setTimeout(r, 10));
+    assertEquals(holdAttempts, 2);
+    // Failed release must not block a subsequent release attempt.
+    f.harness.core.subscriptions(id, 0);
+    await new Promise((r) => setTimeout(r, 10));
+    assertEquals(releaseAttempts, 1);
+    f.harness.core.subscriptions(id, 0);
+    await new Promise((r) => setTimeout(r, 10));
+    assertEquals(releaseAttempts, 2);
+  } finally {
+    await f.harness.core.stop();
+  }
+});
+
+Deno.test("stop and start with a new sink routes connection and session reports to the new sink", async function testRestartNewSink() {
+  const f = fixture();
+  const sinkACalls: string[] = [];
+  const sinkBCalls: string[] = [];
+  const sinkA: HarnessSink = {
+    ...f.sink,
+    connection(state) {
+      sinkACalls.push(`connection:${state}`);
+    },
+    indexUpsert(row) {
+      sinkACalls.push(`upsert:${row.id}`);
+    },
+  };
+  const sinkB: HarnessSink = {
+    ...f.sink,
+    connection(state) {
+      sinkBCalls.push(`connection:${state}`);
+    },
+    indexUpsert(row) {
+      sinkBCalls.push(`upsert:${row.id}`);
+    },
+  };
+  try {
+    await f.harness.core.start(sinkA);
+    await f.harness.core.stop();
+    sinkACalls.length = 0;
+    await f.harness.core.start(sinkB);
+    f.reporter.status({ state: "connected" });
+    const stream = f.liveStream();
+    f.reporter.sessions({ stream, upsert: [session] });
+    assertEquals(sinkACalls, []);
+    assert(sinkBCalls.includes("connection:connected"));
+    assert(sinkBCalls.includes(`upsert:${id}`));
+  } finally {
+    await f.harness.core.stop();
+  }
+});
+
+Deno.test("hosted directory catalog processes changes queued while an earlier pull rejects", async function testCatalogDirtyDuringFailedPull() {
+  let pulls = 0;
+  const secondPull = Promise.withResolvers<{
+    paths: { style: "posix"; separator: "/" };
+    values: {
+      agents: {
+        state: "ready";
+        value: {
+          id: string;
+          name: string;
+          primary: boolean;
+          mention: boolean;
+        }[];
+      };
+    };
+  }>();
+  const delivered: string[] = [];
+  const done = Promise.withResolvers<void>();
+  const f = fixture(undefined, true, environment, {
+    "catalogs.directory": {
+      watch() {
+        pulls++;
+        if (pulls === 1) {
+          return Promise.resolve({
+            paths: { style: "posix", separator: "/" },
+            values: {
+              agents: {
+                state: "ready",
+                value: [{ id: "a", name: "v1", primary: true, mention: false }],
+              },
+            },
+          });
+        }
+        if (pulls === 2) {
+          return secondPull.promise;
+        }
+        return Promise.resolve({
+          paths: { style: "posix", separator: "/" },
+          values: {
+            agents: {
+              state: "ready",
+              value: [{ id: "a", name: "v3", primary: true, mention: false }],
+            },
+          },
+        });
+      },
+      demand: () => Promise.resolve({}),
+      refresh: () => Promise.resolve({}),
+    },
+  });
+  const abort = new AbortController();
+  try {
+    await f.harness.core.start(f.sink);
+    f.declare([
+      "catalogs.directory.watch",
+      "catalogs.directory.demand",
+      "catalogs.directory.refresh",
+    ]);
+    const watch = await f.harness.capabilities.catalogs!.watch(
+      "/work",
+      (value) => {
+        const name = value.values.agents?.value?.[0]?.name ?? "";
+        delivered.push(name);
+        if (name === "v3") done.resolve();
+      },
+      abort.signal,
+    );
+    assertEquals(watch.values.agents?.value?.[0]?.name, "v1");
+    // Notification #1 starts pull #2.
+    f.reporter.status({ changed: ["catalogs.directory"] });
+    await new Promise((r) => setTimeout(r, 10));
+    assertEquals(pulls, 2);
+    // Notification #2 arrives while pull #2 is pending; then pull #2 rejects.
+    f.reporter.status({ changed: ["catalogs.directory"] });
+    secondPull.reject(new Error("transient catalog read failure"));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        done.promise,
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(
+            () => reject(new Error("queued catalog update never ran")),
+            200,
+          );
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+    assertEquals(pulls, 3);
+    assertEquals(delivered, ["v3"]);
+  } finally {
+    abort.abort();
+    await f.harness.core.stop();
+  }
+});
+
+Deno.test("placeChanged rechecks current placement after detach so stale B is not started", async function testPlaceChangedRechecksAfterDetach() {
+  let place = { id: "A", epoch: 1, facets: {} };
+  const stopGate = Promise.withResolvers<void>();
+  const startedPlaces: string[] = [];
+  const publication = new TranscriptPublication({
+    replayops: 30,
+    replaybytes: 30000,
+  });
+  const hosted = hostContractAdapter({
+    registration: {
+      kind: "fixture",
+      sessionCodes: { mint: "tstv1", accept: ["tstv1"] },
+    },
+    environment: () => place,
+    settings: {},
+    publication,
+    adapter(report) {
+      return {
+        start(input) {
+          startedPlaces.push(input.environment.id);
+          report.status({ state: "connected" });
+          return Promise.resolve({});
+        },
+        async stop() {
+          await stopGate.promise;
+          return {};
+        },
+        retire: () => Promise.resolve({}),
+        sessions: {
+          identities: () => Promise.resolve({ items: [] }),
+          get: () => Promise.resolve({ session }),
+          list: () => Promise.resolve({ items: [] }),
+          children: () => Promise.resolve({ items: [] }),
+        },
+        messages: {
+          list: () => Promise.resolve({ items: [] }),
+        },
+      };
+    },
+    bridgeDeps: {
+      now: () => 1,
+      diagnostic() {},
+      recoveryPolicy: { recoveryconcurrency: 1, recoverypending: 4 },
+    },
+  });
+  const noopSink: HarnessSink = {
+    connection() {},
+    indexReset() {},
+    indexUpsert() {},
+    indexRemove() {},
+    content() {},
+    bootstrapComplete() {},
+    invalidate() {},
+  };
+  await hosted.core.start(noopSink);
+  assertEquals(startedPlaces, ["A"]);
+  // Switch to B while A's stop() is blocked.
+  place = { id: "B", epoch: 2, facets: {} };
+  const first = hosted.placeChanged();
+  await Promise.resolve();
+  // While A is detaching, placement advances to C.
+  place = { id: "C", epoch: 3, facets: {} };
+  const second = hosted.placeChanged();
+  stopGate.resolve();
+  await Promise.all([first, second]);
+  assertEquals(startedPlaces, ["A", "C"]);
+  await hosted.core.stop();
+  publication.stop();
+});
+
+Deno.test("createSession preserves OperationFailure rejected outcome for params rejections", async function testCreateSessionPreservesRejectedOutcome() {
+  const f = fixture(undefined, true, environment, {
+    "sessions.create": {
+      create() {
+        return Promise.reject({
+          outcome: "rejected",
+          code: "params",
+          text: "Invalid directory",
+          facts: { status: 400 },
+        });
+      },
+    },
+  });
+  await f.harness.core.start(f.sink);
+  try {
+    const error = await assertRejects(
+      () => f.harness.core.createSession({ directory: "/bad" }),
+    );
+    assert(error instanceof OperationFailure);
+    assertEquals(error.outcome, "rejected");
+    assertEquals(error.code, "params");
+    assertEquals(error.facts?.reason, "Invalid directory");
+    assertEquals(error.facts?.status, 400);
+  } finally {
+    await f.harness.core.stop();
+  }
+});
+
+Deno.test("hostedProviders allows external terminal sign-in for registered tool routes and hides unlaunchable signIn", async function testHostedExternalSignIn() {
+  const launches: string[] = [];
+  const toolSpec = {
+    command: "fixture-cli",
+    args: ["auth", "login"],
+  };
+  const baseProviders = {
+    list() {
+      return Promise.resolve({
+        items: [{
+          id: "fixture-agent",
+          name: "Fixture",
+          methods: [{
+            kind: "external" as const,
+            id: "fixture-login",
+            label: "Fixture CLI",
+            source: {
+              description: "Uses Fixture CLI",
+              state: "sign-in-needed" as const,
+              signIn: true,
+              signOut: true,
+              toolID: "fixture-tool",
+            },
+          }],
+          connections: [],
+        }],
+      });
+    },
+    start() {
+      throw new Error(
+        "external signIn must not invoke adapter providers.start",
+      );
+    },
+    attempt: () => Promise.resolve({ state: "pending" as const }),
+    complete: () => Promise.resolve({}),
+    cancel: () => Promise.resolve({}),
+    account: () => Promise.resolve({}),
+  };
+  // Without host tools, signIn must NOT be advertised.
+  const withoutTools = fixture(undefined, true, environment, {
+    providers: baseProviders,
+  });
+  await withoutTools.harness.core.start(withoutTools.sink);
+  try {
+    const listed = await withoutTools.harness.capabilities.providers!.list({});
+    const method = listed[0].methods[0];
+    assert(method.kind === "external");
+    assertEquals(method.source?.signIn, undefined);
+    assertEquals(method.source?.signOut, undefined);
+  } finally {
+    await withoutTools.harness.core.stop();
+  }
+  // With host tools, signIn is advertised, signIn() returns launch, and start() returns null.
+  const pub = new TranscriptPublication({ replayops: 30, replaybytes: 30000 });
+  const withTools = hostContractAdapter({
+    registration: {
+      kind: "fixture",
+      sessionCodes: { mint: "tstv1", accept: ["tstv1"] },
+    },
+    environment,
+    settings: {},
+    publication: pub,
+    externalTools: {
+      list: () => [],
+      launch(toolID: string) {
+        launches.push(toolID);
+        return toolSpec as never;
+      },
+      refresh: () => undefined,
+      signOut: () => Promise.resolve(),
+      snapshot: () => undefined,
+    } as never,
+    adapter(report) {
+      return {
+        start() {
+          report.status({ state: "connected" });
+          return Promise.resolve({});
+        },
+        stop: () => Promise.resolve({}),
+        retire: () => Promise.resolve({}),
+        sessions: {
+          identities: () => Promise.resolve({ items: [] }),
+          get: () => Promise.resolve({ session }),
+          list: () => Promise.resolve({ items: [] }),
+          children: () => Promise.resolve({ items: [] }),
+        },
+        messages: {
+          list: () => Promise.resolve({ items: [] }),
+        },
+        capabilities: {
+          providers: baseProviders,
+        },
+      };
+    },
+    bridgeDeps: {
+      now: () => 1,
+      diagnostic() {},
+      recoveryPolicy: { recoveryconcurrency: 1, recoverypending: 4 },
+    },
+  });
+  await withTools.core.start({
+    connection() {},
+    indexReset() {},
+    indexUpsert() {},
+    indexRemove() {},
+    content() {},
+    bootstrapComplete() {},
+    invalidate() {},
+  });
+  try {
+    const listed = await withTools.capabilities.providers!.list({});
+    const method = listed[0].methods[0];
+    assert(method.kind === "external");
+    assertEquals(method.source?.signIn, true);
+    assertEquals(method.source?.signOut, true);
+    const input = {
+      integrationID: "fixture-agent",
+      kind: "external" as const,
+      methodID: "fixture-login",
+      signIn: true as const,
+    };
+    assertEquals(
+      withTools.capabilities.providers!.signIn?.(input),
+      toolSpec as never,
+    );
+    assertEquals(launches, ["fixture-tool"]);
+    assertEquals(
+      await withTools.capabilities.providers!.start(input),
+      null,
+    );
+  } finally {
+    await withTools.core.stop();
+    pub.stop();
+  }
+});
+
+Deno.test("reconnecting with readerSetupChanged resets reader instead of marking ready before reconnect", async function testReconnectingReaderSetupChanged() {
+  const states: Array<[boolean, boolean | undefined]> = [];
+  let initialCompleteListener: (() => void) | undefined;
+  let bootstrapCalls = 0;
+  const f = fixture(
+    undefined,
+    undefined,
+    () => environment,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    {
+      readerStatus(ready, replace) {
+        states.push([ready, replace]);
+      },
+      observeReaderInitialComplete(listener) {
+        initialCompleteListener = listener;
+        return () => {
+          if (initialCompleteListener === listener) {
+            initialCompleteListener = undefined;
+          }
+        };
+      },
+      scope() {},
+      release() {},
+      hydrate() {
+        return Promise.resolve();
+      },
+    },
+    () => Promise.resolve(),
+  );
+  const sinkWithBootstrap: HarnessSink = {
+    ...f.sink,
+    bootstrapComplete() {
+      bootstrapCalls++;
+      f.sink.bootstrapComplete();
+    },
+  };
+  await f.harness.core.start(sinkWithBootstrap);
+  try {
+    // Initial connection starts and completes reader history.
+    initialCompleteListener?.();
+    assertEquals(states, [[true, undefined]]);
+
+    // Reconnecting with readerSetupChanged must disconnect and defer replace
+    // until connected, rather than marking reader ready while reconnecting.
+    f.reporter.status({ state: "reconnecting", readerSetupChanged: true });
+    assertEquals(states, [[true, undefined], [false, undefined]]);
+
+    // Subsequent connected applies the deferred replacement and settles once
+    // both session snapshot and reader.initial.complete arrive.
+    const nextStream = f.reporter.open({}).stream;
+    const before = bootstrapCalls;
+    f.reporter.status({ state: "connected" });
+    f.reporter.sessions({
+      stream: nextStream,
+      bootstrapped: true,
+    });
+    assertEquals(states, [[true, undefined], [false, undefined], [true, true]]);
+    assertEquals(bootstrapCalls, before);
+    initialCompleteListener?.();
+    assertEquals(bootstrapCalls, before + 1);
+  } finally {
+    await f.harness.core.stop();
+  }
 });

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { encodeBase64 } from "@std/encoding/base64";
+import { decodeBase64, encodeBase64 } from "@std/encoding/base64";
 import { encodeBase64Url } from "@std/encoding/base64url";
 import { concat, SshReader, sshText } from "./wire.ts";
 
@@ -47,17 +47,16 @@ function positiveInt(reader: SshReader): Uint8Array {
   return field.subarray(1);
 }
 
-function readPublicKey(blob: Uint8Array): PublicKey {
-  const reader = new SshReader(blob);
-  const type = sshText.decode(reader.string());
-  let key: PublicKey;
+function readPublicKeyFields(reader: SshReader, type: string): PublicKey {
   if (type === "ssh-ed25519") {
     const bytes = reader.string();
     if (bytes.length !== 32) throw new Error("Invalid Ed25519 public key size");
-    key = { type, bytes };
-  } else if (type === "ssh-rsa") {
-    key = { type, e: positiveInt(reader), n: positiveInt(reader) };
-  } else if (isEcType(type)) {
+    return { type, bytes };
+  }
+  if (type === "ssh-rsa") {
+    return { type, e: positiveInt(reader), n: positiveInt(reader) };
+  }
+  if (isEcType(type)) {
     const curve = curves[type];
     if (sshText.decode(reader.string()) !== curve.ssh) {
       throw new Error("Wrong ECDSA curve");
@@ -66,8 +65,14 @@ function readPublicKey(blob: Uint8Array): PublicKey {
     if (bytes[0] !== 4 || bytes.length !== 1 + 2 * curve.size) {
       throw new Error("Invalid ECDSA point encoding");
     }
-    key = { type, bytes };
-  } else throw new Error("Unsupported signing key type");
+    return { type, bytes };
+  }
+  throw new Error("Unsupported signing key type");
+}
+
+function readPublicKey(blob: Uint8Array): PublicKey {
+  const reader = new SshReader(blob);
+  const key = readPublicKeyFields(reader, sshText.decode(reader.string()));
   reader.finish();
   return key;
 }
@@ -76,9 +81,95 @@ export function signingKeyType(blob: Uint8Array): PublicKey["type"] {
   return readPublicKey(blob).type;
 }
 
+function readHostKeyFields(reader: SshReader, type: string): void {
+  if (type === "sk-ssh-ed25519@openssh.com") {
+    readPublicKeyFields(reader, "ssh-ed25519");
+  } else if (type === "sk-ecdsa-sha2-nistp256@openssh.com") {
+    if (sshText.decode(reader.string()) !== "nistp256") {
+      throw new Error("Wrong ECDSA curve");
+    }
+    if (!reader.string().length) {
+      throw new Error("Invalid ECDSA point encoding");
+    }
+  } else {
+    readPublicKeyFields(reader, type);
+    return;
+  }
+  if (!reader.string().length) {
+    throw new Error("Empty security-key application");
+  }
+}
+
+const hostCertificateSuffix = "-cert-v01@openssh.com";
+const securityKeyHostTypes = new Map([
+  ["sk-ssh-ed25519", "sk-ssh-ed25519@openssh.com"],
+  ["sk-ecdsa-sha2-nistp256", "sk-ecdsa-sha2-nistp256@openssh.com"],
+]);
+
+/** Validate the framing of a hostbound key. OpenSSH authenticates the host. */
+export function validateSshHostKey(blob: Uint8Array): string {
+  const reader = new SshReader(blob);
+  const type = sshText.decode(reader.string());
+  if (!type.endsWith(hostCertificateSuffix)) {
+    readHostKeyFields(reader, type);
+    reader.finish();
+    return type;
+  }
+
+  const base = type.slice(0, -hostCertificateSuffix.length);
+  if (base.includes("@")) throw new Error("Unsupported SSH host certificate");
+  if (!reader.string().length) throw new Error("Empty SSH certificate nonce");
+  readHostKeyFields(reader, securityKeyHostTypes.get(base) ?? base);
+  reader.take(8); // Serial.
+  if (reader.uint32() !== 2) throw new Error("Expected SSH host certificate");
+  reader.string(); // Key ID.
+  reader.string(); // Principals.
+  reader.take(8); // Valid after.
+  reader.take(8); // Valid before.
+  reader.string(); // Critical options.
+  reader.string(); // Extensions.
+  reader.string(); // Reserved.
+  const signatureKey = reader.string();
+  const signature = reader.string();
+  if (!signatureKey.length || !signature.length) {
+    throw new Error("Empty SSH certificate signature or signing key");
+  }
+  reader.finish();
+  return type;
+}
+
 export async function fingerprint(keyBlob: Uint8Array): Promise<string> {
   const hash = await crypto.subtle.digest("SHA-256", new Uint8Array(keyBlob));
   return `SHA256:${encodeBase64(hash).replace(/=+$/, "")}`;
+}
+
+/** Parse a single-key OpenSSH .pub file and return its SHA256 fingerprint. */
+export async function publicKeyFileFingerprint(text: string): Promise<string> {
+  if (text.includes("\0")) throw new Error("Invalid SSH public key");
+  const lines = text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith("#"));
+  if (lines.length === 0) {
+    throw new Error("SSH public key file contains no key");
+  }
+  if (lines.length > 1) {
+    throw new Error("SSH public key file contains more than one key");
+  }
+  const [type, encoded] = lines[0].split(/[ \t]+/);
+  if (!type || !encoded || !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)) {
+    throw new Error("Invalid SSH public key");
+  }
+  let blob: Uint8Array;
+  try {
+    blob = decodeBase64(encoded);
+  } catch {
+    throw new Error("Invalid SSH public key");
+  }
+  if (signingKeyType(blob) !== type) {
+    throw new Error("SSH public key type mismatch");
+  }
+  return await fingerprint(blob);
 }
 
 function leftPad(bytes: Uint8Array, length: number): Uint8Array<ArrayBuffer> {

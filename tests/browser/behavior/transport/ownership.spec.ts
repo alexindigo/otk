@@ -44,6 +44,10 @@ test.describe("creation ownership", () => {
         let created: ContentSession;
         try {
           await newSessionInTask(page).click();
+          await expect(page).toHaveURL(/#project\/.+\/new\/.+/);
+          await state.queue(["ok"]);
+          await promptBox(page).fill("Create owned session");
+          await promptBox(page).press("Enter");
           const creates = () =>
             frames.sent.filter(({ frame }) =>
               frame.method === "tasks.createSession"
@@ -54,10 +58,8 @@ test.describe("creation ownership", () => {
             await expect(page).toHaveURL(new RegExp(`${b.id}$`));
             await expect(page.locator(`[data-session="${b.id}"]`))
               .toHaveAttribute("aria-current", "page");
+            await promptBox(page).fill("Belongs to B");
           }
-          await promptBox(page).fill(
-            b ? "Belongs to B" : "Work typed during creation",
-          );
           await expect.poll(() => frames.held.length).toBeGreaterThan(0);
           const key = creates()[0].frame.ref!.key;
           // The transport may replay the same terminal result before its ack.
@@ -86,7 +88,6 @@ test.describe("creation ownership", () => {
           await expect(page).toHaveURL(new RegExp(`${created.id}$`));
           await expectPrompt(promptBox(page), "");
           await openSession(state, page, a.id);
-          await expectPrompt(promptBox(page), "Work typed during creation");
           await expect(
             page.locator(".otk-session-crumb[aria-current] .otk-crumb-title"),
           ).toHaveText("Original A");
