@@ -1,9 +1,19 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStrictEquals,
+  assertThrows,
+} from "@std/assert";
 import { decodeBase64 } from "@std/encoding/base64";
-import { join } from "@std/path";
+import { dirname, join } from "@std/path";
 import { TargetError, type TargetRecord } from "@otk/target-contract";
-import { decodeRemotePosixScript } from "@otk/target-ssh-core";
+import {
+  decodeRemotePosixScript,
+  type KnownHostsLease,
+  KnownHostsStore,
+} from "@otk/target-ssh-core";
 import {
   assertPathStrictlyInsideDir,
   createLibvirtLocalProvider,
@@ -13,9 +23,11 @@ import {
   isUndefineNvramError,
   parseOtkManagedMetadata,
   parseUvmForkResult,
+  runHypervisorCommandOverSsh,
   type SshProcess,
   validateLibvirtPoolConfig,
   validateLibvirtTargetConfig,
+  validateStorageDir,
   virshEnv,
   type VirshOutput,
   virshUndefineDomain,
@@ -23,6 +35,10 @@ import {
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
+
+function makeStorageFixture(prefix: string): Promise<string> {
+  return Deno.makeTempDir({ dir: validateStorageDir(Deno.cwd()), prefix });
+}
 
 function pairPresent(
   args: readonly string[],
@@ -623,6 +639,57 @@ Deno.test("LAN libvirt separates hypervisor SSH identity from guest SSH identity
   assert(!g.args.includes("/home/user/.ssh/hv_only_ed25519"));
 });
 
+for (const cancel of [false, true]) {
+  Deno.test(
+    cancel
+      ? "LAN libvirt releases the SSH lease on cancellation during acquisition without spawning"
+      : "LAN libvirt releases the SSH lease when spawning throws",
+    async function () {
+      const controller = new AbortController();
+      const cancelled = new DOMException(
+        "Cancelled during acquire",
+        "AbortError",
+      );
+      const spawnFailure = new Error("SSH spawn failed");
+      let released = 0;
+      let spawned = 0;
+      class FixtureKnownHostsStore extends KnownHostsStore {
+        override acquire(): Promise<KnownHostsLease> {
+          if (cancel) controller.abort(cancelled);
+          return Promise.resolve({
+            hostKeyPolicy: "accept-new",
+            tryCommitEarly: () => Promise.resolve(false),
+            commit: () => Promise.resolve(),
+            release() {
+              released++;
+            },
+          });
+        }
+      }
+      const knownHostsStore = new FixtureKnownHostsStore(Deno.cwd());
+      const failure = await assertRejects(() =>
+        runHypervisorCommandOverSsh(
+          function spawn() {
+            spawned++;
+            throw spawnFailure;
+          },
+          {
+            hypervisorHost: "hypervisor.test",
+            hypervisorSshUser: "tester",
+            hypervisorSshKeyPath: "/home/tester/hypervisor-key",
+          },
+          "virsh",
+          ["list"],
+          { knownHostsStore, signal: controller.signal },
+        )
+      );
+      assertStrictEquals(failure, cancel ? cancelled : spawnFailure);
+      assertEquals(spawned, cancel ? 0 : 1);
+      assertEquals(released, 1);
+    },
+  );
+}
+
 Deno.test("Lazy UUID pinning records UUID in validateConfig/runtime and rejects domain UUID mismatch", async () => {
   const fake = createStatefulFakeLibvirt([
     {
@@ -720,8 +787,9 @@ Deno.test("Lazy UUID pinning records UUID in validateConfig/runtime and rejects 
 });
 
 Deno.test("Libvirt pool fork/destroy/listManaged tracks overlays strictly under storageDir, enforces metadata+UUID checks, and never touches base images", async () => {
-  const root = await Deno.makeTempDir({ prefix: "otk-libvirt-pool-" });
+  const root = await makeStorageFixture("otk-libvirt-pool-");
   try {
+    assertEquals(dirname(root), Deno.cwd());
     const baseDir = join(root, "bases");
     const storageDir = join(root, "overlays");
     await Deno.mkdir(baseDir, { recursive: true });
@@ -1140,10 +1208,11 @@ Deno.test("parseUvmForkResult extracts ip and uuid from real Ark uvm-fork JSON o
 });
 
 Deno.test("uvm-fork destroy invokes uvm-cleanup with virshEnv only after verifying <otk:managed> metadata", async () => {
-  const root = await Deno.makeTempDir({ prefix: "otk-uvm-cleanup-" });
-  const storageDir = join(root, "forks");
-  await Deno.mkdir(storageDir, { recursive: true });
+  const root = await makeStorageFixture("otk-uvm-cleanup-");
   try {
+    assertEquals(dirname(root), Deno.cwd());
+    const storageDir = join(root, "forks");
+    await Deno.mkdir(storageDir, { recursive: true });
     const fake = createStatefulFakeLibvirt([], storageDir);
     const provider = createLibvirtLocalProvider({
       virsh: fake.handleVirsh,

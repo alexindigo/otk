@@ -106,6 +106,29 @@ export function registerAdapterSettings(
     const frame = snapshot();
     for (const listener of listeners) listener(frame);
   }
+  function applySetting(change: AdapterSet): void {
+    if (change.enabled) applied.add(change.kind);
+    else applied.delete(change.kind);
+    publish();
+  }
+  function compensateReconcileFailure(
+    change: AdapterSet,
+    cause: unknown,
+  ): never {
+    try {
+      // A standalone set opens a new transaction after the original receipt.
+      store.set(change.kind, !change.enabled, Date.now());
+    } catch (compensationFailure) {
+      // The failed transaction left the originally committed setting intact.
+      applySetting(change);
+      throw new AggregateError(
+        [cause, compensationFailure],
+        `Failed to reconcile and restore adapter setting for ${change.kind}`,
+        { cause },
+      );
+    }
+    throw cause;
+  }
   function resource() {
     return { resource: "adapter-settings" };
   }
@@ -164,12 +187,14 @@ export function registerAdapterSettings(
           return null;
         }, receipt);
         if (live && changed) {
-          // The receipt is durable now. Finish publishing it even if the
+          // The receipt is durable now. Finish reconciliation even if the
           // original caller disconnects while an old adapter is stopping.
-          await live.reconcile(change);
-          if (change.enabled) applied.add(change.kind);
-          else applied.delete(change.kind);
-          publish();
+          try {
+            await live.reconcile(change);
+          } catch (cause) {
+            compensateReconcileFailure(change, cause);
+          }
+          applySetting(change);
         }
         return result;
       } finally {

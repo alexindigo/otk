@@ -10,6 +10,7 @@ import {
   type KnownHostsStore,
   sharedKnownHostsStore,
   shellQuote,
+  type SshProcess,
   type SshSpawner,
   StderrTrailerFilter,
 } from "@otk/target-ssh-core";
@@ -211,24 +212,24 @@ export async function runHypervisorCommandOverSsh(
     'exit "$otk_rc"',
   ].join("\n");
   const remoteCommand = encodeRemotePosixScript(script, "linux");
+  let proc: SshProcess | undefined;
+  const onAbort = () => proc?.kill("SIGTERM");
   const lease = await resolveHypervisorLease(hv, options);
-
-  const sshArgs = buildHardenedSshArgs({
-    host: hv.hypervisorHost,
-    sshUser: hv.hypervisorSshUser,
-    port: hv.hypervisorPort,
-    sshKeyPath: hv.hypervisorSshKeyPath,
-    knownHostsFile: lease.knownHostsFile,
-    hostKeyPolicy: lease.hostKeyPolicy,
-    remoteCommand,
-  });
-  const env = buildSshEnv({ sshKeyPath: hv.hypervisorSshKeyPath });
-
-  const proc = ssh(sshArgs, { stdin: "null", env });
-  const onAbort = () => proc.kill("SIGTERM");
-  options.signal?.addEventListener("abort", onAbort, { once: true });
-
   try {
+    const sshArgs = buildHardenedSshArgs({
+      host: hv.hypervisorHost,
+      sshUser: hv.hypervisorSshUser,
+      port: hv.hypervisorPort,
+      sshKeyPath: hv.hypervisorSshKeyPath,
+      knownHostsFile: lease.knownHostsFile,
+      hostKeyPolicy: lease.hostKeyPolicy,
+      remoteCommand,
+    });
+    const env = buildSshEnv({ sshKeyPath: hv.hypervisorSshKeyPath });
+
+    options.signal?.throwIfAborted();
+    proc = ssh(sshArgs, { stdin: "null", env });
+    options.signal?.addEventListener("abort", onAbort, { once: true });
     const [stdoutBytes, stderrBytes, status] = await Promise.all([
       readStreamBytes(proc.stdout),
       readStreamBytes(proc.stderr),

@@ -132,6 +132,13 @@ const terminal = (record: RequestRecord) =>
   ["succeeded", "failed", "released"].includes(record.state);
 const reloadable = (policy: Entry["policy"]) =>
   policy.kind === "read" || policy.kind === "lease";
+function parkedResumeEdge(
+  kind: Entry["policy"]["kind"],
+  readable: number,
+  ready: number,
+): number {
+  return kind === "read" ? Math.max(readable, ready) : ready;
+}
 const scheduledRead = (
   policy: Entry["policy"],
   lane: RequestLane,
@@ -379,9 +386,12 @@ export class RequestCoordinator {
         return;
       }
     }
-    const edges = entry.policy.kind === "read" ? this.#readable : this.#ready;
-    const ready = edges.get(parked.harnessID);
-    if ((ready?.edge ?? 0) > parked.after) this.#resume(entry, true);
+    const edge = parkedResumeEdge(
+      entry.policy.kind,
+      this.#readable.get(parked.harnessID)?.edge ?? 0,
+      this.#ready.get(parked.harnessID)?.edge ?? 0,
+    );
+    if (edge > parked.after) this.#resume(entry, true);
   }
   #settleParked(entry: Entry, failure: unknown): void {
     if (this.#storagePending.has(entry)) return;

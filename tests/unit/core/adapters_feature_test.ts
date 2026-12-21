@@ -1,5 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStrictEquals,
+  assertThrows,
+} from "@std/assert";
 import { dirname, join } from "@std/path";
 import { OperationFailure, type ServerFrame } from "@otk/protocol";
 import {
@@ -277,4 +283,107 @@ test("concurrent toggles admit against the runtime left by the previous intent",
   } finally {
     release.resolve();
   }
+});
+
+for (const enabled of [false, true]) {
+  test(`reconcile failure rolls back a committed adapter ${enabled ? "enable" : "disable"}`, async function () {
+    const db = new OtkDb(await fixture(), [adapterSettingsMigrations], {
+      busyms: 5000,
+    });
+    using _close = { [Symbol.dispose]: () => db.close() };
+    const store = new AdapterSettingsStore(db);
+    const rpc = new RpcRegistry(noHarness, db);
+    const kind = "fixture";
+    const applied = new Set(enabled ? [] : [kind]);
+    const failure = new Error("Live reconcile failed");
+    const registration = {
+      kind,
+      label: "Agent",
+      description: "Starts an agent",
+    };
+    store.initialize(new Map([[kind, !enabled]]), 1);
+    const feature = registerAdapterSettings(
+      rpc,
+      store,
+      { override: false, enabled: [] },
+      [registration],
+      applied,
+      {
+        admit: () => () => {},
+        reconcile(change) {
+          assertEquals(store.list().get(kind), change.enabled);
+          throw failure;
+        },
+      },
+    );
+    const frames: ServerFrame[] = [];
+    feature.listen((frame) => frames.push(frame));
+
+    assertStrictEquals(
+      await assertRejects(() =>
+        rpc.dispatch("adapters.set", { kind, enabled })
+      ),
+      failure,
+    );
+    assertEquals(store.list().get(kind), !enabled);
+    assertEquals(applied.has(kind), !enabled);
+    assertEquals(frames, []);
+    assertEquals(await rpc.dispatch("adapters.list", {}), {
+      items: [{
+        ...registration,
+        enabled: !enabled,
+        applied: !enabled,
+        locked: false,
+      }],
+    });
+  });
+}
+
+test("failed compensation keeps applied aligned with the committed setting and reports both errors", async function () {
+  const db = new OtkDb(await fixture(), [adapterSettingsMigrations], {
+    busyms: 5000,
+  });
+  using _close = { [Symbol.dispose]: () => db.close() };
+  const store = new AdapterSettingsStore(db);
+  const rpc = new RpcRegistry(noHarness, db);
+  const kind = "fixture";
+  const applied = new Set<string>();
+  const failure = new Error("Live reconcile failed");
+  const registration = { kind, label: "Agent", description: "Starts an agent" };
+  store.initialize(new Map([[kind, false]]), 1);
+  db.connection.exec(
+    `CREATE TRIGGER reject_adapter_compensation BEFORE UPDATE ON adapter_settings
+    WHEN NEW.enabled = 0 BEGIN SELECT RAISE(ABORT, 'adapter compensation failed'); END`,
+  );
+  const feature = registerAdapterSettings(
+    rpc,
+    store,
+    { override: false, enabled: [] },
+    [registration],
+    applied,
+    {
+      admit: () => () => {},
+      reconcile() {
+        return Promise.reject(failure);
+      },
+    },
+  );
+  const frames: ServerFrame[] = [];
+  feature.listen((frame) => frames.push(frame));
+
+  const error = await assertRejects(
+    () => rpc.dispatch("adapters.set", { kind, enabled: true }),
+    AggregateError,
+  );
+  assertEquals(error.errors.length, 2);
+  assertStrictEquals(error.errors[0], failure);
+  assert(error.errors[1] instanceof Error);
+  assertEquals(error.errors[1].message, "adapter compensation failed");
+  assertEquals(store.list().get(kind), true);
+  assertEquals(applied.has(kind), true);
+  const snapshot = {
+    items: [{ ...registration, enabled: true, applied: true, locked: false }],
+  };
+  assertEquals(await rpc.dispatch("adapters.list", {}), snapshot);
+  assertEquals(frames, [{ t: "adapters", ...snapshot }]);
 });
