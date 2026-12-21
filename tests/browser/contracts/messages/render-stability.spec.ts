@@ -4,6 +4,73 @@ import { isolatedTest as test } from "../../fixtures/isolated.ts";
 
 test.use({ profile: "contract-visual-styles" });
 
+test("messages.fold-press-keeps-pin-on-the-rail", {
+  tag: ["@messages", "@contracts", "@isolated"],
+}, async ({ isolatedState: state, page }, info) => {
+  await page.goto(`${state.url}/?scene=render-stability`);
+  await expect(page.locator("html")).toHaveAttribute("data-ready", "true");
+
+  const section = page.locator('[data-stability="turn-path"]');
+  const fold = section.locator(".otk-turn-path-fold-toggle");
+  await fold.hover();
+
+  function geometry() {
+    return section.evaluate((element) => {
+      function bounds(selector: string) {
+        const { x, y, width, height } = element.querySelector(selector)!
+          .getBoundingClientRect();
+        return { left: x, centerX: x + width / 2, centerY: y + height / 2 };
+      }
+      return {
+        railAbove: bounds(".otk-turn-path-row .otk-turn-path-pin"),
+        railBelow: bounds(".otk-turn-path-pin.is-passthrough"),
+        pin: bounds(".otk-turn-path-fold-toggle .otk-turn-path-pin"),
+        sign: bounds(".otk-turn-path-fold-sign"),
+      };
+    });
+  }
+
+  const resting = await geometry();
+  await page.mouse.down();
+  try {
+    await expect(section.locator(".otk-turn-path-fold-toggle:active"))
+      .toHaveCount(1);
+    const pressed = await geometry();
+    const pinShift = {
+      left: pressed.pin.left - resting.pin.left,
+      centerX: pressed.pin.centerX - resting.pin.centerX,
+      centerY: pressed.pin.centerY - resting.pin.centerY,
+    };
+    const signShift = {
+      left: pressed.sign.left - resting.sign.left,
+      centerX: pressed.sign.centerX - resting.sign.centerX,
+      centerY: pressed.sign.centerY - resting.sign.centerY,
+    };
+    await info.attach("fold-press-geometry", {
+      body: JSON.stringify({ resting, pressed, pinShift, signShift }, null, 2),
+      contentType: "application/json",
+    });
+
+    for (
+      const [part, shift] of Object.entries({ pin: pinShift, sign: signShift })
+    ) {
+      for (const [axis, pixels] of Object.entries(shift)) {
+        expect(
+          Math.abs(pixels),
+          `${part} ${axis} moved ${pixels.toFixed(2)} px`,
+        ).toBeLessThanOrEqual(0.1);
+      }
+    }
+    for (const rail of [resting.railAbove, resting.railBelow]) {
+      expect(Math.abs(pressed.pin.centerX - rail.centerX)).toBeLessThanOrEqual(
+        0.1,
+      );
+    }
+  } finally {
+    await page.mouse.up();
+  }
+});
+
 test("messages.keyed-lists-and-slots-preserve-dom-identity-across-updates", {
   tag: ["@messages", "@contracts", "@isolated"],
 }, async ({ isolatedState: state, page }) => {
