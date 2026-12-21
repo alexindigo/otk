@@ -3,10 +3,13 @@ import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
 import type {
   Call,
   InstanceID,
+  MessageFact,
   PipeInput,
   Process,
   Storage,
+  TranscriptReport,
 } from "@otk/contract";
+import { heldOperation } from "../../../core/held-transcript-input.ts";
 import {
   type ContentOp,
   type HarnessSink,
@@ -15,7 +18,12 @@ import {
   TranscriptPublication,
 } from "../../../tests/support/contract-host.ts";
 import { AcpError, AcpPeer } from "../rpc.ts";
-import { AntigravityAdapter, registration } from "../adapter.ts";
+import { AdapterFailure } from "../acp.ts";
+import {
+  AntigravityAdapter,
+  mergeLiveTurnHistory,
+  registration,
+} from "../adapter.ts";
 import {
   configCatalog,
   configCatalogEqual,
@@ -30,10 +38,12 @@ import { acpArgv } from "../profile.ts";
 import { antigravitySessionID as ids } from "../ids.ts";
 import { permissionResponse } from "../permissions.ts";
 import { promptBlocks, toolUpdate } from "../transcript.ts";
+import { wrapTranscriptInvariants } from "./transcript-invariants.ts";
 
 const directory = "/guest/workspace";
 const home = "/guest/home";
 const id = ids.encode("fixture-session");
+const streamedPrompt = "Explain **this** literally";
 const nativeConfig = [
   {
     id: "selected-model",
@@ -177,6 +187,14 @@ function fake(
           case "session/resume":
             return { configOptions: currentConfig() };
           case "session/prompt": {
+            if (params.prompt?.[0]?.text === streamedPrompt) {
+              await update(updateText("agent_thought_chunk", "Checking "));
+              await update(updateText("agent_thought_chunk", "the fixture"));
+              await update(updateText("agent_message_chunk", "Fixture "));
+              await update(updateText("agent_message_chunk", "complete"));
+              saved = true;
+              return { stopReason: "end_turn" };
+            }
             if (params.prompt?.[0]?.text === "No tool") {
               await update(updateText("agent_message_chunk", "ok"));
               saved = true;
@@ -328,6 +346,11 @@ function fixture(
   const states: string[] = [], events: ContentOp[] = [], upserts: string[] = [];
   const problems: Array<{ code: string; text: string } | undefined> = [];
   const errors: Array<{ code: string; message: string }> = [];
+  const diagnostics: unknown[] = [];
+  const invalidations: Parameters<HarnessSink["invalidate"]>[0][] = [];
+  const retained: ContentOp[] = [];
+  const reports: TranscriptReport[] = [];
+  let native!: AntigravityAdapter;
   let arrival = Promise.withResolvers<void>();
   const sink: HarnessSink = {
     connection(state, problem) {
@@ -348,9 +371,14 @@ function fixture(
     },
     indexRemove() {},
     bootstrapComplete() {},
-    invalidate() {},
+    invalidate(value) {
+      invalidations.push(value);
+    },
   };
   ingress.bind(sink.content);
+  ingress.bindRetention(function retain(_sessionID, input) {
+    retained.push(heldOperation(input));
+  });
   function unexpectedProcessCall(): Promise<never> {
     return Promise.reject(new Error("Unexpected fake process operation"));
   }
@@ -370,9 +398,16 @@ function fixture(
   };
   const adapter = hostContractAdapter({
     adapter(report) {
-      return new AntigravityAdapter({
+      const checked = wrapTranscriptInvariants(report);
+      native = new AntigravityAdapter({
         instanceID: "fake" as InstanceID,
-        report,
+        report: {
+          ...checked,
+          transcript(input) {
+            reports.push(structuredClone(input));
+            checked.transcript(input);
+          },
+        },
         log() {},
         ...(storage ? { storage } : {}),
         clock: {
@@ -381,6 +416,7 @@ function fixture(
           },
         },
       }, 2000);
+      return native;
     },
     registration,
     environment: {
@@ -395,7 +431,10 @@ function fixture(
       now() {
         return 100;
       },
-      diagnostic() {},
+      diagnostic(value) {
+        diagnostics.push(value);
+      },
+      recoveryPolicy: { recoveryconcurrency: 1, recoverypending: 4 },
     },
   });
   async function observe(predicate: (op: ContentOp) => boolean) {
@@ -418,6 +457,11 @@ function fixture(
     states,
     problems,
     errors,
+    diagnostics,
+    invalidations,
+    retained,
+    reports,
+    native,
     observe,
     waitFor,
   };
@@ -660,6 +704,192 @@ Deno.test("ACP adapter serves identity, list entry, and live history before the 
       () => core.listMessages(id, {}),
       OperationFailure,
     );
+  } finally {
+    await core.stop();
+  }
+});
+
+for (const subscribed of [true, false]) {
+  const interest = subscribed ? "before the prompt" : "after turn completion";
+  Deno.test(`ACP retains a canonical live transcript when subscribing ${interest}`, async function testLiveTranscript() {
+    const peer = fake(false, { persistOnPrompt: true }), f = fixture(peer);
+    const { core } = f.adapter;
+    const promptID = "streamed-prompt", replyID = `${promptID}:assistant`;
+    await core.start(f.sink);
+    try {
+      await core.createSession({ directory });
+      if (subscribed) {
+        const start = f.upserts.length;
+        core.subscriptions(id, 1);
+        await f.waitFor(() => f.upserts.length > start);
+      }
+
+      await f.adapter.capabilities.prompt!.prompt({
+        sessionID: id,
+        mode: "normal",
+        messageID: promptID,
+        parts: [
+          { kind: "text", text: streamedPrompt },
+          { kind: "text", text: "" },
+          {
+            kind: "file",
+            source: "upload",
+            name: "fixture.png",
+            mime: "image/png",
+            dataBase64: "eA==",
+          },
+        ],
+      });
+
+      const published = f.events.filter((event) =>
+        event.op === "message.upsert"
+      );
+      if (!subscribed) {
+        assertEquals(published, []);
+        const start = f.upserts.length;
+        core.subscriptions(id, 1);
+        await f.waitFor(() => f.upserts.length > start);
+      }
+      assertEquals(f.diagnostics, []);
+      assertEquals(f.invalidations, []);
+
+      const users = f.retained.flatMap(function retainedUser(event) {
+        return event.op === "message.upsert" && event.message.id === promptID
+          ? [event.message]
+          : [];
+      });
+      assertEquals(users.length, 1);
+      const [user] = users;
+      assertEquals(user.role, "user");
+      assertEquals(user.parts.map((part) => [part.id, part.kind]), [
+        [`${promptID}:input:0`, "text"],
+        [`${promptID}:input:2`, "file"],
+      ]);
+      const [input, image] = user.parts;
+      assert(input.kind === "text" && image.kind === "file");
+      assertEquals(input.blocks, literalBlocks(streamedPrompt));
+      assertEquals([image.name, image.mime], ["Image", "image/png"]);
+
+      const terminal = f.retained.findLast((event) =>
+        event.op === "message.upsert" && event.message.id === replyID
+      );
+      assert(terminal?.op === "message.upsert");
+      assert(terminal.message.role === "assistant");
+      assertEquals(terminal.message.time.completed, 100);
+      const [reasoning, text] = terminal.message.parts;
+      assert(reasoning?.kind === "reasoning" && text?.kind === "text");
+      assertEquals(reasoning.time.end, 100);
+      assertEquals(reasoning.blocks, literalBlocks("Checking the fixture"));
+      assertEquals(text.blocks, literalBlocks("Fixture complete"));
+      assertEquals([reasoning.stream, text.stream], [undefined, undefined]);
+      if (subscribed) {
+        const visible = published.findLast((op) => op.message.id === replyID);
+        assertEquals(visible?.message, terminal.message);
+      }
+
+      const final = f.reports.findIndex((packet) => packet.final?.length);
+      const complete = f.reports.findIndex((packet) =>
+        packet.upsert?.messages?.some((message) =>
+          message.id === replyID && message.terminal
+        )
+      );
+      assert(final >= 0 && final < complete);
+      assertEquals(f.reports[final].ended?.length, 2);
+    } finally {
+      await core.stop();
+    }
+  });
+}
+
+function literalBlocks(text: string) {
+  return [{ b: "paragraph" as const, inline: [{ i: "text" as const, text }] }];
+}
+
+Deno.test("ACP history overlays the second live turn onto persisted replay", async function testLiveOverlay() {
+  const peer = fake(false, { persistOnPrompt: true }), f = fixture(peer);
+  const { core } = f.adapter;
+  await core.start(f.sink);
+  try {
+    await core.createSession({ directory });
+    core.subscriptions(id, 1);
+    const prompt = f.adapter.capabilities.prompt!;
+    await prompt.prompt({
+      sessionID: id,
+      mode: "normal",
+      messageID: "persisted-turn",
+      parts: [{ kind: "text", text: "No tool" }],
+    });
+    const replayed = (await core.listMessages(id, {})).items;
+    assertEquals(replayed.length, 2);
+
+    const pending = prompt.prompt({
+      sessionID: id,
+      mode: "normal",
+      messageID: "second-turn",
+      parts: [{ kind: "text", text: "Wait for cancel" }],
+    });
+    await f.observe((event) =>
+      event.op === "message.upsert" &&
+      event.message.id === "second-turn:assistant"
+    );
+    const pipesBeforeRead = peer.pipes();
+    const live = await core.listMessages(id, {});
+    const pipesAfterRead = peer.pipes();
+    await prompt.abort(id);
+    await pending;
+
+    assertEquals(pipesAfterRead, pipesBeforeRead + 1);
+    assertEquals(live.items.map((message) => message.id), [
+      ...replayed.map((message) => message.id),
+      "second-turn",
+      "second-turn:assistant",
+    ]);
+    const reply = live.items.at(-1);
+    assert(reply?.role === "assistant");
+    assertEquals(reply.replyTo, "second-turn");
+    assertEquals(live.recovering, []);
+    assertEquals(f.diagnostics, []);
+    assertEquals(f.invalidations, []);
+  } finally {
+    await core.stop();
+  }
+});
+
+Deno.test("ACP live history merge preserves replay order and skips duplicate live IDs", function testHistoryMerge() {
+  const replayed: MessageFact = {
+    id: "persisted",
+    role: "user",
+    time: { created: 1 },
+    parts: [],
+  };
+  const unique = { ...replayed, id: "current" };
+  const overlap = { ...replayed, time: { created: 2 } };
+  assertEquals(mergeLiveTurnHistory([replayed], [overlap, unique]), [
+    replayed,
+    unique,
+  ]);
+});
+
+Deno.test("ACP reports exact absence and continues a hydration batch", async function testAbsentHydration() {
+  const f = fixture(fake()), { core } = f.adapter;
+  const missing = ids.encode("missing-session");
+  await core.start(f.sink);
+  try {
+    await core.createSession({ directory });
+    const error = await assertRejects(
+      () =>
+        f.native.sessions.get({ id: missing, purpose: "hydrate" }, {
+          signal: new AbortController().signal,
+        }),
+      AdapterFailure,
+    );
+    assertEquals(error.code, "session");
+    assertEquals(error.outcome, "rejected");
+    assertEquals(error.facts, { sessionAbsent: true });
+    const start = f.upserts.length;
+    await core.hydrate!([missing, id]);
+    assertEquals(f.upserts.slice(start), [id]);
+    assertEquals(f.diagnostics, []);
   } finally {
     await core.stop();
   }
