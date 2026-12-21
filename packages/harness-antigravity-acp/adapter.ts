@@ -59,7 +59,12 @@ import {
 } from "./catalogs.ts";
 import { nativeList, session, sessionPage } from "./sessions.ts";
 import { permissionRequest, permissionResponse } from "./permissions.ts";
-import { promptBlocks, Transcript } from "./transcript.ts";
+import {
+  acpActivityFact,
+  type AcpTerminal,
+  promptBlocks,
+  Transcript,
+} from "./transcript.ts";
 import { acpArgv, checkDependencies, modelsArgv } from "./profile.ts";
 
 type SessionState = {
@@ -67,6 +72,8 @@ type SessionState = {
   config?: ConfigCatalog;
   loaded?: AcpPeer;
   turn?: Transcript;
+  activeRun?: { id: string; startedAt: number };
+  lastTerminal?: AcpTerminal;
   activating?: Promise<void>;
   snapshot?: Promise<void>;
   fresh?: boolean;
@@ -517,7 +524,7 @@ export class AntigravityAdapter implements Adapter {
       if (!ids.is(id)) continue;
       this.#held.add(id);
       const record = await this.#record(id, signal);
-      this.#publish(record, record.turn ? "busy" : "idle");
+      this.#publish(record);
       await this.#ensureSnapshot(record, signal);
     }
   }
@@ -589,7 +596,7 @@ export class AntigravityAdapter implements Adapter {
     };
     this.#records.set(value.id, record);
     this.#observeConfig(config);
-    this.#publish(record, "idle");
+    this.#publish(record);
     return { session: { ...value, selection: selection(config) } };
   }
 
@@ -931,8 +938,9 @@ export class AntigravityAdapter implements Adapter {
       id,
       this.context.report,
       this.#stream,
+      () => record.value.title,
     );
-    let dispatched = false, interrupted = false;
+    let dispatched = false, interrupted = false, failed = false;
     try {
       await this.#ensureSnapshot(record, signal);
       await this.#activate(peer, record, signal);
@@ -940,6 +948,8 @@ export class AntigravityAdapter implements Adapter {
       await this.#applySelection(peer, record, input, signal);
       dispatched = true;
       record.fresh = false;
+      const startedAt = this.#now();
+      record.activeRun = { id: input.correlation, startedAt };
       const pending = peer.call("session/prompt", {
         sessionId: ids.decode(id),
         prompt: blocks,
@@ -948,9 +958,9 @@ export class AntigravityAdapter implements Adapter {
         input.correlation,
         blocks,
         selection(record.config),
-        this.#now(),
+        startedAt,
       );
-      this.#publish(record, "busy");
+      this.#publish(record, startedAt);
       const result = expectObject(
         await (operation?.wait({ until: pending }) ?? pending),
       );
@@ -962,14 +972,31 @@ export class AntigravityAdapter implements Adapter {
         state: "started" as const,
       };
     } catch (error) {
-      interrupted = true;
+      interrupted =
+        error instanceof DOMException && error.name === "AbortError" ||
+        signal.aborted && error === signal.reason;
+      failed = !interrupted;
       if (isProviderAuthError(error)) this.#reportAuthUnavailable();
       throw nativeFailure(error, dispatched);
     } finally {
       if (this.#peer === peer && !this.#life?.signal.aborted) {
         this.#retirePermissions(id);
-        turn.end(this.#now(), interrupted);
-        this.#publish(record, "idle");
+        const endedAt = this.#now();
+        const activeRun = record.activeRun;
+        if (activeRun) {
+          record.lastTerminal = {
+            at: endedAt,
+            runID: activeRun.id,
+            outcome: interrupted
+              ? "interrupted"
+              : failed
+              ? "failed"
+              : "succeeded",
+          };
+          record.activeRun = undefined;
+        }
+        turn.end(endedAt, interrupted, failed);
+        this.#publish(record, activeRun && endedAt);
       }
       if (record.turn === turn) record.turn = undefined;
     }
@@ -984,14 +1011,25 @@ export class AntigravityAdapter implements Adapter {
     return {};
   }
 
-  #publish(record: SessionState, state: "idle" | "busy") {
+  #publish(record: SessionState, liveAt?: number) {
     const stream = this.#stream, session = record.value.id;
     if (!stream) return;
+    if (liveAt !== undefined) {
+      record.value.updated = Math.max(record.value.updated ?? 0, liveAt);
+    }
+    const run = record.activeRun;
     this.context.report.sessions({
       stream,
       upsert: [{
         ...record.value,
-        activity: { session, state },
+        activity: acpActivityFact({
+          session,
+          state: run ? "busy" : "idle",
+          title: record.value.title,
+          runID: run?.id,
+          startedAt: run?.startedAt,
+          terminal: run ? undefined : record.lastTerminal,
+        }),
         activityAuthority: "current",
       }],
     });
@@ -1008,8 +1046,10 @@ export class AntigravityAdapter implements Adapter {
       const title = text(update.title);
       if (title) record.value.title = title;
       const at = Date.parse(text(update.updatedAt) ?? "");
-      if (Number.isFinite(at)) record.value.updated = at;
-      this.#publish(record, record.turn ? "busy" : "idle");
+      if (Number.isFinite(at)) {
+        record.value.updated = Math.max(record.value.updated ?? 0, at);
+      }
+      this.#publish(record);
     } else if (record.loaded) {
       record.turn?.update(update, selection(record.config), this.#now());
     }

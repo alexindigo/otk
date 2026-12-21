@@ -6,10 +6,12 @@ import type {
   MessageFact,
   PipeInput,
   Process,
+  SessionsReport,
   Storage,
   TranscriptReport,
 } from "@otk/contract";
 import { heldOperation } from "../../../core/held-transcript-input.ts";
+import { SessionSupervision } from "../../../core/index/supervision.ts";
 import {
   type ContentOp,
   type HarnessSink,
@@ -80,6 +82,8 @@ function fake(
       { default: string; values: string[] }
     >;
     rejectThoughtLevel?: boolean;
+    promptOutcome?: "succeeded" | "interrupted" | "failed";
+    promptWithoutReply?: boolean;
   } = {},
 ) {
   let created = false;
@@ -124,6 +128,8 @@ function fake(
   const methods: string[] = [], replies: unknown[] = [];
   const configCalls: { configId: string; value: string }[] = [];
   let cancelled = Promise.withResolvers<void>();
+  const publishPromptUpdate = Promise.withResolvers<void>();
+  const finishPrompt = Promise.withResolvers<void>();
   let started = 0;
   function pipe(input: PipeInput, call: Call) {
     assertEquals(input, { argv: acpArgv(home) });
@@ -189,6 +195,26 @@ function fake(
           case "session/resume":
             return { configOptions: currentConfig() };
           case "session/prompt": {
+            if (options.promptOutcome) {
+              await publishPromptUpdate.promise;
+              await update({
+                sessionUpdate: "session_info_update",
+                title: "Renamed while running",
+                updatedAt: new Date(50).toISOString(),
+              });
+              if (!options.promptWithoutReply) {
+                await update(updateText("agent_message_chunk", "Working"));
+              }
+              await finishPrompt.promise;
+              if (options.promptOutcome === "failed") {
+                throw new AcpError(-32603);
+              }
+              if (options.promptOutcome === "interrupted") {
+                await cancelled.promise;
+                return { stopReason: "cancelled" };
+              }
+              return { stopReason: "end_turn" };
+            }
             if (params.prompt?.[0]?.text === streamedPrompt) {
               await update(updateText("agent_thought_chunk", "Checking "));
               await update(updateText("agent_thought_chunk", "the fixture"));
@@ -268,6 +294,8 @@ function fake(
     methods,
     replies,
     configCalls,
+    publishPromptUpdate,
+    finishPrompt,
     pipes() {
       return started;
     },
@@ -352,6 +380,9 @@ function fixture(
   const invalidations: Parameters<HarnessSink["invalidate"]>[0][] = [];
   const retained: ContentOp[] = [];
   const reports: TranscriptReport[] = [];
+  const sessionReports: SessionsReport[] = [];
+  const rows: Parameters<HarnessSink["indexUpsert"]>[0][] = [];
+  let now = 100;
   let native!: AntigravityAdapter;
   let arrival = Promise.withResolvers<void>();
   const sink: HarnessSink = {
@@ -369,6 +400,7 @@ function fixture(
     indexReset() {},
     indexUpsert(meta) {
       upserts.push(meta.id);
+      rows.push(meta);
       arrival.resolve();
     },
     indexRemove() {},
@@ -405,6 +437,10 @@ function fixture(
         instanceID: "fake" as InstanceID,
         report: {
           ...checked,
+          sessions(input) {
+            sessionReports.push(structuredClone(input));
+            checked.sessions(input);
+          },
           transcript(input) {
             reports.push(structuredClone(input));
             checked.transcript(input);
@@ -414,7 +450,7 @@ function fixture(
         ...(storage ? { storage } : {}),
         clock: {
           now() {
-            return { now: 100 };
+            return { now };
           },
         },
       }, 2000);
@@ -463,10 +499,146 @@ function fixture(
     invalidations,
     retained,
     reports,
+    sessionReports,
+    rows,
     native,
+    setNow(at: number) {
+      now = at;
+    },
     observe,
     waitFor,
   };
+}
+
+for (
+  const [outcome, promptWithoutReply] of [
+    ["succeeded", false],
+    ["interrupted", false],
+    ["failed", false],
+    ["failed", true],
+  ] as const
+) {
+  const description = promptWithoutReply
+    ? `${outcome} before a reply`
+    : outcome;
+  Deno.test(`ACP prompt emits one supervised run: ${description}`, async () => {
+    const peer = fake(false, { promptOutcome: outcome, promptWithoutReply });
+    const f = fixture(peer);
+    const { core } = f.adapter;
+    const supervision = new SessionSupervision();
+    const call = { signal: new AbortController().signal };
+    const prompt = f.native.capabilities.prompt!;
+    assert(prompt.send && prompt.abort);
+    const runID = "prompt-correlation";
+    let pending: Promise<unknown> | undefined;
+    const row = () => f.rows.findLast((row) => row.id === id)!;
+    const lamp = () => supervision.session(row(), 0).state;
+    const latestUpsert = () =>
+      f.sessionReports.flatMap((report) => report.upsert ?? []).at(-1)!;
+    const transcriptActivity = () =>
+      f.sessionReports.flatMap((report) => report.activity ?? []).at(-1);
+    const execution = {
+      id: runID,
+      kind: "execution",
+      label: "Execution",
+      title: "Activity fixture",
+      startedAt: 110,
+    };
+    await core.start(f.sink);
+    try {
+      assertEquals(
+        (await core.createSession({
+          directory,
+          title: execution.title,
+        })).id,
+        id,
+      );
+      assertEquals(lamp(), "none");
+      assertEquals(latestUpsert().activity?.terminal, undefined);
+
+      f.setNow(110);
+      pending = prompt.send({
+        id,
+        correlation: runID,
+        parts: [{ kind: "text", text: "Track this run" }],
+      }, call);
+      await f.waitFor(() => latestUpsert().activity?.state === "busy");
+      assertEquals(lamp(), "working");
+      assertEquals(latestUpsert().updated, 110);
+      assertEquals(latestUpsert().activity?.work, {
+        keys: [runID],
+        fresh: true,
+        items: [execution],
+      });
+      assertEquals(supervision.inputs(row()).start, 110);
+
+      f.setNow(120);
+      peer.publishPromptUpdate.resolve();
+      const updatedExecution = { ...execution, title: "Renamed while running" };
+      await f.waitFor(() => latestUpsert().title === updatedExecution.title);
+      const busy = { keys: [runID], fresh: true, items: [updatedExecution] };
+      assertEquals(latestUpsert().activity?.work, busy);
+      assertEquals(row().title, updatedExecution.title);
+      assertEquals(lamp(), "working");
+      assertEquals(supervision.inputs(row()).start, 110);
+      if (!promptWithoutReply) {
+        await f.waitFor(() =>
+          transcriptActivity()?.reply === `${runID}:assistant`
+        );
+        assertEquals(transcriptActivity()?.work, busy);
+      }
+
+      f.setNow(130);
+      if (outcome === "interrupted") await prompt.abort({ id }, call);
+      peer.finishPrompt.resolve();
+      if (outcome === "failed") {
+        await assertRejects(() => pending!, AdapterFailure);
+      } else await pending;
+
+      const work = { keys: [], fresh: true, items: [] };
+      const terminal = {
+        terminal: 130,
+        runID,
+        outcome,
+        origin: "live",
+        observedLive: true,
+      };
+      assertEquals(latestUpsert().updated, 130);
+      assertEquals(latestUpsert().activity, {
+        session: id,
+        state: "idle",
+        work,
+        terminal,
+      });
+      assertEquals(
+        transcriptActivity(),
+        promptWithoutReply ? undefined : {
+          session: id,
+          state: "ended",
+          reply: `${runID}:assistant`,
+          at: 130,
+          outcome: outcome === "failed"
+            ? "error"
+            : outcome === "interrupted"
+            ? "aborted"
+            : "idle",
+          work,
+          terminal,
+        },
+      );
+      assertEquals(supervision.inputs(row()).work, false);
+      assertEquals(
+        lamp(),
+        outcome === "failed" ? "needsYou" : "finishedUnseen",
+      );
+      assertEquals(supervision.session(row(), 0).runID, runID);
+    } finally {
+      await core.stop();
+      peer.publishPromptUpdate.resolve();
+      peer.finishPrompt.resolve();
+      await pending?.catch(() => {});
+    }
+  });
 }
 
 Deno.test("ACP adapter creates, lists, streams, accepts the chosen permission and reopens native history", async () => {
@@ -1696,6 +1868,15 @@ Deno.test("ACP adapter rejects when agent silently ignores a thought_level set_c
       OperationFailure,
     );
     assertEquals(err.code, "params");
+    assert(!peer.methods.includes("session/prompt"));
+    assert(
+      f.sessionReports.flatMap((report) => report.upsert ?? []).every(
+        (session) =>
+          session.activity?.state === "idle" &&
+          session.activity.terminal === undefined,
+      ),
+      "a refused selection must not manufacture a run or terminal",
+    );
   } finally {
     await f.adapter.core.stop();
   }
