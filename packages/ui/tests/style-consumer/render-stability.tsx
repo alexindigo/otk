@@ -16,6 +16,7 @@ import SidebarRow from "../../components/SidebarRow.tsx";
 import StatusLight from "../../components/StatusLight.tsx";
 import type { LightState } from "../../components/status-light.ts";
 import { TurnPathRow } from "../../components/TurnPath.tsx";
+import { TurnPathStepFold } from "../../components/TurnPathFold.tsx";
 import WorkStrip from "../../components/WorkStrip.tsx";
 import { workRuns } from "../../components/work-log.ts";
 import { useUiRegistries } from "../../registries/context.tsx";
@@ -303,6 +304,22 @@ export default function Scene() {
           onBeadClick={() => setBeadClicks((n) => n + 1)}
         >
           <span>Stop body</span>
+        </TurnPathRow>
+        <TurnPathStepFold
+          owner="press-geometry"
+          stops={[{
+            id: "fold-stop",
+            kind: "tool",
+            label: "Folded step",
+            preview: "Folded step",
+          }]}
+          connectAbove
+          connectBelow
+        >
+          {() => <span>Folded step body</span>}
+        </TurnPathStepFold>
+        <TurnPathRow kind="tool" rail>
+          <span>Next spine row</span>
         </TurnPathRow>
       </section>
     </div>

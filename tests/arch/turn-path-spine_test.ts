@@ -10,6 +10,66 @@ import {
   isTurnPathChainRow,
   projectIntervalStops,
 } from "../../packages/ui/components/turn-path.ts";
+import { type Rule, rules } from "./styles.ts";
+
+function movesOnPress({ selector, declarations }: Rule): boolean {
+  return /:active\b/.test(selector) && (
+    /\b(?:scale|translate)(?:[xyz]|3d)?\(/i.test(
+      declarations.get("transform") ?? "",
+    ) || declarations.has("scale") || declarations.has("translate")
+  );
+}
+
+Deno.test("press feedback leaves turn-path rails and tree guides in place", async () => {
+  async function sheet(path: string) {
+    const css = await Deno.readTextFile(
+      new URL(`../../packages/ui/${path}`, import.meta.url),
+    );
+    return rules(css);
+  }
+
+  const activeButtons = (await sheet("theme.css")).filter((rule) =>
+    /^button\b/.test(rule.selector) && /:active\b/.test(rule.selector) &&
+    (rule.declarations.has("transform") || movesOnPress(rule))
+  );
+  assertEquals(
+    activeButtons.map(({ declarations }) => declarations.get("transform")),
+    ["var(--button-active-transform,scale(.98))"],
+    "The theme must provide press feedback with a component-owned opt-out",
+  );
+
+  for (
+    const [name, control] of [
+      ["Disclosure", ".otk-disclosure-button"],
+      ["TurnPath", ".otk-turn-path-bead"],
+      ["TurnPathFold"],
+    ]
+  ) {
+    const componentRules = await sheet(`components/${name}.css`);
+    if (control) {
+      const owners = componentRules.filter((rule) =>
+        rule.selector === control && !rule.condition &&
+        rule.declarations.has("--button-active-transform")
+      );
+      assertEquals(
+        owners.map(({ declarations }) =>
+          declarations.get("--button-active-transform")
+        ),
+        ["none"],
+        `${name}.css must opt ${control} out of the theme's press transform`,
+      );
+    }
+    assertEquals(
+      componentRules.filter(movesOnPress).map(({ selector }) => selector)
+        .filter((selector) =>
+          /\bbutton\b|\.(?:otk-disclosure-button|otk-turn-path-pin|otk-turn-path-bead)(?![\w-])/
+            .test(selector)
+        ),
+      [],
+      `${name}.css must not move spine or disclosure controls on press`,
+    );
+  }
+});
 
 function record(
   id: string,
