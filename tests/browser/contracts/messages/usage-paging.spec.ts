@@ -70,7 +70,6 @@ test("messages.complete-usage-pages-duplicates-held-reload", {
           flow = document.querySelector<HTMLElement>(".otk-message-flow");
         if (
           !pane || !flow || Number(flow.dataset.messageCount) < 20 ||
-          !flow.querySelector(".otk-load-older") ||
           Array.from(document.querySelectorAll(".otk-turn-usage > button")).at(
               -1,
             )?.textContent !== expectedSummary
@@ -78,7 +77,6 @@ test("messages.complete-usage-pages-duplicates-held-reload", {
         let previous = "", stable = 0;
         while (stable < 5) {
           await new Promise(requestAnimationFrame);
-          if (!flow.querySelector(".otk-load-older")) return false;
           const next = JSON.stringify([
             flow.dataset.messageCount,
             pane.scrollTop,
@@ -91,6 +89,7 @@ test("messages.complete-usage-pages-duplicates-held-reload", {
         return true;
       }, expectedSummary);
     }).toBe(true);
+    await expect(page.locator(".otk-load-older")).toHaveCount(0);
     const observation = await state.observe<Observation>(),
       acquired = Number(
         await page.locator(".otk-message-flow").getAttribute(

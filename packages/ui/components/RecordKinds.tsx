@@ -34,7 +34,7 @@ export default function RecordKinds<T>(props: {
   label: string;
   render(
     visible: () => T[],
-    meta: () => Element,
+    meta: (include?: (category: DisclosureCategory) => boolean) => Element,
     focusHome: (item: T) => (() => void) | undefined,
   ): Element;
 }): Element {
@@ -69,10 +69,14 @@ export default function RecordKinds<T>(props: {
       (item) => props.members?.(item).length ?? 1,
     )
   );
-  const meta = () => (
+  const meta = (include?: (category: DisclosureCategory) => boolean) => (
     <MetaRow whole={!!folded().folds.length}>
       <For
-        each={folded().folds}
+        each={include
+          ? folded().folds.filter(({ category }) =>
+            include(category)
+          )
+          : folded().folds}
         keyed={(fold) => fold.category}
       >
         {(fold) => (

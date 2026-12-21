@@ -27,8 +27,8 @@ import {
 } from "./prompt-view.ts";
 import type { ClientIntent } from "./requests.ts";
 import {
+  appliedSessionSelection,
   type PromptChoices,
-  resolveSessionSelectionContext,
 } from "./prompt-selection.ts";
 
 export interface PromptLedgerPorts {
@@ -77,7 +77,7 @@ export interface PromptLedgerView {
   stop(): void;
 }
 
-function pendingPromptSelection(
+export function pendingPromptSelection(
   input: PromptChoices,
 ): PromptSelection | undefined {
   const { agent, model, variant, selectionEdits } = input;
@@ -89,21 +89,51 @@ function pendingPromptSelection(
   };
 }
 
-function selectionConfirmed(
+/** Every edited field shows in the applied selection. Message identity is
+ * never evidence: a prompt's echo can carry a historical annotation. An
+ * explicit Default is native's to resolve, so once native has the prompt any
+ * variant it applied to that model is the Default's outcome. */
+export function selectionConfirmed(
   applied: PromptSelection | undefined,
   pending: PromptSelection,
+  delivered = false,
 ): boolean {
   return !!applied &&
     (pending.agent === undefined || applied.agent === pending.agent) &&
     (pending.model === undefined ||
       sameModelRef(applied.model, pending.model)) &&
-    (!Object.hasOwn(pending, "variant") || applied.variant === pending.variant);
+    (!Object.hasOwn(pending, "variant") ||
+      applied.variant === pending.variant ||
+      delivered && pending.variant === undefined);
 }
 
-function selectionSettled(state: LedgerState): boolean {
-  return state.phase === "withdrawn" || state.phase === "settled" ||
-    state.phase === "unknown" ||
-    state.phase === "started" && state.evidence === "adapter-completed";
+/** The Send itself did not happen: its selection intent ends with it. */
+export function selectionFailed(state: LedgerState): boolean {
+  return state.phase === "withdrawn" ||
+    state.phase === "settled" && state.result === "failed";
+}
+
+/** Native has the prompt, so the selection it asked for was applied first. */
+export function selectionApplied(state: LedgerState | undefined): boolean {
+  return state?.phase === "accepted" || state?.phase === "started" ||
+    state?.phase === "settled" && state.result === "ok";
+}
+
+/** The waiting Sends, in Send order, whose selection the applied selection
+ * now shows. A later Send passes an earlier waiting one only once native has
+ * its prompt: native applied the earlier choices before it. */
+export function confirmedSelections(
+  pending: readonly (readonly [string, PromptSelection])[],
+  applied: PromptSelection | undefined,
+  delivered: (messageID: string) => boolean,
+): string[] {
+  let retired = 0;
+  for (const [index, [messageID, selection]] of pending.entries()) {
+    const arrived = delivered(messageID);
+    if (!selectionConfirmed(applied, selection, arrived)) continue;
+    if (index === retired || arrived) retired = index + 1;
+  }
+  return pending.slice(0, retired).map(([messageID]) => messageID);
 }
 
 export function createPromptLedgerView(input: {
@@ -121,7 +151,7 @@ export function createPromptLedgerView(input: {
   const locals = new Set<string>();
   // A receipt transfers custody, but its state is from the write. A later
   // frame can already have removed that row while this tab is still sending.
-  const retiredBeforeReceipt = new Set<string>();
+  const retiredBeforeReceipt = new Map<string, LedgerState | undefined>();
   const acting = new Set<string>();
   const mine = new Set<string>();
   // Acknowledging local input or removing a display row does not finish
@@ -129,6 +159,9 @@ export function createPromptLedgerView(input: {
   const awaitingModel = new Set<string>();
   const rejections = new Map<string, string>();
   const pendingSelections = new Map<string, PromptSelection>();
+  // Sends whose selection intent is over: confirmed, or the Send failed. A
+  // later frame or receipt for one never shows its choices again.
+  const selectionsDone = new Set<string>();
   // Row readers and the composer observe different facts. A delivery label
   // update must not wake other bubbles or republish the Stop membership.
   const binding = (input.factory ?? createState)({
@@ -268,34 +301,46 @@ export function createPromptLedgerView(input: {
     binding.update((value) => value.pendingSelection = pending);
   }
 
+  function delivered(messageID: string): boolean {
+    return selectionApplied(
+      rows.get(messageID)?.state ?? retiredBeforeReceipt.get(messageID),
+    ) || !!transcript?.projection.committed(messageID);
+  }
   function confirmSelection(): void {
     if (!pendingSelections.size || !transcript) return;
     const { latestPrompt, info } = transcript.state;
-    const applied = resolveSessionSelectionContext(
-      latestPrompt,
-      info?.selection,
+    const retired = confirmedSelections(
+      [...pendingSelections],
+      appliedSessionSelection(latestPrompt, info?.selection),
+      delivered,
     );
-    let changed = false;
-    for (const [id, pending] of pendingSelections) {
-      // The current selection cannot confirm a later Send while an earlier
-      // one is still waiting. A confirmed prompt can also advance past older
-      // records that were no longer resident when this transcript caught up.
-      if (
-        !(latestPrompt && pendingSelections.has(latestPrompt.id)) &&
-        !selectionConfirmed(applied, pending)
-      ) {
-        break;
-      }
+    for (const id of retired) {
       pendingSelections.delete(id);
-      changed = true;
+      selectionsDone.add(id);
     }
-    if (changed) publishSelection();
+    if (retired.length) publishSelection();
   }
-
+  /** Show a Send's edited choices until native confirms them, from this
+   * tab's receipt or from the ledger's record (reload, another tab). */
+  function trackSelection(
+    messageID: string,
+    choices: PromptChoices | undefined,
+    state: LedgerState,
+  ): boolean {
+    const pending = choices && pendingPromptSelection(choices);
+    if (
+      !pending || selectionsDone.has(messageID) || selectionFailed(state) ||
+      pendingSelections.has(messageID)
+    ) return false;
+    pendingSelections.set(messageID, pending);
+    return true;
+  }
+  function endSelection(id: string): void {
+    selectionsDone.add(id);
+    if (pendingSelections.delete(id)) publishSelection();
+  }
   function settleSelection(id: string, state: LedgerState): void {
-    if (selectionSettled(state) && pendingSelections.delete(id)) {
-      publishSelection();
-    }
+    if (selectionFailed(state)) endSelection(id);
   }
   function bind(): void {
     const next = input.transcript();
@@ -358,9 +403,9 @@ export function createPromptLedgerView(input: {
       changed([messageID]);
     });
   }
-  function rememberRetirement(messageID: string): void {
+  function rememberRetirement(messageID: string, state?: LedgerState): void {
     if (input.localRecord(messageID)?.phase === "sending") {
-      retiredBeforeReceipt.add(messageID);
+      retiredBeforeReceipt.set(messageID, state);
     }
   }
   function forgetLocal(messageID: string): void {
@@ -369,13 +414,11 @@ export function createPromptLedgerView(input: {
   }
   function adopt(item: OutboxItem, selection?: PromptChoices): void {
     bind();
-    const state = rows.get(item.messageID)?.state ?? item.state;
-    const pending = selection && pendingPromptSelection(selection);
-    if (
-      pending && !selectionSettled(state) &&
-      !retiredBeforeReceipt.has(item.messageID)
-    ) {
-      pendingSelections.set(item.messageID, pending);
+    // A row the ledger already retired (native promoted it before this
+    // receipt) still waits for native to show its selection.
+    const state = rows.get(item.messageID)?.state ??
+      retiredBeforeReceipt.get(item.messageID) ?? item.state;
+    if (trackSelection(item.messageID, selection ?? item.selection, state)) {
       confirmSelection();
       if (pendingSelections.has(item.messageID)) publishSelection();
     }
@@ -393,6 +436,7 @@ export function createPromptLedgerView(input: {
     },
     subscribe: binding.subscribe,
     rejected(messageID, failure) {
+      endSelection(messageID);
       if (rejections.get(messageID) === failure.diagnosticID) return;
       rejections.set(messageID, failure.diagnosticID);
       changed([messageID]);
@@ -406,25 +450,30 @@ export function createPromptLedgerView(input: {
       const ids = new Set(items.map((item) => item.messageID));
       const touched: string[] = [];
       for (const row of settled ?? []) {
-        rememberRetirement(row.messageID);
+        rememberRetirement(row.messageID, row.state);
         settleSelection(row.messageID, row.state);
       }
       for (const id of [...rows.keys()]) {
         if (ids.has(id)) continue;
-        rememberRetirement(id);
+        const final = settled?.find((row) => row.messageID === id)?.state;
+        rememberRetirement(id, final ?? rows.get(id)?.state);
         rows.delete(id);
         touched.push(id);
-        const final = settled?.find((row) => row.messageID === id)?.state;
         // Recalled input moved back to the composer; it is no longer a bubble.
         if (final?.phase === "withdrawn") {
           awaitingModel.delete(id);
           if (!locals.has(id)) transcript?.cancelSend?.(id);
         }
       }
+      let tracked = false;
       for (const item of items) {
         if (updateRow(item)) touched.push(item.messageID);
         settleSelection(item.messageID, item.state);
+        if (trackSelection(item.messageID, item.selection, item.state)) {
+          tracked = true;
+        }
       }
+      if (tracked) publishSelection();
       observe();
       changed(touched);
     },

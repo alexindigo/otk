@@ -12,7 +12,7 @@ import { WsClient } from "./ws-client.ts";
 import { nativeBinary, nativeVersion } from "./native.ts";
 import { scriptedTranscript } from "./native-testing.ts";
 import type { ControlRequest, Json, TestLease } from "./fixture-control.ts";
-import type { Message } from "@otk/protocol";
+import type { Message, NativeSourceView } from "@otk/protocol";
 const helperTitles = [
   "Write lifetime regression coverage",
   "Implement owner-bound private teardown",
@@ -231,20 +231,55 @@ export async function noticesScenario(scene?: "helper-model") {
       time: { created: 2790 },
     },
   ];
+  const sources = new Map<string, NativeSourceView>();
   const messages = (scene === "helper-model" ? failedHelperRecords() : raw).map(
-    (m, order) =>
-      observedMessageFact(
+    (message, order) => {
+      const native = mapMessage(message, sessionID, { order: order + 1 });
+      const published = observedMessageFact(
         sessionID,
-        nativeMessageFact(
-          mapMessage(m, sessionID, { order: order + 1 }),
-        ),
-      ),
+        nativeMessageFact(structuredClone(native)),
+      );
+      for (const part of published.parts) {
+        if (part.kind !== "external" || !part.source?.ref) continue;
+        const original = native.parts.find((candidate) =>
+          candidate.id === part.id
+        );
+        const source = original?.kind === "external"
+          ? original.source
+          : undefined;
+        if (
+          !source || source.preview === undefined || source.bytes === undefined
+        ) {
+          continue;
+        }
+        sources.set(part.source.ref, {
+          kind: source.kind,
+          preview: source.preview,
+          bytes: source.bytes,
+          truncated: !!source.truncated,
+        });
+      }
+      return published;
+    },
   );
   if (!scene) messages.push(...await retainedNoticeMessages(sessionID));
   const bySession = { [sessionID]: messages as Message[] };
   const f = scene === "helper-model"
     ? await helperModelFixture(root, sessionID, bySession)
-    : await inboxBrowserFixture(root, [], bySession);
+    : await inboxBrowserFixture(root, [], bySession, undefined, undefined, {
+      now: Date.now,
+      capabilities: {
+        source: {
+          getSource(id, ref) {
+            const source = id === sessionID ? sources.get(ref) : undefined;
+            if (!source) {
+              return Promise.reject(new Error("Missing fixture source"));
+            }
+            return Promise.resolve(source);
+          },
+        },
+      },
+    });
   if (scene === "helper-model") {
     helperTitles.forEach((title, index) =>
       f.add({

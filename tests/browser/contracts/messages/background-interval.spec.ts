@@ -23,7 +23,9 @@ test("messages.background-interval-owns-one-frame-and-compact-chronology", {
   await action(state, "freeze");
   const interval = page.locator("[data-background-interval]");
   await expect(interval).toHaveCount(1);
-  await expect(page.locator('[data-message="background-1"]')).toBeVisible();
+  await expect(interval.locator(
+    '[data-turn-path-members~="background-1"][data-turn-path-kind="permission-pending"]',
+  )).toBeVisible();
   const original = await interval.elementHandle();
   await action(state, "release");
   await expect(
@@ -56,11 +58,10 @@ test("messages.background-interval-owns-one-frame-and-compact-chronology", {
       original,
     ),
   ).toBe(true);
-  const summary = interval.locator(
-    ".otk-record-group-toggle .otk-disclosure-label > .otk-chrome-meta",
-  ).first();
-  await expect(summary).toHaveText("2 permissions, 2 helpers finished");
-  await expect(interval.locator(".otk-record-group-time")).toHaveCount(0);
+  const fold = interval.getByRole("button", { name: /^\d+ steps$/ });
+  const summary = fold.locator(".otk-turn-path-fold-fact").first();
+  await expect(summary).toHaveText("3 steps");
+  await expect(fold.locator("time")).toHaveCount(0);
   const root = page.locator(
     '.otk-virtual-list[aria-label="Transcript messages"]',
   );
@@ -74,49 +75,50 @@ test("messages.background-interval-owns-one-frame-and-compact-chronology", {
     await state.product("prefs.set", { key: "theme", value: theme });
     await expect(page.locator("html")).toHaveAttribute("data-otk-theme", theme);
     await page.evaluate(() => document.fonts.ready);
-    await expect(interval.locator(".otk-record-group-toggle").first())
-      .toHaveAttribute("aria-expanded", "false");
+    await expect(fold).toHaveAttribute("aria-expanded", "false");
     const facts = await summary.evaluate((element) => {
-      const style = getComputedStyle(element),
-        root = element.closest("[data-background-interval]")!;
-      // Tree owns the conversation gap as a separate row, not a margin on
-      // this section. Measure the same collapsed heading as before.
-      const box = root.querySelector(
-        ":scope > .otk-tree-node > .otk-tree-heading",
-      )!
+      const style = getComputedStyle(element);
+      const box = element.closest(".otk-fold-card-surface")!
         .getBoundingClientRect();
       return {
-        color: style.color,
         weight: style.fontWeight,
-        size: style.fontSize,
-        meta: getComputedStyle(root).getPropertyValue("--text-meta").trim(),
         height: box.height,
       };
     });
-    expect(facts.weight).toBe("400");
+    expect(facts.weight).toBe("500");
     expect(facts.height).toBeLessThan(40);
     await page.screenshot({
       path: info.outputPath(`wp16-folded-${name}.png`),
       fullPage: true,
     });
-    await interval.locator(".otk-record-group-toggle").first().click();
-    await expect(interval.locator(".otk-message[data-role=context]"))
-      .toHaveCount(7);
+    await fold.click();
+    const stops = interval.locator("[data-turn-path-members]");
+    await expect(stops).toHaveCount(6);
+    await expect(
+      interval.locator(
+        '[data-turn-path-kind="permission-allowed"] .otk-turn-path-chip-text',
+      ),
+    ).toHaveText("Permission once (2)");
+    const helpers = interval.locator(
+      '[data-turn-path-kind="finish"] .otk-turn-path-chip',
+    );
+    await expect(helpers).toHaveCount(2);
+    for (const helper of await helpers.all()) await helper.click();
     await expect(
       interval.getByRole("button", {
         name: /^Open helper session(?:$|:)/,
       }),
     ).toHaveCount(2);
-    const records = await interval.locator(".otk-message[data-role=context]")
+    const records = await stops
       .evaluateAll((elements) =>
         elements.map((element) => ({
-          id: element.getAttribute("data-message"),
+          ids: element.getAttribute("data-turn-path-members")!.split(" "),
           margin: getComputedStyle(element).marginBottom,
           top: element.getBoundingClientRect().top,
           bottom: element.getBoundingClientRect().bottom,
         }))
       );
-    expect(records.map((record) => record.id)).toEqual(
+    expect(records.flatMap((record) => record.ids)).toEqual(
       Array.from({ length: 7 }, (_, n) => `background-${n + 1}`),
     );
     for (let n = 0; n < records.length; n++) {
@@ -129,16 +131,18 @@ test("messages.background-interval-owns-one-frame-and-compact-chronology", {
       path: info.outputPath(`wp16-expanded-${name}.png`),
       fullPage: true,
     });
-    await interval.locator(".otk-record-group-toggle").first().click();
+    for (const helper of await helpers.all()) await helper.click();
+    await fold.click();
   }
   await action(state, "fail");
   await page.locator(".otk-composer-notice").getByRole("button", {
     name: "Show error",
     exact: true,
   }).click();
-  await expect(page.locator('[data-message="background-7"]')).toBeFocused();
-  const record = page.locator('[data-message="background-7"]');
-  await record.locator(".otk-tool-toggle").click();
+  const record = interval.locator('[data-turn-path-members~="background-7"]');
+  const chip = record.locator(".otk-turn-path-chip");
+  await expect(chip).toBeFocused();
+  await chip.click();
   await expect(record.locator("[data-record-time]")).toHaveAttribute(
     "datetime",
     new Date(107).toISOString(),
@@ -197,7 +201,10 @@ test("messages.pending-breakout-reveal-and-settlement-retain-the-frame", {
     name: "Show error",
     exact: true,
   }).click();
-  await expect(page.locator('[data-message="background-1"]')).toBeFocused();
+  const pending = interval.locator(
+    '[data-turn-path-kind="permission-pending"] .otk-turn-path-chip',
+  );
+  await expect(pending).toBeFocused();
   await action(state, "release");
   await expect(interval).toHaveAttribute("data-background-interval", key!);
   await expect(
@@ -226,20 +233,28 @@ test("messages.failure-separates-safe-stretches-inside-one-background-frame", {
   await action(state, "succeed");
   const interval = page.locator("[data-background-interval]");
   await expect(interval).toHaveCount(1);
-  await expect(interval.locator(".otk-native-record.is-error")).toHaveCount(1);
-  // Issue 2.42 keeps one chronological frame rather than partitioning stretches;
-  // UI conventions omit footer completions and count the failed breakout once.
+  const failed = interval.locator(
+    '[data-turn-path-kind="permission-rejected"]',
+  );
+  await expect(failed).toHaveCount(1);
+  await expect(failed.locator(".otk-turn-path-chip-text")).toHaveText(
+    "Background failed",
+  );
+  // Issue 2.42 keeps one chronological frame rather than partitioning stretches
+  // around the failed breakout.
   await expect(
     interval.locator(
-      ".otk-record-group-toggle .otk-disclosure-label > .otk-chrome-meta",
+      '[data-turn-path-kind^="permission-"] .otk-turn-path-chip-text',
     ),
-  )
-    .toHaveText("1 permission · 1 failed");
+  ).toHaveText(["Permission once", "Background failed"]);
   const key = await interval.getAttribute("data-background-interval");
   await action(state, "stop");
   await expect(interval).toHaveAttribute("data-background-interval", key!);
-  await expect(interval.locator(".otk-native-record.is-error")).toHaveCount(0);
+  await interval.getByRole("button", { name: /^\d+ steps$/ }).click();
+  await expect(failed).toHaveCount(0);
   await expect(
-    interval.locator('[data-turn-path-kind="permission-allowed"]'),
-  ).toHaveCount(2);
+    interval.locator(
+      '[data-turn-path-kind="permission-allowed"] .otk-turn-path-chip-text',
+    ),
+  ).toHaveText(["Permission once", "Background failed"]);
 });

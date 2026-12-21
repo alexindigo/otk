@@ -128,7 +128,7 @@ export function startInstance(
   sources: readonly FrameSource[] = [],
   allowUnownedRetained = false,
   requestHandles?: RequestHandles,
-  requests?: Pick<RequestCoordinator, "wake">,
+  requests?: Pick<RequestCoordinator, "wake" | "wakeReadable">,
   held?: HeldTranscriptWindow,
   phase?: StartupPhase,
 ): Promise<void> {
@@ -236,6 +236,11 @@ export function startInstance(
     }
   }
   let authoritySupplied = false;
+  const wakeWhenReadable = () => {
+    if (instance.readable) {
+      requests?.wakeReadable(instanceID, instance.providerGeneration);
+    }
+  };
   const wakeWhenReady = () => {
     if (instance.nativeReady) {
       requests?.wake(instanceID, instance.providerGeneration);
@@ -279,6 +284,7 @@ export function startInstance(
       const edge = ++connectionEdge;
       instance.connectionProblem = problem;
       instance.connectionState = state;
+      wakeWhenReadable();
       if (state !== "connected") {
         unseenRestored = false;
         publishConnection(state);
@@ -550,7 +556,10 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       },
     );
     sources.push({ listen: () => () => {}, close: stopTransfer });
-    const readiness: Pick<RequestCoordinator, "wake"> = {
+    const readiness: Pick<RequestCoordinator, "wake" | "wakeReadable"> = {
+      wakeReadable(harnessID, generation) {
+        coordinator.wakeReadable(harnessID, generation);
+      },
       wake(harnessID, generation) {
         coordinator.wake(harnessID, generation);
         options.wakeRequestEffects?.(harnessID, generation);
@@ -640,6 +649,9 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       publish: (owner) => {
         const id = owner.descriptor.id;
         transport.publishHarness(id);
+        if (owner.readable) {
+          readiness.wakeReadable(id, owner.providerGeneration);
+        }
         if (owner.nativeReady) readiness.wake(id, owner.providerGeneration);
         else if (owner.nativeUnavailable()) {
           coordinator.settleNativeUnavailable(id);

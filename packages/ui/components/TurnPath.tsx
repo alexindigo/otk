@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import "./TurnPath.css" with { type: "text" };
 import {
+  createMemo,
   type Element,
   For,
   Match,
@@ -10,7 +11,8 @@ import {
   Switch,
   untrack,
 } from "solid-js";
-import { metaList } from "@otk/client";
+import { helperOpenLabel, metaList } from "@otk/client";
+import type { Preferences } from "@otk/protocol";
 import ActionButton from "./ActionButton.tsx";
 import {
   ShieldAlertIcon,
@@ -18,12 +20,28 @@ import {
   ShieldXIcon,
   SkillIcon,
 } from "./ChromeIcons.tsx";
-import { clockText } from "./Clock.tsx";
+import { clockText, useClockDay } from "./Clock.tsx";
 import { BoundDisclosure, useDisclosure } from "./Disclosure.tsx";
-import { transcriptDisclosureIdentity } from "../features/transcript-context.tsx";
+import {
+  type ContentIdentity,
+  ContentIdentityProvider,
+  transcriptDisclosureIdentity,
+} from "../features/transcript-context.tsx";
+import { useOptionalSessionPorts } from "../registries/session.tsx";
+import { scopedEntityFacts } from "../entity-facts.ts";
+import Blocks from "./Blocks.tsx";
+import EntityPill from "./EntityPill.tsx";
+import FailureContent from "./FailureContent.tsx";
+import ResponseProgress from "./ResponseProgress.tsx";
+import { useRecordKindsRegion } from "./RecordKinds.tsx";
+import { ContentWindow } from "./VirtualList.tsx";
+import NativeSource from "./parts/NativeSource.tsx";
+import { RecordDetails, recordFailure } from "./parts/RecordDetails.tsx";
+import { unknownPartPreview, unknownPartSource } from "./parts/unknown-part.ts";
 import {
   formatTurnPathTiming,
   type TurnPathKind,
+  type TurnPathRecord,
   type TurnPathSkill,
   type TurnPathStop,
   turnPathStopAction,
@@ -64,13 +82,16 @@ function StopGlyph(props: { kind: TurnPathKind }): Element {
 export function TurnPathMark(props: {
   kind: TurnPathKind;
   inline?: boolean;
+  statusLabel?: string;
 }): Element {
   return (
     <span
       class={["otk-turn-path-mark", `is-${props.kind}`, {
         "is-inline": props.inline,
       }]}
-      aria-hidden="true"
+      role={props.statusLabel ? "img" : undefined}
+      aria-label={props.statusLabel}
+      aria-hidden={props.statusLabel ? undefined : "true"}
     >
       <StopGlyph kind={props.kind} />
     </span>
@@ -121,6 +142,7 @@ export function TurnPathRow(props: {
   onEscape?(): void;
   children: Element;
 }): Element {
+  const today = useClockDay();
   const beadAction = turnPathStopAction(() => props.onBeadClick?.());
   const onKeyDown = (event: KeyboardEvent) => {
     if (event.key === "Escape" && props.open && props.onEscape) {
@@ -144,6 +166,7 @@ export function TurnPathRow(props: {
       ]}
       data-turn-path-kind={props.stop ? props.kind : undefined}
       data-turn-path-stop={props.stop?.id}
+      data-turn-path-members={props.stop?.memberIDs?.join(" ")}
       onKeyDown={onKeyDown}
     >
       <Show
@@ -159,7 +182,7 @@ export function TurnPathRow(props: {
             formatTurnPathTiming(
               stop().startedAt,
               stop().durationMs,
-              clockText,
+              (at) => clockText(at, false, today?.()),
             );
           const tooltipText = () => metaList([stop().preview, timing()]);
           return (
@@ -170,7 +193,12 @@ export function TurnPathRow(props: {
                 tooltip={tooltipText()}
                 action={beadAction}
               >
-                <TurnPathMark kind={props.kind} />
+                <TurnPathMark
+                  kind={props.kind}
+                  statusLabel={stop().memberIDs && props.kind === "error"
+                    ? "Failed"
+                    : undefined}
+                />
               </ActionButton>
               <Show when={timing()}>
                 {(text) => (
@@ -199,13 +227,15 @@ export function TurnPathChipStop(props: {
   toggleClass?: string;
   control?(button: HTMLButtonElement): () => void;
   onOpenChild?(id: string): void;
+  renderRecords?(): Element;
+  progress?: boolean;
 }): Element {
   const identify = transcriptDisclosureIdentity();
   const binding = useDisclosure(
     "turnPathStop",
     () => identify({ owner: props.stop.id }),
   );
-  const hasDetail = () => !!props.stop.detail;
+  const hasDetail = () => !!(props.stop.detail || props.stop.records?.length);
   const openChildAction = turnPathStopAction(() => {
     if (props.stop.childSessionID) {
       props.onOpenChild?.(props.stop.childSessionID);
@@ -252,41 +282,51 @@ export function TurnPathChipStop(props: {
             {trigger()}
             {region()}
           </div>
+          <Show when={props.progress}>
+            <ResponseProgress />
+          </Show>
         </TurnPathRow>
       )}
     >
       {() => (
-        <div class="otk-turn-path-note">
-          <span class="otk-turn-path-note-text">{props.stop.detail}</span>
-          <Show when={props.stop.childSessionID && props.onOpenChild}>
-            <ActionButton
-              class="otk-turn-path-note-link"
-              tooltip="Open helper - view this helper session."
-              action={openChildAction}
-            >
-              <span class="otk-control-label">Open helper</span>
-            </ActionButton>
-          </Show>
-        </div>
+        <>
+          <div class="otk-turn-path-note">
+            <span class="otk-turn-path-note-text">{props.stop.detail}</span>
+            <Show when={props.stop.childSessionID && props.onOpenChild}>
+              <ActionButton
+                class="otk-turn-path-note-link"
+                label={helperOpenLabel()}
+                tooltip="Open helper - view this helper session."
+                action={openChildAction}
+              >
+                <span class="otk-control-label">Open helper</span>
+              </ActionButton>
+            </Show>
+          </div>
+          {props.renderRecords?.()}
+        </>
       )}
     </BoundDisclosure>
   );
 }
 
-/** Dedicated Variant C skill-loading stop: yellow hammer+wrench icon on the
- * spine with a quiet "Load skill" prefix and direct link button opening the
- * skill preview view (no pill box, chevron, or inline expander). */
+/** One skill spine bead and a direct preview button for each skill loaded. */
 export function TurnPathSkillStop(props: {
   stop: TurnPathStop;
   first?: boolean;
   last?: boolean;
   tailGap?: "message" | "milestone";
   onOpenSkill?(skill: TurnPathSkill): void;
+  control?(button: HTMLButtonElement): () => void;
 }): Element {
-  const open = () => {
-    if (props.stop.skill) props.onOpenSkill?.(props.stop.skill);
-  };
-  const openSkillAction = turnPathStopAction(open);
+  const skills = () =>
+    props.stop.skills ?? (props.stop.skill ? [props.stop.skill] : []);
+  function openFirstSkill() {
+    const first = skills()[0];
+    if (first) props.onOpenSkill?.(first);
+  }
+  let button: HTMLButtonElement | undefined;
+  onSettled(() => button && props.control?.(button));
   return (
     <TurnPathRow
       kind="skill"
@@ -294,33 +334,113 @@ export function TurnPathSkillStop(props: {
       first={props.first}
       last={props.last}
       tailGap={props.tailGap}
-      onBeadClick={open}
+      onBeadClick={openFirstSkill}
     >
       <div class="otk-turn-path-skill-row">
-        <span class="otk-turn-path-skill-prefix">Load skill</span>
-        <ActionButton
-          class="otk-turn-path-skill-link"
-          tooltip={`Load skill ${props.stop.label} - open skill view.`}
-          action={openSkillAction}
-        >
-          <span class="otk-control-label">{props.stop.label}</span>
-        </ActionButton>
+        <span class="otk-turn-path-skill-prefix">
+          {skills().length > 1 ? "Load skills " : "Load skill "}
+        </span>
+        <For each={skills()} keyed={false}>
+          {(skill, index) => (
+            <ActionButton
+              class="otk-turn-path-skill-link"
+              label={skill().name}
+              tooltip={`Load skill ${skill().name} - open skill view.`}
+              action={turnPathStopAction(() => props.onOpenSkill?.(skill()))}
+              ref={(element) => {
+                if (index === 0 && element instanceof HTMLButtonElement) {
+                  button = element;
+                }
+              }}
+            >
+              <span class="otk-control-label">
+                {skill().name}
+                <span aria-hidden="true">
+                  {index < skills().length - 1 ? ", " : ""}
+                </span>
+              </span>
+            </ActionButton>
+          )}
+        </For>
       </div>
     </TurnPathRow>
   );
 }
 
-/** Variant C interval stops (completion milestone or permission shields)
- * rendered inside the interval's stable ActivityGroup frame, aligned to the
- * exact same left spine column as assistant replies. */
+function TurnPathRecordDetails(props: {
+  record: TurnPathRecord;
+  identity: ContentIdentity;
+  prefs: Preferences;
+}): Element {
+  const session = useOptionalSessionPorts();
+  const part = () => props.record.part;
+  const activity = () => {
+    const value = part();
+    return value.kind === "external" ? value.activity : undefined;
+  };
+  const body = () => {
+    const value = part();
+    return value.kind === "text" ? value.blocks : activity()?.body;
+  };
+  const identity = () => ({
+    ...props.identity,
+    ownerID: props.record.messageID,
+    partID: part().id,
+  });
+  const failure = createMemo(() => recordFailure(part(), identity(), session));
+  const source = () => unknownPartSource(part());
+  const preview = createMemo(() => unknownPartPreview(part()));
+  return (
+    <ContentIdentityProvider value={identity()}>
+      <div class="otk-turn-path-record-details">
+        <Show when={activity()?.entity}>
+          {(entity) => (
+            <EntityPill
+              label={entity().label}
+              facts={scopedEntityFacts(session, entity())}
+            />
+          )}
+        </Show>
+        <Show when={failure()}>
+          {(value) => <FailureContent placement="record" failure={value()} />}
+        </Show>
+        <RecordDetails
+          time={props.record.time}
+          parameters={activity()?.parameters}
+        />
+        <Show when={body()?.length ? body() : undefined}>
+          {(blocks) => (
+            <Blocks blocks={blocks()} conceal={props.prefs.conceal} />
+          )}
+        </Show>
+        <Show when={source() || preview()}>
+          <NativeSource
+            reference={source()}
+            preview={preview()}
+            prefs={props.prefs}
+            presentation="flat"
+          />
+        </Show>
+      </div>
+    </ContentIdentityProvider>
+  );
+}
+
+/** Interval stops share the exact spine column and controls used by replies. */
 export function TurnPathInterval(props: {
   stops: readonly TurnPathStop[];
+  identity: ContentIdentity;
+  prefs: Preferences;
   connectAbove?: boolean;
   connectBelow?: boolean;
+  progressID?: string;
+  bookkeeping?(): Element;
   control?(focus: (stopID: string) => boolean): () => void;
   onOpenChild?(id: string): void;
+  onOpenSkill?(skill: TurnPathSkill): void;
 }): Element {
   const triggers = new Map<string, HTMLButtonElement>();
+  const region = useRecordKindsRegion();
   function focus(stopID: string) {
     const button = triggers.get(stopID);
     if (!button?.isConnected) return false;
@@ -334,27 +454,79 @@ export function TurnPathInterval(props: {
       class={["otk-turn-path otk-turn-path-milestone", {
         "has-turn-path-below": props.connectBelow,
       }]}
+      id={props.bookkeeping ? region?.id : undefined}
     >
+      <Show when={props.bookkeeping}>
+        <TurnPathRow
+          kind="event"
+          rail
+          first={!props.connectAbove}
+          last={!props.connectBelow && !props.stops.length}
+          tailGap={props.connectBelow && !props.stops.length
+            ? "milestone"
+            : undefined}
+        >
+          {props.bookkeeping?.()}
+        </TurnPathRow>
+      </Show>
       <For each={props.stops} keyed={(stop) => stop.id}>
-        {(stop, index) => (
-          <TurnPathChipStop
-            stop={stop()}
-            first={!props.connectAbove && index() === 0}
-            last={!props.connectBelow && index() === props.stops.length - 1}
-            tailGap={props.connectBelow && index() === props.stops.length - 1
-              ? "milestone"
-              : undefined}
-            toggleClass="otk-record-group-toggle"
-            control={(button) => {
-              const id = stop().id;
-              triggers.set(id, button);
-              return () => {
-                if (triggers.get(id) === button) triggers.delete(id);
-              };
-            }}
-            onOpenChild={props.onOpenChild}
-          />
-        )}
+        {(stop, index) => {
+          const first = () =>
+            !props.connectAbove && !props.bookkeeping && index() === 0;
+          const final = () => index() === props.stops.length - 1;
+          const last = () => !props.connectBelow && final();
+          const tailGap = () =>
+            props.connectBelow && final() ? "milestone" : undefined;
+          function control(button: HTMLButtonElement) {
+            const id = stop().id;
+            triggers.set(id, button);
+            return () => {
+              if (triggers.get(id) === button) triggers.delete(id);
+            };
+          }
+          return (
+            <Show
+              when={stop().kind === "skill"}
+              fallback={
+                <TurnPathChipStop
+                  stop={stop()}
+                  first={first()}
+                  last={last()}
+                  tailGap={tailGap()}
+                  toggleClass="otk-record-group-toggle"
+                  control={control}
+                  onOpenChild={props.onOpenChild}
+                  progress={props.progressID !== undefined &&
+                    stop().memberIDs?.includes(props.progressID)}
+                  renderRecords={() => (
+                    <ContentWindow
+                      items={stop().records ?? []}
+                      key={({ messageID, part }) => `${messageID}:${part.id}`}
+                      label="Record details"
+                      scope={stop().id}
+                      render={(record) => (
+                        <TurnPathRecordDetails
+                          record={record()}
+                          identity={props.identity}
+                          prefs={props.prefs}
+                        />
+                      )}
+                    />
+                  )}
+                />
+              }
+            >
+              <TurnPathSkillStop
+                stop={stop()}
+                first={first()}
+                last={last()}
+                tailGap={tailGap()}
+                control={control}
+                onOpenSkill={props.onOpenSkill}
+              />
+            </Show>
+          );
+        }}
       </For>
     </div>
   );

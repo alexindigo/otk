@@ -832,6 +832,7 @@ export function createSessionActions(o: {
           o.drafts?.consumeSentSelection(
             sessionKey(target.sidecarId, target.sessionID),
             sent,
+            capture?.draft ? capture.choices : undefined,
           );
         }
       });

@@ -171,6 +171,7 @@ export class RequestCoordinator {
   #queues = new Map<string, Promise<void>>();
   #parked = new Map<string, Set<Entry>>();
   #ready = new Map<string, { generation: string; edge: number }>();
+  #readable = new Map<string, { generation: string; edge: number }>();
   #edge = 0;
   // Non-body lanes retain sender FIFO. The exact-intent fence also lives here,
   // independently of the socket body queue and of execution.
@@ -309,12 +310,24 @@ export class RequestCoordinator {
   }
   /** Readiness is an edge from a particular harness, not a socket event. */
   wake(harnessID: string, generation: string): void {
+    this.wakeReadable(harnessID, generation);
+    this.#wake(this.#ready, harnessID, generation);
+  }
+  /** Reads can rejoin admission before effects are allowed to dispatch. */
+  wakeReadable(harnessID: string, generation: string): void {
+    this.#wake(this.#readable, harnessID, generation);
+  }
+  #wake(
+    edges: Map<string, { generation: string; edge: number }>,
+    harnessID: string,
+    generation: string,
+  ): void {
     if (
-      this.#stopped || this.#ready.get(harnessID)?.generation === generation
+      this.#stopped || edges.get(harnessID)?.generation === generation
     ) {
       return;
     }
-    this.#ready.set(harnessID, { generation, edge: ++this.#edge });
+    edges.set(harnessID, { generation, edge: ++this.#edge });
     for (const entry of this.#parked.get(harnessID) ?? []) {
       this.#resumeParked(entry);
     }
@@ -365,7 +378,8 @@ export class RequestCoordinator {
         return;
       }
     }
-    const ready = this.#ready.get(parked.harnessID);
+    const edges = entry.policy.kind === "read" ? this.#readable : this.#ready;
+    const ready = edges.get(parked.harnessID);
     if ((ready?.edge ?? 0) > parked.after) this.#resume(entry, true);
   }
   #settleParked(entry: Entry, failure: unknown): void {
@@ -2099,6 +2113,7 @@ export class RequestCoordinator {
     this.#targets.clear();
     this.#parked.clear();
     this.#ready.clear();
+    this.#readable.clear();
     this.#operations.clear();
     this.#storagePending.clear();
     this.#resultBytes = 0;

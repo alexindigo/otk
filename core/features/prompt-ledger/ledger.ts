@@ -9,6 +9,7 @@ import {
   ledgerInputParts,
   ledgerKind,
   ledgerLocal,
+  ledgerSelection,
   type LedgerState,
   ledgerTransition,
   localPromptDelivery,
@@ -622,11 +623,13 @@ export class PromptLedger implements FrameSource {
   }
 
   #item(row: Row, facts = this.#facts(row.sessionID)) {
+    const input = row.payloadRef ? this.#unpack(row) : undefined;
     return ledgerItem(
       row,
-      row.payloadRef ? ledgerInputParts(this.#unpack(row)) : [],
+      input ? ledgerInputParts(input) : [],
       facts,
       this.#store.successor(row.sessionID, row.messageID),
+      ledgerSelection(input),
     );
   }
 

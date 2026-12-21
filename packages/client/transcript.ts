@@ -141,6 +141,25 @@ export function olderJoinsNewestRead(input: {
     (input.fetching || input.syncState === "cached");
 }
 
+interface TranscriptEdge {
+  scrollTop: number;
+  viewportHeight: number;
+}
+
+export function shouldPrefetchOlderEdge(
+  input: TranscriptEdge & {
+    hasOlder: boolean;
+    exhausted: boolean;
+    loading: boolean;
+    paging: boolean;
+  },
+): boolean {
+  return input.hasOlder && !input.exhausted && !input.loading &&
+    !input.paging &&
+    input.viewportHeight > 0 &&
+    input.scrollTop <= Math.max(input.viewportHeight, 400);
+}
+
 /** Show visible paging status only for explicit user paging, explicit gap
  * bridges, or an empty view; automatic background reserve fills stay silent
  * when messages are already painted. */
@@ -328,6 +347,7 @@ export interface TranscriptOwner {
   clearCachedPreview?(): void;
   selected(value: boolean): void;
   viewport(value: TranscriptRange | undefined): void;
+  prefetchOlder?(edge: TranscriptEdge | undefined): void;
   ensure(messageID: string, signal?: AbortSignal): Promise<void>;
   /** Join current newest-page/live-tail authority, never walk older cursors. */
   latest(signal?: AbortSignal): Promise<void>;
@@ -396,6 +416,43 @@ export function readFailureNotice(
     reason: sessionMissingReason,
   };
 }
+
+export function isTransientTranscriptReadFailure(
+  cause: unknown,
+  deadlineAborted = false,
+): boolean {
+  if (isSessionMissing(cause)) return false;
+  if (deadlineAborted) return true;
+  if (cause instanceof RequestFailure) {
+    return cause.failure.code === "native.unavailable" ||
+      cause.failure.retry === "same-intent";
+  }
+  return cause instanceof Error &&
+    (cause.name === "TimeoutError" || cause.name === "NetworkError" ||
+      /\b(?:timed? ?out|network(?:error| (?:connection|request|error))|failed to fetch|fetch failed|connection (?:closed|lost|reset|refused|dropped)|socket hang up)\b/i
+        .test(cause.message));
+}
+
+export function transcriptReadFailureDisposition(input: {
+  cause: unknown;
+  temperature: Temperature;
+  deadlineAborted?: boolean;
+}): "terminal-missing" | "transient-silent" | "surface" {
+  if (isSessionMissing(input.cause)) return "terminal-missing";
+  if (
+    input.temperature !== "screen" ||
+    isTransientTranscriptReadFailure(input.cause, input.deadlineAborted)
+  ) return "transient-silent";
+  return "surface";
+}
+
+export function transcriptRetryDelayMs(
+  attempt: number,
+  baseMs: number,
+): number {
+  return Math.min(baseMs * 2 ** Math.min(attempt, 4), 15_000);
+}
+
 export function createTranscript(
   target: BodyTarget,
   connection: (id: string) => SidecarConnection,
@@ -414,17 +471,31 @@ export function createTranscript(
   // This transcript owns its read failures (plan decision 3): one notice
   // cause per failure kind, retired when a read of this session succeeds.
   let readNotice: (() => void) | undefined;
+  let directoryNotice: (() => void) | undefined;
   const retireReadNotice = () => {
     readNotice?.();
     readNotice = undefined;
   };
+  function retireDirectoryNotice(): void {
+    directoryNotice?.();
+    directoryNotice = undefined;
+  }
   type FailedRead = Extract<TranscriptReadOutcome<never>, { kind: "failed" }>;
-  const reportReadFailure = (
-    { reason: cause }: FailedRead,
+  function handleReadFailure(
+    cause: unknown,
     actionLabel: string,
-  ) => {
-    readNotice?.();
-    readNotice = reportOperation?.(
+    automatic = false,
+  ): ReturnType<typeof transcriptReadFailureDisposition> {
+    const disposition = transcriptReadFailureDisposition({
+      cause,
+      temperature: automatic ? "warm" : state.temperature,
+    });
+    if (disposition === "transient-silent") return disposition;
+    if (disposition === "terminal-missing") {
+      verdicts?.refuse(target, cause);
+      stopReading();
+    } else retireReadNotice();
+    const retire = reportOperation?.(
       operationFailure(cause, {
         facts: {
           actionLabel,
@@ -443,18 +514,22 @@ export function createTranscript(
             ).catch(() => {}),
         ),
       }),
-    ) || undefined;
-    // The Session Directory closed this session: stop every read of it.
-    if (isSessionMissing(cause)) {
-      verdicts?.refuse(target, cause);
-      stopReading();
+    );
+    // A warm Directory refusal itself ends read demand. Its revision remains
+    // dismissible on the Directory even after the refused warm reader leaves.
+    if (disposition === "terminal-missing" && state.temperature !== "screen") {
+      retireDirectoryNotice();
+      directoryNotice = retire || undefined;
+    } else {
+      readNotice = retire || undefined;
     }
-  };
+    return disposition;
+  }
   /** No recovery, resubscription or reacquisition after a refusal. */
   function stopReading(): void {
-    clearTimeout(retry);
-    retry = undefined;
-    recoveryAttempted = true;
+    resetReadRetry();
+    retireReadNotice();
+    controller?.abort();
     if (selected && subscribed) {
       connection(selected.sidecarId).subscribe(selected.sessionID, false);
     }
@@ -580,6 +655,7 @@ export function createTranscript(
       draft.info = page.session;
     });
     reportNotices(page.session);
+    readRecovered();
     if (readFacts) readStage("ready", readFacts.generation, page.items.length);
     queueMicrotask(reserve);
   };
@@ -589,6 +665,7 @@ export function createTranscript(
     retryRecovery = false,
     reading: () => void = () => {},
     streamedSuperseded?: (value: TranscriptSuperseded) => void,
+    streamedFailure?: (cause: unknown) => void,
   ) => {
     const deadline = AbortSignal.timeout(75_000);
     const requestSignal = AbortSignal.any([signal, deadline]);
@@ -658,19 +735,16 @@ export function createTranscript(
         })
         .catch((error) => {
           const cause = deadline.aborted && !signal.aborted
-            ? new Error(
+            ? new DOMException(
               "History is taking longer than expected. Retry messages.",
+              "TimeoutError",
             )
             : error;
           const failed: FailedRead = { kind: "failed", reason: cause };
           if (!pending?.streamed) early.resolve(failed);
           else if (!signal.aborted && boundaryRead === pending) {
-            reportReadFailure(failed, "Loading messages");
             if (readFacts) readStage("ready", readFacts.generation);
-            setState((draft) => {
-              draft.load = undefined;
-              draft.pageError = draft.error = failureValue(cause);
-            });
+            streamedFailure?.(cause);
           }
         }).finally(() => {
           if (boundarySettlement?.done === done) boundarySettlement = undefined;
@@ -1020,7 +1094,8 @@ export function createTranscript(
   };
   let resuming = false;
   let missing = false, retry: ReturnType<typeof setTimeout> | undefined;
-  let recoveryAttempted = false;
+  let retryAttempt = 0;
+  let pendingRecovery: (() => void) | undefined;
   let hasBaseline = false;
   // A raw head restores the boundary; replay can restore content, not proof.
   let uninterruptedLive = false;
@@ -1185,6 +1260,7 @@ export function createTranscript(
   };
   let range: TranscriptRange | undefined;
   let readingRange: TranscriptRange | undefined;
+  let readingEdge: TranscriptEdge | undefined;
   const visited = new Set<string>(), pins = new Map<string, number>();
   const pinMessages = (keys: readonly string[]) => {
     for (const key of keys) pins.set(key, (pins.get(key) ?? 0) + 1);
@@ -1268,19 +1344,72 @@ export function createTranscript(
   };
   const current = (id: number, request: number) =>
     id === generation && request === load;
-  const schedule = () => {
-    if (retry !== undefined || recoveryAttempted || !selected) return;
+  function cancelReadRetry(): void {
+    clearTimeout(retry);
+    retry = undefined;
+    pendingRecovery = undefined;
+  }
+  function resetReadRetry(): void {
+    cancelReadRetry();
+    retryAttempt = 0;
+  }
+  function readRecovered(): void {
+    resetReadRetry();
+    retireReadNotice();
+    retireDirectoryNotice();
+  }
+  function recoverNewest(): void {
+    void reacquireNewest("recovery");
+  }
+  function schedule(
+    recover = recoverNewest,
+    immediate = false,
+  ): void {
+    if (
+      !selected || state.temperature === "cold" ||
+      verdicts?.refused(selected) !== undefined
+    ) return;
+    if (retry !== undefined && !immediate) return;
     const settings = policy();
     if (!settings) return;
+    cancelReadRetry();
+    if (immediate) {
+      recover();
+      return;
+    }
+    pendingRecovery = recover;
     const id = generation;
-    retry = setTimeout(() => {
-      retry = undefined;
-      if (selected && id === generation) {
-        void reacquireNewest("recovery");
-      }
-    }, settings.retryms);
-  };
+    retry = setTimeout(
+      () => {
+        cancelReadRetry();
+        if (selected && id === generation) recover();
+      },
+      transcriptRetryDelayMs(retryAttempt++, settings.retryms),
+    );
+  }
+  function failNewest(error: unknown, label: string, automatic = false): void {
+    const disposition = handleReadFailure(error, label, automatic);
+    const transient = disposition === "transient-silent" &&
+      isTransientTranscriptReadFailure(error);
+    buffer = [];
+    bufferBytes = 0;
+    fetching = false;
+    missing = true;
+    controller?.abort();
+    if (transient) schedule();
+    setState((draft) => {
+      draft.loading = transient && !hasBaseline && !draft.messageIDs.length;
+      draft.paging = false;
+      draft.continuity = "missing";
+      draft.load = undefined;
+      draft.pageError = draft.error = transient
+        ? undefined
+        : failureValue(error);
+    });
+  }
   const invalidate = () => {
+    // A new stream boundary replaces the previous recovery, including its delay.
+    resetReadRetry();
     uninterruptedLive = false;
     sources.invalidate();
     creation = false;
@@ -1553,8 +1682,7 @@ export function createTranscript(
   ) => {
     if (!selected) return;
     if (!policy()) return;
-    clearTimeout(retry);
-    retry = undefined;
+    cancelReadRetry();
     if (entry(selected.sidecarId, selected.sessionID)?.deleted) {
       return;
     }
@@ -1615,6 +1743,7 @@ export function createTranscript(
           readStage("reading", progressGeneration);
         },
         replaced,
+        (error) => failNewest(error, "Loading messages"),
       );
       if (!current(id, request)) return;
       if (outcome.kind === "superseded") {
@@ -1697,7 +1826,6 @@ export function createTranscript(
       // the body that actually painted, not the earlier admission baseline.
       painted = { ...witness, clock: nextClock };
       reconcileNewest(page, replay, cause, clearLoad);
-      recoveryAttempted = false;
       queueMicrotask(reserve);
       deliveryDiagnostics.record({
         ...target,
@@ -1711,25 +1839,13 @@ export function createTranscript(
       }
       if (boundaryRead) boundaryRead.painted = true;
       finishCoverage();
-      retireReadNotice();
+      if (!boundaryRead?.streamed || page.load?.state === "complete") {
+        readRecovered();
+      }
     } catch (error) {
       if (!current(id, request)) return;
-      reportReadFailure({ kind: "failed", reason: error }, "Loading messages");
       // A replaced read never reaches this lifetime's failure path.
-      if (cause === "recovery") recoveryAttempted = true;
-      buffer = [];
-      bufferBytes = 0;
-      fetching = false;
-      missing = true;
-      setState((draft) => {
-        draft.loading = false;
-        draft.continuity = "missing";
-        draft.load = undefined;
-        draft.error = failureValue(error);
-        draft.pageError = draft.error;
-      });
-      if (isSessionMissing(error)) return;
-      schedule();
+      failNewest(error, "Loading messages");
     }
   };
   const resumePosition = (): TranscriptPosition | undefined =>
@@ -1827,17 +1943,10 @@ export function createTranscript(
       selection?.sessionID === selected?.sessionID
     ) { if (!force) return; }
     generation++;
-    recoveryAttempted = false;
-    clearTimeout(retry);
-    retry = undefined;
+    stopReading();
     load++;
     boundaryRead = undefined;
-    controller?.abort();
     retireAttention();
-    if (selected && subscribed) {
-      connection(selected.sidecarId).subscribe(selected.sessionID, false);
-    }
-    subscribed = false;
     selected = selection;
     const deleted = selection &&
       entry(selection.sidecarId, selection.sessionID);
@@ -2029,15 +2138,25 @@ export function createTranscript(
     if (
       !selected || repairingHead || state.loading || state.paging || inFlight ||
       state.exhausted ||
-      state.pageError || state.gaps.length || state.continuity !== "ready" ||
+      state.pageError || pendingRecovery || state.gaps.length ||
+      state.continuity !== "ready" ||
       state.load?.state === "loading"
     ) return;
     const ids = state.messageIDs;
     const first = range ? ids.indexOf(range.first) : -1;
+    const nearTop = state.temperature === "screen" && readingEdge &&
+      shouldPrefetchOlderEdge({
+        ...readingEdge,
+        hasOlder: state.olderCursor !== null,
+        exhausted: state.exhausted,
+        loading: state.loading,
+        paging: state.paging,
+      });
     const normal = ids.length < MESSAGE_ADMISSION_WATERMARK ||
       (acquired.next === undefined && state.temperature === "screen") ||
       (state.temperature === "screen" && first >= 0 &&
-        first <= MESSAGE_ADMISSION_WATERMARK);
+        first <= MESSAGE_ADMISSION_WATERMARK) ||
+      nearTop;
     // Selected newest-page admission has its own path. Do not grow the
     // resident tail on the first layout before source has intersected it.
     const fill = retainedWindow && ids.length < MESSAGE_WINDOW_SIZE &&
@@ -2265,13 +2384,17 @@ export function createTranscript(
         });
         range = undefined;
         readingRange = undefined;
+        readingEdge = undefined;
         visited.clear();
         pins.clear();
         toolListeners.clear();
       } else if (previous === "cold") open(target);
       else {
         if (value === "screen") refreshAttention();
-        else retireAttention();
+        else {
+          retireReadNotice();
+          retireAttention();
+        }
         trim();
         reserve();
       }
@@ -2298,6 +2421,10 @@ export function createTranscript(
         }
       }
       reserve();
+    },
+    prefetchOlder(edge) {
+      readingEdge = edge;
+      if (edge) reserve();
     },
     async ensure(messageID, signal) {
       const lifetime = generation;
@@ -2384,7 +2511,8 @@ export function createTranscript(
         // Missing authority uses the same generation-fenced recovery owner as
         // initial selection and reconnect. Cancelling a waiter never cancels it.
         if (
-          selected && (missing || (!hasBaseline && !resuming)) && !fetching
+          selected && (missing || (!hasBaseline && !resuming)) && !fetching &&
+          !pendingRecovery
         ) void reacquireNewest("latest");
         inspect();
       });
@@ -2426,8 +2554,17 @@ export function createTranscript(
     receive(sidecarId: string, frame: ServerFrame): void {
       if (sidecarId !== target.sidecarId) return;
       if (frame.t === "harness") {
-        const linked = frame.state === "connected";
-        const owner = requestEntry(target.sessionID)?.owner;
+        const owner = requestEntry(target.sessionID)?.owner ??
+          state.info?.owner;
+        const status = frame.roster?.instances.find(({ id }) => id === owner)
+          ?.status ??
+          (frame.target && owner === frame.target.id
+            ? frame.target.status
+            : frame.target && owner
+            ? undefined
+            : frame.state);
+        if (status === undefined) return;
+        const linked = status === "connected";
         if (
           (frame.target?.status ?? frame.state) !== "connected" &&
           (!frame.target || !owner || frame.target.id === owner)
@@ -2435,6 +2572,12 @@ export function createTranscript(
         if (!linked) uninterruptedLive = false;
         if (nativeConnected !== linked) {
           nativeConnected = linked;
+          if (linked) {
+            retryAttempt = 0;
+            if (pendingRecovery || missing && !fetching && !state.pageError) {
+              schedule(pendingRecovery, true);
+            }
+          }
           // Readiness changes even when last-good bodies and their clocks stay.
           setState(() => {});
         }
@@ -2444,7 +2587,7 @@ export function createTranscript(
       ) {
         readFacts = {
           ...readFacts,
-          wait: frame.state === "connected"
+          wait: nativeConnected
             ? "waiting for the newest page"
             : "native unavailable",
         };
@@ -2775,6 +2918,7 @@ export function createTranscript(
         // owns the window (and reports its own failure); join, don't repeat.
         return owner.latest().catch(function newestReadOwnsFailure() {});
       }
+      if (state.retryOlderPage) return state.retryOlderPage();
       if (state.gaps.length && !missing && acquired.frontier != null) {
         return owner.bridge();
       }
@@ -2803,6 +2947,7 @@ export function createTranscript(
       readProgress.stop();
       interaction.clear();
       retireScope?.(scope);
+      retireDirectoryNotice();
       sources.stop();
       owner.temperature("cold");
     },
@@ -2835,6 +2980,7 @@ export function createTranscript(
       gapKey,
       messageCount: state.messageIDs.length,
     });
+    const label = "Loading earlier messages";
     if (retain) {
       for (const message of state.content.messages) visited.add(message.id);
     }
@@ -2862,7 +3008,7 @@ export function createTranscript(
             before ?? "tail"
           }`;
           if (showStatus) {
-            readLabel = "Loading earlier messages";
+            readLabel = label;
             readStage("queued", progressGeneration);
           }
           let consumed: TranscriptReadWitness | undefined;
@@ -2894,6 +3040,7 @@ export function createTranscript(
               // Its bodies already painted, so only repair the head.
               if (current(id, request)) reconcileSuperseded(result, consumed);
             },
+            (error) => failNewest(error, label, isAutomatic),
           );
           if (!current(id, request)) return;
           if (!boundary.current()) {
@@ -3030,33 +3177,45 @@ export function createTranscript(
           }
           if (boundaryRead) boundaryRead.painted = true;
           finishCoverage();
-          if (showStatus) retireReadNotice();
+          if (!boundaryRead?.streamed || page.load?.state === "complete") {
+            readRecovered();
+          }
           if (!again || next == null) return;
           lease = acquired.leasePage();
           boundary.release();
         }
       } catch (error) {
-        if (current(id, request) && lease?.current()) {
+        if (
+          current(id, request) && lease?.current() && !isCancellation(error)
+        ) {
           const cursor = lease.before;
           const failedGap = bridging?.key;
           const retry = () =>
             current(id, request) && state.retryOlderPage === retry
               ? paginate(failedGap, requested, undefined, 1, cursor)
               : Promise.resolve();
-          reportReadFailure(
-            { kind: "failed", reason: error },
-            "Loading earlier messages",
-          );
+          const disposition = handleReadFailure(error, label, isAutomatic);
+          const recover = disposition === "transient-silent" &&
+            isTransientTranscriptReadFailure(error);
+          const retryPage = disposition === "terminal-missing"
+            ? undefined
+            : retry;
           setState((draft) => {
             draft.paging = false;
-            draft.error = failureValue(error);
+            draft.load = undefined;
+            draft.error = recover ? undefined : failureValue(error);
             draft.pageError = draft.error;
-            draft.retryOlderPage = retry;
+            draft.retryOlderPage = retryPage;
             if (failedGap) {
-              bridging = { key: failedGap, failure: draft.error, retry };
+              bridging = {
+                key: failedGap,
+                failure: draft.error,
+                retry: retryPage,
+              };
             }
             publishGaps(draft);
           });
+          if (recover) schedule(() => void retry());
         }
       }
     };

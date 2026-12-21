@@ -17,6 +17,7 @@ import {
   type ServerFrame,
 } from "@otk/protocol";
 import { SidecarConnection } from "../connection.ts";
+import type { OperationReport } from "../failure-features.ts";
 import { createTranscripts } from "../transcripts.ts";
 import {
   connectRequests,
@@ -41,12 +42,14 @@ const messages = (count: number): Message[] =>
 const flush = async () => {
   for (let i = 0; i < 20; i++) await Promise.resolve();
 };
-function fixture() {
+function fixture(settings = policy) {
   const requests: Extract<ClientFrame, { t: "request" }>[] = [];
+  const notices: OperationReport[] = [];
+  const retired: OperationReport[] = [];
   const connection = new SidecarConnection("http://example.test", {
     status() {},
     frame() {},
-  }, { messages: policy });
+  }, { messages: settings });
   Object.defineProperty(connection, "connected", { get: () => true });
   connection.send = (frame) => {
     if (frame.t === "request" && frame.method === "session.messages") {
@@ -58,6 +61,10 @@ function fixture() {
   const owner = createTranscripts({
     connection: () => connection,
     entry: () => undefined,
+    reportOperation(report) {
+      notices.push(report);
+      return () => retired.push(report);
+    },
   });
   owner.setDemand({
     scope: { sidecarId: "server", directory: "/a" },
@@ -87,6 +94,8 @@ function fixture() {
     owner,
     transcript,
     requests,
+    notices,
+    retired,
     next,
     reply,
     connection,
@@ -105,6 +114,175 @@ function fixture() {
     },
   };
 }
+
+Deno.test("newest transcript recovery survives repeat outages and a harness reconnect", async () => {
+  const retryms = 10;
+  const f = fixture({ ...policy, retryms });
+  function fail() {
+    replyRequest(
+      f.connection.rpc,
+      f.next(),
+      undefined,
+      fixtureFailure("native.unavailable"),
+    );
+  }
+  function harness(state: "connected" | "reconnecting") {
+    f.owner.receive("server", { t: "harness", state }, true);
+  }
+  function tick(ms: number) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+  try {
+    await f.reply(1);
+    const a = f.transcript;
+    const painted = a.state.messagesByID["0"];
+    const refetch = a.refetch();
+    await flush();
+    fail();
+    await refetch;
+    assertEquals(f.notices, []);
+    assertEquals(a.state.continuity, "missing");
+    assertStrictEquals(a.state.messagesByID["0"], painted);
+    await tick(retryms);
+    fail();
+    await flush();
+    assertEquals(f.notices, []);
+    await tick(retryms * 2);
+    harness("reconnecting");
+    fail();
+    await flush();
+    harness("connected");
+    await tick(0);
+    assertEquals(f.requests.length, 1, "the reconnect rearms the waiting read");
+    await f.reply(2);
+    assertEquals(a.state.continuity, "ready");
+    assertEquals(a.state.messageIDs, ["0", "1"]);
+    assertEquals(f.notices, []);
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("warm newest and automatic earlier failures stay quiet", async () => {
+  const f = fixture();
+  try {
+    f.transcript.temperature("warm");
+    const unavailable = fixtureFailure("native.unavailable");
+    await flush();
+    replyRequest(f.connection.rpc, f.next(), undefined, unavailable);
+    await flush();
+    assertEquals(f.notices, []);
+    assertEquals(f.transcript.state.loading, true);
+    const retry = f.transcript.refetch();
+    await f.reply(20);
+    await retry;
+    assertEquals(
+      (f.requests[0]?.params as { before?: string }).before,
+      "fixture:10",
+    );
+    replyRequest(f.connection.rpc, f.next(), undefined, unavailable);
+    await flush();
+    assertEquals(f.notices, []);
+    assertEquals(f.transcript.state.messageIDs.length, 10);
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("a screen read notice retires on recovery, cooling and stop", async () => {
+  const f = fixture();
+  async function refuse() {
+    await flush();
+    replyRequest(f.connection.rpc, f.next(), undefined, fixtureFailure());
+    await flush();
+  }
+  try {
+    await refuse();
+    const a = f.transcript;
+    assertEquals(f.notices.length, 1);
+    const recover = a.refetch();
+    await f.reply(1);
+    await recover;
+    assertEquals(f.retired, f.notices);
+    const failed = a.refetch();
+    await refuse();
+    await failed;
+    a.temperature("warm");
+    assertEquals(f.retired, f.notices);
+    a.temperature("screen");
+    const failedAgain = a.refetch();
+    await refuse();
+    await failedAgain;
+    a.stop();
+    assertEquals(f.retired.length, 3);
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("a true missing screen session leaves a refusal and never retries", async () => {
+  const f = fixture({ ...policy, retryms: 5 });
+  try {
+    await flush();
+    replyRequest(
+      f.connection.rpc,
+      f.next(),
+      undefined,
+      fixtureFailure("session.missing"),
+    );
+    await flush();
+    assert(f.transcript.state.pageError);
+    assertEquals(f.notices.length, 1);
+    await f.transcript.refetch();
+    f.owner.receive("server", { t: "harness", state: "reconnecting" }, true);
+    f.owner.receive("server", { t: "harness", state: "connected" }, true);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assertEquals(f.requests, []);
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("a streamed body stays painted until its silent coverage retry settles", async () => {
+  const f = fixture({ ...policy, retryms: 10 });
+  try {
+    await flush();
+    const request = f.next();
+    const page = fixturePage("a", messages(1));
+    f.owner.receive("server", {
+      t: "load.chunk",
+      request: request.ref,
+      epoch: f.connection.viewEpoch,
+      load: {
+        id: request.ref.key,
+        scope: { kind: "session-messages", sessionID: "a" },
+        boundary: { kind: "page", limit: MESSAGE_PAGE_SIZE },
+        generation: "fixture",
+        revision: 1,
+        state: "loading",
+      },
+      data: { kind: "message-page", page },
+    }, true);
+    await flush();
+    assertEquals(f.transcript.state.messageIDs, ["0"]);
+    replyRequest(
+      f.connection.rpc,
+      request,
+      undefined,
+      fixtureFailure("native.unavailable"),
+    );
+    await flush();
+    assertEquals(f.notices, []);
+    assertEquals(f.transcript.state.messageIDs, ["0"]);
+    assertEquals(f.transcript.state.continuity, "missing");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    await f.reply(2);
+    assertEquals(f.transcript.state.continuity, "ready");
+    assertEquals(f.transcript.state.messageIDs, ["0", "1"]);
+  } finally {
+    f.stop();
+  }
+});
 
 Deno.test("a failed bounded bridge keeps both ranges and retries the same frontier", async () => {
   const f = fixture();

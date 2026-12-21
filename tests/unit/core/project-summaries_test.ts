@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertThrows } from "@std/assert";
+import { type ProjectSeed, runServingTurn } from "@otk/harness";
 import { ProjectSummaries } from "../../../core/index/project-summaries.ts";
 import { ProjectIdentity } from "../../../core/index/project-identity.ts";
 import type { IndexMetadata, ProjectSummary } from "@otk/protocol";
@@ -161,6 +162,115 @@ const entry = (id = "tstv1-a"): IndexMetadata => ({
     childQuestions: 0,
   },
 });
+
+Deno.test("native topology staging preserves interleaved entry, metadata, and retention changes", async function restageNativeTopology() {
+  const obsolete = "/retain-old";
+  const required = "/retain-new";
+  const activity = { work: { keys: ["work"], fresh: true } };
+  const live = {
+    ...entry(),
+    directory: "/tree/src",
+    timeUpdated: 42,
+    activity,
+  };
+  const events: string[] = [];
+  const retired: string[] = [];
+  const known = Array.from({ length: 512 }, (_, i) => `/keep/${i}`);
+  let mutate: (() => void) | undefined;
+  let concurrent: Promise<void> | undefined;
+  class ObservedSummaries extends ProjectSummaries {
+    override leaf(directory: string, repoID?: string, instance?: string) {
+      if (directory === obsolete && mutate) {
+        concurrent = runServingTurn(mutate);
+        mutate = undefined;
+      }
+      return super.leaf(directory, repoID, instance);
+    }
+  }
+  const summaries = new ObservedSummaries(
+    () => ({ seen: 0, finish: 0 }),
+    () => {},
+    (directory) => retired.push(directory),
+  );
+  const oldSeed: ProjectSeed = {
+    directory: live.directory,
+    hasSessions: true,
+    sessionCount: 1,
+    lastActivity: 10,
+    authority: "current",
+    presentation: { id: "p", name: "Before" },
+    nativeProject: { updated: 1, topology: "p" },
+    identities: [{
+      source: "native",
+      repoID: "p",
+      canonicalRoot: "/repo",
+      recordedRoot: "/tree",
+      inventory: [{ directory: "/tree", kind: "worktree" }],
+    }],
+  };
+  const empty: ProjectSeed = {
+    directory: required,
+    hasSessions: false,
+    sessionCount: 0,
+    lastActivity: null,
+    authority: "current",
+  };
+  const population: ProjectSeed = {
+    ...empty,
+    directory: "/concurrent-population",
+    hasSessions: true,
+    sessionCount: 1,
+  };
+  summaries.seed([oldSeed, empty, population]);
+  summaries.retain([obsolete, ...known]);
+  summaries.entry({ ...live, timeUpdated: 2, activity: undefined });
+
+  mutate = () => {
+    events.push("mutation");
+    summaries.seed([{ ...population, sessionCount: 7 }]);
+    summaries.entry(live);
+    assertEquals(
+      summaries.metadata({
+        presentation: { id: "p", name: "Renamed" },
+        updated: 3,
+        topology: "p",
+      }, "event"),
+      true,
+    );
+    summaries.retain([required, ...known]);
+  };
+  let hierarchy: readonly IndexMetadata[] | undefined;
+  await summaries.seedNative(
+    [
+      {
+        ...oldSeed,
+        identities: [{
+          ...oldSeed.identities![0],
+          canonicalRoot: "/moved",
+        }],
+      },
+      { ...population, sessionCount: 2 },
+    ],
+    summaries.identity.legacyInstance,
+    () => true,
+    (affected) => {
+      events.push("hierarchy");
+      hierarchy = affected;
+    },
+  );
+  await concurrent;
+  assertEquals(events, ["mutation", "hierarchy"]);
+  assertEquals(hierarchy, [live]);
+  assertEquals(summaries.values.get("/tree")?.presentation?.name, "Renamed");
+  assertEquals(summaries.values.get("/moved")?.status, "working");
+  assertEquals(summaries.values.get("/tree")?.lastActivity, 42);
+  assertEquals(summaries.values.has(obsolete), false);
+  assertEquals(summaries.values.get(required)?.sessionCount, 0);
+  assertEquals(retired.includes(required), false);
+  summaries.touch(population.directory);
+  assertEquals(summaries.values.get(population.directory)?.sessionCount, 7);
+});
+
 Deno.test("location forms retain empty worktree attention and roll it into the repository", () => {
   const owner = new ProjectSummaries(() => ({ seen: 0, finish: 0 }), () => {});
   owner.seed(["/repo", "/leaf"].map((directory) => ({

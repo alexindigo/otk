@@ -246,6 +246,64 @@ Deno.test("fold projection preserves chronology, singleton rows and the unseen t
   );
 });
 
+Deno.test("settled mixed intervals with an event and a skill join silent folds", async () => {
+  const { isFoldableIntervalRow, projectSilentTurnFolds } = await import(
+    "../components/turn-path-collapse.ts"
+  );
+  const group = { ...interval, members: ["system", "skill"] };
+  const replies = {
+    system: contextRecord("system"),
+    skill: contextRecord("skill"),
+    a: reply("a"),
+    b: reply("b"),
+  };
+  assertEquals(isFoldableIntervalRow(group, replies), true);
+  const projection = projectSilentTurnFolds({
+    keys: ["interval", "a", "b"],
+    groups: { interval: group },
+    replies,
+    work: () => work,
+  });
+  assertEquals(projection.folds.get("silent-turns:a")?.badges, [
+    { kind: "skill", count: 1, label: "1 skill load" },
+    { kind: "tool", count: 2, label: "2 tool stops" },
+    { kind: "event", count: 1, label: "1 event" },
+  ]);
+  assertEquals(
+    isFoldableIntervalRow(group, {
+      ...replies,
+      system: { ...replies.system, pending: true },
+    }),
+    false,
+  );
+});
+
+function contextRecord(kind: string): TranscriptReply {
+  const part: Part = {
+    kind: "external",
+    id: `${kind}:record`,
+    name: `fixture/${kind}`,
+    activity: {
+      kindLabel: kind,
+      summary: { kind, noun: kind, plural: kind },
+      title: kind,
+      category: "record",
+      layout: "row",
+      tone: "normal",
+    },
+  };
+  return {
+    ...reply(kind, [part]),
+    message: {
+      id: kind,
+      sessionID: "s",
+      role: "context",
+      time: { created: 0 },
+      parts: [part],
+    },
+  };
+}
+
 Deno.test("five split replies sharing a turn contribute their own fold usage", async () => {
   const { projectSilentTurnFolds, silentTurnOwnUsage } = await import(
     "../components/turn-path-collapse.ts"
@@ -408,4 +466,49 @@ Deno.test("prose step summary counts projected stops, totals their own duration 
       { kind: "tool", count: 4, label: "4 tool stops" },
     ],
   });
+});
+
+Deno.test("coalesced skill rows count each skill toward the fold threshold and badges", async () => {
+  const {
+    shouldCompactTurnSteps,
+    summarizeTurnStepStops,
+    turnPathStopCount,
+  } = await import("../components/turn-path-collapse.ts");
+  const skill = { name: "d", text: "", status: "completed" as const };
+  const coalesced = {
+    kind: "skill" as const,
+    skills: ["a", "b", "c"].map((name) => ({ ...skill, name })),
+    durationMs: 900,
+  };
+  const tool = { kind: "tool" as const, durationMs: 200 };
+  assertEquals(
+    summarizeTurnStepStops([
+      coalesced,
+      tool,
+      tool,
+      tool,
+      { kind: "event", durationMs: 1000, completion: true },
+      { kind: "skill", durationMs: 500 },
+    ]),
+    {
+      count: 7,
+      durationMs: 2000,
+      badges: [
+        { kind: "skill", count: 4, label: "4 skill loads" },
+        { kind: "tool", count: 3, label: "3 tool stops" },
+      ],
+    },
+  );
+  assertEquals(
+    shouldCompactTurnSteps({
+      stops: [coalesced],
+      terminal: true,
+      pending: false,
+      live: false,
+      seen: true,
+    }),
+    true,
+  );
+  assertEquals(turnPathStopCount(coalesced), 3);
+  assertEquals(turnPathStopCount(tool), 1);
 });

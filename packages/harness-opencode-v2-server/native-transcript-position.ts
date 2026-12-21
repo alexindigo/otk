@@ -22,10 +22,13 @@ export interface NativeHead {
   updated?: number;
 }
 
-export interface NativeHeadInput {
+export interface NativePositionInput {
   sessionID: string;
-  cutoff?: string;
   messageID?: string;
+}
+
+export interface NativeHeadInput extends NativePositionInput {
+  cutoff?: string;
 }
 
 export async function withNativeFile<T>(
@@ -92,63 +95,79 @@ export function withNativeTranscriptDb<T>(
 /** One scalar probe of the host-mapped native DB, never a body or inventory read. */
 export async function readNativeTranscriptPosition(
   source: NativeTranscriptSource,
-  input: { sessionID: string; messageID?: string },
+  input: NativePositionInput,
   signal: AbortSignal,
 ): Promise<number | undefined> {
   signal.throwIfAborted();
-  const sid = ids.decode(input.sessionID);
+  const sessionID = ids.decode(input.sessionID);
   return await withNativeTranscriptDb(source, signal, function position(sql) {
-    const row = input.messageID === undefined
-      ? sql.prepare(
-        "SELECT seq FROM session_message WHERE session_id=? ORDER BY seq DESC LIMIT 1",
-      ).get(sid)
-      : sql.prepare(
-        "SELECT seq FROM session_message WHERE session_id=? AND id=?",
-      ).get(sid, input.messageID);
-    return row ? Number(row.seq) : undefined;
+    return queryNativeTranscriptPosition(sql, { ...input, sessionID });
   });
+}
+
+/** Query with the decoded native session ID. */
+export function queryNativeTranscriptPosition(
+  sql: Pick<DatabaseSync, "prepare">,
+  { sessionID, messageID }: NativePositionInput,
+): number | undefined {
+  const row = messageID === undefined
+    ? sql.prepare(
+      "SELECT seq FROM session_message WHERE session_id=? ORDER BY seq DESC LIMIT 1",
+    ).get(sessionID)
+    : sql.prepare(
+      "SELECT seq FROM session_message WHERE session_id=? AND id=?",
+    ).get(sessionID, messageID);
+  return row ? Number(row.seq) : undefined;
 }
 
 export async function readNativeTranscriptHead(
   source: NativeTranscriptSource,
-  { sessionID, cutoff, messageID }: NativeHeadInput,
+  input: NativeHeadInput,
   signal: AbortSignal,
   diagnostic?: (error: unknown) => void,
 ): Promise<NativeHead | null> {
   signal.throwIfAborted();
-  const sid = ids.decode(sessionID);
+  const sessionID = ids.decode(input.sessionID);
   return await withNativeTranscriptDb(source, signal, function head(sql) {
-    const hasUpdated = sql.prepare("PRAGMA table_info(session_message)").all()
-      .some((column) => column.name === "time_updated");
-    const columns = hasUpdated ? "id,seq,time_updated" : "id,seq";
-    // The cutoff must exist in this session; NULL from the subquery matches no rows.
-    const row = messageID !== undefined
-      ? cutoff !== undefined
-        ? sql.prepare(
-          `SELECT ${columns} FROM session_message WHERE session_id=? AND id=? AND seq<(SELECT seq FROM session_message WHERE session_id=? AND id=?)`,
-        ).get(sid, messageID, sid, cutoff)
-        : sql.prepare(
-          `SELECT ${columns} FROM session_message WHERE session_id=? AND id=?`,
-        ).get(sid, messageID)
-      : cutoff !== undefined
-      ? sql.prepare(
-        `SELECT ${columns} FROM session_message WHERE session_id=? AND seq<(SELECT seq FROM session_message WHERE session_id=? AND id=?) ORDER BY seq DESC LIMIT 1`,
-      ).get(sid, sid, cutoff)
-      : sql.prepare(
-        `SELECT ${columns} FROM session_message WHERE session_id=? ORDER BY seq DESC LIMIT 1`,
-      ).get(sid);
-    return row
-      ? {
-        id: String(row.id),
-        seq: Number(row.seq),
-        ...(hasUpdated && row.time_updated != null
-          ? { updated: Number(row.time_updated) }
-          : {}),
-      }
-      : null;
+    return queryNativeTranscriptHead(sql, { ...input, sessionID });
   }, function unavailable(error) {
     // A missing mapping or DB permits API fallback; a failed SQL probe does not.
     diagnostic?.(error);
     return null;
   });
+}
+
+/** Query with the decoded native session ID. */
+export function queryNativeTranscriptHead(
+  sql: Pick<DatabaseSync, "prepare">,
+  { sessionID: sid, cutoff, messageID }: NativeHeadInput,
+): NativeHead | null {
+  const hasUpdated = sql.prepare("PRAGMA table_info(session_message)").all()
+    .some((column) => column.name === "time_updated");
+  const columns = hasUpdated ? "id,seq,time_updated" : "id,seq";
+  // The cutoff must exist in this session; NULL from the subquery matches no rows.
+  const row = messageID !== undefined
+    ? cutoff !== undefined
+      ? sql.prepare(
+        `SELECT ${columns} FROM session_message WHERE session_id=? AND id=? AND seq<(SELECT seq FROM session_message WHERE session_id=? AND id=?)`,
+      ).get(sid, messageID, sid, cutoff)
+      : sql.prepare(
+        `SELECT ${columns} FROM session_message WHERE session_id=? AND id=?`,
+      ).get(sid, messageID)
+    : cutoff !== undefined
+    ? sql.prepare(
+      `SELECT ${columns} FROM session_message WHERE session_id=? AND seq<(SELECT seq FROM session_message WHERE session_id=? AND id=?) ORDER BY seq DESC LIMIT 1`,
+    ).get(sid, sid, cutoff)
+    : sql.prepare(
+      `SELECT ${columns} FROM session_message WHERE session_id=? ORDER BY seq DESC LIMIT 1`,
+    ).get(sid);
+  return row
+    ? {
+      id: String(row.id),
+      seq: Number(row.seq),
+      ...(hasUpdated && row.time_updated != null
+        ? { updated: Number(row.time_updated) }
+        : {}),
+    }
+    : null;
 }

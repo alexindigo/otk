@@ -33,14 +33,10 @@ test("messages.unopened-session-helper-costs-live-display-persistence", {
     page.evaluate(async () => {
       const pane = document.querySelector(".otk-messages")!,
         flow = pane.querySelector<HTMLElement>(".otk-message-flow");
-      if (
-        !flow || Number(flow.dataset.messageCount) < 20 ||
-        !flow.querySelector(".otk-load-older")
-      ) return false;
+      if (!flow || Number(flow.dataset.messageCount) < 20) return false;
       let previous = "", stable = 0;
       while (stable < 5) {
         await new Promise(requestAnimationFrame);
-        if (!flow.querySelector(".otk-load-older")) return false;
         const next = JSON.stringify([
           flow.dataset.messageCount,
           pane.scrollTop,
@@ -53,6 +49,7 @@ test("messages.unopened-session-helper-costs-live-display-persistence", {
       return true;
     })
   ).toBe(true);
+  await expect(page.locator(".otk-load-older")).toHaveCount(0);
   // Visible costs come from metadata, never background family body acquisition.
   await expect.poll(async () =>
     [...new Set((await state.observe<O>()).contentReads)].sort()

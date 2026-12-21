@@ -104,6 +104,33 @@ export interface OutboxItem {
   resentAs?: string;
   /** Native's own message is this record's bubble (D119). */
   nativeBubble?: true;
+  /** The selection fields this Send edited, while the ledger holds its input:
+   * a reload or another tab shows them until native confirms them. */
+  selection?: LedgerSelection;
+}
+export type LedgerSelection = Pick<
+  PromptInput,
+  "agent" | "model" | "variant" | "selectionEdits"
+>;
+/** A Send's edited selection, never its body. Shell applies no selection. */
+export function ledgerSelection(
+  input: OutboxInput | undefined,
+): LedgerSelection | undefined {
+  if (!input || input.kind === "shell") return;
+  const edits = input.selectionEdits;
+  if (!edits?.length) return;
+  return {
+    ...(edits.includes("agent") && input.agent !== undefined
+      ? { agent: input.agent }
+      : {}),
+    ...(edits.includes("model") && input.model !== undefined
+      ? { model: { provider: input.model.provider, model: input.model.model } }
+      : {}),
+    ...(edits.includes("variant") && input.variant !== undefined
+      ? { variant: input.variant }
+      : {}),
+    selectionEdits: [...edits],
+  };
 }
 export interface OutboxFrame {
   t: "session.outbox";

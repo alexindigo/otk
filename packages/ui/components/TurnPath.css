@@ -14,8 +14,7 @@
   margin-block-end: 0;
 }
 .otk-turn-path-row {
-  --turn-path-row-pad-top: calc(var(--space-1) / 2);
-  --turn-path-row-pad-bottom: calc(var(--space-1) / 2);
+  --turn-path-row-pad-block: calc(var(--space-1) / 2);
   display: grid;
   grid-template-columns: var(--control-size) minmax(0, 1fr);
   column-gap: var(--space-2);
@@ -27,6 +26,7 @@
 .otk-turn-path-row.is-permission-pending,
 .otk-turn-path-row.is-error,
 .otk-turn-path-row.is-finish,
+.otk-turn-path-row.is-event,
 .otk-turn-path-row.is-end {
   --turn-path-bead-size: var(--control-size);
 }
@@ -40,7 +40,7 @@
 }
 .otk-turn-path-row > .otk-turn-path-pin {
   grid-template-rows:
-    var(--turn-path-row-pad-top)
+    var(--turn-path-row-pad-block)
     calc(var(--turn-path-bead-size) / 2)
     calc(var(--turn-path-bead-size) / 2)
     1fr;
@@ -68,7 +68,7 @@
   display: none;
 }
 .otk-turn-path-row .otk-turn-path-hover-time {
-  inset-block-start: var(--turn-path-row-pad-top);
+  inset-block-start: var(--turn-path-row-pad-block);
 }
 .otk-turn-path-hover-time {
   position: absolute;
@@ -178,7 +178,7 @@
 }
 .otk-turn-path-row > .otk-turn-path-body {
   min-inline-size: 0;
-  padding-block: var(--turn-path-row-pad-top) var(--turn-path-row-pad-bottom);
+  padding-block: var(--turn-path-row-pad-block);
 }
 .otk-turn-path-row.is-aligned > .otk-turn-path-body {
   grid-column: 2;
@@ -245,7 +245,9 @@
 }
 .otk-turn-path-skill-row {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
+  align-content: start;
   vertical-align: top;
   min-block-size: var(--control-size);
   max-inline-size: 100%;
@@ -253,12 +255,16 @@
   font: 400 var(--text-ui)/var(--line-ui) var(--font-ui);
 }
 .otk-turn-path-skill-prefix {
+  display: flex;
+  align-items: center;
+  min-block-size: var(--control-size);
   flex: none;
   white-space: nowrap;
   color: var(--otk-fg-3);
 }
 .otk-turn-path-skill-link {
   min-inline-size: 0;
+  max-inline-size: 100%;
   padding: 0;
   border: 0;
   border-radius: var(--radius-inline-code);
@@ -305,6 +311,19 @@
 button:is(:hover, :focus-visible) .otk-turn-path-fold-sign {
   color: var(--otk-accent-text);
 }
-.otk-turn-path-mark.is-inline:not(.is-error, .is-finish) {
+.otk-turn-path-mark.is-inline:not(.is-error, .is-finish, .is-event) {
   background: transparent;
+}
+.otk-turn-path-mark.is-event {
+  background: var(--otk-fg-3);
+}
+.otk-turn-path-row.is-event .otk-turn-path-chip-text {
+  color: var(--otk-fg-2);
+}
+.otk-turn-path-row.is-event .otk-turn-path-note-text {
+  white-space: pre-line;
+}
+.otk-turn-path-record-details {
+  min-inline-size: 0;
+  max-inline-size: 100%;
 }

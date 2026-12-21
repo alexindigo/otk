@@ -44,9 +44,40 @@ export function appliedSelection(session: NativeSession): AppliedSelection {
   };
 }
 
+type AgentEntry = {
+  id: string;
+  mode?: string;
+  hidden?: boolean;
+  model?: { providerID: string; id: string; variant?: string };
+};
+
+/** The agent native runs a turn with: the named one, else native's default.
+ * Native lists its default first among the agents a session can select. */
+export function runningAgent<T extends AgentEntry>(
+  agents: readonly T[],
+  id?: string,
+): T | undefined {
+  return id !== undefined
+    ? agents.find((entry) => entry.id === id)
+    : agents.find((entry) => entry.mode !== "subagent" && !entry.hidden);
+}
+
+async function nativeAgents(
+  client: V2Client,
+  session: NativeSession,
+  signal?: AbortSignal,
+) {
+  return (await client.read(
+    (api) => api.agent.list({ location: session.location }, { signal }),
+    signal,
+    "interactive",
+  )).data ?? [];
+}
+
 /** What native applies to the session's next turn when it has no model of
- * its own: its agent's configured model, else native's default for its
- * location. A prompt naming that same model is no change. */
+ * its own: its running agent's configured model, else native's default for
+ * its location. A session without an agent runs native's default agent. A
+ * prompt naming that same model is no change. */
 export async function nativeApplied(
   client: V2Client,
   session: NativeSession,
@@ -55,13 +86,10 @@ export async function nativeApplied(
   const applied = appliedSelection(session);
   if (applied.model) return applied;
   const signal = operation?.signal;
-  const configured = session.agent
-    ? (await client.read(
-      (api) => api.agent.list({ location: session.location }, { signal }),
-      signal,
-      "interactive",
-    )).data.find((entry) => entry.id === session.agent)?.model
-    : undefined;
+  const configured = runningAgent(
+    await nativeAgents(client, session, signal),
+    session.agent,
+  )?.model;
   const model = configured ?? (await client.read(
     (api) => api.model.default({ location: session.location }, { signal }),
     signal,
@@ -101,20 +129,13 @@ export async function selectionModel(
   if (plan.variant.kind === "set") {
     return { ...identity, variant: plan.variant.value };
   }
-  let variant: string | undefined;
-  const agent = plan.defaultsFrom ?? session.agent;
-  if (agent) {
-    const agents = await client.read(
-      (api) =>
-        api.agent.list({ location: session.location }, {
-          signal: operation?.signal,
-        }),
-      operation?.signal,
-      "interactive",
-    );
-    const configured = agents.data.find((entry) => entry.id === agent)?.model;
-    if (sameModel(configured, identity)) variant = configured?.variant;
-  }
+  const configured = runningAgent(
+    await nativeAgents(client, session, operation?.signal),
+    plan.defaultsFrom ?? session.agent,
+  )?.model;
+  const variant = sameModel(configured, identity)
+    ? configured?.variant
+    : undefined;
   return { ...identity, ...(variant === undefined ? {} : { variant }) };
 }
 

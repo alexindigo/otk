@@ -68,21 +68,18 @@ for (const witness of ["visible", "load", "failed", "catchup"] as const) {
     const pane = page.locator(".otk-messages");
     const turn = `[data-virtual-key="reply:${anchored}"]`;
     const fold = page.locator(`${turn} .otk-work-strip`);
-    const fetchOlder = page.getByRole("button", {
-      name: "Load older messages",
-      exact: true,
-    });
     const acquiredCount = page.locator(".otk-message-flow");
-    await expect.poll(async () => {
-      if (
-        Number(await acquiredCount.getAttribute("data-message-count")) >=
-          expected.length
-      ) return true;
-      if (await fetchOlder.isVisible()) {
-        await fetchOlder.click({ timeout: 2500 });
-      }
-      return false;
-    }, { timeout: 15_000 }).toBe(true);
+    if (
+      Number(await acquiredCount.getAttribute("data-message-count")) <
+        expected.length
+    ) {
+      await scrollTranscript(page, false);
+    }
+    await expect.poll(async () =>
+      Number(await acquiredCount.getAttribute("data-message-count")), {
+      timeout: 15_000,
+    }).toBeGreaterThanOrEqual(expected.length);
+    await expect(pane.locator(".otk-load-older")).toHaveCount(0);
     await revealAcquired(page, `${turn} .otk-work-strip`);
     const overlap = witness === "catchup"
       ? await page.evaluate((id) =>
@@ -98,7 +95,11 @@ for (const witness of ["visible", "load", "failed", "catchup"] as const) {
     const sample = (save = false) =>
       pane.evaluate(async (pane, { turn, anchorReply, save }) => {
         await new Promise<void>((resolve) =>
-          requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+          requestAnimationFrame(() =>
+            requestAnimationFrame(() =>
+              resolve()
+            )
+          )
         );
         const bounds = pane.getBoundingClientRect();
         const row =
@@ -147,9 +148,10 @@ for (const witness of ["visible", "load", "failed", "catchup"] as const) {
     const olderFrame = (frame: Frame, request?: Frame) => {
       const key = frame.ref?.key ??
         (frame.request as { key?: string } | undefined)?.key;
-      const call = request ?? socket.sent.find(({ frame }) =>
-        key !== undefined && frame.ref?.key === key
-      )?.frame;
+      const call = request ??
+        socket.sent.find(({ frame }) =>
+          key !== undefined && frame.ref?.key === key
+        )?.frame;
       return call?.method === "session.messages" && !!call.params?.before;
     };
     let welcome = false;
@@ -358,9 +360,8 @@ for (const witness of ["visible", "load", "failed", "catchup"] as const) {
       ).toBe(true);
       // A socket cut alone queues/replays read custody on reconnect. Deliver a
       // terminal result before the body, preserving accepted/progress sequence.
-      const result = socket.held.find(({ frame }) =>
-        frame.t === "request.result"
-      )!.frame;
+      const result =
+        socket.held.find(({ frame }) => frame.t === "request.result")!.frame;
       socket.held.splice(0);
       socket.release();
       socket.fault({

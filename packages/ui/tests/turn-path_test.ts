@@ -371,14 +371,22 @@ Deno.test("permissionStopKind and projectIntervalStops classify allowed, rejecte
   ]);
   assertEquals(stops.map((s) => s.startedAt), [100, 200]);
   assertEquals(stops[0].label, "Permission once · Write signing-broker.md");
+  assertEquals(
+    stops[0].records?.map(({ part }) => part),
+    allowed.message.parts,
+  );
+  assertEquals(
+    stops[1].records?.map(({ part }) => part),
+    rejected.message.parts,
+  );
 
-  // Pending breakout stays on ActivityGroup so the pending record remains visible.
+  // Pending breakouts stay visible as shield stops in the spine.
   assertEquals(
     projectIntervalStops(
       { ...multiGroup, members: ["p3"], breakouts: ["p3"] },
       { p3: pending },
-    ),
-    [],
+    ).map((stop) => stop.kind),
+    ["permission-pending"],
   );
 
   // V1 single rejected permission with terminal tone="error" breakout still maps to red shield stop.
@@ -396,6 +404,158 @@ Deno.test("permissionStopKind and projectIntervalStops classify allowed, rejecte
     { p4: v1Rejected },
   );
   assertEquals(v1Stops.map((s) => s.kind), ["permission-rejected"]);
+});
+
+Deno.test("interval projection keeps order, coalesces identical events, and retains each event's detail", () => {
+  function record(
+    id: string,
+    kind: string,
+    detail: string,
+    tone: "normal" | "error" = "normal",
+  ): TranscriptReply {
+    const message: Message = {
+      id,
+      sessionID: "s",
+      role: "context",
+      time: { created: 1 },
+      parts: [{
+        kind: "external",
+        id: `${id}:part`,
+        name: `fixture/${kind}`,
+        activity: {
+          kindLabel: kind,
+          summary: { kind, noun: kind, plural: kind },
+          title: kind === "future" ? "Native update" : kind,
+          detail,
+          layout: "row",
+          category: "record",
+          tone,
+        },
+      }],
+    };
+    return {
+      key: id,
+      firstID: id,
+      lastID: id,
+      messageIDs: [id],
+      message,
+      segments: [],
+      revision: 1,
+    };
+  }
+  const replies = {
+    one: record("one", "future", "Changed\nFirst body"),
+    two: record("two", "future", "Changed\nSecond body"),
+    helper: record("helper", "subagent", "Finished work"),
+    three: record("three", "future", "Changed\nLast body"),
+    error: record("error", "subagent-failure", "No provider route", "error"),
+  };
+  const stops = projectIntervalStops({
+    key: "activity:one",
+    members: Object.keys(replies),
+    interval: true,
+    title: "Mixed events",
+    breakouts: ["error"],
+    revision: 1,
+  }, replies);
+  assertEquals(stops.map(({ kind }) => kind), [
+    "event",
+    "finish",
+    "event",
+    "error",
+  ]);
+  assertEquals(stops[0].label, "Native update · Changed (2)");
+  assertEquals(stops[0].detail, "Changed\nFirst body\n\nChanged\nSecond body");
+  assertEquals(stops[0].memberIDs?.length, 2);
+  assertEquals(stops[2].label, "Native update · Changed");
+  assertEquals(stops[3].detail, "No provider route");
+});
+
+Deno.test("context record projection preserves native skill content and failure facts", async () => {
+  const projection = await import("../components/turn-path.ts");
+  const { intervalRecordCategory } = projection;
+  const project = Reflect.get(projection, "projectContextRecordStop");
+  assertEquals(typeof project, "function");
+  function context(part: Part): TranscriptReply {
+    return {
+      key: "record",
+      firstID: "record",
+      lastID: "record",
+      messageIDs: ["record"],
+      message: {
+        id: "record",
+        sessionID: "s",
+        role: "context",
+        time: { created: 42 },
+        parts: [part],
+      },
+      segments: [],
+      revision: 1,
+    };
+  }
+  const skill = context({
+    kind: "external",
+    id: "skill",
+    name: "native/skill",
+    activity: {
+      kindLabel: "Skill",
+      summary: { kind: "skill", noun: "skill", plural: "skills" },
+      title: "Skill browser",
+      layout: "row",
+      category: "record",
+      tone: "normal",
+      parameters: [{ key: "name", label: "Name", value: "browser" }],
+      body: [{
+        b: "paragraph",
+        inline: [{ i: "text", text: "Open a browser." }],
+      }],
+    },
+  });
+  const skillStop = project("record", skill, "interval");
+  assertEquals(skillStop.kind, "skill");
+  assertEquals(skillStop.skill, {
+    name: "browser",
+    text: "Open a browser.",
+    status: "completed",
+  });
+  const failure = context({
+    kind: "external",
+    id: "failure",
+    name: "native/event",
+    failure: {
+      code: "fixture.failure",
+      diagnosticID: "fixture",
+      retry: "none",
+      facts: { reason: "Could not start", recovery: "Open helper" },
+    },
+  });
+  const errorStop = project("record", failure, "interval");
+  assertEquals(errorStop.kind, "error");
+  assertEquals(errorStop.detail, "Could not start");
+  assertEquals(errorStop.records, [{
+    messageID: "record",
+    time: 42,
+    part: failure.message.parts[0],
+  }]);
+  assertEquals(intervalRecordCategory(errorStop), undefined);
+  const snapshot = context({
+    kind: "external",
+    id: "snapshot",
+    name: "native/snapshot",
+    activity: {
+      kindLabel: "Snapshot",
+      summary: { kind: "snapshot", noun: "snapshot", plural: "snapshots" },
+      title: "Snapshot",
+      layout: "row",
+      category: "snapshots",
+      tone: "normal",
+      fold: true,
+    },
+  });
+  assertEquals(
+    intervalRecordCategory(project("record", snapshot, "interval")),
+    "snapshots",
+  );
 });
 
 Deno.test("isTurnPathChainRow and turnPathRowConnections link autonomous rows and break at user prompts", () => {
@@ -839,6 +999,13 @@ Deno.test("projectIntervalStops collapses consecutive identical permission stops
       "3 grants · /home/user/Documents/otk/*, /home/user/TemporaryFiles/otk/* · actor: auto · outcome: once",
     preview:
       "Permission once · external_directory (3) - 3 grants · /home/user/Documents/otk/*, /home/user/TemporaryFiles/otk/* · actor: auto · outcome: once",
+    completion: false,
+    memberIDs: ["p1", "p2", "p3"],
+    records: [p1, p2, p3].map(({ message }) => ({
+      messageID: message.id,
+      time: message.time.created,
+      part: message.parts[0],
+    })),
     startedAt: 1000,
     durationMs: 2000,
   }]);
@@ -913,6 +1080,13 @@ Deno.test("projectIntervalStops collapses consecutive identical permission stops
       "3 grants · /home/user/Documents/otk/plans/*, /home/user/Documents/otk/notes/* · outcome: once",
     preview:
       "Permission once · external_directory (3) - 3 grants · /home/user/Documents/otk/plans/*, /home/user/Documents/otk/notes/* · outcome: once",
+    completion: false,
+    memberIDs: ["h1", "h2", "h3"],
+    records: [h1, h2, h3].map(({ message }) => ({
+      messageID: message.id,
+      time: message.time.created,
+      part: message.parts[0],
+    })),
     startedAt: 5000,
   }]);
 
@@ -1257,6 +1431,72 @@ Deno.test("skillEmptyMessage distinguishes loading from empty skill calls", () =
   );
   assertEquals(skillEmptyMessage("completed"), "No skill content returned.");
   assertEquals(skillEmptyMessage("error"), "No skill content returned.");
+});
+
+Deno.test("projectReplyTurnPath coalesces consecutive skills on either side of prose", async () => {
+  function skill(name: string): Part {
+    return {
+      kind: "tool",
+      id: name,
+      call: {
+        tool: "skill",
+        callID: name,
+        name,
+        output: `Instructions for ${name}.`,
+        status: "completed",
+        time: {},
+      },
+    };
+  }
+  const parts: Part[] = [
+    skill("a"),
+    skill("b"),
+    skill("c"),
+    { kind: "text", id: "prose", synthetic: false, blocks: [] },
+    skill("d"),
+    skill("e"),
+    { kind: "meta", id: "tool" },
+    skill("f"),
+  ];
+  const path = projectReplyTurnPath({
+    ownerID: "reply",
+    segments: [{ messageID: "reply", parts }],
+    runs: [
+      run({ key: "a", partIDs: ["a"], start: 30, end: 34 }),
+      run({ key: "b", partIDs: ["b"], start: 20, end: 27 }),
+      run({ key: "c", partIDs: ["c"], start: 40, end: 40 }),
+      run({ key: "d", partIDs: ["d"], start: 50 }),
+      run({ key: "e", partIDs: ["e"], start: 40, end: 45 }),
+      run({ key: "tool", partIDs: ["tool"] }),
+      run({ key: "f", partIDs: ["f"] }),
+    ],
+  });
+  assertEquals(path.before, [{
+    id: "reply:run:a",
+    kind: "skill",
+    label: "a, b, c",
+    preview: "Load skills a, b, c",
+    skills: ["a", "b", "c"].map((name) => ({
+      name,
+      text: `Instructions for ${name}.`,
+      status: "completed" as const,
+    })),
+    startedAt: 20,
+    durationMs: 11,
+  }]);
+  const [pair, tool, single] = path.after;
+  assertEquals(path.after.map((stop) => stop.label), [
+    "d, e",
+    "Used 1 Shell",
+    "f",
+  ]);
+  assertEquals(pair.startedAt, 40);
+  assertEquals(pair.durationMs, undefined);
+  assertEquals(single.skill?.name, "f");
+  assertEquals(single.preview, "Load skill f");
+
+  const { coalesceSkillStops } = await import("../components/turn-path.ts");
+  assertEquals(coalesceSkillStops([tool, single]), [tool, single]);
 });
 
 Deno.test("equalTurnPathConnections compares row link flags by value and turnPathStopAction invokes live callbacks", async () => {

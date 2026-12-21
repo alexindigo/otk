@@ -16,6 +16,7 @@ import type {
   QuestionRequest,
 } from "@otk/protocol";
 import { createTranscripts, type TranscriptClock } from "../transcripts.ts";
+import { resolveSessionSelectionContext } from "../prompt-selection.ts";
 import { SidecarConnection } from "../connection.ts";
 import { RequestReleased } from "../failures.ts";
 import {
@@ -2135,3 +2136,48 @@ for (const warm of [false, true]) {
     }
   });
 }
+
+Deno.test("2.345: a stale prompt repair after session.selection never replaces the live selection", async () => {
+  const f = fixture(policy);
+  const opus = { provider: "history-provider", model: "historical" };
+  const neon = { provider: "live-provider", model: "live" };
+  try {
+    f.owner.setDemand({
+      scope: scope(),
+      sessions: [target("a")],
+      selected: target("a"),
+    });
+    await f.reply();
+    await f.reply();
+    const transcript = f.owner.get(target("a"))!;
+    f.owner.receive("server", {
+      t: "content",
+      sessionID: "a",
+      event: { op: "session.selection", selection: { model: neon } },
+      clock: { epoch: "fixture", seq: 1 },
+    }, true);
+    // The newest prompt is repaired with an annotation from a switch row
+    // that predates the live selection.
+    const latest = f.messages("a").at(-1)!;
+    f.owner.receive("server", {
+      t: "content",
+      sessionID: "a",
+      event: {
+        op: "message.upsert",
+        message: { ...latest, model: opus } as typeof latest,
+      },
+      clock: { epoch: "fixture", seq: 2 },
+    }, true);
+    assertEquals(transcript.state.latestPrompt?.model, opus);
+    assertEquals(transcript.state.info?.selection?.model, neon);
+    assertEquals(
+      resolveSessionSelectionContext(
+        transcript.state.latestPrompt,
+        transcript.state.info?.selection,
+      )?.model,
+      neon,
+    );
+  } finally {
+    f.stop();
+  }
+});

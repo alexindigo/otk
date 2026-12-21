@@ -37,9 +37,7 @@ for (const count of [3, 120] as const) {
           page.getByRole("region", { name: "Transcript", exact: true }),
         ).toHaveAttribute("aria-busy", "false");
         await expect(page.locator(".otk-text p")).toHaveText("Run complete.");
-        if (count > 10) {
-          await expect(page.locator(".otk-load-older")).toBeAttached();
-        }
+        await expect(page.locator(".otk-load-older")).toHaveCount(0);
         await page.evaluate(() => document.fonts.ready);
         // Activate the fresh headless page through native input before exercising
         // focus/hover (the original 500-call control characterizes this boundary).

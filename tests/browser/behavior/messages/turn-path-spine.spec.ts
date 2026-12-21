@@ -1,19 +1,24 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { Locator } from "@playwright/test";
+import type { Locator, Page } from "@playwright/test";
 import type {
+  Activity,
   AssistantMessage,
   ContentClock,
   IndexEntry,
   IndexOp,
   Message,
+  MessagePage,
   Part,
   ToolCall,
   UsageSummary,
 } from "@otk/protocol";
 import { expect, test } from "../../fixtures/evidence.ts";
-import { openSession, wire } from "../../fixtures/wire.ts";
+import type { TestState } from "../../fixtures/test-state.ts";
+import { type Frame, openSession, wire } from "../../fixtures/wire.ts";
 import {
   prompt,
+  revealAcquired,
+  scrollTranscript,
   settledNativeReply,
   toolScript,
   workPanel,
@@ -21,15 +26,230 @@ import {
 
 const prose = "The Variant C turn path rendered cleanly.";
 
+function foldedPagingMessages(sessionID: string): Message[] {
+  const base = Date.now();
+  // These admitted but nonrenderable rows put even the fold's first source
+  // beyond the source watermark, so the request needs the geometric edge.
+  const suppressed: Message[] = Array.from({ length: 25 }, (_, index) => ({
+    id: `prefetch-suppressed-${index}`,
+    sessionID,
+    role: "user",
+    time: { created: base - (25 - index) * 100 },
+    parts: [],
+  }));
+  const silent: AssistantMessage[] = Array.from({ length: 15 }, (_, index) => {
+    const id = `prefetch-silent-${index}`;
+    const time = base + index * 100;
+    return {
+      id,
+      sessionID,
+      role: "assistant",
+      agent: "build",
+      model: { provider: "fixture", model: "scripted" },
+      time: { created: time, completed: time + 50 },
+      tokens: {
+        input: 1,
+        output: 1,
+        reasoning: 0,
+        cache: { read: 0, write: 0 },
+      },
+      cost: 0,
+      interrupted: false,
+      parts: [{
+        id: `${id}:part`,
+        kind: "tool",
+        call: {
+          tool: "read",
+          callID: `${id}:read`,
+          path: `fixture-${index}.txt`,
+          status: "completed",
+          loaded: [],
+          time: { start: time, end: time + 25 },
+        },
+      }],
+    };
+  });
+  const tail: Message[] = Array.from({ length: 36 }, (_, index) => ({
+    id: `prefetch-tail-${index}`,
+    sessionID,
+    role: "user",
+    time: { created: base + (silent.length + index) * 100 },
+    parts: [{
+      id: `prefetch-tail-${index}:text`,
+      kind: "text",
+      synthetic: false,
+      blocks: [{
+        b: "paragraph",
+        inline: [{ i: "text", text: `Later prompt ${index}` }],
+      }],
+    }],
+  }));
+  return [...suppressed, ...silent, ...tail];
+}
+
+interface FoldSourceProbe {
+  foldSourceRegions: WeakSet<Element>;
+}
+
+for (const fail of [false, true]) {
+  test(`messages.turn-path-fold-auto-prefetch${fail ? "-retry" : ""}`, {
+    tag: ["@messages"],
+  }, async ({ state, page }) => {
+    const session = await state.native<{ id: string }>("/session", "POST", {
+      title: "Older history behind a silent fold",
+      messages: Array.from({ length: 11 }, (_, index) => ({
+        parts: index === 0
+          ? [{ type: "text", text: "Native earlier prompt" }]
+          : [],
+      })),
+    });
+    const newest = foldedPagingMessages(session.id);
+    await page.setViewportSize({ width: 1280, height: 1800 });
+    await page.addInitScript(() => {
+      const sourceRegions = new WeakSet<Element>();
+      (globalThis as typeof globalThis & FoldSourceProbe).foldSourceRegions =
+        sourceRegions;
+      const observe = IntersectionObserver.prototype.observe;
+      IntersectionObserver.prototype.observe = function (element) {
+        if (
+          this.root instanceof Element && this.root.matches(".otk-messages")
+        ) {
+          sourceRegions.add(element);
+        }
+        observe.call(this, element);
+      };
+    });
+    const capture = await wire(page);
+    const messageRead = (request?: Frame) =>
+      request?.method === "session.messages" &&
+      request.params?.sessionID === session.id;
+    capture.hold((frame, request) =>
+      messageRead(request) &&
+      (frame.t === "load.chunk" || frame.t === "request.result")
+    );
+    const body = (frame: Frame) =>
+      frame.t === "load.chunk"
+        ? (frame.data as { page?: MessagePage }).page
+        : undefined;
+    await page.goto(`${state.url}/#/local/${session.id}`);
+    await expect.poll(() =>
+      capture.held.some(({ frame }) => frame.t === "request.result")
+    ).toBe(true);
+    const initial = capture.held.map(({ frame }) => body(frame)).find((
+      page,
+    ): page is MessagePage => !!page)!;
+    const { older } = initial;
+    expect(older).not.toBeNull();
+    const items = [...initial.items, ...newest].sort(
+      (a, b) => a.time.created - b.time.created || a.id.localeCompare(b.id),
+    );
+    // Preserve native identities and coverage. The newest native prompts have
+    // no presentation in this fixture, so the first visible row is the fold.
+    for (const { frame, deliver } of capture.held.splice(0)) {
+      const page = body(frame);
+      if (page) {
+        capture.fault({
+          ...frame,
+          data: { ...(frame.data as object), page: { ...page, items } },
+        });
+      } else deliver();
+    }
+    const pane = page.getByRole("region", { name: "Transcript", exact: true });
+    const source = pane.locator("[data-message-count]");
+    const manual = pane.getByRole("button", {
+      name: "Load older messages",
+      exact: true,
+    });
+    const fold = pane.getByRole("button", {
+      name: "15 silent turns",
+      exact: true,
+    });
+    const earliest = pane.getByText("Native earlier prompt", { exact: true });
+    const olderReads = () =>
+      capture.sent.map(({ frame }) => frame).filter((frame) =>
+        messageRead(frame) && !!frame.params?.before
+      );
+    await expect(source).toHaveAttribute(
+      "data-message-count",
+      `${items.length}`,
+    );
+    await expect(pane.getByText("Later prompt 35", { exact: true }))
+      .toBeInViewport();
+    await expect(earliest).toHaveCount(0);
+    expect(olderReads()).toHaveLength(0);
+    await expect.soft(manual).toHaveCount(0);
+
+    await scrollTranscript(page, false);
+    if (!await fold.count()) {
+      await revealAcquired(page, ".otk-turn-path-fold-toggle");
+    }
+    await expect(fold).toBeInViewport();
+    await expect(fold).toHaveAttribute("aria-expanded", "false");
+    await expect(pane.locator('[data-message^="prefetch-silent-"]'))
+      .toHaveCount(0);
+    await expect.soft.poll(() =>
+      fold.evaluate((button) => {
+        const { foldSourceRegions } = globalThis as
+          & typeof globalThis
+          & FoldSourceProbe;
+        return [button.closest(".otk-turn-path-fold-frame")!, button].map(
+          (element) => foldSourceRegions.has(element),
+        );
+      })
+    ).toEqual([true, true]);
+    await expect.poll(() => olderReads().map(({ params }) => params?.before))
+      .toEqual([older]);
+    await expect.poll(() =>
+      capture.held.some(({ frame }) => frame.t === "request.result")
+    ).toBe(true);
+    await expect.soft(manual).toHaveCount(0);
+    if (fail) {
+      const result = capture.held.find(({ frame }) =>
+        frame.t === "request.result"
+      )!;
+      capture.held.splice(0);
+      capture.release();
+      capture.fault({
+        ...result.frame,
+        outcome: {
+          ok: false,
+          error: {
+            code: "transport.disconnected",
+            retry: "new-intent",
+            diagnosticID: "turn-path-older-retry",
+          },
+        },
+      });
+      await expect(manual).toBeVisible();
+      expect(olderReads()).toHaveLength(1);
+      await manual.click();
+      await expect.poll(() => olderReads().map(({ params }) => params?.before))
+        .toEqual([older, older]);
+    } else {
+      capture.release();
+    }
+    await expect(source).toHaveAttribute(
+      "data-message-count",
+      `${items.length + 1}`,
+    );
+    await scrollTranscript(page, false);
+    await expect(earliest).toBeInViewport();
+    await expect(fold).toHaveAttribute("aria-expanded", "false");
+    await expect(manual).toHaveCount(0);
+    expect(olderReads()).toHaveLength(fail ? 2 : 1);
+  });
+}
+
 type SpineAnchor = Awaited<ReturnType<typeof spineAnchor>>;
 
-function spineAnchor(row: Locator, faceSelector: string) {
-  return row.evaluate((element, selector) => {
-    const pin = element.querySelector(".otk-turn-path-pin")!;
-    const mark = pin.querySelector(
+function spineAnchor(row: Locator, faceSelector: string, tailRail = false) {
+  return row.evaluate((element, { faceSelector, tailRail }) => {
+    const pins = element.querySelectorAll(".otk-turn-path-pin");
+    const pin = tailRail ? pins[pins.length - 1] : pins[0];
+    const mark = pins[0].querySelector(
       ".otk-turn-path-bead, .otk-turn-path-fold-sign",
     )!.getBoundingClientRect();
-    const face = element.querySelector(selector)!.getBoundingClientRect();
+    const face = element.querySelector(faceSelector)!.getBoundingClientRect();
     const box = pin.getBoundingClientRect();
     function railWidth(pseudo: "::before" | "::after") {
       const style = getComputedStyle(pin, pseudo);
@@ -47,7 +267,7 @@ function spineAnchor(row: Locator, faceSelector: string) {
       railBefore: railWidth("::before"),
       railAfter: railWidth("::after"),
     };
-  }, faceSelector);
+  }, { faceSelector, tailRail });
 }
 
 function expectSpineJoin(
@@ -77,6 +297,219 @@ function expectSpineCenter(name: string, anchor: SpineAnchor) {
   expect.soft(anchor.centerError, `${name} center error`).toBeLessThanOrEqual(
     0.5,
   );
+}
+
+interface ContextSpineFixture {
+  kind: string;
+  title: string;
+  detail: string;
+  tone?: Activity["tone"];
+}
+
+const systemUpdate = {
+  kind: "system",
+  title: "System",
+  detail: "Restart finished\nThe full update stays inspectable.",
+};
+const helperFinished = {
+  kind: "subagent",
+  title: "Helper finished",
+  detail: "Checked the transcript",
+};
+for (
+  const scenario of [
+    {
+      name: "system-and-helper",
+      records: [systemUpdate, helperFinished],
+      stops: ["event", "finish"],
+    },
+    {
+      name: "permission-helper-system",
+      records: [
+        { kind: "permission", title: "Permission once", detail: "Read file" },
+        helperFinished,
+        systemUpdate,
+      ],
+      stops: ["permission-allowed", "finish", "event"],
+    },
+    {
+      name: "error-breakout",
+      records: [systemUpdate, {
+        kind: "subagent-failure",
+        title: "Helper failed",
+        detail: "No provider route",
+        tone: "error",
+      }],
+      stops: ["event", "error"],
+    },
+    {
+      name: "future-native-event",
+      records: [{
+        kind: "future-unknown-record",
+        title: "Future native update",
+        detail: "A new event arrived\nIts full body still appears.",
+      }],
+      stops: ["event"],
+    },
+  ] satisfies {
+    name: string;
+    records: ContextSpineFixture[];
+    stops: string[];
+  }[]
+) {
+  test(`messages.turn-path-context-${scenario.name}`, {
+    tag: ["@messages"],
+  }, async ({ state, page }) => {
+    await page.setViewportSize({ width: 1440, height: 960 });
+    const socket = await wire(page);
+    const session = await state.native<{ id: string }>("/session", "POST", {
+      title: `Context spine: ${scenario.name}`,
+    });
+    await openSession(state, page, session.id, {
+      leftCollapsed: false,
+      rightCollapsed: true,
+    });
+    const seed = "Reply directly above the context interval.";
+    await state.queue([seed]);
+    await prompt(page, "Start the context interval geometry proof.");
+    const aboveID = await settledNativeReply(state, session.id, seed);
+    const above = page.locator(`[data-message="${aboveID}"]`);
+    await expect(above.getByText(seed)).toBeVisible();
+    await expect(page.locator(".otk-response-progress")).toHaveCount(0);
+    socket.hold((frame) =>
+      frame.t === "content" && frame.sessionID === session.id
+    );
+    const clock = socket.received.slice().reverse().find((frame) =>
+      frame.t === "content" && frame.sessionID === session.id && frame.clock
+    )?.clock as ContentClock | undefined;
+    if (!clock) throw new Error("Missing content clock for context interval");
+    let seq = clock.seq;
+    function upsert(message: Message) {
+      socket.fault({
+        t: "content",
+        sessionID: session.id,
+        clock: { ...clock, seq: ++seq },
+        event: { op: "message.upsert", message },
+      });
+    }
+    const start = Date.now() + 10_000;
+    scenario.records.forEach((record: ContextSpineFixture, index) => {
+      const id = `context-spine-${index}`;
+      upsert({
+        id,
+        sessionID: session.id,
+        role: "context",
+        time: { created: start + index },
+        parts: [{
+          kind: "external",
+          id: `${id}:record`,
+          name: `fixture/${record.kind}`,
+          activity: {
+            kindLabel: record.title,
+            summary: {
+              kind: record.kind,
+              noun: record.kind,
+              plural: `${record.kind}s`,
+            },
+            title: record.title,
+            detail: record.detail,
+            layout: "row",
+            category: "record",
+            tone: record.tone ?? "normal",
+          },
+        }],
+      });
+    });
+    const tail = "Reply directly below the context interval.";
+    upsert({
+      id: "context-spine-tail",
+      sessionID: session.id,
+      role: "assistant",
+      agent: "build",
+      model: { provider: "fixture", model: "scripted" },
+      time: { created: start + 100, completed: start + 200 },
+      tokens: {
+        input: 1,
+        output: 1,
+        reasoning: 0,
+        cache: { read: 0, write: 0 },
+      },
+      cost: 0,
+      interrupted: false,
+      parts: [{
+        kind: "text",
+        id: "context-spine-tail:text",
+        synthetic: false,
+        blocks: [{ b: "paragraph", inline: [{ i: "text", text: tail }] }],
+      }],
+    });
+    const below = page.locator('[data-message="context-spine-tail"]');
+    await expect(below.getByText(tail)).toBeVisible();
+    const interval = page.locator(
+      '[data-background-interval][data-record-members*="context-spine-0"]',
+    );
+    const fold = interval.getByRole("button", { name: /^\d+ steps$/ });
+    const rows = interval.locator("[data-turn-path-kind]");
+    await expect(above.locator(".otk-turn-path-pin").last()).toHaveClass(
+      /\bis-passthrough\b/,
+    );
+    const aboveAnchor = await spineAnchor(above, ".otk-reply-end", true);
+    const belowAnchor = () =>
+      spineAnchor(
+        below.locator('[data-turn-path-kind="reply"]'),
+        ".otk-message-content p",
+      );
+    if (scenario.stops.length > 1 && !scenario.stops.includes("error")) {
+      await expect(fold).toHaveAttribute("aria-expanded", "false");
+      const card = await spineAnchor(fold, ".otk-fold-card-surface");
+      expectSpineJoin("reply -> closed interval fold", aboveAnchor, card, 0);
+      expectSpineJoin(
+        "closed interval fold -> reply",
+        card,
+        await belowAnchor(),
+        0,
+      );
+      await fold.click();
+    } else {
+      await expect(fold).toHaveCount(0);
+    }
+    const fixtureRows = rows.and(
+      page.locator('[data-turn-path-members*="context-spine-"]'),
+    );
+    await expect(fixtureRows).toHaveCount(scenario.stops.length);
+    expect(
+      await fixtureRows.evaluateAll((items) =>
+        items.map((item) => item.getAttribute("data-turn-path-kind"))
+      ),
+    ).toEqual(scenario.stops);
+    let previous = await fold.count()
+      ? await spineAnchor(fold, ".otk-fold-card-surface")
+      : aboveAnchor;
+    for (const [index, row] of (await rows.all()).entries()) {
+      const anchor = await spineAnchor(row, ".otk-turn-path-chip");
+      const label = `${scenario.name} stop ${index + 1}`;
+      expectSpineCenter(label, anchor);
+      expectSpineJoin(label, previous, anchor, 0);
+      previous = anchor;
+    }
+    expectSpineJoin(
+      `${scenario.name} -> reply`,
+      previous,
+      await belowAnchor(),
+      0,
+    );
+    const firstEvent = fixtureRows.and(
+      page.locator('[data-turn-path-kind="event"]'),
+    )
+      .first();
+    await firstEvent.locator(".otk-turn-path-chip").click();
+    await expect(firstEvent.locator(".otk-turn-path-note")).toContainText(
+      scenario.name === "future-native-event"
+        ? "Its full body still appears."
+        : "The full update stays inspectable.",
+    );
+    socket.release();
+  });
 }
 
 test("messages.turn-path-silent-fold-discloses-one-turn-at-a-time", {
@@ -904,6 +1337,11 @@ test(
       return clock;
     };
 
+    // This portion supplies the transcript suffix; late native updates must not
+    // claim the same sequence numbers as the test records.
+    socket.hold((frame) =>
+      frame.t === "content" && frame.sessionID === session.id
+    );
     const clock = latestClock();
     const emitUpsert = (message: Message) => {
       clock.seq += 1;
@@ -1024,6 +1462,16 @@ test(
         }
         const abovePins = above.querySelectorAll(".otk-turn-path-pin");
         const abovePin = abovePins[abovePins.length - 1]!;
+        const intervalRows = Array.from(
+          middle.closest(".otk-turn-path")!.children,
+        );
+        const interveningPins = intervalRows.slice(
+          0,
+          intervalRows.indexOf(middle),
+        )
+          .flatMap((row) =>
+            Array.from(row.querySelectorAll(".otk-turn-path-pin"))
+          );
         const middlePin = middle.querySelector(".otk-turn-path-pin")!;
         const belowPin = below.querySelector(".otk-turn-path-pin")!;
         const aboveMark = above.querySelector(".otk-turn-path-mark")!
@@ -1035,6 +1483,11 @@ test(
         const aboveRect = abovePin.getBoundingClientRect();
         const middleRect = middlePin.getBoundingClientRect();
         const belowRect = belowPin.getBoundingClientRect();
+        const incoming = [
+          aboveRect,
+          ...interveningPins.map((pin) => pin.getBoundingClientRect()),
+          middleRect,
+        ];
         const milestone = middle.closest(".otk-turn-path-milestone")!;
         const belowRow = below.querySelector(".otk-turn-path-row")!;
         return {
@@ -1053,7 +1506,11 @@ test(
           middleBeforeDisplay: getComputedStyle(middlePin, "::before").display,
           middleAfterDisplay: getComputedStyle(middlePin, "::after").display,
           belowBeforeDisplay: getComputedStyle(belowPin, "::before").display,
-          gapAbove: middleRect.top - aboveRect.bottom,
+          gapAbove: Math.max(
+            ...incoming.slice(1).map((rect, i) =>
+              Math.abs(rect.top - incoming[i].bottom)
+            ),
+          ),
           gapBelow: belowRect.top - middleRect.bottom,
           aboveCenterX: aboveMark.left + aboveMark.width / 2,
           middleCenterX: middleMark.left + middleMark.width / 2,
@@ -1154,6 +1611,7 @@ test(
     expect(Math.abs(finishGap.gapAbove)).toBeLessThanOrEqual(1);
     expect(Math.abs(finishGap.gapBelow)).toBeLessThanOrEqual(1);
 
+    socket.release();
     // 4. Initial mount proof: Turn 1 -> permission shield -> Turn 2 already present on first paint.
     const session2 = await state.native<{ id: string }>("/session", "POST", {
       title: "Initial mount interval spine",
@@ -2221,4 +2679,228 @@ test("messages.turn-path-prose-steps-compact-only-after-seen-and-settled", {
   });
   await expect(running.locator('[data-turn-path-kind="tool"]')).toHaveCount(3);
   await expect(running.locator(".otk-turn-path-fold-toggle")).toHaveCount(0);
+});
+
+async function compactTurnFixture(state: TestState, page: Page) {
+  await page.setViewportSize({ width: 1440, height: 960 });
+  const socket = await wire(page);
+  const session = await state.native<{ id: string }>("/session", "POST", {
+    title: "Compact turn path",
+  });
+  await openSession(state, page, session.id, {
+    leftCollapsed: false,
+    rightCollapsed: true,
+  });
+  const seed = "A prose turn precedes the compact turn.";
+  await state.queue([seed]);
+  await prompt(page, "Seed the turn path.");
+  const seedID = await settledNativeReply(state, session.id, seed);
+  await expect(page.locator(`[data-message="${seedID}"]`).getByText(seed))
+    .toBeVisible();
+  await expect(page.locator(".otk-response-progress")).toHaveCount(0);
+  let sequence = 0;
+
+  function upsert(id: string, at: number, parts: Part[]) {
+    const clock = socket.received.slice().reverse().find((frame) =>
+      frame.t === "content" && frame.sessionID === session.id && frame.clock
+    )?.clock as ContentClock | undefined;
+    if (!clock) throw new Error("Missing content clock for the seed reply");
+    sequence = Math.max(clock.seq, sequence) + 1;
+    const message: AssistantMessage = {
+      id,
+      sessionID: session.id,
+      role: "assistant",
+      agent: "build",
+      model: { provider: "fixture", model: "scripted" },
+      time: { created: at, completed: at + 2400 },
+      tokens: {
+        input: 1,
+        output: 1,
+        reasoning: 0,
+        cache: { read: 0, write: 0 },
+      },
+      cost: 0,
+      interrupted: false,
+      parts,
+    };
+    socket.fault({
+      t: "content",
+      sessionID: session.id,
+      clock: { ...clock, seq: sequence },
+      event: { op: "message.upsert", message },
+    });
+    return page.locator(`[data-message="${id}"]`);
+  }
+
+  return upsert;
+}
+
+function compactSkillPart(id: string, name: string, at: number): Part {
+  return {
+    kind: "tool",
+    id,
+    call: {
+      tool: "skill",
+      callID: id,
+      name,
+      output: `Instructions for ${name}.`,
+      status: "completed",
+      time: { start: at, end: at + 200 },
+    },
+  };
+}
+
+test("messages.turn-path-compact-skills-keep-individual-previews", {
+  tag: ["@messages"],
+}, async ({ state, page }) => {
+  const upsert = await compactTurnFixture(state, page);
+  const start = Date.now() + 10_000;
+  const names = ["a", "b", "c"];
+  const reply = upsert("compact-skills", start, [
+    ...names.map((name, index) =>
+      compactSkillPart(`compact-skill-${name}`, name, start + index * 200)
+    ),
+    {
+      kind: "text",
+      id: "compact-skill-prose",
+      synthetic: false,
+      blocks: [{ b: "paragraph", inline: [{ i: "text", text: prose }] }],
+    },
+  ]);
+  const fold = reply.getByRole("button", { name: "3 steps", exact: true });
+  await expect(fold).toBeVisible();
+  await fold.click();
+  const skill = reply.locator('[data-turn-path-kind="skill"]');
+  await expect(skill).toHaveCount(1);
+  const row = skill.locator(".otk-turn-path-skill-row");
+  await expect(row).toHaveText("Load skills a, b, c");
+  await expect(row.locator(":scope > button.otk-turn-path-skill-link"))
+    .toHaveCount(3);
+  expectSpineCenter(
+    "coalesced skill icon",
+    await spineAnchor(skill, ".otk-turn-path-skill-prefix"),
+  );
+  for (const name of names) {
+    const link = row.getByRole("button", { name, exact: true });
+    await link.click();
+    const dialog = page.locator('dialog[open][data-dialog="skill-preview"]');
+    await expect(dialog.getByRole("heading")).toHaveText(`Skill: ${name}`);
+    await expect(dialog.getByText(`Instructions for ${name}.`)).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
+    await expect(link).toBeFocused();
+  }
+
+  // Constrain the width available to this row so even the short fixture names wrap.
+  await row.evaluate((element) => {
+    (element as HTMLElement).style.maxInlineSize = "84px";
+  });
+  const layout = await row.evaluate((element) => {
+    const bounds = element.getBoundingClientRect();
+    const prefix = element.querySelector(".otk-turn-path-skill-prefix")!
+      .getBoundingClientRect();
+    const buttons = Array.from(
+      element.querySelectorAll("button"),
+      (button) => button.getBoundingClientRect(),
+    );
+    return {
+      wrapped: buttons.some((button) => button.top >= prefix.bottom),
+      overflow: Math.max(...buttons.map((button) => button.right)) >
+        bounds.right,
+    };
+  });
+  expect(layout).toEqual({ wrapped: true, overflow: false });
+  expectSpineCenter(
+    "wrapped skill icon on first line",
+    await spineAnchor(skill, ".otk-turn-path-skill-prefix"),
+  );
+});
+
+test("messages.turn-path-single-silent-turn-compacts-without-double-folding", {
+  tag: ["@messages"],
+}, async ({ state, page }) => {
+  const upsert = await compactTurnFixture(state, page);
+  const start = Date.now() + 10_000;
+  const tools: ToolCall[] = [
+    {
+      tool: "read",
+      callID: "compact-read",
+      path: `${state.directory}/compact.txt`,
+      loaded: [],
+      status: "completed",
+      time: { start: start + 600, end: start + 800 },
+    },
+    {
+      tool: "bash",
+      callID: "compact-bash",
+      command: "true",
+      output: "",
+      status: "completed",
+      time: { start: start + 800, end: start + 1000 },
+    },
+    {
+      tool: "search",
+      callID: "compact-search",
+      mode: "glob",
+      pattern: "*.txt",
+      status: "completed",
+      time: { start: start + 1000, end: start + 1200 },
+    },
+  ];
+  const reply = upsert("compact-silent", start, [
+    ...["a", "b", "c"].map((name, index) =>
+      compactSkillPart(`silent-skill-${name}`, name, start + index * 200)
+    ),
+    ...tools.map((call): Part => ({ kind: "tool", id: call.callID, call })),
+    compactSkillPart("silent-skill-d", "d", start + 1200),
+  ]);
+  const fold = reply.getByRole("button", { name: "7 steps", exact: true });
+  const skillRows = reply.locator(".otk-turn-path-skill-row");
+  const toolRows = reply.locator('[data-turn-path-kind="tool"]');
+  const empty = reply.getByText("No text beyond tool calls.", { exact: true });
+  const footer = reply.locator('[data-turn-path-kind="end"]');
+  await expect(fold).toBeVisible();
+  await expect(fold).toHaveAttribute("aria-expanded", "false");
+  await expect(fold.locator(".otk-turn-path-fold-fact")).toHaveText([
+    "7 steps",
+    "1.4s",
+  ]);
+  const skills = fold.getByRole("img", { name: "4 skill loads" });
+  await expect(skills).toHaveText("x 4");
+  await expect(skills.locator(".otk-turn-path-mark.is-skill svg"))
+    .toBeVisible();
+  const toolBadge = fold.getByRole("img", { name: "3 tool stops" });
+  await expect(toolBadge).toHaveText("x 3");
+  await expect(toolBadge.locator(".otk-turn-path-mark.is-tool")).toBeVisible();
+  await expect(empty).toHaveCount(0);
+  await expect(reply.locator('[data-turn-path-kind="reply"]')).toHaveCount(0);
+  await expect(skillRows).toHaveCount(0);
+  await expect(toolRows).toHaveCount(0);
+  await expect(
+    footer.getByRole("button", { name: "build details", exact: true }),
+  )
+    .toBeVisible();
+  expectSpineJoin(
+    "single silent step fold -> footer",
+    await spineAnchor(fold, ".otk-fold-card-surface"),
+    await spineAnchor(footer, ".otk-message-footer"),
+    0,
+  );
+  await fold.click();
+  await expect(skillRows).toHaveText(["Load skills a, b, c", "Load skill d"]);
+  await expect(toolRows).toHaveCount(3);
+  await expect(empty).toHaveCount(0);
+  await fold.click();
+  await expect(skillRows).toHaveCount(0);
+
+  upsert("second-silent", start + 3000, [
+    compactSkillPart("second-silent-skill", "e", start + 3000),
+  ]);
+  const outer = page.getByRole("button", { name: /^2 silent turns/ });
+  await expect(outer).toBeVisible();
+  await outer.click();
+  await page.getByRole("button", { name: "Turn 1", exact: true }).click();
+  await expect(fold).toHaveCount(0);
+  await expect(skillRows).toHaveText(["Load skills a, b, c", "Load skill d"]);
+  await expect(toolRows).toHaveCount(3);
 });

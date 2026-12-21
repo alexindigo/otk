@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
-import type { Admission, SessionID } from "@otk/contract";
+import type { Admission, ReaderReadInput, SessionID } from "@otk/contract";
 import { DigestBridge } from "../../../core/digest/bridge.ts";
 import { v2DigestBinding } from "../../../core/digest/providers.ts";
 import { registration } from "../registration.ts";
@@ -177,6 +177,11 @@ test("V2 resync reads project seeds and non-active retained owners through the d
       time_created INTEGER,
       data TEXT
     );
+    CREATE TABLE session_part(
+      message_id TEXT, session_id TEXT, ordinal INTEGER,
+      type TEXT, call_id TEXT, data TEXT
+    );
+    CREATE TABLE credential(id TEXT PRIMARY KEY, value TEXT);
     INSERT INTO session_v2 VALUES
       ('ses_parent', 'repo-a', '/repo-a', NULL, 10, 100, 15, 100, 'succeeded', 'Parent', ''),
       ('ses_idle_1', 'repo-a', '/repo-a', 'ses_parent', 20, 110, 25, 110, 'succeeded', 'Idle 1', ''),
@@ -188,11 +193,22 @@ test("V2 resync reads project seeds and non-active retained owners through the d
     INSERT INTO session_message VALUES
       ('m_active', 'ses_active', 'user', 1, 165, '{}');
   `);
+  const account = { email: "user@example.test" };
+  const payload = btoa(JSON.stringify(account)).replace(/=+$/, "");
+  writer.prepare("INSERT INTO credential VALUES (?, ?)").run(
+    "browser",
+    JSON.stringify({ type: "oauth", access: `fixture.${payload}.fixture` }),
+  );
   writer.close();
 
   const httpSessionGets: string[] = [];
   const httpMessageLists: string[] = [];
   const phases: string[] = [];
+  const live = {
+    id: "live-model",
+    providerID: "fixture-provider",
+    variant: "high",
+  };
   const server = Deno.serve(
     { hostname: "127.0.0.1", port: 0, onListen() {} },
     (request) => {
@@ -203,6 +219,22 @@ test("V2 resync reads project seeds and non-active retained owners through the d
       }
       if (path === "/api/session/active") {
         return Response.json({ data: { ses_active: { started: 75 } } });
+      }
+      if (path === "/api/mcp") return Response.json({ data: [] });
+      if (path === "/api/integration") {
+        return Response.json({
+          data: [{
+            id: "fixture",
+            name: "Fixture",
+            methods: [],
+            connections: [{
+              type: "credential",
+              method: "oauth",
+              id: "browser",
+              label: "Fixture",
+            }],
+          }],
+        });
       }
       if (path === "/api/debug/location") {
         return Response.json([{ directory: "/repo-a" }]);
@@ -250,6 +282,7 @@ test("V2 resync reads project seeds and non-active retained owners through the d
             title: id === "ses_active" ? "Active" : id,
             projectID: "repo-a",
             location: { directory: "/repo-a" },
+            model: live,
             time: {
               created: 70,
               updated: 160,
@@ -311,6 +344,10 @@ test("V2 resync reads project seeds and non-active retained owners through the d
     publish() {},
   });
   let mainThreadDbOpens = 0;
+  let transcriptReader: "worker" | "unserved" | "unproven" = "worker";
+  const transcriptCalls: ReaderReadInput[] = [];
+  const transcriptSession = "ses_transcript";
+  const transcriptID = `opcv2-${transcriptSession}`;
   const upserted = new Set<string>();
   const seedCounts = new Map<string, number>();
   const retainedSessions = [
@@ -329,7 +366,27 @@ test("V2 resync reads project seeds and non-active retained owners through the d
       harness: settings.harness,
       messages: settings.messages,
       digest: settings.digest,
-      reader: bridge.readMember.bind(bridge),
+      reader(request, signal) {
+        const input = request.input as
+          | { sessionID?: string; input?: { sessionID?: string } }
+          | undefined;
+        if (
+          request.member.startsWith("transcript.") &&
+          (input?.sessionID ?? input?.input?.sessionID) === transcriptID
+        ) {
+          transcriptCalls.push(request);
+          if (transcriptReader === "unserved") {
+            return Promise.resolve({ served: false });
+          }
+          if (transcriptReader === "unproven") {
+            return Promise.resolve({
+              served: true,
+              value: { native: false },
+            });
+          }
+        }
+        return bridge.readMember(request, signal);
+      },
     },
     {
       digest: bridge,
@@ -403,6 +460,73 @@ test("V2 resync reads project seeds and non-active retained owners through the d
       assert(upserted.has(id), `expected ${id} to be published by resync`);
     }
     assertEquals(seedCounts.get("/repo-a"), 7);
+
+    // Give the explicit read its own session so background recovery for the
+    // retained sessions cannot enter the read or HTTP assertions below.
+    const transcriptWriter = new DatabaseSync(dbPath);
+    try {
+      transcriptWriter.exec(`
+        INSERT INTO session_v2 VALUES
+          ('ses_transcript', 'repo-a', '/repo-a', NULL, 70, 160, NULL, NULL, NULL, 'Transcript', '');
+        INSERT INTO session_message VALUES
+          ('m_ses_transcript', 'ses_transcript', 'user', 1, 165, '{}');
+      `);
+    } finally {
+      transcriptWriter.close();
+    }
+    const { sequence, head, facts } = host.native.transcript.options;
+    assert(sequence && head && facts);
+    const { signal } = new AbortController();
+    const messageID = `m_${transcriptSession}`;
+    const key = { sessionID: transcriptID, messageID };
+    const input = { sessionID: transcriptID, messages: [messageID] };
+    assertEquals(await sequence(key, signal), 1);
+    assertEquals(await head(key, signal), { id: messageID, seq: 1 });
+    const native = await facts(input, signal, host.native.transcript.reader);
+    assert(native.source.startsWith("sql:"));
+    assertEquals(native.contexts[messageID].order, 1);
+    assertEquals(native.contexts[messageID].model, live);
+    const readTranscript = (ids: string[]) =>
+      ids.filter((id) => id === transcriptSession);
+    assertEquals(readTranscript(httpSessionGets), [transcriptSession]);
+    assertEquals(readTranscript(httpMessageLists), []);
+    assertEquals(transcriptCalls.splice(0).map(({ member }) => member), [
+      "transcript.position",
+      "transcript.head",
+      "transcript.facts",
+    ]);
+    assertEquals(mainThreadDbOpens, 0);
+
+    for (const fallback of ["unserved", "unproven"] as const) {
+      transcriptReader = fallback;
+      assertEquals(await sequence(key, signal), undefined);
+      assertEquals(await head(key, signal), null);
+      const api = await facts(input, signal, host.native.transcript.reader);
+      assert(api.source.startsWith("api"));
+      assertEquals(api.contexts[messageID].model, live);
+      assertEquals(transcriptCalls.splice(0).map(({ member }) => member), [
+        "transcript.position",
+        "transcript.head",
+        "transcript.facts",
+      ]);
+      assertEquals(mainThreadDbOpens, 0);
+    }
+    assertEquals(readTranscript(httpMessageLists), [
+      transcriptSession,
+      transcriptSession,
+    ]);
+    assertEquals(readTranscript(httpSessionGets), [
+      transcriptSession,
+      transcriptSession,
+      transcriptSession,
+    ]);
+
+    const providers = host.capabilities.providers;
+    assert(providers);
+    const [integration] = await providers.list({});
+    const [connection] = integration.connections;
+    assert(connection.kind === "credential");
+    assertEquals(connection.account, account);
   } finally {
     await host.core.stop();
     await server.shutdown();

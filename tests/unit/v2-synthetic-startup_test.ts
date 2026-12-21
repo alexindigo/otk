@@ -56,7 +56,7 @@ test("seedSyntheticUpgradeOtkDb writes v3 tasks + host owners that migrate to v4
   );
   try {
     const tasks = new Tasks(store);
-    assertEquals(tasks.taskVersion(directory), 0);
+    assertEquals(tasks.taskVersion(directory), 1);
     assertEquals(
       tasks.list(directory).map((task) => ({
         id: task.id,
@@ -77,7 +77,7 @@ test("seedSyntheticUpgradeOtkDb writes v3 tasks + host owners that migrate to v4
       ],
     );
     tasks.rename("synth-task-a", "synth-task-a-renamed");
-    assertEquals(tasks.taskVersion(directory), 1);
+    assertEquals(tasks.taskVersion(directory), 2);
 
     const owners = new SessionOwners(store).instances();
     assertEquals(owners, new Set(["host"]));

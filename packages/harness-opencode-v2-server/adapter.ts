@@ -23,6 +23,7 @@ import {
 import { V2ProjectSeeds } from "./project-seeds.ts";
 import { V2Providers } from "./providers.ts";
 import type { ClaudeExternalRuntime } from "./claude-external.ts";
+import { readNativeCredentialIdentities } from "./credential-identity.ts";
 import {
   affectedProjectDirectories,
   nativeProjectMetadata,
@@ -89,14 +90,18 @@ import { applyStartupChunks, runBoundedConcurrency } from "./startup-chunks.ts";
 import { V2Catalogs } from "./catalogs.ts";
 import { Transcript } from "./transcript.ts";
 import {
+  type NativeHead,
   type NativeHeadInput,
+  type NativePositionInput,
   readNativeTranscriptHead,
   readNativeTranscriptPosition,
 } from "./native-transcript-position.ts";
 import { readNativeTranscriptFacts } from "./native-transcript-facts.ts";
 import {
+  liveTurnSelection,
   readNativeImages,
   readNativeUsage,
+  type TranscriptFacts,
   type TranscriptInput,
   TranscriptReads,
 } from "./transcript-reads.ts";
@@ -123,7 +128,7 @@ import {
   hydrateResyncOwners,
   type WorkerSessionFactsBatch,
 } from "./resync-owners.ts";
-import { Messages } from "./messages.ts";
+import { Messages, type NativeSession } from "./messages.ts";
 import { localHistory } from "./history.ts";
 import { apiImageAttachment } from "./task-images.ts";
 
@@ -257,10 +262,15 @@ export class OpencodeV2ServerAdapter implements Adapter {
   };
   readonly sessionCreation: ReturnType<typeof sessionCreation>;
   readonly messages: MessageReads = {
-    list: ({ id, before }, { signal }) =>
+    list: ({ id, before, priority }, { signal }) =>
       transcriptRead(signal, async () => {
         await this.#errors.retryHistory(id);
-        const result = await this.transcript.listFacts(id, before, signal);
+        const result = await this.transcript.listFacts(
+          id,
+          before,
+          signal,
+          priority === "foreground",
+        );
         const session = result.page?.session;
         if (session) {
           session.failure = this.#errors.snapshot(id);
@@ -460,9 +470,19 @@ export class OpencodeV2ServerAdapter implements Adapter {
       },
       client: () => this.stream.readClient,
       sequence: async (
-        input: { sessionID: string; messageID?: string },
+        input: NativePositionInput,
         lifetime: AbortSignal,
       ) => {
+        if (config.reader) {
+          const value = await this.#readWorkerTranscriptMember<
+            { native: boolean; seq?: number }
+          >(
+            config.reader,
+            { member: "transcript.position", input },
+            lifetime,
+          );
+          return value?.seq;
+        }
         const native = this.#nativeTranscript(lifetime);
         if (!native) return;
         return await readNativeTranscriptPosition(
@@ -472,6 +492,16 @@ export class OpencodeV2ServerAdapter implements Adapter {
         );
       },
       head: async (input: NativeHeadInput, lifetime: AbortSignal) => {
+        if (config.reader) {
+          const value = await this.#readWorkerTranscriptMember<
+            { native: boolean; head: NativeHead | null }
+          >(
+            config.reader,
+            { member: "transcript.head", input },
+            lifetime,
+          );
+          return value?.head ?? null;
+        }
         const native = this.#nativeTranscript(lifetime);
         if (!native) return null;
         return await readNativeTranscriptHead(
@@ -481,17 +511,42 @@ export class OpencodeV2ServerAdapter implements Adapter {
           diagnostic,
         );
       },
-      ...(config.nativeDbPath && {
-        facts: (
+      ...((config.reader || config.nativeDbPath) && {
+        facts: async (
           input: TranscriptInput,
           lifetime: AbortSignal,
           messages: Messages,
-          observed?: import("./messages.ts").NativeSession,
+          observed?: NativeSession,
           lane: "foreground" | "background" = "foreground",
         ) => {
+          if (config.reader) {
+            const client = messages.client();
+            const signal = AbortSignal.any([lifetime, client.signal]);
+            const sessionID = ids.decode(input.sessionID);
+            const raw = observed ?? await client.read(
+              (api) => api.session.get({ sessionID }, { signal }),
+              signal,
+              lane === "background" ? "background" : "interactive",
+            );
+            if (raw.id !== sessionID) {
+              throw new Error("V2 transcript session changed");
+            }
+            const value = await this.#readWorkerTranscriptMember<
+              { native: boolean; facts?: TranscriptFacts }
+            >(
+              config.reader,
+              { member: "transcript.facts", input: { input, raw } },
+              signal,
+            );
+            return value?.facts ??
+              await new TranscriptReads(messages, () => undefined).facts(
+                { ...input, live: input.live ?? liveTurnSelection(raw) },
+                signal,
+              );
+          }
           const native = this.#nativeTranscript(lifetime);
           return native
-            ? readNativeTranscriptFacts(
+            ? await readNativeTranscriptFacts(
               native.source,
               messages,
               input,
@@ -499,7 +554,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
               lane,
               observed,
             )
-            : new TranscriptReads(messages, () => undefined).facts(
+            : await new TranscriptReads(messages, () => undefined).facts(
               input,
               lifetime,
             );
@@ -582,6 +637,16 @@ export class OpencodeV2ServerAdapter implements Adapter {
         return this.catalogs!.readAgentModels(resolved, signal);
       }),
       config.toolSignIns,
+      async (signal) => {
+        if (!signal) return;
+        const native = this.#nativeTranscript(signal);
+        if (native) {
+          return await readNativeCredentialIdentities(
+            native.source,
+            native.signal,
+          );
+        }
+      },
     );
     this.providers.observe(() =>
       config.report.status({ changed: ["providers"] })
@@ -815,6 +880,21 @@ export class OpencodeV2ServerAdapter implements Adapter {
         },
       } satisfies AdapterCapabilities,
     );
+  }
+  async #readWorkerTranscriptMember<T extends { native: boolean }>(
+    reader: NonNullable<OpencodeV2ServerConfig["reader"]>,
+    input: ReaderReadInput,
+    lifetime: AbortSignal,
+  ): Promise<T | undefined> {
+    const generation = this.stream.readSignal;
+    const signal = generation
+      ? AbortSignal.any([lifetime, generation])
+      : lifetime;
+    signal.throwIfAborted();
+    const result = await reader(input, signal);
+    signal.throwIfAborted();
+    const value = result.served ? result.value as T | undefined : undefined;
+    return value?.native ? value : undefined;
   }
   #nativeTranscript(lifetime: AbortSignal) {
     const path = this.config.nativeDbPath, files = this.#run?.files;

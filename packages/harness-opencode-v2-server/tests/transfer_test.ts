@@ -428,14 +428,30 @@ Deno.test("readSessionQuiescence checks active, clocks, revert, messages, inbox,
       },
     });
 
-    // Location default model fallback when session has neither model nor agent
+    // A session with neither model nor agent runs native's default agent,
+    // the first selectable one, with that agent's configured model (2.345).
     state = { ...state, session: makeSession("ses_1") };
     const defaulted = await readSessionQuiescence(deps, {
       sessionID: "opcv2-ses_1",
     });
     assertEquals(defaulted.effectiveSelection, {
+      model: { provider: "openai", model: "gpt-5" },
+      variant: "high",
+    });
+
+    // Location default model fallback when no agent configures a model
+    const configuredAgents = state.agents;
+    state = {
+      ...state,
+      agents: [{ ...(configuredAgents[0] as object), model: undefined }],
+    };
+    const located = await readSessionQuiescence(deps, {
+      sessionID: "opcv2-ses_1",
+    });
+    assertEquals(located.effectiveSelection, {
       model: { provider: "anthropic", model: "claude-default" },
     });
+    state = { ...state, agents: configuredAgents };
 
     // Active in session.active() -> busy (not blocked)
     state = { ...state, active: { ses_1: { startedAt: 10 } } };

@@ -8,11 +8,32 @@ import {
   withNativeTranscriptDb,
 } from "./native-transcript-position.ts";
 import {
+  liveTurnSelection,
   type TranscriptFacts,
   type TranscriptInput,
   TranscriptReads,
   type TranscriptSQL,
 } from "./transcript-reads.ts";
+
+export type TranscriptSessionIdentity = Pick<
+  NativeSession,
+  "id" | "projectID" | "location" | "agent" | "model" | "revert"
+>;
+
+export function readSqlTranscriptFacts(
+  reader: TranscriptReads,
+  readSql: TranscriptSQL,
+  input: TranscriptInput,
+  raw: TranscriptSessionIdentity,
+  signal: AbortSignal,
+): Promise<TranscriptFacts | undefined> {
+  // The same session read that proves the source names the live selection.
+  return reader.readSqlFacts(
+    { ...input, live: input.live ?? liveTurnSelection(raw) },
+    signal,
+    readSql,
+  );
+}
 
 export function proveTranscriptSession(
   db: Pick<DatabaseSync, "prepare">,
@@ -107,9 +128,16 @@ export async function readNativeTranscriptFacts(
       if (identity) throw error;
       return undefined;
     }, lane);
-  return await reader.facts(input, signal, readSQL, function fallbackSource() {
-    return identity
-      ? `api:fallback:sql:${identity}:${service}`
-      : `api:${service}`;
-  });
+  const facts = await readSqlTranscriptFacts(
+    reader,
+    readSQL,
+    input,
+    raw,
+    signal,
+  );
+  return facts ?? await reader.readScannedFacts(
+    { ...input, live: input.live ?? liveTurnSelection(raw) },
+    signal,
+    identity ? `api:fallback:sql:${identity}:${service}` : `api:${service}`,
+  );
 }

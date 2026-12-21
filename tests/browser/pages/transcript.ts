@@ -634,8 +634,9 @@ async function revealMeasured(
   const live = !scrollport;
   const pane = scrollport ?? page.locator(".otk-messages");
   const identity =
-    /\[data-(message|native-record|tool)(\^?=)(?:"([^"]+)"|'([^']+)'|([^\]]+))\]/
+    /\[data-(message|native-record|tool|turn-path-members)([\^~]?=)(?:"([^"]+)"|'([^']+)'|([^\]]+))\]/
       .exec(selector);
+  const spine = identity?.[1] === "turn-path-members";
   let messageID: string | undefined;
   if (live && required && identity) {
     await expect.poll(async () => {
@@ -655,7 +656,7 @@ async function revealMeasured(
           }).transcriptPublication;
           return [...messages?.values() ?? []].find((message) =>
             message.parts.length > 0 && (
-              kind === "message"
+              kind === "message" || kind === "turn-path-members"
                 ? message.id === value
                 : message.parts.some((part) => {
                   const name =
@@ -685,7 +686,10 @@ async function revealMeasured(
   }
   const probe = async () => {
     const measured = await pane.evaluate(
-      async (pane, { selector, messageID, live, completionDisclosure }) => {
+      async (
+        pane,
+        { selector, messageID, live, spine, completionDisclosure },
+      ) => {
         // A scroll notification precedes nested virtual-window installation. Join
         // the measured range (including mounted identities), not only the wheel's
         // scrollend, before treating an absent selector as an exhausted range.
@@ -722,9 +726,12 @@ async function revealMeasured(
         // Clicking the control keeps retained disclosure choices with their owner.
         const disclosure = (group: HTMLElement) =>
           Array.from(
-            group.querySelectorAll<HTMLElement>(".otk-record-group-toggle"),
+            group.querySelectorAll<HTMLElement>(
+              spine ? ".otk-turn-path-fold-toggle" : ".otk-record-group-toggle",
+            ),
           ).find((button) => button.closest("[data-record-members]") === group);
-        const ancestor = live && messageID
+        const ancestor = live && messageID &&
+            (!spine || !pane.querySelector(selector))
           ? Array.from(
             pane.querySelectorAll<HTMLElement>("[data-record-members]"),
           ).find((group) => {
@@ -773,7 +780,7 @@ async function revealMeasured(
         const element = Array.from(pane.querySelectorAll(selector)).find((
             element,
           ) =>
-            !messageID ||
+            spine || !messageID ||
             element.closest("[data-message]")?.getAttribute("data-message") ===
               messageID
           ),
@@ -794,9 +801,9 @@ async function revealMeasured(
           top: pane.scrollTop,
           height: pane.clientHeight,
           end,
-          messageID:
+          messageID: (spine && element ? messageID : undefined) ??
             element?.closest("[data-message]")?.getAttribute("data-message") ??
-              undefined,
+            undefined,
           rect: rect
             ? { top: rect.top, bottom: rect.bottom, height: rect.height }
             : undefined,
@@ -807,7 +814,7 @@ async function revealMeasured(
               pane.scrollTop,
         };
       },
-      { selector, messageID, live, completionDisclosure },
+      { selector, messageID, live, spine, completionDisclosure },
     );
     // Virtual overscan changes the first mounted match after a wheel. The
     // acquired record identity stays fixed while its geometry settles.
