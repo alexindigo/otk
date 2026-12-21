@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertRejects } from "@std/assert";
-import type { SessionID } from "@otk/contract";
+import type { SessionID, TranscriptReport } from "@otk/contract";
 import { AdapterFailure } from "../acp.ts";
 import { AntigravityAdapter } from "../adapter.ts";
 import { antigravitySessionID as ids } from "../ids.ts";
@@ -12,12 +12,34 @@ function send(
   adapter: AntigravityAdapter,
   session: SessionID,
   correlation: string,
+  text = "No tool",
 ) {
   return adapter.capabilities.prompt!.send!({
     id: session,
     correlation,
-    parts: [{ kind: "text", text: "No tool" }],
+    parts: [{ kind: "text", text }],
   }, call);
+}
+
+function terminalMessage(reports: TranscriptReport[], correlation: string) {
+  const message = reports.flatMap((report) => report.upsert?.messages ?? [])
+    .find((message) =>
+      message.id === `${correlation}:assistant` && message.terminal
+    );
+  assert(message);
+  return message;
+}
+
+function assertClear(next: TranscriptReport[], previous: number, turn: string) {
+  const clearIndex = next.findIndex((report) => report.state?.failure);
+  const userIndex = next.findIndex((report) =>
+    report.upsert?.messages?.some((message) => message.id === turn)
+  );
+  assert(clearIndex !== -1 && userIndex > clearIndex);
+  assertEquals(next[clearIndex].state?.failure, {
+    revision: previous + 1,
+    observations: [],
+  });
 }
 
 Deno.test("ACP reports an auth banner without logging the URL or retiring the peer", async () => {
@@ -204,4 +226,135 @@ Deno.test("ACP adapter defaults and legacy constructor request budget", () => {
   assertEquals([f.native.requestms, f.native.coldms], [15_000, 90_000]);
   const legacy = new AntigravityAdapter(f.native.context, 2000);
   assertEquals([legacy.requestms, legacy.coldms], [2000, 90_000]);
+});
+
+Deno.test("ACP PromptResponse usage reaches the terminal assistant even on cancellation", async () => {
+  const usage = {
+    inputTokens: 100,
+    outputTokens: 50,
+    thoughtTokens: 20,
+    cachedReadTokens: 400,
+  };
+  const expected = {
+    input: 100,
+    output: 30,
+    reasoning: 20,
+    cache: { read: 400, write: 0 },
+  };
+  const f = fixture(fake(false, {
+    promptResponse: (stopReason) => ({ stopReason, usage }),
+  }));
+  const { core } = f.adapter;
+  await core.start(f.sink);
+  try {
+    await core.createSession({ directory });
+    core.subscriptions(id, 1);
+    assertEquals((await send(f.native, id, "usage-clean")).state, "started");
+    assertEquals(terminalMessage(f.reports, "usage-clean").tokens, expected);
+    const pending = send(f.native, id, "usage-cancelled", "Wait for cancel");
+    await f.observe((op) =>
+      op.op === "message.upsert" &&
+      op.message.id === "usage-cancelled:assistant"
+    );
+    await f.native.capabilities.prompt!.abort!({ id }, call);
+    assertEquals((await pending).state, "started");
+    const cancelled = terminalMessage(f.reports, "usage-cancelled");
+    assertEquals(cancelled.tokens, expected);
+    assertEquals(cancelled.interrupted, true);
+  } finally {
+    await core.stop();
+  }
+});
+
+Deno.test("ACP refusal publishes failure to the transcript, session, message and activity", async () => {
+  const f = fixture(fake(false, {
+    promptResponse: () => ({ stopReason: "refusal" }),
+  }));
+  const { core } = f.adapter;
+  await core.start(f.sink);
+  try {
+    await core.createSession({ directory });
+    core.subscriptions(id, 1);
+    assertEquals(await send(f.native, id, "refused"), {
+      state: "started",
+      correlation: "refused",
+      message: "refused",
+    });
+    const failure = f.reports.findLast((report) =>
+      report.state?.failure?.observations.length
+    )?.state?.failure;
+    assert(failure);
+    const message = "Antigravity refused the turn because quota is exhausted.";
+    assertEquals(failure.observations, [{
+      id: `acp:failure:${failure.revision}`,
+      source: "event",
+      kind: "quota",
+      status: 429,
+      message,
+    }]);
+    const session = f.sessionReports.flatMap((report) => report.upsert ?? [])
+      .findLast((session) => session.id === id);
+    assertEquals(session?.failure, failure);
+    const terminal = terminalMessage(f.reports, "refused");
+    assertEquals(terminal.error, { kind: "quota", message });
+    assertEquals(terminal.interrupted, false);
+    const activity = f.sessionReports.flatMap((report) => report.activity ?? [])
+      .findLast((activity) => activity.state === "ended");
+    assertEquals(activity, {
+      session: id,
+      state: "ended",
+      outcome: "error",
+      cause: message,
+      reply: "refused:assistant",
+      at: 100,
+    });
+    assert(
+      f.events.some((op) =>
+        op.op === "session.error" &&
+        op.errorState?.revision === failure.revision
+      ),
+    );
+  } finally {
+    await core.stop();
+  }
+});
+
+Deno.test("ACP clears failure before the next turn at a higher revision across stop/start", async () => {
+  let stopReason = "refusal";
+  const f = fixture(fake(false, {
+    promptResponse: () => ({ stopReason }),
+  }));
+  const { core } = f.adapter;
+  await core.start(f.sink);
+  try {
+    await core.createSession({ directory });
+    await send(f.native, id, "first-error");
+    const first = f.reports.findLast((report) => report.state?.failure)?.state
+      ?.failure;
+    assert(first?.observations.length);
+
+    stopReason = "end_turn";
+    const beforeClear = f.reports.length;
+    await send(f.native, id, "first-clear");
+    assertClear(f.reports.slice(beforeClear), first.revision, "first-clear");
+
+    stopReason = "refusal";
+    await send(f.native, id, "second-error");
+    const second = f.reports.findLast((report) => report.state?.failure)?.state
+      ?.failure;
+    assert(second?.observations.length);
+    assertEquals(second.revision, first.revision + 2);
+    await core.stop();
+    await core.start(f.sink);
+    stopReason = "end_turn";
+    const beforeRestartClear = f.reports.length;
+    await send(f.native, id, "restart-clear");
+    assertClear(
+      f.reports.slice(beforeRestartClear),
+      second.revision,
+      "restart-clear",
+    );
+  } finally {
+    await core.stop();
+  }
 });

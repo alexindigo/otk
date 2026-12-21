@@ -5,6 +5,7 @@ import type {
   InstanceID,
   PipeInput,
   Process,
+  SessionsReport,
   Storage,
   TranscriptReport,
 } from "@otk/contract";
@@ -62,6 +63,10 @@ export function fake(
     >;
     rejectThoughtLevel?: boolean;
     extraSessions?: unknown[];
+    promptResponse?: (stopReason: string) => {
+      stopReason: string;
+      usage?: unknown;
+    };
     beforeRequest?: (
       method: string,
       params: { sessionId?: string },
@@ -113,6 +118,9 @@ export function fake(
   };
   const methods: string[] = [], replies: unknown[] = [];
   const configCalls: { configId: string; value: string }[] = [];
+  function promptResponse(stopReason: string) {
+    return options.promptResponse?.(stopReason) ?? { stopReason };
+  }
   let cancelled = Promise.withResolvers<void>();
   let started = 0;
   function pipe(input: PipeInput, call: Call) {
@@ -204,18 +212,18 @@ export function fake(
               await update(updateText("agent_message_chunk", "Fixture "));
               await update(updateText("agent_message_chunk", "complete"));
               saved = true;
-              return { stopReason: "end_turn" };
+              return promptResponse("end_turn");
             }
             if (params.prompt?.[0]?.text === "No tool") {
               await update(updateText("agent_message_chunk", "ok"));
               saved = true;
-              return { stopReason: "end_turn" };
+              return promptResponse("end_turn");
             }
             if (params.prompt?.[0]?.text === "Wait for cancel") {
               await update(updateText("agent_message_chunk", "Waiting"));
               await cancelled.promise;
               cancelled = Promise.withResolvers<void>();
-              return { stopReason: "cancelled" };
+              return promptResponse("cancelled");
             }
             await update(updateText("agent_message_chunk", "Fixture"));
             await update({
@@ -248,7 +256,7 @@ export function fake(
             });
             await update(updateText("agent_message_chunk", " end"));
             saved = true;
-            return { stopReason: "end_turn" };
+            return promptResponse("end_turn");
           }
           default:
             throw new AcpError(-32601);
@@ -307,6 +315,7 @@ export function fixture(
   const invalidations: Parameters<HarnessSink["invalidate"]>[0][] = [];
   const retained: ContentOp[] = [];
   const reports: TranscriptReport[] = [];
+  const sessionReports: SessionsReport[] = [];
   let native!: AntigravityAdapter;
   let arrival = Promise.withResolvers<void>();
   const sink: HarnessSink = {
@@ -361,6 +370,10 @@ export function fixture(
           instanceID: "fake" as InstanceID,
           report: {
             ...checked,
+            sessions(input) {
+              sessionReports.push(structuredClone(input));
+              checked.sessions(input);
+            },
             transcript(input) {
               reports.push(structuredClone(input));
               checked.transcript(input);
@@ -425,6 +438,7 @@ export function fixture(
     invalidations,
     retained,
     reports,
+    sessionReports,
     native,
     observe,
     waitFor,
