@@ -118,30 +118,43 @@ export function useDisclosureOwner() {
 }
 
 function DisclosureIcon(
-  props: { open?: boolean; continuation?: boolean; chevron?: boolean },
+  props: {
+    open?: boolean;
+    continuation?: boolean;
+    chevron?: boolean;
+    card?: () => Element;
+  },
 ): Element {
   return (
     <span
       class={["otk-disclosure-icon", {
         "has-continuation": props.continuation,
+        "is-card-lead": !!props.card,
       }]}
       aria-hidden="true"
     >
       <Show
-        when={props.chevron}
+        when={props.card}
         fallback={
-          <svg viewBox="0 0 9 9" fill="none">
-            <rect x=".5" y=".5" width="8" height="8" />
-            <path d="M2.5 4.5h4" />
-            <Show when={!props.open}>
-              <path d="M4.5 2.5v4" />
-            </Show>
-          </svg>
+          <Show
+            when={props.chevron}
+            fallback={
+              <svg viewBox="0 0 9 9" fill="none">
+                <rect x=".5" y=".5" width="8" height="8" />
+                <path d="M2.5 4.5h4" />
+                <Show when={!props.open}>
+                  <path d="M4.5 2.5v4" />
+                </Show>
+              </svg>
+            }
+          >
+            <svg viewBox="0 0 9 9" fill="none">
+              <path d={props.open ? "m1.5 6 3-3 3 3" : "m1.5 3 3 3 3-3"} />
+            </svg>
+          </Show>
         }
       >
-        <svg viewBox="0 0 9 9" fill="none">
-          <path d={props.open ? "m1.5 6 3-3 3 3" : "m1.5 3 3 3 3-3"} />
-        </svg>
+        {props.card?.()}
       </Show>
     </span>
   );
@@ -382,7 +395,7 @@ function arrowIntent(event: KeyboardEvent, target: EventTarget | undefined) {
 
 interface FoldProps {
   kind: DisclosureKind;
-  variant: "label" | "meta" | "compact" | "pill";
+  variant: "label" | "meta" | "compact" | "pill" | "card";
   /** A preview's More/Less control extends already-visible content. */
   indicator?: "chevron";
   framed?: boolean;
@@ -393,6 +406,8 @@ interface FoldProps {
   labelContent?: () => Element;
   lead?: () => Element;
   meta?: () => Element;
+  /** Optional tucked decoration below a card's surface. */
+  cardLayers?: () => Element;
   /** A noninteractive compact rollup remains beside, not over, the box. */
   compactMeta?: () => Element;
   hasContent: () => boolean;
@@ -470,7 +485,7 @@ export function BoundDisclosure(
     });
   };
   onCleanup(() => returnFocus(frame));
-  const label = () => (
+  const label = (includeMeta = true) => (
     <>
       <span
         class={["otk-disclosure-label", {
@@ -481,7 +496,7 @@ export function BoundDisclosure(
       >
         {props.labelContent?.() ?? props.label}
       </span>
-      {props.meta?.()}
+      {includeMeta ? props.meta?.() : undefined}
     </>
   );
   const caption = (slot?: string) => (
@@ -512,6 +527,33 @@ export function BoundDisclosure(
     });
     return props.children?.(visible);
   }
+  function CardFace() {
+    return (
+      <>
+        <DisclosureIcon card={() => props.lead?.()} />
+        <span
+          class={["otk-fold-card-surface", {
+            "is-stacked": !!props.cardLayers,
+            "is-open": visible(),
+          }]}
+        >
+          {label(false)}
+          <span class="otk-fold-card-detail">{props.meta?.()}</span>
+          <span class="otk-fold-card-chevron" aria-hidden="true">
+            <ChevronDownIcon />
+          </span>
+        </span>
+        <Show when={props.cardLayers}>
+          <span
+            class={["otk-fold-card-stack", { "is-open": visible() }]}
+            aria-hidden="true"
+          >
+            {props.cardLayers?.()}
+          </span>
+        </Show>
+      </>
+    );
+  }
   function Trigger() {
     const slot = treeTriggerClass();
     const inCompactTrack = () =>
@@ -531,6 +573,8 @@ export function BoundDisclosure(
           "is-framed": props.framed,
           "is-compact": props.variant === "compact",
           "is-pill": props.variant === "pill",
+          "is-card": props.variant === "card",
+          "has-card-stack": props.variant === "card" && !!props.cardLayers,
           "has-compact-meta": inCompactTrack(),
           "is-danger": props.tone === "danger",
         }]}
@@ -549,18 +593,27 @@ export function BoundDisclosure(
         onActivate={(event) => change(!visible(), event)}
         onArrow={(event) => handleArrow(event, trigger)}
       >
-        <DisclosureIcon
-          open={visible()}
-          chevron={props.indicator === "chevron"}
-          continuation={!slot && (props.kind === "activity" ||
-            props.kind === "silent" || props.kind === "recordKinds" ||
-            props.kind === "failureDetails")}
-        />
-        <Show when={props.variant !== "compact"}>{caption(slot)}</Show>
-        <Show when={inCompactTrack()} fallback={props.compactMeta?.()}>
-          <span class="otk-disclosure-compact-meta">
-            {props.compactMeta?.()}
-          </span>
+        <Show
+          when={props.variant === "card"}
+          fallback={
+            <>
+              <DisclosureIcon
+                open={visible()}
+                chevron={props.indicator === "chevron"}
+                continuation={!slot && (props.kind === "activity" ||
+                  props.kind === "silent" || props.kind === "recordKinds" ||
+                  props.kind === "failureDetails")}
+              />
+              <Show when={props.variant !== "compact"}>{caption(slot)}</Show>
+              <Show when={inCompactTrack()} fallback={props.compactMeta?.()}>
+                <span class="otk-disclosure-compact-meta">
+                  {props.compactMeta?.()}
+                </span>
+              </Show>
+            </>
+          }
+        >
+          <CardFace />
         </Show>
       </DisclosureButton>
     );

@@ -12,6 +12,7 @@ import {
   type DirectoryCatalogLease,
   type DraftSendCapture,
   type SendOutcome,
+  submittedChoices,
 } from "@otk/client";
 import {
   commandOptions,
@@ -68,7 +69,7 @@ export async function submitPromptCommand(
 ): Promise<SendOutcome> {
   if (!args.selection) await ctx.ready();
   const selection = args.selection ??
-    ctx.nextSelection(ctx.change((draft) => draft)).input;
+    submittedChoices(ctx.nextSelection(ctx.change((draft) => draft)));
   return await ctx.send(
     commandComposerInput(command, args, selection),
     origin,

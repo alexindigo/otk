@@ -1,0 +1,64 @@
+/* SPDX-License-Identifier: LGPL-3.0-only */
+.otk-turn-path-fold-frame {
+  min-inline-size: 0;
+}
+.otk-turn-path-fold-frame.has-tail-gap {
+  padding-block-end: var(--space-4);
+}
+.otk-turn-path-fold {
+  container-type: inline-size;
+}
+.otk-turn-path-fold-facts,
+.otk-turn-path-fold-badges,
+.otk-turn-path-fold-fact,
+.otk-turn-path-fold-badge {
+  display: flex;
+  align-items: center;
+  min-inline-size: 0;
+  font: 400 var(--text-meta) / var(--line-meta) var(--font-ui);
+  font-variant-numeric: tabular-nums;
+}
+.otk-turn-path-fold-facts {
+  flex-wrap: wrap;
+  gap: 0 var(--space-2);
+  padding-block: var(--space-2);
+}
+.otk-turn-path-fold-fact {
+  gap: var(--space-1);
+  white-space: nowrap;
+}
+.otk-turn-path-fold-fact:first-child {
+  font-size: var(--text-ui);
+  font-weight: 600;
+  color: var(--otk-fg);
+}
+.otk-turn-path-fold-turn .otk-turn-path-fold-fact:first-child {
+  font-weight: 500;
+}
+.otk-turn-path-fold-fact + .otk-turn-path-fold-fact::before {
+  content: "\00b7";
+  margin-inline-end: var(--space-1);
+  color: var(--otk-fg-3);
+}
+.otk-turn-path-fold-fact.is-error {
+  color: var(--otk-danger);
+}
+.otk-turn-path-fold-badges {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+.otk-turn-path-fold-badge {
+  flex: none;
+  gap: var(--space-1);
+  white-space: nowrap;
+}
+@container (inline-size < 570px) {
+  .otk-turn-path-fold-facts {
+    padding-block-end: var(--space-1);
+  }
+  .otk-turn-path-fold-badges {
+    justify-content: flex-start;
+    padding-block-end: var(--space-2);
+  }
+}

@@ -8,7 +8,8 @@ import {
   type LocalPromptRecord,
 } from "../prompt-record.ts";
 import { createTranscripts } from "../transcripts.ts";
-import { emptyDraft } from "../drafts.ts";
+import { createDrafts, emptyDraft } from "../drafts.ts";
+import { createState } from "../state.ts";
 import { createAdmissions, recalledVersionOf } from "../session-actions.ts";
 import {
   shellEntry,
@@ -26,6 +27,161 @@ function ledgerReceipt(params: unknown) {
     state: { phase: "admitted" },
   });
 }
+
+Deno.test("ledger admission consumes sent choices without removing a newer model or text", async () => {
+  const f = shellFixture();
+  const target = { sidecarId: "local", sessionID: "selected" };
+  const key = "local/selected";
+  const drafts = createDrafts(createState, {
+    scope: "send-selection",
+    savePrompts() {},
+    unavailable() {},
+  });
+  const ports = { ...f, drafts, prompts: drafts.prompts };
+  const actions = client.createSessionActions(ports);
+  f.entries("local", [shellEntry("selected")]);
+  const entered = Promise.withResolvers<unknown>();
+  const release = Promise.withResolvers<void>();
+  f.reply(async (_server, method, params) => {
+    if (method !== "session.outbox.enqueue") return null;
+    entered.resolve(params);
+    await release.promise;
+    return ledgerReceipt(params);
+  });
+  const firstModel = { provider: "fixture", model: "first" };
+  const secondModel = { provider: "fixture", model: "second" };
+  const sent = drafts.writer(key)({
+    ...emptyDraft(),
+    input: "First prompt",
+    agent: "review",
+    model: firstModel,
+    variant: undefined,
+    slot: "fixture",
+  });
+  try {
+    const result = actions.prompt(
+      [{ kind: "text", text: sent.input }],
+      {
+        agent: sent.agent,
+        model: sent.model,
+        selectionEdits: ["agent", "model", "variant"],
+      },
+      drafts.captureSend(key, sent),
+      "queue",
+      target,
+    );
+    await entered.promise;
+    drafts.writer(key)((current) => ({
+      ...current,
+      model: secondModel,
+      input: "Second prompt",
+    }));
+    release.resolve();
+    assertEquals((await result).kind, "accepted");
+    assertEquals(drafts.current(key), {
+      ...emptyDraft(),
+      model: secondModel,
+      input: "Second prompt",
+    });
+    const reloaded = createDrafts();
+    reloaded.restore(drafts.snapshot());
+    assertEquals(reloaded.current(key), {
+      ...emptyDraft(),
+      model: secondModel,
+    });
+    assertEquals(drafts.prompts?.draft(key)?.content, drafts.current(key));
+
+    const second = drafts.current(key);
+    assertEquals(
+      (await actions.prompt(
+        [{ kind: "text", text: second.input }],
+        { model: second.model, selectionEdits: ["model"] },
+        drafts.captureSend(key, second),
+        "queue",
+        target,
+      )).kind,
+      "accepted",
+    );
+    reloaded.restore(drafts.snapshot());
+    assertEquals(drafts.current(key), emptyDraft());
+    assertEquals(reloaded.current(key), emptyDraft());
+  } finally {
+    release.resolve();
+    actions.dispose();
+    f.resources.stop();
+  }
+});
+
+Deno.test("Recall of an unedited ledger prompt restores text without arming its selection", async () => {
+  const f = shellFixture();
+  const drafts = createDrafts(createState, {
+    scope: "recall-selection",
+    savePrompts() {},
+    unavailable() {},
+  });
+  const ports = {
+    ...f,
+    prompts: drafts.prompts,
+    recallRecords: drafts.recallRecords,
+  };
+  const target = { sidecarId: "local", sessionID: "selected" };
+  const messageID = "msg_12345678901234567890";
+  const parts = [{ kind: "text" as const, text: "Recall this text" }];
+  f.entries("local", [shellEntry("selected")]);
+  f.reply((_server, method) =>
+    Promise.resolve(
+      method === "session.outbox.input"
+        ? {
+          sessionID: target.sessionID,
+          messageID,
+          parts,
+          mode: "normal",
+          agent: "review",
+          model: { provider: "fixture", model: "native" },
+          variant: "high",
+          selectionEdits: [],
+        }
+        : method === "session.outbox.recall"
+        ? { recalled: true }
+        : method === "session.outbox.status"
+        ? { state: { phase: "withdrawn" }, afterRecall: "recall-version" }
+        : null,
+    )
+  );
+  const actions = client.createSessionActions(ports);
+  try {
+    const ledger = actions.ledger(target);
+    ledger.frame([{
+      messageID,
+      createdAt: 1,
+      intent: "queue",
+      parts,
+      state: { phase: "admitted" },
+      recallable: true,
+    }]);
+    assertEquals(
+      ledger.view(messageID, parts[0].text)?.actions.recall.enabled,
+      true,
+    );
+    const restored = Promise.withResolvers<void>();
+    const stop = drafts.subscribe(() => {
+      if (drafts.prompts?.draft("local/selected")) restored.resolve();
+    });
+    try {
+      ledger.run(messageID, "recall");
+      await restored.promise;
+    } finally {
+      stop();
+    }
+    assertEquals(drafts.current("local/selected"), {
+      ...emptyDraft(),
+      input: parts[0].text,
+    });
+  } finally {
+    actions.dispose();
+    f.resources.stop();
+  }
+});
 
 Deno.test("a synchronous prompt write failure prevents enqueue and retains the same draft", async () => {
   const f = shellFixture();

@@ -562,6 +562,7 @@ export function projectMilestoneStop(
 export function projectIntervalStops(
   group: ActivityGroup,
   replies: Readonly<Record<string, TranscriptReply>>,
+  onMember?: (key: string, stopID: string) => void,
 ): TurnPathStop[] {
   if (!group.interval || group.silent) return [];
   const visible = group.members.filter((id) => {
@@ -572,7 +573,10 @@ export function projectIntervalStops(
 
   if (!group.breakouts?.length && visible.length === 1) {
     const milestone = projectMilestoneStop(group, replies);
-    if (milestone) return [milestone];
+    if (milestone) {
+      onMember?.(visible[0], milestone.id);
+      return [milestone];
+    }
   }
 
   // Pending breakouts and mixed error breakouts stay on ActivityGroup so the
@@ -590,7 +594,7 @@ export function projectIntervalStops(
   }
 
   const runs: {
-    firstID: string;
+    memberKeys: string[];
     kind: "permission-allowed" | "permission-rejected" | "permission-pending";
     baseLabel: string;
     entries: PermissionStopEntry[];
@@ -614,8 +618,9 @@ export function projectIntervalStops(
       previous && previous.kind === kind && previous.baseLabel === baseLabel
     ) {
       previous.entries.push(entry);
+      previous.memberKeys.push(id);
     } else {
-      runs.push({ firstID: id, kind, baseLabel, entries: [entry] });
+      runs.push({ memberKeys: [id], kind, baseLabel, entries: [entry] });
     }
   }
   return runs.map((run) => {
@@ -623,8 +628,12 @@ export function projectIntervalStops(
     const label = count > 1 ? `${run.baseLabel} (${count})` : run.baseLabel;
     const detail = permissionStopDetail(run.entries);
     const preview = detail !== label ? `${label} - ${detail}` : label;
+    const id = runs.length === 1
+      ? group.key
+      : `${group.key}:${run.memberKeys[0]}`;
+    for (const member of run.memberKeys) onMember?.(member, id);
     return {
-      id: runs.length === 1 ? group.key : `${group.key}:${run.firstID}`,
+      id,
       kind: run.kind,
       label,
       preview,
@@ -645,6 +654,7 @@ export function isTurnPathChainRow(input: {
   replies: Readonly<Record<string, TranscriptReply>>;
 }): boolean {
   if (input.isGap || input.isRevert || input.isBoundary) return false;
+  if (input.key.startsWith("silent-turns:")) return true;
   if (input.group) {
     return projectIntervalStops(input.group, input.replies).length > 0;
   }

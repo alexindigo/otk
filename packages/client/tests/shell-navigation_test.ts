@@ -21,6 +21,11 @@ import { fixtureRequests } from "../../../tests/support/request-wire.ts";
 import { fixtureMessagePolicy } from "../../../tests/support/message-pages.ts";
 import { hashFor, route, sameSessionIdentity } from "../session.ts";
 import {
+  pendingSelectionChangesPane,
+  resolveAssignedTask,
+  shouldSkipRedundantExplicitRevisit,
+} from "../shell-navigation.ts";
+import {
   shellEntry,
   shellFixture,
   shellInfo,
@@ -1768,6 +1773,335 @@ Deno.test("Open checks the current committed pane when it becomes eligible, even
     assert(await f.navigation.viewSession(exact));
     f.commit(f.navigation.pane().session);
     assertEquals(await f.navigation.openSessionInTask(exact), true);
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("2.332 a quiet explicit revisit requires the same committed, already admitted session", () => {
+  const selection = { sidecarId: "local", sessionID: "tstv1-selected" };
+  const input = {
+    explicit: true,
+    at: 1,
+    revision: 1,
+    wasSettings: false,
+    pendingRoute: false,
+    failedRoute: false,
+    pendingOpen: false,
+    selection,
+    pane: selection,
+    committedPane: selection,
+    currentSelection: { ...selection, taskMember: true as const },
+    explicitlyAdmitted: client.sessionKey(
+      selection.sidecarId,
+      selection.sessionID,
+    ),
+  };
+  assertEquals(shouldSkipRedundantExplicitRevisit(input), true);
+  for (
+    const change of [
+      { explicit: false },
+      { revision: 2 },
+      { wasSettings: true },
+      { pendingRoute: true },
+      { failedRoute: true },
+      { pendingOpen: true },
+      { pane: undefined },
+      { committedPane: { ...selection, sidecarId: "remote" } },
+      { currentSelection: { ...selection, sessionID: "tstv1-other" } },
+      { explicitlyAdmitted: undefined },
+      { selection: { ...selection, rootID: "tstv1-root" } },
+      { selection: { ...selection, metadataOnly: true as const } },
+    ]
+  ) {
+    assertEquals(
+      shouldSkipRedundantExplicitRevisit({ ...input, ...change }),
+      false,
+    );
+  }
+});
+
+Deno.test("2.332 clicking the current assigned-task crumb keeps the explicit admission and acknowledges the revisit", async () => {
+  const f = fixture("");
+  const row = shellEntry("tstv1-selected");
+  const target = { sidecarId: "local", sessionID: row.id };
+  const task = shellTask("crumb-task", [row.id]);
+  const lookups = () =>
+    f.calls.filter((call) => call[1] === "tasks.destination");
+  const pending: (client.Selection | undefined)[] = [];
+  const unsubscribe = f.navigation.subscribe((state) => {
+    pending.push(state.pendingSelection);
+  });
+  try {
+    f.resources.receive("local", {
+      t: "inbox.snapshot",
+      generation: "crumb-current",
+      revision: 0,
+      inbox: { ...f.resources.inbox("local").state.inbox, tasks: [task] },
+    });
+    f.entries("local", [
+      { ...row, hierarchy: projectSessionHierarchy([row], [task]).get(row.id) },
+    ]);
+    assert(await f.navigation.viewSession(target));
+    f.navigation.observePane(f.navigation.pane().session);
+    assertEquals(f.session.state.selection, { ...target, taskMember: true });
+    assert(!f.calls.some((call) => call[1] === "sessions.opened"));
+
+    const previewLookups = lookups().length;
+    assertEquals(await f.navigation.openSessionInTask(target), true);
+    await settled();
+    assertEquals(lookups().length, previewLookups + 1);
+    assert(f.calls.some((call) => call[1] === "sessions.opened"));
+    pending.length = 0;
+
+    const revisit = f.navigation.state.revisit;
+    assert(f.navigation.requestOpen(target));
+    let published = false;
+    const opening = f.navigation.openSessionInTask(
+      target,
+      () => published = true,
+    );
+    assert(published);
+    assertEquals(await opening, true);
+    await settled();
+    assertEquals(lookups().length, previewLookups + 1);
+    assert(pending.every((selection) => selection === undefined));
+    assertEquals(f.navigation.state.revisit, revisit + 2);
+  } finally {
+    unsubscribe();
+    f.stop();
+  }
+});
+
+Deno.test("2.340 pendingSelectionChangesPane uses the server and session identity", () => {
+  const current = { sidecarId: "local", sessionID: "tstv1-selected" };
+  assertEquals(pendingSelectionChangesPane(undefined, undefined), false);
+  assertEquals(pendingSelectionChangesPane(undefined, current), false);
+  assertEquals(pendingSelectionChangesPane(current, undefined), true);
+  assertEquals(
+    pendingSelectionChangesPane({ ...current, rootID: "tstv1-root" }, current),
+    false,
+  );
+  assertEquals(
+    pendingSelectionChangesPane(
+      { ...current, sessionID: "tstv1-other" },
+      current,
+    ),
+    true,
+  );
+  assertEquals(
+    pendingSelectionChangesPane({ ...current, sidecarId: "remote" }, current),
+    true,
+  );
+});
+
+for (const sameSession of [true, false]) {
+  const destination = sameSession ? "same" : "different";
+  Deno.test(`2.340 createOffer during ${destination}-session pending admission`, async () => {
+    const f = fixture("");
+    const row = shellEntry("tstv1-selected");
+    const shown = { sidecarId: "local", sessionID: row.id };
+    const target = sameSession ? shown : { ...shown, sessionID: "tstv1-other" };
+    const task = shellTask("crumb-task", [row.id]);
+    const held = Promise.withResolvers<TaskDestination>();
+    try {
+      f.resources.receive("local", {
+        t: "inbox.snapshot",
+        generation: "crumb-create-offer",
+        revision: 0,
+        inbox: { ...f.resources.inbox("local").state.inbox, tasks: [task] },
+      });
+      f.entries("local", [row]);
+      assert(await f.navigation.viewSession(shown));
+      f.navigation.observePane(f.navigation.pane().session);
+      const offer = f.navigation.createOffer();
+      assert(offer, "The previewed session offers creation before admission");
+
+      const rpc = f.resources.sidecars.connection("local").rpc;
+      const call = rpc.call.bind(rpc);
+      rpc.call = (method, params, options) =>
+        method === "tasks.destination"
+          ? held.promise as never
+          : call(method, params, options);
+      assert(f.navigation.requestOpen(target));
+      assertEquals(f.navigation.state.pendingSelection, target);
+      assertEquals(
+        sameSessionIdentity(f.navigation.pane().session, target),
+        sameSession,
+      );
+      assertEquals(f.navigation.createOffer(), sameSession ? offer : undefined);
+    } finally {
+      f.stop();
+      held.resolve({
+        directory: row.directory,
+        hierarchy: projectSessionHierarchy([row], [task]).get(row.id)!,
+        task,
+      });
+    }
+  });
+}
+
+Deno.test("2.332 assigned task lookup follows destination and cache precedence", () => {
+  const answer = shellTask("crumb-task", ["tstv1-selected"]);
+  const inboxTask = { ...answer, name: "Inbox task" };
+  const projectTask = { ...answer, name: "Project task" };
+  const input = {
+    taskID: answer.id,
+    destinationTask: answer,
+    inboxTasks: [inboxTask],
+    projectTasks: [projectTask],
+  };
+  assertEquals(resolveAssignedTask(input), answer);
+  assertEquals(
+    resolveAssignedTask({ ...input, usePublished: true }),
+    inboxTask,
+  );
+  assertEquals(
+    resolveAssignedTask({ ...input, usePublished: true, inboxTasks: [] }),
+    projectTask,
+  );
+  assertEquals(
+    resolveAssignedTask({
+      ...input,
+      usePublished: true,
+      inboxTasks: [],
+      projectTasks: [],
+    }),
+    answer,
+  );
+  assertEquals(
+    resolveAssignedTask({ ...input, taskID: "missing" }),
+    undefined,
+  );
+});
+
+for (const cached of [true, false]) {
+  Deno.test(`2.332 assigned placement survives route admission with ${cached ? "only project-cached" : "no locally cached"} tasks`, async () => {
+    const f = fixture("");
+    const row = shellEntry("tstv1-selected");
+    const target = { sidecarId: "local", sessionID: row.id };
+    const task = { ...shellTask("crumb-task", [row.id]), closeRevision: 3 };
+    const hierarchy = projectSessionHierarchy([row], [task]).get(row.id)!;
+    const destination = { directory: row.directory, hierarchy, task };
+    const inbox = f.resources.inbox("local");
+    const reply = Promise.withResolvers<TaskDestination>();
+    const rpc = f.resources.sidecars.connection("local").rpc;
+    const call = rpc.call.bind(rpc);
+    rpc.call = (method, params, options) =>
+      method === "tasks.destination"
+        ? reply.promise as never
+        : call(method, params, options);
+    try {
+      if (cached) inbox.seedProjectTasks!(row.directory, [task]);
+      f.resources.receive("local", {
+        t: "inbox.snapshot",
+        generation: "crumb-placement",
+        revision: 0,
+        inbox: { ...inbox.state.inbox, tasks: [] },
+      });
+      assertEquals(inbox.state.inbox.tasks, []);
+      assertEquals(
+        inbox.projectTasks(row.directory),
+        cached ? [task] : undefined,
+      );
+      f.entries("local", [{ ...row, hierarchy }]);
+      f.resources.projectSession = () =>
+        Promise.resolve({ destination: row.id, taskDestination: destination });
+      f.navigation.openProject({
+        sidecarId: "local",
+        directory: row.directory,
+      });
+      await settled();
+      const placement = f.navigation.taskNavigation.follow();
+      assertEquals(placement?.kind, "task");
+      assertEquals(inbox.openedMarks().has(row.id), false);
+
+      assert(f.navigation.requestOpen(target));
+      await settled();
+      assertEquals(
+        f.navigation.taskNavigation.follow(),
+        placement,
+        "assigned placement must not change while tasks.destination is pending",
+      );
+      assertEquals(inbox.openedMarks().has(row.id), cached);
+      reply.resolve(destination);
+      await settled();
+      assertEquals(f.navigation.taskNavigation.follow(), placement);
+      assertEquals(
+        f.calls.filter((call) => call[1] === "sessions.opened"),
+        [["local", "sessions.opened", {
+          sessionID: row.id,
+          opened: true,
+          task: { id: task.id, closeRevision: 3 },
+        }]],
+      );
+    } finally {
+      reply.resolve(destination);
+      f.stop();
+    }
+  });
+}
+
+Deno.test("2.332 the first explicit revisit of a durably opened default task session is quiet", async () => {
+  const f = fixture("");
+  const row = shellEntry("tstv1-selected");
+  const target = { sidecarId: "local", sessionID: row.id };
+  const task = shellTask("crumb-task", [row.id]);
+  const hierarchy = projectSessionHierarchy([row], [task]).get(row.id)!;
+  const inbox = f.resources.inbox("local");
+  try {
+    f.entries("local", [row]);
+    f.resources.receive("local", {
+      t: "inbox.snapshot",
+      generation: "crumb-opened",
+      revision: 0,
+      inbox: {
+        ...inbox.state.inbox,
+        tasks: [task],
+        entities: {
+          [entityKey("session", row.id)]: {
+            kind: "session",
+            id: row.id,
+            state: "none",
+            previous: "none",
+            counts: { blocked: 0, working: 0, finished: 0, unseen: 0 },
+            opened: true,
+            openedAt: 1,
+          },
+        },
+      },
+    });
+    f.resources.projectSession = () =>
+      Promise.resolve({
+        destination: row.id,
+        taskDestination: { directory: row.directory, hierarchy, task },
+      });
+    f.navigation.openProject({ sidecarId: "local", directory: row.directory });
+    await settled();
+    f.navigation.observePane(f.navigation.pane().session);
+    assertEquals(f.navigation.taskNavigation.follow()?.kind, "task");
+    assertEquals(inbox.openedMarks().get(row.id), { openedAt: 1 });
+
+    const kinds: (string | undefined)[] = [];
+    const unsubscribe = f.navigation.subscribe(() => {
+      kinds.push(f.navigation.taskNavigation.follow()?.kind);
+    });
+    const firstCall = f.calls.length;
+    const revisit = f.navigation.state.revisit;
+    try {
+      assert(f.navigation.requestOpen(target));
+      await settled();
+      assertEquals(f.navigation.state.revisit, revisit + 1);
+      assert(kinds.length > 0 && kinds.every((kind) => kind === "task"));
+      assertEquals(
+        f.calls.slice(firstCall).filter((call) =>
+          call[1] === "tasks.destination"
+        ),
+        [],
+      );
+    } finally {
+      unsubscribe();
+    }
   } finally {
     f.stop();
   }

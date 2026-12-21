@@ -189,7 +189,8 @@
 .otk-project-inbox[data-collapsed=true] .otk-program-groups {
   gap: var(--space-3);
 }
-.otk-program-menu-trigger {
+.otk-program-menu-trigger,
+.otk-icon-button.otk-program-add-project {
   display: grid;
   place-items: center;
   padding: 0;

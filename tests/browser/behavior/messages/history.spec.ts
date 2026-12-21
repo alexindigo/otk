@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type { Page } from "@playwright/test";
 import { expect, test } from "../../fixtures/evidence.ts";
 import { openSession } from "../../fixtures/wire.ts";
 import { randomUUID } from "node:crypto";
@@ -207,6 +208,165 @@ test("messages.revert-files-counted-strip-reload", {
     user,
   );
   await reverted();
+});
+
+function stagedRevertDiagnostics(page: Page) {
+  const errors: string[] = [];
+  page.on("request", (request) => {
+    if (
+      new URL(request.url()).pathname === "/api/operation-diagnostic" &&
+      request.headers()["x-otk-operation"] === "Revealing-the-staged-revert"
+    ) errors.push(request.headers()["x-otk-diagnostic-cause"] ?? "");
+  });
+  return errors;
+}
+
+async function sessionWithPrompt(
+  state: import("../../fixtures/test-state.ts").TestState,
+  title: string,
+  text: string,
+) {
+  return await state.native<{ id: string }>("/session", "POST", {
+    title,
+    messages: [{ parts: [{ type: "text", text }] }],
+  });
+}
+
+test("messages.staged-revert-reveals-and-stays-with-its-session", {
+  tag: ["@messages", "@revert"],
+}, async ({ state, page }) => {
+  const sourceText = "Session A's rollback boundary";
+  const destinationText = "Session B's live prompt";
+  const source = await sessionWithPrompt(
+    state,
+    "Session A with staged revert",
+    sourceText,
+  );
+  const destination = await sessionWithPrompt(
+    state,
+    "Session B without staged revert",
+    destinationText,
+  );
+  const errors = stagedRevertDiagnostics(page);
+  await openSession(state, page, destination.id);
+  const transcript = page.getByRole("region", {
+    name: "Transcript",
+    exact: true,
+  });
+  await expect(transcript).toContainText(destinationText);
+  await openSession(state, page, source.id);
+  await expect(transcript).toContainText(sourceText);
+  const messages = await state.native<{ info: { id: string; role: string } }[]>(
+    `/session/${source.id}/message`,
+  );
+  const boundary = messages.find(({ info }) => info.role === "user")!.info.id;
+  await state.product("session.revert", {
+    sessionID: source.id,
+    messageID: boundary,
+  });
+  const group = transcript.locator(".otk-revert-group");
+  await expect(group).toHaveAttribute("data-boundary", boundary);
+  await expect(group).toBeInViewport();
+  expect(errors).toEqual([]);
+
+  const witness = await page.evaluateHandle(({ boundary, destination }) => {
+    const leaks: string[] = [];
+    const selector = '[aria-label="Transcript"]';
+    const source = document.querySelector(selector);
+    new MutationObserver(() => {
+      if (!location.hash.endsWith(`/${destination}`)) return;
+      for (const pane of Array.from(document.querySelectorAll(selector))) {
+        if (
+          pane !== source &&
+          pane.querySelector(
+            `.otk-revert-group[data-boundary="${CSS.escape(boundary)}"]`,
+          )
+        ) leaks.push(boundary);
+      }
+    }).observe(document, { childList: true, subtree: true });
+    return leaks;
+  }, { boundary, destination: destination.id });
+  await openSession(state, page, destination.id);
+  await expect(transcript).toContainText(destinationText);
+  await expect(group).toHaveCount(0);
+  await openSession(state, page, source.id);
+  await expect(group).toHaveAttribute("data-boundary", boundary);
+  expect(await witness.jsonValue()).toEqual([]);
+  expect(errors).toEqual([]);
+  await expect(page.getByText(/Revealing the staged revert.*failed/i))
+    .toHaveCount(0);
+});
+
+test("messages.clearing-a-staged-revert-retires-its-pending-reveal", {
+  tag: ["@messages", "@revert"],
+}, async ({ state, page }) => {
+  const text = "Return this message before the reveal settles";
+  const session = await sessionWithPrompt(
+    state,
+    "Clear a staged revert before viewport settlement",
+    text,
+  );
+  const errors = stagedRevertDiagnostics(page);
+  await openSession(state, page, session.id);
+  const transcript = page.getByRole("region", {
+    name: "Transcript",
+    exact: true,
+  });
+  await expect(transcript).toContainText(text);
+  const messages = await state.native<{ info: { id: string; role: string } }[]>(
+    `/session/${session.id}/message`,
+  );
+  const boundary = messages.find(({ info }) => info.role === "user")!.info.id;
+  const paint = await page.evaluateHandle(() => {
+    const request = globalThis.requestAnimationFrame.bind(globalThis);
+    const cancel = globalThis.cancelAnimationFrame.bind(globalThis);
+    const held = new Map<number, FrameRequestCallback>();
+    let id = 0;
+    globalThis.requestAnimationFrame = (callback) => {
+      held.set(--id, callback);
+      return id;
+    };
+    globalThis.cancelAnimationFrame = (id) => {
+      if (id < 0) held.delete(id);
+      else cancel(id);
+    };
+    return {
+      pending: () => held.size,
+      release() {
+        globalThis.requestAnimationFrame = request;
+        globalThis.cancelAnimationFrame = cancel;
+        return new Promise<void>((resolve) => {
+          request((time) => {
+            for (const callback of held.values()) callback(time);
+            request(() => resolve());
+          });
+        });
+      },
+    };
+  });
+  const group = transcript.locator(".otk-revert-group");
+  try {
+    await state.product("session.revert", {
+      sessionID: session.id,
+      messageID: boundary,
+    });
+    await expect.poll(() =>
+      group.getAttribute("data-boundary", { timeout: 1000 })
+    ).toBe(boundary);
+    expect(await paint.evaluate((gate) => gate.pending())).toBeGreaterThan(0);
+    const restore = group.getByRole("button", {
+      name: "Restore conversation",
+      exact: true,
+    });
+    await restore.dispatchEvent("click");
+    await expect.poll(() => group.count()).toBe(0);
+  } finally {
+    await paint.evaluate((gate) => gate.release());
+  }
+  await expect(transcript).toContainText(text);
+  expect(errors).toEqual([]);
+  await expect(page.getByText(/Revealing the staged revert.*failed/i))
+    .toHaveCount(0);
 });
 
 isolatedTest.describe("configured message details", () => {

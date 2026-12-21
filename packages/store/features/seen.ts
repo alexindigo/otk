@@ -105,12 +105,12 @@ export class Seen extends MetadataChanges<SeenChange> {
     }
     return this.db.write((scope) => {
       if (runID) {
-        this.db.connection.prepare(
-          "INSERT INTO session_run_seen(user,session,run,terminal) VALUES(?,?,?,?) ON CONFLICT DO NOTHING",
-        )
-          .run(key(user), key(session), key(runID), terminal);
-        this.changed({ user, session, time: terminal, terminal, runID }, scope);
-        return terminal;
+        const row = this.db.connection.prepare(
+          "INSERT INTO session_run_seen(user,session,run,terminal) VALUES(?,?,?,?) ON CONFLICT(user,session,run) DO UPDATE SET terminal=MAX(terminal,excluded.terminal) RETURNING terminal",
+        ).get(key(user), key(session), key(runID), terminal)!;
+        const time = Number(row.terminal);
+        this.changed({ user, session, time, terminal: time, runID }, scope);
+        return time;
       }
       const row = this.db.connection.prepare(
         "INSERT INTO session_seen(user,session,time,terminal) VALUES(?,?,0,?) ON CONFLICT(user,session) DO UPDATE SET terminal=MAX(terminal,excluded.terminal) RETURNING terminal,opened,opened_at",

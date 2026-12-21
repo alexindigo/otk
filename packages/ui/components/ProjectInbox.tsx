@@ -90,6 +90,7 @@ import {
   useOperationReporter,
 } from "../keyboard/context.tsx";
 import CommandMenu from "./CommandMenu.tsx";
+import ActionButton from "./ActionButton.tsx";
 import { contextMenuAtCenter } from "./ContextMenu.tsx";
 import SidebarRail from "./SidebarRail.tsx";
 import { contextTarget } from "./context-target.ts";
@@ -161,7 +162,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
   const add = ownedCommand(ports, {
     id: "project.add",
     title: "Add project",
-    description: "Add project - choose a directory and create a session there.",
+    description: "Add project - create or add a project directory.",
     category: "Projects",
     context: { kind: "projects", order: 0 },
     enabled: () =>
@@ -1090,6 +1091,25 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
     const editable = () =>
       program !== OTHER_PROGRAM_ID && !program.startsWith("pending:") &&
       !!props.mutateProgram && !collapsed();
+    const addProjectLabel = () => `Add project to ${section.value.name}`;
+    function addProject() {
+      const action = commands.control("dialog.open", {
+        id: "add-project",
+        input: {
+          sidecarId,
+          programID: program,
+          programName: section.value.name,
+        },
+      }, {
+        target: { sidecarId, label: section.value.name },
+        shown: () => true,
+        unshown: "The Add project dialog did not open.",
+        recovery: "Select Add project again.",
+      });
+      // The visible action has program-specific help, not the generic
+      // dialog.open command's hint.
+      return { ...action, command: undefined };
+    }
     onCleanup(() => {
       programHeadings.delete(key);
       programButtons.delete(key);
@@ -1139,12 +1159,22 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
           dropTarget={reorder.onto(key)}
           control={editable() && !editing()
             ? (
-              <CommandMenu
-                label={`Program menu for ${section.value.name}`}
-                trigger={<MoreIcon />}
-                triggerClass="otk-program-menu-trigger"
-                targets={() => [context()]}
-              />
+              <>
+                <ActionButton
+                  class="otk-icon-button otk-program-add-project"
+                  label={addProjectLabel()}
+                  tooltip={`${addProjectLabel()} - create or add a project in this program.`}
+                  action={addProject()}
+                >
+                  <PlusIcon />
+                </ActionButton>
+                <CommandMenu
+                  label={`Program menu for ${section.value.name}`}
+                  trigger={<MoreIcon />}
+                  triggerClass="otk-program-menu-trigger"
+                  targets={() => [context()]}
+                />
+              </>
             )
             : undefined}
           editor={editable() && editing()

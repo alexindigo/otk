@@ -221,6 +221,59 @@ export function sameSelection(
 export type SessionOpenResult = boolean | typeof actionSuperseded;
 type SessionIdentity = Pick<Selection, "sidecarId" | "sessionID">;
 
+export function resolveAssignedTask(input: {
+  taskID: string;
+  destinationTask?: TaskRecord;
+  usePublished?: boolean;
+  inboxTasks: readonly TaskRecord[];
+  projectTasks?: readonly TaskRecord[];
+}): TaskRecord | undefined {
+  const { taskID, destinationTask, usePublished, inboxTasks, projectTasks } =
+    input;
+  const answer = destinationTask?.id === taskID ? destinationTask : undefined;
+  return (usePublished ? undefined : answer) ??
+    inboxTasks.find(({ id }) => id === taskID) ??
+    projectTasks?.find(({ id }) => id === taskID) ??
+    answer;
+}
+
+export function pendingSelectionChangesPane(
+  pending: Selection | undefined,
+  current: Selection | undefined,
+): boolean {
+  return !!pending && !sameSessionIdentity(current, pending);
+}
+
+export function shouldSkipRedundantExplicitRevisit(input: {
+  explicit: boolean;
+  at: number;
+  revision: number;
+  wasSettings: boolean;
+  pendingRoute: boolean;
+  failedRoute: boolean;
+  pendingOpen: boolean;
+  selection: Selection;
+  pane?: Selection;
+  committedPane?: SessionIdentity;
+  currentSelection?: Selection;
+  explicitlyAdmitted?: string;
+  opened?: () => boolean;
+}): boolean {
+  const { selection, currentSelection } = input;
+  return input.explicit && input.at === input.revision && !input.wasSettings &&
+    !input.pendingRoute && !input.failedRoute && !input.pendingOpen &&
+    sameSessionIdentity(input.pane, selection) &&
+    sameSessionIdentity(input.committedPane, selection) &&
+    sameSessionIdentity(currentSelection, selection) &&
+    (selection.rootID === undefined ||
+      selection.rootID === currentSelection?.rootID) &&
+    (selection.metadataOnly === undefined ||
+      selection.metadataOnly === currentSelection?.metadataOnly) &&
+    (input.explicitlyAdmitted ===
+        sessionKey(selection.sidecarId, selection.sessionID) ||
+      input.opened?.() === true);
+}
+
 export interface ShellNavigation {
   state: ShellNavigationState;
   taskNavigation: TaskNavigation;
@@ -376,6 +429,7 @@ export function createShellNavigation(o: {
   // Lookup retirement and pane commitment are independent boundaries.
   let pendingOpen: SessionOpen | undefined;
   let committedPane: SessionIdentity | undefined;
+  let explicitlyAdmitted: string | undefined;
   let routeOpen: { hash: string; capture(open: SessionOpen): void } | undefined;
   let capturedDestination: TaskDestination | undefined;
   let closingToTaskHome = false;
@@ -445,10 +499,22 @@ export function createShellNavigation(o: {
     });
     return at;
   };
-  const findTask = (p: ProjectSelection, taskID: string) => {
+  const findTask = (
+    p: { sidecarId: string; directory?: string },
+    taskID: string,
+    destinationTask?: TaskRecord,
+    usePublished?: boolean,
+  ) => {
     const inbox = resources.inbox(p.sidecarId);
-    return inbox.state.inbox.tasks.find(({ id }) => id === taskID) ??
-      inbox.projectTasks(p.directory)?.find(({ id }) => id === taskID);
+    return resolveAssignedTask({
+      taskID,
+      destinationTask,
+      usePublished,
+      inboxTasks: inbox.state.inbox.tasks,
+      projectTasks: p.directory !== undefined
+        ? inbox.projectTasks(p.directory)
+        : undefined,
+    });
   };
   const taskNavigation = createTaskNavigation(
     findTask,
@@ -822,6 +888,7 @@ export function createShellNavigation(o: {
     captureOpen?: (open: SessionOpen) => void,
     resumeRetention?: RetentionIntent,
   ): Promise<boolean> {
+    if (cause !== "explicit") explicitlyAdmitted = undefined;
     const open = cause === "explicit"
       ? pendingOpen = {
         target,
@@ -841,15 +908,10 @@ export function createShellNavigation(o: {
     pendingRoute = attempt;
     if (open) captureOpen?.(open);
     const entry = resources.metadataEntry(target.sidecarId, target.sessionID);
-    const taskID = entry?.hierarchy?.taskID;
-    const task = taskID
-      ? resources.inbox(target.sidecarId).state.inbox.tasks
-        .find(({ id }) => id === taskID)
-      : undefined;
+    const { task, membership } = sessionDestination(target, destination);
     const previous = currentSelection();
     const alreadyShown = previous?.sidecarId === target.sidecarId &&
       previous.sessionID === target.sessionID;
-    const membership = entry?.hierarchy?.membership;
     const retention = attempt.retention;
     if (retention && retention.proof === undefined) {
       retention.proof = openWitness(membership, task);
@@ -1124,14 +1186,17 @@ export function createShellNavigation(o: {
         target.rootID === published.rootID && target.rootID !== answer.rootID);
     const hierarchy = usePublished ? published : answer ?? published;
     const member = hierarchy?.membership;
-    const task = (!usePublished ? destination?.task : undefined) ??
-      (member?.kind === "assigned"
-        ? resources.inbox(id).state.inbox.tasks.find(({ id }) =>
-          id === member.taskID
-        )
-        : undefined);
-    const root = discoveredRootID(hierarchy);
-    const directory = task?.directory ??
+    const assigned = member?.kind === "assigned" ? member : undefined;
+    const directoryHint = destination?.directory ?? hierarchy?.rootDirectory ??
+      indexed?.directory ?? store.state.project?.directory;
+    const task = assigned && findTask(
+      { sidecarId: id, directory: directoryHint },
+      assigned.taskID,
+      destination?.task,
+      usePublished,
+    );
+    const root = assigned ? undefined : discoveredRootID(hierarchy);
+    const directory = task?.directory ?? assigned?.taskDirectory ??
       (root
         ? hierarchy?.rootDirectory ?? resources.entry(id, root)?.directory
         : undefined) ??
@@ -1159,27 +1224,28 @@ export function createShellNavigation(o: {
     verified: boolean,
   ): void {
     const { sidecarId, sessionID } = target;
-    const { task, root, directory, deleted } = sessionDestination(
+    const { task, membership, root, directory, deleted } = sessionDestination(
       target,
       destination,
     );
+    // Membership already proves the task location while its record is loading.
+    const taskID = task?.id ??
+      (membership?.kind === "assigned" ? membership.taskID : undefined);
     const location = directory && presentation({ sidecarId, directory });
     taskNavigation.accept(
       location
-        ? task
-          ? { ...location, kind: "task", taskID: task.id, member: sessionID }
-          : {
-            ...location,
-            kind: root ? "discovered" : "project",
-            member: sessionID,
-          }
+        ? taskID ? { ...location, kind: "task", taskID, member: sessionID } : {
+          ...location,
+          kind: root ? "discovered" : "project",
+          member: sessionID,
+        }
         : undefined,
     );
     project(location || undefined);
     const selection: Selection = {
       ...target,
       ...(deleted ? { metadataOnly: true as const } : {}),
-      ...(task ? { taskMember: true as const } : {}),
+      ...(taskID ? { taskMember: true as const } : {}),
     };
     if (!sameSelection(currentSelection(), selection)) {
       openSelection(selection);
@@ -1204,6 +1270,13 @@ export function createShellNavigation(o: {
     }
   }
   function observePane(selection?: SessionIdentity) {
+    if (
+      !selection ||
+      explicitlyAdmitted !==
+        sessionKey(selection.sidecarId, selection.sessionID)
+    ) {
+      explicitlyAdmitted = undefined;
+    }
     committedPane = selection && {
       sidecarId: selection.sidecarId,
       sessionID: selection.sessionID,
@@ -1329,6 +1402,9 @@ export function createShellNavigation(o: {
       makeOpenEligible(attempt.open);
       if (!current()) return;
       pendingRoute = undefined;
+      if (cause === "explicit" && !deleted) {
+        explicitlyAdmitted = sessionKey(target.sidecarId, target.sessionID);
+      }
       replayDeferredView();
       if (
         cause === "explicit" && retention && !retention.requested && !deleted &&
@@ -1355,6 +1431,7 @@ export function createShellNavigation(o: {
     const selection = actions.family(input), previous = session.state.selection;
     const hash = hashFor(selection);
     const at = revision;
+    const wasSettings = store.state.settings;
     routeCause = explicit ? "explicit" : "default";
     routeOpen = captureOpen ? { hash, capture: captureOpen } : undefined;
     let accepted: boolean;
@@ -1366,9 +1443,38 @@ export function createShellNavigation(o: {
     }
     if (!accepted) return false;
     closeSettings();
-    // The URL can already name this session after a restore or history move.
-    // Suppress the duplicate history entry, not the user's Open intent.
-    if (explicit && at === revision) {
+    if (
+      shouldSkipRedundantExplicitRevisit({
+        explicit,
+        at,
+        revision,
+        wasSettings,
+        pendingRoute: !!pendingRoute,
+        failedRoute: !!failedRoute,
+        pendingOpen: !!pendingOpen,
+        selection,
+        pane: pane().session,
+        committedPane,
+        currentSelection: currentSelection(),
+        explicitlyAdmitted,
+        opened: () =>
+          resources.inbox(selection.sidecarId).openedMarks().has(
+            selection.sessionID,
+          ),
+      })
+    ) {
+      if (captureOpen) {
+        const completion = Promise.withResolvers<SessionOpenResult>();
+        completion.resolve(true);
+        captureOpen({
+          target: selection,
+          result: true,
+          publications: [],
+          completion,
+        });
+      }
+    } else if (explicit && at === revision) {
+      // A restore or history move may have shown a session without opening it.
       // Join through the pane commit, even if the destination lookup ended.
       const open = pendingOpen ?? pendingRoute?.open;
       if (open && hashFor(open.target) === hash) {
@@ -2795,7 +2901,14 @@ export function createShellNavigation(o: {
     recoverDeletedPrompt,
     cancelDeletedRecovery,
     createOffer() {
-      if (store.state.pendingSelection) return;
+      if (
+        pendingSelectionChangesPane(
+          store.state.pendingSelection,
+          pane().session,
+        )
+      ) {
+        return;
+      }
       const intent = taskNavigation.creation();
       if (!intent || !resources.connected(intent.sidecarId)) return;
       if (
@@ -3097,6 +3210,7 @@ export function createShellNavigation(o: {
       advanceIntent();
       acknowledging = undefined;
       committedPane = undefined;
+      explicitlyAdmitted = undefined;
       navigation.stop();
       releaseHistory();
       releaseLocations();

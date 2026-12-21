@@ -16,6 +16,10 @@ import { commandHints, useCommandPorts } from "../keyboard/context.tsx";
 import { tooltip } from "./tooltip.ts";
 import ButtonFace from "./ButtonFace.tsx";
 import type { ButtonAppearance } from "./button-appearance.ts";
+import {
+  showActionButtonDescription,
+  showActionButtonPendingStatus,
+} from "./action-button-status.ts";
 
 type ActionPresentation =
   | {
@@ -115,9 +119,15 @@ export default function ActionButton(
   const disablesNatively = () =>
     props.menu?.kind !== "command" && !ownerStatus() &&
     !props.focusableUnavailable && !props.inline && props.href === undefined;
+  const status = () => ({
+    menu: !!props.menu,
+    ownerStatus: ownerStatus(),
+    onFeedback: !!props.onFeedback,
+    busy: busy(),
+    pendingLabel: props.pendingLabel,
+  });
   const described = () =>
-    !props.menu && !ownerStatus() && !props.onFeedback &&
-    (!!unavailable() || busy());
+    showActionButtonDescription({ ...status(), unavailable: !!unavailable() });
   const activate = (event: MouseEvent | KeyboardEvent) => {
     if (disabled()) {
       event.preventDefault();
@@ -214,8 +224,8 @@ export default function ActionButton(
           <Show when={!availability().available}>
             <ChromeMeta>{unavailable()?.reason}</ChromeMeta>
           </Show>
-          <Show when={busy()}>
-            <span role="status">{props.pendingLabel ?? "Working..."}</span>
+          <Show when={showActionButtonPendingStatus(status())}>
+            <span role="status">{props.pendingLabel}</span>
           </Show>
         </span>
       </Show>

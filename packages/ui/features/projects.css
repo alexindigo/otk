@@ -23,3 +23,11 @@
   font-size: var(--text-heading);
   line-height: var(--line-heading);
 }
+.otk-project-directory-preview {
+  overflow-wrap: anywhere;
+}
+.otk-add-project-manual {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}

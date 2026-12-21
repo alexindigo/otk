@@ -7,12 +7,14 @@ import { isCancellation, isRealPrompt } from "@otk/protocol";
 import {
   createEffect,
   createMemo,
+  createRoot,
   createSignal,
   type Element,
   For,
   onCleanup,
   onSettled,
   Show,
+  untrack,
 } from "solid-js";
 import type {
   ContentSession,
@@ -28,11 +30,18 @@ import Message, { type MessageControl } from "./Message.tsx";
 import SessionBoundary from "./SessionBoundary.tsx";
 import ActivityGroup from "./ActivityGroup.tsx";
 import { TurnPathInterval } from "./TurnPath.tsx";
+import TurnPathFold from "./TurnPathFold.tsx";
 import {
   equalTurnPathConnections,
   projectIntervalStops,
   turnPathRowConnectionsByKey,
 } from "./turn-path.ts";
+import {
+  projectSilentTurnFolds,
+  resolveTranscriptAnchor,
+  silentTurnFoldRowKeys,
+  silentTurnOwnUsage,
+} from "./turn-path-collapse.ts";
 import RecordList from "./RecordList.tsx";
 import RecordKinds from "./RecordKinds.tsx";
 import {
@@ -84,6 +93,7 @@ import {
   type TranscriptOwner,
   type TranscriptPresence,
   type TranscriptReply,
+  unseenSessionFinish,
 } from "@otk/client";
 import {
   followViewport,
@@ -123,6 +133,7 @@ import { messagePartPresentation } from "./message-layout.ts";
 import {
   bridgeGapRun,
   projectRenderableTranscriptRows,
+  stagedRevertRevealKey,
 } from "./transcript-rows.ts";
 import { transcriptOpeningReady } from "./transcript-opening.ts";
 import { transcriptAriaBusy } from "./transcript-status.ts";
@@ -338,6 +349,7 @@ export default function SessionView(props: {
     if (!count) setPaintFailure(undefined);
   });
   const boundaryControls = new Map<string, () => void>();
+  const intervalControls = new Map<string, (stopID: string) => boolean>();
   const footerCompletion = (key: string) =>
     renderableRows().completions.get(key);
   const recordWindows = new Map<string, VirtualListControl>();
@@ -390,9 +402,31 @@ export default function SessionView(props: {
     };
   };
   const gapKey = (key: string) => gaps().has(key);
-  const rowConnections = (key: string) =>
-    turnPathRowConnectionsByKey({
+  const silentTurns = createMemo(() => {
+    const entities = sessionPorts.entities?.();
+    return projectSilentTurnFolds({
       keys: renderableRows().keys,
+      groups: recordGroups().groups,
+      replies: projection().repliesByID,
+      work: replyWork,
+      usage: silentTurnOwnUsage,
+      recovery: (reply) => !!recovery(reply),
+      confirmationID: props.rollback
+        ? props.presentation.confirmationMessageID()
+        : undefined,
+      progressID: progressRecord(),
+      revertKey: revertKey(),
+      sessionUnseen: !!(entities &&
+        unseenSessionFinish(entities, sessionPorts.sessionID())),
+    });
+  });
+  const displayKeys = createMemo((before?: readonly string[]) =>
+    reconcileKeyed(before, silentTurns().keys, (key) => key)
+  );
+  function rowConnections(key: string) {
+    const member = silentTurns().members.get(key);
+    const links = turnPathRowConnectionsByKey({
+      keys: member ? renderableRows().keys : displayKeys(),
       rowKey: key,
       isGap: gapKey,
       revertKey: revertKey(),
@@ -400,6 +434,43 @@ export default function SessionView(props: {
       groups: recordGroups().groups,
       replies: projection().repliesByID,
     });
+    // The first original row in a disclosed turn follows its toggle, even if
+    // that turn originally opened the chain below a user message.
+    return member ? { ...links, connectAbove: true } : links;
+  }
+  function rowMessageIDs(key: string): readonly string[] {
+    const records = recordGroups();
+    return (records.boundaries[key] ?? records.groups[key]?.members ??
+      [key, ...(footerCompletion(key)?.members ?? [])]).flatMap((member) =>
+        projection().repliesByID[member]?.messageIDs ?? []
+      );
+  }
+  function pinRows(keys: readonly string[]) {
+    // The virtual fold key can stay the same while another turn joins it.
+    // Rebind the native pins before releasing the previous membership.
+    function messageIDs() {
+      return keys.flatMap((key) => {
+        const fold = silentTurns().folds.get(key);
+        return (fold ? silentTurnFoldRowKeys(fold) : [key])
+          .flatMap(rowMessageIDs);
+      });
+    }
+    return createRoot((dispose) => {
+      let ids: readonly string[] = untrack(messageIDs);
+      let release = props.transcript?.pin(ids);
+      createEffect(messageIDs, (members) => {
+        const nextIDs = reconcileKeyed(ids, members, (id) => id);
+        if (nextIDs !== ids) {
+          ids = nextIDs;
+          const next = props.transcript?.pin(ids);
+          release?.();
+          release = next;
+        }
+      });
+      onCleanup(() => release?.());
+      return dispose;
+    });
+  }
   const renderGroup = (key: string, one: (key: string) => Element) =>
     gapKey(key)
       ? (
@@ -493,6 +564,14 @@ export default function SessionView(props: {
                         stops={stops()}
                         connectAbove={links().connectAbove}
                         connectBelow={links().connectBelow}
+                        control={(focus) => {
+                          intervalControls.set(key, focus);
+                          return () => {
+                            if (intervalControls.get(key) === focus) {
+                              intervalControls.delete(key);
+                            }
+                          };
+                        }}
                         onOpenChild={props.onOpenChild}
                       />
                     )}
@@ -550,6 +629,33 @@ export default function SessionView(props: {
       />
     </Show>
   );
+  function renderDisplayRow(
+    key: string,
+    renderReply: (key: string) => Element,
+  ) {
+    function renderRow(rowKey: string) {
+      return renderGroup(rowKey, renderReply);
+    }
+    return (
+      <Show when={silentTurns().folds.get(key)} fallback={renderRow(key)}>
+        {(fold) => {
+          onCleanup(pinRows([key]));
+          const links = createMemo(() => rowConnections(key), {
+            equals: equalTurnPathConnections,
+          });
+          return (
+            <TurnPathFold
+              fold={fold()}
+              connectAbove={links().connectAbove}
+              connectBelow={links().connectBelow}
+              showCost={props.prefs.showCost}
+              renderRow={renderRow}
+            />
+          );
+        }}
+      </Show>
+    );
+  }
   // The transcript may have no rows before the owner can prove it is empty.
   const noRows = createMemo(() => !renderableRowCount());
   const destination = () => sessionPorts?.composerTarget?.();
@@ -650,32 +756,45 @@ export default function SessionView(props: {
     last: projection().messageIDs.at(-1),
     exhausted: props.exhausted,
   }), () => publishHistory());
-  let window: VirtualListControl | undefined;
+  const [virtualWindow, setVirtualWindow] = createSignal<VirtualListControl>();
   let focusHome: HTMLElement | undefined;
   let source: ReturnType<typeof sourceViewport> | undefined;
+  let revealedBoundary: string | undefined;
+  const revealBoundary = createMemo(() => {
+    const state = rollbackState();
+    return state.phase === "confirming" ? undefined : revertFlowBoundary(state);
+  });
+  const revealKey = createMemo(() =>
+    stagedRevertRevealKey(rollbackState(), (key) => displayKeys().includes(key))
+  );
   createEffect(() => ({
-    boundary: revertFlowBoundary(rollbackState()),
-    phase: rollbackState().phase,
-  }), (next, previous) => {
-    if (
-      !next.boundary || next.phase === "confirming" ||
-      next.boundary === previous?.boundary && previous.phase !== "confirming"
-    ) return;
+    boundary: revealBoundary(),
+    targetKey: revealKey(),
+    control: virtualWindow(),
+  }), ({ boundary, targetKey, control }) => {
+    if (!boundary) revealedBoundary = undefined;
+    if (!targetKey || !control || targetKey === revealedBoundary) return;
+    let active = true;
+    onCleanup(() => {
+      active = false;
+    });
+    const isCurrent = () => active && revealKey() === targetKey;
     onSettled(() => {
-      void window?.reveal(revertRecordKey(next.boundary!), {
+      if (!isCurrent()) return;
+      revealedBoundary = targetKey;
+      void control.reveal(targetKey, {
         align: "nearest",
         intent: "user",
       })
         .catch((cause) => {
-          if (!isCancellation(cause)) {
-            report(cause, {
-              actionLabel: "Revealing the staged revert",
-              target: failureTarget(),
-              reason: "The reverted messages could not be brought into view.",
-              recovery:
-                "Use Jump to latest to see the revert and its Restore action.",
-            });
-          }
+          if (!isCurrent() || isCancellation(cause)) return;
+          report(cause, {
+            actionLabel: "Revealing the staged revert",
+            target: failureTarget(),
+            reason: "The reverted messages could not be brought into view.",
+            recovery:
+              "Use Jump to latest to see the revert and its Restore action.",
+          });
         });
     });
   });
@@ -689,18 +808,19 @@ export default function SessionView(props: {
     };
   };
   const { commands } = commandPorts;
-  const workTarget = (turn: string, run?: string) =>
-    props.sidecarId && props.info?.id
+  function workTarget(turn: string, run?: string) {
+    return props.sidecarId && props.info?.id
       ? workOpenTarget(
         { sidecarId: props.sidecarId, sessionID: props.info.id },
         turn,
         run,
       )
       : undefined;
-  const replyWork = (turn: string) => {
+  }
+  function replyWork(turn: string) {
     const target = workTarget(turn);
     return target && props.work?.runs(target, turn);
-  };
+  }
   const controls = new Map<string, MessageControl>();
   function bindMessageControls(
     ids: readonly string[],
@@ -744,12 +864,29 @@ export default function SessionView(props: {
       const reply = props.transcript?.projection.entry(message.id) ??
         projection().repliesByID[replyKey(message)];
       const key = reply?.key ?? replyKey(message);
+      const recordOwner = recordGroups().owners[key];
+      const interval = recordGroups().groups[recordOwner];
+      const completionOf = interval?.completionOf &&
+          footerCompletion(interval.completionOf)?.key === recordOwner
+        ? interval.completionOf
+        : undefined;
+      const folded = silentTurns().members.get(
+        completionOf ?? recordOwner ?? key,
+      );
+      if (folded) {
+        interaction.disclosures.reveal("turnPathFold", [
+          interaction.identify(folded.fold.key),
+        ]);
+        interaction.disclosures.reveal("turnPathTurn", [
+          interaction.identify(folded.turn.key),
+        ]);
+      }
       const runs = target.replyOnly ? undefined : replyWork(key);
       const run = target.partID
         ? runs?.runOf(target.partID)
         : message.parts.map((part) => runs?.runOf(part.id)).find(Boolean);
       if (run && reply) {
-        await window?.reveal(key, {
+        await virtualWindow()?.reveal(folded?.fold.key ?? key, {
           align: "nearest",
           intent: "user",
         });
@@ -758,20 +895,27 @@ export default function SessionView(props: {
         if (open) await commands.run("work.show", open);
         return;
       }
-      const ancestors = recordGroups().parents[key] ?? [];
+      let intervalStop: string | undefined;
+      if (folded && interval && !completionOf) {
+        projectIntervalStops(
+          interval,
+          projection().repliesByID,
+          (member, stop) => {
+            if (member === key) intervalStop = stop;
+          },
+        );
+      }
+      const ancestors = intervalStop ? [] : recordGroups().parents[key] ?? [];
       const part = message.parts[0];
-      const recordOwner = recordGroups().owners[key];
-      const interval = recordGroups().groups[recordOwner];
-      const completionOf = interval?.completionOf &&
-          footerCompletion(interval.completionOf)?.key === recordOwner
-        ? interval.completionOf
-        : undefined;
       if (recordOwner && part?.kind === "external" && part.activity?.fold) {
         recordKindDisclosure(interaction, recordOwner, part.activity.category)
           .set(true);
       }
       interaction.reveal(ancestors);
       const focus = () => {
+        if (intervalStop && intervalControls.get(recordOwner)?.(intervalStop)) {
+          return;
+        }
         const boundary = boundaryControls.get(recordOwner ?? key);
         if (boundary) return boundary();
         const control = controls.get(target.messageID) ??
@@ -784,12 +928,18 @@ export default function SessionView(props: {
           });
         }
         control.reveal();
+        if (folded) {
+          document.activeElement?.scrollIntoView({ block: "nearest" });
+        }
       };
-      await window?.reveal(completionOf ?? recordOwner ?? key, {
-        align: "center",
-        intent: "user",
-        focus: ancestors.length ? undefined : focus,
-      });
+      await virtualWindow()?.reveal(
+        folded?.fold.key ?? completionOf ?? recordOwner ?? key,
+        {
+          align: "center",
+          intent: "user",
+          focus: ancestors.length ? undefined : focus,
+        },
+      );
       if (completionOf) {
         const replyID = projection().repliesByID[completionOf]?.message.id;
         if (replyID) await controls.get(replyID)?.revealFooter();
@@ -830,7 +980,9 @@ export default function SessionView(props: {
     const sessionID = props.info?.id;
     if (!sessionID) return;
     const temperature = props.transcript?.state.temperature ?? "screen";
-    const paint = temperature === "screen" ? window?.paint?.() : undefined;
+    const paint = temperature === "screen"
+      ? virtualWindow()?.paint?.()
+      : undefined;
     if (
       !transcriptPaintFailed({
         renderableRowCount: renderableRowCount(),
@@ -883,9 +1035,14 @@ export default function SessionView(props: {
       setGeometry(undefined);
     });
     onSettled(() => {
-      const anchor = props.transcript?.interaction.anchor();
+      const storedAnchor = props.transcript?.interaction.anchor();
+      const anchor = storedAnchor && {
+        ...storedAnchor,
+        key: silentTurns().members.get(storedAnchor.key)?.fold.key ??
+          storedAnchor.key,
+      };
       const retained = anchor && !gapKey(anchor.key) &&
-        renderableRows().keys.includes(anchor.key) &&
+        displayKeys().includes(anchor.key) &&
         (!anchor.messageID || hasRecord(anchor.messageID));
       following = followViewport(
         list,
@@ -1101,7 +1258,7 @@ export default function SessionView(props: {
                                 {(_screen) => {
                                   return (
                                     <VirtualList
-                                      keys={renderableRows().keys}
+                                      keys={displayKeys()}
                                       anchorable={(key) => !gapKey(key)}
                                       openingReady={transcriptOpeningReady({
                                         loading: props.loading,
@@ -1146,11 +1303,13 @@ export default function SessionView(props: {
                                         ?.interaction
                                         .measurements}
                                       control={(control) => {
-                                        window = control;
+                                        setVirtualWindow(control);
                                         onCleanup(() => {
-                                          if (window === control) {
-                                            window = undefined;
-                                          }
+                                          setVirtualWindow((current) =>
+                                            current === control
+                                              ? undefined
+                                              : current
+                                          );
                                         });
                                       }}
                                       onPaintChange={() =>
@@ -1165,40 +1324,19 @@ export default function SessionView(props: {
                                         }
                                         if (position.anchor) {
                                           props.transcript?.interaction.anchor(
-                                            {
-                                              ...position.anchor,
-                                              messageID: projection()
-                                                .repliesByID[
-                                                  recordGroups()
-                                                    .groups[position.anchor.key]
-                                                    ?.members[0] ??
-                                                    position.anchor.key
-                                                ]
-                                                ?.messageIDs[0],
-                                            },
+                                            resolveTranscriptAnchor(
+                                              position.anchor,
+                                              silentTurns().folds.get(
+                                                position.anchor.key,
+                                              ),
+                                              rowMessageIDs,
+                                            ),
                                           );
                                         }
                                       }}
-                                      onPins={(keys) =>
-                                        props.transcript?.pin(
-                                          keys.flatMap((key) =>
-                                            (recordGroups().boundaries[key] ??
-                                              recordGroups().groups[key]
-                                                ?.members ??
-                                              [
-                                                key,
-                                                ...(footerCompletion(key)
-                                                  ?.members ??
-                                                  []),
-                                              ])
-                                              .flatMap((member) =>
-                                                projection().repliesByID[member]
-                                                  ?.messageIDs ?? []
-                                              )
-                                          ),
-                                        )}
+                                      onPins={pinRows}
                                       render={(key) =>
-                                        renderGroup(
+                                        renderDisplayRow(
                                           key,
                                           function renderReply(key): Element {
                                             return (
@@ -1375,6 +1513,9 @@ export default function SessionView(props: {
                                                               .lastID}
                                                             pending={reply()
                                                               .pending}
+                                                            unseen={silentTurns()
+                                                              .unseenReplyKey ===
+                                                              reply().key}
                                                             completion={completionPort(
                                                               key,
                                                               renderReply,
@@ -1556,6 +1697,7 @@ export default function SessionView(props: {
                         props.latestPrompt,
                         props.info?.selection,
                         props.sessionSelectionPending,
+                        sessionPorts?.ledger?.pendingSelection(),
                       )}
                       activity={props.activity}
                       deliveryVerdict={props.deliveryVerdict}

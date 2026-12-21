@@ -341,8 +341,8 @@ test.describe("native picker choices", () => {
         ),
     ).toEqual([
       "Auto-approve",
-      "Agent: Reviewer (Draft choice)",
-      "Model: Second fixture provider Scripted with variants (Draft choice)",
+      "Agent: Reviewer (Session choice)",
+      "Model: Second fixture provider Scripted with variants (Session choice)",
     ]);
     await prompt(page).pressSequentially("echo PICKER-SHELL");
     await prompt(page).press("Enter");
@@ -479,7 +479,11 @@ test.describe("applied choices", () => {
         request.reasoning_effort === "high"
       ),
     ).toBe(true);
-    await expect(page.locator(".otk-variant-picker > button")).toHaveClass(
+    await expect(page.locator(".otk-variant-picker > button")).toHaveAttribute(
+      "aria-label",
+      "Variant: High",
+    );
+    await expect(page.locator(".otk-variant-picker > button")).not.toHaveClass(
       /is-applied/,
     );
     const retained = await Promise.all(
@@ -495,9 +499,8 @@ test.describe("applied choices", () => {
       }),
     );
     await page.reload();
-    await expect(page.locator(".otk-variant-picker > button")).toHaveAttribute(
-      "aria-label",
-      "Variant: High, agent default",
+    await expect(page.locator(".otk-variant-picker > button")).toHaveText(
+      "High",
     );
     for (const { kind, label, applied } of retained) {
       const trigger = page.locator(`.otk-${kind}-picker > button`);
@@ -505,8 +508,19 @@ test.describe("applied choices", () => {
       if (applied) await expect(trigger).toHaveClass(/is-applied/);
       else await expect(trigger).not.toHaveClass(/is-applied/);
     }
+    const applied = await state.product("session.messages", {
+      sessionID: session.id,
+    });
+    if (!("items" in applied)) {
+      throw new Error("Transcript read was superseded");
+    }
+    const variant = applied.prompt?.variant ??
+      applied.session.selection?.variant ??
+      "";
     await openPicker(page, "variant");
-    await expect(page.locator('.otk-variant-picker [data-picker-key=""]'))
+    await expect(page.locator(
+      `.otk-variant-picker [data-picker-key=${JSON.stringify(variant)}]`,
+    ))
       .toHaveAttribute("aria-selected", "true");
     await page.keyboard.press("Escape");
     await pick(page, "variant", "low");

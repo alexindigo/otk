@@ -1,0 +1,236 @@
+{
+  "issue": "2.339",
+  "frames": {
+    "composer-agent@1280": {
+      "reply-token-count": {
+        "expect": "Turn-path elements carry their own block padding while the spine rail remains continuous."
+      }
+    },
+    "composer-draft@1280": {
+      "reply-token-count": {
+        "expect": "Turn-path elements carry their own block padding while the spine rail remains continuous."
+      }
+    },
+    "composer-model@1280": {
+      "reply-token-count": {
+        "expect": "Turn-path elements carry their own block padding while the spine rail remains continuous."
+      }
+    },
+    "composer-variant@1280": {
+      "reply-token-count": {
+        "expect": "Turn-path elements carry their own block padding while the spine rail remains continuous."
+      }
+    },
+    "cta-terminal-run@1280": {
+      "primary-cta": {
+        "expect": "The transcript behind the terminal action moves as turn-path rows gain block padding.",
+        "rects": [
+          [
+            942,
+            414,
+            78,
+            36
+          ],
+          [
+            372,
+            242,
+            356,
+            49
+          ],
+          [
+            728,
+            270,
+            373,
+            27
+          ],
+          [
+            410,
+            291,
+            318,
+            6
+          ]
+        ]
+      }
+    },
+    "discovered-working@1280": {
+      "reply-token-count": {
+        "expect": "Turn-path elements carry their own block padding while the spine rail remains continuous."
+      }
+    },
+    "discovered-working@600": {
+      "header-token-count": {
+        "expect": "Turn-path elements carry their own block padding while the spine rail remains continuous."
+      }
+    },
+    "form-dock@1280": {
+      "reply-token-count": {
+        "expect": "Turn-path elements carry their own block padding while the spine rail remains continuous."
+      },
+      "transcript": {
+        "expect": "Turn-path elements carry their own block padding while the spine rail remains continuous."
+      }
+    },
+    "image-dialog@1280": {
+      "image-dialog": {
+        "expect": "Turn-path elements carry their own block padding while the spine rail remains continuous."
+      }
+    },
+    "panel-activity@1280": {
+      "reply-token-count": {
+        "expect": "Turn-path elements carry their own block padding while the spine rail remains continuous."
+      }
+    },
+    "panel-images-agent@1280": {
+      "reply-token-count": {
+        "expect": "Turn-path elements carry their own block padding while the spine rail remains continuous."
+      }
+    },
+    "panel-images-yours@1280": {
+      "reply-token-count": {
+        "expect": "Turn-path elements carry their own block padding while the spine rail remains continuous."
+      }
+    },
+    "panel-sessions@1280": {
+      "reply-token-count": {
+        "expect": "Turn-path elements carry their own block padding while the spine rail remains continuous."
+      }
+    },
+    "panel-timeline@1280": {
+      "reply-token-count": {
+        "expect": "Turn-path elements carry their own block padding while the spine rail remains continuous."
+      }
+    },
+    "panel-work-collapsed@1280": {
+      "reply-token-count": {
+        "expect": "Turn-path elements carry their own block padding while the spine rail remains continuous."
+      }
+    },
+    "panel-work-expanded@1280": {
+      "reply-token-count": {
+        "expect": "Turn-path elements carry their own block padding while the spine rail remains continuous."
+      }
+    },
+    "permission-dock@1280": {
+      "reply-token-count": {
+        "expect": "Turn-path elements carry their own block padding while the spine rail remains continuous."
+      }
+    },
+    "permission-hidden@1280": {
+      "reply-token-count": {
+        "expect": "Turn-path elements carry their own block padding while the spine rail remains continuous."
+      }
+    },
+    "permission-hidden@600": {
+      "header-token-count": {
+        "expect": "Turn-path elements carry their own block padding while the spine rail remains continuous."
+      }
+    },
+    "question-answered-native@1280": {
+      "transcript": {
+        "expect": "Turn-path elements carry their own block padding while the spine rail remains continuous."
+      }
+    },
+    "question-answered-native@600": {
+      "transcript": {
+        "expect": "Turn-path elements carry their own block padding while the spine rail remains continuous."
+      }
+    },
+    "question-answered@1280": {
+      "transcript": {
+        "expect": "Turn-path elements carry their own block padding while the spine rail remains continuous."
+      }
+    },
+    "question-answered@600": {
+      "transcript": {
+        "expect": "Turn-path elements carry their own block padding while the spine rail remains continuous."
+      }
+    },
+    "recovered-retry@1280": {
+      "reply-footer": {
+        "expect": "Turn-path elements carry their own block padding while the spine rail remains continuous."
+      }
+    },
+    "recovered-retry@600": {
+      "reply-footer": {
+        "expect": "Turn-path elements carry their own block padding while the spine rail remains continuous."
+      }
+    },
+    "run-failed@1280": {
+      "reply-footer": {
+        "expect": "Turn-path elements carry their own block padding while the spine rail remains continuous.",
+        "rects": [
+          [
+            372,
+            261,
+            736,
+            160
+          ],
+          [
+            372,
+            245,
+            273,
+            15
+          ]
+        ]
+      }
+    },
+    "run-failed@600": {
+      "reply-footer": {
+        "expect": "Turn-path elements carry their own block padding while the spine rail remains continuous.",
+        "rects": [
+          [
+            72,
+            261,
+            456,
+            160
+          ],
+          [
+            72,
+            245,
+            273,
+            15
+          ]
+        ]
+      }
+    },
+    "terminal-dock@1280": {
+      "reply-token-count": {
+        "expect": "Turn-path elements carry their own block padding while the spine rail remains continuous."
+      }
+    },
+    "transcript-compaction@1280": {
+      "compaction-token-count": {
+        "expect": "Turn-path elements carry their own block padding while the spine rail remains continuous."
+      },
+      "transcript": {
+        "expect": "Turn-path elements carry their own block padding while the spine rail remains continuous."
+      }
+    },
+    "transcript-compaction@600": {
+      "compaction-token-count": {
+        "expect": "Turn-path elements carry their own block padding while the spine rail remains continuous."
+      },
+      "transcript": {
+        "expect": "Turn-path elements carry their own block padding while the spine rail remains continuous."
+      }
+    },
+    "transcript-error@1280": {
+      "reply-footer": {
+        "expect": "Turn-path elements carry their own block padding while the spine rail remains continuous."
+      },
+      "transcript": {
+        "expect": "Turn-path elements carry their own block padding while the spine rail remains continuous."
+      }
+    },
+    "transcript-reply@1280": {
+      "transcript": {
+        "expect": "Turn-path elements carry their own block padding while the spine rail remains continuous."
+      }
+    },
+    "transcript-running@1280": {
+      "transcript": {
+        "expect": "Turn-path elements carry their own block padding while the spine rail remains continuous."
+      }
+    }
+  }
+}

@@ -29,8 +29,11 @@ export type DisclosureKind =
   | "permissionActivityScope"
   | "takeover"
   | "formDecline"
+  | "addProjectAdvanced"
   | "containerPaths"
-  | "turnPathStop";
+  | "turnPathStop"
+  | "turnPathFold"
+  | "turnPathTurn";
 export type DisclosureLifetime = "durable" | "tab" | "occurrence" | "request";
 export interface DisclosurePolicy {
   lifetime: DisclosureLifetime;
@@ -65,8 +68,11 @@ export const DISCLOSURE_KINDS = {
   },
   takeover: { default: true, lifetime: "request", empty: "leaf" },
   formDecline: { default: false, lifetime: "request", empty: "hide" },
+  addProjectAdvanced: { default: false, lifetime: "occurrence", empty: "hide" },
   containerPaths: { default: false, lifetime: "tab", empty: "hide" },
   turnPathStop: { default: false, lifetime: "tab", empty: "hide" },
+  turnPathFold: { default: false, lifetime: "tab", empty: "hide" },
+  turnPathTurn: { default: false, lifetime: "tab", empty: "hide" },
 } as const satisfies Readonly<Record<DisclosureKind, DisclosurePolicy>>;
 
 export type DurableKind = {

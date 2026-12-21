@@ -7,6 +7,9 @@ import {
   equalRecordContent,
   reconcileKeyed,
   type RecordProjection,
+  revertFlowBoundary,
+  revertRecordKey,
+  type SessionRevertState,
   type TranscriptInteraction,
   type TranscriptReply,
 } from "@otk/client";
@@ -25,6 +28,16 @@ export interface RenderableTranscriptRows {
   /** Each shown gap marker's run of gap keys, newest first. */
   gapRuns: Map<string, readonly string[]>;
   showOlder: boolean;
+}
+
+export function stagedRevertRevealKey(
+  state: SessionRevertState,
+  hasRow: (key: string) => boolean,
+): string | undefined {
+  const boundary = revertFlowBoundary(state);
+  if (!boundary || state.phase === "confirming") return;
+  const key = revertRecordKey(boundary);
+  return hasRow(key) ? key : undefined;
 }
 
 /**
