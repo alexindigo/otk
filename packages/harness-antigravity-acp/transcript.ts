@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type {
+  ActivityFact,
   MessageFact,
   PartFact,
   PromptPartInput,
@@ -17,7 +18,89 @@ export type PromptBlock = { type: "text"; text: string } | {
   data: string;
   mimeType: string;
 };
-type Turn = { id: string; assistant?: MessageFact; user?: MessageFact };
+type Turn = {
+  id: string;
+  startedAt?: number;
+  assistant?: MessageFact;
+  user?: MessageFact;
+};
+
+export type AcpTerminal = {
+  at: number;
+  runID: string;
+  outcome: "succeeded" | "failed" | "interrupted";
+};
+
+export function acpActivityFact({
+  session,
+  title,
+  state,
+  reply,
+  runID,
+  startedAt,
+  at,
+  outcome,
+  terminal,
+}: {
+  session: SessionID;
+  title?: string;
+  state: "busy" | "idle" | "ended";
+  reply?: string;
+  runID?: string;
+  startedAt?: number;
+  at?: number;
+  outcome?: "idle" | "aborted" | "error";
+  terminal?: AcpTerminal;
+}): ActivityFact {
+  const id = runID ?? reply ?? session;
+  const activity = {
+    session,
+    state,
+    ...(reply !== undefined ? { reply } : {}),
+    ...(at !== undefined ? { at } : {}),
+    ...(outcome !== undefined ? { outcome } : {}),
+  };
+  if (state === "busy") {
+    return {
+      ...activity,
+      work: {
+        keys: [id],
+        fresh: true,
+        items: [{
+          id,
+          kind: "execution",
+          label: "Execution",
+          title: title || "Untitled session",
+          ...(startedAt !== undefined ? { startedAt } : {}),
+        }],
+      },
+    };
+  }
+  const evidence = terminal ?? (state === "ended" && at !== undefined
+    ? {
+      at,
+      runID: id,
+      outcome: outcome === "aborted"
+        ? "interrupted"
+        : outcome === "error"
+        ? "failed"
+        : "succeeded",
+    } satisfies AcpTerminal
+    : undefined);
+  return {
+    ...activity,
+    work: { keys: [], fresh: true, items: [] },
+    ...(evidence && {
+      terminal: {
+        terminal: evidence.at,
+        runID: evidence.runID,
+        outcome: evidence.outcome,
+        origin: "live",
+        observedLive: true,
+      },
+    }),
+  };
+}
 
 export function promptBlocks(
   parts: readonly PromptPartInput[],
@@ -162,6 +245,7 @@ export class Transcript {
     readonly sessionID: SessionID,
     readonly report: ReportPort,
     readonly stream?: StreamID,
+    private readonly title?: () => string | undefined,
   ) {}
 
   #emit(facts: Omit<TranscriptReport, "session" | "stream">) {
@@ -193,7 +277,7 @@ export class Transcript {
       ...selection,
     };
     this.messages.push(user);
-    this.#turn = { id: messageID, user };
+    this.#turn = { id: messageID, startedAt: at, user };
     this.#emit({ upsert: { messages: [cloneMessage(user)] } });
   }
 
@@ -238,12 +322,15 @@ export class Transcript {
     if (this.stream) {
       this.report.sessions({
         stream: this.stream,
-        activity: [{
+        activity: [acpActivityFact({
           session: this.sessionID,
+          title: this.title?.(),
           state: "busy",
           reply: message.id,
+          runID: turn.id,
+          startedAt: turn.startedAt ?? at,
           at,
-        }],
+        })],
       });
     }
     return turn.assistant = message;
@@ -344,9 +431,10 @@ export class Transcript {
     }
   }
 
-  end(at?: number, interrupted = false) {
-    const assistant = this.#turn?.assistant;
+  end(at?: number, interrupted = false, failed = false) {
+    const turn = this.#turn;
     this.#turn = undefined;
+    const assistant = turn?.assistant;
     if (!assistant) return;
     const streamedParts = assistant.parts.filter(function streamed(part) {
       return part.kind === "text" || part.kind === "reasoning";
@@ -362,7 +450,7 @@ export class Transcript {
       }
     }
     assistant.terminal = true;
-    assistant.interrupted = interrupted;
+    assistant.interrupted = interrupted || failed;
     if (at !== undefined) assistant.time.completed = at;
     // Refresh reasoning identities before the bridge seals their canonical
     // bodies. Send the terminal message only after those parts are sealed.
@@ -383,13 +471,14 @@ export class Transcript {
     if (this.stream) {
       this.report.sessions({
         stream: this.stream,
-        activity: [{
+        activity: [acpActivityFact({
           session: this.sessionID,
           state: "ended",
-          outcome: interrupted ? "aborted" : "idle",
+          outcome: interrupted ? "aborted" : failed ? "error" : "idle",
           reply: assistant.id,
+          runID: turn.id,
           at,
-        }],
+        })],
       });
     }
   }
