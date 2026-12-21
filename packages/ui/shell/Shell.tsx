@@ -36,7 +36,7 @@ import {
 } from "@otk/protocol";
 import {
   canRenameProject,
-  type CollectionState,
+  type ClientTabs,
   CommandHub,
   type ConfirmActionOptions,
   type Draft,
@@ -50,6 +50,8 @@ import {
   mergeRehomedSelection,
   operationFailure,
   pendingCreationKey,
+  projectLandingPresentation,
+  type ProjectLandingState,
   projectProgramAccounts,
   type ProjectSelection,
   providerInstanceForPlace,
@@ -88,24 +90,50 @@ function ProgramAccountsRow(props: {
 }
 
 function ProjectLanding(props: {
-  state: CollectionState | "unavailable";
+  state: ProjectLandingState;
   title: string;
   context: string;
   progress: string;
+  tabsModel: Pick<ClientTabs, "tasks" | "discovered">;
+  onOpenDiscovered(): Promise<boolean>;
 }) {
+  const presentation = createMemo(() =>
+    projectLandingPresentation({
+      state: props.state,
+      progress: props.progress,
+      taskCount: props.tabsModel.tasks().length,
+      discoveredCount: props.tabsModel.discovered()?.count ?? 0,
+    })
+  );
+  const open = ownedAction("Open Discovered", () => props.onOpenDiscovered(), {
+    enabled: () => presentation().showDiscoveredAction,
+  });
+  const openDiscovered = useCommandPorts().commands.control(
+    open.commandId,
+    undefined,
+    {
+      target: { directory: props.context, label: props.title },
+      shown: () => true,
+      unshown: "Discovered sessions did not open.",
+      recovery: "Try opening Discovered sessions again.",
+    },
+  );
   return (
-    <Show when={props.state !== "items"}>
+    <Show when={presentation().show}>
       <div class="otk-welcome">
         <PaneState>
           <PaneHero
             context={props.context}
             title={props.title}
-            signal={props.state === "loading" ? "loading" : "rest"}
-            readout={props.state === "loading"
-              ? props.progress || "Loading sessions..."
-              : props.state === "unavailable"
-              ? "Sessions unavailable. Reconnect or choose a different project."
-              : "No sessions yet. Start a new session."}
+            signal={presentation().signal}
+            readout={presentation().readout}
+            action={presentation().showDiscoveredAction
+              ? (
+                <ActionButton action={openDiscovered} appearance="cta-label">
+                  Open Discovered
+                </ActionButton>
+              )
+              : undefined}
           />
         </PaneState>
       </div>
@@ -134,7 +162,11 @@ import {
 } from "./notifications.ts";
 import { registerServerCommands } from "./commands/server.ts";
 import { permissionNotificationDetail } from "../features/permission-notification.tsx";
-import { CommandProvider } from "../keyboard/context.tsx";
+import {
+  CommandProvider,
+  ownedAction,
+  useCommandPorts,
+} from "../keyboard/context.tsx";
 import ActionButton from "../components/ActionButton.tsx";
 import { createShellState } from "../state/shell.ts";
 import { ProjectPaneScope } from "./project-pane.ts";
@@ -1523,6 +1555,12 @@ export default function Shell(
                                       <ProjectLanding
                                         state={navigation.projectLanding()}
                                         context={owner.directory}
+                                        tabsModel={tabsFor(owner)}
+                                        onOpenDiscovered={() =>
+                                          navigation.selectDiscovered(
+                                            owner,
+                                            true,
+                                          )}
                                         progress={digestFooterProgress(
                                           owner.sidecarId,
                                           owner.directory,
