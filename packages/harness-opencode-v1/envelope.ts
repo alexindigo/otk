@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 /** Select payload.type without allocating any message/part values. */
 export function envelopeType(json: string): string | undefined {
   const whitespace = (offset: number) => {
@@ -48,7 +49,7 @@ export function envelopeType(json: string): string | undefined {
       if (end < 0) return;
       // A matching ASCII key, even fully escaped as \uXXXX, cannot be longer.
       const matches = end - i <= name.length * 6 + 2 &&
-        JSON.parse(json.slice(i, end)) === name;
+        parseJson(json.slice(i, end)) === name;
       i = whitespace(end);
       if (json[i] !== ":") return;
       i = whitespace(i + 1);
@@ -70,7 +71,7 @@ export function envelopeType(json: string): string | undefined {
     if (type === undefined || json[type] !== '"') return;
     const end = stringEnd(type);
     if (end < 0) return;
-    return JSON.parse(json.slice(type, end));
+    return parseJson(json.slice(type, end));
   } catch {
     // If selection fails, leave validation and diagnostics to the full decoder.
     return undefined;

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import { opencodeV1SessionID } from "@otk/harness-opencode-v1";
 import {
   opencodeV2SessionID,
@@ -108,7 +109,7 @@ export function migrateV1ToV2(store: OtkDb, path: string): MigrationResult {
     try {
       receipt(
         "preferences",
-        { shellLayout: JSON.parse(layout.value) },
+        { shellLayout: parseJson(layout.value) },
         collect,
       );
     } catch { /* Preserve malformed preferences. */ }
@@ -118,7 +119,7 @@ export function migrateV1ToV2(store: OtkDb, path: string): MigrationResult {
       try {
         receipt(
           String(row.receipt_kind),
-          JSON.parse(row.receipt_json),
+          parseJson(row.receipt_json),
           collect,
         );
       } catch { /* Preserve malformed receipts byte-for-byte. */ }
@@ -160,7 +161,7 @@ export function migrateV1ToV2(store: OtkDb, path: string): MigrationResult {
       let json = row.receipt_json;
       if (typeof json === "string") {
         try {
-          const value = JSON.parse(json), original = JSON.stringify(value);
+          const value = parseJson(json), original = JSON.stringify(value);
           receipt(String(row.receipt_kind), value, convert);
           const changed = JSON.stringify(value);
           if (changed !== original) json = changed;

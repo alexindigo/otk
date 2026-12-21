@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import type { OtkDb, StoreWrite } from "../db.ts";
 import type { FeatureMigrations } from "../migrations.ts";
 
@@ -159,7 +160,7 @@ export class SavedBranches {
 
   #exact(scope: BranchScope, session: string, witness: BranchWitness) {
     return this.#copies(scope, session, witness.boundary).find((row) => {
-      const saved = JSON.parse(row.witness) as BranchWitness;
+      const saved = parseJson(row.witness) as BranchWitness;
       return sameBranchWitness(saved, witness) &&
         (row.pending === 1 || !!saved.stage && saved.stage === witness.stage);
     });
@@ -172,7 +173,7 @@ export class SavedBranches {
     stage: string,
   ): string | undefined {
     return this.#copies(scope, session, boundary).find((row) =>
-      (JSON.parse(row.witness) as BranchWitness).stage === stage
+      (parseJson(row.witness) as BranchWitness).stage === stage
     )?.witness;
   }
 
@@ -200,7 +201,7 @@ export class SavedBranches {
         ? this.#exact(
           scope,
           staged.session,
-          JSON.parse(staged.witness) as BranchWitness,
+          parseJson(staged.witness) as BranchWitness,
         )
         : undefined;
       if (!winner) return this.finalize(scope, id, count, tx);

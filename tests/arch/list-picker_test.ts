@@ -135,6 +135,7 @@ Deno.test("ListPicker uses shared owners and prompt selection flows through one 
   for (
     const invalid of [
       "JSON.parse(key)",
+      'import { parseJson as decode } from "@otk/json"; decode(key);',
       "modelGroups(catalog)",
       "toggleFavouriteModel(prefs, ref)",
       "let queue = Promise.resolve()",

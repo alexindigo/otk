@@ -19,9 +19,16 @@ dependencyBypasses((source) =>
 // Public library dependencies; each native adapter owns its protocol boundary.
 const allowed: Record<string, readonly string[]> = {
   contract: [],
+  json: [],
   "target-contract": [],
+  "target-ssh-core": ["target-contract"],
+  "target-ssh": ["target-contract", "target-ssh-core"],
   targets: [],
-  "target-libvirt-local": ["target-contract"],
+  "target-libvirt-local": ["target-contract", "target-ssh-core"],
+  "target-proxmox-lxc": ["target-contract", "target-ssh-core"],
+  "target-digitalocean": ["target-contract", "target-ssh-core"],
+  "rag-contract": [],
+  "rag-agora": ["rag-contract"],
   protocol: [],
   content: ["protocol"],
   harness: ["protocol"],
@@ -56,6 +63,7 @@ export function dependencyError(
     if (!match) return "OTK dependencies must use bare public package names";
     const to = match[1];
     if (!present.has(to)) return `package ${to} is not in this workspace`;
+    if (to === "json") return;
     if (production && from !== to && !allowed[from]?.includes(to)) {
       return `${from} must not depend on ${to}`;
     }
@@ -112,12 +120,15 @@ export function dependencyError(
     return;
   }
   if (production && from === "protocol") {
-    return "protocol must be dependency-free";
+    return "protocol depends only on json";
   }
   if (production && from === "client" && /solid/i.test(specifier)) {
     return "client must remain framework-free";
   }
-  if (production && from === "client") return "client depends only on protocol";
+  if (production && from === "client") {
+    return "client depends only on protocol and json";
+  }
+  if (production && from === "json") return "json must be dependency-free";
   if (
     production &&
     !["harness-opencode-v1", "harness-opencode-v2-server"].includes(from!) &&
@@ -498,6 +509,8 @@ Deno.test("dependency checks reject private paths, upward edges and legacy escap
       ["packages/client/mod.ts", "../../main.ts"],
       ["tests/unit/example.ts", "../../sidecar/auth/state.ts"],
       ["packages/client/rpc.ts", "npm:ws"],
+      ["packages/json/mod.ts", "npm:parser"],
+      ["packages/json/mod.ts", "@otk/protocol"],
       ["tests/unit/example.ts", "../../web/src/state/reduce.ts"],
       ["packages/ui/mod.ts", "../../web/src/ui/App.tsx"],
       ["packages/ui/mod.ts", "@otk/harness-opencode-v1"],
@@ -511,6 +524,8 @@ Deno.test("dependency checks reject private paths, upward edges and legacy escap
       ["packages/content/mod.ts", "@otk/protocol"],
       ["packages/harness-opencode-v1/mod.ts", "@otk/content"],
       ["packages/ui/mod.ts", "@otk/client"],
+      ["packages/protocol/mod.ts", "@otk/json"],
+      ["packages/client/mod.ts", "@otk/json"],
       ["main.ts", "@otk/ui"],
       ["packages/protocol/mod.ts", "./messages.ts"],
       ["packages/protocol/tests/example.ts", "@std/assert"],
@@ -1037,6 +1052,10 @@ Deno.test("final application entries compose public kit modules and keep reflect
       "@otk/signing", // Main injects the signing port; Docker has no signing-package edge.
       "@otk/targets",
       "@otk/target-libvirt-local",
+      "@otk/target-ssh",
+      "@otk/target-proxmox-lxc",
+      "@otk/target-digitalocean",
+      "@otk/rag-agora",
     ],
   );
   assertEquals(imports(await read("web/src/features.ts")), ["@otk/ui"]);
@@ -1087,8 +1106,8 @@ Deno.test("final application entries compose public kit modules and keep reflect
     assertEquals(
       mappings.map((match) => match[2]).sort(),
       config === "web/vite.config.ts"
-        ? ["client", "content", "protocol", "ui"]
-        : ["client", "protocol", "ui"],
+        ? ["client", "content", "json", "protocol", "ui"]
+        : ["client", "json", "protocol", "ui"],
     );
     for (const match of mappings) {
       const entry = new URL(match[3], new URL(config, root));

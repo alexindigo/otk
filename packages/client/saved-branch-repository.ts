@@ -3,6 +3,7 @@ const encodeBase64 = (bytes: Uint8Array) =>
   btoa(Array.from(bytes, (byte) => String.fromCharCode(byte)).join(""));
 const decodeBase64 = (value: string) =>
   Uint8Array.from(atob(value), (char) => char.charCodeAt(0));
+import { parseJson } from "@otk/json";
 import {
   LEGACY_BRANCH_PREFIX,
   legacyBranchKey,
@@ -138,7 +139,7 @@ export function createSavedBranchRepository(
             const text = parts.join("");
             records.push({
               type: chunk.type,
-              value: chunk.type === "legacy" ? text : JSON.parse(text),
+              value: chunk.type === "legacy" ? text : parseJson(text),
             });
             break;
           }

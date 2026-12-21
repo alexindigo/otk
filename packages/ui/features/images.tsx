@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import { createEffect, onCleanup, Show } from "solid-js";
 import {
   createTaskImages,
@@ -43,7 +44,7 @@ export function registerImagesPanel(
           fallback={<PaneState message="Open a task to see its images." />}
         >
           {(key) => {
-            const [sidecarId, taskID] = JSON.parse(key) as [string, string],
+            const [sidecarId, taskID] = parseJson(key) as [string, string],
               connection = shell.connection(sidecarId);
             const members = () => shell.taskMembers(taskID);
             const model = createTaskImages({
@@ -141,7 +142,6 @@ export function registerImagesPanel(
                       lamp: group.lamp,
                       who: imageWho(item),
                       created: item.created,
-                      now: shell.now(),
                       text: item.text,
                     };
                   },
@@ -167,7 +167,6 @@ export function registerImagesPanel(
                 state={model.state}
                 groups={model.groups()}
                 multipleMembers={members().length > 1}
-                now={shell.now}
                 thumbnail={(position) =>
                   imageRead(commands, thumbnail(position))}
                 rank={model.index}

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import {
   type NativeTurnTiming,
   TurnTimingAccumulator,
@@ -591,7 +592,7 @@ export class TranscriptReads {
       );
     const images = sqlImageFacts(sql, sessionID, rows.map((r) => String(r.id)));
     return rows.map((r) => {
-      const model = r.model ? record(JSON.parse(String(r.model))) : {};
+      const model = r.model ? record(parseJson(String(r.model))) : {};
       const syntheticSource = isSyntheticTurnAnchorSource(r.synthetic_source)
         ? r.synthetic_source
         : undefined;
@@ -616,7 +617,7 @@ export class TranscriptReads {
             : undefined,
       };
       if (row.type === "assistant") {
-        const clocks = JSON.parse(String(r.clocks ?? "[]"));
+        const clocks = parseJson<unknown[]>(String(r.clocks ?? "[]"));
         const questions = questionCalls(clocks);
         if (questions.length) row.questions = questions;
         row.timing = timingEvidence({
@@ -637,7 +638,7 @@ export class TranscriptReads {
             provider: row.model?.providerID ?? "",
             model: row.model?.id ?? "",
           },
-          tokens: tokens(r.tokens ? JSON.parse(String(r.tokens)) : undefined),
+          tokens: tokens(r.tokens ? parseJson(String(r.tokens)) : undefined),
           cost: reported(r.cost),
           completed: row.timing.terminal,
           time: { start: row.created, end: row.completed },
@@ -864,12 +865,12 @@ export class TranscriptReads {
     const contexts: TranscriptFacts["contexts"] = {};
     for (const row of rows) {
       const followingRaw = row.type === "user" && row.following
-        ? record(JSON.parse(String(row.following)))
+        ? record(parseJson(String(row.following)))
         : undefined;
       const switched: TurnSelection = {
         agent: text(row.agent),
         model: row.model
-          ? parseModelRecord(JSON.parse(String(row.model)))
+          ? parseModelRecord(parseJson(String(row.model)))
           : undefined,
       };
       const following: TurnSelection | undefined = followingRaw
@@ -956,7 +957,7 @@ export class TranscriptReads {
       ).get(sid, afterSeq, end)
       : undefined;
     const postModel = selectedModel?.model
-      ? parseModelRecord(JSON.parse(String(selectedModel.model)))
+      ? parseModelRecord(parseJson(String(selectedModel.model)))
       : undefined;
     const runsLive = unansweredRunsLive(
       !!latest && lastAssistant?.seq == null,
@@ -1090,7 +1091,7 @@ export class TranscriptReads {
       ...(typeof row.current_name === "string"
         ? {
           current: (() => {
-            const p = record(JSON.parse(String(row.current_scalar))),
+            const p = record(parseJson(String(row.current_scalar))),
               state = record(p.state);
             return toolProgress(
               row.current_name,
@@ -1119,7 +1120,7 @@ export class TranscriptReads {
     if (!sql) return;
     this.observe?.("tools");
     const extract = (data: string, ordinal: number, messageID: string) => {
-      const p = record(JSON.parse(data)),
+      const p = record(parseJson(data)),
         state = record(p.state),
         meta = record(state.metadata),
         time = record(p.time);

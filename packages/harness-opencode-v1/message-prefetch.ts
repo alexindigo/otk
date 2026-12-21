@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import type {
   DigestBoundary,
   TranscriptMetadata,
@@ -87,7 +88,7 @@ export class MessagePrefetchCache {
   get(key: string): PrefetchPage | undefined {
     this.#expire();
     const entry = this.#entries.get(key);
-    return entry && JSON.parse(new TextDecoder().decode(entry.bytes));
+    return entry && parseJson(new TextDecoder().decode(entry.bytes));
   }
   put(session: string, key: string, value: PrefetchPage): void {
     this.#expire();

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import {
   DEFAULT_PREFS,
   isPreference,
@@ -30,7 +31,7 @@ function capturePreference(key: PreferenceKey, value: unknown) {
   }
   // The journal and RPC use JSON. Capture that data once, without retaining
   // a view's store proxies or publishing a value different from the write.
-  const captured: unknown = JSON.parse(JSON.stringify(value));
+  const captured: unknown = parseJson(JSON.stringify(value));
   if (!isPreference(key, captured)) {
     throw new TypeError("Invalid captured preference value");
   }

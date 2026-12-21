@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import {
   canonicalRequest,
   createRequestMetadata,
@@ -425,7 +426,7 @@ export class RequestCoordinator {
   /** Targets with a received operation, for an observer's initial pass. */
   operationTargets(principal: string): OperationTarget[] {
     return [...this.#operations.keys()].flatMap((key) => {
-      const [owner, kind, id] = JSON.parse(key) as [
+      const [owner, kind, id] = parseJson(key) as [
         string,
         OperationTarget["kind"],
         string,
@@ -738,7 +739,7 @@ export class RequestCoordinator {
               diagnosticID: record.diagnostic_id!,
               diagnosticSource: "server",
               ...(record.error_field ? { field: record.error_field } : {}),
-              facts: record.error_facts ? JSON.parse(record.error_facts) : {
+              facts: record.error_facts ? parseJson(record.error_facts) : {
                 action: record.method,
                 target: {
                   sessionID: record.scope_session ?? undefined,

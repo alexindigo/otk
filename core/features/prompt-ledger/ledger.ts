@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import { HarnessError } from "@otk/harness";
 import {
   ascendingID,
@@ -204,7 +205,7 @@ export function ledgerInput(p: Record<string, unknown>): OutboxInput {
 /** The input as the ledger stores it: absent options are absent, never
  * `undefined`, so its canonical form and fingerprint are stable. */
 export function jsonValue<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value)) as T;
+  return parseJson(JSON.stringify(value)) as T;
 }
 
 function parseBranchScope(value: unknown): OutboxPrompt["branchScope"] {
@@ -967,7 +968,7 @@ export class PromptLedger implements FrameSource {
   }
 
   #unpack(row: Row): OutboxInput {
-    return JSON.parse(this.#store.readPayload(row)) as OutboxInput;
+    return parseJson(this.#store.readPayload(row)) as OutboxInput;
   }
   /** An explicit Send again is offered only where delivery stays unknown
    * without an exact native check, and only once. */
@@ -1260,7 +1261,7 @@ export class PromptLedger implements FrameSource {
       reads.getSession(row.sessionID, signal, "send"),
     );
     const owner = row.branchScope
-      ? JSON.parse(row.branchScope) as BranchScope
+      ? parseJson(row.branchScope) as BranchScope
       : undefined;
     const verdict = await decidePromptBranch(
       session,

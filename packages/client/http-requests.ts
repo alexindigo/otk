@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import { isProgressCode, randomID } from "@otk/protocol";
 import type {
   ClientRequestPolicy,
@@ -70,7 +71,7 @@ function parseEvent(
 ): RequestEvent {
   let value: unknown;
   try {
-    value = JSON.parse(line);
+    value = parseJson(line);
   } catch {
     throw new RequestDataFailure("OTK returned malformed request-event JSON");
   }

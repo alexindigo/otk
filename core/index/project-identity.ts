@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import {
   type ProjectEvidence,
   type ProjectEvidenceRequest,
@@ -341,7 +342,7 @@ export class ProjectIdentity {
   #contributor(source: string): [instance: string, native: string] {
     if (source.startsWith(instanceSourcePrefix)) {
       try {
-        const parts = JSON.parse(source.slice(instanceSourcePrefix.length));
+        const parts = parseJson(source.slice(instanceSourcePrefix.length));
         if (
           Array.isArray(parts) && parts.length === 2 &&
           parts.every((v) => typeof v === "string")
@@ -1331,7 +1332,7 @@ export class ProjectIdentity {
         continue;
       }
       affectedScopes.add(k);
-      const [source, scope] = JSON.parse(k);
+      const [source, scope] = parseJson<[source: string, scope: string]>(k);
       const ownerIDs: string[] = [];
       for (const id of owners) {
         ownerIDs.push(id);

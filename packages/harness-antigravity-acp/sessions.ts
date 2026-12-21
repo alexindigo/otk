@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import type { SessionFact, SessionsListInput } from "@otk/contract";
 import { AdapterFailure, expectObject, expectText, text } from "./acp.ts";
 import { antigravitySessionID as ids } from "./ids.ts";
@@ -36,6 +37,9 @@ export async function* nativeList(
     if (!Array.isArray(result.sessions)) {
       throw new Error("Invalid ACP session list");
     }
+    if (result.nextCursor != null && typeof result.nextCursor !== "string") {
+      throw new Error("Invalid ACP session cursor");
+    }
     for (const value of result.sessions) yield session(value);
     cursor = text(result.nextCursor) || undefined;
     if (cursor) {
@@ -67,7 +71,9 @@ export async function sessionPage(
   let after: SessionFact | undefined;
   if (input.cursor) {
     try {
-      const [g, s, id, updated] = JSON.parse(input.cursor);
+      const [g, s, id, updated] = parseJson<
+        [string, string, SessionFact["id"], number]
+      >(input.cursor);
       if (
         g !== generation || s !== scope || !ids.is(id) ||
         !Number.isFinite(updated)

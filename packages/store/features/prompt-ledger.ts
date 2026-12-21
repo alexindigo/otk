@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import type { OtkDb, StoreWrite } from "../db.ts";
 import type { FeatureMigrations } from "../migrations.ts";
 import { PromptLedgerFiles } from "./prompt-ledger-files.ts";
@@ -61,7 +62,7 @@ function decode<S extends StoredLedgerState>(
   row: Record<string, unknown> | undefined,
 ): LedgerRow<S> | undefined {
   if (!row) return;
-  return { ...row, state: JSON.parse(String(row.state)) } as LedgerRow<S>;
+  return { ...row, state: parseJson(String(row.state)) } as LedgerRow<S>;
 }
 
 /** Owns ledger records and their payload files. The caller owns transitions

@@ -7,6 +7,7 @@ import type {
   ToolCallFact,
   ToolResultItemFact,
 } from "@otk/contract";
+import { parseJsonRecord } from "@otk/json";
 import { stripVTControlCharacters } from "node:util";
 import type { NativeMessage } from "./messages.ts";
 import { optionalSessionID } from "./ids.ts";
@@ -150,7 +151,8 @@ export function interpretTool(
   child: string | undefined;
   title: string | undefined;
 } {
-  const input = record(rawInput), metadata = record(rawMetadata);
+  const input = parseJsonRecord(rawInput, { partial: true });
+  const metadata = record(rawMetadata);
   return {
     name: sharedToolName(name),
     sourceName: name,

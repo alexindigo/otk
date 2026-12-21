@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import { dirname, isAbsolute, join, relative } from "@std/path";
 import type {
   ProgramContainerStatus,
@@ -470,6 +471,7 @@ export class DockerInstance {
     try {
       this.#targets = await targets.open({
         home: this.#paths.home,
+        control: this.#paths.control,
       });
     } catch (error) {
       this.#warn(error);
@@ -669,7 +671,7 @@ export class DockerInstance {
       : await this.#command(args, { signal });
     signal.throwIfAborted();
     try {
-      const [container] = JSON.parse(output) as ContainerInspection[];
+      const [container] = parseJson(output) as ContainerInspection[];
       if (!validContainerID(container?.Id)) throw new Error();
       return container;
     } catch {

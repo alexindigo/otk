@@ -9,6 +9,7 @@ export default defineConfig({
         new URL("../../../client/mod.ts", import.meta.url).pathname,
       "@otk/protocol":
         new URL("../../../protocol/mod.ts", import.meta.url).pathname,
+      "@otk/json": new URL("../../../json/mod.ts", import.meta.url).pathname,
     },
   },
 });

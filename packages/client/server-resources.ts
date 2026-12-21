@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import {
   type ContainerTerminalStatus,
   instanceLabel,
@@ -90,8 +91,16 @@ import {
 import { createState, type StateFactory } from "./state.ts";
 import type { ProviderControls } from "./providers.ts";
 import { createServerProviders } from "./server-providers.ts";
+import {
+  createKnowledgeSearch,
+  type KnowledgeSearch,
+} from "./knowledge-search.ts";
 import type { ProviderDialogTarget } from "@otk/protocol";
-import { createProgress, type ProgressDisplay } from "./progress.ts";
+import {
+  createProgress,
+  type ProgressDisplay,
+  scopedProgressDisplay,
+} from "./progress.ts";
 import { type ClientTabs, createTabs, type TabInput } from "./tabs.ts";
 import {
   createTaskActions,
@@ -186,6 +195,7 @@ export interface DraftCatalogBorrower {
 }
 
 export interface ServerResources {
+  knowledgeSearch(sidecarId: string): KnowledgeSearch;
   adapterSettings(id: string): readonly AdapterSetting[] | undefined;
   pendingAdapter(kind: string): boolean | undefined;
   setAdapterSetting(
@@ -202,6 +212,7 @@ export interface ServerResources {
   providerTarget(
     id: string,
     selection?: Selection,
+    instanceID?: string,
   ): {
     key: string;
     scope: ProviderDialogTarget;
@@ -748,7 +759,9 @@ export function createServerResources(o: {
         }, options);
       }
       if (field.startsWith("project:")) {
-        const [sidecarId, directory] = JSON.parse(field.slice(8));
+        const [sidecarId, directory] = parseJson<[string, string]>(
+          field.slice(8),
+        );
         return rpc.call("layout.project", {
           sidecarId,
           directory,
@@ -756,7 +769,9 @@ export function createServerResources(o: {
           ...guard,
         }, options);
       }
-      const [sidecarId, kind, id] = JSON.parse(field.slice(5));
+      const [sidecarId, kind, id] = parseJson<
+        [string, SessionTreeTarget["kind"], string]
+      >(field.slice(5));
       return rpc.call("layout.tree", {
         sidecarId,
         kind,
@@ -1173,10 +1188,13 @@ export function createServerResources(o: {
       connected: () => attached(id),
       scopes: () => targetScopeChoices(programs(id).programs),
       read: () => rpc().call("targets.list", {}),
+      discover: (provider, signal) =>
+        rpc().call("targets.discover", { provider }, { signal }),
       upsert: (input) => rpc().call("targets.upsert", input),
       remove: (input) => rpc().call("targets.remove", input),
       grant: (input) => rpc().call("targets.grant", input),
       revoke: (input) => rpc().call("targets.revoke", input),
+      destroyFork: (input) => rpc().call("targets.fork.destroy", input),
     });
     targetReplicas.set(id, replica);
     return replica;
@@ -2378,12 +2396,8 @@ export function createServerResources(o: {
       });
       return { execution, native, signing, dispose: native.dispose };
     },
-    progress: (id, directory) => {
-      const owner = progressOwner(id),
-        label = "Indexing sessions";
-      const local = owner.display(directory ?? "", label);
-      return local.text ? local : owner.display("", label);
-    },
+    progress: (id, directory) =>
+      scopedProgressDisplay(progressOwner(id), directory, "Indexing sessions"),
     ownsFailure: (cause) =>
       sidecars.state.list.some((server) =>
         sidecars.connection(server.id).rpc.ownsFailure(cause)
@@ -2734,6 +2748,13 @@ export function createServerResources(o: {
       };
     },
     ...providerPorts,
+    knowledgeSearch(sidecarId) {
+      return createKnowledgeSearch(
+        sidecars.connection(sidecarId).rpc,
+        factory,
+        sidecarId,
+      );
+    },
     entries,
     metadataEntries: () =>
       sidecars.state.list.flatMap((s) => projectOwner(s.id).metadata()),

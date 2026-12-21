@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import type {
   ChoiceAdmission,
   ClientIntent,
@@ -101,7 +102,7 @@ export function intentWriteThrough<T>(options: {
     return { ...entry, value: options.decode(entry.value) };
   }
   function load(): Map<string, Pair> {
-    const saved: [string, Pair, boolean?][] = JSON.parse(
+    const saved: [string, Pair, boolean?][] = parseJson(
       tryStorageOperation(() => storage?.getItem(key)) ?? "[]",
     );
     return new Map(saved.flatMap(([id, pair, held]) => {
@@ -324,7 +325,7 @@ export function durableChoices<T, S = T>(o: {
     scope = next;
     try {
       const bytes = tryStorageOperation(() => o.storage?.getItem(next));
-      const records = JSON.parse(bytes ?? "[]") as [
+      const records = parseJson(bytes ?? "[]") as [
         string,
         SavedChoice<S>,
         SavedChoice<S> | null,

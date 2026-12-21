@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import type { NativeMetadata } from "./native-metadata.ts";
 import type { SessionListInput, SessionListResult } from "./session-lists.ts";
 import type { NativeCatalogReaders } from "./catalog-facts.ts";
 import type { ImageAttachmentInput } from "./image-reads.ts";
 
-import { TurnTimingAccumulator } from "./native-turn-timing.ts";
+import {
+  TurnTimingAccumulator,
+  type TurnTimingEvidence,
+} from "./native-turn-timing.ts";
 import { DigestImages } from "./digest-images.ts";
 import {
   isTurnAnchorMessage,
@@ -2354,7 +2358,7 @@ export class OpencodeV2TranscriptDigestSink {
       ).get(job.sessionID)
       : undefined;
     const last = latest
-      ? JSON.parse(String(latest.scalar)) as ScalarMessage
+      ? parseJson(String(latest.scalar)) as ScalarMessage
       : undefined;
     const coveredTurns = complete
       ? this.storage.sql.prepare(
@@ -2510,7 +2514,7 @@ export class OpencodeV2TranscriptDigestSink {
         ).iterate(id, turn)
       ) {
         if (value.timing) {
-          const evidence = JSON.parse(String(value.timing));
+          const evidence = parseJson<TurnTimingEvidence>(String(value.timing));
           timing.add(settled ? { ...evidence, terminal: true } : evidence);
         }
       }
@@ -2549,7 +2553,7 @@ export class OpencodeV2TranscriptDigestSink {
       const rows = this.storage.sql.prepare(
         "SELECT seq,scalar FROM opcv2_transcript_header WHERE session_id=? AND seq>? AND turn_id=? ORDER BY seq LIMIT ?",
       ).all(id, after, turn, this.policy.batch);
-      for (const r of rows) values.push(JSON.parse(String(r.scalar)));
+      for (const r of rows) values.push(parseJson(String(r.scalar)));
       if (rows.length < this.policy.batch) break;
       after = Number(rows.at(-1)!.seq);
       await this.#yield(signal);
@@ -2718,7 +2722,7 @@ export class OpencodeV2TranscriptDigestSink {
       last = this.storage.sql.prepare(
         "SELECT json_extract(scalar,'$.current') AS current FROM opcv2_transcript_helper WHERE session_id=? AND json_type(scalar,'$.current')='object' ORDER BY json_extract(scalar,'$.current.startedAt') DESC,message_id DESC LIMIT 1",
       ).get(job.sessionID),
-      tool = last ? record(JSON.parse(String(last.current))) : undefined;
+      tool = last ? record(parseJson(String(last.current))) : undefined;
     const helper: HelperProgress & { state: HelperSummary["state"] } = {
       state: "ready",
       toolCount: count,

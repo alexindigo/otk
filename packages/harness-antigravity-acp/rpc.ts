@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 
 type ID = string | number;
 type Frame = Record<string, unknown> & { id?: ID | null };
@@ -25,7 +26,7 @@ export function encodeFrame(frame: Frame): Uint8Array {
 }
 
 function parseFrame(value: string): Frame {
-  const parsed: unknown = JSON.parse(value);
+  const parsed: unknown = parseJson(value);
   if (
     !parsed || typeof parsed !== "object" || Array.isArray(parsed) ||
     Reflect.get(parsed, "jsonrpc") !== "2.0"

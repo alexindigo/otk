@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import type {
   FormAnswer,
   FormField,
@@ -60,7 +61,7 @@ const retention: FormRetention = {
     kept.delete(id);
   },
 };
-const copy = (value: FormState): FormState => JSON.parse(JSON.stringify(value));
+const copy = (value: FormState): FormState => parseJson(JSON.stringify(value));
 export function forgetForm(id: string): void {
   kept.delete(id);
 }
@@ -149,6 +150,7 @@ function issue(
 export function deriveForm(
   fields: readonly FormField[],
   drafts: Readonly<Record<string, FormDraft>>,
+  context?: Readonly<FormAnswer>,
 ): FormProjection {
   const answer: FormAnswer = Object.create(null),
     active: FormField[] = [],
@@ -158,7 +160,9 @@ export function deriveForm(
   for (const field of fields) {
     if (
       field.type !== "external" && !field.when?.every((w) => {
-        const value = answer[w.key];
+        const value = answer[w.key] !== undefined
+          ? answer[w.key]
+          : context?.[w.key];
         if (value === undefined) return false;
         const hit = Array.isArray(value)
           ? value.includes(String(w.value))

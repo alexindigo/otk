@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 export const SAVED_BRANCH_CHUNK = 64 * 1024;
 export const SAVED_BRANCH_LIST_PAGE = 100;
 export const LEGACY_BRANCH_PREFIX = "otk.branch-history.v1/";
@@ -10,7 +11,7 @@ export function legacyBranchKey(
   }
   const delimiter = value.indexOf("/", LEGACY_BRANCH_PREFIX.length);
   if (delimiter === -1) throw new Error("Invalid saved branch key");
-  const parts: unknown = JSON.parse(
+  const parts: unknown = parseJson(
     decodeURIComponent(value.slice(LEGACY_BRANCH_PREFIX.length, delimiter)),
   );
   if (

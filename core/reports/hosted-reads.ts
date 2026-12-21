@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import type {
   SessionID,
   SessionIdentityFact,
@@ -43,7 +44,7 @@ export function usageReadFacts(
 
 /** Compare plain data independently of property order and omitted optionals. */
 export function canonicalResult(value: unknown): string {
-  return canonicalRequest(JSON.parse(JSON.stringify(value)));
+  return canonicalRequest(parseJson(JSON.stringify(value)));
 }
 
 /** A repeated result at one scope keeps its witness even when another scope changes. */

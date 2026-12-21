@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import type { UsageCallFact } from "@otk/contract";
 import type { AttachmentPolicy } from "./native-policies.ts";
 import type { HistoryEntry } from "./history-types.ts";
@@ -461,7 +462,7 @@ export class BootstrapDb {
                 model: String(row.model),
               },
               tokens: reportedTokens(
-                row.tokens == null ? undefined : JSON.parse(String(row.tokens)),
+                row.tokens == null ? undefined : parseJson(String(row.tokens)),
               ),
               cost: reportedNumber(row.cost, false) ?? undefined,
               completed: row.completed != null,

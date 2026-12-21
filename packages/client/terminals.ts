@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import type { ReadState } from "./collection-state.ts";
 import {
   type FailureTarget,
@@ -32,6 +33,25 @@ export interface TerminalMeta {
   exited?: number | null;
   connected?: boolean;
 }
+type TerminalMessage =
+  | { t: "ping" }
+  | { t: "pong" }
+  | { t: "gone" }
+  | (
+    & { ch: number }
+    & (
+      | (
+        & { t: "snapshot"; checkpoint: string; cols: number; rows: number }
+        & TerminalMeta
+      )
+      | { t: "resized"; cols: number; rows: number }
+      | ({ t: "meta" } & TerminalMeta)
+      | { t: "exited"; exitCode: number | null }
+      | { t: "error" }
+      | { t: "detached"; reason: string }
+    )
+  );
+
 export interface TerminalSink {
   reset(cols: number, rows: number, checkpoint: Uint8Array): void;
   /** A live size change retains both screens and local scrollback. */
@@ -244,7 +264,7 @@ export class TerminalSocket {
       this.#channels.has(wire.channel) && wire.channel.wire === wire &&
       this.#wire.get(wire.number) === wire;
   }
-  #unbind(channel: Channel): void {
+  #unbind(channel: Channel, notify = true): void {
     const wire = channel.wire;
     channel.wire = undefined;
     channel.ready = false;
@@ -254,11 +274,11 @@ export class TerminalSocket {
         this.#send({ t: "detach", ch: wire.number });
       }
     }
-    this.#connected(channel, false);
+    if (notify) this.#connected(channel, false);
   }
-  #drop(channel: Channel): void {
+  #drop(channel: Channel, notify = true): void {
     if (!this.#channels.delete(channel)) return;
-    this.#unbind(channel);
+    this.#unbind(channel, notify);
     this.#idleIfEmpty();
   }
   #idleIfEmpty(): void {
@@ -379,7 +399,7 @@ export class TerminalSocket {
       return;
     }
     if (typeof data !== "string") return;
-    const message = JSON.parse(data);
+    const message = parseJson<TerminalMessage>(data);
     if (message.t === "ping") {
       this.#send({ t: "pong" });
       return;
@@ -428,12 +448,14 @@ export class TerminalSocket {
         this.#refreshChannel(channel);
         break;
       case "error":
-        this.#drop(channel);
+        this.#connected(channel, false);
+        this.#drop(channel, false);
         this.#refreshChannel(channel);
         break;
       case "detached": {
         if (message.reason === "terminated") {
-          this.#drop(channel);
+          this.#connected(channel, false);
+          this.#drop(channel, false);
           this.#refreshChannel(channel);
           break;
         }

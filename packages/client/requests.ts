@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import { randomID } from "@otk/protocol";
 import {
   canonicalRequest,
@@ -721,7 +722,7 @@ export class RequestTracker {
         connection: this.#connected ? "connected" : "reconnecting",
         seq: 0,
       },
-      JSON.parse(canonical),
+      parseJson(canonical),
       canonical,
       !foreign,
     );

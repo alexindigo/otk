@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import type { OpencodeV1Config } from "./config.ts";
 import type {
   Call,
@@ -451,7 +452,7 @@ export class Client {
       let native: unknown;
       const identities: string[] = [];
       try {
-        const value: unknown = JSON.parse(text);
+        const value: unknown = parseJson(text);
         native = value;
         message = fallback;
         if (typeof value === "string" && value.trim()) {

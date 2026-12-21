@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import type {
   MessageFact,
   NativeSourceFact,
@@ -51,7 +52,9 @@ export function sourceRef(value: V1SourceRef): string {
 export function parseSourceRef(ref: string): V1SourceRef {
   try {
     if (!ref.startsWith("v1:")) throw new Error();
-    const [origin, id, path] = JSON.parse(
+    const [origin, id, path] = parseJson<
+      [V1SourceRef["origin"], string, string]
+    >(
       atob(ref.slice(3).replaceAll("-", "+").replaceAll("_", "/")),
     );
     if (
@@ -174,7 +177,9 @@ export function retainedMessage(
     delete activity.body;
     if (!part.source?.payload) continue;
     try {
-      const { data } = JSON.parse(part.source.payload);
+      const { data } = parseJson<{
+        data?: { message?: unknown; action?: Record<string, unknown> };
+      }>(part.source.payload);
       activity.body = eventBody(data?.message, data?.action?.message);
       const links = eventLinks(data?.action);
       if (links) activity.bodyLinks = links;
@@ -654,7 +659,8 @@ export class RecordProjection {
     for (const [key, row] of this.#records) {
       if (
         (session === undefined || row.session === session) &&
-        (cutoff === undefined || (row.info?.id ?? JSON.parse(key)[1]) >= cutoff)
+        (cutoff === undefined ||
+          (row.info?.id ?? parseJson<[string, string]>(key)[1]) >= cutoff)
       ) {
         this.#bytes -= row.bytes;
         this.#records.delete(key);

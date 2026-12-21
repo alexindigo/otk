@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import { V2NativeError as HarnessError } from "./native-failures.ts";
 import { createHash } from "node:crypto";
 import type { NativeSourceFact, NativeSourceViewFact } from "@otk/contract";
@@ -48,7 +49,9 @@ export function sourceRef(value: V2SourceRef): string {
 export function parseSourceRef(ref: string): V2SourceRef {
   try {
     if (!ref.startsWith("v2:")) throw new Error();
-    const [origin, id, path] = JSON.parse(
+    const [origin, id, path] = parseJson<
+      [V2SourceRef["origin"], string, string]
+    >(
       atob(ref.slice(3).replaceAll("-", "+").replaceAll("_", "/")),
     );
     if (

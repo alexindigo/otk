@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import type { ReceiptData, RequestReceipts } from "@otk/protocol";
 import { type RequestRecord, Requests, type StoreWrite } from "@otk/store";
 import type { RpcContext } from "../ws/registry.ts";
@@ -65,7 +66,7 @@ export function metadataReceipt<K extends keyof RequestReceipts>(
       if (record.receipt_kind !== kind || record.receipt_json === null) {
         throw new Error("Missing metadata completion receipt");
       }
-      return parse(JSON.parse(record.receipt_json));
+      return parse(parseJson(record.receipt_json));
     },
   };
 }

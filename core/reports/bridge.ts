@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import { fileLanguage, markdown } from "@otk/content";
 import { historyEntry, omitUndefined } from "./capability-data.ts";
 import type {
@@ -1135,7 +1136,7 @@ export function staleCheckpointParts(
   const kept = new Map<string, TrackedPart>();
   for (const [id, part] of parts) {
     if (!part.open) continue;
-    const [messageID, partID]: [string, string] = JSON.parse(id);
+    const [messageID, partID]: [string, string] = parseJson(id);
     const message = messages.get(messageID);
     if (!message) continue;
     const fact = message.parts.find(function samePart(value) {
@@ -2244,7 +2245,7 @@ export function createReportBridge(
     repair?.release(session);
     for (const [id, part] of view.parts) {
       if (!part.open) continue;
-      const [messageID, partID]: [string, string] = JSON.parse(id);
+      const [messageID, partID]: [string, string] = parseJson(id);
       publishTranscript(session, {
         op: "stream.recovery",
         messageID,
@@ -2266,7 +2267,7 @@ export function createReportBridge(
       : new Map<string, TrackedPart>();
     for (const [id, part] of view.parts) {
       if (!part.open) continue;
-      const [messageID, partID]: [string, string] = JSON.parse(id);
+      const [messageID, partID]: [string, string] = parseJson(id);
       publishTranscript(session, {
         op: "stream.recovery",
         messageID,
@@ -2279,7 +2280,7 @@ export function createReportBridge(
     else {
       for (const id of view.parts.keys()) {
         if (kept.has(id)) continue;
-        const [messageID, partID]: [string, string] = JSON.parse(id);
+        const [messageID, partID]: [string, string] = parseJson(id);
         publication.discardText(session, messageID, partID);
       }
     }
@@ -2298,7 +2299,7 @@ export function createReportBridge(
     if (!suspended.has(id)) return result;
     for (const [key, part] of transcripts.get(id)?.parts ?? []) {
       if (!part.open) continue;
-      const [messageID, partID]: [string, string] = JSON.parse(key);
+      const [messageID, partID]: [string, string] = parseJson(key);
       result.push({ messageID, partID, generation: 0, state: "recovering" });
     }
     return result;
@@ -2313,7 +2314,7 @@ export function createReportBridge(
     if (!streams.size || !suspended.has(id)) return;
     for (const [key, part] of transcripts.get(id)?.parts ?? []) {
       if (!part.open) continue;
-      const [messageID, partID]: [string, string] = JSON.parse(key);
+      const [messageID, partID]: [string, string] = parseJson(key);
       repair?.request(id, messageID, partID, true);
     }
   }

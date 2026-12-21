@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import {
   checkpointQuarantine,
   type QuarantinedCheckpoint,
@@ -203,7 +204,7 @@ export function createReload(options: {
     }
     quarantine.load(keys);
     readRecord(key, (raw, found) => {
-      const candidate = JSON.parse(raw) as Encoded;
+      const candidate = parseJson(raw) as Encoded;
       const rows = decode(candidate, undefined, found);
       if (
         !Array.isArray(rows) ||
@@ -217,7 +218,7 @@ export function createReload(options: {
     for (const full of keys) {
       if (!full.startsWith(prefix)) continue;
       readRecord(full, (bytes, found) => {
-        const partition: unknown = JSON.parse(full.slice(prefix.length));
+        const partition: unknown = parseJson(full.slice(prefix.length));
         if (
           !Array.isArray(partition) || partition.length !== 2 ||
           typeof partition[0] !== "string" || typeof partition[1] !== "string"
@@ -225,7 +226,7 @@ export function createReload(options: {
           throw new Error("Invalid reload input key");
         }
         const [name, id] = partition;
-        const record = JSON.parse(bytes) as Encoded;
+        const record = parseJson(bytes) as Encoded;
         decode(record, undefined, found);
         committed.set(full, bytes);
         const inputs = durable.get(name) ?? new Map();

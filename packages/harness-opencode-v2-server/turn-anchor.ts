@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import { record, text } from "./map.ts";
 
 export type TurnAnchorSyntheticSource = "subagent" | "shell";
@@ -42,7 +43,7 @@ export function parseScalarSyntheticSource(
 ): TurnAnchorSyntheticSource | undefined {
   if (typeof scalar !== "string") return undefined;
   try {
-    const source = record(JSON.parse(scalar)).syntheticSource;
+    const source = record(parseJson(scalar)).syntheticSource;
     return isSyntheticTurnAnchorSource(source) ? source : undefined;
   } catch {
     return undefined;

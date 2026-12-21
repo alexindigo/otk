@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import {
   INBOX_FRAGMENT_UNITS,
   isInboxBulk,
@@ -32,7 +33,7 @@ export class InboxReceiver {
     this.#credit = credit;
     this.#parts.push(packet.data);
     if (!packet.last) return { credit };
-    const frame = JSON.parse(this.#parts.join("")) as ServerFrame;
+    const frame = parseJson(this.#parts.join("")) as ServerFrame;
     this.#parts = [];
     if (!frame || !isInboxBulk(frame)) {
       throw new TypeError("Invalid Inbox frame");

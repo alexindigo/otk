@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import type { SigningKeyRef } from "./signing.ts";
 
 export const peerVersion = 1;
@@ -99,7 +100,7 @@ function allowedMessage(input: unknown): boolean {
 /** Independent of browser frames and of the carrier. No agent wire messages. */
 export function decodePeerMessage(text: string): PeerMessage {
   if (text.length > maxPeerMessage) throw new Error("Peer message too large");
-  const value: unknown = JSON.parse(text);
+  const value: unknown = parseJson(text);
   if (!allowedMessage(value)) throw new Error("Invalid peer message");
   return value as PeerMessage;
 }

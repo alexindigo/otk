@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import type { ProviderMethodFact } from "@otk/contract";
 
 type ExternalSource = NonNullable<ProviderMethodFact["source"]>;
@@ -18,7 +19,7 @@ export function parseClaudeAuthStatus(
   stdout: string,
 ): ExternalSource["state"] {
   try {
-    const { loggedIn } = JSON.parse(stdout);
+    const { loggedIn } = parseJson<{ loggedIn?: unknown }>(stdout);
     if (loggedIn === true && code === 0) return "signed-in";
     if (loggedIn === false && (code === 0 || code === 1)) {
       return "sign-in-needed";

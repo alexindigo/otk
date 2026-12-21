@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson, tryParseJson } from "@otk/json";
 import { browserStorage, tryStorageOperation } from "./browser-storage.ts";
 import {
   clientRequestPolicyFrom,
@@ -206,12 +207,8 @@ function requestStorage(server: string): RequestTrackerOptions["storage"] {
         () => storage.getItem(key),
         "sessionStorage",
       );
-      try {
-        return value ? JSON.parse(value) : undefined;
-      } catch {
-        // A broken payload-free resume index cannot authorize an operation.
-        return undefined;
-      }
+      // A broken payload-free resume index cannot authorize an operation.
+      return value ? tryParseJson(value) : undefined;
     },
     save(value) {
       const bytes = JSON.stringify(value);
@@ -662,7 +659,7 @@ export class SidecarConnection {
         if (!current() || socket !== this.#socket || !attachment) return;
         let delivery: ReturnType<InboxReceiver["receive"]>;
         try {
-          const frame: ServerFrame = JSON.parse(data);
+          const frame: ServerFrame = parseJson(data);
           if (!frame || typeof frame.t !== "string") throw new TypeError();
           delivery = inboxDelivery.receive(frame);
         } catch {
