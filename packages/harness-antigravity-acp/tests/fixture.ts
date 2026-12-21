@@ -1,0 +1,395 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import { assertEquals } from "@std/assert";
+import type {
+  Call,
+  InstanceID,
+  PipeInput,
+  Process,
+  Storage,
+  TranscriptReport,
+} from "@otk/contract";
+import { heldOperation } from "../../../core/held-transcript-input.ts";
+import {
+  type ContentOp,
+  type HarnessSink,
+  hostContractAdapter,
+  TranscriptPublication,
+} from "../../../tests/support/contract-host.ts";
+import { AntigravityAdapter, registration } from "../adapter.ts";
+import { AcpError, AcpPeer } from "../rpc.ts";
+import { acpArgv } from "../profile.ts";
+import { antigravitySessionID as ids } from "../ids.ts";
+import { wrapTranscriptInvariants } from "./transcript-invariants.ts";
+
+export const directory = "/guest/workspace";
+export const home = "/guest/home";
+export const id = ids.encode("fixture-session");
+export const streamedPrompt = "Explain **this** literally";
+export const nativeConfig = [
+  {
+    id: "selected-model",
+    name: "Model",
+    category: "model",
+    type: "select",
+    currentValue: "fixture-base",
+    options: [{ value: "fixture-base", name: "Fixture model" }],
+  },
+  {
+    id: "selected-mode",
+    name: "Agent",
+    category: "mode",
+    type: "select",
+    currentValue: "ode",
+    options: [{ value: "ode", name: "Ode" }],
+  },
+];
+const updateText = (sessionUpdate: string, text: string) => ({
+  sessionUpdate,
+  content: { type: "text", text },
+});
+
+export function fake(
+  signedOut = false,
+  options: {
+    persistOnPrompt?: boolean;
+    nextCursor?: unknown;
+    extraModels?: string[];
+    extraModes?: string[];
+    initialModel?: string;
+    thoughtLevelsByModel?: Record<
+      string,
+      { default: string; values: string[] }
+    >;
+    rejectThoughtLevel?: boolean;
+  } = {},
+) {
+  let created = false;
+  let saved = false;
+  let authOut = signedOut;
+  let currentModel = options.initialModel ?? "fixture-base";
+  let currentMode = "ode";
+  let currentThought = options.thoughtLevelsByModel?.[currentModel]?.default;
+  const currentConfig = () => {
+    const modelOptions = [
+      ...nativeConfig[0].options,
+      ...(options.extraModels ?? []).map((value) => ({ value, name: value })),
+    ];
+    const modeOptions = [
+      ...nativeConfig[1].options,
+      ...(options.extraModes ?? []).map((value) => ({ value, name: value })),
+    ];
+    const thought = options.thoughtLevelsByModel?.[currentModel];
+    return [
+      {
+        ...nativeConfig[0],
+        currentValue: currentModel,
+        options: modelOptions,
+      },
+      {
+        ...nativeConfig[1],
+        currentValue: currentMode,
+        options: modeOptions,
+      },
+      ...(thought
+        ? [{
+          id: "thought_level",
+          name: "Thought level",
+          category: "thought_level",
+          type: "select",
+          currentValue: currentThought ?? thought.default,
+          options: thought.values.map((value) => ({ value, name: value })),
+        }]
+        : []),
+    ];
+  };
+  const methods: string[] = [], replies: unknown[] = [];
+  const configCalls: { configId: string; value: string }[] = [];
+  let cancelled = Promise.withResolvers<void>();
+  let started = 0;
+  function pipe(input: PipeInput, call: Call) {
+    assertEquals(input, { argv: acpArgv(home) });
+    const client = new TransformStream<Uint8Array, Uint8Array>();
+    const server = new TransformStream<Uint8Array, Uint8Array>();
+    const sessionId = "fixture-session";
+    async function update(update: unknown) {
+      await peer.notify("session/update", { sessionId, update });
+    }
+    const peer = new AcpPeer(client.readable, server.writable, {
+      async request(method, raw) {
+        methods.push(method);
+        const params = raw as { cwd?: string; prompt?: { text: string }[] };
+        if (method === "initialize") {
+          return {
+            protocolVersion: 1,
+            agentInfo: { version: "fixture" },
+            agentCapabilities: {
+              loadSession: true,
+              promptCapabilities: { image: true },
+              sessionCapabilities: { list: {}, resume: {} },
+            },
+          };
+        }
+        if (authOut) throw new AcpError(-32000);
+        switch (method) {
+          case "session/new":
+            assertEquals(params.cwd, directory);
+            created = true;
+            return { sessionId, configOptions: currentConfig() };
+          case "session/set_config_option": {
+            const set = raw as { configId: string; value: string };
+            configCalls.push({ configId: set.configId, value: set.value });
+            if (set.configId === "selected-mode") currentMode = set.value;
+            if (set.configId === "selected-model") {
+              currentModel = set.value;
+              currentThought = options.thoughtLevelsByModel?.[currentModel]
+                ?.default;
+            }
+            if (
+              set.configId === "thought_level" && !options.rejectThoughtLevel
+            ) {
+              currentThought = set.value;
+            }
+            return { configOptions: currentConfig() };
+          }
+          case "session/list":
+            return {
+              sessions: (options.persistOnPrompt ? saved : created)
+                ? [{ sessionId, cwd: directory, title: "Fixture" }]
+                : [],
+              nextCursor: options.nextCursor,
+            };
+          case "session/load":
+            if (options.persistOnPrompt && !saved) throw new AcpError(-32002);
+            if (saved) {
+              await update(
+                updateText("user_message_chunk", "Use the fixture tool"),
+              );
+              await update(updateText("agent_message_chunk", "Fixture end"));
+            }
+            return { configOptions: currentConfig() };
+          case "session/resume":
+            return { configOptions: currentConfig() };
+          case "session/prompt": {
+            if (params.prompt?.[0]?.text === streamedPrompt) {
+              await update(updateText("agent_thought_chunk", "Checking "));
+              await update(updateText("agent_thought_chunk", "the fixture"));
+              await update(updateText("agent_message_chunk", "Fixture "));
+              await update(updateText("agent_message_chunk", "complete"));
+              saved = true;
+              return { stopReason: "end_turn" };
+            }
+            if (params.prompt?.[0]?.text === "No tool") {
+              await update(updateText("agent_message_chunk", "ok"));
+              saved = true;
+              return { stopReason: "end_turn" };
+            }
+            if (params.prompt?.[0]?.text === "Wait for cancel") {
+              await update(updateText("agent_message_chunk", "Waiting"));
+              await cancelled.promise;
+              cancelled = Promise.withResolvers<void>();
+              return { stopReason: "cancelled" };
+            }
+            await update(updateText("agent_message_chunk", "Fixture"));
+            await update({
+              sessionUpdate: "tool_call",
+              title: "Read fixture",
+              toolCallId: "tool-1",
+              status: "in_progress",
+            });
+            const reply = await peer.call("session/request_permission", {
+              sessionId,
+              toolCall: { toolCallId: "tool-1", title: "Read fixture" },
+              options: [
+                {
+                  optionId: "one",
+                  name: "Use regular scope",
+                  kind: "allow_once",
+                },
+                {
+                  optionId: "two",
+                  name: "Use narrow scope",
+                  kind: "allow_once",
+                },
+              ],
+            });
+            replies.push(reply);
+            await update({
+              sessionUpdate: "tool_call_update",
+              toolCallId: "tool-1",
+              status: "completed",
+            });
+            await update(updateText("agent_message_chunk", " end"));
+            saved = true;
+            return { stopReason: "end_turn" };
+          }
+          default:
+            throw new AcpError(-32601);
+        }
+      },
+      notification(method) {
+        if (method === "session/cancel") cancelled.resolve();
+      },
+    });
+    call.signal.addEventListener("abort", function stop() {
+      void peer.close();
+    }, { once: true });
+    return Promise.resolve({
+      handle: String(++started),
+      stdin: client.writable,
+      stdout: server.readable,
+      stderr: new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.close();
+        },
+      }),
+    });
+  }
+  return {
+    pipe,
+    methods,
+    replies,
+    configCalls,
+    pipes() {
+      return started;
+    },
+    setSaved(value: boolean) {
+      saved = value;
+    },
+    setSignedOut(value: boolean) {
+      authOut = value;
+    },
+  };
+}
+
+export function fixture(
+  peer: ReturnType<typeof fake>,
+  storage?: Storage,
+  cli?: Pick<Process, "run" | "output">,
+) {
+  const ingress = new TranscriptPublication({
+    replayops: 128,
+    replaybytes: 64 * 1024,
+  });
+  const states: string[] = [], events: ContentOp[] = [], upserts: string[] = [];
+  const problems: Array<{ code: string; text: string } | undefined> = [];
+  const errors: Array<{ code: string; message: string }> = [];
+  const diagnostics: unknown[] = [];
+  const invalidations: Parameters<HarnessSink["invalidate"]>[0][] = [];
+  const retained: ContentOp[] = [];
+  const reports: TranscriptReport[] = [];
+  let native!: AntigravityAdapter;
+  let arrival = Promise.withResolvers<void>();
+  const sink: HarnessSink = {
+    connection(state, problem) {
+      states.push(state);
+      problems.push(problem);
+    },
+    error(value) {
+      errors.push(value);
+    },
+    content(_id, op) {
+      events.push(op);
+      arrival.resolve();
+    },
+    indexReset() {},
+    indexUpsert(meta) {
+      upserts.push(meta.id);
+      arrival.resolve();
+    },
+    indexRemove() {},
+    bootstrapComplete() {},
+    invalidate(value) {
+      invalidations.push(value);
+    },
+  };
+  ingress.bind(sink.content);
+  ingress.bindRetention(function retain(_sessionID, input) {
+    retained.push(heldOperation(input));
+  });
+  function unexpectedProcessCall(): Promise<never> {
+    return Promise.reject(new Error("Unexpected fake process operation"));
+  }
+  const process: Process = {
+    run: cli?.run ?? unexpectedProcessCall,
+    spawn: unexpectedProcessCall,
+    adopt: unexpectedProcessCall,
+    state: unexpectedProcessCall,
+    signal: unexpectedProcessCall,
+    output: cli?.output ?? unexpectedProcessCall,
+    owned: unexpectedProcessCall,
+    env: unexpectedProcessCall,
+    pipe: peer.pipe,
+    which({ name }) {
+      return Promise.resolve({ path: `/guest/bin/${name}` });
+    },
+  };
+  const adapter = hostContractAdapter({
+    adapter(report) {
+      const checked = wrapTranscriptInvariants(report);
+      native = new AntigravityAdapter({
+        instanceID: "fake" as InstanceID,
+        report: {
+          ...checked,
+          transcript(input) {
+            reports.push(structuredClone(input));
+            checked.transcript(input);
+          },
+        },
+        log() {},
+        ...(storage ? { storage } : {}),
+        clock: {
+          now() {
+            return { now: 100 };
+          },
+        },
+      }, 2000);
+      return native;
+    },
+    registration,
+    environment: {
+      id: "fake",
+      epoch: 1,
+      facets: { home: { path: home }, process },
+    },
+    settings: {},
+    sink,
+    publication: ingress,
+    bridgeDeps: {
+      now() {
+        return 100;
+      },
+      diagnostic(value) {
+        diagnostics.push(value);
+      },
+      recoveryPolicy: { recoveryconcurrency: 1, recoverypending: 4 },
+    },
+  });
+  async function observe(predicate: (op: ContentOp) => boolean) {
+    while (!events.some(predicate)) {
+      await arrival.promise;
+      arrival = Promise.withResolvers<void>();
+    }
+  }
+  async function waitFor(predicate: () => boolean) {
+    while (!predicate()) {
+      await arrival.promise;
+      arrival = Promise.withResolvers<void>();
+    }
+  }
+  return {
+    adapter,
+    sink,
+    events,
+    upserts,
+    states,
+    problems,
+    errors,
+    diagnostics,
+    invalidations,
+    retained,
+    reports,
+    native,
+    observe,
+    waitFor,
+  };
+}
