@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import {
   ascendingID,
   isSessionID,
@@ -378,7 +379,7 @@ export function durableSends(
         const key = storage.key(i);
         if (!key?.startsWith(prefix)) continue;
         try {
-          rows.push(JSON.parse(storage.getItem(key)!) as LocalPromptRecord);
+          rows.push(parseJson(storage.getItem(key)!) as LocalPromptRecord);
         } catch {
           // An unreadable entry is not a Send.
         }

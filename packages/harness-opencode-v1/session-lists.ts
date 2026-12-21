@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import type { SessionsListInput } from "@otk/contract";
 import { NativeError as HarnessError } from "./native-failures.ts";
 import { settleSessionListRead } from "./generation-read.ts";
@@ -99,7 +100,7 @@ export class SessionLists {
     } | undefined;
     if (input.before) {
       try {
-        cursor = JSON.parse(
+        cursor = parseJson(
           new TextDecoder().decode(
             Uint8Array.from(atob(input.before), (value) => value.charCodeAt(0)),
           ),

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 /** Serializable runtime schema shared by structured and text command callers. */
 export interface CommandArguments {
   type:
@@ -123,8 +124,8 @@ export function parseCommandArguments(
   let value: unknown;
   if (schema.rest) value = { [schema.rest]: text };
   else if (schema.type === "string") {
-    value = text.startsWith('"') ? JSON.parse(text) : text;
-  } else value = JSON.parse(text);
+    value = text.startsWith('"') ? parseJson(text) : text;
+  } else value = parseJson(text);
   validateCommandArguments(schema, value);
   return value;
 }

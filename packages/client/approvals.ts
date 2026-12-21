@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import type { ReadState } from "./collection-state.ts";
 import type { CatalogState } from "./catalog-resource.ts";
 import {
@@ -240,7 +241,7 @@ export function createApprovals(
     storageKey = key;
     let records: unknown[][];
     try {
-      records = JSON.parse(custody.storage?.getItem(key) ?? "[]");
+      records = parseJson(custody.storage?.getItem(key) ?? "[]");
       if (!Array.isArray(records) || !records.every(Array.isArray)) {
         throw new TypeError("Invalid saved approval choices");
       }

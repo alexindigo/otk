@@ -261,6 +261,124 @@ Deno.test("V2 report text survives a transport disconnect only for a viewed sess
     await transcript.stop();
   }
 });
+Deno.test("V2 interleaved tool input deltas publish arguments before called and keep them at completion", async () => {
+  const updates: ContentOp[] = [];
+  const transcript = legacyTranscriptFixture({
+    publication: testPublication(),
+    client: () => {
+      throw new Error("No persisted read for acquired live source");
+    },
+    policy,
+    content: (_id, op) => updates.push(op),
+    diagnostic(error) {
+      throw error;
+    },
+    invalidated() {},
+  });
+  const message = { sessionID: "ses_fixture", assistantMessageID: "msg" };
+  function call(callID: string) {
+    const op = updates.findLast((op) =>
+      op.op === "part.upsert" && op.part.kind === "tool" &&
+      op.part.call.callID === callID
+    );
+    assert(op?.op === "part.upsert" && op.part.kind === "tool");
+    return op.part.call;
+  }
+  function start(toolID: string, name: string) {
+    return transcript.event({
+      type: "session.tool.input.started",
+      data: { ...message, id: toolID, name },
+    });
+  }
+  function delta(toolID: string, delta: string) {
+    return transcript.event({
+      type: "session.tool.input.delta",
+      data: { ...message, id: toolID, delta },
+    });
+  }
+
+  transcript.subscriptions(id, 1);
+  try {
+    await transcript.event({
+      type: "session.step.started",
+      created: 1,
+      data: {
+        ...message,
+        agent: "build",
+        model: { id: "model", providerID: "test" },
+      },
+    });
+    await start("task_a", "subagent");
+    await start("task_b", "subagent");
+    await start("shell", "shell");
+    await start("write", "write");
+    await start("read", "read");
+    assertEquals(call("task_a").status, "pending");
+
+    await delta("task_a", '{"agent":"junior","description":"Check');
+    await delta("task_b", '{"agent":"senior","description":"Review');
+    await delta("shell", '{"command":"git status');
+    await delta("write", '{"filePath":"README.md","content":"Hello');
+    await delta("read", '{"path":"docs/one');
+    await delta("task_a", ' docs","prompt":"Inspect');
+    const first = call("task_a"), second = call("task_b");
+    assert(first.tool === "task" && second.tool === "task");
+    assertEquals([first.status, first.agent, first.description], [
+      "pending",
+      "junior",
+      "Check docs",
+    ]);
+    assertEquals([second.status, second.agent, second.description], [
+      "pending",
+      "senior",
+      "Review",
+    ]);
+    const shell = call("shell"), write = call("write"), read = call("read");
+    assert(
+      shell.tool === "bash" && write.tool === "write" && read.tool === "read",
+    );
+    assertEquals([shell.command, write.path, write.content, read.path], [
+      "git status",
+      "README.md",
+      "Hello",
+      "docs/one",
+    ]);
+
+    await transcript.event({
+      type: "session.tool.input.ended",
+      data: {
+        ...message,
+        id: "task_a",
+        text:
+          '{"agent":"junior","description":"Check docs","prompt":"Inspect"}',
+      },
+    });
+    assertEquals(call("task_a").status, "pending");
+    await transcript.event({
+      type: "session.tool.success",
+      data: { ...message, id: "task_a", content: [] },
+    });
+    await transcript.event({
+      type: "session.tool.failed",
+      data: { ...message, id: "task_b", error: { message: "Unavailable" } },
+    });
+    const success = call("task_a"), failure = call("task_b");
+    assert(success.tool === "task" && failure.tool === "task");
+    assertEquals([success.status, success.agent, success.description], [
+      "completed",
+      "junior",
+      "Check docs",
+    ]);
+    assertEquals([failure.status, failure.agent, failure.description], [
+      "error",
+      "senior",
+      "Review",
+    ]);
+  } finally {
+    await transcript.stop();
+  }
+});
+
 Deno.test("V2 Source follows acquired live tool progress without a persisted message read", async () => {
   const updates: ContentOp[] = [];
   const transcript = legacyTranscriptFixture({

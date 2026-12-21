@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import {
   type ContentOp,
   type FormRequest,
@@ -174,7 +175,7 @@ export class RequestHandles {
     let tuple: unknown;
     if (handle.startsWith(prefix)) {
       try {
-        tuple = JSON.parse(
+        tuple = parseJson(
           handle.slice(handle.indexOf(":", prefix.length) + 1),
         );
       } catch { /* Reject invalid handles below. */ }

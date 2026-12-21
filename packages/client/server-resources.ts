@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import {
   type ContainerTerminalStatus,
   instanceLabel,
@@ -758,7 +759,9 @@ export function createServerResources(o: {
         }, options);
       }
       if (field.startsWith("project:")) {
-        const [sidecarId, directory] = JSON.parse(field.slice(8));
+        const [sidecarId, directory] = parseJson<[string, string]>(
+          field.slice(8),
+        );
         return rpc.call("layout.project", {
           sidecarId,
           directory,
@@ -766,7 +769,9 @@ export function createServerResources(o: {
           ...guard,
         }, options);
       }
-      const [sidecarId, kind, id] = JSON.parse(field.slice(5));
+      const [sidecarId, kind, id] = parseJson<
+        [string, SessionTreeTarget["kind"], string]
+      >(field.slice(5));
       return rpc.call("layout.tree", {
         sidecarId,
         kind,

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import { dirname } from "@std/path";
 import { setTimeout as delay } from "node:timers/promises";
 import { verificationCause, VerificationUnavailable } from "./verification.ts";
@@ -21,7 +22,7 @@ async function recordedRegistration(
 ): Promise<Registration> {
   let previous: Registration | null;
   try {
-    previous = JSON.parse(await Deno.readTextFile(path));
+    previous = parseJson(await Deno.readTextFile(path));
   } catch (error) {
     if (
       error instanceof Deno.errors.NotFound ||

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import {
   type OutboxPrompt,
   promptBranchBoundary,
@@ -170,7 +171,7 @@ function storedDraft(label: string, value: Draft): StoredDraft {
 /** Framework bindings may supply proxies; take a plain owned snapshot while
  * preserving the draft's explicit Default variant semantics. */
 function cloneDraft(value: Draft): Draft {
-  const stored = JSON.parse(
+  const stored = parseJson(
     JSON.stringify(storedDraft("", value)),
   ) as StoredDraft;
   return stored.defaultVariant
@@ -191,7 +192,9 @@ function encode(branch: SavedBranch): string {
   });
 }
 function decode(raw: string): SavedBranch {
-  const parsed = JSON.parse(raw);
+  const parsed = parseJson<(BranchArchive | StoredBranch) & { bytes?: number }>(
+    raw,
+  );
   const value = (parsed.schema === 2
     ? {
       ...unpackBranch(parsed as BranchArchive) as StoredBranch,
@@ -1215,7 +1218,7 @@ export function createBranchHistory(options: {
     }
     // Framework views may pass proxies, as with captured drafts. Own the JSON
     // record rather than retaining view state or asking structuredClone for it.
-    record = JSON.parse(JSON.stringify(record)) as RevertInfo;
+    record = parseJson(JSON.stringify(record)) as RevertInfo;
     const key = draftKey(t), current = captures.get(key);
     if (sends.has(key) && sends.get(key)!.record.boundaryID !== boundary) {
       cancelSend(t);

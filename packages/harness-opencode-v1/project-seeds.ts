@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import type { DatabaseSync } from "node:sqlite";
 import type {
   ProjectIdentityFact,
@@ -166,7 +167,7 @@ export function projectSeeds(
       String(row.directory),
       projects,
       source,
-      JSON.parse(String(row.owners)),
+      parseJson(String(row.owners)),
     );
     const owner = identities.length === 1
       ? projects.find((project) => project.id === identities[0].repoID)

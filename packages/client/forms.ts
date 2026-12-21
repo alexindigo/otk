@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import type {
   FormAnswer,
   FormField,
@@ -60,7 +61,7 @@ const retention: FormRetention = {
     kept.delete(id);
   },
 };
-const copy = (value: FormState): FormState => JSON.parse(JSON.stringify(value));
+const copy = (value: FormState): FormState => parseJson(JSON.stringify(value));
 export function forgetForm(id: string): void {
   kept.delete(id);
 }

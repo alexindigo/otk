@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import {
   compareMessages,
   isAssistantTerminal,
@@ -16,7 +17,7 @@ import {
 } from "../held-transcript-input.ts";
 
 function decodeHeld(body: string): Message {
-  const message = JSON.parse(body) as Message;
+  const message = parseJson(body) as Message;
   // A legacy row may contain an old published prefix. It has no append
   // authority on this (or any future) connection.
   return {

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 /** Legacy browser archive representation. Content strings and repeated structures have
  * one node, including content shared by native Source, prompts and draft chips.
  * JSON Source previews are stored as structure and rendered only on inspection. */
@@ -32,7 +33,7 @@ export function packBranch(value: unknown): BranchArchive {
         ([k, v]): [string, number] => {
           if (!native && source && k === "preview" && typeof v === "string") {
             try {
-              return [k, intern({ source: visit(JSON.parse(v), false, true) })];
+              return [k, intern({ source: visit(parseJson(v), false, true) })];
             } catch {
               /* A truncated or plain-text Source is already canonical. */
             }

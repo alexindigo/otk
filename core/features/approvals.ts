@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import { HarnessError } from "@otk/harness";
 import {
   ACTIVITY_PAGE_SIZE,
@@ -1392,7 +1393,7 @@ export class PermissionFeature implements FrameSource {
         );
         const entries = rows.slice(0, ACTIVITY_PAGE_SIZE).map(
           function journalEntry(row) {
-            const { optionId, ...request } = JSON.parse(row.request) as
+            const { optionId, ...request } = parseJson(row.request) as
               & PermissionRequest
               & { optionId?: string };
             return {
@@ -1404,13 +1405,13 @@ export class PermissionFeature implements FrameSource {
               owner: row.source === "auto" ? row.owner : undefined,
               ...(row.rule === undefined
                 ? {}
-                : { rule: JSON.parse(row.rule) as ApprovalDecision }),
+                : { rule: parseJson(row.rule) as ApprovalDecision }),
               message: row.message,
               time: row.time,
               outcome: row.outcome,
               error: row.error,
               ...(row.failure
-                ? { failure: JSON.parse(row.failure) as PublicFailure }
+                ? { failure: parseJson(row.failure) as PublicFailure }
                 : {}),
             };
           },

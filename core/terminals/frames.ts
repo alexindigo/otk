@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 // Wire shapes from @opencode/pty 0.5.0 src/protocol.rs (MIT), protocol 8.
+import { parseJson } from "@otk/json";
 export const MAX_FRAME_BYTES = 8 * 1024 * 1024;
 export type Role = "controller" | "observer";
 export type Lifecycle = { status: "running" } | {
@@ -242,7 +243,7 @@ export class FrameDecoder {
           }
           frames.push({ kind: "output", start, end, bytes: body.subarray(17) });
         } else {
-          const value = JSON.parse(
+          const value = parseJson(
             new TextDecoder("utf-8", { fatal: true }).decode(body),
             (key, value) => {
               if (typeof value === "number" && !Number.isSafeInteger(value)) {

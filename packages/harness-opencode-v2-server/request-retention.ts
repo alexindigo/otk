@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import type { Storage, StorageWrite } from "@otk/contract";
 import type { mapMessage } from "./classify.ts";
 import { putRecord, Records } from "./records.ts";
@@ -91,7 +92,7 @@ export function decodeIndexEntry(
   raw: string,
   resolve: (id: string) => RetainedRequest | undefined,
 ): RetainedMessage | undefined {
-  const parsed = JSON.parse(raw) as
+  const parsed = parseJson(raw) as
     | { ref?: unknown; sourceOrder?: unknown }
     | RetainedMessage;
   if (
@@ -185,7 +186,7 @@ export class V2RequestRetention implements RequestRetention {
       prefix(sessionID, "identity") + encodeURIComponent(id),
     );
     if (!value) return;
-    const row = JSON.parse(value);
+    const row = parseJson<RetainedRequest & { version: unknown }>(value);
     if (row.version !== 1 || row.sessionID !== sessionID || row.id !== id) {
       throw new Error("Invalid V2 retained request");
     }
@@ -418,7 +419,7 @@ export class V2RequestRetention implements RequestRetention {
       const rows = await this.#records.scan(key, limit, after);
       const messages: RetainedMessage[] = [];
       for (const { value } of rows) {
-        const parsed = JSON.parse(value) as { ref?: unknown };
+        const parsed = parseJson(value) as { ref?: unknown };
         const resolved = parsed && typeof parsed === "object" &&
             typeof parsed.ref === "string"
           ? await this.#read(sessionID, parsed.ref)
@@ -457,7 +458,7 @@ export class V2RequestRetention implements RequestRetention {
         let moved = 0;
         let delta = 0;
         for (const row of rows) {
-          const parsed = JSON.parse(row.value) as {
+          const parsed = parseJson(row.value) as {
             ref?: unknown;
             id?: unknown;
           };
@@ -507,7 +508,7 @@ export class V2RequestRetention implements RequestRetention {
           for (const row of rows) {
             if (kind === "identity") {
               try {
-                const record = JSON.parse(row.value) as RetainedRequest;
+                const record = parseJson(row.value) as RetainedRequest;
                 const key = this.#settledKeyOf(record);
                 if (key && await this.#records.get(key) !== undefined) {
                   writes.push({ kind: "delete", key });

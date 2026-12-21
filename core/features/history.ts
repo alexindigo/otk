@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import { withHarnessFailure } from "../requests/harness-failure.ts";
 import { type Harness, HarnessError } from "@otk/harness";
 import {
@@ -22,7 +23,7 @@ function attachmentRoute(targets: SessionTarget[], ref: HistoryAttachmentRef) {
   let pair: unknown;
   if (ref.partID.startsWith(prefix)) {
     try {
-      pair = JSON.parse(ref.partID.slice(prefix.length));
+      pair = parseJson(ref.partID.slice(prefix.length));
     } catch { /* reject below */ }
   }
   if (

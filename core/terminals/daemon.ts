@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import { spawn } from "node:child_process";
 import { dirname, isAbsolute, join } from "@std/path";
 import { decodeBase64, encodeBase64 } from "@std/encoding/base64";
@@ -39,7 +40,7 @@ export async function readRegistration(
   if (!/^otk-pty-[a-zA-Z0-9-]+$/.test(name)) {
     throw new Error("Invalid daemon name");
   }
-  const value = JSON.parse(
+  const value = parseJson(
     await Deno.readTextFile(join(runtimeDir, name, "service.json")),
   ) as Registration;
   if (value.protocol !== 8) {
@@ -142,7 +143,7 @@ export async function readHandoff(
   o: Pick<DaemonOptions, "handoffFile" | "runtimeDir">,
 ): Promise<Handoff | undefined> {
   try {
-    const value = JSON.parse(await Deno.readTextFile(o.handoffFile)) as Handoff;
+    const value = parseJson(await Deno.readTextFile(o.handoffFile)) as Handoff;
     if (
       !value || typeof value !== "object" ||
       value.runtimeDir !== o.runtimeDir ||

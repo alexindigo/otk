@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import type { OtkDb, StoreWrite } from "../db.ts";
 import type { FeatureMigrations } from "../migrations.ts";
 import { key, MetadataChanges } from "./metadata.ts";
@@ -105,8 +106,8 @@ function targetRecord(row: Record<string, unknown>): StoredComputeTarget {
     label: String(row.label),
     provider: String(row.provider),
     mode: row.mode === "pool" ? "pool" : "static",
-    config: JSON.parse(String(row.config_json)) as Record<string, unknown>,
-    capabilities: JSON.parse(String(row.capabilities_json)) as Record<
+    config: parseJson(String(row.config_json)) as Record<string, unknown>,
+    capabilities: parseJson(String(row.capabilities_json)) as Record<
       string,
       unknown
     >,
@@ -141,8 +142,8 @@ function forkRecord(row: Record<string, unknown>): StoredTargetFork {
       id: String(row.owner_scope_id),
     },
     label: String(row.label),
-    config: JSON.parse(String(row.config_json)) as Record<string, unknown>,
-    destroyMeta: JSON.parse(String(row.destroy_meta_json)) as Record<
+    config: parseJson(String(row.config_json)) as Record<string, unknown>,
+    destroyMeta: parseJson(String(row.destroy_meta_json)) as Record<
       string,
       unknown
     >,

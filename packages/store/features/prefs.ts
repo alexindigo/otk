@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson, tryParseJson } from "@otk/json";
 import type { OtkDb, StoreWrite } from "../db.ts";
 import type { FeatureMigrations } from "../migrations.ts";
 import { Changes } from "../changes.ts";
@@ -14,11 +15,7 @@ export function readRetiredPreference(
   const row = connection.prepare("SELECT value FROM prefs WHERE key = ?")
     .get(key);
   if (typeof row?.value !== "string") return;
-  try {
-    return JSON.parse(row.value);
-  } catch {
-    return undefined;
-  }
+  return tryParseJson(row.value);
 }
 
 /** The prefs feature contributes its original schema version, independently. */
@@ -52,7 +49,7 @@ export class Prefs<P extends object> extends Changes<P> {
     ) {
       // Retired keys do not participate in snapshots, even if malformed.
       if (!Object.hasOwn(this.options.defaults, String(row.key))) continue;
-      const value: unknown = JSON.parse(String(row.value));
+      const value: unknown = parseJson(String(row.value));
       if (this.options.validate(row.key, value)) {
         Object.assign(prefs, { [row.key]: value });
       }
@@ -63,7 +60,7 @@ export class Prefs<P extends object> extends Changes<P> {
     const row = this.db.connection.prepare(
       "SELECT value FROM prefs WHERE key = ?",
     ).get(layoutContinuityKey);
-    return typeof row?.value === "string" ? JSON.parse(row.value) : undefined;
+    return typeof row?.value === "string" ? parseJson(row.value) : undefined;
   }
   writeLayoutContinuity(value: object, tx: StoreWrite): void {
     this.db.write(() => this.#upsert(layoutContinuityKey, value), tx);

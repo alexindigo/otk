@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import { createHash } from "node:crypto";
 import { join } from "@std/path";
 import type { DockerConfig } from "./config.ts";
@@ -181,7 +182,7 @@ async function releaseDirectory(
       join(versionDirectory, "sha256.json"),
     );
     if (current !== manifest) {
-      const pins = JSON.parse(current);
+      const pins = parseJson<Partial<ReleaseFiles>>(current);
       if (
         /^[a-f0-9]{64}$/.test(pins?.opencode ?? "") &&
         (pins.claude === undefined || /^[a-f0-9]{64}$/.test(pins.claude))

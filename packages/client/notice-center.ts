@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import type { Note } from "./notifications.ts";
 
 /** One owner's live cause at one target. The owner's note says what failed;
@@ -108,7 +109,7 @@ function diagnosticOf(note: Note): string | undefined {
 /** A target key's own name: its session or directory, never JSON. */
 function targetName(target: string): string {
   try {
-    const parts = JSON.parse(target) as unknown;
+    const parts = parseJson(target) as unknown;
     if (Array.isArray(parts)) {
       const name = parts.filter((part) => typeof part === "string" && part)
         .at(-1);

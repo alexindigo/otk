@@ -72,6 +72,34 @@ Deno.test("external tool targets summarize generic MCP parameters and skip empty
   }
 });
 
+Deno.test("pending external tool calls surface targets from incomplete JSON", () => {
+  const execute = external({
+    status: "pending",
+    input: '{"code":"return search({ query: \\"notes\\" });',
+  });
+  assertEquals(externalToolTarget(execute), "search(notes)");
+  assertEquals(toolStopDetails(execute)?.input, {
+    label: "Code",
+    language: "javascript",
+    text: 'return search({ query: "notes" });',
+  });
+  assertEquals(
+    externalToolTarget(external({
+      name: "read_file",
+      status: "pending",
+      input: '{"path":"README.md',
+    })),
+    "README.md",
+  );
+  assertEquals(
+    externalToolTarget(external({
+      status: "pending",
+      input: '{"path":',
+    })),
+    undefined,
+  );
+});
+
 Deno.test("tool stop details preserve code, pretty JSON, plain input and useful headings", () => {
   assertEquals(
     toolStopDetails(external({

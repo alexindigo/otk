@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import type { OtkDb } from "../db.ts";
 import type { FeatureMigrations } from "../migrations.ts";
 
@@ -95,7 +96,7 @@ export class Checkouts {
       scopes.set(key, group);
     }
     return {
-      sources: JSON.parse(String(row.sources)),
+      sources: parseJson(String(row.sources)),
       scopes: [...scopes.values()],
     };
   }

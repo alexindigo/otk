@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import { V2OperationFailure as OperationFailure } from "./native-failures.ts";
 import type { DiscoveredService } from "./discovery.ts";
 import { serviceHeaders } from "./discovery.ts";
@@ -370,7 +371,7 @@ export class V2Stream {
     const accept = async (raw: string) => {
       let value: unknown;
       try {
-        value = JSON.parse(raw);
+        value = parseJson(raw);
       } catch (error) {
         throw new Error("Malformed V2 event JSON requires resync", {
           cause: error,

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import type { MessagePageFacts, ModelFact } from "@otk/contract";
 
 /** The producer's page boundary and generation travel as an opaque witness. */
@@ -15,7 +16,7 @@ export interface ScalarPage {
 
 export function decodeScalarPage(witness: string): ScalarPage | undefined {
   try {
-    const value = JSON.parse(witness);
+    const value = parseJson<ScalarPage>(witness);
     if (
       !value || typeof value.session !== "string" ||
       typeof value.epoch !== "string" || !Array.isArray(value.turns) ||

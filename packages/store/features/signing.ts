@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import type { OtkDb, StoreWrite } from "../db.ts";
 import type { FeatureMigrations } from "../migrations.ts";
 import { key, MetadataChanges } from "./metadata.ts";
@@ -290,7 +291,7 @@ export class SigningStore extends MetadataChanges {
         holderID: String(row.holder_id),
         fingerprint: String(row.fingerprint),
         ...(typeof row.allowed === "string"
-          ? { allowed: JSON.parse(row.allowed) }
+          ? { allowed: parseJson(row.allowed) }
           : {}),
       };
   }

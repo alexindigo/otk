@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import {
   capabilityNames,
   checkClientFrameSize,
@@ -866,7 +867,7 @@ export class Connections {
         if (typeof event.data !== "string") {
           throw new HarnessError("frame", "Invalid frame");
         }
-        const raw = object(JSON.parse(event.data)),
+        const raw = object(parseJson(event.data)),
           frame = raw as unknown as ClientFrame;
         if (frame.t === "request") ref = requestRef(raw.ref);
         try {

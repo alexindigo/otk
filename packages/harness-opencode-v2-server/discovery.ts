@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import { V2NativeError as HarnessError } from "./native-failures.ts";
 import { type Endpoint, Service } from "@opencode/client/service";
 import { isOpencodeV2Version } from "./native-compatibility.ts";
@@ -198,7 +199,7 @@ export async function discoverV2(
   }
   let record: Record<string, unknown> | undefined;
   try {
-    record = object(JSON.parse(text));
+    record = object(parseJson(text));
   } catch { /* classified below */ }
   if (
     !record || typeof record.url !== "string" ||
@@ -261,7 +262,7 @@ export async function discoverV2(
   signal?.throwIfAborted();
   let current: Record<string, unknown> | undefined;
   try {
-    current = object(JSON.parse(await Deno.readTextFile(file)));
+    current = object(parseJson(await Deno.readTextFile(file)));
   } catch {
     /* a removed or unreadable replacement cannot validate this instance */
   }

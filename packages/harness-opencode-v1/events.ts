@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import type { Envelope } from "./types.ts";
 import { envelopeType } from "./envelope.ts";
 export async function consumeEvents(
@@ -33,7 +34,7 @@ export async function consumeEvents(
             const type = envelopeType(raw);
             if (type !== undefined && !accept(type)) return;
           }
-          await event(JSON.parse(raw) as Envelope, raw.length);
+          await event(parseJson(raw) as Envelope, raw.length);
         } catch (error) {
           failed(error);
         }

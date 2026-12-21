@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import { isAbsolute, join } from "@std/path";
 import { type DockerEnvironment, dockerLocations } from "./config.ts";
 import { removeFile } from "./registration.ts";
@@ -33,7 +34,9 @@ export async function legacyOtherCustody(
   try {
     const stat = await Deno.lstat(path);
     if (!stat.isFile || (stat.mode! & 0o077) !== 0) return "unbound";
-    const record = JSON.parse(await Deno.readTextFile(path));
+    const record = parseJson<{ schema?: unknown; state?: unknown } | null>(
+      await Deno.readTextFile(path),
+    );
     if (
       record?.schema !== 1 || typeof record.state !== "string" ||
       !isAbsolute(record.state)

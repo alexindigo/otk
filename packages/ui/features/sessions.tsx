@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import { useCommandPorts } from "../keyboard/context.tsx";
 import { useShellPorts } from "../shell/context.tsx";
 import type { PanelDefinition, SurfaceRegistry } from "../registries/shell.ts";
@@ -128,7 +129,7 @@ export function registerSessionsPanel(
           keyed
         >
           {(identity) => {
-            const [sidecarId, directory] = JSON.parse(identity) as [
+            const [sidecarId, directory] = parseJson(identity) as [
               string,
               string,
             ];

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson, tryParseJson } from "@otk/json";
 import { RagError, type RagErrorCode } from "@otk/rag-contract";
 
 const RESPONSE_BYTES = 4 * 1024 * 1024;
@@ -46,12 +47,8 @@ function httpError(status: number): RagErrorCode {
 }
 
 function detail(raw: string): string | undefined {
-  let value: unknown;
-  try {
-    value = JSON.parse(raw);
-  } catch {
-    return raw.trim().slice(0, 1000) || undefined;
-  }
+  const value = tryParseJson(raw);
+  if (value === undefined) return raw.trim().slice(0, 1000) || undefined;
   if (!value || typeof value !== "object" || !("detail" in value)) return;
   if (typeof value.detail === "string") return value.detail.slice(0, 1000);
   if (Array.isArray(value.detail)) {
@@ -120,7 +117,7 @@ export async function fetchJson(
       );
     }
     try {
-      return JSON.parse(raw);
+      return parseJson(raw);
     } catch {
       invalidResponse();
     }

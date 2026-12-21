@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import { DigestImages } from "./digest-images.ts";
 import {
   readV1ImageAttachment,
@@ -2267,7 +2268,7 @@ export class OpencodeV1DigestSink {
                 : Number(row.time_completed),
             },
           },
-          row.timing_json ? JSON.parse(String(row.timing_json)) : [],
+          row.timing_json ? parseJson(String(row.timing_json)) : [],
           settled || !!row.terminal || row.time_completed != null,
         ));
       }
@@ -3234,7 +3235,7 @@ export class OpencodeV1DigestSink {
             completed: row.time_completed ?? undefined,
           },
         },
-        row.timing_json ? JSON.parse(row.timing_json) : [],
+        row.timing_json ? parseJson(row.timing_json) : [],
         settled || !!row.terminal || row.time_completed !== null,
       );
       timing.add(evidence);

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import type { Call, Storage } from "@otk/contract";
 import { OtkDb, pluginStorageMigrations, PluginStore } from "@otk/store";
 import { providerAreaPath } from "./provider-area.ts";
@@ -55,7 +56,7 @@ export function openReaderStorage(dataDir: string, writes?: StorageWrites): {
         const value = records.get(key);
         return await Promise.resolve(
           value === undefined ? {} : {
-            value: JSON.parse(value),
+            value: parseJson(value),
           },
         );
       },
@@ -75,7 +76,7 @@ export function openReaderStorage(dataDir: string, writes?: StorageWrites): {
         }
         const rows = records.scan({ prefix, after: cursor, limit: limit + 1 });
         const items = rows.slice(0, limit).map(function decode({ key, value }) {
-          return { key, value: JSON.parse(value) };
+          return { key, value: parseJson(value) };
         });
         return await Promise.resolve({
           items,

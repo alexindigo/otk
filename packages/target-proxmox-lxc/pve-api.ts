@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import { Buffer } from "node:buffer";
 import { createHash, timingSafeEqual } from "node:crypto";
 import * as tls from "node:tls";
@@ -395,7 +396,7 @@ function formatPveAuthHeader(secret: string): string {
 
 function extractApiErrorDetail(body: string, status: number): string {
   try {
-    const parsed = JSON.parse(body) as {
+    const parsed = parseJson(body) as {
       message?: string;
       errors?: Record<string, string>;
     };
@@ -418,7 +419,7 @@ function extractApiErrorDetail(body: string, status: number): string {
 
 function parseJsonData<T>(body: string, status: number): T {
   try {
-    const parsed = JSON.parse(body) as { data?: T };
+    const parsed = parseJson(body) as { data?: T };
     return parsed.data as T;
   } catch (error) {
     throw new TargetError(

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import type { DatabaseSync } from "node:sqlite";
 import type { DeliveryScan } from "./delivery-index.ts";
 import { millis, record, text } from "./map.ts";
@@ -97,7 +98,7 @@ export function scanDeliveries(
 ): DeliveryScan {
   const parent = ids.decode(parentID);
   const [seq, ordinal] = cursor
-    ? JSON.parse(cursor) as [number, number]
+    ? parseJson(cursor) as [number, number]
     : [-1, -2];
   const keys = witness
     ? db.prepare("SELECT seq FROM session_message WHERE session_id=? AND id=?")
@@ -150,7 +151,7 @@ export function scanDeliveries(
   const revalidated: string[] = [];
   const receipts = rows.flatMap((r) => {
     const receipt = deliveryReceipt(
-      JSON.parse(String(r.scalar)),
+      parseJson(String(r.scalar)),
       String(r.receipt),
       Number(r.enqueued ?? r.received),
     );

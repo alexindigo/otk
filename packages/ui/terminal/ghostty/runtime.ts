@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+import { parseJson } from "@otk/json";
 const ghosttyWasmUrl = new URL("./vendor/ghostty-vt.wasm", import.meta.url);
 const ghosttyWritePtyWasmUrl = new URL(
   "./vendor/ghostty-write-pty.wasm",
@@ -60,7 +61,7 @@ export class GhosttyRuntime {
     const bytes = new Uint8Array(memory.buffer);
     let end = jsonPointer;
     while (end < bytes.length && bytes[end] !== 0) end += 1;
-    this.layouts = JSON.parse(
+    this.layouts = parseJson(
       textDecoder.decode(bytes.subarray(jsonPointer, end)),
     ) as TypeLayouts;
   }

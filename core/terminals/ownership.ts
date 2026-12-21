@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import { decodeBase64, encodeBase64 } from "@std/encoding/base64";
 import { isAbsolute } from "@std/path";
 import { isSessionID, type TerminalTarget } from "@otk/protocol";
@@ -46,7 +47,7 @@ export function terminalOwner(group: string): TerminalOwner | undefined {
   if (!/^otk1:[A-Za-z0-9_-]+$/.test(group)) return;
   try {
     const encoded = group.slice(5).replaceAll("-", "+").replaceAll("_", "/");
-    const value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(
+    const value = parseJson(new TextDecoder("utf-8", { fatal: true }).decode(
       decodeBase64(encoded.padEnd(Math.ceil(encoded.length / 4) * 4, "=")),
     ));
     if (valid(value) && terminalGroup(value) === group) return value;

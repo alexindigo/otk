@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import {
   dirname,
   isAbsolute,
@@ -268,7 +269,12 @@ async function readDockerProfile(
       "Cannot verify the private container profile for this installation",
     );
   }
-  const saved = JSON.parse(await Deno.readTextFile(file));
+  const saved = parseJson<
+    Pick<
+      DockerProfile,
+      "owner" | "generation" | "key" | "install" | "staged" | "templateSnapshot"
+    > & { schema: unknown }
+  >(await Deno.readTextFile(file));
   const install = installation(statePath);
   if (saved.install !== install) return "foreign";
   if (
@@ -312,7 +318,7 @@ export async function promoteDockerProfile(
     }
     const stat = await Deno.lstat(file);
     if (!stat.isFile || (stat.mode! & 0o077) !== 0) throw new Error();
-    saved = JSON.parse(await Deno.readTextFile(file));
+    saved = parseJson(await Deno.readTextFile(file));
     if (
       saved.schema !== 1 || saved.key !== profile.key ||
       (profile.install !== undefined && saved.install !== profile.install) ||

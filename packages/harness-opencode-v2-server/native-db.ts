@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import type { NativeMetadata } from "./native-metadata.ts";
 import type { TerminalEvidence } from "./terminal-evidence.ts";
 import type { SessionListInput } from "./session-lists.ts";
@@ -297,7 +298,7 @@ export class V2NativeDb {
       ? terminalFailure(
         row.terminal_error == null
           ? undefined
-          : JSON.parse(String(row.terminal_error)),
+          : parseJson(String(row.terminal_error)),
         ids.encode(String(row.id)),
         Number(row.time_idle),
         String(row.title ?? "Untitled session"),
@@ -483,7 +484,7 @@ export class V2NativeDb {
             : {}),
           ...(row.terminal_error == null
             ? {}
-            : { terminalError: JSON.parse(String(row.terminal_error)) }),
+            : { terminalError: parseJson(String(row.terminal_error)) }),
           location: { directory: String(row.directory) },
           ...(typeof row.path === "string" ? { subpath: row.path } : {}),
           ...(row.title == null ? {} : { title: String(row.title) }),
@@ -547,7 +548,7 @@ export class V2NativeDb {
           ? {}
           : { projectID: String(row.project_id) }),
         directory: String(row.directory),
-        owners: JSON.parse(String(row.owners)),
+        owners: parseJson(String(row.owners)),
         hasSessions: true,
         sessionCount: Number(row.count),
         lastActivity: Number(row.latest),

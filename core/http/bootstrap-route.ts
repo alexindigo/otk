@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import { requestRef } from "@otk/protocol";
 import type { PathfinderRequest } from "@pathfinder/pathfinder";
 import type { BootstrapRequests } from "./bootstrap.ts";
@@ -51,7 +52,7 @@ export async function bootstrapAdmission(
   let ref, input;
   try {
     if (raw.method === "GET") {
-      ref = requestRef(JSON.parse(raw.headers.get("X-OTK-Request")!), true);
+      ref = requestRef(parseJson(raw.headers.get("X-OTK-Request")!), true);
       input = null;
     } else {
       const body = object(await raw.json());

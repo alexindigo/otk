@@ -16,6 +16,7 @@ export default defineConfig({
       "@otk/ui": new URL("../packages/ui/mod.ts", import.meta.url).pathname,
       "@otk/content":
         new URL("../packages/content/mod.ts", import.meta.url).pathname,
+      "@otk/json": new URL("../packages/json/mod.ts", import.meta.url).pathname,
     },
   },
   plugins: [

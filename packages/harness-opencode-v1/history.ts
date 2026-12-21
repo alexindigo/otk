@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import { DatabaseSync } from "node:sqlite";
 import { cachedStatements } from "./sqlite-statements.ts";
 import type { UploadedAttachmentFact } from "@otk/contract";
@@ -219,7 +220,7 @@ export class HistoryReader {
     for (const row of rows) {
       try {
         const raw = (parts.get(String(row.id)) ?? []).map((part) => ({
-          ...JSON.parse(String(part.data)) as StoredPart,
+          ...parseJson(String(part.data)) as StoredPart,
           id: String(part.id),
           size: typeof part.size === "number" ? part.size : undefined,
         }));
@@ -304,7 +305,7 @@ export class HistoryReader {
       throw attachmentFailure("Recalled attachment changed during preparation");
     }
     return bodies.map((row, i) => {
-      const part = JSON.parse(String(row.data)) as StoredPart;
+      const part = parseJson(String(row.data)) as StoredPart;
       const data = part.url?.match(
         /^data:([^;]*);base64,([A-Za-z0-9+/]*={0,2})$/,
       );

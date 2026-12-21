@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import { join, normalize } from "@std/path";
 import {
   TargetError,
@@ -159,7 +160,7 @@ export function parseUvmForkResult(stdout: string): UvmForkResult {
     const line = candidate.trim();
     if (!line.startsWith("{")) continue;
     try {
-      const parsed = JSON.parse(line) as Record<string, unknown>;
+      const parsed = parseJson(line) as Record<string, unknown>;
       const paths: string[] = [];
       for (const key of ["overlayPaths", "overlays", "disks"] as const) {
         const val = parsed[key];
