@@ -2,6 +2,7 @@
 import { assertEquals } from "@std/assert";
 import {
   messagePresentation,
+  messageTimeValue,
   replyAgents,
   replyAgentSummary,
   turnUsageLabel,
@@ -34,7 +35,11 @@ Deno.test("message timing separates unfinished digestion from unknown evidence",
   for (const summary of [undefined, { state: "pending" } as const]) {
     const time = messagePresentation(reply, summary).time;
     assertEquals(time?.fallback, "counting...");
+    assertEquals(messageTimeValue(time).state, "counting");
   }
+  const unavailable = messagePresentation(reply, { state: "unavailable" }).time;
+  assertEquals(unavailable?.fallback, undefined);
+  assertEquals(messageTimeValue(unavailable).state, "unknown");
   const timing = {
     state: "unknown" as const,
     terminal: true,

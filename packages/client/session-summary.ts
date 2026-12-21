@@ -35,11 +35,14 @@ export function sessionResult(
   entry: IndexEntry | undefined,
   message?: Message,
 ): Derived<UsageSummary> | undefined {
+  const unavailable = entry?.digest.state === "unavailable"
+    ? ({ state: "unavailable" } as const)
+    : undefined;
   return message
     ? message.role === "assistant"
-      ? entry?.digest.turns[message.replyTo ?? message.id]
+      ? entry?.digest.turns[message.replyTo ?? message.id] ?? unavailable
       : undefined
-    : entry?.digest.total;
+    : entry?.digest.total ?? unavailable;
 }
 export function summaryMeter(
   entry: IndexEntry | undefined,
@@ -74,7 +77,7 @@ export function summaryMeter(
   };
 }
 export function digestLabel(entry: IndexEntry | undefined): string {
-  const result = entry?.digest.total;
+  const result = sessionResult(entry);
   return !result || result.state === "pending"
     ? "Pending"
     : "Usage unavailable";
