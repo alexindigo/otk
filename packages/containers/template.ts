@@ -13,12 +13,14 @@ export interface ReleaseArtifact {
   readonly sha256: string;
 }
 
+export type TemplateKind = "bundled" | "injected";
+
 export interface ContainerTemplate {
   readonly name: string;
   readonly label: string;
   readonly image: string;
   readonly network: "host" | "pasta";
-  readonly opencode: ReleaseArtifact;
+  readonly opencode?: ReleaseArtifact;
   readonly claude?: ReleaseArtifact;
   readonly mounts: readonly string[];
   readonly shared: readonly string[];
@@ -26,6 +28,21 @@ export interface ContainerTemplate {
   readonly opencode_config?: string;
   readonly env: readonly string[];
   readonly git_config?: GitConfig;
+}
+
+const primaryPin = "opencode";
+const secondaryPin = "claude";
+
+type PrimaryReleasePin = Pick<ContainerTemplate, typeof primaryPin>;
+
+export function isInjected<T extends PrimaryReleasePin>(
+  template: T,
+): template is T & { readonly [primaryPin]: ReleaseArtifact } {
+  return template[primaryPin] !== undefined;
+}
+
+export function templateKind(template: PrimaryReleasePin): TemplateKind {
+  return isInjected(template) ? "injected" : "bundled";
 }
 
 export type LoadedContainerTemplate =
@@ -71,8 +88,9 @@ const fields = [
   "label",
   "image",
   "network",
-  "opencode",
-  "claude",
+  "kind",
+  primaryPin,
+  secondaryPin,
   "mounts",
   "shared",
   "readonly",
@@ -115,12 +133,12 @@ function list(value: unknown, field: string): string[] {
 
 function artifact(
   value: unknown,
-  field: "opencode" | "claude",
+  field: typeof primaryPin | typeof secondaryPin,
 ): ReleaseArtifact {
   const input = table(value, ["version", "url", "sha256"], field);
   const version = text(input.version, `${field}.version`, /^\d+\.\d+\.\d+$/);
-  if (field === "opencode" && !version.startsWith("2.")) {
-    throw new Error("opencode.version: expected a 2.x release");
+  if (field === primaryPin && !version.startsWith("2.")) {
+    throw new Error(`${field}.version: expected a 2.x release`);
   }
   const url = text(input.url, `${field}.url`);
   if (URL.parse(url)?.protocol !== "https:") {
@@ -131,6 +149,31 @@ function artifact(
     url,
     sha256: text(input.sha256, `${field}.sha256`, /^[a-f0-9]{64}$/),
   };
+}
+
+function validateTemplateKind(
+  kind: unknown,
+  hasPrimary: boolean,
+  hasSecondary: boolean,
+): TemplateKind {
+  if (kind !== undefined && kind !== "bundled" && kind !== "injected") {
+    throw new Error('kind: expected "bundled" or "injected"');
+  }
+  const resolvedKind = kind ?? (hasPrimary ? "injected" : "bundled");
+  if (resolvedKind === "injected" && !hasPrimary) {
+    throw new Error(`${primaryPin}: expected a table`);
+  }
+  if (kind === "bundled" && (hasPrimary || hasSecondary)) {
+    throw new Error(
+      `kind "bundled" cannot declare [${primaryPin}] or [${secondaryPin}] release pins`,
+    );
+  }
+  if (hasSecondary && !hasPrimary) {
+    throw new Error(
+      `${secondaryPin}: requires [${primaryPin}] (injected template)`,
+    );
+  }
+  return resolvedKind;
 }
 
 export function validateContainerTemplate(
@@ -165,15 +208,25 @@ export function validateContainerTemplate(
   if (!mounts.length) {
     throw new Error("mounts: requires at least one workspace directory");
   }
+  const primary = input[primaryPin];
+  const secondary = input[secondaryPin];
+  const kind = validateTemplateKind(
+    input.kind,
+    primary !== undefined,
+    secondary !== undefined,
+  );
+  const opencode = kind === "injected"
+    ? artifact(primary, primaryPin)
+    : undefined;
   return {
     name,
     label: text(input.label, "label"),
     image: text(input.image, "image", /^[a-zA-Z0-9][a-zA-Z0-9_./:@-]*$/),
     network,
-    opencode: artifact(input.opencode, "opencode"),
-    ...(input.claude === undefined
+    ...(opencode ? { opencode } : {}),
+    ...(secondary === undefined
       ? {}
-      : { claude: artifact(input.claude, "claude") }),
+      : { claude: artifact(secondary, secondaryPin) }),
     mounts,
     shared: list(input.shared, "shared"),
     readonly: list(input.readonly, "readonly"),

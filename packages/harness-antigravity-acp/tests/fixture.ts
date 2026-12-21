@@ -53,6 +53,8 @@ export function fake(
   signedOut = false,
   options: {
     persistOnPrompt?: boolean;
+    replayLiveUser?: boolean;
+    replayTimestamps?: boolean;
     nextCursor?: unknown;
     extraModels?: string[];
     extraModes?: string[];
@@ -62,6 +64,8 @@ export function fake(
       { default: string; values: string[] }
     >;
     rejectThoughtLevel?: boolean;
+    promptOutcome?: "succeeded" | "interrupted" | "failed";
+    promptWithoutReply?: boolean;
     extraSessions?: unknown[];
     promptResponse?: (stopReason: string) => {
       stopReason: string;
@@ -79,6 +83,7 @@ export function fake(
 ) {
   let created = false;
   let saved = false;
+  let liveReplayText: string | undefined;
   let authOut = signedOut;
   let currentModel = options.initialModel ?? "fixture-base";
   let currentMode = "ode";
@@ -122,6 +127,8 @@ export function fake(
     return options.promptResponse?.(stopReason) ?? { stopReason };
   }
   let cancelled = Promise.withResolvers<void>();
+  const publishPromptUpdate = Promise.withResolvers<void>();
+  const finishPrompt = Promise.withResolvers<void>();
   let started = 0;
   function pipe(input: PipeInput, call: Call) {
     assertEquals(input, { argv: acpArgv(home) });
@@ -197,15 +204,44 @@ export function fake(
           case "session/load":
             if (options.persistOnPrompt && !saved) throw new AcpError(-32002);
             if (saved) {
-              await update(
-                updateText("user_message_chunk", "Use the fixture tool"),
-              );
-              await update(updateText("agent_message_chunk", "Fixture end"));
+              await update({
+                ...updateText("user_message_chunk", "Use the fixture tool"),
+                ...(options.replayTimestamps && { timestamp: 1000 }),
+              });
+              await update({
+                ...updateText("agent_message_chunk", "Fixture end"),
+                ...(options.replayTimestamps && {
+                  createdAt: "2026-12-21T02:00:00Z",
+                }),
+              });
+              if (liveReplayText) {
+                await update(updateText("user_message_chunk", liveReplayText));
+              }
             }
             return { configOptions: currentConfig() };
           case "session/resume":
             return { configOptions: currentConfig() };
           case "session/prompt": {
+            if (options.promptOutcome) {
+              await publishPromptUpdate.promise;
+              await update({
+                sessionUpdate: "session_info_update",
+                title: "Renamed while running",
+                updatedAt: new Date(50).toISOString(),
+              });
+              if (!options.promptWithoutReply) {
+                await update(updateText("agent_message_chunk", "Working"));
+              }
+              await finishPrompt.promise;
+              if (options.promptOutcome === "failed") {
+                throw new AcpError(-32603);
+              }
+              if (options.promptOutcome === "interrupted") {
+                await cancelled.promise;
+                return promptResponse("cancelled");
+              }
+              return promptResponse("end_turn");
+            }
             if (params.prompt?.[0]?.text === streamedPrompt) {
               await update(updateText("agent_thought_chunk", "Checking "));
               await update(updateText("agent_thought_chunk", "the fixture"));
@@ -220,9 +256,13 @@ export function fake(
               return promptResponse("end_turn");
             }
             if (params.prompt?.[0]?.text === "Wait for cancel") {
+              if (options.replayLiveUser) {
+                liveReplayText = params.prompt[0].text;
+              }
               await update(updateText("agent_message_chunk", "Waiting"));
               await cancelled.promise;
               cancelled = Promise.withResolvers<void>();
+              liveReplayText = undefined;
               return promptResponse("cancelled");
             }
             await update(updateText("agent_message_chunk", "Fixture"));
@@ -285,6 +325,8 @@ export function fake(
     methods,
     replies,
     configCalls,
+    publishPromptUpdate,
+    finishPrompt,
     pipes() {
       return started;
     },
@@ -316,6 +358,8 @@ export function fixture(
   const retained: ContentOp[] = [];
   const reports: TranscriptReport[] = [];
   const sessionReports: SessionsReport[] = [];
+  const rows: Parameters<HarnessSink["indexUpsert"]>[0][] = [];
+  let now = 100;
   let native!: AntigravityAdapter;
   let arrival = Promise.withResolvers<void>();
   const sink: HarnessSink = {
@@ -333,6 +377,7 @@ export function fixture(
     indexReset() {},
     indexUpsert(meta) {
       upserts.push(meta.id);
+      rows.push(meta);
       arrival.resolve();
     },
     indexRemove() {},
@@ -385,7 +430,7 @@ export function fixture(
           ...(storage ? { storage } : {}),
           clock: {
             now() {
-              return { now: 100 };
+              return { now };
             },
           },
         },
@@ -439,7 +484,11 @@ export function fixture(
     retained,
     reports,
     sessionReports,
+    rows,
     native,
+    setNow(at: number) {
+      now = at;
+    },
     observe,
     waitFor,
   };

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
 import type { MessageFact, Process, Storage } from "@otk/contract";
+import { SessionSupervision } from "../../../core/index/supervision.ts";
 import { OperationFailure } from "../../../tests/support/contract-host.ts";
 import { AdapterFailure } from "../acp.ts";
 import { mergeLiveTurnHistory } from "../adapter.ts";
@@ -17,7 +18,7 @@ import {
 import { antigravitySessionID as ids } from "../ids.ts";
 import { permissionResponse } from "../permissions.ts";
 import { toolUpdate } from "../protocol.ts";
-import { promptBlocks } from "../transcript.ts";
+import { acpUpdateTimestamp, promptBlocks } from "../transcript.ts";
 import {
   directory,
   fake,
@@ -82,6 +83,137 @@ function cliProcess(stdout: () => string | Promise<string>) {
     },
   };
   return { process, calls };
+}
+
+for (
+  const [outcome, promptWithoutReply] of [
+    ["succeeded", false],
+    ["interrupted", false],
+    ["failed", false],
+    ["failed", true],
+  ] as const
+) {
+  const description = promptWithoutReply
+    ? `${outcome} before a reply`
+    : outcome;
+  Deno.test(`ACP prompt emits one supervised run: ${description}`, async () => {
+    const peer = fake(false, { promptOutcome: outcome, promptWithoutReply });
+    const f = fixture(peer);
+    const { core } = f.adapter;
+    const supervision = new SessionSupervision();
+    const call = { signal: new AbortController().signal };
+    const prompt = f.native.capabilities.prompt!;
+    assert(prompt.send && prompt.abort);
+    const runID = "prompt-correlation";
+    let pending: Promise<unknown> | undefined;
+    const row = () => f.rows.findLast((row) => row.id === id)!;
+    const lamp = () => supervision.session(row(), 0).state;
+    const latestUpsert = () =>
+      f.sessionReports.flatMap((report) => report.upsert ?? []).at(-1)!;
+    const transcriptActivity = () =>
+      f.sessionReports.flatMap((report) => report.activity ?? []).at(-1);
+    const execution = {
+      id: runID,
+      kind: "execution",
+      label: "Execution",
+      title: "Activity fixture",
+      startedAt: 110,
+    };
+    await core.start(f.sink);
+    try {
+      assertEquals(
+        (await core.createSession({
+          directory,
+          title: execution.title,
+        })).id,
+        id,
+      );
+      assertEquals(lamp(), "none");
+      assertEquals(latestUpsert().activity?.terminal, undefined);
+
+      f.setNow(110);
+      pending = prompt.send({
+        id,
+        correlation: runID,
+        parts: [{ kind: "text", text: "Track this run" }],
+      }, call);
+      await f.waitFor(() => latestUpsert().activity?.state === "busy");
+      assertEquals(lamp(), "working");
+      assertEquals(latestUpsert().updated, 110);
+      assertEquals(latestUpsert().activity?.work, {
+        keys: [runID],
+        fresh: true,
+        items: [execution],
+      });
+      assertEquals(supervision.inputs(row()).start, 110);
+
+      f.setNow(120);
+      peer.publishPromptUpdate.resolve();
+      const updatedExecution = { ...execution, title: "Renamed while running" };
+      await f.waitFor(() => latestUpsert().title === updatedExecution.title);
+      const busy = { keys: [runID], fresh: true, items: [updatedExecution] };
+      assertEquals(latestUpsert().activity?.work, busy);
+      assertEquals(row().title, updatedExecution.title);
+      assertEquals(lamp(), "working");
+      assertEquals(supervision.inputs(row()).start, 110);
+      if (!promptWithoutReply) {
+        await f.waitFor(() =>
+          transcriptActivity()?.reply === `${runID}:assistant`
+        );
+        assertEquals(transcriptActivity()?.work, busy);
+      }
+
+      f.setNow(130);
+      if (outcome === "interrupted") await prompt.abort({ id }, call);
+      peer.finishPrompt.resolve();
+      if (outcome === "failed") {
+        await assertRejects(() => pending!, AdapterFailure);
+      } else await pending;
+
+      const work = { keys: [], fresh: true, items: [] };
+      const terminal = {
+        terminal: 130,
+        runID,
+        outcome,
+        origin: "live",
+        observedLive: true,
+      };
+      assertEquals(latestUpsert().updated, 130);
+      assertEquals(latestUpsert().activity, {
+        session: id,
+        state: "idle",
+        work,
+        terminal,
+      });
+      assertEquals(
+        transcriptActivity(),
+        promptWithoutReply ? undefined : {
+          session: id,
+          state: "ended",
+          reply: `${runID}:assistant`,
+          at: 130,
+          outcome: outcome === "failed"
+            ? "error"
+            : outcome === "interrupted"
+            ? "aborted"
+            : "idle",
+          work,
+          terminal,
+        },
+      );
+      assertEquals(supervision.inputs(row()).work, false);
+      assertEquals(
+        lamp(),
+        outcome === "failed" ? "needsYou" : "finishedUnseen",
+      );
+      assertEquals(supervision.session(row(), 0).runID, runID);
+    } finally {
+      await core.stop();
+      peer.publishPromptUpdate.resolve();
+      peer.finishPrompt.resolve();
+      await pending?.catch(() => {});
+    }
+  });
 }
 
 Deno.test("ACP adapter creates, lists, streams, accepts the chosen permission and reopens native history", async () => {
@@ -423,7 +555,8 @@ function literalBlocks(text: string) {
 }
 
 Deno.test("ACP history overlays the second live turn onto persisted replay", async function testLiveOverlay() {
-  const peer = fake(false, { persistOnPrompt: true }), f = fixture(peer);
+  const peer = fake(false, { persistOnPrompt: true, replayLiveUser: true });
+  const f = fixture(peer);
   const { core } = f.adapter;
   await core.start(f.sink);
   try {
@@ -461,6 +594,7 @@ Deno.test("ACP history overlays the second live turn onto persisted replay", asy
       "second-turn",
       "second-turn:assistant",
     ]);
+    assert(live.items.at(-2)!.time.created > 0);
     const reply = live.items.at(-1);
     assert(reply?.role === "assistant");
     assertEquals(reply.replyTo, "second-turn");
@@ -470,6 +604,42 @@ Deno.test("ACP history overlays the second live turn onto persisted replay", asy
   } finally {
     await core.stop();
   }
+});
+
+Deno.test("ACP replay exposes native numeric and ISO creation times on the message page", async () => {
+  const peer = fake(false, { persistOnPrompt: true, replayTimestamps: true });
+  const f = fixture(peer);
+  const { core } = f.adapter;
+  await core.start(f.sink);
+  try {
+    await core.createSession({ directory });
+    await f.adapter.capabilities.prompt!.prompt({
+      sessionID: id,
+      mode: "normal",
+      messageID: "persisted-turn",
+      parts: [{ kind: "text", text: "No tool" }],
+    });
+    const replay = await core.listMessages(id, {});
+    assertEquals(replay.items.map(({ time }) => time.created), [
+      1000,
+      Date.parse("2026-12-21T02:00:00Z"),
+    ]);
+  } finally {
+    await core.stop();
+  }
+});
+
+Deno.test("ACP timestamp extraction prefers timestamp and keeps an honest fallback", () => {
+  const iso = "2026-12-21T02:00:00Z";
+  const at = Date.parse(iso);
+  assertEquals(acpUpdateTimestamp({ timestamp: at, createdAt: 40 }, 0), at);
+  assertEquals(acpUpdateTimestamp({ timestamp: iso }, 0), at);
+  assertEquals(acpUpdateTimestamp({ timestamp: "0", createdAt: at }, 0), at);
+  for (const timestamp of [NaN, Infinity, Number.MAX_VALUE, 0, -5, "", {}]) {
+    assertEquals(acpUpdateTimestamp({ timestamp, createdAt: iso }, 0), at);
+  }
+  assertEquals(acpUpdateTimestamp({}, 0), 0);
+  assertEquals(acpUpdateTimestamp({ createdAt: "invalid" }, 50), 50);
 });
 
 Deno.test("ACP live history merge preserves replay order and skips duplicate live IDs", function testHistoryMerge() {
@@ -484,6 +654,45 @@ Deno.test("ACP live history merge preserves replay order and skips duplicate liv
   assertEquals(mergeLiveTurnHistory([replayed], [overlap, unique]), [
     replayed,
     unique,
+  ]);
+});
+
+Deno.test("ACP coalesces only a matching trailing synthetic user and preserves live attachments", () => {
+  const replayed: MessageFact = {
+    id: "acp:user:native-key",
+    role: "user",
+    time: { created: 0 },
+    parts: [{ kind: "text", id: "replay-text", text: "do hotfix" }],
+  };
+  const live: MessageFact = {
+    ...replayed,
+    id: "caller-owned",
+    time: { created: 2000 },
+    parts: [
+      { kind: "text", id: "first", text: "do " },
+      { kind: "file", id: "attachment", name: "Image", mime: "image/png" },
+      { kind: "text", id: "last", text: "hotfix" },
+    ],
+  };
+  assertEquals(mergeLiveTurnHistory([replayed], [live]), [live]);
+
+  const unrelated = { ...replayed, id: "other-caller" };
+  const empty = { ...replayed, parts: [] };
+  const different = {
+    ...replayed,
+    parts: [{ kind: "text" as const, id: "different", text: "stop" }],
+  };
+  const withReplayAttachment = {
+    ...replayed,
+    parts: [...replayed.parts, { kind: "file" as const, id: "replay-file" }],
+  };
+  for (const keep of [unrelated, empty, different, withReplayAttachment]) {
+    assertEquals(mergeLiveTurnHistory([keep], [live]), [keep, live]);
+  }
+  assertEquals(mergeLiveTurnHistory([replayed, unrelated], [live]), [
+    replayed,
+    unrelated,
+    live,
   ]);
 });
 
@@ -1311,6 +1520,15 @@ Deno.test("ACP adapter rejects when agent silently ignores a thought_level set_c
       OperationFailure,
     );
     assertEquals(err.code, "params");
+    assert(!peer.methods.includes("session/prompt"));
+    assert(
+      f.sessionReports.flatMap((report) => report.upsert ?? []).every(
+        (session) =>
+          session.activity?.state === "idle" &&
+          session.activity.terminal === undefined,
+      ),
+      "a refused selection must not manufacture a run or terminal",
+    );
   } finally {
     await f.adapter.core.stop();
   }

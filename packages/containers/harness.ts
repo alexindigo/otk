@@ -10,7 +10,6 @@ import {
 import { OperationFailure } from "@otk/protocol";
 import { setTimeout as delay } from "node:timers/promises";
 import type { DockerConfig } from "./config.ts";
-import { OPENCODE_VERSION } from "./templates.ts";
 import { DockerInstance, dockerPaths, type InstancePorts } from "./instance.ts";
 import { relayProviders } from "./callbacks.ts";
 import { InstanceTcpRelays } from "./tcp-routes.ts";
@@ -154,6 +153,7 @@ export function createDockerPlace(options: DockerPlaceOptions): DockerPlace {
     return await instance.templateUpdate(
       await options.loadTemplates(),
       options.pathOverrides?.(),
+      boot?.signal,
     );
   }
   async function currentTemplateChanges() {
@@ -521,9 +521,7 @@ export function createDockerPlace(options: DockerPlaceOptions): DockerPlace {
       // Keep hosted getters (snapshot and creation witness) live across starts.
       core: Object.create(inner.core, {
         kind: { value: "opencode-in-docker" },
-        // Before the first connection, the stock adapter has no observed
-        // version yet; our successful launch required the pinned version.
-        version: { get: () => inner.core.version || OPENCODE_VERSION },
+        version: { get: () => instance.admittedVersion ?? inner.core.version },
         start: { value: start },
         stop: { value: stop },
       }),

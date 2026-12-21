@@ -127,6 +127,14 @@ Deno.test("Failed ACP turns emit ended/error activity with or without an assista
       cause: failure.message,
       ...(reply ? { reply: "failed:assistant" } : {}),
       at: 13,
+      work: { keys: [], fresh: true, items: [] },
+      terminal: {
+        terminal: 13,
+        runID: "failed",
+        outcome: "failed",
+        origin: "live",
+        observedLive: true,
+      },
     }]);
     if (reply) {
       const message = turn.snapshot().at(-1);

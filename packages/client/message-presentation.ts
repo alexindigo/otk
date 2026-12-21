@@ -81,7 +81,10 @@ export function messageTimeValue(time: MessagePresentation["time"]): TimeValue {
         : timingExplanation(time.timing),
     );
   }
-  return workingTimeValue(time?.timing, time?.counting || !time?.timing);
+  return workingTimeValue(
+    time?.timing,
+    !time || time.counting || time.fallback === "counting...",
+  );
 }
 
 export const messageOutcomeAt = (
@@ -208,7 +211,9 @@ export function messagePresentation(
       progress: streaming || activeRecord,
       time: {
         timing: usage.timing,
-        fallback: !usage.timing ? "counting..." : undefined,
+        fallback: !usage.timing && summary?.state !== "unavailable"
+          ? "counting..."
+          : undefined,
         ...(usage.timing && usage.timing.state !== "unknown" &&
             (usage.timing.state === "active" ||
               summary?.state === "known" && !summary.final)

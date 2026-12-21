@@ -17,8 +17,14 @@ export {
 } from "./config.ts";
 export type { DockerConfig, DockerProfile } from "./config.ts";
 export { bindLegacyOther, legacyOtherCustody } from "./custody.ts";
-export type { ContainerTemplate, LoadedContainerTemplate } from "./template.ts";
-export { containerTemplatePaths } from "./template.ts";
+export {
+  type ContainerTemplate,
+  containerTemplatePaths,
+  isInjected,
+  type LoadedContainerTemplate,
+  type TemplateKind,
+  templateKind,
+} from "./template.ts";
 export { TemplatePathEditError, writeTemplatePaths } from "./template-edit.ts";
 export {
   applyPathOverrides,

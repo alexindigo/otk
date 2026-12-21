@@ -59,7 +59,12 @@ import {
   permissionRequest,
   permissionResponse,
 } from "./permissions.ts";
-import { promptBlocks, Transcript } from "./transcript.ts";
+import {
+  acpActivityFact,
+  type AcpTerminal,
+  promptBlocks,
+  Transcript,
+} from "./transcript.ts";
 import { acpArgv, checkDependencies } from "./profile.ts";
 import {
   failureState,
@@ -74,6 +79,8 @@ type SessionState = {
   config?: ConfigCatalog;
   loaded?: AcpPeer;
   turn?: Transcript;
+  activeRun?: { id: string; startedAt: number };
+  lastTerminal?: AcpTerminal;
   activating?: Promise<void>;
   snapshot?: Promise<void>;
   fresh?: boolean;
@@ -82,15 +89,39 @@ type SessionState = {
   failureRevision: number;
 };
 
+function userMessageText(message: MessageFact): string | undefined {
+  let text = "";
+  for (const part of message.parts) {
+    if (part.kind === "text") text += part.text ?? "";
+  }
+  return text || undefined;
+}
+
+function isDuplicateSyntheticUser(
+  replayed: MessageFact | undefined,
+  live: MessageFact | undefined,
+): boolean {
+  if (
+    replayed?.role !== "user" || live?.role !== "user" ||
+    !/^acp:(?:\d+:user|user:.+)$/.test(replayed.id) ||
+    replayed.parts.some((part) => part.kind !== "text")
+  ) return false;
+  const text = userMessageText(replayed);
+  return text !== undefined && text === userMessageText(live);
+}
+
 export function mergeLiveTurnHistory(
   replayed: readonly MessageFact[],
   live: readonly MessageFact[],
 ): MessageFact[] {
-  const seen = new Set(replayed.map(function messageID(message) {
+  const history = isDuplicateSyntheticUser(replayed.at(-1), live[0])
+    ? replayed.slice(0, -1)
+    : replayed;
+  const seen = new Set(history.map(function messageID(message) {
     return message.id;
   }));
   return [
-    ...replayed,
+    ...history,
     ...live.filter(function newMessage(message) {
       return !seen.has(message.id);
     }),
@@ -559,7 +590,7 @@ export class AntigravityAdapter implements Adapter {
       if (!ids.is(id)) continue;
       this.#held.add(id);
       const record = await this.#record(id, signal);
-      this.#publish(record, record.turn ? "busy" : "idle");
+      this.#publish(record);
       await this.#ensureSnapshot(record, signal);
     }
   }
@@ -638,7 +669,7 @@ export class AntigravityAdapter implements Adapter {
     };
     this.#records.set(value.id, record);
     this.#directoryCatalog.observe(config);
-    this.#publish(record, "idle");
+    this.#publish(record);
     return { session: { ...value, selection: selection(config) } };
   }
 
@@ -795,8 +826,9 @@ export class AntigravityAdapter implements Adapter {
       id,
       this.context.report,
       this.#stream,
+      () => record.value.title,
     );
-    let dispatched = false, interrupted = false;
+    let dispatched = false, interrupted = false, failed = false;
     let tokens: MessageFact["tokens"];
     let failure: TurnFailure | undefined;
     try {
@@ -806,21 +838,22 @@ export class AntigravityAdapter implements Adapter {
       await this.#applySelection(peer, record, input, signal);
       dispatched = true;
       record.fresh = false;
+      const startedAt = this.#now();
+      record.activeRun = { id: input.correlation, startedAt };
       const pending = peer.call("session/prompt", {
         sessionId: ids.decode(id),
         prompt: blocks,
       }, this.#signal(undefined, false));
-      const beganAt = this.#now();
       if (record.failure || !record.failureRevision) {
-        this.#reportTurnFailure(record, beganAt);
+        this.#reportTurnFailure(record, startedAt);
       }
       turn.begin(
         input.correlation,
         blocks,
         selection(record.config),
-        beganAt,
+        startedAt,
       );
-      this.#publish(record, "busy");
+      this.#publish(record, startedAt);
       const result = expectObject(
         await (operation?.wait({ until: pending }) ?? pending),
       );
@@ -835,7 +868,10 @@ export class AntigravityAdapter implements Adapter {
         state: "started" as const,
       };
     } catch (error) {
-      interrupted = true;
+      interrupted =
+        error instanceof DOMException && error.name === "AbortError" ||
+        signal.aborted && error === signal.reason;
+      failed = !interrupted;
       if (isProviderAuthError(error)) this.#reportAuthUnavailable();
       throw nativeFailure(error, dispatched);
     } finally {
@@ -843,14 +879,28 @@ export class AntigravityAdapter implements Adapter {
         this.#permissions.retire(id);
         const endedAt = this.#now();
         if (failure) this.#reportTurnFailure(record, endedAt, failure);
+        const activeRun = record.activeRun;
+        if (activeRun) {
+          record.lastTerminal = {
+            at: endedAt,
+            runID: activeRun.id,
+            outcome: failure || failed
+              ? "failed"
+              : interrupted
+              ? "interrupted"
+              : "succeeded",
+          };
+          record.activeRun = undefined;
+        }
         turn.end(endedAt, {
           interrupted,
+          failed,
           tokens,
           ...(failure
             ? { failure: { kind: failure.kind, message: failure.message } }
             : {}),
         });
-        this.#publish(record, "idle");
+        this.#publish(record, activeRun && endedAt);
       }
       if (record.turn === turn) record.turn = undefined;
     }
@@ -889,20 +939,28 @@ export class AntigravityAdapter implements Adapter {
         : undefined);
   }
 
-  #publish(record: SessionState, state: "idle" | "busy") {
+  #publish(record: SessionState, liveAt?: number) {
     const stream = this.#stream, session = record.value.id;
     if (!stream) return;
-    const cause = state === "idle"
-      ? record.failure?.observations[0]?.message
-      : undefined;
+    if (liveAt !== undefined) {
+      record.value.updated = Math.max(record.value.updated ?? 0, liveAt);
+    }
+    const run = record.activeRun;
+    const cause = run ? undefined : record.failure?.observations[0]?.message;
     this.context.report.sessions({
       stream,
       upsert: [{
         ...record.value,
         failure: this.#currentFailure(record),
-        activity: cause === undefined
-          ? { session, state }
-          : { session, state: "ended", outcome: "error", cause },
+        activity: acpActivityFact({
+          session,
+          state: run ? "busy" : cause === undefined ? "idle" : "ended",
+          ...(cause === undefined ? {} : { cause, outcome: "error" }),
+          title: record.value.title,
+          runID: run?.id,
+          startedAt: run?.startedAt,
+          terminal: run ? undefined : record.lastTerminal,
+        }),
         activityAuthority: "current",
       }],
     });
@@ -922,8 +980,10 @@ export class AntigravityAdapter implements Adapter {
       const title = text(update.title);
       if (title) record.value.title = title;
       const at = Date.parse(text(update.updatedAt) ?? "");
-      if (Number.isFinite(at)) record.value.updated = at;
-      this.#publish(record, record.turn ? "busy" : "idle");
+      if (Number.isFinite(at)) {
+        record.value.updated = Math.max(record.value.updated ?? 0, at);
+      }
+      this.#publish(record);
     } else if (record.loaded) {
       record.turn?.update(update, selection(record.config), this.#now());
     }

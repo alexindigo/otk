@@ -307,6 +307,14 @@ Deno.test("ACP refusal publishes failure to the transcript, session, message and
       cause: message,
       reply: "refused:assistant",
       at: 100,
+      work: { keys: [], fresh: true, items: [] },
+      terminal: {
+        terminal: 100,
+        runID: "refused",
+        outcome: "failed",
+        origin: "live",
+        observedLive: true,
+      },
     });
     assert(
       f.events.some((op) =>

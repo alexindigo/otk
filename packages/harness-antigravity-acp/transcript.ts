@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type {
+  ActivityFact,
   MessageFact,
   PartFact,
   PromptPartInput,
@@ -18,12 +19,99 @@ export type PromptBlock = { type: "text"; text: string } | {
   data: string;
   mimeType: string;
 };
-type Turn = { id: string; assistant?: MessageFact; user?: MessageFact };
+type Turn = {
+  id: string;
+  startedAt?: number;
+  assistant?: MessageFact;
+  user?: MessageFact;
+};
+
 type TurnSettlement = {
   interrupted?: boolean;
+  failed?: boolean;
   tokens?: MessageFact["tokens"];
   failure?: MessageFact["error"];
 };
+
+export type AcpTerminal = {
+  at: number;
+  runID: string;
+  outcome: "succeeded" | "failed" | "interrupted";
+};
+
+export function acpActivityFact({
+  session,
+  title,
+  state,
+  reply,
+  runID,
+  startedAt,
+  at,
+  outcome,
+  cause,
+  terminal,
+}: {
+  session: SessionID;
+  title?: string;
+  state: "busy" | "idle" | "ended";
+  reply?: string;
+  runID?: string;
+  startedAt?: number;
+  at?: number;
+  outcome?: "idle" | "aborted" | "error";
+  cause?: string;
+  terminal?: AcpTerminal;
+}): ActivityFact {
+  const id = runID ?? reply ?? session;
+  const activity = {
+    session,
+    state,
+    ...(reply !== undefined ? { reply } : {}),
+    ...(at !== undefined ? { at } : {}),
+    ...(outcome !== undefined ? { outcome } : {}),
+    ...(cause !== undefined ? { cause } : {}),
+  };
+  if (state === "busy") {
+    return {
+      ...activity,
+      work: {
+        keys: [id],
+        fresh: true,
+        items: [{
+          id,
+          kind: "execution",
+          label: "Execution",
+          title: title || "Untitled session",
+          ...(startedAt !== undefined ? { startedAt } : {}),
+        }],
+      },
+    };
+  }
+  const evidence = terminal ?? (state === "ended" && at !== undefined
+    ? {
+      at,
+      runID: id,
+      outcome: outcome === "aborted"
+        ? "interrupted"
+        : outcome === "error"
+        ? "failed"
+        : "succeeded",
+    } satisfies AcpTerminal
+    : undefined);
+  return {
+    ...activity,
+    work: { keys: [], fresh: true, items: [] },
+    ...(evidence && {
+      terminal: {
+        terminal: evidence.at,
+        runID: evidence.runID,
+        outcome: evidence.outcome,
+        origin: "live",
+        observedLive: true,
+      },
+    }),
+  };
+}
 
 export function promptBlocks(
   parts: readonly PromptPartInput[],
@@ -64,6 +152,21 @@ function cloneMessage(message: MessageFact): MessageFact {
   return structuredClone(message);
 }
 
+export function acpUpdateTimestamp(
+  update: Record<string, unknown>,
+  fallback: number,
+): number {
+  for (const value of [update.timestamp, update.createdAt]) {
+    const at = typeof value === "number"
+      ? value
+      : typeof value === "string" && /^\d{4}-\d{2}-\d{2}(?:T|$)/.test(value)
+      ? Date.parse(value)
+      : NaN;
+    if (Number.isFinite(at) && at > 0 && at <= 8.64e15) return at;
+  }
+  return fallback;
+}
+
 /** An ingress decoder per live turn or isolated replay, never a durable store. */
 export class Transcript {
   readonly messages: MessageFact[] = [];
@@ -74,6 +177,7 @@ export class Transcript {
     readonly sessionID: SessionID,
     readonly report: ReportPort,
     readonly stream?: StreamID,
+    private readonly title?: () => string | undefined,
   ) {}
 
   #emit(facts: Omit<TranscriptReport, "session" | "stream">) {
@@ -105,7 +209,7 @@ export class Transcript {
       ...selection,
     };
     this.messages.push(user);
-    this.#turn = { id: messageID, user };
+    this.#turn = { id: messageID, startedAt: at, user };
     this.#emit({ upsert: { messages: [cloneMessage(user)] } });
   }
 
@@ -161,12 +265,15 @@ export class Transcript {
     if (this.stream) {
       this.report.sessions({
         stream: this.stream,
-        activity: [{
+        activity: [acpActivityFact({
           session: this.sessionID,
+          title: this.title?.(),
           state: "busy",
           reply: message.id,
+          runID: turn.id,
+          startedAt: turn.startedAt ?? at,
           at,
-        }],
+        })],
       });
     }
     return turn.assistant = message;
@@ -230,9 +337,10 @@ export class Transcript {
     });
   }
 
-  update(value: unknown, selection: SelectionFact, at: number) {
+  update(value: unknown, selection: SelectionFact, fallback: number) {
     const update = object(value);
     if (!update) return;
+    const at = this.stream ? fallback : acpUpdateTimestamp(update, fallback);
     const variant = update.sessionUpdate;
     if (variant === "usage_update") return;
     if (variant === "user_message_chunk") {
@@ -269,7 +377,7 @@ export class Transcript {
   }
 
   #settleTools(assistant: MessageFact, settle: TurnSettlement) {
-    const outcome = settle.interrupted || settle.failure
+    const outcome = settle.interrupted || settle.failed || settle.failure
       ? "error"
       : "completed";
     for (const part of assistant.parts) {
@@ -282,33 +390,36 @@ export class Transcript {
   }
 
   #endActivity(
+    turn: Turn | undefined,
     at: number | undefined,
     settle: TurnSettlement,
-    assistant?: MessageFact,
   ) {
+    const assistant = turn?.assistant;
     if (!this.stream || (!assistant && !settle.failure)) return;
     this.report.sessions({
       stream: this.stream,
-      activity: [{
+      activity: [acpActivityFact({
         session: this.sessionID,
         state: "ended",
-        outcome: settle.failure
+        outcome: settle.failure || settle.failed
           ? "error"
           : settle.interrupted
           ? "aborted"
           : "idle",
-        ...(settle.failure ? { cause: settle.failure.message } : {}),
-        ...(assistant ? { reply: assistant.id } : {}),
+        cause: settle.failure?.message,
+        reply: assistant?.id,
+        runID: turn?.id,
         at,
-      }],
+      })],
     });
   }
 
   end(at?: number, settle: TurnSettlement = {}) {
-    const assistant = this.#turn?.assistant;
+    const turn = this.#turn;
+    const assistant = turn?.assistant;
     this.#turn = undefined;
     if (!assistant) {
-      this.#endActivity(at, settle);
+      this.#endActivity(turn, at, settle);
       return;
     }
     this.#settleTools(assistant, settle);
@@ -326,7 +437,8 @@ export class Transcript {
       }
     }
     assistant.terminal = true;
-    assistant.interrupted = !settle.failure && (settle.interrupted ?? false);
+    assistant.interrupted = !settle.failure &&
+      (settle.interrupted || settle.failed || false);
     if (settle.tokens) assistant.tokens = settle.tokens;
     if (settle.failure) assistant.error = settle.failure;
     if (at !== undefined) assistant.time.completed = at;
@@ -346,6 +458,6 @@ export class Transcript {
       }),
     });
     this.#emit({ upsert: { messages: [cloneMessage(assistant)] } });
-    this.#endActivity(at, settle, assistant);
+    this.#endActivity(turn, at, settle);
   }
 }

@@ -51,7 +51,7 @@ import {
 } from "./publication-order.ts";
 import { attachDeliveryReceipts } from "./delivery-attach.ts";
 import { DigestBatch } from "./batch.ts";
-import { DigestProgress } from "./progress.ts";
+import { catalogRowProgress, DigestProgress } from "./progress.ts";
 import { diagnosticsLog } from "../diagnostics-log.ts";
 import { openProviderArea, providerAreaPath } from "./provider-area.ts";
 import { ReaderExecution, resolveReader } from "./reader-execution.ts";
@@ -385,6 +385,10 @@ async function publishAll(
   values: readonly DigestPublication[],
 ): Promise<void> {
   for (const value of values) {
+    if (value.delta.deleted) {
+      progress?.remove(value.sessionID);
+      continue;
+    }
     progress?.update(
       value.sessionID,
       value.delta.summary.state === "ready",
@@ -594,20 +598,22 @@ async function admitCatalog(
         row,
       ) => [row.id, row]),
     );
+    const pending: SessionMetadata[] = [];
     for (const entry of chunk) {
       observedDuringScan?.add(entry.id);
       const row = saved.get(entry.id);
-      progress?.row(
-        entry.id,
-        entry.directory,
-        row?.state === "ready",
-        row?.message_count ?? 0,
-      );
+      const isPending = row?.deleted_at === null && sink!.pending(entry.id);
+      const tracked = catalogRowProgress(row, isPending);
+      if (tracked) {
+        progress?.row(
+          entry.id,
+          entry.directory,
+          tracked.ready,
+          tracked.messages,
+        );
+      }
+      if (isPending) pending.push(entry);
     }
-    const pending = chunk.filter((entry) => {
-      const row = saved.get(entry.id);
-      return row && !row.deleted_at && sink!.pending(entry.id);
-    });
     if (options.invalidate) {
       db!.transaction(() => {
         for (const entry of pending) sink!.invalidate(entry.id, 0);
@@ -1824,6 +1830,9 @@ function handle(message: ToWorker): void {
                     context.catalogPublications = undefined;
                   }
                   const entries = [];
+                  const discovered = new Set(
+                    result.entries.map(({ id }) => id),
+                  );
                   let catalogAfter = "";
                   while (true) {
                     current();
@@ -1834,12 +1843,17 @@ function handle(message: ToWorker): void {
                     );
                     if (!rows.length) break;
                     for (const row of rows) {
-                      progress?.row(
-                        row.id,
-                        row.directory,
-                        row.state === "ready",
-                        row.message_count ?? 0,
-                      );
+                      // Live discoveries get their enqueue decision in admitCatalog.
+                      if (discovered.has(row.id)) continue;
+                      const tracked = catalogRowProgress(row, false);
+                      if (tracked) {
+                        progress?.row(
+                          row.id,
+                          row.directory,
+                          tracked.ready,
+                          tracked.messages,
+                        );
+                      }
                     }
                     entries.push(...rows.map((row) => snapshot(row).metadata));
                     // This catalog supersedes cached replay, including unchanged

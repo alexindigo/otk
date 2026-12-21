@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertStrictEquals } from "@std/assert";
 import {
+  type AssistantMessage,
   type AttentionEntry,
   type ClientFrame,
   entityKey,
@@ -351,6 +352,90 @@ Deno.test("cold switch A -> B -> A retains newest 50 rows in LocalCache and pain
     assert(a.state.messagesByID["a-60"]);
     assertEquals(a.state.olderCursor, "cursor:50");
     assertEquals(a.state.gaps, []);
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("live terminal replies persist before navigation and reopen from preloaded cache on frame 0", async () => {
+  const f = fixture({ policy: fixtureMessagePolicy, principal: "alice" });
+  const target = { sidecarId: "server", sessionID: "a" };
+  const demand = {
+    scope: { sidecarId: "server", directory: "/a" },
+    sessions: [target],
+    selected: target,
+  };
+  const cachedIDs = () => f.cache.transcript("a")?.items.map(({ id }) => id);
+  const receive = (message: Message, seq: number) => {
+    f.owner.receive("server", {
+      t: "content",
+      sessionID: "a",
+      clock: { epoch: "fixture", seq },
+      event: { op: "message.upsert", message },
+    }, true);
+  };
+  const reply: AssistantMessage = {
+    id: "reply",
+    sessionID: "a",
+    role: "assistant",
+    replyTo: "prompt",
+    time: { created: 3 },
+    agent: "build",
+    model: { provider: "test", model: "test" },
+    tokens: { input: 1, output: 2, reasoning: 0, cache: { read: 0, write: 0 } },
+    cost: null,
+    interrupted: false,
+    parts: msg("a", "reply", 3, "Settled answer").parts,
+  };
+  try {
+    f.owner.setDemand(demand);
+    const live = f.owner.get(target)!;
+    replyRequest(
+      f.connection.rpc,
+      f.requests.shift()!,
+      fixturePage("a", [msg("a", "initial", 1)]),
+    );
+    await flush();
+    assertEquals(live.state.syncState, "live");
+    assertEquals(cachedIDs(), ["initial"]);
+
+    const prompt = msg("a", "prompt", 2);
+    receive(prompt, 1);
+    assertEquals(cachedIDs(), ["initial"]);
+    // Wait for the debounce to run; the owner is still on screen.
+    await new Promise((resolve) => setTimeout(resolve, 550));
+    assertEquals(cachedIDs(), ["initial", "prompt"]);
+
+    receive(reply, 2);
+    await new Promise((resolve) => setTimeout(resolve, 550));
+    assertEquals(cachedIDs(), ["initial", "prompt"]);
+    receive({ ...reply, terminal: true }, 3);
+    assertEquals(live.state.messageIDs, ["initial", "prompt", "reply"]);
+    assertEquals(cachedIDs(), ["initial", "prompt"]);
+    await new Promise((resolve) => setTimeout(resolve, 550));
+    assertEquals(live.state.temperature, "screen");
+    assertEquals(cachedIDs(), ["initial", "prompt", "reply"]);
+
+    const reloadedCache = new LocalCache(f.cache.serverOrigin, {
+      storage: f.storage,
+      principalStore: { getItem: () => "alice", setItem() {} },
+    });
+    assertEquals(await reloadedCache.preloadTranscripts(), 1);
+    const reloaded = fixture({ cache: reloadedCache });
+    try {
+      reloaded.owner.setDemand(demand);
+      const painted = reloaded.owner.get(target)!;
+      assertEquals(painted.state.syncState, "cached");
+      assertEquals(painted.state.loading, false);
+      assertEquals(painted.state.messageIDs, ["initial", "prompt", "reply"]);
+      assertEquals(
+        painted.state.messagesByID.reply,
+        { ...reply, terminal: true },
+      );
+      assertEquals(reloaded.requests.length, 0);
+    } finally {
+      reloaded.stop();
+    }
   } finally {
     f.stop();
   }
