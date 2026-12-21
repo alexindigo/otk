@@ -957,6 +957,7 @@ export class AntigravityAdapter implements Adapter {
       const result = expectObject(
         await (operation?.wait({ until: pending }) ?? pending),
       );
+      record.persisted = true;
       interrupted = result.stopReason === "cancelled";
       return {
         correlation: input.correlation,
