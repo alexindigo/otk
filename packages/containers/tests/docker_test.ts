@@ -10,9 +10,17 @@ import { join, relative } from "@std/path";
 import type { Harness, HarnessSink } from "@otk/harness";
 import { OperationFailure } from "@otk/protocol";
 import { bounded } from "../../../tests/support/resources.ts";
-import { dockerConfig } from "../config.ts";
+import {
+  createDockerProfile,
+  dockerConfig,
+  dockerConfigForProfile,
+  loadDockerProfile,
+  templateOf,
+} from "../config.ts";
 import {
   type ContainerTemplate,
+  isInjected,
+  templateKind,
   validateContainerTemplate,
 } from "../template.ts";
 import { SHIPPED_TEMPLATE } from "../templates.ts";
@@ -24,7 +32,7 @@ import {
 } from "../instance.ts";
 import { launchTargetsProgram } from "../targets.ts";
 import type { PodmanRunner } from "../podman.ts";
-import { launchFingerprint, saveSnapshot } from "../snapshot.ts";
+import { launchFingerprint, loadSnapshot, saveSnapshot } from "../snapshot.ts";
 
 const newID = "a".repeat(64);
 const oldID = "b".repeat(64);
@@ -34,6 +42,9 @@ const info = (version: string = SHIPPED_TEMPLATE.opencode.version, pid = 1) =>
   Response.json({ version, pid });
 const sink = {} as HarnessSink;
 const binaries = { opencode: "/verified/opencode", claude: "/verified/claude" };
+const nativeBinary = "/usr/local/lib/otk/opencode";
+const cliBinary = "/usr/local/bin/opencode";
+const secondaryBinary = "/usr/local/bin/claude";
 const releases = () => Promise.resolve(binaries);
 const published = (port = 41414) => ok(`127.0.0.1:${port}`);
 
@@ -112,6 +123,128 @@ Deno.test("docker detaches and reattaches without another run", () =>
       "port",
     ]);
     await second.stop();
+  }));
+
+Deno.test("a bundled launch skips release binds and reattaches to an injected profile", () =>
+  withFixture(async ({ root, config, env }) => {
+    const profile = await createDockerProfile(
+      templateOf(config),
+      { kind: "program", id: "fixture" },
+      1,
+      root,
+      env,
+      () => Promise.resolve(failed("", 1)),
+      () => "b".repeat(20),
+    );
+    const profileConfig = dockerConfigForProfile(profile, env);
+    const paths = dockerPaths(profileConfig);
+    const { name, label, image, network, mounts, shared, readonly } = config;
+    const template = validateContainerTemplate({
+      name,
+      label,
+      image,
+      network,
+      mounts,
+      shared,
+      readonly,
+      kind: "bundled",
+    }, name);
+    const bundled = dockerConfigForProfile(profile, env, template);
+    const fake = fakeContainer(profileConfig);
+    let localImage = "original";
+    const runner: PodmanRunner = (args, options) => {
+      if (args[2] === "--format") {
+        return Promise.resolve(
+          ok(args[0] === "image" ? localImage : "original"),
+        );
+      }
+      return fake.runner(args, options);
+    };
+    const reportedVersion = "2.17.3";
+    const ports = {
+      runner,
+      fetcher: () => Promise.resolve(info(reportedVersion)),
+      releases() {
+        throw new Error("Bundled launch must not resolve host releases");
+      },
+    };
+    const first = new DockerInstance(profileConfig, {
+      ...ports,
+      initialConfig: () => Promise.resolve(bundled),
+    });
+    try {
+      await first.start(new AbortController().signal);
+      assertEquals(first.loginCommands.length, 1);
+      const run = fake.calls.find(([verb]) => verb === "run");
+      assert(run);
+      assertEquals(run[run.indexOf("--entrypoint") + 1], nativeBinary);
+      assertEquals(
+        run.flatMap((arg, index) => arg === "-v" ? [run[index + 1]] : []),
+        [
+          `${paths.home}:${config.home}:rw`,
+          ...shared.map((path) => `${path}:${path}:rw`),
+          ...readonly.map((path) => `${path}:${path}:ro`),
+          ...mounts.map((path) => `${path}:${path}:rw`),
+          `${paths.cli}:${cliBinary}:ro`,
+        ],
+      );
+      assertEquals(await first.templateUpdate([{ name, template }]), undefined);
+      localImage = "rebuilt";
+      const update = await first.templateUpdate([{ name, template }]);
+      assert(update && "changes" in update);
+      assertEquals(update.changes, ["Image updated"]);
+    } finally {
+      await first.stop();
+    }
+
+    const onDisk = await loadDockerProfile(profile.key, root, env);
+    assertEquals(templateKind(onDisk.templateSnapshot), "injected");
+    const snapshot = await loadSnapshot(profileConfig);
+    assert(snapshot);
+    assertEquals(templateKind(snapshot.config), "bundled");
+    const registration = await Deno.readTextFile(paths.serviceFile);
+    assertEquals(JSON.parse(registration).version, reportedVersion);
+
+    const reattached = createDockerHarness({
+      ...ports,
+      config: dockerConfigForProfile(onDisk, env),
+      statePath: root,
+      attachOnly: true,
+      makeInner: () => inner({ version: "" }),
+    });
+    try {
+      await reattached.core.start(sink);
+      assertEquals(reattached.core.version, reportedVersion);
+      assertEquals(
+        await Deno.readTextFile(paths.activeServiceFile),
+        registration,
+      );
+      assertEquals(fake.calls.filter(([verb]) => verb === "run").length, 1);
+    } finally {
+      await reattached.core.stop();
+    }
+  }));
+
+Deno.test("bundled launch names the required binary when Podman cannot execute it", () =>
+  withFixture(async ({ config, env }) => {
+    const { name, label, image, network, mounts } = config;
+    const template = validateContainerTemplate({
+      name,
+      label,
+      image,
+      network,
+      mounts,
+    }, name);
+    const bundled = await dockerConfig(template, config.instance, env);
+    const instance = new DockerInstance(bundled, {
+      runner: (args) =>
+        Promise.resolve(args[0] === "run" ? failed("", 127) : failed("", 1)),
+    });
+    await assertRejects(
+      () => instance.start(new AbortController().signal),
+      Error,
+      `Bundled image must provide executable ${nativeBinary}`,
+    );
   }));
 
 Deno.test("docker restores signing before registering a live named container", () =>
@@ -252,6 +385,7 @@ Deno.test("docker mounts /usr/local/bin/otk-target on launch and attaches target
 Deno.test("legacy Other reattaches to its original single-port launch without Podman relaunch", () =>
   withFixture(async ({ resolve }) => {
     const config = await resolve({}, "other");
+    assert(isInjected(config));
     const paths = dockerPaths(config);
     const snapshot = {
       config,
@@ -448,7 +582,7 @@ async function fixture(root: string) {
       env,
     );
   const config = await resolve();
-  return { root, config, resolve, paths: dockerPaths(config) };
+  return { root, config, env, resolve, paths: dockerPaths(config) };
 }
 
 const whenAborted = (signal?: AbortSignal) =>
@@ -671,7 +805,7 @@ for (const network of ["host", "pasta"] as const) {
             );
             assertStringIncludes(
               await Deno.readTextFile(paths.cli),
-              'exec /usr/local/lib/otk/opencode --server "$OTK_OPENCODE_SERVER" "$@"',
+              `exec ${nativeBinary} --server "$OTK_OPENCODE_SERVER" "$@"`,
             );
             assertEquals((await Deno.stat(paths.cli)).mode! & 0o777, 0o700);
             assertEquals((await Deno.stat(paths.env)).mode! & 0o777, 0o600);
@@ -716,13 +850,13 @@ for (const network of ["host", "pasta"] as const) {
               "-v",
               `${root}/project:${root}/project:rw`,
               "-v",
-              `${binaries.opencode}:/usr/local/lib/otk/opencode:ro`,
+              `${binaries.opencode}:${nativeBinary}:ro`,
               "-v",
-              `${paths.cli}:/usr/local/bin/opencode:ro`,
+              `${paths.cli}:${cliBinary}:ro`,
               "-v",
-              `${binaries.claude}:/usr/local/bin/claude:ro`,
+              `${binaries.claude}:${secondaryBinary}:ro`,
               "--entrypoint",
-              "/usr/local/lib/otk/opencode",
+              nativeBinary,
               config.image,
               "serve",
               "--hostname",

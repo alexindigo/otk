@@ -156,7 +156,7 @@ export type ProgramTemplate =
   & ({
     name: string;
     label: string;
-    opencode: string;
+    opencode?: string;
     claude?: string;
     network: "host" | "pasta";
     mounts: readonly string[];
