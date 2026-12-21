@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals, assertRejects } from "@std/assert";
+import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
 import { dirname, join } from "@std/path";
 import { stringify } from "@std/toml";
 import { createHash } from "node:crypto";
@@ -15,17 +15,71 @@ import {
 } from "../config.ts";
 import { dockerPaths } from "../instance.ts";
 import { ensureReleases } from "../releases.ts";
-import { validateContainerTemplate } from "../template.ts";
+import {
+  isInjected,
+  parseTemplate,
+  templateKind,
+  validateContainerTemplate,
+} from "../template.ts";
 import { SHIPPED_TEMPLATE } from "../templates.ts";
 import { register, RegistrationMismatch } from "../registration.ts";
+
+const primaryPin = "opencode";
+const secondaryPin = "claude";
+
+Deno.test("template kinds are inferred or asserted without persisting kind", () => {
+  const name = SHIPPED_TEMPLATE.name;
+  const { [primaryPin]: primary, [secondaryPin]: secondary, ...base } =
+    SHIPPED_TEMPLATE;
+  const inferred = validateContainerTemplate(base, name);
+  assertEquals(templateKind(inferred), "bundled");
+  assertEquals(isInjected(inferred), false);
+  const asserted = parseTemplate(`kind = "bundled"\n${stringify(base)}`);
+  assertEquals(validateContainerTemplate(asserted, name), inferred);
+  assertEquals(Object.hasOwn(inferred, primaryPin), false);
+  assertEquals(Object.hasOwn(inferred, "kind"), false);
+
+  const withPrimary = { ...base, [primaryPin]: primary };
+  const injected = validateContainerTemplate(withPrimary, name);
+  assert(isInjected(injected));
+  assertEquals(templateKind(injected), "injected");
+  assertEquals(
+    validateContainerTemplate({ ...withPrimary, kind: "injected" }, name),
+    injected,
+  );
+  assertEquals(Object.hasOwn(injected, "kind"), false);
+  assertEquals(
+    templateKind(validateContainerTemplate(SHIPPED_TEMPLATE, name)),
+    "injected",
+  );
+
+  const withSecondary = { ...base, [secondaryPin]: secondary };
+  for (
+    const [input, message] of [
+      [{ ...base, kind: "native" }, 'kind: expected "bundled" or "injected"'],
+      [{ ...base, kind: 1 }, "kind: expected"],
+      [{ ...base, kind: "injected" }, `${primaryPin}: expected a table`],
+      [withSecondary, `${secondaryPin}: requires [${primaryPin}]`],
+      ...[withPrimary, withSecondary, SHIPPED_TEMPLATE].map((template) =>
+        [
+          { ...template, kind: "bundled" },
+          'kind "bundled" cannot declare',
+        ] as const
+      ),
+    ] as const
+  ) {
+    assertThrows(() => validateContainerTemplate(input, name), Error, message);
+  }
+});
 
 Deno.test("an already launched 2.2.6 container remains valid after the shipped template changes", async () => {
   const root = await Deno.makeTempDir();
   try {
     const previous = validateContainerTemplate({
       ...SHIPPED_TEMPLATE,
-      opencode: { ...SHIPPED_TEMPLATE.opencode, version: "2.2.6" },
+      [primaryPin]: { ...SHIPPED_TEMPLATE[primaryPin], version: "2.2.6" },
     }, SHIPPED_TEMPLATE.name);
+    assert(isInjected(previous));
     const path = join(root, "service.json");
     const signal = AbortSignal.timeout(2000);
     const launch = (version: string) => () =>
@@ -34,12 +88,12 @@ Deno.test("an already launched 2.2.6 container remains valid after the shipped t
       path,
       "http://127.0.0.1:4000",
       "fixture-password",
-      previous.opencode.version,
+      previous[primaryPin].version,
       signal,
       1000,
     ] as const;
     const admitted = await register(...args, launch("2.2.6"));
-    assertEquals(JSON.parse(admitted).version, "2.2.6");
+    assertEquals(admitted.version, "2.2.6");
     assertEquals(await register(...args, launch("2.2.6"), true), admitted);
     await assertRejects(
       () => register(...args, launch("2.5.1"), true),
@@ -100,27 +154,30 @@ Deno.test("docker template loading validates user files independently of the shi
     assertEquals(values[3].template.shared, [join(root, ".config/opencode")]);
     assertEquals(values[4], { name: "secret", error: "Invalid TOML syntax" });
     for (
-      const [opencode, field] of [
-        [{ ...SHIPPED_TEMPLATE.opencode, version: "1.19.3" }, "version"],
+      const [pin, field] of [
+        [{ ...SHIPPED_TEMPLATE[primaryPin], version: "1.19.3" }, "version"],
         [
-          { ...SHIPPED_TEMPLATE.opencode, url: "http://example.test/opencode" },
+          {
+            ...SHIPPED_TEMPLATE[primaryPin],
+            url: "http://example.test/opencode",
+          },
           "url",
         ],
-        [{ ...SHIPPED_TEMPLATE.opencode, sha256: "no" }, "sha256"],
+        [{ ...SHIPPED_TEMPLATE[primaryPin], sha256: "no" }, "sha256"],
       ] as const
     ) {
       await assertRejects(
         async () =>
           await dockerConfig(
             validateContainerTemplate(
-              { ...SHIPPED_TEMPLATE, opencode },
+              { ...SHIPPED_TEMPLATE, [primaryPin]: pin },
               SHIPPED_TEMPLATE.name,
             ),
             "other",
             { HOME: root },
           ),
         Error,
-        `opencode.${field}`,
+        `${primaryPin}.${field}`,
       );
     }
   } finally {
@@ -303,6 +360,7 @@ Deno.test("docker release cache validates both pins before publishing and reuses
       HOME: root,
       XDG_DATA_HOME: root,
     });
+    assert(isInjected(config));
     const signal = new AbortController().signal;
     const calls: string[] = [];
     let match = false;

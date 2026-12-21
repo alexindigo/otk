@@ -1,0 +1,33 @@
+{
+  "schema": 3,
+  "template": {
+    "name": "frozen",
+    "label": "Frozen injected template",
+    "image": "docker.io/library/debian:stable",
+    "network": "pasta",
+    "opencode": {
+      "version": "2.2.6",
+      "url": "https://example.test/opencode.tar.gz",
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "claude": {
+      "version": "2.1.323",
+      "url": "https://example.test/claude",
+      "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    "mounts": ["/home/example/Projects"],
+    "shared": ["/home/example/Shared"],
+    "readonly": ["/home/example/Reference"],
+    "opencode_config": "/home/example/Shared/settings.json",
+    "env": ["ONE=value", "TWO=other"],
+    "git_config": { "fetch.prune": "true" }
+  },
+  "home": "/home/example",
+  "gitConfig": { "fetch.prune": "true", "gpg.format": "ssh" },
+  "id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "port": 49076,
+  "containerPort": 4096,
+  "password": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+  "stopped": false,
+  "wrapperVersion": 2
+}
