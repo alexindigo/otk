@@ -12,6 +12,7 @@ import { elapsed, metaList } from "./format.ts";
 import { passiveRecord, workLogBookkeeping } from "./record-folds.ts";
 import type { TranscriptReply } from "./transcript-projection.ts";
 import { blocksText } from "./blocks-text.ts";
+import { toolStopDetails, type TurnPathToolDetail } from "./external-tool.ts";
 
 interface WorkRun {
   key: string;
@@ -56,6 +57,8 @@ export interface TurnPathStop {
   preview: string;
   /** Optional detail unfolded inline below a chip. */
   detail?: string;
+  /** Structured input and output previews for the run's tool calls. */
+  toolDetails?: readonly TurnPathToolDetail[];
   /** Native facts for the existing record detail and source renderers. */
   records?: readonly TurnPathRecord[];
   memberIDs?: readonly string[];
@@ -230,14 +233,26 @@ export function turnPathRunStop(
     : label;
   const countSuffix = run.partIDs.length > 1 ? ` (${run.partIDs.length})` : "";
   const chipLabel = `${label}${countSuffix}`;
+  const toolDetails = run.partIDs.flatMap((id) => {
+    const part = partsByID?.get(id);
+    const block = part?.kind === "tool"
+      ? toolStopDetails(part.call)
+      : undefined;
+    return block ? [block] : [];
+  });
+  const preview = `${detail}${countSuffix}`;
+  const note = run.failureReason
+    ? `${detail} - ${run.failureReason}`
+    : !toolDetails.length || run.child
+    ? preview
+    : undefined;
   return {
     id: `${ownerID}:run:${run.key}`,
     kind: "tool",
     label: chipLabel,
-    preview: `${detail}${countSuffix}`,
-    detail: run.failureReason
-      ? `${detail} - ${run.failureReason}`
-      : `${detail}${countSuffix}`,
+    preview,
+    ...(note ? { detail: note } : {}),
+    ...(toolDetails.length ? { toolDetails } : {}),
     runKey: run.key,
     childSessionID: run.child,
     ...timingFields(run.start, runDuration(run)),

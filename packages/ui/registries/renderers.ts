@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Element } from "solid-js";
+import { externalToolTarget } from "@otk/client";
 export interface WorkTime {
   start?: number;
   end?: number;
@@ -97,6 +98,20 @@ export interface ToolPresentation {
   /** Feature-owned copy sources; the frame never dispatches concrete tools. */
   copy?: { command?: string; path?: string; paths?: string };
 }
+/** Keep the full summary available without showing it again as secondary text. */
+export function toolBrief(
+  call: ToolCall,
+  presentation?: ToolPresentation,
+): string | undefined {
+  const summary = presentation?.summary;
+  if (
+    call.tool === "external" && summary && summary === call.summary &&
+    presentation?.target &&
+    presentation.target === externalToolTarget({ ...call, input: undefined })
+  ) return undefined;
+  return summary;
+}
+
 export interface PresentationContext {
   directory?: string;
   paths?: PathSemantics;
@@ -172,14 +187,25 @@ export class ToolRegistry {
     call: ToolCall,
     context: PresentationContext = {},
   ): ToolPresentation {
-    return this.#presentations.get(
+    const present = this.#presentations.get(
       call.tool === "external" ? `external:${call.name}` : `typed:${call.tool}`,
-    )?.(call, context) ?? {
+    );
+    if (present) return present(call, context);
+    if (call.tool === "external") {
+      const target = externalToolTarget(call);
+      return {
+        icon: () => null,
+        verb: call.name,
+        ...(target ? { target } : {}),
+        summary: call.summary === call.name
+          ? undefined
+          : call.summary || undefined,
+      };
+    }
+    return {
       icon: () => null,
-      verb: call.tool === "external" ? call.name : call.tool,
-      summary: call.tool === "external"
-        ? call.summary === call.name ? undefined : call.summary || undefined
-        : call.title,
+      verb: call.tool,
+      summary: call.title,
     };
   }
 }

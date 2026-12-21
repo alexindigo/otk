@@ -11,9 +11,10 @@ import EntityPill from "../EntityPill.tsx";
 import { useOptionalSessionPorts } from "../../registries/session.tsx";
 import { scopedEntityFacts } from "../../entity-facts.ts";
 import { ownedAction } from "../../keyboard/context.tsx";
-import type {
-  PartRowSlots,
-  ToolPresentation,
+import {
+  type PartRowSlots,
+  toolBrief,
+  type ToolPresentation,
 } from "../../registries/renderers.ts";
 import TimeText from "../TimeText.tsx";
 import { BoundDisclosure, useDisclosure } from "../Disclosure.tsx";
@@ -41,6 +42,7 @@ export default function ToolFrame(props: {
   const parent = useContentIdentity();
   const placement = useRecordPlacement();
   const failure = () => toolFailure(props.call);
+  const brief = () => toolBrief(props.call, props.presentation);
   const identity = () => ({ ...parent, callID: props.call.callID });
   const identify = transcriptDisclosureIdentity();
   const disclosure = () => identify({ content: identity() });
@@ -109,14 +111,18 @@ export default function ToolFrame(props: {
                 </span>
                 {" "}
               </Show>
-              <Show when={props.presentation?.summary}>
-                <span
-                  class="otk-tool-brief otk-control-label"
-                  title={props.presentation?.summary}
-                >
-                  {props.presentation?.summary}
-                </span>
-                {" "}
+              <Show when={brief()}>
+                {(summary) => (
+                  <>
+                    <span
+                      class="otk-tool-brief otk-control-label"
+                      title={summary()}
+                    >
+                      {summary()}
+                    </span>
+                    {" "}
+                  </>
+                )}
               </Show>
               <Show when={props.presentation?.changes}>
                 {(changes) => (
