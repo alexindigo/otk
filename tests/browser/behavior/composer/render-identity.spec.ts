@@ -306,7 +306,8 @@ test("composer.ledger-events-preserve-other-rendered-records", {
   const now = await page.evaluate(() => Date.now());
   frames.fault({
     t: "digest.progress",
-    values: [{
+    values: [undefined, state.directory].map((directory) => ({
+      directory,
       generation: "busy-session-digest",
       phase: "summaries",
       eligible: 20,
@@ -317,7 +318,7 @@ test("composer.ledger-events-preserve-other-rendered-records", {
       activeMs: 1500,
       started: now - 1500,
       advanced: now,
-    }],
+    })),
   });
   await expect(page.locator(".otk-shell-progress")).toContainText(
     "Indexing sessions",
@@ -955,7 +956,8 @@ async function eventMatrix(
 
   add("digest.progress", (i) => ({
     t: "digest.progress",
-    values: [{
+    values: [undefined, entry.directory].map((directory) => ({
+      directory,
       generation: "busy-session-digest",
       phase: "summaries",
       eligible: 20,
@@ -966,7 +968,7 @@ async function eventMatrix(
       activeMs: 1500,
       started: now - 1500,
       advanced: now + i,
-    }],
+    })),
   }), [".otk-shell-progress"]);
   add("ping", () => ({ t: "ping" }));
 

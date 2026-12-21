@@ -703,10 +703,10 @@ export default function Shell(
   const { action: retryDestination, release: releaseDestinationRetry } =
     bindDestinationRetry(commands, navigation);
   onCleanup(releaseDestinationRetry);
-  const projectProgress = (id: string) => {
-    const progress = resources.progress(id);
+  function digestFooterProgress(id: string, directory?: string) {
+    const progress = resources.progress(id, directory);
     return progress.busy ? progress.text : "";
-  };
+  }
   onCleanup(registerSessionActionCommands(commands, {
     archiveAvailable: (target) =>
       actions.eligibility(target).live &&
@@ -1263,7 +1263,10 @@ export default function Shell(
                                         session.state.continuity === "loading"
                                       ? ""
                                       : loadStatus()) ||
-                                      projectProgress(owner.sidecarId)}
+                                      digestFooterProgress(
+                                        owner.sidecarId,
+                                        owner.directory,
+                                      )}
                                 />
                               </>
                             )}
@@ -1423,8 +1426,9 @@ export default function Shell(
                                       <ProjectLanding
                                         state={navigation.projectLanding()}
                                         context={owner.directory}
-                                        progress={projectProgress(
+                                        progress={digestFooterProgress(
                                           owner.sidecarId,
+                                          owner.directory,
                                         )}
                                         title={resources.checkoutLabel(
                                           owner.sidecarId,

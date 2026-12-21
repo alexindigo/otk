@@ -275,10 +275,12 @@ indicators; their state definitions name shapes rather than font glyphs.
 
 SessionView never renders acquisition status inside its message flow. Shell
 routes the published transcript readout to PaneHero on initial acquisition or to
-its reserved header slot while paging and refreshing. PaneHero also owns the
-welcome and project landing presentations. Its grid reserves the context track
-without mounting a paragraph unless context exists. A known empty session uses
-equal transcript and spacer tracks around the same composer dock. A read failure
+its reserved header slot while paging and refreshing. Shell's digest readout
+uses the viewed project directory, borrowing server-wide progress only during
+enumeration before a directory record arrives. PaneHero also owns the welcome
+and project landing presentations. Its grid reserves the context track without
+mounting a paragraph unless context exists. A known empty session uses equal
+transcript and spacer tracks around the same composer dock. A read failure
 notifies separately from the neutral pane state. Permission scope and failure
 Details use the same `Disclosure`, which owns its tracks, gap and inline
 padding. Tree guides end at the junction cell; no box/artwork paints a
