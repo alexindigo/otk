@@ -350,6 +350,82 @@ function fixture(
   };
 }
 
+for (const hasDigest of [false, true]) {
+  Deno.test(`hosted digest state follows digest ownership on hydrate, reports and resets (${hasDigest})`, async () => {
+    const digest = hasDigest
+      ? { scope() {}, release() {}, hydrate: () => Promise.resolve() }
+      : undefined;
+    let retained: readonly SessionID[] = [];
+    const restored: (readonly SessionID[])[] = [];
+    const f = fixture(
+      undefined,
+      true,
+      environment,
+      {
+        "sessions.live": {
+          outcomes({ ids }) {
+            restored.push(ids);
+            return Promise.resolve({ items: [] });
+          },
+        },
+      },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      digest,
+    );
+    const index = new IndexStore();
+    const state = hasDigest ? "digesting" : "unavailable";
+    const revision = hasDigest ? 0 : 1;
+    const initial = { state, revision, turns: {} };
+    try {
+      await f.harness.core.start({
+        ...f.sink,
+        index,
+        get retainedSessions() {
+          return retained;
+        },
+        indexUpsert: (entry) => index.upsert(entry),
+        indexReset: (entries) => index.resetMetadata(entries),
+      });
+      if (!hasDigest) {
+        await f.harness.core.hydrate!([id]);
+        assertEquals(index.get(id)?.digest, initial);
+      }
+      const stream = f.liveStream();
+      f.reporter.sessions({ stream, upsert: [session] });
+      assertEquals(index.get(id)?.digest, initial);
+      f.reporter.sessions({
+        stream,
+        upsert: [{ ...session, id: child, parentID: id }],
+        complete: {
+          scope: { workspace },
+          authority: "current",
+          ids: [id, child],
+        },
+      });
+      assertEquals(index.get(child)?.digest, initial);
+      const settled = { state: "ready" as const, revision: 2 };
+      index.applyDigest({
+        id,
+        revision: settled.revision,
+        summary: settled,
+        turns: { upsert: {}, remove: [] },
+        deleted: null,
+      });
+      f.reporter.sessions({ stream, upsert: [{ ...session, updated: 3 }] });
+      assertEquals(index.get(id)?.digest, { ...settled, turns: {} });
+      f.declare(["sessions.live.outcomes"]);
+      retained = [id];
+      f.reporter.sessions({ stream, bootstrapped: true });
+      assertEquals(restored, [[id]]);
+    } finally {
+      await f.harness.core.stop();
+    }
+  });
+}
+
 for (const snapshot of [true, false]) {
   Deno.test(`Hosted V2 stale completed page cannot retire a newer retry or restore its finish marker (snapshot: ${snapshot})`, async function hostedStaleCompletion() {
     const old: MessageFact = {
@@ -4957,9 +5033,17 @@ Deno.test("hostedProviders allows external terminal sign-in for registered tool 
               signIn: true,
               signOut: true,
               toolID: "fixture-tool",
+              account: { email: " user@example.test ", org: "\u0000bad" },
             },
           }],
-          connections: [],
+          connections: [{
+            kind: "credential" as const,
+            id: "test-connection",
+            label: "Fixture account",
+            method: "oauth",
+            needsAuth: false,
+            account: { plan: " Pro ", token: "private" },
+          }],
         }],
       });
     },
@@ -4984,6 +5068,10 @@ Deno.test("hostedProviders allows external terminal sign-in for registered tool 
     assert(method.kind === "external");
     assertEquals(method.source?.signIn, undefined);
     assertEquals(method.source?.signOut, undefined);
+    assertEquals(method.source?.account, { email: "user@example.test" });
+    const [connection] = listed[0].connections;
+    assert(connection.kind === "credential");
+    assertEquals(connection.account, { plan: "Pro" });
   } finally {
     await withoutTools.harness.core.stop();
   }

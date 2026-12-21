@@ -77,6 +77,7 @@ export {
 } from "./components/ProjectChip.tsx";
 export { registerTaskDialogs, type TaskNameInput } from "./features/tasks.tsx";
 export { registerCommandDialogs } from "./features/dialogs.tsx";
+export { registerKnowledgeSearchDialog } from "./features/knowledge-search.tsx";
 export {
   ProjectSettings,
   registerProjectDialogs,

@@ -6,6 +6,7 @@ import type { OtkDb } from "@otk/store";
 import { register as sessions } from "../../../../core/features/sessions.ts";
 import { ProjectSummaries } from "../../../../core/index/project-summaries.ts";
 import { IndexStore } from "../../../../core/index/store.ts";
+import { SessionSupervision } from "../../../../core/index/supervision.ts";
 import { createReportBridge } from "../../../../core/reports/bridge.ts";
 import { hostContractAdapter } from "../../../../core/reports/host.ts";
 import { TranscriptPublication } from "../../../../core/transcript-publication.ts";
@@ -422,6 +423,59 @@ Deno.test("a reported project has its count before hydration and sessions.list f
   } finally {
     await harness.core.stop();
   }
+});
+
+Deno.test("live execution evidence changes supervision on the admitted session row", function testExecutionEvidence() {
+  const { bridge, stream, index } = sessionProjections();
+  const supervision = new SessionSupervision();
+  const verdict = () => supervision.session(index.getMetadata(session)!, 0);
+  const row = { id: session, activityAuthority: "current" } as const;
+  bridge.sessions({ stream, upsert: [row] });
+  assertEquals(verdict().state, "none");
+  bridge.sessions({
+    stream,
+    upsert: [{
+      ...row,
+      updated: 10,
+      activity: {
+        session,
+        state: "busy",
+        work: {
+          keys: ["run"],
+          fresh: true,
+          items: [{
+            id: "run",
+            kind: "execution",
+            label: "Execution",
+            title: "Fixture",
+            startedAt: 10,
+          }],
+        },
+      },
+    }],
+  });
+  assertEquals(verdict().state, "working");
+  assertEquals(supervision.inputs(index.getMetadata(session)!).start, 10);
+  bridge.sessions({
+    stream,
+    activity: [{
+      session,
+      state: "ended",
+      at: 20,
+      outcome: "idle",
+      work: { keys: [], fresh: true, items: [] },
+      terminal: {
+        terminal: 20,
+        runID: "run",
+        outcome: "succeeded",
+        origin: "live",
+        observedLive: true,
+      },
+    }],
+  });
+  assertEquals(verdict().state, "finishedUnseen");
+  assertEquals(verdict().runID, "run");
+  assertEquals(supervision.inputs(index.getMetadata(session)!).work, false);
 });
 
 Deno.test("reported work, request, terminal, delivery and completion evidence land on the index row", function testSupervisionEvidence() {

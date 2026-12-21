@@ -65,6 +65,7 @@ import { cfg, fixture } from "./support.ts";
 import { registerTerminals } from "../../../core/features/terminals.ts";
 import { TerminalHost } from "../../../core/terminals/host.ts";
 import { registerTaskImages } from "../../../core/features/task-images.ts";
+import { registerRag } from "../../../core/features/rag.ts";
 import { TargetsFeature } from "../../../core/features/targets.ts";
 import { SigningPeers } from "../../../core/peers/pool.ts";
 import { WebSocketPeerTransport } from "../../../core/peers/websocket.ts";
@@ -464,6 +465,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     }),
   );
   registerTaskImages(rpc);
+  registerRag(rpc, undefined);
   const targets = new TargetsFeature(new ComputeTargetsStore(f.db));
   targets.register(rpc);
   const rows = [
@@ -573,6 +575,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     "providers.watch",
     "providers.start",
     "providers.status",
+    "providers.guided",
     "providers.complete",
     "providers.cancel",
     "providers.account",
@@ -605,10 +608,16 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     "file.preview",
     "file.images",
     "targets.list",
+    "targets.discover",
     "targets.upsert",
     "targets.remove",
     "targets.grant",
     "targets.revoke",
+    "targets.fork.destroy",
+    "rag.status",
+    "rag.search",
+    "rag.read",
+    "rag.ask",
   ];
   // These are speculative/acquisition-only, not the result of a user control.
   const background = new Set([
@@ -666,11 +675,16 @@ test("the shipped registry inventory matches all feature conformance rows and ev
           : policy.kind,
         method,
       );
+      if (method.startsWith("rag.")) {
+        assertEquals(descriptions.get(method)?.presentation, "feature-owned");
+        assertEquals(descriptions.get(method)?.privatePayload, true);
+        assertEquals(policy.receipt(undefined), undefined);
+      }
     }
     assertEquals(counts, {
-      read: 57,
+      read: 63,
       native: 34,
-      local: 48,
+      local: 49,
       "prepared-local": 13,
       lease: 3,
     });

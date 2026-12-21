@@ -1,31 +1,39 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import "./TurnPathFold.css" with { type: "text" };
 import { createMemo, type Element, For, Show } from "solid-js";
-import { countLabel, elapsed, UNKNOWN_TIME, usageCost } from "@otk/client";
+import {
+  countLabel,
+  elapsed,
+  type SilentTurnFold,
+  silentTurnFoldLabel,
+  stepFoldLabel,
+  type TurnPathBadge,
+  UNKNOWN_TIME,
+  usageCost,
+} from "@otk/client";
 import {
   sourceRegion,
   transcriptDisclosureIdentity,
 } from "../features/transcript-context.tsx";
+import { FootstepsIcon } from "./ChromeIcons.tsx";
 import Clock from "./Clock.tsx";
+import { isKnownClockInstant } from "./clock-day.ts";
 import { BoundDisclosure, useDisclosure } from "./Disclosure.tsx";
 import TimeText from "./TimeText.tsx";
 import { TurnPathFoldPin, TurnPathMark } from "./TurnPath.tsx";
-import {
-  type SilentTurnFold,
-  summarizeTurnStepStops,
-  type TurnPathBadge,
-} from "./turn-path-collapse.ts";
+import { summarizeTurnStepStops } from "./turn-path-collapse.ts";
 import type { TurnPathStop } from "./turn-path.ts";
 
 function TurnPathFoldDisclosure(props: {
   kind: "turnPathFold" | "turnPathTurn";
   owner: string;
   title: string;
+  titleContent?: () => Element;
   messageIDs?: readonly string[];
   startedAt?: number;
-  actions?: number;
   errors?: number;
   durationMs?: number;
+  showDuration?: boolean;
   cost?: number;
   badges: readonly TurnPathBadge[];
   connectAbove: boolean;
@@ -74,16 +82,18 @@ function TurnPathFoldDisclosure(props: {
       )}
       labelContent={() => (
         <span class="otk-turn-path-fold-facts">
-          <span class="otk-turn-path-fold-fact">{props.title}</span>
-          <Show when={props.startedAt !== undefined}>
-            <span class="otk-turn-path-fold-fact">
-              <Clock at={props.startedAt!} />
-            </span>
-          </Show>
-          <Show when={props.actions !== undefined}>
-            <span class="otk-turn-path-fold-fact">
-              {countLabel(props.actions!, "action")}
-            </span>
+          <span
+            class="otk-turn-path-fold-fact"
+            title={props.titleContent ? props.title : undefined}
+          >
+            {props.titleContent ? props.titleContent() : props.title}
+          </span>
+          <Show when={isKnownClockInstant(props.startedAt) && props.startedAt}>
+            {(at) => (
+              <span class="otk-turn-path-fold-fact">
+                <Clock at={at()} />
+              </span>
+            )}
           </Show>
           <Show when={props.errors}>
             {(errors) => (
@@ -93,9 +103,7 @@ function TurnPathFoldDisclosure(props: {
               </span>
             )}
           </Show>
-          <Show
-            when={props.durationMs !== undefined || props.actions !== undefined}
-          >
+          <Show when={props.durationMs !== undefined || props.showDuration}>
             <span class="otk-turn-path-fold-fact">
               <Show
                 when={props.durationMs !== undefined}
@@ -174,7 +182,13 @@ export function TurnPathStepFold(props: {
     <TurnPathFoldDisclosure
       kind="turnPathTurn"
       owner={props.owner}
-      title={countLabel(summary().count, "step")}
+      title={stepFoldLabel(summary().count)}
+      titleContent={() => (
+        <>
+          <FootstepsIcon class="otk-turn-path-fold-icon" />
+          <span>{summary().count}</span>
+        </>
+      )}
       durationMs={summary().durationMs}
       badges={summary().badges}
       connectAbove={props.connectAbove}
@@ -197,11 +211,17 @@ export default function TurnPathFold(props: {
     <TurnPathFoldDisclosure
       kind="turnPathFold"
       owner={props.fold.key}
-      title={countLabel(props.fold.turns.length, "silent turn")}
+      title={silentTurnFoldLabel(props.fold.turns.length)}
+      titleContent={() => (
+        <>
+          <FootstepsIcon class="otk-turn-path-fold-icon" />
+          <span>{props.fold.turns.length}</span>
+        </>
+      )}
       messageIDs={props.messageIDs}
-      actions={props.fold.actions}
       errors={props.fold.errors}
       durationMs={props.fold.durationMs}
+      showDuration
       cost={props.showCost ? props.fold.cost : undefined}
       badges={props.fold.badges}
       connectAbove={props.connectAbove}
@@ -215,9 +235,9 @@ export default function TurnPathFold(props: {
               owner={turn().key}
               title={`Turn ${index() + 1}`}
               startedAt={turn().startedAt}
-              actions={turn().actions}
               errors={turn().errors}
               durationMs={turn().durationMs}
+              showDuration
               badges={turn().badges}
               connectAbove
               connectBelow={props.connectBelow ||

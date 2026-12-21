@@ -1,13 +1,19 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { parseJson } from "@otk/json";
 import type { SessionFact, SessionsListInput } from "@otk/contract";
-import { AdapterFailure, expectObject, expectText, text } from "./acp.ts";
+import {
+  AdapterFailure,
+  expectObject,
+  expectText,
+  object,
+  text,
+} from "./acp.ts";
 import { antigravitySessionID as ids } from "./ids.ts";
 
 export function session(value: unknown): SessionFact {
   const row = expectObject(value);
   const directory = expectText(row.cwd);
-  if (!directory.startsWith("/") || directory.includes("\0")) {
+  if (!absoluteDirectory(directory)) {
     throw new Error("Invalid ACP session directory");
   }
   const timestamp = Date.parse(text(row.updatedAt) ?? "");
@@ -21,9 +27,37 @@ export function session(value: unknown): SessionFact {
   };
 }
 
+function absoluteDirectory(directory: string): boolean {
+  return directory.startsWith("/") && !directory.includes("\0");
+}
+
+export function listedSession(value: unknown): SessionFact | undefined {
+  const row = object(value);
+  const id = text(row?.sessionId), directory = text(row?.cwd);
+  if (
+    !id || !id.isWellFormed() || !directory || !absoluteDirectory(directory)
+  ) {
+    return;
+  }
+  return session(row);
+}
+
+export type ListScan = { skipped: boolean };
+
+export function requireCompleteList(scan: ListScan) {
+  if (scan.skipped) {
+    throw new AdapterFailure(
+      "native.unavailable",
+      "ACP session list skipped malformed entries",
+      "unavailable",
+    );
+  }
+}
+
 export async function* nativeList(
   read: (params: Record<string, string>) => Promise<unknown>,
   directory?: string,
+  scan?: ListScan,
 ): AsyncGenerator<SessionFact> {
   const visited = new Set<string>();
   let cursor: string | undefined;
@@ -40,7 +74,11 @@ export async function* nativeList(
     if (result.nextCursor != null && typeof result.nextCursor !== "string") {
       throw new Error("Invalid ACP session cursor");
     }
-    for (const value of result.sessions) yield session(value);
+    for (const value of result.sessions) {
+      const listed = listedSession(value);
+      if (listed) yield listed;
+      else if (scan) scan.skipped = true;
+    }
     cursor = text(result.nextCursor) || undefined;
     if (cursor) {
       if (visited.has(cursor)) {

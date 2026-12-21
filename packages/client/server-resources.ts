@@ -936,6 +936,7 @@ export function createServerResources(o: {
       localCaches.set(id, cache);
       if (cache.principal) {
         const expected = cache.principal;
+        void cache.preloadTranscripts();
         void cache.loadRoster().then((roster) => {
           if (stopped || !roster || cache!.principal !== expected) return;
           if (roster.serverCapabilities && !welcomedServers.has(id)) {
@@ -2059,7 +2060,11 @@ export function createServerResources(o: {
       welcomedServers.add(id);
       bumpCapabilities();
       const cache = localCache(id);
+      const previousPrincipal = cache.principal;
       principalSwitched = cache.setPrincipal(frame.requests.principal);
+      if (cache.principal !== previousPrincipal) {
+        void cache.preloadTranscripts();
+      }
       if (principalSwitched) {
         cachedCapabilities.delete(id);
         knownSessionOwners.delete(id);

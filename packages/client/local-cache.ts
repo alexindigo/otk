@@ -2,7 +2,9 @@
 import { parseJson } from "@otk/json";
 import {
   type CapabilityName,
+  type FileDiff,
   type Message,
+  type Part,
   type ProgramsFrame,
   type ProjectLocation,
   type ProjectOrderFrame,
@@ -12,6 +14,7 @@ import {
   type SessionStructure,
   type TaskDestination,
   type TaskRecord,
+  type ToolCall,
 } from "@otk/protocol";
 import {
   browserStorage,
@@ -22,8 +25,10 @@ import {
 
 export const LOCAL_CACHE_DB = "otk.cache.v1";
 export const MAX_CACHED_TRANSCRIPT_ITEMS = 50;
-export const MAX_CACHED_TRANSCRIPT_SESSIONS = 32;
-export const MAX_CACHED_TRANSCRIPT_BYTES = 16 * 1024 * 1024;
+export const MAX_CACHED_TRANSCRIPT_SESSIONS = 128;
+export const MAX_CACHED_TRANSCRIPT_BYTES = 64 * 1024 * 1024;
+const MAX_CACHED_TOOL_TEXT_BYTES = 4096;
+const MAX_CACHED_TOOL_BLOB_BYTES = 8192;
 const PRINCIPAL_PREFIX = "otk.cache.principal.v1:";
 type StoreName = "sidebar" | "transcripts";
 
@@ -300,6 +305,10 @@ export interface LocalCacheStorage {
     serverOrigin: string,
     principal: string,
   ): Promise<TranscriptLruEntry[]>;
+  listTranscripts?(
+    serverOrigin: string,
+    principal: string,
+  ): Promise<CachedTranscript[]>;
   close?(): void;
 }
 export interface LocalCacheOptions {
@@ -314,7 +323,7 @@ export function estimateTranscriptBytes(items: readonly Message[]): number {
   return new TextEncoder().encode(JSON.stringify(items)).byteLength;
 }
 
-/** Choose oldest-viewed transcript keys to evict to stay within both limits. */
+/** Evict oldest-viewed windows, keeping the newest even if it alone exceeds the byte limit. */
 export function selectTranscriptEvictions(
   entries: readonly TranscriptLruEntry[],
   maxSessions = MAX_CACHED_TRANSCRIPT_SESSIONS,
@@ -327,7 +336,10 @@ export function selectTranscriptEvictions(
   let count = ordered.length;
   const evicted: string[] = [];
   for (const entry of ordered) {
-    if (count <= maxSessions && totalBytes <= maxBytes) break;
+    if (
+      (count <= maxSessions && totalBytes <= maxBytes) ||
+      (maxSessions >= 1 && count <= 1)
+    ) break;
     evicted.push(entry.key);
     count--;
     totalBytes -= entry.bytes;
@@ -389,6 +401,92 @@ export function toPlainCacheValue<T>(value: T): T {
   return parseJson(JSON.stringify(value)) as T;
 }
 
+function truncateCacheToolText(text: string): string {
+  if (text.length * 3 <= MAX_CACHED_TOOL_TEXT_BYTES) return text;
+  const encoder = new TextEncoder();
+  const buffer = new Uint8Array(MAX_CACHED_TOOL_TEXT_BYTES);
+  if (encoder.encodeInto(text, buffer).read === text.length) return text;
+  const suffix = "...";
+  const { read } = encoder.encodeInto(
+    text,
+    buffer.subarray(0, MAX_CACHED_TOOL_TEXT_BYTES - suffix.length),
+  );
+  return text.slice(0, read) + suffix;
+}
+
+function compactCacheFileDiff(
+  file: FileDiff & { patch?: unknown; oldText?: unknown; newText?: unknown },
+): FileDiff {
+  const { patch: _patch, oldText: _oldText, newText: _newText, ...summary } =
+    file;
+  // The preview still uses the FileDiff shape, with no changed lines loaded.
+  return { ...summary, hunks: [] };
+}
+
+function compactCacheToolCall(call: ToolCall): ToolCall {
+  const preview: ToolCall & { outputItems?: unknown } = { ...call };
+  delete preview.source;
+  if (typeof preview.output === "string") {
+    const output = truncateCacheToolText(preview.output);
+    if (preview.tool === "external" && output !== preview.output) {
+      preview.outputTruncated = true;
+    }
+    preview.output = output;
+  }
+  if ("input" in preview && typeof preview.input === "string") {
+    preview.input = truncateCacheToolText(preview.input);
+  }
+  if (
+    preview.outputContent !== undefined &&
+    JSON.stringify(preview.outputContent).length > MAX_CACHED_TOOL_BLOB_BYTES
+  ) delete preview.outputContent;
+  if (
+    preview.outputItems !== undefined &&
+    JSON.stringify(preview.outputItems).length > MAX_CACHED_TOOL_BLOB_BYTES
+  ) delete preview.outputItems;
+  if (
+    "files" in preview && Array.isArray(preview.files) &&
+    JSON.stringify(preview.files).length > MAX_CACHED_TOOL_BLOB_BYTES
+  ) preview.files = preview.files.map(compactCacheFileDiff);
+  if ("content" in preview && typeof preview.content === "string") {
+    preview.content = truncateCacheToolText(preview.content);
+  }
+  if (preview.children) {
+    preview.children = preview.children.map(compactCacheToolCall);
+  }
+  return preview;
+}
+
+function compactCachePart(part: Part): Part {
+  const preview = { ...part };
+  if ("source" in preview) delete preview.source;
+  if (preview.kind === "tool") {
+    preview.call = compactCacheToolCall(preview.call);
+  } else if (preview.kind === "file") {
+    if ("dataBase64" in preview) delete preview.dataBase64;
+    if (
+      preview.url?.startsWith("data:") &&
+      preview.url.length > MAX_CACHED_TOOL_BLOB_BYTES
+    ) delete preview.url;
+  }
+  return preview;
+}
+
+/** Build a detached preview without storing large native payloads or tool results. */
+export function compactTranscriptForCache(
+  items: readonly Message[],
+): Message[] {
+  const preview = items.map(({ source: _source, parts, ...message }) => ({
+    ...message,
+    parts: parts.map(compactCachePart),
+  }));
+  return toPlainCacheValue(preview);
+}
+
+function transcriptMeta(entry: CachedTranscript): TranscriptLruEntry {
+  return { key: entry.sessionID, bytes: entry.bytes, viewedAt: entry.viewedAt };
+}
+
 const noopStorage: LocalCacheStorage = {
   get: () => Promise.resolve(undefined),
   put: () => Promise.resolve(),
@@ -401,6 +499,20 @@ export function createMemoryCacheStorage(): LocalCacheStorage {
     sidebar: new Map(),
     transcripts: new Map(),
   };
+  function list<V>(
+    origin: string,
+    principal: string,
+    select: (entry: CachedTranscript) => V,
+  ): Promise<V[]> {
+    const out: V[] = [];
+    for (const [raw, value] of stores.transcripts) {
+      const [server, user] = parseJson(raw) as string[];
+      if (server === origin && user === principal) {
+        out.push(select(value as CachedTranscript));
+      }
+    }
+    return Promise.resolve(out);
+  }
   return {
     get: <T>(s: StoreName, k: readonly string[]) =>
       Promise.resolve(
@@ -414,17 +526,10 @@ export function createMemoryCacheStorage(): LocalCacheStorage {
       stores[s].delete(JSON.stringify(k));
       return Promise.resolve();
     },
-    listTranscriptMeta: (origin, principal) => {
-      const out: TranscriptLruEntry[] = [];
-      for (const [raw, value] of stores.transcripts) {
-        const [srv, user, id] = parseJson(raw) as string[];
-        if (srv === origin && user === principal) {
-          const entry = value as CachedTranscript;
-          out.push({ key: id, bytes: entry.bytes, viewedAt: entry.viewedAt });
-        }
-      }
-      return Promise.resolve(out);
-    },
+    listTranscriptMeta: (origin, principal) =>
+      list(origin, principal, transcriptMeta),
+    listTranscripts: (origin, principal) =>
+      list(origin, principal, (entry) => structuredClone(entry)),
   };
 }
 
@@ -470,6 +575,26 @@ function createIndexedDbStorage(): LocalCacheStorage {
       return fallback;
     }
   };
+  function list<V>(
+    origin: string,
+    principal: string,
+    select: (entry: CachedTranscript) => V,
+  ): Promise<V[]> {
+    return tx<V[]>("transcripts", "readonly", (st, set) => {
+      const out: V[] = [];
+      const range = IDBKeyRange.bound(
+        [origin, principal, ""],
+        [origin, principal, "\uffff"],
+      );
+      const request = st.openCursor(range);
+      request.onsuccess = () => {
+        const cursor = request.result;
+        if (!cursor) return set(out);
+        out.push(select(cursor.value as CachedTranscript));
+        cursor.continue();
+      };
+    }, []);
+  }
   return {
     get: <T>(s: StoreName, k: readonly string[]) =>
       tx<T | undefined>(s, "readonly", (st, set) => {
@@ -487,25 +612,9 @@ function createIndexedDbStorage(): LocalCacheStorage {
         st.delete([...k]);
       }, undefined),
     listTranscriptMeta: (origin, principal) =>
-      tx<TranscriptLruEntry[]>("transcripts", "readonly", (st, set) => {
-        const out: TranscriptLruEntry[] = [];
-        const range = IDBKeyRange.bound(
-          [origin, principal, ""],
-          [origin, principal, "\uffff"],
-        );
-        const r = st.openCursor(range);
-        r.onsuccess = () => {
-          const cur = r.result;
-          if (!cur) return set(out);
-          const val = cur.value as CachedTranscript;
-          out.push({
-            key: (cur.primaryKey as string[])[2],
-            bytes: val.bytes,
-            viewedAt: val.viewedAt,
-          });
-          cur.continue();
-        };
-      }, []),
+      list(origin, principal, transcriptMeta),
+    listTranscripts: (origin, principal) =>
+      list(origin, principal, (entry) => entry),
     close: () => {
       void opening?.then((db) => db.close()).catch(() => {});
       opening = undefined;
@@ -570,7 +679,7 @@ export class LocalCache {
     if (switched) {
       this.#roster = undefined;
       this.#projects.clear();
-      this.#transcripts.clear();
+      this.#transcripts = new Map();
     }
     this.#principal = next;
     if (this.#principals) {
@@ -665,40 +774,66 @@ export class LocalCache {
     sessionID: string,
   ): Promise<CachedTranscript | undefined> {
     if (!this.#principal) return undefined;
-    const hit = this.#transcripts.get(sessionID);
+    const transcripts = this.#transcripts;
+    const hit = transcripts.get(sessionID);
     if (hit) return hit;
     const value = await this.#storage.get<CachedTranscript>("transcripts", [
       this.serverOrigin,
       this.#principal,
       sessionID,
     ]);
-    if (value) this.#transcripts.set(sessionID, value);
+    if (transcripts !== this.#transcripts) return undefined;
+    const current = transcripts.get(sessionID);
+    if (current) return current;
+    if (value) transcripts.set(sessionID, value);
     return value;
+  }
+
+  async preloadTranscripts(): Promise<number> {
+    if (!this.#principal || !this.#storage.listTranscripts) return 0;
+    const transcripts = this.#transcripts;
+    const entries = await this.#storage.listTranscripts(
+      this.serverOrigin,
+      this.#principal,
+    );
+    if (transcripts !== this.#transcripts) return 0;
+    const additions = entries.filter(({ sessionID }) =>
+      !transcripts.has(sessionID)
+    );
+    const evicted = new Set(selectTranscriptEvictions(
+      [...transcripts.values(), ...additions].map(transcriptMeta),
+      this.#maxSessions,
+      this.#maxBytes,
+    ));
+    for (const id of evicted) transcripts.delete(id);
+    let loaded = 0;
+    for (const entry of additions) {
+      if (evicted.has(entry.sessionID)) continue;
+      transcripts.set(entry.sessionID, entry);
+      loaded++;
+    }
+    return loaded;
   }
 
   async saveTranscript(
     sessionID: string,
     items: readonly Message[],
   ): Promise<void> {
-    if (!this.#principal) return;
-    const bounded = items.length > MAX_CACHED_TRANSCRIPT_ITEMS
-      ? items.slice(-MAX_CACHED_TRANSCRIPT_ITEMS)
-      : [...items];
+    const principal = this.#principal;
+    if (!principal) return;
+    const transcripts = this.#transcripts;
+    const bounded = compactTranscriptForCache(
+      items.slice(-MAX_CACHED_TRANSCRIPT_ITEMS),
+    );
     const entry: CachedTranscript = {
       sessionID,
       items: bounded,
       bytes: estimateTranscriptBytes(bounded),
       viewedAt: this.#now(),
     };
-    this.#transcripts.set(sessionID, entry);
+    transcripts.set(sessionID, entry);
     if (!this.#historyPending) {
-      const memMeta: TranscriptLruEntry[] = [...this.#transcripts.values()].map(
-        (item) => ({
-          key: item.sessionID,
-          bytes: item.bytes,
-          viewedAt: item.viewedAt,
-        }),
-      );
+      const memMeta = [...transcripts.values()].map(transcriptMeta);
       for (
         const victim of selectTranscriptEvictions(
           memMeta,
@@ -706,19 +841,20 @@ export class LocalCache {
           this.#maxBytes,
         )
       ) {
-        this.#transcripts.delete(victim);
+        transcripts.delete(victim);
       }
     }
     await this.#storage.put(
       "transcripts",
-      [this.serverOrigin, this.#principal, sessionID],
+      [this.serverOrigin, principal, sessionID],
       entry,
     );
-    if (this.#historyPending) return;
+    if (this.#historyPending || transcripts !== this.#transcripts) return;
     const meta = await this.#storage.listTranscriptMeta(
       this.serverOrigin,
-      this.#principal,
+      principal,
     );
+    if (this.#historyPending || transcripts !== this.#transcripts) return;
     for (
       const victim of selectTranscriptEvictions(
         meta,
@@ -726,10 +862,10 @@ export class LocalCache {
         this.#maxBytes,
       )
     ) {
-      this.#transcripts.delete(victim);
+      transcripts.delete(victim);
       await this.#storage.del("transcripts", [
         this.serverOrigin,
-        this.#principal,
+        principal,
         victim,
       ]);
     }

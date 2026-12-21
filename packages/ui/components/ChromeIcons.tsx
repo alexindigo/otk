@@ -338,7 +338,8 @@ export const QuestionIcon = () => (
 );
 export const SkillIcon = () => (
   <Icon>
-    <path d="m12 3 9 9-9 9-9-9ZM12 7v10M7 12h10" />
+    <path d="M3.5 8.5 8.5 3.5 11 6 6 11ZM8.5 8.5 20 20" />
+    <path d="M17.2 3.4 15.5 5.1 18.9 8.5 20.6 6.8a3.82 3.82 0 1 1-3.4-3.4ZM14.1 9.9 4 20" />
   </Icon>
 );
 export const DelegateIcon = () => (
@@ -374,3 +375,13 @@ export function CubePlusIcon(props: { marker?: boolean }) {
     </Icon>
   );
 }
+
+// Tabler Icons, outline/footsteps.svg (MIT): https://tabler.io/icons/icon/footsteps
+export const FootstepsIcon = (props: { class?: string }) => (
+  <Icon class={props.class}>
+    <path d="M4 16.5a2.5 2.5 0 0 0 5 0a1.5 1.5 0 0 0 -1.5 -1.5h-2a1.5 1.5 0 0 0 -1.5 1.5" />
+    <path d="M15 18.5a2.5 2.5 0 0 0 5 0a1.5 1.5 0 0 0 -1.5 -1.5h-2a1.5 1.5 0 0 0 -1.5 1.5" />
+    <path d="M8.52 12h-4.04c-.348 0 -.678 -.179 -.823 -.496c-1.326 -2.904 -.774 -8.504 2.843 -8.504s4.17 5.6 2.843 8.504c-.145 .317 -.475 .496 -.824 .496" />
+    <path d="M19.52 14h-4.04c-.348 0 -.678 -.179 -.823 -.496c-1.326 -2.904 -.774 -8.504 2.843 -8.504s4.17 5.6 2.843 8.504c-.145 .317 -.475 .496 -.824 .496" />
+  </Icon>
+);

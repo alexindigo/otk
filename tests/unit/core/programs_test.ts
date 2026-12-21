@@ -361,6 +361,7 @@ test("execution profile publications follow lifecycle and retain old containers 
       name: "debian",
       label: "Debian",
       network: "host",
+      kind: "injected",
       opencode: "2.2.6",
       mounts: [],
     }],
@@ -438,6 +439,7 @@ test("path edits publish one programs revision and recompute just the affected c
     name: "debian",
     label: "Debian",
     network: "host",
+    kind: "injected",
     opencode: "2.2.6",
     mounts: ["/work"],
   }] as const;
@@ -771,6 +773,7 @@ test("Other's container setting is server-scoped and independent of the running 
     name: "debian",
     label: "Debian",
     network: "host" as const,
+    kind: "injected" as const,
     opencode: "2.2.6",
     mounts: ["/work"],
   };
@@ -782,6 +785,7 @@ test("Other's container setting is server-scoped and independent of the running 
   const { programs, store, db, close } = await setup(runtime);
   try {
     const settings = (user: string) => programs.frame(user).containerSettings!;
+    assertEquals(settings("u").templates, [template]);
     assertEquals(settings("u").setting, {
       program: "other",
       container: false,

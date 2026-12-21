@@ -100,6 +100,7 @@
   }
 }
 .otk-turn-path-bead {
+  --button-active-transform: none;
   grid-column: 1;
   grid-row: 2 / 4;
   z-index: 1;
@@ -200,12 +201,13 @@
 .otk-turn-path-chip-frame {
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
   min-inline-size: 0;
 }
 /* Spine pills use the same control height as their beads. */
 .otk-turn-path-chip {
   --row-compact: var(--control-size);
+  align-self: flex-start;
+  max-inline-size: 100%;
   background: var(--otk-surface);
   color: var(--otk-fg);
 }
@@ -216,6 +218,7 @@
   outline-offset: -1px;
 }
 .otk-turn-path-chip-text {
+  min-inline-size: 0;
   font-weight: 500;
   white-space: nowrap;
   overflow: hidden;
@@ -326,4 +329,20 @@ button:is(:hover, :focus-visible) .otk-turn-path-fold-sign {
 .otk-turn-path-record-details {
   min-inline-size: 0;
   max-inline-size: 100%;
+}
+.otk-turn-path-tool-details {
+  max-block-size: calc(12 * var(--line-ui));
+  max-inline-size: 100%;
+  padding: var(--space-2) var(--space-3);
+  font: 400 var(--text-meta)/var(--line-meta) var(--font-ui);
+  color: var(--otk-fg-2);
+  overflow-wrap: anywhere;
+}
+.otk-turn-path-tool-call + .otk-turn-path-tool-call {
+  margin-block-start: var(--space-2);
+  border-block-start: 1px solid var(--otk-border);
+  padding-block-start: var(--space-2);
+}
+.otk-turn-path-tool-section {
+  min-inline-size: 0;
 }

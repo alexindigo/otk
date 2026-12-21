@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type {
+  ActivityFact,
   MessageFact,
   PartFact,
   PromptPartInput,
@@ -11,13 +12,106 @@ import type {
   TranscriptReport,
 } from "@otk/contract";
 import { AdapterFailure, object, text } from "./acp.ts";
+import { closeOpenTool, toolUpdate } from "./protocol.ts";
 
 export type PromptBlock = { type: "text"; text: string } | {
   type: "image";
   data: string;
   mimeType: string;
 };
-type Turn = { id: string; assistant?: MessageFact; user?: MessageFact };
+type Turn = {
+  id: string;
+  startedAt?: number;
+  assistant?: MessageFact;
+  user?: MessageFact;
+};
+
+type TurnSettlement = {
+  interrupted?: boolean;
+  failed?: boolean;
+  tokens?: MessageFact["tokens"];
+  failure?: MessageFact["error"];
+};
+
+export type AcpTerminal = {
+  at: number;
+  runID: string;
+  outcome: "succeeded" | "failed" | "interrupted";
+};
+
+export function acpActivityFact({
+  session,
+  title,
+  state,
+  reply,
+  runID,
+  startedAt,
+  at,
+  outcome,
+  cause,
+  terminal,
+}: {
+  session: SessionID;
+  title?: string;
+  state: "busy" | "idle" | "ended";
+  reply?: string;
+  runID?: string;
+  startedAt?: number;
+  at?: number;
+  outcome?: "idle" | "aborted" | "error";
+  cause?: string;
+  terminal?: AcpTerminal;
+}): ActivityFact {
+  const id = runID ?? reply ?? session;
+  const activity = {
+    session,
+    state,
+    ...(reply !== undefined ? { reply } : {}),
+    ...(at !== undefined ? { at } : {}),
+    ...(outcome !== undefined ? { outcome } : {}),
+    ...(cause !== undefined ? { cause } : {}),
+  };
+  if (state === "busy") {
+    return {
+      ...activity,
+      work: {
+        keys: [id],
+        fresh: true,
+        items: [{
+          id,
+          kind: "execution",
+          label: "Execution",
+          title: title || "Untitled session",
+          ...(startedAt !== undefined ? { startedAt } : {}),
+        }],
+      },
+    };
+  }
+  const evidence = terminal ?? (state === "ended" && at !== undefined
+    ? {
+      at,
+      runID: id,
+      outcome: outcome === "aborted"
+        ? "interrupted"
+        : outcome === "error"
+        ? "failed"
+        : "succeeded",
+    } satisfies AcpTerminal
+    : undefined);
+  return {
+    ...activity,
+    work: { keys: [], fresh: true, items: [] },
+    ...(evidence && {
+      terminal: {
+        terminal: evidence.at,
+        runID: evidence.runID,
+        outcome: evidence.outcome,
+        origin: "live",
+        observedLive: true,
+      },
+    }),
+  };
+}
 
 export function promptBlocks(
   parts: readonly PromptPartInput[],
@@ -40,43 +134,37 @@ export function promptBlocks(
   });
 }
 
-export function toolUpdate(
-  update: Record<string, unknown>,
-  previous?: ToolCallFact,
-): ToolCallFact | undefined {
-  const callID = text(update.toolCallId);
-  if (!callID) return;
-  const title = text(update.title) || previous?.title || "Tool call";
-  const status = update.status === "in_progress"
-    ? "running"
-    : update.status === "completed"
-    ? "completed"
-    : update.status === "failed"
-    ? "error"
-    : update.status === "pending"
-    ? "pending"
-    : previous?.status ?? "pending";
-  const output = Array.isArray(update.content)
-    ? update.content.flatMap(toolText).join("\n")
-    : previous?.output;
-  return {
-    kind: "external",
-    callID,
-    title,
-    name: text(update.name) ?? previous?.name ?? title,
-    summary: title,
-    status,
-    output: output?.slice(0, 64 * 1024),
-    time: {},
-  };
+function buildUserParts(
+  messageID: string,
+  blocks: readonly PromptBlock[],
+): PartFact[] {
+  return blocks.flatMap(function buildPart(block, index): PartFact[] {
+    const id = `${messageID}:input:${index}`;
+    if (block.type === "image") {
+      return [{ kind: "file", id, name: "Image", mime: block.mimeType }];
+    }
+    if (!block.text) return [];
+    return [{ kind: "text", id, synthetic: false, text: block.text }];
+  });
 }
 
-function toolText(item: unknown): string[] {
-  const value = object(item);
-  const block = value?.type === "content" ? object(value.content) : undefined;
-  return block?.type === "text" && typeof block.text === "string"
-    ? [block.text]
-    : [];
+function cloneMessage(message: MessageFact): MessageFact {
+  return structuredClone(message);
+}
+
+export function acpUpdateTimestamp(
+  update: Record<string, unknown>,
+  fallback: number,
+): number {
+  for (const value of [update.timestamp, update.createdAt]) {
+    const at = typeof value === "number"
+      ? value
+      : typeof value === "string" && /^\d{4}-\d{2}-\d{2}(?:T|$)/.test(value)
+      ? Date.parse(value)
+      : NaN;
+    if (Number.isFinite(at) && at > 0 && at <= 8.64e15) return at;
+  }
+  return fallback;
 }
 
 /** An ingress decoder per live turn or isolated replay, never a durable store. */
@@ -89,6 +177,7 @@ export class Transcript {
     readonly sessionID: SessionID,
     readonly report: ReportPort,
     readonly stream?: StreamID,
+    private readonly title?: () => string | undefined,
   ) {}
 
   #emit(facts: Omit<TranscriptReport, "session" | "stream">) {
@@ -108,18 +197,38 @@ export class Transcript {
 
   begin(
     messageID: string,
-    blocks: PromptBlock[],
+    blocks: readonly PromptBlock[],
     selection: SelectionFact,
     at: number,
   ) {
-    this.#turn = { id: messageID };
-    const user = this.#user(at, selection);
-    for (const [index, block] of blocks.entries()) {
-      this.#content(user, `${user.id}:input:${index}`, "text", block, at);
-    }
+    const user: MessageFact = {
+      id: messageID,
+      role: "user",
+      time: { created: at },
+      parts: buildUserParts(messageID, blocks),
+      ...selection,
+    };
+    this.messages.push(user);
+    this.#turn = { id: messageID, startedAt: at, user };
+    this.#emit({ upsert: { messages: [cloneMessage(user)] } });
   }
 
-  #user(at: number, selection: SelectionFact = {}): MessageFact {
+  snapshot(): MessageFact[] {
+    return this.messages.map(cloneMessage);
+  }
+
+  tool(callID: string): ToolCallFact | undefined {
+    return this.#tools.get(callID);
+  }
+
+  lastText(): string | undefined {
+    return this.#turn?.assistant?.parts
+      .filter((part) => part.kind === "text")
+      .map((part) => part.text ?? "")
+      .join("\n") || undefined;
+  }
+
+  #user(at: number): MessageFact {
     const turn = this.#turn ??= { id: `acp:${this.messages.length}:user` };
     if (turn.user) return turn.user;
     const message: MessageFact = {
@@ -127,7 +236,6 @@ export class Transcript {
       role: "user",
       time: { created: at },
       parts: [],
-      ...selection,
     };
     this.#add(message);
     return turn.user = message;
@@ -157,12 +265,15 @@ export class Transcript {
     if (this.stream) {
       this.report.sessions({
         stream: this.stream,
-        activity: [{
+        activity: [acpActivityFact({
           session: this.sessionID,
+          title: this.title?.(),
           state: "busy",
           reply: message.id,
+          runID: turn.id,
+          startedAt: turn.startedAt ?? at,
           at,
-        }],
+        })],
       });
     }
     return turn.assistant = message;
@@ -209,8 +320,13 @@ export class Transcript {
       (kind === "text"
         ? { kind, id, synthetic: false }
         : { kind, id, time: { start: at } });
+    const next = { ...identity, text: raw + block.text };
+    if (message.role !== "assistant") {
+      this.#part(message, next, Boolean(this.stream));
+      return;
+    }
     if (this.stream && !previous) this.#part(message, identity);
-    this.#part(message, { ...identity, text: raw + block.text }, false);
+    this.#part(message, next, false);
     this.#emit({
       append: [{
         message: message.id,
@@ -221,10 +337,12 @@ export class Transcript {
     });
   }
 
-  update(value: unknown, selection: SelectionFact, at: number) {
+  update(value: unknown, selection: SelectionFact, fallback: number) {
     const update = object(value);
     if (!update) return;
+    const at = this.stream ? fallback : acpUpdateTimestamp(update, fallback);
     const variant = update.sessionUpdate;
+    if (variant === "usage_update") return;
     if (variant === "user_message_chunk") {
       if (this.stream) return; // session/prompt already supplied the exact caller-owned input.
       if (this.#turn?.assistant) this.end();
@@ -247,7 +365,7 @@ export class Transcript {
     } else if (variant === "tool_call" || variant === "tool_call_update") {
       const id = text(update.toolCallId);
       if (!id) return;
-      const call = toolUpdate(update, this.#tools.get(id));
+      const call = toolUpdate(update, this.tool(id));
       if (!call) return;
       this.#tools.set(id, call);
       this.#part(this.#assistant(at, selection), {
@@ -258,33 +376,88 @@ export class Transcript {
     }
   }
 
-  end(at?: number, interrupted = false) {
-    const assistant = this.#turn?.assistant;
+  #settleTools(assistant: MessageFact, settle: TurnSettlement) {
+    const outcome = settle.interrupted || settle.failed || settle.failure
+      ? "error"
+      : "completed";
+    for (const part of assistant.parts) {
+      if (part.kind !== "tool" || !part.call) continue;
+      const call = closeOpenTool(part.call, outcome, settle.failure?.message);
+      if (call === part.call) continue;
+      this.#tools.set(call.callID, call);
+      this.#part(assistant, { ...part, call });
+    }
+  }
+
+  #endActivity(
+    turn: Turn | undefined,
+    at: number | undefined,
+    settle: TurnSettlement,
+  ) {
+    const assistant = turn?.assistant;
+    if (!this.stream || (!assistant && !settle.failure)) return;
+    this.report.sessions({
+      stream: this.stream,
+      activity: [acpActivityFact({
+        session: this.sessionID,
+        state: "ended",
+        outcome: settle.failure || settle.failed
+          ? "error"
+          : settle.interrupted
+          ? "aborted"
+          : "idle",
+        cause: settle.failure?.message,
+        reply: assistant?.id,
+        runID: turn?.id,
+        at,
+      })],
+    });
+  }
+
+  end(at?: number, settle: TurnSettlement = {}) {
+    const turn = this.#turn;
+    const assistant = turn?.assistant;
     this.#turn = undefined;
-    if (!assistant) return;
+    if (!assistant) {
+      this.#endActivity(turn, at, settle);
+      return;
+    }
+    this.#settleTools(assistant, settle);
+    const streamedParts = assistant.parts.filter(function streamed(part) {
+      return part.kind === "text" || part.kind === "reasoning";
+    });
+    const closedReasoning: { message: string; part: PartFact }[] = [];
+    for (const part of streamedParts) {
+      if (
+        part.kind === "reasoning" && at !== undefined && part.time &&
+        part.time.end === undefined
+      ) {
+        part.time = { ...part.time, end: at };
+        closedReasoning.push({ message: assistant.id, part });
+      }
+    }
     assistant.terminal = true;
-    assistant.interrupted = interrupted;
+    assistant.interrupted = !settle.failure &&
+      (settle.interrupted || settle.failed || false);
+    if (settle.tokens) assistant.tokens = settle.tokens;
+    if (settle.failure) assistant.error = settle.failure;
     if (at !== undefined) assistant.time.completed = at;
-    const { parts: _, ...header } = assistant;
-    this.#emit({ upsert: { messages: [{ ...header, parts: [] }] } });
+    // Refresh reasoning identities before the bridge seals their canonical
+    // bodies. Send the terminal message only after those parts are sealed.
     this.#emit({
-      ended: assistant.parts.filter(function streamed(part) {
-        return part.kind === "text" || part.kind === "reasoning";
-      }).map(function partKey(part) {
+      ...(closedReasoning.length && { upsert: { parts: closedReasoning } }),
+      ended: streamedParts.map(function partKey(part) {
         return { message: assistant.id, part: part.id };
       }),
+      final: streamedParts.map(function canonical(part) {
+        return {
+          key: { message: assistant.id, part: part.id },
+          kind: part.kind,
+          text: part.text ?? "",
+        };
+      }),
     });
-    if (this.stream) {
-      this.report.sessions({
-        stream: this.stream,
-        activity: [{
-          session: this.sessionID,
-          state: "ended",
-          outcome: interrupted ? "aborted" : "idle",
-          reply: assistant.id,
-          at,
-        }],
-      });
-    }
+    this.#emit({ upsert: { messages: [cloneMessage(assistant)] } });
+    this.#endActivity(turn, at, settle);
   }
 }

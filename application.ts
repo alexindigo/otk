@@ -80,6 +80,7 @@ import { registerDigests } from "./core/features/digests.ts";
 import { NavigationDefault } from "./core/features/navigation-default.ts";
 import { registerProjectEdit } from "./core/features/project-edit.ts";
 import { registerProviders } from "./core/features/providers.ts";
+import { registerRag } from "./core/features/rag.ts";
 import { registerSavedBranches } from "./core/features/saved-branches.ts";
 import {
   createCatalogCodecs,
@@ -91,6 +92,7 @@ import type { ProgramContainerRuntime } from "./core/features/program-container-
 import { ContainerDrainCoordinator } from "./core/features/container-drain.ts";
 import { SigningBroker } from "./core/features/signing-broker.ts";
 import { TargetBroker } from "./core/features/target-broker.ts";
+import { TargetReaper } from "./core/features/target-reaper.ts";
 import { TargetsFeature } from "./core/features/targets.ts";
 import { SigningPeers } from "./core/peers/pool.ts";
 import { WebSocketPeerTransport } from "./core/peers/websocket.ts";
@@ -192,6 +194,10 @@ export async function startApplication(
     signingBroker?: (broker: SigningBroker) => Promise<void>;
     targetProviders?: ConstructorParameters<typeof TargetsFeature>[1];
     targetBroker?: (broker: TargetBroker) => Promise<void> | void;
+    ragAdapter?: Parameters<typeof registerRag>[1];
+    ragSessionResolver?: (
+      owners: Pick<OwnershipMap, "get">,
+    ) => Parameters<typeof registerRag>[2];
   } = {},
 ): Promise<CoreServer> {
   const diagnostic = options.diagnostic ?? diagnosticsLog(cfg.log.level);
@@ -288,6 +294,11 @@ export async function startApplication(
       store,
       digests.interactive,
       (id) => index.getMetadata(id),
+    );
+    registerRag(
+      rpc,
+      options.ragAdapter,
+      options.ragSessionResolver?.(ownership),
     );
     const principal = () => cfg.auth.username.toLowerCase() || "local";
     const tasks = new Tasks(store);
@@ -493,6 +504,21 @@ export async function startApplication(
     );
     targets.register(rpc);
     sources.push(targets);
+    const targetReaper = new TargetReaper(targets, {
+      onError: (context, error) =>
+        operationDiagnostic(
+          diagnostic,
+          `targets.reaper.${context}`,
+          crypto.randomUUID(),
+          error,
+        ),
+    });
+    await targetReaper.reconcile({ startup: true, signal: options.signal });
+    targetReaper.start();
+    sources.push({
+      listen: () => () => {},
+      close: () => targetReaper.stop(),
+    });
     if (options.targetBroker) {
       const targetBroker = new TargetBroker(targets);
       sources.push({

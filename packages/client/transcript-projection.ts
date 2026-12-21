@@ -26,6 +26,10 @@ import {
 } from "./activity-spans.ts";
 import { sessionBoundary } from "./boundaries.ts";
 import { equalRecordContent, reconcileKeyed } from "./reconcile-keyed.ts";
+import {
+  projectTurnPathCollapse,
+  type TurnPathCollapseState,
+} from "./turn-path-collapse.ts";
 
 export interface TranscriptReply {
   key: string;
@@ -63,6 +67,7 @@ export interface TranscriptProjectionState {
   repliesByID: Record<string, TranscriptReply>;
   queuedIDs: Set<string>;
   records: RecordProjection;
+  turnPathCollapse: TurnPathCollapseState;
 }
 
 export type TranscriptInsertion =
@@ -338,6 +343,11 @@ export function createTranscriptProjection(): TranscriptProjection {
     repliesByID: dictionary<TranscriptReply>(),
     queuedIDs: new Set(),
     records: recordValue,
+    turnPathCollapse: projectTurnPathCollapse({
+      keys: recordValue.keys,
+      groups: recordValue.groups,
+      replies: {},
+    }),
   };
   const parts = new Map<string, Map<string, number>>();
   const witnesses = new Map<string, { epoch: string; revision: number }>();
@@ -399,6 +409,7 @@ export function createTranscriptProjection(): TranscriptProjection {
   const turnRunKeys = new Map<string, string[]>();
   type Observation = { status: RunStatus; evidence: RetryEvidence[] };
   const runObservations = new Map<string, Map<string, Observation>>();
+  let collapseDirty = false;
   const runFacts = (turn: string) => {
     const facts = [...(runObservations.get(turn)?.values() ?? [])];
     return {
@@ -441,6 +452,7 @@ export function createTranscriptProjection(): TranscriptProjection {
           ...runFacts(turn),
           revision: reply.revision + 1,
         };
+        collapseDirty = true;
       }
     }
   };
@@ -594,6 +606,7 @@ export function createTranscriptProjection(): TranscriptProjection {
     changed?: Message,
     reordered = false,
   ) => {
+    collapseDirty = true;
     const previous = state.repliesByID[key];
     if (!ids.length) {
       const turn = previous?.message.role === "assistant"
@@ -743,6 +756,15 @@ export function createTranscriptProjection(): TranscriptProjection {
       changed?.id === ids[0] && reordered
     ) orderGroup(key);
   };
+  function updateTurnPathCollapse() {
+    if (!collapseDirty) return;
+    state.turnPathCollapse = projectTurnPathCollapse({
+      keys: state.records.keys,
+      groups: state.records.groups,
+      replies: state.repliesByID,
+    });
+    collapseDirty = false;
+  }
   const queues = () => {
     const current = userOrder.at(-1), cutoff = boundary();
     let queued = state.queuedIDs;
@@ -803,7 +825,9 @@ export function createTranscriptProjection(): TranscriptProjection {
       }
       recordOrder = state.replyIDs;
       recordsDirty = false;
+      collapseDirty = true;
     }
+    updateTurnPathCollapse();
   };
   const indexInOrder = (id: string): number => {
     const target = read(id);
@@ -1405,6 +1429,7 @@ export function createTranscriptProjection(): TranscriptProjection {
               : op.colors[message.agent],
           });
         }
+        updateTurnPathCollapse();
         return true;
       }
       const retired = op.op === "message.remove"
@@ -1474,6 +1499,7 @@ export function createTranscriptProjection(): TranscriptProjection {
           }
         }
       }
+      updateTurnPathCollapse();
       return changed;
     },
   };

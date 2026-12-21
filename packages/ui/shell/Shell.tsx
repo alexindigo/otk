@@ -2,6 +2,7 @@
 import { bindSourceSelectionCopy, copyText } from "../clipboard.ts";
 import { solidState } from "../state/binding.ts";
 import {
+  acquireProviderInventory,
   attentionCount,
   createDraftImages,
   createModelRecency,
@@ -11,7 +12,7 @@ import PaneState from "../components/PaneState.tsx";
 import PaneHero from "../components/PaneHero.tsx";
 import GlobalSurfaces from "../components/GlobalSurfaces.tsx";
 import ProgressStatus from "../components/ProgressStatus.tsx";
-import { clockText, clockTitle } from "../components/Clock.tsx";
+import { clockText, clockTitle, localDayStart } from "../components/Clock.tsx";
 import { TimeFace } from "../components/TimeText.tsx";
 import { POPOVER_BLOCK_CLEARANCE } from "../components/surface/Popover.tsx";
 import "./Shell.css" with { type: "text" };
@@ -35,7 +36,7 @@ import {
 } from "@otk/protocol";
 import {
   canRenameProject,
-  type CollectionState,
+  type ClientTabs,
   CommandHub,
   type ConfirmActionOptions,
   type Draft,
@@ -49,32 +50,90 @@ import {
   mergeRehomedSelection,
   operationFailure,
   pendingCreationKey,
+  projectLandingPresentation,
+  type ProjectLandingState,
+  projectProgramAccounts,
   type ProjectSelection,
+  providerInstanceForPlace,
   sameView,
   type Selection,
+  type ServerResources,
   sessionKey,
   shellTitle,
 } from "@otk/client";
+import type { ProviderDialogTarget } from "@otk/protocol";
+
+function ProgramAccountsRow(props: {
+  resources: ServerResources;
+  serverId: string;
+  scopeKey: string;
+  scope: ProviderDialogTarget;
+}) {
+  const { resources, serverId, scopeKey, scope } = props;
+  const inventory = acquireProviderInventory(
+    serverId,
+    scopeKey,
+    resources.providerControls(serverId, scope),
+    undefined,
+    (listener) =>
+      resources.observeProviders(serverId, listener, scope.instance),
+  );
+  onCleanup(inventory.release);
+  return (
+    <ProgramAccountsSummary
+      accounts={projectProgramAccounts(
+        inventory.list.state,
+        inventory.tools.state,
+      )}
+    />
+  );
+}
 
 function ProjectLanding(props: {
-  state: CollectionState | "unavailable";
+  state: ProjectLandingState;
   title: string;
   context: string;
   progress: string;
+  tabsModel: Pick<ClientTabs, "tasks" | "discovered">;
+  onOpenDiscovered(): Promise<boolean>;
 }) {
+  const presentation = createMemo(() =>
+    projectLandingPresentation({
+      state: props.state,
+      progress: props.progress,
+      taskCount: props.tabsModel.tasks().length,
+      discoveredCount: props.tabsModel.discovered()?.count ?? 0,
+    })
+  );
+  const open = ownedAction("Open Discovered", () => props.onOpenDiscovered(), {
+    enabled: () => presentation().showDiscoveredAction,
+  });
+  const openDiscovered = useCommandPorts().commands.control(
+    open.commandId,
+    undefined,
+    {
+      target: { directory: props.context, label: props.title },
+      shown: () => true,
+      unshown: "Discovered sessions did not open.",
+      recovery: "Try opening Discovered sessions again.",
+    },
+  );
   return (
-    <Show when={props.state !== "items"}>
+    <Show when={presentation().show}>
       <div class="otk-welcome">
         <PaneState>
           <PaneHero
             context={props.context}
             title={props.title}
-            signal={props.state === "loading" ? "loading" : "rest"}
-            readout={props.state === "loading"
-              ? props.progress || "Loading sessions..."
-              : props.state === "unavailable"
-              ? "Sessions unavailable. Reconnect or choose a different project."
-              : "No sessions yet. Start a new session."}
+            signal={presentation().signal}
+            readout={presentation().readout}
+            action={presentation().showDiscoveredAction
+              ? (
+                <ActionButton action={openDiscovered} appearance="cta-label">
+                  Open Discovered
+                </ActionButton>
+              )
+              : undefined}
           />
         </PaneState>
       </div>
@@ -103,7 +162,11 @@ import {
 } from "./notifications.ts";
 import { registerServerCommands } from "./commands/server.ts";
 import { permissionNotificationDetail } from "../features/permission-notification.tsx";
-import { CommandProvider } from "../keyboard/context.tsx";
+import {
+  CommandProvider,
+  ownedAction,
+  useCommandPorts,
+} from "../keyboard/context.tsx";
 import ActionButton from "../components/ActionButton.tsx";
 import { createShellState } from "../state/shell.ts";
 import { ProjectPaneScope } from "./project-pane.ts";
@@ -122,7 +185,10 @@ import {
   ProgramExecutionSettings,
 } from "../features/program-container-settings.tsx";
 import type { ContainerDrainDialogInput } from "../features/container-drain-dialog.tsx";
-import { ProviderSettings } from "../features/provider-settings.tsx";
+import {
+  ProgramAccountsSummary,
+  ProviderSettings,
+} from "../features/provider-settings.tsx";
 import SessionView from "../components/SessionView.tsx";
 import { transcriptStatus } from "../components/transcript-status.ts";
 import { WaitingExecutionNotice } from "../components/ExecutionNotice.tsx";
@@ -234,7 +300,7 @@ export default function Shell(
     build: props.build,
     legacyTextSize: props.legacyTextSize,
     confirm: confirmCommand,
-    forkReplyTime: clockText,
+    forkReplyTime: (at) => clockText(at, false, today()),
     reportOperation,
     openExecutionSettings: (target) => openProjectSettings(target),
     promptCommitted: (message) => recentModel(message),
@@ -329,6 +395,7 @@ export default function Shell(
   const forwardTarget = createMemo(() => target("forward"));
   const [dialog, setDialog] = createSignal("");
   const now = sidebarTime(30_000);
+  const today = createMemo(() => localDayStart(now()));
   const [modalLayer, setModalLayer] = createSignal<HTMLDialogElement>();
   const [transcriptLayer, setTranscriptLayer] = createSignal<HTMLDivElement>();
   const [root, setRoot] = createSignal<HTMLDivElement>();
@@ -619,6 +686,14 @@ export default function Shell(
         dialog: "keys",
       },
       {
+        id: "search.open",
+        title: "Search sessions & knowledge",
+        description:
+          "Search indexed sessions, notes, added documents and logs.",
+        category: "Search",
+        dialog: "knowledge-search",
+      },
+      {
         id: "display.open",
         title: "Display preferences",
         description:
@@ -808,10 +883,10 @@ export default function Shell(
   const { action: retryDestination, release: releaseDestinationRetry } =
     bindDestinationRetry(commands, navigation);
   onCleanup(releaseDestinationRetry);
-  const projectProgress = (id: string) => {
-    const progress = resources.progress(id);
+  function digestFooterProgress(id: string, directory?: string) {
+    const progress = resources.progress(id, directory);
     return progress.busy ? progress.text : "";
-  };
+  }
   onCleanup(registerSessionActionCommands(commands, {
     archiveAvailable: (target) =>
       actions.eligibility(target).live &&
@@ -1090,6 +1165,7 @@ export default function Shell(
           ports={{
             ...dockHost,
             now,
+            today,
             theme: props.theme,
             toggles,
             usage: session.usage,
@@ -1130,6 +1206,7 @@ export default function Shell(
             },
             inbox,
             visibleCommands: resources.visibleCommands,
+            knowledgeSearch: resources.knowledgeSearch,
             approvals,
             reportFailure: fail,
             taskNavigation: navigation.taskNavigation.current,
@@ -1403,7 +1480,10 @@ export default function Shell(
                                         session.state.continuity === "loading"
                                       ? ""
                                       : loadStatus()) ||
-                                      projectProgress(owner.sidecarId)}
+                                      digestFooterProgress(
+                                        owner.sidecarId,
+                                        owner.directory,
+                                      )}
                                 />
                               </>
                             )}
@@ -1475,8 +1555,15 @@ export default function Shell(
                                       <ProjectLanding
                                         state={navigation.projectLanding()}
                                         context={owner.directory}
-                                        progress={projectProgress(
+                                        tabsModel={tabsFor(owner)}
+                                        onOpenDiscovered={() =>
+                                          navigation.selectDiscovered(
+                                            owner,
+                                            true,
+                                          )}
+                                        progress={digestFooterProgress(
                                           owner.sidecarId,
+                                          owner.directory,
                                         )}
                                         title={resources.checkoutLabel(
                                           owner.sidecarId,
@@ -2212,6 +2299,34 @@ export default function Shell(
                               <>
                                 <ProgramExecutionSettings
                                   programs={resources.programs(LOCAL_SIDECAR)}
+                                  accounts={(place) => {
+                                    const server = sidecars.state.list.find((
+                                      server,
+                                    ) => server.id === LOCAL_SIDECAR);
+                                    const instance = providerInstanceForPlace(
+                                      server?.roster?.instances,
+                                      place,
+                                    );
+                                    const target = instance &&
+                                      resources.providerTarget(
+                                        LOCAL_SIDECAR,
+                                        undefined,
+                                        instance.id,
+                                      );
+                                    if (!target) return;
+                                    return (
+                                      <Show when={target.key} keyed>
+                                        {(scopeKey) => (
+                                          <ProgramAccountsRow
+                                            resources={resources}
+                                            serverId={LOCAL_SIDECAR}
+                                            scopeKey={scopeKey}
+                                            scope={target.scope}
+                                          />
+                                        )}
+                                      </Show>
+                                    );
+                                  }}
                                   instances={function instances(place) {
                                     const server = sidecars.state.list.find((
                                       server,
@@ -2309,6 +2424,7 @@ export default function Shell(
                                 >
                                   {(target) => (
                                     <ProviderSettings
+                                      serverId={server().id}
                                       target={target()}
                                       choose={(instance) =>
                                         resources.chooseProviderInstance(

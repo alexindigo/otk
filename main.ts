@@ -32,6 +32,7 @@ import type {
   BackgroundIndexCapability,
   EnvironmentView,
   InstanceID,
+  SessionCodes,
 } from "@otk/contract";
 import { hostEnvironmentFiles } from "./core/files/environment.ts";
 import { hostContractAdapter } from "./core/reports/host.ts";
@@ -79,6 +80,7 @@ import {
   recordedDockerProfiles,
   resolveDockerConfig,
   SHIPPED_TEMPLATE,
+  templateKind,
   TemplatePathEditError,
   validateContainerPaths,
   writeTemplatePaths,
@@ -104,14 +106,20 @@ import {
 } from "./core/features/signing-broker.ts";
 import { defaultSigningScope } from "./core/features/signing-policy.ts";
 import type { TargetBroker } from "./core/features/target-broker.ts";
+import { resolveTargetSecret } from "./core/features/target-secrets.ts";
 import {
   installSigning,
   renderGitSigningWrapper,
   signingProcessOwner,
   signingWrapperVersion,
 } from "@otk/signing";
-import { installTargets, renderTargetsCliWrapper } from "@otk/targets";
+import { installTargets, renderTargetsLaunchShim } from "@otk/targets";
 import { createLibvirtLocalProvider } from "@otk/target-libvirt-local";
+import { createSshTargetProvider } from "@otk/target-ssh";
+import { createProxmoxLxcProvider } from "@otk/target-proxmox-lxc";
+import { createDigitalOceanProvider } from "@otk/target-digitalocean";
+import { AgoraRagAdapter } from "@otk/rag-agora";
+import { resolveRagSession } from "./core/features/rag.ts";
 import {
   describeContainer,
   describeInstance,
@@ -174,7 +182,12 @@ async function startHostSigning(
   if (!home || !isAbsolute(home)) return;
   try {
     await broker.open({
-      directory: await installSigning(home, "host", uid),
+      directory: await installSigning(
+        home,
+        "host",
+        uid,
+        (warning) => console.warn(`Host signing wrapper warning: ${warning}`),
+      ),
       scope: defaultSigningScope,
     });
   } catch (cause) {
@@ -192,6 +205,21 @@ export function config(): ServiceConfig {
   });
 }
 
+export function configuredRag(
+  url: string,
+  diagnostic: DiagnosticSink,
+): AgoraRagAdapter | undefined {
+  if (!url.trim()) return;
+  try {
+    return new AgoraRagAdapter({ baseUrl: url.trim() });
+  } catch {
+    diagnostic(
+      "warn",
+      "Knowledge search is unconfigured: [rag] url (OTK_RAG_URL) must be an HTTP(S) base URL without credentials, query or fragment.",
+    );
+  }
+}
+
 function programTemplate(entry: LoadedContainerTemplate): ProgramTemplate {
   if ("error" in entry) return entry;
   const {
@@ -202,7 +230,8 @@ function programTemplate(entry: LoadedContainerTemplate): ProgramTemplate {
     ...editor,
     name,
     label,
-    opencode: opencode.version,
+    kind: templateKind(entry.template),
+    opencode: opencode?.version,
     claude: claude?.version,
     network,
     mounts,
@@ -340,6 +369,12 @@ async function compose(
       runtimeKinds: [containerAdapter.kind],
     },
   ];
+  const ragSessionCodes = new Set<string>();
+  function collectSessionCodes({ mint, accept }: SessionCodes): void {
+    ragSessionCodes.add(mint);
+    for (const code of accept) ragSessionCodes.add(code);
+  }
+  collectSessionCodes(containerAdapter.sessionCodes);
   const settings = new AdapterSettingsStore(store);
   const profiles = new ProfileInstancesStore(store);
   async function upgradeEvidence() {
@@ -468,12 +503,13 @@ async function compose(
         },
       },
       targets: {
-        wrapper: renderTargetsCliWrapper(),
-        async open({ home }) {
-          const dir = await installTargets(home, signingUid);
+        wrapper: renderTargetsLaunchShim(),
+        async open({ home, control }) {
+          const directory = await installTargets(home, signingUid);
           return await targetBroker.open({
             scope,
-            socketPath: dir.socketPath,
+            directory,
+            stagingDir: control,
           });
         },
       },
@@ -724,6 +760,7 @@ async function compose(
         },
         descriptorPhase(instance.id),
       );
+      collectSessionCodes(registration.sessionCodes);
       // This path is the native instance's registered host-side database,
       // including for a container whose data directory is mounted here.
       function nativeEnvironment(): EnvironmentView | undefined {
@@ -845,6 +882,7 @@ async function compose(
         fetch,
         diagnostic,
       );
+      collectSessionCodes(registration.sessionCodes);
       const hosted = hostContractAdapter({
         registration,
         environment: {
@@ -1103,12 +1141,30 @@ async function compose(
       diagnostic,
       signal,
       phase,
+      ragAdapter: configuredRag(cfg.rag.url, diagnostic),
+      ragSessionResolver: (owners) => (nativeID) =>
+        resolveRagSession(nativeID, ragSessionCodes, owners),
       async signingBroker(broker) {
         signing = broker;
         signingUid = await signingProcessOwner(cfg.state.path);
         await startHostSigning(broker, env.HOME, signingUid, diagnostic);
       },
-      targetProviders: [createLibvirtLocalProvider()],
+      targetProviders: [
+        createLibvirtLocalProvider(
+          isAbsolute(cfg.state.path) ? { stateDir: cfg.state.path } : undefined,
+        ),
+        createSshTargetProvider(
+          isAbsolute(cfg.state.path) ? { stateDir: cfg.state.path } : undefined,
+        ),
+        createProxmoxLxcProvider({
+          ...(isAbsolute(cfg.state.path) ? { stateDir: cfg.state.path } : {}),
+          resolveSecret: resolveTargetSecret,
+        }),
+        createDigitalOceanProvider({
+          ...(isAbsolute(cfg.state.path) ? { stateDir: cfg.state.path } : {}),
+          resolveSecret: resolveTargetSecret,
+        }),
+      ],
       targetBroker(broker) {
         targetBroker = broker;
       },

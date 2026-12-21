@@ -1,13 +1,25 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
-import type { ActivityGroup, TranscriptReply } from "@otk/client";
+import {
+  type ActivityGroup,
+  aggregateTurnPathBadges,
+  isCollapsibleSilentTurn,
+  isFoldableIntervalRow,
+  overlayTurnPathCollapse,
+  projectTurnPathCollapse,
+  resolveTranscriptAnchor,
+  shouldCompactTurnSteps,
+  silentTurnFoldLabel,
+  silentTurnFoldRowKeys,
+  silentTurnOwnUsage,
+  stepFoldLabel,
+  type TranscriptReply,
+} from "@otk/client";
 import type { Part } from "@otk/protocol";
 import {
   turnPathRowConnectionsByKey,
   type TurnPathStop,
 } from "../components/turn-path.ts";
-import type { WorkRun } from "../components/work-log.ts";
-
 function reply(id: string, parts: Part[] = []): TranscriptReply {
   return {
     key: id,
@@ -36,15 +48,18 @@ function reply(id: string, parts: Part[] = []): TranscriptReply {
   };
 }
 
-const action: WorkRun = {
-  key: "read",
-  lane: "action",
-  label: "Read",
-  partIDs: ["read"],
-  live: false,
-  failed: false,
+const action: Part = {
+  kind: "tool",
+  id: "read",
+  call: {
+    tool: "read",
+    callID: "read",
+    status: "completed",
+    path: "notes.txt",
+    loaded: [],
+    time: { start: 0, end: 1 },
+  },
 };
-const work = { actions: 1, runs: [action], failed: [] };
 const text: Part = {
   id: "text",
   kind: "text",
@@ -114,26 +129,16 @@ Deno.test("silent fold keys join the existing spine on both sides", () => {
   );
 });
 
-Deno.test("silent turn eligibility protects Axiom 1 and visible transcript rows", async () => {
-  const { isCollapsibleSilentTurn } = await import(
-    "../components/turn-path-collapse.ts"
-  );
-  const settled = reply("a");
-  const input = { reply: settled, work, seen: true };
-  assertEquals(isCollapsibleSilentTurn(input), true);
+Deno.test("only settled replies that did work and have no prose are silent", () => {
+  const settled = reply("a", [action]);
+  assertEquals(isCollapsibleSilentTurn(settled), true);
   for (
     const excluded of [
-      { ...input, reply: permission("p", "once") },
-      { ...input, reply: reply("a", [text]) },
-      { ...input, reply: { ...settled, pending: true } },
-      { ...input, work: { ...work, live: { ...action, live: true } } },
-      { ...input, work: { ...work, actions: 0 } },
-      { ...input, work: undefined },
-      { ...input, recovery: true },
-      { ...input, progressID: "a" },
-      { ...input, confirmationID: "a" },
-      { ...input, revertKey: "a" },
-      { ...input, seen: false },
+      permission("p", "once"),
+      reply("a", [action, text]),
+      { ...settled, pending: true },
+      reply("a", [{ ...action, call: { ...action.call, status: "running" } }]),
+      reply("a"),
     ]
   ) {
     assertEquals(
@@ -152,20 +157,14 @@ Deno.test("silent turn eligibility protects Axiom 1 and visible transcript rows"
     };
     // A pending/retrying outcome can arrive with a terminal assistant body.
     assertEquals(
-      isCollapsibleSilentTurn({
-        ...input,
-        reply: { ...settled, runStatus },
-      }),
+      isCollapsibleSilentTurn({ ...settled, runStatus }),
       false,
       state,
     );
   }
 });
 
-Deno.test("only settled allowed-permission and milestone intervals can be absorbed", async () => {
-  const { isFoldableIntervalRow } = await import(
-    "../components/turn-path-collapse.ts"
-  );
+Deno.test("only settled allowed-permission and milestone intervals can be absorbed", () => {
   const p = permission("p", "once");
   assertEquals(isFoldableIntervalRow(interval, { p }), true);
   assertEquals(
@@ -185,10 +184,7 @@ Deno.test("only settled allowed-permission and milestone intervals can be absorb
   assertEquals(isFoldableIntervalRow(interval, {}), false);
 });
 
-Deno.test("fold projection preserves chronology, singleton rows and the unseen tail", async () => {
-  const { projectSilentTurnFolds, silentTurnFoldRowKeys } = await import(
-    "../components/turn-path-collapse.ts"
-  );
+Deno.test("fold projection preserves chronology and singleton rows while folding the settled tail", () => {
   const input = {
     keys: ["allow", "a", "b", "prose", "c", "pending", "d", "e", "tail"],
     groups: {
@@ -200,21 +196,19 @@ Deno.test("fold projection preserves chronology, singleton rows and the unseen t
       blocked: permission("blocked", "pending"),
       prose: reply("prose", [text]),
       ...Object.fromEntries(
-        ["a", "b", "c", "d", "e", "tail"].map((id) => [id, reply(id)]),
+        ["a", "b", "c", "d", "e", "tail"].map((
+          id,
+        ) => [id, reply(id, [action])]),
       ),
     },
-    work: () => work,
-    sessionUnseen: true,
   };
-  const projection = projectSilentTurnFolds(input);
-  assertEquals(projection.unseenReplyKey, "tail");
+  const projection = projectTurnPathCollapse(input);
   assertEquals(projection.keys, [
     "silent-turns:a",
     "prose",
     "c",
     "pending",
     "silent-turns:d",
-    "tail",
   ]);
   const first = projection.folds.get("silent-turns:a")!;
   assertEquals(first.turns.map((turn) => turn.rowKeys), [["allow", "a"], [
@@ -228,42 +222,49 @@ Deno.test("fold projection preserves chronology, singleton rows and the unseen t
     ["tool", 2],
   ]);
   assertEquals(
-    projectSilentTurnFolds({ ...input, keys: ["allow", "a"] }).keys,
+    projectTurnPathCollapse({ ...input, keys: ["allow", "a"] }).keys,
     ["allow", "a"],
   );
   assertEquals(
-    projectSilentTurnFolds({
+    projectTurnPathCollapse({
       ...input,
       keys: ["a", "b", "allow"],
-      sessionUnseen: false,
     }).keys,
     ["silent-turns:a", "allow"],
   );
   assertEquals(
-    projectSilentTurnFolds({ ...input, sessionUnseen: false })
-      .folds.get("silent-turns:d")?.turns.map((turn) => turn.key),
+    projection.folds.get("silent-turns:d")?.turns.map((turn) => turn.key),
     ["d", "e", "tail"],
   );
 });
 
-Deno.test("settled mixed intervals with an event and a skill join silent folds", async () => {
-  const { isFoldableIntervalRow, projectSilentTurnFolds } = await import(
-    "../components/turn-path-collapse.ts"
-  );
+Deno.test("settled mixed intervals with an event and a skill join silent folds", () => {
   const group = { ...interval, members: ["system", "skill"] };
   const replies = {
     system: contextRecord("system"),
     skill: contextRecord("skill"),
-    a: reply("a"),
-    b: reply("b"),
+    a: reply("a", [action]),
+    b: reply("b", [action]),
   };
   assertEquals(isFoldableIntervalRow(group, replies), true);
-  const projection = projectSilentTurnFolds({
+  const projection = projectTurnPathCollapse({
     keys: ["interval", "a", "b"],
     groups: { interval: group },
     replies,
-    work: () => work,
   });
+  assertEquals(projection.compactedIntervals.size, 0);
+  const standalone = projectTurnPathCollapse({
+    keys: ["interval", "a"],
+    groups: { interval: group },
+    replies,
+  });
+  assertEquals(standalone.compactedIntervals, new Set(["interval"]));
+  assertEquals(
+    overlayTurnPathCollapse(standalone, {
+      confirmationID: "skill",
+    }).compactedIntervals.size,
+    0,
+  );
   assertEquals(projection.folds.get("silent-turns:a")?.badges, [
     { kind: "skill", count: 1, label: "1 skill load" },
     { kind: "tool", count: 2, label: "2 tool stops" },
@@ -304,13 +305,10 @@ function contextRecord(kind: string): TranscriptReply {
   };
 }
 
-Deno.test("five split replies sharing a turn contribute their own fold usage", async () => {
-  const { projectSilentTurnFolds, silentTurnOwnUsage } = await import(
-    "../components/turn-path-collapse.ts"
-  );
+Deno.test("five split replies sharing a turn contribute their own fold usage", () => {
   const keys = Array.from({ length: 5 }, (_, index) => `reply:prompt:${index}`);
   const replies = Object.fromEntries(keys.map((key, index) => {
-    const entry = reply(`a${index}`);
+    const entry = reply(`a${index}`, [action]);
     if (entry.message.role !== "assistant") throw new Error("Expected a reply");
     const cost = (index + 1) / 8;
     const time = { created: 1, completed: 201 + index * 100 };
@@ -321,12 +319,10 @@ Deno.test("five split replies sharing a turn contribute their own fold usage", a
       segments: [{ ...entry.segments[0], time }],
     }];
   }));
-  const fold = projectSilentTurnFolds({
+  const fold = projectTurnPathCollapse({
     keys,
     replies,
     groups: {},
-    work: () => work,
-    usage: silentTurnOwnUsage,
   }).folds.get(`silent-turns:${keys[0]}`)!;
   assertEquals(fold.turns.map(({ cost, durationMs }) => [cost, durationMs]), [
     [0.125, 200],
@@ -338,10 +334,7 @@ Deno.test("five split replies sharing a turn contribute their own fold usage", a
   assertEquals([fold.cost, fold.durationMs], [1.875, 2000]);
 });
 
-Deno.test("silent turn usage sums segment durations and falls back to its own header", async () => {
-  const { silentTurnOwnUsage } = await import(
-    "../components/turn-path-collapse.ts"
-  );
+Deno.test("silent turn usage sums segment durations and falls back to its own header", () => {
   const entry = reply("a");
   assertEquals(silentTurnOwnUsage(entry), { cost: 0, durationMs: 1000 });
   assertEquals(
@@ -357,16 +350,16 @@ Deno.test("silent turn usage sums segment durations and falls back to its own he
   );
 });
 
-Deno.test("fold anchor resolves to the first real row and its message", async () => {
-  const { projectSilentTurnFolds, resolveTranscriptAnchor } = await import(
-    "../components/turn-path-collapse.ts"
-  );
+Deno.test("fold anchor resolves to the first real row and its message", () => {
   const keys = ["interval", "a", "b"];
-  const projection = projectSilentTurnFolds({
+  const projection = projectTurnPathCollapse({
     keys,
     groups: { interval },
-    replies: { p: permission("p", "once"), a: reply("a"), b: reply("b") },
-    work: () => work,
+    replies: {
+      p: permission("p", "once"),
+      a: reply("a", [action]),
+      b: reply("b", [action]),
+    },
   });
   const rowMessageIDs = (key: string) =>
     key === "interval" ? ["p"] : keys.includes(key) ? [key] : [];
@@ -384,10 +377,7 @@ Deno.test("fold anchor resolves to the first real row and its message", async ()
   assertEquals(resolveTranscriptAnchor(anchor, undefined, rowMessageIDs), null);
 });
 
-Deno.test("stop badges count by kind in semantic order regardless of population", async () => {
-  const { aggregateTurnPathBadges } = await import(
-    "../components/turn-path-collapse.ts"
-  );
+Deno.test("stop badges count by kind in semantic order regardless of population", () => {
   assertEquals(
     aggregateTurnPathBadges([
       { kind: "end" },
@@ -412,31 +402,19 @@ Deno.test("stop badges count by kind in semantic order regardless of population"
   );
 });
 
-Deno.test("prose turn steps compact only when at least two stops are settled and seen", async () => {
-  const { shouldCompactTurnSteps } = await import(
-    "../components/turn-path-collapse.ts"
-  );
+Deno.test("prose turn steps compact only when settled with at least two stops", () => {
   const stops = [{ kind: "tool" }, { kind: "skill" }] as const;
-  const settled = {
-    stops,
-    terminal: true,
-    pending: false,
-    live: false,
-    seen: true,
-  };
-  assertEquals(shouldCompactTurnSteps(settled), true);
-  for (
-    const input of [
-      { ...settled, stops: [] },
-      { ...settled, stops: stops.slice(0, 1) },
-      { ...settled, terminal: false },
-      { ...settled, pending: true },
-      { ...settled, live: true },
-      { ...settled, seen: false },
-    ]
-  ) {
-    assertEquals(shouldCompactTurnSteps(input), false, JSON.stringify(input));
-  }
+  assertEquals(shouldCompactTurnSteps(true, stops), true);
+  assertEquals(shouldCompactTurnSteps(false, stops), false);
+  assertEquals(shouldCompactTurnSteps(true, []), false);
+  assertEquals(shouldCompactTurnSteps(true, stops.slice(0, 1)), false);
+  assertEquals(
+    shouldCompactTurnSteps(true, [stops[0], {
+      kind: "event",
+      completion: true,
+    }]),
+    false,
+  );
 });
 
 Deno.test("prose step summary counts projected stops, totals their own duration and reuses badges", async () => {
@@ -470,7 +448,6 @@ Deno.test("prose step summary counts projected stops, totals their own duration 
 
 Deno.test("coalesced skill rows count each skill toward the fold threshold and badges", async () => {
   const {
-    shouldCompactTurnSteps,
     summarizeTurnStepStops,
     turnPathStopCount,
   } = await import("../components/turn-path-collapse.ts");
@@ -500,15 +477,16 @@ Deno.test("coalesced skill rows count each skill toward the fold threshold and b
     },
   );
   assertEquals(
-    shouldCompactTurnSteps({
-      stops: [coalesced],
-      terminal: true,
-      pending: false,
-      live: false,
-      seen: true,
-    }),
+    shouldCompactTurnSteps(true, [coalesced]),
     true,
   );
   assertEquals(turnPathStopCount(coalesced), 3);
   assertEquals(turnPathStopCount(tool), 1);
+});
+
+Deno.test("fold labels retain the spoken units for accessible names and tooltips", () => {
+  assertEquals(silentTurnFoldLabel(1), "1 silent turn");
+  assertEquals(silentTurnFoldLabel(4), "4 silent turns");
+  assertEquals(stepFoldLabel(1), "1 step");
+  assertEquals(stepFoldLabel(3), "3 steps");
 });

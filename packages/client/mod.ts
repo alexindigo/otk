@@ -8,8 +8,10 @@ export {
 } from "./adapter-settings.ts";
 export { adapterInstanceStatuses } from "./harnesses.ts";
 export {
+  executionAccountPlace,
   type PlaceInstanceStatus,
   placeInstanceStatuses,
+  providerInstanceForPlace,
 } from "./harnesses.ts";
 export type { TranscriptInsertion } from "./transcript-projection.ts";
 export {
@@ -80,6 +82,7 @@ export {
   type TerminalRunTarget,
 } from "./terminal-runs.ts";
 export * from "./code-blocks.ts";
+export * from "./external-tool.ts";
 export {
   createNativeSources,
   type NativeSourceOwner,
@@ -103,6 +106,7 @@ export {
 } from "./preference-choices.ts";
 export { countLabel } from "./count.ts";
 export * from "./format.ts";
+export * from "./blocks-text.ts";
 export * from "./progress.ts";
 export * from "./paths.ts";
 export * from "./project-navigation.ts";
@@ -139,6 +143,8 @@ export {
 } from "./transcript.ts";
 export * from "./transcripts.ts";
 export * from "./transcript-projection.ts";
+export * from "./turn-path.ts";
+export * from "./turn-path-collapse.ts";
 export * from "./question-transcript.ts";
 export * from "./activity-spans.ts";
 export * from "./boundaries.ts";
@@ -157,6 +163,8 @@ export {
 } from "./browser-storage.ts";
 export * from "./text-size.ts";
 export * from "./server-resources.ts";
+export * from "./knowledge-search.ts";
+export { acquireProviderInventory } from "./server-providers.ts";
 export type { ProjectProjectionRow } from "./project-projection.ts";
 export * from "./messages.ts";
 export * from "./timeline.ts";
@@ -350,12 +358,18 @@ export {
 } from "./signing.ts";
 export {
   createTargets,
+  type TargetCapabilitiesDraft,
+  type TargetCapabilityControlView,
+  type TargetCapabilityKey,
+  type TargetForkRowView,
   type TargetFormDraft,
   type TargetGrantView,
+  type TargetOptionView,
   type TargetRowView,
   type Targets,
   type TargetScopeChoice,
   type TargetSettingsView,
+  type TargetSummaryDetail,
 } from "./targets.ts";
 export {
   type ExecutionIndicator,

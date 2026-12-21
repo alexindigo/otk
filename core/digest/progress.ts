@@ -1,6 +1,23 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { ProgressFacts } from "@otk/protocol";
 
+export function catalogRowProgress(
+  row:
+    | {
+      state: string;
+      deleted_at: number | null;
+      message_count?: number | null;
+    }
+    | undefined,
+  pending: boolean,
+): { ready: boolean; messages: number } | undefined {
+  if (!row || row.deleted_at !== null) return undefined;
+  return {
+    ready: row.state === "ready" || !pending,
+    messages: row.message_count ?? 0,
+  };
+}
+
 /** Incremental counts from the worker's existing bounded enumeration. No SQL. */
 export class DigestProgress {
   #rows = new Map<
@@ -51,6 +68,13 @@ export class DigestProgress {
     directory = this.#rows.get(id)?.directory,
   ): void {
     if (directory !== undefined) this.row(id, directory, ready, messages);
+  }
+  remove(id: string): void {
+    const row = this.#rows.get(id);
+    if (row) {
+      this.#rows.delete(id);
+      this.#contribute(row, -1);
+    }
   }
   #contribute(
     row: { directory: string; ready: boolean; messages: number },

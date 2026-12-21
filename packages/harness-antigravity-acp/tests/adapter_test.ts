@@ -1,21 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
-import type {
-  Call,
-  InstanceID,
-  PipeInput,
-  Process,
-  Storage,
-} from "@otk/contract";
-import {
-  type ContentOp,
-  type HarnessSink,
-  hostContractAdapter,
-  OperationFailure,
-  TranscriptPublication,
-} from "../../../tests/support/contract-host.ts";
-import { AcpError, AcpPeer } from "../rpc.ts";
-import { AntigravityAdapter, registration } from "../adapter.ts";
+import type { MessageFact, Process, Storage } from "@otk/contract";
+import { SessionSupervision } from "../../../core/index/supervision.ts";
+import { OperationFailure } from "../../../tests/support/contract-host.ts";
+import { AdapterFailure } from "../acp.ts";
+import { mergeLiveTurnHistory } from "../adapter.ts";
 import {
   configCatalog,
   configCatalogEqual,
@@ -26,195 +15,19 @@ import {
   parseConfigCatalog,
   serializeConfigCatalog,
 } from "../catalogs.ts";
-import { acpArgv } from "../profile.ts";
 import { antigravitySessionID as ids } from "../ids.ts";
 import { permissionResponse } from "../permissions.ts";
-import { promptBlocks, toolUpdate } from "../transcript.ts";
-
-const directory = "/guest/workspace";
-const home = "/guest/home";
-const id = ids.encode("fixture-session");
-const nativeConfig = [
-  {
-    id: "selected-model",
-    name: "Model",
-    category: "model",
-    type: "select",
-    currentValue: "fixture-base",
-    options: [{ value: "fixture-base", name: "Fixture model" }],
-  },
-  {
-    id: "selected-mode",
-    name: "Agent",
-    category: "mode",
-    type: "select",
-    currentValue: "ode",
-    options: [{ value: "ode", name: "Ode" }],
-  },
-];
-const updateText = (sessionUpdate: string, text: string) => ({
-  sessionUpdate,
-  content: { type: "text", text },
-});
-
-function fake(
-  signedOut = false,
-  options: { persistOnPrompt?: boolean; extraModels?: string[] } = {},
-) {
-  let created = false;
-  let saved = false;
-  let authOut = signedOut;
-  let currentModel = "fixture-base";
-  const currentConfig = () => [
-    {
-      ...nativeConfig[0],
-      currentValue: currentModel,
-      options: [
-        ...nativeConfig[0].options,
-        ...(options.extraModels ?? []).map((value) => ({ value, name: value })),
-      ],
-    },
-    nativeConfig[1],
-  ];
-  const methods: string[] = [], replies: unknown[] = [];
-  const configCalls: { configId: string; value: string }[] = [];
-  let cancelled = Promise.withResolvers<void>();
-  let started = 0;
-  function pipe(input: PipeInput, call: Call) {
-    assertEquals(input, { argv: acpArgv(home) });
-    const client = new TransformStream<Uint8Array, Uint8Array>();
-    const server = new TransformStream<Uint8Array, Uint8Array>();
-    const sessionId = "fixture-session";
-    async function update(update: unknown) {
-      await peer.notify("session/update", { sessionId, update });
-    }
-    const peer = new AcpPeer(client.readable, server.writable, {
-      async request(method, raw) {
-        methods.push(method);
-        const params = raw as { cwd?: string; prompt?: { text: string }[] };
-        if (method === "initialize") {
-          return {
-            protocolVersion: 1,
-            agentInfo: { version: "fixture" },
-            agentCapabilities: {
-              loadSession: true,
-              promptCapabilities: { image: true },
-              sessionCapabilities: { list: {}, resume: {} },
-            },
-          };
-        }
-        if (authOut) throw new AcpError(-32000);
-        switch (method) {
-          case "session/new":
-            assertEquals(params.cwd, directory);
-            created = true;
-            return { sessionId, configOptions: currentConfig() };
-          case "session/set_config_option": {
-            const set = raw as { configId: string; value: string };
-            configCalls.push({ configId: set.configId, value: set.value });
-            if (set.configId === "selected-model") currentModel = set.value;
-            return { configOptions: currentConfig() };
-          }
-          case "session/list":
-            return {
-              sessions: (options.persistOnPrompt ? saved : created)
-                ? [{ sessionId, cwd: directory, title: "Fixture" }]
-                : [],
-            };
-          case "session/load":
-            if (options.persistOnPrompt && !saved) throw new AcpError(-32002);
-            if (saved) {
-              await update(
-                updateText("user_message_chunk", "Use the fixture tool"),
-              );
-              await update(updateText("agent_message_chunk", "Fixture end"));
-            }
-            return { configOptions: currentConfig() };
-          case "session/resume":
-            return { configOptions: currentConfig() };
-          case "session/prompt": {
-            if (params.prompt?.[0]?.text === "No tool") {
-              await update(updateText("agent_message_chunk", "ok"));
-              saved = true;
-              return { stopReason: "end_turn" };
-            }
-            if (params.prompt?.[0]?.text === "Wait for cancel") {
-              await update(updateText("agent_message_chunk", "Waiting"));
-              await cancelled.promise;
-              cancelled = Promise.withResolvers<void>();
-              return { stopReason: "cancelled" };
-            }
-            await update(updateText("agent_message_chunk", "Fixture"));
-            await update({
-              sessionUpdate: "tool_call",
-              title: "Read fixture",
-              toolCallId: "tool-1",
-              status: "in_progress",
-            });
-            const reply = await peer.call("session/request_permission", {
-              sessionId,
-              toolCall: { toolCallId: "tool-1", title: "Read fixture" },
-              options: [
-                {
-                  optionId: "one",
-                  name: "Use regular scope",
-                  kind: "allow_once",
-                },
-                {
-                  optionId: "two",
-                  name: "Use narrow scope",
-                  kind: "allow_once",
-                },
-              ],
-            });
-            replies.push(reply);
-            await update({
-              sessionUpdate: "tool_call_update",
-              toolCallId: "tool-1",
-              status: "completed",
-            });
-            await update(updateText("agent_message_chunk", " end"));
-            saved = true;
-            return { stopReason: "end_turn" };
-          }
-          default:
-            throw new AcpError(-32601);
-        }
-      },
-      notification(method) {
-        if (method === "session/cancel") cancelled.resolve();
-      },
-    });
-    call.signal.addEventListener("abort", function stop() {
-      void peer.close();
-    }, { once: true });
-    return Promise.resolve({
-      handle: String(++started),
-      stdin: client.writable,
-      stdout: server.readable,
-      stderr: new ReadableStream<Uint8Array>({
-        start(controller) {
-          controller.close();
-        },
-      }),
-    });
-  }
-  return {
-    pipe,
-    methods,
-    replies,
-    configCalls,
-    pipes() {
-      return started;
-    },
-    setSaved(value: boolean) {
-      saved = value;
-    },
-    setSignedOut(value: boolean) {
-      authOut = value;
-    },
-  };
-}
+import { toolUpdate } from "../protocol.ts";
+import { acpUpdateTimestamp, promptBlocks } from "../transcript.ts";
+import {
+  directory,
+  fake,
+  fixture,
+  home,
+  id,
+  nativeConfig,
+  streamedPrompt,
+} from "./fixture.ts";
 
 function memoryStorage(initial = new Map<string, unknown>()): {
   storage: Storage;
@@ -272,111 +85,135 @@ function cliProcess(stdout: () => string | Promise<string>) {
   return { process, calls };
 }
 
-function fixture(
-  peer: ReturnType<typeof fake>,
-  storage?: Storage,
-  cli?: Pick<Process, "run" | "output">,
+for (
+  const [outcome, promptWithoutReply] of [
+    ["succeeded", false],
+    ["interrupted", false],
+    ["failed", false],
+    ["failed", true],
+  ] as const
 ) {
-  const ingress = new TranscriptPublication({
-    replayops: 128,
-    replaybytes: 64 * 1024,
-  });
-  const states: string[] = [], events: ContentOp[] = [], upserts: string[] = [];
-  const problems: Array<{ code: string; text: string } | undefined> = [];
-  const errors: Array<{ code: string; message: string }> = [];
-  let arrival = Promise.withResolvers<void>();
-  const sink: HarnessSink = {
-    connection(state, problem) {
-      states.push(state);
-      problems.push(problem);
-    },
-    error(value) {
-      errors.push(value);
-    },
-    content(_id, op) {
-      events.push(op);
-      arrival.resolve();
-    },
-    indexReset() {},
-    indexUpsert(meta) {
-      upserts.push(meta.id);
-      arrival.resolve();
-    },
-    indexRemove() {},
-    bootstrapComplete() {},
-    invalidate() {},
-  };
-  ingress.bind(sink.content);
-  function unexpectedProcessCall(): Promise<never> {
-    return Promise.reject(new Error("Unexpected fake process operation"));
-  }
-  const process: Process = {
-    run: cli?.run ?? unexpectedProcessCall,
-    spawn: unexpectedProcessCall,
-    adopt: unexpectedProcessCall,
-    state: unexpectedProcessCall,
-    signal: unexpectedProcessCall,
-    output: cli?.output ?? unexpectedProcessCall,
-    owned: unexpectedProcessCall,
-    env: unexpectedProcessCall,
-    pipe: peer.pipe,
-    which({ name }) {
-      return Promise.resolve({ path: `/guest/bin/${name}` });
-    },
-  };
-  const adapter = hostContractAdapter({
-    adapter(report) {
-      return new AntigravityAdapter({
-        instanceID: "fake" as InstanceID,
-        report,
-        log() {},
-        ...(storage ? { storage } : {}),
-        clock: {
-          now() {
-            return { now: 100 };
-          },
+  const description = promptWithoutReply
+    ? `${outcome} before a reply`
+    : outcome;
+  Deno.test(`ACP prompt emits one supervised run: ${description}`, async () => {
+    const peer = fake(false, { promptOutcome: outcome, promptWithoutReply });
+    const f = fixture(peer);
+    const { core } = f.adapter;
+    const supervision = new SessionSupervision();
+    const call = { signal: new AbortController().signal };
+    const prompt = f.native.capabilities.prompt!;
+    assert(prompt.send && prompt.abort);
+    const runID = "prompt-correlation";
+    let pending: Promise<unknown> | undefined;
+    const row = () => f.rows.findLast((row) => row.id === id)!;
+    const lamp = () => supervision.session(row(), 0).state;
+    const latestUpsert = () =>
+      f.sessionReports.flatMap((report) => report.upsert ?? []).at(-1)!;
+    const transcriptActivity = () =>
+      f.sessionReports.flatMap((report) => report.activity ?? []).at(-1);
+    const execution = {
+      id: runID,
+      kind: "execution",
+      label: "Execution",
+      title: "Activity fixture",
+      startedAt: 110,
+    };
+    await core.start(f.sink);
+    try {
+      assertEquals(
+        (await core.createSession({
+          directory,
+          title: execution.title,
+        })).id,
+        id,
+      );
+      assertEquals(lamp(), "none");
+      assertEquals(latestUpsert().activity?.terminal, undefined);
+
+      f.setNow(110);
+      pending = prompt.send({
+        id,
+        correlation: runID,
+        parts: [{ kind: "text", text: "Track this run" }],
+      }, call);
+      await f.waitFor(() => latestUpsert().activity?.state === "busy");
+      assertEquals(lamp(), "working");
+      assertEquals(latestUpsert().updated, 110);
+      assertEquals(latestUpsert().activity?.work, {
+        keys: [runID],
+        fresh: true,
+        items: [execution],
+      });
+      assertEquals(supervision.inputs(row()).start, 110);
+
+      f.setNow(120);
+      peer.publishPromptUpdate.resolve();
+      const updatedExecution = { ...execution, title: "Renamed while running" };
+      await f.waitFor(() => latestUpsert().title === updatedExecution.title);
+      const busy = { keys: [runID], fresh: true, items: [updatedExecution] };
+      assertEquals(latestUpsert().activity?.work, busy);
+      assertEquals(row().title, updatedExecution.title);
+      assertEquals(lamp(), "working");
+      assertEquals(supervision.inputs(row()).start, 110);
+      if (!promptWithoutReply) {
+        await f.waitFor(() =>
+          transcriptActivity()?.reply === `${runID}:assistant`
+        );
+        assertEquals(transcriptActivity()?.work, busy);
+      }
+
+      f.setNow(130);
+      if (outcome === "interrupted") await prompt.abort({ id }, call);
+      peer.finishPrompt.resolve();
+      if (outcome === "failed") {
+        await assertRejects(() => pending!, AdapterFailure);
+      } else await pending;
+
+      const work = { keys: [], fresh: true, items: [] };
+      const terminal = {
+        terminal: 130,
+        runID,
+        outcome,
+        origin: "live",
+        observedLive: true,
+      };
+      assertEquals(latestUpsert().updated, 130);
+      assertEquals(latestUpsert().activity, {
+        session: id,
+        state: "idle",
+        work,
+        terminal,
+      });
+      assertEquals(
+        transcriptActivity(),
+        promptWithoutReply ? undefined : {
+          session: id,
+          state: "ended",
+          reply: `${runID}:assistant`,
+          at: 130,
+          outcome: outcome === "failed"
+            ? "error"
+            : outcome === "interrupted"
+            ? "aborted"
+            : "idle",
+          work,
+          terminal,
         },
-      }, 2000);
-    },
-    registration,
-    environment: {
-      id: "fake",
-      epoch: 1,
-      facets: { home: { path: home }, process },
-    },
-    settings: {},
-    sink,
-    publication: ingress,
-    bridgeDeps: {
-      now() {
-        return 100;
-      },
-      diagnostic() {},
-    },
+      );
+      assertEquals(supervision.inputs(row()).work, false);
+      assertEquals(
+        lamp(),
+        outcome === "failed" ? "needsYou" : "finishedUnseen",
+      );
+      assertEquals(supervision.session(row(), 0).runID, runID);
+    } finally {
+      await core.stop();
+      peer.publishPromptUpdate.resolve();
+      peer.finishPrompt.resolve();
+      await pending?.catch(() => {});
+    }
   });
-  async function observe(predicate: (op: ContentOp) => boolean) {
-    while (!events.some(predicate)) {
-      await arrival.promise;
-      arrival = Promise.withResolvers<void>();
-    }
-  }
-  async function waitFor(predicate: () => boolean) {
-    while (!predicate()) {
-      await arrival.promise;
-      arrival = Promise.withResolvers<void>();
-    }
-  }
-  return {
-    adapter,
-    sink,
-    events,
-    upserts,
-    states,
-    problems,
-    errors,
-    observe,
-    waitFor,
-  };
 }
 
 Deno.test("ACP adapter creates, lists, streams, accepts the chosen permission and reopens native history", async () => {
@@ -534,7 +371,7 @@ Deno.test("ACP signed-out adapter reports unavailable quietly instead of failing
   }
 });
 
-Deno.test("ACP adapter serves identity, list entry, and empty history for fresh unpersisted sessions until first turn persists", async () => {
+Deno.test("ACP adapter serves identity, list entry, and live history before the first turn persists", async () => {
   const peer = fake(false, { persistOnPrompt: true }),
     f = fixture(peer),
     { core } = f.adapter;
@@ -571,8 +408,7 @@ Deno.test("ACP adapter serves identity, list entry, and empty history for fresh 
     assertEquals(peer.methods.includes("session/load"), false);
     assertEquals(peer.pipes(), 1);
 
-    // Starting a prompt clears fresh; while the first turn is still unpersisted (-32002),
-    // listMessages returns [] instead of failing the live session.
+    // While the first turn is unpersisted, history comes from the live decoder.
     const call = f.adapter.capabilities.prompt!.prompt({
       sessionID: id,
       mode: "normal",
@@ -581,8 +417,8 @@ Deno.test("ACP adapter serves identity, list entry, and empty history for fresh 
     });
     await f.observe((op) => op.op === "permission.upsert");
     const midTurnPage = await core.listMessages(id, {});
-    assertEquals(midTurnPage.items, []);
-    assertEquals(peer.methods.includes("session/load"), true);
+    const loadedMidTurn = peer.methods.includes("session/load");
+    const pipesMidTurn = peer.pipes();
 
     const [request] = await f.adapter.capabilities.permissions!.listPermissions(
       id,
@@ -593,6 +429,12 @@ Deno.test("ACP adapter serves identity, list entry, and empty history for fresh 
       optionId: "one",
     });
     assertEquals(await call, { messageID: "first-turn", state: "started" });
+    assertEquals(
+      midTurnPage.items.map((item) => [item.id, item.role]),
+      [["first-turn", "user"], ["first-turn:assistant", "assistant"]],
+    );
+    assertEquals(loadedMidTurn, false);
+    assertEquals(pipesMidTurn, 1);
 
     // Once the turn persists, session/list returns it once (no duplicate) and session/load replays history.
     assertEquals(
@@ -613,6 +455,351 @@ Deno.test("ACP adapter serves identity, list entry, and empty history for fresh 
     );
   } finally {
     await core.stop();
+  }
+});
+
+for (const subscribed of [true, false]) {
+  const interest = subscribed ? "before the prompt" : "after turn completion";
+  Deno.test(`ACP retains a canonical live transcript when subscribing ${interest}`, async function testLiveTranscript() {
+    const peer = fake(false, { persistOnPrompt: true }), f = fixture(peer);
+    const { core } = f.adapter;
+    const promptID = "streamed-prompt", replyID = `${promptID}:assistant`;
+    await core.start(f.sink);
+    try {
+      await core.createSession({ directory });
+      if (subscribed) {
+        const start = f.upserts.length;
+        core.subscriptions(id, 1);
+        await f.waitFor(() => f.upserts.length > start);
+      }
+
+      await f.adapter.capabilities.prompt!.prompt({
+        sessionID: id,
+        mode: "normal",
+        messageID: promptID,
+        parts: [
+          { kind: "text", text: streamedPrompt },
+          { kind: "text", text: "" },
+          {
+            kind: "file",
+            source: "upload",
+            name: "fixture.png",
+            mime: "image/png",
+            dataBase64: "eA==",
+          },
+        ],
+      });
+
+      const published = f.events.filter((event) =>
+        event.op === "message.upsert"
+      );
+      if (!subscribed) {
+        assertEquals(published, []);
+        const start = f.upserts.length;
+        core.subscriptions(id, 1);
+        await f.waitFor(() => f.upserts.length > start);
+      }
+      assertEquals(f.diagnostics, []);
+      assertEquals(f.invalidations, []);
+
+      const users = f.retained.flatMap(function retainedUser(event) {
+        return event.op === "message.upsert" && event.message.id === promptID
+          ? [event.message]
+          : [];
+      });
+      assertEquals(users.length, 1);
+      const [user] = users;
+      assertEquals(user.role, "user");
+      assertEquals(user.parts.map((part) => [part.id, part.kind]), [
+        [`${promptID}:input:0`, "text"],
+        [`${promptID}:input:2`, "file"],
+      ]);
+      const [input, image] = user.parts;
+      assert(input.kind === "text" && image.kind === "file");
+      assertEquals(input.blocks, literalBlocks(streamedPrompt));
+      assertEquals([image.name, image.mime], ["Image", "image/png"]);
+
+      const terminal = f.retained.findLast((event) =>
+        event.op === "message.upsert" && event.message.id === replyID
+      );
+      assert(terminal?.op === "message.upsert");
+      assert(terminal.message.role === "assistant");
+      assertEquals(terminal.message.time.completed, 100);
+      const [reasoning, text] = terminal.message.parts;
+      assert(reasoning?.kind === "reasoning" && text?.kind === "text");
+      assertEquals(reasoning.time.end, 100);
+      assertEquals(reasoning.blocks, literalBlocks("Checking the fixture"));
+      assertEquals(text.blocks, literalBlocks("Fixture complete"));
+      assertEquals([reasoning.stream, text.stream], [undefined, undefined]);
+      if (subscribed) {
+        const visible = published.findLast((op) => op.message.id === replyID);
+        assertEquals(visible?.message, terminal.message);
+      }
+
+      const final = f.reports.findIndex((packet) => packet.final?.length);
+      const complete = f.reports.findIndex((packet) =>
+        packet.upsert?.messages?.some((message) =>
+          message.id === replyID && message.terminal
+        )
+      );
+      assert(final >= 0 && final < complete);
+      assertEquals(f.reports[final].ended?.length, 2);
+    } finally {
+      await core.stop();
+    }
+  });
+}
+
+function literalBlocks(text: string) {
+  return [{ b: "paragraph" as const, inline: [{ i: "text" as const, text }] }];
+}
+
+Deno.test("ACP history overlays the second live turn onto persisted replay", async function testLiveOverlay() {
+  const peer = fake(false, { persistOnPrompt: true, replayLiveUser: true });
+  const f = fixture(peer);
+  const { core } = f.adapter;
+  await core.start(f.sink);
+  try {
+    await core.createSession({ directory });
+    core.subscriptions(id, 1);
+    const prompt = f.adapter.capabilities.prompt!;
+    await prompt.prompt({
+      sessionID: id,
+      mode: "normal",
+      messageID: "persisted-turn",
+      parts: [{ kind: "text", text: "No tool" }],
+    });
+    const replayed = (await core.listMessages(id, {})).items;
+    assertEquals(replayed.length, 2);
+
+    const pending = prompt.prompt({
+      sessionID: id,
+      mode: "normal",
+      messageID: "second-turn",
+      parts: [{ kind: "text", text: "Wait for cancel" }],
+    });
+    await f.observe((event) =>
+      event.op === "message.upsert" &&
+      event.message.id === "second-turn:assistant"
+    );
+    const pipesBeforeRead = peer.pipes();
+    const live = await core.listMessages(id, {});
+    const pipesAfterRead = peer.pipes();
+    await prompt.abort(id);
+    await pending;
+
+    assertEquals(pipesAfterRead, pipesBeforeRead + 1);
+    assertEquals(live.items.map((message) => message.id), [
+      ...replayed.map((message) => message.id),
+      "second-turn",
+      "second-turn:assistant",
+    ]);
+    assert(live.items.at(-2)!.time.created > 0);
+    const reply = live.items.at(-1);
+    assert(reply?.role === "assistant");
+    assertEquals(reply.replyTo, "second-turn");
+    assertEquals(live.recovering, []);
+    assertEquals(f.diagnostics, []);
+    assertEquals(f.invalidations, []);
+  } finally {
+    await core.stop();
+  }
+});
+
+Deno.test("ACP replay exposes native numeric and ISO creation times on the message page", async () => {
+  const peer = fake(false, { persistOnPrompt: true, replayTimestamps: true });
+  const f = fixture(peer);
+  const { core } = f.adapter;
+  await core.start(f.sink);
+  try {
+    await core.createSession({ directory });
+    await f.adapter.capabilities.prompt!.prompt({
+      sessionID: id,
+      mode: "normal",
+      messageID: "persisted-turn",
+      parts: [{ kind: "text", text: "No tool" }],
+    });
+    const replay = await core.listMessages(id, {});
+    assertEquals(replay.items.map(({ time }) => time.created), [
+      1000,
+      Date.parse("2026-12-21T02:00:00Z"),
+    ]);
+  } finally {
+    await core.stop();
+  }
+});
+
+Deno.test("ACP timestamp extraction prefers timestamp and keeps an honest fallback", () => {
+  const iso = "2026-12-21T02:00:00Z";
+  const at = Date.parse(iso);
+  assertEquals(acpUpdateTimestamp({ timestamp: at, createdAt: 40 }, 0), at);
+  assertEquals(acpUpdateTimestamp({ timestamp: iso }, 0), at);
+  assertEquals(acpUpdateTimestamp({ timestamp: "0", createdAt: at }, 0), at);
+  for (const timestamp of [NaN, Infinity, Number.MAX_VALUE, 0, -5, "", {}]) {
+    assertEquals(acpUpdateTimestamp({ timestamp, createdAt: iso }, 0), at);
+  }
+  assertEquals(acpUpdateTimestamp({}, 0), 0);
+  assertEquals(acpUpdateTimestamp({ createdAt: "invalid" }, 50), 50);
+});
+
+Deno.test("ACP live history merge preserves replay order and skips duplicate live IDs", function testHistoryMerge() {
+  const replayed: MessageFact = {
+    id: "persisted",
+    role: "user",
+    time: { created: 1 },
+    parts: [],
+  };
+  const unique = { ...replayed, id: "current" };
+  const overlap = { ...replayed, time: { created: 2 } };
+  assertEquals(mergeLiveTurnHistory([replayed], [overlap, unique]), [
+    replayed,
+    unique,
+  ]);
+});
+
+Deno.test("ACP coalesces only a matching trailing synthetic user and preserves live attachments", () => {
+  const replayed: MessageFact = {
+    id: "acp:user:native-key",
+    role: "user",
+    time: { created: 0 },
+    parts: [{ kind: "text", id: "replay-text", text: "do hotfix" }],
+  };
+  const live: MessageFact = {
+    ...replayed,
+    id: "caller-owned",
+    time: { created: 2000 },
+    parts: [
+      { kind: "text", id: "first", text: "do " },
+      { kind: "file", id: "attachment", name: "Image", mime: "image/png" },
+      { kind: "text", id: "last", text: "hotfix" },
+    ],
+  };
+  assertEquals(mergeLiveTurnHistory([replayed], [live]), [live]);
+
+  const unrelated = { ...replayed, id: "other-caller" };
+  const empty = { ...replayed, parts: [] };
+  const different = {
+    ...replayed,
+    parts: [{ kind: "text" as const, id: "different", text: "stop" }],
+  };
+  const withReplayAttachment = {
+    ...replayed,
+    parts: [...replayed.parts, { kind: "file" as const, id: "replay-file" }],
+  };
+  for (const keep of [unrelated, empty, different, withReplayAttachment]) {
+    assertEquals(mergeLiveTurnHistory([keep], [live]), [keep, live]);
+  }
+  assertEquals(mergeLiveTurnHistory([replayed, unrelated], [live]), [
+    replayed,
+    unrelated,
+    live,
+  ]);
+});
+
+Deno.test("ACP preserves completed history on the first read during turn two", async function testFirstHistoryReadDuringSecondTurn() {
+  const peer = fake(false, { persistOnPrompt: true }), f = fixture(peer);
+  const { core } = f.adapter;
+  const prompt = f.adapter.capabilities.prompt!;
+  await core.start(f.sink);
+  try {
+    await core.createSession({ directory });
+    const afterCreate = peer.methods.length;
+    core.subscriptions(id, 1);
+    const first = prompt.prompt({
+      sessionID: id,
+      mode: "normal",
+      messageID: "first-turn",
+      parts: [{ kind: "text", text: "Use the fixture tool" }],
+    });
+    await f.observe((event) => event.op === "permission.upsert");
+    const permissions = f.adapter.capabilities.permissions!;
+    const [request] = await permissions.listPermissions(id);
+    await permissions.replyPermission({
+      sessionID: id,
+      requestID: request.id,
+      optionId: "one",
+    });
+    await first;
+
+    const second = prompt.prompt({
+      sessionID: id,
+      mode: "normal",
+      messageID: "second-turn",
+      parts: [{ kind: "text", text: "Wait for cancel" }],
+    });
+    await f.observe((event) =>
+      event.op === "message.upsert" &&
+      event.message.id === "second-turn:assistant"
+    );
+    const beforeRead = peer.methods.slice(afterCreate);
+    const live = await core.listMessages(id, {});
+    await prompt.abort(id);
+    await second;
+
+    assertEquals(
+      beforeRead.filter((method) =>
+        method === "session/list" || method === "session/load"
+      ),
+      [],
+    );
+    assertEquals(live.items.map(({ role }) => role), [
+      "user",
+      "assistant",
+      "user",
+      "assistant",
+    ]);
+    const [completedUser, completedReply, liveUser, liveReply] = live.items;
+    const [completedInput] = completedUser.parts;
+    assert(completedInput.kind === "text");
+    assertEquals(completedInput.blocks, literalBlocks("Use the fixture tool"));
+    assert(completedReply.role === "assistant" && completedReply.terminal);
+    assertEquals(liveUser.id, "second-turn");
+    assert(liveReply.role === "assistant" && !liveReply.terminal);
+    assertEquals(liveReply.replyTo, liveUser.id);
+  } finally {
+    await core.stop();
+  }
+});
+
+Deno.test("ACP reports exact absence and continues a hydration batch", async function testAbsentHydration() {
+  const f = fixture(fake()), { core } = f.adapter;
+  const missing = ids.encode("missing-session");
+  await core.start(f.sink);
+  try {
+    await core.createSession({ directory });
+    const error = await assertRejects(
+      () =>
+        f.native.sessions.get({ id: missing, purpose: "hydrate" }, {
+          signal: new AbortController().signal,
+        }),
+      AdapterFailure,
+    );
+    assertEquals(error.code, "session");
+    assertEquals(error.outcome, "rejected");
+    assertEquals(error.facts, { sessionAbsent: true });
+    const start = f.upserts.length;
+    await core.hydrate!([missing, id]);
+    assertEquals(f.upserts.slice(start), [id]);
+    assertEquals(f.diagnostics, []);
+  } finally {
+    await core.stop();
+  }
+});
+
+Deno.test("ACP rejects a numeric session cursor instead of reporting absence", async function testInvalidNativeCursor() {
+  const f = fixture(fake(false, { nextCursor: 123 }));
+  await f.adapter.core.start(f.sink);
+  try {
+    await assertRejects(
+      () =>
+        f.native.sessions.get({ id, purpose: "hydrate" }, {
+          signal: new AbortController().signal,
+        }),
+      Error,
+      "Invalid ACP session cursor",
+    );
+  } finally {
+    await f.adapter.core.stop();
   }
 });
 
@@ -645,6 +832,64 @@ Deno.test("content and tool mapping preserve native text, media and partial stat
     "completed",
     "done",
   ]);
+});
+
+Deno.test("ACP tool snapshots preserve input, output and location across partial updates", () => {
+  const initial = toolUpdate({
+    toolCallId: "read-1",
+    title: "read_file",
+    name: "read_file",
+    rawInput: { path: "README.md" },
+    locations: [{ path: "README.md", line: 4 }, { path: "other.md" }],
+  });
+  assertEquals(initial?.input, '{"path":"README.md"}');
+  assertEquals(initial?.summary, "README.md");
+  const result = toolUpdate({
+    toolCallId: "read-1",
+    status: "completed",
+    content: [{ type: "terminal", terminalId: "term" }],
+    rawOutput: { result: "text" },
+  }, initial);
+  assertEquals(result?.input, initial?.input);
+  assertEquals(result?.summary, initial?.summary);
+  assertEquals(result?.output, '{"result":"text"}');
+
+  const textResult = toolUpdate({
+    toolCallId: "read-1",
+    title: "Read the project guide",
+    content: [{ type: "content", content: { type: "text", text: "guide" } }],
+    rawOutput: "raw",
+    locations: [{ path: "guide.md" }],
+  }, result);
+  assertEquals(textResult?.summary, "Read the project guide");
+  assertEquals(textResult?.output, "guide");
+  const partial = toolUpdate({ toolCallId: "read-1", content: [] }, textResult);
+  assertEquals(partial, textResult);
+  assertEquals(
+    toolUpdate({
+      toolCallId: "unnamed",
+      title: "run_command",
+      name: "run_command",
+    }, toolUpdate({ toolCallId: "unnamed" }))?.summary,
+    "run_command",
+  );
+});
+
+Deno.test("ACP bounds raw tool payloads and marks clipped output", () => {
+  const call = toolUpdate({
+    toolCallId: "long",
+    locations: [{ path: "file.txt" }],
+    rawInput: { long: "a".repeat(20 * 1024) },
+    rawOutput: "b".repeat(70 * 1024),
+  });
+  assertEquals(call?.summary, "file.txt");
+  assertEquals(call?.input?.length, 16 * 1024);
+  assertEquals(call?.output, "b".repeat(64 * 1024));
+  assertEquals(call?.outputTruncated, true);
+  assertEquals(
+    toolUpdate({ toolCallId: "long" }, call)?.outputTruncated,
+    true,
+  );
 });
 
 Deno.test("ACP directory catalog helpers merge, serialize, parse, compare, and mark primary modes", () => {
@@ -708,6 +953,7 @@ Deno.test("ACP CLI model merge preserves native controls and only retains a sele
       values: fresh.model!.values,
     },
     mode: previous.mode,
+    variantsByModel: { "fixture-base": [] },
   });
   const replacement = parseCliModels("new\tNew model\n")!;
   assertEquals(mergeCliModels(previous, replacement), {
@@ -937,17 +1183,41 @@ Deno.test("ACP refresh replaces cached free-tier models and publishes all 14 Tea
     const initial = await catalogs.watch(directory, (value) => {
       if (directoryModelIDs(value).length > 1) updated.resolve(value);
     }, controller.signal);
-    assertEquals(directoryModelIDs(initial), [free.id]);
+    assertEquals(directoryModelIDs(initial), ["gemini-4-hydrogen"]);
     assertEquals(cli.calls, []);
 
     await catalogs.refresh(directory, controller.signal, ["models"]);
     assertEquals(cli.calls, [["python3", "-c", "models", home]]);
+    const expectedFolded = [
+      { id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" },
+      { id: "gemini-4-neon", name: "Gemini 4 Neon" },
+      { id: "gemini-4-carbon", name: "Gemini 4 Carbon" },
+      { id: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+      ...Array.from({ length: 10 }, (_, i) => ({
+        id: `team-fixture-${i + 1}`,
+        name: `Team fixture ${i + 1}`,
+      })),
+    ];
     assertEquals(store.entries.get(key), {
-      model: { ...cached, values: models },
+      model: {
+        configId: "selected-model",
+        selected: "gemini-4-hydrogen",
+        values: expectedFolded,
+      },
       mode,
+      thoughtLevel: {
+        configId: "thought_level",
+        selected: "high",
+        values: [{ id: "high", name: "high" }],
+      },
+      variantsByModel: {
+        "gemini-4-carbon": ["medium"],
+        "gemini-4-hydrogen": ["high"],
+        "gemini-4-neon": ["high"],
+      },
     });
     const latest = await updated.promise;
-    assertEquals(directoryModelIDs(latest), models.map(({ id }) => id));
+    assertEquals(directoryModelIDs(latest), expectedFolded.map(({ id }) => id));
     assertEquals(latest.values.agents?.value, initial.values.agents?.value);
     assertEquals(peer.methods, ["initialize", "session/list"]);
   } finally {
@@ -1034,6 +1304,279 @@ Deno.test("ACP adapter honors selectionEdits and skips unedited composer fields"
       { configId: "selected-model", value: "fixture-next" },
     ]);
   } finally {
+    await f.adapter.core.stop();
+  }
+});
+
+Deno.test("ACP adapter applies mode, model, and thought_level in canonical order and exposes variants", async () => {
+  const peer = fake(false, {
+    extraModels: [
+      "gemini-4-neon",
+      "gemini-4-carbon",
+      "gemini-pro-orchestrator",
+    ],
+    extraModes: ["plan"],
+    initialModel: "gemini-4-carbon",
+    thoughtLevelsByModel: {
+      "gemini-4-carbon": { default: "medium", values: ["low", "medium"] },
+      "gemini-4-neon": {
+        default: "medium",
+        values: ["low", "medium", "high", "xhigh"],
+      },
+    },
+  });
+  const f = fixture(peer);
+  await f.adapter.core.start(f.sink);
+  try {
+    await f.adapter.core.createSession({ directory });
+    const initialModels = await f.adapter.capabilities.models!.listModels(id);
+    assertEquals(initialModels.defaultVariant, "medium");
+    const carbon = initialModels.providers[0].models.find((m) =>
+      m.id === "gemini-4-carbon"
+    );
+    assertEquals(carbon?.variants, ["low", "medium"]);
+
+    // Switching mode + model + thought_level ("xhigh", only offered on gemini-4-neon)
+    // must send mode -> model -> thought_level in order, validating thought_level against post-model configOptions.
+    await f.adapter.capabilities.prompt!.prompt({
+      sessionID: id,
+      mode: "normal",
+      messageID: "msg-ordered",
+      agent: "plan",
+      model: { provider: "antigravity", model: "gemini-4-neon" },
+      variant: "xhigh",
+      selectionEdits: ["agent", "model", "variant"],
+      parts: [{ kind: "text", text: "No tool" }],
+    });
+    assertEquals(peer.configCalls, [
+      { configId: "selected-mode", value: "plan" },
+      { configId: "selected-model", value: "gemini-4-neon" },
+      { configId: "thought_level", value: "xhigh" },
+    ]);
+
+    const afterNeon = await f.adapter.capabilities.models!.listModels(id);
+    assertEquals(afterNeon.defaultVariant, "xhigh");
+    assertEquals(
+      afterNeon.providers[0].models.find((m) => m.id === "gemini-4-neon")
+        ?.variants,
+      ["low", "medium", "high", "xhigh"],
+    );
+    assertEquals(
+      afterNeon.providers[0].models.find((m) => m.id === "gemini-4-carbon")
+        ?.variants,
+      ["low", "medium"],
+    );
+    const sessionAfterNeon = await f.adapter.core.getSession(id);
+    assertEquals(sessionAfterNeon.selection?.variant, "xhigh");
+  } finally {
+    await f.adapter.core.stop();
+  }
+});
+
+Deno.test("ACP adapter splits compatibility combined model IDs into model then thought_level writes", async () => {
+  const peer = fake(false, {
+    extraModels: ["gemini-4-neon"],
+    thoughtLevelsByModel: {
+      "gemini-4-neon": {
+        default: "medium",
+        values: ["low", "medium", "high", "xhigh"],
+      },
+    },
+  });
+  const f = fixture(peer);
+  await f.adapter.core.start(f.sink);
+  try {
+    await f.adapter.core.createSession({ directory });
+    await f.adapter.capabilities.prompt!.prompt({
+      sessionID: id,
+      mode: "normal",
+      messageID: "msg-compat",
+      model: { provider: "antigravity", model: "gemini-4-neon-high" },
+      selectionEdits: ["model"],
+      parts: [{ kind: "text", text: "No tool" }],
+    });
+    assertEquals(peer.configCalls, [
+      { configId: "selected-model", value: "gemini-4-neon" },
+      { configId: "thought_level", value: "high" },
+    ]);
+    const sessionAfter = await f.adapter.core.getSession(id);
+    assertEquals(sessionAfter.selection?.model, {
+      provider: "antigravity",
+      model: "gemini-4-neon",
+    });
+    assertEquals(sessionAfter.selection?.variant, "high");
+  } finally {
+    await f.adapter.core.stop();
+  }
+});
+
+Deno.test("ACP adapter drops stale inherited variant on model switch without thought_level and rejects explicit unsupported variants", async () => {
+  const peer = fake(false, {
+    extraModels: ["gemini-4-neon", "gemini-pro-orchestrator"],
+    initialModel: "gemini-4-neon",
+    thoughtLevelsByModel: {
+      "gemini-4-neon": {
+        default: "high",
+        values: ["low", "medium", "high", "xhigh"],
+      },
+    },
+  });
+  const f = fixture(peer);
+  await f.adapter.core.start(f.sink);
+  try {
+    await f.adapter.core.createSession({ directory });
+
+    // Switching to a model without thought_level while carrying stale inherited variant drops the variant cleanly.
+    await f.adapter.capabilities.prompt!.prompt({
+      sessionID: id,
+      mode: "normal",
+      messageID: "msg-orchestrator",
+      model: { provider: "antigravity", model: "gemini-pro-orchestrator" },
+      variant: "high",
+      selectionEdits: ["model"],
+      parts: [{ kind: "text", text: "No tool" }],
+    });
+    assertEquals(peer.configCalls, [
+      { configId: "selected-model", value: "gemini-pro-orchestrator" },
+    ]);
+    const afterOrch = await f.adapter.core.getSession(id);
+    assertEquals(afterOrch.selection?.variant, undefined);
+    const modelsAfterOrch = await f.adapter.capabilities.models!.listModels(id);
+    assertEquals(modelsAfterOrch.defaultVariant, undefined);
+    assertEquals(
+      modelsAfterOrch.providers[0].models.find((m) =>
+        m.id === "gemini-pro-orchestrator"
+      )?.variants,
+      [],
+    );
+    assertEquals(
+      modelsAfterOrch.providers[0].models.find((m) => m.id === "gemini-4-neon")
+        ?.variants,
+      ["low", "medium", "high", "xhigh"],
+    );
+
+    // Explicit variant request against a model without thought_level must reject.
+    const unsupportedError = await assertRejects(
+      () =>
+        f.adapter.capabilities.prompt!.prompt({
+          sessionID: id,
+          mode: "normal",
+          messageID: "msg-explicit-unsupported",
+          model: { provider: "antigravity", model: "gemini-pro-orchestrator" },
+          variant: "high",
+          selectionEdits: ["variant"],
+          parts: [{ kind: "text", text: "No tool" }],
+        }),
+      OperationFailure,
+    );
+    assertEquals(unsupportedError.code, "params");
+
+    // Explicit unknown variant on a model that does support thought_level must reject.
+    const unknownVariantError = await assertRejects(
+      () =>
+        f.adapter.capabilities.prompt!.prompt({
+          sessionID: id,
+          mode: "normal",
+          messageID: "msg-unknown-variant",
+          model: { provider: "antigravity", model: "gemini-4-neon" },
+          variant: "ultra",
+          selectionEdits: ["model", "variant"],
+          parts: [{ kind: "text", text: "No tool" }],
+        }),
+      OperationFailure,
+    );
+    assertEquals(unknownVariantError.code, "params");
+  } finally {
+    await f.adapter.core.stop();
+  }
+});
+
+Deno.test("ACP adapter rejects when agent silently ignores a thought_level set_config_option write", async () => {
+  const peer = fake(false, {
+    extraModels: ["gemini-4-neon"],
+    initialModel: "gemini-4-neon",
+    thoughtLevelsByModel: {
+      "gemini-4-neon": {
+        default: "medium",
+        values: ["low", "medium", "high"],
+      },
+    },
+    rejectThoughtLevel: true,
+  });
+  const f = fixture(peer);
+  await f.adapter.core.start(f.sink);
+  try {
+    await f.adapter.core.createSession({ directory });
+    const err = await assertRejects(
+      () =>
+        f.adapter.capabilities.prompt!.prompt({
+          sessionID: id,
+          mode: "normal",
+          messageID: "msg-silent-reject",
+          variant: "high",
+          selectionEdits: ["variant"],
+          parts: [{ kind: "text", text: "No tool" }],
+        }),
+      OperationFailure,
+    );
+    assertEquals(err.code, "params");
+    assert(!peer.methods.includes("session/prompt"));
+    assert(
+      f.sessionReports.flatMap((report) => report.upsert ?? []).every(
+        (session) =>
+          session.activity?.state === "idle" &&
+          session.activity.terminal === undefined,
+      ),
+      "a refused selection must not manufacture a run or terminal",
+    );
+  } finally {
+    await f.adapter.core.stop();
+  }
+});
+
+Deno.test("ACP adapter normalizes stale cached flat combined model IDs on startup", async () => {
+  const key = "catalogs.directory.config";
+  const store = memoryStorage(
+    new Map([[key, {
+      model: {
+        configId: "model",
+        selected: "gemini-4-neon-high",
+        values: [
+          { id: "gemini-4-neon-xhigh", name: "Gemini 4 Neon (Extra)" },
+          { id: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
+          { id: "gemini-4-neon-low", name: "Gemini 4 Neon (Low)" },
+          { id: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+        ],
+      },
+    }]]),
+  );
+  const peer = fake();
+  const f = fixture(peer, store.storage);
+  const controller = new AbortController();
+  await f.adapter.core.start(f.sink);
+  try {
+    const watched = await f.adapter.capabilities.catalogs!.watch(
+      directory,
+      () => {},
+      controller.signal,
+    );
+    assertEquals(directoryModelIDs(watched), [
+      "gemini-4-neon",
+      "gemini-pro-orchestrator-neon",
+    ]);
+    const providerModels = watched.values.models?.value?.providers[0]?.models;
+    assertEquals(
+      providerModels?.find((m) => m.id === "gemini-4-neon")?.variants,
+      ["low", "high", "xhigh"],
+    );
+    assertEquals(
+      providerModels?.find((m) => m.id === "gemini-pro-orchestrator-neon")
+        ?.variants,
+      [],
+    );
+    assertEquals(watched.values.models?.value?.defaultVariant, "high");
+  } finally {
+    controller.abort();
     await f.adapter.core.stop();
   }
 });

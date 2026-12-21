@@ -11,7 +11,7 @@ import {
   Switch,
   untrack,
 } from "solid-js";
-import { helperOpenLabel, metaList } from "@otk/client";
+import { type CodeBlockSource, helperOpenLabel, metaList } from "@otk/client";
 import type { Preferences } from "@otk/protocol";
 import ActionButton from "./ActionButton.tsx";
 import {
@@ -30,9 +30,11 @@ import {
 import { useOptionalSessionPorts } from "../registries/session.tsx";
 import { scopedEntityFacts } from "../entity-facts.ts";
 import Blocks from "./Blocks.tsx";
+import CodeBlock from "./CodeBlock.tsx";
 import EntityPill from "./EntityPill.tsx";
 import FailureContent from "./FailureContent.tsx";
 import ResponseProgress from "./ResponseProgress.tsx";
+import ScrollRegion from "./ScrollRegion.tsx";
 import { useRecordKindsRegion } from "./RecordKinds.tsx";
 import { ContentWindow } from "./VirtualList.tsx";
 import NativeSource from "./parts/NativeSource.tsx";
@@ -216,9 +218,24 @@ export function TurnPathRow(props: {
   );
 }
 
+function ToolDetailSection(props: {
+  label: string;
+  source: CodeBlockSource;
+  truncated?: boolean;
+}): Element {
+  return (
+    <div class="otk-turn-path-tool-section">
+      <div>{props.label}</div>
+      <CodeBlock source={props.source} />
+      <Show when={props.truncated}>
+        <div>Output preview truncated.</div>
+      </Show>
+    </div>
+  );
+}
+
 /** Expandable Variant C chip stop (tool call, permission decision, or completion
- * milestone): clicking either its bead or its pill chip unfolds one compact
- * inline detail line below it; pressing Escape or clicking again folds it away. */
+ * milestone): either its bead or pill unfolds the inline detail; Escape closes it. */
 export function TurnPathChipStop(props: {
   stop: TurnPathStop;
   first?: boolean;
@@ -235,7 +252,9 @@ export function TurnPathChipStop(props: {
     "turnPathStop",
     () => identify({ owner: props.stop.id }),
   );
-  const hasDetail = () => !!(props.stop.detail || props.stop.records?.length);
+  const hasDetail = () =>
+    !!(props.stop.detail || props.stop.toolDetails?.length ||
+      props.stop.records?.length);
   const openChildAction = turnPathStopAction(() => {
     if (props.stop.childSessionID) {
       props.onOpenChild?.(props.stop.childSessionID);
@@ -290,19 +309,68 @@ export function TurnPathChipStop(props: {
     >
       {() => (
         <>
-          <div class="otk-turn-path-note">
-            <span class="otk-turn-path-note-text">{props.stop.detail}</span>
-            <Show when={props.stop.childSessionID && props.onOpenChild}>
-              <ActionButton
-                class="otk-turn-path-note-link"
-                label={helperOpenLabel()}
-                tooltip="Open helper - view this helper session."
-                action={openChildAction}
+          <Show
+            when={props.stop.detail ||
+              (props.stop.childSessionID && props.onOpenChild)}
+          >
+            <div class="otk-turn-path-note">
+              <Show when={props.stop.detail}>
+                <span class="otk-turn-path-note-text">{props.stop.detail}</span>
+              </Show>
+              <Show when={props.stop.childSessionID && props.onOpenChild}>
+                <ActionButton
+                  class="otk-turn-path-note-link"
+                  label={helperOpenLabel()}
+                  tooltip="Open helper - view this helper session."
+                  action={openChildAction}
+                >
+                  <span class="otk-control-label">Open helper</span>
+                </ActionButton>
+              </Show>
+            </div>
+          </Show>
+          <Show when={props.stop.toolDetails?.length}>
+            <ScrollRegion
+              class="otk-turn-path-tool-details"
+              aria-label="Tool details"
+            >
+              <For
+                each={props.stop.toolDetails ?? []}
+                keyed={(detail) => detail.id}
               >
-                <span class="otk-control-label">Open helper</span>
-              </ActionButton>
-            </Show>
-          </div>
+                {(detail) => (
+                  <div class="otk-turn-path-tool-call">
+                    <Show when={detail().heading}>
+                      <div>{detail().heading}</div>
+                    </Show>
+                    <Show when={detail().input}>
+                      {(input) => (
+                        <ToolDetailSection
+                          label={input().label}
+                          source={input().language === "javascript"
+                            ? {
+                              kind: "fence",
+                              text: input().text,
+                              lang: input().language,
+                            }
+                            : { kind: "request", text: input().text }}
+                        />
+                      )}
+                    </Show>
+                    <Show when={detail().output}>
+                      {(output) => (
+                        <ToolDetailSection
+                          label={output().label}
+                          source={{ kind: "output", text: output().text }}
+                          truncated={output().truncated}
+                        />
+                      )}
+                    </Show>
+                  </div>
+                )}
+              </For>
+            </ScrollRegion>
+          </Show>
           {props.renderRecords?.()}
         </>
       )}

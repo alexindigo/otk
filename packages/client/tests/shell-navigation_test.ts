@@ -35,6 +35,70 @@ import {
 const settled = (): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, 0));
 
+Deno.test("project landing distinguishes an unselected project from a held default lookup", () => {
+  const contents = ["loading", "empty", "items"] as const;
+  for (
+    const [selection, expected] of [
+      [undefined, ["loading", "empty", "unselected"]],
+      ["empty", ["loading", "empty", "unselected"]],
+      ["loading", ["loading", "empty", "items"]],
+      ["unavailable", ["unavailable", "unavailable", "unavailable"]],
+    ] as const
+  ) {
+    assertEquals<readonly client.ProjectLandingState[]>(
+      contents.map((value) => client.resolveProjectLanding(selection, value)),
+      expected,
+    );
+  }
+});
+
+Deno.test("project landing presentation offers Discovered only without active tasks", () => {
+  const rest = { show: true, signal: "rest", showDiscoveredAction: false };
+  const empty = {
+    ...rest,
+    readout: "No sessions yet. Start a new session.",
+  };
+  const input = { progress: "", taskCount: 0, discoveredCount: 0 };
+  const present = (
+    state: client.ProjectLandingState,
+    facts: Partial<typeof input> = {},
+  ) => client.projectLandingPresentation({ ...input, ...facts, state });
+
+  assertEquals(present("items", { discoveredCount: 3 }), {
+    ...rest,
+    show: false,
+    readout: "",
+  });
+  assertEquals(present("loading"), {
+    ...rest,
+    signal: "loading",
+    readout: "Loading sessions...",
+  });
+  assertEquals(present("loading", { progress: "Indexing sessions: 2 of 3" }), {
+    ...rest,
+    signal: "loading",
+    readout: "Indexing sessions: 2 of 3",
+  });
+  assertEquals(present("unavailable", { discoveredCount: 3 }), {
+    ...rest,
+    readout: "Sessions unavailable. Reconnect or choose a different project.",
+  });
+  assertEquals(present("empty"), empty);
+  assertEquals(present("unselected"), empty);
+  for (const discoveredCount of [0, 3]) {
+    assertEquals(present("unselected", { taskCount: 1, discoveredCount }), {
+      ...rest,
+      readout: "Choose a task or start a new session.",
+    });
+  }
+  assertEquals(present("unselected", { discoveredCount: 3 }), {
+    ...rest,
+    readout:
+      "No active tasks yet. Start a new session or open Discovered sessions.",
+    showDiscoveredAction: true,
+  });
+});
+
 Deno.test("Open pane identity survives canonical route respelling, but requires the exact server and session", function openPaneIdentity() {
   const requested = route("#/local/opcv2-ses_helper")!;
   const shown = route("#/local/opcv2-ses_root/opcv2-ses_helper")!;
