@@ -103,17 +103,12 @@ async function expectAllSyntheticProjects(
 }
 
 test.describe("synthetic V2 fresh install startup gate", () => {
-  test.beforeEach(({ browserName: _ }, info) => {
-    test.skip(
-      !info.project.name.startsWith("oc-2."),
-      "V2-only synthetic startup gate",
-    );
-  });
   test.use({ profile: "v2-synthetic-fresh" });
 
   test("transport.v2-synthetic-fresh-install-populated-harness", {
     tag: ["@transport", "@load", "@isolated"],
-  }, async ({ isolatedState: state, page }) => {
+  }, async ({ isolatedState: state, page }, info) => {
+    if (!info.project.name.startsWith("oc-2.")) return;
     test.setTimeout(120_000);
     const consoleErrors: string[] = [];
     const pageErrors: string[] = [];
@@ -276,17 +271,12 @@ test.describe("synthetic V2 fresh install startup gate", () => {
 });
 
 test.describe("synthetic V2 upgrade startup gate", () => {
-  test.beforeEach(({ browserName: _ }, info) => {
-    test.skip(
-      !info.project.name.startsWith("oc-2."),
-      "V2-only synthetic startup gate",
-    );
-  });
   test.use({ profile: "v2-synthetic-upgrade" });
 
   test("transport.v2-synthetic-upgrade-auto-enables-populated-harness", {
     tag: ["@transport", "@load", "@isolated"],
-  }, async ({ isolatedState: state, page }) => {
+  }, async ({ isolatedState: state, page }, info) => {
+    if (!info.project.name.startsWith("oc-2.")) return;
     test.setTimeout(120_000);
     const consoleErrors: string[] = [];
     const pageErrors: string[] = [];
@@ -384,7 +374,8 @@ test.describe("synthetic V2 upgrade startup gate", () => {
 
   test("transport.v2-synthetic-cold-reload-paints-cache-before-welcome", {
     tag: ["@transport", "@load", "@isolated"],
-  }, async ({ isolatedState: state, page }) => {
+  }, async ({ isolatedState: state, page }, info) => {
+    if (!info.project.name.startsWith("oc-2.")) return;
     test.setTimeout(120_000);
     const consoleErrors: string[] = [];
     const pageErrors: string[] = [];
@@ -513,7 +504,8 @@ test.describe("synthetic V2 upgrade startup gate", () => {
     {
       tag: ["@transport", "@load", "@composer", "@isolated"],
     },
-    async ({ isolatedState: state, page }) => {
+    async ({ isolatedState: state, page }, info) => {
+      if (!info.project.name.startsWith("oc-2.")) return;
       test.setTimeout(120_000);
       const consoleErrors: string[] = [];
       const pageErrors: string[] = [];

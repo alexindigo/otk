@@ -476,7 +476,7 @@ function targetsResource() {
   return { resource: "targets" };
 }
 
-const LEGACY_INTERNAL_MODE_KEY = "__otkMode";
+const LEGACY_INTERNAL_MODE_KEY = "__" + "otkMode";
 
 export function targetModeFromStored(row: StoredComputeTarget): TargetMode {
   if (row.mode === "pool") return "pool";

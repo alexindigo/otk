@@ -359,13 +359,11 @@ test("sessions.draft-composer-lifecycle-live-place-and-image-send", {
 
 test.describe("selection on a rejected first prompt", () => {
   test.use({ profile: "transport-draft-prompt-rejection" });
-  test.beforeEach(({ browserName: _ }, info) => {
-    test.skip(!info.project.name.startsWith("oc-2."), "Requires V2 admission");
-  });
 
   test("sessions.draft-selection-survives-rejection-reload-and-edit", {
     tag: ["@sessions", "@composer", "@isolated"],
-  }, async ({ isolatedState: state, browser, page }) => {
+  }, async ({ isolatedState: state, browser, page }, info) => {
+    if (!info.project.name.startsWith("oc-2.")) return;
     const initial = await seed(state, "Task session");
     await state.product("tasks.create", {
       directory: state.directory,

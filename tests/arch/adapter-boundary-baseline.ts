@@ -323,7 +323,6 @@ export const adapterBoundaryBaseline: readonly BaselineEntry[] = [
   { path: "tests/reuse/digest_test.ts", rule: "name", count: 18 },
   { path: "tests/reuse/directory-catalogs-consumer.ts", rule: "import", count: 1 },
   { path: "tests/reuse/directory-catalogs-consumer.ts", rule: "name", count: 7 },
-  { path: "tests/reuse/directory-catalogs_test.ts", rule: "import", count: 1 },
   { path: "tests/reuse/transcript_test.ts", rule: "name", count: 1 },
   { path: "tests/support/attention-scenario.ts", rule: "name", count: 1 },
   { path: "tests/support/beta1-state.ts", rule: "name", count: 1 },

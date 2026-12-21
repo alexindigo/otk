@@ -209,6 +209,32 @@ function endpointURL(base: string, path: string): URL {
   return new URL(path.replace(/^\/+/, ""), baseUrl);
 }
 
+function sortTransferSessionsAscending(
+  items: Iterable<TransferSessionSummary>,
+): TransferSessionSummary[] {
+  // V2 native IDs descend over time, so the listing's ID order is not chronology.
+  const ordered = [...items].sort((a, b) =>
+    a.timeCreated - b.timeCreated || b.id.localeCompare(a.id)
+  );
+  const pending = new Map(ordered.map((item) => [item.id, item]));
+  const result: TransferSessionSummary[] = [];
+  for (const item of ordered) {
+    // A tied ancestor must win even if its ID would sort after this item.
+    const lineage: TransferSessionSummary[] = [];
+    let current = pending.get(item.id);
+    while (current) {
+      lineage.push(current);
+      pending.delete(current.id);
+      const parent = current.parentID
+        ? pending.get(current.parentID)
+        : undefined;
+      current = parent?.timeCreated === item.timeCreated ? parent : undefined;
+    }
+    for (const session of lineage.reverse()) result.push(session);
+  }
+  return result;
+}
+
 /** Enumerate all native sessions in ascending order, deduplicated across directories and projects. */
 export async function listNativeSessions(
   client: V2Client,
@@ -249,7 +275,7 @@ export async function listNativeSessions(
     if (next) seenCursors.add(next);
     cursor = next;
   } while (cursor);
-  return { items: [...byID.values()] };
+  return { items: sortTransferSessionsAscending(byID.values()) };
 }
 
 /** Collect direct child OTK session IDs in deterministic sorted order for witness matching. */
