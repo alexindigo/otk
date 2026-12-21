@@ -95,7 +95,11 @@ import {
   type KnowledgeSearch,
 } from "./knowledge-search.ts";
 import type { ProviderDialogTarget } from "@otk/protocol";
-import { createProgress, type ProgressDisplay } from "./progress.ts";
+import {
+  createProgress,
+  type ProgressDisplay,
+  scopedProgressDisplay,
+} from "./progress.ts";
 import { type ClientTabs, createTabs, type TabInput } from "./tabs.ts";
 import {
   createTaskActions,
@@ -2387,12 +2391,8 @@ export function createServerResources(o: {
       });
       return { execution, native, signing, dispose: native.dispose };
     },
-    progress: (id, directory) => {
-      const owner = progressOwner(id),
-        label = "Indexing sessions";
-      const local = owner.display(directory ?? "", label);
-      return local.text ? local : owner.display("", label);
-    },
+    progress: (id, directory) =>
+      scopedProgressDisplay(progressOwner(id), directory, "Indexing sessions"),
     ownsFailure: (cause) =>
       sidecars.state.list.some((server) =>
         sidecars.connection(server.id).rpc.ownsFailure(cause)

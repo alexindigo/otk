@@ -120,6 +120,11 @@ or released. Transcript request owners supply queued/reading stages through that
 same owner. A 45-second no-advancement fallback reports elapsed/last progress
 and the real wait reason, never a failure or invented ETA.
 
+Digest progress follows the viewed directory's record, including a silent
+`ready` record. Until that record arrives, only server-wide `enumerating`
+progress can stand in for it. An unscoped read still uses the server-wide
+record.
+
 Session/list replies carry boundary-specific `load` coverage. Atomic page pushes
 paint through the ordinary content-clock reducer and acknowledge first paint;
 their final result advances scalar coverage without replaying bodies or clocks.

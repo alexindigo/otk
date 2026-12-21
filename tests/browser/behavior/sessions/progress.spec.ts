@@ -280,10 +280,12 @@ test.describe("top-edge transcript progress", () => {
     await expect.poll(() => viewport.evaluate((el) => el.scrollTop))
       .toBeGreaterThan(400);
     const status = page.locator(".otk-shell-progress");
+    const { directory } = await state.product("session.get", { sessionID: id });
     const now = await page.evaluate(() => Date.now());
     socket.fault({
       t: "digest.progress",
-      values: [{
+      values: [undefined, directory].map((directory) => ({
+        directory,
         generation: "paging-index-progress",
         phase: "summaries",
         eligible: 251,
@@ -294,7 +296,7 @@ test.describe("top-edge transcript progress", () => {
         activeMs: 0,
         started: now,
         advanced: now,
-      }],
+      })),
     });
     await expect(status).toHaveText("Indexing sessions: 80 of 251");
 
