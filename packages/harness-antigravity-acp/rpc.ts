@@ -2,9 +2,11 @@
 
 type ID = string | number;
 type Frame = Record<string, unknown> & { id?: ID | null };
-type Handler = {
+export type AcpHandler = {
   notification(method: string, params: unknown): void;
   request(method: string, params: unknown): Promise<unknown>;
+  stray?(line: string): void;
+  dropped?(method: string): void;
 };
 
 // Same envelope maximum as OTK's prompt upload budget, plus base64 expansion.
@@ -39,6 +41,7 @@ export async function* readFrames(
   stream: ReadableStream<Uint8Array>,
   limit = frameBytes,
   signal?: AbortSignal,
+  stray?: AcpHandler["stray"],
 ): AsyncGenerator<Frame, void, void> {
   const reader = stream.getReader();
   const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -62,10 +65,14 @@ export async function* readFrames(
         if (bytes >= limit) throw new Error("ACP frame too large");
         chunks.push(decoder.decode(slice, { stream: end < 0 }));
         if (end < 0) break;
-        yield parseFrame(chunks.join(""));
+        const line = chunks.join("");
         chunks.length = 0;
         bytes = 0;
         offset = end + 1;
+        const first = line.trimStart()[0];
+        if (first === undefined) continue;
+        if (first === "{" || first === "[") yield parseFrame(line);
+        else stray?.(line);
       }
     }
     if (bytes) throw new Error("Truncated ACP frame");
@@ -86,7 +93,7 @@ export class AcpPeer {
   constructor(
     stream: ReadableStream<Uint8Array>,
     writable: WritableStream<Uint8Array>,
-    readonly handler: Handler,
+    readonly handler: AcpHandler,
   ) {
     this.#writer = writable.getWriter();
     this.done = this.#read(stream);
@@ -138,7 +145,12 @@ export class AcpPeer {
   async #read(stream: ReadableStream<Uint8Array>): Promise<void> {
     try {
       for await (
-        const value of readFrames(stream, frameBytes, this.#life.signal)
+        const value of readFrames(
+          stream,
+          frameBytes,
+          this.#life.signal,
+          (line) => this.handler.stray?.(line),
+        )
       ) {
         this.#life.signal.throwIfAborted();
         this.#route(value);
@@ -155,8 +167,13 @@ export class AcpPeer {
 
   #route({ id, method, params, result, error }: Frame): void {
     if (typeof method === "string") {
-      if (id === undefined) this.handler.notification(method, params);
-      else if (typeof id === "number" || typeof id === "string") {
+      if (id === undefined) {
+        try {
+          this.handler.notification(method, params);
+        } catch {
+          this.handler.dropped?.(method);
+        }
+      } else if (typeof id === "number" || typeof id === "string") {
         void this.#answer(id, method, params).catch(() => {
           this.#retire(new Error("ACP peer reply failed"));
         });

@@ -3,6 +3,75 @@ import { assertEquals, assertRejects, assertThrows } from "@std/assert";
 import { antigravitySessionID } from "../ids.ts";
 import { AcpPeer, encodeFrame, readFrames } from "../rpc.ts";
 
+const encode = new TextEncoder();
+
+Deno.test("ACP skips blank lines and reports a split stray line once", async () => {
+  const first = { jsonrpc: "2.0", method: "first" };
+  const second = { jsonrpc: "2.0", method: "second" };
+  const seen: unknown[] = [];
+  const input = ReadableStream.from([
+    encodeFrame(first),
+    encode.encode("\n\r\n \t\r\n  native "),
+    encode.encode("banner\n"),
+    encodeFrame(second),
+  ]);
+  for await (
+    const frame of readFrames(input, undefined, undefined, (line) => {
+      seen.push(line);
+    })
+  ) seen.push(frame);
+  assertEquals(seen, [first, "  native banner", second]);
+});
+
+Deno.test("ACP retires the peer for malformed frame-looking output", async () => {
+  for (const line of ["{not JSON}\n", '{"jsonrpc":"1.0"}\n', "[{}]\n", "{"]) {
+    const peer = new AcpPeer(
+      ReadableStream.from([encode.encode(line)]),
+      new WritableStream(),
+      { request: () => Promise.resolve({}), notification() {} },
+    );
+    await assertRejects(() => peer.call("pending", {}), Error, "disconnected");
+    await peer.done;
+  }
+});
+
+Deno.test("ACP survives a stray line and a throwing notification during a pending RPC", async () => {
+  const incoming = new TransformStream<Uint8Array>();
+  const feed = incoming.writable.getWriter();
+  const output = new TransformStream<Uint8Array>();
+  const sent = readFrames(output.readable);
+  const seen: string[] = [];
+  const peer = new AcpPeer(incoming.readable, output.writable, {
+    request: () => Promise.resolve({}),
+    stray(line) {
+      seen.push(line);
+    },
+    notification(method) {
+      if (method === "bad") throw new Error("Bad update");
+      seen.push(method);
+    },
+    dropped(method) {
+      seen.push(`dropped ${method}`);
+    },
+  });
+  try {
+    const pending = peer.call("initialize", {});
+    const { value } = await sent.next();
+    await feed.write(encode.encode("native banner\n"));
+    await feed.write(encodeFrame({ jsonrpc: "2.0", method: "bad" }));
+    await feed.write(encodeFrame({ jsonrpc: "2.0", method: "good" }));
+    await feed.write(
+      encodeFrame({ jsonrpc: "2.0", id: value?.id, result: "reply" }),
+    );
+    assertEquals(await pending, "reply");
+    assertEquals(seen, ["native banner", "dropped bad", "good"]);
+  } finally {
+    await peer.close();
+    feed.releaseLock();
+    await sent.return(undefined);
+  }
+});
+
 Deno.test("ACP frames survive split multibyte text, and separate batched lines", async () => {
   const first = { jsonrpc: "2.0", method: "chunk", params: { text: "𝄞\n" } };
   const second = { jsonrpc: "2.0", id: 1, result: {} };

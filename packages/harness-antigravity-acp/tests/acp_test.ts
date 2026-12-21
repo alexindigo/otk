@@ -10,8 +10,25 @@ import {
   isSessionNotFoundError,
   nativeFailure,
   PROVIDER_AUTH_PROBLEM,
+  requestBudget,
 } from "../acp.ts";
 import { AcpError } from "../rpc.ts";
+
+Deno.test("ACP cold operations use the cold request budget", () => {
+  for (
+    const method of [
+      "initialize",
+      "session/new",
+      "session/resume",
+      "session/load",
+    ]
+  ) {
+    assertEquals(requestBudget(method, 3, 9), 9, method);
+  }
+  for (const method of ["session/list", "session/set_config_option", "other"]) {
+    assertEquals(requestBudget(method, 3, 9), 3, method);
+  }
+});
 
 Deno.test("ACP negotiates only v1 with no client-side tool delegation", () => {
   assertEquals(initialize, {
