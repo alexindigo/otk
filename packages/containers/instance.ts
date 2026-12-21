@@ -7,10 +7,12 @@ import type {
 import { OperationFailure } from "@otk/protocol";
 import { setTimeout as delay } from "node:timers/promises";
 import { type DockerConfig, templateOf, validateMounts } from "./config.ts";
+import { createImageDriftChecker } from "./image.ts";
 import { type PodmanRunner, runPodman } from "./podman.ts";
 import { containerSignIn } from "./sign-in.ts";
 import {
   register,
+  type Registration,
   RegistrationMismatch,
   removeFile,
   writePrivate,
@@ -25,6 +27,7 @@ import {
   readOpenCodePublication,
 } from "./tcp-routes.ts";
 import {
+  isInjected,
   type LoadedContainerTemplate,
   validateContainerTemplate,
 } from "./template.ts";
@@ -48,8 +51,9 @@ import type { ContainerStart } from "./environment-view.ts";
 const nativeDb = ".local/share/opencode/opencode.db";
 const nativeTmp = ".cache/opencode/tmp";
 const nativeBinary = "/usr/local/lib/otk/opencode";
+const cliBinary = "/usr/local/bin/opencode";
 type Bind = readonly [string, "ro" | "rw"];
-type PreparedLaunch = { binds: readonly Bind[]; releases: ReleaseFiles };
+type PreparedLaunch = { binds: readonly Bind[]; releases?: ReleaseFiles };
 const cliWrapper = `#!/bin/sh
 if [ "\${1-}" = serve ] || [ -z "\${OTK_OPENCODE_SERVER-}" ]; then
   exec ${nativeBinary} "$@"
@@ -217,10 +221,12 @@ export class DockerInstance {
   readonly #paths: DockerPaths;
   readonly #name: string;
   readonly #run: PodmanRunner;
+  readonly #imageDrift: ReturnType<typeof createImageDriftChecker>;
   readonly #ports: InstancePorts;
   #snapshot?: LaunchSnapshot;
   #watch?: { abort: AbortController; done: Promise<void> };
   #port?: number;
+  #version?: string;
   readonly #signIns = new Set<SignInTerminalLaunch>();
   #signing?: Awaited<ReturnType<DockerSigning["open"]>>;
 
@@ -229,15 +235,17 @@ export class DockerInstance {
     this.#paths = dockerPaths(config);
     this.#name = `otk-oc-${config.instance}`;
     this.#run = ports.runner ?? runPodman;
+    this.#imageDrift = createImageDriftChecker(this.#run);
     this.#ports = ports;
   }
 
   get loginCommands(): readonly string[] {
     if (this.#port === undefined) return [];
     const exec = `podman exec -it ${this.#name}`;
+    const cfg = this.#snapshot?.config;
     return [
       `${exec} opencode auth login`,
-      ...(this.#snapshot?.config.claude
+      ...(cfg && isInjected(cfg) && cfg.claude
         ? [`${exec} claude auth login --claudeai`]
         : []),
     ];
@@ -245,6 +253,10 @@ export class DockerInstance {
 
   get running(): boolean {
     return this.#port !== undefined;
+  }
+
+  get admittedVersion(): string | undefined {
+    return this.running ? this.#version : undefined;
   }
 
   /** Same destinations as the active launch, including its private home. */
@@ -272,12 +284,14 @@ export class DockerInstance {
   async templateUpdate(
     templates: readonly LoadedContainerTemplate[],
     overrides?: readonly PathOverride[],
+    signal?: AbortSignal,
   ): Promise<TemplateUpdate | undefined> {
     return await templateUpdate(
       await loadSnapshot(this.#config),
       templates,
       this.#ports.signing?.wrapperVersion,
       overrides,
+      (id, image) => this.#imageDrift.drifted(id, image, signal),
     );
   }
 
@@ -763,7 +777,7 @@ export class DockerInstance {
 
   async #writeControls(snapshot: LaunchSnapshot): Promise<void> {
     const cfg = snapshot.config;
-    const home = cfg.home;
+    const { home, opencode_config: configOverlay } = cfg;
     await writePrivate(this.#paths.cli, cliWrapper, 0o700);
     await writePrivate(
       this.#paths.env,
@@ -781,9 +795,7 @@ export class DockerInstance {
         ...(cfg.env.some((entry) => entry.startsWith("TMPDIR="))
           ? []
           : [`TMPDIR=${join(home, nativeTmp)}`]),
-        ...(cfg.opencode_config
-          ? [`OPENCODE_CONFIG=${cfg.opencode_config}`]
-          : []),
+        ...(configOverlay ? [`OPENCODE_CONFIG=${configOverlay}`] : []),
       ].join("\n") + "\n",
     );
   }
@@ -793,6 +805,7 @@ export class DockerInstance {
       this.#paths.serviceFile,
       openCodeRouteURL(snapshot, "host"),
       snapshot.password,
+      snapshot.config.opencode?.version,
       signal,
       this.#ports.readyTimeout ?? (verify ? 5_000 : 60_000),
       this.#ports.fetcher ?? fetch,
@@ -890,13 +903,17 @@ export class DockerInstance {
 
   async #ready(
     snapshot: LaunchSnapshot,
-    registration: string,
+    registration: Registration,
     start?: ContainerStart,
   ): Promise<void> {
     // The stock adapter and the lazy digest worker only see a registration
     // after this process has verified ownership and authenticated the peer.
-    await writePrivate(this.#paths.activeServiceFile, registration);
+    await writePrivate(
+      this.#paths.activeServiceFile,
+      JSON.stringify(registration),
+    );
     const cfg = snapshot.config;
+    this.#version = registration.version;
     this.#port = snapshot.port;
     this.#ports.status?.("running", undefined, start);
     this.#ports.log?.(
@@ -915,10 +932,9 @@ export class DockerInstance {
     // A recorded template can still have legacy raw Git env, but no new launch can.
     validateContainerTemplate(templateOf(cfg), cfg.name);
     await validateMounts(cfg);
-    const releases = await (this.#ports.releases ?? ensureReleases)(
-      cfg,
-      signal,
-    );
+    const releases = isInjected(cfg)
+      ? await (this.#ports.releases ?? ensureReleases)(cfg, signal)
+      : undefined;
     const binds = [
       ...cfg.shared.map((path) => [path, "rw"] as const),
       ...cfg.readonly.map((path) => [path, "ro"] as const),
@@ -997,8 +1013,8 @@ export class DockerInstance {
         args.push("-v", `${source}:${dest}:${mode}`);
       mount(paths.home, home, "rw");
       for (const [path, mode] of binds) mount(path, path, mode);
-      mount(releases.opencode, nativeBinary, "ro");
-      mount(paths.cli, "/usr/local/bin/opencode", "ro");
+      if (releases) mount(releases.opencode, nativeBinary, "ro");
+      mount(paths.cli, cliBinary, "ro");
       if (this.#ports.signing) {
         const wrapper = join(paths.control, "otk-git-sign");
         await writePrivate(
@@ -1008,18 +1024,29 @@ export class DockerInstance {
         );
         mount(wrapper, launchSigningProgram, "ro");
       }
-      if (releases.claude) {
+      if (releases?.claude) {
         mount(releases.claude, "/usr/local/bin/claude", "ro");
       }
       signal.throwIfAborted();
       // Private PID namespace (Podman's default), as proved against stock V2.
-      const result = await this.#command([
+      const output = await this.#run([
         ...args,
         "--entrypoint",
         nativeBinary,
         cfg.image,
         ...route.args,
       ]);
+      if (output.code !== 0) {
+        const cause = this.#failed("run", output);
+        if (output.code === 127 && !isInjected(cfg)) {
+          throw new Error(
+            `Bundled image must provide executable ${nativeBinary} (not a symlink from ${cliBinary}).`,
+            { cause },
+          );
+        }
+        throw cause;
+      }
+      const result = output.stdout.trim();
       if (!validContainerID(result)) {
         throw new Error("Podman run returned no container ID");
       }

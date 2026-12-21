@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { dirname } from "@std/path";
 import { setTimeout as delay } from "node:timers/promises";
-import { OPENCODE_VERSION } from "./templates.ts";
 import { verificationCause, VerificationUnavailable } from "./verification.ts";
 
 export class RegistrationMismatch extends Error {}
 
-type Registration = {
+export type Registration = {
   id: string;
   url: string;
   version: string;
@@ -18,6 +17,7 @@ async function recordedRegistration(
   path: string,
   url: string,
   password: string,
+  expectedVersion: string | undefined,
 ): Promise<Registration> {
   let previous: Registration | null;
   try {
@@ -37,7 +37,9 @@ async function recordedRegistration(
   }
   if (
     previous?.url !== url || previous?.password !== password ||
-    previous?.version !== OPENCODE_VERSION ||
+    (expectedVersion === undefined
+      ? !bundledVersion(previous?.version)
+      : previous?.version !== expectedVersion) ||
     typeof previous?.id !== "string" || !/^[\da-f-]{36}$/.test(previous.id) ||
     !Number.isSafeInteger(previous.pid) || previous.pid <= 0
   ) {
@@ -51,6 +53,10 @@ async function recordedRegistration(
 function validVersion(version: unknown): version is string {
   return typeof version === "string" &&
     /^\d+\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?$/.test(version);
+}
+
+function bundledVersion(version: unknown): version is string {
+  return validVersion(version) && /^2\.\d+\.\d+/.test(version);
 }
 
 function retryableStatus(status: number): boolean {
@@ -87,15 +93,17 @@ export async function register(
   path: string,
   url: string,
   password: string,
+  expectedVersion: string | undefined,
   signal: AbortSignal,
   timeout: number,
   fetcher: typeof fetch,
   verifyExisting = false,
   redact: (text: string) => string = (text) => text,
-): Promise<string> {
+): Promise<Registration> {
   const previous = verifyExisting
-    ? await recordedRegistration(path, url, password)
+    ? await recordedRegistration(path, url, password, expectedVersion)
     : undefined;
+  const requiredVersion = previous?.version ?? expectedVersion;
   const deadline = performance.now() + timeout;
   const authorization = `Basic ${btoa(`opencode:${password}`)}`;
   let reason = "probe deadline expired";
@@ -130,17 +138,27 @@ export async function register(
       const info = await response.json().catch(() => undefined);
       signal.throwIfAborted();
       reason = request.aborted ? "probe timed out" : "invalid probe response";
+      const version = info?.version;
       if (
-        !request.aborted && typeof info?.version === "string" &&
-        (!previous || validVersion(info.version)) &&
-        info.version !== OPENCODE_VERSION
+        !request.aborted && requiredVersion === undefined &&
+        typeof version === "string" && !bundledVersion(version)
+      ) {
+        throw new RegistrationMismatch("Bundled runtime must be 2.x");
+      }
+      if (
+        !request.aborted && requiredVersion !== undefined &&
+        typeof version === "string" && (!previous || validVersion(version)) &&
+        version !== requiredVersion
       ) {
         throw new RegistrationMismatch(
-          `Container opencode must be ${OPENCODE_VERSION}`,
+          `Container opencode must be ${requiredVersion}`,
         );
       }
       if (
-        !request.aborted && info?.version === OPENCODE_VERSION &&
+        !request.aborted && typeof version === "string" &&
+        (requiredVersion === undefined
+          ? bundledVersion(version)
+          : version === requiredVersion) &&
         Number.isSafeInteger(info.pid) && info.pid > 0
       ) {
         if (previous) {
@@ -149,18 +167,18 @@ export async function register(
               "Container registration does not match its process",
             );
           }
-          return JSON.stringify(previous);
+          return previous;
         }
         // Foreground V2 doesn't publish an ID. As with --service, this
         // registration owns a fresh UUID. Stock discovery probes version/PID.
-        const record = JSON.stringify({
+        const record = {
           id: crypto.randomUUID(),
-          version: info.version,
+          version,
           url,
           pid: info.pid,
           password,
-        });
-        await writePrivate(path, record);
+        };
+        await writePrivate(path, JSON.stringify(record));
         return record;
       }
     } else {

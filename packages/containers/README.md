@@ -15,8 +15,10 @@ When the same template's launch settings change, Settings > Programs shows the
 difference on the container's row. **Apply template changes (restarts the
 container)** validates the edited template and refuses while sessions are busy.
 It recreates only that profile's container, retaining the profile key, private
-home, OpenCode database and digest. Edits never restart a container by
-themselves. **Start** still uses the recorded launch, not the new template.
+home, OpenCode database and digest. When a mutable image tag points to a
+different local image (after a rebuild or `podman pull`), the row shows **Image
+updated**. Edits and image updates never restart a container by themselves.
+**Start** still uses the recorded launch, not the new template.
 
 From an authenticated OTK client, call
 `rpc.call("programs.container.applyTemplate", { instance: profileKey })` with
@@ -29,7 +31,19 @@ again, including OTK work still being admitted, and rejects with
 The shipped `opencode-debian` template pins the Debian image, OpenCode 2.2.6 and
 Claude Code 2.1.323. Additional templates live in
 `$XDG_CONFIG_HOME/otk/templates/*.toml` (default `~/.config/otk/templates/`).
-Keep the top-level settings above the release tables in TOML:
+
+Templates without release tables are **bundled**. The image must include an
+executable OpenCode 2.x binary at `/usr/local/lib/otk/opencode`. Do not make
+this path a symlink to `/usr/local/bin/opencode`, where OTK mounts its CLI
+wrapper. The image can supply Claude Code or other tools on its own `PATH`. OTK
+records the version the server reports on startup; update the image to change
+versions.
+
+Templates with `[opencode]` are **injected**: OTK downloads and verifies the
+OpenCode release and the optional `[claude]` release, then mounts those binaries
+read-only. An optional top-level `kind = "bundled"` or `kind = "injected"`
+asserts the kind. Bundled templates cannot declare release pins, and `[claude]`
+requires `[opencode]`. Keep the top-level settings above the release tables:
 
 ```toml
 name = "home" # home.toml
@@ -118,8 +132,8 @@ either file. Use `git_config`, not `env`, for these variables. Changed settings
 appear under **Apply template changes**; existing containers keep the old
 settings until recreated. Keep credentials out of `git_config`.
 
-OTK verifies the HTTPS downloads before caching read-only executables under
-`$XDG_DATA_HOME/otk/releases/<opencode>-<claude>/` (`none` if Claude is
+For injected templates, OTK verifies HTTPS downloads before caching executables
+under `$XDG_DATA_HOME/otk/releases/<opencode>-<claude>/` (`none` if Claude is
 omitted). Private OpenCode data and logins stay in
 `$XDG_DATA_HOME/otk/instances/<key>/home/`; only the read-only CLI wrapper is
 mounted from the adjacent `otk/` control directory. The default XDG data root is
@@ -135,7 +149,7 @@ podman exec -it otk-oc-other claude auth login --claudeai
 The wrapper connects login and the TUI to OTK's running server without using or
 changing the host service policy (`~/.config/opencode/service.json`). The file
 remains visible if its directory is shared, just like other shared files. The
-Claude login command is available on templates with Claude Code.
+Claude login command is shown for injected templates with a `[claude]` pin.
 
 For browser sign-in, use **Settings > Providers** from a browser on the same
 machine as OTK. In `pasta` mode OTK briefly listens on both host loopback

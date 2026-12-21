@@ -133,7 +133,7 @@ function programTemplate(entry: LoadedContainerTemplate): ProgramTemplate {
     ...editor,
     name,
     label,
-    opencode: opencode.version,
+    opencode: opencode?.version,
     claude: claude?.version,
     network,
     mounts,

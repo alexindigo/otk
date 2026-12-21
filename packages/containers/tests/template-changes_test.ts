@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals, assertRejects } from "@std/assert";
+import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { OperationFailure } from "@otk/protocol";
 import { resolveDockerConfig, templateOf } from "../config.ts";
@@ -11,6 +11,7 @@ import {
 } from "../snapshot.ts";
 import { requireIdle } from "../instance.ts";
 import { templateChanges, templateUpdate } from "../template-changes.ts";
+import { isInjected } from "../template.ts";
 import { SHIPPED_TEMPLATE } from "../templates.ts";
 
 const config = resolveDockerConfig(
@@ -45,6 +46,7 @@ Deno.test("templateChanges distinguishes effective settings from label and order
 });
 
 Deno.test("templateChanges summarizes every launch-affecting field without credentials", () => {
+  assert(isInjected(config));
   assertEquals(
     templateChanges(config, {
       ...config,
@@ -71,6 +73,30 @@ Deno.test("templateChanges summarizes every launch-affecting field without crede
       "OpenCode release pin changed",
       "Claude Code release pin changed",
     ],
+  );
+});
+
+Deno.test("templateChanges reports kind transitions and same-tag image updates", () => {
+  const { name, label, image, network, mounts, shared, readonly, env, home } =
+    config;
+  const bundled = resolveDockerConfig(
+    { name, label, image, network, mounts, shared, readonly, env },
+    "other",
+    { HOME: home },
+  );
+  assertEquals(templateChanges(config, bundled, true), [
+    "Image updated",
+    "Template kind: bundled",
+  ]);
+  assertEquals(templateChanges(bundled, config), ["Template kind: injected"]);
+  assertEquals(templateChanges(bundled, bundled, true), ["Image updated"]);
+  assertEquals(
+    templateChanges(
+      config,
+      { ...bundled, image: "next:tag", readonly: shared },
+      true,
+    ),
+    ["+ read-only mount ~/Shared", "Image: next:tag", "Template kind: bundled"],
   );
 });
 
