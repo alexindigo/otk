@@ -24,6 +24,7 @@ import {
 } from "@otk/protocol";
 import type { InputGuard } from "./input-guard.ts";
 import { actionSuperseded } from "./commands.ts";
+import type { CollectionState } from "./collection-state.ts";
 import { RequestFailure } from "./failures.ts";
 import { draftHasInput, type Drafts } from "./drafts.ts";
 import type { LocalPromptRecord } from "./prompt-record.ts";
@@ -214,6 +215,69 @@ export function sameSelection(
 export type SessionOpenResult = boolean | typeof actionSuperseded;
 type SessionIdentity = Pick<Selection, "sidecarId" | "sessionID">;
 
+export type ProjectLandingState =
+  | CollectionState
+  | "unselected"
+  | "unavailable";
+
+export function resolveProjectLanding(
+  selection: ProjectSelectionPhase | undefined,
+  contents: CollectionState,
+): ProjectLandingState {
+  if (selection === "unavailable") return "unavailable";
+  if (contents === "loading") return "loading";
+  if (contents === "empty") return "empty";
+  // A held default lookup must not replace already-known items with a hero.
+  if (selection === "loading") return "items";
+  return "unselected";
+}
+
+export function projectLandingPresentation(input: {
+  state: ProjectLandingState;
+  progress: string;
+  taskCount: number;
+  discoveredCount: number;
+}): {
+  show: boolean;
+  signal: "loading" | "rest";
+  readout: string;
+  showDiscoveredAction: boolean;
+} {
+  const rest = {
+    show: true,
+    signal: "rest",
+    showDiscoveredAction: false,
+  } as const;
+  if (input.state === "items") return { ...rest, show: false, readout: "" };
+  if (input.state === "loading") {
+    return {
+      ...rest,
+      signal: "loading",
+      readout: input.progress || "Loading sessions...",
+    };
+  }
+  if (input.state === "unavailable") {
+    return {
+      ...rest,
+      readout: "Sessions unavailable. Reconnect or choose a different project.",
+    };
+  }
+  if (input.state === "unselected") {
+    if (input.taskCount > 0) {
+      return { ...rest, readout: "Choose a task or start a new session." };
+    }
+    if (input.discoveredCount > 0) {
+      return {
+        ...rest,
+        readout:
+          "No active tasks yet. Start a new session or open Discovered sessions.",
+        showDiscoveredAction: true,
+      };
+    }
+  }
+  return { ...rest, readout: "No sessions yet. Start a new session." };
+}
+
 export interface ShellNavigation {
   state: ShellNavigationState;
   taskNavigation: TaskNavigation;
@@ -222,9 +286,7 @@ export interface ShellNavigation {
     collapsed(): boolean;
     open(): void;
   };
-  projectLanding():
-    | import("./collection-state.ts").CollectionState
-    | "unavailable";
+  projectLanding(): ProjectLandingState;
   destinationLoad(): ShellNavigationState["destinationLoad"];
   pane(): {
     waiting?: PendingTaskMember;
@@ -2177,11 +2239,10 @@ export function createShellNavigation(o: {
     },
     projectLanding() {
       const { project, projectSelection } = store.state;
-      return projectSelection === "unavailable"
-        ? "unavailable"
-        : project
+      const contents = project && projectSelection !== "unavailable"
         ? resources.projectContents(project)
         : "loading";
+      return resolveProjectLanding(projectSelection, contents);
     },
     destinationLoad,
     pane,

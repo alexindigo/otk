@@ -1112,6 +1112,12 @@ observations mark seen only while focused and visible. Browser confirmation,
 history and presence remain injectable. `shellTitle` is the pure
 session/project/application title projection.
 
+`ProjectLandingState` distinguishes loading, empty, unavailable, and items
+without a selection. Known items suppress the hero while the default selection
+lookup is pending. After a null result or on an explicit project page,
+`projectLandingPresentation` uses the project's tasks and Discovered count to
+choose the rest copy and whether to offer Open Discovered.
+
 Project clicks and cold/reloaded project routes call `navigation.default` on the
 selected server. One core resolver uses SessionHierarchy membership and the
 shared attention order first, then validates the exact remembered session
