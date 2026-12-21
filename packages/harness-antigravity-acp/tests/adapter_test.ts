@@ -39,7 +39,7 @@ import {
 import { acpArgv } from "../profile.ts";
 import { antigravitySessionID as ids } from "../ids.ts";
 import { permissionResponse } from "../permissions.ts";
-import { promptBlocks, toolUpdate } from "../transcript.ts";
+import { acpUpdateTimestamp, promptBlocks, toolUpdate } from "../transcript.ts";
 import { wrapTranscriptInvariants } from "./transcript-invariants.ts";
 
 const directory = "/guest/workspace";
@@ -73,6 +73,8 @@ function fake(
   signedOut = false,
   options: {
     persistOnPrompt?: boolean;
+    replayLiveUser?: boolean;
+    replayTimestamps?: boolean;
     nextCursor?: unknown;
     extraModels?: string[];
     extraModes?: string[];
@@ -88,6 +90,7 @@ function fake(
 ) {
   let created = false;
   let saved = false;
+  let liveReplayText: string | undefined;
   let authOut = signedOut;
   let currentModel = options.initialModel ?? "fixture-base";
   let currentMode = "ode";
@@ -186,10 +189,19 @@ function fake(
           case "session/load":
             if (options.persistOnPrompt && !saved) throw new AcpError(-32002);
             if (saved) {
-              await update(
-                updateText("user_message_chunk", "Use the fixture tool"),
-              );
-              await update(updateText("agent_message_chunk", "Fixture end"));
+              await update({
+                ...updateText("user_message_chunk", "Use the fixture tool"),
+                ...(options.replayTimestamps && { timestamp: 1000 }),
+              });
+              await update({
+                ...updateText("agent_message_chunk", "Fixture end"),
+                ...(options.replayTimestamps && {
+                  createdAt: "2026-12-21T02:00:00Z",
+                }),
+              });
+              if (liveReplayText) {
+                await update(updateText("user_message_chunk", liveReplayText));
+              }
             }
             return { configOptions: currentConfig() };
           case "session/resume":
@@ -229,9 +241,13 @@ function fake(
               return { stopReason: "end_turn" };
             }
             if (params.prompt?.[0]?.text === "Wait for cancel") {
+              if (options.replayLiveUser) {
+                liveReplayText = params.prompt[0].text;
+              }
               await update(updateText("agent_message_chunk", "Waiting"));
               await cancelled.promise;
               cancelled = Promise.withResolvers<void>();
+              liveReplayText = undefined;
               return { stopReason: "cancelled" };
             }
             await update(updateText("agent_message_chunk", "Fixture"));
@@ -980,7 +996,8 @@ function literalBlocks(text: string) {
 }
 
 Deno.test("ACP history overlays the second live turn onto persisted replay", async function testLiveOverlay() {
-  const peer = fake(false, { persistOnPrompt: true }), f = fixture(peer);
+  const peer = fake(false, { persistOnPrompt: true, replayLiveUser: true });
+  const f = fixture(peer);
   const { core } = f.adapter;
   await core.start(f.sink);
   try {
@@ -1018,6 +1035,7 @@ Deno.test("ACP history overlays the second live turn onto persisted replay", asy
       "second-turn",
       "second-turn:assistant",
     ]);
+    assert(live.items.at(-2)!.time.created > 0);
     const reply = live.items.at(-1);
     assert(reply?.role === "assistant");
     assertEquals(reply.replyTo, "second-turn");
@@ -1027,6 +1045,42 @@ Deno.test("ACP history overlays the second live turn onto persisted replay", asy
   } finally {
     await core.stop();
   }
+});
+
+Deno.test("ACP replay exposes native numeric and ISO creation times on the message page", async () => {
+  const peer = fake(false, { persistOnPrompt: true, replayTimestamps: true });
+  const f = fixture(peer);
+  const { core } = f.adapter;
+  await core.start(f.sink);
+  try {
+    await core.createSession({ directory });
+    await f.adapter.capabilities.prompt!.prompt({
+      sessionID: id,
+      mode: "normal",
+      messageID: "persisted-turn",
+      parts: [{ kind: "text", text: "No tool" }],
+    });
+    const replay = await core.listMessages(id, {});
+    assertEquals(replay.items.map(({ time }) => time.created), [
+      1000,
+      Date.parse("2026-12-21T02:00:00Z"),
+    ]);
+  } finally {
+    await core.stop();
+  }
+});
+
+Deno.test("ACP timestamp extraction prefers timestamp and keeps an honest fallback", () => {
+  const iso = "2026-12-21T02:00:00Z";
+  const at = Date.parse(iso);
+  assertEquals(acpUpdateTimestamp({ timestamp: at, createdAt: 40 }, 0), at);
+  assertEquals(acpUpdateTimestamp({ timestamp: iso }, 0), at);
+  assertEquals(acpUpdateTimestamp({ timestamp: "0", createdAt: at }, 0), at);
+  for (const timestamp of [NaN, Infinity, Number.MAX_VALUE, 0, -5, "", {}]) {
+    assertEquals(acpUpdateTimestamp({ timestamp, createdAt: iso }, 0), at);
+  }
+  assertEquals(acpUpdateTimestamp({}, 0), 0);
+  assertEquals(acpUpdateTimestamp({ createdAt: "invalid" }, 50), 50);
 });
 
 Deno.test("ACP live history merge preserves replay order and skips duplicate live IDs", function testHistoryMerge() {
@@ -1041,6 +1095,45 @@ Deno.test("ACP live history merge preserves replay order and skips duplicate liv
   assertEquals(mergeLiveTurnHistory([replayed], [overlap, unique]), [
     replayed,
     unique,
+  ]);
+});
+
+Deno.test("ACP coalesces only a matching trailing synthetic user and preserves live attachments", () => {
+  const replayed: MessageFact = {
+    id: "acp:user:native-key",
+    role: "user",
+    time: { created: 0 },
+    parts: [{ kind: "text", id: "replay-text", text: "do hotfix" }],
+  };
+  const live: MessageFact = {
+    ...replayed,
+    id: "caller-owned",
+    time: { created: 2000 },
+    parts: [
+      { kind: "text", id: "first", text: "do " },
+      { kind: "file", id: "attachment", name: "Image", mime: "image/png" },
+      { kind: "text", id: "last", text: "hotfix" },
+    ],
+  };
+  assertEquals(mergeLiveTurnHistory([replayed], [live]), [live]);
+
+  const unrelated = { ...replayed, id: "other-caller" };
+  const empty = { ...replayed, parts: [] };
+  const different = {
+    ...replayed,
+    parts: [{ kind: "text" as const, id: "different", text: "stop" }],
+  };
+  const withReplayAttachment = {
+    ...replayed,
+    parts: [...replayed.parts, { kind: "file" as const, id: "replay-file" }],
+  };
+  for (const keep of [unrelated, empty, different, withReplayAttachment]) {
+    assertEquals(mergeLiveTurnHistory([keep], [live]), [keep, live]);
+  }
+  assertEquals(mergeLiveTurnHistory([replayed, unrelated], [live]), [
+    replayed,
+    unrelated,
+    live,
   ]);
 });
 

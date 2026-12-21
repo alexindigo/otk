@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { createContext, useContext } from "solid-js";
-import { clockRangeTextWith, clockTextWith } from "./clock-day.ts";
+import { createContext, Show, useContext } from "solid-js";
+import {
+  clockRangeTextWith,
+  clockTextWith,
+  isKnownClockInstant,
+} from "./clock-day.ts";
 import ChromeMeta from "./ChromeMeta.tsx";
 import { TimeFace } from "./TimeText.tsx";
 
@@ -77,16 +81,19 @@ export default function Clock(
   },
 ) {
   const today = useClockDay();
-  const date = () => new Date(props.at);
   return (
-    <ChromeMeta class={props.class}>
-      <TimeFace
-        datetime={date().toISOString()}
-        title={clockTitle(props.at)}
-        recordTime={props["data-record-time"]}
-      >
-        {clockText(props.at, props.precise, props.relativeTo ?? today?.())}
-      </TimeFace>
-    </ChromeMeta>
+    <Show when={isKnownClockInstant(props.at) && props.at}>
+      {(at) => (
+        <ChromeMeta class={props.class}>
+          <TimeFace
+            datetime={new Date(at()).toISOString()}
+            title={clockTitle(at())}
+            recordTime={props["data-record-time"]}
+          >
+            {clockText(at(), props.precise, props.relativeTo ?? today?.())}
+          </TimeFace>
+        </ChromeMeta>
+      )}
+    </Show>
   );
 }

@@ -17,6 +17,7 @@ import {
 } from "../features/transcript-context.tsx";
 import { FootstepsIcon } from "./ChromeIcons.tsx";
 import Clock from "./Clock.tsx";
+import { isKnownClockInstant } from "./clock-day.ts";
 import { BoundDisclosure, useDisclosure } from "./Disclosure.tsx";
 import TimeText from "./TimeText.tsx";
 import { TurnPathFoldPin, TurnPathMark } from "./TurnPath.tsx";
@@ -87,10 +88,12 @@ function TurnPathFoldDisclosure(props: {
           >
             {props.titleContent ? props.titleContent() : props.title}
           </span>
-          <Show when={props.startedAt !== undefined}>
-            <span class="otk-turn-path-fold-fact">
-              <Clock at={props.startedAt!} />
-            </span>
+          <Show when={isKnownClockInstant(props.startedAt) && props.startedAt}>
+            {(at) => (
+              <span class="otk-turn-path-fold-fact">
+                <Clock at={at()} />
+              </span>
+            )}
           </Show>
           <Show when={props.errors}>
             {(errors) => (

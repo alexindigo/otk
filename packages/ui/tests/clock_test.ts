@@ -4,6 +4,7 @@ import {
   calendarDayDistance,
   clockRangeTextWith,
   clockTextWith,
+  isKnownClockInstant,
   localDayStart,
 } from "../components/clock-day.ts";
 
@@ -29,6 +30,18 @@ function clockRangeText(
 ): string {
   return clockRangeTextWith(first, last, relativeTo, " - ", timeText, dateText);
 }
+
+Deno.test("clock instants reject the unknown epoch sentinel and invalid times", () => {
+  for (const at of [undefined, 0, -1, NaN, Infinity, -Infinity]) {
+    assertEquals(isKnownClockInstant(at), false);
+  }
+  assertEquals(isKnownClockInstant(Date.UTC(2026, 11, 21)), true);
+  const at = new Date(2026, 11, 21, 10, 30).getTime();
+  assertEquals(clockText(0, at), "");
+  assertEquals(clockRangeText(0, 0, at), "");
+  assertEquals(clockRangeText(0, at, at), "10:30");
+  assertEquals(clockRangeText(at, 0, at), "10:30");
+});
 
 Deno.test("localDayStart returns the instant at local midnight", () => {
   const midnight = new Date(2026, 0, 10).getTime();

@@ -403,6 +403,50 @@ function bindLiveDelivery(
   publication.bind(sink.content);
 }
 
+function markNonDigestSessionUnavailable(
+  index: NonNullable<HarnessSink["index"]>,
+  id: string,
+): void {
+  const entry = index.snapshotEntry(id);
+  if (!entry || entry.deleted) return;
+  const { digest } = entry;
+  if (
+    digest.state !== "digesting" || digest.revision !== 0 || digest.total ||
+    Object.keys(digest.turns).length
+  ) return;
+  index.applyDigest({
+    id,
+    revision: 1,
+    summary: { state: "unavailable", revision: 1 },
+    turns: { upsert: {}, remove: [] },
+    deleted: null,
+  });
+}
+
+/** The same admission boundary serves reports, list reads and keyed hydration. */
+function nonDigestSessionSink(target: HarnessSink): HarnessSink {
+  if (!target.index) return target;
+  const index = target.index;
+  const admission: Pick<HarnessSink, "indexUpsert" | "indexReset"> = {
+    indexUpsert(entry) {
+      index.publicationPacket(function admit() {
+        target.indexUpsert(entry);
+        markNonDigestSessionUnavailable(index, entry.id);
+      });
+    },
+    indexReset(entries) {
+      index.publicationPacket(function admit() {
+        target.indexReset(entries);
+        for (const entry of entries) {
+          markNonDigestSessionUnavailable(index, entry.id);
+        }
+      });
+    },
+  };
+  // Keep the rest of the sink live, including its retained-session accessor.
+  return Object.create(target, Object.getOwnPropertyDescriptors(admission));
+}
+
 function sessionAgent(item: ProviderModelsResult["agents"]["items"][number]) {
   return omitUndefined({
     id: item.id,
@@ -1370,7 +1414,9 @@ export function hostContractAdapter(
           new HarnessError("started", "Harness is already started"),
         );
       }
-      sink = target;
+      sink = target && !options.digest && !registration.reader
+        ? nonDigestSessionSink(target)
+        : target;
       if (target) {
         startRequested = true;
         bindLiveDelivery(publication, target);

@@ -8,7 +8,9 @@ import type {
 } from "@otk/protocol";
 import {
   deletedFacts,
+  digestLabel,
   reportedTokens,
+  sessionResult,
   sessionSummary,
   summaryMeter,
 } from "../session-summary.ts";
@@ -51,6 +53,47 @@ Deno.test("turn summaries come from the keyed index, never the loaded reply's pa
   assertEquals(sessionSummary(entry, reply)?.cost, .125);
   assertEquals(reportedTokens({ ...total.tokens, input: null }), undefined);
   assertEquals(reportedTokens(reply.tokens), 0);
+});
+
+Deno.test("an unavailable digest supplies missing results without masking known usage", () => {
+  const entry = shellEntry("tstv1-no-digest");
+  const reply: AssistantMessage = {
+    id: "reply",
+    sessionID: entry.id,
+    replyTo: "turn",
+    role: "assistant",
+    agent: "build",
+    model: { provider: "p", model: "m" },
+    time: { created: 1 },
+    tokens: total.tokens,
+    cost: null,
+    interrupted: false,
+    parts: [],
+  };
+  entry.digest = { state: "digesting", revision: 0, turns: {} };
+  assertEquals(sessionResult(entry), undefined);
+  assertEquals(sessionResult(entry, reply), undefined);
+
+  entry.digest = { state: "unavailable", revision: 1, turns: {} };
+  assertEquals(digestLabel(entry), "Usage unavailable");
+  assertEquals(sessionResult(entry), { state: "unavailable" });
+  assertEquals(sessionResult(entry, reply), { state: "unavailable" });
+  assertEquals(
+    sessionResult(entry, {
+      id: "turn",
+      sessionID: entry.id,
+      role: "user",
+      time: { created: 1 },
+      parts: [],
+    }),
+    undefined,
+  );
+
+  const known = knownDerived(total, "existing", 2);
+  entry.digest.total = known;
+  entry.digest.turns[reply.replyTo!] = known;
+  assertEquals(sessionResult(entry), known);
+  assertEquals(sessionResult(entry, reply), known);
 });
 
 Deno.test("the meter uses the latest reported context and model, with no invented unready footprint", () => {

@@ -139,6 +139,7 @@ Deno.test("native transcript reports schedule exact changed keys and invalidate 
 test("accepted deletions survive a worker restart, coalesce in bounded batches and keep current OTK intent authority without provider health", async () => {
   const root = await tempDir("deletion-channel-");
   let online = true;
+  let inventory = [0, 1, 2];
   const server = Deno.serve(
     { hostname: "127.0.0.1", port: 0, onListen() {} },
     (request) => {
@@ -146,7 +147,7 @@ test("accepted deletions survive a worker restart, coalesce in bounded batches a
       if (path === "/global/health") return Response.json({ healthy: online });
       if (path === "/experimental/session") {
         return Response.json(
-          [0, 1, 2].map((n) => ({
+          inventory.map((n) => ({
             id: `ses_${n}`,
             directory: "/p",
             projectID: "p",
@@ -256,6 +257,21 @@ test("accepted deletions survive a worker restart, coalesce in bounded batches a
       );
       await waitFor(() => deleted.size, (n) => n === 3);
       assertEquals(deleted.size, 3);
+
+      online = true;
+      inventory = [];
+      await restarted.catalog(2, new AbortController().signal);
+      const progress = await waitFor(
+        () =>
+          restarted.progress().find((value) => value.directory === undefined),
+        (value) =>
+          value !== undefined && value.generation.includes(":2:") &&
+          value.eligible !== null,
+      );
+      assertEquals(
+        [progress!.phase, progress!.eligible, progress!.queued],
+        ["ready", 0, 0],
+      );
     } finally {
       await restarted.stop();
     }

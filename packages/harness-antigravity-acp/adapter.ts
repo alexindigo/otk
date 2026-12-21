@@ -87,15 +87,39 @@ type Pending = {
 
 const CATALOG_STORAGE_KEY = "catalogs.directory.config";
 
+function userMessageText(message: MessageFact): string | undefined {
+  let text = "";
+  for (const part of message.parts) {
+    if (part.kind === "text") text += part.text ?? "";
+  }
+  return text || undefined;
+}
+
+function isDuplicateSyntheticUser(
+  replayed: MessageFact | undefined,
+  live: MessageFact | undefined,
+): boolean {
+  if (
+    replayed?.role !== "user" || live?.role !== "user" ||
+    !/^acp:(?:\d+:user|user:.+)$/.test(replayed.id) ||
+    replayed.parts.some((part) => part.kind !== "text")
+  ) return false;
+  const text = userMessageText(replayed);
+  return text !== undefined && text === userMessageText(live);
+}
+
 export function mergeLiveTurnHistory(
   replayed: readonly MessageFact[],
   live: readonly MessageFact[],
 ): MessageFact[] {
-  const seen = new Set(replayed.map(function messageID(message) {
+  const history = isDuplicateSyntheticUser(replayed.at(-1), live[0])
+    ? replayed.slice(0, -1)
+    : replayed;
+  const seen = new Set(history.map(function messageID(message) {
     return message.id;
   }));
   return [
-    ...replayed,
+    ...history,
     ...live.filter(function newMessage(message) {
       return !seen.has(message.id);
     }),

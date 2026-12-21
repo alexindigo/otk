@@ -235,6 +235,21 @@ function toolText(item: unknown): string[] {
     : [];
 }
 
+export function acpUpdateTimestamp(
+  update: Record<string, unknown>,
+  fallback: number,
+): number {
+  for (const value of [update.timestamp, update.createdAt]) {
+    const at = typeof value === "number"
+      ? value
+      : typeof value === "string" && /^\d{4}-\d{2}-\d{2}(?:T|$)/.test(value)
+      ? Date.parse(value)
+      : NaN;
+    if (Number.isFinite(at) && at > 0 && at <= 8.64e15) return at;
+  }
+  return fallback;
+}
+
 /** An ingress decoder per live turn or isolated replay, never a durable store. */
 export class Transcript {
   readonly messages: MessageFact[] = [];
@@ -394,9 +409,10 @@ export class Transcript {
     });
   }
 
-  update(value: unknown, selection: SelectionFact, at: number) {
+  update(value: unknown, selection: SelectionFact, fallback: number) {
     const update = object(value);
     if (!update) return;
+    const at = this.stream ? fallback : acpUpdateTimestamp(update, fallback);
     const variant = update.sessionUpdate;
     if (variant === "user_message_chunk") {
       if (this.stream) return; // session/prompt already supplied the exact caller-owned input.

@@ -1,4 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+export function isKnownClockInstant(at: number | undefined): at is number {
+  return typeof at === "number" && Number.isFinite(at) && at > 0;
+}
+
 export function localDayStart(at: number): number {
   const date = new Date(at);
   return new Date(date.getFullYear(), date.getMonth(), date.getDate())
@@ -28,6 +32,7 @@ export function clockTextWith(
   formatTime: (at: number) => string,
   formatDate: (at: number, includeYear: boolean) => string,
 ): string {
+  if (!isKnownClockInstant(at)) return "";
   const time = formatTime(at);
   if (relativeTo === undefined) return time;
   const days = calendarDayDistance(at, relativeTo);
@@ -50,8 +55,13 @@ export function clockRangeTextWith(
   formatTime: (at: number) => string,
   formatDate: (at: number, includeYear: boolean) => string,
 ): string {
+  if (!isKnownClockInstant(first)) {
+    return isKnownClockInstant(last)
+      ? clockTextWith(last, relativeTo, formatTime, formatDate)
+      : "";
+  }
   const start = clockTextWith(first, relativeTo, formatTime, formatDate);
-  if (last === undefined || last === first) return start;
+  if (!isKnownClockInstant(last) || last === first) return start;
   if (relativeTo === undefined || calendarDayDistance(first, last) === 0) {
     const end = formatTime(last);
     return start === end || formatTime(first) === end
