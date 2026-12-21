@@ -22,6 +22,22 @@ export const initialize = {
   },
 };
 
+export function requestBudget(
+  method: string,
+  requestms: number,
+  coldms: number,
+): number {
+  switch (method) {
+    case "initialize":
+    case "session/new":
+    case "session/resume":
+    case "session/load":
+      return coldms;
+    default:
+      return requestms;
+  }
+}
+
 export function object(value: unknown): ObjectValue | undefined {
   if (value && typeof value === "object" && !Array.isArray(value)) {
     return value as ObjectValue;

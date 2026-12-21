@@ -32,6 +32,7 @@ import {
   nativeFailure,
   object,
   PROVIDER_AUTH_PROBLEM,
+  requestBudget,
   text,
 } from "./acp.ts";
 import { antigravitySessionID as ids } from "./ids.ts";
@@ -45,7 +46,13 @@ import {
   selection,
 } from "./catalogs.ts";
 import { DirectoryCatalog } from "./directory-catalog.ts";
-import { nativeList, session, sessionPage } from "./sessions.ts";
+import {
+  type ListScan,
+  nativeList,
+  requireCompleteList,
+  session,
+  sessionPage,
+} from "./sessions.ts";
 import {
   PermissionQueue,
   permissionRequest,
@@ -97,7 +104,11 @@ export class AntigravityAdapter implements Adapter {
   #availability: "connecting" | "connected" | "auth-unavailable" = "connecting";
   #bootstrapped = false;
 
-  constructor(readonly context: Context, readonly requestms = 15000) {
+  constructor(
+    readonly context: Context,
+    readonly requestms = 15_000,
+    readonly coldms = 90_000,
+  ) {
     this.#permissions = new PermissionQueue(context, () => this.#stream);
     this.#directoryCatalog = new DirectoryCatalog(
       context,
@@ -202,6 +213,7 @@ export class AntigravityAdapter implements Adapter {
       const run = await this.#pipe(AbortSignal.any([life.signal, call.signal]));
       this.#stream = report.open({}).stream;
       const peer = this.#peer = new AcpPeer(run.stdout, run.stdin, {
+        ...this.#peerDiagnostics(life.signal),
         notification: (method, params) => {
           if (
             this.#life === life && !life.signal.aborted &&
@@ -245,6 +257,34 @@ export class AntigravityAdapter implements Adapter {
       await this.stop();
       throw nativeFailure(cause, false);
     }
+  }
+
+  #peerDiagnostics(signal: AbortSignal) {
+    let strayLogged = false, dropLogged = false;
+    return {
+      stray: (line: string) => {
+        if (signal.aborted) return;
+        if (
+          line.trimStart().startsWith(
+            "Open the following link to authenticate the ACP server:",
+          )
+        ) {
+          this.#reportAuthUnavailable();
+        } else if (!strayLogged) {
+          strayLogged = true;
+          this.context.log({
+            text: "Ignored non-frame Antigravity ACP output.",
+          });
+        }
+      },
+      dropped: () => {
+        if (signal.aborted || dropLogged) return;
+        dropLogged = true;
+        this.context.log({
+          text: "Dropped a malformed Antigravity ACP update.",
+        });
+      },
+    };
   }
 
   #reportConnected() {
@@ -339,15 +379,23 @@ export class AntigravityAdapter implements Adapter {
     return this.#peer;
   }
 
-  #signal(signal?: AbortSignal, finite = true) {
+  #signal(signal?: AbortSignal, finite = true, budget = this.requestms) {
     const sources = [
       this.#life?.signal,
       signal,
-      finite ? AbortSignal.timeout(this.requestms) : undefined,
+      finite ? AbortSignal.timeout(budget) : undefined,
     ].filter(function present(value): value is AbortSignal {
       return value !== undefined;
     });
     return AbortSignal.any(sources);
+  }
+
+  #requestSignal(method: string, signal?: AbortSignal) {
+    return this.#signal(
+      signal,
+      true,
+      requestBudget(method, this.requestms, this.coldms),
+    );
   }
 
   async #read(
@@ -357,7 +405,11 @@ export class AntigravityAdapter implements Adapter {
     signal?: AbortSignal,
   ) {
     try {
-      const result = await peer.call(method, params, this.#signal(signal));
+      const result = await peer.call(
+        method,
+        params,
+        this.#requestSignal(method, signal),
+      );
       if (
         method !== "initialize" && this.#availability === "auth-unavailable"
       ) {
@@ -371,7 +423,7 @@ export class AntigravityAdapter implements Adapter {
     }
   }
 
-  #list(directory?: string, signal?: AbortSignal) {
+  #list(directory?: string, signal?: AbortSignal, scan?: ListScan) {
     const peer = this.#active();
     if (!this.#native?.list) {
       throw new AdapterFailure(
@@ -383,6 +435,7 @@ export class AntigravityAdapter implements Adapter {
     const source = nativeList(
       (params) => this.#read(peer, "session/list", params, signal),
       directory,
+      scan,
     );
     const records = this.#records;
     return (async function* () {
@@ -463,8 +516,9 @@ export class AntigravityAdapter implements Adapter {
       }
       if (!keys.size) return { items };
     }
+    const scan = { skipped: false };
     try {
-      for await (const value of this.#list(undefined, signal)) {
+      for await (const value of this.#list(undefined, signal, scan)) {
         if (keys.delete(value.id)) {
           items.push({ id: value.id, workspace: value.workspace });
         }
@@ -478,6 +532,7 @@ export class AntigravityAdapter implements Adapter {
       }
       throw error;
     }
+    if (keys.size) requireCompleteList(scan);
     return { items };
   }
 
@@ -495,8 +550,9 @@ export class AntigravityAdapter implements Adapter {
     ids.decode(id);
     const known = this.#records.get(id);
     if (known) return known;
+    const scan = { skipped: false };
     try {
-      for await (const value of this.#list(undefined, signal)) {
+      for await (const value of this.#list(undefined, signal, scan)) {
         if (value.id !== id) continue;
         const prior = this.#records.get(id);
         if (prior) return prior;
@@ -509,6 +565,7 @@ export class AntigravityAdapter implements Adapter {
       if (isProviderAuthError(error)) this.#reportAuthUnavailable();
       throw error;
     }
+    requireCompleteList(scan);
     throw new AdapterFailure(
       "session",
       "That session is no longer available.",
@@ -533,7 +590,7 @@ export class AntigravityAdapter implements Adapter {
         await peer.call(
           "session/new",
           { cwd: directory, mcpServers: [] },
-          this.#signal(signal),
+          this.#requestSignal("session/new", signal),
         ),
       );
       if (this.#availability === "auth-unavailable") this.#reportConnected();
@@ -784,9 +841,12 @@ export class AntigravityAdapter implements Adapter {
   #update(raw: unknown) {
     const params = expectObject(raw);
     const id = ids.encode(expectText(params.sessionId));
-    const record = this.#records.get(id), update = object(params.update);
-    if (!record || !update) return;
+    const record = this.#records.get(id), update = expectObject(params.update);
+    if (!record) return;
     if (update.sessionUpdate === "config_option_update") {
+      if (!Array.isArray(update.configOptions)) {
+        throw new Error("Invalid ACP configuration update");
+      }
       this.#setCatalog(record, update);
     } else if (update.sessionUpdate === "session_info_update") {
       const title = text(update.title);
@@ -864,6 +924,7 @@ export class AntigravityAdapter implements Adapter {
     const replay = new Transcript(id, this.context.report);
     const run = await this.#pipe(channel);
     const peer = new AcpPeer(run.stdout, run.stdin, {
+      ...this.#peerDiagnostics(channel),
       notification(method, params) {
         const row = object(params);
         if (method === "session/update" && row?.sessionId === native) {
@@ -883,7 +944,7 @@ export class AntigravityAdapter implements Adapter {
         raw = await peer.call(
           "session/load",
           this.#setup(record.value),
-          this.#signal(signal),
+          this.#requestSignal("session/load", signal),
         );
         if (this.#availability === "auth-unavailable") this.#reportConnected();
       } catch (error) {

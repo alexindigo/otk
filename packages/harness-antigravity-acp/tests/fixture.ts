@@ -43,7 +43,7 @@ export const nativeConfig = [
     options: [{ value: "ode", name: "Ode" }],
   },
 ];
-const updateText = (sessionUpdate: string, text: string) => ({
+export const updateText = (sessionUpdate: string, text: string) => ({
   sessionUpdate,
   content: { type: "text", text },
 });
@@ -61,6 +61,15 @@ export function fake(
       { default: string; values: string[] }
     >;
     rejectThoughtLevel?: boolean;
+    extraSessions?: unknown[];
+    beforeRequest?: (
+      method: string,
+      params: { sessionId?: string },
+      server: {
+        notify(params: unknown): Promise<void>;
+        stray(line: string): Promise<void>;
+      },
+    ) => Promise<void>;
   } = {},
 ) {
   let created = false;
@@ -110,14 +119,30 @@ export function fake(
     assertEquals(input, { argv: acpArgv(home) });
     const client = new TransformStream<Uint8Array, Uint8Array>();
     const server = new TransformStream<Uint8Array, Uint8Array>();
+    const output = server.writable.getWriter();
     const sessionId = "fixture-session";
-    async function update(update: unknown) {
-      await peer.notify("session/update", { sessionId, update });
-    }
-    const peer = new AcpPeer(client.readable, server.writable, {
+    const nativeOutput = new WritableStream<Uint8Array>({
+      write: (chunk) => output.write(chunk),
+      abort: (error) => output.abort(error),
+    });
+    const peer = new AcpPeer(client.readable, nativeOutput, {
       async request(method, raw) {
         methods.push(method);
-        const params = raw as { cwd?: string; prompt?: { text: string }[] };
+        const params = raw as {
+          sessionId?: string;
+          cwd?: string;
+          prompt?: { text: string }[];
+        };
+        function update(update: unknown) {
+          return peer.notify("session/update", {
+            sessionId: params.sessionId ?? sessionId,
+            update,
+          });
+        }
+        await options.beforeRequest?.(method, params, {
+          notify: (params) => peer.notify("session/update", params),
+          stray: (line) => output.write(new TextEncoder().encode(`${line}\n`)),
+        });
         if (method === "initialize") {
           return {
             protocolVersion: 1,
@@ -153,9 +178,12 @@ export function fake(
           }
           case "session/list":
             return {
-              sessions: (options.persistOnPrompt ? saved : created)
-                ? [{ sessionId, cwd: directory, title: "Fixture" }]
-                : [],
+              sessions: [
+                ...((options.persistOnPrompt ? saved : created)
+                  ? [{ sessionId, cwd: directory, title: "Fixture" }]
+                  : []),
+                ...(options.extraSessions ?? []),
+              ],
               nextCursor: options.nextCursor,
             };
           case "session/load":
@@ -265,6 +293,7 @@ export function fixture(
   peer: ReturnType<typeof fake>,
   storage?: Storage,
   cli?: Pick<Process, "run" | "output">,
+  budgets: { requestms?: number; coldms?: number } = { requestms: 2000 },
 ) {
   const ingress = new TranscriptPublication({
     replayops: 128,
@@ -274,6 +303,7 @@ export function fixture(
   const problems: Array<{ code: string; text: string } | undefined> = [];
   const errors: Array<{ code: string; message: string }> = [];
   const diagnostics: unknown[] = [];
+  const logs: string[] = [];
   const invalidations: Parameters<HarnessSink["invalidate"]>[0][] = [];
   const retained: ContentOp[] = [];
   const reports: TranscriptReport[] = [];
@@ -326,23 +356,29 @@ export function fixture(
   const adapter = hostContractAdapter({
     adapter(report) {
       const checked = wrapTranscriptInvariants(report);
-      native = new AntigravityAdapter({
-        instanceID: "fake" as InstanceID,
-        report: {
-          ...checked,
-          transcript(input) {
-            reports.push(structuredClone(input));
-            checked.transcript(input);
+      native = new AntigravityAdapter(
+        {
+          instanceID: "fake" as InstanceID,
+          report: {
+            ...checked,
+            transcript(input) {
+              reports.push(structuredClone(input));
+              checked.transcript(input);
+            },
+          },
+          log({ text }) {
+            logs.push(text);
+          },
+          ...(storage ? { storage } : {}),
+          clock: {
+            now() {
+              return { now: 100 };
+            },
           },
         },
-        log() {},
-        ...(storage ? { storage } : {}),
-        clock: {
-          now() {
-            return { now: 100 };
-          },
-        },
-      }, 2000);
+        budgets.requestms,
+        budgets.coldms,
+      );
       return native;
     },
     registration,
@@ -385,6 +421,7 @@ export function fixture(
     problems,
     errors,
     diagnostics,
+    logs,
     invalidations,
     retained,
     reports,
