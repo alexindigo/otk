@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import type { OtkDb, StoreWrite } from "../db.ts";
 import { key } from "./metadata.ts";
 
@@ -131,7 +132,7 @@ export class SessionDirectory {
    * memory check, so a caller can skip owner lookups for every other row. */
   isMissing(sessionID: string): boolean {
     for (const key of this.#missingSet()) {
-      if ((JSON.parse(key) as string[])[1] === sessionID) return true;
+      if ((parseJson(key) as string[])[1] === sessionID) return true;
     }
     return false;
   }

@@ -39,6 +39,26 @@ Deno.test("complete JSON preserves native values and strict errors", () => {
   }
 });
 
+Deno.test("strict parsing passes native reviver results and errors through", () => {
+  const value = parseJson(
+    '{"offset":42,"omit":true}',
+    (key, value: unknown) => {
+      if (key === "offset" && typeof value === "number") return BigInt(value);
+      return key === "omit" ? undefined : value;
+    },
+  );
+  assertEquals(value, { offset: 42n });
+  const failure = new Error("Invalid wire offset");
+  assertStrictEquals(
+    assertThrows(() =>
+      parseJson("42", () => {
+        throw failure;
+      })
+    ),
+    failure,
+  );
+});
+
 Deno.test("records accept objects by identity and decode only object text", () => {
   const value = { key: 1 };
   assertStrictEquals(parseJsonRecord(value), value);

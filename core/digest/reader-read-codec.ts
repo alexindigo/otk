@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import type { ReaderReadInput } from "@otk/contract";
 import type { ProviderReadCodec } from "@otk/harness";
 import type { ReaderReadResult } from "./reader-generations.ts";
@@ -31,7 +32,7 @@ export const readerReadCodec: ProviderReadCodec<"reader.foreground"> = {
       },
       finish() {
         chunks.push(decoder.decode());
-        return JSON.parse(chunks.join(""));
+        return parseJson(chunks.join(""));
       },
     };
   },

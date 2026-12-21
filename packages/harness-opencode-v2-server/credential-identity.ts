@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import type { ProviderAccountIdentity } from "@otk/contract";
 import {
   type NativeTranscriptSource,
@@ -35,7 +36,7 @@ export function jwtAccountIdentity(
       (character) => character.charCodeAt(0),
     );
     const json = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-    claims = claimObject(JSON.parse(json));
+    claims = claimObject(parseJson(json));
   } catch {
     return;
   }

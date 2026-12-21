@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import type { DatabaseSync } from "node:sqlite";
 import type { DeliveryScan } from "./delivery-index.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
@@ -65,7 +66,7 @@ export function scanDeliveries(
     WHERE p.session_id=? AND p.id${witness ? "=" : ">"}? ORDER BY p.id LIMIT ?`)
     .all(parent, witness?.id ?? cursor, limit);
   const receipts = rows.map((r) => {
-    const scalar = JSON.parse(String(r.scalar));
+    const scalar = parseJson<Record<string, unknown>>(String(r.scalar));
     // SQLite JSON stores booleans as integer scalar projections.
     if (scalar.synthetic === 1) scalar.synthetic = true;
     return deliveryReceipt(scalar, String(r.id), Number(r.received));

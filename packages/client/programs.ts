@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import {
   type ContainerPathEdit,
   type ContainerPathField,
@@ -272,7 +273,7 @@ export function readPathDraft(
 ): { path: string; field: ContainerPathField } {
   if (value) {
     try {
-      const draft = JSON.parse(value);
+      const draft = parseJson<{ field?: unknown; path?: unknown }>(value);
       const field = containerPathFields.find((item) => item === draft?.field);
       if (field && typeof draft.path === "string") {
         return { field, path: draft.path };

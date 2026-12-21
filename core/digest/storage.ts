@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import {
   decodeDerived,
   type Derived,
@@ -39,7 +40,7 @@ function restore<T>(
       ? knownDerived(value, "cache/legacy", revision)
       : { state: "pending" };
   }
-  const result = JSON.parse(metadata);
+  const result = parseJson<Record<string, unknown>>(metadata);
   return decodeDerived(
     result.state === "known" ? { ...result, value } : result,
     (value) => value as T,
@@ -87,7 +88,7 @@ export function usage(row: DigestUsageRecord): Derived<UsageSummary> {
         cache: { read: row.cache_read, write: row.cache_write },
       },
       contextPeak: row.context_peak,
-      ...(row.timing_meta ? { timing: JSON.parse(row.timing_meta) } : {}),
+      ...(row.timing_meta ? { timing: parseJson(row.timing_meta) } : {}),
       ...(row.time_start === null ? {} : {
         time: {
           start: row.time_start,

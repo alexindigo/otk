@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import { randomID } from "@otk/protocol";
 import {
   canonicalRequest,
@@ -122,7 +123,7 @@ export class Rpc {
     return {
       state: state.phase === "failed" ? "failed" : "sending",
       answers:
-        (JSON.parse(record.canonical) as { answers?: string[][] }).answers,
+        (parseJson(record.canonical) as { answers?: string[][] }).answers,
       feedback: requestFeedback(state, this.metadata, this.requests),
       canResend: state.error?.retry === "new-intent",
     };
@@ -173,7 +174,7 @@ export class Rpc {
     let captured: RpcParams<M>, canonical: string;
     try {
       canonical = canonicalRequest(wireParams(params));
-      captured = JSON.parse(canonical) as RpcParams<M>;
+      captured = parseJson(canonical) as RpcParams<M>;
     } catch (cause) {
       const failure = new RequestFailure({
         code: "request.params",

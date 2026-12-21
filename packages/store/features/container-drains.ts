@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import type { OtkDb, StoreWrite } from "../db.ts";
 import type { FeatureMigrations } from "../migrations.ts";
 import { key } from "./metadata.ts";
@@ -153,7 +154,7 @@ function decodeSession(
       timeUpdated: Number(row.witness_updated),
       childIDs: row.witness_children === null
         ? []
-        : JSON.parse(String(row.witness_children)) as string[],
+        : parseJson(String(row.witness_children)) as string[],
     }
     : null;
   return {

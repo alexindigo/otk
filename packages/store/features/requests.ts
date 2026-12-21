@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import type { OtkDb, StoreWrite } from "../db.ts";
 import type { FeatureMigrations } from "../migrations.ts";
 import { key } from "./metadata.ts";
@@ -190,7 +191,7 @@ function validate(record: RequestRecord): void {
   if ((record.receipt_kind === null) !== (record.receipt_json === null)) {
     throw new TypeError("Incomplete receipt");
   }
-  if (record.receipt_json !== null) JSON.parse(record.receipt_json);
+  if (record.receipt_json !== null) parseJson(record.receipt_json);
 }
 
 /** Metadata-only duplicate fences. Feature encoders own safe receipt JSON shapes. */

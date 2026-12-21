@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import { RagError } from "@otk/rag-contract";
 
 type Guard = (value: unknown) => boolean;
@@ -106,7 +107,7 @@ export function decodeReaderRef(ref: string): ReaderCall {
     const bytes = Uint8Array.fromBase64(ref.slice(3), {
       alphabet: "base64url",
     });
-    const value: unknown = JSON.parse(
+    const value: unknown = parseJson(
       new TextDecoder("utf-8", { fatal: true }).decode(bytes),
     );
     if (

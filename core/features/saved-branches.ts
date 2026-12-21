@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import { decodeBase64, encodeBase64 } from "@std/encoding/base64";
 import { type Harness, HarnessError } from "@otk/harness";
 import { capability, unsupported } from "./session-capability.ts";
@@ -345,7 +346,7 @@ export function registerSavedBranches(
       }
       const body = segments.join("");
       if (await wait(ctx, sha256(body)) !== p.digest) throw invalid();
-      const parsed = object(JSON.parse(body));
+      const parsed = object(parseJson(body));
       const legacy = parsed.schema === 2
         ? object(unpackBranch(parsed as unknown as BranchArchive))
         : parsed;
@@ -466,7 +467,7 @@ export function registerSavedBranches(
         throw stale();
       }
       const ids = alreadySaved
-        ? (JSON.parse(alreadySaved) as SavedBranchWitness).ids
+        ? (parseJson(alreadySaved) as SavedBranchWitness).ids
         : p.restoredIDs ?? current.revert!.messageIDs;
       // There must be an abandonment owner for the interval between RPCs.
       if (target.harness.core.retainArchiveWitness && !ctx.request) {
@@ -644,7 +645,7 @@ export function registerSavedBranches(
     if (
       !staged || staged.session !== p.sessionID || staged.records !== p.drafts
     ) throw stale();
-    const witness = JSON.parse(staged.witness) as SavedBranchWitness;
+    const witness = parseJson(staged.witness) as SavedBranchWitness;
     const { signal, target } = work;
     const currentWitness = () => {
       if (

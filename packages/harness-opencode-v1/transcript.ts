@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import type {
   MessageFact,
   MessagePageFacts,
@@ -122,7 +123,7 @@ function decode(token: string): Cursor {
       !token.length || token.length > MAX_MESSAGE_CURSOR_LENGTH ||
       !/^[\w-]+$/.test(token)
     ) throw new Error();
-    const value = JSON.parse(
+    const value = parseJson<Cursor>(
       atob(token.replaceAll("-", "+").replaceAll("_", "/")),
     );
     if (

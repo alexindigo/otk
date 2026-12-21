@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import type { AdapterSetting } from "@otk/protocol";
 import { RequestFailure } from "./failures.ts";
 
@@ -28,7 +29,7 @@ export function parseAdapterUnprovenFailure(
   const reason = facts?.reason ?? "Can't confirm this adapter is idle.";
   let details: unknown;
   try {
-    details = JSON.parse(facts?.details ?? "null");
+    details = parseJson(facts?.details ?? "null");
   } catch {
     return { reason, unproven: [] };
   }

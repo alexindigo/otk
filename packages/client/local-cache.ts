@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import {
   type CapabilityName,
   type Message,
@@ -385,7 +386,7 @@ export function mergeUpsertOnlyProject(
 
 /** Strip reactive proxies (e.g. Solid stores) before IndexedDB/memory structured cloning. */
 export function toPlainCacheValue<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value)) as T;
+  return parseJson(JSON.stringify(value)) as T;
 }
 
 const noopStorage: LocalCacheStorage = {
@@ -416,7 +417,7 @@ export function createMemoryCacheStorage(): LocalCacheStorage {
     listTranscriptMeta: (origin, principal) => {
       const out: TranscriptLruEntry[] = [];
       for (const [raw, value] of stores.transcripts) {
-        const [srv, user, id] = JSON.parse(raw) as string[];
+        const [srv, user, id] = parseJson(raw) as string[];
         if (srv === origin && user === principal) {
           const entry = value as CachedTranscript;
           out.push({ key: id, bytes: entry.bytes, viewedAt: entry.viewedAt });

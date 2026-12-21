@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import { DatabaseSync } from "node:sqlite";
 import type { ReplyRangeFact } from "@otk/contract";
 import { type QuestionStep, questionTurnBoundaries } from "./question-turns.ts";
@@ -456,7 +457,7 @@ export class DigestNativeDb {
             ? undefined
             : Number(row.time_completed),
         },
-      }, JSON.parse(String(row.timing_json)));
+      }, parseJson(String(row.timing_json)));
       if (row.terminal === 1) step.timing.terminal = true;
       return step;
     });

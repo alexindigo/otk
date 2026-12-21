@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import { randomID } from "@otk/protocol";
 import { createState, type StateFactory } from "./state.ts";
 import { equalRecordContent } from "./reconcile-keyed.ts";
@@ -63,7 +64,7 @@ export function readSidecars(
   if (!storage) return [implicit];
   let raw: unknown;
   try {
-    raw = JSON.parse(storage.getItem("otk.sidecars") || "[]");
+    raw = parseJson(storage.getItem("otk.sidecars") || "[]");
     if (!Array.isArray(raw)) throw new Error("Expected a saved sidecar array");
   } catch (error) {
     reportDiagnostic(report, error);

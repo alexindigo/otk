@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import { canonicalRequest, derivedValue } from "@otk/protocol";
 import {
   compareTranscriptVersion,
@@ -98,7 +99,7 @@ export function createSessionUsage(
   const summaryKey = (value: unknown): string | undefined =>
     value === undefined
       ? undefined
-      : canonicalRequest(JSON.parse(JSON.stringify(value)));
+      : canonicalRequest(parseJson(JSON.stringify(value)));
   const demand = (target: UsageTarget): Demand => {
     const result = indexed(target)?.digest.turns[target.turnID];
     return {

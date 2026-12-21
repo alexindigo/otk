@@ -57,10 +57,12 @@ export function pickerErrors(path: string, text: string): string[] {
       node.type === "CallExpression" || node.type === "OptionalCallExpression"
     ) {
       const name = source.name(node.callee) ?? "";
+      const usesJsonParser = name === "JSON.parse" ||
+        source.imported(node.callee)?.module === "@otk/json";
       if (
         /^(?:modelGroups|toggleFavouriteModel|recordRecentModel|chooseAgent|chooseModel|chooseVariant)$/
           .test(name) ||
-        path.endsWith("features/prompt/agents.tsx") && name === "JSON.parse"
+        path.endsWith("features/prompt/agents.tsx") && usesJsonParser
       ) {
         result.add(
           "composer catalog, selection and preference logic belongs to the client owner",

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import type { CatalogSnapshots } from "@otk/contract";
 import type { DirectoryCatalogSnapshots } from "@otk/harness";
 import type { CatalogSnapshots as CatalogSnapshotStore } from "@otk/store";
@@ -11,7 +12,7 @@ export function directoryCatalogSnapshots(
   return {
     read(directory, kind) {
       const saved = store.read(instance, directory, kind);
-      return saved === undefined ? undefined : JSON.parse(saved);
+      return saved === undefined ? undefined : parseJson(saved);
     },
     save(directory, kind, value) {
       store.save(instance, directory, kind, JSON.stringify(value));

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import type { OtkDb } from "@otk/store";
 import { isSessionID } from "@otk/protocol";
 
@@ -63,7 +64,7 @@ export function createSessionReferenceUpgrade(
       ): string => {
         let value: unknown;
         try {
-          value = JSON.parse(raw);
+          value = parseJson(raw);
         } catch {
           diagnose(field);
           return raw;

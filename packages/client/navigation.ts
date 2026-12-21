@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import { browserStorage } from "./browser-storage.ts";
 import { randomID } from "@otk/protocol";
 // Browser history is owned here: cancelling traversal returns to the accepted
@@ -311,7 +312,9 @@ export function createNavigation(
       at = previous?.position ?? 0;
       current = location.hash;
       try {
-        const saved = JSON.parse(storage?.getItem(storageKey()) ?? "null");
+        const saved = parseJson<{ floor: number; entries: unknown[] } | null>(
+          storage?.getItem(storageKey()) ?? "null",
+        );
         if (Array.isArray(saved?.entries)) {
           if (
             Number.isSafeInteger(saved.floor) && saved.floor >= 0 &&

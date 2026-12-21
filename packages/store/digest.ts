@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import type { FeatureMigrations } from "./migrations.ts";
 import { SqliteDb, type SqliteOptions } from "./sqlite.ts";
 import { DEFAULT_JOURNAL_SIZE_LIMIT_BYTES } from "./wal-checkpoint.ts";
@@ -285,7 +286,7 @@ export class DigestStore implements DigestPersistence {
     limit: number,
   ): DigestTurnRecord[] {
     limitRows(limit);
-    const cursor: unknown = after === "" ? ["", ""] : JSON.parse(after);
+    const cursor: unknown = after === "" ? ["", ""] : parseJson(after);
     if (
       !Array.isArray(cursor) || cursor.length !== 2 ||
       !cursor.every((value) => typeof value === "string")

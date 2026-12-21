@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tryParseJson } from "@otk/json";
 import type {
   Activity,
   ExternalPart,
@@ -403,14 +404,10 @@ function collectParamTargets(value: string, into: string[]): void {
   const trimmed = value.trim();
   if (!trimmed) return;
   if (trimmed.startsWith("[")) {
-    try {
-      const parsed = JSON.parse(trimmed);
-      if (Array.isArray(parsed)) {
-        collectStringList(parsed, into);
-        return;
-      }
-    } catch {
-      // Fall through to comma-separated target parsing.
+    const parsed = tryParseJson(trimmed);
+    if (Array.isArray(parsed)) {
+      collectStringList(parsed, into);
+      return;
     }
   }
   for (const item of trimmed.split(/,\s*/)) {
@@ -426,14 +423,8 @@ function parseSourceRecord(
     if (!raw) continue;
     const trimmed = raw.trim();
     if (!trimmed.startsWith("{")) continue;
-    try {
-      const parsed = JSON.parse(trimmed);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        return parsed as Record<string, unknown>;
-      }
-    } catch {
-      // Ignore non-JSON or truncated previews.
-    }
+    const parsed = objectRecord(tryParseJson(trimmed));
+    if (parsed) return parsed;
   }
   return undefined;
 }

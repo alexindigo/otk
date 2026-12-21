@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import type {
   ExternalToolRegistration,
   ToolEvidence,
@@ -22,7 +23,9 @@ export type CredentialCommand = (
 
 function nativeProbeResult(result: Result): ToolProbeResult {
   try {
-    const { loggedIn, email, planTier, subscriptionType, orgName } = JSON.parse(
+    const { loggedIn, email, planTier, subscriptionType, orgName } = parseJson<
+      Record<string, unknown>
+    >(
       result.stdout,
     );
     if (loggedIn === true && result.code === 0) {
@@ -52,7 +55,7 @@ export function agyProbeResult(result: Result): ToolProbeResult {
   if (state === "signed-in" || state === "signed-out") return { state };
   if (state.startsWith("{")) {
     try {
-      const probe = JSON.parse(state);
+      const probe = parseJson<Record<string, unknown>>(state);
       if (probe.state === "signed-in") {
         const account = normalizeProviderAccount({ email: probe.email });
         return account

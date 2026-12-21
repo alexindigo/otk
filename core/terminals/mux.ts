@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import { decodeBase64, encodeBase64 } from "@std/encoding/base64";
 import {
   isSessionID,
@@ -254,7 +255,7 @@ class Relay {
     if (typeof data !== "string" || encoder.encode(data).length > 4096) {
       throw new Error("Control size");
     }
-    const message = JSON.parse(data);
+    const message = parseJson<Control & { cols: number; rows: number }>(data);
     if (!message || typeof message !== "object" || Array.isArray(message)) {
       throw new Error("Control object");
     }

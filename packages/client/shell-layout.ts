@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import {
   DEFAULT_PREFS,
   type DisclosureLayoutField,
@@ -288,7 +289,7 @@ export function createShellLayout(o: {
       if (!storage) throw new Error("Browser storage is unavailable");
       const stored = [o.storage.key, `${o.storage.key}:disclosure`].flatMap((
         key,
-      ) => JSON.parse(storage!.getItem(key) ?? "[]") as unknown[][]);
+      ) => parseJson(storage!.getItem(key) ?? "[]") as unknown[][]);
       for (const [name, flight, queued, parked] of stored) {
         const field = name;
         if (!isLayoutField(field)) {

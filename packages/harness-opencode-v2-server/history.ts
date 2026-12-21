@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import type { DatabaseSync } from "node:sqlite";
 import { encodeBase64 } from "@std/encoding/base64";
 import type {
@@ -248,7 +249,7 @@ export class HistoryReader {
           size: Number(file.size),
         }));
       if (row.type === "user" && typeof row.agents === "string") {
-        const agents: unknown = JSON.parse(row.agents);
+        const agents: unknown = parseJson(row.agents);
         if (Array.isArray(agents)) {
           for (const agent of agents) {
             if (

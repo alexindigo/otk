@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import type { PrefetchPage } from "./transcript-reads.ts";
 /** Aggregate FIFO. Complete encoded key/payload bytes, insertion TTL, no disk. */
 export class MessagePrefetchCache {
@@ -30,7 +31,7 @@ export class MessagePrefetchCache {
   get(key: string): PrefetchPage | undefined {
     this.#expire();
     const v = this.#entries.get(key);
-    return v && JSON.parse(new TextDecoder().decode(v.bytes));
+    return v && parseJson(new TextDecoder().decode(v.bytes));
   }
   put(session: string, key: string, value: PrefetchPage): void {
     this.#expire();

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import { join } from "@std/path";
 import type { TargetScope } from "@otk/protocol";
 import {
@@ -865,7 +866,7 @@ export async function answerTargetBrokerRequest(
         if (rawText.trim()) {
           let parsed: unknown;
           try {
-            parsed = JSON.parse(rawText);
+            parsed = parseJson(rawText);
           } catch {
             return errorResponse(
               "Expected JSON body for fork",

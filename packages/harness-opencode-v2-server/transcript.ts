@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { isAssistantTerminal, isRealPrompt } from "./native-message-state.ts";
 import type { PublicFailureFact as PublicFailure } from "@otk/contract";
-import { parseJsonRecord } from "@otk/json";
+import { parseJson, parseJsonRecord } from "@otk/json";
 import { outcomeTime } from "./native-outcome-time.ts";
 import type { NativeSessionView } from "./session-view.ts";
 import type { NativeSourceViewFact, SessionFailureFact } from "@otk/contract";
@@ -251,7 +251,9 @@ function decode(token: string): Cursor {
       !token || token.length > MAX_MESSAGE_CURSOR_LENGTH ||
       !/^[\w-]+$/.test(token)
     ) throw new Error();
-    const v = JSON.parse(atob(token.replaceAll("-", "+").replaceAll("_", "/")));
+    const v = parseJson<Cursor>(
+      atob(token.replaceAll("-", "+").replaceAll("_", "/")),
+    );
     if (
       Object.keys(v).some((key) =>
         ![

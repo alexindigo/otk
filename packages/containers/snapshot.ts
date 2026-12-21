@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import { dirname, join } from "@std/path";
 import {
   type DockerConfig,
@@ -10,7 +11,10 @@ import {
 import { writePrivate } from "./registration.ts";
 import { renderGitConfigEnv, validateGitConfig } from "./git-config.ts";
 import { legacySigningConfig } from "./signing.ts";
-import { validateContainerTemplate } from "./template.ts";
+import {
+  type ContainerTemplate,
+  validateContainerTemplate,
+} from "./template.ts";
 
 export const validContainerID = (id: unknown): id is string =>
   typeof id === "string" && /^[0-9a-f]{64}$/.test(id);
@@ -57,7 +61,19 @@ export async function loadSnapshot(
       signing,
       gitConfig,
       wrapperVersion,
-    } = JSON.parse(await Deno.readTextFile(path));
+    } = parseJson<{
+      schema: unknown;
+      template: ContainerTemplate;
+      home: unknown;
+      id?: unknown;
+      port: number;
+      containerPort?: number;
+      password: unknown;
+      stopped: unknown;
+      signing?: { compatibility?: unknown };
+      gitConfig?: unknown;
+      wrapperVersion?: number;
+    }>(await Deno.readTextFile(path));
     if (
       (schema !== 1 && schema !== 2 && schema !== 3) ||
       typeof home !== "string" ||
@@ -78,7 +94,7 @@ export async function loadSnapshot(
     const legacy: LaunchSnapshot["legacy"] = schema === 3
       ? undefined
       : schema === 2
-      ? { schema, compatibility: signing.compatibility }
+      ? { schema, compatibility: signing!.compatibility as boolean }
       : { schema };
     const config = resolveDockerConfig(
       validateContainerTemplate(template, template.name, !!legacy),

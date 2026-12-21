@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import type { TargetDiscoverOptions, TargetPreset } from "@otk/target-contract";
 import { isAbsolute, join } from "@std/path";
 import {
@@ -81,7 +82,7 @@ async function isDirectoryBase(
   try {
     const text = await files.readTextFile(manifest, { signal });
     if (new TextEncoder().encode(text).length > MANIFEST_LIMIT) return false;
-    const value = JSON.parse(text);
+    const value = parseJson<Record<string, unknown> | null>(text);
     return value?.schema === 1 && value.kind === "ark-directory-base" &&
       value.name === name;
   } catch {

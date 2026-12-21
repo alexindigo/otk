@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { parsePartialJson } from "./incremental.ts";
 
-export function parseJson<T = unknown>(text: string): T {
-  return JSON.parse(text) as T;
+export function parseJson<T = unknown>(
+  text: string,
+  reviver?: Parameters<typeof JSON.parse>[1],
+): T {
+  return JSON.parse(text, reviver) as T;
 }
 
 export function tryParseJson<T = unknown>(text: string): T | undefined {

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import {
   compareMessages,
   type Message,
@@ -799,7 +800,7 @@ export function createSessionRevert(options: {
       setIntent({
         phase: "confirming",
         confirmation: { kind, messageID },
-        preview: JSON.parse(JSON.stringify(messages)),
+        preview: parseJson(JSON.stringify(messages)),
       });
     } catch (error) {
       if (!read.signal.aborted) throw error;
@@ -832,7 +833,7 @@ export function createSessionRevert(options: {
         setIntent({
           phase: "confirming",
           confirmation,
-          preview: JSON.parse(JSON.stringify(current)),
+          preview: parseJson(JSON.stringify(current)),
         });
         return;
       }

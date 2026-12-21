@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import type { CheckpointInput, ContractFailure } from "@otk/contract";
 import { canonicalRequest } from "@otk/protocol";
 
@@ -21,7 +22,7 @@ export function decodeContractCheckpoint(value: unknown): CheckpointInput {
   if (new TextEncoder().encode(encoded).byteLength > checkpointLimit) {
     throw new RangeError("Contract checkpoint exceeds 16 KiB");
   }
-  const data: unknown = JSON.parse(encoded);
+  const data: unknown = parseJson(encoded);
   // The JSON encoder above contains exactly these keys and validates all values.
   if (typeof data !== "object" || data === null || !("data" in data)) {
     throw new TypeError("Invalid encoded contract checkpoint");
