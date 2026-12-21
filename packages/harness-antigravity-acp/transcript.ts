@@ -58,13 +58,64 @@ function cloneMessage(message: MessageFact): MessageFact {
   return structuredClone(message);
 }
 
+function boundedToolText(value: string, limit: number): {
+  value: string;
+  truncated: boolean;
+} {
+  const bytes = new TextEncoder().encode(value);
+  if (bytes.length <= limit) return { value, truncated: false };
+  return {
+    value: new TextDecoder().decode(bytes.subarray(0, limit), { stream: true }),
+    truncated: true,
+  };
+}
+
+function toolSummary(
+  update: Record<string, unknown>,
+  title: string,
+  name: string,
+  previous?: ToolCallFact,
+): string {
+  if (title !== "Tool call" && title !== name) return title;
+  const location = Array.isArray(update.locations)
+    ? object(update.locations[0])
+    : undefined;
+  const previousLocation = previous?.summary !== previous?.title
+    ? previous?.summary
+    : undefined;
+  return text(location?.path)?.trim() || previousLocation || title;
+}
+
+function toolOutput(
+  update: Record<string, unknown>,
+  previous?: ToolCallFact,
+): Pick<ToolCallFact, "output" | "outputTruncated"> {
+  const content = Array.isArray(update.content)
+    ? update.content.flatMap(toolText).join("\n")
+    : undefined;
+  const raw = update.rawOutput;
+  const output = content?.trim() ? content : text(raw) ?? JSON.stringify(raw);
+  if (output === undefined) {
+    return {
+      output: previous?.output,
+      ...(previous?.outputTruncated ? { outputTruncated: true } : {}),
+    };
+  }
+  const preview = boundedToolText(output, 64 * 1024);
+  return {
+    output: preview.value,
+    ...(preview.truncated ? { outputTruncated: true } : {}),
+  };
+}
+
 export function toolUpdate(
   update: Record<string, unknown>,
   previous?: ToolCallFact,
 ): ToolCallFact | undefined {
   const callID = text(update.toolCallId);
   if (!callID) return;
-  const title = text(update.title) || previous?.title || "Tool call";
+  const title = text(update.title)?.trim() || previous?.title || "Tool call";
+  const name = text(update.name)?.trim() || previous?.name || title;
   const status = update.status === "in_progress"
     ? "running"
     : update.status === "completed"
@@ -74,17 +125,21 @@ export function toolUpdate(
     : update.status === "pending"
     ? "pending"
     : previous?.status ?? "pending";
-  const output = Array.isArray(update.content)
-    ? update.content.flatMap(toolText).join("\n")
-    : previous?.output;
+  const rawInput = update.rawInput === undefined
+    ? undefined
+    : JSON.stringify(update.rawInput);
+  const input = rawInput === undefined
+    ? previous?.input
+    : boundedToolText(rawInput, 16 * 1024).value;
   return {
     kind: "external",
     callID,
     title,
-    name: text(update.name) ?? previous?.name ?? title,
-    summary: title,
+    name,
+    summary: toolSummary(update, title, name, previous),
     status,
-    output: output?.slice(0, 64 * 1024),
+    ...(input !== undefined ? { input } : {}),
+    ...toolOutput(update, previous),
     time: {},
   };
 }

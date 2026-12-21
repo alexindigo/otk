@@ -926,6 +926,64 @@ Deno.test("content and tool mapping preserve native text, media and partial stat
   ]);
 });
 
+Deno.test("ACP tool snapshots preserve input, output and location across partial updates", () => {
+  const initial = toolUpdate({
+    toolCallId: "read-1",
+    title: "read_file",
+    name: "read_file",
+    rawInput: { path: "README.md" },
+    locations: [{ path: "README.md", line: 4 }, { path: "other.md" }],
+  });
+  assertEquals(initial?.input, '{"path":"README.md"}');
+  assertEquals(initial?.summary, "README.md");
+  const result = toolUpdate({
+    toolCallId: "read-1",
+    status: "completed",
+    content: [{ type: "terminal", terminalId: "term" }],
+    rawOutput: { result: "text" },
+  }, initial);
+  assertEquals(result?.input, initial?.input);
+  assertEquals(result?.summary, initial?.summary);
+  assertEquals(result?.output, '{"result":"text"}');
+
+  const textResult = toolUpdate({
+    toolCallId: "read-1",
+    title: "Read the project guide",
+    content: [{ type: "content", content: { type: "text", text: "guide" } }],
+    rawOutput: "raw",
+    locations: [{ path: "guide.md" }],
+  }, result);
+  assertEquals(textResult?.summary, "Read the project guide");
+  assertEquals(textResult?.output, "guide");
+  const partial = toolUpdate({ toolCallId: "read-1", content: [] }, textResult);
+  assertEquals(partial, textResult);
+  assertEquals(
+    toolUpdate({
+      toolCallId: "unnamed",
+      title: "run_command",
+      name: "run_command",
+    }, toolUpdate({ toolCallId: "unnamed" }))?.summary,
+    "run_command",
+  );
+});
+
+Deno.test("ACP bounds raw tool payloads and marks clipped output", () => {
+  const call = toolUpdate({
+    toolCallId: "long",
+    locations: [{ path: "file.txt" }],
+    rawInput: { long: "a".repeat(20 * 1024) },
+    rawOutput: "b".repeat(70 * 1024),
+  });
+  assertEquals(call?.summary, "file.txt");
+  assertEquals(call?.input?.length, 16 * 1024);
+  assertEquals(call?.output, "b".repeat(64 * 1024));
+  assertEquals(call?.outputTruncated, true);
+  assertEquals(
+    toolUpdate({ toolCallId: "long" }, call)?.outputTruncated,
+    true,
+  );
+});
+
 Deno.test("ACP directory catalog helpers merge, serialize, parse, compare, and mark primary modes", () => {
   const full = configCatalog({ configOptions: nativeConfig });
   assertEquals(directoryAgentCatalog(full), [{

@@ -82,6 +82,7 @@ export {
   type TerminalRunTarget,
 } from "./terminal-runs.ts";
 export * from "./code-blocks.ts";
+export * from "./external-tool.ts";
 export {
   createNativeSources,
   type NativeSourceOwner,

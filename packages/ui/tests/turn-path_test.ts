@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
 import type { ActivityGroup, TranscriptReply } from "@otk/client";
-import type { Message, Part } from "@otk/protocol";
+import type { Message, Part, ToolCall } from "@otk/protocol";
 import type { WorkRun } from "../components/work-log.ts";
 import {
   equalTurnPathConnections,
@@ -71,6 +71,89 @@ Deno.test("turnPathRunStop formats action, repeated count, delegation agent, and
   );
   assertEquals(delegation.preview, "General - Run Real-Load Staging R15");
   assertEquals(delegation.childSessionID, "tstv1-ses_child");
+});
+
+Deno.test("tool spine stops unfold each run member's payload rather than its chip label", () => {
+  const base = { status: "completed", time: {} } as const;
+  const code = 'return search({ query: "sessions" });';
+  const calls: ToolCall[] = [
+    {
+      ...base,
+      tool: "external",
+      callID: "execute",
+      name: "execute",
+      summary: "execute",
+      input: JSON.stringify({ code }),
+      output: "Session results",
+    },
+    {
+      ...base,
+      tool: "external",
+      callID: "read",
+      name: "read_file",
+      summary: "File Projects/otk/README.md",
+      input: '{"path":"Projects/otk/README.md"}',
+    },
+    {
+      ...base,
+      tool: "external",
+      callID: "command",
+      name: "run_command",
+      summary: "ls -la",
+      output: "README.md",
+    },
+    {
+      ...base,
+      tool: "bash",
+      callID: "bash",
+      command: "git status",
+      output: "working tree clean",
+    },
+  ];
+  const parts = calls.map((call): Part => ({
+    kind: "tool",
+    id: `part-${call.callID}`,
+    call,
+  }));
+  const runs = parts.map((part, index) =>
+    run({ key: part.id, label: calls[index].tool, partIDs: [part.id] })
+  );
+  const path = projectReplyTurnPath({
+    ownerID: "reply",
+    segments: [{ messageID: "reply", parts }],
+    runs,
+  });
+  assertEquals(path.before.map((stop) => stop.detail), [
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+  ]);
+  assertEquals(path.before.map((stop) => stop.toolDetails?.[0].input?.text), [
+    code,
+    '{\n  "path": "Projects/otk/README.md"\n}',
+    undefined,
+    "git status",
+  ]);
+  assertEquals(path.before.map((stop) => stop.toolDetails?.[0].output?.text), [
+    "Session results",
+    undefined,
+    "README.md",
+    "working tree clean",
+  ]);
+  const grouped = turnPathRunStop(
+    "reply",
+    run({
+      label: "Run command",
+      partIDs: [parts[2].id, "not-a-tool", parts[3].id],
+      failureReason: "Command failed",
+      child: "helper",
+    }),
+    new Map(parts.map((part) => [part.id, part])),
+  );
+  assertEquals(grouped.detail, "Run command - Command failed");
+  assertEquals(grouped.childSessionID, "helper");
+  assertEquals(grouped.toolDetails?.map(({ id }) => id), ["command", "bash"]);
 });
 
 Deno.test("projectReplyTurnPath orders pre-prose and post-prose runs around reply and optional Work log end", () => {

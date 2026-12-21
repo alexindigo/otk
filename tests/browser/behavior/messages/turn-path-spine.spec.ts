@@ -1028,7 +1028,14 @@ test("messages.turn-path-spine-geometry-and-interactions", {
 
   await state.controller.call("writeProjectFiles", {
     lease: state.lease.lease,
-    files: { "spine-check.txt": "ok" },
+    files: {
+      "spine-check.txt": [
+        "spine result",
+        "x".repeat(600),
+        ...Array(32).fill("another line"),
+      ]
+        .join("\n"),
+    },
   });
   await toolScript(state, "read", {
     filePath: `${state.directory}/spine-check.txt`,
@@ -1099,7 +1106,7 @@ test("messages.turn-path-spine-geometry-and-interactions", {
   const tip = page.locator(".otk-popover-tooltip:popover-open");
   await expect(tip).toBeVisible();
 
-  // Click chip to unfold inline detail line without shifting prose horizontally;
+  // Click the chip to unfold the tool's input and output without shifting prose;
   // press Escape to fold it away cleanly.
   const chip = toolRow.locator(".otk-turn-path-chip");
   const proseBefore = (await reply.locator(".otk-message-content")
@@ -1107,8 +1114,17 @@ test("messages.turn-path-spine-geometry-and-interactions", {
   await expect(chip).toHaveAttribute("aria-expanded", "false");
   await chip.click();
   await expect(chip).toHaveAttribute("aria-expanded", "true");
-  const note = toolRow.locator(".otk-turn-path-note");
-  await expect(note).toBeVisible();
+  const details = toolRow.locator(".otk-turn-path-tool-details");
+  await expect(details).toBeVisible();
+  await expect(details).toContainText("spine-check.txt");
+  await expect(details).toContainText("spine result");
+  await expect(toolRow.locator(".otk-turn-path-note")).toHaveCount(0);
+  const bounds = await details.evaluate((element) => ({
+    scrollable: element.scrollHeight > element.clientHeight,
+    overflow: element.closest(".otk-turn-path-body")!.scrollWidth -
+      element.closest(".otk-turn-path-body")!.clientWidth,
+  }));
+  expect(bounds).toEqual({ scrollable: true, overflow: 0 });
   const proseExpanded = (await reply.locator(".otk-message-content")
     .boundingBox())!;
   expect(Math.abs(proseExpanded.x - proseBefore.x)).toBeLessThanOrEqual(1);
@@ -1116,12 +1132,12 @@ test("messages.turn-path-spine-geometry-and-interactions", {
   await chip.focus();
   await page.keyboard.press("Escape");
   await expect(chip).toHaveAttribute("aria-expanded", "false");
-  await expect(note).toHaveCount(0);
+  await expect(details).toHaveCount(0);
 
-  // Clicking the bead itself toggles the same inline detail line.
+  // Clicking the bead itself toggles the same inline detail.
   await toolBead.click();
   await expect(chip).toHaveAttribute("aria-expanded", "true");
-  await expect(note).toBeVisible();
+  await expect(details).toBeVisible();
   await toolBead.click();
   await expect(chip).toHaveAttribute("aria-expanded", "false");
 
