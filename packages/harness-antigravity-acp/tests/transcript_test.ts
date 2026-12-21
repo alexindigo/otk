@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import { assert, assertEquals } from "@std/assert";
+import type {
+  ReportPort,
+  SessionsReport,
+  StreamID,
+  TranscriptReport,
+} from "@otk/contract";
+import { Transcript } from "../transcript.ts";
+import { id, updateText } from "./fixture.ts";
+import { wrapTranscriptInvariants } from "./transcript-invariants.ts";
+
+function transcriptFixture(live = true) {
+  const reports: TranscriptReport[] = [];
+  const sessions: SessionsReport[] = [];
+  const stream = "test" as StreamID;
+  const report: ReportPort = wrapTranscriptInvariants({
+    open: () => ({ stream }),
+    close() {},
+    status() {},
+    sessions: (input) => sessions.push(structuredClone(input)),
+    transcript: (input) => reports.push(structuredClone(input)),
+    requests() {},
+    projects() {},
+  });
+  const turn = new Transcript(id, report, live ? stream : undefined);
+  return {
+    turn,
+    reports,
+    sessions,
+    close: () => report.close({ stream }),
+  };
+}
+
+function openTool(turn: Transcript, callID: string, status: string) {
+  turn.update(
+    {
+      sessionUpdate: "tool_call",
+      toolCallId: callID,
+      status,
+      rawInput: { CommandLine: "pwd" },
+    },
+    {},
+    11,
+  );
+}
+
+Deno.test("Cancelled ACP turns settle every open tool before upserting the terminal message", () => {
+  const fixture = transcriptFixture();
+  const { turn, reports } = fixture;
+  turn.begin("prompt", [], {}, 10);
+  turn.update(updateText("agent_message_chunk", "Working"), {}, 11);
+  openTool(turn, "pending-tool", "pending");
+  openTool(turn, "running-tool", "in_progress");
+  openTool(turn, "completed-tool", "completed");
+  assertEquals(turn.tool("running-tool")?.command, "pwd");
+  const terminalEvents = reports.length;
+  turn.end(12, { interrupted: true });
+  const emitted = reports.slice(terminalEvents);
+  const terminal = emitted.findIndex((report) =>
+    report.upsert?.messages?.some((message) => message.terminal)
+  );
+  assert(terminal >= 0);
+  assertEquals(
+    emitted.slice(0, terminal).flatMap((report) =>
+      (report.upsert?.parts ?? []).map(({ part }) => [
+        part.call?.callID,
+        part.call?.status,
+        part.call?.failure?.message,
+      ])
+    ),
+    [
+      ["pending-tool", "error", "Turn did not complete"],
+      ["running-tool", "error", "Turn did not complete"],
+    ],
+  );
+  assertEquals(turn.tool("completed-tool")?.status, "completed");
+  assertEquals(turn.snapshot().at(-1)?.interrupted, true);
+  fixture.close();
+});
+
+Deno.test("Clean ACP live turns and replay turns complete open tools", () => {
+  for (const live of [true, false]) {
+    const fixture = transcriptFixture(live), { turn } = fixture;
+    if (live) turn.begin("clean", [], {}, 10);
+    else turn.update(updateText("user_message_chunk", "Replay"), {}, 10);
+    openTool(turn, "open", "in_progress");
+    turn.end();
+    assertEquals(turn.snapshot().at(-1)?.parts[0].call?.status, "completed");
+    assertEquals(turn.snapshot().at(-1)?.terminal, true);
+    fixture.close();
+  }
+});
+
+Deno.test("ACP usage_update never creates or changes a message", () => {
+  const fixture = transcriptFixture(), { turn, reports } = fixture;
+  const update = { sessionUpdate: "usage_update", used: 12, size: 100 };
+  turn.update(update, {}, 10);
+  assertEquals(turn.snapshot(), []);
+  assertEquals(reports, []);
+  turn.begin("known", [], {}, 11);
+  const before = structuredClone(reports);
+  turn.update(update, {}, 12);
+  assertEquals(reports, before);
+  assertEquals(turn.snapshot().map(({ role }) => role), ["user"]);
+  turn.end();
+  fixture.close();
+});
+
+Deno.test("Failed ACP turns emit ended/error activity with or without an assistant reply", () => {
+  const failure = { kind: "quota", message: "Quota exhausted" };
+  for (const reply of [true, false]) {
+    const fixture = transcriptFixture();
+    const { turn, sessions } = fixture;
+    turn.begin("failed", [], {}, 10);
+    if (reply) {
+      turn.update(updateText("agent_message_chunk", "First text"), {}, 11);
+      openTool(turn, "tool", "in_progress");
+      turn.update(updateText("agent_message_chunk", "Second text"), {}, 12);
+      assertEquals(turn.lastText(), "First text\nSecond text");
+    }
+    turn.end(13, { failure, interrupted: true });
+    assertEquals(sessions.at(-1)?.activity, [{
+      session: id,
+      state: "ended",
+      outcome: "error",
+      cause: failure.message,
+      ...(reply ? { reply: "failed:assistant" } : {}),
+      at: 13,
+    }]);
+    if (reply) {
+      const message = turn.snapshot().at(-1);
+      assertEquals(message?.error, failure);
+      assertEquals(message?.interrupted, false);
+      assertEquals(turn.tool("tool")?.failure?.message, failure.message);
+    } else {
+      assertEquals(turn.snapshot().map(({ role }) => role), ["user"]);
+    }
+    fixture.close();
+  }
+});

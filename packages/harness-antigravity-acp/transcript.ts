@@ -11,6 +11,7 @@ import type {
   TranscriptReport,
 } from "@otk/contract";
 import { AdapterFailure, object, text } from "./acp.ts";
+import { closeOpenTool, toolUpdate } from "./protocol.ts";
 
 export type PromptBlock = { type: "text"; text: string } | {
   type: "image";
@@ -18,6 +19,11 @@ export type PromptBlock = { type: "text"; text: string } | {
   mimeType: string;
 };
 type Turn = { id: string; assistant?: MessageFact; user?: MessageFact };
+type TurnSettlement = {
+  interrupted?: boolean;
+  tokens?: MessageFact["tokens"];
+  failure?: MessageFact["error"];
+};
 
 export function promptBlocks(
   parts: readonly PromptPartInput[],
@@ -56,45 +62,6 @@ function buildUserParts(
 
 function cloneMessage(message: MessageFact): MessageFact {
   return structuredClone(message);
-}
-
-export function toolUpdate(
-  update: Record<string, unknown>,
-  previous?: ToolCallFact,
-): ToolCallFact | undefined {
-  const callID = text(update.toolCallId);
-  if (!callID) return;
-  const title = text(update.title) || previous?.title || "Tool call";
-  const status = update.status === "in_progress"
-    ? "running"
-    : update.status === "completed"
-    ? "completed"
-    : update.status === "failed"
-    ? "error"
-    : update.status === "pending"
-    ? "pending"
-    : previous?.status ?? "pending";
-  const output = Array.isArray(update.content)
-    ? update.content.flatMap(toolText).join("\n")
-    : previous?.output;
-  return {
-    kind: "external",
-    callID,
-    title,
-    name: text(update.name) ?? previous?.name ?? title,
-    summary: title,
-    status,
-    output: output?.slice(0, 64 * 1024),
-    time: {},
-  };
-}
-
-function toolText(item: unknown): string[] {
-  const value = object(item);
-  const block = value?.type === "content" ? object(value.content) : undefined;
-  return block?.type === "text" && typeof block.text === "string"
-    ? [block.text]
-    : [];
 }
 
 /** An ingress decoder per live turn or isolated replay, never a durable store. */
@@ -144,6 +111,17 @@ export class Transcript {
 
   snapshot(): MessageFact[] {
     return this.messages.map(cloneMessage);
+  }
+
+  tool(callID: string): ToolCallFact | undefined {
+    return this.#tools.get(callID);
+  }
+
+  lastText(): string | undefined {
+    return this.#turn?.assistant?.parts
+      .filter((part) => part.kind === "text")
+      .map((part) => part.text ?? "")
+      .join("\n") || undefined;
   }
 
   #user(at: number): MessageFact {
@@ -256,6 +234,7 @@ export class Transcript {
     const update = object(value);
     if (!update) return;
     const variant = update.sessionUpdate;
+    if (variant === "usage_update") return;
     if (variant === "user_message_chunk") {
       if (this.stream) return; // session/prompt already supplied the exact caller-owned input.
       if (this.#turn?.assistant) this.end();
@@ -278,7 +257,7 @@ export class Transcript {
     } else if (variant === "tool_call" || variant === "tool_call_update") {
       const id = text(update.toolCallId);
       if (!id) return;
-      const call = toolUpdate(update, this.#tools.get(id));
+      const call = toolUpdate(update, this.tool(id));
       if (!call) return;
       this.#tools.set(id, call);
       this.#part(this.#assistant(at, selection), {
@@ -289,10 +268,50 @@ export class Transcript {
     }
   }
 
-  end(at?: number, interrupted = false) {
+  #settleTools(assistant: MessageFact, settle: TurnSettlement) {
+    const outcome = settle.interrupted || settle.failure
+      ? "error"
+      : "completed";
+    for (const part of assistant.parts) {
+      if (part.kind !== "tool" || !part.call) continue;
+      const call = closeOpenTool(part.call, outcome, settle.failure?.message);
+      if (call === part.call) continue;
+      this.#tools.set(call.callID, call);
+      this.#part(assistant, { ...part, call });
+    }
+  }
+
+  #endActivity(
+    at: number | undefined,
+    settle: TurnSettlement,
+    assistant?: MessageFact,
+  ) {
+    if (!this.stream || (!assistant && !settle.failure)) return;
+    this.report.sessions({
+      stream: this.stream,
+      activity: [{
+        session: this.sessionID,
+        state: "ended",
+        outcome: settle.failure
+          ? "error"
+          : settle.interrupted
+          ? "aborted"
+          : "idle",
+        ...(settle.failure ? { cause: settle.failure.message } : {}),
+        ...(assistant ? { reply: assistant.id } : {}),
+        at,
+      }],
+    });
+  }
+
+  end(at?: number, settle: TurnSettlement = {}) {
     const assistant = this.#turn?.assistant;
     this.#turn = undefined;
-    if (!assistant) return;
+    if (!assistant) {
+      this.#endActivity(at, settle);
+      return;
+    }
+    this.#settleTools(assistant, settle);
     const streamedParts = assistant.parts.filter(function streamed(part) {
       return part.kind === "text" || part.kind === "reasoning";
     });
@@ -307,7 +326,9 @@ export class Transcript {
       }
     }
     assistant.terminal = true;
-    assistant.interrupted = interrupted;
+    assistant.interrupted = !settle.failure && (settle.interrupted ?? false);
+    if (settle.tokens) assistant.tokens = settle.tokens;
+    if (settle.failure) assistant.error = settle.failure;
     if (at !== undefined) assistant.time.completed = at;
     // Refresh reasoning identities before the bridge seals their canonical
     // bodies. Send the terminal message only after those parts are sealed.
@@ -325,17 +346,6 @@ export class Transcript {
       }),
     });
     this.#emit({ upsert: { messages: [cloneMessage(assistant)] } });
-    if (this.stream) {
-      this.report.sessions({
-        stream: this.stream,
-        activity: [{
-          session: this.sessionID,
-          state: "ended",
-          outcome: interrupted ? "aborted" : "idle",
-          reply: assistant.id,
-          at,
-        }],
-      });
-    }
+    this.#endActivity(at, settle, assistant);
   }
 }
