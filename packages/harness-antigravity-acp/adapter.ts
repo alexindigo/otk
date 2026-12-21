@@ -12,6 +12,7 @@ import type {
   RetireResult,
   SessionCreateInput,
   SessionFact,
+  SessionFailureFact,
   SessionID,
   SessionIdentityFact,
   SessionsListInput,
@@ -60,6 +61,13 @@ import {
 } from "./permissions.ts";
 import { promptBlocks, Transcript } from "./transcript.ts";
 import { acpArgv, checkDependencies } from "./profile.ts";
+import {
+  failureState,
+  nextRevision,
+  type TurnFailure,
+  turnFailure,
+} from "./outcome.ts";
+import { promptTokens } from "./usage.ts";
 
 type SessionState = {
   value: SessionFact;
@@ -70,6 +78,8 @@ type SessionState = {
   snapshot?: Promise<void>;
   fresh?: boolean;
   persisted?: boolean;
+  failure?: SessionFailureFact;
+  failureRevision: number;
 };
 
 export function mergeLiveTurnHistory(
@@ -103,6 +113,8 @@ export class AntigravityAdapter implements Adapter {
   #environment?: EnvironmentView;
   #availability: "connecting" | "connected" | "auth-unavailable" = "connecting";
   #bootstrapped = false;
+  // Keep the publication watermark even when stop() clears session records.
+  #failureRevision = 0;
 
   constructor(
     readonly context: Context,
@@ -122,8 +134,14 @@ export class AntigravityAdapter implements Adapter {
   readonly sessions: Adapter["sessions"] = {
     identities: (input, call) => this.#identities(input.ids, call.signal),
     get: async ({ id }, call) => {
-      const { value, config } = await this.#record(id, call.signal);
-      return { session: { ...value, selection: selection(config) } };
+      const record = await this.#record(id, call.signal);
+      return {
+        session: {
+          ...record.value,
+          selection: selection(record.config),
+          failure: this.#currentFailure(record),
+        },
+      };
     },
     list: (input, call) => this.#listSessions(input, call.signal),
     children: ({ id }, call) => {
@@ -556,7 +574,11 @@ export class AntigravityAdapter implements Adapter {
         if (value.id !== id) continue;
         const prior = this.#records.get(id);
         if (prior) return prior;
-        const record: SessionState = { value, persisted: true };
+        const record: SessionState = {
+          value,
+          persisted: true,
+          failureRevision: 0,
+        };
         this.#records.set(id, record);
         return record;
       }
@@ -612,6 +634,7 @@ export class AntigravityAdapter implements Adapter {
       config,
       fresh: true,
       persisted: false,
+      failureRevision: 0,
     };
     this.#records.set(value.id, record);
     this.#directoryCatalog.observe(config);
@@ -774,6 +797,8 @@ export class AntigravityAdapter implements Adapter {
       this.#stream,
     );
     let dispatched = false, interrupted = false;
+    let tokens: MessageFact["tokens"];
+    let failure: TurnFailure | undefined;
     try {
       await this.#ensureSnapshot(record, signal);
       await this.#activate(peer, record, signal);
@@ -785,18 +810,25 @@ export class AntigravityAdapter implements Adapter {
         sessionId: ids.decode(id),
         prompt: blocks,
       }, this.#signal(undefined, false));
+      const beganAt = this.#now();
+      if (record.failure || !record.failureRevision) {
+        this.#reportTurnFailure(record, beganAt);
+      }
       turn.begin(
         input.correlation,
         blocks,
         selection(record.config),
-        this.#now(),
+        beganAt,
       );
       this.#publish(record, "busy");
       const result = expectObject(
         await (operation?.wait({ until: pending }) ?? pending),
       );
       record.persisted = true;
-      interrupted = result.stopReason === "cancelled";
+      const stopReason = text(result.stopReason);
+      interrupted = stopReason === "cancelled";
+      tokens = promptTokens(result.usage);
+      failure = turnFailure(stopReason, turn.lastText());
       return {
         correlation: input.correlation,
         message: input.correlation,
@@ -809,7 +841,15 @@ export class AntigravityAdapter implements Adapter {
     } finally {
       if (this.#peer === peer && !this.#life?.signal.aborted) {
         this.#permissions.retire(id);
-        turn.end(this.#now(), { interrupted });
+        const endedAt = this.#now();
+        if (failure) this.#reportTurnFailure(record, endedAt, failure);
+        turn.end(endedAt, {
+          interrupted,
+          tokens,
+          ...(failure
+            ? { failure: { kind: failure.kind, message: failure.message } }
+            : {}),
+        });
         this.#publish(record, "idle");
       }
       if (record.turn === turn) record.turn = undefined;
@@ -825,14 +865,44 @@ export class AntigravityAdapter implements Adapter {
     return {};
   }
 
+  #reportTurnFailure(record: SessionState, at: number, failure?: TurnFailure) {
+    const revision = this.#failureRevision = nextRevision(
+      this.#failureRevision,
+      at,
+    );
+    const fact = failureState(revision, failure);
+    record.failureRevision = revision;
+    record.failure = failure ? fact : undefined;
+    if (this.#stream) {
+      this.context.report.transcript({
+        stream: this.#stream,
+        session: record.value.id,
+        state: { failure: fact },
+      });
+    }
+  }
+
+  #currentFailure(record: SessionState): SessionFailureFact | undefined {
+    return record.failure ??
+      (record.failureRevision
+        ? failureState(record.failureRevision)
+        : undefined);
+  }
+
   #publish(record: SessionState, state: "idle" | "busy") {
     const stream = this.#stream, session = record.value.id;
     if (!stream) return;
+    const cause = state === "idle"
+      ? record.failure?.observations[0]?.message
+      : undefined;
     this.context.report.sessions({
       stream,
       upsert: [{
         ...record.value,
-        activity: { session, state },
+        failure: this.#currentFailure(record),
+        activity: cause === undefined
+          ? { session, state }
+          : { session, state: "ended", outcome: "error", cause },
         activityAuthority: "current",
       }],
     });
