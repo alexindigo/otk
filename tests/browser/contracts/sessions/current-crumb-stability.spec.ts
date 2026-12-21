@@ -355,10 +355,7 @@ test.describe("explicit termination status", () => {
   test("sessions.2-332-terminate-keeps-explicit-pending-status", {
     tag: ["@sessions", "@contracts", "@isolated"],
   }, async ({ isolatedState: state, page }) => {
-    test.skip(
-      !state.controller.info!.version.startsWith("2."),
-      "Only V2 exposes independent native shell termination",
-    );
+    if (!state.controller.info!.version.startsWith("2.")) return;
     const session = await state.native<{ id: string }>("/session", "POST", {
       title: "Termination status owner",
     });

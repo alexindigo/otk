@@ -103,7 +103,10 @@ Deno.test("listNativeSessions paginates in asc order and deduplicates across dir
           title: "Updated title",
           time: { created: 101, updated: 210, archived: 205 },
         }),
-        makeSession("ses_3", { location: { directory: "/repo/c" } }),
+        makeSession("ses_3", {
+          location: { directory: "/repo/c" },
+          time: { created: 102, updated: 202 },
+        }),
       ],
       cursor: {},
     });
@@ -128,6 +131,35 @@ Deno.test("listNativeSessions paginates in asc order and deduplicates across dir
       timeUpdated: 210,
       archived: true,
     });
+  } finally {
+    await close();
+  }
+});
+
+Deno.test("listNativeSessions orders creation times and puts tied ancestors before their descendants", async () => {
+  const { client, close } = makeClient(() =>
+    Response.json({
+      data: [
+        makeSession("ses_later", { time: { created: 101, updated: 201 } }),
+        makeSession("ses_b", { parentID: "ses_y" }),
+        makeSession("ses_y", { parentID: "ses_a" }),
+        makeSession("ses_earlier", { time: { created: 99, updated: 199 } }),
+        makeSession("ses_a"),
+        makeSession("ses_z"),
+      ],
+      cursor: {},
+    })
+  );
+  try {
+    const result = await listNativeSessions(client);
+    assertEquals(result.items.map((item) => item.id), [
+      "opcv2-ses_earlier",
+      "opcv2-ses_z",
+      "opcv2-ses_a",
+      "opcv2-ses_y",
+      "opcv2-ses_b",
+      "opcv2-ses_later",
+    ]);
   } finally {
     await close();
   }
@@ -1118,6 +1150,12 @@ Deno.test({
       assert(listedIDs.includes(parent.id));
       assert(listedIDs.includes(childID));
       assert(listedIDs.indexOf(parent.id) < listedIDs.indexOf(childID));
+
+      // Native execution can still be active after the persisted idle clock updates.
+      await waitFor(
+        () => source.api.session.active(),
+        (active) => !active[parent.nativeID] && !active[childRaw.id],
+      );
 
       // 2. quiescence proves idle, resolves effectiveSelection via nativeApplied, and builds witness with childIDs
       const parentQ = await sourceTransfer.quiescence({ sessionID: parent.id });

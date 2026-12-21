@@ -149,15 +149,15 @@ Deno.test("installTargetsWrapper enforces owner check on fresh writes", async ()
 });
 
 Deno.test("writeBrokerMetadata stages 0600 broker.json atomically and captureOwnedFile/Socket guard dev/ino on cleanup", async () => {
-  const root = await Deno.makeTempDir({ prefix: "otk-targets-stage-" });
-  const home = join(root, "home");
-  const staging = join(root, "otk");
+  const root = await Deno.makeTempDir({ prefix: "t-" });
+  const home = join(root, "h");
+  const staging = join(root, "s");
   try {
     await Deno.mkdir(home, { recursive: true });
     await Deno.mkdir(staging, { mode: 0o700 });
     const dir = await installTargets(home);
     const token = generateBrokerToken();
-    const sockName = targetSocketName();
+    const sockName = "b.sock";
 
     const removeBroker = await writeBrokerMetadata(
       dir,
@@ -191,8 +191,8 @@ Deno.test("writeBrokerMetadata stages 0600 broker.json atomically and captureOwn
     }
     assertEquals(brokerExists, false);
 
-    // captureOwnedSocket removes only the exact bound socket inode.
-    const sockPath = join(dir.path, sockName);
+    // Keep the test socket under SUN_LEN even with a long TMPDIR.
+    const sockPath = join(staging, sockName);
     const listener = Deno.listen({ transport: "unix", path: sockPath });
     try {
       const removeSock = await captureOwnedSocket(sockPath, dir.validate);

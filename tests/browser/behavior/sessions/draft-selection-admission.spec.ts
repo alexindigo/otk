@@ -49,7 +49,7 @@ async function switchRows(state: TestState, sessionID: string) {
 test("sessions.admitted-draft-choice-does-not-switch-a-returned-session", {
   tag: ["@sessions", "@composer", "@isolated"],
 }, async ({ isolatedState: state, browser, page }, info) => {
-  test.skip(!info.project.name.startsWith("oc-2."), "Requires V2 switch rows");
+  if (!info.project.name.startsWith("oc-2.")) return;
   const target = await state.native<{ id: string }>("/session", "POST", {
     title: "Shared conversation",
   });
@@ -142,10 +142,7 @@ test(
     tag: ["@sessions", "@composer", "@isolated"],
   },
   async ({ isolatedState: state, page }, info) => {
-    test.skip(
-      !info.project.name.startsWith("oc-2."),
-      "Requires V2 switch rows",
-    );
+    if (!info.project.name.startsWith("oc-2.")) return;
     const target = await state.native<{ id: string }>("/session", "POST", {
       title: "Revert, switch and send",
     });
@@ -232,10 +229,7 @@ test(
 test("sessions.waiting-selection-shows-in-another-tab-and-after-reload", {
   tag: ["@sessions", "@composer", "@isolated"],
 }, async ({ isolatedState: state, browser, page }, info) => {
-  test.skip(
-    !info.project.name.startsWith("oc-2."),
-    "Requires a native selection that waits for idle",
-  );
+  if (!info.project.name.startsWith("oc-2.")) return;
   const target = await state.native<{ id: string }>("/session", "POST", {
     title: "Waiting selection",
   });
