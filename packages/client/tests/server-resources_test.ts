@@ -25,6 +25,7 @@ import {
   type InboxOp,
   type InboxSnapshot,
   type IndexEntry,
+  type ProgressFacts,
   projectSessionHierarchy,
   type ProjectStatus,
   type ServerFrame,
@@ -795,6 +796,57 @@ function fixture(
     listReads,
   };
 }
+
+Deno.test("digest progress borrows global enumeration only before the directory is known", () => {
+  const { receive, resources } = fixture();
+  const global: ProgressFacts = {
+    generation: "index",
+    phase: "enumerating",
+    eligible: null,
+    completed: 20,
+    queued: 0,
+    chunks: 1,
+    messages: 0,
+    activeMs: 0,
+    started: Date.now(),
+    advanced: Date.now(),
+  };
+  const silent = { busy: false, text: "" };
+  try {
+    receive("local", { t: "digest.progress", values: [global] });
+    assertEquals(
+      resources.progress("local", "/unknown").text,
+      "Indexing sessions: 20 found",
+    );
+
+    const summaries = { ...global, phase: "summaries", eligible: 50 } as const;
+    receive("local", {
+      t: "digest.progress",
+      values: [summaries, {
+        ...summaries,
+        directory: "/busy",
+        eligible: 7,
+        completed: 2,
+      }, {
+        ...summaries,
+        directory: "/settled",
+        phase: "ready",
+      }],
+    });
+    assertEquals(resources.progress("local", "/unknown"), silent);
+    assertEquals(resources.progress("local", "/settled"), silent);
+    assertEquals(
+      resources.progress("local", "/busy").text,
+      "Indexing sessions: 2 of 7",
+    );
+    assertEquals(
+      resources.progress("local").text,
+      "Indexing sessions: 20 of 50",
+    );
+  } finally {
+    resources.stop();
+  }
+});
 
 Deno.test("Digest scope sends only changed demand on each attachment", () => {
   const f = fixture();
