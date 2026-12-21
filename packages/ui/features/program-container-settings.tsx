@@ -55,8 +55,12 @@ export function ContainerTemplates(
                   <code>{value.name}</code>
                 </p>
                 <p>
-                  OpenCode {value.opencode}
-                  {value.claude ? `, Claude Code ${value.claude}` : ""}
+                  {value.kind === "bundled" ? "Bundled in image" : (
+                    <>
+                      OpenCode {value.opencode}
+                      {value.claude ? `, Claude Code ${value.claude}` : ""}
+                    </>
+                  )}
                 </p>
                 <p>Network: {value.network}</p>
                 <Show when={!value.paths}>

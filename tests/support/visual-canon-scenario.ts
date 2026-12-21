@@ -318,6 +318,7 @@ export async function visualCanonScenario(
         name: "debian",
         label: "Code review (Debian)",
         network: "host",
+        kind: "injected",
         opencode: "2.2.6",
         mounts: [],
       }],
