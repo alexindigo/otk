@@ -156,6 +156,7 @@ export type ProgramTemplate =
   & ({
     name: string;
     label: string;
+    readonly kind: "bundled" | "injected";
     opencode?: string;
     claude?: string;
     network: "host" | "pasta";
