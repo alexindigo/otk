@@ -6,7 +6,8 @@ export class AdapterFailure extends Error implements ContractFailure {
   constructor(
     readonly code: string,
     readonly text: string,
-    readonly outcome = "rejected",
+    readonly outcome: ContractFailure["outcome"] = "rejected",
+    readonly facts?: ContractFailure["facts"],
   ) {
     super(text);
   }

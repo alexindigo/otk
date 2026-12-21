@@ -80,6 +80,21 @@ type Pending = {
 
 const CATALOG_STORAGE_KEY = "catalogs.directory.config";
 
+export function mergeLiveTurnHistory(
+  replayed: readonly MessageFact[],
+  live: readonly MessageFact[],
+): MessageFact[] {
+  const seen = new Set(replayed.map(function messageID(message) {
+    return message.id;
+  }));
+  return [
+    ...replayed,
+    ...live.filter(function newMessage(message) {
+      return !seen.has(message.id);
+    }),
+  ];
+}
+
 /** The agent speaks only ACP; publication is a one-way port. */
 export class AntigravityAdapter implements Adapter {
   readonly #records = new Map<SessionID, SessionState>();
@@ -511,15 +526,26 @@ export class AntigravityAdapter implements Adapter {
     ids.decode(id);
     const known = this.#records.get(id);
     if (known) return known;
-    for await (const value of this.#list(undefined, signal)) {
-      if (value.id !== id) continue;
-      const prior = this.#records.get(id);
-      if (prior) return prior;
-      const record: SessionState = { value, persisted: true };
-      this.#records.set(id, record);
-      return record;
+    try {
+      for await (const value of this.#list(undefined, signal)) {
+        if (value.id !== id) continue;
+        const prior = this.#records.get(id);
+        if (prior) return prior;
+        const record: SessionState = { value, persisted: true };
+        this.#records.set(id, record);
+        return record;
+      }
+    } catch (error) {
+      signal.throwIfAborted();
+      if (isProviderAuthError(error)) this.#reportAuthUnavailable();
+      throw error;
     }
-    throw new AdapterFailure("session", "That session is no longer available.");
+    throw new AdapterFailure(
+      "session",
+      "That session is no longer available.",
+      "rejected",
+      { sessionAbsent: true },
+    );
   }
 
   async #createSession(input: SessionCreateInput, { signal, operation }: Call) {
@@ -1084,13 +1110,14 @@ export class AntigravityAdapter implements Adapter {
     record: SessionState,
     signal: AbortSignal,
   ): Promise<MessageFact[]> {
+    signal.throwIfAborted();
+    if (record.turn && !record.persisted) return record.turn.snapshot();
     if (!this.#native?.load) {
       throw new AdapterFailure(
         "unsupported",
         "ACP history replay is unavailable",
       );
     }
-    signal.throwIfAborted();
     if (record.fresh && record.loaded === this.#peer) return [];
     const lifetime = new AbortController(),
       channel = this.#signal(AbortSignal.any([signal, lifetime.signal]), false);
@@ -1150,7 +1177,9 @@ export class AntigravityAdapter implements Adapter {
           "unavailable",
         );
       }
-      return replay.messages;
+      return record.turn
+        ? mergeLiveTurnHistory(replay.messages, record.turn.snapshot())
+        : replay.messages;
     } finally {
       lifetime.abort();
       await peer.close();
