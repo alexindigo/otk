@@ -17,6 +17,7 @@ import ActionButton from "../ActionButton.tsx";
 import { sessionOpenControl } from "../session-open.ts";
 import ToolOutput from "./ToolOutput.tsx";
 import { countLabel } from "./count.ts";
+import { taskToolTarget } from "./task-target.ts";
 export function registerTaskTool(tools: ToolRegistry): void {
   tools.registerTyped(
     "task",
@@ -24,7 +25,7 @@ export function registerTaskTool(tools: ToolRegistry): void {
     (call) => ({
       icon: DelegateIcon,
       verb: "Delegate",
-      target: call.agent || "Unknown agent",
+      target: taskToolTarget(call),
       entity: call.agent
         ? { label: call.agent, sessionID: call.childSessionID }
         : undefined,

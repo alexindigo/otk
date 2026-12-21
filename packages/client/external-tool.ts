@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJsonIncremental, tryParseJson } from "@otk/json";
 import type { ExternalCall, ToolCall } from "@otk/protocol";
 
 const targetLimit = 120;
@@ -18,12 +19,10 @@ const targetFields = [
   "id",
 ];
 
-function parseInput(text: string): unknown {
-  try {
-    return JSON.parse(text);
-  } catch {
-    return undefined;
-  }
+function decodeInput(text: string, status: ExternalCall["status"]): unknown {
+  return status === "pending" && text.startsWith("{")
+    ? parseJsonIncremental(text).value
+    : tryParseJson(text);
 }
 
 function inputRecord(value: unknown): Record<string, unknown> | undefined {
@@ -74,8 +73,11 @@ function codeTarget(code: string): string | undefined {
   return fetch ? `fetch ${fetch[1]}` : firstLine(code, true);
 }
 
-function argumentTarget(text: string): string | undefined {
-  const parsed = parseInput(text);
+function argumentTarget(
+  text: string,
+  status: ExternalCall["status"],
+): string | undefined {
+  const parsed = decodeInput(text, status);
   const record = inputRecord(parsed);
   if (record) {
     const code = nonempty(record.code);
@@ -100,7 +102,7 @@ export function externalToolTarget(call: ExternalCall): string | undefined {
   const input = nonempty(call.input);
   const target = summary && singleLine(summary) !== singleLine(call.name)
     ? summary
-    : input && argumentTarget(input);
+    : input && argumentTarget(input, call.status);
   return target ? elide(singleLine(target), targetLimit) : undefined;
 }
 
@@ -126,10 +128,10 @@ function inputDetail(
     : undefined;
 }
 
-function externalInput(value: string | undefined): TurnPathToolDetail["input"] {
-  const text = nonempty(value);
+function externalInput(call: ExternalCall): TurnPathToolDetail["input"] {
+  const text = nonempty(call.input);
   if (!text) return;
-  const parsed = parseInput(text);
+  const parsed = decodeInput(text, call.status);
   const record = inputRecord(parsed);
   if (parsed === null || (record && !Object.keys(record).length)) return;
   const code = nonempty(record?.code);
@@ -144,7 +146,7 @@ function externalInput(value: string | undefined): TurnPathToolDetail["input"] {
 function toolInput(call: ToolCall): TurnPathToolDetail["input"] {
   switch (call.tool) {
     case "external":
-      return externalInput(call.input);
+      return externalInput(call);
     case "bash":
       return inputDetail("Command", call.command, "bash");
     case "read":

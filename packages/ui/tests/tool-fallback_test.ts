@@ -2,6 +2,17 @@
 import { assertEquals } from "@std/assert";
 import type { ExternalCall } from "@otk/protocol";
 import { toolBrief, ToolRegistry } from "../registries/renderers.ts";
+import { taskToolTarget } from "../components/tools/task-target.ts";
+
+Deno.test("task presentation identifies a pending subagent before its name arrives", () => {
+  assertEquals(taskToolTarget({ status: "pending" }), "subagent");
+  assertEquals(
+    taskToolTarget({ status: "pending", agent: "junior" }),
+    "junior",
+  );
+  assertEquals(taskToolTarget({ status: "completed" }), "Unknown agent");
+});
+
 Deno.test("unknown tool presentation has one name and only distinct detail", () => {
   const registry = new ToolRegistry();
   const call: ExternalCall = {

@@ -14,6 +14,7 @@ async function verify(): Promise<void> {
       alias: {
         "@otk/client": root + "packages/client/mod.ts",
         "@otk/protocol": root + "packages/protocol/mod.ts",
+        "@otk/json": root + "packages/json/mod.ts",
       },
     },
     plugins: [

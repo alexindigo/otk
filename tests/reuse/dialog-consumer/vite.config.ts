@@ -12,6 +12,8 @@ export default defineConfig({
         new URL("../../../packages/client/mod.ts", import.meta.url).pathname,
       "@otk/protocol":
         new URL("../../../packages/protocol/mod.ts", import.meta.url).pathname,
+      "@otk/json":
+        new URL("../../../packages/json/mod.ts", import.meta.url).pathname,
     },
   },
   plugins: [solid({ compiler: "native", hot: false })],

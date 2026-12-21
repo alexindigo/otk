@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { isAssistantTerminal, isRealPrompt } from "./native-message-state.ts";
 import type { PublicFailureFact as PublicFailure } from "@otk/contract";
+import { parseJsonRecord } from "@otk/json";
 import { outcomeTime } from "./native-outcome-time.ts";
 import type { NativeSessionView } from "./session-view.ts";
 import type { NativeSourceViewFact, SessionFailureFact } from "@otk/contract";
@@ -4829,7 +4830,7 @@ export class Transcript {
           ...record(d.native) as NonNullable<NativeMessage["metadata"]>,
         };
       }
-      const input = record(tool.state.input);
+      const input = parseJsonRecord(tool.state.input, { partial: true });
       tool.state = {
         status: event.type.endsWith("success") ? "completed" : "error",
         input,
