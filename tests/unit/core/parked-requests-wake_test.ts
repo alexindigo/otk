@@ -223,6 +223,53 @@ test("wake remembers a reconnect edge before an unavailable attempt unwinds", as
   }
 });
 
+test("startup completion wakes a read parked after the readable edge", async function () {
+  const { registry, coordinator, request, events, close } = await setup();
+  const owner = "host";
+  const generation = "starting";
+  let ready = false;
+  let attempts = 0;
+  registry.register("test.parked", {
+    params: (p) => ({ owner: String(p.owner) }),
+    execution: readExecution(() => ({})),
+    handler: (_ctx, { owner }) =>
+      withHarnessFailure(owner, () => {
+        attempts++;
+        if (!ready) {
+          throw new OperationFailure(
+            "unavailable",
+            "native.unavailable",
+            undefined,
+          );
+        }
+        return owner;
+      }),
+  });
+  try {
+    coordinator.wakeReadable(owner, generation);
+    const ref = await request("test.parked", { owner });
+    await coordinator.idle();
+    const waiting = events.at(-1);
+    assert(waiting?.t === "request.progress");
+    assertEquals(waiting.progress, {
+      phase: "waiting",
+      code: "backend-unavailable",
+    });
+    assertEquals(attempts, 1);
+
+    ready = true;
+    coordinator.wake(owner, generation);
+    await coordinator.idle();
+    const result = events.at(-1);
+    assert(result?.t === "request.result");
+    assertEquals(result.ref, ref);
+    assertEquals(result.outcome, { ok: true, result: owner });
+    assertEquals(attempts, 2);
+  } finally {
+    await close();
+  }
+});
+
 test("D113: native readiness edge during parking resumes the unfenced intent", async () => {
   const harness = stub();
   const instances = InstanceRegistry.standalone(harness);
