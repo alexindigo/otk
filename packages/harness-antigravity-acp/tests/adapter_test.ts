@@ -16,7 +16,8 @@ import {
 } from "../catalogs.ts";
 import { antigravitySessionID as ids } from "../ids.ts";
 import { permissionResponse } from "../permissions.ts";
-import { promptBlocks, toolUpdate } from "../transcript.ts";
+import { toolUpdate } from "../protocol.ts";
+import { promptBlocks } from "../transcript.ts";
 import {
   directory,
   fake,

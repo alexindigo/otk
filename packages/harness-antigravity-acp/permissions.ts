@@ -7,9 +7,11 @@ import type {
   RequestFact,
   SessionID,
   StreamID,
+  ToolCallFact,
 } from "@otk/contract";
 import { AdapterFailure, expectObject, expectText, text } from "./acp.ts";
 import { antigravitySessionID as ids } from "./ids.ts";
+import { approvalSubject } from "./protocol.ts";
 import { AcpError } from "./rpc.ts";
 
 export function offeredOptions(raw: unknown): ApprovalOptionFact[] {
@@ -32,19 +34,16 @@ export function permissionRequest(
   id: string,
   raw: unknown,
   now: number,
+  tracked?: ToolCallFact,
 ): RequestFact {
   const { toolCall, options } = expectObject(raw);
   const tool = expectObject(toolCall);
-  const title = text(tool.title) ?? "Tool permission";
   return {
     id,
-    title,
+    ...approvalSubject(tool, tracked),
     kind: "permission",
     permissionKind: text(tool.kind) ?? "tool",
-    patterns: [],
-    alwaysPatterns: [],
     options: offeredOptions(options),
-    detail: { kind: "generic", summary: title },
     toolCall: expectText(tool.toolCallId),
     time: now,
   };

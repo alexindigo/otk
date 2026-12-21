@@ -809,7 +809,7 @@ export class AntigravityAdapter implements Adapter {
     } finally {
       if (this.#peer === peer && !this.#life?.signal.aborted) {
         this.#permissions.retire(id);
-        turn.end(this.#now(), interrupted);
+        turn.end(this.#now(), { interrupted });
         this.#publish(record, "idle");
       }
       if (record.turn === turn) record.turn = undefined;
@@ -864,10 +864,12 @@ export class AntigravityAdapter implements Adapter {
       id = ids.encode(expectText(params.sessionId));
     const record = this.#records.get(id), stream = this.#stream;
     if (!record?.turn || !stream) return Promise.resolve(permissionResponse());
+    const callID = text(object(params.toolCall)?.toolCallId);
     const request = permissionRequest(
       `${this.#generation}:${++this.#count}`,
       raw,
       this.#now(),
+      callID ? record.turn.tool(callID) : undefined,
     );
     return this.#permissions.ask(stream, id, request);
   }
