@@ -4,17 +4,11 @@ import type {
   AdapterCapabilities,
   Call,
   Context,
-  DirectoryCatalogDemandInput,
-  DirectoryCatalogDemandResult,
-  DirectoryCatalogRefreshResult,
-  DirectoryCatalogWatchResult,
   EnvironmentView,
   MessageFact,
   MessagesListInput,
-  PermissionReplyInput,
   PromptSendInput,
   Registration,
-  RequestFact,
   RetireResult,
   SessionCreateInput,
   SessionFact,
@@ -45,22 +39,20 @@ import {
   agentCatalog,
   type ConfigCatalog,
   configCatalog,
-  configCatalogEqual,
-  directoryAgentCatalog,
-  mergeCliModels,
-  mergeConfigCatalog,
   mergeVariantsByModel,
   modelCatalog,
-  parseCliModels,
-  parseConfigCatalog,
   resolveAcpSelection,
   selection,
-  serializeConfigCatalog,
 } from "./catalogs.ts";
+import { DirectoryCatalog } from "./directory-catalog.ts";
 import { nativeList, session, sessionPage } from "./sessions.ts";
-import { permissionRequest, permissionResponse } from "./permissions.ts";
+import {
+  PermissionQueue,
+  permissionRequest,
+  permissionResponse,
+} from "./permissions.ts";
 import { promptBlocks, Transcript } from "./transcript.ts";
-import { acpArgv, checkDependencies, modelsArgv } from "./profile.ts";
+import { acpArgv, checkDependencies } from "./profile.ts";
 
 type SessionState = {
   value: SessionFact;
@@ -72,13 +64,6 @@ type SessionState = {
   fresh?: boolean;
   persisted?: boolean;
 };
-type Pending = {
-  session: SessionID;
-  request: RequestFact;
-  response: PromiseWithResolvers<ReturnType<typeof permissionResponse>>;
-};
-
-const CATALOG_STORAGE_KEY = "catalogs.directory.config";
 
 export function mergeLiveTurnHistory(
   replayed: readonly MessageFact[],
@@ -100,7 +85,8 @@ export class AntigravityAdapter implements Adapter {
   readonly #records = new Map<SessionID, SessionState>();
   readonly #held = new Set<SessionID>();
   readonly #snapshotted = new Set<SessionID>();
-  readonly #permissions = new Map<string, Pending>();
+  readonly #permissions: PermissionQueue;
+  readonly #directoryCatalog: DirectoryCatalog;
   #generation = crypto.randomUUID();
   #count = 0;
   #stream?: StreamID;
@@ -108,20 +94,19 @@ export class AntigravityAdapter implements Adapter {
   #native?: ReturnType<typeof agentCapabilities>;
   #life?: AbortController;
   #environment?: EnvironmentView;
-  #models = false;
-  #agents = false;
-  #cachedConfig?: ConfigCatalog;
-  #cachedLoaded = false;
-  #cachedLoad?: Promise<void>;
-  #cliModelsRun?: {
-    controller: AbortController;
-    signal: AbortSignal;
-    done: Promise<void>;
-  };
   #availability: "connecting" | "connected" | "auth-unavailable" = "connecting";
   #bootstrapped = false;
 
-  constructor(readonly context: Context, readonly requestms = 15000) {}
+  constructor(readonly context: Context, readonly requestms = 15000) {
+    this.#permissions = new PermissionQueue(context, () => this.#stream);
+    this.#directoryCatalog = new DirectoryCatalog(
+      context,
+      () => this.#life,
+      () => this.#environment,
+      () => this.#availability === "connected",
+      (signal, finite) => this.#signal(signal, finite),
+    );
+  }
 
   readonly sessions: Adapter["sessions"] = {
     identities: (input, call) => this.#identities(input.ids, call.signal),
@@ -161,33 +146,21 @@ export class AntigravityAdapter implements Adapter {
         abort: ({ id }, call) => this.#abort(id, call),
       },
       permissions: {
-        list: ({ id }, call) => {
-          ids.decode(id);
-          call.signal.throwIfAborted();
-          return Promise.resolve({
-            items: [...this.#permissions.values()].filter(
-              function scoped(pending) {
-                return pending.session === id;
-              },
-            ).map(function request(pending) {
-              return pending.request;
-            }),
-          });
-        },
-        reply: (input, call) => this.#replyPermission(input, call),
+        list: ({ id }, call) => this.#permissions.list(id, call),
+        reply: (input, call) => this.#permissions.reply(input, call),
       },
       "catalogs.directory": {
-        watch: (_input, call) => this.#watchDirectoryCatalog(call.signal),
+        watch: (_input, call) => this.#directoryCatalog.watch(call.signal),
         demand: (input, call) =>
-          this.#demandDirectoryCatalog(input, call.signal),
-        refresh: (_input, call) => this.#refreshDirectoryCatalog(call.signal),
+          this.#directoryCatalog.demand(input, call.signal),
+        refresh: (_input, call) => this.#directoryCatalog.refresh(call.signal),
       },
       "catalogs.session": {
-        models: this.#models
+        models: this.#directoryCatalog.models
           ? async ({ id }, call) =>
             modelCatalog((await this.#record(id, call.signal)).config)
           : undefined,
-        agents: this.#agents
+        agents: this.#directoryCatalog.agents
           ? async ({ id }, call) => ({
             items: agentCatalog((await this.#record(id, call.signal)).config),
           })
@@ -247,7 +220,7 @@ export class AntigravityAdapter implements Adapter {
         await this.#read(peer, "initialize", initialize, call.signal),
       );
       life.signal.throwIfAborted();
-      await this.#ensureCachedCatalog(call.signal);
+      await this.#directoryCatalog.ensureCached(call.signal);
       life.signal.throwIfAborted();
       if (this.#native.list) {
         try {
@@ -295,13 +268,13 @@ export class AntigravityAdapter implements Adapter {
         bootstrapped: true,
       });
     }
-    if (signedIn) void this.#fetchCliModels();
+    if (signedIn) void this.#directoryCatalog.fetchCliModels();
   }
 
   #reportAuthUnavailable() {
     if (this.#availability === "auth-unavailable") return;
     this.#availability = "auth-unavailable";
-    this.#cliModelsRun?.controller.abort();
+    this.#directoryCatalog.abort();
     this.context.report.status({
       state: "unavailable",
       problem: PROVIDER_AUTH_PROBLEM,
@@ -311,7 +284,7 @@ export class AntigravityAdapter implements Adapter {
 
   #disconnect(life: AbortController) {
     if (this.#life !== life || life.signal.aborted) return;
-    this.#retirePermissions();
+    this.#permissions.retire();
     if (this.#stream) {
       for (const session of this.#records.keys()) {
         this.context.report.transcript({
@@ -332,26 +305,22 @@ export class AntigravityAdapter implements Adapter {
 
   async stop(): Promise<StopResult> {
     const life = this.#life, peer = this.#peer;
-    const cliModelsRun = this.#cliModelsRun;
     this.#life = undefined;
     this.#peer = undefined;
     this.#native = undefined;
     this.#availability = "connecting";
     this.#bootstrapped = false;
-    this.#retirePermissions();
+    this.#permissions.retire();
     if (this.#stream) this.context.report.close({ stream: this.#stream });
     this.#stream = undefined;
     this.#environment = undefined;
     this.#records.clear();
     this.#held.clear();
     this.#snapshotted.clear();
-    this.#cachedConfig = undefined;
-    this.#cachedLoaded = false;
-    this.#cachedLoad = undefined;
-    this.#cliModelsRun = undefined;
+    const cliModelsDone = this.#directoryCatalog.reset();
     this.#generation = crypto.randomUUID();
     life?.abort();
-    await Promise.all([peer?.close(), cliModelsRun?.done]);
+    await Promise.all([peer?.close(), cliModelsDone]);
     return {};
   }
 
@@ -588,194 +557,9 @@ export class AntigravityAdapter implements Adapter {
       persisted: false,
     };
     this.#records.set(value.id, record);
-    this.#observeConfig(config);
+    this.#directoryCatalog.observe(config);
     this.#publish(record, "idle");
     return { session: { ...value, selection: selection(config) } };
-  }
-
-  async #ensureCachedCatalog(signal?: AbortSignal) {
-    signal?.throwIfAborted();
-    if (this.#cachedLoaded) return;
-    const storage = this.context.storage;
-    if (!storage) {
-      this.#cachedLoaded = true;
-      return;
-    }
-    if (!this.#cachedLoad) {
-      const life = this.#life;
-      const run = storage.get(
-        { key: CATALOG_STORAGE_KEY },
-        { signal: this.#signal(signal) },
-      ).then((result) => {
-        if (this.#life !== life) return;
-        const parsed = parseConfigCatalog(result.value);
-        if (parsed) {
-          this.#cachedConfig = mergeConfigCatalog(parsed, this.#cachedConfig);
-        }
-        this.#cachedLoaded = true;
-      }, (error) => {
-        if (this.#life !== life) return;
-        this.context.log({
-          text: `ACP directory catalog storage read failed: ${String(error)}`,
-        });
-        this.#cachedLoaded = true;
-      }).finally(() => {
-        if (this.#cachedLoad === run) this.#cachedLoad = undefined;
-      });
-      this.#cachedLoad = run;
-    }
-    await this.#cachedLoad;
-    signal?.throwIfAborted();
-  }
-
-  #observeConfig(catalog: ConfigCatalog) {
-    this.#catalogs(catalog);
-    if (!catalog.model && !catalog.mode && !catalog.thoughtLevel) return;
-    const merged = mergeConfigCatalog(this.#cachedConfig, catalog);
-    if (configCatalogEqual(this.#cachedConfig, merged)) return;
-    this.#cachedConfig = merged;
-    const storage = this.context.storage;
-    if (storage) {
-      void storage.put(
-        { key: CATALOG_STORAGE_KEY, value: serializeConfigCatalog(merged) },
-        { signal: this.#signal(undefined) },
-      ).catch((error) => {
-        this.context.log({
-          text: `ACP directory catalog storage write failed: ${String(error)}`,
-        });
-      });
-    }
-    this.context.report.status({ changed: ["catalogs.directory"] });
-  }
-
-  async #fetchCliModels(signal?: AbortSignal): Promise<void> {
-    signal?.throwIfAborted();
-    const { home, process } = this.#environment?.facets ?? {};
-    if (this.#availability !== "connected" || !home || !process) return;
-
-    let run = this.#cliModelsRun;
-    if (!run) {
-      const controller = new AbortController();
-      const source = signal
-        ? AbortSignal.any([controller.signal, signal])
-        : controller.signal;
-      const call = { signal: this.#signal(source, false) };
-      const done = Promise.resolve().then(async () => {
-        const { handle } = await process.run(
-          { argv: modelsArgv(home.path) },
-          call,
-        );
-        const { stdout, stderr } = await process.output({ handle }, call);
-        const [output] = await Promise.all([
-          new Response(stdout).text(),
-          stderr.pipeTo(new WritableStream()),
-        ]);
-        call.signal.throwIfAborted();
-        // The process facet has no exit code. The helper writes only on success.
-        const catalog = parseCliModels(output);
-        if (catalog) {
-          this.#observeConfig(mergeCliModels(this.#cachedConfig, catalog));
-        }
-      }).catch(() => {
-        if (!call.signal.aborted) {
-          this.context.log({ text: "Could not read Antigravity CLI models." });
-        }
-      }).finally(() => {
-        if (this.#cliModelsRun?.done === done) this.#cliModelsRun = undefined;
-      });
-      run = this.#cliModelsRun = { controller, signal: call.signal, done };
-    }
-
-    // A caller joining existing work can leave without cancelling the owner.
-    if (signal) {
-      const cancelled = Promise.withResolvers<never>();
-      const cancel = () => cancelled.reject(signal.reason);
-      signal.addEventListener("abort", cancel, { once: true });
-      try {
-        await Promise.race([run.done, cancelled.promise]);
-        signal.throwIfAborted();
-      } finally {
-        signal.removeEventListener("abort", cancel);
-      }
-    } else {
-      await run.done;
-    }
-    if (run.signal.aborted) await this.#fetchCliModels(signal);
-  }
-
-  async #watchDirectoryCatalog(
-    signal: AbortSignal,
-  ): Promise<DirectoryCatalogWatchResult> {
-    signal.throwIfAborted();
-    await this.#ensureCachedCatalog(signal);
-    signal.throwIfAborted();
-    if (this.#availability !== "connected") {
-      return {
-        paths: { style: "posix" },
-        values: {
-          models: { state: "unavailable" },
-          agents: { state: "unavailable" },
-        },
-      };
-    }
-    if (!this.#cachedConfig?.model?.values.length) void this.#fetchCliModels();
-    return {
-      paths: { style: "posix" },
-      values: {
-        models: { state: "ready", value: modelCatalog(this.#cachedConfig) },
-        agents: {
-          state: "ready",
-          value: directoryAgentCatalog(this.#cachedConfig),
-        },
-      },
-    };
-  }
-
-  async #demandDirectoryCatalog(
-    input: DirectoryCatalogDemandInput,
-    signal: AbortSignal,
-  ): Promise<DirectoryCatalogDemandResult> {
-    signal.throwIfAborted();
-    if (input.intent !== "warm" && input.intent !== "consumer") return {};
-    await this.#ensureCachedCatalog(signal);
-    if (!this.#cachedConfig?.model?.values.length) {
-      if (input.intent === "consumer") await this.#fetchCliModels(signal);
-      else void this.#fetchCliModels();
-    }
-    return {};
-  }
-
-  async #refreshDirectoryCatalog(
-    signal: AbortSignal,
-  ): Promise<DirectoryCatalogRefreshResult> {
-    signal.throwIfAborted();
-    await this.#ensureCachedCatalog(signal);
-    await this.#fetchCliModels(signal);
-    return {};
-  }
-
-  #catalogs(catalog: ConfigCatalog) {
-    const models = this.#models || !!catalog.model,
-      agents = this.#agents || !!catalog.mode;
-    if (models === this.#models && agents === this.#agents) return;
-    this.#models = models;
-    this.#agents = agents;
-    this.context.report.status({
-      capabilities: [
-        "sessions.create",
-        "sessions.live.hold",
-        "sessions.live.release",
-        "prompt.send",
-        "prompt.abort",
-        "permissions.list",
-        "permissions.reply",
-        "catalogs.directory.watch",
-        "catalogs.directory.demand",
-        "catalogs.directory.refresh",
-        ...(models ? ["catalogs.session.models"] : []),
-        ...(agents ? ["catalogs.session.agents"] : []),
-      ],
-    });
   }
 
   #setup(value: SessionFact) {
@@ -820,7 +604,7 @@ export class AntigravityAdapter implements Adapter {
       ...(variantsByModel ? { variantsByModel } : {}),
     };
     record.config = next;
-    this.#observeConfig(next);
+    this.#directoryCatalog.observe(next);
     if (this.#stream) {
       this.context.report.transcript({
         stream: this.#stream,
@@ -967,7 +751,7 @@ export class AntigravityAdapter implements Adapter {
       throw nativeFailure(error, dispatched);
     } finally {
       if (this.#peer === peer && !this.#life?.signal.aborted) {
-        this.#retirePermissions(id);
+        this.#permissions.retire(id);
         turn.end(this.#now(), interrupted);
         this.#publish(record, "idle");
       }
@@ -980,7 +764,7 @@ export class AntigravityAdapter implements Adapter {
     if (!this.#records.get(id)?.turn) return {};
     await operation?.beforeEffect();
     await peer.notify("session/cancel", { sessionId });
-    this.#retirePermissions(id);
+    this.#permissions.retire(id);
     return {};
   }
 
@@ -1025,51 +809,7 @@ export class AntigravityAdapter implements Adapter {
       raw,
       this.#now(),
     );
-    const response = Promise.withResolvers<
-      ReturnType<typeof permissionResponse>
-    >();
-    this.#permissions.set(request.id, { request, response, session: id });
-    this.context.report.requests({ stream, session: id, upsert: [request] });
-    return response.promise;
-  }
-
-  async #replyPermission(input: PermissionReplyInput, { operation }: Call) {
-    const pending = this.#permissions.get(input.requestID);
-    if (
-      !pending?.request.options?.some((option) => option.id === input.optionId)
-    ) {
-      throw new AdapterFailure(
-        "permission",
-        "Permission option is no longer offered",
-      );
-    }
-    await operation?.beforeEffect();
-    if (this.#permissions.get(input.requestID) !== pending) {
-      throw new AdapterFailure("permission", "Permission is no longer pending");
-    }
-    this.#finishPermission(pending, input.optionId);
-    return {};
-  }
-
-  #finishPermission(pending: Pending, optionId?: string) {
-    const { id } = pending.request;
-    this.#permissions.delete(id);
-    pending.response.resolve(permissionResponse(optionId));
-    if (this.#stream) {
-      this.context.report.requests({
-        stream: this.#stream,
-        session: pending.session,
-        remove: [id],
-      });
-    }
-  }
-
-  #retirePermissions(session?: SessionID) {
-    for (const pending of this.#permissions.values()) {
-      if (!session || pending.session === session) {
-        this.#finishPermission(pending);
-      }
-    }
+    return this.#permissions.ask(stream, id, request);
   }
 
   async #ensureSnapshot(record: SessionState, signal: AbortSignal) {
