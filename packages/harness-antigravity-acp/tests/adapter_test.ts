@@ -578,7 +578,7 @@ Deno.test("ACP signed-out adapter reports unavailable quietly instead of failing
   }
 });
 
-Deno.test("ACP adapter serves identity, list entry, and empty history for fresh unpersisted sessions until first turn persists", async () => {
+Deno.test("ACP adapter serves identity, list entry, and live history before the first turn persists", async () => {
   const peer = fake(false, { persistOnPrompt: true }),
     f = fixture(peer),
     { core } = f.adapter;
@@ -615,8 +615,7 @@ Deno.test("ACP adapter serves identity, list entry, and empty history for fresh 
     assertEquals(peer.methods.includes("session/load"), false);
     assertEquals(peer.pipes(), 1);
 
-    // Starting a prompt clears fresh; while the first turn is still unpersisted (-32002),
-    // listMessages returns [] instead of failing the live session.
+    // While the first turn is unpersisted, history comes from the live decoder.
     const call = f.adapter.capabilities.prompt!.prompt({
       sessionID: id,
       mode: "normal",
@@ -625,8 +624,8 @@ Deno.test("ACP adapter serves identity, list entry, and empty history for fresh 
     });
     await f.observe((op) => op.op === "permission.upsert");
     const midTurnPage = await core.listMessages(id, {});
-    assertEquals(midTurnPage.items, []);
-    assertEquals(peer.methods.includes("session/load"), true);
+    const loadedMidTurn = peer.methods.includes("session/load");
+    const pipesMidTurn = peer.pipes();
 
     const [request] = await f.adapter.capabilities.permissions!.listPermissions(
       id,
@@ -637,6 +636,12 @@ Deno.test("ACP adapter serves identity, list entry, and empty history for fresh 
       optionId: "one",
     });
     assertEquals(await call, { messageID: "first-turn", state: "started" });
+    assertEquals(
+      midTurnPage.items.map((item) => [item.id, item.role]),
+      [["first-turn", "user"], ["first-turn:assistant", "assistant"]],
+    );
+    assertEquals(loadedMidTurn, false);
+    assertEquals(pipesMidTurn, 1);
 
     // Once the turn persists, session/list returns it once (no duplicate) and session/load replays history.
     assertEquals(

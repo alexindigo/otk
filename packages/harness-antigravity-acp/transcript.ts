@@ -40,6 +40,24 @@ export function promptBlocks(
   });
 }
 
+function buildUserParts(
+  messageID: string,
+  blocks: readonly PromptBlock[],
+): PartFact[] {
+  return blocks.flatMap(function buildPart(block, index): PartFact[] {
+    const id = `${messageID}:input:${index}`;
+    if (block.type === "image") {
+      return [{ kind: "file", id, name: "Image", mime: block.mimeType }];
+    }
+    if (!block.text) return [];
+    return [{ kind: "text", id, synthetic: false, text: block.text }];
+  });
+}
+
+function cloneMessage(message: MessageFact): MessageFact {
+  return structuredClone(message);
+}
+
 export function toolUpdate(
   update: Record<string, unknown>,
   previous?: ToolCallFact,
@@ -108,18 +126,27 @@ export class Transcript {
 
   begin(
     messageID: string,
-    blocks: PromptBlock[],
+    blocks: readonly PromptBlock[],
     selection: SelectionFact,
     at: number,
   ) {
-    this.#turn = { id: messageID };
-    const user = this.#user(at, selection);
-    for (const [index, block] of blocks.entries()) {
-      this.#content(user, `${user.id}:input:${index}`, "text", block, at);
-    }
+    const user: MessageFact = {
+      id: messageID,
+      role: "user",
+      time: { created: at },
+      parts: buildUserParts(messageID, blocks),
+      ...selection,
+    };
+    this.messages.push(user);
+    this.#turn = { id: messageID, user };
+    this.#emit({ upsert: { messages: [cloneMessage(user)] } });
   }
 
-  #user(at: number, selection: SelectionFact = {}): MessageFact {
+  snapshot(): MessageFact[] {
+    return this.messages.map(cloneMessage);
+  }
+
+  #user(at: number): MessageFact {
     const turn = this.#turn ??= { id: `acp:${this.messages.length}:user` };
     if (turn.user) return turn.user;
     const message: MessageFact = {
@@ -127,7 +154,6 @@ export class Transcript {
       role: "user",
       time: { created: at },
       parts: [],
-      ...selection,
     };
     this.#add(message);
     return turn.user = message;
@@ -209,8 +235,13 @@ export class Transcript {
       (kind === "text"
         ? { kind, id, synthetic: false }
         : { kind, id, time: { start: at } });
+    const next = { ...identity, text: raw + block.text };
+    if (message.role !== "assistant") {
+      this.#part(message, next, Boolean(this.stream));
+      return;
+    }
     if (this.stream && !previous) this.#part(message, identity);
-    this.#part(message, { ...identity, text: raw + block.text }, false);
+    this.#part(message, next, false);
     this.#emit({
       append: [{
         message: message.id,
@@ -262,18 +293,38 @@ export class Transcript {
     const assistant = this.#turn?.assistant;
     this.#turn = undefined;
     if (!assistant) return;
+    const streamedParts = assistant.parts.filter(function streamed(part) {
+      return part.kind === "text" || part.kind === "reasoning";
+    });
+    const closedReasoning: { message: string; part: PartFact }[] = [];
+    for (const part of streamedParts) {
+      if (
+        part.kind === "reasoning" && at !== undefined && part.time &&
+        part.time.end === undefined
+      ) {
+        part.time = { ...part.time, end: at };
+        closedReasoning.push({ message: assistant.id, part });
+      }
+    }
     assistant.terminal = true;
     assistant.interrupted = interrupted;
     if (at !== undefined) assistant.time.completed = at;
-    const { parts: _, ...header } = assistant;
-    this.#emit({ upsert: { messages: [{ ...header, parts: [] }] } });
+    // Refresh reasoning identities before the bridge seals their canonical
+    // bodies. Send the terminal message only after those parts are sealed.
     this.#emit({
-      ended: assistant.parts.filter(function streamed(part) {
-        return part.kind === "text" || part.kind === "reasoning";
-      }).map(function partKey(part) {
+      ...(closedReasoning.length && { upsert: { parts: closedReasoning } }),
+      ended: streamedParts.map(function partKey(part) {
         return { message: assistant.id, part: part.id };
       }),
+      final: streamedParts.map(function canonical(part) {
+        return {
+          key: { message: assistant.id, part: part.id },
+          kind: part.kind,
+          text: part.text ?? "",
+        };
+      }),
     });
+    this.#emit({ upsert: { messages: [cloneMessage(assistant)] } });
     if (this.stream) {
       this.report.sessions({
         stream: this.stream,
