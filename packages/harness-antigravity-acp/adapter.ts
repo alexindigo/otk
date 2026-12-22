@@ -5,7 +5,6 @@ import type {
   Call,
   Context,
   EnvironmentView,
-  MessageFact,
   PromptSendInput,
   Registration,
   RetireResult,
@@ -72,10 +71,12 @@ import {
   turnFailure,
 } from "./outcome.ts";
 import { promptTokens } from "./usage.ts";
+import { type RunSettlement, TurnRun } from "./turns.ts";
 import { joined } from "./work.ts";
 
 type SessionState = HistoryRecord & {
-  activeRun?: { id: string; startedAt: number };
+  pending?: TurnRun;
+  activeRun?: TurnRun;
   lastTerminal?: AcpTerminal;
   activating?: Promise<void>;
   failure?: SessionFailureFact;
@@ -707,7 +708,7 @@ export class AntigravityAdapter implements Adapter {
   async #prompt(input: PromptSendInput, { signal, operation }: Call) {
     const peer = this.#active(), id = input.id;
     const record = await this.#record(id, signal);
-    if (record.turn) {
+    if (record.pending || record.activeRun) {
       return {
         state: "blocked" as const,
         correlation: input.correlation,
@@ -724,19 +725,15 @@ export class AntigravityAdapter implements Adapter {
       );
     }
     const blocks = promptBlocks(input.parts, !!this.#native?.image);
-    const turn = record.turn = new Transcript(
-      id,
-      this.context.report,
-      this.#stream,
-      () => record.value.title,
-    );
-    let dispatched = false, interrupted = false, failed = false;
-    let tokens: MessageFact["tokens"];
-    let failure: TurnFailure | undefined;
+    const run = record.pending = new TurnRun(input.correlation);
+    const preparing = AbortSignal.any([signal, run.preparation]);
+    let settlement: RunSettlement = {};
     try {
-      await this.#history.ensureSnapshot(record, signal);
-      await this.#activate(peer, record, signal);
+      await this.#history.ensureSnapshot(record, preparing);
+      await this.#activate(peer, record, preparing);
+      preparing.throwIfAborted();
       await operation?.beforeEffect();
+      preparing.throwIfAborted();
       const sessionId = this.#setup(record.value).sessionId;
       await applySelection(
         () => record.config,
@@ -748,16 +745,24 @@ export class AntigravityAdapter implements Adapter {
               sessionId,
               configId,
               value,
-            }, signal),
+            }, preparing),
           );
         },
       );
-      dispatched = true;
-      record.fresh = false;
+      preparing.throwIfAborted();
       const startedAt = this.#now();
-      record.activeRun = { id: input.correlation, startedAt };
-      const pending = peer.call("session/prompt", {
-        sessionId: ids.decode(id),
+      run.dispatch(startedAt);
+      record.pending = undefined;
+      record.activeRun = run;
+      record.fresh = false;
+      const turn = record.turn = new Transcript(
+        id,
+        this.context.report,
+        this.#stream,
+        () => record.value.title,
+      );
+      const execution = peer.call("session/prompt", {
+        sessionId,
         prompt: blocks,
       }, this.#signal(undefined, false));
       if (record.failure || !record.failureRevision) {
@@ -771,61 +776,83 @@ export class AntigravityAdapter implements Adapter {
       );
       this.#publish(record, startedAt);
       const result = expectObject(
-        await (operation?.wait({ until: pending }) ?? pending),
+        await (operation?.wait({ until: execution }) ?? execution),
       );
       record.persisted = true;
       const stopReason = text(result.stopReason);
-      interrupted = stopReason === "cancelled";
-      tokens = promptTokens(result.usage);
-      failure = turnFailure(stopReason, turn.lastText());
+      settlement = {
+        interrupted: stopReason === "cancelled",
+        tokens: promptTokens(result.usage),
+        failure: turnFailure(stopReason, turn.lastText()),
+      };
       return {
         correlation: input.correlation,
         message: input.correlation,
         state: "started" as const,
       };
     } catch (error) {
-      interrupted =
+      if (!run.dispatched && preparing.aborted) {
+        throw new AdapterFailure(
+          "aborted",
+          "Prompt cancelled before dispatch",
+          "rejected",
+        );
+      }
+      const interrupted =
         error instanceof DOMException && error.name === "AbortError" ||
         signal.aborted && error === signal.reason;
-      failed = !interrupted;
+      settlement = { interrupted, failed: !interrupted };
       if (isProviderAuthError(error)) this.#reportAuthUnavailable();
-      throw nativeFailure(error, dispatched);
+      throw nativeFailure(error, run.dispatched);
     } finally {
-      if (this.#peer === peer && !this.#life?.signal.aborted) {
-        this.#permissions.retire(id);
-        const endedAt = this.#now();
-        if (failure) this.#reportTurnFailure(record, endedAt, failure);
-        const activeRun = record.activeRun;
-        if (activeRun) {
-          record.lastTerminal = {
-            at: endedAt,
-            runID: activeRun.id,
-            outcome: failure || failed
-              ? "failed"
-              : interrupted
-              ? "interrupted"
-              : "succeeded",
-          };
+      if (record.pending === run) record.pending = undefined;
+      if (record.activeRun === run) {
+        if (this.#peer === peer && !this.#life?.signal.aborted) {
+          this.#finishRun(record, settlement);
+        } else {
           record.activeRun = undefined;
+          record.turn = undefined;
         }
-        turn.end(endedAt, {
-          interrupted,
-          failed,
-          tokens,
-          ...(failure
-            ? { failure: { kind: failure.kind, message: failure.message } }
-            : {}),
-        });
-        this.#publish(record, activeRun && endedAt);
       }
-      if (record.turn === turn) record.turn = undefined;
+      run.settle();
     }
   }
 
-  async #abort(id: SessionID, { operation }: Call) {
+  #finishRun(record: SessionState, settlement: RunSettlement) {
+    const run = record.activeRun, turn = record.turn;
+    if (!run || !turn) return;
+    const endedAt = this.#now();
+    const { failure, failed, interrupted } = settlement;
+    this.#permissions.retire(record.value.id);
+    if (failure) this.#reportTurnFailure(record, endedAt, failure);
+    record.lastTerminal = {
+      at: endedAt,
+      runID: run.id,
+      outcome: failure || failed
+        ? "failed"
+        : interrupted
+        ? "interrupted"
+        : "succeeded",
+    };
+    record.activeRun = undefined;
+    record.turn = undefined;
+    turn.end(endedAt, {
+      ...settlement,
+      failure: failure && { kind: failure.kind, message: failure.message },
+    });
+    this.#publish(record, endedAt);
+  }
+
+  async #abort(id: SessionID, { operation, signal }: Call) {
     const peer = this.#active(), sessionId = ids.decode(id);
-    if (!this.#records.get(id)?.turn) return {};
+    const record = this.#records.get(id);
+    const run = record?.pending ?? record?.activeRun;
+    if (!run) return {};
     await operation?.beforeEffect();
+    signal.throwIfAborted();
+    if ((record?.pending ?? record?.activeRun) !== run || !run.cancel()) {
+      return {};
+    }
     await peer.notify("session/cancel", { sessionId });
     this.#permissions.retire(id);
     return {};

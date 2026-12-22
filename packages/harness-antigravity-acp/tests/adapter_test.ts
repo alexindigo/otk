@@ -285,12 +285,14 @@ Deno.test("ACP adapter creates, lists, streams, accepts the chosen permission an
     );
     const pending = reopened.adapter.capabilities.prompt!.prompt({
       sessionID: id,
+      messageID: "reopened-cancel",
       mode: "normal",
       parts: [{ kind: "text", text: "Wait for cancel" }],
     });
     reopened.adapter.core.subscriptions(id, 1);
     await reopened.observe((op) =>
-      op.op === "message.upsert" && op.message.role === "assistant"
+      op.op === "message.upsert" &&
+      op.message.id === "reopened-cancel:assistant"
     );
     await reopened.adapter.capabilities.prompt!.abort(id);
     await pending;

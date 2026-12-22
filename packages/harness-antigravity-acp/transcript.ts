@@ -195,6 +195,10 @@ export class Transcript {
     this.#emit({ upsert: { messages: [{ ...message, parts: [] }] } });
   }
 
+  open(turnID: string, at: number, user?: MessageFact) {
+    this.#turn = { id: turnID, startedAt: at, user };
+  }
+
   begin(
     messageID: string,
     blocks: readonly PromptBlock[],
@@ -209,7 +213,7 @@ export class Transcript {
       ...selection,
     };
     this.messages.push(user);
-    this.#turn = { id: messageID, startedAt: at, user };
+    this.open(messageID, at, user);
     this.#emit({ upsert: { messages: [cloneMessage(user)] } });
   }
 
@@ -338,6 +342,7 @@ export class Transcript {
   }
 
   update(value: unknown, selection: SelectionFact, fallback: number) {
+    if (this.stream && !this.#turn) return;
     const update = object(value);
     if (!update) return;
     const at = this.stream ? fallback : acpUpdateTimestamp(update, fallback);
