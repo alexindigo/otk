@@ -21,6 +21,7 @@ import { type ConfigCatalog, selection } from "./catalogs.ts";
 import { antigravitySessionID as ids } from "./ids.ts";
 import { AcpError, type AcpHandler, AcpPeer } from "./rpc.ts";
 import { Transcript } from "./transcript.ts";
+import { joined } from "./work.ts";
 
 export type HistoryRecord = {
   value: SessionFact;
@@ -44,7 +45,7 @@ type HistoryPorts = {
   record(id: SessionID, signal: AbortSignal): Promise<HistoryRecord>;
   pipe(signal: AbortSignal): Promise<PipeResult>;
   signal(signal: AbortSignal, finite: boolean): AbortSignal;
-  requestSignal(method: string, signal: AbortSignal): AbortSignal;
+  requestSignal(method: string, signal?: AbortSignal): AbortSignal;
   diagnostics(signal: AbortSignal): Pick<AcpHandler, "stray" | "dropped">;
   read(
     peer: AcpPeer,
@@ -107,9 +108,13 @@ export class SessionHistory {
   }
 
   async ensureSnapshot(record: HistoryRecord, signal: AbortSignal) {
+    signal.throwIfAborted();
     const { id } = record.value, { stream, load } = this.ports.state();
     if (!stream || this.#snapshotted.has(id) || !load) return;
-    record.snapshot ??= this.#history(record, signal).then((messages) => {
+    record.snapshot ??= this.#history(
+      record,
+      this.ports.requestSignal("session/load"),
+    ).then((messages) => {
       if (this.ports.state().stream !== stream) return;
       this.ports.report.transcript({
         stream,
@@ -118,7 +123,7 @@ export class SessionHistory {
       });
       this.#snapshotted.add(id);
     }).finally(() => record.snapshot = undefined);
-    await record.snapshot;
+    await joined(record.snapshot, signal);
   }
 
   async listMessages({ id, before }: MessagesListInput, signal: AbortSignal) {

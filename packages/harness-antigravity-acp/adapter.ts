@@ -72,6 +72,7 @@ import {
   turnFailure,
 } from "./outcome.ts";
 import { promptTokens } from "./usage.ts";
+import { joined } from "./work.ts";
 
 type SessionState = HistoryRecord & {
   activeRun?: { id: string; startedAt: number };
@@ -563,11 +564,13 @@ export class AntigravityAdapter implements Adapter {
 
   async #hold(keys: readonly SessionID[], signal: AbortSignal) {
     for (const id of keys) {
+      signal.throwIfAborted();
       if (!ids.is(id)) continue;
       this.#held.add(id);
       const record = await this.#record(id, signal);
       this.#publish(record);
       await this.#history.ensureSnapshot(record, signal);
+      if (record.activating) await joined(record.activating, signal);
     }
   }
 
@@ -658,6 +661,7 @@ export class AntigravityAdapter implements Adapter {
   }
 
   async #activate(peer: AcpPeer, record: SessionState, signal: AbortSignal) {
+    signal.throwIfAborted();
     if (record.loaded === peer) return;
     if (!record.activating) {
       const method = this.#native?.resume ? "session/resume" : "session/load";
@@ -671,13 +675,12 @@ export class AntigravityAdapter implements Adapter {
         peer,
         method,
         this.#setup(record.value),
-        signal,
       ).then((result) => {
         record.loaded = peer;
         this.#setCatalog(record, result);
       }).finally(() => record.activating = undefined);
     }
-    await record.activating;
+    await joined(record.activating, signal);
   }
 
   #setCatalog(record: HistoryRecord, raw: unknown) {
