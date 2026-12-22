@@ -2,6 +2,7 @@
 import { assert, assertEquals } from "@std/assert";
 import { join } from "@std/path";
 import { createIndex, createTranscripts, SidecarConnection } from "@otk/client";
+import type { ClientFrame, RequestRef, ServerFrame } from "@otk/protocol";
 import { start } from "../../../main.ts";
 import { cfg } from "../../support/config.ts";
 import { FakeLlm } from "../../support/fake-llm.ts";
@@ -12,6 +13,129 @@ import { createScale, scaleDiscovery } from "../../support/scale-native.ts";
 import { V2SessionScale } from "../../support/v2-session-scale.ts";
 import { MESSAGE_CASES } from "../../support/message-scale-cases.ts";
 import { originFetch } from "../../support/request-wire.ts";
+
+function requestAttempt(ref: RequestRef): string {
+  return JSON.stringify([
+    ref.clientID,
+    ref.window,
+    ref.key,
+    ref.id,
+    ref.origin,
+  ]);
+}
+
+function trackMessageReadFailures(selectedID: string, failures: unknown[]) {
+  const reads = new Map<string, {
+    sessionID: string;
+    released: boolean;
+    admitted: boolean;
+    acceptedSeq?: number;
+  }>();
+  return {
+    sent(frame: ClientFrame) {
+      if (frame.t === "request" && frame.method === "session.messages") {
+        const { sessionID } = frame.params as { sessionID: string };
+        const attempt = requestAttempt(frame.ref);
+        if (!reads.has(attempt)) {
+          reads.set(attempt, { sessionID, released: false, admitted: false });
+        }
+      } else if (frame.t === "request.release") {
+        for (const ref of frame.refs) {
+          const read = reads.get(requestAttempt(ref));
+          if (read) read.released = true;
+        }
+      }
+    },
+    received(frame: ServerFrame) {
+      switch (frame.t) {
+        case "request.accepted": {
+          const read = reads.get(requestAttempt(frame.ref));
+          if (read) {
+            read.admitted ||= !read.released || read.acceptedSeq !== undefined;
+            read.acceptedSeq = frame.seq;
+          }
+          break;
+        }
+        case "request.progress": {
+          const read = reads.get(requestAttempt(frame.ref));
+          if (read) read.admitted = true;
+          break;
+        }
+        case "request.result": {
+          const attempt = requestAttempt(frame.ref);
+          const read = reads.get(attempt);
+          reads.delete(attempt);
+          if (frame.outcome.ok) break;
+          const { code, facts } = frame.outcome.error;
+          // An unpublished release receives an acceptance snapshot at the same
+          // sequence as its terminal result, rather than a prior admission.
+          if (
+            code === "request.released" && read?.released && !read.admitted &&
+            read.acceptedSeq === frame.seq && read.sessionID !== selectedID &&
+            facts?.action === "session.messages" &&
+            facts.target?.sessionID === read.sessionID
+          ) break;
+          failures.push(frame);
+          break;
+        }
+        case "request.rejected":
+          failures.push(frame);
+          break;
+      }
+    },
+  };
+}
+
+test("message scale excludes only an explicitly released, never-admitted background read", () => {
+  const selected = "selected", background = "background";
+  const cases = [
+    { release: true, target: background, ignored: true },
+    { release: false, target: background },
+    { release: true, target: selected },
+    { release: true, target: background, admitted: true },
+    { release: true, target: background, acceptedSeq: 1 },
+    { release: true, target: background, code: "native.unavailable" },
+    { release: true, target: background, rejected: true },
+  ];
+  for (const c of cases) {
+    const failures: unknown[] = [];
+    const observer = trackMessageReadFailures(selected, failures);
+    const ref = { id: "id", key: "key", window: "window", clientID: "client" };
+    observer.sent({
+      t: "request",
+      ref,
+      method: "session.messages",
+      params: { sessionID: c.target },
+    });
+    const accepted = {
+      t: "request.accepted",
+      ref,
+      seq: c.acceptedSeq ?? 2,
+      acceptedAt: 0,
+      retentionUntil: 0,
+      replayed: false,
+    } as const;
+    if (c.admitted) observer.received({ ...accepted, seq: 1 });
+    if (c.release) observer.sent({ t: "request.release", refs: [ref] });
+    observer.received(accepted);
+    const error = {
+      code: c.code ?? "request.released",
+      diagnosticID: "test",
+      retry: "none",
+      facts: { action: "session.messages", target: { sessionID: c.target } },
+    } as const;
+    const result = c.rejected
+      ? { t: "request.rejected", ref, error } as const
+      : {
+        t: "request.result",
+        ref,
+        seq: 2,
+        outcome: { ok: false, error },
+      } as const;
+    observer.received(result);
+    assertEquals(failures, c.ignored ? [] : [result], JSON.stringify(c));
+  }
+});
 
 test("message scale fixture preserves population while supplying a 102-step reply and helper/code/diff cases", async () => {
   const root = await tempDir("mf-"), fake = new FakeLlm();
@@ -109,6 +233,7 @@ test("real scale reports cursor reserve at 75ms collection latency across 1525 m
     end?: number;
   }[] = [];
   const samples: unknown[] = [], failures: unknown[] = [];
+  const messageFailures = trackMessageReadFailures(selected.id, failures);
   const lifecycle: unknown[] = [];
   const phases: unknown[] = [];
   resources().evidence("native message reserve", () =>
@@ -253,10 +378,7 @@ test("real scale reports cursor reserve at 75ms collection latency across 1525 m
             load: Reflect.get(frame.outcome.result, "load"),
           });
         }
-        if (
-          frame.t === "request.result" && !frame.outcome.ok ||
-          frame.t === "request.rejected"
-        ) failures.push(frame);
+        messageFailures.received(frame);
         let accepted = true;
         if (frame.t === "index.snapshot" || frame.t === "index.patch") {
           accepted = index.receive("scale", frame);
@@ -292,10 +414,17 @@ test("real scale reports cursor reserve at 75ms collection latency across 1525 m
     },
     {
       fetcher: originFetch(`http://127.0.0.1:${app.server.addr.port}`),
-      socket: (url) =>
-        Reflect.construct(WebSocket, [url, {
+      socket: (url) => {
+        const socket = Reflect.construct(WebSocket, [url, {
           headers: { Origin: `http://127.0.0.1:${app.server.addr.port}` },
-        }]) as WebSocket,
+        }]) as WebSocket;
+        const send = socket.send.bind(socket);
+        socket.send = (data) => {
+          send(data);
+          messageFailures.sent(JSON.parse(String(data)) as ClientFrame);
+        };
+        return socket;
+      },
     },
   );
   resources().defer("reserve connection", () => connection.stop());
