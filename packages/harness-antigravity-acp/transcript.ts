@@ -22,6 +22,7 @@ export type PromptBlock = { type: "text"; text: string } | {
 type Turn = {
   id: string;
   startedAt?: number;
+  continuation?: boolean;
   assistant?: MessageFact;
   user?: MessageFact;
 };
@@ -195,6 +196,10 @@ export class Transcript {
     this.#emit({ upsert: { messages: [{ ...message, parts: [] }] } });
   }
 
+  open(turnID: string, at: number, user?: MessageFact) {
+    this.#turn = { id: turnID, startedAt: at, user, continuation: !user };
+  }
+
   begin(
     messageID: string,
     blocks: readonly PromptBlock[],
@@ -209,7 +214,7 @@ export class Transcript {
       ...selection,
     };
     this.messages.push(user);
-    this.#turn = { id: messageID, startedAt: at, user };
+    this.open(messageID, at, user);
     this.#emit({ upsert: { messages: [cloneMessage(user)] } });
   }
 
@@ -245,18 +250,20 @@ export class Transcript {
     const turn = this.#turn ??= { id: `acp:${this.messages.length}:unknown` };
     if (turn.assistant) return turn.assistant;
     const message: MessageFact = {
-      id: `${turn.id}:assistant`,
+      id: turn.continuation ? turn.id : `${turn.id}:assistant`,
       role: "assistant",
       ...(turn.user ? { replyTo: turn.user.id } : {}),
       time: { created: at },
       agent: selection.agent ?? "",
       model: selection.model ?? { provider: "antigravity", model: "" },
-      tokens: {
-        input: null,
-        output: null,
-        reasoning: null,
-        cache: { read: null, write: null },
-      },
+      ...(!turn.continuation && {
+        tokens: {
+          input: null,
+          output: null,
+          reasoning: null,
+          cache: { read: null, write: null },
+        },
+      }),
       cost: null,
       interrupted: false,
       parts: [],
@@ -338,6 +345,7 @@ export class Transcript {
   }
 
   update(value: unknown, selection: SelectionFact, fallback: number) {
+    if (this.stream && !this.#turn) return;
     const update = object(value);
     if (!update) return;
     const at = this.stream ? fallback : acpUpdateTimestamp(update, fallback);

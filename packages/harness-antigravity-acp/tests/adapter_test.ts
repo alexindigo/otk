@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
-import type { MessageFact, Process, Storage } from "@otk/contract";
+import type { Process, Storage } from "@otk/contract";
 import { SessionSupervision } from "../../../core/index/supervision.ts";
 import { OperationFailure } from "../../../tests/support/contract-host.ts";
 import { AdapterFailure } from "../acp.ts";
-import { mergeLiveTurnHistory } from "../adapter.ts";
 import {
   configCatalog,
   configCatalogEqual,
@@ -286,12 +285,14 @@ Deno.test("ACP adapter creates, lists, streams, accepts the chosen permission an
     );
     const pending = reopened.adapter.capabilities.prompt!.prompt({
       sessionID: id,
+      messageID: "reopened-cancel",
       mode: "normal",
       parts: [{ kind: "text", text: "Wait for cancel" }],
     });
     reopened.adapter.core.subscriptions(id, 1);
     await reopened.observe((op) =>
-      op.op === "message.upsert" && op.message.role === "assistant"
+      op.op === "message.upsert" &&
+      op.message.id === "reopened-cancel:assistant"
     );
     await reopened.adapter.capabilities.prompt!.abort(id);
     await pending;
@@ -640,60 +641,6 @@ Deno.test("ACP timestamp extraction prefers timestamp and keeps an honest fallba
   }
   assertEquals(acpUpdateTimestamp({}, 0), 0);
   assertEquals(acpUpdateTimestamp({ createdAt: "invalid" }, 50), 50);
-});
-
-Deno.test("ACP live history merge preserves replay order and skips duplicate live IDs", function testHistoryMerge() {
-  const replayed: MessageFact = {
-    id: "persisted",
-    role: "user",
-    time: { created: 1 },
-    parts: [],
-  };
-  const unique = { ...replayed, id: "current" };
-  const overlap = { ...replayed, time: { created: 2 } };
-  assertEquals(mergeLiveTurnHistory([replayed], [overlap, unique]), [
-    replayed,
-    unique,
-  ]);
-});
-
-Deno.test("ACP coalesces only a matching trailing synthetic user and preserves live attachments", () => {
-  const replayed: MessageFact = {
-    id: "acp:user:native-key",
-    role: "user",
-    time: { created: 0 },
-    parts: [{ kind: "text", id: "replay-text", text: "do hotfix" }],
-  };
-  const live: MessageFact = {
-    ...replayed,
-    id: "caller-owned",
-    time: { created: 2000 },
-    parts: [
-      { kind: "text", id: "first", text: "do " },
-      { kind: "file", id: "attachment", name: "Image", mime: "image/png" },
-      { kind: "text", id: "last", text: "hotfix" },
-    ],
-  };
-  assertEquals(mergeLiveTurnHistory([replayed], [live]), [live]);
-
-  const unrelated = { ...replayed, id: "other-caller" };
-  const empty = { ...replayed, parts: [] };
-  const different = {
-    ...replayed,
-    parts: [{ kind: "text" as const, id: "different", text: "stop" }],
-  };
-  const withReplayAttachment = {
-    ...replayed,
-    parts: [...replayed.parts, { kind: "file" as const, id: "replay-file" }],
-  };
-  for (const keep of [unrelated, empty, different, withReplayAttachment]) {
-    assertEquals(mergeLiveTurnHistory([keep], [live]), [keep, live]);
-  }
-  assertEquals(mergeLiveTurnHistory([replayed, unrelated], [live]), [
-    replayed,
-    unrelated,
-    live,
-  ]);
 });
 
 Deno.test("ACP preserves completed history on the first read during turn two", async function testFirstHistoryReadDuringSecondTurn() {

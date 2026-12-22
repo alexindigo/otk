@@ -19,6 +19,7 @@ import {
   serializeConfigCatalog,
 } from "./catalogs.ts";
 import { modelsArgv } from "./profile.ts";
+import { joined } from "./work.ts";
 
 const CATALOG_STORAGE_KEY = "catalogs.directory.config";
 
@@ -30,7 +31,6 @@ export class DirectoryCatalog {
   #cachedLoad?: Promise<void>;
   #cliModelsRun?: {
     controller: AbortController;
-    signal: AbortSignal;
     done: Promise<void>;
   };
 
@@ -118,10 +118,7 @@ export class DirectoryCatalog {
     let run = this.#cliModelsRun;
     if (!run) {
       const controller = new AbortController();
-      const source = signal
-        ? AbortSignal.any([controller.signal, signal])
-        : controller.signal;
-      const call = { signal: this.signal(source, false) };
+      const call = { signal: this.signal(controller.signal) };
       const done = Promise.resolve().then(async () => {
         const { handle } = await process.run(
           { argv: modelsArgv(home.path) },
@@ -145,24 +142,11 @@ export class DirectoryCatalog {
       }).finally(() => {
         if (this.#cliModelsRun?.done === done) this.#cliModelsRun = undefined;
       });
-      run = this.#cliModelsRun = { controller, signal: call.signal, done };
+      run = this.#cliModelsRun = { controller, done };
     }
 
-    // A caller joining existing work can leave without cancelling the owner.
-    if (signal) {
-      const cancelled = Promise.withResolvers<never>();
-      const cancel = () => cancelled.reject(signal.reason);
-      signal.addEventListener("abort", cancel, { once: true });
-      try {
-        await Promise.race([run.done, cancelled.promise]);
-        signal.throwIfAborted();
-      } finally {
-        signal.removeEventListener("abort", cancel);
-      }
-    } else {
-      await run.done;
-    }
-    if (run.signal.aborted) await this.fetchCliModels(signal);
+    await joined(run.done, signal);
+    if (run.controller.signal.aborted) await this.fetchCliModels(signal);
   }
 
   async watch(signal: AbortSignal): Promise<DirectoryCatalogWatchResult> {
