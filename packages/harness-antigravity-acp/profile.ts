@@ -67,6 +67,11 @@ def environment(home, state):
         'AGY_ACP_FORCE_FILE_STORAGE': '1', 'AGY_CLI_FORCE_FILE_TOKEN_STORAGE': 'true',
         'AGY_CLI_DISABLE_AUTO_UPDATE': 'true', 'LANG': 'C.UTF-8',
         'TERM': os.environ.get('TERM', 'dumb'),
+        'SSH_CONNECTION': os.environ.get('SSH_CONNECTION') or '127.0.0.1 0 127.0.0.1 0',
+        **{name: os.environ[name] for name in (
+            'SSL_CERT_FILE', 'SSL_CERT_DIR', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY',
+            'http_proxy', 'https_proxy', 'no_proxy',
+        ) if name in os.environ},
         **{'XDG_' + kind: str(state / name) for kind, name in (
             ('CONFIG_HOME', 'config'), ('DATA_HOME', 'data'), ('CACHE_HOME', 'cache'),
             ('STATE_HOME', 'state'), ('RUNTIME_DIR', 'runtime'))},

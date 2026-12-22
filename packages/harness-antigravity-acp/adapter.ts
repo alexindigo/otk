@@ -27,6 +27,7 @@ import {
   expectText,
   initialize,
   isProviderAuthError,
+  logProtocol,
   nativeFailure,
   object,
   PROVIDER_AUTH_PROBLEM,
@@ -498,6 +499,7 @@ export class AntigravityAdapter implements Adapter {
         params,
         this.#requestSignal(method, signal),
       );
+      if (method === "initialize") logProtocol(result, this.context);
       if (
         method !== "initialize" && this.#availability === "auth-unavailable"
       ) {

@@ -52,6 +52,7 @@ export const updateText = (sessionUpdate: string, text: string) => ({
 export function fake(
   signedOut = false,
   options: {
+    protocolVersion?: number;
     persistOnPrompt?: boolean;
     replayLiveUser?: boolean;
     replayTimestamps?: boolean;
@@ -160,7 +161,7 @@ export function fake(
         });
         if (method === "initialize") {
           return {
-            protocolVersion: 1,
+            protocolVersion: options.protocolVersion ?? 1,
             agentInfo: { version: "fixture" },
             agentCapabilities: {
               loadSession: true,

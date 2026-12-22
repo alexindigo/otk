@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { ContractFailure } from "@otk/contract";
+import type { Context, ContractFailure } from "@otk/contract";
 import { AcpError } from "./rpc.ts";
 
 export class AdapterFailure extends Error implements ContractFailure {
@@ -16,6 +16,7 @@ export class AdapterFailure extends Error implements ContractFailure {
 export type ObjectValue = Record<string, unknown>;
 export const initialize = {
   protocolVersion: 1,
+  clientInfo: { name: "otk", version: "0.1.0" },
   clientCapabilities: {
     fs: { readTextFile: false, writeTextFile: false },
     terminal: false,
@@ -60,11 +61,29 @@ export function expectText(value: unknown): string {
   return result;
 }
 
+function protocolVersion(result: ObjectValue): number {
+  const version = result.protocolVersion;
+  if (
+    typeof version !== "number" || !Number.isSafeInteger(version) || version < 1
+  ) {
+    throw new AdapterFailure(
+      "version",
+      "Antigravity returned an invalid ACP protocol version",
+    );
+  }
+  return version;
+}
+
+export function logProtocol(result: unknown, context: Pick<Context, "log">) {
+  const version = protocolVersion(expectObject(result));
+  if (version !== initialize.protocolVersion) {
+    context.log({ text: `Negotiated Antigravity ACP protocol v${version}.` });
+  }
+}
+
 export function agentCapabilities(value: unknown) {
   const result = expectObject(value);
-  if (result.protocolVersion !== initialize.protocolVersion) {
-    throw new AdapterFailure("version", "Antigravity did not negotiate ACP v1");
-  }
+  protocolVersion(result);
   const agent = object(result.agentCapabilities);
   const sessions = object(agent?.sessionCapabilities);
   const prompts = object(agent?.promptCapabilities);
