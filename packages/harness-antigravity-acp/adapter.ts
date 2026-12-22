@@ -19,7 +19,7 @@ import type {
   StopResult,
   StreamID,
 } from "@otk/contract";
-import { AcpError, AcpPeer } from "./rpc.ts";
+import { AcpError, type AcpPeer } from "./rpc.ts";
 import {
   AdapterFailure,
   agentCapabilities,
@@ -44,6 +44,7 @@ import {
 } from "./catalogs.ts";
 import { DirectoryCatalog } from "./directory-catalog.ts";
 import { type HistoryRecord, SessionHistory } from "./history.ts";
+import { AgentLink, linkUnavailable } from "./link.ts";
 import { applySelection } from "./selection.ts";
 import {
   type ListScan,
@@ -93,7 +94,7 @@ export class AntigravityAdapter implements Adapter {
   #generation = crypto.randomUUID();
   #count = 0;
   #stream?: StreamID;
-  #peer?: AcpPeer;
+  #link?: AgentLink;
   #native?: ReturnType<typeof agentCapabilities>;
   #life?: AbortController;
   #environment?: EnvironmentView;
@@ -119,7 +120,7 @@ export class AntigravityAdapter implements Adapter {
       report: context.report,
       state: () => ({
         stream: this.#stream,
-        peer: this.#peer,
+        peer: this.#link?.peer,
         load: this.#native?.load,
         generation: this.#generation,
       }),
@@ -234,56 +235,58 @@ export class AntigravityAdapter implements Adapter {
     if (this.#life) throw new Error("ACP adapter already started");
     const life = this.#life = new AbortController();
     this.#environment = environment;
-    const { report } = this.context;
-    report.status({ state: "connecting" });
-    try {
-      const run = await this.#pipe(AbortSignal.any([life.signal, call.signal]));
-      this.#stream = report.open({}).stream;
-      const peer = this.#peer = new AcpPeer(run.stdout, run.stdin, {
-        ...this.#peerDiagnostics(life.signal),
+    this.context.report.status({ state: "connecting" });
+    const link = this.#link = new AgentLink({
+      pipe: (signal) => this.#pipe(signal),
+      handler: (signal) => ({
+        ...this.#peerDiagnostics(signal),
         notification: (method, params) => {
-          if (
-            this.#life === life && !life.signal.aborted &&
-            method === "session/update"
-          ) this.#update(params);
+          if (!signal.aborted && method === "session/update") {
+            this.#update(params);
+          }
         },
         request: (method, params) => {
-          if (
-            this.#life !== life || life.signal.aborted ||
-            method !== "session/request_permission"
-          ) return Promise.reject(new AcpError(-32601));
+          if (signal.aborted || method !== "session/request_permission") {
+            return Promise.reject(new AcpError(-32601));
+          }
           return this.#ask(params);
         },
-      });
-      this.#native = agentCapabilities(
-        await this.#read(peer, "initialize", initialize, call.signal),
-      );
-      life.signal.throwIfAborted();
-      await this.#directoryCatalog.ensureCached(call.signal);
-      life.signal.throwIfAborted();
-      if (this.#native.list) {
-        try {
-          await peer.call("session/list", {}, this.#signal(call.signal));
-          life.signal.throwIfAborted();
-          this.#reportConnected();
-        } catch (probeError) {
-          call.signal.throwIfAborted();
-          life.signal.throwIfAborted();
-          if (isProviderAuthError(probeError)) {
-            this.#reportAuthUnavailable();
-          } else {
-            throw probeError;
-          }
-        }
-      } else {
-        this.#reportConnected();
-      }
-      void peer.done.then(() => this.#disconnect(life));
+      }),
+      initialize: (peer, signal) => this.#initialize(peer, signal),
+      retireRuns: (reason) => this.#retireRuns(reason),
+      disconnected: () => this.#disconnect(life),
+    });
+    try {
+      await link.start(call.signal);
       return {};
     } catch (cause) {
-      await this.stop();
+      if (this.#life === life) await this.stop();
       throw nativeFailure(cause, false);
     }
+  }
+
+  async #initialize(peer: AcpPeer, signal: AbortSignal) {
+    this.#stream ??= this.context.report.open({}).stream;
+    const native = agentCapabilities(
+      await this.#read(peer, "initialize", initialize, signal),
+    );
+    signal.throwIfAborted();
+    await this.#directoryCatalog.ensureCached(signal);
+    signal.throwIfAborted();
+    if (native.list) {
+      try {
+        await peer.call("session/list", {}, this.#signal(signal));
+      } catch (cause) {
+        signal.throwIfAborted();
+        if (!isProviderAuthError(cause)) throw cause;
+        this.#native = native;
+        this.#reportAuthUnavailable();
+        return;
+      }
+    }
+    signal.throwIfAborted();
+    this.#native = native;
+    this.#reportConnected();
   }
 
   #peerDiagnostics(signal: AbortSignal) {
@@ -370,14 +373,39 @@ export class AntigravityAdapter implements Adapter {
     this.context.report.status({ state: "reconnecting" });
   }
 
+  #retireRuns(reason?: string) {
+    const removed: SessionID[] = [];
+    const failure = {
+      kind: "native",
+      message: "The Antigravity process stopped during execution.",
+    };
+    for (const [id, record] of this.#records) {
+      record.pending?.cancel();
+      this.#finishRun(
+        record,
+        reason ? { failure } : { interrupted: true },
+        true,
+      );
+      if (reason && record.fresh) {
+        this.#records.delete(id);
+        this.#held.delete(id);
+        removed.push(id);
+      }
+    }
+    if (removed.length && this.#stream) {
+      this.context.report.sessions({ stream: this.#stream, remove: removed });
+    }
+    this.#permissions.retire();
+  }
+
   async stop(): Promise<StopResult> {
-    const life = this.#life, peer = this.#peer;
+    const life = this.#life, link = this.#link;
+    this.#retireRuns();
     this.#life = undefined;
-    this.#peer = undefined;
+    this.#link = undefined;
     this.#native = undefined;
     this.#availability = "connecting";
     this.#bootstrapped = false;
-    this.#permissions.retire();
     if (this.#stream) this.context.report.close({ stream: this.#stream });
     this.#stream = undefined;
     this.#environment = undefined;
@@ -387,7 +415,7 @@ export class AntigravityAdapter implements Adapter {
     const cliModelsDone = this.#directoryCatalog.reset();
     this.#generation = crypto.randomUUID();
     life?.abort();
-    await Promise.all([peer?.close(), cliModelsDone]);
+    await Promise.all([link?.stop(), cliModelsDone]);
     return {};
   }
 
@@ -396,14 +424,18 @@ export class AntigravityAdapter implements Adapter {
   }
 
   #active() {
-    if (!this.#peer || !this.#native || this.#life?.signal.aborted !== false) {
-      throw new AdapterFailure(
-        "native.unavailable",
-        "ACP peer unavailable",
-        "unavailable",
-      );
+    const peer = this.#link?.peer;
+    if (!peer || !this.#native || this.#life?.signal.aborted !== false) {
+      throw linkUnavailable();
     }
-    return this.#peer;
+    return peer;
+  }
+
+  #ready(signal: AbortSignal) {
+    if (!this.#link || this.#life?.signal.aborted !== false) {
+      throw linkUnavailable();
+    }
+    return this.#link.ready(signal);
   }
 
   #signal(signal?: AbortSignal, finite = true, budget = this.requestms) {
@@ -577,6 +609,7 @@ export class AntigravityAdapter implements Adapter {
 
   async #record(id: SessionID, signal: AbortSignal): Promise<SessionState> {
     ids.decode(id);
+    this.#active();
     const known = this.#records.get(id);
     if (known) return known;
     const scan = { skipped: false };
@@ -615,8 +648,10 @@ export class AntigravityAdapter implements Adapter {
     if (input.workspace.kind !== "directory" || !directory) {
       throw new AdapterFailure("params", "A session directory is required.");
     }
-    const peer = this.#active();
+    const peer = await this.#ready(signal);
     await operation?.beforeEffect();
+    signal.throwIfAborted();
+    if (this.#link?.peer !== peer) throw linkUnavailable();
     let result: Record<string, unknown>;
     try {
       result = expectObject(
@@ -626,6 +661,9 @@ export class AntigravityAdapter implements Adapter {
           this.#requestSignal("session/new", signal),
         ),
       );
+      if (this.#link?.peer !== peer) {
+        throw new Error("ACP process changed after session creation");
+      }
       if (this.#availability === "auth-unavailable") this.#reportConnected();
     } catch (error) {
       if (isProviderAuthError(error)) this.#reportAuthUnavailable();
@@ -706,7 +744,8 @@ export class AntigravityAdapter implements Adapter {
   }
 
   async #prompt(input: PromptSendInput, { signal, operation }: Call) {
-    const peer = this.#active(), id = input.id;
+    const peer = await this.#ready(signal), id = input.id;
+    const stream = this.#stream;
     const record = await this.#record(id, signal);
     if (record.pending || record.activeRun) {
       return {
@@ -732,6 +771,7 @@ export class AntigravityAdapter implements Adapter {
       await this.#history.ensureSnapshot(record, preparing);
       await this.#activate(peer, record, preparing);
       preparing.throwIfAborted();
+      if (this.#link?.peer !== peer) throw linkUnavailable();
       await operation?.beforeEffect();
       preparing.throwIfAborted();
       const sessionId = this.#setup(record.value).sessionId;
@@ -750,6 +790,7 @@ export class AntigravityAdapter implements Adapter {
         },
       );
       preparing.throwIfAborted();
+      if (this.#link?.peer !== peer) throw linkUnavailable();
       const startedAt = this.#now();
       run.dispatch(startedAt);
       record.pending = undefined;
@@ -791,7 +832,7 @@ export class AntigravityAdapter implements Adapter {
         state: "started" as const,
       };
     } catch (error) {
-      if (!run.dispatched && preparing.aborted) {
+      if (run.startedAt === undefined && preparing.aborted) {
         throw new AdapterFailure(
           "aborted",
           "Prompt cancelled before dispatch",
@@ -803,11 +844,12 @@ export class AntigravityAdapter implements Adapter {
         signal.aborted && error === signal.reason;
       settlement = { interrupted, failed: !interrupted };
       if (isProviderAuthError(error)) this.#reportAuthUnavailable();
-      throw nativeFailure(error, run.dispatched);
+      throw nativeFailure(error, run.startedAt !== undefined);
     } finally {
       if (record.pending === run) record.pending = undefined;
       if (record.activeRun === run) {
-        if (this.#peer === peer && !this.#life?.signal.aborted) {
+        if (this.#stream === stream && !this.#life?.signal.aborted) {
+          this.#permissions.retire(id);
           this.#finishRun(record, settlement);
         } else {
           record.activeRun = undefined;
@@ -818,12 +860,12 @@ export class AntigravityAdapter implements Adapter {
     }
   }
 
-  #finishRun(record: SessionState, settlement: RunSettlement) {
+  #finishRun(record: SessionState, settlement: RunSettlement, idle = false) {
     const run = record.activeRun, turn = record.turn;
-    if (!run || !turn) return;
+    if (!run?.dispatched || !turn) return;
     const endedAt = this.#now();
     const { failure, failed, interrupted } = settlement;
-    this.#permissions.retire(record.value.id);
+    run.settle();
     if (failure) this.#reportTurnFailure(record, endedAt, failure);
     record.lastTerminal = {
       at: endedAt,
@@ -840,7 +882,7 @@ export class AntigravityAdapter implements Adapter {
       ...settlement,
       failure: failure && { kind: failure.kind, message: failure.message },
     });
-    this.#publish(record, endedAt);
+    this.#publish(record, endedAt, idle);
   }
 
   async #abort(id: SessionID, { operation, signal }: Call) {
@@ -850,7 +892,10 @@ export class AntigravityAdapter implements Adapter {
     if (!run) return {};
     await operation?.beforeEffect();
     signal.throwIfAborted();
-    if ((record?.pending ?? record?.activeRun) !== run || !run.cancel()) {
+    if (
+      this.#link?.peer !== peer ||
+      (record?.pending ?? record?.activeRun) !== run || !run.cancel()
+    ) {
       return {};
     }
     await peer.notify("session/cancel", { sessionId });
@@ -882,14 +927,16 @@ export class AntigravityAdapter implements Adapter {
         : undefined);
   }
 
-  #publish(record: SessionState, liveAt?: number) {
+  #publish(record: SessionState, liveAt?: number, idle = false) {
     const stream = this.#stream, session = record.value.id;
     if (!stream) return;
     if (liveAt !== undefined) {
       record.value.updated = Math.max(record.value.updated ?? 0, liveAt);
     }
     const run = record.activeRun;
-    const cause = run ? undefined : record.failure?.observations[0]?.message;
+    const cause = run || idle
+      ? undefined
+      : record.failure?.observations[0]?.message;
     this.context.report.sessions({
       stream,
       upsert: [{
