@@ -14,6 +14,14 @@ export type RunSettlement = {
 
 type Phase = "pending" | "dispatched" | "cancelling" | "settled";
 
+export function blocksPrompt(correlation: string) {
+  return {
+    state: "blocked",
+    correlation,
+    blocker: "native-busy",
+  } as const;
+}
+
 /** Owns the boundary between local prompt preparation and native execution. */
 export class TurnRun {
   readonly #preparation = new AbortController();
@@ -25,7 +33,11 @@ export class TurnRun {
   #phase: Phase = "pending";
   startedAt?: number;
 
-  constructor(readonly id: string, private readonly timing?: TimingOptions) {}
+  constructor(
+    readonly id: string,
+    private readonly timing?: TimingOptions,
+    readonly continuation = false,
+  ) {}
 
   get preparation() {
     return this.#preparation.signal;
@@ -55,7 +67,9 @@ export class TurnRun {
 
   watchInactivity(expired: () => void) {
     this.#idle = new Deadline(
-      this.timing?.inactivityms ?? 900_000,
+      this.continuation
+        ? this.timing?.quietms ?? 120_000
+        : this.timing?.inactivityms ?? 900_000,
       expired,
       this.timing?.scheduler,
     );
@@ -64,7 +78,9 @@ export class TurnRun {
 
   watchCancel(expired: () => void) {
     this.#cancel = new Deadline(
-      this.timing?.cancelms ?? 15_000,
+      this.continuation
+        ? this.timing?.settlems ?? 3_000
+        : this.timing?.cancelms ?? 15_000,
       expired,
       this.timing?.scheduler,
     );
@@ -78,7 +94,7 @@ export class TurnRun {
       if (status === "pending" || status === "running") this.#tools.add(id);
       else this.#tools.delete(id);
     }
-    this.#activity();
+    this.#activity(update.sessionUpdate === "usage_update");
   }
 
   approval(delta: 1 | -1) {
@@ -86,12 +102,19 @@ export class TurnRun {
     this.#activity();
   }
 
-  #activity() {
+  #activity(usage = false) {
     const timer = this.#idle;
     if (!timer || this.#phase !== "dispatched") return;
-    if (this.#approvals || this.#tools.size) timer.pause();
-    timer.reset();
-    if (!this.#approvals && !this.#tools.size) timer.resume();
+    const waiting = this.#approvals > 0 || this.#tools.size > 0;
+    if (waiting) timer.pause();
+    timer.reset(
+      this.continuation
+        ? usage && !waiting
+          ? this.timing?.settlems ?? 3_000
+          : this.timing?.quietms ?? 120_000
+        : undefined,
+    );
+    if (!waiting) timer.resume();
   }
 
   retire() {

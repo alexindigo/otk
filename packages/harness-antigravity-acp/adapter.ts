@@ -73,11 +73,13 @@ import {
   turnFailure,
 } from "./outcome.ts";
 import { promptTokens } from "./usage.ts";
-import { type RunSettlement, TurnRun } from "./turns.ts";
+import { blocksPrompt, type RunSettlement, TurnRun } from "./turns.ts";
 import { joined } from "./work.ts";
 
 type SessionState = HistoryRecord & {
   pending?: TurnRun;
+  opening?: TurnRun;
+  resuming?: AcpPeer;
   activeRun?: TurnRun;
   lastTerminal?: AcpTerminal;
   activating?: Promise<void>;
@@ -383,6 +385,7 @@ export class AntigravityAdapter implements Adapter {
     };
     for (const [id, record] of this.#records) {
       record.pending?.cancel();
+      record.opening?.cancel();
       this.#finishRun(
         record,
         reason ? { failure } : { interrupted: true },
@@ -712,6 +715,7 @@ export class AntigravityAdapter implements Adapter {
           "ACP session reopening is unavailable",
         );
       }
+      if (method === "session/resume") record.resuming = peer;
       record.activating = this.#read(
         peer,
         method,
@@ -719,7 +723,10 @@ export class AntigravityAdapter implements Adapter {
       ).then((result) => {
         record.loaded = peer;
         this.#setCatalog(record, result);
-      }).finally(() => record.activating = undefined);
+      }).finally(() => {
+        record.activating = undefined;
+        record.resuming = undefined;
+      });
     }
     await joined(record.activating, signal);
   }
@@ -749,12 +756,8 @@ export class AntigravityAdapter implements Adapter {
     const peer = await this.#ready(signal), id = input.id;
     const stream = this.#stream;
     const record = await this.#record(id, signal);
-    if (record.pending || record.activeRun) {
-      return {
-        state: "blocked" as const,
-        correlation: input.correlation,
-        blocker: "native-busy" as const,
-      };
+    if (record.pending || record.opening) {
+      return blocksPrompt(input.correlation);
     }
     if (
       input.mode !== undefined && input.mode !== "normal" ||
@@ -771,8 +774,19 @@ export class AntigravityAdapter implements Adapter {
     let settlement: RunSettlement = {};
     try {
       await this.#history.ensureSnapshot(record, preparing);
+      const terminal = record.lastTerminal;
+      if (record.loaded !== peer && this.#native?.resume) {
+        // A live resume may open a native turn before this prompt is admitted.
+        record.opening = run;
+        record.pending = undefined;
+      }
       await this.#activate(peer, record, preparing);
       preparing.throwIfAborted();
+      if (record.activeRun || record.lastTerminal !== terminal) {
+        return blocksPrompt(input.correlation);
+      }
+      record.pending = run;
+      record.opening = undefined;
       if (this.#link?.peer !== peer) throw linkUnavailable();
       await operation?.beforeEffect();
       preparing.throwIfAborted();
@@ -863,6 +877,7 @@ export class AntigravityAdapter implements Adapter {
       throw nativeFailure(error, run.startedAt !== undefined);
     } finally {
       if (record.pending === run) record.pending = undefined;
+      if (record.opening === run) record.opening = undefined;
       if (record.activeRun === run) {
         if (this.#stream === stream && !this.#life?.signal.aborted) {
           this.#permissions.retire(id);
@@ -913,21 +928,39 @@ export class AntigravityAdapter implements Adapter {
     void this.#link?.recycle(reason);
   }
 
+  #finishContinuation(
+    record: SessionState,
+    run: TurnRun,
+    interrupted: boolean,
+  ) {
+    if (record.activeRun !== run) return;
+    run.retire();
+    this.#permissions.retire(record.value.id);
+    this.#finishRun(record, { interrupted });
+  }
+
+  #stoppable(record?: SessionState) {
+    return record?.activeRun ?? record?.pending ?? record?.opening;
+  }
+
   async #abort(id: SessionID, { operation, signal }: Call) {
     const peer = this.#active(), sessionId = ids.decode(id);
     const record = this.#records.get(id);
-    const run = record?.pending ?? record?.activeRun;
+    const run = this.#stoppable(record);
     if (!run) return {};
     await operation?.beforeEffect();
     signal.throwIfAborted();
     if (
       !record || this.#link?.peer !== peer ||
-      (record.pending ?? record.activeRun) !== run || !run.cancel()
+      this.#stoppable(record) !== run || !run.cancel()
     ) {
       return {};
     }
     run.watchCancel(() => {
-      this.#timeoutRun(record, run, "cancel-timeout", { interrupted: true });
+      if (run.continuation) this.#finishContinuation(record, run, true);
+      else {
+        this.#timeoutRun(record, run, "cancel-timeout", { interrupted: true });
+      }
     });
     await Promise.race([
       peer.notify("session/cancel", { sessionId }),
@@ -1008,24 +1041,70 @@ export class AntigravityAdapter implements Adapter {
         record.value.updated = Math.max(record.value.updated ?? 0, at);
       }
       this.#publish(record);
-    } else if (record.loaded) {
+    } else if (this.#live(record)) {
+      if (
+        update.sessionUpdate === "agent_message_chunk" ||
+        update.sessionUpdate === "agent_thought_chunk" ||
+        update.sessionUpdate === "tool_call"
+      ) this.#openContinuation(record);
+      if (
+        record.activeRun?.continuation &&
+        update.sessionUpdate === "tool_call_update" &&
+        !record.turn?.tool(text(update.toolCallId) ?? "")
+      ) return;
       record.turn?.update(update, selection(record.config), this.#now());
     }
     record.activeRun?.update(update, record.turn);
+  }
+
+  #live(record: SessionState) {
+    const peer = this.#link?.peer;
+    return !!peer && (record.loaded === peer || record.resuming === peer);
+  }
+
+  #openContinuation(record: SessionState) {
+    const stream = this.#stream;
+    if (!stream || record.pending || record.activeRun || !this.#live(record)) {
+      return;
+    }
+    const id = record.value.id, at = this.#now();
+    const run = new TurnRun(
+      `acp:cont:${++this.#count}:${crypto.randomUUID()}`,
+      this.timing,
+      true,
+    );
+    run.dispatch(at);
+    record.activeRun = run;
+    const turn = record.turn = new Transcript(
+      id,
+      this.context.report,
+      stream,
+      () => record.value.title,
+    );
+    turn.open(run.id, at);
+    if (record.failure || !record.failureRevision) {
+      this.#reportTurnFailure(record, at);
+    }
+    run.watchInactivity(() => this.#finishContinuation(record, run, false));
+    this.#publish(record, at);
   }
 
   #ask(raw: unknown) {
     const params = expectObject(raw),
       id = ids.encode(expectText(params.sessionId));
     const record = this.#records.get(id), stream = this.#stream;
-    if (!record?.turn || !stream) return Promise.resolve(permissionResponse());
+    if (
+      !record || !stream ||
+      (!record.turn && (record.pending || !this.#live(record)))
+    ) return Promise.resolve(permissionResponse());
     const callID = text(object(params.toolCall)?.toolCallId);
     const request = permissionRequest(
       `${this.#generation}:${++this.#count}`,
       raw,
       this.#now(),
-      callID ? record.turn.tool(callID) : undefined,
+      callID ? record.turn?.tool(callID) : undefined,
     );
+    this.#openContinuation(record);
     const run = record.activeRun;
     run?.approval(1);
     return this.#permissions.ask(stream, id, request).finally(() =>

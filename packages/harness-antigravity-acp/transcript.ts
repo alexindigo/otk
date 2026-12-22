@@ -22,6 +22,7 @@ export type PromptBlock = { type: "text"; text: string } | {
 type Turn = {
   id: string;
   startedAt?: number;
+  continuation?: boolean;
   assistant?: MessageFact;
   user?: MessageFact;
 };
@@ -196,7 +197,7 @@ export class Transcript {
   }
 
   open(turnID: string, at: number, user?: MessageFact) {
-    this.#turn = { id: turnID, startedAt: at, user };
+    this.#turn = { id: turnID, startedAt: at, user, continuation: !user };
   }
 
   begin(
@@ -249,18 +250,20 @@ export class Transcript {
     const turn = this.#turn ??= { id: `acp:${this.messages.length}:unknown` };
     if (turn.assistant) return turn.assistant;
     const message: MessageFact = {
-      id: `${turn.id}:assistant`,
+      id: turn.continuation ? turn.id : `${turn.id}:assistant`,
       role: "assistant",
       ...(turn.user ? { replyTo: turn.user.id } : {}),
       time: { created: at },
       agent: selection.agent ?? "",
       model: selection.model ?? { provider: "antigravity", model: "" },
-      tokens: {
-        input: null,
-        output: null,
-        reasoning: null,
-        cache: { read: null, write: null },
-      },
+      ...(!turn.continuation && {
+        tokens: {
+          input: null,
+          output: null,
+          reasoning: null,
+          cache: { read: null, write: null },
+        },
+      }),
       cost: null,
       interrupted: false,
       parts: [],
