@@ -145,3 +145,17 @@ Deno.test("ACP auth failure reuses native provider rejection for both reads and 
   assertEquals(PROVIDER_AUTH_PROBLEM.outcome, "unavailable");
   assertEquals(PROVIDER_AUTH_PROBLEM.code, "provider-auth");
 });
+
+Deno.test("ACP treats the classified no-browser response as provider authentication unavailable", () => {
+  const signIn = new AcpError(-32603, "sign-in");
+  const internal = new AcpError(-32603);
+  assertEquals(isProviderAuthError(signIn), true);
+  assertEquals(isProviderAuthError(internal), false);
+  for (const dispatched of [false, true]) {
+    const failure = nativeFailure(signIn, dispatched);
+    assertEquals(failure.code, "provider-auth");
+    assertEquals(failure.outcome, "unavailable");
+    assertEquals(failure.text, PROVIDER_AUTH_PROBLEM.text);
+  }
+  assertEquals(nativeFailure(internal, true).code, "native.unknown");
+});

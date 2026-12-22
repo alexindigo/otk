@@ -15,10 +15,17 @@ const frameBytes = 96 * 1024 * 1024;
 const encoder = new TextEncoder();
 
 export class AcpError extends Error {
-  constructor(readonly code: number) {
+  constructor(readonly code: number, readonly kind?: "sign-in") {
     // Native message and data may contain credentials or prompt text.
     super(`ACP request failed (${code})`);
   }
+}
+
+function errorKind(code: number, message: unknown): AcpError["kind"] {
+  if (
+    code === -32603 && typeof message === "string" &&
+    message.startsWith("No browser is available here")
+  ) return "sign-in";
 }
 
 export function encodeFrame(frame: Frame): Uint8Array {
@@ -187,7 +194,10 @@ export class AcpPeer {
       error && typeof error === "object" &&
       Number.isInteger(Reflect.get(error, "code"))
     ) {
-      pending.reject(new AcpError(Reflect.get(error, "code")));
+      const code = Reflect.get(error, "code");
+      pending.reject(
+        new AcpError(code, errorKind(code, Reflect.get(error, "message"))),
+      );
     } else if (result !== undefined && error === undefined) {
       pending.resolve(result);
     } else pending.reject(new Error("Invalid ACP reply"));

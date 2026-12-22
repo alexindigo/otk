@@ -1,14 +1,118 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals } from "@std/assert";
+import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
 import type {
+  PromptPartInput,
   ReportPort,
   SessionsReport,
   StreamID,
   TranscriptReport,
 } from "@otk/contract";
-import { Transcript } from "../transcript.ts";
-import { id, updateText } from "./fixture.ts";
+import { AdapterFailure } from "../acp.ts";
+import { promptBlocks, Transcript } from "../transcript.ts";
+import { directory, fake, fixture, id, updateText } from "./fixture.ts";
 import { wrapTranscriptInvariants } from "./transcript-invariants.ts";
+
+function image(mime: string, dataBase64: string): PromptPartInput {
+  return { kind: "file", source: "upload", name: "Example", mime, dataBase64 };
+}
+
+Deno.test("ACP accepts only the supported image MIME types and normalizes case and parameters", () => {
+  for (const format of ["bmp", "jpeg", "png", "webp"]) {
+    assertEquals(
+      promptBlocks([
+        image(` Image/${format.toUpperCase()} ; charset=binary`, "eA=="),
+      ], true),
+      [{ type: "image", mimeType: `image/${format}`, data: "eA==" }],
+    );
+  }
+  for (const mime of ["image/gif", "image/svg+xml", "text/plain", ""]) {
+    assertEquals(
+      assertThrows(
+        () => promptBlocks([image(mime, "eA==")], true),
+        AdapterFailure,
+        "BMP, JPEG, PNG, or WebP",
+      ).code,
+      "params",
+    );
+  }
+});
+
+Deno.test("ACP uses the exact decoded total for images sharing a 30 MiB budget", () => {
+  const bytes = 15 * 1024 * 1024;
+  const short = "AAAA".repeat(bytes / 3 - 1) + "AAA=";
+  const full = "AAAA".repeat(bytes / 3);
+  const png = image("image/png", short);
+  const jpeg = image("image/jpeg", full);
+  assertEquals(
+    promptBlocks([png, jpeg, image("image/bmp", "AA==")], true).length,
+    3,
+  );
+  assertEquals(
+    assertThrows(
+      () => promptBlocks([png, jpeg, image("image/webp", "AAA=")], true),
+      AdapterFailure,
+      "30 MiB",
+    ).code,
+    "params",
+  );
+  assertEquals(
+    assertThrows(
+      () => promptBlocks([image("image/png", "A===")], true),
+      AdapterFailure,
+      "base64",
+    ).code,
+    "params",
+  );
+});
+
+Deno.test("Invalid ACP prompt images are rejected before resuming or applying native effects", async () => {
+  const peer = fake(false, {
+    extraSessions: [{ sessionId: "fixture-session", cwd: directory }],
+    beforeRequest(method) {
+      if (method === "session/prompt") {
+        return Promise.reject(new Error("Invalid image reached ACP"));
+      }
+      return Promise.resolve();
+    },
+  });
+  const f = fixture(peer);
+  await f.adapter.core.start(f.sink);
+  try {
+    let effects = 0;
+    const error = await assertRejects(
+      () =>
+        f.native.capabilities.prompt!.send!({
+          id,
+          correlation: "invalid-image",
+          parts: [image("image/gif", "eA==")],
+        }, {
+          signal: new AbortController().signal,
+          operation: {
+            intent: "prompt",
+            beforeEffect() {
+              effects++;
+              return Promise.resolve();
+            },
+            checkpoint: () => Promise.resolve(),
+            progress() {},
+            wait: ({ until }) => until,
+          },
+        }),
+      AdapterFailure,
+      "BMP, JPEG, PNG, or WebP",
+    );
+    assertEquals(error.code, "params");
+    assertEquals(effects, 0);
+    assertEquals(
+      peer.methods.filter((method) =>
+        method !== "initialize" && method !== "session/list"
+      ),
+      [],
+    );
+  } finally {
+    await f.adapter.core.stop();
+  }
+});
 
 function transcriptFixture(live = true) {
   const reports: TranscriptReport[] = [];

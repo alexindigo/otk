@@ -114,19 +114,52 @@ export function acpActivityFact({
   };
 }
 
+const imageTypes = new Set([
+  "image/bmp",
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+]);
+const maxImageBytes = 30 * 1024 * 1024;
+
+function decodedImageBytes(base64: string): number {
+  const padding = base64.endsWith("==") ? 2 : base64.endsWith("=") ? 1 : 0;
+  const length = base64.length - padding;
+  if (
+    length % 4 === 1 || (padding && base64.length % 4) ||
+    /[^A-Za-z0-9+/]/.test(base64.slice(0, length))
+  ) throw new AdapterFailure("params", "Invalid base64 for an ACP image");
+  return Math.floor(length * 3 / 4);
+}
+
 export function promptBlocks(
   parts: readonly PromptPartInput[],
   image: boolean,
 ): PromptBlock[] {
+  let imageBytes = 0;
   return parts.map(function block(part) {
     if (part.kind === "text" && part.text !== undefined) {
       return { type: "text", text: part.text };
     }
     if (
       image && part.kind === "file" && part.source === "upload" &&
-      part.mime?.startsWith("image/") && part.dataBase64 !== undefined
+      part.dataBase64 !== undefined
     ) {
-      return { type: "image", data: part.dataBase64, mimeType: part.mime };
+      const mimeType = part.mime?.split(";", 1)[0].trim().toLowerCase() ?? "";
+      if (!imageTypes.has(mimeType)) {
+        throw new AdapterFailure(
+          "params",
+          "ACP images must be BMP, JPEG, PNG, or WebP",
+        );
+      }
+      imageBytes += decodedImageBytes(part.dataBase64);
+      if (imageBytes > maxImageBytes) {
+        throw new AdapterFailure(
+          "params",
+          "ACP images exceed the 30 MiB total limit",
+        );
+      }
+      return { type: "image", data: part.dataBase64, mimeType };
     }
     throw new AdapterFailure(
       "unsupported",

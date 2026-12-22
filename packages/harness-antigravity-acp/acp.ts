@@ -105,7 +105,8 @@ export const PROVIDER_AUTH_PROBLEM: ContractFailure = {
 };
 
 export function isProviderAuthError(error: unknown): boolean {
-  return (error instanceof AcpError && error.code === -32000) ||
+  return (error instanceof AcpError &&
+    (error.code === -32000 || error.kind === "sign-in")) ||
     (error instanceof AdapterFailure && error.code === "provider-auth");
 }
 
@@ -118,8 +119,12 @@ export function nativeFailure(
   dispatched: boolean,
 ): AdapterFailure {
   if (error instanceof AdapterFailure) return error;
-  if (error instanceof AcpError && error.code === -32000) {
-    return new AdapterFailure("provider-auth", PROVIDER_AUTH_PROBLEM.text);
+  if (error instanceof AcpError && isProviderAuthError(error)) {
+    return new AdapterFailure(
+      "provider-auth",
+      PROVIDER_AUTH_PROBLEM.text,
+      error.kind === "sign-in" ? "unavailable" : "rejected",
+    );
   }
   if (
     error instanceof AcpError && [-32601, -32602, -32002].includes(error.code)
