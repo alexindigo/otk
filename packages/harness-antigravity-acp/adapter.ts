@@ -6,7 +6,6 @@ import type {
   Context,
   EnvironmentView,
   MessageFact,
-  MessagesListInput,
   PromptSendInput,
   Registration,
   RetireResult,
@@ -29,7 +28,6 @@ import {
   expectText,
   initialize,
   isProviderAuthError,
-  isSessionNotFoundError,
   nativeFailure,
   object,
   PROVIDER_AUTH_PROBLEM,
@@ -43,10 +41,11 @@ import {
   configCatalog,
   mergeVariantsByModel,
   modelCatalog,
-  resolveAcpSelection,
   selection,
 } from "./catalogs.ts";
 import { DirectoryCatalog } from "./directory-catalog.ts";
+import { type HistoryRecord, SessionHistory } from "./history.ts";
+import { applySelection } from "./selection.ts";
 import {
   type ListScan,
   nativeList,
@@ -74,65 +73,19 @@ import {
 } from "./outcome.ts";
 import { promptTokens } from "./usage.ts";
 
-type SessionState = {
-  value: SessionFact;
-  config?: ConfigCatalog;
-  loaded?: AcpPeer;
-  turn?: Transcript;
+type SessionState = HistoryRecord & {
   activeRun?: { id: string; startedAt: number };
   lastTerminal?: AcpTerminal;
   activating?: Promise<void>;
-  snapshot?: Promise<void>;
-  fresh?: boolean;
-  persisted?: boolean;
   failure?: SessionFailureFact;
   failureRevision: number;
 };
-
-function userMessageText(message: MessageFact): string | undefined {
-  let text = "";
-  for (const part of message.parts) {
-    if (part.kind === "text") text += part.text ?? "";
-  }
-  return text || undefined;
-}
-
-function isDuplicateSyntheticUser(
-  replayed: MessageFact | undefined,
-  live: MessageFact | undefined,
-): boolean {
-  if (
-    replayed?.role !== "user" || live?.role !== "user" ||
-    !/^acp:(?:\d+:user|user:.+)$/.test(replayed.id) ||
-    replayed.parts.some((part) => part.kind !== "text")
-  ) return false;
-  const text = userMessageText(replayed);
-  return text !== undefined && text === userMessageText(live);
-}
-
-export function mergeLiveTurnHistory(
-  replayed: readonly MessageFact[],
-  live: readonly MessageFact[],
-): MessageFact[] {
-  const history = isDuplicateSyntheticUser(replayed.at(-1), live[0])
-    ? replayed.slice(0, -1)
-    : replayed;
-  const seen = new Set(history.map(function messageID(message) {
-    return message.id;
-  }));
-  return [
-    ...history,
-    ...live.filter(function newMessage(message) {
-      return !seen.has(message.id);
-    }),
-  ];
-}
 
 /** The agent speaks only ACP; publication is a one-way port. */
 export class AntigravityAdapter implements Adapter {
   readonly #records = new Map<SessionID, SessionState>();
   readonly #held = new Set<SessionID>();
-  readonly #snapshotted = new Set<SessionID>();
+  readonly #history: SessionHistory;
   readonly #permissions: PermissionQueue;
   readonly #directoryCatalog: DirectoryCatalog;
   #generation = crypto.randomUUID();
@@ -160,6 +113,29 @@ export class AntigravityAdapter implements Adapter {
       () => this.#availability === "connected",
       (signal, finite) => this.#signal(signal, finite),
     );
+    this.#history = new SessionHistory({
+      report: context.report,
+      state: () => ({
+        stream: this.#stream,
+        peer: this.#peer,
+        load: this.#native?.load,
+        generation: this.#generation,
+      }),
+      active: () => this.#active(),
+      record: (id, signal) => this.#record(id, signal),
+      pipe: (signal) => this.#pipe(signal),
+      signal: (signal, finite) => this.#signal(signal, finite),
+      requestSignal: (method, signal) => this.#requestSignal(method, signal),
+      diagnostics: (signal) => this.#peerDiagnostics(signal),
+      read: (peer, method, params, signal) =>
+        this.#read(peer, method, params, signal),
+      setup: (value) => this.#setup(value),
+      setCatalog: (record, raw) => this.#setCatalog(record, raw),
+      recoverAuth: () => {
+        if (this.#availability === "auth-unavailable") this.#reportConnected();
+      },
+      authUnavailable: () => this.#reportAuthUnavailable(),
+    });
   }
 
   readonly sessions: Adapter["sessions"] = {
@@ -182,7 +158,7 @@ export class AntigravityAdapter implements Adapter {
     },
   };
   readonly messages: Adapter["messages"] = {
-    list: (input, call) => this.#listMessages(input, call.signal),
+    list: (input, call) => this.#history.listMessages(input, call.signal),
   };
 
   get capabilities(): AdapterCapabilities {
@@ -405,7 +381,7 @@ export class AntigravityAdapter implements Adapter {
     this.#environment = undefined;
     this.#records.clear();
     this.#held.clear();
-    this.#snapshotted.clear();
+    this.#history.reset();
     const cliModelsDone = this.#directoryCatalog.reset();
     this.#generation = crypto.randomUUID();
     life?.abort();
@@ -591,7 +567,7 @@ export class AntigravityAdapter implements Adapter {
       this.#held.add(id);
       const record = await this.#record(id, signal);
       this.#publish(record);
-      await this.#ensureSnapshot(record, signal);
+      await this.#history.ensureSnapshot(record, signal);
     }
   }
 
@@ -704,7 +680,7 @@ export class AntigravityAdapter implements Adapter {
     await record.activating;
   }
 
-  #setCatalog(record: SessionState, raw: unknown) {
+  #setCatalog(record: HistoryRecord, raw: unknown) {
     const parsed = configCatalog(raw);
     const variantsByModel = mergeVariantsByModel(
       record.config?.variantsByModel,
@@ -722,83 +698,6 @@ export class AntigravityAdapter implements Adapter {
         session: record.value.id,
         state: { selection: selection(next) },
       });
-    }
-  }
-
-  async #applySelection(
-    peer: AcpPeer,
-    record: SessionState,
-    input: PromptSendInput,
-    signal: AbortSignal,
-  ) {
-    const plan = resolveAcpSelection(
-      record.config,
-      input.selection,
-      input.selectionEdits,
-    );
-    const sessionId = this.#setup(record.value).sessionId;
-    if (plan.mode) {
-      const mode = record.config?.mode;
-      if (!mode?.values.some((choice) => choice.id === plan.mode)) {
-        throw new AdapterFailure("params", "That ACP selection is not offered");
-      }
-      if (plan.mode !== mode.selected) {
-        this.#setCatalog(
-          record,
-          await this.#read(peer, "session/set_config_option", {
-            sessionId,
-            configId: mode.configId,
-            value: plan.mode,
-          }, signal),
-        );
-      }
-    }
-    if (plan.model) {
-      const model = record.config?.model;
-      if (!model?.values.some((choice) => choice.id === plan.model)) {
-        throw new AdapterFailure("params", "That ACP selection is not offered");
-      }
-      if (plan.model !== model.selected) {
-        this.#setCatalog(
-          record,
-          await this.#read(peer, "session/set_config_option", {
-            sessionId,
-            configId: model.configId,
-            value: plan.model,
-          }, signal),
-        );
-      }
-    }
-    if (plan.variant) {
-      const thought = record.config?.thoughtLevel;
-      const offered = thought?.values.some((choice) =>
-        choice.id === plan.variant
-      ) === true;
-      if (!offered) {
-        if (plan.explicitVariant) {
-          throw new AdapterFailure(
-            "params",
-            "That ACP selection is not offered",
-          );
-        }
-        return;
-      }
-      if (plan.variant !== thought!.selected) {
-        this.#setCatalog(
-          record,
-          await this.#read(peer, "session/set_config_option", {
-            sessionId,
-            configId: thought!.configId,
-            value: plan.variant,
-          }, signal),
-        );
-        if (record.config?.thoughtLevel?.selected !== plan.variant) {
-          throw new AdapterFailure(
-            "params",
-            "That ACP selection is not offered",
-          );
-        }
-      }
     }
   }
 
@@ -832,10 +731,24 @@ export class AntigravityAdapter implements Adapter {
     let tokens: MessageFact["tokens"];
     let failure: TurnFailure | undefined;
     try {
-      await this.#ensureSnapshot(record, signal);
+      await this.#history.ensureSnapshot(record, signal);
       await this.#activate(peer, record, signal);
       await operation?.beforeEffect();
-      await this.#applySelection(peer, record, input, signal);
+      const sessionId = this.#setup(record.value).sessionId;
+      await applySelection(
+        () => record.config,
+        input,
+        async (configId, value) => {
+          this.#setCatalog(
+            record,
+            await this.#read(peer, "session/set_config_option", {
+              sessionId,
+              configId,
+              value,
+            }, signal),
+          );
+        },
+      );
       dispatched = true;
       record.fresh = false;
       const startedAt = this.#now();
@@ -1002,119 +915,6 @@ export class AntigravityAdapter implements Adapter {
       callID ? record.turn.tool(callID) : undefined,
     );
     return this.#permissions.ask(stream, id, request);
-  }
-
-  async #ensureSnapshot(record: SessionState, signal: AbortSignal) {
-    const { id } = record.value, stream = this.#stream;
-    if (!stream || this.#snapshotted.has(id) || !this.#native?.load) return;
-    record.snapshot ??= this.#history(record, signal).then((messages) => {
-      if (this.#stream !== stream) return;
-      this.context.report.transcript({
-        stream,
-        session: id,
-        snapshot: { messages, complete: true },
-      });
-      this.#snapshotted.add(id);
-    }).finally(() => record.snapshot = undefined);
-    await record.snapshot;
-  }
-
-  async #listMessages({ id, before }: MessagesListInput, signal: AbortSignal) {
-    this.#active();
-    const messages = await this.#history(
-      await this.#record(id, signal),
-      signal,
-    );
-    const end = before === undefined ? messages.length : Number(before);
-    if (!Number.isSafeInteger(end) || end < 0 || end > messages.length) {
-      throw new AdapterFailure("params", "Invalid ACP history cursor");
-    }
-    const start = Math.max(0, end - 10);
-    return {
-      items: messages.slice(start, end),
-      older: start ? String(start) : undefined,
-    };
-  }
-
-  async #history(
-    record: SessionState,
-    signal: AbortSignal,
-  ): Promise<MessageFact[]> {
-    signal.throwIfAborted();
-    if (record.turn && !record.persisted) return record.turn.snapshot();
-    if (!this.#native?.load) {
-      throw new AdapterFailure(
-        "unsupported",
-        "ACP history replay is unavailable",
-      );
-    }
-    if (record.fresh && record.loaded === this.#peer) return [];
-    const lifetime = new AbortController(),
-      channel = this.#signal(AbortSignal.any([signal, lifetime.signal]), false);
-    const generation = this.#generation;
-    const id = record.value.id, native = ids.decode(id);
-    const replay = new Transcript(id, this.context.report);
-    const run = await this.#pipe(channel);
-    const peer = new AcpPeer(run.stdout, run.stdin, {
-      ...this.#peerDiagnostics(channel),
-      notification(method, params) {
-        const row = object(params);
-        if (method === "session/update" && row?.sessionId === native) {
-          replay.update(row.update, selection(record.config), 0);
-        }
-      },
-      request() {
-        return Promise.reject(new AcpError(-32601));
-      },
-    });
-    try {
-      agentCapabilities(
-        await this.#read(peer, "initialize", initialize, signal),
-      );
-      let raw: unknown;
-      try {
-        raw = await peer.call(
-          "session/load",
-          this.#setup(record.value),
-          this.#requestSignal("session/load", signal),
-        );
-        if (this.#availability === "auth-unavailable") this.#reportConnected();
-      } catch (error) {
-        signal.throwIfAborted();
-        if (
-          isSessionNotFoundError(error) &&
-          record.loaded === this.#peer && !record.persisted
-        ) {
-          if (generation !== this.#generation) {
-            throw new AdapterFailure(
-              "native.unavailable",
-              "ACP history changed generation",
-              "unavailable",
-            );
-          }
-          return [];
-        }
-        if (isProviderAuthError(error)) this.#reportAuthUnavailable();
-        throw nativeFailure(error, false);
-      }
-      record.fresh = false;
-      record.persisted = true;
-      if (!record.config) this.#setCatalog(record, raw);
-      replay.end();
-      if (generation !== this.#generation) {
-        throw new AdapterFailure(
-          "native.unavailable",
-          "ACP history changed generation",
-          "unavailable",
-        );
-      }
-      return record.turn
-        ? mergeLiveTurnHistory(replay.messages, record.turn.snapshot())
-        : replay.messages;
-    } finally {
-      lifetime.abort();
-      await peer.close();
-    }
   }
 }
 
