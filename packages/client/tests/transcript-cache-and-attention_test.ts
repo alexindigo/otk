@@ -441,6 +441,60 @@ Deno.test("live terminal replies persist before navigation and reopen from prelo
   }
 });
 
+for (const temperature of ["screen", "warm"] as const) {
+  Deno.test(`the persisted transcript paints before the live page and stays ${temperature}`, async () => {
+    const saved = fixture({ principal: "alice" });
+    const target = { sidecarId: "server", sessionID: "a" };
+    const cached = msg("a", "cached", 1);
+    const preloaded = Promise.withResolvers<void>();
+    const reloadedCache = new LocalCache(saved.cache.serverOrigin, {
+      storage: {
+        ...saved.storage,
+        async listTranscripts(origin, principal) {
+          await preloaded.promise;
+          return await saved.storage.listTranscripts!(origin, principal);
+        },
+      },
+      principalStore: { getItem: () => "alice", setItem() {} },
+    });
+    const f = fixture({ cache: reloadedCache, policy: fixtureMessagePolicy });
+    try {
+      await saved.cache.saveTranscript(target.sessionID, [cached]);
+      const preload = reloadedCache.preloadTranscripts();
+      assertEquals(reloadedCache.transcript(target.sessionID), undefined);
+
+      const owner = f.owner.restoreTarget(target);
+      owner.temperature(temperature);
+      assertEquals(owner.state.loading, true);
+      assertEquals(owner.state.messageIDs, []);
+      await flush();
+      assertEquals(f.requests.length, 1);
+      assertEquals(owner.state.temperature, temperature);
+      assertEquals(owner.state.loading, false);
+      assertEquals(owner.state.continuity, "ready");
+      assertEquals(owner.state.syncState, "cached");
+      assertEquals(owner.state.messagesByID[cached.id], cached);
+
+      preloaded.resolve();
+      await preload;
+      const live = msg("a", "live", 2);
+      replyRequest(
+        f.connection.rpc,
+        f.requests.shift()!,
+        fixturePage("a", [live]),
+      );
+      await flush();
+      assertEquals(owner.state.syncState, "live");
+      assertEquals(owner.state.temperature, temperature);
+      assertEquals(owner.state.messageIDs, [live.id]);
+    } finally {
+      preloaded.resolve();
+      f.stop();
+      saved.stop();
+    }
+  });
+}
+
 Deno.test("zero-overlap newest page replaces cached preview cleanly with no disjoint gap island", async () => {
   const policy: MessagePolicy = { ...fixtureMessagePolicy, coolms: 100 };
   const f = fixture({ policy, principal: "alice" });
