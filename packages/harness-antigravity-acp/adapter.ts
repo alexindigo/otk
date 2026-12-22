@@ -1117,7 +1117,7 @@ export class AntigravityAdapter implements Adapter {
       if (
         record.activeRun?.continuation &&
         update.sessionUpdate === "tool_call_update" &&
-        !record.turn?.tool(text(update.toolCallId) ?? "")
+        !record.turn?.acceptsToolUpdate(text(update.toolCallId) ?? "")
       ) return;
       record.turn?.update(update, selection(record.config), this.#now());
     }

@@ -265,13 +265,22 @@ export function closeOpenTool(
   outcome: "completed" | "error",
   errorText = "Turn did not complete",
 ): ToolCallFact {
-  if (call.status !== "pending" && call.status !== "running") return call;
+  const children = call.children?.map(function settleChild(child) {
+    return closeOpenTool(child, outcome, errorText);
+  });
+  const changed = children?.some((child, index) =>
+    child !== call.children?.[index]
+  );
+  const open = call.status === "pending" || call.status === "running";
+  if (!open && !changed) return call;
   return {
     ...call,
-    status: outcome,
-    ...(outcome === "error"
-      ? { error: errorText, failure: { message: errorText } }
-      : {}),
+    ...(changed && { children }),
+    ...(open && {
+      status: outcome,
+      ...(outcome === "error" &&
+        { error: errorText, failure: { message: errorText } }),
+    }),
   };
 }
 

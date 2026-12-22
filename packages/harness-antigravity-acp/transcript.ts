@@ -12,6 +12,8 @@ import type {
   TranscriptReport,
 } from "@otk/contract";
 import { AdapterFailure, object, text } from "./acp.ts";
+import { childCall, forwardedToolPart } from "./children.ts";
+import { antigravitySessionID as ids } from "./ids.ts";
 import { closeOpenTool, toolUpdate } from "./protocol.ts";
 
 export type PromptBlock = { type: "text"; text: string } | {
@@ -205,6 +207,7 @@ export function acpUpdateTimestamp(
 export class Transcript {
   readonly messages: MessageFact[] = [];
   readonly #tools = new Map<string, ToolCallFact>();
+  readonly #sessionNativeId: string;
   #turn?: Turn;
 
   constructor(
@@ -212,7 +215,9 @@ export class Transcript {
     readonly report: ReportPort,
     readonly stream?: StreamID,
     private readonly title?: () => string | undefined,
-  ) {}
+  ) {
+    this.#sessionNativeId = ids.decode(sessionID);
+  }
 
   #emit(facts: Omit<TranscriptReport, "session" | "stream">) {
     if (this.stream) {
@@ -257,6 +262,11 @@ export class Transcript {
 
   tool(callID: string): ToolCallFact | undefined {
     return this.#tools.get(callID);
+  }
+
+  acceptsToolUpdate(callID: string): boolean {
+    return this.#tools.has(callID) ||
+      !!childCall(callID, this.#sessionNativeId);
   }
 
   lastText(): string | undefined {
@@ -409,12 +419,20 @@ export class Transcript {
       const call = toolUpdate(update, this.tool(id));
       if (!call) return;
       this.#tools.set(id, call);
-      this.#part(this.#assistant(at, selection), {
-        kind: "tool",
-        id: `acp:tool:${id}`,
-        call,
-      });
+      const message = this.#assistant(at, selection);
+      const child = childCall(id, this.#sessionNativeId);
+      this.#part(
+        message,
+        child
+          ? forwardedToolPart(child.childId, call, message.parts)
+          : { kind: "tool", id: `acp:tool:${id}`, call },
+      );
     }
+  }
+
+  #refreshSettledTool(call: ToolCallFact) {
+    if (this.#tools.has(call.callID)) this.#tools.set(call.callID, call);
+    for (const child of call.children ?? []) this.#refreshSettledTool(child);
   }
 
   #settleTools(assistant: MessageFact, settle: TurnSettlement) {
@@ -425,7 +443,7 @@ export class Transcript {
       if (part.kind !== "tool" || !part.call) continue;
       const call = closeOpenTool(part.call, outcome, settle.failure?.message);
       if (call === part.call) continue;
-      this.#tools.set(call.callID, call);
+      this.#refreshSettledTool(call);
       this.#part(assistant, { ...part, call });
     }
   }
