@@ -1541,6 +1541,232 @@ Deno.test("task selection with no owner destination lands on task home, not a ca
   }
 });
 
+for (
+  const result of ["same", "cached", "different", "home", "failed"] as const
+) {
+  Deno.test(`an opened task session paints before tasks.select settles: ${result}`, async () => {
+    const f = fixture("");
+    const project = { sidecarId: "local", directory: "/p" };
+    const row = shellEntry("tstv1-selected");
+    const alternate = shellEntry("tstv1-other");
+    const task = shellTask("main", [row.id, alternate.id]);
+    const previous = shellTask("podman", []);
+    const pending = Promise.withResolvers<RpcResult<"tasks.select">>();
+    const former = Promise.withResolvers<RpcResult<"tasks.select">>();
+    const hierarchy = projectSessionHierarchy([row, alternate], [task]);
+    try {
+      if (result === "cached") {
+        f.entries("local", [alternate]);
+        f.resources.cachedSessionPreview = (selection) =>
+          selection.sessionID === row.id
+            ? {
+              selection,
+              destination: {
+                directory: row.directory,
+                hierarchy: hierarchy.get(row.id)!,
+                task,
+              },
+            }
+            : undefined;
+      }
+      f.resources.receive("local", {
+        t: "inbox.snapshot",
+        generation: "task-preview",
+        revision: 0,
+        summaryRevision: 0,
+        inbox: {
+          ...f.resources.inbox("local").state.inbox,
+          tasks: [previous, task],
+          entities: {
+            [entityKey("session", row.id)]: {
+              kind: "session",
+              id: row.id,
+              state: "none",
+              previous: "none",
+              counts: { blocked: 0, working: 0, finished: 0, unseen: 0 },
+              opened: true,
+              openedAt: 1,
+            },
+          },
+        },
+      });
+      assertEquals(
+        f.resources.tabs(project).sessionFor(task.id),
+        result === "cached" ? undefined : row.id,
+      );
+      f.reply((_server, method, params) => {
+        if (method !== "tasks.select") return Promise.resolve(null);
+        return (params as RpcParams<"tasks.select">).id === previous.id
+          ? former.promise
+          : pending.promise;
+      });
+      void f.navigation.selectTask(project, previous.id);
+      assertEquals(f.navigation.destinationLoad()?.title, previous.name);
+      f.calls.length = 0;
+      void f.navigation.selectTask(project, task.id);
+      const historyAt = f.navigation.state.history.at;
+      assertEquals(f.navigation.pane().session?.sessionID, row.id);
+      assertEquals(f.navigation.state.destinationLoad, undefined);
+      assertEquals(f.navigation.taskNavigation.follow(), {
+        ...project,
+        kind: "task",
+        taskID: task.id,
+        member: row.id,
+      });
+      assertEquals(
+        f.calls.filter((call) => call[1] === "tasks.select").length,
+        1,
+      );
+      f.navigation.observeView({
+        selected: f.navigation.pane().session,
+        directory: project.directory,
+        settings: false,
+        connected: true,
+        loading: false,
+        finish: 0,
+      });
+      assertEquals(f.calls.filter((call) => call[1] === "layout.location"), []);
+
+      former.resolve(null);
+      await settled();
+      assertEquals(f.navigation.pane().session?.sessionID, row.id);
+      assertEquals(f.navigation.state.destinationLoad, undefined);
+
+      if (result === "failed") pending.reject(new Error("Lost task reply"));
+      else if (result === "home") pending.resolve({ task });
+      else {
+        const selected = result === "different" ? alternate : row;
+        pending.resolve({
+          task,
+          sessionID: selected.id,
+          destination: {
+            directory: selected.directory,
+            hierarchy: hierarchy.get(selected.id)!,
+            task,
+          },
+        });
+      }
+      await settled();
+      const expected = result === "same" || result === "cached"
+        ? row.id
+        : result === "different"
+        ? alternate.id
+        : undefined;
+      assertEquals(f.navigation.pane().session?.sessionID, expected);
+      assertEquals(f.navigation.taskNavigation.follow()?.kind, "task");
+      if (result === "failed") {
+        assertEquals(f.navigation.destinationLoad(), {
+          title: task.name,
+          phase: "unavailable",
+        });
+      } else {
+        assertEquals(f.navigation.state.destinationLoad, undefined);
+      }
+      if (expected) {
+        assertEquals(f.location.hash, `#/local/${expected}`);
+        assertEquals(
+          f.calls.filter(([kind]) => kind === "open").map(([, selection]) =>
+            (selection as client.Selection | undefined)?.sessionID
+          ),
+          result === "different" ? [row.id, alternate.id] : [row.id],
+        );
+      } else {
+        assertEquals(f.location.hash, "#project/local/%2Fp");
+        assertEquals(f.session.state.selection, undefined);
+      }
+      assertEquals(f.navigation.state.history.at, historyAt);
+    } finally {
+      f.stop();
+    }
+  });
+}
+
+for (const explicit of [true, false]) {
+  Deno.test(`a cached session tab paints with incomplete live ancestry: ${explicit ? "explicit" : "default"}`, async () => {
+    const f = fixture();
+    await settled();
+    const root = shellEntry("tstv1-root");
+    const row = shellEntry("tstv1-helper", "/p", root.id);
+    const task = shellTask("main", [root.id]);
+    const target = { sidecarId: "local", sessionID: row.id };
+    const destination: TaskDestination = {
+      directory: row.directory,
+      hierarchy: projectSessionHierarchy([root, row], [task]).get(row.id)!,
+      task,
+    };
+    const held = Promise.withResolvers<TaskDestination>();
+    const rpc = f.resources.sidecars.connection("local").rpc;
+    const call = rpc.call.bind(rpc);
+    rpc.call = (method, params, options) =>
+      method === "tasks.destination"
+        ? held.promise as never
+        : call(method, params, options);
+    try {
+      f.resources.cachedSessionPreview = (selection) =>
+        sameSessionIdentity(selection, target)
+          ? { selection, destination }
+          : undefined;
+      f.entries("local", [row]);
+      assertEquals(
+        f.resources.metadataEntry("local", row.id)?.hierarchy?.ancestry,
+        "unresolved",
+      );
+      f.calls.length = 0;
+      const opened = explicit
+        ? f.navigation.openSessionInTask(target)
+        : f.navigation.viewSession(target);
+      assertEquals(f.navigation.pane().session?.sessionID, row.id);
+      assertEquals(f.navigation.state.destinationLoad, undefined);
+      assertEquals(
+        f.calls.filter(([kind]) => kind === "open").map(([, selection]) =>
+          (selection as client.Selection | undefined)?.sessionID
+        ),
+        [row.id],
+      );
+      held.resolve(destination);
+      assertEquals(await opened, true);
+      assertEquals(f.navigation.pane().session?.sessionID, row.id);
+      assertEquals(f.navigation.state.destinationLoad, undefined);
+    } finally {
+      held.resolve(destination);
+      f.stop();
+    }
+  });
+}
+
+Deno.test("local session publication clears the destination loader while a retry is pending", async () => {
+  const f = fixture("");
+  const root = shellEntry("tstv1-root");
+  const row = shellEntry("tstv1-helper", "/p", root.id);
+  const target = { sidecarId: "local", sessionID: row.id };
+  const held = Promise.withResolvers<TaskDestination>();
+  const rpc = f.resources.sidecars.connection("local").rpc;
+  const call = rpc.call.bind(rpc);
+  let lookups = 0;
+  rpc.call = (method, params, options) =>
+    method === "tasks.destination"
+      ? ++lookups === 1
+        ? Promise.reject(new Error("Lost destination reply"))
+        : held.promise as never
+      : call(method, params, options);
+  try {
+    f.entries("local", [row]);
+    assertEquals(await f.navigation.viewSession(target), false);
+    assertEquals(f.navigation.destinationLoad()?.phase, "unavailable");
+    f.entries("local", [root, row]);
+    f.navigation.retryDestination();
+    assertEquals(lookups, 2);
+    assertEquals(f.navigation.state.destinationLoad, undefined);
+    assertEquals(f.navigation.pane().session?.sessionID, row.id);
+  } finally {
+    held.resolve({
+      directory: row.directory,
+      hierarchy: projectSessionHierarchy([root, row], []).get(row.id)!,
+    });
+    f.stop();
+  }
+});
+
 for (const transport of ["pending", "offline"] as const) {
   Deno.test(`local navigation publishes before transport: ${transport}`, () => {
     const f = fixture("");
