@@ -603,6 +603,25 @@ export class InboxFeature implements FrameSource {
       index,
     };
   }
+  #acknowledgementProjection(
+    sessionIDs: readonly string[],
+    taskID?: string,
+  ): import("@otk/protocol").TaskProjectionReceipt | undefined {
+    if (!sessionIDs.length) return undefined;
+    return {
+      inbox: {
+        generation: this.#publication.generation,
+        revision: this.#publication.taskRevision,
+        tasks: [],
+        entityRevision: this.#publication.entityRevision,
+        entities: this.states.affectedKeys(sessionIDs, taskID).map((key) => ({
+          key,
+          value: this.states.get(key) ?? null,
+        })),
+      },
+      index: this.index.taskFamilies([]),
+    };
+  }
   #templates: string[] = [];
   #closed = false;
   #discovered: string[] = [];
@@ -2297,12 +2316,21 @@ export class InboxFeature implements FrameSource {
       directory: (view) => this.#directory(view),
     });
     rpc.register("sessions.seen", {
-      execution: preparedLocalExecution(
-        (p: { sessionID: string; terminal: number }) => ({
-          sessionID: p.sessionID,
-        }),
-        seenReceipt,
-      ),
+      execution: {
+        ...preparedLocalExecution(
+          (p: { sessionID: string; terminal: number }) => ({
+            sessionID: p.sessionID,
+          }),
+          seenReceipt,
+        ),
+        taskProjection: (record) =>
+          record.scope_session &&
+            record.receipt_kind === seenReceipt.kind &&
+            record.receipt_json !== null &&
+            seenReceipt.restore(record) > 0
+            ? this.#acknowledgementProjection([record.scope_session])
+            : undefined,
+      },
       params: (p) => {
         if (!Number.isSafeInteger(p.terminal) || Number(p.terminal) < 0) {
           throw new HarnessError("params", "Expected terminal token");
@@ -2386,13 +2414,26 @@ export class InboxFeature implements FrameSource {
       },
     });
     rpc.register("sessions.acknowledge", {
-      execution: preparedLocalExecution(
-        (p: AcknowledgeScope) =>
-          p.scope === "helpers"
-            ? { resource: p.task }
-            : { sessionID: p.sessionID },
-        acknowledgeReceipt,
-      ),
+      execution: {
+        ...preparedLocalExecution(
+          (p: AcknowledgeScope) =>
+            p.scope === "helpers"
+              ? { resource: p.task }
+              : { sessionID: p.sessionID },
+          acknowledgeReceipt,
+        ),
+        taskProjection: (record) => {
+          if (
+            record.receipt_kind !== acknowledgeReceipt.kind ||
+            record.receipt_json === null
+          ) return undefined;
+          const { sessions } = acknowledgeReceipt.restore(record);
+          return this.#acknowledgementProjection(
+            sessions.map(({ sessionID }) => sessionID),
+            record.scope_resource ?? undefined,
+          );
+        },
+      },
       params: (p): AcknowledgeScope => {
         if (p.scope === "helpers") {
           return { scope: "helpers", task: text(p, "task")! };

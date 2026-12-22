@@ -8,7 +8,12 @@ import {
   rollup,
 } from "./supervision-fixture.ts";
 import { age } from "../format.ts";
-import { unread, unseenSessionFinish } from "../inbox.ts";
+import {
+  acceptsSelectedEntityEpoch,
+  createInbox as createInboxReplica,
+  unread,
+  unseenSessionFinish,
+} from "../inbox.ts";
 import { DEFAULT_PREFS, entityKey, isPreference } from "@otk/protocol";
 import { presentedEntity } from "../entity-state.ts";
 import type {
@@ -50,6 +55,60 @@ function snapshot(): InboxSnapshot {
     pathTemplates: [],
   };
 }
+
+Deno.test("selected entity epoch must match the current view exactly", () => {
+  assertEquals(acceptsSelectedEntityEpoch(3, 3), true);
+  assertEquals(acceptsSelectedEntityEpoch(2, 3), false);
+  assertEquals(acceptsSelectedEntityEpoch(4, 3), false);
+  assertEquals(acceptsSelectedEntityEpoch(3, undefined), false);
+});
+
+Deno.test("selected entity uses the view epoch while baselines use the directory epoch", () => {
+  const inbox = createInboxReplica(
+    { call: () => Promise.reject(new Error("No request")) },
+    undefined,
+    undefined,
+    () => 2,
+    undefined,
+    undefined,
+    () => 3,
+  );
+  const value: EntityState = {
+    id: "selected",
+    kind: "session",
+    state: "working",
+    previous: "none",
+    counts: { blocked: 0, working: 1, finished: 0, unseen: 0 },
+  };
+  const key = entityKey("session", value.id);
+  const frame = {
+    t: "inbox.selectedEntity",
+    epoch: 3,
+    generation: "fixture",
+    entityRevision: 2,
+    sessionID: value.id,
+    value,
+  } as const;
+  try {
+    inbox.receive(frame);
+    assertEquals(inbox.entities.get(key), value);
+    inbox.receive({
+      t: "inbox.snapshot",
+      epoch: 2,
+      generation: "fixture",
+      revision: 0,
+      entityRevision: 1,
+      inbox: snapshot(),
+    });
+    assertEquals(inbox.state.ready, true);
+    assertEquals(inbox.entities.get(key), value);
+    inbox.receive({ ...frame, epoch: 2, entityRevision: 3, value: null });
+    assertEquals(inbox.entities.get(key), value);
+  } finally {
+    inbox.stop();
+  }
+});
+
 Deno.test("inbox distinguishes its initial unknown snapshot from accepted empty metadata", () => {
   const inbox = createInbox({
     call: () => Promise.reject(new Error("No request")),

@@ -615,6 +615,14 @@ export function retainProjectTasks(
   }
 }
 
+/** Selected-entity receipts carry the view epoch, not the directory epoch. */
+export function acceptsSelectedEntityEpoch(
+  frameEpoch: number,
+  viewEpoch: number | undefined,
+): boolean {
+  return frameEpoch === viewEpoch;
+}
+
 /** Connection-local model; the caller owns routing, clock scheduling and errors. */
 export function createInbox(
   rpc: InboxRpc,
@@ -625,6 +633,7 @@ export function createInbox(
   /** The connection's reactive state, for stale entity presentation (D6). */
   connected?: () => boolean,
   currentScope?: () => string | undefined,
+  currentViewEpoch?: () => number,
 ): InboxModel {
   // Accepted metadata is invocation-current, like ClientIndex. Framework state
   // publishes a dependency clock; deferred binding cannot govern reduced facts.
@@ -1124,7 +1133,10 @@ export function createInbox(
     frame: Extract<ServerFrame, { t: "inbox.selectedEntity" }>,
   ): void => {
     if (
-      frame.epoch !== currentEpoch?.() ||
+      !acceptsSelectedEntityEpoch(
+        frame.epoch,
+        (currentViewEpoch ?? currentEpoch)?.(),
+      ) ||
       (generation ?? selectedGeneration ?? frame.generation) !==
         frame.generation
     ) return;

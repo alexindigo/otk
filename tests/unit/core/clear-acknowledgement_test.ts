@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals, assertRejects, assertThrows } from "@std/assert";
+import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
+import { awaitAcknowledged, createInbox } from "@otk/client";
 import { DatabaseSync } from "node:sqlite";
 import type { DigestPort, Harness } from "@otk/harness";
 import {
@@ -15,6 +16,7 @@ import {
   entityKey,
   type IndexMetadata,
   latestTerminal,
+  type RequestEvent,
   type ServerFrame,
   taskEntityID,
 } from "@otk/protocol";
@@ -26,6 +28,8 @@ import {
   projectsMigrations,
   ProjectTemplates,
   projectTemplatesMigrations,
+  Requests,
+  requestsMigrations,
   Seen,
   seenMigrations,
   SessionOwners,
@@ -37,6 +41,7 @@ import { InboxFeature } from "../../../core/features/inbox.ts";
 import { IndexStore } from "../../../core/index/store.ts";
 import { OwnershipMap } from "../../../core/index/ownership.ts";
 import { InstanceRegistry } from "../../../core/instances.ts";
+import { RequestCoordinator } from "../../../core/requests/coordinator.ts";
 import { startInstance } from "../../../core/service.ts";
 import { RpcRegistry } from "../../../core/ws/registry.ts";
 import { cfg, fixture } from "../../support/config.ts";
@@ -88,15 +93,17 @@ function open(
     seenMigrations,
     finishesMigrations,
     projectTemplatesMigrations,
+    requestsMigrations,
     sessionOwnersMigrations,
   ], { busyms: 5000 });
   const seen = new Seen(db);
+  const tasks = new Tasks(db);
   const clock = new ManualClock();
   const index = new IndexStore();
   const feature = new InboxFeature(
     {
       projects: new Projects(db),
-      tasks: new Tasks(db),
+      tasks,
       seen,
       finishes: new Finishes(db),
       templates: new ProjectTemplates(db),
@@ -136,12 +143,19 @@ function open(
   return {
     rpc,
     seen,
+    tasks,
     index,
     clock,
     baseline: () => feature.baseline(),
     helpers: () => feature.states.get(entityKey("task", task))?.helpers,
     feature,
     owners,
+    coordinator: () =>
+      new RequestCoordinator({
+        registry: rpc,
+        receipts: new Requests(db),
+        policy: cfg().requests,
+      }),
     state: (id: string) => feature.states.get(entityKey("session", id)),
     close() {
       feature.close();
@@ -159,6 +173,156 @@ const deliveredFailure = row(failure, {
     delivered: { parentID: root, receipt: "error", terminal: 22 },
   },
 });
+
+for (const scenario of [
+  "nested seen",
+  "helpers",
+  "subtree",
+  "Discovered seen",
+] as const) {
+  test(`acknowledgement receipt clears ${scenario} before any bulk Inbox patch`, async () => {
+    const discovered = scenario === "Discovered seen";
+    const rows = discovered ? [row(nested, { activity: run(20) })] : [
+      row(root),
+      row(success, { parentID: root }),
+      row(nested, { parentID: success, activity: run(20) }),
+    ];
+    const f = open(await fixture(), rows);
+    const taskID = discovered
+      ? taskEntityID("discovered", "/p")
+      : taskEntityID("task", f.tasks.create("/p", "Task", [root]).id);
+    let coordinator = f.coordinator();
+    const view = { epoch: 1, directory: "/p", crumbs: [], rows: [] };
+    const source = f.feature.open(
+      () => view,
+      "receipt-view",
+      () => new Set(rows.map(({ id }) => id)),
+    );
+    const replica = createInbox({
+      call: () => Promise.reject(new Error("Unexpected RPC")),
+    });
+    const abort = new AbortController();
+    try {
+      const snapshot = await source.snapshot?.();
+      assert(snapshot?.t === "inbox.snapshot");
+      replica.receive(snapshot);
+      const sessionKey = entityKey("session", nested);
+      const aggregateKeys = [
+        entityKey("task", taskID),
+        entityKey("checkout", "/p"),
+        entityKey("project", "/p"),
+        entityKey("global", "global"),
+      ];
+      for (const key of [sessionKey, ...aggregateKeys]) {
+        assertEquals(replica.entities.get(key)?.counts.unseen, 1, key);
+      }
+      const parents = discovered ? [] : [success, root];
+      for (const id of parents) {
+        assertEquals(
+          replica.entities.get(entityKey("session", id))?.evidence?.descendants
+            .unseen,
+          1,
+          id,
+        );
+      }
+      let settled = false;
+      const acknowledged = awaitAcknowledged(replica.entities, {
+        sessions: [{ sessionID: nested, terminal: 20 }],
+      }, abort.signal);
+      void acknowledged.then(() => settled = true, () => {});
+      await Promise.resolve();
+      assertEquals(settled, false);
+
+      const events: RequestEvent[] = [];
+      const recipient = {
+        lease: { id: "receipt", signal: abort.signal, defer() {} },
+        send: (event: RequestEvent) => events.push(event),
+      };
+      await coordinator.start();
+      const ref = {
+        id: crypto.randomUUID(),
+        key: crypto.randomUUID(),
+        clientID: crypto.randomUUID(),
+        window: coordinator.window().id,
+      };
+      const operation = scenario === "helpers"
+        ? {
+          method: "sessions.acknowledge",
+          params: { scope: "helpers", task: taskID },
+        } as const
+        : scenario === "subtree"
+        ? {
+          method: "sessions.acknowledge",
+          params: { scope: "subtree", sessionID: success },
+        } as const
+        : {
+          method: "sessions.seen",
+          params: { sessionID: nested, terminal: 20 },
+        } as const;
+      await coordinator.accept("alice", {
+        t: "request",
+        ref,
+        ...operation,
+      }, recipient);
+      await coordinator.idle();
+      const result = events.at(-1);
+      assert(
+        result?.t === "request.result" && result.outcome.ok,
+        JSON.stringify(result),
+      );
+      const projection = result.outcome.taskProjection;
+      assert(
+        projection,
+        "successful acknowledgement must carry the immediate projection",
+      );
+      assert(projection.inbox.entityRevision > (snapshot.entityRevision ?? -1));
+      assertEquals(projection.inbox.tasks, []);
+      assertEquals(projection.index.families, []);
+      // Deliver the result alone: no source listener feeds a bulk patch to the replica.
+      assert(replica.taskProjection(projection.inbox));
+      await Promise.resolve();
+      assertEquals(settled, true);
+      await acknowledged;
+      for (const key of [sessionKey, ...aggregateKeys]) {
+        assertEquals(replica.entities.get(key)?.counts.unseen, 0, key);
+        assertEquals(replica.entities.get(key)?.state, "none", key);
+      }
+      for (const id of parents) {
+        assertEquals(
+          replica.entities.get(entityKey("session", id))?.evidence?.descendants
+            .unseen,
+          0,
+          id,
+        );
+      }
+      // A same-generation baseline cut before the acknowledgement cannot repaint it.
+      replica.receive(snapshot);
+      assertEquals(replica.entities.get(sessionKey)?.counts.unseen, 0);
+
+      await coordinator.stop();
+      coordinator = f.coordinator();
+      await coordinator.start();
+      events.length = 0;
+      await coordinator.accept("alice", {
+        t: "request.resume",
+        items: [{ ref: { ...ref, id: crypto.randomUUID() }, after: 0 }],
+      }, recipient);
+      await coordinator.idle();
+      const replay = events.at(-1);
+      assert(
+        replay?.t === "request.result" && replay.outcome.ok,
+        JSON.stringify(replay),
+      );
+      assertEquals(replay.outcome.taskProjection, projection);
+    } finally {
+      abort.abort();
+      await coordinator.stop();
+      source.close?.();
+      replica.stop();
+      f.close();
+    }
+  });
+}
 
 test("approval policy changes reproject only sessions with pending asks", async () => {
   const pending = row(waiting, {

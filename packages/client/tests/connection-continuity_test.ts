@@ -11,6 +11,7 @@ import {
 } from "../../../tests/support/request-wire.ts";
 import {
   reachedContinuity,
+  shouldDropStaleEpochFrame,
   shouldWakeReconnect,
   SidecarConnection,
 } from "../connection.ts";
@@ -451,7 +452,30 @@ Deno.test("outage health checks back off, coalesce and release on dismissal", as
   }
 });
 
-Deno.test("a directory invalidation survives a newer selection in that directory", async () => {
+Deno.test("frame epoch fences distinguish view, directory and self-fenced streams", () => {
+  const epochs = { viewEpoch: 3, directoryEpoch: 2 };
+  const selfFenced = [
+    "inbox.summaries",
+    "inbox.opened",
+    "inbox.patch",
+    "inbox.settlement",
+    "load.chunk",
+    "sessions.changed",
+  ] as const;
+  for (const t of selfFenced) {
+    assertEquals(shouldDropStaleEpochFrame({ t, epoch: 2 }, epochs), false, t);
+  }
+  for (const t of ["inbox.selectedEntity", "view.ready"] as const) {
+    assertEquals(shouldDropStaleEpochFrame({ t, epoch: 2 }, epochs), true, t);
+    assertEquals(shouldDropStaleEpochFrame({ t, epoch: 3 }, epochs), false, t);
+  }
+  const t = "inbox.snapshot";
+  assertEquals(shouldDropStaleEpochFrame({ t, epoch: 1 }, epochs), true);
+  assertEquals(shouldDropStaleEpochFrame({ t, epoch: 2 }, epochs), false);
+  assertEquals(shouldDropStaleEpochFrame({ t: "ping" }, epochs), false);
+});
+
+Deno.test("directory invalidations, summaries and opened echoes survive a newer selection in that directory", async () => {
   const frames: ServerFrame[] = [];
   const socket = {
     onopen: () => {},
@@ -497,9 +521,25 @@ Deno.test("a directory invalidation survives a newer selection in that directory
       directory: "/repo",
       epoch,
     } as const;
+    const summaries = {
+      t: "inbox.summaries",
+      epoch,
+      generation: "inbox",
+      from: 0,
+      revision: 1,
+      summaries: [],
+    } as const satisfies ServerFrame;
+    const opened = {
+      t: "inbox.opened",
+      epoch,
+      generation: "inbox",
+      echoes: [],
+    } as const satisfies ServerFrame;
     receive({ t: "harness", state: "reconnecting", epoch });
     receive(changed);
-    assertEquals(frames, [changed]);
+    receive(summaries);
+    receive(opened);
+    assertEquals(frames, [changed, summaries, opened]);
   } finally {
     connection.stop();
   }

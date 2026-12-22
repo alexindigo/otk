@@ -23,6 +23,7 @@ import {
   taskEntityID,
 } from "@otk/protocol";
 import {
+  collectAffectedEntityKeys,
   EntityStates,
   sessionTerminals,
 } from "../../../core/index/entity-states.ts";
@@ -50,6 +51,25 @@ const base: IndexMetadata = {
   },
 };
 const keys = (...values: string[]) => ({ keys: values, fresh: true });
+
+test("affected entity keys keep explicit targets and omit untracked rollups", () => {
+  const session = entityKey("session", "session");
+  const taskID = taskEntityID("task", "explicit");
+  const task = entityKey("task", taskID);
+  const parent = entityKey("session", "parent");
+  const checkout = entityKey("checkout", "/p");
+  const untracked = entityKey("task", taskEntityID("discovered", "/p"));
+  const present = new Set([parent, checkout]);
+  assertEquals(
+    collectAffectedEntityKeys({
+      sessions: ["session", "session"],
+      taskID,
+      candidates: [session, parent, checkout, parent, untracked],
+      hasState: (key) => present.has(key),
+    }),
+    [session, task, parent, checkout],
+  );
+});
 
 test("sessionTerminals publishes only the requested owner's live and running counts", () => {
   const inventory = {

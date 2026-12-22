@@ -1760,6 +1760,7 @@ export function createServerResources(o: {
           visible?.project.sidecarId === id
             ? visible.project.directory
             : undefined,
+        () => sidecars.connection(id).viewEpoch,
       );
       inboxes.set(id, model);
       const current = model;
