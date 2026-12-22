@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type {
   DirectoryAgentFact,
+  DirectoryCatalogWatchResult,
   SelectionFact,
   SessionAgentFact,
   SessionModelsResult,
@@ -144,7 +145,10 @@ function parseVariantsByModel(
   return Object.keys(result).length ? result : undefined;
 }
 
-export function configCatalog(raw: unknown): ConfigCatalog {
+export function configCatalog(
+  raw: unknown,
+  previous?: ConfigCatalog,
+): ConfigCatalog {
   const options = object(raw)?.configOptions;
   let model: Select | undefined;
   let mode: Select | undefined;
@@ -162,13 +166,17 @@ export function configCatalog(raw: unknown): ConfigCatalog {
     if (option.category === "mode") mode ??= select;
     if (option.category === "thought_level") thoughtLevel ??= select;
   }
-  const variantsByModel = Array.isArray(options) && model?.selected
+  const observed = Array.isArray(options) && model?.selected
     ? {
       [model.selected]: thoughtLevel
         ? thoughtLevel.values.map((v) => v.id)
         : [],
     }
     : undefined;
+  const variantsByModel = mergeVariantsByModel(
+    previous?.variantsByModel,
+    observed,
+  );
   return {
     model,
     mode,
@@ -501,8 +509,31 @@ export function modelCatalog(
 
 export function agentCatalog(
   config: ConfigCatalog | undefined,
+  refused: ReadonlySet<string>,
 ): SessionAgentFact[] {
-  return config?.mode?.values ?? [];
+  return offeredModes(config?.mode?.values ?? [], refused);
+}
+
+function offeredModes<T extends SessionAgentFact>(
+  choices: T[],
+  refused: ReadonlySet<string>,
+): T[] {
+  return choices.filter(({ id }) => !refused.has(id));
+}
+
+export function filterDirectoryAgents(
+  result: DirectoryCatalogWatchResult,
+  refused: ReadonlySet<string>,
+): DirectoryCatalogWatchResult {
+  const agents = result.values.agents;
+  if (!agents?.value || !refused.size) return result;
+  return {
+    ...result,
+    values: {
+      ...result.values,
+      agents: { ...agents, value: offeredModes(agents.value, refused) },
+    },
+  };
 }
 
 export function directoryAgentCatalog(

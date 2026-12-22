@@ -6,6 +6,7 @@ import {
   configCatalog,
   resolveAcpSelection,
 } from "./catalogs.ts";
+import { AcpError } from "./rpc.ts";
 
 export type StoredSelection = {
   mode?: string;
@@ -13,6 +14,43 @@ export type StoredSelection = {
   variant?: string;
 };
 type WriteConfig = (configId: string, value: string) => Promise<unknown>;
+
+export function sessionMode(
+  requested: string,
+  offered: ConfigCatalog["mode"],
+  refused: ReadonlySet<string>,
+) {
+  const available = (value: string) =>
+    !refused.has(value) && offered?.values.some(({ id }) => id === value);
+  if (available(requested)) return requested;
+  return available("default") ? "default" : offered?.selected;
+}
+
+export class ModeSelection {
+  readonly #refused = new Set<string>();
+  readonly refused: ReadonlySet<string> = this.#refused;
+
+  constructor(private readonly changed: () => void) {}
+
+  async apply(
+    requested: string,
+    offered: ConfigCatalog["mode"],
+    write: WriteConfig,
+  ) {
+    if (!offered) return;
+    let mode = sessionMode(requested, offered, this.#refused);
+    while (mode && mode !== offered.selected) {
+      try {
+        return await write(offered.configId, mode);
+      } catch (error) {
+        if (!(error instanceof AcpError && error.code === -32602)) throw error;
+        this.#refused.add(mode);
+        this.changed();
+        mode = sessionMode(requested, offered, this.#refused);
+      }
+    }
+  }
+}
 
 export class SelectionStore {
   readonly #memory = new Map<SessionID, StoredSelection>();
@@ -83,6 +121,7 @@ export async function restoreSelection(
   raw: unknown,
   saved: StoredSelection,
   write: WriteConfig,
+  modes: ModeSelection,
 ) {
   const categories = [
     ["mode", "mode"],
@@ -100,7 +139,10 @@ export async function restoreSelection(
       choice && option && choice !== option.selected &&
       option.values.some((item) => item.id === choice)
     ) {
-      raw = await write(option.configId, choice);
+      const updated = key === "mode"
+        ? await modes.apply(choice, option, write)
+        : await write(option.configId, choice);
+      raw = updated ?? raw;
       current = configCatalog(raw);
     }
   }
@@ -109,7 +151,8 @@ export async function restoreSelection(
     const choice = saved[key], option = current[category];
     if (
       choice && option?.selected === choice &&
-      option.values.some((item) => item.id === choice)
+      option.values.some((item) => item.id === choice) &&
+      (key !== "mode" || !modes.refused.has(choice))
     ) {
       savedChoices[key] = choice;
     }
@@ -122,6 +165,7 @@ export async function applySelection(
   current: () => ConfigCatalog | undefined,
   input: PromptSendInput,
   write: (configId: string, value: string) => Promise<void>,
+  modes: ModeSelection,
 ) {
   const plan = resolveAcpSelection(
     current(),
@@ -129,11 +173,7 @@ export async function applySelection(
     input.selectionEdits,
   );
   if (plan.mode) {
-    const mode = current()?.mode;
-    if (!mode?.values.some((choice) => choice.id === plan.mode)) {
-      throw new AdapterFailure("params", "That ACP selection is not offered");
-    }
-    if (plan.mode !== mode.selected) await write(mode.configId, plan.mode);
+    await modes.apply(plan.mode, current()?.mode, write);
   }
   if (plan.model) {
     const model = current()?.model;
@@ -142,28 +182,11 @@ export async function applySelection(
     }
     if (plan.model !== model.selected) await write(model.configId, plan.model);
   }
-  if (plan.variant) {
-    const thought = current()?.thoughtLevel;
-    const offered = thought?.values.some((choice) =>
-      choice.id === plan.variant
-    ) === true;
-    if (!offered) {
-      if (plan.explicitVariant) {
-        throw new AdapterFailure(
-          "params",
-          "That ACP selection is not offered",
-        );
-      }
-      return;
-    }
-    if (plan.variant !== thought!.selected) {
-      await write(thought!.configId, plan.variant);
-      if (current()?.thoughtLevel?.selected !== plan.variant) {
-        throw new AdapterFailure(
-          "params",
-          "That ACP selection is not offered",
-        );
-      }
-    }
+  const thought = current()?.thoughtLevel;
+  if (
+    plan.variant && thought && plan.variant !== thought.selected &&
+    thought.values.some(({ id }) => id === plan.variant)
+  ) {
+    await write(thought.configId, plan.variant);
   }
 }

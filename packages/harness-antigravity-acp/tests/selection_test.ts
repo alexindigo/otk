@@ -3,13 +3,15 @@ import { assert, assertEquals } from "@std/assert";
 import type { PromptSendInput, Storage } from "@otk/contract";
 import { object } from "../acp.ts";
 import { AntigravityAdapter } from "../adapter.ts";
+import { AcpError } from "../rpc.ts";
+import { sessionMode } from "../selection.ts";
 import {
   call,
   scriptedAgent,
   scriptedHarness,
   scriptedID,
 } from "./agent-script.ts";
-import { nativeConfig } from "./fixture.ts";
+import { directory, nativeConfig } from "./fixture.ts";
 
 const input: PromptSendInput = {
   id: scriptedID,
@@ -24,7 +26,10 @@ const fact = {
   variant: "high",
 };
 
-function selectionAgent(hasAlternate = true) {
+function selectionAgent(
+  hasAlternate = true,
+  refusedModes?: ReadonlySet<string>,
+) {
   let mode = "ode", model = "fixture-base", variant = "low";
   function catalog() {
     return {
@@ -42,10 +47,11 @@ function selectionAgent(hasAlternate = true) {
         {
           ...nativeConfig[1],
           currentValue: mode,
-          options: [...nativeConfig[1].options, {
-            value: "plan",
-            name: "Plan",
-          }],
+          options: [
+            ...nativeConfig[1].options,
+            { value: "plan", name: "Plan" },
+            ...(refusedModes ? [{ value: "default", name: "Default" }] : []),
+          ],
         },
         {
           id: "thought",
@@ -78,7 +84,10 @@ function selectionAgent(hasAlternate = true) {
           return catalog();
         case "session/set_config_option": {
           const { configId, value } = object(params)!;
-          if (configId === "selected-mode") mode = String(value);
+          if (configId === "selected-mode") {
+            if (refusedModes?.has(String(value))) throw new AcpError(-32602);
+            mode = String(value);
+          }
           if (configId === "selected-model") {
             model = String(value);
             variant = "low";
@@ -200,4 +209,66 @@ Deno.test("ACP restores selection from memory across stop and start without Cont
   } finally {
     await f.native.stop();
   }
+});
+
+for (
+  const [refused, fallback] of [
+    [["plan"], "default"],
+    [["plan", "default"], "ode"],
+  ] as const
+) {
+  Deno.test(`ACP learns mode refusals, hides them, and keeps prompting in ${fallback}`, async () => {
+    const { agent, prompted } = selectionAgent(true, new Set(refused));
+    const f = scriptedHarness(agent);
+    await f.start();
+    try {
+      for (const name of ["first", "repeated"]) {
+        await f.prompt.send!({
+          ...input,
+          correlation: name,
+          selection: { agent: "plan" },
+        }, call);
+      }
+      assertEquals(
+        prompted,
+        Array(2).fill({
+          mode: fallback,
+          model: "fixture-base",
+          variant: "low",
+        }),
+      );
+      assertEquals(
+        agent.frames.filter(({ method }) =>
+          method === "session/set_config_option"
+        )
+          .map(({ params }) => object(params)?.value),
+        ["plan", "default"],
+      );
+      const capabilities = f.native.capabilities;
+      const agents = await capabilities["catalogs.session"]!.agents!({
+        id: scriptedID,
+      }, call);
+      const watched = await capabilities["catalogs.directory"]!.watch!({
+        workspace: { kind: "directory", path: directory },
+      }, call);
+      const offered = fallback === "default" ? ["ode", "default"] : ["ode"];
+      assertEquals(agents.items.map(({ id }) => id), offered);
+      assertEquals(watched.values.agents?.value?.map(({ id }) => id), offered);
+    } finally {
+      await f.native.stop();
+    }
+  });
+}
+
+Deno.test("ACP mode selection uses default and current only when the request is unavailable", () => {
+  const mode = {
+    configId: "mode",
+    selected: "ode",
+    values: ["ode", "plan", "default"].map((id) => ({ id, name: id })),
+  };
+  assertEquals(sessionMode("plan", mode, new Set()), "plan");
+  assertEquals(sessionMode("unknown", mode, new Set()), "default");
+  assertEquals(sessionMode("plan", mode, new Set(["plan"])), "default");
+  assertEquals(sessionMode("unknown", mode, new Set(["default"])), "ode");
+  assertEquals(sessionMode("unknown", undefined, new Set()), undefined);
 });
