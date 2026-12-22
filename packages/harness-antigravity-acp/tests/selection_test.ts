@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStrictEquals,
+} from "@std/assert";
 import type { PromptSendInput, Storage } from "@otk/contract";
 import { object } from "../acp.ts";
 import { AntigravityAdapter } from "../adapter.ts";
 import { AcpError } from "../rpc.ts";
-import { sessionMode } from "../selection.ts";
+import { ModeSelection, restoreSelection, sessionMode } from "../selection.ts";
 import {
   call,
   scriptedAgent,
@@ -28,7 +33,7 @@ const fact = {
 
 function selectionAgent(
   hasAlternate = true,
-  refusedModes?: ReadonlySet<string>,
+  refused?: ReadonlySet<string>,
 ) {
   let mode = "ode", model = "fixture-base", variant = "low";
   function catalog() {
@@ -50,7 +55,7 @@ function selectionAgent(
           options: [
             ...nativeConfig[1].options,
             { value: "plan", name: "Plan" },
-            ...(refusedModes ? [{ value: "default", name: "Default" }] : []),
+            ...(refused ? [{ value: "default", name: "Default" }] : []),
           ],
         },
         {
@@ -60,7 +65,9 @@ function selectionAgent(
           currentValue: variant,
           options: [
             { value: "low", name: "Low" },
-            ...(model === "alternate" ? [{ value: "high", name: "High" }] : []),
+            model === "alternate"
+              ? { value: "high", name: "High" }
+              : { value: "medium", name: "Medium" },
           ],
         },
       ],
@@ -84,8 +91,8 @@ function selectionAgent(
           return catalog();
         case "session/set_config_option": {
           const { configId, value } = object(params)!;
+          if (refused?.has(String(value))) throw new AcpError(-32602);
           if (configId === "selected-mode") {
-            if (refusedModes?.has(String(value))) throw new AcpError(-32602);
             mode = String(value);
           }
           if (configId === "selected-model") {
@@ -100,13 +107,17 @@ function selectionAgent(
       }
     },
   });
-  return { agent, prompted };
+  return { agent, prompted, catalog };
 }
 
-function storageFixture() {
+function storageFixture(readSelection?: () => void) {
   const entries = new Map<string, unknown>();
+  const logs: string[] = [];
   const storage: Storage = {
-    get: ({ key }) => Promise.resolve({ value: entries.get(key) }),
+    get: async ({ key: storageKey }) => {
+      if (storageKey === key) await readSelection?.();
+      return { value: entries.get(storageKey) };
+    },
     put: ({ key, value }) => {
       entries.set(key, structuredClone(value));
       return Promise.resolve({});
@@ -120,15 +131,21 @@ function storageFixture() {
   };
   return {
     entries,
+    logs,
     harness: (agent: ReturnType<typeof scriptedAgent>) =>
       scriptedHarness(
         agent,
-        (context) => new AntigravityAdapter({ ...context, storage }),
+        (context) =>
+          new AntigravityAdapter({
+            ...context,
+            storage,
+            log: ({ text }) => logs.push(text),
+          }),
       ),
   };
 }
 
-Deno.test("ACP restores persisted mode, model and thought before publishing on cold resume", async () => {
+Deno.test("ACP previews saved choices and confirms mode, model and thought on cold resume", async () => {
   const store = storageFixture();
   const firstAgent = selectionAgent();
   const first = store.harness(firstAgent.agent);
@@ -158,8 +175,7 @@ Deno.test("ACP restores persisted mode, model and thought before publishing on c
         ? [event.value.state.selection]
         : []
     );
-    assert(published.length > 0);
-    for (const selected of published) assertEquals(selected, fact);
+    assertEquals(published, [{ agent: fact.agent, model: fact.model }, fact]);
     assertEquals(
       (await second.native.sessions.get({ id: scriptedID }, call)).session
         .selection,
@@ -186,6 +202,209 @@ Deno.test("ACP drops a stale saved model and its thought level on resume", async
     assertEquals(store.entries.get(key), { mode: "plan" });
   } finally {
     await f.native.stop();
+  }
+});
+
+for (
+  const [refused, model] of [
+    ["alternate", "fixture-base"],
+    ["high", "alternate"],
+  ] as const
+) {
+  Deno.test(`ACP resumes and prompts twice when a saved ${refused} choice is refused`, async () => {
+    const store = storageFixture();
+    store.entries.set(key, chosen);
+    const { agent, prompted } = selectionAgent(true, new Set([refused]));
+    const f = store.harness(agent);
+    await f.start();
+    try {
+      for (const correlation of ["first", "second"]) {
+        await f.prompt.send!(
+          { ...input, correlation, selectionEdits: [] },
+          call,
+        );
+      }
+      const current = { mode: "plan", model, variant: "low" };
+      assertEquals(prompted, [current, current]);
+      assertEquals(
+        store.entries.get(key),
+        refused === "alternate" ? { mode: "plan" } : { mode: "plan", model },
+      );
+      assertEquals(
+        agent.frames.filter(({ method }) =>
+          method === "session/set_config_option"
+        )
+          .map(({ params }) => object(params)?.value),
+        refused === "alternate"
+          ? ["plan", "alternate"]
+          : ["plan", "alternate", "high"],
+      );
+      assertEquals(
+        agent.methods().filter((method) => method === "session/resume").length,
+        1,
+      );
+    } finally {
+      await f.native.stop();
+    }
+  });
+}
+
+Deno.test("ACP restore propagates other configuration errors unchanged", async () => {
+  const { catalog } = selectionAgent();
+  const error = new AcpError(-32603);
+  const rejected = await assertRejects(() =>
+    restoreSelection(
+      catalog(),
+      { model: "alternate" },
+      () => Promise.reject(error),
+      new ModeSelection(() => {}),
+    )
+  );
+  assertStrictEquals(rejected, error);
+});
+
+Deno.test("ACP exposes the snapshot catalog and offered saved choices before resume", async () => {
+  const store = storageFixture();
+  store.entries.set(key, chosen);
+  const { agent } = selectionAgent();
+  const f = store.harness(agent);
+  await f.start();
+  try {
+    await f.native.capabilities["sessions.live"]!.hold!(
+      { ids: [scriptedID] },
+      call,
+    );
+    const catalog = f.native.capabilities["catalogs.session"]!;
+    const models = await catalog.models!({ id: scriptedID }, call);
+    const agents = await catalog.agents!({ id: scriptedID }, call);
+    assertEquals(
+      models.items.map(({ ref, variants }) => [ref.model, variants]),
+      [
+        ["fixture-base", ["low", "medium"]],
+        ["alternate", undefined],
+      ],
+    );
+    assertEquals(models.defaults, [{ model: fact.model }]);
+    assertEquals(models.defaultVariant, undefined);
+    assertEquals(agents.items.map(({ id }) => id), ["ode", "plan"]);
+    const displayed = { agent: fact.agent, model: fact.model };
+    assertEquals(
+      (await f.native.sessions.get({ id: scriptedID }, call)).session.selection,
+      displayed,
+    );
+    assert(
+      f.observed.some((event) =>
+        event.kind === "transcript" &&
+        event.value.state?.selection?.agent === "plan"
+      ),
+    );
+    assert(!agent.methods().includes("session/resume"));
+    assert(!agent.methods().includes("session/set_config_option"));
+    assertEquals(store.entries.get(key), chosen);
+  } finally {
+    await f.native.stop();
+  }
+});
+
+Deno.test("ACP displays the saved variant when the snapshot offers it for the saved model", async () => {
+  const store = storageFixture();
+  store.entries.set(key, { model: "fixture-base", variant: "medium" });
+  const { agent } = selectionAgent();
+  const f = store.harness(agent);
+  await f.start();
+  try {
+    await f.native.capabilities["sessions.live"]!.hold!(
+      { ids: [scriptedID] },
+      call,
+    );
+    const models = await f.native.capabilities["catalogs.session"]!.models!({
+      id: scriptedID,
+    }, call);
+    assertEquals(models.defaultVariant, "medium");
+    assertEquals(
+      (await f.native.sessions.get({ id: scriptedID }, call)).session.selection
+        ?.variant,
+      "medium",
+    );
+    assert(!agent.methods().includes("session/resume"));
+  } finally {
+    await f.native.stop();
+  }
+});
+
+Deno.test("ACP logs a failed saved-selection read and still opens the session", async () => {
+  const store = storageFixture(() => {
+    throw new Error("Selection storage offline");
+  });
+  const { agent, prompted } = selectionAgent();
+  const f = store.harness(agent);
+  await f.start();
+  try {
+    assertEquals(
+      (await f.native.sessions.get({ id: scriptedID }, call)).session.id,
+      scriptedID,
+    );
+    await f.prompt.send!({ ...input, selectionEdits: [] }, call);
+    assertEquals(prompted, [{
+      mode: "ode",
+      model: "fixture-base",
+      variant: "low",
+    }]);
+    assertEquals(
+      store.logs.filter((text) =>
+        text === "Could not read ACP session selection."
+      ).length,
+      1,
+    );
+  } finally {
+    await f.native.stop();
+  }
+});
+
+Deno.test("ACP preserves a caller abort during a saved-selection read", async () => {
+  const controller = new AbortController();
+  const reason = new Error("Lookup cancelled");
+  const store = storageFixture(() => {
+    controller.abort(reason);
+    throw new Error("Selection storage offline");
+  });
+  const { agent } = selectionAgent();
+  const f = store.harness(agent);
+  await f.start();
+  try {
+    const rejected = await assertRejects(() =>
+      f.native.sessions.get({ id: scriptedID }, { signal: controller.signal })
+    );
+    assertStrictEquals(rejected, reason);
+    assert(!store.logs.includes("Could not read ACP session selection."));
+  } finally {
+    await f.native.stop();
+  }
+});
+
+Deno.test("ACP persists the confirmed fallback mode across cold resumes", async () => {
+  const store = storageFixture();
+  store.entries.set(key, chosen);
+  const refused = new Set(["plan"]);
+  for (const writes of [["plan", "default"], ["default"]]) {
+    const { agent, prompted } = selectionAgent(true, refused);
+    const f = store.harness(agent);
+    await f.start();
+    try {
+      await f.prompt.send!({ ...input, selectionEdits: [] }, call);
+      const fallback = { ...chosen, mode: "default" };
+      assertEquals(prompted, [fallback]);
+      assertEquals(store.entries.get(key), fallback);
+      assertEquals(
+        agent.frames.filter(({ method, params }) =>
+          method === "session/set_config_option" &&
+          object(params)?.configId === "selected-mode"
+        ).map(({ params }) => object(params)?.value),
+        writes,
+      );
+    } finally {
+      await f.native.stop();
+    }
   }
 });
 

@@ -15,6 +15,20 @@ export type StoredSelection = {
 };
 type WriteConfig = (configId: string, value: string) => Promise<unknown>;
 
+export function isRefusedChoice(error: unknown): boolean {
+  return error instanceof AcpError && error.code === -32602;
+}
+
+function preferOffered(
+  option: ConfigCatalog["model"],
+  choice: string | undefined,
+) {
+  if (choice && option?.values.some(({ id }) => id === choice)) {
+    return { ...option, selected: choice };
+  }
+  return option;
+}
+
 export function sessionMode(
   requested: string,
   offered: ConfigCatalog["mode"],
@@ -32,6 +46,23 @@ export class ModeSelection {
 
   constructor(private readonly changed: () => void) {}
 
+  preview(config: ConfigCatalog, saved?: StoredSelection): ConfigCatalog {
+    if (!saved) return config;
+    const mode = preferOffered(
+      config.mode,
+      saved.mode && !this.#refused.has(saved.mode) ? saved.mode : undefined,
+    );
+    const model = preferOffered(config.model, saved.model);
+    let thoughtLevel = config.thoughtLevel;
+    // Snapshot thought levels belong to the model selected by the native peer.
+    if (model?.selected !== config.model?.selected) {
+      thoughtLevel = undefined;
+    } else if (!saved.model || model?.selected === saved.model) {
+      thoughtLevel = preferOffered(thoughtLevel, saved.variant);
+    }
+    return { ...config, mode, model, thoughtLevel };
+  }
+
   async apply(
     requested: string,
     offered: ConfigCatalog["mode"],
@@ -43,7 +74,7 @@ export class ModeSelection {
       try {
         return await write(offered.configId, mode);
       } catch (error) {
-        if (!(error instanceof AcpError && error.code === -32602)) throw error;
+        if (!isRefusedChoice(error)) throw error;
         this.#refused.add(mode);
         this.changed();
         mode = sessionMode(requested, offered, this.#refused);
@@ -117,6 +148,19 @@ export function confirmedSelection(
   };
 }
 
+async function writeSavedChoice(
+  write: WriteConfig,
+  configId: string,
+  choice: string,
+) {
+  try {
+    return await write(configId, choice);
+  } catch (error) {
+    if (isRefusedChoice(error)) return undefined;
+    throw error;
+  }
+}
+
 export async function restoreSelection(
   raw: unknown,
   saved: StoredSelection,
@@ -141,14 +185,17 @@ export async function restoreSelection(
     ) {
       const updated = key === "mode"
         ? await modes.apply(choice, option, write)
-        : await write(option.configId, choice);
+        : await writeSavedChoice(write, option.configId, choice);
       raw = updated ?? raw;
       current = configCatalog(raw);
     }
   }
   const savedChoices: StoredSelection = {};
   for (const [key, category] of categories) {
-    const choice = saved[key], option = current[category];
+    const option = current[category];
+    const choice = key === "mode" && saved.mode && modes.refused.has(saved.mode)
+      ? option?.selected
+      : saved[key];
     if (
       choice && option?.selected === choice &&
       option.values.some((item) => item.id === choice) &&

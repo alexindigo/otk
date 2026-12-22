@@ -49,6 +49,7 @@ import { AgentLink, linkUnavailable } from "./link.ts";
 import {
   applySelection,
   confirmedSelection,
+  isRefusedChoice,
   ModeSelection,
   restoreSelection,
   SelectionStore,
@@ -151,11 +152,7 @@ export class AntigravityAdapter implements Adapter {
       read: (peer, method, params, signal) =>
         this.#read(peer, method, params, signal),
       setup: (value) => this.#setup(value),
-      setCatalog: (record, raw) => {
-        if (!this.#records.get(record.value.id)?.savedSelection) {
-          this.#setCatalog(record, raw);
-        }
-      },
+      setCatalog: (record, raw) => this.#setCatalog(record, raw),
       recoverAuth: () => {
         if (this.#availability === "auth-unavailable") this.#reportConnected();
       },
@@ -509,10 +506,7 @@ export class AntigravityAdapter implements Adapter {
     } catch (error) {
       signal?.throwIfAborted();
       if (isProviderAuthError(error)) this.#reportAuthUnavailable();
-      if (
-        method === "session/set_config_option" && error instanceof AcpError &&
-        error.code === -32602
-      ) {
+      if (method === "session/set_config_option" && isRefusedChoice(error)) {
         throw error;
       }
       throw nativeFailure(error, false);
@@ -646,18 +640,27 @@ export class AntigravityAdapter implements Adapter {
 
   async #record(id: SessionID, signal: AbortSignal): Promise<SessionState> {
     ids.decode(id);
-    this.#active();
+    const peer = this.#active();
+    signal.throwIfAborted();
     const known = this.#records.get(id);
     if (known) return known;
     const scan = { skipped: false };
     try {
       for await (const value of this.#list(undefined, signal, scan)) {
         if (value.id !== id) continue;
-        const storageSignal = this.#signal(signal);
-        const savedSelection = this.#native?.resume
-          ? await this.#selections.get(id, storageSignal)
-          : undefined;
-        storageSignal.throwIfAborted();
+        let savedSelection: StoredSelection | undefined;
+        try {
+          if (this.#native?.resume) {
+            const storageSignal = this.#signal(signal);
+            savedSelection = await this.#selections.get(id, storageSignal);
+          }
+        } catch {
+          signal.throwIfAborted();
+          if (this.#active() !== peer) throw linkUnavailable();
+          this.context.log({ text: "Could not read ACP session selection." });
+        }
+        signal.throwIfAborted();
+        if (this.#active() !== peer) throw linkUnavailable();
         const prior = this.#records.get(id);
         if (prior) return prior;
         const record: SessionState = {
@@ -669,10 +672,8 @@ export class AntigravityAdapter implements Adapter {
         this.#records.set(id, record);
         return record;
       }
-    } catch (error) {
+    } finally {
       signal.throwIfAborted();
-      if (isProviderAuthError(error)) this.#reportAuthUnavailable();
-      throw error;
     }
     requireCompleteList(scan);
     throw new AdapterFailure(
@@ -807,13 +808,15 @@ export class AntigravityAdapter implements Adapter {
   }
 
   #setCatalog(record: HistoryRecord, raw: unknown) {
-    const next = record.config = configCatalog(raw, record.config);
+    const saved = this.#records.get(record.value.id)?.savedSelection;
+    const next = configCatalog(raw, record.config);
+    record.config = record.loaded ? next : this.#modes.preview(next, saved);
     this.#directoryCatalog.observe(next);
     if (this.#stream) {
       this.context.report.transcript({
         stream: this.#stream,
         session: record.value.id,
-        state: { selection: selection(next) },
+        state: { selection: selection(record.config) },
       });
     }
   }
