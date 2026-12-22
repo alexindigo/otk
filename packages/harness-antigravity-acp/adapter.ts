@@ -46,7 +46,13 @@ import { DirectoryCatalog } from "./directory-catalog.ts";
 import type { TimingOptions } from "./deadline.ts";
 import { type HistoryRecord, SessionHistory } from "./history.ts";
 import { AgentLink, linkUnavailable } from "./link.ts";
-import { applySelection } from "./selection.ts";
+import {
+  applySelection,
+  confirmedSelection,
+  restoreSelection,
+  SelectionStore,
+  type StoredSelection,
+} from "./selection.ts";
 import {
   type ListScan,
   nativeList,
@@ -80,6 +86,8 @@ type SessionState = HistoryRecord & {
   pending?: TurnRun;
   opening?: TurnRun;
   resuming?: AcpPeer;
+  resumeCatalog?: unknown;
+  savedSelection?: StoredSelection;
   activeRun?: TurnRun;
   lastTerminal?: AcpTerminal;
   activating?: Promise<void>;
@@ -94,6 +102,7 @@ export class AntigravityAdapter implements Adapter {
   readonly #history: SessionHistory;
   readonly #permissions: PermissionQueue;
   readonly #directoryCatalog: DirectoryCatalog;
+  readonly #selections: SelectionStore;
   #generation = crypto.randomUUID();
   #count = 0;
   #stream?: StreamID;
@@ -113,6 +122,7 @@ export class AntigravityAdapter implements Adapter {
     private readonly timing?: TimingOptions,
   ) {
     this.#permissions = new PermissionQueue(context, () => this.#stream);
+    this.#selections = new SelectionStore(context);
     this.#directoryCatalog = new DirectoryCatalog(
       context,
       () => this.#life,
@@ -137,7 +147,11 @@ export class AntigravityAdapter implements Adapter {
       read: (peer, method, params, signal) =>
         this.#read(peer, method, params, signal),
       setup: (value) => this.#setup(value),
-      setCatalog: (record, raw) => this.#setCatalog(record, raw),
+      setCatalog: (record, raw) => {
+        if (!this.#records.get(record.value.id)?.savedSelection) {
+          this.#setCatalog(record, raw);
+        }
+      },
       recoverAuth: () => {
         if (this.#availability === "auth-unavailable") this.#reportConnected();
       },
@@ -621,12 +635,18 @@ export class AntigravityAdapter implements Adapter {
     try {
       for await (const value of this.#list(undefined, signal, scan)) {
         if (value.id !== id) continue;
+        const storageSignal = this.#signal(signal);
+        const savedSelection = this.#native?.resume
+          ? await this.#selections.get(id, storageSignal)
+          : undefined;
+        storageSignal.throwIfAborted();
         const prior = this.#records.get(id);
         if (prior) return prior;
         const record: SessionState = {
           value,
           persisted: true,
           failureRevision: 0,
+          savedSelection,
         };
         this.#records.set(id, record);
         return record;
@@ -716,19 +736,55 @@ export class AntigravityAdapter implements Adapter {
         );
       }
       if (method === "session/resume") record.resuming = peer;
+      const lifetime = this.#signal(undefined, false);
       record.activating = this.#read(
         peer,
         method,
         this.#setup(record.value),
-      ).then((result) => {
+        lifetime,
+      ).then(async (result) => {
+        let raw = Array.isArray(object(result)?.configOptions)
+          ? result
+          : record.resumeCatalog ?? result;
+        if (record.resuming && record.savedSelection) {
+          const restored = await restoreSelection(
+            raw,
+            record.savedSelection,
+            this.#configWriter(peer, record, lifetime),
+          );
+          raw = restored.raw;
+          await this.#selections.save(
+            record.value.id,
+            restored.savedChoices,
+            this.#signal(lifetime),
+          );
+          record.savedSelection = restored.savedChoices;
+        }
+        lifetime.throwIfAborted();
         record.loaded = peer;
-        this.#setCatalog(record, result);
+        this.#setCatalog(record, raw);
       }).finally(() => {
         record.activating = undefined;
         record.resuming = undefined;
+        record.resumeCatalog = undefined;
       });
     }
     await joined(record.activating, signal);
+  }
+
+  #configWriter(peer: AcpPeer, record: SessionState, signal: AbortSignal) {
+    const { sessionId } = this.#setup(record.value);
+    return (configId: string, value: string) =>
+      this.#read(peer, "session/set_config_option", {
+        sessionId,
+        configId,
+        value,
+      }, signal);
+  }
+
+  #saveSelection(record: SessionState) {
+    const saved = record.savedSelection = confirmedSelection(record.config);
+    return this.#selections.save(record.value.id, saved, this.#signal());
   }
 
   #setCatalog(record: HistoryRecord, raw: unknown) {
@@ -791,18 +847,13 @@ export class AntigravityAdapter implements Adapter {
       await operation?.beforeEffect();
       preparing.throwIfAborted();
       const sessionId = this.#setup(record.value).sessionId;
+      const write = this.#configWriter(peer, record, preparing);
       await applySelection(
         () => record.config,
         input,
         async (configId, value) => {
-          this.#setCatalog(
-            record,
-            await this.#read(peer, "session/set_config_option", {
-              sessionId,
-              configId,
-              value,
-            }, preparing),
-          );
+          this.#setCatalog(record, await write(configId, value));
+          await this.#saveSelection(record);
         },
       );
       preparing.throwIfAborted();
@@ -1032,7 +1083,12 @@ export class AntigravityAdapter implements Adapter {
       if (!Array.isArray(update.configOptions)) {
         throw new Error("Invalid ACP configuration update");
       }
+      if (record.resuming) {
+        record.resumeCatalog = update;
+        return;
+      }
       this.#setCatalog(record, update);
+      if (record.loaded === this.#link?.peer) void this.#saveSelection(record);
     } else if (update.sessionUpdate === "session_info_update") {
       const title = text(update.title);
       if (title) record.value.title = title;
