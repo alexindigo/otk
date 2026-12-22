@@ -1,9 +1,50 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertRejects, assertThrows } from "@std/assert";
 import { antigravitySessionID } from "../ids.ts";
-import { AcpPeer, encodeFrame, readFrames } from "../rpc.ts";
+import { AcpError, AcpPeer, encodeFrame, readFrames } from "../rpc.ts";
 
 const encode = new TextEncoder();
+
+Deno.test("ACP classifies a no-browser sign-in response and discards native error details", async () => {
+  const incoming = new TransformStream<Uint8Array, Uint8Array>();
+  const feed = incoming.writable.getWriter();
+  const outgoing = new TransformStream<Uint8Array, Uint8Array>();
+  const sent = readFrames(outgoing.readable);
+  const peer = new AcpPeer(incoming.readable, outgoing.writable, {
+    request: () => Promise.resolve({}),
+    notification() {},
+  });
+  const privateValue = "sensitive-native-data";
+  try {
+    for (
+      const [code, message, expected] of [
+        [-32603, `No browser is available here: ${privateValue}`, "sign-in"],
+        [-32602, `No browser is available here: ${privateValue}`, undefined],
+        [-32603, `${privateValue}: No browser is available here`, undefined],
+        [-32603, { value: privateValue }, undefined],
+      ] as const
+    ) {
+      const pending = peer.call("session/list", {});
+      const rejected = assertRejects(() => pending, AcpError);
+      const { value } = await sent.next();
+      await feed.write(encodeFrame({
+        jsonrpc: "2.0",
+        id: value?.id,
+        error: { code, message, data: privateValue },
+      }));
+      const error = await rejected;
+      assertEquals(error.code, code);
+      assertEquals(Reflect.get(error, "kind"), expected);
+      assertEquals(error.message, `ACP request failed (${code})`);
+      assertEquals(JSON.stringify(error).includes(privateValue), false);
+      assertEquals(error.stack?.includes(privateValue), false);
+    }
+  } finally {
+    await peer.close();
+    feed.releaseLock();
+    await sent.return(undefined);
+  }
+});
 
 Deno.test("ACP skips blank lines and reports a split stray line once", async () => {
   const first = { jsonrpc: "2.0", method: "first" };

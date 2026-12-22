@@ -1,9 +1,22 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import type { Call, Process } from "@otk/contract";
+import { parseJson } from "@otk/json";
 import { acpArgv, agyArgv, checkDependencies, modelsArgv } from "../profile.ts";
 
-Deno.test("ACP launch uses the owned profile and passes only the existing sign-in environment", async function testPrivateProfileLaunch() {
+const network = {
+  SSL_CERT_FILE: "/test/network/ca.pem",
+  SSL_CERT_DIR: "/test/network/certs",
+  HTTP_PROXY: "http://upper-http.test",
+  HTTPS_PROXY: "http://upper-https.test",
+  NO_PROXY: "upper-no.test",
+  http_proxy: "http://lower-http.test",
+  https_proxy: "http://lower-https.test",
+  no_proxy: "lower-no.test",
+};
+const ssh = "192.0.2.1 53421 192.0.2.2 22";
+
+Deno.test("ACP launch uses the owned profile and passes only approved network settings", async function testPrivateProfileLaunch() {
   const home = await Deno.makeTempDir({
     dir: Deno.env.get("TMPDIR"),
     prefix: "agy-profile-",
@@ -24,11 +37,12 @@ Deno.test("ACP launch uses the owned profile and passes only the existing sign-i
         TERM: "dumb",
         LC_ALL: "C.UTF-8",
         UNRELATED: "excluded",
+        ...network,
       },
     });
     const output = await launch.output();
     assert(output.success, new TextDecoder().decode(output.stderr));
-    const [nativeArgs, env] = JSON.parse(
+    const [nativeArgs, env] = parseJson<[string[], Record<string, string>]>(
       new TextDecoder().decode(output.stdout),
     );
     const profile = `${home}/.otk-antigravity/profile`;
@@ -42,6 +56,8 @@ Deno.test("ACP launch uses the owned profile and passes only the existing sign-i
       AGY_CLI_DISABLE_AUTO_UPDATE: "true",
       LANG: "C.UTF-8",
       TERM: "dumb",
+      ...network,
+      SSH_CONNECTION: "127.0.0.1 0 127.0.0.1 0",
       XDG_CONFIG_HOME: `${profile}/config`,
       XDG_DATA_HOME: `${profile}/data`,
       XDG_CACHE_HOME: `${profile}/cache`,
@@ -110,7 +126,12 @@ for (
       return new Deno.Command(program, {
         args,
         clearEnv: true,
-        env: { PATH: `${home}:/usr/bin:/bin`, HOME: home },
+        env: {
+          PATH: `${home}:/usr/bin:/bin`,
+          HOME: home,
+          ...network,
+          SSH_CONNECTION: ssh,
+        },
       }).output();
     }
     const decoder = new TextDecoder();
@@ -125,6 +146,10 @@ for (
         `#!/usr/bin/python3
 import json, os, pathlib, sys
 
+network = json.loads(${
+          JSON.stringify(JSON.stringify({ ...network, SSH_CONNECTION: ssh }))
+        })
+assert all(os.environ.get(key) == value for key, value in network.items())
 token = (${profile}) / 'antigravity-cli' / 'antigravity-oauth-token'
 if sys.argv[1:] == ['acp', '--login']:
     token.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -191,7 +216,7 @@ else:
           access_token: "private",
         }),
       );
-      assertEquals(JSON.parse(await run(agyArgv("probe", home))), {
+      assertEquals(parseJson(await run(agyArgv("probe", home))), {
         state: "signed-in",
         email: "user@example.test",
       });

@@ -12,6 +12,8 @@ import type {
   TranscriptReport,
 } from "@otk/contract";
 import { AdapterFailure, object, text } from "./acp.ts";
+import { childCall, forwardedToolPart } from "./children.ts";
+import { antigravitySessionID as ids } from "./ids.ts";
 import { closeOpenTool, toolUpdate } from "./protocol.ts";
 
 export type PromptBlock = { type: "text"; text: string } | {
@@ -114,19 +116,52 @@ export function acpActivityFact({
   };
 }
 
+const imageTypes = new Set([
+  "image/bmp",
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+]);
+const maxImageBytes = 30 * 1024 * 1024;
+
+function decodedImageBytes(base64: string): number {
+  const padding = base64.endsWith("==") ? 2 : base64.endsWith("=") ? 1 : 0;
+  const length = base64.length - padding;
+  if (
+    length % 4 === 1 || (padding && base64.length % 4) ||
+    /[^A-Za-z0-9+/]/.test(base64.slice(0, length))
+  ) throw new AdapterFailure("params", "Invalid base64 for an ACP image");
+  return Math.floor(length * 3 / 4);
+}
+
 export function promptBlocks(
   parts: readonly PromptPartInput[],
   image: boolean,
 ): PromptBlock[] {
+  let imageBytes = 0;
   return parts.map(function block(part) {
     if (part.kind === "text" && part.text !== undefined) {
       return { type: "text", text: part.text };
     }
     if (
       image && part.kind === "file" && part.source === "upload" &&
-      part.mime?.startsWith("image/") && part.dataBase64 !== undefined
+      part.dataBase64 !== undefined
     ) {
-      return { type: "image", data: part.dataBase64, mimeType: part.mime };
+      const mimeType = part.mime?.split(";", 1)[0].trim().toLowerCase() ?? "";
+      if (!imageTypes.has(mimeType)) {
+        throw new AdapterFailure(
+          "params",
+          "ACP images must be BMP, JPEG, PNG, or WebP",
+        );
+      }
+      imageBytes += decodedImageBytes(part.dataBase64);
+      if (imageBytes > maxImageBytes) {
+        throw new AdapterFailure(
+          "params",
+          "ACP images exceed the 30 MiB total limit",
+        );
+      }
+      return { type: "image", data: part.dataBase64, mimeType };
     }
     throw new AdapterFailure(
       "unsupported",
@@ -172,6 +207,7 @@ export function acpUpdateTimestamp(
 export class Transcript {
   readonly messages: MessageFact[] = [];
   readonly #tools = new Map<string, ToolCallFact>();
+  readonly #sessionNativeId: string;
   #turn?: Turn;
 
   constructor(
@@ -179,7 +215,9 @@ export class Transcript {
     readonly report: ReportPort,
     readonly stream?: StreamID,
     private readonly title?: () => string | undefined,
-  ) {}
+  ) {
+    this.#sessionNativeId = ids.decode(sessionID);
+  }
 
   #emit(facts: Omit<TranscriptReport, "session" | "stream">) {
     if (this.stream) {
@@ -224,6 +262,11 @@ export class Transcript {
 
   tool(callID: string): ToolCallFact | undefined {
     return this.#tools.get(callID);
+  }
+
+  acceptsToolUpdate(callID: string): boolean {
+    return this.#tools.has(callID) ||
+      !!childCall(callID, this.#sessionNativeId);
   }
 
   lastText(): string | undefined {
@@ -376,12 +419,20 @@ export class Transcript {
       const call = toolUpdate(update, this.tool(id));
       if (!call) return;
       this.#tools.set(id, call);
-      this.#part(this.#assistant(at, selection), {
-        kind: "tool",
-        id: `acp:tool:${id}`,
-        call,
-      });
+      const message = this.#assistant(at, selection);
+      const child = childCall(id, this.#sessionNativeId);
+      this.#part(
+        message,
+        child
+          ? forwardedToolPart(child.childId, call, message.parts)
+          : { kind: "tool", id: `acp:tool:${id}`, call },
+      );
     }
+  }
+
+  #refreshSettledTool(call: ToolCallFact) {
+    if (this.#tools.has(call.callID)) this.#tools.set(call.callID, call);
+    for (const child of call.children ?? []) this.#refreshSettledTool(child);
   }
 
   #settleTools(assistant: MessageFact, settle: TurnSettlement) {
@@ -392,7 +443,7 @@ export class Transcript {
       if (part.kind !== "tool" || !part.call) continue;
       const call = closeOpenTool(part.call, outcome, settle.failure?.message);
       if (call === part.call) continue;
-      this.#tools.set(call.callID, call);
+      this.#refreshSettledTool(call);
       this.#part(assistant, { ...part, call });
     }
   }

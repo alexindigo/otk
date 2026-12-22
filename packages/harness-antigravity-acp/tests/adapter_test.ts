@@ -1357,7 +1357,7 @@ Deno.test("ACP adapter splits compatibility combined model IDs into model then t
   }
 });
 
-Deno.test("ACP adapter drops stale inherited variant on model switch without thought_level and rejects explicit unsupported variants", async () => {
+Deno.test("ACP adapter keeps the new model's thought level when the requested variant is unavailable", async () => {
   const peer = fake(false, {
     extraModels: ["gemini-4-neon", "gemini-pro-orchestrator"],
     initialModel: "gemini-4-neon",
@@ -1402,43 +1402,42 @@ Deno.test("ACP adapter drops stale inherited variant on model switch without tho
       ["low", "medium", "high", "xhigh"],
     );
 
-    // Explicit variant request against a model without thought_level must reject.
-    const unsupportedError = await assertRejects(
-      () =>
-        f.adapter.capabilities.prompt!.prompt({
-          sessionID: id,
-          mode: "normal",
-          messageID: "msg-explicit-unsupported",
-          model: { provider: "antigravity", model: "gemini-pro-orchestrator" },
-          variant: "high",
-          selectionEdits: ["variant"],
-          parts: [{ kind: "text", text: "No tool" }],
-        }),
-      OperationFailure,
+    await f.adapter.capabilities.prompt!.prompt({
+      sessionID: id,
+      mode: "normal",
+      messageID: "msg-explicit-unsupported",
+      model: { provider: "antigravity", model: "gemini-pro-orchestrator" },
+      variant: "high",
+      selectionEdits: ["variant"],
+      parts: [{ kind: "text", text: "No tool" }],
+    });
+    assertEquals(
+      (await f.adapter.core.getSession(id)).selection?.variant,
+      undefined,
     );
-    assertEquals(unsupportedError.code, "params");
 
-    // Explicit unknown variant on a model that does support thought_level must reject.
-    const unknownVariantError = await assertRejects(
-      () =>
-        f.adapter.capabilities.prompt!.prompt({
-          sessionID: id,
-          mode: "normal",
-          messageID: "msg-unknown-variant",
-          model: { provider: "antigravity", model: "gemini-4-neon" },
-          variant: "ultra",
-          selectionEdits: ["model", "variant"],
-          parts: [{ kind: "text", text: "No tool" }],
-        }),
-      OperationFailure,
-    );
-    assertEquals(unknownVariantError.code, "params");
+    await f.adapter.capabilities.prompt!.prompt({
+      sessionID: id,
+      mode: "normal",
+      messageID: "msg-unknown-variant",
+      model: { provider: "antigravity", model: "gemini-4-neon" },
+      variant: "ultra",
+      selectionEdits: ["model", "variant"],
+      parts: [{ kind: "text", text: "No tool" }],
+    });
+    const afterUnknown = (await f.adapter.core.getSession(id)).selection;
+    assertEquals(afterUnknown?.model?.model, "gemini-4-neon");
+    assertEquals(afterUnknown?.variant, "high");
+    assertEquals(peer.configCalls.at(-1), {
+      configId: "selected-model",
+      value: "gemini-4-neon",
+    });
   } finally {
     await f.adapter.core.stop();
   }
 });
 
-Deno.test("ACP adapter rejects when agent silently ignores a thought_level set_config_option write", async () => {
+Deno.test("ACP adapter keeps the confirmed thought level when the agent ignores a write", async () => {
   const peer = fake(false, {
     extraModels: ["gemini-4-neon"],
     initialModel: "gemini-4-neon",
@@ -1454,27 +1453,18 @@ Deno.test("ACP adapter rejects when agent silently ignores a thought_level set_c
   await f.adapter.core.start(f.sink);
   try {
     await f.adapter.core.createSession({ directory });
-    const err = await assertRejects(
-      () =>
-        f.adapter.capabilities.prompt!.prompt({
-          sessionID: id,
-          mode: "normal",
-          messageID: "msg-silent-reject",
-          variant: "high",
-          selectionEdits: ["variant"],
-          parts: [{ kind: "text", text: "No tool" }],
-        }),
-      OperationFailure,
-    );
-    assertEquals(err.code, "params");
-    assert(!peer.methods.includes("session/prompt"));
-    assert(
-      f.sessionReports.flatMap((report) => report.upsert ?? []).every(
-        (session) =>
-          session.activity?.state === "idle" &&
-          session.activity.terminal === undefined,
-      ),
-      "a refused selection must not manufacture a run or terminal",
+    await f.adapter.capabilities.prompt!.prompt({
+      sessionID: id,
+      mode: "normal",
+      messageID: "msg-silent-reject",
+      variant: "high",
+      selectionEdits: ["variant"],
+      parts: [{ kind: "text", text: "No tool" }],
+    });
+    assert(peer.methods.includes("session/prompt"));
+    assertEquals(
+      (await f.adapter.core.getSession(id)).selection?.variant,
+      "medium",
     );
   } finally {
     await f.adapter.core.stop();
