@@ -17,6 +17,7 @@ import {
   type ProjectSummary,
   rollupStatus,
   type RunningShells,
+  sessionAncestors,
   type SessionEvidence,
   shellTransition,
   taskEntityID,
@@ -209,6 +210,22 @@ interface TaskAssignment {
   ownerDirectory?: string;
   closed?: boolean;
 }
+
+/** Keep explicit targets even if they need a tombstone. Implicit rollups must
+ * have a state; an absent candidate does not prove there was an entity. */
+export function collectAffectedEntityKeys(input: {
+  sessions: readonly string[];
+  taskID?: string;
+  candidates: Iterable<string>;
+  hasState(key: string): boolean;
+}): string[] {
+  const keys = new Set(input.sessions.map((id) => entityKey("session", id)));
+  if (input.taskID) keys.add(entityKey("task", input.taskID));
+  for (const key of input.candidates) {
+    if (input.hasState(key)) keys.add(key);
+  }
+  return [...keys];
+}
 type AssignmentIdentity = Pick<
   HierarchySession,
   "directory" | "parentID" | "taskCreateMarker"
@@ -346,6 +363,42 @@ export class EntityStates {
   ) {}
   get(key: string): EntityState | undefined {
     return this.#states.get(key);
+  }
+  /** Query the same membership and placement that the entity rollups use. */
+  affectedKeys(sessionIDs: readonly string[], taskID?: string): string[] {
+    const candidates = new Set([entityKey("global", "global")]);
+    const projects = new Set<string>();
+    const metadata = (session: string) => this.family.getMetadata(session);
+    for (const id of sessionIDs) {
+      for (const ancestor of sessionAncestors(id, metadata)) {
+        candidates.add(entityKey("session", ancestor));
+      }
+      const assignment = this.#assignments.get(id);
+      if (assignment) candidates.add(entityKey("task", assignment.key));
+      if (assignment?.ownerDirectory) projects.add(assignment.ownerDirectory);
+      const discovered = this.#discoveredOf.get(id);
+      if (discovered) candidates.add(entityKey("task", discovered));
+      const checkout = this.#checkoutOf.get(id) ?? metadata(id)?.directory;
+      if (!checkout) continue;
+      candidates.add(entityKey("checkout", checkout));
+      candidates.add(entityKey("task", taskEntityID("discovered", checkout)));
+      const archive = this.#archiveOf.get(checkout);
+      if (archive) candidates.add(entityKey("archive", archive));
+      for (const project of this.#projectsOf.get(checkout) ?? []) {
+        projects.add(project);
+      }
+    }
+    for (const project of projects) {
+      candidates.add(entityKey("project", project));
+      const program = this.#programOf.get(project);
+      if (program) candidates.add(entityKey("program", program));
+    }
+    return collectAffectedEntityKeys({
+      sessions: sessionIDs,
+      taskID,
+      candidates,
+      hasState: (key) => this.#states.has(key),
+    });
   }
   /** The same public request identities the session lamp and dock consume. */
   releasedPermissions(id: string): readonly { id: string }[] {

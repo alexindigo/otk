@@ -235,6 +235,27 @@ export function reachedContinuity(
   };
 }
 
+/** These streams own their ordering across selection changes. Snapshots still
+ * belong to the directory, and view-specific frames belong to the selection. */
+export function shouldDropStaleEpochFrame(
+  frame: Pick<ServerFrame, "t" | "epoch">,
+  epochs: { viewEpoch: number; directoryEpoch: number },
+): boolean {
+  if (
+    frame.epoch === undefined ||
+    frame.t === "load.chunk" ||
+    frame.t === "inbox.patch" ||
+    frame.t === "inbox.summaries" ||
+    frame.t === "inbox.opened" ||
+    frame.t === "inbox.settlement" ||
+    frame.t === "sessions.changed"
+  ) return false;
+  const minEpoch = frame.t === "inbox.snapshot"
+    ? epochs.directoryEpoch
+    : epochs.viewEpoch;
+  return frame.epoch < minEpoch;
+}
+
 export class SidecarConnection {
   readonly base: URL;
   readonly attention: RequestLifetimes;
@@ -692,17 +713,11 @@ export class SidecarConnection {
         }
       };
       const receive = (frame: ServerFrame, attachment: SocketAttachment) => {
-        // List invalidations belong to their directory, not the selection
-        // that observed the change. Inbox patches and settlement edges have
-        // their own revision fences across view changes.
-        const minEpoch = frame.t === "inbox.snapshot"
-          ? this.#directoryEpoch
-          : this.#view.epoch;
         if (
-          frame.t !== "load.chunk" && frame.t !== "inbox.patch" &&
-          frame.t !== "inbox.settlement" && frame.t !== "sessions.changed" &&
-          frame.epoch !== undefined &&
-          frame.epoch < minEpoch
+          shouldDropStaleEpochFrame(frame, {
+            viewEpoch: this.#view.epoch,
+            directoryEpoch: this.#directoryEpoch,
+          })
         ) return;
         watchSilence();
         if (
