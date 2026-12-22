@@ -11,6 +11,7 @@ import type {
 } from "@otk/contract";
 import { object } from "../acp.ts";
 import { AntigravityAdapter } from "../adapter.ts";
+import type { Scheduler } from "../deadline.ts";
 import { antigravitySessionID as ids } from "../ids.ts";
 import { AcpError, AcpPeer } from "../rpc.ts";
 import { directory, home, nativeConfig } from "./fixture.ts";
@@ -19,6 +20,42 @@ import { wrapTranscriptInvariants } from "./transcript-invariants.ts";
 export const scriptedID = ids.encode("scripted");
 export const scriptedOther = ids.encode("scripted-other");
 export const call = { signal: new AbortController().signal };
+
+export function fakeScheduler() {
+  let clock = 0, next = 0;
+  const timers = new Map<number, { at: number; callback: () => void }>();
+  const scheduler: Scheduler = {
+    now: () => clock,
+    setTimeout(callback, delay) {
+      timers.set(++next, { at: clock + delay, callback });
+      return next;
+    },
+    clearTimeout(id) {
+      if (typeof id === "number") timers.delete(id);
+    },
+  };
+  function advance(ms: number) {
+    const end = clock + ms;
+    for (;;) {
+      const first = [...timers].sort((a, b) => a[1].at - b[1].at)[0];
+      if (!first || first[1].at > end) break;
+      const [id, timer] = first;
+      clock = Math.max(clock, timer.at);
+      timers.delete(id);
+      timer.callback();
+    }
+    clock = end;
+  }
+  return {
+    scheduler,
+    advance,
+    suspend(ms: number) {
+      clock += ms;
+      advance(0);
+    },
+    timers: () => timers.size,
+  };
+}
 
 type Frame = { method: string; params: unknown; pipe: number };
 type Connection = {

@@ -43,6 +43,7 @@ import {
   selection,
 } from "./catalogs.ts";
 import { DirectoryCatalog } from "./directory-catalog.ts";
+import type { TimingOptions } from "./deadline.ts";
 import { type HistoryRecord, SessionHistory } from "./history.ts";
 import { AgentLink, linkUnavailable } from "./link.ts";
 import { applySelection } from "./selection.ts";
@@ -107,6 +108,7 @@ export class AntigravityAdapter implements Adapter {
     readonly context: Context,
     readonly requestms = 15_000,
     readonly coldms = 90_000,
+    private readonly timing?: TimingOptions,
   ) {
     this.#permissions = new PermissionQueue(context, () => this.#stream);
     this.#directoryCatalog = new DirectoryCatalog(
@@ -764,7 +766,7 @@ export class AntigravityAdapter implements Adapter {
       );
     }
     const blocks = promptBlocks(input.parts, !!this.#native?.image);
-    const run = record.pending = new TurnRun(input.correlation);
+    const run = record.pending = new TurnRun(input.correlation, this.timing);
     const preparing = AbortSignal.any([signal, run.preparation]);
     let settlement: RunSettlement = {};
     try {
@@ -802,10 +804,22 @@ export class AntigravityAdapter implements Adapter {
         this.#stream,
         () => record.value.title,
       );
-      const execution = peer.call("session/prompt", {
+      const response = peer.call("session/prompt", {
         sessionId,
         prompt: blocks,
       }, this.#signal(undefined, false));
+      const execution = Promise.race([
+        response.then((raw) => ({ raw })),
+        run.retired.then(() => undefined),
+      ]);
+      run.watchInactivity(() => {
+        this.#timeoutRun(record, run, "inactivity", {
+          failure: {
+            kind: "native",
+            message: "Antigravity stopped responding.",
+          },
+        });
+      });
       if (record.failure || !record.failureRevision) {
         this.#reportTurnFailure(record, startedAt);
       }
@@ -816,16 +830,18 @@ export class AntigravityAdapter implements Adapter {
         startedAt,
       );
       this.#publish(record, startedAt);
-      const result = expectObject(
-        await (operation?.wait({ until: execution }) ?? execution),
-      );
-      record.persisted = true;
-      const stopReason = text(result.stopReason);
-      settlement = {
-        interrupted: stopReason === "cancelled",
-        tokens: promptTokens(result.usage),
-        failure: turnFailure(stopReason, turn.lastText()),
-      };
+      const finished =
+        await (operation?.wait({ until: execution }) ?? execution);
+      if (finished) {
+        const result = expectObject(finished.raw);
+        record.persisted = true;
+        const stopReason = text(result.stopReason);
+        settlement = {
+          interrupted: stopReason === "cancelled",
+          tokens: promptTokens(result.usage),
+          failure: turnFailure(stopReason, turn.lastText()),
+        };
+      }
       return {
         correlation: input.correlation,
         message: input.correlation,
@@ -885,6 +901,18 @@ export class AntigravityAdapter implements Adapter {
     this.#publish(record, endedAt, idle);
   }
 
+  #timeoutRun(
+    record: SessionState,
+    run: TurnRun,
+    reason: string,
+    settlement: RunSettlement,
+  ) {
+    if (record.activeRun !== run) return;
+    run.retire();
+    this.#finishRun(record, settlement, true);
+    void this.#link?.recycle(reason);
+  }
+
   async #abort(id: SessionID, { operation, signal }: Call) {
     const peer = this.#active(), sessionId = ids.decode(id);
     const record = this.#records.get(id);
@@ -893,13 +921,19 @@ export class AntigravityAdapter implements Adapter {
     await operation?.beforeEffect();
     signal.throwIfAborted();
     if (
-      this.#link?.peer !== peer ||
-      (record?.pending ?? record?.activeRun) !== run || !run.cancel()
+      !record || this.#link?.peer !== peer ||
+      (record.pending ?? record.activeRun) !== run || !run.cancel()
     ) {
       return {};
     }
-    await peer.notify("session/cancel", { sessionId });
-    this.#permissions.retire(id);
+    run.watchCancel(() => {
+      this.#timeoutRun(record, run, "cancel-timeout", { interrupted: true });
+    });
+    await Promise.race([
+      peer.notify("session/cancel", { sessionId }),
+      run.retired,
+    ]);
+    if (record.activeRun === run) this.#permissions.retire(id);
     return {};
   }
 
@@ -977,6 +1011,7 @@ export class AntigravityAdapter implements Adapter {
     } else if (record.loaded) {
       record.turn?.update(update, selection(record.config), this.#now());
     }
+    record.activeRun?.update(update, record.turn);
   }
 
   #ask(raw: unknown) {
@@ -991,7 +1026,11 @@ export class AntigravityAdapter implements Adapter {
       this.#now(),
       callID ? record.turn.tool(callID) : undefined,
     );
-    return this.#permissions.ask(stream, id, request);
+    const run = record.activeRun;
+    run?.approval(1);
+    return this.#permissions.ask(stream, id, request).finally(() =>
+      run?.approval(-1)
+    );
   }
 }
 
