@@ -71,7 +71,12 @@ npm --prefix tests/browser ci
 sudo -n env PATH="$PATH" TMPDIR="$TMPDIR" PLAYWRIGHT_BROWSERS_PATH="$PLAYWRIGHT_BROWSERS_PATH" \
   node tests/browser/node_modules/playwright/cli.js install-deps chromium
 node tests/browser/node_modules/playwright/cli.js install chromium
-deno task prepare:test
+if [[ ! -v OTK_TEST_PROVIDER_NPM_CACHE ]]; then
+  mkdir -p "$HOME/.npm"
+  OTK_TEST_PROVIDER_NPM_CACHE="$HOME/.npm" deno task prepare:test
+else
+  deno task prepare:test
+fi
 # Trees that embed the pinned PTY asset need it before unit tests.
 if [[ -f scripts/fetch-opencode-pty.ts ]]; then
   deno task pty:fetch x86_64-unknown-linux-gnu
