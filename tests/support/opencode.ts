@@ -47,6 +47,7 @@ export class OpencodeTest {
   process!: ChildProcess;
   log = "";
   #env: Record<string, string> = {};
+  #startupBudget = 60_000;
   #proxy!: FreezeProxy;
   #logPath = "";
   #catalog?: ReturnType<typeof startModelCatalogNative>;
@@ -117,6 +118,7 @@ export class OpencodeTest {
         instances.add(entry.fake);
       }
       const test = new OpencodeTest();
+      if (options.packageCache === false) test.#startupBudget = 240_000;
       const identity = Deno.env.get("OTK_TEST_STACK_ID")?.replace(
         /[^a-zA-Z0-9.-]/g,
         "-",
@@ -386,7 +388,7 @@ export class OpencodeTest {
           ),
       );
       this.nativePort = Number(endpoint.port);
-      const signal = AbortSignal.timeout(60_000);
+      const signal = AbortSignal.timeout(this.#startupBudget);
       await startup.phase("health", "GET /global/health", async (observe) => {
         const health = await waitFor(
           async () => {

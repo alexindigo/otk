@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { setImmediate } from "node:timers/promises";
 import {
   testPublication,
 } from "../../../tests/support/transcript-publication.ts";
@@ -935,6 +936,82 @@ Deno.test("V2 Q6 prefetch is optional, one successor only, and a hit skips both 
     await f.value.stop();
   }
 });
+
+function holdCursorPrefetch() {
+  const gate = Promise.withResolvers<void>();
+  const f = fixture(async function hold(signal): Promise<PrefetchPage> {
+    const page = await f.value.reader.page(id, 10, "older", signal);
+    await gate.promise;
+    signal.throwIfAborted();
+    return { page, facts: facts(page.items) };
+  });
+  return { ...f, release: gate.resolve };
+}
+
+Deno.test("V2 foreground cursor joins an in-flight prefetch without a second message.list", async () => {
+  const f = holdCursorPrefetch();
+  try {
+    const first = await f.value.page(id);
+    assert(first.older);
+    assertEquals(f.counts().bodies, 2, "the prefetch sent its cursor read");
+    const next = f.value.page(id, first.older, undefined, undefined, true);
+    await setImmediate();
+    f.release();
+    const page = await next;
+    assertEquals(page.items.map(({ id }) => id), ["msg_8", "msg_9"]);
+    assertEquals(page.older, null);
+    assertEquals(f.counts().bodies - 1, 1, "one native read for the cursor");
+    assertEquals(f.counts().scalars, 1, "the page reused the prefetched facts");
+  } finally {
+    f.release();
+    await f.value.stop();
+  }
+});
+
+Deno.test("V2 foreground cursor cancellation leaves the joined prefetch available to another caller", async () => {
+  const f = holdCursorPrefetch();
+  const caller = new AbortController();
+  const reason = new DOMException("Caller left", "AbortError");
+  try {
+    const first = await f.value.page(id);
+    assert(first.older);
+    let cancellation: unknown;
+    const abandoned = f.value.page(
+      id,
+      first.older,
+      caller.signal,
+      undefined,
+      true,
+    )
+      .catch((error) => {
+        cancellation = error;
+      });
+    const retained = f.value.page(id, first.older, undefined, undefined, true);
+    await setImmediate();
+    caller.abort(reason);
+    await setImmediate();
+    try {
+      assertEquals(cancellation, reason, "the caller detached before release");
+    } finally {
+      f.release();
+      await abandoned;
+      await retained;
+    }
+    assertEquals((await retained).items.map(({ id }) => id), [
+      "msg_8",
+      "msg_9",
+    ]);
+    assertEquals(
+      f.counts().bodies - 1,
+      1,
+      "the remaining caller joined the read",
+    );
+  } finally {
+    f.release();
+    await f.value.stop();
+  }
+});
+
 Deno.test("V2 page settles before held digest coverage and never reads its body twice", async () => {
   const gate = Promise.withResolvers<void>();
   const requested: string[][] = [], covered: string[][] = [];

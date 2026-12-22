@@ -195,7 +195,7 @@ jobs:
       - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: /opt/otk-test/opencode/${{ matrix.version }}
-          key: native-${{ matrix.version }}-${{ matrix.version == '1.19.3' && '179ca421d61eefeadfa0c50e084a6e79c1623734732f0f4593f81ccfd3ab7ee9' || '50503d24577fa4117a7c95ee85b2cd679606a87eacf20ca54ed5db5c9e1cf895' }}
+          key: native-${{ matrix.version }}-${{ matrix.version == '1.19.3' && '179ca421d61eefeadfa0c50e084a6e79c1623734732f0f4593f81ccfd3ab7ee9' || '68a16c6e3c1ee6d1872bfdc8d5f42aeedfed863cfff3fc4a69e895678d9e025b' }}
       - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: /opt/otk-test/provider-cache/opencode-${{ matrix.version }}

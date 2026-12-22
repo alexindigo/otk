@@ -4,33 +4,84 @@
 
 ## [0.1.0-beta.2] - 2026-12-21
 
-**Highlights.** OTK 0.1.0-beta.2 moves to wire protocol 33, adds OpenCode V2 (`2.x` / `2.5.1`) and Antigravity ACP support behind a strict contract-adapter boundary, introduces checkout-shared terminals with a pinned PTY daemon, adds containerized agent profiles with draining upgrades and scoped Git SSH signing/auth brokers, adds a compute-target broker (`libvirt-local`, `ssh-target`, `proxmox-lxc`, `digitalocean`) with durable ephemeral VM pools, adds session and knowledge RAG search, introduces the Variant C turn-path spine with two-level silent-turn folding and monolithic press-aligned rails, adds `@otk/json` as the single production strict and incremental JSON parser, and compacts and preloads browser transcript caches for instant project switching.
+**Highlights.** OTK 0.1.0-beta.2 moves to wire protocol 33, adds OpenCode V2
+(`2.x` / `2.5.1`) and Antigravity ACP support behind a strict contract-adapter
+boundary, introduces checkout-shared terminals with a pinned PTY daemon, adds
+containerized agent profiles with draining upgrades and scoped Git SSH
+signing/auth brokers, adds a compute-target broker (`libvirt-local`,
+`ssh-target`, `proxmox-lxc`, `digitalocean`) with durable ephemeral VM pools,
+adds session and knowledge RAG search, introduces the Variant C turn-path spine
+with two-level silent-turn folding and monolithic press-aligned rails, adds
+`@otk/json` as the single production strict and incremental JSON parser, and
+compacts and preloads browser transcript caches for instant project switching.
 
 #### Breaking
 
-- Protocol 33 updates adapter permission choices, session supervision evidence, and turn-path / transcript contracts. Reload open browser tabs after upgrading to use the paired client.
-- Legacy `harness.type = "opencode1"` configuration is replaced by `opencode-v1` / `opencode-v2-server`; beta.1 session references migrate atomically to prefixed session IDs (`opcv1-`, `opcv2-`, `agyv1-`).
+- Protocol 33 updates adapter permission choices, session supervision evidence,
+  and turn-path / transcript contracts. Reload open browser tabs after upgrading
+  to use the paired client.
+- Legacy `harness.type = "opencode1"` configuration is replaced by `opencode-v1`
+  / `opencode-v2-server`; beta.1 session references migrate atomically to
+  prefixed session IDs (`opcv1-`, `opcv2-`, `agyv1-`).
 
 #### Feature
 
-- **Multi-adapter contract boundary & OpenCode V2 / Antigravity ACP:** Strict adapter contract isolating `opencode-v1`, `opencode-v2-server` (`2.x` / `2.5.1`), and `antigravity-acp` with live adapter toggles, guided external CLI sign-in, provider account identities, thought-level variants, token accounting, and live supervision lamps (`working`, `finishedUnseen`, `needsYou`).
-- **Turn-path spine & tool presentation:** Continuous vertical turn-path rail with two-level silent-turn collapse, client-state fold persistence, Tabler footsteps counter, skill-load stops with preview, permission shields, interval/context stops, external tool targets, inline structured input/output details, and monolithic rail alignment on press (`--button-active-transform: none`).
-- **Checkout-shared terminals & PTY daemon:** Terminal boxes above the composer with multiple shell tabs, editor-dialog expansion, fenced selection-to-prompt chips, pinned PTY daemon survival across clean restarts, and running-dependency indicators.
-- **Containers, Git signing, and compute targets:** Containerized multi-adapter profiles (bundled vs host-injected templates with drift detection and rolling draining upgrades), scoped Git SSH signing/auth broker with Settings host aliases, and compute-target broker (`libvirt-local`, `ssh-target`, `proxmox-lxc`, `digitalocean`) with ephemeral pools, TTL reaper, and target discovery dropdown.
-- **Session & knowledge search (RAG):** `@otk/rag-contract` and `@otk/rag-agora` adapter powering the Search sessions & knowledge dialog with inline reader and experimental Ask.
-- **Single JSON parser (`@otk/json`):** Zero-dependency strict and incremental streaming JSON parser enforced across all production code by `tests/arch/json-parser-owner_test.ts`.
-- **Browser transcript cache & startup performance:** Compacts oversized tool blobs on cache save (`128` sessions / `64 MB` budget), preloads IndexedDB transcripts into memory on startup for synchronous Frame-0 project switches, persists live turns on settle, offloads V2 SQLite transcript reads to the reader worker, and slices `ProjectSummaries.seedNative` incrementally.
+- **Multi-adapter contract boundary & OpenCode V2 / Antigravity ACP:** Strict
+  adapter contract isolating `opencode-v1`, `opencode-v2-server` (`2.x` /
+  `2.5.1`), and `antigravity-acp` with live adapter toggles, guided external CLI
+  sign-in, provider account identities, thought-level variants, token
+  accounting, and live supervision lamps (`working`, `finishedUnseen`,
+  `needsYou`).
+- **Turn-path spine & tool presentation:** Continuous vertical turn-path rail
+  with two-level silent-turn collapse, client-state fold persistence, Tabler
+  footsteps counter, skill-load stops with preview, permission shields,
+  interval/context stops, external tool targets, inline structured input/output
+  details, and monolithic rail alignment on press
+  (`--button-active-transform: none`).
+- **Checkout-shared terminals & PTY daemon:** Terminal boxes above the composer
+  with multiple shell tabs, editor-dialog expansion, fenced selection-to-prompt
+  chips, pinned PTY daemon survival across clean restarts, and
+  running-dependency indicators.
+- **Containers, Git signing, and compute targets:** Containerized multi-adapter
+  profiles (bundled vs host-injected templates with drift detection and rolling
+  draining upgrades), scoped Git SSH signing/auth broker with Settings host
+  aliases, and compute-target broker (`libvirt-local`, `ssh-target`,
+  `proxmox-lxc`, `digitalocean`) with ephemeral pools, TTL reaper, and target
+  discovery dropdown.
+- **Session & knowledge search (RAG):** `@otk/rag-contract` and `@otk/rag-agora`
+  adapter powering the Search sessions & knowledge dialog with inline reader and
+  experimental Ask.
+- **Single JSON parser (`@otk/json`):** Zero-dependency strict and incremental
+  streaming JSON parser enforced across all production code by
+  `tests/arch/json-parser-owner_test.ts`.
+- **Browser transcript cache & startup performance:** Compacts oversized tool
+  blobs on cache save (`128` sessions / `64 MB` budget), preloads IndexedDB
+  transcripts into memory on startup for synchronous Frame-0 project switches,
+  persists live turns on settle, offloads V2 SQLite transcript reads to the
+  reader worker, and slices `ProjectSummaries.seedNative` incrementally.
 
 #### Fix
 
-- Origin admission checks every API WebSocket upgrade; terminal browser code uses shared plain-HTTP clipboard and hashing owners.
-- Reconciles ACP replay timestamps (suppressing unknown epoch `0` clocks and preserving native replay timestamps), coalesces trailing synthetic `acp:*:user` duplicates with live prompts, marks non-digesting adapters' sessions `digest.state = "unavailable"` so completed turns do not show `counting...`, and excludes non-digested/deleted/non-pending rows from `DigestProgress` so project indexing never stalls.
-- Fixes top-edge older-message paging status/settle, breadcrumb click stability, session-scoped revert presentation, draft selection admission, monotone `session_run_seen` watermarks, failed adapter-reconcile storage compensation, parked-read startup resume, and libvirt SSH lease cleanup on spawn error or cancellation.
+- Origin admission checks every API WebSocket upgrade; terminal browser code
+  uses shared plain-HTTP clipboard and hashing owners.
+- Reconciles ACP replay timestamps (suppressing unknown epoch `0` clocks and
+  preserving native replay timestamps), coalesces trailing synthetic
+  `acp:*:user` duplicates with live prompts, marks non-digesting adapters'
+  sessions `digest.state = "unavailable"` so completed turns do not show
+  `counting...`, and excludes non-digested/deleted/non-pending rows from
+  `DigestProgress` so project indexing never stalls.
+- Fixes top-edge older-message paging status/settle, breadcrumb click stability,
+  session-scoped revert presentation, draft selection admission, monotone
+  `session_run_seen` watermarks, failed adapter-reconcile storage compensation,
+  parked-read startup resume, and libvirt SSH lease cleanup on spawn error or
+  cancellation.
 
 #### Documentation
 
-- Document shell permissions, restart and replay limits, daemon cleanup escape hatch, and full-house PR checks.
-- Release archives include `THIRD-PARTY-NOTICES.md`; distro packages install it alongside `LICENSE`.
+- Document shell permissions, restart and replay limits, daemon cleanup escape
+  hatch, and full-house PR checks.
+- Release archives include `THIRD-PARTY-NOTICES.md`; distro packages install it
+  alongside `LICENSE`.
 
 ### Prior 0.1.0-beta.2 draft notes (2026-10-31)
 

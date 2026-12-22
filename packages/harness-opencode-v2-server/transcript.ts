@@ -139,6 +139,12 @@ interface Baseline {
   notices?: PublicFailure[];
 }
 
+interface CursorPrefetch {
+  session: string;
+  controller: AbortController;
+  promise: Promise<PrefetchPage | undefined>;
+}
+
 function replaceBaselineSession(baseline: Baseline, raw: NativeSession): void {
   baseline.raw = raw;
   baseline.presentation = undefined;
@@ -496,10 +502,7 @@ export class Transcript {
     }
   >();
   #cache?: MessagePrefetchCache;
-  #prefetch = new Map<
-    string,
-    { session: string; controller: AbortController; task: Promise<void> }
-  >();
+  #prefetch = new Map<string, CursorPrefetch>();
   #lifetime = new AbortController();
   #archiveGeneration = crypto.randomUUID();
   #archiveBoundaries = new Map<string, string>();
@@ -1404,7 +1407,11 @@ export class Transcript {
         limit: MESSAGE_PAGE_SIZE,
         cutoff: baseline.raw.revert?.messageID,
       };
-    const work = { session: id, controller, task: Promise.resolve() };
+    const work: CursorPrefetch = {
+      session: id,
+      controller,
+      promise: Promise.resolve(undefined),
+    };
     this.#prefetch.set(key, work);
     const read = this.options.prefetch
       ? this.options.prefetch(input, {
@@ -1413,17 +1420,39 @@ export class Transcript {
         signal: controller.signal,
       })
       : this.#prefetchNative(input, controller.signal, baseline.raw);
-    work.task = this.#own(
+    work.promise = this.#own(
       read.then((value) => {
         if (
-          this.#prefetch.get(key) === work &&
-          this.#baselines.get(id) === baseline &&
-          key === this.#key(id, baseline, before)
-        ) this.#cache!.put(id, key, value);
-      }).catch(() => {}).finally(() => {
+          controller.signal.aborted ||
+          this.#prefetch.get(key) !== work ||
+          this.#baselines.get(id) !== baseline ||
+          key !== this.#key(id, baseline, before)
+        ) return;
+        this.#cache!.put(id, key, value);
+        return value;
+      }).catch(() => undefined).finally(() => {
         if (this.#prefetch.get(key) === work) this.#prefetch.delete(key);
       }),
     );
+  }
+  async #joinPrefetch(
+    work: CursorPrefetch,
+    signal: AbortSignal,
+  ): Promise<PrefetchPage | undefined> {
+    const cancelled = AbortSignal.any([signal, work.controller.signal]);
+    const gate = Promise.withResolvers<PrefetchPage | undefined>();
+    const detach = () => gate.resolve(undefined);
+    // The caller can leave without cancelling the cursor read for other callers.
+    cancelled.addEventListener("abort", detach, { once: true });
+    if (cancelled.aborted) detach();
+    void work.promise.then(gate.resolve, gate.reject);
+    try {
+      const value = await gate.promise;
+      signal.throwIfAborted();
+      return work.controller.signal.aborted ? undefined : value;
+    } finally {
+      cancelled.removeEventListener("abort", detach);
+    }
   }
   async #prefetchNative(
     input: PrefetchInput,
@@ -2384,17 +2413,12 @@ export class Transcript {
           "Messages changed. Refresh messages before continuing.",
         );
       }
-      const cached = !snapshot && native
-        ? this.#cache?.get(this.#key(id, owner, native))
+      const key = !snapshot && native
+        ? this.#key(id, owner, native)
         : undefined;
-      if (!snapshot && !cached && native) {
-        const key = this.#key(id, owner, native),
-          work = this.#prefetch.get(key);
-        if (work) {
-          this.#prefetch.delete(key);
-          work.controller.abort();
-        }
-      }
+      let cached = key ? this.#cache?.get(key) : undefined;
+      const work = key && !cached ? this.#prefetch.get(key) : undefined;
+      if (work) cached = await this.#joinPrefetch(work, signal);
       const page = cached?.page ??
         (cutoff && !token && !compatible
           ? await this.reader.before(
@@ -4889,7 +4913,7 @@ export class Transcript {
     this.#anchors.clear();
     this.#client = undefined;
     const owned = [...this.#tasks];
-    const prefetch = [...this.#prefetch.values()].map((w) => w.task);
+    const prefetch = [...this.#prefetch.values()].map((w) => w.promise);
     const shells = [...this.#shells.values()].map((w) => w.task);
     this.release();
     this.#subscriptions.clear();
