@@ -1113,33 +1113,26 @@ export async function collections456(input: Inputs) {
         await paint(theme);
         await expect(page.locator(".otk-composer")).toHaveAttribute(
           "data-takeover",
-          "true",
+          kind === "permission" ? "true" : "false",
         );
-        await expect(dock.locator(".otk-surface")).toHaveCSS(
+        await expect(
+          dock.locator(
+            kind === "permission" ? ".otk-surface" : ".otk-question-item",
+          ).first(),
+        ).toHaveCSS(
           "border-top-width",
           "1px",
         );
-        await expect(page.locator(".otk-prompt")).toBeHidden();
         if (kind === "permission") {
+          await expect(page.locator(".otk-prompt")).toBeHidden();
           await expect(dock.locator(".otk-permission-summary")).toContainText(
             scene === "permission" ? "echo proof" : "README.md",
           );
         } else {
-          const panel = dock.locator(".otk-tabs-panel[data-active=true]");
-          await expect(dock.getByRole("tab")).toHaveCount(3);
-          const items = await selectionGeometry(
-            {
-              send: (method, params = {}) =>
-                cdp.send(method as Parameters<CDPSession["send"]>[0], params),
-            },
-            ".otk-question-dock .otk-tabs-steps [role=tab]",
-          );
-          expect(items).toHaveLength(3);
-          for (const item of items) {
-            expect(item.shift).toBe(0);
-            expect(item.orientation).toBe("horizontal");
-            expect(item.h).toBe(2);
-          }
+          await expect(page.locator(".otk-prompt")).toBeVisible();
+          const items = dock.locator(".otk-question-item");
+          await expect(items).toHaveCount(2);
+          const panel = items.first().locator(".otk-question-item-body");
           const choices = panel.locator(".otk-choice-frame");
           expect(await choices.count()).toBeGreaterThanOrEqual(2);
           await expect(choices.locator(".otk-choice-mark")).toHaveCount(
@@ -1162,7 +1155,7 @@ export async function collections456(input: Inputs) {
             await panel.locator("textarea").evaluate(
               (el) => {
                 const r = el.getBoundingClientRect(),
-                  clip = el.closest(".otk-tabs-panels")!
+                  clip = el.closest(".otk-question-item")!
                     .getBoundingClientRect(),
                   s = getComputedStyle(el),
                   out = Math.max(
@@ -1218,46 +1211,49 @@ export async function collections456(input: Inputs) {
             }),
           ).toEqual(["none", "none", "none", "none", "none"]);
           await shot(`takeover-own-answer-${theme.id}-1280`);
-          await dock.getByRole("tab", { name: /Details/ }).click();
-          await dock.locator(".otk-tabs-panel[data-active=true] button").first()
-            .click();
+          const details = items.nth(1).locator(".otk-question-item-title");
+          await details.click();
+          const choice = items.nth(1).locator(".otk-choice-frame").first();
+          if (await choice.getAttribute("aria-pressed") !== "true") {
+            await choice.click();
+          }
           await shot(`takeover-multiple-${theme.id}-1280`);
-          await dock.getByRole("tab").last().click();
-          await shot(`takeover-review-${theme.id}-1280`);
-          await dock.getByRole("tab").first().click();
+          await dock.getByRole("button", { name: "Collapse all" }).click();
+          await shot(`question-answer-previews-${theme.id}-1280`);
+          await items.first().locator(".otk-question-item-title").click();
         }
         await shot(`takeover-${scene}-${theme.id}-1280`);
       }
       if (kind === "permission") {
         await dock.locator(".otk-permission-actions button").first().click();
       } else {
-        await dock.getByRole("tab").last().click();
         await dock.getByRole("button", { name: "Send answers", exact: true })
           .click();
       }
-      await expect(page.locator(".otk-takeover-notice .is-pending"))
+      const notice = dock.locator(".otk-composer-notice").first();
+      await expect(notice.locator(".is-pending"))
         .toBeVisible();
       for (const theme of themes) {
         await paint(theme);
-        await expect(page.locator(".otk-takeover-notice [role=status]"))
+        await expect(notice.locator("[role=status]"))
           .toHaveCount(1);
         await expect(dock.locator(".otk-field-feedback")).toHaveCount(0);
-        const icon = await page.locator(
-          ".otk-takeover-notice .otk-composer-notice-icon",
-        ).evaluate((el) => {
-          const a = el.getBoundingClientRect(),
-            svg = el.querySelector("svg")!.getBoundingClientRect();
-          return {
-            size: [svg.width, svg.height],
-            text: el.textContent,
-            gaps: [
-              svg.left - a.left,
-              a.right - svg.right,
-              svg.top - a.top,
-              a.bottom - svg.bottom,
-            ],
-          };
-        });
+        const icon = await notice.locator(".otk-composer-notice-icon").evaluate(
+          (el) => {
+            const a = el.getBoundingClientRect(),
+              svg = el.querySelector("svg")!.getBoundingClientRect();
+            return {
+              size: [svg.width, svg.height],
+              text: el.textContent,
+              gaps: [
+                svg.left - a.left,
+                a.right - svg.right,
+                svg.top - a.top,
+                a.bottom - svg.bottom,
+              ],
+            };
+          },
+        );
         expect(icon.size).toEqual([16, 16]);
         expect(icon.text).toBe("");
         expect(Math.max(...icon.gaps) - Math.min(...icon.gaps))
@@ -1267,7 +1263,11 @@ export async function collections456(input: Inputs) {
         // only local dismissal remains available, as in the transport contract.
         await expect(
           dock.locator(
-            ".otk-surface-actions button:visible:not([data-request-dismiss])",
+            `${
+              kind === "permission"
+                ? ".otk-surface-actions"
+                : ".otk-question-actions"
+            } button:visible:not([data-request-dismiss])`,
           ),
         )
           .toHaveCount(1);

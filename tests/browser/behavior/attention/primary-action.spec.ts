@@ -35,14 +35,21 @@ for (const kind of ["question", "permission"] as const) {
     );
     const primary = dock.locator("[data-primary-action]");
     await expect(primary).toBeVisible();
-    await expect(dock.getByText("Your draft is kept", { exact: true }))
-      .toBeVisible();
     if (kind === "question") {
+      await expect(input).toBeEditable();
+      await expectPrompt(input, "An unsent draft survives the takeover");
       await dock.getByRole("button", { name: /Typed/ }).click();
       await expect(dock.getByRole("tab")).toHaveCount(0);
       await expect(primary).toHaveText("Send answer");
+    } else {
+      await expect(dock.getByText("Your draft is kept", { exact: true }))
+        .toBeVisible();
     }
     const original = await primary.elementHandle();
+    const spine = kind === "question"
+      ? await dock.getByRole("img", { name: "Question", exact: true })
+        .elementHandle()
+      : undefined;
     // Hold the native permission reply before the owner can clear the request.
     // Holding only the reply/content frames cannot delay an inbox verdict.
     if (kind === "permission") {
@@ -71,6 +78,14 @@ for (const kind of ["question", "permission"] as const) {
       frames.sent.filter(({ frame }) => frame.method === `${kind}.reply`);
     // Pending is visible during preparation; measure after the admitted frame.
     await expect.poll(() => replies().length).toBe(1);
+    if (spine) {
+      await expect(dock.locator(".otk-question-exchange .otk-user-bubble"))
+        .toHaveText("Typed");
+      expect(
+        await dock.getByRole("img", { name: "Question", exact: true })
+          .evaluate((node, previous) => node === previous, spine),
+      ).toBe(true);
+    }
     if (kind === "permission") {
       await expect.poll(async () =>
         (await state.observe<{ replying: boolean }>()).replying

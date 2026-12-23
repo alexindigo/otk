@@ -27,6 +27,21 @@ import { bindRequestResponse } from "./request-response.ts";
 import ActionButton from "./ActionButton.tsx";
 import { POPOVER_BOUNDS } from "./surface/Popover.tsx";
 import ComposerTakeover from "./prompt/ComposerTakeover.tsx";
+import type { TakeoverDefinition } from "../registries/shell.ts";
+
+export function InlineTakeovers(
+  props: { items: readonly TakeoverDefinition[] },
+): Element {
+  const { keyboard } = useCommandPorts();
+  return (
+    <For each={props.items} keyed={(item) => item.id}>
+      {(item) =>
+        item().component({
+          opened: (home) => keyboard?.focusOwner.takeoverOpened(home),
+        })}
+    </For>
+  );
+}
 
 /** The prompt frame can join a notice above its input without adding a dock. */
 export function ComposerFrame(props: {
@@ -103,15 +118,19 @@ export default function ComposerTakeovers(
     return store && taskHelpers(store, key);
   });
   const link = () => sessionComposerLink(entities(), session.sessionID());
-  const available = () => takeovers.available(session.supports);
+  const composerTakeovers = createMemo(() =>
+    takeovers.available(session.supports).filter((item) =>
+      item.placement !== "inline"
+    )
+  );
   const activeTakeovers = createMemo(() =>
-    available().filter((item) => item.active?.(session) ?? true)
+    composerTakeovers().filter((item) => item.active?.(session) ?? true)
   );
   const active = () => activeTakeovers().length > 0;
   const suspended = () => active() || !!props.suspended;
   const first = () => activeTakeovers()[0]?.id;
   const docks = createMemo(() =>
-    available().map((item) => ({
+    composerTakeovers().map((item) => ({
       id: item.id,
       render: () =>
         item.component({

@@ -330,8 +330,8 @@ export const FetchIcon = () => (
     <path d="M12 3v12m-5-5 5 5 5-5M4 17v4h16v-4" />
   </Icon>
 );
-export const QuestionIcon = () => (
-  <Icon>
+export const QuestionIcon = (props: { class?: string } = {}) => (
+  <Icon class={props.class}>
     <circle cx="12" cy="12" r="9" />
     <path d="M9 9a3 3 0 0 1 6 0c0 2-3 2-3 4M12 17h.01" />
   </Icon>

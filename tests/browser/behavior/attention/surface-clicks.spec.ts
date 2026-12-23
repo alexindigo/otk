@@ -278,7 +278,7 @@ test("attention.floating-surfaces-own-clicks-on-their-copy-and-padding", {
     });
   });
 
-  await test.step("question takeover in composer flow", async () => {
+  await test.step("question card in transcript flow", async () => {
     await tool(state, "question", { questions: [questions[0]] });
     await state.queue(["Question resolved"]);
     await state.product("session.prompt", {
@@ -287,7 +287,8 @@ test("attention.floating-surfaces-own-clicks-on-their-copy-and-padding", {
       parts: [{ kind: "text", text: "Ask a question in the current session" }],
     });
     try {
-      const dock = page.locator(".otk-question-dock .otk-surface");
+      const dock = page.locator(".otk-question-dock .otk-question-single");
+      await dock.scrollIntoViewIfNeeded();
       await probeCard(page, dock, {
         inFlow: true,
         uncover: async () => {

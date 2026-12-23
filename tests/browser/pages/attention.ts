@@ -25,7 +25,7 @@ export const questions = [
     multiple: true,
   },
 ];
-export const panel = ".otk-question-dock .otk-tabs-panel[data-active=true]";
+export const panel = ".otk-question-dock .otk-question-item-body:not([hidden])";
 export const primary = ".otk-question-actions .otk-primary";
 export async function seed(state: TestState, title: string, parentID?: string) {
   return await state.native<{ id: string; nativeID: string }>(

@@ -24,11 +24,13 @@ test("attention.question-dock-collapse-and-input-survive-return", {
     parts: [{ type: "text", text: "Ask about rendering" }],
   });
   const dock = page.getByRole("region", { name: "Pending question" });
-  await expect(slot.getByRole("region", { name: "Pending question" }))
+  await expect(
+    page.getByRole("region", { name: "Transcript", exact: true })
+      .getByRole("region", { name: "Pending question" }),
+  )
     .toBeVisible();
-  await expect(composer).toHaveAttribute("data-takeover", "true");
-  await expect(prompt).toBeAttached();
-  await expect(prompt).toBeHidden();
+  await expect(composer).toHaveAttribute("data-takeover", "false");
+  await expect(prompt).toBeEditable();
   const toggle = dock.getByRole("button", {
     name: /^(Hide|Show) the question$/,
   });
@@ -51,12 +53,16 @@ test("attention.question-dock-collapse-and-input-survive-return", {
   await expect(dock).toHaveCount(0);
   await openSession(state, page, asking.id);
   await expectPrompt(prompt, "Keep my unrelated draft");
-  await expect(dock.locator(".otk-takeover")).toHaveAttribute(
+  await expect(dock.locator(".otk-question-body")).toHaveAttribute(
     "data-collapsed",
     "true",
   );
   await expect(dock.getByRole("button", { name: /Typed/ })).toHaveCount(0);
   await dock.getByRole("button", { name: "Show the question" }).click();
+  await expect(dock.locator(".otk-question-answer-preview")).toHaveText(
+    "Typed",
+  );
+  await dock.getByRole("button", { name: /^Rendering/ }).click();
   await expect(dock.getByRole("button", { name: /Typed/ })).toHaveAttribute(
     "aria-pressed",
     "true",

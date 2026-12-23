@@ -2,6 +2,7 @@
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { questions, seed, tool } from "../../pages/attention.ts";
 import type { Page } from "@playwright/test";
 
@@ -117,91 +118,166 @@ for (const width of [1280, 420]) {
         kind === "permission" ? ".otk-permission-dock" : ".otk-question-dock",
       );
       await expect(dock).toBeVisible();
-      await expectVisibleTail(page);
-
-      if (kind !== "permission" && width === 420) {
-        await expect(dock.locator(".otk-takeover-where")).toBeHidden();
-        const row = await dock.locator(".otk-takeover-header").evaluate(
-          (header) => {
-            const bounds = header.getBoundingClientRect();
-            const title = header.querySelector("h2")!.getBoundingClientRect();
-            const toggle = header.querySelector(".otk-takeover-collapse")!
-              .getBoundingClientRect();
-            const lamp = header.querySelector(".otk-status-light")!
-              .getBoundingClientRect();
-            return {
-              right: Math.abs(bounds.right - toggle.right),
-              centers: Math.max(...[title, lamp].map((box) =>
-                Math.abs(
-                  box.top + box.height / 2 - toggle.top - toggle.height / 2,
-                )
-              )),
-            };
-          },
-        );
-        expect(row.right).toBeLessThanOrEqual(1);
-        expect(row.centers).toBeLessThanOrEqual(1);
+      if (kind === "permission") {
+        await expectVisibleTail(page);
+        return;
       }
 
+      const port = transcript(page);
+      await expect(port.locator(".otk-question-dock")).toBeVisible();
+      await expect(promptBox(page)).toBeEditable();
+      await expect(page.locator(".otk-composer-dock"))
+        .toHaveAttribute("data-composer-layout", "prompt");
+
       if (kind === "question") {
-        const port = transcript(page);
-        // Start End while the dock is compact, then expand it on the first
-        // scroll frame. The real control changes the transcript's allocation
-        // while the browser is still moving to its original end target.
-        await dock.getByRole("button", { name: "Hide the question" }).press(
-          "Enter",
-        );
-        await port.evaluate((element) => {
-          element.addEventListener("scrollend", () => {
-            element.dataset.pageUpSettled = "true";
-          }, { once: true });
-        });
-        await port.press("PageUp");
-        await expect.poll(async () => (await geometry(page)).distance)
-          .toBeGreaterThan(200);
-        await expect(port).toHaveAttribute("data-page-up-settled", "true");
-        const before = (await geometry(page)).height;
-        await port.evaluate((element) => {
-          const expand = document.querySelector<HTMLButtonElement>(
-            '.otk-question-dock [aria-label="Show the question"]',
-          )!;
-          element.addEventListener("keydown", () => {
-            element.addEventListener("scroll", () => expand.click(), {
-              once: true,
-            });
-          }, { once: true });
-        });
-        await port.press("End");
-        await expect(dock.getByRole("button", { name: "Hide the question" }))
+        const send = dock.getByRole("button", { name: "Send answer" });
+        await expect(send).toBeInViewport();
+        await port.press("Home");
+        await expect(page.getByRole("button", { name: /Jump to latest/ }))
           .toBeVisible();
-        expect((await geometry(page)).height).toBeGreaterThan(before);
-        await expectVisibleTail(page);
-      } else if (kind === "long-question") {
-        const body = dock.locator(".otk-surface-body");
-        const description = dock.locator(".otk-surface-description");
-        const start = await description.boundingBox();
-        const scrollers = await dock.locator(".otk-scroll").evaluateAll((
-          nodes,
-        ) =>
-          nodes.filter((el) => el.scrollHeight - el.clientHeight > 1)
-            .map((el) => el.classList.contains("otk-surface-body"))
-        );
-        expect(scrollers).toEqual([true]);
-        const options = body.locator("button[data-question-row]");
+        await expect(send).not.toBeInViewport();
+        await port.press("End");
+        await expect.poll(() => distanceFromTail(page)).toBeLessThanOrEqual(1);
+        await expect(send).toBeInViewport();
+      } else {
+        const options = dock.locator("button[data-question-row]");
         await options.first().focus();
         for (let i = 1; i < 14; i++) await page.keyboard.press("ArrowDown");
-        await expect(options.last()).toBeFocused();
-        const visible = await options.last().evaluate((row) => {
-          const port = row.closest(".otk-surface-body")!
-            .getBoundingClientRect();
-          const box = row.getBoundingClientRect();
-          return box.top >= port.top - .5 && box.bottom <= port.bottom + .5;
-        });
-        expect(visible).toBe(true);
-        expect(await body.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
-        await expect(description).toBeVisible();
-        expect(await description.boundingBox()).toEqual(start);
+        await expect(options.nth(13)).toBeFocused();
+        await expect(options.nth(13)).toBeInViewport({ ratio: 1 });
+        await expect(promptBox(page)).toBeInViewport({ ratio: 1 });
       }
     });
   }
 }
+
+function distanceFromTail(page: Page) {
+  return transcript(page).evaluate((port) =>
+    port.scrollHeight - port.clientHeight - port.scrollTop
+  );
+}
+
+const t1000 = {
+  header: "Plugin model",
+  question:
+    "How should plugins attach to T1000? Out-of-process: each plugin is its own program; T1000 hands it frames by sharing the same memory (no copy, the way Alloy already hands frames to T1000) and sends events over a local socket; a crashing or slow plugin can't take down or stall the agent, plugins can be written in any language, and GPL codec libraries stay in the plugin's own process, separate from T1000's licensing. In-process: plugins are shared libraries loaded into T1000 through a C interface; simplest and fastest, but a plugin crash kills the agent's session and the plugin sees everything T1000 sees. Scripted: plugins run in an embedded sandbox (JS/WASM); safe, but too slow for frame work like video encoding.",
+  options: [
+    {
+      label: "Out-of-process",
+      description:
+        "Share frames without copying. Run each codec separately so a slow or crashing plugin can't stall the agent.",
+    },
+    {
+      label: "In-process",
+      description:
+        "Load a shared library through a C interface. Calls are fast, but a plugin crash ends the entire session.",
+    },
+    {
+      label: "Scripted",
+      description:
+        "Use sandboxed JS or WASM for events and automation. Video encoding needs a faster path to the frames.",
+    },
+  ],
+};
+
+test("attention.t1000-question-and-options-fit-above-live-composer", {
+  tag: ["@attention", "@isolated"],
+}, async ({ isolatedState: state, page }, info) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  const session = await seed(state, "T1000");
+  await openSession(state, page, session.id, {
+    leftCollapsed: true,
+    rightCollapsed: true,
+  });
+  await tool(state, "question", { questions: [t1000] });
+  await state.queue(["The plugin will run out of process."]);
+  await state.native(`/session/${session.id}/prompt_async`, "POST", {
+    parts: [{ type: "text", text: "Decide how T1000 plugins run" }],
+  });
+  const dock = transcript(page).getByRole("region", {
+    name: "Pending question",
+  });
+  const input = promptBox(page);
+  await expect(dock.getByText(t1000.question, { exact: true }))
+    .toBeInViewport();
+  await input.fill("Keep this independent composer draft");
+  const options = dock.locator("button[data-question-row]");
+  await expect(options).toHaveCount(3);
+  const proof = await dock.evaluate((element) => {
+    const view = element.closest(".otk-session-view")!;
+    const port = element.closest(".otk-messages")!;
+    const scrollport = port.getBoundingClientRect();
+    const composer = view.querySelector(".otk-prompt")!.getBoundingClientRect();
+    const question = element.querySelector(".otk-question-text")!;
+    const range = document.createRange();
+    range.selectNodeContents(question);
+    return {
+      lines: new Set(Array.from(range.getClientRects(), (rect) =>
+        rect.top)).size,
+      portBottom: scrollport.bottom,
+      composerTop: composer.top,
+      choices: Array.from(
+        element.querySelectorAll("button[data-question-row]"),
+        (row) => {
+          const rect = row.getBoundingClientRect();
+          const top = document.elementFromPoint(
+            (rect.left + rect.right) / 2,
+            (rect.top + rect.bottom) / 2,
+          );
+          return {
+            label: row.textContent,
+            aboveComposer: rect.bottom <= scrollport.bottom + .5,
+            belowTop: rect.top >= scrollport.top - .5,
+            hittable: row.contains(top),
+          };
+        },
+      ),
+    };
+  });
+  await info.attach("t1000-question-geometry", {
+    body: JSON.stringify(proof, null, 2),
+    contentType: "application/json",
+  });
+  expect(proof.lines).toBe(7);
+  expect(proof.portBottom).toBeLessThanOrEqual(proof.composerTop + .5);
+  for (const option of proof.choices) {
+    expect(option, option.label ?? "Option").toMatchObject({
+      aboveComposer: true,
+      belowTop: true,
+      hittable: true,
+    });
+  }
+  await expect(input).toBeInViewport({ ratio: 1 });
+  await info.attach("question-a3-t1000-pending", {
+    body: await page.screenshot({ fullPage: true }),
+    contentType: "image/png",
+  });
+  await dock.getByRole("button", { name: /^Out-of-process/ }).click();
+  await dock.getByRole("button", { name: "Send answer", exact: true }).click();
+  await expect(dock).toHaveCount(0);
+  await expect(
+    transcript(page).getByText("The plugin will run out of process.", {
+      exact: true,
+    }),
+  ).toBeVisible();
+  await page.reload();
+  await expect(
+    transcript(page).getByText("The plugin will run out of process.", {
+      exact: true,
+    }),
+  ).toBeVisible();
+  const record = transcript(page).getByRole("group", {
+    name: "Question record",
+  });
+  await expect(record.locator(".otk-question-exchange-prompt p")).toHaveText(
+    t1000.question,
+  );
+  await expect(record.locator(".otk-user-bubble")).toHaveText("Out-of-process");
+  await expect(record.locator(".otk-question-exchange")).toHaveCount(1);
+  await expect(record.getByRole("button")).toHaveCount(0);
+  await expectPrompt(input, "Keep this independent composer draft");
+  await info.attach("question-a3-t1000-answered", {
+    body: await page.screenshot({ fullPage: true }),
+    contentType: "image/png",
+  });
+});

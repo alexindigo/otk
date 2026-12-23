@@ -19,7 +19,9 @@ import {
   registerQuestionTakeover,
 } from "../../features/request-docks.tsx";
 import { registerFormTakeover } from "../../features/forms.tsx";
-import ComposerTakeovers from "../../components/ComposerTakeovers.tsx";
+import ComposerTakeovers, {
+  InlineTakeovers,
+} from "../../components/ComposerTakeovers.tsx";
 import "./request-lifetime.css" with { type: "text" };
 import { CommandProvider } from "../../keyboard/context.tsx";
 import { registerAttentionCommands } from "../../shell/commands/attention.ts";
@@ -172,6 +174,13 @@ export default function RequestLifetimeScene() {
         <CommandProvider commands={commands}>
           <UiProvider registries={registries}>
             <SessionProvider ports={ports}>
+              <InlineTakeovers
+                items={registries.takeovers.available(ports.supports).filter(
+                  (item) =>
+                    item.placement === "inline" &&
+                    (item.active?.(ports) ?? true),
+                )}
+              />
               <ComposerTakeovers>
                 {() => <textarea aria-label="Normal composer" />}
               </ComposerTakeovers>

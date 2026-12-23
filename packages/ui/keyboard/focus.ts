@@ -74,7 +74,7 @@ export interface FocusOwner {
   ): void;
   takeoverOpened(home: () => HTMLElement | undefined): void;
   item(root: HTMLElement, item: SelectionItem): () => void;
-  returnLease(focusVisible?: boolean): (
+  returnLease(focusVisible?: boolean, fallbackToComposer?: boolean): (
     target: HTMLElement | undefined,
     origin: HTMLElement | undefined,
   ) => void;
@@ -262,7 +262,10 @@ export function createFocusOwner(): FocusOwner {
         if (items.get(root) === item) items.delete(root);
       };
     },
-    returnLease(focusVisible = modality === "keyboard") {
+    returnLease(
+      focusVisible = modality === "keyboard",
+      fallbackToComposer = false,
+    ) {
       const captured = revision;
       return (
         target: HTMLElement | undefined,
@@ -278,7 +281,8 @@ export function createFocusOwner(): FocusOwner {
           (previous?.root?.deref() === origin ||
             !!last && origin.contains(last));
         if (ownsFocus || ownsRetiredFocus) {
-          focusControl(target, { preventScroll: true, focusVisible });
+          if (!target && fallbackToComposer) focusComposer();
+          else focusControl(target, { preventScroll: true, focusVisible });
         }
       };
     },

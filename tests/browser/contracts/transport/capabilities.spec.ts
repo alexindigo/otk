@@ -190,10 +190,9 @@ test.describe("initial capabilities", () => {
         "Core transcript",
       );
       await expect(page.locator(".otk-question-dock")).toBeVisible();
-      await expect(page.locator(".otk-prompt")).toBeHidden();
-      // The takeover's own primary replaces the hidden composer's Send.
+      await expect(promptBox(page)).toBeEditable();
       await expect(send(page))
-        .toBeHidden();
+        .toBeEnabled();
       await expect(
         page.locator(".otk-question-dock [data-primary-action]"),
       ).toBeVisible();
@@ -220,14 +219,18 @@ test.describe("initial capabilities", () => {
 
 test.describe("pending input without transcript rows", () => {
   test.use({ profile: "contract-empty-question" });
-  test("transport.empty-question-occupies-the-docked-slot", {
+  test("transport.empty-question-occupies-the-transcript-tail", {
     tag: ["@transport", "@attention", "@composer", "@isolated"],
   }, async ({ isolatedState: state, page }) => {
     await page.goto(`${state.url}/#/local/tstv1-core`);
     const pane = page.getByRole("region", { name: "Session", exact: true });
     const slot = pane.locator(".otk-composer-slot");
     const composer = slot.locator(".otk-composer");
-    const question = slot.locator(".otk-question-dock");
+    const question = pane.getByRole("region", {
+      name: "Transcript",
+      exact: true,
+    })
+      .locator(".otk-question-dock");
     const field = promptBox(page).and(composer.locator(".otk-prompt-input"));
     const gaps = () =>
       pane.evaluate((element) => {
@@ -247,9 +250,8 @@ test.describe("pending input without transcript rows", () => {
       "data-message-count",
       "0",
     );
-    await expect(composer).toHaveAttribute("data-takeover", "true");
-    await expect(field).toBeAttached();
-    await expect(field).toBeHidden();
+    await expect(composer).toHaveAttribute("data-takeover", "false");
+    await expect(field).toBeEditable();
     const original = await field.elementHandle();
     await expect.poll(async () => Math.abs((await gaps()).below))
       .toBeLessThanOrEqual(1);

@@ -87,8 +87,8 @@ test("messages.takeovers-retain-two-drafts-native-outcomes", {
     parts: [{ type: "text", text: "Ask a separate backend question" }],
   });
   await expect(page.locator(".otk-question-dock")).toBeVisible();
-  await expect(page.locator(".otk-prompt")).toBeHidden();
-  await page.locator(".otk-question-options button").click();
+  await expect(promptBox(page)).toBeEditable();
+  await page.getByRole("button", { name: /^Continue/ }).click();
   await expect(page.locator(".otk-question-actions .otk-primary")).toHaveText(
     "Send answer",
   );

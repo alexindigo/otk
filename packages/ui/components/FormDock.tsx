@@ -130,7 +130,7 @@ export default function FormDock(
   });
   return (
     <section
-      class="otk-question-dock otk-form-dock"
+      class="otk-form-dock"
       aria-label="Pending form"
       data-form={props.request.id}
       data-form-owner={props.request.owner.kind}
@@ -157,7 +157,7 @@ export default function FormDock(
             triggerRef={(button) => trigger = button}
             fold={{ binding: fold, name: "form" }}
             peek={() => (
-              <p class="otk-question-peek">
+              <p class="otk-form-peek">
                 {derived().active.length} fields need a response
               </p>
             )}
@@ -170,7 +170,7 @@ export default function FormDock(
               where: props.request.directory,
             })}
             actions={() => (
-              <div class="otk-question-actions">
+              <div class="otk-form-actions">
                 <PrimaryAction
                   state={primaryState()}
                   tooltip={form.state.review

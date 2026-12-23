@@ -59,7 +59,7 @@ import {
 import QuestionTurnMessages from "./QuestionTurnMessages.tsx";
 import { PathProvider } from "./PathProvider.tsx";
 import Prompt from "./Prompt.tsx";
-import ComposerTakeovers from "./ComposerTakeovers.tsx";
+import ComposerTakeovers, { InlineTakeovers } from "./ComposerTakeovers.tsx";
 import type { Preferences } from "@otk/protocol";
 import RevertGroup, { RevertConfirmation } from "./RevertGroup.tsx";
 import SavedBranches, { SavedBranchNotice } from "./SavedBranches.tsx";
@@ -140,6 +140,7 @@ import { transcriptOpeningReady } from "./transcript-opening.ts";
 import { transcriptAriaBusy } from "./transcript-status.ts";
 import {
   createTranscriptPaintReporter,
+  intersectsViewport,
   observeTranscriptPaint,
   transcriptPaintFailed,
 } from "./transcript-paint.ts";
@@ -204,7 +205,12 @@ export default function SessionView(props: {
 }): Element {
   const writeDraft = props.onDraft;
   const sessionPorts = useSessionPorts();
-  const { composerDocks, parts } = useUiRegistries();
+  const { composerDocks, parts, takeovers } = useUiRegistries();
+  const inlineTakeovers = createMemo(() =>
+    takeovers.available(sessionPorts.supports).filter((item) =>
+      item.placement === "inline" && (item.active?.(sessionPorts) ?? true)
+    )
+  );
   const docks = createMemo(() =>
     props.dockHost ? composerDocks.available(sessionPorts.supports) : []
   );
@@ -212,7 +218,9 @@ export default function SessionView(props: {
     const host = props.dockHost;
     return !!host && docks().some((dock) => dock.visible(sessionPorts, host));
   });
-  const blank = () => props.presence === "empty" && !auxiliaryVisible();
+  const blank = () =>
+    props.presence === "empty" && !auxiliaryVisible() &&
+    !inlineTakeovers().length;
   const showingLive = () => !props.branchHistory?.state.opened;
   const rollbackPresentation = () => props.presentation.rollback();
   const failures = () => props.presentation.failures();
@@ -787,7 +795,9 @@ export default function SessionView(props: {
   const takeoverNotice = () => notice(true);
   const older = ownedAction("session.page", () => props.onOlder());
   const retry = () => props.presentation.retry();
-  let list!: HTMLDivElement, flow!: HTMLDivElement;
+  let list!: HTMLDivElement,
+    flow!: HTMLDivElement,
+    inlineTail: HTMLDivElement | undefined;
   let following: ReturnType<typeof followViewport> | undefined;
   const [geometry, setGeometry] = createSignal<ViewportSnapshot>();
   const commandPorts = useCommandPorts(), hints = commandHints(commandPorts);
@@ -797,7 +807,8 @@ export default function SessionView(props: {
     title: "Jump to latest",
     category: "Transcript",
     scope: "session",
-    enabled: () => showingLive() && !!following && !!count(),
+    enabled: () =>
+      showingLive() && !!following && (!!count() || !!inlineTakeovers().length),
     run: () =>
       following!.latest((signal) =>
         props.transcript?.latest(signal) ?? Promise.resolve()
@@ -1062,7 +1073,11 @@ export default function SessionView(props: {
         loading: props.loading,
         paging: props.paging,
         settled: true,
-        intersects: paint?.intersects ?? false,
+        intersects: !!paint?.intersects ||
+          !!inlineTail?.isConnected && intersectsViewport(
+              inlineTail.getBoundingClientRect(),
+              list.getBoundingClientRect(),
+            ),
       })
     ) return;
     return {
@@ -1153,7 +1168,7 @@ export default function SessionView(props: {
         undefined,
         () => props.transcript?.state.insertion,
         () => {
-          if (!count()) return false;
+          if (!count() && !inlineTakeovers().length) return false;
           jumpToLatest();
           return true;
         },
@@ -1254,7 +1269,8 @@ export default function SessionView(props: {
                             class={[
                               "otk-messages",
                               {
-                                "is-empty": noRows(),
+                                "is-empty": noRows() &&
+                                  !inlineTakeovers().length,
                               },
                             ]}
                             scrollbar={props.prefs.scrollbar ? "otk" : "hidden"}
@@ -1736,6 +1752,11 @@ export default function SessionView(props: {
                                     />
                                   );
                                 }}
+                              </Show>
+                              <Show when={inlineTakeovers().length}>
+                                <div ref={(element) => inlineTail = element}>
+                                  <InlineTakeovers items={inlineTakeovers()} />
+                                </div>
                               </Show>
                             </div>
                           </ScrollRegion>
