@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { oldestPermission, requestIdle } from "@otk/client";
+import { lamp, lampRunning, oldestPermission, requestIdle } from "@otk/client";
 import { createMemo, createSignal, For } from "solid-js";
 import QuestionDock from "../components/QuestionDock.tsx";
+import StatusLight from "../components/StatusLight.tsx";
 import PermissionDock from "../components/PermissionDock.tsx";
 import {
   createTakeoverSlot,
@@ -25,12 +26,13 @@ export function registerQuestionTakeover(
   registry.register({
     id: "questions",
     capability: "questions",
+    placement: "inline",
     component: QuestionTakeover,
     active: (session) => session.questions().length > 0,
   });
 }
 
-/** ComposerTakeovers mounts this binding through the capability registry. */
+/** The live transcript mounts this binding through the capability registry. */
 function QuestionTakeover(props: TakeoverPorts = {}) {
   const session = useSessionPorts(), { commands } = useCommandPorts();
   return (
@@ -40,6 +42,7 @@ function QuestionTakeover(props: TakeoverPorts = {}) {
     >
       {(request) => {
         const inputs = bindQuestionDock(request, session);
+        const entityKey = () => `session:${request().sessionID}`;
         return (
           <QuestionDock
             {...inputs}
@@ -47,6 +50,13 @@ function QuestionTakeover(props: TakeoverPorts = {}) {
             focusNotice={props.focusNotice}
             opened={props.opened}
             request={request()}
+            locationLight={
+              <StatusLight
+                state={lamp(session.entities?.(), entityKey())}
+                running={lampRunning(session.entities?.(), entityKey())}
+                small
+              />
+            }
             where={session.location?.(request().sessionID) ??
               session.entry(request().sessionID)?.title}
             childTitle={request().sessionID !== session.sessionID()

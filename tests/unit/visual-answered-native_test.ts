@@ -2,6 +2,7 @@
 import { assert, assertEquals, assertObjectMatch } from "@std/assert";
 import { projectQuestionTranscript, projectReplies } from "@otk/client";
 import { QuestionTurnWatch } from "@otk/harness";
+import type { Message } from "@otk/protocol";
 import {
   type AnsweredInput,
   readAnsweredQuestion,
@@ -115,6 +116,32 @@ Deno.test("D111 V2 parallel question calls close one response in call order", as
     ["user", "user"],
     [],
   ]);
+});
+
+Deno.test("a settlement context row preserves question and continuation boundaries in separate reply runs", async function splitQuestionReply() {
+  const page = await readV2AnsweredQuestions(answeredInput("2.2.6"));
+  const activity: Message = {
+    id: "settled-request",
+    sessionID: page.items[0].sessionID,
+    role: "context",
+    time: { created: 10_500 },
+    parts: [],
+  };
+  const messages = [...page.items, activity];
+  const byID = Object.fromEntries(
+    messages.map((message) => [message.id, message]),
+  );
+  const replies = projectReplies(messages).filter(({ message }) =>
+    message.role === "assistant"
+  );
+  assertEquals(replies.length, 2);
+  assertEquals(
+    replies.map((reply) =>
+      projectQuestionTranscript(reply, page.questionTurns, byID)
+        .map(({ questions }) => questions.map(({ callID }) => callID))
+    ),
+    [[["test-ask"]], [[]]],
+  );
 });
 
 Deno.test("question boundary refresh follows the native parent and not the next prompt", function questionWatch() {

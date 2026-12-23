@@ -1,0 +1,75 @@
+{
+  "issue": "2.359",
+  "frames": {
+    "question-dock@1280": {
+      "transcript": {
+        "expect": "The single question sits in a framed entry below the transcript, with a gold question bead and a dotted heading.",
+        "rects": [
+          [372, 238, 736, 222],
+          [372, 460, 630, 32],
+          [372, 492, 736, 16]
+        ]
+      },
+      "question-dock": {
+        "expect": "The former composer takeover gives way to the normal Join the conversation composer."
+      },
+      "request-cta": {
+        "expect": "Send answer moves from the composer dock to the footer of the inline question.",
+        "rects": [[1002, 460, 106, 32], [985, 735, 106, 32]]
+      }
+    },
+    "question-dock@600": {
+      "transcript": {
+        "expect": "The narrow transcript shows the same framed question, bead and dotted heading.",
+        "rects": [[72, 238, 456, 222], [72, 460, 350, 32], [72, 492, 456, 16]]
+      },
+      "question-dock": {
+        "expect": "The narrow composer keeps Join the conversation below the inline question."
+      },
+      "request-cta": {
+        "expect": "Send answer moves to the narrow inline question footer.",
+        "rects": [[422, 460, 106, 32], [405, 735, 106, 32]]
+      }
+    },
+    "question-composer-answer@1280": {
+      "transcript": {
+        "expect": "The custom answer field stays with the choices inside the inline question.",
+        "rects": [
+          [372, 238, 736, 222],
+          [372, 460, 630, 32],
+          [372, 492, 736, 16]
+        ]
+      },
+      "question-composer": {
+        "expect": "The independent prompt editor and its controls stay visible below the question."
+      },
+      "request-cta": {
+        "expect": "Send answer moves to the inline footer above the normal composer.",
+        "rects": [[1002, 460, 106, 32], [985, 735, 106, 32]]
+      }
+    },
+    "question-composer-answer@600": {
+      "transcript": {
+        "expect": "The narrow custom answer field is grouped with the other choices in the transcript.",
+        "rects": [[72, 238, 456, 222], [72, 460, 350, 32], [72, 492, 456, 16]]
+      },
+      "question-composer": {
+        "expect": "The normal narrow composer stays visible below the question."
+      },
+      "request-cta": {
+        "expect": "Send answer moves to the narrow inline footer above the composer.",
+        "rects": [[422, 460, 106, 32], [405, 735, 106, 32]]
+      }
+    },
+    "question-answered-native@1280": {
+      "transcript": {
+        "expect": "The settled question prose and right-aligned reply share a frame under one question bead."
+      }
+    },
+    "question-answered-native@600": {
+      "transcript": {
+        "expect": "The narrow settled question keeps its answer bubble inside the same frame."
+      }
+    }
+  }
+}

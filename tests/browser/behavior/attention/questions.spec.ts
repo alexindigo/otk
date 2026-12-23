@@ -10,7 +10,6 @@ import {
   sessionStatus,
 } from "../../pages/transcript.ts";
 import {
-  panel,
   primary,
   prompt,
   questions,
@@ -36,12 +35,13 @@ test("attention.question-dismiss-moves-typed-answer-to-composer", {
     "Keep this unsent answer",
   );
   await dock.getByRole("button", { name: "Hide", exact: true }).click();
-  await expect(dock.getByRole("button", { name: "Show", exact: true }))
+  const hidden = page.getByRole("region", { name: "Pending question" });
+  await expect(hidden.getByRole("button", { name: "Show", exact: true }))
     .toBeVisible();
-  await expect(dock.getByRole("heading", { name: "Choose the output" }))
+  await expect(hidden.getByRole("heading", { name: "Choose the output" }))
     .toBeVisible();
   await expectPrompt(promptBox(page), "");
-  await dock.getByRole("button", { name: "Dismiss", exact: true }).click();
+  await hidden.getByRole("button", { name: "Dismiss", exact: true }).click();
   await expect(dock).toHaveCount(0);
   await expectPrompt(promptBox(page), "Keep this unsent answer");
   await expect.poll(async () => {
@@ -145,16 +145,22 @@ test("attention.question-answer-survives-session-switch", {
 
 test("attention.question-keyboard-multi-custom-confirm-and-real-rejection", {
   tag: ["@attention", "@isolated"],
-}, async ({ isolatedState: state, page }) => {
+}, async ({ isolatedState: state, page }, info) => {
   const session = await seed(state, "Questions");
   await openSession(state, page, session.id);
   await tool(state, "question", { questions });
   await state.queue(["Answers recorded."]);
   await prompt(page, "Ask the interaction questions");
-  const tabs = page.locator(".otk-question-dock .otk-tabs-strip [role=tab]"),
-    active = page.locator(panel);
-  await expect(tabs).toHaveCount(3);
-  await expect(page.locator(".otk-question-options button").first()).not
+  const dock = page.locator(".otk-question-dock");
+  const items = dock.locator(".otk-question-item");
+  const rendering = items.nth(0);
+  const details = items.nth(1);
+  const renderingTitle = rendering.getByRole("button", { name: /^Rendering/ });
+  const detailsTitle = details.getByRole("button", { name: /^Details/ });
+  await expect(items).toHaveCount(2);
+  await expect(renderingTitle).toHaveAttribute("aria-expanded", "true");
+  await expect(detailsTitle).toHaveAttribute("aria-expanded", "false");
+  await expect(rendering.getByRole("button", { name: /^Typed/ })).not
     .toContainText("1.");
   await expect(
     page.getByRole("button", { name: "Dismiss", exact: true }),
@@ -164,81 +170,69 @@ test("attention.question-keyboard-multi-custom-confirm-and-real-rejection", {
   )
     .toBeVisible();
   await expect(page.locator(".otk-question-actions")).not.toContainText("j/k");
-  expect(
-    await page.evaluate(() => document.activeElement?.getAttribute("name")),
-  ).toBeNull();
-  await page.keyboard.press("1");
   await expectPrompt(promptBox(page), "");
-  await expect(page.locator(".otk-question-dock p").first()).toContainText(
+  await expect(rendering.locator(".otk-question-text")).toContainText(
     "Choose the output",
   );
-  await expect(page.locator(".otk-prompt")).toBeHidden();
-  await tabs.first().click();
+  await expect(promptBox(page)).toBeEditable();
   // A native session update changes the header text without leaving the question.
   await state.product("session.rename", {
     sessionID: session.id,
     title: "Questions updated",
   });
-  await expect(page.locator(".otk-question-dock .otk-takeover-where"))
+  await expect(dock.locator(".otk-question-place"))
     .toContainText("Questions updated");
-  await expect(tabs.first()).toBeFocused();
-  await page.keyboard.press("1");
-  await expect(active.locator("button").first()).toHaveAttribute(
-    "aria-pressed",
-    "true",
-  );
-  await expect(page.locator(primary)).toHaveText("Next");
-  await page.locator(primary).click();
-  await expect(page.locator(primary)).toHaveText("Review");
-  await expect(page.locator(".otk-question-dock .otk-surface-description"))
-    .toHaveText(
-      "Choose details Choose any.",
+  await renderingTitle.press("1");
+  await expect(rendering.getByRole("button", { name: /^Typed/ }))
+    .toHaveAttribute(
+      "aria-pressed",
+      "true",
     );
-  await tabs.nth(1).click();
+  await expect(page.locator(primary)).toBeDisabled();
+  await dock.getByRole("button", { name: "Next unanswered" }).click();
+  await expect(detailsTitle).toBeFocused();
+  await expect(renderingTitle).toHaveAttribute("aria-expanded", "true");
+  await expect(detailsTitle).toHaveAttribute("aria-expanded", "true");
+  await expect(details.getByText("Choose any that apply.")).toBeVisible();
   await page.keyboard.press("2");
-  await expect(active.locator("button").nth(1)).toHaveAttribute(
+  await expect(details.getByRole("button", { name: /^Tools/ })).toHaveAttribute(
     "aria-pressed",
     "true",
   );
-  await active.locator("[data-question-row]").last().click();
-  await active.locator("textarea[name=question-answer]").fill("Custom detail");
+  await details.locator("[data-question-row]").last().click();
+  await details.locator("textarea[name=question-answer]").fill("Custom detail");
   await page.keyboard.press("Enter");
   await expect(page.locator(primary)).toBeFocused();
-  await expect(active.locator("button").nth(1)).toHaveAttribute(
+  await expect(details.getByRole("button", { name: /^Tools/ })).toHaveAttribute(
     "aria-pressed",
     "true",
   );
-  await page.keyboard.press("ArrowRight");
-  await expect(active.locator("dd").first()).toHaveText("Typed");
-  await expect(active.locator("dl")).toContainText("Tools, Custom detail");
-  const geometry = await page.locator(".otk-question-dock").evaluate((dock) => {
-    const buttons = dock.querySelectorAll(".otk-question-actions button"),
-      a = buttons[0].getBoundingClientRect(),
-      b = buttons[1].getBoundingClientRect();
-    return {
-      gap: b.left - a.right,
-      right: b.right,
-      actions:
-        dock.querySelector(".otk-question-actions")!.getBoundingClientRect()
-          .right,
-      dock: dock.getBoundingClientRect().right,
-    };
+  await dock.getByRole("button", { name: "Collapse all" }).click();
+  await expect(rendering.locator(".otk-question-answer-preview")).toHaveText(
+    "Typed",
+  );
+  await expect(details.locator(".otk-question-answer-preview"))
+    .toHaveText("Tools, Custom detail");
+  await expect(dock.getByRole("button", { name: "Next unanswered" }))
+    .toHaveCount(0);
+  await dock.getByRole("button", { name: "Expand all" }).click();
+  await expect(renderingTitle).toHaveAttribute("aria-expanded", "true");
+  await expect(detailsTitle).toHaveAttribute("aria-expanded", "true");
+  await renderingTitle.click();
+  await expect(detailsTitle).toHaveAttribute("aria-expanded", "true");
+  await info.attach("question-a3-multi-pending", {
+    body: await page.screenshot({ fullPage: true }),
+    contentType: "image/png",
   });
-  expect(geometry.gap).toBeGreaterThanOrEqual(4);
-  expect(geometry.right).toBeLessThanOrEqual(geometry.actions);
-  expect(geometry.actions).toBeLessThanOrEqual(geometry.dock - .5);
-  await tabs.first().click();
-  for (const key of ["l", "h", "l", "l"]) await page.keyboard.press(key);
-  await expect(tabs.last()).toHaveAttribute("aria-selected", "true");
   await expect(page.locator(primary)).toHaveText("Send answers");
   await page.locator(primary).click();
   await expect(page.locator(".otk-question-dock")).toHaveCount(0);
+  await reply(page, session.id, "Answers recorded.");
   await openLatestWork(page);
   await page.locator("[data-tool=question] .otk-tool-toggle").click();
   await expect(page.locator(".otk-questions")).toContainText("Typed");
-  await expect(page.locator(".otk-questions")).toContainText(
-    "Tools, Custom detail",
-  );
+  await expect(page.locator(".otk-questions .otk-user-bubble"))
+    .toHaveText(["Typed", "Tools Custom detail"]);
   // The answer detail can move the WP6 reply's prose outside the reader window.
   await revealAcquired(page, '[data-role="assistant"] .otk-text');
   await reply(page, session.id, "Answers recorded.");
@@ -257,7 +251,7 @@ test("attention.question-keyboard-multi-custom-confirm-and-real-rejection", {
   await tool(state, "question", { questions: [questions[0]] });
   await prompt(page, "Ask again, to reject");
   await expect(page.locator(".otk-question-dock")).toBeVisible();
-  await expect(tabs).toHaveCount(0);
+  await expect(items).toHaveCount(0);
   await page.getByRole("button", { name: "Dismiss", exact: true })
     .click();
   await expect(page.locator(".otk-question-dock")).toHaveCount(0);

@@ -1,46 +1,138 @@
 /* SPDX-License-Identifier: LGPL-3.0-only */
-/* Behaviour owner only (focus, keys); the Takeover surface owns box and rhythm. */
 .otk-question-dock {
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-  max-height: 100%;
-  width: 100%;
+  margin-block-end: var(--message-gap, var(--space-6));
 }
-.otk-question-text {
-  margin: 0;
-  font-size: var(--text-prose);
-  line-height: var(--line-prose);
-  font-weight: 500;
-  color: var(--otk-fg);
-  overflow-wrap: anywhere;
+.otk-question-body {
+  min-inline-size: 0;
 }
-.otk-question-text .otk-muted {
-  font-weight: 400;
-}
-.otk-question-peek {
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  color: var(--otk-fg-2);
-  font-size: var(--text-ui);
-  line-height: var(--line-ui);
-  font-weight: 400;
-}
-.otk-question-topic {
-  color: var(--otk-fg-2);
-}
-.otk-question-actions {
+.otk-question-head {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: var(--space-1);
+  min-block-size: var(--control-size);
+  gap: var(--space-1) var(--space-2);
 }
-.otk-question-send {
-  margin-inline-start: auto;
+.otk-question-rule {
+  min-inline-size: var(--space-4);
+}
+.otk-question-topic {
+  margin: 0;
+  font: 600 var(--text-prose)/var(--line-prose) var(--font-ui);
+  overflow-wrap: anywhere;
+}
+.otk-question-place {
   display: flex;
   align-items: center;
-  gap: var(--space-1);
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  font: 400 var(--text-meta)/var(--line-meta) var(--font-ui);
+  color: var(--otk-fg-3);
+  overflow-wrap: anywhere;
+}
+.otk-question-bulk {
+  font-size: var(--text-meta);
+}
+.otk-question-single,
+.otk-question-item {
+  border: 1px solid var(--question-entry-border);
+  border-radius: var(--question-entry-radius);
+  background: var(--question-entry-background);
+  min-inline-size: 0;
+}
+.otk-question-single,
+.otk-question-accordion {
+  margin-block-start: var(--space-2);
+}
+.otk-question-single {
+  padding: var(--question-entry-padding);
+}
+.otk-question-text {
+  margin: 0 0 var(--space-3);
+  font: 400 var(--text-prose)/var(--line-prose) var(--font-ui);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.otk-question-text:has(+ .otk-question-instructions) {
+  margin-block-end: var(--space-1);
+}
+.otk-question-instructions {
+  margin: 0 0 var(--space-2);
+  color: var(--otk-fg-2);
+  font-size: var(--text-meta);
+}
+.otk-question-accordion {
+  display: grid;
+  gap: var(--space-2);
+}
+.otk-question-item {
+  display: grid;
+}
+.otk-question-item-summary {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-1) var(--space-3);
+  padding: var(--space-3) calc(14 * var(--otk-unit));
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+.otk-question-item-title:hover {
+  background: var(--otk-hover);
+}
+.otk-question-item-summary svg {
+  inline-size: var(--space-4);
+  color: var(--otk-fg-3);
+}
+.otk-question-item-title[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+.otk-question-item-title[aria-expanded="true"] strong {
+  color: var(--otk-accent-text);
+}
+.otk-question-preview,
+.otk-question-unanswered {
+  grid-column: 1 / -1;
+  font-size: var(--text-meta);
+  line-height: var(--line-meta);
+}
+.otk-question-preview {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--otk-fg-2);
+}
+.otk-question-unanswered {
+  color: var(--question-gold);
+}
+.otk-question-answer-preview {
+  grid-column: 1 / -1;
+  justify-self: end;
+  max-inline-size: 80%;
+  margin-block-start: calc(2 * var(--otk-unit));
+  margin-inline-start: auto;
+  padding: var(--space-1) var(--space-3);
+  border-radius: calc(14 * var(--otk-unit));
+  background: var(--otk-bubble);
+  font-size: var(--text-meta);
+  line-height: var(--line-meta);
+  white-space: pre-wrap;
+}
+.otk-question-item-body {
+  padding: 0 calc(14 * var(--otk-unit)) var(--space-3);
+}
+.otk-question-actions,
+.otk-question-send {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.otk-question-actions {
+  margin-block-start: var(--space-3);
+}
+.otk-question-send {
+  justify-content: flex-end;
+  margin-inline-start: auto;
 }
 .otk-question-send .otk-question-primary {
   min-block-size: var(--send-button-size);

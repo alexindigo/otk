@@ -64,6 +64,7 @@ export interface TakeoverPorts {
 export interface TakeoverDefinition {
   id: string;
   capability: CapabilityName;
+  placement?: "composer" | "inline";
   component(props?: TakeoverPorts): Element;
   active?(session: SessionPorts): boolean;
 }

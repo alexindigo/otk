@@ -188,7 +188,7 @@ export function TurnPathRow(props: {
             );
           const tooltipText = () => metaList([stop().preview, timing()]);
           return (
-            <div class="otk-turn-path-pin">
+            <TurnPathPin>
               <ActionButton
                 class="otk-turn-path-bead"
                 label={tooltipText()}
@@ -209,13 +209,17 @@ export function TurnPathRow(props: {
                   </span>
                 )}
               </Show>
-            </div>
+            </TurnPathPin>
           );
         }}
       </Show>
       <div class="otk-turn-path-body">{untrack(() => props.children)}</div>
     </div>
   );
+}
+
+export function TurnPathPin(props: { children: Element }): Element {
+  return <div class="otk-turn-path-pin">{props.children}</div>;
 }
 
 function ToolDetailSection(props: {

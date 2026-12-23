@@ -10,7 +10,6 @@ import {
   showSessions,
 } from "../../pages/transcript.ts";
 import {
-  panel,
   primary,
   prompt,
   questions,
@@ -35,9 +34,12 @@ test(
       "Ask the interaction questions",
     );
     await promptBox(page).press("Enter");
-    const active = page.locator(panel), action = page.locator(primary);
-    await expect(page.locator(".otk-question-dock .otk-takeover-collapse"))
-      .toBeFocused();
+    const dock = page.locator(".otk-question-dock");
+    const first = dock.locator(".otk-question-item").nth(0);
+    const second = dock.locator(".otk-question-item").nth(1);
+    const active = first.locator(".otk-question-item-body");
+    const action = page.locator(primary);
+    await expect(promptBox(page)).toBeFocused();
     await active.locator("textarea").fill("My own output");
     await page.keyboard.press("Enter");
     await expect(action).toBeFocused();
@@ -55,7 +57,7 @@ test(
     }
     expect(
       await page.evaluate(() => {
-        const card = document.querySelector(".otk-takeover")!
+        const card = document.querySelector(".otk-question-dock")!
           .getBoundingClientRect();
         return Array.from(document.querySelectorAll("*")).filter((e) => {
           const s = getComputedStyle(e), r = e.getBoundingClientRect();
@@ -71,38 +73,34 @@ test(
           e.matches("button,input,textarea,a[href]");
       }),
     ).toBe(true);
-    await action.click();
-    await expect(active.locator("button").first()).toBeFocused();
+    await active.locator("button").first().focus();
     await page.keyboard.press("ArrowDown");
     await expect(active.locator("button").nth(1)).toBeFocused();
     await page.keyboard.press("ArrowDown");
     await expect(active.locator("textarea")).toBeFocused();
     await page.keyboard.press("Escape");
     await expect(action).toBeFocused();
-    await active.locator("textarea").fill("My own details");
+    await dock.getByRole("button", { name: "Next unanswered" }).click();
+    const details = second.locator(".otk-question-item-body");
+    await details.locator("textarea").fill("My own details");
     await page.keyboard.press("Escape");
     await expect(action).toBeFocused();
-    await action.click();
-    const tabs = page.locator(".otk-question-dock .otk-tabs-strip button");
-    await expect(tabs.last()).toHaveAttribute("aria-selected", "true");
-    await expect(action).toBeFocused();
-    const collapse = page.locator(".otk-takeover-collapse");
+    const collapse = dock.locator(".otk-question-collapse");
     await collapse.click();
     await expect(collapse).toBeFocused();
-    await expect(page.locator(".otk-takeover")).toHaveAttribute(
+    await expect(dock.locator(".otk-question-body")).toHaveAttribute(
       "data-collapsed",
       "true",
     );
     await collapse.click();
-    // Reopening a disclosure retains the trigger; selecting a step enters it.
+    // Reopening a disclosure retains the trigger.
     await expect(collapse).toBeFocused();
     await expect(action).toBeVisible();
-    await tabs.first().click();
-    await expect(active.locator("button").first()).toBeFocused();
-    await page.keyboard.press("ArrowRight");
-    await expect(tabs.nth(1)).toHaveAttribute("aria-selected", "true");
-    await expect(active.locator("button").first()).toBeFocused();
-    await page.locator(".otk-question-submit").click();
+    await active.locator("button").first().press("ArrowRight");
+    await expect(second.getByRole("button", { name: /^Details/ }))
+      .toHaveAttribute("aria-expanded", "true");
+    await expect(details.locator("button").first()).toBeFocused();
+    await action.click();
     await expect(page.locator(".otk-question-dock")).toHaveCount(0);
     await expect(promptBox(page)).toBeFocused();
     await reply(page, session.id, "Answers recorded.");

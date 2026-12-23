@@ -57,3 +57,25 @@
   max-height: 75dvh;
 }
 /* SPDX-License-Identifier: LGPL-3.0-only */
+.otk-form-dock {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  max-height: 100%;
+  width: 100%;
+}
+.otk-form-peek {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--otk-fg-2);
+  font-size: var(--text-ui);
+  line-height: var(--line-ui);
+  font-weight: 400;
+}
+.otk-form-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}

@@ -175,7 +175,7 @@ type PopupFace =
   };
 
 /** Browser-level rendering and keyboard policy, used by all disclosure presets. */
-function DisclosureButton(props: {
+export function DisclosureButton(props: {
   fold?: boolean;
   expanded: boolean;
   controls?: string;

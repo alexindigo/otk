@@ -59,7 +59,8 @@ test(
     await state.native(`/question/${pending[0].id}/reply`, "POST", {
       answers: [["Typed"]],
     });
-    await expect(page.locator(".otk-questions dd")).toHaveText("Typed");
+    await expect(page.locator(".otk-questions .otk-user-bubble"))
+      .toHaveText("Typed");
     await sessionStatus(page, session.id, "idle");
   },
 );

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { For, Show } from "solid-js";
+import { For } from "solid-js";
 import type { ComponentProps } from "solid-js";
 import type { QuestionTranscriptTurn } from "@otk/client";
 import Message from "./Message.tsx";
+import { QuestionCallRecord } from "./QuestionAnswers.tsx";
 import "./QuestionTurnMessages.css" with { type: "text" };
 
 export default function QuestionTurnMessages(props: {
@@ -33,8 +34,12 @@ export default function QuestionTurnMessages(props: {
 }) {
   return (
     <For each={props.turns} keyed={(turn) => turn.boundary.firstID}>
-      {(turn, index) => (
-        <>
+      {(turn, index) => {
+        const settledCalls = () =>
+          turn().questions.filter((call) =>
+            call.status !== "running" && call.status !== "pending"
+          );
+        return (
           <Message
             {...props.messageProps}
             {...(index() === props.turns.length - 1 ? props.replyFooter : {})}
@@ -50,50 +55,23 @@ export default function QuestionTurnMessages(props: {
                 turn().segments.map(({ messageID }) => messageID),
                 control,
               )}
-            endContent={
-              <Show when={turn().questions.length > 0}>
-                <div class="otk-message-content otk-question-record">
-                  <For each={turn().questions}>
-                    {(call) => (
-                      <For each={call.questions}>
-                        {(question) => (
-                          <div class="otk-question-record-entry">
-                            <p>{question.text}</p>
-                            <ul>
-                              <For each={question.options}>
-                                {(option) => (
-                                  <li>
-                                    <span>{option.label}</span>
-                                    {option.description
-                                      ? ` - ${option.description}`
-                                      : ""}
-                                  </li>
-                                )}
-                              </For>
-                            </ul>
-                          </div>
-                        )}
-                      </For>
-                    )}
-                  </For>
-                </div>
-              </Show>
-            }
+            endContent={settledCalls().length
+              ? (
+                <For
+                  each={settledCalls()}
+                  keyed={(call) => call.callID}
+                >
+                  {(call) => (
+                    <div class="otk-question-record">
+                      <QuestionCallRecord call={call()} />
+                    </div>
+                  )}
+                </For>
+              )
+              : undefined}
           />
-          <For each={turn().answers} keyed={(answer) => answer.id}>
-            {(answer) => (
-              <Message
-                {...props.messageProps}
-                message={answer()}
-                articleLabel="Answer to question"
-                answerLabel="Answer to question"
-                queued={false}
-                readOnly
-              />
-            )}
-          </For>
-        </>
-      )}
+        );
+      }}
     </For>
   );
 }

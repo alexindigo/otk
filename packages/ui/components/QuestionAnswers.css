@@ -1,18 +1,78 @@
 /* SPDX-License-Identifier: LGPL-3.0-only */
-.otk-question-answers {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
+:root {
+  --question-gold: var(--status-light-finished);
+  --question-entry-border: color-mix(in srgb, var(--otk-fg) 10%, transparent);
+  --question-entry-background: color-mix(in srgb, var(--otk-fg) 1.5%, transparent);
+  --question-entry-radius: calc(10 * var(--otk-unit));
+  --question-entry-padding: calc(14 * var(--otk-unit)) var(--space-4);
 }
-.otk-question-answers > div {
+.otk-question-path {
+  --turn-path-bead-size: var(--control-size);
+  --turn-path-row-pad-block: 0px;
+}
+.otk-question-spine-glyph {
+  grid-area: 2 / 1 / 4 / 2;
+  align-self: center;
+  display: grid;
+  place-items: center;
+  color: var(--question-gold);
+  background: var(--otk-bg);
+}
+.otk-question-spine-icon {
+  inline-size: auto;
+  block-size: calc(18 * var(--otk-unit));
+  aspect-ratio: 1;
+}
+.otk-question-answers {
+  display: grid;
+  gap: var(--space-2);
+  margin: var(--space-2) 0 0;
+}
+.otk-question-exchange {
+  display: grid;
+  min-inline-size: 0;
+  gap: var(--space-2);
+  padding: var(--question-entry-padding);
+  border: 1px solid var(--question-entry-border);
+  border-radius: var(--question-entry-radius);
+  background: var(--question-entry-background);
+}
+.otk-question-pair-heading {
   display: flex;
-  flex-direction: column;
+  align-items: center;
+  gap: var(--space-2);
+  margin-block-end: var(--space-2);
+  font-weight: 600;
+}
+.otk-question-pair-heading::after {
+  content: "";
+  flex: 1;
+  border-block-start: 1px solid var(--question-entry-border);
+}
+.otk-question-exchange-prompt,
+.otk-question-exchange-reply {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  font-size: var(--text-prose);
+  line-height: var(--line-prose);
+}
+.otk-question-exchange-prompt > p {
+  margin: 0;
+}
+.otk-question-exchange-reply {
+  margin: 0;
+  justify-self: end;
+  max-inline-size: 80%;
+  display: grid;
+  justify-items: end;
   gap: var(--space-1);
 }
-.otk-question-answers dt {
-  font-size: var(--text-meta);
-  color: var(--otk-fg-3);
+.otk-question-exchange-meta {
+  justify-self: end;
+  padding-inline: var(--space-2);
 }
-.otk-question-answers dd {
-  color: var(--otk-fg);
+.otk-question-exchange-status {
+  margin: 0;
+  color: var(--otk-fg-3);
+  font-size: var(--text-meta);
 }

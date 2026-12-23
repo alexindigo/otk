@@ -104,6 +104,33 @@ function ReplyStart(props: {
     </span>
   );
 }
+export function MessageBodyFrame(props: {
+  transcript?: boolean;
+  user?: boolean;
+  created?: boolean;
+  focusable?: boolean;
+  ref?(element: HTMLDivElement): void;
+  children: Element;
+}): Element {
+  return (
+    <div
+      class={[
+        props.transcript
+          ? "otk-transcript-frame"
+          : props.user
+          ? "otk-user-bubble"
+          : "otk-message-content",
+        { "otk-created-trigger": props.created },
+      ]}
+      ref={(element) => props.ref?.(element)}
+      tabindex={props.focusable ? "0" : undefined}
+      data-otk-focus={props.focusable ? "content" : undefined}
+    >
+      {props.children}
+    </div>
+  );
+}
+
 export default function Message(
   props: {
     sidecarId?: string;
@@ -479,11 +506,14 @@ export default function Message(
       </Show>
     );
   }
+  function hasMessageBody() {
+    return frames().some((frame) => frame.groups.length > 0);
+  }
   function showEmptyProsePlaceholder() {
     const path = turnPath();
     if (!path || streaming() || progress()) return false;
     if (
-      frames().some((frame) => frame.groups.length > 0) ||
+      hasMessageBody() ||
       props.endContent ||
       props.recovery
     ) return false;
@@ -492,6 +522,11 @@ export default function Message(
   }
   function showReplyRow() {
     const path = turnPath();
+    if (
+      props.endContent && !hasMessageBody() && !progress() && !props.recovery
+    ) {
+      return false;
+    }
     // If the placeholder is all this row would render, let the fold and footer
     // meet directly on the rail.
     return !path || !showEmptyProsePlaceholder() ||
@@ -502,12 +537,10 @@ export default function Message(
       <>
         <For each={frames()} keyed={(frame) => frame.id}>
           {(frame) => (
-            <div
-              class={frame().transcript
-                ? "otk-transcript-frame"
-                : userBubble()
-                ? "otk-user-bubble otk-created-trigger"
-                : "otk-message-content"}
+            <MessageBodyFrame
+              transcript={frame().transcript}
+              user={userBubble()}
+              created={!frame().transcript && userBubble()}
               ref={(element) => {
                 // Parts may arrive after this frame mounts. Keep its reference
                 // independently of the current prompt projection.
@@ -515,10 +548,7 @@ export default function Message(
                   bubble = element;
                 }
               }}
-              tabindex={!frame().transcript && prompt() ? "0" : undefined}
-              data-otk-focus={!frame().transcript && prompt()
-                ? "content"
-                : undefined}
+              focusable={!frame().transcript && !!prompt()}
             >
               <ContentWindow
                 items={frame().groups}
@@ -583,10 +613,9 @@ export default function Message(
               <Show when={progress() && frame().id === frames().at(-1)?.id}>
                 <ResponseProgress />
               </Show>
-            </div>
+            </MessageBodyFrame>
           )}
         </For>
-        {props.endContent}
         <Show when={progress() && !frames().length}>
           <ResponseProgress />
         </Show>
@@ -675,6 +704,7 @@ export default function Message(
             </TurnPath>
           )}
         </Show>
+        {props.endContent}
         <Show when={promptBubble()}>
           {(view) => (
             <PromptBubble

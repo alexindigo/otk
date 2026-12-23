@@ -50,11 +50,16 @@ export function projectQuestionTranscript(
   if (reply.message.role !== "assistant" || !boundaries?.length) return [];
   const turnID = reply.message.replyTo ?? reply.message.id;
   const result: QuestionTranscriptTurn[] = [];
+  let next = 0;
   for (const boundary of boundaries) {
     if (boundary.turnID !== turnID) continue;
     const first = reply.messageIDs.indexOf(boundary.firstID);
     const last = reply.messageIDs.indexOf(boundary.lastID);
-    if (first < 0 || last < first) return [];
+    // Chronological context can split one native turn into several reply runs.
+    // Ignore disjoint boundaries, but require complete coverage of this run.
+    if (first < 0 && last < 0) continue;
+    if (first !== next || last < first) return [];
+    next = last + 1;
     const header = messages[boundary.lastID];
     if (header?.role !== "assistant") return [];
     const parts = reply.segments.slice(first, last + 1);
@@ -90,8 +95,5 @@ export function projectQuestionTranscript(
       ),
     });
   }
-  return result.reduce((n, turn) => n + turn.segments.length, 0) ===
-      reply.segments.length
-    ? result
-    : [];
+  return next === reply.segments.length ? result : [];
 }

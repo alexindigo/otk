@@ -237,7 +237,15 @@ async function captureCanonical(
           ).toEqual(
             [...measured].sort(),
           );
-          await measureButtonRegions(page, mapping, bounds);
+          const inlineCTA = (scene === "question-dock" ||
+            scene === "question-composer-answer") && mapping["request-cta"];
+          // The first rectangle follows the button; the other still covers
+          // pixels painted by the previous composer-dock CTA.
+          await measureButtonRegions(
+            page,
+            inlineCTA ? { ...mapping, "request-cta": [inlineCTA[0]] } : mapping,
+            bounds,
+          );
         }
         for (const id of measured) {
           const target = regions[id]();
@@ -642,10 +650,10 @@ async function captureCanonical(
       const pose: Region[] = hidden
         ? [...chrome, "collapsed-takeover"]
         : scene === "question-composer-answer"
-        ? ["question-composer"]
+        ? ["question-composer", "transcript"]
         : answered
         ? ["transcript"]
-        : ["question-dock", "task-crumbs", "right-rail"];
+        : ["question-dock", "transcript", "task-crumbs", "right-rail"];
       await shot(
         pose,
         async () => {
@@ -672,10 +680,9 @@ async function captureCanonical(
           ).toBeVisible();
           if (hidden) await hideRequest(dock, reopen, "question");
           if (scene === "question-composer-answer") {
-            // Before D111, the custom answer belongs to the dock, not Prompt.
             await expect(dock.getByRole("textbox", { name: "Custom answer" }))
               .toHaveAttribute("placeholder", "Type your own answer");
-            await expect(promptBox(page)).toBeHidden();
+            await expect(promptBox(page)).toBeEditable();
           }
           if (answered) {
             const beforeAnswer = frames?.sent.length ?? 0;
@@ -713,9 +720,8 @@ async function captureCanonical(
               exact: true,
             })).toBeVisible();
             // P2 / D111: remove the legacy Work log path after P2 lands.
-            const answer = reply.getByRole("article", {
-              name:
-                /^(?:Answer to question|Answered question|Chosen in question)$/,
+            const answer = reply.getByRole("group", {
+              name: "Question record",
             });
             const work = reply.getByRole("button", { name: /^Work log:/ });
             await expect(answer.or(work).filter({ visible: true }).first())
@@ -730,9 +736,13 @@ async function captureCanonical(
                   exact: true,
                 }),
               ).toBeVisible();
-              await expect(question.getByText("Keep both", { exact: true }))
-                .toBeVisible();
-              await expect(answer.getByText("Keep both", { exact: true }))
+              await expect(
+                answer.locator(".otk-question-exchange .otk-user-bubble"),
+              )
+                .toHaveText("Keep both");
+              await expect(
+                answer.getByRole("img", { name: "Question", exact: true }),
+              )
                 .toBeVisible();
               const continuation = reply.getByRole("article").filter({
                 has: page.getByText("I will retain the full record.", {
@@ -740,9 +750,7 @@ async function captureCanonical(
                 }),
               });
               await expect(continuation).toHaveCount(1);
-              await expect(continuation.and(question.or(answer))).toHaveCount(
-                0,
-              );
+              await expect(continuation.and(question)).toHaveCount(0);
             }
             if (checksAnsweredQuestionInWorkLog(native, hasAnswer)) {
               await work.click();
