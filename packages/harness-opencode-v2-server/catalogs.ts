@@ -26,21 +26,30 @@ import {
   modelCatalogLane,
 } from "./catalog-readers.ts";
 
+interface CatalogExecutorRun {
+  scheduler: DigestScheduler;
+  admission: ReadAdmission;
+  owners: Map<string, Set<AbortController>>;
+  pump?: Promise<void>;
+  wake: boolean;
+  stopped: boolean;
+}
+
 /** Admit native catalog reads in the adapter that owns the watch lifetime. */
 export class CatalogExecutor implements CatalogReadPort {
   readonly reportsAdmission = true;
-  readonly scheduler: DigestScheduler;
-  readonly admission: ReadAdmission;
-  #owners = new Map<string, Set<AbortController>>();
-  #pump?: Promise<void>;
-  #wake = false;
+  #run?: CatalogExecutorRun;
   constructor(
     readonly client: () => V2Client,
-    policy: DigestPolicy,
-    concurrency: number,
+    private readonly policy: DigestPolicy,
+    private readonly concurrency: number,
     readonly files?: () => Files | undefined,
   ) {
-    this.scheduler = new DigestScheduler(policy, {
+    this.start();
+  }
+  start(): void {
+    if (this.#run && !this.#run.stopped) return;
+    const scheduler = new DigestScheduler(this.policy, {
       freeMemory: () => Deno.systemMemoryInfo().available,
       sleep: (ms, signal) =>
         new Promise((resolve, reject) => {
@@ -55,21 +64,28 @@ export class CatalogExecutor implements CatalogReadPort {
           signal.addEventListener("abort", abort, { once: true });
           if (signal.aborted) abort();
         }),
-      wake: () => this.#kick(),
+      wake: () => this.#kick(run),
     });
-    this.admission = new ReadAdmission(undefined, concurrency);
+    const run: CatalogExecutorRun = this.#run = {
+      scheduler,
+      admission: new ReadAdmission(undefined, this.concurrency),
+      owners: new Map(),
+      wake: false,
+      stopped: false,
+    };
   }
-  #kick(): void {
-    this.#wake = true;
-    if (this.#pump) return;
-    this.#pump = Promise.resolve().then(async () => {
+  #kick(run: CatalogExecutorRun): void {
+    if (run.stopped) return;
+    run.wake = true;
+    if (run.pump) return;
+    run.pump = Promise.resolve().then(async () => {
       do {
-        this.#wake = false;
-        while (await this.scheduler.tick()) { /* bounded turn */ }
-      } while (this.#wake);
+        run.wake = false;
+        while (await run.scheduler.tick()) { /* bounded turn */ }
+      } while (run.wake);
     }).finally(() => {
-      this.#pump = undefined;
-      if (this.#wake) this.#kick();
+      run.pump = undefined;
+      if (run.wake) this.#kick(run);
     });
   }
   async read<K extends keyof NativeCatalogReads>(
@@ -77,22 +93,27 @@ export class CatalogExecutor implements CatalogReadPort {
     input: NativeCatalogReads[K]["input"],
     options: CatalogReadOptions,
   ): Promise<NativeCatalogReads[K]["result"]> {
+    const run = this.#run;
+    if (!run || run.stopped) {
+      throw new DOMException("Catalog executor is stopped", "AbortError");
+    }
+    const { scheduler, admission } = run;
     const controller = new AbortController(),
       signal = options.signal
         ? AbortSignal.any([controller.signal, options.signal])
         : controller.signal;
-    let owners = this.#owners.get(options.owner);
-    if (!owners) this.#owners.set(options.owner, owners = new Set());
+    let owners = run.owners.get(options.owner);
+    if (!owners) run.owners.set(options.owner, owners = new Set());
     owners.add(controller);
-    this.scheduler.requested();
+    scheduler.requested();
     try {
-      return await this.scheduler.execute(
+      return await scheduler.execute(
         async (signal, turn) => {
           const release = await turn.wait(
-            this.admission.acquire(
+            admission.acquire(
               signal,
               options.priority === "user",
-              () => this.scheduler.interruptIO(signal),
+              () => scheduler.interruptIO(signal),
               kind === "catalog.models"
                 ? modelCatalogLane
                 : options.catalog
@@ -121,17 +142,31 @@ export class CatalogExecutor implements CatalogReadPort {
       );
     } finally {
       owners.delete(controller);
-      if (!owners.size) this.#owners.delete(options.owner);
+      if (!owners.size && run.owners.get(options.owner) === owners) {
+        run.owners.delete(options.owner);
+      }
     }
   }
   release(owner: string): void {
-    for (const controller of this.#owners.get(owner) ?? []) controller.abort();
-    this.#owners.delete(owner);
+    const run = this.#run;
+    if (!run) return;
+    const owners = run.owners.get(owner);
+    run.owners.delete(owner);
+    for (const controller of owners ?? []) controller.abort();
   }
   async stop(): Promise<void> {
-    for (const owner of this.#owners.keys()) this.release(owner);
-    await this.scheduler.stop();
-    await this.#pump;
+    const run = this.#run;
+    if (!run) return;
+    run.stopped = true;
+    for (const owners of run.owners.values()) {
+      for (const controller of owners) controller.abort();
+    }
+    run.owners.clear();
+    try {
+      await run.scheduler.stop().finally(() => run.pump);
+    } finally {
+      if (this.#run === run) this.#run = undefined;
+    }
   }
 }
 const invalidations: Record<string, readonly (keyof DirectoryCatalogKinds)[]> =
@@ -436,6 +471,9 @@ export class V2Catalogs {
   }
   reset(): void {
     this.catalogs.reset();
+  }
+  start(): void {
+    this.standalone.start();
   }
   async stop(): Promise<void> {
     await this.catalogs.stop();
