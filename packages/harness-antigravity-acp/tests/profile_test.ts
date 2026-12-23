@@ -74,6 +74,39 @@ Deno.test("ACP launch uses the owned profile and passes only approved network se
   }
 });
 
+Deno.test("ACP launch passes CONTAINER_HOST through only when set", async function testContainerHostPassthrough() {
+  const home = await Deno.makeTempDir({
+    dir: Deno.env.get("TMPDIR"),
+    prefix: "agy-container-host-",
+  });
+  try {
+    await Deno.writeTextFile(
+      `${home}/agy`,
+      '#!/usr/bin/python3\nimport json, os\nprint(json.dumps(os.environ.get("CONTAINER_HOST")))\n',
+      { mode: 0o700 },
+    );
+    const [command, ...args] = acpArgv(home);
+    const path = `${home}:/usr/bin:/bin`;
+    const socket = "unix:///run/user/1000/podman/podman.sock";
+    for (const containerHost of [null, socket]) {
+      const output = await new Deno.Command(command, {
+        args,
+        clearEnv: true,
+        env: containerHost === null
+          ? { PATH: path }
+          : { PATH: path, CONTAINER_HOST: containerHost },
+      }).output();
+      assert(output.success, new TextDecoder().decode(output.stderr));
+      assertEquals(
+        parseJson(new TextDecoder().decode(output.stdout)),
+        containerHost,
+      );
+    }
+  } finally {
+    await Deno.remove(home, { recursive: true });
+  }
+});
+
 Deno.test("ACP discovery distinguishes present, missing programs and a failed lookup", async function testDiscoveryOutcomes() {
   const call: Call = { signal: new AbortController().signal };
   let missing: string | undefined;

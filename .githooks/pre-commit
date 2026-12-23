@@ -9,7 +9,7 @@ if [[ ${1:-} == --visual-only ]]; then
   visual_hook
   exit
 fi
-podman --remote=false volume exists "$state_cache" || state_die 'Cache missing; run scripts/install-hooks.sh.'
+state_podman volume exists "$state_cache" || state_die 'Cache missing; run scripts/install-hooks.sh.'
 state_stage "$(git write-tree)"
 state_run none task --node-modules-dir=none lint:state || state_die 'Check failed; see diagnostics above. Re-run scripts/install-hooks.sh if the image or parser cache is missing.'
 visual_hook "$stage"
