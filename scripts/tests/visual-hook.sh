@@ -37,16 +37,19 @@ visual_hook() {
     return
   fi
   image=$(visual_image "$input/src")
-  podman --remote=false image exists "$image" || {
+  state_podman image exists "$image" || {
     printf 'visual-hook: warm image missing; run scripts/install-hooks.sh --visual-image\n' >&2
     return 1
   }
   local evidence_base=${XDG_CACHE_HOME:-$HOME/.cache}/otk/visual-hook evidence
+  if state_is_remote; then
+    evidence_base="$(git rev-parse --path-format=absolute --git-dir)/otk-visual-hook"
+  fi
   mkdir -p -- "$evidence_base"
   evidence=$(mktemp -d "$evidence_base/run.XXXXXXXX")
   mkdir "$evidence/work" "$evidence/home" "$evidence/tmp"
   local status=0
-  podman --remote=false run --rm --init --pull=never --network=none --http-proxy=false \
+  state_podman run --rm --init --pull=never --network=none --http-proxy=false \
     --read-only --cap-drop=ALL --security-opt=no-new-privileges --user=0:0 \
     --pids-limit=1024 --memory=8g --memory-swap=8g --cpus=8 --shm-size=512m \
     --env HOME=/output/home --env TMPDIR=/output/tmp --env XDG_DATA_HOME=/output/home/data \
