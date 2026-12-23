@@ -183,6 +183,14 @@ type ServerMessage =
     sessionID: string;
     value: import("./entity-state.ts").EntityState | null;
   }
+  /** Active aggregate and task lamps published independently of Inbox credit. */
+  | {
+    t: "inbox.lamps";
+    epoch: number;
+    generation: string;
+    entityRevision: number;
+    entities: Record<string, import("./entity-state.ts").EntityState>;
+  }
   | {
     t: "inbox.opened";
     generation: string;

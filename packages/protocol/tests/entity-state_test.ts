@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertNotEquals } from "@std/assert";
 import {
+  entityHasActiveLamp,
   entityKey,
   type EntityKind,
   type EntityState,
@@ -9,6 +10,34 @@ import {
 } from "../mod.ts";
 
 const counts = { blocked: 1, working: 0, finished: 0, unseen: 0 };
+
+Deno.test("active lamp evidence includes counts, dependencies and concurrent work", () => {
+  const idle: EntityState = {
+    kind: "project",
+    id: "/p",
+    previous: "working",
+    state: "none",
+    counts: { blocked: 0, working: 0, finished: 0, unseen: 0 },
+    dependencies: 0,
+  };
+  assertEquals(entityHasActiveLamp(undefined), false);
+  assertEquals(entityHasActiveLamp(idle), false);
+  const evidence: Partial<EntityState>[] = [
+    { state: "working" },
+    { dependencies: 1 },
+    { liveWork: true },
+    ...(["blocked", "working", "finished", "unseen"] as const).map((key) => ({
+      counts: { ...idle.counts, [key]: 1 },
+    })),
+  ];
+  for (const facts of evidence) {
+    assertEquals(
+      entityHasActiveLamp({ ...idle, ...facts }),
+      true,
+      JSON.stringify(facts),
+    );
+  }
+});
 
 Deno.test("entity keys preserve kind and opaque identity without path normalization", () => {
   const kinds: EntityKind[] = [

@@ -837,6 +837,23 @@ async function eventMatrix(
       "request.result",
     ] as const
   ) replay(kind);
+  // An idle fixture may never have had an active lamp during its startup.
+  add("inbox.lamps", () =>
+    captured("inbox.lamps").at(-1) ?? {
+      t: "inbox.lamps",
+      epoch: inbox.epoch ?? 0,
+      generation: inbox.generation,
+      entityRevision: inbox.entityRevision ?? 0,
+      entities: {
+        [`project:${entry.directory}`]: {
+          kind: "project",
+          id: entry.directory,
+          state: "working",
+          previous: "none",
+          counts: { blocked: 0, working: 1, finished: 0, unseen: 0 },
+        },
+      },
+    });
 
   // A receipt for a still-live RPC may legitimately change the UI. Use a
   // captured terminal result to prove that this request was already retired.
@@ -1252,6 +1269,7 @@ async function eventMatrix(
     "inbox.fragment": true,
     "inbox.patch": true,
     "inbox.selectedEntity": true,
+    "inbox.lamps": true,
     "inbox.snapshot": true,
     "inbox.summaries": true,
     "inbox.opened": true,

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
+  entityHasActiveLamp,
   entityKey,
   entityRetainsTranscript,
   type EntityState,
@@ -139,6 +140,17 @@ export function projectTaskEntityChanges(
     }
   }
   return ops;
+}
+
+/** Select active aggregate and task lamps from the same cut as the baseline. */
+export function selectStartupLampEntities(
+  entities: Readonly<Record<string, EntityState>> | undefined,
+): Record<string, EntityState> {
+  return Object.fromEntries(
+    Object.entries(entities ?? {}).filter(([, value]) =>
+      value.kind !== "session" && entityHasActiveLamp(value)
+    ),
+  );
 }
 
 export function openInboxView(
@@ -291,6 +303,17 @@ export function openInboxView(
       entityRevision: o.entityRevision(),
       sessionID: scope.selected,
       value: sessionForView(scope.selected, scope.selected) ?? null,
+    });
+  };
+  const emitLamps = (scope: ViewLease, value: InboxBaseline) => {
+    const entities = selectStartupLampEntities(value.inbox.entities);
+    if (!Object.keys(entities).length) return;
+    emit({
+      t: "inbox.lamps",
+      epoch: scope.epoch,
+      generation: value.generation,
+      entityRevision: value.entityRevision ?? o.entityRevision(),
+      entities,
     });
   };
   const emitOps = (ops: InboxOp[], admitted = false) => {
@@ -551,6 +574,7 @@ export function openInboxView(
       const scope = view();
       const value = baseline();
       emitSelected(scope);
+      emitLamps(scope, value);
       publish(o.socketSnapshot(value));
       void hydrator.schedule(scope, signal);
       return Promise.resolve();

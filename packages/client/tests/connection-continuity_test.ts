@@ -469,9 +469,10 @@ Deno.test("frame epoch fences distinguish view, directory and self-fenced stream
     assertEquals(shouldDropStaleEpochFrame({ t, epoch: 2 }, epochs), true, t);
     assertEquals(shouldDropStaleEpochFrame({ t, epoch: 3 }, epochs), false, t);
   }
-  const t = "inbox.snapshot";
-  assertEquals(shouldDropStaleEpochFrame({ t, epoch: 1 }, epochs), true);
-  assertEquals(shouldDropStaleEpochFrame({ t, epoch: 2 }, epochs), false);
+  for (const t of ["inbox.snapshot", "inbox.lamps"] as const) {
+    assertEquals(shouldDropStaleEpochFrame({ t, epoch: 1 }, epochs), true, t);
+    assertEquals(shouldDropStaleEpochFrame({ t, epoch: 2 }, epochs), false, t);
+  }
   assertEquals(shouldDropStaleEpochFrame({ t: "ping" }, epochs), false);
 });
 
