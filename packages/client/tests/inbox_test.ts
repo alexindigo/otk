@@ -15,7 +15,7 @@ import {
   unseenSessionFinish,
 } from "../inbox.ts";
 import { DEFAULT_PREFS, entityKey, isPreference } from "@otk/protocol";
-import { presentedEntity } from "../entity-state.ts";
+import { lamp, presentedEntity } from "../entity-state.ts";
 import type {
   EntityState,
   InboxSnapshot,
@@ -104,6 +104,75 @@ Deno.test("selected entity uses the view epoch while baselines use the directory
     assertEquals(inbox.entities.get(key), value);
     inbox.receive({ ...frame, epoch: 2, entityRevision: 3, value: null });
     assertEquals(inbox.entities.get(key), value);
+  } finally {
+    inbox.stop();
+  }
+});
+
+Deno.test("startup lamps paint before readiness and reconcile at the Inbox revision fence", () => {
+  const inbox = createInboxReplica(
+    { call: () => Promise.reject(new Error("No request")) },
+    undefined,
+    undefined,
+    () => 2,
+    undefined,
+    undefined,
+    () => 3,
+  );
+  const entities = Object.fromEntries(
+    (["project", "program", "archive", "global", "checkout", "task"] as const)
+      .map((kind) => [
+        entityKey(kind, "fixture"),
+        presentedEntity(kind, "fixture", "working"),
+      ]),
+  );
+  const startup = {
+    t: "inbox.lamps",
+    epoch: 2,
+    generation: "fixture",
+    entityRevision: 2,
+    entities,
+  } as const;
+  const baseline = {
+    t: "inbox.snapshot",
+    epoch: 2,
+    generation: "fixture",
+    revision: 0,
+    entityRevision: 1,
+    inbox: snapshot(),
+  } as const;
+  const origins: string[] = [];
+  inbox.entities.subscribe(({ origin }) => origins.push(origin));
+  const project = entityKey("project", "fixture");
+  const idle = presentedEntity("project", "fixture", "none");
+  try {
+    inbox.receive({ ...startup, epoch: 1, generation: "old-directory" });
+    assertEquals(lamp(inbox.entities, project), "none");
+    inbox.receive(startup);
+    inbox.receive({
+      ...startup,
+      generation: "foreign",
+      entityRevision: 9,
+      entities: { [project]: idle },
+    });
+    assertEquals(inbox.state.ready, false);
+    for (const key of Object.keys(entities)) {
+      assertEquals(lamp(inbox.entities, key), "working", key);
+    }
+    assertEquals(origins, Object.keys(entities).map(() => "historical"));
+
+    inbox.receive(baseline);
+    assertEquals(inbox.state.ready, true);
+    assertEquals(inbox.state.inbox.entities, entities);
+    inbox.receive({
+      ...baseline,
+      revision: 1,
+      entityRevision: 3,
+      inbox: { ...snapshot(), entities: { [project]: idle } },
+    });
+    inbox.receive(startup);
+    assertEquals(lamp(inbox.entities, project), "none");
+    assertEquals(lamp(inbox.entities, "task:fixture"), "none");
   } finally {
     inbox.stop();
   }

@@ -152,6 +152,19 @@ export const discoveredRoot = (
 export const entityKey = (kind: EntityKind, id: string): string =>
   `${kind}:${id}`;
 
+/** Whether an entity carries a non-idle lamp, dependency, or count. */
+export function entityHasActiveLamp(value: EntityState | undefined): boolean {
+  return !!value && (
+    value.state !== "none" ||
+    (value.dependencies ?? 0) > 0 ||
+    value.liveWork === true ||
+    value.counts.blocked > 0 ||
+    value.counts.working > 0 ||
+    value.counts.finished > 0 ||
+    value.counts.unseen > 0
+  );
+}
+
 /** D82: transcript residency beyond the open session borrows the own verdict. */
 export function entityRetainsTranscript(
   value: EntityState | undefined,

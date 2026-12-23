@@ -1743,6 +1743,7 @@ export function createServerResources(o: {
   };
   const entries = (): MergedEntry[] =>
     sidecars.state.list.flatMap((s) => [...o.index.partition(s.id)]);
+  const pendingEntityFreshness = new Set<string>();
   const inbox = (id: string): InboxModel => {
     live();
     let model = inboxes.get(id);
@@ -1767,7 +1768,13 @@ export function createServerResources(o: {
       current.entities.stale(!attached(id));
       current.observeChanges((changes) => {
         if (changes.baseline || changes.entities) {
-          current.entities.stale(!attached(id));
+          if (attached(id)) {
+            pendingEntityFreshness.delete(id);
+            current.entities.stale(false);
+          } else {
+            pendingEntityFreshness.add(id);
+            current.entities.stale(true);
+          }
         }
         for (const cache of tabInputs.values()) {
           if (cache.server !== id) continue;
@@ -2083,7 +2090,8 @@ export function createServerResources(o: {
       );
       o.index.resetHierarchyVersion(id);
       projections.get(id)?.reset();
-      inbox(id).entities.stale(true);
+      pendingEntityFreshness.delete(id);
+      replica.entities.stale(true);
     }
     if (frame.t === "harness") {
       updateHistoryPending(id, frame);
@@ -2200,10 +2208,11 @@ export function createServerResources(o: {
     for (const id of sentScopes.keys()) {
       if (!attached(id)) sentScopes.delete(id);
     }
-    // Reconnection alone cannot revive old evidence. Accepted entity changes
-    // or a baseline make the replica fresh again in observeChanges above.
+    // Reconnection alone cannot revive old evidence. An accepted publication
+    // that preceded attachment can make the replica fresh as soon as it attaches.
     for (const [id, model] of inboxes) {
       if (!attached(id)) model.entities.stale(true);
+      else if (pendingEntityFreshness.delete(id)) model.entities.stale(false);
     }
     for (const id of projections.keys()) projection(id);
   });
@@ -2973,6 +2982,7 @@ export function createServerResources(o: {
     remove(id) {
       sentScopes.delete(id);
       welcomedServers.delete(id);
+      pendingEntityFreshness.delete(id);
       cachedCapabilities.delete(id);
       knownSessionOwners.delete(id);
       hydratedCacheProjects.delete(id);
@@ -3216,6 +3226,7 @@ export function createServerResources(o: {
       tabModels.clear();
       for (const inbox of inboxes.values()) inbox.stop();
       inboxes.clear();
+      pendingEntityFreshness.clear();
       observers.clear();
       sidecars.stop();
     },

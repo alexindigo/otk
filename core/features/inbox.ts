@@ -3,6 +3,7 @@ import {
   type AcknowledgeScope,
   type AddedProject,
   type AttentionEntry,
+  entityHasActiveLamp,
   entityKey,
   entityRequiresVisibility,
   entityRetainsTranscript,
@@ -131,6 +132,19 @@ export function taskEntityPublishesGlobally(
     return false;
   }
   return value.state !== "none" || !!value.dependencies;
+}
+
+/** Whether a state belongs in the connection-wide part of a leased baseline. */
+export function entityPublishesInSnapshot(
+  value: EntityState,
+  taskClosed: (taskID: string) => boolean,
+): boolean {
+  if (value.kind === "session") return entityRetainsTranscript(value);
+  if (value.kind === "task") {
+    return taskEntityPublishesGlobally(value, taskClosed);
+  }
+  if (value.kind === "global") return true;
+  return entityHasActiveLamp(value);
 }
 
 /** Build pre-hydration supervision metadata from a joined SessionIdentity. */
@@ -798,14 +812,10 @@ export class InboxFeature implements FrameSource {
     for (const value of upserts) {
       const key = entityKey(value.kind, value.id);
       if (
-        value.kind === "session"
-          ? entityRetainsTranscript(value)
-          : value.kind === "task"
-          ? taskEntityPublishesGlobally(
-            value,
-            (taskID) => !!this.#tasks.get(taskID)?.closed,
-          )
-          : true
+        entityPublishesInSnapshot(
+          value,
+          (taskID) => !!this.#tasks.get(taskID)?.closed,
+        )
       ) {
         this.#entityPublication.add(key);
       } else this.#entityPublication.delete(key);

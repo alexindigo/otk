@@ -834,7 +834,7 @@ export function createInbox(
   >();
   const entityVersions = new Map<string, number>();
   let baselineEntityVersion = -1;
-  let selectedGeneration: string | undefined;
+  let entityReceiptGeneration: string | undefined;
   function paintEntity(
     key: string,
     value: NonNullable<InboxSnapshot["entities"]>[string] | null,
@@ -872,10 +872,12 @@ export function createInbox(
         (value.summaryRevision ?? 0) < summaryRevision)
     ) return;
     const previous = current.inbox, ready = current.ready, scope = taskScope;
-    if (selectedGeneration && selectedGeneration !== value.generation) {
+    if (
+      entityReceiptGeneration && entityReceiptGeneration !== value.generation
+    ) {
       entityReceipts.clear();
     }
-    selectedGeneration = value.generation;
+    entityReceiptGeneration = value.generation;
     if (settlementGeneration !== value.generation) settlementRevision = 0;
     settlementGeneration = value.generation;
     generation = value.generation;
@@ -1113,14 +1115,14 @@ export function createInbox(
     value: EntityState | null,
     revision: number,
     selected?: true,
-  ): boolean => {
+  ): boolean | undefined => {
     if (
       revision <= Math.max(
         baselineEntityVersion,
         entityVersions.get(key) ?? -1,
         entityReceipts.get(key)?.revision ?? -1,
       )
-    ) return false;
+    ) return;
     entityReceipts.set(key, { revision, value, selected });
     return paintEntity(
       key,
@@ -1128,6 +1130,22 @@ export function createInbox(
         ? withCreditedWorkList(value, current.inbox.entities?.[key])
         : value,
     );
+  };
+  const publishEntityReceipts = (changed: string[], accepted: boolean) => {
+    if (changed.length) {
+      advance();
+      entityStates.observe(changed, "historical");
+    } else if (!accepted || !entityStates.isStale) {
+      return;
+    }
+    publish({
+      baseline: false,
+      entities: changed,
+      projects: [],
+      sessions: [],
+      tasks: false,
+      discovery: false,
+    });
   };
   const selectedEntity = (
     frame: Extract<ServerFrame, { t: "inbox.selectedEntity" }>,
@@ -1137,10 +1155,10 @@ export function createInbox(
         frame.epoch,
         (currentViewEpoch ?? currentEpoch)?.(),
       ) ||
-      (generation ?? selectedGeneration ?? frame.generation) !==
+      (generation ?? entityReceiptGeneration ?? frame.generation) !==
         frame.generation
     ) return;
-    selectedGeneration = frame.generation;
+    entityReceiptGeneration = frame.generation;
     const key = entityKey("session", frame.sessionID);
     const changed = paintEntityReceipt(
       key,
@@ -1148,18 +1166,27 @@ export function createInbox(
       frame.entityRevision,
       true,
     );
-    if (changed) {
-      advance();
-      entityStates.observe([key], "historical");
-      publish({
-        baseline: false,
-        entities: [key],
-        projects: [],
-        sessions: [],
-        tasks: false,
-        discovery: false,
-      });
+    publishEntityReceipts(
+      changed ? [key] : [],
+      frame.value !== null && changed !== undefined,
+    );
+  };
+  const lamps = (frame: Extract<ServerFrame, { t: "inbox.lamps" }>): void => {
+    if (
+      frame.epoch < (currentEpoch?.() ?? 0) ||
+      (generation ?? entityReceiptGeneration ?? frame.generation) !==
+        frame.generation
+    ) return;
+    entityReceiptGeneration = frame.generation;
+    const changed: string[] = [];
+    let accepted = false;
+    for (const [key, value] of Object.entries(frame.entities)) {
+      const painted = paintEntityReceipt(key, value, frame.entityRevision);
+      if (painted === undefined) continue;
+      accepted = true;
+      if (painted) changed.push(key);
     }
+    publishEntityReceipts(changed, accepted);
   };
   return {
     taskProjection(facts) {
@@ -1460,7 +1487,7 @@ export function createInbox(
         entityReceipts.clear();
         entityVersions.clear();
         baselineEntityVersion = -1;
-        selectedGeneration = undefined;
+        entityReceiptGeneration = undefined;
         summaryRevision = 0;
         settlementGeneration = undefined;
         settlementRevision = 0;
@@ -1469,6 +1496,8 @@ export function createInbox(
         observedSummary = undefined;
       } else if (frame.t === "inbox.selectedEntity") {
         selectedEntity(frame);
+      } else if (frame.t === "inbox.lamps") {
+        lamps(frame);
       } else if (frame.t === "inbox.snapshot") {
         baseline(frame);
         if (

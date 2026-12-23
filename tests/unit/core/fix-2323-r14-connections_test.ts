@@ -2,9 +2,14 @@
 import { assert, assertEquals } from "@std/assert";
 import type { Harness } from "@otk/harness";
 import {
+  entityKey,
+  type EntityState,
+  INBOX_PACKET_BYTES,
+  isInboxBulk,
   PROTOCOL_VERSION,
   type ServerFrame,
   type SessionMetadata,
+  taskEntityID,
 } from "@otk/protocol";
 import { createInbox, SidecarConnection } from "@otk/client";
 import {
@@ -29,7 +34,11 @@ import {
   prefsOptions,
   RpcRegistry,
 } from "../../../core/mod.ts";
-import { InboxFeature } from "../../../core/features/inbox.ts";
+import {
+  entityPublishesInSnapshot,
+  InboxFeature,
+} from "../../../core/features/inbox.ts";
+import { selectStartupLampEntities } from "../../../core/features/inbox-view.ts";
 import {
   type FrameSource,
   shouldRunInboxSnapshot,
@@ -45,6 +54,7 @@ import {
   fixtureRequests,
 } from "../../support/request-wire.ts";
 import { test } from "../../support/resources.ts";
+import { waitFor } from "../../support/wait-for.ts";
 import { fixture } from "./support.ts";
 
 function sessionMeta(id: string, directory: string): SessionMetadata {
@@ -65,6 +75,61 @@ function sessionMeta(id: string, directory: string): SessionMetadata {
     },
   };
 }
+
+test("Inbox snapshot selection preserves non-aggregate leases and startup selects active non-session entities", () => {
+  const idle = {
+    id: "sample",
+    previous: "none",
+    state: "none",
+    counts: { blocked: 0, working: 0, finished: 0, unseen: 0 },
+  } as const;
+  const active = { ...idle, state: "working" } as const;
+  for (const kind of ["checkout", "project", "archive", "program"] as const) {
+    assertEquals(
+      entityPublishesInSnapshot({ ...idle, kind }, () => false),
+      false,
+    );
+    assertEquals(
+      entityPublishesInSnapshot({ ...idle, kind, liveWork: true }, () => false),
+      true,
+    );
+  }
+  assertEquals(
+    entityPublishesInSnapshot({ ...idle, kind: "global" }, () => false),
+    true,
+  );
+  assertEquals(
+    entityPublishesInSnapshot({ ...idle, kind: "session" }, () => false),
+    false,
+  );
+  assertEquals(
+    entityPublishesInSnapshot({ ...active, kind: "session" }, () => false),
+    true,
+  );
+  const task: EntityState = { ...active, kind: "task", id: "task/example" };
+  assertEquals(entityPublishesInSnapshot(task, () => false), true);
+  assertEquals(
+    entityPublishesInSnapshot(task, (id) => id === "example"),
+    false,
+  );
+  const lamps: Record<string, EntityState> = {
+    "checkout:sample": { ...idle, kind: "checkout", dependencies: 1 },
+    "project:sample": { ...active, kind: "project" },
+    "program:sample": { ...active, kind: "program" },
+    "archive:sample": { ...active, kind: "archive" },
+    "global:sample": { ...active, kind: "global" },
+    "task:task/example": task,
+  };
+  assertEquals(selectStartupLampEntities(undefined), {});
+  assertEquals(
+    selectStartupLampEntities({
+      ...lamps,
+      "session:sample": { ...active, kind: "session" },
+      "project:quiet": { ...idle, kind: "project", id: "quiet" },
+    }),
+    lamps,
+  );
+});
 
 test("2.323 R14: same-directory view skips duplicate inbox.snapshot while sending view.ready, inbox.selectedEntity, and non-inbox snapshots", async () => {
   const db = new OtkDb(await fixture(), [
@@ -104,7 +169,7 @@ test("2.323 R14: same-directory view skips duplicate inbox.snapshot while sendin
     finishes: new Finishes(db),
     templates: new ProjectTemplates(db),
   };
-  stores.tasks.create("/p", "Task P", ["tstv1-a"]);
+  const task = stores.tasks.create("/p", "Task P", ["tstv1-a"]);
   stores.tasks.create("/q", "Task Q", ["tstv1-q"]);
   const inboxFeature = new InboxFeature(
     stores,
@@ -112,6 +177,24 @@ test("2.323 R14: same-directory view skips duplicate inbox.snapshot while sendin
     "alice",
     () => Promise.resolve([]),
   );
+  const states = inboxFeature.states;
+  const idle = "/quiet";
+  states.checkout(idle, 0);
+  states.project(idle, [idle]);
+  states.placement({
+    directory: idle,
+    archived: true,
+    availability: "removed",
+    topology: { repoID: "quiet", canonicalRoot: idle, leafDirectory: idle },
+  });
+  states.programs(new Map([["quiet", [idle]]]));
+  const session = sessionMeta("tstv1-a", "/p");
+  index.upsertMetadata({
+    ...session,
+    status: "busy",
+    activity: { work: { keys: ["run"], fresh: true } },
+  });
+  states.project("/p", ["/p"]);
   const outboxSnapshots: (string | null)[] = [];
   const outboxSource: FrameSource = {
     listen: () => () => {},
@@ -139,9 +222,10 @@ test("2.323 R14: same-directory view skips duplicate inbox.snapshot while sendin
   const frames: ServerFrame[] = [];
   const socket = {
     readyState: WebSocket.OPEN as number,
-    bufferedAmount: 0,
+    bufferedAmount: INBOX_PACKET_BYTES,
     send(value: string) {
-      frames.push(JSON.parse(value));
+      const frame: ServerFrame = JSON.parse(value);
+      frames.push(frame);
     },
     close() {
       socket.readyState = WebSocket.CLOSED;
@@ -158,6 +242,8 @@ test("2.323 R14: same-directory view skips duplicate inbox.snapshot while sendin
     await new Promise((resolve) => setTimeout(resolve, 15));
   };
   try {
+    const projectKey = entityKey("project", "/p");
+    const taskKey = entityKey("task", taskEntityID("task", task.id));
     await send({
       t: "hello",
       protocol: PROTOCOL_VERSION,
@@ -169,10 +255,54 @@ test("2.323 R14: same-directory view skips duplicate inbox.snapshot while sendin
         rows: [],
       },
     });
+    const lamps = frames.find((f) => f.t === "inbox.lamps");
+    assert(lamps?.t === "inbox.lamps");
+    assertEquals(isInboxBulk(lamps), false);
+    assertEquals(lamps.entities[projectKey]?.state, "working");
+    assertEquals(lamps.entities[taskKey]?.state, "working");
+    assertEquals(
+      Object.values(lamps.entities).some((e) => e.kind === "session"),
+      false,
+    );
+    assertEquals(frames.some((f) => f.t === "inbox.snapshot"), false);
+    socket.bufferedAmount = 0;
+    const baseline = await waitFor(
+      () => frames.find((f) => f.t === "inbox.snapshot"),
+      Boolean,
+    );
+    assert(baseline?.t === "inbox.snapshot");
+    assertEquals(lamps.generation, baseline.generation);
+    assertEquals(lamps.epoch, baseline.epoch);
+    assertEquals(lamps.entityRevision, baseline.entityRevision);
+    for (
+      const key of [
+        entityKey("checkout", idle),
+        entityKey("project", idle),
+        entityKey("archive", "quiet"),
+        entityKey("program", "quiet"),
+      ]
+    ) {
+      assertEquals(inboxFeature.get().entities?.[key]?.state, "none", key);
+      assertEquals(baseline.inbox.entities?.[key], undefined, key);
+    }
     const inboxCountAfterHello = frames.filter((f) =>
       f.t === "inbox.snapshot"
     ).length;
     assertEquals(inboxCountAfterHello, 1);
+    const beforeIdle = frames.length;
+    index.upsertMetadata(session);
+    const latest = await inboxFeature.snapshot();
+    assertEquals(latest.inbox.entities?.[projectKey]?.state, "none");
+    await waitFor(
+      () =>
+        frames.slice(beforeIdle).some((f) =>
+          f.t === "inbox.patch" && f.ops.some((op) =>
+            op.op === "entity.upsert" && op.value.kind === "project" &&
+            op.value.id === "/p" && op.value.state === "none"
+          )
+        ),
+      Boolean,
+    );
 
     // Same-directory view changing selected/crumbs/rows/historyNeighbors must
     // NOT re-send inbox.snapshot, while still sending view.ready,

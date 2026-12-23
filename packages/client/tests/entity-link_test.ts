@@ -16,7 +16,7 @@ Deno.test("link loss stales every entity consumer, and reconnect waits for accep
       id: "local",
       baseUrl: "",
       label: "Local",
-      status: "connected",
+      status: "reconnecting",
       harness: "connected",
       capabilities: [],
       connectionVersion: 1,
@@ -45,22 +45,40 @@ Deno.test("link loss stales every entity consumer, and reconnect waits for accep
     previous: "none",
     counts: { working: 1, blocked: 0, finished: 0, unseen: 0 },
   };
+  const project = { ...value, kind: "project", id: "/p" } as const;
+  const startup = {
+    t: "inbox.lamps",
+    epoch: 0,
+    generation: "fresh",
+    entityRevision: 2,
+    entities: { "project:/p": project },
+  } as const;
   try {
+    const inbox = resources.inbox("local");
+    const store = inbox.entities;
+    const state = () => lamp(store, "session:s");
+    resources.receive("local", startup);
+    assertEquals(store.get("project:/p"), project);
+    assertEquals(lamp(store, "project:/p"), "none");
+    servers.update((s) => s.list[0].status = "connected");
+    assertEquals(inbox.state.ready, false);
+    assertEquals(store.isStale, false);
+    assertEquals(lamp(store, "project:/p"), "working");
+
     resources.receive("local", {
       t: "inbox.snapshot",
       generation: "fresh",
       revision: 0,
+      entityRevision: 2,
       inbox: {
         projects: [],
         tasks: [],
         seen: {},
         finishes: {},
         pathTemplates: [],
-        entities: { "session:s": value },
+        entities: { ...startup.entities, "session:s": value },
       },
     });
-    const store = resources.inbox("local").entities;
-    const state = () => lamp(store, "session:s");
     assertEquals(state(), "working");
     servers.update((s) => s.list[0].status = "reconnecting");
     assertEquals(state(), "none");
@@ -99,6 +117,36 @@ Deno.test("link loss stales every entity consumer, and reconnect waits for accep
       }],
     });
     assertEquals(state(), "blocked");
+
+    servers.update((s) => s.list[0].status = "reconnecting");
+    resources.receive("local", {
+      t: "inbox.selectedEntity",
+      epoch: 0,
+      generation: "fresh",
+      entityRevision: 3,
+      sessionID: value.id,
+      value,
+    });
+    assertEquals(store.get("session:s"), value);
+    assertEquals(state(), "none");
+    servers.update((s) => s.list[0].status = "connected");
+    assertEquals(store.isStale, false);
+    assertEquals(state(), "working");
+
+    servers.update((s) => s.list[0].status = "reconnecting");
+    resources.receive("local", startup);
+    servers.update((s) => s.list[0].status = "connected");
+    assertEquals(store.isStale, true, "A rejected receipt cannot revive lamps");
+
+    servers.update((s) => s.list[0].status = "reconnecting");
+    resources.receive("local", { ...startup, entityRevision: 3 });
+    servers.update((s) => s.list[0].status = "connected");
+    assertEquals(
+      store.isStale,
+      false,
+      "Unchanged values can be fresh evidence",
+    );
+    assertEquals(lamp(store, "project:/p"), "working");
   } finally {
     resources.stop();
   }
