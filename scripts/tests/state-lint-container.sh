@@ -34,7 +34,7 @@ state_cache_seed() {
 }
 
 state_check_attrs() {
-  local tree=$1 attr_repo=$stage/attr-check info attributes entry header oid name
+  local tree=$1 attr_repo=$stage/attr-check info attributes ignorecase="" entry header oid name
   if git check-attr --source="$tree" --stdin -z export-subst < "$stage/expected" > "$stage/attrs" 2>/dev/null; then
     return
   elif [[ $? != 129 ]]; then
@@ -47,6 +47,13 @@ state_check_attrs() {
     if [[ -n $attributes && $attributes != /* ]]; then attributes=$PWD/$attributes; fi
   elif [[ $? == 1 ]]; then
     attributes=${XDG_CONFIG_HOME:-$HOME/.config}/git/attributes
+  else
+    return 1
+  fi
+  if ignorecase=$(git config --type=bool --get core.ignorecase); then
+    :
+  elif [[ $? == 1 ]]; then
+    ignorecase=false
   else
     return 1
   fi
@@ -77,8 +84,8 @@ state_check_attrs() {
     printf '%s %s\t%s\0' "${header%% *}" "$oid" "$name" || return
   done < "$stage/attr-tree" > "$stage/attr-index" || return
   "${attr_git[@]}" update-index -z --index-info < "$stage/attr-index" || return
-  "${attr_git[@]}" -c "core.attributesFile=$attributes" check-attr --stdin -z export-subst \
-    < "$stage/expected" > "$stage/attrs"
+  "${attr_git[@]}" -c "core.attributesFile=$attributes" -c "core.ignorecase=$ignorecase" \
+    check-attr --stdin -z export-subst < "$stage/expected" > "$stage/attrs"
 }
 
 state_stage() {

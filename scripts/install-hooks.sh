@@ -9,7 +9,7 @@ if [[ ${1:-} == --visual-image ]]; then
   state_rootless
   state_stage "$(git write-tree)"
   image=$(visual_image "$stage/src")
-  podman --remote=false image exists "$image" || podman --remote=false build --http-proxy=false \
+  state_podman image exists "$image" || state_podman build --http-proxy=false \
     --layers --tag "$image" --file "$stage/src/scripts/tests/visual-hook.Containerfile" "$stage/src"
   printf 'OTK visual hook image: %s\n' "$image"
   exit
