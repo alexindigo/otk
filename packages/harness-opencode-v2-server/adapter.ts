@@ -920,6 +920,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
     this.#retainedSessions = retainedSessions;
     const { config } = this;
     this.transcript.start();
+    this.catalogs?.start();
     // The typed members declare themselves; these extra names are report feeds.
     config.report.status({
       state: "connecting",

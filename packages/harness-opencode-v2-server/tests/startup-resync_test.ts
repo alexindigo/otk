@@ -1,9 +1,15 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
-import type { Admission, ReaderReadInput, SessionID } from "@otk/contract";
+import type {
+  Admission,
+  EnvironmentView,
+  ReaderReadInput,
+  SessionID,
+} from "@otk/contract";
 import { DigestBridge } from "../../../core/digest/bridge.ts";
 import { v2DigestBinding } from "../../../core/digest/providers.ts";
+import type { AgentColor } from "../catalog-facts.ts";
 import { registration } from "../registration.ts";
 import { hydrateResyncOwners } from "../resync-owners.ts";
 import { runBoundedConcurrency } from "../startup-chunks.ts";
@@ -690,6 +696,228 @@ test("V2 catalogs and hydrate session reads use stream.readClient before v2-gene
     releaseResync.resolve();
     await host.core.stop();
     await server.shutdown();
+  }
+});
+
+test("V2 hosted catalogs reattach to the next endpoint and publish its colors", async () => {
+  const root = await tempDir("v2-catalog-reattach-");
+  const serviceFile = `${root}/service.json`;
+  const location = { directory: root };
+  const session = "ses_catalog";
+  const id = `opcv2-${session}` as SessionID;
+  const agent = "build";
+  const version = "2.2.6";
+
+  function endpoint(label: string, color: AgentColor, pid: number) {
+    const password = `fixture-password-${label}`;
+    const authorization = `Basic ${btoa(`opencode:${password}`)}`;
+    const provider = `provider-${label}`;
+    const model = {
+      id: `model-${label}`,
+      modelID: `model-${label}`,
+      providerID: provider,
+      name: `Model ${label}`,
+      status: "active",
+      enabled: true,
+    };
+    const catalogReads: string[] = [];
+    const server = Deno.serve(
+      { hostname: "127.0.0.1", port: 0, onListen() {} },
+      (request) => {
+        if (request.headers.get("authorization") !== authorization) {
+          return new Response(null, { status: 401 });
+        }
+        const path = new URL(request.url).pathname;
+        switch (path) {
+          case "/api/info":
+            return Response.json({ version, pid });
+          case "/api/event":
+            return new Response(
+              new ReadableStream({
+                start(controller) {
+                  controller.enqueue(
+                    new TextEncoder().encode(
+                      'data: {"type":"server.connected","data":{}}\n\n',
+                    ),
+                  );
+                  request.signal.addEventListener("abort", () => {
+                    try {
+                      controller.close();
+                    } catch { /* closed */ }
+                  }, { once: true });
+                },
+              }),
+              { headers: { "content-type": "text/event-stream" } },
+            );
+          case "/api/session/active":
+            return Response.json({ data: {} });
+          case "/api/debug/location":
+          case "/api/project":
+          case "/api/config":
+            return Response.json([]);
+          case "/api/mcp":
+            return Response.json({ location, data: [] });
+          case "/api/integration":
+            catalogReads.push(path);
+            return Response.json({
+              location,
+              data: [{
+                id: provider,
+                name: provider,
+                methods: [],
+                connections: [],
+              }],
+            });
+          case "/api/agent":
+            catalogReads.push(path);
+            return Response.json({
+              location,
+              data: [{ id: agent, name: `Build ${label}`, mode: "all", color }],
+            });
+          case "/api/model":
+            catalogReads.push(path);
+            return Response.json({ location, data: [model] });
+          case "/api/model/default":
+            return Response.json({ location, data: model });
+          case "/api/provider":
+            return Response.json({
+              location,
+              data: [{ id: provider, name: provider, activation: "auto" }],
+            });
+          case `/api/session/${session}`:
+            return Response.json({
+              data: {
+                id: session,
+                projectID: "repo",
+                title: "Catalog transcript",
+                location,
+                time: { created: 1, updated: 3, idle: 3 },
+                outcome: "succeeded",
+              },
+            });
+          case `/api/session/${session}/message`:
+            return Response.json({
+              data: [{
+                id: "assistant",
+                type: "assistant",
+                agent,
+                model: { providerID: provider, id: model.id },
+                content: [],
+                time: { created: 1, completed: 2 },
+              }],
+              cursor: {},
+            });
+          default:
+            return new Response(null, { status: 404 });
+        }
+      },
+    );
+    return {
+      server,
+      service: {
+        url: `http://127.0.0.1:${server.addr.port}`,
+        password,
+        version,
+        pid,
+      },
+      provider,
+      model: model.id,
+      agentName: `Build ${label}`,
+      color,
+      catalogReads,
+    };
+  }
+
+  const a = endpoint("a", "#aa1111", 42);
+  const b = endpoint("b", "#11aa11", 43);
+  const settings = cfg();
+  const colors: Record<string, AgentColor>[] = [];
+  const publication = testPublication(settings.messages);
+  const initial: EnvironmentView = { id: "test", epoch: 1, facets: {} };
+  let place: EnvironmentView | undefined = initial;
+  const host = hostedFixture(
+    registration,
+    {
+      serviceFile,
+      harness: settings.harness,
+      messages: settings.messages,
+      digest: settings.digest,
+      catalogs: settings.catalogs,
+    },
+    { environment: () => place },
+    publication,
+  );
+
+  async function assertCatalogs(current: typeof a) {
+    const { providers, models, agents, catalogs } = host.capabilities;
+    assert(providers && models && agents && catalogs);
+    assertEquals(
+      (await providers.list(location)).map(({ id }) => id),
+      [current.provider],
+    );
+    const modelsResult = await models.listModels(id);
+    assertEquals(modelsResult.default, {
+      provider: current.provider,
+      model: current.model,
+    });
+    assertEquals(
+      modelsResult.providers.flatMap(({ models }) =>
+        models.map(({ id }) => id)
+      ),
+      [current.model],
+    );
+    assertEquals(
+      (await agents.listAgents(id, true)).map(({ name, color }) => ({
+        name,
+        color,
+      })),
+      [{ name: current.agentName, color: current.color }],
+    );
+
+    current.catalogReads.length = 0;
+    await catalogs.refresh(root, undefined, ["models", "agents"]);
+    assert(current.catalogReads.includes("/api/model"));
+    assert(current.catalogReads.includes("/api/agent"));
+
+    publication.subscriptions(id, 1);
+    await host.core.listMessages(id, {});
+    await waitFor(() => colors.length, Boolean);
+    assertEquals(colors.splice(0), [{ [agent]: current.color }]);
+  }
+
+  try {
+    assert(a.server.addr.port !== b.server.addr.port);
+    await Deno.writeTextFile(serviceFile, JSON.stringify(a.service));
+    await host.core.start({
+      retainedSessions: [],
+      connection() {},
+      indexReset() {},
+      indexRemove() {},
+      content(sessionID, op) {
+        if (sessionID === id && op.op === "agent.colors") {
+          colors.push(op.colors);
+        }
+      },
+      invalidate() {},
+      bootstrapComplete() {},
+      indexUpsert() {},
+    });
+    await assertCatalogs(a);
+
+    place = undefined;
+    await host.placeChanged();
+    const previousReads = [...a.catalogReads];
+    await Deno.writeTextFile(serviceFile, JSON.stringify(b.service));
+    place = { ...initial, epoch: 2 };
+    await host.placeChanged();
+    await assertCatalogs(b);
+    assertEquals(a.catalogReads, previousReads);
+  } finally {
+    try {
+      await host.core.stop();
+    } finally {
+      await Promise.all([a.server.shutdown(), b.server.shutdown()]);
+    }
   }
 });
 

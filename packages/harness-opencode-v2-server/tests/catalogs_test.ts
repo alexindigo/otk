@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals, assertFalse } from "@std/assert";
+import { assert, assertEquals, assertFalse, assertRejects } from "@std/assert";
 import { type NativeReadLane, ReadAdmission } from "../read-admission.ts";
 import { roundTripModelCatalog } from "../../../tests/support/catalog-round-trip.ts";
 import {
@@ -16,10 +16,11 @@ import {
   type NativeProvider,
 } from "../catalog-readers.ts";
 import { V2Client } from "../client.ts";
-import { V2Catalogs } from "../catalogs.ts";
+import { CatalogExecutor, V2Catalogs } from "../catalogs.ts";
 import type { NativeCatalogReads } from "../catalog-facts.ts";
 import { CatalogFiles } from "../catalog-files.ts";
 import { tempDir, test } from "../../../tests/support/resources.ts";
+import { cfg } from "../../../tests/support/config.ts";
 
 function model(id = "model", cost: NativeModel["cost"] = []): NativeModel {
   return {
@@ -59,6 +60,43 @@ const config: NativeConfig = [{ type: "directory", path: "/config" }, {
   },
 }];
 const zero = { input: 0, output: 0, cache: { read: 0, write: 0 } };
+
+Deno.test("CatalogExecutor restarts native reads after stop", async () => {
+  const lifetime = new AbortController();
+  const location = { directory: "/catalog" };
+  let reads = 0;
+  const client = new V2Client(
+    { endpoint: { url: "http://127.0.0.1:42" }, version: "2.2.6", pid: 42 },
+    10000,
+    lifetime.signal,
+    (input) => {
+      assertEquals(new URL(String(input)).pathname, "/api/command");
+      return Promise.resolve(Response.json({
+        location,
+        data: [{ name: `command-${++reads}` }],
+      }));
+    },
+  );
+  const executor = new CatalogExecutor(() => client, cfg().digest, 2);
+  const read = () =>
+    executor.read("catalog.commands", location, {
+      owner: "test",
+      priority: "user",
+    });
+  try {
+    assertEquals((await read()).map(({ name }) => name), ["command-1"]);
+    await executor.stop();
+    await assertRejects(read, DOMException);
+    assertEquals(reads, 1);
+
+    executor.start();
+    assertEquals((await read()).map(({ name }) => name), ["command-2"]);
+  } finally {
+    await executor.stop();
+    lifetime.abort();
+    await client.join();
+  }
+});
 
 Deno.test("V2 held model catalog does not block native digest source proof", async () => {
   const admission = new ReadAdmission();
