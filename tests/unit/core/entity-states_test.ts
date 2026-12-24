@@ -2006,3 +2006,181 @@ test("restoredFinish credits open-task entity and listing immediately before hyd
   assertEquals(states.get(closeTaskKey), undefined);
   assertEquals([...states.listed("/repo")], [openTaskID]);
 });
+
+test("C1: global:global composes resolved checkout contributions including restored finishes, forms, dependencies, operations, and unlisted suppression", () => {
+  const entries = new Map<string, IndexMetadata>();
+  const openCheckouts = new Set<string>();
+  const family = {
+    getMetadata: (id: string) => entries.get(id),
+    ancestors: () => [],
+    descendants: (id: string) => new Set([id]),
+  };
+  const states = new EntityStates(
+    new SessionSupervision(),
+    family,
+    () => {},
+    new ManualClock(),
+    undefined,
+    () => undefined,
+    () => undefined,
+    (id) => family.getMetadata(id)?.directory,
+    () => false,
+    (checkout) => openCheckouts.has(checkout),
+  );
+  const global = () => states.get(entityKey("global", "global"));
+
+  // Restored unlisted finish reaches global:global immediately and clears when removed.
+  states.restoredFinish("restored-idle", "/idle");
+  assertEquals(global()?.state, "finished");
+  assertEquals(global()?.counts.unseen, 1);
+  states.restoredFinish("restored-idle");
+  assertEquals(global()?.state, "none");
+  assertEquals(global()?.counts.unseen, 0);
+
+  // Unlisted finish on a checkout with open tasks is excluded from global:global.
+  openCheckouts.add("/busy");
+  const unlisted: IndexMetadata = {
+    ...base,
+    id: "unlisted",
+    directory: "/busy",
+    activity: { terminal: 50, outcome: "succeeded" },
+  };
+  entries.set(unlisted.id, unlisted);
+  states.member(unlisted.id, "/busy");
+  states.session(unlisted, 0, 50);
+  assertEquals(states.get(entityKey("checkout", "/busy"))?.state, "none");
+  assertEquals(global()?.state, "none");
+  assertEquals(global()?.counts.unseen, 0);
+
+  // Moving the session to an idle checkout reveals it in global:global.
+  states.member(unlisted.id, "/idle");
+  assertEquals(global()?.state, "finished");
+  assertEquals(global()?.counts.unseen, 1);
+
+  // Checkout dependencies do not double-count session terminal dependencies.
+  states.terminalOwners({
+    counts: {
+      ownedSessions: new Map([[unlisted.id, 1]]),
+      sessions: new Map([[unlisted.id, 1]]),
+      checkouts: new Map([["/idle", 1]]),
+    },
+    runningIDs: () => [1],
+  });
+  states.session(unlisted, 0, 50);
+  states.checkout("/idle", 0, 1);
+  assertEquals(global()?.dependencies, 1);
+
+  // Checkout operations and location forms flow into global:global.
+  states.checkoutOperation("/ops", "working");
+  assertEquals(global()?.liveWork, true);
+  states.checkoutOperation("/ops", "blocked");
+  assertEquals(global()?.state, "blocked");
+  assertEquals(global()?.cause, "operation");
+  states.checkoutOperation("/ops");
+  states.checkout("/forms", 1, 0);
+  assertEquals(global()?.state, "blocked");
+  assertEquals(global()?.cause, "form");
+  states.drop("/forms");
+  assertEquals(global()?.state, "finished");
+  assertEquals(global()?.dependencies, 1);
+});
+
+test("C1: program:* aggregates member projects independently, includes foreign helpers once, and archive:* forwards checkout operations", () => {
+  const entries = new Map<string, IndexMetadata>();
+  const openCheckouts = new Set<string>(["/proj-a"]);
+  const tasks = new Map<string, string>();
+  const family = {
+    getMetadata: (id: string) => entries.get(id),
+    ancestors: (id: string) => {
+      const parent = entries.get(id)?.parentID;
+      return parent ? [parent] : [];
+    },
+    descendants: (id: string) => {
+      const ids = new Set([id]);
+      for (const row of entries.values()) {
+        if (row.parentID === id) ids.add(row.id);
+      }
+      return ids;
+    },
+  };
+  const states = new EntityStates(
+    new SessionSupervision(),
+    family,
+    () => {},
+    new ManualClock(),
+    undefined,
+    () => undefined,
+    (id) => {
+      const row = entries.get(id);
+      if (!row) return undefined;
+      const rootID = row.parentID ?? id;
+      const taskID = tasks.get(rootID);
+      return taskID
+        ? { kind: "assigned", rootID, taskID, taskDirectory: "/proj-a" }
+        : { kind: "unassigned", rootID };
+    },
+    (id) => family.getMetadata(id)?.directory,
+    () => false,
+    (checkout) => openCheckouts.has(checkout),
+  );
+  states.project("/proj-a", ["/proj-a"]);
+  states.project("/proj-b", ["/proj-b"]);
+  states.programs(new Map([["prog", ["/proj-a", "/proj-b"]]]));
+
+  // Project B's unlisted finish is NOT suppressed by Project A's open task.
+  const bFinished: IndexMetadata = {
+    ...base,
+    id: "b-fin",
+    directory: "/proj-b",
+    activity: { terminal: 100, outcome: "succeeded" },
+  };
+  entries.set(bFinished.id, bFinished);
+  states.member(bFinished.id, "/proj-b");
+  states.session(bFinished, 0, 100);
+  assertEquals(states.get(entityKey("project", "/proj-b"))?.state, "finished");
+  assertEquals(states.get(entityKey("program", "prog"))?.state, "finished");
+  assertEquals(states.get(entityKey("program", "prog"))?.counts.unseen, 1);
+
+  // Foreign helper working in /external for a task owned by /proj-a appears in program:prog.
+  const rootA: IndexMetadata = { ...base, id: "root-a", directory: "/proj-a" };
+  const foreignHelper: IndexMetadata = {
+    ...base,
+    id: "foreign-h",
+    parentID: "root-a",
+    directory: "/external",
+    activity: { work: keys("run-ext") },
+  };
+  tasks.set("root-a", "t-a");
+  entries.set(rootA.id, rootA);
+  entries.set(foreignHelper.id, foreignHelper);
+  states.member(rootA.id, "/proj-a");
+  states.session(rootA, 0);
+  states.member(foreignHelper.id, "/external");
+  states.session(foreignHelper, 0);
+  assertEquals(states.get(entityKey("project", "/proj-a"))?.counts.working, 1);
+  assertEquals(states.get(entityKey("program", "prog"))?.counts.working, 1);
+
+  // Moving the helper into sibling /proj-b (inside the same program) counts it ONCE.
+  states.member(foreignHelper.id, "/proj-b");
+  assertEquals(states.get(entityKey("project", "/proj-a"))?.counts.working, 1);
+  assertEquals(states.get(entityKey("project", "/proj-b"))?.counts.working, 1);
+  assertEquals(states.get(entityKey("program", "prog"))?.counts.working, 1);
+
+  // archive:* forwards checkout operations from #locations(...).
+  states.placement({
+    directory: "/unknown-dir",
+    archived: true,
+    availability: "removed",
+    topology: {
+      repoID: "unknown",
+      canonicalRoot: "otk:unknown-repository",
+      leafDirectory: "/unknown-dir",
+    },
+  });
+  states.checkoutOperation("/unknown-dir", "blocked");
+  const archive = states.get(
+    entityKey("archive", "otk:unknown-repository"),
+  );
+  assertEquals(archive?.state, "blocked");
+  assertEquals(archive?.cause, "operation");
+});

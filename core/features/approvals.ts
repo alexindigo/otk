@@ -169,6 +169,18 @@ function beginApprovalActivity(
 
 const defaultDecision: ApprovalDecision = { scope: "default", enabled: false };
 const projectKey = (id?: string): id is string => !!id && id !== "global";
+function samePermissionActivity(
+  a: NonNullable<IndexEntry["activity"]>["permissions"],
+  b: NonNullable<IndexEntry["activity"]>["permissions"],
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (a.fresh !== b.fresh || a.keys.length !== b.keys.length) return false;
+  for (let i = 0; i < a.keys.length; i++) {
+    if (a.keys[i] !== b.keys[i]) return false;
+  }
+  return true;
+}
 function projectChoice(
   id: string | undefined,
   read: (projectID: string) => boolean | undefined,
@@ -477,12 +489,15 @@ export class PermissionFeature implements FrameSource {
           entry.attention.permissions !== previous.attention.permissions ||
           entry.attention.childPermissions !==
             previous.attention.childPermissions;
-        // An equal metadata publication is the native pending-inventory signal;
-        // title/status/clock/digest-only publications cannot schedule a pass.
-        const repeated = previous &&
-          JSON.stringify({ ...entry, digest: undefined }) ===
-            JSON.stringify({ ...previous, digest: undefined });
-        if (!topology && !attention && !repeated) return;
+        const permissionsChanged = !previous ||
+          !samePermissionActivity(
+            entry.activity?.permissions,
+            previous.activity?.permissions,
+          ) ||
+          (previous.activityAuthority === "stale" &&
+            entry.activityAuthority !== "stale" &&
+            !!entry.activity?.permissions?.fresh);
+        if (!topology && !attention && !permissionsChanged) return;
         if (
           topology &&
           (this.#policies.session.size || this.#policies.project.size)
@@ -722,6 +737,14 @@ export class PermissionFeature implements FrameSource {
       ? provenReportedPermissions(runtime.harness.core, id)
       : undefined;
   }
+  #isFreshReportedPermission(request: PermissionRequest): boolean {
+    const entry = this.index.getMetadata(request.sessionID);
+    const pending = entry?.activity?.permissions;
+    if (!pending) return true;
+    return entry.activityAuthority !== "stale" &&
+      pending.fresh === true &&
+      pending.keys.includes(request.id);
+  }
   #scanPolicies(instance?: string): void {
     for (const id of this.#asking) {
       if (instance === undefined || this.#instance(id) === instance) {
@@ -808,14 +831,20 @@ export class PermissionFeature implements FrameSource {
           // effect needs the authoritative settlement inventory.
           const reconcile = refusedMissing.size &&
             native.capability.currentPermissions;
+          const reported = reconcile
+            ? undefined
+            : this.#reportedPermissions(root);
           const rows = reconcile
             ? await reconcile(root, this.#controller.signal)
-            : this.#reportedPermissions(root) ??
-              await native.capability.listPermissions(
-                root,
-                this.#controller.signal,
-                true,
-              );
+            : reported
+            ? reported.filter((request) =>
+              this.#isFreshReportedPermission(request)
+            )
+            : await native.capability.listPermissions(
+              root,
+              this.#controller.signal,
+              true,
+            );
           if (
             this.#closed || generation !== this.#generation ||
             epoch !== native.epoch

@@ -459,6 +459,7 @@ export class InboxFeature implements FrameSource {
       this.states.get(entityKey("session", id));
     if (published) return published.counts.unseen > 0;
     const finishTime = this.#finishes.get(id) ?? 0;
+    if (!entry && finishTime <= 0) return false;
     // Before native hydration, retained history uses joined identity evidence
     // when available so delivered helpers and archived rows never appear unseen.
     const metadata = entry ??
@@ -473,9 +474,21 @@ export class InboxFeature implements FrameSource {
       finishTime,
     ).unseen === true;
   }
+  #recordRunSeen(user: string, session: string, terminal: number): void {
+    const marks = this.#runSeen.get(user) ?? new Map<string, number>();
+    marks.set(session, Math.max(marks.get(session) ?? 0, terminal));
+    this.#runSeen.set(user, marks);
+  }
   #seenTerminal(id: string, user: string): number {
     const entry = this.index.getMetadata(id);
-    const runID = entry && this.supervision.terminalRun(entry);
+    if (!entry) {
+      // Before hydration the session's current run is unknown.
+      return Math.max(
+        this.#seen.get(user)?.get(id) ?? 0,
+        this.#runSeen.get(user)?.get(id) ?? 0,
+      );
+    }
+    const runID = this.supervision.terminalRun(entry);
     return this.#seenForRun(id, user, runID);
   }
   #seenForRun(id: string, user: string, runID?: string): number {
@@ -643,6 +656,8 @@ export class InboxFeature implements FrameSource {
   #scanVersion = 0;
   #policies: ReturnType<Projects["policies"]> = [];
   #seen = new Map<string, Map<string, number>>();
+  /** Highest run-scoped acknowledgement per session. */
+  #runSeen = new Map<string, Map<string, number>>();
   #opened = new Map<string, Map<string, number | null>>();
   #finishes = new Map<string, number>();
   #transcriptMarkListeners = new Set<() => void>();
@@ -762,12 +777,25 @@ export class InboxFeature implements FrameSource {
   }
   /** The last committed Inbox finish still unseen by this principal. */
   transcriptFinish(id: string, after: number): number | undefined {
-    const time = this.#finishes.get(id);
+    const entry = this.index.getMetadata(id);
+    if (entry?.archived) return undefined;
+    const state = this.states.get(entityKey("session", id));
+    if (!state) {
+      // A finish can be recorded before its session is indexed.
+      const time = this.#finishes.get(id);
+      return time !== undefined && time > after &&
+          time > this.#seenTerminal(id, this.user) &&
+          !this.#inClosedTask(id, entry?.parentID)
+        ? time
+        : undefined;
+    }
     if (
-      time !== undefined && time > after &&
-      time > this.#seenTerminal(id, this.user)
+      state.counts.unseen > 0 &&
+      state.terminal !== undefined &&
+      state.terminal > after &&
+      !this.#inClosedTask(id, entry?.parentID)
     ) {
-      return time;
+      return state.terminal;
     }
   }
   observeTranscriptMarks(changed: () => void): () => void {
@@ -909,6 +937,7 @@ export class InboxFeature implements FrameSource {
       (id) => this.index.hierarchy.directory(id),
       (id) => !!this.#tasks.get(id)?.closed,
       (checkout) => this.#hasOpenTasks(checkout),
+      (directory) => this.summaries?.touch(directory),
     );
     const identityOwner = new ProjectIdentity(
       stores.checkouts,
@@ -993,6 +1022,9 @@ export class InboxFeature implements FrameSource {
       marks.set(session, time);
       this.#seen.set(user, marks);
       if (opened) this.#recordOpened(user, session, true, openedAt);
+    }
+    for (const { user, session, terminal } of stores.seen.runTokens()) {
+      this.#recordRunSeen(user, session, terminal);
     }
     this.summaries = new ProjectSummaries(
       (id) => ({
@@ -1107,11 +1139,17 @@ export class InboxFeature implements FrameSource {
           delta &&
           JSON.stringify(entry.deleted) === JSON.stringify(previous?.deleted)
         ) return;
-        this.#observe(entry, previous);
         const { digest: _digest, ...metadata } = entry;
-        for (const affected of this.summaries.entry(metadata)) {
+        let observed = false;
+        const affected = this.summaries.entry(metadata, undefined, () => {
+          observed = true;
+          this.#observe(entry, previous);
+        });
+        if (!observed) this.#observe(entry, previous);
+        for (const item of affected) {
+          if (item.id === entry.id) continue;
           // The same activity now belongs to its revised checkout projection.
-          this.#observe(affected, affected);
+          this.#observe(item, item);
         }
         if (previous && entry.parentID !== previous.parentID) {
           this.summaries.refresh();
@@ -1205,7 +1243,7 @@ export class InboxFeature implements FrameSource {
           return;
         }
         this.#recordFinish(session, time, reconciled);
-        this.summaries.mark(session);
+        if (this.#observingSession !== session) this.summaries.mark(session);
         this.#publication.capture("finishes", session);
         this.#publication.queue(`finish:${session}`, {
           op: "finish",
@@ -1221,6 +1259,7 @@ export class InboxFeature implements FrameSource {
         this.#identity();
         const marks = this.#seen.get(user) ?? new Map<string, number>();
         if (!runID) marks.set(session, time);
+        else this.#recordRunSeen(user, session, time);
         this.#seen.set(user, marks);
         if (opened !== undefined) {
           this.#recordOpened(user, session, opened, openedAt);
@@ -1237,8 +1276,8 @@ export class InboxFeature implements FrameSource {
               sessionID: session,
               time,
             }, { sessionID: session });
-            this.#notifyTranscriptMarks();
           }
+          this.#notifyTranscriptMarks();
         }
       }),
       stores.tasks.listen((change) => {
@@ -1325,11 +1364,11 @@ export class InboxFeature implements FrameSource {
             taskID: id,
           });
         }
+        this.states.membershipChanged(changedRoots);
         for (const dir of changedDirs) {
           this.summaries.taskVersion(dir, stores.tasks.taskVersion(dir));
           this.summaries.touch(dir);
         }
-        this.states.membershipChanged(changedRoots);
       }),
       stores.templates.listen(({ templates }) => {
         this.#templates = templates;
@@ -1823,6 +1862,7 @@ export class InboxFeature implements FrameSource {
       }
     };
   }
+  #observingSession?: string;
   #observe(
     entry: IndexMetadata,
     previous?: IndexMetadata,
@@ -1832,16 +1872,22 @@ export class InboxFeature implements FrameSource {
     this.summaries.restoredFinish(entry.id);
     this.#bindLegacyTerminal(entry, tx);
     const terminal = this.#newFinish(entry);
-    if (terminal !== undefined) {
-      s.finishes.observe(entry.id, terminal, tx);
-    } else {
-      const reconciled = staleRetainedFinish(
-        entry,
-        this.#finishes.get(entry.id),
-      );
-      if (reconciled !== undefined) {
-        s.finishes.reconcile(entry.id, reconciled, tx);
+    const priorObserving = this.#observingSession;
+    this.#observingSession = entry.id;
+    try {
+      if (terminal !== undefined) {
+        s.finishes.observe(entry.id, terminal, tx);
+      } else {
+        const reconciled = staleRetainedFinish(
+          entry,
+          this.#finishes.get(entry.id),
+        );
+        if (reconciled !== undefined) {
+          s.finishes.reconcile(entry.id, reconciled, tx);
+        }
       }
+    } finally {
+      this.#observingSession = priorObserving;
     }
     const supervision = this.states.session(
       entry,
