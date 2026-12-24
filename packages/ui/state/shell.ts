@@ -318,7 +318,13 @@ export function createShellState(
     (id) => resources.localCache?.(id),
     (target, owner) =>
       resources.rememberSessionOwner(target.sidecarId, target.sessionID, owner),
+    resources.projectReleased,
+    (target) =>
+      resources.retainSessionReference(target.sidecarId, target.sessionID),
   );
+  onCleanup(resources.observe({
+    projects: (id) => session.transcripts.projectsChanged(id),
+  }));
   const [workNow, setWorkNow] = createSignal<number>();
   const workClock = createLiveClock(setWorkNow);
   const liveClock = {

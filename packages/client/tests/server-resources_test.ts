@@ -12,6 +12,7 @@ import {
   createIndex,
   createServerResources,
   createState,
+  createTranscripts,
   notificationBody,
   NotificationHub,
   NotificationTriggers,
@@ -32,7 +33,10 @@ import {
   taskEntityID,
 } from "@otk/protocol";
 import { presentedEntity } from "../entity-state.ts";
-import { fixtureMessagePolicy } from "../../../tests/support/message-pages.ts";
+import {
+  fixtureMessagePolicy,
+  fixturePage,
+} from "../../../tests/support/message-pages.ts";
 import { fixtureRequests } from "../../../tests/support/request-wire.ts";
 /** Decision 62: rows read the project entity the server publishes. */
 const projectEntity = (directory: string, state: ProjectStatus): InboxOp => ({
@@ -655,6 +659,399 @@ Deno.test("project order is the durable server and saved order, whichever server
     );
     answer(f, second, servers[second as keyof typeof servers]);
     assertEquals(order(f), expected, `${first} answered first`);
+    f.resources.stop();
+  }
+});
+
+function retentionLookup(
+  resources: ReturnType<typeof fixture>["resources"],
+  sessionID = "session",
+) {
+  return resources.projectReleased!({ sidecarId: "local", sessionID });
+}
+
+async function retentionTurn() {
+  for (let i = 0; i < 15; i++) await Promise.resolve();
+}
+
+function retentionSnapshot(inactive = true): InboxSnapshot {
+  const inbox = metadata();
+  inbox.projects[0].inactive = inactive;
+  inbox.entities = {
+    [entityKey("project", "/p")]: presentedEntity("project", "/p", "none"),
+  };
+  return inbox;
+}
+
+Deno.test("project retention releases the first complete inactive inbox and preserves tabs", async () => {
+  const f = fixture();
+  const changes: string[] = [];
+  f.resources.observe({ projects: (id) => changes.push(id) });
+  try {
+    f.receive("local", { t: "index.snapshot", rev: 0, entries: [entry()] });
+    const project = { sidecarId: "local", directory: "/p" };
+    const tabs = f.resources.tabs(project);
+    f.receive("local", {
+      t: "inbox.snapshot",
+      generation: "retention",
+      revision: 0,
+      inbox: retentionSnapshot(),
+    });
+    await retentionTurn();
+    assertEquals(retentionLookup(f.resources), true);
+    assertEquals(retentionLookup(f.resources, "unknown"), false);
+    assertStrictEquals(f.resources.tabs(project), tabs);
+    assertEquals(f.resources.tabSnapshot(project).inbox.tasks[0].sessions, [
+      "session",
+    ]);
+    assertEquals(changes, ["local"]);
+  } finally {
+    f.resources.stop();
+  }
+});
+
+for (const late of [false, true]) {
+  Deno.test(`opened entry references survive leaving selection and release on ${late ? "late metadata in an inactive project" : "inactive project placement"}`, async () => {
+    const f = fixture();
+    const connection = f.connections.get("local")!;
+    let references: string[] = [];
+    connection.view = (value) => {
+      references = value.references ?? [];
+    };
+    connection.rpc.call = (method, params) =>
+      method === "session.messages"
+        ? Promise.resolve(
+          fixturePage((params as { sessionID: string }).sessionID, []),
+        ) as never
+        : Promise.resolve(undefined) as never;
+    const options = {
+      connection: (id: string) => f.connections.get(id)!,
+      entry: f.resources.entry,
+      changes: f.resources.indexChanges,
+      projectReleased: f.resources.projectReleased,
+      retainEntry: (target: { sidecarId: string; sessionID: string }) =>
+        f.resources.retainSessionReference(target.sidecarId, target.sessionID),
+    };
+    const owner = createTranscripts(options);
+    const release = f.resources.observe({
+      frame: (id, frame, accepted) => owner.receive(id, frame, accepted),
+      projects: (id) => owner.projectsChanged(id),
+    });
+    const a = { sidecarId: "local", sessionID: "session" };
+    try {
+      owner.receive(
+        "local",
+        { t: "welcome", messages: fixtureMessagePolicy } as never,
+        true,
+      );
+      f.receive("local", {
+        t: "index.snapshot",
+        rev: 0,
+        entries: late ? [] : [entry()],
+      });
+      f.receive("local", {
+        t: "inbox.snapshot",
+        generation: "opened",
+        revision: 0,
+        inbox: retentionSnapshot(false),
+      });
+      f.resources.scope({ sidecarId: "local", directory: "/p" }, [], a);
+      owner.setDemand({ sessions: [a], selected: a });
+      await retentionTurn();
+      f.resources.scope({ sidecarId: "local", directory: "/away" });
+      owner.setDemand({ sessions: [] });
+      await retentionTurn();
+      assertEquals(
+        references,
+        ["session"],
+        "the server must keep the opened entry even with no view listing it",
+      );
+      f.receive("local", {
+        t: "inbox.patch",
+        generation: "opened",
+        from: 0,
+        revision: 1,
+        ops: [{
+          op: "project.upsert",
+          project: retentionSnapshot().projects[0],
+        }],
+      });
+      await retentionTurn();
+      if (late) {
+        assertEquals(owner.get(a)!.state.temperature, "warm");
+        assertEquals(references, ["session"]);
+        f.receive("local", {
+          t: "index.patch",
+          rev: 1,
+          ops: [{ op: "upsert", entry: entry() }],
+        });
+        await retentionTurn();
+      }
+      assertEquals(owner.get(a)!.state.temperature, "cold");
+      assertEquals(references, []);
+    } finally {
+      release();
+      owner.stop();
+      f.resources.stop();
+    }
+  });
+}
+
+for (const state of ["working", "blocked", "finished"] as const) {
+  Deno.test(`project retention keeps inactive projects with ${state} work and releases after it ends`, async () => {
+    const f = fixture();
+    try {
+      f.receive("local", { t: "index.snapshot", rev: 0, entries: [entry()] });
+      const inbox = retentionSnapshot();
+      inbox.entities![entityKey("project", "/p")] = presentedEntity(
+        "project",
+        "/p",
+        state,
+      );
+      f.receive("local", {
+        t: "inbox.snapshot",
+        generation: "retention",
+        revision: 0,
+        inbox,
+      });
+      await retentionTurn();
+      assertEquals(retentionLookup(f.resources), false);
+      f.receive("local", {
+        t: "inbox.patch",
+        generation: "retention",
+        from: 0,
+        revision: 1,
+        ops: [projectEntity("/p", "none")],
+      });
+      await retentionTurn();
+      assertEquals(retentionLookup(f.resources), true);
+      f.receive("local", {
+        t: "inbox.patch",
+        generation: "retention",
+        from: 1,
+        revision: 2,
+        ops: [projectEntity("/p", state)],
+      });
+      await retentionTurn();
+      assertEquals(retentionLookup(f.resources), false);
+    } finally {
+      f.resources.stop();
+    }
+  });
+}
+
+for (const state of ["none", "working", "blocked"] as const) {
+  Deno.test(`project retention follows archived placement with ${state} work`, async () => {
+    const f = fixture();
+    try {
+      f.receive("local", { t: "index.snapshot", rev: 0, entries: [entry()] });
+      const inbox = retentionSnapshot(false);
+      inbox.summaries = {
+        "/p": {
+          directory: "/p",
+          status: state,
+          lastActivity: 1,
+          sessionCount: 1,
+          unseenCount: 0,
+          authority: "current",
+          archived: true,
+        },
+      };
+      inbox.entities![entityKey("project", "/p")] = presentedEntity(
+        "project",
+        "/p",
+        state,
+      );
+      f.receive("local", {
+        t: "inbox.snapshot",
+        generation: "retention",
+        revision: 0,
+        inbox,
+      });
+      await retentionTurn();
+      assertEquals(retentionLookup(f.resources), state === "none");
+    } finally {
+      f.resources.stop();
+    }
+  });
+}
+
+Deno.test("project retention recovers deferred changes on entity freshness without another inbox", async () => {
+  const f = fixture();
+  try {
+    f.receive("local", { t: "index.snapshot", rev: 0, entries: [entry()] });
+    f.store.update((draft) => {
+      draft.list[0].status = "reconnecting";
+    });
+    f.receive("local", {
+      t: "inbox.snapshot",
+      generation: "retention",
+      revision: 0,
+      inbox: retentionSnapshot(),
+    });
+    await retentionTurn();
+    assertEquals(retentionLookup(f.resources), false);
+    f.store.update((draft) => {
+      draft.list[0].status = "connected";
+    });
+    await retentionTurn();
+    assertEquals(retentionLookup(f.resources), true);
+  } finally {
+    f.resources.stop();
+  }
+});
+
+Deno.test("project retention looks up the resolved project and isolates servers", async () => {
+  const f = fixture();
+  try {
+    f.receive("local", {
+      t: "index.snapshot",
+      rev: 0,
+      entries: [entry("session", "/p/nested")],
+    });
+    f.receive("remote", { t: "index.snapshot", rev: 0, entries: [entry()] });
+    const inbox = retentionSnapshot();
+    inbox.summaries = {
+      "/p": {
+        directory: "/p",
+        status: "none",
+        lastActivity: 1,
+        sessionCount: 1,
+        unseenCount: 0,
+        authority: "current",
+        scopes: ["/p", "/p/nested"],
+        memberships: [{
+          source: "native",
+          repoID: "p",
+          directory: "/p/nested",
+          leafDirectory: "/p",
+          availability: "present",
+          kind: "checkout",
+        }],
+      },
+    };
+    f.receive("local", {
+      t: "inbox.snapshot",
+      generation: "retention",
+      revision: 0,
+      inbox,
+    });
+    f.receive("remote", {
+      t: "inbox.snapshot",
+      generation: "retention",
+      revision: 0,
+      inbox: retentionSnapshot(false),
+    });
+    await retentionTurn();
+    assertEquals(retentionLookup(f.resources), true);
+    assertEquals(
+      f.resources.projectReleased!({
+        sidecarId: "remote",
+        sessionID: "session",
+      }),
+      false,
+    );
+  } finally {
+    f.resources.stop();
+  }
+});
+
+Deno.test("project retention defers stale and history-pending evidence then recomputes when both clear", async () => {
+  const f = fixture();
+  try {
+    f.receive("local", { t: "index.snapshot", rev: 0, entries: [entry()] });
+    f.receive("local", {
+      t: "inbox.snapshot",
+      generation: "retention",
+      revision: 0,
+      inbox: retentionSnapshot(false),
+    });
+    await retentionTurn();
+    f.store.update((draft) => {
+      draft.list[0].status = "reconnecting";
+    });
+    f.receive("local", {
+      t: "inbox.patch",
+      generation: "retention",
+      from: 0,
+      revision: 1,
+      ops: [{ op: "project.upsert", project: retentionSnapshot().projects[0] }],
+    });
+    await retentionTurn();
+    assertEquals(retentionLookup(f.resources), false);
+    f.receive(
+      "local",
+      { t: "harness", target: { id: "native", historyPending: true } } as never,
+    );
+    f.store.update((draft) => {
+      draft.list[0].status = "connected";
+    });
+    f.receive("local", {
+      t: "inbox.snapshot",
+      generation: "retention",
+      revision: 2,
+      inbox: retentionSnapshot(),
+    });
+    await retentionTurn();
+    assertEquals(retentionLookup(f.resources), false);
+    f.receive(
+      "local",
+      {
+        t: "harness",
+        target: { id: "native", historyPending: false },
+      } as never,
+    );
+    await retentionTurn();
+    assertEquals(retentionLookup(f.resources), true);
+  } finally {
+    f.resources.stop();
+  }
+});
+
+Deno.test("project retention releases removed projects despite retained session metadata and reactivates on return", async () => {
+  const f = fixture();
+  try {
+    f.receive("local", { t: "index.snapshot", rev: 0, entries: [entry()] });
+    f.receive("local", {
+      t: "inbox.snapshot",
+      generation: "retention",
+      revision: 0,
+      inbox: retentionSnapshot(false),
+    });
+    await retentionTurn();
+    assertEquals(retentionLookup(f.resources), false);
+    f.receive("local", {
+      t: "inbox.snapshot",
+      generation: "retention",
+      revision: 1,
+      inbox: {
+        projects: [],
+        tasks: [],
+        seen: {},
+        finishes: {},
+        pathTemplates: [],
+        entities: {},
+      },
+    });
+    await retentionTurn();
+    assertEquals(retentionLookup(f.resources), true);
+    f.resources.entities("local").stale(true);
+    f.resources.entities("local").stale(false);
+    await retentionTurn();
+    assertEquals(
+      retentionLookup(f.resources),
+      true,
+      "freshness cannot revive a removed project",
+    );
+    f.receive("local", {
+      t: "inbox.snapshot",
+      generation: "retention",
+      revision: 2,
+      inbox: retentionSnapshot(false),
+    });
+    await retentionTurn();
+    assertEquals(retentionLookup(f.resources), false);
+  } finally {
     f.resources.stop();
   }
 });

@@ -7,12 +7,17 @@ import {
 } from "@otk/client";
 
 /** Independent public-entry consumer: no UI, native or application imports. */
-export async function transcriptConsumer(base: string, clock: TranscriptClock) {
+export async function transcriptConsumer(
+  base: string,
+  clock: TranscriptClock,
+  projectReleased?: Parameters<typeof createTranscripts>[0]["projectReleased"],
+) {
   const index = createIndex();
   const owner = createTranscripts({
     connection: () => connection,
     entry: (server, id) => index.get(server, id),
     clock,
+    projectReleased,
   });
   const connection = new SidecarConnection(base, {
     status() {},
