@@ -927,6 +927,14 @@ returns refs, keys, favourite flags and subtitles (only favourite/recent
 groups). Dispose ends catalog publication and deferred draft intents. Captured
 successful normal sends can still record recency after view replacement.
 
+`draft-place.ts` decides where an unsent session would run
+(`resolveDraftPlaceInstances`), which slot and instance its composer uses, what
+that instance accepts and the model source of each slot.
+`createDraftCatalogs(resources)` owns the catalog leases borrowed for that
+place. `update(facts)` can be repeated: the same project and instances keep
+their leases and only move the selection, a change releases them before new ones
+open, and a live session releases them. `dispose` is final.
+
 `createModelCatalog({connection, load, factory?})` owns one session/directory's
 model metadata: one in-flight request, invocation-current
 loading/error/last-good state, connection-generation invalidation, explicit

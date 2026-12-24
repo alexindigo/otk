@@ -266,6 +266,8 @@ export * from "./session-title.ts";
 export * from "./input-guard.ts";
 export * from "./shell-navigation.ts";
 export * from "./task-navigation.ts";
+export * from "./draft-place.ts";
+export * from "./draft-catalogs.ts";
 export {
   belongsToSession,
   isAttentionOp,

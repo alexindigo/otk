@@ -582,6 +582,10 @@ advertised capability on at least one connected server. All resource reads
 remain live. Its permission and question memos only remember the previous value;
 the client's `request-docks.ts` decides the next one.
 
+`shell/draft-ports.ts` keeps one set of ports from an unsent draft to its live
+session. Its memos hold values only: the client's `draft-place.ts` decides the
+place, slot and offers, and `createDraftCatalogs` owns the borrowed catalogs.
+
 Features can provide triggers and autocomplete sources, key handling,
 paste/drop, submission transforms, completion hooks, chips, actions and
 overlays. Shell, mentions, slash, history, paste, attachments and editor each
