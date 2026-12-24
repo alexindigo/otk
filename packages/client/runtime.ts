@@ -604,6 +604,7 @@ export function createClientRuntime(
   }
   const transcriptScopes = createTranscriptScopes({ resources, session });
   scope.add(() => {
+    navigation.stop();
     transcriptScopes.stop();
     actions.dispose();
   });

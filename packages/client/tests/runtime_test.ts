@@ -15,6 +15,7 @@ import {
 import { drain, until } from "../../../tests/story/kit/waits.ts";
 import { createDisclosures } from "../disclosure.ts";
 import { presentedEntity } from "../entity-state.ts";
+import { projectHash } from "../project-navigation.ts";
 import { createClientRuntime } from "../runtime.ts";
 import { createState } from "../state.ts";
 
@@ -44,6 +45,7 @@ function sessionRow(id: string, directory: string): IndexEntry {
 function runtime(
   environment = manualEnvironment(),
   hostOptions: FakeHostOptions = {},
+  history = manualHistory(),
 ) {
   const host = new FakeHost({ now: environment.now, ...hostOptions });
   const reports: unknown[] = [];
@@ -59,7 +61,7 @@ function runtime(
     presence: () => ({ focused: true, visible: true }),
     reloadPage: () => void reloads.push(environment.now()),
     exportCheckpoint: () => {},
-    history: manualHistory(),
+    history,
     transport: host.boundaries(),
   });
   return { runtime: built, environment, host, reports, reloads };
@@ -103,6 +105,36 @@ Deno.test("client runtime checkpoints on page exit only until disposed", async (
   client.dispose();
   environment.exitPage();
   assertEquals(written(), []);
+});
+
+Deno.test("a disposed runtime stops following the page's history and leaves a later page's listener alone", async () => {
+  const history = manualHistory();
+  const visit = (directory: string) => {
+    const hash = projectHash({ sidecarId: "local", directory });
+    history.history.pushState(null, "", hash);
+    history.history.go(0);
+  };
+  const { runtime: first } = runtime(undefined, undefined, history);
+  const { runtime: second } = runtime(undefined, undefined, history);
+  const { runtime: third } = runtime(undefined, undefined, history);
+  const project = (client: typeof first) =>
+    client.navigation.state.project?.directory;
+  await Promise.all([first, second, third].map((c) => c.reload.ready));
+  first.navigation.start();
+  visit("/a");
+  assertEquals(project(first), "/a");
+  first.dispose();
+  visit("/b");
+  assertEquals(project(first), "/a");
+
+  // The shell stops navigation itself before it disposes the runtime.
+  second.navigation.start();
+  second.navigation.stop();
+  third.navigation.start();
+  second.dispose();
+  visit("/c");
+  assertEquals(project(third), "/c");
+  third.dispose();
 });
 
 Deno.test("a page's session owner reaches the runtime's resources before the index names it", async () => {
