@@ -17,6 +17,36 @@ export interface ClientPageOptions {
   environment: ManualEnvironment;
   host: FakeHost;
   history: ManualHistory;
+  /** Whether the user is at the page; always, unless the story says. */
+  presence?: ManualPresence;
+}
+
+/** The user leaves the page and comes back to it. */
+export interface ManualPresence {
+  readonly away: boolean;
+  leave(): void;
+  comeBack(): void;
+  observe(listener: () => void): () => void;
+}
+
+export function manualPresence(): ManualPresence {
+  const listeners = new Set<() => void>();
+  let away = false;
+  const move = (next: boolean) => {
+    away = next;
+    for (const listener of [...listeners]) listener();
+  };
+  return {
+    get away() {
+      return away;
+    },
+    leave: () => move(true),
+    comeBack: () => move(false),
+    observe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  };
 }
 
 export interface ClientPage {
@@ -39,7 +69,11 @@ export function clientPage(o: ClientPageOptions): ClientPage {
     forkReplyTime: String,
     disclosures: () => createDisclosures({ factory: createState }),
     retireTranscriptScope: () => {},
-    presence: () => ({ focused: true, visible: true }),
+    presence: () => ({
+      focused: !o.presence?.away,
+      visible: !o.presence?.away,
+    }),
+    ...(o.presence ? { observePresence: o.presence.observe } : {}),
     reloadPage: () => {},
     exportCheckpoint: () => {},
     history: o.history,

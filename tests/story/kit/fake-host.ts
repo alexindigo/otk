@@ -83,8 +83,8 @@ export interface HostConnection {
 export interface CallScript {
   /** Only calls whose params satisfy this match the script. */
   match?(params: unknown): boolean;
-  /** The reply; a function sees the call. */
-  reply?: HostReply | ((call: HostCall) => HostReply);
+  /** The reply; a function sees the call, and may answer it later. */
+  reply?: HostReply | ((call: HostCall) => HostReply | Promise<HostReply>);
   /** Hold the result until the gate is released (its value, when given,
    * replaces `reply`), failed (an error result) or closed (never answered). */
   hold?: Gate<HostReply | void>;
@@ -165,6 +165,7 @@ export class FakeHost {
   } = {};
   readonly window: { id: string; expiresAt: number };
 
+  #frameListeners = new Set<(socket: number, frame: ClientFrame) => void>();
   #violations: string[] = [];
   #violated = Promise.withResolvers<string>();
   #order = 0;
@@ -236,6 +237,15 @@ export class FakeHost {
   /** The next welcome names a new server instance (a server restart). */
   replaceInstance(): void {
     this.#instance++;
+  }
+
+  /** Hear every client frame once the host has handled it, so a real server
+   * owner can stand behind the host. */
+  observeFrames(
+    listener: (socket: number, frame: ClientFrame) => void,
+  ): () => void {
+    this.#frameListeners.add(listener);
+    return () => this.#frameListeners.delete(listener);
   }
 
   // ---- driving ---------------------------------------------------------
@@ -400,6 +410,11 @@ export class FakeHost {
       this.#violate(`socket ${id}: ${frame.t} sent on a closed socket`);
       return;
     }
+    this.#handle(id, frame);
+    for (const listener of [...this.#frameListeners]) listener(id, frame);
+  }
+
+  #handle(id: number, frame: ClientFrame): void {
     switch (frame.t) {
       case "hello":
         this.connections[id - 1].hello = frame;
@@ -525,12 +540,15 @@ export class FakeHost {
       return call;
     }
     script.used++;
-    const decide = (value?: HostReply | void): HostReply =>
+    const decide = (
+      value?: HostReply | void,
+    ): HostReply | Promise<HostReply> =>
       value ??
         (typeof script.reply === "function"
           ? script.reply(call)
           : script.reply ?? { result: null });
-    const immediate = script.hold ? undefined : decide();
+    const decided = script.hold ? script.hold.wait().then(decide) : decide();
+    const immediate = decided instanceof Promise ? undefined : decided;
     // A rejection replaces admission; everything else is admitted first.
     if (transport === "ws" && !(immediate && "rejected" in immediate)) {
       this.#send(socket!, this.#accepted(ref), call.order);
@@ -543,8 +561,8 @@ export class FakeHost {
       return call;
     }
     call.status = "held";
-    const result = script.hold!.wait().then(
-      (value) => decide(value),
+    const result = Promise.resolve(decided).then(
+      (reply) => reply,
       (cause) =>
         cause instanceof Error && cause.name === "GateClosed"
           ? undefined

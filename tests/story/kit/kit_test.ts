@@ -9,10 +9,14 @@ import {
   manualEnvironment,
 } from "../../support/manual-environment.ts";
 import { manualHistory } from "../../support/manual-history.ts";
+import { fixture as stateDirectory } from "../../support/config.ts";
+import { test } from "../../support/resources.ts";
 import { FakeHost, hostFailure, sameRequest, watchAbort } from "./fake-host.ts";
 import { Gate, GateClosed } from "./gate.ts";
 import { step, story, StoryFailure } from "./story.ts";
-import { clientPage } from "./client-page.ts";
+import { attentionView } from "./attention-view.ts";
+import { clientPage, manualPresence } from "./client-page.ts";
+import { coreWorkspace } from "./core-workspace.ts";
 import { workspace } from "./workspace.ts";
 import { drain, eventually, until, WaitFailure } from "./waits.ts";
 
@@ -673,6 +677,124 @@ Deno.test("a fallback answers only what no script takes", async () => {
   assertEquals(await permissions(app.connection, "s1"), []);
   await assertRejects(() => permissions(app.connection, "s1"));
   app.connection.stop();
+});
+
+Deno.test("a reply may be decided later, and every handled frame is heard", async () => {
+  const { host, app } = fixture();
+  const decided = Promise.withResolvers<{ result: unknown }>();
+  const heard: string[] = [];
+  const release = host.observeFrames((socket, frame) => {
+    // The host has already answered the hello it reports.
+    heard.push(`${socket} ${frame.t} ${host.connected ?? "unwelcomed"}`);
+  });
+  host.on("permission.list", { reply: () => decided.promise });
+  await story("a late decision", {
+    host,
+    cleanup: [() => app.connection.stop()],
+  }, [
+    step("connect", () => connect(host, app)),
+    step("the call waits for its reply", async () => {
+      const asked = track(permissions(app.connection, "s1"));
+      await drain();
+      assertEquals(asked.state, "pending");
+      assertEquals(host.callsTo("permission.list")[0].status, "held");
+      decided.resolve({ result: [] });
+      await until(() => asked.state === "resolved", "the reply");
+      assertEquals(asked.value, []);
+      assertEquals(host.callsTo("permission.list")[0].status, "replied");
+    }),
+    step("frames are heard until released", async () => {
+      assertEquals(heard[0], "1 hello 1");
+      release();
+      const before = heard.length;
+      await permissions(app.connection, "s1");
+      assertEquals(heard.length, before);
+    }),
+  ]);
+});
+
+Deno.test("presence reports every move until released", () => {
+  const presence = manualPresence();
+  const moves: boolean[] = [];
+  const release = presence.observe(() => moves.push(presence.away));
+  assertEquals(presence.away, false);
+  presence.leave();
+  presence.comeBack();
+  release();
+  presence.leave();
+  assertEquals(moves, [true, false]);
+  assertEquals(presence.away, true);
+});
+
+test("a core workspace derives, publishes and keeps what the page shows", async () => {
+  const environment = manualEnvironment({ now: 1_000 });
+  const host = new FakeHost({ now: environment.now });
+  const project = { sidecarId: "local", directory: "/project" };
+  const core = await coreWorkspace(host, {
+    root: await stateDirectory(),
+    directory: project.directory,
+    sessions: [{ id: "tstv1-a" }],
+    tasks: { A: ["tstv1-a"] },
+  });
+  const page = clientPage({ environment, host, history: manualHistory() });
+  const view = attentionView(page, project);
+  const connected = async (socket: number) => {
+    await until(() => host.connected === socket, `socket ${socket}`, {
+      abort: () => host.violation(),
+    });
+    await core.idle();
+  };
+  const finished = "finished | finished | no helpers | 1";
+  await story("a core workspace behind one page", {
+    host,
+    cleanup: [() => core.stop(), () => {
+      view.stop();
+      page.close();
+    }],
+  }, [
+    step("native facts reach the page as core's verdict", async () => {
+      await page.start();
+      await connected(1);
+      assertEquals(view.told(core.taskID("A")), "none | none | no helpers | 0");
+      core.native("tstv1-a", {
+        terminal: 10,
+        runID: "run",
+        outcome: "failed",
+        terminalOrigin: "live",
+      });
+      await core.idle();
+      assertEquals(
+        view.told(core.taskID("A")),
+        "blocked | blocked | no helpers | 1",
+      );
+      core.native("tstv1-a", {
+        terminal: 20,
+        runID: "next",
+        outcome: "succeeded",
+        terminalOrigin: "live",
+      });
+      await core.idle();
+      assertEquals(view.told(core.taskID("A")), finished);
+    }),
+    step("a restart keeps the tasks and the facts", async () => {
+      const task = core.taskID("A");
+      host.disconnect();
+      await until(
+        () => page.client.sidecars.state.list[0].status === "reconnecting",
+        "the client to notice the loss",
+      );
+      await core.restart();
+      host.replaceInstance();
+      environment.advance(1_000);
+      await connected(2);
+      assertEquals(core.taskID("A"), task);
+      assertEquals(view.told(task), finished);
+    }),
+    step("a name it does not have is refused", () => {
+      assertThrows(() => core.taskID("B"), Error, "no task B");
+      assertThrows(() => core.native("b", {}), Error, "no session b");
+    }),
+  ]);
 });
 
 Deno.test("a workspace answers from its state and publishes only when told", async () => {
