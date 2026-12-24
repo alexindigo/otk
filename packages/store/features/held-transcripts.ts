@@ -24,66 +24,133 @@ export const heldTranscriptsMigrations: FeatureMigrations = {
   }, {
     version: 5,
     sql: new URL("./migrations/held-transcripts/005.sql", import.meta.url),
+  }, {
+    version: 6,
+    sql: new URL("./migrations/held-transcripts/006.sql", import.meta.url),
   }],
 };
 
 export const MAX_HELD_SESSIONS = 128;
 
-/** Evict oldest held transcript sessions beyond maxSessions in one bounded pass. */
-export function evictExcessHeldSessions(
-  table: OtkDb["connection"],
+/** Distinct session pairs one legacy drain step visits. */
+export const HELD_LEGACY_DRAIN_SEEKS = 16;
+
+/** Last session pair the legacy drain visited; `null` before the first seek. */
+export interface HeldLegacyDrainCursor {
+  instanceID: string | null;
+  sessionID: string | null;
+}
+
+type HeldTable = OtkDb["connection"];
+
+/** Durable legacy drain cursor, or `undefined` once drained (and on fresh
+ * databases, which never had pre-v5 rows). */
+export function readHeldLegacyDrain(
+  table: HeldTable,
+): HeldLegacyDrainCursor | undefined {
+  const row = table.prepare(
+    `SELECT instance_id, session_id FROM held_transcript_legacy_drain
+     WHERE id = 1`,
+  ).get();
+  if (!row) return undefined;
+  return {
+    instanceID: row.instance_id == null ? null : String(row.instance_id),
+    sessionID: row.session_id == null ? null : String(row.session_id),
+  };
+}
+
+/** The message-table session pair after `cursor`: one O(log n) PK seek. */
+export function nextHeldMessageSession(
+  table: HeldTable,
+  cursor: HeldLegacyDrainCursor,
+): { instanceID: string; sessionID: string } | undefined {
+  const row = cursor.instanceID === null || cursor.sessionID === null
+    ? table.prepare(
+      `SELECT instance_id, session_id FROM held_transcript_messages
+       ORDER BY instance_id, session_id LIMIT 1`,
+    ).get()
+    : table.prepare(
+      `SELECT instance_id, session_id FROM held_transcript_messages
+       WHERE (instance_id, session_id) > (?, ?)
+       ORDER BY instance_id, session_id LIMIT 1`,
+    ).get(cursor.instanceID, cursor.sessionID);
+  return row
+    ? { instanceID: String(row.instance_id), sessionID: String(row.session_id) }
+    : undefined;
+}
+
+/** One bounded step of the one-time legacy drain, inside the caller's write
+ * transaction: up to `seeks` pairs after the cursor, deleting message rows of
+ * pairs without a session row. Persists the cursor, or deletes the marker when
+ * no pair remains. Returns the next cursor (`undefined` = drained). */
+export function drainHeldLegacyStep(
+  table: HeldTable,
+  cursor: HeldLegacyDrainCursor,
+  seeks = HELD_LEGACY_DRAIN_SEEKS,
+): { cursor: HeldLegacyDrainCursor | undefined; drained: number } {
+  if (!table.isTransaction) {
+    throw new Error(
+      "Legacy held transcript drain requires a write transaction",
+    );
+  }
+  const tracked = table.prepare(
+    `SELECT 1 FROM held_transcript_sessions
+     WHERE instance_id = ? AND session_id = ?`,
+  );
+  const dropMessages = table.prepare(
+    `DELETE FROM held_transcript_messages
+     WHERE instance_id = ? AND session_id = ?`,
+  );
+  let next = cursor;
+  let drained = 0;
+  for (let seek = 0; seek < seeks; seek++) {
+    const pair = nextHeldMessageSession(table, next);
+    if (!pair) {
+      table.prepare("DELETE FROM held_transcript_legacy_drain WHERE id = 1")
+        .run();
+      return { cursor: undefined, drained };
+    }
+    if (!tracked.get(pair.instanceID, pair.sessionID)) {
+      dropMessages.run(pair.instanceID, pair.sessionID);
+      drained++;
+    }
+    next = pair;
+  }
+  table.prepare(
+    `UPDATE held_transcript_legacy_drain SET instance_id = ?, session_id = ?
+     WHERE id = 1`,
+  ).run(next.instanceID, next.sessionID);
+  return { cursor: next, drained };
+}
+
+/** Evict the oldest held sessions beyond maxSessions in one bounded pass. */
+export function evictOldestHeldSessions(
+  table: HeldTable,
   maxSessions: number,
-  legacyDrainLimit = 16,
 ): number {
   const row = table.prepare(
     "SELECT COUNT(*) AS count FROM held_transcript_sessions",
   ).get() as { count?: number } | undefined;
   const count = Number(row?.count ?? 0);
-  let evicted = 0;
-  if (count > maxSessions) {
-    const excess = count - maxSessions;
-    const victims = table.prepare(
-      `SELECT instance_id, session_id FROM held_transcript_sessions
-       ORDER BY touched_at ASC, instance_id ASC, session_id ASC
-       LIMIT ?`,
-    ).all(excess) as { instance_id: string; session_id: string }[];
-    const dropMessages = table.prepare(
-      `DELETE FROM held_transcript_messages
-       WHERE instance_id = ? AND session_id = ?`,
-    );
-    const dropSession = table.prepare(
-      `DELETE FROM held_transcript_sessions
-       WHERE instance_id = ? AND session_id = ?`,
-    );
-    for (const victim of victims) {
-      dropMessages.run(victim.instance_id, victim.session_id);
-      dropSession.run(victim.instance_id, victim.session_id);
-      evicted++;
-    }
+  if (count <= maxSessions) return 0;
+  const victims = table.prepare(
+    `SELECT instance_id, session_id FROM held_transcript_sessions
+     ORDER BY touched_at ASC, instance_id ASC, session_id ASC
+     LIMIT ?`,
+  ).all(count - maxSessions) as { instance_id: string; session_id: string }[];
+  const dropMessages = table.prepare(
+    `DELETE FROM held_transcript_messages
+     WHERE instance_id = ? AND session_id = ?`,
+  );
+  const dropSession = table.prepare(
+    `DELETE FROM held_transcript_sessions
+     WHERE instance_id = ? AND session_id = ?`,
+  );
+  for (const victim of victims) {
+    dropMessages.run(victim.instance_id, victim.session_id);
+    dropSession.run(victim.instance_id, victim.session_id);
   }
-  // Incrementally drain legacy untracked sessions from pre-v5 databases without
-  // scanning or stalling startup.
-  if (count >= maxSessions && legacyDrainLimit > 0) {
-    const legacy = table.prepare(
-      `SELECT DISTINCT m.instance_id, m.session_id
-       FROM held_transcript_messages m
-       LEFT JOIN held_transcript_sessions s
-         ON s.instance_id = m.instance_id AND s.session_id = m.session_id
-       WHERE s.session_id IS NULL
-       LIMIT ?`,
-    ).all(legacyDrainLimit) as { instance_id: string; session_id: string }[];
-    if (legacy.length) {
-      const dropMessages = table.prepare(
-        `DELETE FROM held_transcript_messages
-         WHERE instance_id = ? AND session_id = ?`,
-      );
-      for (const victim of legacy) {
-        dropMessages.run(victim.instance_id, victim.session_id);
-        evicted++;
-      }
-    }
-  }
-  return evicted;
+  return victims.length;
 }
 
 export type HeldTranscriptKey = SessionDirectoryKey;
@@ -100,6 +167,8 @@ export interface HeldTranscriptEntry extends HeldTranscriptBody {
 /** Persistence owns window bounds and order; callers supply encoded bodies in source order. */
 export class HeldTranscripts {
   #lastTouch = 0;
+  // Committed legacy drain cursor; `undefined` once drained or never needed.
+  #legacy: HeldLegacyDrainCursor | undefined;
   constructor(
     readonly db: OtkDb,
     readonly directory: SessionDirectory = new SessionDirectory(db),
@@ -108,6 +177,19 @@ export class HeldTranscripts {
     if (!Number.isSafeInteger(maxSessions) || maxSessions < 1) {
       throw new TypeError("Invalid held transcript session cap");
     }
+    this.#legacy = readHeldLegacyDrain(db.connection);
+  }
+
+  /** Evict beyond the cap, then advance the legacy drain one bounded step.
+   * The in-memory cursor follows the durable one only after commit. */
+  #evictExcess(tx: StoreWrite): void {
+    const table = this.db.connection;
+    evictOldestHeldSessions(table, this.maxSessions);
+    if (!this.#legacy) return;
+    const { cursor } = drainHeldLegacyStep(table, this.#legacy);
+    this.db.afterCommit(tx, () => {
+      this.#legacy = cursor;
+    });
   }
 
   #touchClock(): number {
@@ -208,7 +290,7 @@ export class HeldTranscripts {
     const kept = entries.filter((entry, index) =>
       index >= first || entry.inProgress
     );
-    this.db.write(() => {
+    this.db.write((tx) => {
       if (!this.current({ instanceID, sessionID }, generation)) return;
       const table = this.db.connection;
       table.prepare(
@@ -240,7 +322,7 @@ export class HeldTranscripts {
            VALUES (?, ?, ?)
            ON CONFLICT(instance_id, session_id) DO UPDATE SET touched_at = excluded.touched_at`,
         ).run(instanceID, sessionID, this.#touchClock());
-        evictExcessHeldSessions(table, this.maxSessions);
+        this.#evictExcess(tx);
       } else {
         table.prepare(
           `DELETE FROM held_transcript_sessions
