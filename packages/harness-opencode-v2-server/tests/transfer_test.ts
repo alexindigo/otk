@@ -590,6 +590,8 @@ Deno.test("classifyQuiescence distinguishes idle, transiently busy and permanent
 });
 
 Deno.test("readSessionQuiescence checks active, clocks, revert, messages, inbox, jobs, schedules and nativeApplied", async () => {
+  let deletedDirectory = false;
+  const selectionReads: [string, string | null][] = [];
   let state: {
     active: Record<string, unknown>;
     session: Record<string, unknown>;
@@ -665,6 +667,19 @@ Deno.test("readSessionQuiescence checks active, clocks, revert, messages, inbox,
     if (url.pathname === "/api/shell") {
       return Response.json({ data: state.shells });
     }
+    if (
+      deletedDirectory &&
+      ["/api/agent", "/api/model/default"].includes(url.pathname)
+    ) {
+      const directory = url.searchParams.get("location[directory]");
+      selectionReads.push([url.pathname, directory]);
+      if (directory !== null) {
+        return Response.json({
+          _tag: "LocationNotFoundError",
+          message: `Location not found: ${directory}`,
+        }, { status: 404 });
+      }
+    }
     if (url.pathname === "/api/agent") {
       return Response.json({
         location: { directory: "/repo/a" },
@@ -728,6 +743,19 @@ Deno.test("readSessionQuiescence checks active, clocks, revert, messages, inbox,
     assertEquals(located.effectiveSelection, {
       model: { provider: "anthropic", model: "claude-default" },
     });
+
+    deletedDirectory = true;
+    const historical = await readSessionQuiescence(deps, {
+      sessionID: "opcv2-ses_1",
+    });
+    assertEquals(historical, located);
+    assertEquals(selectionReads, [
+      ["/api/agent", "/repo/a"],
+      ["/api/agent", null],
+      ["/api/model/default", "/repo/a"],
+      ["/api/model/default", null],
+    ]);
+    deletedDirectory = false;
     state = { ...state, agents: configuredAgents };
 
     // Active in session.active() -> busy (not blocked)

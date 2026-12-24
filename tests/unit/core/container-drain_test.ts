@@ -232,6 +232,7 @@ async function createTestEnv(options: {
   mounts?: readonly string[];
   backoffMs?: readonly number[];
   maxAttempts?: number;
+  now?: () => number;
   withSecondarySlot?: boolean;
   startContainerHook?: (id: string) => Promise<void>;
   promoteProfileHook?: (id: string) => Promise<void>;
@@ -419,6 +420,7 @@ async function createTestEnv(options: {
         backoffMs: options.backoffMs ?? [5, 10, 15],
         maxAttempts: options.maxAttempts ?? 3,
         periodicIntervalMs: 0,
+        now: options.now,
       },
     } satisfies ContainerDrainDeps,
   );
@@ -990,54 +992,81 @@ test("addendum 1(c): running subagent makes parent wait on source until subagent
   }
 });
 
-test("unknown target catalog holds tree without setting missingModels (no red light)", async () => {
-  const env = await createTestEnv();
+test("unknown target catalog backs off and stops at max attempts without reporting missing models", async () => {
+  let now = 0;
+  const delay = 60_000;
+  const env = await createTestEnv({
+    backoffMs: [delay, delay * 2],
+    maxAttempts: 3,
+    now: () => now,
+    startContainerHook: (id) => {
+      if (id.startsWith("gen2-")) {
+        env.transfers.get(id)!.models = new Error("catalog unreachable");
+      }
+      return Promise.resolve();
+    },
+  });
   try {
     const sourceID = await env.runtime.start({
       mode: "container",
       scope: env.scope,
       template: "debian",
     });
-    env.registerSession(sourceID, "sess-unknown", {
+    env.registerSession(sourceID, "root", {
+      childIDs: ["child"],
       model: { provider: "openai", model: "gpt-6.1-sol" },
     });
-
+    env.registerSession(sourceID, "child", { parentID: "root" });
     const { drainID } = env.coordinator.startUpgrade(sourceID);
-    await env.coordinator.waitForIdle(drainID);
-    // Re-test with an explicit startDrain where target catalog throws.
-    assertEquals(env.drainsStore.get(drainID)!.state, "completed");
+    const runPass = async () => {
+      env.coordinator.schedulePass(drainID);
+      await env.coordinator.waitForIdle(drainID);
+    };
+    const reason = "Could not read available models on target container";
+    const assertAttempts = (attempts: number, state: string) => {
+      assertEquals(
+        env.drainsStore.sessionStates(drainID).map((row) => [
+          row.sessionID,
+          row.attempts,
+          row.state,
+          row.reason,
+        ]),
+        [["child", attempts, state, reason], ["root", attempts, state, reason]],
+      );
+    };
 
-    const gen2 = env.drainsStore.get(drainID)!.targetInstance!;
-    // Create a second upgrade where target catalog throws immediately on start.
-    const env2 = await createTestEnv({
-      startContainerHook: (id) => {
-        if (id.startsWith("gen2-")) {
-          env2.transfers.get(id)!.models = new Error("catalog unreachable");
-        }
-        return Promise.resolve();
-      },
-    });
-    try {
-      const s2 = await env2.runtime.start({
-        mode: "container",
-        scope: env2.scope,
-        template: "debian",
-      });
-      env2.registerSession(s2, "sess-cat", {
-        model: { provider: "openai", model: "gpt-6.1-sol" },
-      });
-      const up2 = env2.coordinator.startUpgrade(s2);
-      await env2.coordinator.waitForIdle(up2.drainID);
-      assertEquals(env2.drainsStore.get(up2.drainID)!.state, "active");
-      assertEquals(env2.ownership.get("sess-cat"), s2);
-      const summary = env2.coordinator.summaryFor(s2)!;
-      assertEquals(summary.missingModels, undefined);
-      assertEquals(summary.blocked, 0);
-      assertEquals(summary.remaining, 1);
-    } finally {
-      await env2.cleanup();
-    }
-    assert(gen2);
+    await env.coordinator.waitForIdle(drainID);
+    assertAttempts(1, "blocked");
+    assertEquals(env.coordinator.summaryFor(sourceID)?.blocked, 0);
+    await runPass();
+    assertAttempts(1, "blocked");
+    now += delay;
+    await runPass();
+    assertAttempts(2, "blocked");
+    now += delay;
+    await runPass();
+    assertAttempts(2, "blocked");
+    now += delay;
+    await runPass();
+    assertAttempts(3, "failed");
+
+    const targetID = env.drainsStore.get(drainID)!.targetInstance!;
+    env.transfers.get(targetID)!.models = [{
+      provider: "openai",
+      model: "gpt-6.1-sol",
+      variants: ["low", "high"],
+    }];
+    now += delay * 2;
+    await runPass();
+    assertAttempts(3, "failed");
+    assertEquals(env.drainsStore.get(drainID)!.state, "active");
+    assertEquals(env.ownership.get("root"), sourceID);
+    assertEquals(env.coordinator.summaryFor(sourceID)?.blocked, 2);
+    assertEquals(env.coordinator.summaryFor(sourceID)?.blockedReason, reason);
+    assertEquals(
+      env.coordinator.summaryFor(sourceID)?.missingModels,
+      undefined,
+    );
   } finally {
     await env.cleanup();
   }
@@ -1502,6 +1531,75 @@ test("two-arm boot recovery: roll forward promoted target, fail staged/null targ
     assertEquals(env2.coordinator.summaryFor(sourceID)?.state, "failed");
   } finally {
     await env2.cleanup();
+  }
+});
+
+test("boot recovery resets failed active-drain rows before retrying transfer", async () => {
+  const env = await createTestEnv();
+  try {
+    const sourceID = await env.runtime.start({
+      mode: "container",
+      scope: env.scope,
+      template: "debian",
+    });
+    const targetID = await env.runtime.createStagedUpgradeProfile(sourceID);
+    await env.runtime.start(targetID);
+    await env.runtime.promoteStagedProfile(targetID);
+    env.registerSession(sourceID, "retry");
+
+    const drain = env.drainsStore.createStarting({
+      sourceInstance: sourceID,
+      targetInstance: targetID,
+      scopeKind: "program",
+      scopeID: "work",
+    });
+    env.drainsStore.activate(drain.id);
+    env.drainsStore.setSessionState(drain.id, "retry", "failed", {
+      attempts: 3,
+      reason: "previously exhausted",
+    });
+    const transferred = env.drainsStore.setSessionState(
+      drain.id,
+      "already-moved",
+      "transferred",
+    );
+    const cancelled = env.drainsStore.createStarting({
+      sourceInstance: "old-source",
+      scopeKind: "program",
+      scopeID: "old",
+    });
+    const cancelledFailure = env.drainsStore.setSessionState(
+      cancelled.id,
+      "cancelled-failure",
+      "failed",
+      { attempts: 3 },
+    );
+    env.drainsStore.cancel(cancelled.id);
+
+    const source = env.transfers.get(sourceID)!;
+    const observed: [string, number, string | null][] = [];
+    source.quiescenceHandler = ({ sessionID }) => {
+      const row = env.drainsStore.sessionStates(drain.id).find((record) =>
+        record.sessionID === sessionID
+      )!;
+      observed.push([row.state, row.attempts, row.reason]);
+      return Promise.resolve(
+        structuredClone(source.quiescence.get(sessionID)!),
+      );
+    };
+
+    await env.coordinator.resume();
+    await env.coordinator.waitForIdle(drain.id);
+
+    assertEquals(observed[0], ["pending", 0, null]);
+    assertEquals(env.ownership.get("retry"), targetID);
+    assertEquals(env.drainsStore.get(drain.id)?.state, "completed");
+    assertEquals(env.drainsStore.sessionStates(drain.id)[0], transferred);
+    assertEquals(env.drainsStore.sessionStates(cancelled.id), [
+      cancelledFailure,
+    ]);
+  } finally {
+    await env.cleanup();
   }
 });
 

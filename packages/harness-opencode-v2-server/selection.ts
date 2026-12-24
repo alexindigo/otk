@@ -7,7 +7,12 @@ import {
   type SelectionPlan,
   type SelectionRequest,
 } from "./selection-plan.ts";
-import { type ActionOperation, refuse, type V2Client } from "./client.ts";
+import {
+  type ActionOperation,
+  readWithLocationFallback,
+  refuse,
+  type V2Client,
+} from "./client.ts";
 import type { NativeSession } from "./messages.ts";
 
 /** Neutral agent/model/variant choice for one native submission. */
@@ -67,10 +72,14 @@ async function nativeAgents(
   session: NativeSession,
   signal?: AbortSignal,
 ) {
-  return (await client.read(
-    (api) => api.agent.list({ location: session.location }, { signal }),
-    signal,
-    "interactive",
+  return (await readWithLocationFallback(
+    (location) =>
+      client.read(
+        (api) => api.agent.list(location ? { location } : {}, { signal }),
+        signal,
+        "interactive",
+      ),
+    session.location?.directory,
   )).data ?? [];
 }
 
@@ -90,10 +99,14 @@ export async function nativeApplied(
     await nativeAgents(client, session, signal),
     session.agent,
   )?.model;
-  const model = configured ?? (await client.read(
-    (api) => api.model.default({ location: session.location }, { signal }),
-    signal,
-    "interactive",
+  const model = configured ?? (await readWithLocationFallback(
+    (location) =>
+      client.read(
+        (api) => api.model.default(location ? { location } : {}, { signal }),
+        signal,
+        "interactive",
+      ),
+    session.location?.directory,
   )).data;
   if (!model) return applied;
   return {
