@@ -609,6 +609,52 @@ export class V2Client {
 export function errorTag(cause: unknown): string | undefined {
   return taggedFailure(cause)?._tag;
 }
+
+/** Missing locations may be reported directly or wrapped by the read boundary. */
+export function isLocationNotFoundError(error: unknown): boolean {
+  let tagged = false;
+  let missingLocationReason = false;
+  let otherTag = false;
+  for (const cause of causes(error, 4)) {
+    const value = cause as {
+      status?: number;
+      _tag?: string;
+      name?: string;
+      detail?: { kind?: string };
+      data?: { name?: string };
+      facts?: FailureFacts;
+    };
+    const status = value.status ?? value.facts?.status;
+    if (status !== undefined && status !== 404) return false;
+    const tags = [value._tag, value.detail?.kind, value.data?.name];
+    if (
+      tags.includes("SessionNotFoundError") ||
+      value.name === "SessionNotFoundError" || value.facts?.sessionAbsent
+    ) return false;
+    tagged ||= tags.includes("LocationNotFoundError") ||
+      value.name === "LocationNotFoundError";
+    otherTag ||= tags.some((tag) => tag !== undefined);
+    const reason = value.facts?.reason;
+    missingLocationReason ||= status === 404 && typeof reason === "string" &&
+      reason.startsWith("Location not found:");
+  }
+  return tagged || !otherTag && missingLocationReason;
+}
+
+/** Retry a location-scoped read once using the native instance's own default. */
+export async function readWithLocationFallback<T>(
+  run: (location?: { directory: string }) => Promise<T>,
+  directory: string | undefined,
+): Promise<T> {
+  if (directory === undefined) return await run();
+  try {
+    return await run({ directory });
+  } catch (error) {
+    if (!isLocationNotFoundError(error)) throw error;
+  }
+  return await run();
+}
+
 function taggedFailure(cause: unknown): { _tag: string } | undefined {
   for (const value of causes(cause)) {
     if ("_tag" in value && typeof value._tag === "string") {
@@ -625,9 +671,11 @@ function nativeFailure(
     }
   }
 }
-function* causes(cause: unknown): Generator<object> {
+function* causes(cause: unknown, limit = Infinity): Generator<object> {
   const seen = new Set<object>();
-  while (cause && typeof cause === "object" && !seen.has(cause)) {
+  while (
+    cause && typeof cause === "object" && seen.size < limit && !seen.has(cause)
+  ) {
     seen.add(cause);
     yield cause;
     cause = Reflect.get(cause, "cause");
