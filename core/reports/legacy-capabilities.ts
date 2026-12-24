@@ -77,6 +77,8 @@ const capabilityMembers: {
     "availableModels",
     "exportSession",
     "importSession",
+    "exportCredentials",
+    "importCredentials",
     "removeUnownedCopy",
   ],
   revert: ["revert"],
@@ -387,6 +389,18 @@ export function additionalCapabilities(
             reason: value.reason,
           });
         },
+        ...(transfer.exportCredentials &&
+          declared("sessions.transfer.exportCredentials") && {
+          exportCredentials(input, signal) {
+            return result(transfer.exportCredentials!(input, call(signal)));
+          },
+        }),
+        ...(transfer.importCredentials &&
+          declared("sessions.transfer.importCredentials") && {
+          importCredentials(input, signal) {
+            return result(transfer.importCredentials!(input, call(signal)));
+          },
+        }),
         removeUnownedCopy(input, signal) {
           return result(transfer.removeUnownedCopy!(input, call(signal)));
         },

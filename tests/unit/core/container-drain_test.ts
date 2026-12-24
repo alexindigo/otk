@@ -233,6 +233,13 @@ async function createTestEnv(options: {
   withSecondarySlot?: boolean;
   startContainerHook?: (id: string) => Promise<void>;
   promoteProfileHook?: (id: string) => Promise<void>;
+  credentialPorts?: (
+    generation: number,
+    control: FakeTransferControl,
+  ) => Pick<
+    SessionTransferCapability,
+    "exportCredentials" | "importCredentials"
+  >;
 } = {}) {
   const dir = await tempDir("container-drain-");
   const db = new OtkDb(dir, [
@@ -278,7 +285,10 @@ async function createTestEnv(options: {
       transfers.set(id, control);
       const instance = instances.add(
         { id, kind: "stub" },
-        createHarnessWithTransfer(capability, control.providerListeners),
+        createHarnessWithTransfer({
+          ...capability,
+          ...options.credentialPorts?.(generation, control),
+        }, control.providerListeners),
       );
       const additional = [];
       if (options.withSecondarySlot) {
@@ -745,6 +755,94 @@ test("store query helpers: activeForScope, latestForInstance, quiet sets, unsett
     assertEquals(slots.slotsFor("prof-1").get("secondary"), sec);
   } finally {
     db.close();
+  }
+});
+
+test("upgrade seeds credentials before promotion and drains using the refreshed model list", async () => {
+  const steps: string[] = [];
+  const payload = {};
+  const model = { provider: "test-provider", model: "test-model" };
+  const env = await createTestEnv({
+    startContainerHook(id) {
+      if (id.startsWith("gen2-")) steps.push("start");
+      return Promise.resolve();
+    },
+    promoteProfileHook() {
+      steps.push("promote");
+      return Promise.resolve();
+    },
+    credentialPorts(generation, control) {
+      if (generation === 1) {
+        return {
+          exportCredentials() {
+            steps.push("export");
+            return Promise.resolve({ payload });
+          },
+        };
+      }
+      control.models = [];
+      return {
+        importCredentials(input) {
+          assert(input.payload === payload);
+          steps.push("import");
+          control.models = [{ ...model, variants: [] }];
+          return Promise.resolve();
+        },
+      };
+    },
+  });
+  try {
+    const sourceID = await env.runtime.start({
+      mode: "container",
+      scope: env.scope,
+      template: "debian",
+    });
+    env.registerSession(sourceID, "session-with-model", { model });
+    const { drainID } = env.coordinator.startUpgrade(sourceID);
+    await env.coordinator.waitForIdle(drainID);
+
+    const drain = env.drainsStore.get(drainID)!;
+    assertEquals(steps, ["start", "export", "import", "promote"]);
+    assertEquals(drain.state, "completed");
+    assertEquals(env.ownership.get("session-with-model"), drain.targetInstance);
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("credential import failure keeps the source current and stops the staged target", async () => {
+  const privateFailure = crypto.randomUUID();
+  const env = await createTestEnv({
+    credentialPorts(generation) {
+      return generation === 1
+        ? { exportCredentials: () => Promise.resolve({ payload: {} }) }
+        : {
+          importCredentials: () => Promise.reject(new Error(privateFailure)),
+        };
+    },
+  });
+  try {
+    const sourceID = await env.runtime.start({
+      mode: "container",
+      scope: env.scope,
+      template: "debian",
+    });
+    const { drainID } = env.coordinator.startUpgrade(sourceID);
+    await env.coordinator.waitForIdle(drainID);
+
+    const drain = env.drainsStore.get(drainID)!;
+    assert(drain.targetInstance);
+    assertEquals(drain.state, "failed");
+    assertEquals(env.promoted, []);
+    assertEquals(env.stopped, [drain.targetInstance]);
+    assert(env.runtime.isCurrent(sourceID));
+    assert(env.runtime.isStaged(drain.targetInstance));
+    assertEquals(
+      drain.error,
+      "Could not transfer provider credentials before promoting the container",
+    );
+  } finally {
+    await env.cleanup();
   }
 });
 

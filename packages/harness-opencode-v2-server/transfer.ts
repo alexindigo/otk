@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Call, SessionTransferCapability } from "@otk/contract";
 import { OpenCode } from "@opencode/client";
+import { isAbsolute, join, relative } from "@std/path";
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import type { V2Catalogs } from "./catalogs.ts";
 import { catalogReaders } from "./catalog-readers.ts";
 import {
@@ -83,6 +85,12 @@ export interface SessionTransferDeps {
   catalogs?: () => V2Catalogs | undefined;
   messages?: () => Messages | undefined;
   shells?: () => V2Shells | undefined;
+  credentials?: {
+    root: string;
+    database: string;
+    write(path: string, run: (db: Pick<DatabaseSync, "prepare">) => void): void;
+    changed(): void;
+  };
   exportTimeoutMs?: number;
   importTimeoutMs?: number;
 }
@@ -959,6 +967,162 @@ export async function removeUnownedNativeSession(
   }
 }
 
+// Keep referenced accounts ahead of their state rows in the import transaction.
+const credentialTables = [
+  "credential",
+  "account",
+  "account_state",
+  "control_account",
+  "env_secret",
+] as const;
+type CredentialTable = (typeof credentialTables)[number];
+type CredentialRows = { columns: string[]; rows: SQLInputValue[][] };
+type CredentialSnapshot = {
+  version: 1;
+  tables: Partial<Record<CredentialTable, CredentialRows>>;
+};
+
+function sqlIdentifier(name: string): string {
+  return `"${name.replaceAll('"', '""')}"`;
+}
+
+function credentialColumns(
+  db: Pick<DatabaseSync, "prepare">,
+  table: CredentialTable,
+): string[] {
+  const present = db.prepare(
+    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+  ).get(table);
+  return present
+    ? db.prepare(`PRAGMA table_info(${sqlIdentifier(table)})`).all()
+      .map((column) => String(column.name))
+    : [];
+}
+
+async function privateCredentialPath(
+  { database, root }: NonNullable<SessionTransferDeps["credentials"]>,
+): Promise<string> {
+  const entry = relative(root, database);
+  if (
+    !entry || entry === ".." || entry.startsWith("../") || isAbsolute(entry)
+  ) {
+    throw new Error("Credential database is outside the container profile");
+  }
+  if (!(await Deno.lstat(root)).isDirectory) throw new Error();
+  const path = join(await Deno.realPath(root), entry);
+  if (!(await Deno.lstat(path)).isFile || await Deno.realPath(path) !== path) {
+    throw new Error("Credential database is not a private regular file");
+  }
+  return path;
+}
+
+async function exportCredentials(
+  source: NonNullable<SessionTransferDeps["credentials"]>,
+  signal?: AbortSignal,
+): Promise<{ payload?: unknown }> {
+  signal?.throwIfAborted();
+  let path: string;
+  try {
+    path = await privateCredentialPath(source);
+  } catch (error) {
+    // An unstarted source may not have a native database yet.
+    if (error instanceof Deno.errors.NotFound) return {};
+    throw new Error("Could not open the source provider credential database");
+  }
+  signal?.throwIfAborted();
+  try {
+    using db = new DatabaseSync(path, { readOnly: true });
+    if (db.prepare("PRAGMA database_list").get()?.file !== path) {
+      throw new Error();
+    }
+    db.exec("BEGIN");
+    const tables: CredentialSnapshot["tables"] = {};
+    for (const table of credentialTables) {
+      const columns = credentialColumns(db, table);
+      if (!columns.length) continue;
+      const read = db.prepare(
+        `SELECT ${columns.map(sqlIdentifier).join(", ")} FROM ${
+          sqlIdentifier(table)
+        }`,
+      );
+      read.setReadBigInts(true);
+      const rows = read.all().map((row) =>
+        columns.map((column) => row[column])
+      );
+      if (rows.length) tables[table] = { columns, rows };
+    }
+    db.exec("COMMIT");
+    return Object.keys(tables).length
+      ? { payload: { version: 1, tables } satisfies CredentialSnapshot }
+      : {};
+  } catch {
+    throw new Error("Could not export provider credentials");
+  }
+}
+
+function insertCredentialRows(
+  db: Pick<DatabaseSync, "prepare">,
+  table: CredentialTable,
+  { columns, rows }: CredentialRows,
+): void {
+  const targetColumns = credentialColumns(db, table);
+  if (!targetColumns.length) return;
+  const shared = targetColumns.flatMap((name) => {
+    const index = columns.indexOf(name);
+    return index < 0 ? [] : [{ name, index }];
+  });
+  if (!shared.length) throw new Error();
+  const insert = db.prepare(
+    `INSERT OR IGNORE INTO ${sqlIdentifier(table)} (${
+      shared.map(({ name }) => sqlIdentifier(name)).join(", ")
+    }) VALUES (${shared.map(() => "?").join(", ")})`,
+  );
+  for (const row of rows) {
+    if (!Array.isArray(row) || row.length !== columns.length) throw new Error();
+    insert.run(...shared.map(({ index }) => row[index]));
+  }
+}
+
+async function importCredentials(
+  deps: SessionTransferDeps,
+  destination: NonNullable<SessionTransferDeps["credentials"]>,
+  payload: unknown,
+  signal?: AbortSignal,
+): Promise<void> {
+  signal?.throwIfAborted();
+  try {
+    const snapshot = payload as CredentialSnapshot;
+    if (snapshot?.version !== 1 || !snapshot.tables) throw new Error();
+    const path = await privateCredentialPath(destination);
+    signal?.throwIfAborted();
+    destination.write(path, (db) => {
+      for (const table of credentialTables) {
+        const source = snapshot.tables[table];
+        if (source?.rows.length) insertCredentialRows(db, table, source);
+      }
+    });
+  } catch {
+    signal?.throwIfAborted();
+    throw new Error("Could not import provider credentials");
+  }
+
+  try {
+    signal?.throwIfAborted();
+    // Rebuild native location services so provider plugins see the new
+    // accounts even when they were initialized before the database import.
+    await deps.client().boundedEffect(
+      (api) => api.location.reload({ signal }),
+      deps.importTimeoutMs ?? DEFAULT_IMPORT_TIMEOUT_MS,
+    );
+    signal?.throwIfAborted();
+    deps.catalogs?.()?.reset();
+    destination.changed();
+  } catch {
+    signal?.throwIfAborted();
+    throw new Error("Could not refresh providers after importing credentials");
+  }
+}
+
 /** Construct the V2 sessions.transfer contract capability wired into OpencodeV2ServerAdapter. */
 export function createSessionTransfer(deps: SessionTransferDeps): {
   listNativeSessions(
@@ -981,11 +1145,17 @@ export function createSessionTransfer(deps: SessionTransferDeps): {
     input: { sessionID: string; payload: unknown; directory: string },
     call?: Call,
   ): Promise<TransferImportResult>;
+  exportCredentials?(
+    input: Record<string, never>,
+    call?: Call,
+  ): Promise<{ payload?: unknown }>;
+  importCredentials?(input: { payload: unknown }, call?: Call): Promise<void>;
   removeUnownedCopy(
     input: { sessionID: string },
     call?: Call,
   ): Promise<{ removed: boolean }>;
 } {
+  const credentials = deps.credentials;
   return {
     listNativeSessions: (_input, call) =>
       listNativeSessions(deps.client(), call?.signal),
@@ -997,7 +1167,13 @@ export function createSessionTransfer(deps: SessionTransferDeps): {
       exportNativeSession(deps, input, call?.signal),
     importSession: (input, call) =>
       importNativeSession(deps, input, call?.signal),
+    ...(credentials && {
+      exportCredentials: (_input, call) =>
+        exportCredentials(credentials, call?.signal),
+      importCredentials: ({ payload }, call) =>
+        importCredentials(deps, credentials, payload, call?.signal),
+    }),
     removeUnownedCopy: (input, call) =>
       removeUnownedNativeSession(deps.client(), input, call?.signal),
-  } satisfies Required<SessionTransferCapability>;
+  } satisfies SessionTransferCapability;
 }

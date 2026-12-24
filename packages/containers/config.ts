@@ -20,6 +20,7 @@ import {
   readContainerTemplates,
   validateContainerTemplate,
 } from "./template.ts";
+import { seedUpgradeHome } from "./upgrade-seed.ts";
 
 export type DockerEnvironment = Readonly<Record<string, string | undefined>>;
 
@@ -44,6 +45,10 @@ export interface DockerProfile {
   readonly generation: number;
   readonly install?: string;
   readonly staged?: boolean;
+}
+
+export function dockerPrivateHome(dataDir: string): string {
+  return join(dataDir, "home");
 }
 
 const profileKey = /^p-[a-f0-9]{20}$/;
@@ -134,10 +139,17 @@ export async function createMaterializedDockerProfile(
     runner?: PodmanRunner;
     nextID?: () => string;
     staged?: boolean;
+    sourceHome?: string;
   },
 ): Promise<DockerProfile> {
-  const { signal, materialize, runner = runPodman, nextID = shortID, staged } =
-    options;
+  const {
+    signal,
+    materialize,
+    runner = runPodman,
+    nextID = shortID,
+    staged,
+    sourceHome,
+  } = options;
   signal.throwIfAborted();
   const profile = await writeDockerProfile(
     template,
@@ -151,6 +163,10 @@ export async function createMaterializedDockerProfile(
     staged ? { staged: true } : undefined,
   );
   signal.throwIfAborted();
+  if (sourceHome) {
+    await seedUpgradeHome(sourceHome, dockerPrivateHome(profile.dataDir));
+    signal.throwIfAborted();
+  }
   await materialize(profile.key);
   signal.throwIfAborted();
   await finalizeDockerProfile(profile);

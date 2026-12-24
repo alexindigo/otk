@@ -18,6 +18,7 @@ import {
   readStartupPathMaterializations,
   SessionOwners,
   startApplication,
+  writeExistingDatabase,
 } from "./application.ts";
 import {
   firstStartAdapterSettings,
@@ -669,6 +670,7 @@ async function compose(
               signal,
               materialize: paths.materialize,
               ...(options?.staged ? { staged: true } : {}),
+              sourceHome: options?.sourceHome,
             },
           );
           signal.throwIfAborted();
@@ -736,6 +738,12 @@ async function compose(
         {
           serviceFile: native.serviceFile,
           nativeDbPath: native.db,
+          ...("docker" in instance && {
+            upgradeDatabase: {
+              root: instance.docker.data,
+              write: writeExistingDatabase,
+            },
+          }),
           harness: cfg.harness,
           messages: cfg.messages,
           digest: cfg.digest,

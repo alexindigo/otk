@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertRejects } from "@std/assert";
+import { join } from "@std/path";
+import { DatabaseSync } from "node:sqlite";
 import { discoverV2 } from "../discovery.ts";
 import { V2Client, V2MissingSession } from "../client.ts";
 import { Messages } from "../messages.ts";
@@ -21,7 +23,10 @@ import {
 } from "../transfer.ts";
 import { FakeLlm } from "../../../tests/support/fake-llm.ts";
 import { nativeKind } from "../../../tests/support/native.ts";
-import { OpencodeV2Test } from "../../../tests/support/opencode-v2.ts";
+import {
+  OpencodeV2Test,
+  writeNativeFixtureDatabase,
+} from "../../../tests/support/opencode-v2.ts";
 import { resources, withResources } from "../../../tests/support/resources.ts";
 import { waitFor } from "../../../tests/support/opencode.ts";
 
@@ -46,6 +51,178 @@ function makeSession(
     ...overrides,
   };
 }
+
+Deno.test("credential transfer preserves target rows and intersects schemas before refreshing providers", async () => {
+  const dir = await Deno.makeTempDir();
+  const source = join(dir, "source.db");
+  const target = join(dir, "target.db");
+  const original = crypto.randomUUID();
+  const carried = crypto.randomUUID();
+  let reloads = 0;
+  let refreshes = 0;
+  const { client, close } = makeClient((url, init) => {
+    assertEquals(url.pathname, "/api/location/reload");
+    assertEquals(init?.method, "POST");
+    using db = new DatabaseSync(target, { readOnly: true });
+    assert(
+      db.prepare("SELECT 1 FROM credential WHERE id = ? AND value = ?")
+        .get("fresh", carried),
+    );
+    reloads++;
+    return new Response(null, { status: 204 });
+  });
+  try {
+    {
+      using db = new DatabaseSync(source);
+      db.exec(`
+        CREATE TABLE credential (id TEXT PRIMARY KEY, value TEXT, legacy INTEGER);
+        CREATE TABLE session_v2 (id TEXT PRIMARY KEY);
+        INSERT INTO session_v2 VALUES ('source-session');
+      `);
+      const insert = db.prepare("INSERT INTO credential VALUES (?, ?, 7)");
+      insert.run("existing", carried);
+      insert.run("fresh", carried);
+    }
+    {
+      using db = new DatabaseSync(target);
+      db.exec(`
+        CREATE TABLE credential (id TEXT PRIMARY KEY, value TEXT, current INTEGER DEFAULT 19);
+        CREATE TABLE session_v2 (id TEXT PRIMARY KEY);
+        CREATE TABLE env_secret (id TEXT PRIMARY KEY, value TEXT);
+      `);
+      db.prepare("INSERT INTO credential (id, value) VALUES (?, ?)")
+        .run("existing", original);
+    }
+    const sourceTransfer = createSessionTransfer({
+      client: () => client,
+      credentials: {
+        root: dir,
+        database: source,
+        write: writeNativeFixtureDatabase,
+        changed() {},
+      },
+    });
+    const targetTransfer = createSessionTransfer({
+      client: () => client,
+      credentials: {
+        root: dir,
+        database: target,
+        write: writeNativeFixtureDatabase,
+        changed: () => refreshes++,
+      },
+    });
+    const { payload } = await sourceTransfer.exportCredentials!({});
+    assert(payload !== undefined);
+    await targetTransfer.importCredentials!({ payload });
+    await targetTransfer.importCredentials!({ payload });
+    using db = new DatabaseSync(target, { readOnly: true });
+    assertEquals(
+      db.prepare("SELECT count(*) AS count FROM credential").get()?.count,
+      2,
+    );
+    assert(
+      db.prepare("SELECT 1 FROM credential WHERE id = ? AND value = ?")
+        .get("existing", original),
+    );
+    assert(
+      db.prepare("SELECT 1 FROM credential WHERE id = ? AND current = 19")
+        .get("fresh"),
+    );
+    assertEquals(
+      db.prepare("SELECT count(*) AS count FROM session_v2").get()?.count,
+      0,
+    );
+    assertEquals(
+      db.prepare("SELECT count(*) AS count FROM env_secret").get()?.count,
+      0,
+    );
+    assertEquals(reloads, 2);
+    assertEquals(refreshes, 2);
+  } finally {
+    await close();
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("credential transfer rolls back and reports a redacted error when an auth row fails", async () => {
+  const dir = await Deno.makeTempDir();
+  const target = join(dir, "target.db");
+  const fixtureValue = crypto.randomUUID();
+  try {
+    using db = new DatabaseSync(target);
+    db.exec(`
+      CREATE TABLE credential (id TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE account (id TEXT PRIMARY KEY);
+      CREATE TABLE account_state (
+        id INTEGER PRIMARY KEY, active_account_id TEXT REFERENCES account(id)
+      );
+    `);
+    const targetTransfer = createSessionTransfer({
+      client: () => {
+        throw new Error("Unexpected native refresh on a rolled back import");
+      },
+      credentials: {
+        root: dir,
+        database: target,
+        write: writeNativeFixtureDatabase,
+        changed() {},
+      },
+    });
+    const error = await assertRejects(() =>
+      targetTransfer.importCredentials!({
+        payload: {
+          version: 1,
+          tables: {
+            credential: {
+              columns: ["id", "value"],
+              rows: [["fresh", fixtureValue]],
+            },
+            account_state: {
+              columns: ["id", "active_account_id"],
+              rows: [[1, fixtureValue]],
+            },
+          },
+        },
+      })
+    );
+    assert(error instanceof Error && !error.message.includes(fixtureValue));
+    assertEquals(error.message, "Could not import provider credentials");
+    const empty = await targetTransfer.exportCredentials!({});
+    assert(empty.payload === undefined);
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("credential export refuses a database reached through a linked profile directory", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    const profile = join(dir, "profile");
+    const other = join(dir, "other");
+    await Deno.mkdir(profile);
+    await Deno.mkdir(other);
+    new DatabaseSync(join(other, "db")).close();
+    await Deno.symlink(other, join(profile, "linked"));
+    const transfer = createSessionTransfer({
+      client: () => {
+        throw new Error("Credential export should not call the native server");
+      },
+      credentials: {
+        root: profile,
+        database: join(profile, "linked/db"),
+        write: writeNativeFixtureDatabase,
+        changed() {},
+      },
+    });
+    await assertRejects(
+      () => transfer.exportCredentials!({}),
+      Error,
+      "Could not open the source provider credential database",
+    );
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
 
 function makeClient(
   handler: (
@@ -1086,6 +1263,67 @@ Deno.test("removeUnownedNativeSession handles 204, 404 SessionNotFoundError and 
   } finally {
     await close();
   }
+});
+
+Deno.test({
+  name:
+    "V2 native credential transfer enables a provider in a warm target model catalog",
+  ignore: nativeKind !== "opencode-v2-server",
+  fn: () =>
+    withResources("V2 native credential transfer", async () => {
+      const fake = new FakeLlm();
+      const source = await OpencodeV2Test.start(fake);
+      const target = await OpencodeV2Test.start(fake);
+      const owner = new AbortController();
+      const client = new V2Client(
+        await discoverV2(target.serviceFile),
+        10_000,
+        owner.signal,
+      );
+      resources().defer("credential transfer client", async () => {
+        owner.abort();
+        await client.join();
+      });
+      const sourceTransfer = createSessionTransfer({
+        client: () => client,
+        credentials: {
+          root: source.root,
+          database: source.db,
+          write: writeNativeFixtureDatabase,
+          changed() {},
+        },
+      });
+      const targetTransfer = createSessionTransfer({
+        client: () => client,
+        credentials: {
+          root: target.root,
+          database: target.db,
+          write: writeNativeFixtureDatabase,
+          changed() {},
+        },
+      });
+      const targetModels = async () =>
+        (await targetTransfer.availableModels({ directory: target.directory }))
+          .items.some(({ provider }) => provider === "openai");
+      assert(!await targetModels(), "test provider must begin disabled");
+      {
+        using db = new DatabaseSync(source.db);
+        db.prepare(`
+          INSERT INTO credential (id, integration_id, label, value, active, time_created, time_updated)
+          VALUES (?, 'openai', 'Test fixture', ?, 1, 1, 1)
+        `).run(
+          "cred_fixture",
+          JSON.stringify({ type: "key", key: crypto.randomUUID() }),
+        );
+      }
+      const { payload } = await sourceTransfer.exportCredentials!({});
+      assert(payload !== undefined);
+      await targetTransfer.importCredentials!({ payload });
+      assert(
+        await targetModels(),
+        "import must enable the provider in the native catalog",
+      );
+    }),
 });
 
 Deno.test({

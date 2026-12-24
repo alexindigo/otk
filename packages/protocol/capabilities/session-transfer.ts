@@ -81,6 +81,14 @@ export interface SessionTransferCapability {
     input: { sessionID: string; payload: unknown; directory: string },
     signal?: AbortSignal,
   ): Promise<SessionImportResult>;
+  exportCredentials?(
+    input: Record<string, never>,
+    signal?: AbortSignal,
+  ): Promise<{ payload?: unknown }>;
+  importCredentials?(
+    input: { payload: unknown },
+    signal?: AbortSignal,
+  ): Promise<void>;
   removeUnownedCopy(
     input: { sessionID: string },
     signal?: AbortSignal,

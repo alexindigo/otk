@@ -762,6 +762,7 @@ export class ContainerDrainCoordinator {
           !this.deps.runtime.isStaged(targetID);
         if (promoted) {
           // Arm 1: target was already promoted before crash -> roll forward to active.
+          // Credential seeding precedes promotion; a live target needs no replay.
           this.#copyProjectPermissions(drain.sourceInstance, targetID);
           this.deps.store.activate(drain.id);
           this.deps.runtime.refreshPlacement();
@@ -1016,6 +1017,36 @@ export class ContainerDrainCoordinator {
     }
   }
 
+  async #seedUpgradeCredentials(
+    sourceID: string,
+    targetID: string,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const targets = this.deps.runtime.profileInstances(targetID);
+    try {
+      for (const source of this.deps.runtime.profileInstances(sourceID)) {
+        const from = source.harness.capabilities.sessionTransfer;
+        if (!from?.exportCredentials) continue;
+        const target = targets.find((candidate) =>
+          candidate.descriptor.kind === source.descriptor.kind
+        );
+        const to = target?.harness.capabilities.sessionTransfer;
+        if (!to?.importCredentials) continue;
+        signal.throwIfAborted();
+        const { payload } = await from.exportCredentials({}, signal);
+        signal.throwIfAborted();
+        if (payload !== undefined) {
+          await to.importCredentials({ payload }, signal);
+        }
+      }
+    } catch {
+      signal.throwIfAborted();
+      throw new Error(
+        "Could not transfer provider credentials before promoting the container",
+      );
+    }
+  }
+
   #launchUpgradeBootstrap(drainID: string, sourceID: string): void {
     const controller = this.#drainController(drainID);
     const signal = AbortSignal.any([this.#stop.signal, controller.signal]);
@@ -1042,6 +1073,7 @@ export class ContainerDrainCoordinator {
         }
 
         this.#copyProjectPermissions(sourceID, targetID);
+        await this.#seedUpgradeCredentials(sourceID, targetID, signal);
         if (
           signal.aborted || this.#pendingCancels.has(drainID) ||
           this.deps.store.get(drainID)?.state !== "starting"
