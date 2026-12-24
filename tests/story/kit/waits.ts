@@ -83,6 +83,20 @@ export async function until<T>(
   }
 }
 
+/** The outcome of work that must end without anything else happening. A plain
+ * `await` would hang the story when it does not. */
+export async function outcome<T>(
+  work: Promise<T>,
+  awaited: string,
+  options: WaitOptions = {},
+): Promise<T> {
+  let settled = false;
+  const done = () => void (settled = true);
+  work.then(done, done);
+  await until(() => settled, awaited, options);
+  return await work;
+}
+
 /** How long `eventually` lets real I/O go without the awaited state. It bounds
  * a broken story; it is not a speed check. */
 export const FAILURE_BOUND_MS = 30_000;

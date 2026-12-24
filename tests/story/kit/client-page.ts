@@ -11,7 +11,8 @@ import {
 } from "@otk/client";
 import type { ManualEnvironment } from "../../support/manual-environment.ts";
 import type { ManualHistory } from "../../support/manual-history.ts";
-import type { FakeHost } from "./fake-host.ts";
+import { fixtureRequestPolicy } from "../../support/request-wire.ts";
+import { type FakeHost, network } from "./fake-host.ts";
 
 export interface ClientPageOptions {
   environment: ManualEnvironment;
@@ -19,6 +20,10 @@ export interface ClientPageOptions {
   history: ManualHistory;
   /** Whether the user is at the page; always, unless the story says. */
   presence?: ManualPresence;
+  /** Servers the page uses besides the one that served it. */
+  others?: readonly FakeHost[];
+  /** The OTK build that served the page. */
+  build?: string;
 }
 
 /** The user leaves the page and comes back to it. */
@@ -53,6 +58,8 @@ export interface ClientPage {
   readonly client: ClientRuntime;
   /** Operation reports the page showed the user, in order. */
   readonly reports: readonly unknown[];
+  /** How often the page asked the browser to reload it. */
+  readonly reloads: number;
   /** Restore the tab's saved work, then start navigation and connections. */
   start(): Promise<void>;
   /** Unload: write the reload checkpoint, then release every owner. */
@@ -61,9 +68,13 @@ export interface ClientPage {
 
 export function clientPage(o: ClientPageOptions): ClientPage {
   const reports: unknown[] = [];
+  let reloads = 0;
   const client = createClientRuntime(o.environment, {
     factory: createState,
     api: o.host.api,
+    build: o.build,
+    // The served page carries the policy, so it can retry before any reply.
+    policy: fixtureRequestPolicy,
     reportOperation: (report) => void reports.push(report),
     confirm: () => Promise.resolve(true),
     forkReplyTime: String,
@@ -74,16 +85,19 @@ export function clientPage(o: ClientPageOptions): ClientPage {
       visible: !o.presence?.away,
     }),
     ...(o.presence ? { observePresence: o.presence.observe } : {}),
-    reloadPage: () => {},
+    reloadPage: () => void reloads++,
     exportCheckpoint: () => {},
     history: o.history,
-    transport: o.host.boundaries(),
+    transport: network(o.host, ...o.others ?? []),
   });
   const { navigation, resources, session } = client;
   let closed = false;
   return {
     client,
     reports,
+    get reloads() {
+      return reloads;
+    },
     async start() {
       await client.reload.ready;
       if (closed) return;

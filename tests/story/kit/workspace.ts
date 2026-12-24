@@ -62,8 +62,13 @@ export interface Workspace {
 
 /** The last view the client announced: it refuses baselines of older ones. */
 export const viewEpoch = (host: FakeHost): number | undefined =>
-  host.frames.flatMap(({ frame }) => frame.t === "view" ? [frame.epoch] : [])
-    .at(-1);
+  host.frames.flatMap(({ frame }) =>
+    frame.t === "view"
+      ? [frame.epoch]
+      : frame.t === "hello" && frame.view
+      ? [frame.view.epoch]
+      : []
+  ).at(-1);
 
 export function workspace(host: FakeHost, o: WorkspaceOptions): Workspace {
   const { directory } = o;
@@ -185,6 +190,7 @@ export function workspace(host: FakeHost, o: WorkspaceOptions): Workspace {
     baseline() {
       host.push({
         t: "index.snapshot",
+        epoch: viewEpoch(host),
         rev: ++indexRevision,
         entries: entries(),
       });

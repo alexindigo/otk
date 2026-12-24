@@ -102,6 +102,13 @@ export interface FakeHostOptions {
   principal?: string;
   /** The harness instances it announces; one connected instance by default. */
   roster?: HarnessRoster;
+  /** The OTK build it serves; `startServer` can replace it. */
+  build?: string;
+  /** Whether it asks for a sign-in; it does not by default. */
+  authType?: "none" | "password";
+  /** Announce that it confirms every view, as the real server does. The story
+   * then pushes `view.ready` itself, to decide when a view is confirmed. */
+  viewAcknowledgements?: true;
 }
 
 /** Client frames that are transport housekeeping, not requests. */
@@ -164,6 +171,8 @@ export class FakeHost {
     inboxCredit?: number;
   } = {};
   readonly window: { id: string; expiresAt: number };
+  /** Health checks the client made, answered or not. */
+  healthChecks = 0;
 
   #frameListeners = new Set<(socket: number, frame: ClientFrame) => void>();
   #violations: string[] = [];
@@ -175,6 +184,10 @@ export class FakeHost {
   #sockets = new Map<number, FakeSocket>();
   #connectGate?: Gate;
   #instance = 1;
+  #build: string;
+  #down = false;
+  #signedIn = true;
+  #lost: string[] = [];
   #results = new Map<number, Promise<HostReply | undefined>>();
   readonly #now: () => number;
   readonly #options: FakeHostOptions;
@@ -184,6 +197,7 @@ export class FakeHost {
     this.base = options.base ?? "http://story.test";
     this.api = new URL(this.base + "/api/");
     this.#now = options.now ?? Date.now;
+    this.#build = options.build ?? "story";
     this.window = {
       id: crypto.randomUUID(),
       expiresAt: this.#now() + 86_400_000,
@@ -237,6 +251,26 @@ export class FakeHost {
   /** The next welcome names a new server instance (a server restart). */
   replaceInstance(): void {
     this.#instance++;
+  }
+
+  /** The server is gone: its socket drops and nothing answers. */
+  stopServer(): void {
+    if (this.#current() !== undefined) this.disconnect();
+    this.#down = true;
+  }
+  /** A new server process answers, with another build after an upgrade. */
+  startServer(build = this.#build): void {
+    this.#down = false;
+    this.#build = build;
+    this.replaceInstance();
+  }
+  /** The browser's sign-in is accepted, or no longer accepted. */
+  setSignedIn(signedIn: boolean): void {
+    this.#signedIn = signedIn;
+  }
+  /** The next HTTP request to `path` gets no answer. */
+  loseNext(path: string): void {
+    this.#lost.push(path);
   }
 
   /** Hear every client frame once the host has handled it, so a real server
@@ -328,9 +362,9 @@ export class FakeHost {
 
   sessionStatus(): unknown {
     return {
-      authenticated: true,
+      authenticated: this.#signedIn,
       setupRequired: false,
-      authType: "none",
+      authType: this.#options.authType ?? "none",
       principal: this.#options.principal ?? "story",
       requests: this.#requests(),
     };
@@ -341,11 +375,14 @@ export class FakeHost {
       t: "welcome",
       protocol: PROTOCOL_VERSION,
       transcriptResume: true,
+      ...(this.#options.viewAcknowledgements
+        ? { viewAcknowledgements: true }
+        : {}),
       messages: fixtureMessagePolicy,
       requests: this.#requests(),
       sidecar: {
         version: "story",
-        build: "story",
+        build: this.#build,
         instance: `story-${this.#instance}`,
         harness: { kind: "story", version: "1", url: "", capabilities },
       },
@@ -650,6 +687,18 @@ export class FakeHost {
     const body = typeof init?.body === "string"
       ? JSON.parse(init.body)
       : undefined;
+    const lost = this.#lost.indexOf(path);
+    if (lost >= 0) this.#lost.splice(lost, 1);
+    if (path === "health") this.healthChecks++;
+    if (this.#down || lost >= 0) throw new TypeError("Failed to fetch");
+    // Health carries no request identity and needs no sign-in.
+    if (path === "health") {
+      return Response.json({
+        ok: true,
+        build: this.#build,
+        protocol: PROTOCOL_VERSION,
+      });
+    }
     if (path === "request-events") return await this.#events(body, init);
     const header = headers.get("X-OTK-Request");
     const ref: RequestRef | undefined = body?.ref ??
@@ -701,6 +750,24 @@ export class FakeHost {
       principal: this.#options.principal ?? "story",
     };
   }
+}
+
+/** The network a page sees when it uses several servers: each address reaches
+ * its own host. */
+export function network(
+  ...hosts: FakeHost[]
+): ReturnType<FakeHost["boundaries"]> {
+  const at = (url: URL): FakeHost => {
+    const host = hosts.find(({ api }) => api.host === url.host);
+    if (!host) throw new Error(`no server at ${url.host}`);
+    return host;
+  };
+  return {
+    socket: (url) => at(url).socket(url),
+    fetcher: (input, init) =>
+      at(new URL(input instanceof Request ? input.url : input))
+        .fetcher(input, init),
+  };
 }
 
 type RequestName = Pick<RequestRef, "clientID" | "key">;

@@ -11,14 +11,21 @@ import {
 import { manualHistory } from "../../support/manual-history.ts";
 import { fixture as stateDirectory } from "../../support/config.ts";
 import { test } from "../../support/resources.ts";
-import { FakeHost, hostFailure, sameRequest, watchAbort } from "./fake-host.ts";
+import { composer } from "./composer.ts";
+import {
+  FakeHost,
+  hostFailure,
+  network,
+  sameRequest,
+  watchAbort,
+} from "./fake-host.ts";
 import { Gate, GateClosed } from "./gate.ts";
 import { step, story, StoryFailure } from "./story.ts";
 import { attentionView } from "./attention-view.ts";
 import { clientPage, manualPresence } from "./client-page.ts";
 import { coreWorkspace } from "./core-workspace.ts";
 import { workspace } from "./workspace.ts";
-import { drain, eventually, until, WaitFailure } from "./waits.ts";
+import { drain, eventually, outcome, until, WaitFailure } from "./waits.ts";
 
 /** A real client connection wired to the fake host and a manual environment. */
 function client(host: FakeHost, environment: ManualEnvironment) {
@@ -535,6 +542,19 @@ Deno.test("waits report what they awaited and move time only when told", async (
   );
 });
 
+Deno.test("an outcome is the work's own, and work that never ends fails", async () => {
+  assertEquals(await outcome(Promise.resolve(1), "a value"), 1);
+  await assertRejects(
+    () => outcome(Promise.reject(new RangeError("no")), "a refusal"),
+    RangeError,
+  );
+  await assertRejects(
+    () => outcome(new Promise(() => {}), "nothing"),
+    WaitFailure,
+    "waited for nothing",
+  );
+});
+
 Deno.test("eventually re-reads on reported changes and releases its subscription", async () => {
   const listeners = new Set<() => void>();
   const subscribe = (changed: () => void) => {
@@ -624,6 +644,133 @@ Deno.test("a client page connects, reaches its session, and is silent once close
   await until(() => true, "nothing more");
   assertEquals(host.connections.length, 1, "a closed page never reconnects");
   assertEquals([page.reports, host.violations], [[], []]);
+});
+
+Deno.test("a stopped server answers nothing until it starts as a new process", async () => {
+  const { environment, host, app } = fixture();
+  await connect(host, app);
+  const instance = () =>
+    host.deliveries.flatMap(({ frame }) =>
+      frame.t === "welcome"
+        ? [[frame.sidecar.build, frame.sidecar.instance]]
+        : []
+    );
+  const health = () => host.fetcher(new URL("health", host.api));
+
+  host.stopServer();
+  assertEquals(host.connected, undefined);
+  await assertRejects(health, TypeError);
+  environment.advance(1_000);
+  await drain();
+  assertEquals(host.connections.length, 1, "no socket without a session read");
+
+  host.startServer("next");
+  assertEquals((await (await health()).json()).build, "next");
+  assertEquals(host.healthChecks, 2);
+  host.loseNext("health");
+  await assertRejects(health, TypeError);
+  assert((await health()).ok, "only one request is lost");
+  environment.advance(2_000);
+  await until(() => host.connected, "the new process");
+  assertEquals(instance(), [["story", "story-1"], ["next", "story-2"]]);
+  app.connection.stop();
+  assertEquals(host.violations, []);
+});
+
+Deno.test("a host that asks for a sign-in opens no socket before it", async () => {
+  const environment = manualEnvironment({ now: 1_000 });
+  const host = new FakeHost({ now: environment.now, authType: "password" });
+  const app = client(host, environment);
+  host.setSignedIn(false);
+  await app.connection.connect();
+  assertEquals(app.statuses.at(-1), "login required");
+  assertEquals(host.connections, []);
+  host.setSignedIn(true);
+  await connect(host, app);
+  app.connection.stop();
+});
+
+Deno.test("a confirming host leaves the view to the story", async () => {
+  const environment = manualEnvironment({ now: 1_000 });
+  const host = new FakeHost({
+    now: environment.now,
+    viewAcknowledgements: true,
+  });
+  const app = client(host, environment);
+  void app.connection.connect();
+  await until(() => host.connected, "a welcomed socket");
+  const server = workspace(host, { directory: "/p", sessions: [], tasks: {} });
+  server.baseline();
+  await drain();
+  assertEquals(app.statuses.at(-1), "connecting");
+  host.push({ t: "view.ready", epoch: app.connection.viewEpoch });
+  assertEquals(app.statuses.at(-1), "connected");
+  app.connection.stop();
+});
+
+Deno.test("a page reaches each server at its own address, and each can fail the story", async () => {
+  const environment = manualEnvironment({ now: 1_000 });
+  const host = new FakeHost({ now: environment.now });
+  const other = new FakeHost({ now: environment.now, base: "http://b.test" });
+  const both = network(host, other);
+  await both.fetcher(new URL("health", other.api));
+  assertEquals([host.healthChecks, other.healthChecks], [0, 1]);
+  assertThrows(
+    () => both.socket(new URL("ws://c.test/api/ws")),
+    Error,
+    "c.test",
+  );
+  const failure = await assertRejects(
+    () =>
+      story("two servers", { host, others: [other] }, [
+        step("ask the second", async () => {
+          await other.fetcher(new URL("unknown", other.api)).catch(() => {});
+          await new Promise(() => {});
+        }),
+      ]),
+    StoryFailure,
+  );
+  assertEquals(failure.report.violations.length, 1);
+});
+
+Deno.test("a composer writes, sends and reports what the browser holds", async () => {
+  const environment = manualEnvironment({ now: 1_000 });
+  const host = new FakeHost({ now: environment.now });
+  const server = workspace(host, {
+    directory: "/project",
+    sessions: [{ id: "tstv1-a" }, { id: "tstv1-b" }],
+    tasks: { task: ["tstv1-a", "tstv1-b"] },
+  });
+  const page = clientPage({ environment, host, history: manualHistory() });
+  const [a, b] = ["tstv1-a", "tstv1-b"].map((sessionID) =>
+    composer(() => page, { sidecarId: "local", sessionID })
+  );
+  await page.start();
+  await until(() => host.connected, "the page's socket");
+  server.baseline();
+  page.client.navigation.requestOpen({
+    sidecarId: "local",
+    sessionID: "tstv1-a",
+  });
+  await until(
+    () =>
+      page.client.session.state.continuity === "ready" &&
+      page.client.session.state.selection,
+    "the session",
+  );
+  const id = a.write("one");
+  assertEquals(a.write("two"), id);
+  assertEquals(a.held(), [{ id, phase: "draft", text: "two" }]);
+  assertEquals(b.held(), []);
+  assertThrows(() => b.send(), Error, "not on screen");
+  const reply = host.hold("session.outbox.enqueue");
+  void a.send();
+  await until(() => reply.started, "the prompt");
+  assertEquals(a.held(), [{ id, phase: "sending", text: "two" }]);
+  assertEquals(page.reloads, 0);
+  await page.client.reload.run();
+  assertEquals(page.reloads, 1);
+  page.close();
 });
 
 Deno.test("gates expose their transitions", async () => {
