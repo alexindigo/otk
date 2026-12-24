@@ -250,6 +250,10 @@ export function createSidecars(
           autoUpgrade: options.connection?.autoUpgrade,
           afterRender: options.connection?.afterRender,
           policy: options.connection?.policy,
+          // One client environment and network boundary for every server.
+          environment: options.connection?.environment,
+          socket: options.connection?.socket,
+          fetcher: options.connection?.fetcher,
           retireRequestDisclosures: options.connection
             ?.retireRequestDisclosures,
           requests: {

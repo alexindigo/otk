@@ -3,6 +3,7 @@ import { assert, assertEquals, assertStrictEquals } from "@std/assert";
 import { manualEnvironment } from "../../../tests/support/manual-environment.ts";
 import { manualHistory } from "../../../tests/support/manual-history.ts";
 import { FakeHost } from "../../../tests/story/kit/fake-host.ts";
+import { drain, until } from "../../../tests/story/kit/waits.ts";
 import { createDisclosures } from "../disclosure.ts";
 import { createClientRuntime } from "../runtime.ts";
 import { createState } from "../state.ts";
@@ -81,4 +82,130 @@ Deno.test("a recreated client runtime reuses the retained tab scope", async () =
   assertEquals(second.environment.areas.sessionStorage.getItem(key), scope);
   await second.runtime.reload.ready;
   second.runtime.dispose();
+});
+
+/** Replace browser globals with ones that fail the test when touched. */
+function forbidBrowserGlobals() {
+  const touched: string[] = [];
+  const names = ["WebSocket", "fetch", "localStorage", "sessionStorage"];
+  const saved = new Map<string, PropertyDescriptor | undefined>();
+  for (const name of names) {
+    saved.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
+    Object.defineProperty(globalThis, name, {
+      configurable: true,
+      get() {
+        // Connections compare readyState with the WebSocket.OPEN constant;
+        // only constructing a page socket counts as touching it.
+        if (name !== "WebSocket") {
+          touched.push(`${name} ${new Error().stack?.split("\n")[3]?.trim()}`);
+          throw new Error(`browser global ${name}`);
+        }
+        return class {
+          static readonly CONNECTING = 0;
+          static readonly OPEN = 1;
+          static readonly CLOSING = 2;
+          static readonly CLOSED = 3;
+          constructor() {
+            touched.push("new WebSocket");
+            throw new Error("browser global WebSocket constructed");
+          }
+        };
+      },
+    });
+  }
+  return {
+    touched,
+    restore() {
+      for (const [name, descriptor] of saved) {
+        if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+        else delete (globalThis as Record<string, unknown>)[name];
+      }
+    },
+  };
+}
+
+Deno.test("a runtime with two servers connects through test boundaries and disposes without browser globals", async () => {
+  const environment = manualEnvironment({ now: 1_000 });
+  const local = new FakeHost({
+    base: "http://local.test",
+    now: environment.now,
+  });
+  const remote = new FakeHost({
+    base: "http://remote.test",
+    now: environment.now,
+  });
+  environment.areas.localStorage.setItem(
+    "otk.sidecars",
+    JSON.stringify([
+      { id: "remote", label: "Remote", baseUrl: "http://remote.test" },
+    ]),
+  );
+  const hostOf = (url: URL | string) =>
+    new URL(url).hostname === "remote.test" ? remote : local;
+  const presenceListeners = new Set<() => void>();
+  const globals = forbidBrowserGlobals();
+  try {
+    const client = createClientRuntime(environment, {
+      factory: createState,
+      api: local.api,
+      reportOperation: () => {},
+      confirm: () => Promise.resolve(true),
+      forkReplyTime: (at) => String(at),
+      disclosures: () => createDisclosures({ factory: createState }),
+      retireTranscriptScope: () => {},
+      presence: () => ({ focused: true, visible: true }),
+      observePresence: (listener) => {
+        presenceListeners.add(listener);
+        return () => presenceListeners.delete(listener);
+      },
+      reloadPage: () => {},
+      exportCheckpoint: () => {},
+      history: manualHistory(),
+      transport: {
+        socket: (url) => hostOf(url).socket(url),
+        fetcher: (input, init) =>
+          hostOf(input instanceof Request ? input.url : input).fetcher(
+            input,
+            init,
+          ),
+      },
+    });
+    assertEquals(
+      client.sidecars.state.list.map(({ id }) => id).sort(),
+      ["local", "remote"],
+    );
+    assertEquals(presenceListeners.size, 1, "the view observes presence");
+    await client.reload.ready;
+    client.sidecars.start();
+    await until(
+      () => local.connected && remote.connected,
+      "both servers welcomed",
+      {
+        observe: () => ({
+          local: local.connections,
+          remote: remote.connections,
+          calls: [local, remote].map((host) =>
+            host.calls.map(({ method, status }) => [method, status])
+          ),
+          violations: [...local.violations, ...remote.violations],
+          touched: globals.touched,
+          list: client.sidecars.state.list.map((
+            { id, status },
+          ) => [id, status]),
+        }),
+        advance: { environment, stepMs: 500, maxMs: 30_000 },
+      },
+    );
+    assertEquals(local.callsTo("session").length, 1);
+    assertEquals(remote.callsTo("session").length, 1);
+    for (const listener of presenceListeners) listener();
+    await drain();
+    client.resources.stop();
+    client.dispose();
+    assertEquals(presenceListeners.size, 0, "dispose releases presence");
+    await drain();
+    assertEquals(globals.touched, [], "no browser global was touched");
+  } finally {
+    globals.restore();
+  }
 });

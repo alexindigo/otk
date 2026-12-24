@@ -59,6 +59,18 @@ import {
 import { createSessionRename, type SessionRename } from "./session-rename.ts";
 import { createSessionRevert, type SessionRevert } from "./session-revert.ts";
 import { type ClientSidecars, createSidecars } from "./sidecars.ts";
+import { createReactions } from "./reactions.ts";
+import {
+  branchSelectionReaction,
+  historyNeighborsReaction,
+  modelCatalogReaction,
+  renameObservationReaction,
+  selectedRun,
+  tabSyncReaction,
+  transcriptScopeReaction,
+  viewObservationReaction,
+  viewReading,
+} from "./shell-reactions.ts";
 import {
   type ConfirmActionOptions,
   createShellNavigation,
@@ -94,6 +106,9 @@ export interface ClientRuntimeOptions {
   retireTranscriptScope(scope: string): void;
   /** Live page presence; navigation gates finish acknowledgement on it. */
   presence(): { focused: boolean; visible: boolean };
+  /** Presence changes (focus, visibility, an interaction with unseen work);
+   * each wakes the view observation. */
+  observePresence?(listener: () => void): () => void;
   /** Acknowledge accepted state after the UI's render opportunity. */
   afterRender?: ConnectionOptions["afterRender"];
   /** Leave and reload the page once the checkpoint is written. */
@@ -156,8 +171,12 @@ export function createClientRuntime(
   environment: ClientEnvironment,
   o: ClientRuntimeOptions,
 ): ClientRuntime {
-  const { factory } = o;
   const scope = disposalScope();
+  // Decision reactions re-read after any store this runtime builds changes;
+  // they stop before the owners they observe are released.
+  const reactions = createReactions();
+  scope.add(reactions.dispose);
+  const factory = reactions.watch(o.factory);
   const area = (kind: "localStorage" | "sessionStorage") =>
     browserStorage(kind, environment);
   const index = createIndex(factory);
@@ -177,6 +196,13 @@ export function createClientRuntime(
     error: (error) => navigation.fail(error),
     reportOperation: o.reportOperation,
     approvalStorage: storage,
+    // Each server's cache keeps its principal in this environment's local
+    // area and dates entries by its clock (the page database stays the
+    // cache's own; without one it caches nothing).
+    localCacheOptions: () => ({
+      principalStore: storage ?? undefined,
+      now: environment.now,
+    }),
     layoutStorage: {
       key: `otk.pending-layout.v1:${o.api.href}`,
       area: area("sessionStorage"),
@@ -571,6 +597,57 @@ export function createClientRuntime(
     transcriptScopes.stop();
     actions.dispose();
   });
+  let presence = 0;
+  scope.add(
+    o.observePresence?.(() => {
+      presence++;
+      reactions.notify();
+    }),
+  );
+  reactions.add(modelCatalogReaction({
+    selection: () => session.state.selection,
+    connection: catalogConnection,
+    connect: () => session.models?.connect(),
+  }));
+  reactions.add(renameObservationReaction({
+    editing: () => rename.state.editing,
+    entry: (target) => resources.entry(target.sidecarId, target.sessionID),
+    observe: () => rename.observe(),
+  }));
+  reactions.add(historyNeighborsReaction({
+    history: () => navigation.state.history,
+    neighbors: resources.historyNeighbors,
+  }));
+  reactions.add(branchSelectionReaction({
+    selection: () => session.state.selection,
+    select: (target) => branchHistory.select(target),
+  }));
+  reactions.add(transcriptScopeReaction({
+    navigation: () => navigation.state,
+    selection: () => session.state.selection,
+    update: (value) => transcriptScopes.update(value),
+  }));
+  reactions.add(viewObservationReaction({
+    read: () =>
+      viewReading({
+        presence,
+        navigation: navigation.state,
+        viewingLive: branchHistory.viewingLive(),
+        selection: session.state.selection,
+        info: () => actions.info(),
+        selectedEntry: () => actions.selectedEntry(),
+        loading: session.state.loading,
+        connected: (sidecar) => resources.connected(sidecar),
+        run: (selected) => selectedRun(resources.entities, selected),
+      }),
+    observe: (view) => navigation.observeView(view),
+  }));
+  reactions.add(tabSyncReaction({
+    project: () => navigation.state.project,
+    snapshot: (p) => resources.tabSnapshot(p),
+    selection: () => session.state.selection,
+    sync: (p, input, selected) => resources.syncTabs(p, input, selected),
+  }));
   const deletedRecoveries: ClientRuntime["deletedRecoveries"] = (target) => {
     const key = sessionKey(target.sidecarId, target.sessionID);
     return [
