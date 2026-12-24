@@ -19,12 +19,19 @@ test("transport.scope-cooling", {
     }
   >();
   const frames = await wire(page);
+  const source = await state.product("session.get", {
+    sessionID: cooling.a.id,
+  });
   await openSession(state, page, cooling.b.id);
   await page.evaluate(() => document.fonts.ready);
   const port = await heapPort(page.context(), page);
   const samples: unknown[] = [];
   try {
     for (let cycle = 0; cycle < 3; cycle++) {
+      await state.product("projects.inactive", {
+        directory: source.directory,
+        inactive: false,
+      });
       await openSession(state, page, cooling.a.id);
       await state.controller.call("scenario", {
         lease: state.lease.lease,
@@ -68,6 +75,12 @@ test("transport.scope-cooling", {
       await expect(page.locator(".otk-messages")).toContainText(
         "Small session text",
       );
+      // The browser opened A, so only project release can unload its body.
+      // The independent fixture consumer never selects A and still cools.
+      await state.product("projects.inactive", {
+        directory: source.directory,
+        inactive: true,
+      });
       await expect.poll(unsubscribed).toBeGreaterThan(before);
       await expect.poll(async () =>
         (await state.observe<{ coolingResources: unknown }>()).coolingResources

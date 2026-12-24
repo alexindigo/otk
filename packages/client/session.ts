@@ -168,6 +168,8 @@ export function createSession(
     server: string,
   ) => import("./local-cache.ts").LocalCache | undefined,
   onSessionOwner?: (target: BodyTarget, owner: string) => void,
+  projectReleased?: Parameters<typeof createTranscripts>[0]["projectReleased"],
+  retainEntry?: Parameters<typeof createTranscripts>[0]["retainEntry"],
 ): ClientSession {
   const store = factory<SessionState>({
     content: emptyContent(),
@@ -195,6 +197,8 @@ export function createSession(
     reportOperation,
     localCache,
     onSessionOwner,
+    projectReleased,
+    retainEntry,
   });
   let selected: Selection | undefined, resource: TranscriptOwner | undefined;
   let release: (() => void) | undefined,

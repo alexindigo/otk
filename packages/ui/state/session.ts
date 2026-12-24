@@ -22,6 +22,8 @@ export function createSession(
   reportOperation?: Parameters<typeof clientSession>[10],
   localCache?: Parameters<typeof clientSession>[11],
   onSessionOwner?: Parameters<typeof clientSession>[12],
+  projectReleased?: Parameters<typeof clientSession>[13],
+  retainEntry?: Parameters<typeof clientSession>[14],
 ): ClientSession {
   const session = clientSession(
     connection,
@@ -37,6 +39,8 @@ export function createSession(
     reportOperation,
     localCache,
     onSessionOwner,
+    projectReleased,
+    retainEntry,
   );
   if (catalogConnection) {
     createEffect(() => {

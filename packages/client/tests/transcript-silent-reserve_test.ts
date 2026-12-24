@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals } from "@std/assert";
-import type { ClientFrame, UserMessage } from "@otk/protocol";
+import {
+  type ClientFrame,
+  supersededTranscript,
+  type UserMessage,
+} from "@otk/protocol";
 import { SidecarConnection } from "../connection.ts";
 import * as transcriptModel from "../transcript.ts";
 import { createTranscripts } from "../transcripts.ts";
 import {
   connectRequests,
+  fixtureFailure,
   replyRequest,
 } from "../../../tests/support/request-wire.ts";
 import {
@@ -26,7 +31,7 @@ const flush = async () => {
   for (let i = 0; i < 20; i++) await Promise.resolve();
 };
 
-function fixture() {
+function fixture(screen = true) {
   const requests: Extract<ClientFrame, { t: "request" }>[] = [];
   const connection = new SidecarConnection("http://example.test", {
     status() {},
@@ -47,7 +52,7 @@ function fixture() {
   owner.setDemand({
     scope: { sidecarId: "server", directory: "/p" },
     sessions: [target],
-    selected: target,
+    ...(screen ? { selected: target } : {}),
   });
   const transcript = owner.get(target)!;
   return {
@@ -88,6 +93,345 @@ async function admitReserve(f: ReturnType<typeof fixture>, count: number) {
   assertEquals(f.transcript.state.olderCursor, `fixture:${count - 30}`);
   return all;
 }
+
+async function admitGap(f: ReturnType<typeof fixture>) {
+  const all = Array.from(
+    { length: 95 },
+    (_, i) => msg(`m${String(i).padStart(2, "0")}`, i),
+  );
+  f.transcript.seedCachedPreview?.(all.slice(0, 2), true);
+  for (let index = 0; index <= fixtureMessagePolicy.bridgepages; index++) {
+    const request = f.requests[index];
+    assert(request, "initial newest read and bounded automatic bridge");
+    const { before } = request.params as { before?: string };
+    replyRequest(
+      f.connection.rpc,
+      request,
+      fixturePage(target.sessionID, all, before),
+    );
+    await flush();
+  }
+  assertEquals(f.transcript.state.gaps.length, 1);
+  assertEquals(f.transcript.state.gaps[0].state, "idle");
+  assertEquals(f.requests.length, 5);
+  return all;
+}
+
+Deno.test("viewportUnderfilled requires measured content within two positive-height screens", () => {
+  const underfilled = transcriptModel.viewportUnderfilled;
+  const edge = { scrollTop: 0, viewportHeight: 300, contentHeight: 600 };
+  assert(underfilled(edge));
+  assert(underfilled({ ...edge, contentHeight: 0 }));
+  assert(!underfilled({ ...edge, contentHeight: 601 }));
+  assert(!underfilled({ ...edge, contentHeight: undefined }));
+  assert(!underfilled({ ...edge, viewportHeight: 0 }));
+  assert(!underfilled({ ...edge, viewportHeight: -1 }));
+});
+
+Deno.test("an underfilled live tail with an unknown cursor repairs the head and fills to exhaustion", async () => {
+  const f = fixture(false);
+  try {
+    const all = Array.from(
+      { length: 95 },
+      (_, i) => msg(`m${String(i).padStart(2, "0")}`, i),
+    );
+    for (let index = 0; index < 2; index++) {
+      const request = f.requests[index];
+      const { before } = request.params as { before?: string };
+      replyRequest(
+        f.connection.rpc,
+        request,
+        fixturePage(target.sessionID, all.slice(0, 35), before),
+      );
+      await flush();
+    }
+    for (let index = 35; index < all.length; index++) {
+      f.owner.receive(target.sidecarId, {
+        t: "content",
+        sessionID: target.sessionID,
+        event: { op: "message.upsert", message: all[index] },
+        clock: { epoch: "fixture", seq: index - 34 },
+      }, true);
+    }
+    assertEquals(f.transcript.state.olderCursor, null);
+    assertEquals(f.transcript.state.exhausted, false);
+    const edge = {
+      scrollTop: 0,
+      viewportHeight: 300,
+      contentHeight: 200,
+      following: true,
+    };
+    let cursor = f.transcript.state.olderCursor;
+    const release = f.transcript.subscribe((state) => {
+      if (state.olderCursor === cursor) return;
+      cursor = state.olderCursor;
+      f.transcript.prefetchOlder?.(edge);
+    });
+    try {
+      f.owner.setDemand({
+        scope: { sidecarId: "server", directory: "/p" },
+        sessions: [target],
+        selected: target,
+      });
+      f.transcript.prefetchOlder?.(edge);
+      for (
+        let index = 2;
+        !f.transcript.state.exhausted && index < 15;
+        index++
+      ) {
+        const request = f.requests[index];
+        assert(request, "a short unknown-cursor tail must keep acquiring");
+        const { before } = request.params as { before?: string };
+        replyRequest(
+          f.connection.rpc,
+          request,
+          fixturePage(target.sessionID, all, before, undefined, {
+            epoch: "fixture",
+            seq: 60,
+          }),
+        );
+        await flush();
+      }
+      assertEquals(f.transcript.state.exhausted, true);
+      assertEquals(f.transcript.state.messageIDs, all.map(({ id }) => id));
+      const count = f.requests.length;
+      f.transcript.prefetchOlder?.(edge);
+      await flush();
+      assertEquals(f.requests.length, count);
+    } finally {
+      release();
+    }
+  } finally {
+    f.stop();
+  }
+});
+
+for (const following of [true, false]) {
+  Deno.test(`a fresh post-prepend edge keeps filling beyond the raw-row watermark until two screens or exhaustion: following=${following}`, async () => {
+    const f = fixture();
+    try {
+      const all = await admitReserve(f, 65);
+      const edge = {
+        scrollTop: 0,
+        viewportHeight: 300,
+        contentHeight: 200,
+        following,
+      };
+      let cursor = f.transcript.state.olderCursor;
+      let filled = false;
+      const release = f.transcript.subscribe((state) => {
+        if (state.olderCursor === cursor) return;
+        cursor = state.olderCursor;
+        // The published page has already been laid out by this consumer. Its
+        // sample must survive settlement of the read that published it.
+        const sample = filled
+          ? { ...edge, scrollTop: 401, contentHeight: 701 }
+          : edge;
+        f.transcript.prefetchOlder?.(sample);
+      });
+      try {
+        f.transcript.prefetchOlder?.(edge);
+        for (const [index, before] of ["fixture:35", "fixture:25"].entries()) {
+          const request = f.requests[index + 3];
+          assert(request, `post-prepend layout must continue from ${before}`);
+          assertEquals((request.params as { before: string }).before, before);
+          replyRequest(
+            f.connection.rpc,
+            request,
+            fixturePage(target.sessionID, all, before),
+          );
+          await flush();
+        }
+        assertEquals(f.requests.length, 6);
+        filled = true;
+        replyRequest(
+          f.connection.rpc,
+          f.requests[5],
+          fixturePage(target.sessionID, all, "fixture:15"),
+        );
+        await flush();
+        assertEquals(
+          f.requests.length,
+          6,
+          "two screens stop edge-driven filling",
+        );
+        filled = false;
+        f.transcript.prefetchOlder?.(edge);
+        assertEquals(f.requests.length, 7);
+        replyRequest(
+          f.connection.rpc,
+          f.requests[6],
+          fixturePage(target.sessionID, all, "fixture:5"),
+        );
+        await flush();
+        assertEquals(f.transcript.state.exhausted, true);
+        assertEquals(f.transcript.state.messageIDs, all.map(({ id }) => id));
+        f.transcript.prefetchOlder?.(edge);
+        assertEquals(
+          f.requests.length,
+          7,
+          "exhaustion stops even a short viewport",
+        );
+      } finally {
+        release();
+      }
+    } finally {
+      f.stop();
+    }
+  });
+}
+
+Deno.test("an unpublished superseded older page retires its edge until a new layout sample", async () => {
+  const f = fixture();
+  try {
+    await admitReserve(f, 65);
+    const edge = {
+      scrollTop: 0,
+      viewportHeight: 300,
+      contentHeight: 200,
+      following: true,
+    };
+    const ids = [...f.transcript.state.messageIDs];
+    f.transcript.prefetchOlder?.(edge);
+    assertEquals(f.requests.length, 4);
+    // A scroll/layout sample while the read is pending still describes the
+    // old page. Without a publication it cannot authorize a successor read.
+    f.transcript.prefetchOlder?.(edge);
+    replyRequest(
+      f.connection.rpc,
+      f.requests[3],
+      supersededTranscript({
+        owner: { sessionID: target.sessionID },
+        version: { generation: 0, revision: 0 },
+        clock: { epoch: "fixture", seq: 0 },
+      }),
+    );
+    await flush();
+    assertEquals(f.transcript.state.messageIDs, ids);
+    assertEquals(f.transcript.state.olderCursor, "fixture:35");
+    assertEquals(f.transcript.state.paging, false);
+    assertEquals(f.transcript.state.pageError, undefined);
+    assertEquals(f.requests.length, 4, "no successor without a fresh sample");
+
+    f.transcript.prefetchOlder?.(edge);
+    assertEquals(
+      f.requests.length,
+      5,
+      "a new sample can try the same boundary",
+    );
+    assertEquals(f.requests[4].params, {
+      sessionID: target.sessionID,
+      before: "fixture:35",
+    });
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("an underfilled gap continues silently once per layout sample until joined or filled", async () => {
+  const f = fixture();
+  try {
+    const all = await admitGap(f);
+    const edge = {
+      scrollTop: 0,
+      viewportHeight: 300,
+      contentHeight: 600,
+      following: true,
+    };
+    f.transcript.prefetchOlder?.(edge);
+    assertEquals(
+      f.requests.length,
+      6,
+      "short folded content must bridge the gap",
+    );
+    assertEquals(f.transcript.state.paging, false);
+    for (let index = 5; index < 9; index++) {
+      const request = f.requests[index];
+      assert(request, "one bounded bridge batch per edge sample");
+      const { before } = request.params as { before: string };
+      replyRequest(
+        f.connection.rpc,
+        request,
+        fixturePage(target.sessionID, all, before),
+      );
+      await flush();
+    }
+    assertEquals(f.transcript.state.gaps.length, 1);
+    assertEquals(f.requests.length, 9, "no new batch without a new sample");
+    const filledEdge = { ...edge, contentHeight: 601 };
+    f.transcript.prefetchOlder?.(filledEdge);
+    assertEquals(
+      f.requests.length,
+      9,
+      "a filled viewport leaves today's marker",
+    );
+    f.transcript.prefetchOlder?.(edge);
+    assertEquals(f.requests.length, 10);
+    replyRequest(
+      f.connection.rpc,
+      f.requests[9],
+      fixturePage(target.sessionID, all, "fixture:5"),
+    );
+    await flush();
+    assertEquals(f.transcript.state.gaps, []);
+    assertEquals(f.transcript.state.exhausted, true);
+    assertEquals(f.transcript.state.messageIDs, all.map(({ id }) => id));
+    f.transcript.prefetchOlder?.(edge);
+    assertEquals(f.requests.length, 10);
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("a filled gap issues no read even at the reader's top edge", async () => {
+  const f = fixture();
+  try {
+    await admitGap(f);
+    const edge = {
+      scrollTop: 0,
+      viewportHeight: 300,
+      contentHeight: 601,
+      following: false,
+    };
+    f.transcript.prefetchOlder?.(edge);
+    await flush();
+    assertEquals(f.requests.length, 5);
+    assertEquals(f.transcript.state.gaps[0].state, "idle");
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("a failed underfilled gap page stops automatic refill and keeps Retry", async () => {
+  const f = fixture();
+  try {
+    await admitGap(f);
+    const edge = {
+      scrollTop: 0,
+      viewportHeight: 300,
+      contentHeight: 200,
+      following: true,
+    };
+    f.transcript.prefetchOlder?.(edge);
+    assertEquals(f.requests.length, 6);
+    replyRequest(f.connection.rpc, f.requests[5], undefined, fixtureFailure());
+    await flush();
+    assert(f.transcript.state.pageError);
+    assertEquals(f.transcript.state.gaps[0].state, "failed");
+    assertEquals(typeof f.transcript.state.gaps[0].retry, "function");
+    for (let i = 0; i < 3; i++) {
+      f.transcript.prefetchOlder?.(edge);
+      await flush();
+    }
+    assertEquals(
+      f.requests.length,
+      6,
+      "a failed page is not retried in a loop",
+    );
+  } finally {
+    f.stop();
+  }
+});
 
 Deno.test("shouldShowPagingStatus hides automatic background reserve over painted messages only", () => {
   assertEquals(

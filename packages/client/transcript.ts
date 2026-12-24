@@ -147,7 +147,13 @@ export function olderJoinsNewestRead(input: {
 interface TranscriptEdge {
   scrollTop: number;
   viewportHeight: number;
+  contentHeight?: number;
   following?: boolean;
+}
+
+export function viewportUnderfilled(edge: TranscriptEdge): boolean {
+  return edge.viewportHeight > 0 && edge.contentHeight !== undefined &&
+    edge.contentHeight <= 2 * edge.viewportHeight;
 }
 
 export function shouldPrefetchOlderEdge(
@@ -1019,6 +1025,8 @@ export function createTranscript(
     });
   };
   let selected: Selection | undefined, generation = 0, load = 0;
+  let opened = false;
+  let cachePrincipal = cache?.principal;
   let view: "content" | "deleted" = "content";
   let subscribed = false;
   let buffer: ClockedContent[] = [], bufferBytes = 0, fetching = false;
@@ -1084,7 +1092,8 @@ export function createTranscript(
   let cacheSaveTimer: ReturnType<typeof setTimeout> | undefined;
   const persistCachedWindow = () => {
     if (
-      !cache || !hasBaseline || view === "deleted" ||
+      !cache || cache.principal !== cachePrincipal || !hasBaseline ||
+      view === "deleted" ||
       entry(target.sidecarId, target.sessionID)?.deleted
     ) return;
     const snapshot = newestCommittedWindow(projection, MESSAGE_WINDOW_SIZE);
@@ -1855,7 +1864,8 @@ export function createTranscript(
     uninterrupted: boolean,
   ) => {
     if (
-      draft.temperature === "warm" && event.op === "message.upsert" &&
+      !opened && draft.temperature === "warm" &&
+      event.op === "message.upsert" &&
       !projection.state.messagesByID[event.message.id] &&
       (acquired.known(event.message.id) ||
         (() => {
@@ -1943,6 +1953,7 @@ export function createTranscript(
     boundaryRead = undefined;
     retireAttention();
     selected = selection;
+    cachePrincipal = cache?.principal;
     const deleted = selection &&
       entry(selection.sidecarId, selection.sessionID);
     const nextView = deleted?.deleted ? "deleted" : "content";
@@ -2098,7 +2109,7 @@ export function createTranscript(
     }
   };
   const trim = () => {
-    if (state.temperature !== "warm") return;
+    if (opened || state.temperature !== "warm") return;
     const ordered = state.messageIDs.filter(projection.committed);
     const floor = retainedWindow
       ? MESSAGE_WINDOW_SIZE
@@ -2146,18 +2157,30 @@ export function createTranscript(
   };
   const canPromoteTopEdge = () =>
     !!selected && !repairingHead && !state.loading && !state.exhausted &&
-    !state.pageError && !pendingRecovery && !state.gaps.length &&
+    !state.pageError && !pendingRecovery &&
     state.continuity === "ready";
   const canReserve = () =>
     canPromoteTopEdge() && state.load?.state !== "loading";
   const reserve = () => {
     if (!canReserve() || state.paging || inFlight) return;
+    if (state.gaps.length) {
+      if (
+        state.temperature === "screen" && readingEdge &&
+        viewportUnderfilled(readingEdge)
+      ) {
+        readingEdge = undefined;
+        automatic = true;
+        void owner.bridge(state.gaps[0].key);
+        automatic = false;
+      }
+      return;
+    }
     const ids = state.messageIDs;
     const first = range ? ids.indexOf(range.first) : -1;
     const nearTop = state.temperature === "screen" && readingEdge &&
       shouldPrefetchOlderEdge({
         ...readingEdge,
-        hasOlder: state.olderCursor !== null,
+        hasOlder: !state.exhausted,
         exhausted: state.exhausted,
         loading: state.loading,
         paging: state.paging,
@@ -2332,6 +2355,7 @@ export function createTranscript(
       };
     },
     seedCachedPreview(items, asScreen = false) {
+      if (asScreen) opened = true;
       if (
         hasBaseline || view === "deleted" || state.syncState !== "idle" ||
         !items.length
@@ -2356,6 +2380,8 @@ export function createTranscript(
       });
     },
     temperature(value, retained = false) {
+      if (value === "screen") opened = true;
+      else if (value === "cold") opened = false;
       const retentionChanged = retainedWindow !== retained;
       retainedWindow = retained;
       if (value === state.temperature) {
@@ -2426,16 +2452,15 @@ export function createTranscript(
       readingEdge = edge;
       if (!edge) return;
       if (
-        state.temperature === "screen" &&
+        state.temperature === "screen" && !state.gaps.length &&
         shouldShowTopEdgePaging({
           ...edge,
-          hasOlder: state.olderCursor !== null,
+          hasOlder: !state.exhausted,
           exhausted: state.exhausted,
           loading: state.loading,
         })
       ) {
         if (inFlight && canPromoteTopEdge()) {
-          readingEdge = undefined;
           promotePaging();
           return;
         }
@@ -2992,10 +3017,11 @@ export function createTranscript(
       id = generation,
       request = load;
     let repair = false;
+    let published = false;
     const retain = !isAutomatic && !gapKey;
     const showStatus = shouldShowPagingStatus({
       automatic: isAutomatic,
-      gapKey,
+      gapKey: isAutomatic ? undefined : gapKey,
       messageCount: state.messageIDs.length,
     });
     const label = "Loading earlier messages";
@@ -3152,6 +3178,10 @@ export function createTranscript(
             "older-page",
             messages.map(({ id }) => id),
           );
+          // Samples taken during the read describe the old layout. A sample
+          // reported after this publication belongs to the prepended page.
+          readingEdge = undefined;
+          published = true;
           setState((draft) => {
             projection.reconcile(
               messages,
@@ -3241,8 +3271,6 @@ export function createTranscript(
       lease?.release();
       if (inFlight === work) {
         inFlight = undefined;
-        // Scrolls during the read measured the pre-prepend layout.
-        readingEdge = undefined;
       }
       if (current(id, request)) {
         if (
@@ -3259,7 +3287,9 @@ export function createTranscript(
           });
         }
         trim();
+        if (!published) readingEdge = undefined;
         if (repair) return owner.older();
+        if (readingEdge) reserve();
       }
     });
     inFlight = work;
