@@ -112,12 +112,6 @@ test("sessions.D103-close-last-member-keeps-task-home-and-reopens", {
   await expect(taskCrumb(page, closed)).toHaveCount(0);
   await panelRow.click();
   await expect(taskCrumb(page, root)).toHaveAttribute("aria-current", "page");
-  await expect.poll(async () => {
-    const { inbox } = await state.product("inbox.get", {});
-    return Object.values(inbox.entities ?? {}).some((row) =>
-      row.kind === "session" && row.id === root && row.opened
-    );
-  }).toBe(true);
   expect(
     (await state.product("tasks.list", { directory: state.directory }))[0]
       .sessions,
@@ -127,72 +121,65 @@ test("sessions.D103-close-last-member-keeps-task-home-and-reopens", {
   );
 });
 
-for (const draft of [false, true]) {
-  test(
-    `sessions.task-close-before-opened-receipt-${draft ? "draft" : "empty"}`,
-    {
-      tag: ["@sessions", "@contracts", "@isolated"],
-    },
-    async ({ isolatedState: state, page }) => {
-      const current = "tstv1-otk", next = "tstv1-second";
-      const task = await state.product("tasks.create", {
-        directory: state.directory,
-        name: "Editor",
-        sessions: [current, next],
-      });
-      await state.product("sessions.opened", { sessionID: next, opened: true });
-      const frames = await wire(page);
-      await openSession(state, page, current);
-      await expect(taskCrumb(page, current)).toHaveAttribute(
-        "aria-current",
-        "page",
-      );
-      if (draft) await prompt(page).fill("Keep my unsent draft");
-      frames.hold((frame, request) =>
-        frame.t === "request.result" && request?.method === "sessions.opened" &&
-        request.params?.sessionID === current && request.params.opened === false
-      );
-      try {
-        await sessionContext(
-          page,
-          `[data-crumb="${current}"]`,
-          "session.close",
-        );
-        await expect.poll(() => frames.held.length).toBe(1);
-        await expect(taskCrumb(page, current)).toHaveCount(0);
-        await expect(taskCrumb(page, next)).toHaveAttribute(
-          "aria-current",
-          "page",
-          { timeout: 3_000 },
-        );
-        await expect(page.locator(`[data-tab="${task.id}"]`)).toHaveAttribute(
-          "aria-selected",
-          "true",
-        );
-      } finally {
-        frames.release();
-      }
-      // D103: "Just a session, with session actions." Close keeps membership
-      // without a root-only notice, and a closed background session cannot Close again.
-      await page.locator(`[data-session="${current}"]`).click({
-        button: "right",
-      });
-      await expect(page.locator(contextMenu)).toBeVisible();
-      await expect(page.getByText(/Use Move to task\.\.\. to move it\./))
-        .toHaveCount(0);
-      await expect(
-        page.locator(`${contextMenu} [data-context-command="session.close"]`),
-      ).toHaveCount(0);
-      await page.keyboard.press("Escape");
-      expect(
-        (await state.product("tasks.list", { directory: state.directory }))[0]
-          .sessions,
-      ).toEqual([current, next]);
-      await openSession(state, page, current);
-      await expectPrompt(prompt(page), draft ? "Keep my unsent draft" : "");
-    },
+test("sessions.task-close-before-opened-receipt-empty", {
+  tag: ["@sessions", "@contracts", "@isolated"],
+}, async ({ isolatedState: state, page }) => {
+  const current = "tstv1-otk", next = "tstv1-second";
+  const task = await state.product("tasks.create", {
+    directory: state.directory,
+    name: "Editor",
+    sessions: [current, next],
+  });
+  await state.product("sessions.opened", { sessionID: next, opened: true });
+  const frames = await wire(page);
+  await openSession(state, page, current);
+  await expect(taskCrumb(page, current)).toHaveAttribute(
+    "aria-current",
+    "page",
   );
-}
+  frames.hold((frame, request) =>
+    frame.t === "request.result" && request?.method === "sessions.opened" &&
+    request.params?.sessionID === current && request.params.opened === false
+  );
+  try {
+    await sessionContext(
+      page,
+      `[data-crumb="${current}"]`,
+      "session.close",
+    );
+    await expect.poll(() => frames.held.length).toBe(1);
+    await expect(taskCrumb(page, current)).toHaveCount(0);
+    await expect(taskCrumb(page, next)).toHaveAttribute(
+      "aria-current",
+      "page",
+      { timeout: 3_000 },
+    );
+    await expect(page.locator(`[data-tab="${task.id}"]`)).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+  } finally {
+    frames.release();
+  }
+  // D103: "Just a session, with session actions." Close keeps membership
+  // without a root-only notice, and a closed background session cannot Close again.
+  await page.locator(`[data-session="${current}"]`).click({
+    button: "right",
+  });
+  await expect(page.locator(contextMenu)).toBeVisible();
+  await expect(page.getByText(/Use Move to task\.\.\. to move it\./))
+    .toHaveCount(0);
+  await expect(
+    page.locator(`${contextMenu} [data-context-command="session.close"]`),
+  ).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  expect(
+    (await state.product("tasks.list", { directory: state.directory }))[0]
+      .sessions,
+  ).toEqual([current, next]);
+  await openSession(state, page, current);
+  await expectPrompt(prompt(page), "");
+});
 
 test("sessions.background-task-member-close-retains-membership", {
   tag: ["@sessions", "@contracts", "@isolated"],

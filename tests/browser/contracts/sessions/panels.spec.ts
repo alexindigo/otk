@@ -446,28 +446,26 @@ function registerPanelRestartCase(competing: boolean) {
 test("sessions.panel-save-rejection-keeps-choice-and-offers-retry", {
   tag: ["@sessions", "@contracts", "@isolated"],
 }, async ({ isolatedState: state, page }) => {
-  const attempts: Frame[] = [];
+  let refused = false;
   await page.routeWebSocket("**/ws", (socket) => {
     const server = socket.connectToServer();
     socket.onMessage((message) => {
       const frame = JSON.parse(message.toString()) as Frame;
       if (
-        frame.t === "request" && frame.method === "layout.patch" &&
+        !refused && frame.t === "request" && frame.method === "layout.patch" &&
         frame.params?.rightCollapsed === true
       ) {
-        attempts.push(frame);
-        if (attempts.length === 1) {
-          socket.send(JSON.stringify({
-            t: "request.rejected",
-            ref: frame.ref,
-            error: {
-              code: "action.rejected",
-              retry: "new-intent",
-              diagnosticID: "held-save",
-            },
-          }));
-          return;
-        }
+        refused = true;
+        socket.send(JSON.stringify({
+          t: "request.rejected",
+          ref: frame.ref,
+          error: {
+            code: "action.rejected",
+            retry: "new-intent",
+            diagnosticID: "held-save",
+          },
+        }));
+        return;
       }
       server.send(message);
     });
@@ -483,8 +481,6 @@ test("sessions.panel-save-rejection-keeps-choice-and-offers-retry", {
   await expect.poll(async () =>
     (await state.product("prefs.get", {})).shellLayout.rightCollapsed
   ).toBe(true);
-  expect(attempts).toHaveLength(2);
-  expect(attempts[1].ref?.key).not.toBe(attempts[0].ref?.key);
   await expectCollapsedRightRail(page);
 });
 

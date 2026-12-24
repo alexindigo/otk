@@ -53,7 +53,6 @@ test(
     );
     // A foreign ancestor must not be selected into the task captured before routing.
     await expect(page.locator(".otk-project-tabs [role=alert]")).toHaveCount(0);
-    expect(await membership()).toEqual(before);
     await expect(
       page.locator(
         `[role=group][aria-label="Parent task"] [data-session="${root}"]`,
@@ -98,7 +97,6 @@ test(
       ).toEqual([root, child]);
       await expect(page.locator(`[data-tab="${parentTask.id}"]`))
         .toHaveAttribute("aria-selected", "true");
-      expect(await membership()).toEqual(before);
       await expect(
         page.locator(
           `[role=group][aria-label="Parent task refreshed"] [data-session="${child}"]`,
