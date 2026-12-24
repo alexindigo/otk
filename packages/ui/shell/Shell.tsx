@@ -240,6 +240,7 @@ import {
   mountSignInTerminal,
 } from "../terminal/connections.ts";
 import { confirmAction } from "../features/dialogs.tsx";
+import { shellProgressText } from "./progress-text.ts";
 
 function TranscriptToastSlot(props: {
   mount(element: HTMLDivElement): () => void;
@@ -1476,14 +1477,18 @@ export default function Shell(
                                         navigation.projectLanding() ===
                                           "loading")
                                     ? ""
-                                    : (session.state.presence === "empty" &&
+                                    : shellProgressText(
+                                      !!session.state.selection,
+                                      session.state.presence === "empty" &&
                                         session.state.continuity === "loading"
-                                      ? ""
-                                      : loadStatus()) ||
-                                      digestFooterProgress(
-                                        owner.sidecarId,
-                                        owner.directory,
-                                      )}
+                                        ? ""
+                                        : loadStatus(),
+                                      () =>
+                                        digestFooterProgress(
+                                          owner.sidecarId,
+                                          owner.directory,
+                                        ),
+                                    )}
                                 />
                               </>
                             )}
