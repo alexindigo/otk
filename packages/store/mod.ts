@@ -100,6 +100,7 @@ export {
   type FinishChange,
   Finishes,
   finishesMigrations,
+  type PersistedDeliveryReceipt,
 } from "./features/finishes.ts";
 export {
   type PermissionChange,

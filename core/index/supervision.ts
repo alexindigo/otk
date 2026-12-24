@@ -6,6 +6,7 @@ import {
   type Supervision,
   type SupervisionEvidence,
 } from "@otk/protocol";
+import type { PersistedDeliveryReceipt } from "@otk/store";
 
 type TerminalProjection = Pick<
   SupervisionEvidence,
@@ -17,22 +18,45 @@ type TerminalProjection = Pick<
   | "delivered"
 >;
 
+/** A retained receipt can cover only this child terminal and its known run. */
+export function matchesPersistedDelivery(
+  entry: IndexMetadata,
+  terminal: number,
+  evidence: TerminalProjection | undefined,
+  persisted: PersistedDeliveryReceipt | undefined,
+): boolean {
+  return !!persisted && !!entry.parentID &&
+    persisted.parentID === entry.parentID &&
+    persisted.terminal === terminal &&
+    Number.isSafeInteger(terminal) && terminal > 0 &&
+    persisted.receipt.length > 0 &&
+    (!evidence?.runID || persisted.runID === evidence.runID);
+}
+
+/** Native observations must prove the exact run before a receipt is retained. */
+export function provenDeliveryReceipt(
+  entry: IndexMetadata,
+  terminal: number,
+  evidence?: TerminalProjection,
+): PersistedDeliveryReceipt | undefined {
+  const receipt = evidence?.delivered;
+  if (
+    receipt && evidence &&
+    terminal === evidence.terminal &&
+    (!receipt.runID || receipt.runID === evidence.runID) &&
+    matchesPersistedDelivery(entry, terminal, evidence, receipt)
+  ) return receipt;
+}
+
 /** WP11's run-correlated parent receipt, independently of human acknowledgement. */
 function deliveredTerminal(
   entry: IndexMetadata,
   terminal: number,
   evidence?: TerminalProjection,
+  persisted?: PersistedDeliveryReceipt,
 ): boolean {
-  if (!evidence?.delivered) return false;
-  const receipt = evidence.delivered;
-  return receipt.parentID === entry.parentID &&
-    terminal === evidence.terminal &&
-    receipt.receipt.length > 0 &&
-    Number.isSafeInteger(receipt.terminal) && receipt.terminal > 0 &&
-    receipt.terminal === terminal &&
-    (receipt.runID || evidence.runID
-      ? !!receipt.runID && receipt.runID === evidence.runID
-      : true);
+  return !!provenDeliveryReceipt(entry, terminal, evidence) ||
+    matchesPersistedDelivery(entry, terminal, evidence, persisted);
 }
 
 /** Choose the authoritative terminal token for supervision.
@@ -53,6 +77,7 @@ export function resolveSessionTerminal(
 export function staleRetainedFinish(
   entry: IndexMetadata,
   retainedTerminal: number | undefined,
+  delivery?: PersistedDeliveryReceipt,
 ): number | undefined {
   const evidence = entry.activity;
   const terminal = evidence?.terminal;
@@ -64,7 +89,7 @@ export function staleRetainedFinish(
   }
   if (
     evidence.terminalOrigin === "historical" ||
-    deliveredTerminal(entry, terminal, evidence)
+    deliveredTerminal(entry, terminal, evidence, delivery)
   ) {
     return terminal;
   }
@@ -176,6 +201,7 @@ export class SessionSupervision {
   constructor(
     readonly instance: (id: string) => string = () => "",
     readonly finish?: (id: string) => number,
+    readonly delivery?: (id: string) => PersistedDeliveryReceipt | undefined,
   ) {}
   forget(id: string): void {
     this.#acknowledged.delete(id);
@@ -331,7 +357,7 @@ export class SessionSupervision {
     // D81: the same exact receipt covers success and failure, without replacing
     // the outcome or creating a human acknowledgement.
     const unseen = terminal > acknowledged &&
-      !deliveredTerminal(entry, terminal, evidence);
+      !deliveredTerminal(entry, terminal, evidence, this.delivery?.(entry.id));
     return {
       ...sessionTransition({
         ...inputs,

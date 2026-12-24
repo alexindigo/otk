@@ -138,6 +138,63 @@ test("v1 seen/finish upgrades preserve observation clocks without inventing ackn
   }
 });
 
+test("finishes v3 upgrades and retains the newest delivery receipt across reopen", async () => {
+  const path = await tempDir("delivery-upgrade-");
+  const old = new OtkDb(path, [{
+    ...finishesMigrations,
+    migrations: finishesMigrations.migrations.slice(0, 2),
+  }], { busyms: 5000 });
+  try {
+    new Finishes(old).observe("helper", 100);
+  } finally {
+    old.close();
+  }
+
+  const openDb = () => new OtkDb(path, [finishesMigrations], { busyms: 5000 });
+  const first = { parentID: "parent", terminal: 100, receipt: "result-a" };
+  const latest = {
+    parentID: "parent",
+    terminal: 200,
+    runID: "run-b",
+    receipt: "result-b",
+  };
+  let db = openDb();
+  try {
+    const finishes = new Finishes(db);
+    assertEquals(finishes.tokens(), { helper: 100 });
+    assertEquals(finishes.delivery("helper"), undefined);
+    assertEquals(finishes.deliveries(), new Map());
+    finishes.observeDelivery("helper", first);
+    assertEquals(finishes.delivery("helper"), first);
+
+    assertThrows(
+      () =>
+        db.write((tx) => {
+          finishes.observeDelivery("helper", latest, tx);
+          throw new Error("rollback delivery");
+        }),
+      Error,
+      "rollback delivery",
+    );
+    assertEquals(finishes.delivery("helper"), first);
+
+    db.write((tx) => {
+      finishes.observeDelivery("helper", { ...latest, receipt: "initial" }, tx);
+      finishes.observeDelivery("helper", latest, tx);
+    });
+    finishes.observeDelivery("helper", first);
+    db.close();
+
+    db = openDb();
+    const restored = new Finishes(db);
+    assertEquals(restored.tokens(), { helper: 100 });
+    assertEquals(restored.delivery("helper"), latest);
+    assertEquals(restored.deliveries(), new Map([["helper", latest]]));
+  } finally {
+    db.close();
+  }
+});
+
 test("seen v5 upgrade retains untimed Open marks and persists distinct Open clocks", async () => {
   const path = await tempDir("seen-open-upgrade-");
   const old = new OtkDb(path, [{

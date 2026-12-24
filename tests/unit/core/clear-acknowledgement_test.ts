@@ -174,12 +174,65 @@ const deliveredFailure = row(failure, {
   },
 });
 
-for (const scenario of [
-  "nested seen",
-  "helpers",
-  "subtree",
-  "Discovered seen",
-] as const) {
+test("a delivered helper failure stays quiet across an Inbox restart and owner change", async () => {
+  const directory = await fixture();
+  const historical = {
+    terminal: 22,
+    runID: "run-a",
+    outcome: "failed",
+    terminalOrigin: "historical",
+  } as const;
+  const child = row(failure, { parentID: root, activity: historical });
+  const before = open(directory, [row(root)]);
+  try {
+    before.index.upsert({
+      ...child,
+      owner: "previous-container",
+      activity: {
+        ...historical,
+        delivered: {
+          parentID: root,
+          terminal: historical.terminal,
+          runID: historical.runID,
+          receipt: "parent-result",
+        },
+      },
+    });
+    assertEquals(before.state(failure)?.counts.unseen, 0);
+  } finally {
+    before.close();
+  }
+
+  const after = open(directory, [row(root), {
+    ...child,
+    owner: "replacement-container",
+  }]);
+  try {
+    assertEquals(after.state(failure)?.counts.unseen, 0);
+    assertEquals(after.state(failure)?.state, "none");
+    assertEquals(after.state(failure)?.outcome, "failed");
+    assertEquals(after.seen.tokens(), []);
+
+    after.index.upsert({
+      ...child,
+      owner: "replacement-container",
+      activity: { ...historical, terminal: 23, runID: "run-b" },
+    });
+    assertEquals(after.state(failure)?.counts.unseen, 1);
+    assertEquals(after.state(failure)?.state, "blocked");
+  } finally {
+    after.close();
+  }
+});
+
+for (
+  const scenario of [
+    "nested seen",
+    "helpers",
+    "subtree",
+    "Discovered seen",
+  ] as const
+) {
   test(`acknowledgement receipt clears ${scenario} before any bulk Inbox patch`, async () => {
     const discovered = scenario === "Discovered seen";
     const rows = discovered ? [row(nested, { activity: run(20) })] : [
