@@ -41,6 +41,13 @@ const cover = (a: Authority | undefined, b: Authority): Authority =>
     ? "stale"
     : "current";
 
+export const MAX_SLICED_PROJECTION_RETRIES = 2;
+
+/** Allow bounded sliced retries before falling back to one atomic serving turn. */
+export function canYieldProjectionRetry(attempt: number): boolean {
+  return attempt < MAX_SLICED_PROJECTION_RETRIES;
+}
+
 function runProjectProjection<T>(work: Generator<void, T, void>): T {
   let step = work.next();
   while (!step.done) step = work.next();
@@ -97,6 +104,7 @@ export function sameSeedContributor(
 export class ProjectSummaries {
   readonly values = new Map<string, ProjectSummary>();
   #mutationEpoch = 0;
+  #topologyEpoch = 0;
   #sessions = new Map<
     string,
     { entry: IndexMetadata; leaf: string; instance: string }
@@ -112,23 +120,27 @@ export class ProjectSummaries {
   #terminalCounts = new Map<string, number>();
   terminalDependencies(values: ReadonlyMap<string, number>): void {
     this.#mutationEpoch++;
+    this.#topologyEpoch++;
     this.#terminalScopes = values;
     const dirty = new Set<string>();
     this.#terminalCounts = runProjectProjection(this.#stageTerminals(dirty));
     this.#flush(dirty);
     this.retain(this.#known);
   }
-  *#stageTerminals(dirty: Set<string>): Generator<void, Map<string, number>> {
+  *#stageTerminals(
+    dirty: Set<string>,
+    sliced = true,
+  ): Generator<void, Map<string, number>> {
     const next = new Map<string, number>();
     for (const leaf of this.#terminalCounts.keys()) {
       dirty.add(leaf);
-      yield;
+      if (sliced) yield;
     }
     for (const [scope, count] of this.#terminalScopes) {
       const leaf = this.leaf(scope);
       next.set(leaf, (next.get(leaf) ?? 0) + count);
       dirty.add(leaf);
-      yield;
+      if (sliced) yield;
     }
     return next;
   }
@@ -218,6 +230,7 @@ export class ProjectSummaries {
     instance = this.identity.legacyInstance,
   ): readonly IndexMetadata[] {
     this.#mutationEpoch++;
+    this.#topologyEpoch++;
     return this.#installSeeds(
       values,
       instance,
@@ -301,7 +314,21 @@ export class ProjectSummaries {
         section,
       );
       if (!affected) return;
-      while (installing()) {
+      for (let attempt = 0;; attempt++) {
+        if (!installing()) return;
+        if (!canYieldProjectionRetry(attempt)) {
+          await runServingTurn(() => {
+            if (!installing()) return;
+            const entries: IndexMetadata[] = [];
+            for (const { id } of affected) {
+              const row = this.#sessions.get(id);
+              if (row) entries.push(row.entry);
+            }
+            publishHierarchy(entries);
+            this.#pendingSeedProjection = undefined;
+          });
+          return;
+        }
         const hierarchy = await publishProjectSlices(
           this.#seedHierarchy(affected),
           installing,
@@ -355,16 +382,15 @@ export class ProjectSummaries {
   *#seedHierarchy(
     affected: readonly IndexMetadata[],
   ): Generator<void, { epoch: number; entries: IndexMetadata[] }, void> {
-    while (true) {
-      const epoch = this.#mutationEpoch;
-      const entries: IndexMetadata[] = [];
-      for (const { id } of affected) {
-        const row = this.#sessions.get(id);
-        if (row) entries.push(row.entry);
-        yield;
-      }
-      if (epoch === this.#mutationEpoch) return { epoch, entries };
+    const epoch = this.#mutationEpoch;
+    const entries: IndexMetadata[] = [];
+    for (const { id } of affected) {
+      if (epoch !== this.#mutationEpoch) return { epoch: -1, entries: [] };
+      const row = this.#sessions.get(id);
+      if (row) entries.push(row.entry);
+      yield;
     }
+    return { epoch, entries };
   }
 
   #installSeeds(
@@ -446,6 +472,7 @@ export class ProjectSummaries {
         this.#seeds.set(scope, contributor);
         this.#indexSeed(this.#leafSeeds, scope, contributor, leaf);
         this.#seedLocations.set(scope, leaf);
+        this.#topologyEpoch++;
         dirty.add(leaf);
       }
       yield;
@@ -564,12 +591,13 @@ export class ProjectSummaries {
   }
 
   *#installTopologyProjection(dirty: Set<string>): Generator<void, void, void> {
-    while (true) {
-      const epoch = this.#mutationEpoch;
+    for (let attempt = 0;; attempt++) {
+      const sliced = canYieldProjectionRetry(attempt);
+      const epoch = this.#topologyEpoch;
       const nextTopology = new Map<string, ProjectTopology>();
       for (const topology of this.identity.topologySteps()) {
         if (topology) nextTopology.set(topology.leafDirectory, topology);
-        yield;
+        if (sliced) yield;
       }
       const nextSeeds = new Map<string, Map<string, SeedContributor>>();
       const nextLocations = new Map<string, string>();
@@ -582,7 +610,7 @@ export class ProjectSummaries {
         }
         this.#indexSeed(nextSeeds, scope, seed, leaf);
         nextLocations.set(scope, leaf);
-        yield;
+        if (sliced) yield;
       }
       const nextLeaves = new Map<string, Set<string>>();
       for (const topology of nextTopology.values()) {
@@ -600,15 +628,15 @@ export class ProjectSummaries {
             parentDirectory: undefined,
           });
         }
-        yield;
+        if (sliced) yield;
       }
       const retained = new Set<string>();
       for (const directory of this.#known) {
         retained.add(this.leaf(directory));
-        yield;
+        if (sliced) yield;
       }
-      const terminals = yield* this.#stageTerminals(dirty);
-      if (epoch === this.#mutationEpoch) {
+      const terminals = yield* this.#stageTerminals(dirty, sliced);
+      if (!sliced || epoch === this.#topologyEpoch) {
         this.#topology = nextTopology;
         this.#leafSeeds = nextSeeds;
         this.#seedLocations = nextLocations;
@@ -617,8 +645,9 @@ export class ProjectSummaries {
         this.#terminalCounts = terminals;
         return;
       }
-      // A synchronous producer may have changed any of these inputs while a
-      // slice was suspended. Rebuild from the live sources before swapping.
+      // A synchronous topology/seed producer changed inputs while a slice was
+      // suspended. Retry sliced up to MAX_SLICED_PROJECTION_RETRIES, then finish
+      // atomically in one turn so live traffic cannot livelock projection.
       yield;
     }
   }
@@ -673,6 +702,7 @@ export class ProjectSummaries {
   }
   ensure(directory: string): void {
     this.#mutationEpoch++;
+    this.#topologyEpoch++;
     this.#known.add(directory);
     directory = this.leaf(directory);
     this.#retained.add(directory);
@@ -684,6 +714,7 @@ export class ProjectSummaries {
   evidence(change: IdentityChange): readonly IndexMetadata[] {
     if (!change.directories.size) return [];
     this.#mutationEpoch++;
+    this.#topologyEpoch++;
     const dirty = new Set(change.directories);
     const affected = this.#reconcile(change, dirty);
     this.admit?.([], change.directories);
@@ -693,6 +724,7 @@ export class ProjectSummaries {
   }
   retain(directories: Iterable<string>): void {
     this.#mutationEpoch++;
+    this.#topologyEpoch++;
     const known = new Set<string>(), retained = new Set<string>();
     for (const directory of directories) {
       known.add(directory);
@@ -744,6 +776,7 @@ export class ProjectSummaries {
   }
   evictInstance(instance: string): void {
     this.#mutationEpoch++;
+    this.#topologyEpoch++;
     if (this.#installingSeed === instance) this.#installingSeed = undefined;
     this.#authority.delete(instance);
     this.#unknownScopes.delete(instance);
@@ -787,6 +820,7 @@ export class ProjectSummaries {
       entry.checkoutRoot,
       instance,
     );
+    if (change.repos.size || change.directories.size) this.#topologyEpoch++;
     if (before) {
       this.#repoSessions.get(
         nativeProjectKey(before.instance, before.entry.projectID),

@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertThrows } from "@std/assert";
 import { type ProjectSeed, runServingTurn } from "@otk/harness";
-import { ProjectSummaries } from "../../../core/index/project-summaries.ts";
+import {
+  canYieldProjectionRetry,
+  MAX_SLICED_PROJECTION_RETRIES,
+  ProjectSummaries,
+} from "../../../core/index/project-summaries.ts";
 import { ProjectIdentity } from "../../../core/index/project-identity.ts";
 import type { IndexMetadata, ProjectSummary } from "@otk/protocol";
 
@@ -868,4 +872,92 @@ Deno.test("a removed self-claimed checkout is summarized under its repository's 
     "otk:unknown-repository",
   );
   assertEquals(owner.values.has("otk:unknown-repository"), false);
+});
+
+Deno.test("canYieldProjectionRetry bounds sliced retries before atomic fallback", function boundsProjectionRetries() {
+  assertEquals(canYieldProjectionRetry(0), true);
+  assertEquals(
+    canYieldProjectionRetry(MAX_SLICED_PROJECTION_RETRIES - 1),
+    true,
+  );
+  assertEquals(canYieldProjectionRetry(MAX_SLICED_PROJECTION_RETRIES), false);
+});
+
+Deno.test("native seed publishes the latest hierarchy under continuous session and retention updates", async function seedNativeUnderChurn() {
+  const summaries = new ProjectSummaries(
+    () => ({ seen: 0, finish: 0 }),
+    () => {},
+  );
+  // Move one repository with enough sessions to span multiple hierarchy slices.
+  const sessionCount = 200;
+  const seed: ProjectSeed = {
+    directory: "/tree",
+    hasSessions: true,
+    sessionCount,
+    lastActivity: 10,
+    authority: "current",
+    identities: [{
+      source: "native",
+      repoID: "p",
+      canonicalRoot: "/repo",
+      recordedRoot: "/tree",
+      inventory: [{ directory: "/tree", kind: "worktree" }],
+    }],
+  };
+  summaries.seed([seed]);
+  const live = { ...entry("live-0"), directory: "/tree", timeUpdated: 10 };
+  for (let i = 0; i < sessionCount; i++) {
+    summaries.entry({ ...live, id: `live-${i}` });
+  }
+
+  let tick = 0;
+  let stopped = false;
+  let churn: Promise<void> | undefined;
+  let hierarchy: readonly IndexMetadata[] | undefined;
+  // Stop a regressed run by update count so failure does not depend on a timer.
+  const current = () => !stopped && tick < 256;
+  async function updateBetweenSlices() {
+    while (current()) {
+      await runServingTurn(() => {
+        if (!current()) return;
+        tick++;
+        summaries.entry({
+          ...live,
+          title: `Live update ${tick}`,
+          timeUpdated: live.timeUpdated + tick,
+          status: "busy",
+          activity: { work: { keys: ["work"], fresh: true } },
+        });
+        summaries.ensure(`/extra-${tick % 5}`);
+      });
+    }
+  }
+
+  try {
+    await summaries.seedNative(
+      [{
+        ...seed,
+        identities: [{ ...seed.identities![0], canonicalRoot: "/moved" }],
+      }],
+      summaries.identity.legacyInstance,
+      current,
+      (affected) => {
+        hierarchy = affected;
+        stopped = true;
+      },
+      (name) => {
+        if (name === "index:seed-install-end") churn ??= updateBetweenSlices();
+      },
+    );
+    assertEquals(tick > 0, true);
+    assertEquals(hierarchy?.length, sessionCount);
+    assertEquals(
+      hierarchy?.find(({ id }) => id === live.id)?.timeUpdated,
+      live.timeUpdated + tick,
+    );
+    assertEquals(summaries.values.get("/moved")?.status, "working");
+  } finally {
+    stopped = true;
+    await churn;
+  }
 });
