@@ -1,0 +1,1389 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import {
+  type AdapterCall,
+  type AdapterContext,
+  AdapterError,
+  type AdapterEvent,
+  type AdapterInstance,
+  type AdapterRegistration,
+  type AdapterSettings,
+  type AuthStatus,
+  type CorrelationID,
+  type DeliveryEvidence,
+  type MessageQuery,
+  type OptionValues,
+  type ReadCall,
+  type RequestID,
+  type RequestOffer,
+  type RequestReplyInput,
+  type SessionCapabilities,
+  type SessionCreateInput,
+  type SessionID,
+  type SessionListQuery,
+  type SessionOption,
+  type SessionSummary,
+  type TaskID,
+  type TurnAbortInput,
+  type TurnAdmission,
+  type TurnID,
+  type TurnSendInput,
+  type WatchID,
+  withAdapterEffect,
+} from "@otk/adapter";
+import {
+  createLocalLifetime,
+  type HostFactory,
+  hostForSettings,
+  type LocalHost,
+  type LocalLifetime,
+  type ProcessSpawnInput,
+} from "@otk/harness-local";
+import { parseJsonRecord } from "@otk/json";
+import { AcpHistory } from "./history.ts";
+import {
+  requiredText,
+  type Row,
+  rows,
+  RpcError,
+  type RpcHandlers,
+  RpcPeer,
+  text,
+  unlessAborted,
+} from "./rpc.ts";
+
+const initialize = {
+  protocolVersion: 1,
+  clientCapabilities: {
+    fs: { readTextFile: false, writeTextFile: false },
+    terminal: false,
+  },
+};
+const authBanner = "Open the following link to authenticate the ACP server:";
+
+function failure(
+  category: AdapterError["category"],
+  code: string,
+  effect: AdapterError["effect"] = "none",
+) {
+  return new AdapterError({
+    category,
+    effect,
+    code,
+    message: code,
+    retry: effect === "uncertain" ? "reconcile-first" : "never",
+  });
+}
+
+function budget(signal: AbortSignal, milliseconds = 10000): AbortSignal {
+  return AbortSignal.any([signal, AbortSignal.timeout(milliseconds)]);
+}
+
+function binarySettings(settings: AdapterSettings) {
+  return {
+    command: text(settings.binary) ?? "agy",
+    args: Array.isArray(settings.args) ? settings.args.map(requiredText) : [],
+  };
+}
+
+async function privateProfile(
+  host: LocalHost,
+  identity: string,
+  signal: AbortSignal,
+) {
+  const home = `${host.home}/acp-${encodeURIComponent(identity)}`;
+  const path = (await host.process.env("PATH", signal)).value;
+  const tmp = (await host.process.env("TMPDIR", signal)).value ??
+    `${home}/tmp`;
+  const env = {
+    PATH: path ?? "/usr/bin:/bin",
+    HOME: home,
+    GEMINI_HOME: `${home}/.gemini`,
+    XDG_CONFIG_HOME: `${home}/config`,
+    XDG_DATA_HOME: `${home}/data`,
+    XDG_CACHE_HOME: `${home}/cache`,
+    XDG_STATE_HOME: `${home}/state`,
+    XDG_RUNTIME_DIR: `${home}/runtime`,
+    AGY_ACP_FORCE_FILE_STORAGE: "1",
+    AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "true",
+    AGY_CLI_DISABLE_AUTO_UPDATE: "true",
+    LANG: "C.UTF-8",
+    TERM: "dumb",
+    TMPDIR: tmp,
+  };
+  for (const directory of [home, env.GEMINI_HOME, env.XDG_RUNTIME_DIR]) {
+    await host.files.mkdir(directory, { recursive: true }, signal);
+  }
+  if (tmp === `${home}/tmp`) {
+    await host.files.mkdir(tmp, { recursive: true }, signal);
+  }
+  return { env, envMode: "replace" as const };
+}
+
+function startupCapabilities(value: Row) {
+  if (value.protocolVersion !== initialize.protocolVersion) {
+    throw failure("unsupported", "acp-version-mismatch");
+  }
+  const caps = parseJsonRecord(value.agentCapabilities);
+  const sessions = parseJsonRecord(caps.sessionCapabilities);
+  return {
+    version: text(parseJsonRecord(value.agentInfo).version),
+    list: !!sessions.list,
+    load: caps.loadSession === true,
+    resume: !!sessions.resume,
+  };
+}
+
+interface NativeOption extends SessionOption {
+  readonly nativeID: string;
+}
+
+function optionChoices(
+  input: unknown,
+): { value: string | boolean; title: string }[] {
+  return rows(input).flatMap((row) => {
+    const value = row.value;
+    if (typeof value === "string" || typeof value === "boolean") {
+      return [{ value, title: text(row.name) ?? String(value) }];
+    }
+    return optionChoices(row.options);
+  });
+}
+
+function optionsOf(result: Row): readonly NativeOption[] | undefined {
+  if (!Array.isArray(result.configOptions)) return;
+  return rows(result.configOptions).flatMap((option) => {
+    const nativeID = text(option.id);
+    const value = option.currentValue;
+    if (
+      !nativeID || (typeof value !== "string" && typeof value !== "boolean")
+    ) return [];
+    return [{
+      id: text(option.category) ?? nativeID,
+      nativeID,
+      value,
+      title: text(option.name),
+      choices: optionChoices(option.options),
+    }];
+  });
+}
+
+function timestamp(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value !== "string") return;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+type Outcome = Extract<AdapterEvent, { type: "turn.ended" }>["outcome"];
+interface LiveTurn {
+  readonly input: TurnSendInput;
+  readonly admission: TurnAdmission & { readonly turnID: TurnID };
+  readonly settled: PromiseWithResolvers<Outcome>;
+  readonly accepted: PromiseWithResolvers<void>;
+  readonly openTasks: Set<TaskID>;
+  writeAttempted: boolean;
+  cancelRequested: boolean;
+  published: boolean;
+}
+
+interface Session {
+  readonly id: SessionID;
+  readonly cwd: string;
+  history: AcpHistory;
+  readonly deliveries: Map<CorrelationID, TurnAdmission>;
+  readonly rejected: Set<CorrelationID>;
+  generation: number;
+  title?: string;
+  updatedAt?: number;
+  options: readonly NativeOption[];
+  loaded?: string;
+  loading?: Promise<void>;
+  hydrating?: Promise<void>;
+  hydrated: boolean;
+  turn?: LiveTurn;
+  fresh: boolean;
+}
+
+interface Runtime {
+  readonly id: string;
+  readonly peer: RpcPeer;
+  caps?: ReturnType<typeof startupCapabilities>;
+}
+
+/** Methods this adapter implements, reported by every start. */
+const capabilities: SessionCapabilities = {
+  sessions: { list: true, get: true, create: true, messages: true },
+  transcripts: { watch: true, unwatch: true },
+  turns: { send: true, lookup: true, abort: true },
+  requests: { list: true, reply: true },
+  options: { list: true, set: true },
+  auth: { status: true },
+};
+
+interface Start {
+  readonly startToken: string;
+  readonly controller: AbortController;
+  readonly signal: AbortSignal;
+  /** Owns every child process of this start; closed by stop(). */
+  local?: LocalLifetime;
+  runtime?: Runtime;
+  process?: ProcessSpawnInput;
+  opening?: Promise<Runtime>;
+  recycling?: Promise<void>;
+}
+
+interface PendingApproval {
+  readonly offer: RequestOffer;
+  readonly runtimeID: string;
+  readonly respond: (result: Row) => Promise<void>;
+}
+
+function cancellationResult(result: Row): Outcome {
+  switch (result.stopReason) {
+    case "cancelled":
+      return "interrupted";
+    case "refusal":
+      return "refused";
+    default:
+      return "completed";
+  }
+}
+
+async function cancellationDeadline(
+  turn: LiveTurn,
+  milliseconds: number,
+  write: () => Promise<void>,
+): Promise<Outcome | "wedged"> {
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const timeout = new Promise<"wedged">((resolve) =>
+      deadline = setTimeout(() => resolve("wedged"), milliseconds)
+    );
+    return await Promise.race([
+      turn.settled.promise,
+      timeout,
+      write().then(() => turn.settled.promise),
+    ]);
+  } finally {
+    clearTimeout(deadline);
+  }
+}
+
+class AntigravityAdapter implements AdapterInstance {
+  #start?: Start;
+  #stopping?: Promise<void>;
+  #auth: AuthStatus = { state: "unknown" };
+  readonly #sessions = new Map<SessionID, Session>();
+  readonly #offers = new Map<RequestID, PendingApproval>();
+  readonly #reserved = new Set<RequestID>();
+  readonly #replies = new Map<string, Promise<void>>();
+  readonly #created = new Map<string, Promise<{ session: SessionSummary }>>();
+  readonly #replays = new Set<Promise<AcpHistory>>();
+  #sessionGeneration = 0;
+
+  constructor(
+    readonly context: AdapterContext,
+    readonly hostFor: HostFactory,
+  ) {}
+
+  #emit(event: AdapterEvent) {
+    const start = this.#start;
+    if (start && !start.signal.aborted) this.context.sink.emit(event);
+  }
+
+  #runningStart(call: ReadCall): Start {
+    const start = this.#start;
+    if (
+      !start || start.signal.aborted ||
+      call.startToken !== start.startToken || call.signal.aborted
+    ) {
+      throw failure("aborted", "inactive-acp-start");
+    }
+    return start;
+  }
+
+  #active(call: ReadCall): { start: Start; runtime: Runtime } {
+    const start = this.#runningStart(call);
+    if (!start.runtime?.caps || start.recycling) {
+      throw failure("unavailable", "acp-not-connected");
+    }
+    return { start, runtime: start.runtime };
+  }
+
+  #requireRuntime(start: Start, runtime: Runtime, call: ReadCall) {
+    const current = this.#active(call);
+    if (current.start !== start || current.runtime !== runtime) {
+      throw failure("unavailable", "acp-runtime-changed");
+    }
+  }
+
+  async #process(start: Start): Promise<ProcessSpawnInput> {
+    const { host } = start.local!;
+    const { command, args } = binarySettings(this.context.settings);
+    const found = await host.process.which(command, start.signal);
+    if (!found.path) throw failure("unavailable", "acp-executable-missing");
+    const profile = await privateProfile(
+      host,
+      this.context.instanceID,
+      start.signal,
+    );
+    return {
+      command: found.path,
+      args: [...args, "acp"],
+      cwd: text(this.context.settings.cwd) ?? host.home,
+      ...profile,
+    };
+  }
+
+  #signedOut(reason: string) {
+    if (
+      this.#auth.state === "login-required" &&
+      this.#auth.reason === "native-auth-banner"
+    ) return;
+    this.#auth = { state: "login-required", reason };
+    if (this.#start?.runtime?.caps) {
+      this.#emit({ type: "auth.updated", status: this.#auth });
+    }
+  }
+
+  async #launch(start: Start): Promise<Runtime> {
+    const operation = (async () => {
+      const pipe = await start.local!.host.process.pipe(
+        start.process!,
+        start.signal,
+      );
+      const runtimeID = crypto.randomUUID();
+      const current = () =>
+        this.#start === start && !start.signal.aborted &&
+        start.runtime?.id === runtimeID;
+      const peer = new RpcPeer(pipe, {
+        notification: (method, params) => {
+          if (current() && method === "session/update") {
+            this.#update(runtimeID, params);
+          }
+        },
+        request: (method, params, respond) =>
+          current() && method === "session/request_permission" &&
+          this.#offer(runtimeID, params, respond),
+        stray: (line) => {
+          if (current() && line.startsWith(authBanner)) {
+            this.#signedOut("native-auth-banner");
+          }
+        },
+      });
+      const runtime: Runtime = { id: runtimeID, peer };
+      start.runtime = runtime;
+      void peer.done.catch(() => {});
+      try {
+        runtime.caps = startupCapabilities(
+          await peer.call("initialize", initialize, budget(start.signal)),
+        );
+        start.signal.throwIfAborted();
+        return runtime;
+      } catch (error) {
+        await peer.close();
+        throw error;
+      }
+    })();
+    start.opening = operation;
+    try {
+      const runtime = await operation;
+      const disconnected = () => {
+        if (
+          this.#start !== start || start.signal.aborted ||
+          start.runtime !== runtime
+        ) return;
+        void this.#recycle(start, runtime).catch(() => {});
+      };
+      void runtime.peer.done.then(disconnected, disconnected);
+      return runtime;
+    } finally {
+      if (start.opening === operation) start.opening = undefined;
+    }
+  }
+
+  #connected() {
+    this.#emit({ type: "status", state: "connected" });
+    this.#emit({ type: "auth.updated", status: this.#auth });
+  }
+
+  async start(call: AdapterCall) {
+    if (this.#start || this.#stopping) {
+      throw failure("conflict", "acp-already-started");
+    }
+    const controller = new AbortController();
+    const start: Start = {
+      startToken: call.startToken,
+      controller,
+      signal: controller.signal,
+    };
+    this.#start = start;
+    this.#auth = { state: "unknown" };
+    // The call bounds only the start itself, not the started lifetime.
+    const cancel = () => controller.abort(call.signal.reason);
+    call.signal.addEventListener("abort", cancel, { once: true });
+    try {
+      call.signal.throwIfAborted();
+      const host = await this.hostFor(this.context.settings).catch(() => {
+        throw failure("invalid", "local-host-unavailable");
+      });
+      start.signal.throwIfAborted();
+      start.local = createLocalLifetime(host);
+      start.process = await this.#process(start);
+      const runtime = await this.#launch(start);
+      this.#connected();
+      return { runtimeVersion: runtime.caps?.version, capabilities };
+    } catch (error) {
+      await this.stop(call);
+      throw error;
+    } finally {
+      call.signal.removeEventListener("abort", cancel);
+    }
+  }
+
+  #recycle(start: Start, lost: Runtime): Promise<void> {
+    if (start.recycling) return start.recycling;
+    start.runtime = undefined;
+    this.#emit({ type: "status", state: "reconnecting" });
+    for (const state of this.#sessions.values()) {
+      const unsaved = state.turn?.writeAttempted && lost.caps?.load;
+      this.#settle(state, "interrupted", false);
+      this.#cancelOffers(state.id, false);
+      if (!unsaved) continue;
+      // Only the peer knows how much of this turn it has saved.
+      state.fresh = false;
+      state.hydrated = false;
+      state.history.invalidate();
+    }
+    const recycling: Promise<void> = (async () => {
+      await lost.peer.close();
+      start.signal.throwIfAborted();
+      this.#auth = { state: "unknown" };
+      const replacement = await this.#launch(start);
+      start.signal.throwIfAborted();
+      start.recycling = undefined;
+      this.#emit({
+        type: "runtime.restarted",
+        scope: "instance",
+        previousRuntimeID: lost.id,
+        runtimeID: replacement.id,
+      });
+      this.#connected();
+      for (const state of this.#sessions.values()) {
+        if (state.hydrated || !state.history.watchID) continue;
+        // If this fails, the transcript stays invalid until it is watched again.
+        void this.#hydrate(start, replacement, state, start.signal).catch(
+          () => {},
+        );
+      }
+    })().catch((error) => {
+      if (start.recycling === recycling) start.recycling = undefined;
+      if (this.#start === start && !start.signal.aborted) {
+        this.#emit({
+          type: "status",
+          state: "unavailable",
+          reason: "acp-recycle-failed",
+        });
+      }
+      throw error;
+    });
+    start.recycling = recycling;
+    return recycling;
+  }
+
+  stop(call: ReadCall): Promise<void> {
+    if (this.#stopping) return this.#stopping;
+    const start = this.#start;
+    if (!start || start.startToken !== call.startToken) {
+      return Promise.resolve();
+    }
+    start.controller.abort();
+    this.#start = undefined;
+    this.#stopping = (async () => {
+      const opening = await start.opening?.catch(() => undefined);
+      try {
+        try {
+          await Promise.all([
+            opening?.peer.close(),
+            start.runtime?.peer.close(),
+            start.recycling?.catch(() => {}),
+            Promise.allSettled(this.#replays),
+          ]);
+        } finally {
+          await start.local?.close();
+        }
+      } finally {
+        this.#sessions.clear();
+        this.#offers.clear();
+        this.#reserved.clear();
+        this.#replies.clear();
+        this.#created.clear();
+        this.#stopping = undefined;
+      }
+    })();
+    return this.#stopping;
+  }
+
+  #summary(state: Session): SessionSummary {
+    const turn = state.turn?.published ? state.turn : undefined;
+    return {
+      id: state.id,
+      workspace: state.cwd,
+      title: state.title,
+      updatedAt: state.updatedAt,
+      activity: {
+        authority: turn || state.fresh
+          ? "live"
+          : state.hydrated
+          ? "cached"
+          : "unknown",
+        activeTurnIDs: turn ? [turn.admission.turnID] : [],
+        work: turn ? "active" : state.fresh ? "none" : "unknown",
+      },
+    };
+  }
+
+  #remember(
+    result: Row,
+    cwd: string,
+    snapshotGeneration = this.#sessionGeneration,
+  ): Session {
+    const id = requiredText(result.sessionId) as SessionID;
+    const existing = this.#sessions.get(id);
+    if (existing) {
+      if (existing.generation <= snapshotGeneration) {
+        existing.title = text(result.title) ?? existing.title;
+        existing.updatedAt = timestamp(result.updatedAt) ?? existing.updatedAt;
+        existing.generation = ++this.#sessionGeneration;
+      }
+      return existing;
+    }
+    const state: Session = {
+      id,
+      cwd: text(result.cwd) ?? cwd,
+      title: text(result.title),
+      updatedAt: timestamp(result.updatedAt),
+      history: new AcpHistory(id, (event) => this.#emit(event)),
+      deliveries: new Map(),
+      rejected: new Set(),
+      generation: ++this.#sessionGeneration,
+      options: optionsOf(result) ?? [],
+      fresh: false,
+      hydrated: false,
+    };
+    this.#sessions.set(id, state);
+    return state;
+  }
+
+  #session(id: SessionID): Session {
+    const found = this.#sessions.get(id);
+    if (!found) throw failure("not-found", "unknown-acp-session");
+    return found;
+  }
+
+  async #call(
+    runtime: Runtime,
+    method: string,
+    params: Row,
+    signal: AbortSignal,
+    writes = false,
+  ) {
+    try {
+      return await runtime.peer.call(method, params, budget(signal));
+    } catch (error) {
+      if (error instanceof RpcError && error.signIn) {
+        if (this.#start?.runtime === runtime) {
+          this.#signedOut("native-auth-required");
+        }
+        throw failure("auth", "acp-login-required");
+      }
+      if (error instanceof RpcError && error.code === -32002) {
+        throw failure("not-found", "native-session-missing");
+      }
+      if (error instanceof AdapterError) throw error;
+      if (error instanceof RpcError) {
+        throw failure("unavailable", "acp-request-rejected");
+      }
+      throw failure(
+        signal.aborted ? "aborted" : "unavailable",
+        "acp-transport-unavailable",
+        writes ? "uncertain" : "none",
+      );
+    }
+  }
+
+  #options(state: Session, value: Row) {
+    const options = optionsOf(value);
+    if (options) {
+      state.options = options;
+      state.generation = ++this.#sessionGeneration;
+      this.#emit({ type: "options.updated", sessionID: state.id, options });
+    }
+  }
+
+  #setup(state: Session) {
+    return { sessionId: state.id, cwd: state.cwd, mcpServers: [] };
+  }
+
+  async #loadForMutation(
+    runtime: Runtime,
+    state: Session,
+    signal: AbortSignal,
+  ) {
+    if (state.loaded === runtime.id) return;
+    if (!runtime.caps?.resume && !runtime.caps?.load) {
+      throw failure("unsupported", "acp-session-cannot-resume");
+    }
+    state.loading ??= (async () => {
+      const method = runtime.caps?.resume ? "session/resume" : "session/load";
+      const result = await this.#call(
+        runtime,
+        method,
+        this.#setup(state),
+        signal,
+      );
+      if (this.#start?.runtime !== runtime || signal.aborted) {
+        throw failure("aborted", "stale-acp-load");
+      }
+      state.loaded = runtime.id;
+      this.#options(state, result);
+    })().finally(() => state.loading = undefined);
+    await state.loading;
+  }
+
+  readonly sessions = {
+    list: async (query: SessionListQuery | undefined, call: ReadCall) => {
+      const { start, runtime } = this.#active(call);
+      const cwd = query?.workspace ?? start.process!.cwd!;
+      const summary = (state: Session) => this.#summary(state);
+      if (!runtime.caps?.list) {
+        return {
+          items: [...this.#sessions.values()].filter((state) =>
+            state.cwd === cwd
+          ).map(summary),
+          authority: "partial" as const,
+        };
+      }
+      try {
+        const generation = this.#sessionGeneration;
+        const result = await this.#call(runtime, "session/list", {
+          cwd,
+          cursor: query?.cursor,
+        }, call.signal);
+        this.#requireRuntime(start, runtime, call);
+        if (!Array.isArray(result.sessions)) {
+          throw failure("unavailable", "invalid-acp-inventory");
+        }
+        const nextCursor = text(result.nextCursor);
+        const seen = new Map(
+          rows(result.sessions).map((row) => {
+            const state = this.#remember(row, cwd, generation);
+            return [state.id, state] as const;
+          }),
+        );
+        if (!nextCursor && !query?.cursor) {
+          for (const state of this.#sessions.values()) {
+            if (state.generation > generation && state.cwd === cwd) {
+              seen.set(state.id, state);
+            }
+          }
+        }
+        const items = [...seen.values()].map(summary).filter((state) =>
+          query?.changedSince === undefined ||
+          (state.updatedAt ?? 0) >= query.changedSince
+        );
+        return {
+          items,
+          nextCursor,
+          authority: nextCursor ? "partial" as const : "complete" as const,
+        };
+      } catch (error) {
+        if (error instanceof AdapterError && error.category === "auth") {
+          return { items: [], authority: "unknown" as const };
+        }
+        if (error instanceof AdapterError) throw error;
+        throw failure("unavailable", "invalid-acp-inventory");
+      }
+    },
+    get: async (id: SessionID, call: ReadCall) => {
+      this.#active(call);
+      if (!this.#sessions.has(id)) {
+        const inventory = await this.sessions.list(undefined, call);
+        if (!this.#sessions.has(id)) {
+          return {
+            session: null,
+            authority: inventory.authority === "complete"
+              ? "live" as const
+              : "unknown" as const,
+          };
+        }
+      }
+      const session = this.#summary(this.#session(id));
+      return { session, authority: session.activity.authority };
+    },
+    create: (input: SessionCreateInput, call: AdapterCall) => {
+      const { start, runtime } = this.#active(call);
+      if (Object.keys(input.options ?? {}).length) {
+        throw failure("unsupported", "acp-create-options-not-supported");
+      }
+      const key = input.idempotencyKey;
+      const previous = key && this.#created.get(key);
+      if (previous) return previous;
+      const cwd = input.workspace ?? start.process!.cwd!;
+      const created = withAdapterEffect(call, async () => {
+        this.#requireRuntime(start, runtime, call);
+        const result = await this.#call(
+          runtime,
+          "session/new",
+          {
+            cwd,
+            mcpServers: [],
+          },
+          call.signal,
+          true,
+        );
+        if (this.#start !== start || start.runtime !== runtime) {
+          throw failure("unavailable", "acp-runtime-changed", "uncertain");
+        }
+        const state = this.#remember(result, cwd);
+        state.title ??= input.title;
+        state.loaded = runtime.id;
+        state.fresh = true;
+        state.hydrated = true;
+        const session = this.#summary(state);
+        this.#emit({ type: "session.upsert", session });
+        return { session };
+      });
+      if (key) {
+        this.#created.set(key, created);
+        void created.catch(() => {
+          if (this.#created.get(key) === created) this.#created.delete(key);
+        });
+      }
+      return created;
+    },
+    messages: async (query: MessageQuery, call: ReadCall) => {
+      const { start, runtime } = this.#active(call);
+      const state = this.#session(query.sessionID);
+      const { historyRevision } = state.history;
+      if (query.snapshotID && query.snapshotID !== historyRevision) {
+        throw failure("conflict", "stale-acp-history");
+      }
+      const partial = !!state.turn || !runtime.caps?.load;
+      const messages = partial || state.fresh
+        ? state.history.snapshot()
+        : (await this.#replay(start, state, call.signal)).snapshot();
+      const end = query.cursor === undefined
+        ? messages.length
+        : Number(query.cursor);
+      const limit = query.limit ?? 100;
+      if (
+        !Number.isSafeInteger(end) || end < 0 || end > messages.length ||
+        !Number.isSafeInteger(limit) || limit < 1
+      ) {
+        throw failure("invalid", "acp-history-page-invalid");
+      }
+      const beginning = Math.max(0, end - limit);
+      return {
+        sessionID: query.sessionID,
+        snapshotID: historyRevision,
+        historyRevision,
+        items: messages.slice(beginning, end),
+        olderCursor: beginning ? String(beginning) : undefined,
+        coverage: query.cursor
+          ? "range" as const
+          : beginning
+          ? "tail" as const
+          : "complete" as const,
+        authority: partial || beginning || query.cursor
+          ? "partial" as const
+          : "complete" as const,
+      };
+    },
+  };
+
+  #replay(start: Start, state: Session, signal: AbortSignal) {
+    const operation = (async () => {
+      const deadline = budget(AbortSignal.any([start.signal, signal]));
+      const history = new AcpHistory(
+        state.id,
+        (event) => this.#emit(event),
+        state.history.lineage,
+      );
+      const handlers: RpcHandlers = {
+        notification(method, params) {
+          if (method === "session/update" && params.sessionId === state.id) {
+            history.update(params.update, true);
+          }
+        },
+        request: () => false,
+        stray() {},
+      };
+      const pipe = await start.local!.host.process.pipe(
+        start.process!,
+        deadline,
+      );
+      const peer = new RpcPeer(pipe, handlers);
+      void peer.done.catch(() => {});
+      try {
+        startupCapabilities(
+          await peer.call("initialize", initialize, deadline),
+        );
+        await peer.call("session/load", this.#setup(state), deadline);
+        history.finish("completed");
+        return history;
+      } finally {
+        await peer.close();
+      }
+    })().catch((error) => {
+      if (error instanceof AdapterError) throw error;
+      throw failure(
+        signal.aborted ? "aborted" : "unavailable",
+        "acp-replay-failed",
+      );
+    });
+    this.#replays.add(operation);
+    void operation.then(
+      () => this.#replays.delete(operation),
+      () => this.#replays.delete(operation),
+    );
+    return operation;
+  }
+
+  async #hydrate(
+    start: Start,
+    runtime: Runtime,
+    state: Session,
+    signal: AbortSignal,
+  ) {
+    if (state.hydrated) return;
+    if (!runtime.caps?.load) {
+      throw failure("unsupported", "acp-history-replay-unavailable");
+    }
+    state.hydrating ??= this.#replay(start, state, start.signal).then(
+      (history) => {
+        if (this.#start !== start || start.signal.aborted) {
+          throw failure("aborted", "stale-acp-replay");
+        }
+        const { watchID } = state.history;
+        state.history = history;
+        state.hydrated = true;
+        if (watchID) history.watch(watchID);
+      },
+    ).finally(() => state.hydrating = undefined);
+    await state.hydrating;
+    signal.throwIfAborted();
+  }
+
+  readonly transcripts = {
+    watch: async (sessionID: SessionID, call: ReadCall) => {
+      const { start, runtime } = this.#active(call);
+      const state = this.#session(sessionID);
+      await this.#hydrate(start, runtime, state, call.signal);
+      this.#requireRuntime(start, runtime, call);
+      const watchID = crypto.randomUUID() as WatchID;
+      state.history.watch(watchID);
+      return { watchID };
+    },
+    unwatch: (sessionID: SessionID, watchID: WatchID, call: ReadCall) => {
+      this.#active(call);
+      this.#session(sessionID).history.unwatch(watchID);
+      return Promise.resolve();
+    },
+  };
+
+  #admit(state: Session, turn: LiveTurn) {
+    if (!turn.writeAttempted || turn.published || state.turn !== turn) return;
+    turn.published = true;
+    state.fresh = false;
+    state.generation = ++this.#sessionGeneration;
+    state.history.user(turn.input.text);
+    state.deliveries.set(turn.input.correlation, turn.admission);
+    turn.accepted.resolve();
+    this.#emit({
+      type: "turn.started",
+      sessionID: state.id,
+      turn: {
+        id: turn.admission.turnID,
+        correlation: turn.admission.correlation,
+      },
+    });
+  }
+
+  #cancelOffers(sessionID: SessionID, canAnswer = true) {
+    for (const [requestID, approval] of this.#offers) {
+      if (approval.offer.sessionID !== sessionID) continue;
+      this.#offers.delete(requestID);
+      this.#reserved.delete(requestID);
+      if (canAnswer) {
+        void approval.respond({ outcome: { outcome: "cancelled" } }).catch(
+          () => {},
+        );
+      }
+      this.#emit({
+        type: "request.resolved",
+        sessionID,
+        requestID,
+        by: canAnswer ? "cancelled" : "lost",
+      });
+    }
+  }
+
+  #settle(state: Session, outcome: Outcome, canAnswer = true) {
+    const turn = state.turn;
+    if (!turn) return;
+    this.#cancelOffers(state.id, canAnswer);
+    state.turn = undefined;
+    state.generation = ++this.#sessionGeneration;
+    turn.settled.resolve(outcome);
+    if (!turn.published) return;
+    state.history.finish(outcome);
+    for (const taskID of turn.openTasks) {
+      this.#emit({
+        type: "task.ended",
+        sessionID: state.id,
+        taskID,
+        status: outcome === "interrupted" ? "interrupted" : "failed",
+      });
+    }
+    this.#emit({
+      type: "turn.ended",
+      sessionID: state.id,
+      turnID: turn.admission.turnID,
+      outcome,
+      resumable: outcome === "interrupted",
+      consumedInputs: [turn.input.correlation],
+    });
+  }
+
+  readonly turns = {
+    send: async (input: TurnSendInput, call: AdapterCall) => {
+      const { start, runtime } = this.#active(call);
+      const state = this.#session(input.sessionID);
+      if (Object.keys(input.options ?? {}).length) {
+        throw failure("unsupported", "acp-send-options-not-supported");
+      }
+      await this.#hydrate(start, runtime, state, call.signal);
+      this.#requireRuntime(start, runtime, call);
+      const previous = state.deliveries.get(input.correlation);
+      if (previous) return previous;
+      if (state.turn) throw failure("busy", "acp-turn-already-active");
+      if (input.files?.length) {
+        throw failure("unsupported", "acp-prototype-text-only");
+      }
+      state.rejected.delete(input.correlation);
+      const turn: LiveTurn = {
+        input,
+        admission: {
+          correlation: input.correlation,
+          disposition: "started",
+          turnID: state.history.nextTurnID(),
+        },
+        settled: Promise.withResolvers<Outcome>(),
+        accepted: Promise.withResolvers<void>(),
+        openTasks: new Set(),
+        writeAttempted: false,
+        cancelRequested: false,
+        published: false,
+      };
+      state.turn = turn;
+      return await withAdapterEffect(call, async () => {
+        this.#requireRuntime(start, runtime, call);
+        if (state.turn !== turn) throw failure("aborted", "acp-turn-replaced");
+        await this.#loadForMutation(runtime, state, call.signal);
+        this.#requireRuntime(start, runtime, call);
+        if (state.turn !== turn) throw failure("aborted", "acp-turn-replaced");
+        const pending = runtime.peer.submit("session/prompt", {
+          sessionId: state.id,
+          prompt: [{ type: "text", text: input.text }],
+        }, start.signal);
+        turn.writeAttempted = true;
+        const current = () =>
+          this.#start === start && start.runtime === runtime &&
+          state.turn === turn;
+        const completed = pending.result.then((result) => {
+          if (!current()) return;
+          this.#admit(state, turn);
+          const outcome = cancellationResult(result);
+          this.#settle(
+            state,
+            turn.cancelRequested && outcome === "refused"
+              ? "interrupted"
+              : outcome,
+          );
+        }, (error) => {
+          if (current() && error instanceof RpcError) {
+            if (error.signIn) {
+              this.#signedOut("native-auth-required");
+            }
+            this.#settle(state, "failed");
+          }
+          throw error;
+        });
+        void completed.catch(() => {});
+        const signal = AbortSignal.any([call.signal, start.signal]);
+        await unlessAborted(pending.written, signal);
+        await unlessAborted(
+          Promise.race([turn.accepted.promise, completed]),
+          signal,
+        );
+        if (!turn.published) {
+          throw failure(
+            "unavailable",
+            "acp-admission-unconfirmed",
+            "uncertain",
+          );
+        }
+        return turn.admission;
+      }).catch((error) => {
+        if (!turn.writeAttempted) {
+          if (state.turn === turn) state.turn = undefined;
+          state.rejected.add(input.correlation);
+          if (!(error instanceof AdapterError) || error.effect !== "none") {
+            throw failure("unavailable", "acp-prompt-not-written");
+          }
+        }
+        throw error;
+      });
+    },
+    lookup: async (
+      id: SessionID,
+      correlation: CorrelationID,
+      call: ReadCall,
+    ): Promise<DeliveryEvidence> => {
+      const start = this.#runningStart(call);
+      const state = this.#sessions.get(id);
+      if (!state) return { state: "unknown" };
+      const previous = state.deliveries.get(correlation);
+      if (previous) return { state: "accepted", admission: previous };
+      const turn = state.turn;
+      if (turn?.input.correlation !== correlation) {
+        return {
+          state: state.rejected.has(correlation) ? "not-accepted" : "unknown",
+        };
+      }
+      const deadline = budget(
+        AbortSignal.any([call.signal, start.signal]),
+        1000,
+      );
+      const stopped = Promise.withResolvers<void>();
+      const cancel = () => stopped.resolve();
+      deadline.addEventListener("abort", cancel, { once: true });
+      try {
+        if (!deadline.aborted) {
+          await Promise.race([
+            turn.accepted.promise,
+            turn.settled.promise,
+            stopped.promise,
+          ]);
+        }
+        this.#runningStart(call);
+        return turn.published
+          ? { state: "accepted", admission: turn.admission }
+          : { state: "unknown" };
+      } finally {
+        deadline.removeEventListener("abort", cancel);
+      }
+    },
+    abort: (input: TurnAbortInput, call: AdapterCall) => {
+      const { start, runtime } = this.#active(call);
+      const state = this.#session(input.sessionID);
+      const turn = state.turn;
+      if (
+        !turn?.writeAttempted ||
+        (input.turnID && input.turnID !== turn.admission.turnID)
+      ) {
+        return Promise.resolve({ confirmed: false });
+      }
+      const configured = this.context.settings.abortWatchdogMs;
+      const watchdog = typeof configured === "number" && configured > 0
+        ? configured
+        : 2000;
+      return withAdapterEffect(call, async () => {
+        this.#requireRuntime(start, runtime, call);
+        if (state.turn !== turn) return { confirmed: false };
+        turn.cancelRequested = true;
+        const outcome = await cancellationDeadline(turn, watchdog, () => {
+          const write = runtime.peer.notify("session/cancel", {
+            sessionId: input.sessionID,
+          });
+          this.#cancelOffers(input.sessionID);
+          return write;
+        });
+        if (outcome !== "wedged") {
+          return { confirmed: outcome === "interrupted" };
+        }
+        start.signal.throwIfAborted();
+        await this.#recycle(start, runtime);
+        return { confirmed: true };
+      });
+    },
+  };
+
+  #update(runtimeID: string, params: Row) {
+    const state = this.#sessions.get(text(params.sessionId) as SessionID);
+    if (!state || state.loading) return;
+    const update = parseJsonRecord(params.update);
+    const kind = update.sessionUpdate;
+    if (kind === "config_option_update") {
+      this.#options(state, update);
+      return;
+    }
+    if (kind === "session_info_update") {
+      state.title = text(update.title) ?? state.title;
+      state.updatedAt = timestamp(update.updatedAt) ?? state.updatedAt;
+      state.generation = ++this.#sessionGeneration;
+      this.#emit({ type: "session.upsert", session: this.#summary(state) });
+      return;
+    }
+    const turn = state.turn;
+    if (
+      !turn?.writeAttempted || (kind !== "agent_message_chunk" &&
+        kind !== "agent_thought_chunk" && kind !== "tool_call" &&
+        kind !== "tool_call_update" && kind !== "plan")
+    ) return;
+    if (kind === "agent_message_chunk" || kind === "agent_thought_chunk") {
+      const content = parseJsonRecord(update.content);
+      if (content.type !== "text" || typeof content.text !== "string") return;
+    }
+    if (kind === "tool_call" || kind === "tool_call_update") {
+      requiredText(update.toolCallId);
+    }
+    this.#admit(state, turn);
+    const tool = state.history.update(update, false);
+    if (!tool) return;
+    const taskID = tool.id as unknown as TaskID;
+    if (tool.status === "running" || tool.status === "pending") {
+      turn.openTasks.add(taskID);
+      this.#emit({
+        type: "task.upsert",
+        task: {
+          id: taskID,
+          sessionID: state.id,
+          turnID: turn.admission.turnID,
+          status: tool.status,
+          lifetime: { kind: "runtime", runtimeID },
+        },
+      });
+    } else {
+      turn.openTasks.delete(taskID);
+      this.#emit({
+        type: "task.ended",
+        sessionID: state.id,
+        taskID,
+        status: tool.status === "error" ? "failed" : tool.status,
+      });
+    }
+  }
+
+  #offer(
+    runtimeID: string,
+    params: Row,
+    respond: PendingApproval["respond"],
+  ): boolean {
+    const state = this.#sessions.get(text(params.sessionId) as SessionID);
+    if (!state || state.loading) return false;
+    if (!state.turn?.writeAttempted || state.turn.cancelRequested) {
+      void respond({ outcome: { outcome: "cancelled" } }).catch(() => {});
+      return true;
+    }
+    const tool = parseJsonRecord(params.toolCall);
+    const choices = rows(params.options).flatMap((option) => {
+      const id = text(option.optionId);
+      return id ? [{ id, title: text(option.name) ?? id }] : [];
+    });
+    const offer: RequestOffer = {
+      id: crypto.randomUUID() as RequestID,
+      sessionID: state.id,
+      turnID: state.turn?.admission.turnID,
+      kind: "permission",
+      title: text(tool.title),
+      detail: tool.rawInput,
+      choices,
+      automation: "human-only",
+      lifetime: { kind: "callback", runtimeID },
+    };
+    this.#offers.set(offer.id, { offer, runtimeID, respond });
+    this.#emit({ type: "request.upsert", request: offer });
+    return true;
+  }
+
+  readonly requests = {
+    list: (id: SessionID | undefined, call: ReadCall) => {
+      const { runtime } = this.#active(call);
+      const items = [...this.#offers.values()].filter(({ offer, runtimeID }) =>
+        runtimeID === runtime.id && (id === undefined || offer.sessionID === id)
+      ).map(({ offer }) => offer);
+      return Promise.resolve({ items, authority: "complete" as const });
+    },
+    reply: async (input: RequestReplyInput, call: AdapterCall) => {
+      const { start, runtime } = this.#active(call);
+      const key = JSON.stringify([
+        input.sessionID,
+        input.requestID,
+        input.idempotencyKey,
+      ]);
+      const previous = this.#replies.get(key);
+      if (previous) {
+        await previous;
+        return { state: "already-settled" as const };
+      }
+      const approval = this.#offers.get(input.requestID);
+      if (
+        !approval || approval.offer.sessionID !== input.sessionID ||
+        approval.runtimeID !== runtime.id
+      ) {
+        throw failure("gone", "acp-approval-no-longer-live");
+      }
+      if (this.#reserved.has(input.requestID)) {
+        throw failure("busy", "acp-approval-reply-in-progress");
+      }
+      const state = this.#session(input.sessionID);
+      const turn = state.turn;
+      const response = input.response;
+      if (
+        response.kind !== "dismiss" &&
+        (response.kind !== "choice" ||
+          !approval.offer.choices?.some((choice) =>
+            choice.id === response.choice
+          ))
+      ) {
+        throw failure("invalid", "invalid-acp-approval-choice");
+      }
+      const outcome = response.kind === "dismiss"
+        ? { outcome: "cancelled" }
+        : { outcome: "selected", optionId: response.choice };
+      this.#reserved.add(input.requestID);
+      const pending = withAdapterEffect(call, async () => {
+        this.#requireRuntime(start, runtime, call);
+        if (
+          this.#offers.get(input.requestID) !== approval || state.turn !== turn
+        ) {
+          throw failure("gone", "acp-approval-no-longer-live");
+        }
+        this.#offers.delete(input.requestID);
+        let by: "reply" | "lost" = "lost";
+        try {
+          await unlessAborted(approval.respond({ outcome }), call.signal);
+          by = "reply";
+        } finally {
+          if (this.#start === start) {
+            this.#emit({
+              type: "request.resolved",
+              sessionID: input.sessionID,
+              requestID: input.requestID,
+              by,
+            });
+          }
+        }
+      });
+      this.#replies.set(key, pending);
+      try {
+        await pending;
+        return { state: "settled" as const };
+      } catch (error) {
+        if (this.#replies.get(key) === pending) this.#replies.delete(key);
+        throw error;
+      } finally {
+        if (this.#start === start) this.#reserved.delete(input.requestID);
+      }
+    },
+  };
+
+  readonly options = {
+    list: (id: SessionID | undefined, call: ReadCall) => {
+      this.#active(call);
+      return Promise.resolve(id ? this.#session(id).options : []);
+    },
+    set: (id: SessionID, changes: OptionValues, call: AdapterCall) => {
+      const { start, runtime } = this.#active(call);
+      const state = this.#session(id);
+      return withAdapterEffect(call, async () => {
+        this.#requireRuntime(start, runtime, call);
+        await this.#loadForMutation(runtime, state, call.signal);
+        let applied = false;
+        try {
+          for (const [key, value] of Object.entries(changes)) {
+            this.#requireRuntime(start, runtime, call);
+            const option = state.options.find((option) => option.id === key);
+            if (!option?.choices?.some((choice) => choice.value === value)) {
+              throw failure("invalid", "unsupported-acp-option-value");
+            }
+            const result = await this.#call(
+              runtime,
+              "session/set_config_option",
+              { sessionId: state.id, configId: option.nativeID, value },
+              call.signal,
+              true,
+            );
+            applied = true;
+            this.#requireRuntime(start, runtime, call);
+            this.#options(state, result);
+          }
+          return state.options;
+        } catch (error) {
+          if (
+            applied && error instanceof AdapterError && error.effect === "none"
+          ) {
+            throw failure(error.category, error.code, "applied");
+          }
+          throw error;
+        }
+      });
+    },
+  };
+
+  readonly auth = {
+    status: (call: ReadCall) => {
+      this.#active(call);
+      return Promise.resolve(this.#auth);
+    },
+  };
+}
+
+/** `host` is the package-local seam that tests wrap to observe or fault the stdio peer. */
+export function createAntigravityPrototype(
+  { host: hostFor = hostForSettings }: { readonly host?: HostFactory } = {},
+): AdapterRegistration {
+  return {
+    apiVersion: 1,
+    kind: "antigravity-acp-prototype",
+    displayName: "Antigravity ACP prototype",
+    description:
+      "Private Antigravity ACP peer with runtime-scoped callback approvals.",
+    async check(settings, signal) {
+      try {
+        const host = await hostFor(settings);
+        const { command, args } = binarySettings(settings);
+        const found = await host.process.which(command, signal);
+        if (!found.path) {
+          return { status: "missing", reason: "Executable not found" };
+        }
+        const deadline = budget(signal);
+        const profile = await privateProfile(host, "version-probe", deadline);
+        const probe = await host.process.run({
+          command: found.path,
+          args: [...args, "--version"],
+          cwd: text(settings.cwd) ?? host.home,
+          maxBytes: 8192,
+          ...profile,
+        }, deadline);
+        if (probe.exit.kind === "exited" && probe.exit.code === 0) {
+          const output = new TextDecoder().decode(probe.stdout);
+          const runtimeVersion = /\b(\d+\.\d+\.\d+)\b/.exec(output)?.[1];
+          if (runtimeVersion) return { status: "present", runtimeVersion };
+        }
+        return {
+          status: "unknown",
+          reason: "Version probe returned no supported version",
+        };
+      } catch {
+        return { status: "unknown", reason: "Could not probe executable" };
+      }
+    },
+    create: (context) => new AntigravityAdapter(context, hostFor),
+  };
+}
+
+export const antigravityPrototype: AdapterRegistration =
+  createAntigravityPrototype();

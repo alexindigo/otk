@@ -1,0 +1,1146 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import type {
+  AdapterInstance,
+  AdapterRegistration,
+  AdapterSettings,
+  StartResult,
+} from "./adapter.ts";
+import type { RequestReplyInput, TurnSendInput } from "./capabilities.ts";
+import { type AdapterCall, AdapterError, type ReadCall } from "./errors.ts";
+import type { AdapterEvent, EventEnvelope } from "./events.ts";
+import type { MessageFact } from "./facts.ts";
+import type {
+  CorrelationID,
+  OperationID,
+  RequestID,
+  SessionID,
+} from "./ids.ts";
+import { undeclaredCapabilities } from "./capability-check.ts";
+import { createAdapterReducer, transcriptMessages } from "./reducer.ts";
+import {
+  createStartScope,
+  type StartBinding,
+  type StartScope,
+} from "./scope.ts";
+
+export type EvidenceState =
+  | "Live proven"
+  | "Replay proven"
+  | "Conformance proven"
+  | "Unsupported"
+  | "Unverified"
+  | "Failed";
+
+type Proof = Extract<EvidenceState, `${string} proven`>;
+type Skip = Extract<EvidenceState, "Unsupported" | "Unverified">;
+const scenarios = [
+  "probe",
+  "lifecycle",
+  "admission-and-stream",
+  "mid-turn-watch",
+  "abort",
+  "approval",
+  "effect-fence",
+  "runtime-restart",
+  "instance-isolation",
+] as const;
+export type ConformanceScenario = typeof scenarios[number];
+
+export interface ConformanceFixture {
+  readonly registration: AdapterRegistration;
+  readonly settings: AdapterSettings;
+  /** Settings whose executable is absent; check() must report "missing". */
+  readonly missingSettings?: AdapterSettings;
+  /** Settings whose executable cannot be identified; check() must report "unknown". */
+  readonly unknownSettings?: AdapterSettings;
+  readonly secondSettings?: AdapterSettings;
+  readonly expectedVersion?: string;
+  /** Native fixture controls, separate from the adapter under test. */
+  readonly prompt?: string;
+  readonly secondPrompt?: string;
+  readonly finalText?: string;
+  readonly secondText?: string;
+  readonly cutCoverage?: "complete" | "tail";
+  readonly toolExitCode?: number;
+  readonly replyChoice?: string;
+  /** Allow a blocked native stream to finish. The adapter cannot call this. */
+  release?(): void | Promise<void>;
+  /** Lose confirmation of the next native admission through the transport. */
+  armAdmissionFault?(): void | Promise<void>;
+  /** Count writes observed at the native prompt boundary, including lost receipts. */
+  promptWrites?(): number;
+  /** Make the existing native runtime recycle, through its public lifecycle. */
+  restart?(
+    instance: AdapterInstance,
+    sessionID: SessionID,
+    call: AdapterCall,
+  ): Promise<void>;
+  /** Observe native handles/routes after each stop, before the start is revoked. */
+  assertClean?(): void | Promise<void>;
+  dispose?(): void | Promise<void>;
+}
+
+export interface ConformanceDriver {
+  readonly name: string;
+  readonly proof: Proof;
+  readonly deadlineMs?: number;
+  open(
+    scenario: ConformanceScenario,
+    signal: AbortSignal,
+  ): Promise<
+    ConformanceFixture | { readonly state: Skip; readonly detail: string }
+  >;
+}
+
+type Outcome = string | { readonly state: Skip; readonly detail: string };
+
+export interface EvidenceRow {
+  readonly scenario: ConformanceScenario | string;
+  readonly state: EvidenceState;
+  readonly detail: string;
+}
+
+export interface EvidenceReport {
+  readonly driver: string;
+  readonly rows: readonly EvidenceRow[];
+}
+
+type Observed<Type extends AdapterEvent["type"]> = Extract<
+  AdapterEvent,
+  { type: Type }
+>;
+
+function assert(condition: unknown, message: string): asserts condition {
+  if (!condition) throw new Error(message);
+}
+
+function newCall(
+  binding: StartBinding,
+  signal: AbortSignal,
+  beforeEffect = () => Promise.resolve(),
+): AdapterCall {
+  return {
+    startToken: binding.startToken,
+    operationID: crypto.randomUUID() as OperationID,
+    signal,
+    beforeEffect,
+  };
+}
+
+function trace(signal: AbortSignal) {
+  const events: EventEnvelope[] = [];
+  const waiting = new Map<
+    (entry: EventEnvelope) => void,
+    (error: unknown) => void
+  >();
+  function accept(entry: EventEnvelope) {
+    events.push(entry);
+    for (const notify of waiting.keys()) notify(entry);
+  }
+  function event<Type extends AdapterEvent["type"]>(
+    type: Type,
+    predicate: (event: Observed<Type>, seq: number) => boolean = () => true,
+  ): Promise<Observed<Type>> {
+    function match(
+      entry: EventEnvelope,
+    ): entry is EventEnvelope & { event: Observed<Type> } {
+      return entry.event.type === type &&
+        predicate(entry.event as Observed<Type>, entry.seq);
+    }
+    const prior = events.find(match);
+    if (prior) return Promise.resolve(prior.event);
+    if (signal.aborted) return Promise.reject(signal.reason);
+    return new Promise((resolve, reject) => {
+      function notify(entry: EventEnvelope) {
+        try {
+          if (!match(entry)) return;
+          waiting.delete(notify);
+          resolve(entry.event);
+        } catch (error) {
+          waiting.delete(notify);
+          reject(error);
+        }
+      }
+      waiting.set(notify, reject);
+    });
+  }
+  function dispose() {
+    for (const reject of waiting.values()) {
+      reject(signal.reason ?? new Error("Trace closed"));
+    }
+    waiting.clear();
+  }
+  return { events, accept, event, dispose };
+}
+
+async function usingCleanup<T>(
+  run: () => Promise<T>,
+  cleanup: () => unknown | Promise<unknown>,
+): Promise<T> {
+  return await Promise.resolve().then(run).then(
+    async (value) => {
+      await cleanup();
+      return value;
+    },
+    async (error) => {
+      await Promise.resolve().then(cleanup).catch(() => {});
+      throw error;
+    },
+  );
+}
+
+async function reject(
+  action: () => unknown | Promise<unknown>,
+): Promise<unknown> {
+  try {
+    await action();
+  } catch (error) {
+    return error;
+  }
+  throw new Error("Expected rejection");
+}
+
+function requireEffect(
+  error: unknown,
+  effect: AdapterError["effect"],
+  category?: string,
+) {
+  assert(
+    error instanceof AdapterError && error.effect === effect &&
+      (!category || error.category === category),
+    `Expected ${category ?? "an adapter error"} with effect ${effect}; got ${
+      String(error)
+    }`,
+  );
+}
+
+async function checkProbe(
+  fixture: ConformanceFixture,
+  signal: AbortSignal,
+): Promise<Outcome> {
+  const { check } = fixture.registration;
+  assert(check, "Missing check()");
+  const present = await check(fixture.settings, signal);
+  assert(
+    present.status === "present",
+    `Expected present, got ${present.status}: ${present.reason ?? ""}`,
+  );
+  if (fixture.expectedVersion) {
+    assert(
+      present.runtimeVersion === fixture.expectedVersion,
+      `Unexpected version ${present.runtimeVersion}`,
+    );
+  }
+  const observed = [
+    `present${present.runtimeVersion ? ` (${present.runtimeVersion})` : ""}`,
+  ];
+  const unverified: string[] = [];
+  const cases = [
+    ["missing", fixture.missingSettings, "Missing executable"],
+    ["unknown", fixture.unknownSettings, "Unidentified executable"],
+  ] as const;
+  for (const [status, settings, label] of cases) {
+    if (!settings) {
+      unverified.push(status);
+      continue;
+    }
+    const health = await check(settings, signal);
+    assert(
+      health.status === status,
+      `${label} was not distinguished: got ${health.status}`,
+    );
+    observed.push(status);
+  }
+  const detail = `Observed ${observed.join(", ")}.`;
+  if (!unverified.length) return detail;
+  return {
+    state: "Unverified",
+    detail: `${detail} Not supplied: ${unverified.join(", ")}.`,
+  };
+}
+
+async function openInstance(
+  fixture: ConformanceFixture,
+  deadline: AbortSignal,
+  second = false,
+) {
+  const scope: StartScope = createStartScope((entry) => observed.accept(entry));
+  const instance = fixture.registration.create({
+    instanceID: crypto.randomUUID(),
+    settings: second
+      ? fixture.secondSettings ?? fixture.settings
+      : fixture.settings,
+    sink: scope.sink,
+  });
+  const binding = scope.begin();
+  const signal = AbortSignal.any([binding.signal, deadline]);
+  const observed = trace(signal);
+  function abort() {
+    observed.dispose();
+    binding.revoke();
+  }
+  deadline.addEventListener("abort", abort, { once: true });
+  const startCall = newCall(binding, signal);
+  let result: StartResult;
+  try {
+    deadline.throwIfAborted();
+    result = await instance.start(startCall);
+  } catch (error) {
+    deadline.removeEventListener("abort", abort);
+    observed.dispose();
+    binding.revoke();
+    throw error;
+  }
+  const stopCall: ReadCall = {
+    startToken: binding.startToken,
+    signal: deadline,
+  };
+  let closing: Promise<void> | undefined;
+  function close(assertClean?: ConformanceFixture["assertClean"]) {
+    return closing ??= usingCleanup(async () => {
+      await instance.stop(stopCall);
+      await assertClean?.();
+    }, () => {
+      deadline.removeEventListener("abort", abort);
+      observed.dispose();
+      binding.revoke();
+    });
+  }
+  return {
+    scope,
+    binding,
+    deadline,
+    observed,
+    instance,
+    result,
+    startCall,
+    stopCall,
+    call: (fence?: AdapterCall["beforeEffect"]) =>
+      newCall(binding, signal, fence),
+    close,
+  };
+}
+
+type Started = Awaited<ReturnType<typeof openInstance>>;
+
+async function lifecycle(started: Started, fixture: ConformanceFixture) {
+  const { observed, scope, instance, startCall, stopCall } = started;
+  await observed.event("status", (event) => event.state === "connected");
+  assert(
+    started.result.capabilities &&
+      typeof started.result.capabilities === "object",
+    "Start reported no capabilities",
+  );
+  const undeclared = undeclaredCapabilities(
+    instance,
+    started.result.capabilities,
+  );
+  assert(
+    !undeclared.length,
+    `Start reported missing methods: ${undeclared.join(", ")}`,
+  );
+  const wrongToken = { ...started.call(), startToken: crypto.randomUUID() };
+  requireEffect(
+    await reject(() => instance.sessions.list(undefined, wrongToken)),
+    "none",
+    "aborted",
+  );
+  await reject(() => instance.start(startCall));
+  await create(started);
+  await started.close(fixture.assertClean);
+  requireEffect(
+    await reject(() =>
+      instance.sessions.list(undefined, {
+        ...started.call(),
+        signal: new AbortController().signal,
+      })
+    ),
+    "none",
+    "aborted",
+  );
+  const count = observed.events.length;
+  assert(
+    scope.sink.emit({ type: "status", state: "connected" }) === -1,
+    "Old sink was not revoked",
+  );
+  assert(
+    observed.events.length === count,
+    "Revoked sink published a late envelope",
+  );
+  await instance.stop(stopCall);
+  await restartAfterStop(started, fixture);
+  return "Connected with honest capabilities, rejected a second start, stopped idempotently, dropped late events, released native handles, and started again on a fresh sequence.";
+}
+
+/** A stopped instance starts again on the same sink facade with a new token. */
+async function restartAfterStop(
+  started: Started,
+  fixture: ConformanceFixture,
+) {
+  const { scope, instance, deadline } = started;
+  const binding = scope.begin();
+  const signal = AbortSignal.any([binding.signal, deadline]);
+  const before = started.observed.events.length;
+  const stopCall = { startToken: binding.startToken, signal: deadline };
+  try {
+    await instance.start(newCall(binding, signal));
+    const fresh = started.observed.events.slice(before);
+    assert(
+      fresh.length > 0 &&
+        fresh.every((entry, index) =>
+          entry.startToken === binding.startToken && entry.seq === index + 1
+        ),
+      "Restarted sink did not begin a fresh sequence",
+    );
+    requireEffect(
+      await reject(() =>
+        instance.sessions.list(undefined, {
+          startToken: started.binding.startToken,
+          signal,
+        })
+      ),
+      "none",
+      "aborted",
+    );
+    await instance.sessions.list(undefined, newCall(binding, signal));
+    await instance.stop(stopCall);
+    await fixture.assertClean?.();
+  } finally {
+    binding.revoke();
+    await instance.stop(stopCall).catch(() => {});
+  }
+}
+
+async function create(started: Started): Promise<SessionID> {
+  const sessions = started.instance.sessions;
+  assert(sessions.create, "Missing sessions.create()");
+  const { session } = await sessions.create({}, started.call());
+  assert(
+    (await sessions.get(session.id, started.call())).session?.id === session.id,
+    "Created session is not readable",
+  );
+  assert(
+    (await sessions.list(undefined, started.call())).items.some((item) =>
+      item.id === session.id
+    ),
+    "Created session is not listed",
+  );
+  return session.id;
+}
+
+async function watch(started: Started, id: SessionID) {
+  const transcripts = started.instance.transcripts;
+  assert(transcripts?.watch, "Missing transcripts.watch()");
+  const { watchID } = await transcripts.watch(id, started.call());
+  await started.observed.event(
+    "transcript.reset",
+    (event) => event.sessionID === id && event.watchID === watchID,
+  );
+  return watchID;
+}
+
+function prompt(sessionID: SessionID, text = "Say hello."): TurnSendInput {
+  return { sessionID, text, correlation: crypto.randomUUID() as CorrelationID };
+}
+
+function assistantText(messages: readonly MessageFact[]): string {
+  return messages.filter((message) => message.role === "assistant")
+    .flatMap((message) => message.parts)
+    .map((part) => part.kind === "text" ? part.text : "")
+    .join("");
+}
+
+function inspectTranscript(
+  started: Started,
+  id: SessionID,
+  through = Infinity,
+) {
+  const reducer = createAdapterReducer(started.binding.startToken);
+  const transcript = started.observed.events.filter(({ seq }) => seq <= through)
+    .reduce(
+      reducer.reduce,
+      reducer.initial,
+    ).transcripts.get(id);
+  assert(
+    transcript && !transcript.needsRewatch,
+    "Live transcript has a gap or inconsistent revision",
+  );
+  return transcript;
+}
+
+function normalizedJSON(value: unknown): string {
+  return JSON.stringify(value, (_key, field) => {
+    if (!field || typeof field !== "object" || Array.isArray(field)) {
+      return field;
+    }
+    return Object.fromEntries(
+      Object.entries(field).sort(([a], [b]) => a.localeCompare(b)),
+    );
+  });
+}
+
+function normalizedMessages(messages: readonly MessageFact[]) {
+  return messages.map(({ id, role, turnID, executedOptions, parts }) => ({
+    id,
+    role,
+    turnID,
+    executedOptions,
+    parts,
+  }));
+}
+
+async function compareTranscript(
+  started: Started,
+  id: SessionID,
+  expected?: string,
+) {
+  const live = transcriptMessages(inspectTranscript(started, id));
+  const cold = (await started.instance.sessions.messages(
+    { sessionID: id },
+    started.call(),
+  )).items;
+  const liveText = assistantText(live);
+  assert(liveText.length > 0, "Live transcript has no assistant text");
+  assert(
+    liveText === assistantText(cold),
+    "Live and cold assistant text differ",
+  );
+  if (expected !== undefined) {
+    assert(liveText === expected, "Assistant text differs from the fixture");
+  }
+  assert(
+    normalizedJSON(normalizedMessages(live)) ===
+      normalizedJSON(normalizedMessages(cold)),
+    `Live and cold normalized messages differ: live=${
+      normalizedJSON(normalizedMessages(live))
+    }; cold=${normalizedJSON(normalizedMessages(cold))}`,
+  );
+}
+
+function eventSeq(started: Started, expected: AdapterEvent): number {
+  const seq = started.observed.events.find(({ event }) => event === expected)
+    ?.seq;
+  assert(seq !== undefined, "Observed event has no envelope");
+  return seq;
+}
+
+async function streamTurn(
+  started: Started,
+  fixture: ConformanceFixture,
+  midTurn: boolean,
+) {
+  const id = await create(started);
+  await watch(started, id);
+  const turns = started.instance.turns;
+  assert(turns?.send, "Missing turns.send()");
+  const input = prompt(id, fixture.prompt);
+  const admission = await turns.send(input, started.call());
+  assert(
+    admission.correlation === input.correlation && admission.turnID,
+    "Send did not return admission",
+  );
+  const first = await started.observed.event(
+    "part.delta",
+    (event) => event.sessionID === id && event.field === "text",
+  );
+  const began = await started.observed.event(
+    "turn.started",
+    (event) => event.sessionID === id && event.turn.id === admission.turnID,
+  );
+  assert(
+    eventSeq(started, began) < eventSeq(started, first),
+    "First delta preceded turn.started",
+  );
+  assert(
+    !started.observed.events.some(({ event }) =>
+      event.type === "turn.ended" && event.turnID === admission.turnID
+    ),
+    "Send did not resolve at admission",
+  );
+  let cut: { seq: number; prefix: string } | undefined;
+  if (midTurn) {
+    const transcripts = started.instance.transcripts;
+    assert(transcripts?.unwatch, "Missing transcripts.unwatch()");
+    const previous = inspectTranscript(started, id).watchID;
+    await transcripts.unwatch(id, previous, started.call());
+    const replacement = await watch(started, id);
+    assert(replacement !== previous, "Second watch retained an old watch ID");
+    const reset = await started.observed.event(
+      "transcript.reset",
+      (event) => event.sessionID === id && event.watchID === replacement,
+    );
+    assert(
+      reset.consistency === "cut",
+      "Replacement snapshot did not establish a cut",
+    );
+    assert(
+      reset.coverage === (fixture.cutCoverage ?? "complete"),
+      "Replacement snapshot coverage differs",
+    );
+    const seq = eventSeq(started, reset);
+    const before = inspectTranscript(started, id, seq);
+    const prefix = before.messages.get(first.messageID)?.parts.get(first.partID)
+      ?.fact;
+    assert(
+      prefix?.kind === "text" && prefix.text.length > 0,
+      "Reset did not include the streaming prefix",
+    );
+    if (fixture.finalText !== undefined) {
+      assert(
+        fixture.finalText.startsWith(prefix.text) &&
+          prefix.text !== fixture.finalText,
+        "Replacement snapshot has no proper prefix of the fixture response",
+      );
+    }
+    cut = { seq, prefix: prefix.text };
+  }
+  await fixture.release?.();
+  const final = await started.observed.event(
+    "part.final",
+    (event) => event.sessionID === id && event.partID === first.partID,
+  );
+  if (cut) {
+    const finalSeq = eventSeq(started, final);
+    const next = started.observed.events.find(({ event, seq }) =>
+      seq > cut!.seq && seq < finalSeq && event.type === "part.delta" &&
+      event.sessionID === id && event.partID === first.partID
+    )?.event;
+    assert(
+      next?.type === "part.delta",
+      "No post-reset continuation delta arrived before finalization",
+    );
+    assert(
+      next.offset === cut.prefix.length && next.baseRevision === 0 &&
+        next.revision === 1,
+      "Post-reset continuation has the wrong UTF-16 offset or revision",
+    );
+    const textBeforeFinal = assistantText(
+      transcriptMessages(inspectTranscript(started, id, finalSeq - 1)),
+    );
+    assert(
+      final.part.kind === "text" &&
+        textBeforeFinal === (fixture.finalText ?? final.part.text),
+      "Full streamed text was not visible before the final frame",
+    );
+  }
+  const ended = await started.observed.event(
+    "turn.ended",
+    (event) => event.sessionID === id && event.turnID === admission.turnID,
+  );
+  assert(ended.outcome === "completed", `Turn ended as ${ended.outcome}`);
+  await compareTranscript(started, id, fixture.finalText);
+  if (
+    fixture.finalText &&
+    /[\uD800-\uDBFF][\uDC00-\uDFFF]/.test(fixture.finalText)
+  ) {
+    assert(
+      started.observed.events.some(({ event }) =>
+        event.type === "part.delta" && event.sessionID === id &&
+        event.partID === first.partID && event.offset >= 2
+      ),
+      "Fixture did not exercise an append after a multi-unit prefix",
+    );
+  }
+  return midTurn
+    ? "Replaced a watch during streaming; final text and IDs matched cold history."
+    : "Observed admission before completion, text deltas, part finalization, and a completed turn.";
+}
+
+async function abortTurn(started: Started, fixture: ConformanceFixture) {
+  const id = await create(started);
+  await watch(started, id);
+  const turns = started.instance.turns;
+  assert(turns?.send && turns.abort, "Missing send or abort");
+  const { turnID } = await turns.send(
+    prompt(id, fixture.prompt),
+    started.call(),
+  );
+  assert(turnID, "Missing turn ID");
+  await started.observed.event("part.delta", (event) => event.sessionID === id);
+  assert(
+    (await turns.abort({ sessionID: id, turnID }, started.call())).confirmed,
+    "Abort was not confirmed",
+  );
+  const ended = await started.observed.event(
+    "turn.ended",
+    (event) => event.sessionID === id && event.turnID === turnID,
+  );
+  assert(
+    ended.outcome === "interrupted",
+    `Aborted turn ended as ${ended.outcome}`,
+  );
+  return "Aborted an open streaming turn, with confirmation and an interrupted outcome.";
+}
+
+async function approve(started: Started, fixture: ConformanceFixture) {
+  const id = await create(started);
+  await watch(started, id);
+  const { turns, requests } = started.instance;
+  assert(
+    turns?.send && requests?.list && requests.reply,
+    "Missing send, request listing, or reply",
+  );
+  const { turnID } = await turns.send(
+    prompt(id, fixture.prompt),
+    started.call(),
+  );
+  const { request } = await started.observed.event(
+    "request.upsert",
+    (event) => event.request.sessionID === id,
+  );
+  assert(
+    (await requests.list(id, started.call())).items.some((item) =>
+      item.id === request.id
+    ),
+    "Request missing from inventory",
+  );
+  const choice = fixture.replyChoice ?? request.choices?.[0]?.id;
+  assert(choice, "Fixture approval has no choice");
+  const input: RequestReplyInput = {
+    sessionID: id,
+    requestID: request.id,
+    response: { kind: "choice", choice },
+    idempotencyKey: crypto.randomUUID(),
+  };
+  assert(
+    (await requests.reply(input, started.call())).state === "settled",
+    "Approval did not settle",
+  );
+  await started.observed.event(
+    "request.resolved",
+    (event) => event.sessionID === id && event.requestID === request.id,
+  );
+  assert(
+    (await requests.reply(input, started.call())).state === "already-settled",
+    "Duplicate approval was not idempotent",
+  );
+  const gone = await reject(() =>
+    requests.reply!({
+      ...input,
+      requestID: crypto.randomUUID() as RequestID,
+      idempotencyKey: crypto.randomUUID(),
+    }, started.call())
+  );
+  requireEffect(gone, "none", "gone");
+  if (fixture.toolExitCode !== undefined) {
+    const event = await started.observed.event(
+      "part.final",
+      (event) =>
+        event.sessionID === id && event.part.kind === "tool" &&
+        event.part.exitCode === fixture.toolExitCode,
+    );
+    assert(
+      event.part.kind === "tool" &&
+        event.part.status === (fixture.toolExitCode ? "error" : "completed"),
+      "Tool exit status was mapped incorrectly",
+    );
+  }
+  await fixture.release?.();
+  const end = await started.observed.event(
+    "turn.ended",
+    (event) => event.sessionID === id && event.turnID === turnID,
+  );
+  assert(end.outcome === "completed", `Approval turn ended as ${end.outcome}`);
+  await compareTranscript(started, id, fixture.finalText);
+  return "Approval resolved, duplicate reply was idempotent, a gone request had no effect, and the complete tool transcript matched cold history.";
+}
+
+async function effectFence(started: Started, fixture: ConformanceFixture) {
+  const id = await create(started);
+  const turns = started.instance.turns;
+  assert(
+    turns?.send && turns.lookup && fixture.armAdmissionFault &&
+      fixture.promptWrites,
+    "Missing delivery recovery or transport fault control",
+  );
+  const before = prompt(id, fixture.prompt);
+  const writes = fixture.promptWrites();
+  let fences = 0;
+  const none = await reject(() =>
+    turns.send!(
+      before,
+      started.call(() => {
+        fences++;
+        return Promise.reject(new Error("Injected pre-effect failure"));
+      }),
+    )
+  );
+  requireEffect(none, "none");
+  assert(fences === 1, "Pre-effect fence was not called exactly once");
+  assert(
+    fixture.promptWrites() === writes,
+    "Pre-fence rejection wrote a native prompt",
+  );
+  assert(
+    (await turns.lookup(id, before.correlation, started.call())).state ===
+      "not-accepted",
+    "Rejected mutation was observed natively",
+  );
+  await fixture.armAdmissionFault();
+  const after = prompt(id, fixture.prompt);
+  const uncertain = await reject(() =>
+    turns.send!(
+      after,
+      started.call(() => {
+        fences++;
+        return Promise.resolve();
+      }),
+    )
+  );
+  requireEffect(uncertain, "uncertain");
+  assert(
+    fixture.promptWrites() === writes + 1,
+    "Uncertain send did not write exactly one native prompt",
+  );
+  assert(
+    Number(fences) === 2,
+    "Post-effect failure did not follow exactly one fence",
+  );
+  const evidence = await turns.lookup(id, after.correlation, started.call());
+  assert(
+    evidence.state === "accepted" &&
+      evidence.admission.correlation === after.correlation,
+    "Lookup did not recover delivery",
+  );
+  await fixture.release?.();
+  const ended = await started.observed.event(
+    "turn.ended",
+    (event) =>
+      event.sessionID === id && event.turnID === evidence.admission.turnID,
+  );
+  assert(
+    ended.outcome === "completed",
+    `Recovered turn ended as ${ended.outcome}`,
+  );
+  const status = started.observed.events.findLast(({ event }) =>
+    event.type === "status"
+  );
+  if (
+    status?.event.type === "status" && status.event.state === "reconnecting"
+  ) {
+    await started.observed.event(
+      "status",
+      (event, seq) => seq > status.seq && event.state === "connected",
+    );
+  }
+  const history = await started.instance.sessions.messages(
+    { sessionID: id },
+    started.call(),
+  );
+  assert(
+    history.items.filter((message) => message.role === "user").length === 1,
+    "Recovered history did not contain exactly one user message",
+  );
+  const duplicate = await turns.send(
+    after,
+    started.call(() =>
+      Promise.reject(new Error("Duplicate send crossed the fence"))
+    ),
+  );
+  assert(
+    duplicate.turnID === evidence.admission.turnID,
+    "Retry returned a different admission",
+  );
+  assert(
+    fixture.promptWrites() === writes + 1,
+    "Same-correlation retry wrote another native prompt",
+  );
+  await replacementTurn(started, fixture, id);
+  assert(
+    fixture.promptWrites() === writes + 2,
+    "Replacement did not write exactly one native prompt",
+  );
+  return "Rejected before writing, recovered exactly one uncertain prompt, settled it, and completed a new prompt on the same session.";
+}
+
+async function replacementTurn(
+  started: Started,
+  fixture: ConformanceFixture,
+  id: SessionID,
+) {
+  await watch(started, id);
+  const input = prompt(id, fixture.secondPrompt ?? "Replacement prompt");
+  const turns = started.instance.turns;
+  assert(turns?.send, "Missing turns.send()");
+  const admission = await turns.send(input, started.call());
+  assert(admission.turnID, "Replacement prompt has no turn ID");
+  const began = await started.observed.event(
+    "turn.started",
+    (event) => event.sessionID === id && event.turn.id === admission.turnID,
+  );
+  const seq = eventSeq(started, began);
+  await fixture.release?.();
+  await started.observed.event(
+    "part.delta",
+    (event, received) =>
+      event.sessionID === id && received > seq && event.field === "text",
+  );
+  const ended = await started.observed.event(
+    "turn.ended",
+    (event) => event.sessionID === id && event.turnID === admission.turnID,
+  );
+  assert(
+    ended.outcome === "completed",
+    `Replacement turn ended as ${ended.outcome}`,
+  );
+  const messages = (await started.instance.sessions.messages(
+    { sessionID: id },
+    started.call(),
+  )).items;
+  assert(
+    messages.some((message) =>
+      message.role === "user" &&
+      message.parts.some((part) =>
+        part.kind === "text" && part.text === input.text
+      )
+    ),
+    "Replacement prompt is missing from cold history",
+  );
+  if (fixture.secondText) {
+    assert(
+      assistantText(messages).endsWith(fixture.secondText),
+      "Replacement response is missing from cold history",
+    );
+  }
+}
+
+async function restartRuntime(started: Started, fixture: ConformanceFixture) {
+  assert(fixture.restart, "Missing runtime restart control");
+  const id = await create(started);
+  const { turns, requests } = started.instance;
+  assert(
+    turns?.send && requests?.list && requests.reply,
+    "Missing turn and approval capabilities",
+  );
+  await watch(started, id);
+  const admission = await turns.send(
+    prompt(id, fixture.prompt),
+    started.call(),
+  );
+  const { request } = await started.observed.event(
+    "request.upsert",
+    (event) => event.request.sessionID === id,
+  );
+  assert(
+    request.lifetime.kind === "callback",
+    "Fixture request was not runtime-owned",
+  );
+  const lifetime = request.lifetime;
+  const { task } = await started.observed.event(
+    "task.upsert",
+    (event) =>
+      event.task.sessionID === id && event.task.lifetime.kind === "runtime",
+  );
+  await fixture.restart(started.instance, id, started.call());
+  const restart = await started.observed.event(
+    "runtime.restarted",
+    (event) => event.previousRuntimeID === lifetime.runtimeID,
+  );
+  const ended = await started.observed.event(
+    "turn.ended",
+    (event) => event.sessionID === id && event.turnID === admission.turnID,
+  );
+  assert(
+    ended.outcome === "interrupted",
+    "Recycling did not interrupt the old turn",
+  );
+  await started.observed.event(
+    "status",
+    (event, seq) =>
+      event.state === "connected" && seq > eventSeq(started, restart),
+  );
+  assert(
+    restart.runtimeID !== lifetime.runtimeID,
+    "Runtime incarnation did not change",
+  );
+  assert(
+    !(await requests.list(id, started.call())).items.some((item) =>
+      item.id === request.id
+    ),
+    "Old callback survived recycling",
+  );
+  requireEffect(
+    await reject(() =>
+      requests.reply!({
+        sessionID: id,
+        requestID: request.id,
+        response: { kind: "dismiss" },
+        idempotencyKey: crypto.randomUUID(),
+      }, started.call())
+    ),
+    "none",
+    "gone",
+  );
+  const reducer = createAdapterReducer(started.binding.startToken);
+  const state = started.observed.events.reduce(reducer.reduce, reducer.initial);
+  assert(
+    state.tasks.get(id)?.get(task.id)?.status === "interrupted",
+    "Old runtime task did not settle",
+  );
+  assert(
+    !state.requests.get(id)?.has(request.id),
+    "Old callback is still visible",
+  );
+  await replacementTurn(started, fixture, id);
+  return "Recycling interrupted the old turn and its task, expired its callback, and completed a new prompt in the same session.";
+}
+
+async function isolate(
+  started: Started,
+  fixture: ConformanceFixture,
+  deadline: AbortSignal,
+) {
+  const second = await openInstance(fixture, deadline, true);
+  return await usingCleanup(async () => {
+    const firstID = await create(started);
+    const secondID = await create(second);
+    assert(
+      (await second.instance.sessions.get(firstID, second.call())).session ===
+        null,
+      "Second instance can read the first instance's session",
+    );
+    assert(
+      fixture.finalText && fixture.secondText &&
+        fixture.finalText !== fixture.secondText,
+      "Isolation requires distinct native responses, even when local IDs coincide",
+    );
+    assert(
+      started.binding.startToken !== second.binding.startToken,
+      "Two starts share a token",
+    );
+    const firstBefore = started.observed.events.length;
+    const secondBefore = second.observed.events.length;
+    await Promise.all([watch(started, firstID), watch(second, secondID)]);
+    const firstTurns = started.instance.turns;
+    const secondTurns = second.instance.turns;
+    assert(
+      firstTurns?.send && secondTurns?.send,
+      "Missing send in one instance",
+    );
+    const [first, last] = await Promise.all([
+      firstTurns.send(prompt(firstID, fixture.prompt), started.call()),
+      secondTurns.send(prompt(secondID, fixture.secondPrompt), second.call()),
+    ]);
+    await fixture.release?.();
+    await Promise.all([
+      started.observed.event(
+        "turn.ended",
+        (event) => event.sessionID === firstID && event.turnID === first.turnID,
+      ),
+      second.observed.event(
+        "turn.ended",
+        (event) => event.sessionID === secondID && event.turnID === last.turnID,
+      ),
+    ]);
+    await Promise.all([
+      compareTranscript(started, firstID, fixture.finalText),
+      compareTranscript(second, secondID, fixture.secondText),
+    ]);
+    const crosses = (entry: EventEnvelope, foreign: SessionID) =>
+      ("sessionID" in entry.event && entry.event.sessionID === foreign) ||
+      ("session" in entry.event && entry.event.session.id === foreign) ||
+      ("request" in entry.event && entry.event.request.sessionID === foreign) ||
+      ("task" in entry.event && entry.event.task.sessionID === foreign);
+    if (firstID !== secondID) {
+      assert(
+        !started.observed.events.slice(firstBefore).some((entry) =>
+          crosses(entry, secondID)
+        ),
+        "First start saw second session",
+      );
+      assert(
+        !second.observed.events.slice(secondBefore).some((entry) =>
+          crosses(entry, firstID)
+        ),
+        "Second start saw first session",
+      );
+    }
+    return "Two instances independently created, streamed, and read back their own sessions.";
+  }, () => second.close());
+}
+
+async function exercise(
+  scenario: ConformanceScenario,
+  fixture: ConformanceFixture,
+  deadline: AbortSignal,
+): Promise<Outcome> {
+  if (scenario === "probe") return await checkProbe(fixture, deadline);
+  const started = await openInstance(fixture, deadline);
+  return await usingCleanup(async () => {
+    switch (scenario) {
+      case "lifecycle":
+        return await lifecycle(started, fixture);
+      case "admission-and-stream":
+        return await streamTurn(started, fixture, false);
+      case "mid-turn-watch":
+        return await streamTurn(started, fixture, true);
+      case "abort":
+        return await abortTurn(started, fixture);
+      case "approval":
+        return await approve(started, fixture);
+      case "effect-fence":
+        return await effectFence(started, fixture);
+      case "runtime-restart":
+        return await restartRuntime(started, fixture);
+      case "instance-isolation":
+        return await isolate(started, fixture, deadline);
+      default:
+        throw new TypeError(`Unknown conformance scenario: ${scenario}`);
+    }
+  }, () => started.close(fixture.assertClean));
+}
+
+export async function runAdapterConformance(
+  driver: ConformanceDriver,
+): Promise<EvidenceReport> {
+  const rows: EvidenceRow[] = [];
+  for (const scenario of scenarios) {
+    const deadline = new AbortController();
+    const expired = Promise.withResolvers<never>();
+    const timer = setTimeout(() => {
+      const error = new Error(`Scenario deadline exceeded: ${scenario}`);
+      deadline.abort(error);
+      expired.reject(error);
+    }, driver.deadlineMs ?? 10000);
+    try {
+      const work = (async (): Promise<EvidenceRow> => {
+        const fixture = await driver.open(scenario, deadline.signal);
+        if ("state" in fixture) return { scenario, ...fixture };
+        return await usingCleanup(async () => {
+          deadline.signal.throwIfAborted();
+          const outcome = await exercise(scenario, fixture, deadline.signal);
+          return typeof outcome === "string"
+            ? { scenario, state: driver.proof, detail: outcome }
+            : { scenario, ...outcome };
+        }, () => fixture.dispose?.());
+      })();
+      rows.push(await Promise.race([work, expired.promise]));
+    } catch (error) {
+      rows.push({
+        scenario,
+        state: "Failed",
+        detail: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return { driver: driver.name, rows };
+}
+
+export function evidenceMarkdown(report: EvidenceReport): string {
+  const escape = (cell: string) =>
+    cell.replaceAll("|", "\\|").replaceAll(/\s+/g, " ").trim();
+  return [
+    `# ${escape(report.driver)}`,
+    "",
+    "Evidence states: Live proven, Replay proven, Conformance proven, Unsupported, Unverified, Failed.",
+    "",
+    "| # | Scenario | Evidence | Observation |",
+    "|---|---|---|---|",
+    ...report.rows.map(({ scenario, state, detail }, index) =>
+      `| ${index + 1} | ${escape(scenario)} | ${state} | ${escape(detail)} |`
+    ),
+    "",
+  ].join("\n");
+}
