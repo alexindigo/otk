@@ -146,6 +146,9 @@ interface DigitalOceanDestroyMeta {
   readonly mounted?: MountedVolume;
 }
 
+/** A confirmed nonzero exit from the guest's unmount command. */
+class VolumeUnmountRefused extends TargetError {}
+
 function parseDestroyMeta(
   raw: Readonly<Record<string, unknown>>,
 ): DigitalOceanDestroyMeta {
@@ -223,7 +226,7 @@ export class DigitalOceanProvider implements TargetProvider {
   readonly #destroyPollIntervalMs: number;
   readonly #destroyPollMaxIntervalMs: number;
   readonly #destroyTimeoutMs: number;
-  readonly #activeVolumeSnapshots = new Set<string>();
+  readonly #volumeLocks = new Map<string, "mount" | "snapshot">();
 
   constructor(ports: DigitalOceanProviderPorts = {}) {
     this.#ssh = ports.ssh ?? defaultSshSpawner;
@@ -437,24 +440,41 @@ export class DigitalOceanProvider implements TargetProvider {
     }
   }
 
+  #acquireVolumeLock(volumeId: string, operation: "mount" | "snapshot"): void {
+    const activeOperation = this.#volumeLocks.get(volumeId);
+    if (activeOperation) {
+      throw new TargetError(
+        "conflict",
+        `A volume ${activeOperation} is already in progress for volume ${volumeId}`,
+        { status: 409 },
+      );
+    }
+    this.#volumeLocks.set(volumeId, operation);
+  }
+
   async #runVolumeCommand(
     conn: SshTargetConnection,
     volume: MountedVolume,
     operation: "mount" | "unmount",
     signal?: AbortSignal,
   ): Promise<void> {
-    const error = () =>
-      new TargetError(
+    let exit: Extract<TargetExecEvent, { t: "exit" }> | undefined;
+    const error = () => {
+      const ErrorType =
+        operation === "unmount" && exit && exit.code !== 0 && !exit.signal
+          ? VolumeUnmountRefused
+          : TargetError;
+      return new ErrorType(
         `volume_${operation}_failed`,
         `Could not ${operation} DigitalOcean volume ${volume.volumeId} at ${volume.mount}`,
         { status: operation === "unmount" ? 409 : 502 },
       );
+    };
     await this.#withLifecycleDeadline(
       DO_VOLUME_SSH_TIMEOUT_MS,
       signal,
       error,
       async (operationSignal) => {
-        let exitCode: number | undefined;
         const script = operation === "mount"
           ? DO_MOUNT_VOLUME_SCRIPT
           : DO_UNMOUNT_VOLUME_SCRIPT;
@@ -472,9 +492,9 @@ export class DigitalOceanProvider implements TargetProvider {
             },
           )
         ) {
-          if (event.t === "exit") exitCode = event.code;
+          if (event.t === "exit") exit = event;
         }
-        if (exitCode !== 0) throw error();
+        if (exit?.code !== 0) throw error();
       },
     );
   }
@@ -882,17 +902,32 @@ export class DigitalOceanProvider implements TargetProvider {
   async start(target: TargetRecord, signal?: AbortSignal): Promise<void> {
     const cfg = validateDigitalOceanStaticConfig(target.config);
     const volume = mountedVolume(target.config);
-    const token = await this.#resolveSecret(cfg.apiTokenRef);
-    await this.#api.runDropletAction(token, cfg.dropletId, "power_on", signal);
-    if (volume) {
-      await this.#withReadyDroplet(token, {
-        dropletId: cfg.dropletId,
-        networkType: cfg.networkType,
-        // A pre-existing fork may have no writable workspace until we mount it.
-        connect: (ip) => this.#sshConnection(target.id, cfg, ip),
-        onReady: (connection, operationSignal) =>
-          this.#runVolumeCommand(connection, volume, "mount", operationSignal),
-      }, signal);
+    if (volume) this.#acquireVolumeLock(volume.volumeId, "mount");
+    try {
+      const token = await this.#resolveSecret(cfg.apiTokenRef);
+      await this.#api.runDropletAction(
+        token,
+        cfg.dropletId,
+        "power_on",
+        signal,
+      );
+      if (volume) {
+        await this.#withReadyDroplet(token, {
+          dropletId: cfg.dropletId,
+          networkType: cfg.networkType,
+          // A pre-existing fork may have no writable workspace until we mount it.
+          connect: (ip) => this.#sshConnection(target.id, cfg, ip),
+          onReady: (connection, operationSignal) =>
+            this.#runVolumeCommand(
+              connection,
+              volume,
+              "mount",
+              operationSignal,
+            ),
+        }, signal);
+      }
+    } finally {
+      if (volume) this.#volumeLocks.delete(volume.volumeId);
     }
   }
 
@@ -1017,14 +1052,7 @@ export class DigitalOceanProvider implements TargetProvider {
     create: async (target, name, signal): Promise<TargetSnapshot> => {
       const volume = this.#requireMountedVolume(target);
       const { volumeId } = volume;
-      if (this.#activeVolumeSnapshots.has(volumeId)) {
-        throw new TargetError(
-          "conflict",
-          `A volume snapshot is already in progress for volume ${volumeId}`,
-          { status: 409 },
-        );
-      }
-      this.#activeVolumeSnapshots.add(volumeId);
+      this.#acquireVolumeLock(volumeId, "snapshot");
       try {
         const cfg = validateDigitalOceanStaticConfig(target.config);
         const token = await this.#resolveSecret(cfg.apiTokenRef);
@@ -1042,25 +1070,40 @@ export class DigitalOceanProvider implements TargetProvider {
         const host = await this.#resolveDropletHost(cfg, signal);
         const connection = this.#sshConnection(target.id, cfg, host);
         signal?.throwIfAborted();
-        let unmounted = false;
+        let reconcile = true;
+        let snapshotFailed = false;
         try {
           // Once started, let unmount report its outcome even if the caller leaves.
           await this.#runVolumeCommand(connection, volume, "unmount");
-          unmounted = true;
           return await this.#publishVolumeSnapshot(
             token,
             volumeId,
             name,
             signal,
           );
+        } catch (error) {
+          snapshotFailed = true;
+          // Without a confirmed refusal, unmount may have completed before SSH failed.
+          reconcile = !(error instanceof VolumeUnmountRefused);
+          throw error;
         } finally {
           // A disconnected or cancelled caller must not stop workspace restoration.
-          if (unmounted) {
-            await this.#runVolumeCommand(connection, volume, "mount");
+          if (reconcile) {
+            const remount = this.#runVolumeCommand(connection, volume, "mount");
+            if (snapshotFailed) {
+              await remount.catch((error) => {
+                console.warn(
+                  `Could not reconcile mount for DigitalOcean volume ${volumeId}`,
+                  error,
+                );
+              });
+            } else {
+              await remount;
+            }
           }
         }
       } finally {
-        this.#activeVolumeSnapshots.delete(volumeId);
+        this.#volumeLocks.delete(volumeId);
       }
     },
     revert: () =>

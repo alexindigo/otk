@@ -70,6 +70,7 @@ function fixture(stateDir: string) {
   const calls: string[] = [];
   const bodies: Record<string, unknown> = {};
   const scripts: string[] = [];
+  let clockSkew = 0;
   const state = {
     volume: false,
     region: "sfo2",
@@ -85,6 +86,7 @@ function fixture(stateDir: string) {
     rejectMount: false,
     holdMount: undefined as (() => Promise<void>) | undefined,
     rejectUnmount: false,
+    failUnmount: undefined as Error | "disconnect" | "timeout" | undefined,
     rejectSnapshot: false,
     abortSnapshot: undefined as AbortController | undefined,
     snapshots: [source],
@@ -208,6 +210,12 @@ function fixture(stateDir: string) {
       ? "unmount"
       : "readiness";
     calls.push(`ssh ${command}`);
+    const unmountFailure = command === "unmount"
+      ? state.failUnmount
+      : undefined;
+    if (unmountFailure instanceof Error) throw unmountFailure;
+    if (unmountFailure === "timeout") clockSkew += 60_000;
+    const disconnected = unmountFailure === "disconnect";
     const code = (
         (command === "mount" && state.rejectMount) ||
         (command === "unmount" && state.rejectUnmount) ||
@@ -223,14 +231,19 @@ function fixture(stateDir: string) {
     return {
       stdin: new WritableStream<Uint8Array>(),
       stdout: stream(""),
-      stderr: stream(`\nOTK-EXIT:${nonce}:${code}:\n`),
-      status: hold ? hold().then(() => ({ code })) : Promise.resolve({ code }),
+      stderr: stream(
+        disconnected ? "Connection reset" : `\nOTK-EXIT:${nonce}:${code}:\n`,
+      ),
+      status: hold
+        ? hold().then(() => ({ code }))
+        : Promise.resolve({ code: disconnected ? 255 : code }),
       kill() {},
     };
   };
   const provider = createDigitalOceanProvider({
     ssh,
     fetchFn,
+    clock: () => Date.now() + clockSkew,
     knownHostsStore: new KnownHostsStore(stateDir),
     resolveSecret: () => Promise.resolve("fake-token"),
     sleep: (_ms, signal) => {
@@ -467,6 +480,16 @@ Deno.test("DigitalOcean snapshot waits for exact publication, remounts on failur
       "ssh unmount",
     ]);
     state.rejectUnmount = false;
+    state.rejectMount = true;
+    const failedRemount = await assertRejects(
+      () => provider.snapshots.create(target, "failed-remount"),
+      TargetError,
+    );
+    assertEquals([failedRemount.code, failedRemount.status], [
+      "volume_mount_failed",
+      502,
+    ]);
+    state.rejectMount = false;
     assertEquals((await provider.snapshots.create(target, "retry")).id, SAVED);
     state.snapshots.push(saved);
     assertEquals(
@@ -484,7 +507,7 @@ Deno.test("DigitalOcean snapshot waits for exact publication, remounts on failur
   });
 });
 
-Deno.test("DigitalOcean rejects concurrent snapshots of the same volume until remount finishes", async () => {
+Deno.test("DigitalOcean rejects start and snapshot for the same volume until snapshot remount finishes", async () => {
   await withFixture(async ({ provider, calls, state }) => {
     const target = await forkWithVolume(provider);
     const remountStarted = Promise.withResolvers<void>();
@@ -497,8 +520,17 @@ Deno.test("DigitalOcean rejects concurrent snapshots of the same volume until re
     try {
       await Promise.race([remountStarted.promise, first]);
       calls.length = 0;
+      const alias = { ...target, id: "alias" };
+      const startConflict = await assertRejects(
+        () => provider.start(alias),
+        TargetError,
+      );
+      assertEquals([startConflict.code, startConflict.status], [
+        "conflict",
+        409,
+      ]);
       const conflict = await assertRejects(
-        () => provider.snapshots.create({ ...target, id: "alias" }, "second"),
+        () => provider.snapshots.create(alias, "second"),
         TargetError,
         `A volume snapshot is already in progress for volume ${VOLUME}`,
       );
@@ -510,6 +542,103 @@ Deno.test("DigitalOcean rejects concurrent snapshots of the same volume until re
     }
     assertEquals((await provider.snapshots.create(target, "retry")).id, SAVED);
   });
+});
+
+Deno.test("DigitalOcean rejects snapshot and start for the same volume while start mounts", async () => {
+  await withFixture(async ({ provider, calls, state }) => {
+    const target = await forkWithVolume(provider);
+    const alias = { ...target, id: "alias" };
+    const mountStarted = Promise.withResolvers<void>();
+    const releaseMount = Promise.withResolvers<void>();
+    state.holdMount = () => {
+      mountStarted.resolve();
+      return releaseMount.promise;
+    };
+    const starting = provider.start(target);
+    try {
+      await Promise.race([mountStarted.promise, starting]);
+      calls.length = 0;
+      const snapshotConflict = await assertRejects(
+        () => provider.snapshots.create(alias, "during-start"),
+        TargetError,
+      );
+      assertEquals([snapshotConflict.code, snapshotConflict.status], [
+        "conflict",
+        409,
+      ]);
+      const startConflict = await assertRejects(
+        () => provider.start(alias),
+        TargetError,
+      );
+      assertEquals([startConflict.code, startConflict.status], [
+        "conflict",
+        409,
+      ]);
+      assertEquals(calls, []);
+    } finally {
+      releaseMount.resolve();
+      await starting;
+    }
+    assertEquals((await provider.snapshots.create(target, "retry")).id, SAVED);
+  });
+});
+
+Deno.test("DigitalOcean reconciles an uncertain unmount under the snapshot lock without masking its error", async () => {
+  const lostTransport = new Error("SSH unmount transport failed");
+  for (const failure of [lostTransport, "disconnect", "timeout"] as const) {
+    await withFixture(async ({ provider, calls, state, scripts }) => {
+      const target = await forkWithVolume(provider);
+      const reconcileStarted = Promise.withResolvers<void>();
+      const releaseReconcile = Promise.withResolvers<void>();
+      state.failUnmount = failure;
+      state.rejectMount = failure === lostTransport;
+      state.holdMount = () => {
+        reconcileStarted.resolve();
+        return releaseReconcile.promise;
+      };
+      calls.length = 0;
+      scripts.length = 0;
+      const unmountError = assertRejects(() =>
+        provider.snapshots.create(target, "uncertain-unmount")
+      );
+      try {
+        await Promise.race([reconcileStarted.promise, unmountError]);
+        const expectedCalls = [
+          `GET /volumes/${VOLUME}`,
+          "GET /droplets/42",
+          "ssh unmount",
+          "ssh mount",
+        ];
+        assertEquals(calls, expectedCalls);
+        assert(scripts[1].includes('if ! mountpoint -q -- "$mount"; then'));
+        assert(
+          scripts[1].includes('test "$(findmnt -rn -M "$mount" -o UUID)"'),
+        );
+        const conflict = await assertRejects(
+          () => provider.start(target),
+          TargetError,
+        );
+        assertEquals([conflict.code, conflict.status], ["conflict", 409]);
+        assertEquals(calls, expectedCalls);
+      } finally {
+        releaseReconcile.resolve();
+        await unmountError;
+      }
+      const error = await unmountError;
+      if (failure === lostTransport) {
+        assert(error === lostTransport);
+      } else {
+        assert(error instanceof TargetError);
+        assertEquals(error.code, "volume_unmount_failed");
+      }
+      state.failUnmount = undefined;
+      state.rejectMount = false;
+      assertEquals(
+        (await provider.snapshots.create(target, "retry")).id,
+        SAVED,
+      );
+    });
+  }
 });
 
 Deno.test("DigitalOcean start waits for an active droplet and SSH before verifying the attached volume", async () => {
