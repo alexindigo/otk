@@ -1096,12 +1096,17 @@ dimensions and compact controls. Header controls sit in flow. Collapsed width
 belongs to the rail's CSS, never a second numeric view policy. Expanded width
 defaults and validated bounds come from protocol's immutable `SHELL_WIDTHS`,
 also consumed by ARIA, keyboard and pointer resizing. ProjectInbox also uses
-this frame when expanded. Search stays in its expanded vertical slot above the
-project lights; collapsing never moves their y positions. The right rail stacks
-available registered panel icons with vertical selection; activating one
-atomically selects and opens that panel through `onLayout`. Its selected content
-unmounts when collapsed; retained interaction belongs to the feature's
-framework-free scope owner.
+this frame when expanded, with the supplied OTK mark beside the wordmark after
+the history controls in its header. The collapsed rail hides that identity. When
+space is short, the history-to-mark spacer yields before the mark-to-wordmark
+spacer. Shared chrome-icon artwork owns the mark's 16-unit size. The mark,
+wordmark and controls retain their sizes; the header controls retain their
+positions. Search stays in its expanded vertical slot above the project lights;
+collapsing never moves their y positions. The right rail stacks available
+registered panel icons with vertical selection; activating one atomically
+selects and opens that panel through `onLayout`. Its selected content unmounts
+when collapsed; retained interaction belongs to the feature's framework-free
+scope owner.
 
 `Shell({ theme, api, policy? })` binds `createShellState({api, policy?})` and
 composes the reusable three-region shell with selected UI registrations. The
@@ -1865,5 +1870,9 @@ Construction/presentation failure reports unavailable to the hub's injected
 fallback. `NotificationSettings` injects prefs, readiness, permission status and
 async setters; no storage is owned here. The sound channel unlocks on trusted
 input and schedules distinct done/input Web Audio tones without assets or
-deferred queues. Badge owns a theme-aware SVG favicon counting attention roots,
-restores the original on teardown and repaints with semantic theme changes.
+deferred queues. Badge owns a theme-aware SVG favicon showing the supplied OTK
+mark supplied by the application with the attention count, restores the original
+on teardown and repaints with semantic theme changes. The PNG is embedded to
+preserve transparency and work within SVG favicon image restrictions; while
+loading or on failure, the favicon retains the attention count alone. Without a
+supplied mark URL, the badge paints the count only and performs no asset fetch.

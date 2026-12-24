@@ -14,6 +14,165 @@ const themes = {
   stone: "otk-light-stone",
 };
 
+function markRequests(page: Page) {
+  const failures: string[] = [];
+  page.on("requestfailed", (request) => {
+    if (request.url().includes("otk-mark")) failures.push(request.url());
+  });
+  page.on("response", (response) => {
+    if (response.url().includes("otk-mark") && response.status() >= 400) {
+      failures.push(`${response.status()} ${response.url()}`);
+    }
+  });
+  return failures;
+}
+
+async function branding(page: Page, info: TestInfo) {
+  const mark = page.locator(".otk-inbox-mark");
+  await expect(mark).toBeVisible();
+  await expect.poll(() =>
+    mark.evaluate((element: HTMLImageElement) =>
+      element.complete && element.naturalWidth > 0
+    )
+  ).toBe(true);
+  const measured = await mark.evaluate((element: HTMLImageElement) => {
+    const identity = element.closest(".otk-inbox-identity")!;
+    const rect = (node: Element) =>
+      node.getBoundingClientRect().toJSON() as DOMRect;
+    const density = Math.min(3, Math.ceil(devicePixelRatio));
+    const source = element.srcset.split(", ").find((value) =>
+      value.endsWith(`${density}x`)
+    )!;
+    const svg = new DOMParser().parseFromString(
+      decodeURIComponent(
+        document.querySelector<HTMLLinkElement>("link[rel=icon]")!.href.split(
+          ",",
+        ).slice(1).join(","),
+      ),
+      "image/svg+xml",
+    );
+    return {
+      mark: rect(element),
+      history: rect(identity.querySelector("nav")!),
+      wordmark: rect(identity.querySelector("strong")!),
+      currentSrc: element.currentSrc,
+      expectedSrc: source.slice(0, -3),
+      faviconMark: svg.querySelector("image")?.getAttribute("href"),
+    };
+  });
+  await info.attach("branding", {
+    body: JSON.stringify(measured),
+    contentType: "application/json",
+  });
+  expect(measured.mark.width).toBe(16);
+  expect(measured.mark.height).toBe(16);
+  expect(measured.history.right).toBeLessThan(measured.mark.left);
+  expect(measured.mark.right).toBeLessThan(measured.wordmark.left);
+  expect(measured.mark.top + measured.mark.height / 2).toBe(
+    measured.history.top + measured.history.height / 2,
+  );
+  expect(measured.currentSrc).toBe(measured.expectedSrc);
+  await expect.poll(() =>
+    page.locator("link[rel=icon]").evaluate((icon: HTMLLinkElement) => {
+      const svg = new DOMParser().parseFromString(
+        decodeURIComponent(icon.href.split(",").slice(1).join(",")),
+        "image/svg+xml",
+      );
+      return svg.querySelector("image")?.getAttribute("href");
+    })
+  ).toMatch(/^data:image\/png;base64,/);
+}
+
+// Measured from the unchanged 3bbc88497 base at 1440x900, 100% text size.
+// Order: collapse toggle, Back, Forward, Add project; x, y, width, height.
+const baseHeaderRects = {
+  200: [[12, 12, 28, 28], [48, 12, 28, 28], [80, 12, 28, 28], [
+    159,
+    12,
+    28,
+    28,
+  ]],
+  248: [[12, 12, 28, 28], [48, 12, 28, 28], [80, 12, 28, 28], [
+    207,
+    12,
+    28,
+    28,
+  ]],
+} as const;
+
+async function headerStability(
+  page: Page,
+  resize: (width: number) => Promise<unknown>,
+  info: TestInfo,
+) {
+  for (const width of [200, 248] as const) {
+    await resize(width);
+    await expect.poll(() =>
+      page.locator(".otk-project-inbox").evaluate((el) =>
+        el.getBoundingClientRect().width
+      )
+    ).toBe(width);
+    const measured = await page.evaluate(() => {
+      const box = (el: Element) =>
+        el.getBoundingClientRect().toJSON() as DOMRect;
+      const identity = document.querySelector(".otk-inbox-identity")!;
+      const buttons = identity.querySelectorAll("nav button");
+      const wordmark = identity.querySelector("strong")!;
+      const text = document.createRange();
+      text.selectNodeContents(wordmark);
+      return {
+        controls: [
+          document.querySelector(".otk-corner-left")!,
+          buttons[0],
+          buttons[1],
+          document.querySelector(".otk-add-project")!,
+        ].map(box),
+        mark: box(identity.querySelector("img")!),
+        wordmark: box(wordmark),
+        text: text.getBoundingClientRect().toJSON() as DOMRect,
+      };
+    });
+    await info.attach(`header-controls-${width}`, {
+      body: JSON.stringify(measured),
+      contentType: "application/json",
+    });
+    for (const [index, control] of measured.controls.entries()) {
+      for (
+        const [axis, value] of [
+          control.x,
+          control.y,
+          control.width,
+          control.height,
+        ].entries()
+      ) {
+        expect(
+          Math.abs(value - baseHeaderRects[width][index][axis]),
+          `base control ${index}, axis ${axis}, inbox ${width}`,
+        ).toBeLessThanOrEqual(1);
+      }
+    }
+    expect(measured.mark.width).toBe(16);
+    expect(measured.mark.height).toBe(16);
+    expect(measured.text.left).toBeGreaterThanOrEqual(measured.wordmark.left);
+    expect(measured.text.right).toBeLessThanOrEqual(measured.wordmark.right);
+    const historyGap = measured.mark.left - measured.controls[2].right;
+    const markGap = measured.wordmark.left - measured.mark.right;
+    expect(historyGap).toBe(width === 200 ? 0 : 8);
+    expect(markGap).toBeGreaterThanOrEqual(2);
+    if (width === 248) expect(markGap).toBe(8);
+    const items = [...measured.controls, measured.mark, measured.wordmark];
+    for (const [index, a] of items.entries()) {
+      for (const b of items.slice(index + 1)) {
+        expect(
+          a.left < b.right && b.left < a.right && a.top < b.bottom &&
+            b.top < a.bottom,
+          `header overlap at inbox ${width}`,
+        ).toBe(false);
+      }
+    }
+  }
+}
+
 async function geometry(
   page: Page,
   collapsed: boolean,
@@ -84,6 +243,7 @@ for (const [theme, id] of Object.entries(themes)) {
     `visual.history-buttons-${theme}`,
     { tag: ["@visual", "@contracts"] },
     async ({ isolatedState: state, page }, info) => {
+      const failures = markRequests(page);
       await state.product("prefs.set", { key: "theme", value: id });
       await state.product("layout.patch", {
         leftCollapsed: false,
@@ -107,6 +267,12 @@ for (const [theme, id] of Object.entries(themes)) {
         .toBeVisible();
       await expect(page.getByRole("button", { name: "Collapse projects" }))
         .toBeVisible();
+      await branding(page, info);
+      await headerStability(
+        page,
+        (width) => state.product("layout.patch", { leftWidth: width }),
+        info,
+      );
       await shot("expanded-fresh");
       await expect(back).toBeDisabled();
       await expect(forward).toBeDisabled();
@@ -135,7 +301,54 @@ for (const [theme, id] of Object.entries(themes)) {
       await expect(page.getByRole("button", { name: "Expand projects" }))
         .toBeVisible();
       await geometry(page, true, info, "collapsed");
+      await expect(page.locator(".otk-inbox-mark")).toBeHidden();
+      expect(failures).toEqual([]);
       await shot("collapsed");
     },
   );
 }
+
+for (const density of [2, 3]) {
+  test.describe(`Workspace mark at ${density}x`, () => {
+    test.use({ deviceScaleFactor: density });
+    test(`visual.workspace-mark-density-${density}`, {
+      tag: ["@visual", "@contracts"],
+    }, async ({ isolatedState: state, page }, info) => {
+      const failures = markRequests(page);
+      await state.product("layout.patch", { leftCollapsed: false });
+      await page.goto(`${state.url}/#/local/tstv1-newest-root`);
+      await branding(page, info);
+      expect(failures).toEqual([]);
+    });
+  });
+}
+
+test.describe("Workspace branding screenshots", () => {
+  test.use({ viewport: { width: 1280, height: 800 } });
+  for (
+    const [theme, id] of Object.entries(themes).filter(([theme]) =>
+      theme !== "stone"
+    )
+  ) {
+    test(`visual.workspace-mark-${theme}-1280`, {
+      tag: ["@visual", "@contracts"],
+    }, async ({ isolatedState: state, page }, info) => {
+      const failures = markRequests(page);
+      await state.product("prefs.set", { key: "theme", value: id });
+      await state.product("layout.patch", {
+        leftCollapsed: false,
+        rightCollapsed: false,
+        rightView: "sessions",
+      });
+      await page.goto(`${state.url}/#/local/tstv1-newest-root`);
+      await branding(page, info);
+      expect(failures).toEqual([]);
+      const path = info.outputPath(`workspace-mark-${theme}-1280.png`);
+      await page.screenshot({ path, fullPage: true, animations: "disabled" });
+      await info.attach(`workspace-mark-${theme}-1280`, {
+        path,
+        contentType: "image/png",
+      });
+    });
+  }
+});

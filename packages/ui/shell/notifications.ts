@@ -113,6 +113,7 @@ export function serverNotifications(hub: NotificationHub) {
 
 /** The application selects channels and supplies live host/selection/RPC ports. */
 export function applicationNotifications(input: {
+  mark?: URL;
   commands: CommandHub;
   disclosures?: Disclosures;
   prefs(): Preferences;
@@ -382,7 +383,7 @@ export function applicationNotifications(input: {
   const toast = registerToastChannel(hub, input.disclosures),
     os = registerOsChannel(hub, report),
     sound = registerSoundChannel(hub),
-    badge = attentionBadge();
+    badge = attentionBadge(input.mark);
   const sendActions = new Map<string, NonNullable<SendNotice["action"]>>();
   const releaseSendCommand = input.commands.register({
     id: "send.notice.action",

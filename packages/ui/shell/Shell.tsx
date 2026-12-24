@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { bindSourceSelectionCopy, copyText } from "../clipboard.ts";
 import { solidState } from "../state/binding.ts";
+import { otkMark } from "../components/brand.ts";
 import {
   acquireProviderInventory,
   attentionCount,
@@ -598,6 +599,7 @@ export default function Shell(
     }
   };
   const notifications = applicationNotifications({
+    mark: otkMark[64],
     branches: branchHistory,
     commands,
     disclosures,

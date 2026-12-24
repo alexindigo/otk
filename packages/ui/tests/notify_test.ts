@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertMatch, assertStringIncludes } from "@std/assert";
 import {
   activeFailureSignature,
   CommandHub,
@@ -35,6 +35,97 @@ import {
 } from "../shell/notifications.ts";
 import { ManualClock } from "../../../tests/support/manual-clock.ts";
 import { registerToastChannel } from "../features/notify/toast.ts";
+import {
+  attentionBadge,
+  faviconSVG,
+  markDataURL,
+} from "../features/notify/badge.ts";
+
+Deno.test("a badge without an injected mark paints the count without fetching", () => {
+  let fetches = 0;
+  const icon = { href: "", title: "", remove() {} };
+  const globals = {
+    document: {
+      querySelector: () => null,
+      createElement: () => icon,
+      head: { append() {} },
+      documentElement: {},
+    },
+    getComputedStyle: () => ({ getPropertyValue: () => "" }),
+    MutationObserver: class {
+      observe() {}
+      disconnect() {}
+    },
+    fetch: () => {
+      fetches++;
+      throw new Error("An absent mark must not start a fetch");
+    },
+  };
+  const saved = Object.keys(globals).map((key) =>
+    [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const
+  );
+  for (const [key, value] of Object.entries(globals)) {
+    Object.defineProperty(globalThis, key, { configurable: true, value });
+  }
+  let badge: ReturnType<typeof attentionBadge> | undefined;
+  try {
+    badge = attentionBadge();
+    badge.update(2);
+    assertEquals(fetches, 0);
+    assertEquals(icon.title, "2 sessions need attention");
+    const svg = decodeURIComponent(
+      icon.href.slice("data:image/svg+xml,".length),
+    );
+    assertStringIncludes(svg, ">2</text>");
+    assertEquals(svg.includes("<image"), false);
+  } finally {
+    badge?.stop();
+    for (const [key, descriptor] of saved) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  }
+});
+
+Deno.test("favicon mark data URL preserves the exact PNG bytes", () => {
+  assertEquals(
+    markDataURL(new Uint8Array([0, 1, 2, 253, 254, 255])),
+    "data:image/png;base64,AAEC/f7/",
+  );
+  assertEquals(markDataURL(new Uint8Array()), "data:image/png;base64,");
+});
+
+Deno.test("favicon SVG preserves the transparent mark and paints the count last", () => {
+  const input = { font: '"Quoted" & <unsafe>', attention: "#f00", bg: "#123" };
+  const mark = markDataURL(new Uint8Array([0, 1, 2]));
+  const empty = faviconSVG({ ...input, count: 0 });
+  assertEquals(
+    empty,
+    '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32"></svg>',
+  );
+  const quiet = faviconSVG({ ...input, mark, count: 0 });
+  assertStringIncludes(
+    quiet,
+    `<image href="${mark}" width="32" height="32" preserveAspectRatio="xMidYMid meet"/>`,
+  );
+  assertEquals(/<circle|<text|<rect/.test(quiet), false);
+  for (const [count, text] of [[1, "1"], [120, "99+"]] as const) {
+    for (const source of [undefined, mark]) {
+      const svg = faviconSVG({ ...input, mark: source, count });
+      assertEquals(svg.includes("<image"), !!source);
+      assertStringIncludes(svg, '<circle cx="23" cy="9" r="9" fill="#f00"/>');
+      assertStringIncludes(
+        svg,
+        'font-family="&quot;Quoted&quot; &amp; &lt;unsafe&gt;"',
+      );
+      assertMatch(
+        svg,
+        new RegExp(`>${text.replace("+", "\\+")}</text></svg>$`),
+      );
+      assertEquals(svg.includes("<rect"), false);
+    }
+  }
+});
 
 Deno.test("a pending question alert survives when the keyed question resolves before enrichment", async () => {
   const clock = new ManualClock();

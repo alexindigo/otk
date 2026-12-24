@@ -139,6 +139,9 @@ export async function desktopScene(
     for (const id of Object.keys(tokenReads) as (keyof typeof tokenReads)[]) {
       if (registered[id]) regions[id] = tokenReads[id]();
     }
+    if (registered["inbox-brand"]) {
+      regions["inbox-brand"] = page.locator(".otk-inbox-identity");
+    }
     const measured = withRegisteredTaskStrip(
       registered,
       regions,

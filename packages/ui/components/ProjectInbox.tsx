@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { tooltip } from "./tooltip.ts";
+import { otkMark, otkMarkSrcset } from "./brand.ts";
 import { projectRowPaint } from "./project-row-paint.ts";
 import {
   collectionState,
@@ -1597,7 +1598,22 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
         <div class="otk-inbox-brand">
           {props.collapseToggle}
           <div class="otk-inbox-identity">
-            <Show when={!collapsed()}>{props.history}</Show>
+            <Show when={!collapsed()}>
+              {props.history}
+              <Show when={props.history}>
+                <span class="otk-inbox-history-gap" aria-hidden="true" />
+              </Show>
+            </Show>
+            <img
+              class="otk-inbox-mark otk-chrome-icon"
+              src={otkMark[16].href}
+              srcset={otkMarkSrcset()}
+              alt=""
+              aria-hidden="true"
+              draggable={false}
+              decoding="async"
+            />
+            <span class="otk-inbox-mark-gap" aria-hidden="true" />
             <strong>OTK</strong>
           </div>
           <button
