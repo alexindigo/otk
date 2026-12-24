@@ -183,7 +183,12 @@ try {
       | { settled: boolean; error?: string; failure?: unknown }
       | undefined;
     let cooling:
-      | { a: { id: string }; b: { id: string }; directory: string }
+      | {
+        a: { id: string };
+        b: { id: string };
+        directory: string;
+        awayDirectory: string;
+      }
       | undefined;
     let lifecycle: Awaited<ReturnType<typeof transcriptConsumer>> | undefined;
     let secondaryDirectory: string | undefined;
@@ -577,6 +582,19 @@ try {
             syntheticV2 = await seedSyntheticV2Harness(fixture.oc);
           }
           if (profile === "transport-cooling") {
+            const awayDirectory = join(fixture.oc.root, "cooling-away");
+            await Deno.mkdir(awayDirectory);
+            const git = await new Deno.Command("git", {
+              args: ["init", "-b", "master", awayDirectory],
+              stdout: "null",
+              stderr: "piped",
+              signal: AbortSignal.timeout(5000),
+            }).output();
+            if (!git.success) {
+              throw new Error(new TextDecoder().decode(git.stderr));
+            }
+            await fixture.oc.readyDirectory(awayDirectory);
+            directories.push(awayDirectory);
             const a = await fixture.oc.session<{ id: string }>("/session", {
               method: "POST",
               body: { title: "Large session A" },
@@ -586,7 +604,7 @@ try {
               messages: [{
                 parts: [{ type: "text", text: "Small session text" }],
               }],
-            });
+            }, awayDirectory);
             fixture.fake.queue({
               chunks: ["OTK_LARGE_SESSION_A_" + "x".repeat(2 * 1024 * 1024)],
               delay: 10,
@@ -606,7 +624,7 @@ try {
                 ),
               60_000,
             );
-            cooling = { a, b, directory: fixture.oc.directory };
+            cooling = { a, b, directory: fixture.oc.directory, awayDirectory };
           }
           if (profile === "transport-bootstrap") {
             // Existing-work visibility needs this fixture's real scalar native
@@ -813,7 +831,9 @@ try {
           if (cooling) {
             for (const session of [cooling.a, cooling.b]) {
               await client.rpc("tasks.create", {
-                directory: cooling.directory,
+                directory: session.id === cooling.a.id
+                  ? cooling.directory
+                  : cooling.awayDirectory,
                 name: session.id,
                 sessions: [session.id],
               });
@@ -834,9 +854,8 @@ try {
             };
             lifecycle.connection.view({
               directory: cooling.directory,
-              selected: cooling.a.id,
               crumbs: [],
-              rows: [cooling.b.id],
+              rows: [cooling.a.id, cooling.b.id],
             });
             await waitFor(
               () => lifecycle!.index.get("consumer", cooling!.a.id),
@@ -1485,11 +1504,12 @@ try {
             lifecycle!.owner.setDemand({
               scope: {
                 sidecarId: "consumer",
-                directory: cooling!.directory,
+                directory: id === cooling!.a.id
+                  ? cooling!.directory
+                  : cooling!.awayDirectory,
                 taskID: id,
               },
               sessions: [target],
-              selected: target,
             });
             return null;
           }

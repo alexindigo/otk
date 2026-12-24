@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+#### Fix
+
+- **Opened history stays in the tab:** a session you opened keeps every loaded
+  turn for the page lifetime instead of shrinking to its newest 20 rows after a
+  switch or cooling. Its history is released when the session is deleted, its
+  project becomes inactive, archived or removed, its server is removed, or
+  another user signs in. A short folded newest turn keeps loading earlier turns
+  until the transcript can scroll, and newer live turns no longer replace the
+  cached ones above them.
+
 ## [0.1.0-beta.2] - 2026-12-21
 
 **Highlights.** OTK 0.1.0-beta.2 moves to wire protocol 33, adds OpenCode V2

@@ -6,10 +6,16 @@ import { key } from "./metadata.ts";
 
 export const containerDrainsMigrations: FeatureMigrations = {
   feature: "container-drains",
-  migrations: [{
-    version: 1,
-    sql: new URL("./migrations/container-drains/001.sql", import.meta.url),
-  }],
+  migrations: [
+    {
+      version: 1,
+      sql: new URL("./migrations/container-drains/001.sql", import.meta.url),
+    },
+    {
+      version: 2,
+      sql: new URL("./migrations/container-drains/002.sql", import.meta.url),
+    },
+  ],
 };
 
 export type ContainerDrainScopeKind = "program" | "project" | "other";
@@ -22,6 +28,7 @@ export type ContainerDrainState =
   | "failed";
 
 export type ContainerDrainSessionState =
+  | "pending"
   | "imported"
   | "transferred"
   | "blocked"
@@ -94,6 +101,7 @@ const scopeKinds = new Set<ContainerDrainScopeKind>([
 ]);
 
 const sessionStatesSet = new Set<ContainerDrainSessionState>([
+  "pending",
   "imported",
   "transferred",
   "blocked",
@@ -481,6 +489,21 @@ export class ContainerDrainsStore {
        WHERE drain_id = ?
        ORDER BY session_id ASC`,
     ).all(key(drainID)).map((row) => decodeSession(row));
+  }
+
+  /** On startup, give exhausted trees in a still-active drain a fresh attempt budget. */
+  resetFailedSessions(drainID: string, tx?: StoreWrite): void {
+    const id = key(drainID);
+    this.db.write(() => {
+      const time = nonNegativeInt(this.now(), "drain session timestamp");
+      this.db.connection.prepare(
+        `UPDATE container_drain_sessions
+         SET state = 'pending', attempts = 0, reason = NULL, updated = ?
+         WHERE drain_id = ? AND state = 'failed'
+           AND EXISTS (SELECT 1 FROM container_drains
+                       WHERE id = ? AND state = 'active')`,
+      ).run(time, id, id);
+    }, tx);
   }
 
   complete(id: string, tx?: StoreWrite): ContainerDrainRecord {

@@ -14,7 +14,12 @@ import type {
   NativeCatalogReaders,
   SkillOption,
 } from "./catalog-facts.ts";
-import { errorTag, type OpenCodeClient, type V2Client } from "./client.ts";
+import {
+  errorTag,
+  type OpenCodeClient,
+  readWithLocationFallback,
+  type V2Client,
+} from "./client.ts";
 import { nativeCommands } from "./command-vocabulary.ts";
 import { readProject, readRepository } from "./project-presentation.ts";
 
@@ -329,15 +334,19 @@ export function catalogReaders(
       readProject(client(), directory, signal),
     "catalog.repository": ({ directory }, signal) =>
       readRepository(client(), directory, signal),
-    "catalog.agents": async ({ directory }, signal) =>
-      mapAgents(
-        (await client().read(
-          (api) => api.agent.list({ location: { directory } }, { signal }),
-          signal,
-          "interactive",
-        ))
-          .data,
-      ),
+    "catalog.agents": async ({ directory }, signal) => {
+      const current = client();
+      const { data } = await readWithLocationFallback(
+        (location) =>
+          current.read(
+            (api) => api.agent.list(location ? { location } : {}, { signal }),
+            signal,
+            "interactive",
+          ),
+        directory,
+      );
+      return mapAgents(data);
+    },
     "catalog.commands": ({ directory }, signal) =>
       readCommands(client(), { location: { directory } }, signal),
     "catalog.skills": async ({ directory }, signal) =>
@@ -357,22 +366,27 @@ export function catalogReaders(
           "interactive",
         ),
       ),
-    "catalog.models": async ({ directory }, signal) => {
-      const current = client(), input = { location: { directory } };
+    "catalog.models": ({ directory }, signal) => {
+      const current = client();
       const read = <T>(run: (api: OpenCodeClient) => Promise<T>) =>
         current.read(run, signal, modelCatalogLane);
-      const models = await read((api) => api.model.list(input, { signal }));
-      const providers = await read((api) =>
-        api.provider.list(input, { signal })
-      );
-      const applied = await read((api) => api.model.default(input, { signal }));
-      const config = await read((api) => api.config.get(input, { signal }));
-      return mapModels(
-        models.data,
-        providers.data,
-        applied.data ?? undefined,
-        config,
-      );
+      return readWithLocationFallback(async (location) => {
+        const input = location ? { location } : {};
+        const models = await read((api) => api.model.list(input, { signal }));
+        const providers = await read((api) =>
+          api.provider.list(input, { signal })
+        );
+        const applied = await read((api) =>
+          api.model.default(input, { signal })
+        );
+        const config = await read((api) => api.config.get(input, { signal }));
+        return mapModels(
+          models.data,
+          providers.data,
+          applied.data ?? undefined,
+          config,
+        );
+      }, directory);
     },
     "catalog.resources": async ({ directory }, signal) =>
       (await client().read(

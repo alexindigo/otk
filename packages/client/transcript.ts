@@ -87,7 +87,6 @@ import {
   type TranscriptProjection,
   type TranscriptReply,
 } from "./transcript-projection.ts";
-import { reconcileKeyed } from "./reconcile-keyed.ts";
 import type { LocalCache } from "./local-cache.ts";
 import {
   browserEnvironment,
@@ -153,7 +152,13 @@ export function olderJoinsNewestRead(input: {
 interface TranscriptEdge {
   scrollTop: number;
   viewportHeight: number;
+  contentHeight?: number;
   following?: boolean;
+}
+
+export function viewportUnderfilled(edge: TranscriptEdge): boolean {
+  return edge.viewportHeight > 0 && edge.contentHeight !== undefined &&
+    edge.contentHeight <= 2 * edge.viewportHeight;
 }
 
 export function shouldPrefetchOlderEdge(
@@ -221,53 +226,6 @@ export function newestCommittedWindow(
   );
   const slice = ids.length > limit ? ids.slice(-limit) : ids;
   return slice.map((id) => projection.state.messagesByID[id]);
-}
-
-export interface CachedPreviewMergePlan {
-  mode: "reconcile" | "replace";
-  items: readonly Message[];
-  removed: string[];
-}
-
-/** Reconcile a clockless cached preview with the first authoritative newest
- * MessagePage:
- * - Overlap (or page.older === null): reconcile in place via reconcileKeyed
- *   and remove held rows >= oldest(page.items) absent from page.items (reverts).
- * - Zero overlap with page.older !== null: replace the window cleanly with
- *   page.items (no disjoint gap islands). */
-export function planCachedPreviewMerge(
-  held: readonly Message[],
-  page: Pick<MessagePage, "items" | "older">,
-): CachedPreviewMergePlan {
-  if (!held.length) {
-    return { mode: "reconcile", items: [...page.items], removed: [] };
-  }
-  const pageIDs = new Set(page.items.map((message) => message.id));
-  const heldIDs = new Set(held.map((message) => message.id));
-  const overlaps = page.items.some((message) => heldIDs.has(message.id));
-  if (page.older === null || overlaps) {
-    const lower = page.items[0];
-    const removed: string[] = [];
-    for (const row of held) {
-      if (
-        !pageIDs.has(row.id) &&
-        (page.older === null ||
-          (lower !== undefined && compareMessages(row, lower) >= 0))
-      ) {
-        removed.push(row.id);
-      }
-    }
-    return {
-      mode: "reconcile",
-      items: reconcileKeyed(held, page.items, (message) => message.id),
-      removed,
-    };
-  }
-  return {
-    mode: "replace",
-    items: [...page.items],
-    removed: held.map((message) => message.id),
-  };
 }
 
 export function mergeQuestionTurns(
@@ -1073,6 +1031,8 @@ export function createTranscript(
     });
   };
   let selected: Selection | undefined, generation = 0, load = 0;
+  let opened = false;
+  let cachePrincipal = cache?.principal;
   let view: "content" | "deleted" = "content";
   let subscribed = false;
   let buffer: ClockedContent[] = [], bufferBytes = 0, fetching = false;
@@ -1138,7 +1098,8 @@ export function createTranscript(
   let cacheSaveTimer: EnvironmentTimer | undefined;
   const persistCachedWindow = () => {
     if (
-      !cache || !hasBaseline || view === "deleted" ||
+      !cache || cache.principal !== cachePrincipal || !hasBaseline ||
+      view === "deleted" ||
       entry(target.sidecarId, target.sessionID)?.deleted
     ) return;
     const snapshot = newestCommittedWindow(projection, MESSAGE_WINDOW_SIZE);
@@ -1640,7 +1601,6 @@ export function createTranscript(
     const held = projection.messages().filter((message) =>
       projection.committed(message.id)
     );
-    const wasCachedPreview = !hasBaseline && held.length > 0;
     const pageIDs = new Set(items.map((message) => message.id));
     const recovering = state.recovering.filter((value) =>
       !pageIDs.has(value.messageID)
@@ -1663,18 +1623,8 @@ export function createTranscript(
     uninterruptedLive = true;
     creation = false;
     setState((draft) => {
-      const deleted = wasCachedPreview
-        ? (() => {
-          const merge = planCachedPreviewMerge(held, page);
-          acquired.head(page, held, { same: false });
-          projection.reconcile(merge.items, page);
-          return merge.removed;
-        })()
-        : (() => {
-          const { deleted } = acquired.head(page, held, { same });
-          projection.reconcile(items, page);
-          return deleted;
-        })();
+      const { deleted } = acquired.head(page, held, { same });
+      projection.reconcile(items, page);
       let content: ContentState = attach({
         ...contentMetadata(draft.content),
         revert: info.revert || null,
@@ -1729,7 +1679,7 @@ export function createTranscript(
       const request = load;
       queueMicrotask(() => {
         if (request === load && state.temperature === "screen") {
-          void owner.bridge();
+          void owner.bridge(state.gaps[0]?.key);
         }
       });
     }
@@ -1920,7 +1870,8 @@ export function createTranscript(
     uninterrupted: boolean,
   ) => {
     if (
-      draft.temperature === "warm" && event.op === "message.upsert" &&
+      !opened && draft.temperature === "warm" &&
+      event.op === "message.upsert" &&
       !projection.state.messagesByID[event.message.id] &&
       (acquired.known(event.message.id) ||
         (() => {
@@ -2008,6 +1959,7 @@ export function createTranscript(
     boundaryRead = undefined;
     retireAttention();
     selected = selection;
+    cachePrincipal = cache?.principal;
     const deleted = selection &&
       entry(selection.sidecarId, selection.sessionID);
     const nextView = deleted?.deleted ? "deleted" : "content";
@@ -2054,6 +2006,7 @@ export function createTranscript(
       // Window lifetime changes do not turn projected local sends into native
       // input. Replace only the native window; pending entries survive it.
       projection.reset(paintCached ? cachedItems! : []);
+      if (paintCached) acquired.preview(cachedItems!, []);
       publishGaps(draft);
       draft.content = attach(emptyContent());
       draft.loading = !!selection && !paintCached;
@@ -2105,6 +2058,19 @@ export function createTranscript(
       void reacquireNewest("open");
     }
   };
+  const paintPreview = (items: readonly Message[]) => {
+    let content = attach(contentMetadata(state.content));
+    const held = projection.messages().filter((message) =>
+      projection.committed(message.id)
+    );
+    const { deleted } = acquired.preview(items, held);
+    projection.reconcile(items);
+    for (const messageID of deleted) {
+      content = apply(content, { op: "message.remove", messageID });
+    }
+    if (!items.length) applyAuthoritativeHeldPreview(projection, items);
+    return content;
+  };
   const seedHeld = (
     held: HeldMessageWindow,
     pending: NonNullable<typeof boundaryRead>,
@@ -2130,8 +2096,9 @@ export function createTranscript(
     }
     if (!held.items.length && state.syncState !== "cached") return;
     setState((draft) => {
-      const painted = applyAuthoritativeHeldPreview(projection, held.items);
-      draft.content = attach(contentMetadata(draft.content));
+      draft.content = paintPreview(held.items);
+      publishGaps(draft);
+      const painted = held.items.length > 0;
       draft.syncState = painted ? "cached" : "idle";
       draft.loading = !painted;
       draft.continuity = painted ? "ready" : "loading";
@@ -2148,7 +2115,7 @@ export function createTranscript(
     }
   };
   const trim = () => {
-    if (state.temperature !== "warm") return;
+    if (opened || state.temperature !== "warm") return;
     const ordered = state.messageIDs.filter(projection.committed);
     const floor = retainedWindow
       ? MESSAGE_WINDOW_SIZE
@@ -2196,18 +2163,30 @@ export function createTranscript(
   };
   const canPromoteTopEdge = () =>
     !!selected && !repairingHead && !state.loading && !state.exhausted &&
-    !state.pageError && !pendingRecovery && !state.gaps.length &&
+    !state.pageError && !pendingRecovery &&
     state.continuity === "ready";
   const canReserve = () =>
     canPromoteTopEdge() && state.load?.state !== "loading";
   const reserve = () => {
     if (!canReserve() || state.paging || inFlight) return;
+    if (state.gaps.length) {
+      if (
+        state.temperature === "screen" && readingEdge &&
+        viewportUnderfilled(readingEdge)
+      ) {
+        readingEdge = undefined;
+        automatic = true;
+        void owner.bridge(state.gaps[0].key);
+        automatic = false;
+      }
+      return;
+    }
     const ids = state.messageIDs;
     const first = range ? ids.indexOf(range.first) : -1;
     const nearTop = state.temperature === "screen" && readingEdge &&
       shouldPrefetchOlderEdge({
         ...readingEdge,
-        hasOlder: state.olderCursor !== null,
+        hasOlder: !state.exhausted,
         exhausted: state.exhausted,
         loading: state.loading,
         paging: state.paging,
@@ -2382,13 +2361,14 @@ export function createTranscript(
       };
     },
     seedCachedPreview(items, asScreen = false) {
+      if (asScreen) opened = true;
       if (
         hasBaseline || view === "deleted" || state.syncState !== "idle" ||
         !items.length
       ) return;
       setState((draft) => {
-        applyAuthoritativeHeldPreview(projection, items);
-        draft.content = attach(contentMetadata(draft.content));
+        draft.content = paintPreview(items);
+        publishGaps(draft);
         draft.syncState = "cached";
         draft.loading = false;
         draft.continuity = "ready";
@@ -2398,14 +2378,16 @@ export function createTranscript(
     clearCachedPreview() {
       if (hasBaseline || state.syncState !== "cached") return;
       setState((draft) => {
-        applyAuthoritativeHeldPreview(projection, []);
-        draft.content = attach(contentMetadata(draft.content));
+        draft.content = paintPreview([]);
+        publishGaps(draft);
         draft.syncState = "idle";
         draft.loading = !!selected;
         draft.continuity = selected ? "loading" : "ready";
       });
     },
     temperature(value, retained = false) {
+      if (value === "screen") opened = true;
+      else if (value === "cold") opened = false;
       const retentionChanged = retainedWindow !== retained;
       retainedWindow = retained;
       if (value === state.temperature) {
@@ -2428,7 +2410,7 @@ export function createTranscript(
         persistCachedWindow();
         readProgress.stop();
         projection.releaseCommittedSends();
-        open();
+        open(undefined, true);
         setState((draft) => {
           draft.recovering = [];
         });
@@ -2476,16 +2458,15 @@ export function createTranscript(
       readingEdge = edge;
       if (!edge) return;
       if (
-        state.temperature === "screen" &&
+        state.temperature === "screen" && !state.gaps.length &&
         shouldShowTopEdgePaging({
           ...edge,
-          hasOlder: state.olderCursor !== null,
+          hasOlder: !state.exhausted,
           exhausted: state.exhausted,
           loading: state.loading,
         })
       ) {
         if (inFlight && canPromoteTopEdge()) {
-          readingEdge = undefined;
           promotePaging();
           return;
         }
@@ -3042,10 +3023,11 @@ export function createTranscript(
       id = generation,
       request = load;
     let repair = false;
+    let published = false;
     const retain = !isAutomatic && !gapKey;
     const showStatus = shouldShowPagingStatus({
       automatic: isAutomatic,
-      gapKey,
+      gapKey: isAutomatic ? undefined : gapKey,
       messageCount: state.messageIDs.length,
     });
     const label = "Loading earlier messages";
@@ -3202,6 +3184,10 @@ export function createTranscript(
             "older-page",
             messages.map(({ id }) => id),
           );
+          // Samples taken during the read describe the old layout. A sample
+          // reported after this publication belongs to the prepended page.
+          readingEdge = undefined;
+          published = true;
           setState((draft) => {
             projection.reconcile(
               messages,
@@ -3291,8 +3277,6 @@ export function createTranscript(
       lease?.release();
       if (inFlight === work) {
         inFlight = undefined;
-        // Scrolls during the read measured the pre-prepend layout.
-        readingEdge = undefined;
       }
       if (current(id, request)) {
         if (
@@ -3309,7 +3293,9 @@ export function createTranscript(
           });
         }
         trim();
+        if (!published) readingEdge = undefined;
         if (repair) return owner.older();
+        if (readingEdge) reserve();
       }
     });
     inFlight = work;

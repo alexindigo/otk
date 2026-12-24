@@ -15,24 +15,27 @@ import type { ControlRequest, Json, TestLease } from "./fixture-control.ts";
 export async function returnAnchorScenario() {
   const root = await fixture(), settings = cfg(), directory = root + "/project";
   await Deno.mkdir(directory);
+  const awayDirectory = root + "/away";
+  await Deno.mkdir(awayDirectory);
   settings.auth.type = "none";
   settings.server.port = 0;
   settings.state.path = root + "/state";
   settings.messages.coolms = 50;
   const sessions: ContentSession[] = ["tstv1-return", "tstv1-away"].map((
     id,
+    index,
   ) => ({
     id,
-    directory,
-    projectID: "return",
+    directory: index === 0 ? directory : awayDirectory,
+    projectID: index === 0 ? "return" : "away",
     title: id,
     archived: false,
     time: { created: 1, updated: 1 },
   }));
   const entries: IndexEntry[] = sessions.map((s) => ({
     id: s.id,
-    directory,
-    projectID: "return",
+    directory: s.directory,
+    projectID: s.projectID,
     title: s.title,
     archived: false,
     timeCreated: 1,

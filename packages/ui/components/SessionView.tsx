@@ -1108,11 +1108,12 @@ export default function SessionView(props: {
         transcript,
         snapshot,
         olderCursor: state?.olderCursor,
+        exhausted: state?.exhausted,
         ready: state?.continuity === "ready" && !state.loading && !state.paging,
       };
-    }, ({ transcript, snapshot, olderCursor, ready }) => {
-      if (olderCursor == null) settledCursor = olderCursor;
-      if (!ready || olderCursor == null) {
+    }, ({ transcript, snapshot, olderCursor, exhausted, ready }) => {
+      if (exhausted) settledCursor = olderCursor;
+      if (!ready || exhausted) {
         transcript?.prefetchOlder?.(undefined);
         return;
       }

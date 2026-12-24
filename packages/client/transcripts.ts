@@ -53,6 +53,15 @@ export interface ScopeRef {
   taskID?: string;
 }
 export type Temperature = "screen" | "warm" | "cold";
+export function openedReleased(input: {
+  selected: boolean;
+  deleted: boolean;
+  refused: boolean;
+  projectReleased: boolean;
+}): boolean {
+  return !input.selected &&
+    (input.deleted || input.refused || input.projectReleased);
+}
 export interface TranscriptDemand {
   scope?: ScopeRef;
   sessions: readonly BodyTarget[];
@@ -96,6 +105,7 @@ export interface TranscriptsOwner {
   receive(sidecar: string, frame: ServerFrame, accepted: boolean): void;
   clearCachedPreviews?(sidecar: string): void;
   attachServer(sidecar: string): void;
+  projectsChanged(sidecar: string): void;
   removeServer(sidecar: string): void;
   stop(): void;
 }
@@ -171,6 +181,8 @@ export function createTranscripts(o: {
   entities?(server: string): import("./entity-state.ts").EntityStateStore;
   localCache?(server: string): LocalCache | undefined;
   onSessionOwner?(target: BodyTarget, owner: string): void;
+  projectReleased?(target: BodyTarget): boolean;
+  retainEntry?(target: BodyTarget): () => void;
 }): TranscriptsOwner {
   const environment = o.environment ?? browserEnvironment();
   const clock = o.clock ?? transcriptClock(environment);
@@ -184,6 +196,22 @@ export function createTranscripts(o: {
   >();
   const scopes = new Map<string, Scope>(),
     policies = new Map<string, MessagePolicy>();
+  const opened = new Map<
+    string,
+    { target: BodyTarget; release?: () => void }
+  >();
+  const retainOpened = (target: BodyTarget) => {
+    const id = key(target);
+    if (!opened.has(id)) {
+      opened.set(id, { target, release: o.retainEntry?.(target) });
+    }
+  };
+  const dropOpened = (id: string) => {
+    const record = opened.get(id);
+    if (!record) return;
+    opened.delete(id);
+    record.release?.();
+  };
   const attentionSessions = new Map<string, string[]>(),
     attentionSet = new Map<string, Set<string>>(),
     principals = new Map<string, string>(),
@@ -354,27 +382,90 @@ export function createTranscripts(o: {
       }
     }
   };
+  const isSelected = (target: BodyTarget) =>
+    !!demand.selected && key(target) === key(demand.selected) ||
+    !!demand.previewSelected && key(target) === key(demand.previewSelected);
+  const releaseOpened = (target: BodyTarget, input: {
+    id: string;
+    selected: boolean;
+    deleted: boolean;
+    refused: boolean;
+  }) => {
+    if (
+      !openedReleased({
+        ...input,
+        projectReleased: !input.selected &&
+          (o.projectReleased?.(target) ?? false),
+      })
+    ) return false;
+    const { id } = input;
+    dropOpened(id);
+    for (const [scopeID, scope] of scopes) {
+      if (!demand.scope || scopeID !== scopeKey(demand.scope)) {
+        scope.targets = scope.targets.filter((t) => key(t) !== id);
+      }
+    }
+    scopeWarm.delete(id);
+    return true;
+  };
+  const releasePrincipal = (server: string) => {
+    const activeTargets: BodyTarget[] = [];
+    for (const [id, { target }] of opened) {
+      if (target.sidecarId !== server) continue;
+      if (isSelected(target)) activeTargets.push(target);
+      dropOpened(id);
+    }
+    for (const [id, scope] of scopes) {
+      if (scope.ref.sidecarId === server) scopes.delete(id);
+    }
+    attentionSessions.delete(server);
+    attentionSet.delete(server);
+    const state = supervision.get(server);
+    state?.retained.clear();
+    state?.eligible.clear();
+    state?.liveFinishes.clear();
+    for (const [id, value] of resources) {
+      if (value.target.sidecarId !== server) continue;
+      scopeWarm.delete(id);
+      value.owner.temperature("cold", false);
+    }
+    clearCachedPreviews(server);
+    for (const target of activeTargets) retainOpened(target);
+  };
   const applyTemperature = (target: BodyTarget) => {
     const server = target.sidecarId, sessionID = target.sessionID;
     const id = sessionKey(server, sessionID);
-    const selected = demand.selected && id === key(demand.selected);
+    const selected = !!demand.selected && id === key(demand.selected);
     const previewSelected = !selected && !!demand.previewSelected &&
       id === key(demand.previewSelected);
+    const deleted = !!o.entry(server, sessionID)?.deleted;
+    const refused = verdicts.refused(target) !== undefined;
     // Standalone transcript consumers without an entity source keep the legacy
     // scope contract. The application installs the same entity port for every
     // sidecar and adds selection to those canonical verdicts.
     const retained = !!o.entities && (selected ||
       supervision.get(server)?.retained.has(sessionID));
+    if (retained) {
+      priorities.set(id, Math.min(rank(id), Number.MAX_SAFE_INTEGER));
+    }
     const attention = attentionSet.get(server)?.has(sessionID) ?? false;
     const settings = policy(server);
     if (
-      o.entry(server, sessionID)?.deleted ||
-      !selected && !previewSelected && verdicts.refused(target) !== undefined
+      releaseOpened(target, {
+        id,
+        selected: selected || previewSelected,
+        deleted,
+        refused,
+      }) || deleted || !selected && !previewSelected && refused
     ) {
       resources.get(id)?.owner.temperature("cold", false);
       return;
     }
-    if (settings && (selected || retained || attention || scopeWarm.has(id))) {
+    if (
+      settings && !previewSelected &&
+      (selected || retained || attention || scopeWarm.has(id) ||
+        opened.has(id))
+    ) {
       resource(target).temperature(selected ? "screen" : "warm", !!retained);
     } else if (previewSelected || (selected && !settings)) {
       // Paint cached bodies before welcome supplies a live read policy.
@@ -539,14 +630,14 @@ export function createTranscripts(o: {
         scope.preload = undefined;
         scope.trigger = undefined;
       }
-      for (const target of scope.targets) {
-        const id = key(target);
-        priorities.set(id, Math.min(rank(id), -(scope.interaction ?? 0)));
-      }
-      if (scope.trigger && scope.preload !== undefined) {
-        priorities.set(scope.trigger, -Number.MAX_VALUE);
-      }
       if (activeScope || cool > now || preload > now) {
+        for (const target of scope.targets) {
+          const id = key(target);
+          priorities.set(id, Math.min(rank(id), -(scope.interaction ?? 0)));
+        }
+        if (scope.trigger && scope.preload !== undefined) {
+          priorities.set(scope.trigger, -Number.MAX_VALUE);
+        }
         for (const target of scope.targets) warm.set(key(target), target);
         if (!activeScope) {
           deadline = Math.min(deadline, Math.max(cool, preload));
@@ -555,10 +646,15 @@ export function createTranscripts(o: {
     }
     const selectedID = demand.selected && key(demand.selected);
     scopeWarm = new Map(warm);
+    for (const [id, { target }] of opened) {
+      warm.set(id, target);
+      priorities.set(id, Math.min(rank(id), Number.MAX_VALUE));
+    }
     for (const [sidecarId, { retained }] of supervision) {
       for (const sessionID of retained) {
         const target = { sidecarId, sessionID };
-        warm.set(key(target), target);
+        const id = key(target);
+        warm.set(id, target);
       }
     }
     for (const [sidecarId, list] of attentionSessions) {
@@ -608,10 +704,23 @@ export function createTranscripts(o: {
       return createdReceipts.get(key(target));
     },
     attachServer,
+    projectsChanged(server) {
+      if (stopped) return;
+      applying = true;
+      try {
+        for (const { target } of resources.values()) {
+          if (target.sidecarId === server) applyTemperature(target);
+        }
+      } finally {
+        applying = false;
+      }
+      pump();
+    },
     setDemand(value) {
       if (stopped) return;
       const previous = demand;
       demand = value;
+      if (value.selected) retainOpened(value.selected);
       if (value.scope) {
         const id = scopeKey(value.scope), existing = scopes.get(id);
         const changed = !previous.scope || scopeKey(previous.scope) !== id ||
@@ -690,7 +799,7 @@ export function createTranscripts(o: {
           nextPrincipal !== undefined && prevPrincipal !== undefined &&
           prevPrincipal !== nextPrincipal
         ) {
-          clearCachedPreviews(server);
+          releasePrincipal(server);
         }
         if (nextPrincipal !== undefined) principals.set(server, nextPrincipal);
         policies.set(server, messagePolicy(frame.messages));
@@ -740,6 +849,9 @@ export function createTranscripts(o: {
     },
     clearCachedPreviews,
     removeServer(server) {
+      for (const [id, { target }] of opened) {
+        if (target.sidecarId === server) dropOpened(id);
+      }
       supervision.get(server)?.release();
       supervision.delete(server);
       attentionSessions.delete(server);
@@ -777,6 +889,7 @@ export function createTranscripts(o: {
       activeAttention.clear();
       activeSelected.clear();
       scopeWarm.clear();
+      for (const id of opened.keys()) dropOpened(id);
       if (timer !== undefined) clock.clear(timer);
       for (const value of resources.values()) value.owner.stop();
       resources.clear();

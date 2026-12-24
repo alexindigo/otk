@@ -18,7 +18,7 @@ import { fixturePage } from "../../support/message-pages.ts";
 import { type ClientPage, clientPage } from "../kit/client-page.ts";
 import { FakeHost, type HostCall } from "../kit/fake-host.ts";
 import { step, story } from "../kit/story.ts";
-import { drain, until } from "../kit/waits.ts";
+import { until } from "../kit/waits.ts";
 
 const directory = "/project";
 const first: Selection = { sidecarId: "local", sessionID: "tstv1-first" };
@@ -62,7 +62,7 @@ const sessionOf = (call: HostCall) =>
   (call.params as { sessionID: string }).sessionID;
 const keyOf = (target: Selection) => `${target.sidecarId}/${target.sessionID}`;
 
-/** The second session's transcript as the server holds it. */
+/** A session's transcript as the server holds it. */
 function serverTranscript(sessionID: string) {
   const messages: UserMessage[] = [];
   const clock = (): ContentClock => ({ epoch: "story", seq: messages.length });
@@ -86,21 +86,22 @@ function serverTranscript(sessionID: string) {
 /** Script what the server answers besides the reply the story holds. */
 function scriptServer(
   host: FakeHost,
-  transcript: ReturnType<typeof serverTranscript>,
+  transcripts: Record<string, ReturnType<typeof serverTranscript>>,
 ) {
   host.allowSubscriptions(...task.sessions)
     .on("session.messages", {
-      reply: (call) => ({
-        result: sessionOf(call) === second.sessionID
-          ? fixturePage(
-            second.sessionID,
-            transcript.messages,
+      reply: (call) => {
+        const { messages, clock } = transcripts[sessionOf(call)];
+        return {
+          result: fixturePage(
+            sessionOf(call),
+            messages,
             undefined,
             undefined,
-            transcript.clock(),
-          )
-          : fixturePage(sessionOf(call)),
-      }),
+            clock(),
+          ),
+        };
+      },
     })
     .on("tasks.destination", {
       reply: (call) => ({
@@ -149,7 +150,11 @@ Deno.test("send, switch session, reconnect and reload", async () => {
   const history = manualHistory();
   const host = new FakeHost({ now: environment.now });
   const transcript = serverTranscript(second.sessionID);
-  scriptServer(host, transcript);
+  const background = serverTranscript(first.sessionID);
+  scriptServer(host, {
+    [first.sessionID]: background,
+    [second.sessionID]: transcript,
+  });
   const reply = host.hold("session.outbox.enqueue", {
     reply: (call) => ({
       result: {
@@ -271,8 +276,9 @@ Deno.test("send, switch session, reconnect and reload", async () => {
         typedDraft(),
       ]);
       assertEquals(
+        // A session the user opened stays live for the page's lifetime.
         host.openSubscriptions().map(({ sessionID }) => sessionID),
-        [second.sessionID],
+        [first.sessionID, second.sessionID],
       );
     }),
     step("release the old reply", async () => {
@@ -283,23 +289,23 @@ Deno.test("send, switch session, reconnect and reload", async () => {
       assertEquals(held(), [typedDraft()]);
       assert(page.client.actions.ledger(first).owns(sentID));
     }),
-    step("a late frame for the first session reaches no one", async () => {
-      const updates: string[] = [];
+    step("a late message stays in the first session's transcript", async () => {
+      let updates = 0;
       const { session } = page.client;
-      const releases = [
-        session.subscribe(() => updates.push("selected session")),
-        session.transcripts.get(first)!.subscribe(() =>
-          updates.push("first session")
-        ),
-      ];
-      host.push({
+      const release = session.subscribe(() => updates++);
+      host.publish(first.sessionID, {
         t: "content",
         sessionID: first.sessionID,
-        ...serverTranscript(first.sessionID).append("msg_late"),
+        ...background.append("msg_late"),
       });
-      await drain();
-      for (const release of releases) release();
-      assertEquals(updates, []);
+      await wait(
+        () =>
+          session.transcripts.get(first)!.state.messageIDs.includes("msg_late"),
+        "the late message",
+      );
+      release();
+      assertEquals(updates, 0, "the selected session is untouched");
+      assertEquals(shownMessages(), []);
     }),
     step("receive a live message, then lose the socket", async () => {
       host.publish(second.sessionID, {
@@ -319,6 +325,7 @@ Deno.test("send, switch session, reconnect and reload", async () => {
     }),
     step("reconnect and resume from the last accepted message", async () => {
       const from = { clock: transcript.clock(), version };
+      const other = { clock: background.clock(), version };
       const missed = transcript.append("msg_missed");
       environment.advance(1_000);
       await connected(2);
@@ -327,7 +334,10 @@ Deno.test("send, switch session, reconnect and reload", async () => {
           sessionID,
           from,
         })),
-        [{ sessionID: second.sessionID, from }],
+        [
+          { sessionID: first.sessionID, from: other },
+          { sessionID: second.sessionID, from },
+        ],
       );
       host.publish(second.sessionID, {
         t: "transcript.resume",
