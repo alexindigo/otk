@@ -43,6 +43,7 @@ import {
   drainBackoffMs,
   drainFailureTransition,
   findRootSessionID,
+  formatLateActivityWarning,
   formatModelSelection,
   sanitizeDrainReason,
   witnessMatches,
@@ -2468,5 +2469,71 @@ test("2.370: discovery quiescence read failure backs off and stops retrying at m
     assertEquals(calls, 3);
   } finally {
     await terminalEnv.cleanup();
+  }
+});
+
+test("2.374: formatLateActivityWarning and repeated late-activity events do not oscillate warnings", async () => {
+  assertEquals(formatLateActivityWarning(new Set()), undefined);
+  assertEquals(
+    formatLateActivityWarning(new Set(["s1"])),
+    "Late activity observed on previous container for session s1 after transfer",
+  );
+  assertEquals(
+    formatLateActivityWarning(new Set(["s1", "s2"])),
+    "Late activity observed on previous container for 2 sessions after transfer",
+  );
+
+  const env = await createTestEnv({ backoffMs: [500], maxAttempts: 3 });
+  try {
+    const sourceID = await env.runtime.start({
+      mode: "container",
+      scope: env.scope,
+      template: "debian",
+    });
+    env.registerSession(sourceID, "sess-a", {
+      model: { provider: "openai", model: "gpt-6.1-sol" },
+    });
+    env.registerSession(sourceID, "sess-b", {
+      model: { provider: "openai", model: "gpt-6.1-sol" },
+    });
+    env.registerSession(sourceID, "sess-pending", {
+      model: { provider: "openai", model: "gpt-6.1-sol" },
+    });
+    env.pendingPrompts.add("sess-pending");
+
+    const { drainID } = env.coordinator.startUpgrade(sourceID);
+    await env.coordinator.waitForIdle(drainID);
+
+    const drain = env.drainsStore.get(drainID)!;
+    assertEquals(drain.state, "active");
+    const targetID = drain.targetInstance!;
+    assertEquals(env.ownership.get("sess-a"), targetID);
+    assertEquals(env.ownership.get("sess-b"), targetID);
+
+    let notifications = 0;
+    const stop = env.coordinator.listen(() => notifications++);
+    try {
+      // Trigger late activity on source for already-transferred sess-a and sess-b repeatedly.
+      const sourceRuntime = env.instances.get(sourceID)!;
+      const sourceScope = env.ownership.scope(sourceRuntime.publication());
+      sourceScope.claim("sess-a");
+      sourceScope.claim("sess-b");
+      assertEquals(notifications, 2);
+
+      // Re-firing late activity for the same sessions must emit 0 additional notifications.
+      sourceScope.claim("sess-a");
+      sourceScope.claim("sess-b");
+      sourceScope.claim("sess-a");
+      sourceScope.claim("sess-b");
+      assertEquals(notifications, 2);
+      assertEquals(
+        env.coordinator.summaryFor(targetID)?.warning,
+        "Late activity observed on previous container for 2 sessions after transfer",
+      );
+    } finally {
+      stop();
+    }
+  } finally {
+    await env.cleanup();
   }
 });
