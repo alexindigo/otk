@@ -23,6 +23,7 @@ import type {
   TurnID,
   WatchID,
 } from "./ids.ts";
+import type { OpenString } from "./open.ts";
 
 export type AdapterEvent =
   | {
@@ -56,7 +57,7 @@ export type AdapterEvent =
   | {
     readonly type: "transcript.invalid";
     readonly sessionID: SessionID;
-    readonly reason: string;
+    readonly reason: OpenString<"compaction" | "revert" | "branch" | "gap">;
     readonly historyRevision: string;
   }
   | {
@@ -68,7 +69,9 @@ export type AdapterEvent =
     readonly type: "turn.ended";
     readonly sessionID: SessionID;
     readonly turnID: TurnID;
-    readonly outcome: "completed" | "interrupted" | "failed" | "refused";
+    readonly outcome: OpenString<
+      "completed" | "interrupted" | "failed" | "refused"
+    >;
     readonly resumable: boolean;
     readonly consumedInputs?: readonly CorrelationID[];
     readonly usage?: UsageFact;
@@ -116,7 +119,9 @@ export type AdapterEvent =
     readonly type: "request.resolved";
     readonly sessionID: SessionID;
     readonly requestID: RequestID;
-    readonly by: "reply" | "native" | "cancelled" | "expired" | "lost";
+    readonly by: OpenString<
+      "reply" | "native" | "cancelled" | "expired" | "lost"
+    >;
     readonly reason?: string;
   }
   | { readonly type: "task.upsert"; readonly task: TaskFact }
@@ -124,7 +129,9 @@ export type AdapterEvent =
     readonly type: "task.ended";
     readonly sessionID: SessionID;
     readonly taskID: TaskID;
-    readonly status: "completed" | "failed" | "cancelled" | "interrupted";
+    readonly status: OpenString<
+      "completed" | "failed" | "cancelled" | "interrupted"
+    >;
   }
   | {
     readonly type: "options.updated";

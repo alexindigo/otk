@@ -10,7 +10,6 @@ import {
   type DeliveryEvidence,
   type MessageID,
   type MessageQuery,
-  type OptionValues,
   type ReadCall,
   type RequestID,
   type RequestOffer,
@@ -28,6 +27,7 @@ import {
   type TurnSendInput,
   type WatchID,
   withAdapterEffect,
+  type WorkspaceRef,
 } from "@otk/adapter";
 import {
   createLocalLifetime,
@@ -106,6 +106,17 @@ function modelOption(value: unknown): string | undefined {
   const nativeID = text(model.id ?? model.modelID);
   const provider = text(model.providerID);
   if (nativeID && provider) return `${provider}/${nativeID}`;
+}
+
+type OptionValues = NonNullable<SessionSummary["activeOptions"]>;
+
+/** The session's selected mode and model, in the keys `options.list` uses. */
+export function sessionActiveOptions(row: Row): OptionValues | undefined {
+  const values = Object.entries({
+    mode: text(row.agent),
+    model: modelOption(row.model),
+  }).filter((entry): entry is [string, string] => entry[1] !== undefined);
+  return values.length ? Object.fromEntries(values) : undefined;
 }
 
 function optionModel(value: string) {
@@ -443,7 +454,9 @@ class V2Adapter implements AdapterInstance {
     return {
       id: sessionID,
       title: text(row.title),
-      workspace: text(parseJsonRecord(row.location).directory),
+      workspace: text(parseJsonRecord(row.location).directory) as
+        | WorkspaceRef
+        | undefined,
       relations: row.parentID
         ? [{ kind: "child", sessionID: id(row.parentID) as SessionID }]
         : undefined,
@@ -455,6 +468,7 @@ class V2Adapter implements AdapterInstance {
         activeTurnIDs: turn?.admission ? [turn.admission.turnID] : [],
         work: turn ? "active" : "unknown",
       },
+      activeOptions: sessionActiveOptions(row),
     };
   }
 
@@ -657,8 +671,8 @@ class V2Adapter implements AdapterInstance {
       sessionID,
       turn: {
         id: admission.turnID,
-        correlation,
-        messageID,
+        trigger: "prompt",
+        consumedInputs: [correlation],
       },
     });
     return admission;
@@ -1106,25 +1120,28 @@ class V2Adapter implements AdapterInstance {
       rows(providers.data).map((row) => [text(row.id), text(row.name)]),
     );
     const mode = rows(agents.data).flatMap((row) => {
-      const value = text(row.id ?? row.name);
-      return value ? [{ value, title: text(row.name) ?? value }] : [];
+      const id = text(row.id ?? row.name);
+      return id ? [{ id, label: text(row.name) ?? id }] : [];
     });
     const model = rows(models.data).flatMap((row) => {
-      const value = modelOption(row);
-      if (!value) return [];
-      const provider = providerNames.get(text(row.providerID));
-      const name = text(row.name) ?? value;
-      return [{ value, title: provider ? `${provider}: ${name}` : name }];
+      const id = modelOption(row);
+      if (!id) return [];
+      const group = providerNames.get(text(row.providerID));
+      return [{ id, label: text(row.name) ?? id, group }];
     });
     return [
       {
-        id: "mode",
-        value: text(current.agent) ?? mode[0]?.value ?? "",
+        key: "mode",
+        label: "Mode",
+        kind: "select",
+        value: text(current.agent) ?? mode[0]?.id ?? "",
         choices: mode,
       },
       {
-        id: "model",
-        value: modelOption(current.model) ?? model[0]?.value ?? "",
+        key: "model",
+        label: "Model",
+        kind: "select",
+        value: modelOption(current.model) ?? model[0]?.id ?? "",
         choices: model,
       },
     ];
@@ -1275,13 +1292,13 @@ class V2Adapter implements AdapterInstance {
       this.#openTasks.get(sessionID)?.delete(taskID);
       const result = toolResult(
         frame.data,
-        frame.type.endsWith(".failed") ? "error" : "completed",
+        frame.type.endsWith(".failed") ? "failed" : "completed",
       );
       this.#emit({
         type: "task.ended",
         taskID,
         sessionID,
-        status: result.status === "error" ? "failed" : "completed",
+        status: result.status === "failed" ? "failed" : "completed",
       });
     }
   }

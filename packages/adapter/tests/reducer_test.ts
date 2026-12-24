@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
   type AdapterEvent,
+  type CorrelationID,
   createAdapterReducer,
   type MessageID,
   type PartFact,
@@ -12,6 +13,7 @@ import {
   transcriptMessages,
   type TurnID,
   type WatchID,
+  type WorkspaceRef,
 } from "../mod.ts";
 
 const sessionID = "s" as SessionID;
@@ -258,8 +260,150 @@ Deno.test("metadata preserves parts and unknown parts remain visible", () => {
   const part = message.parts[0];
   expect(
     message.order === 2 && part.kind === "unknown" &&
-      part.nativeKind === "extension",
-    "Metadata dropped an unknown part",
+      part.nativeKind === "extension" &&
+      (part.payload as { readonly kind?: string } | undefined)?.kind ===
+        "extension",
+    "Metadata dropped an unknown part or its native payload",
+  );
+});
+
+Deno.test("open taxonomy values stay visible and settle through safe fallbacks", () => {
+  const trace = createTrace();
+  const parent = "parent" as SessionID;
+  trace.push({
+    type: "session.upsert",
+    session: {
+      id: sessionID,
+      workspace: "/work" as WorkspaceRef,
+      relations: [
+        { kind: "branch", sessionID: parent, label: "retry" },
+        { kind: "mirror", sessionID: parent },
+      ],
+      activeOptions: { model: "m1", plan: true },
+      activity: { authority: "live", work: "active", activeTurnIDs: [turnID] },
+    },
+  });
+  const session = trace.state.sessions.get(sessionID);
+  expect(
+    session?.relations?.[0].kind === "branch" &&
+      session.relations[0].label === "retry" &&
+      session.relations[1].kind === "mirror" &&
+      session.activeOptions?.plan === true,
+    "Open relation kinds, labels or active options were lost",
+  );
+  trace.push({
+    type: "transcript.reset",
+    sessionID,
+    watchID,
+    messages: [{ id: messageID, order: 1, role: "narrator", parts: [] }],
+    consistency: "cut",
+    coverage: "complete",
+    historyRevision: "initial",
+  });
+  expect(
+    transcriptMessages(trace.state.transcripts.get(sessionID))[0]?.role ===
+      "narrator",
+    "Unknown message role was not kept",
+  );
+  trace.push({
+    type: "turn.started",
+    sessionID,
+    turn: {
+      id: turnID,
+      trigger: "scheduled",
+      consumedInputs: ["a" as CorrelationID, "b" as CorrelationID],
+      appliedOptions: { model: "m1" },
+    },
+  });
+  const turn = trace.state.turns.get(sessionID)?.get(turnID);
+  expect(
+    turn?.trigger === "scheduled" && turn.consumedInputs?.length === 2 &&
+      turn.appliedOptions?.model === "m1",
+    "Turn trigger, consumed inputs or applied options were lost",
+  );
+  const paused = "paused" as TaskID;
+  const skipped = "skipped" as TaskID;
+  const runtimeTask = "runtime-task" as TaskID;
+  for (
+    const task of [
+      { id: paused, lifetime: { kind: "turn", turnID }, status: "paused" },
+      { id: skipped, lifetime: { kind: "durable" }, status: "running" },
+      {
+        id: runtimeTask,
+        lifetime: { kind: "runtime", runtimeID: "old" },
+        status: "waiting",
+      },
+    ] as const
+  ) {
+    trace.push({ type: "task.upsert", task: { ...task, sessionID } });
+  }
+  trace.push({
+    type: "request.upsert",
+    request: {
+      id: "offer" as RequestID,
+      sessionID,
+      kind: "permission",
+      lifetime: { kind: "durable" },
+      automation: "allowed",
+    },
+  });
+  trace.push({
+    type: "turn.ended",
+    sessionID,
+    turnID,
+    outcome: "timed-out",
+    resumable: true,
+  });
+  const tasks = () => trace.state.tasks.get(sessionID);
+  expect(
+    tasks()?.get(paused)?.status === "interrupted",
+    "Unknown outcome left an unknown-status turn task open",
+  );
+  expect(
+    trace.state.endedTurns.get(sessionID)?.get(turnID)?.outcome ===
+      "timed-out",
+    "Unknown turn outcome was not kept",
+  );
+  trace.push({
+    type: "task.ended",
+    sessionID,
+    taskID: skipped,
+    status: "skipped",
+  });
+  expect(
+    tasks()?.get(skipped)?.status === "skipped",
+    "Unknown task end status was not kept",
+  );
+  trace.push({
+    type: "runtime.restarted",
+    scope: "instance",
+    previousRuntimeID: "old",
+    runtimeID: "new",
+  });
+  expect(
+    tasks()?.get(runtimeTask)?.status === "interrupted",
+    "Restart left an unknown-status runtime task open",
+  );
+  trace.push({
+    type: "request.resolved",
+    sessionID,
+    requestID: "offer" as RequestID,
+    by: "superseded",
+  });
+  expect(
+    !trace.state.requests.get(sessionID)?.has("offer" as RequestID),
+    "Unknown resolution kind left the request pending",
+  );
+  trace.push({
+    type: "transcript.invalid",
+    sessionID,
+    reason: "rewrite",
+    historyRevision: "next",
+  });
+  const transcript = trace.state.transcripts.get(sessionID);
+  expect(
+    transcript?.needsRewatch === true && transcript.historyRevision === "next",
+    "Unknown invalidation reason did not require a rewatch",
   );
 });
 

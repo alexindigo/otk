@@ -11,7 +11,6 @@ import {
   type CorrelationID,
   type DeliveryEvidence,
   type MessageQuery,
-  type OptionValues,
   type ReadCall,
   type RequestID,
   type RequestOffer,
@@ -29,6 +28,7 @@ import {
   type TurnSendInput,
   type WatchID,
   withAdapterEffect,
+  type WorkspaceRef,
 } from "@otk/adapter";
 import {
   createLocalLifetime,
@@ -133,23 +133,24 @@ function startupCapabilities(value: Row) {
   };
 }
 
-interface NativeOption extends SessionOption {
+type OptionValues = NonNullable<SessionSummary["activeOptions"]>;
+
+export interface NativeOption extends SessionOption {
   readonly nativeID: string;
 }
 
-function optionChoices(
-  input: unknown,
-): { value: string | boolean; title: string }[] {
+function optionChoices(input: unknown): { id: string; label: string }[] {
   return rows(input).flatMap((row) => {
     const value = row.value;
-    if (typeof value === "string" || typeof value === "boolean") {
-      return [{ value, title: text(row.name) ?? String(value) }];
+    if (typeof value === "string") {
+      return [{ id: value, label: text(row.name) ?? value }];
     }
     return optionChoices(row.options);
   });
 }
 
-function optionsOf(result: Row): readonly NativeOption[] | undefined {
+/** Maps native ACP `configOptions` to session options; undefined when absent. */
+export function optionsOf(result: Row): readonly NativeOption[] | undefined {
   if (!Array.isArray(result.configOptions)) return;
   return rows(result.configOptions).flatMap((option) => {
     const nativeID = text(option.id);
@@ -157,14 +158,35 @@ function optionsOf(result: Row): readonly NativeOption[] | undefined {
     if (
       !nativeID || (typeof value !== "string" && typeof value !== "boolean")
     ) return [];
+    const key = text(option.category) ?? nativeID;
     return [{
-      id: text(option.category) ?? nativeID,
+      key,
       nativeID,
-      value,
-      title: text(option.name),
-      choices: optionChoices(option.options),
+      label: text(option.name) ?? key,
+      ...(typeof value === "boolean"
+        ? { kind: "boolean", value }
+        : { kind: "select", value, choices: optionChoices(option.options) }),
     }];
   });
+}
+
+/** Whether `value` is one the option offers (a listed choice, or a boolean). */
+export function acceptsOptionValue(
+  option: SessionOption,
+  value: string | boolean,
+): boolean {
+  if (option.kind === "boolean") return typeof value === "boolean";
+  return option.choices?.some((choice) => choice.id === value) ?? false;
+}
+
+/** The current value of every session option, keyed as `options.set` takes them. */
+export function activeOptionsOf(
+  options: readonly SessionOption[],
+): OptionValues | undefined {
+  const values = options.flatMap((option) =>
+    option.value === undefined ? [] : [[option.key, option.value] as const]
+  );
+  return values.length ? Object.fromEntries(values) : undefined;
 }
 
 function timestamp(value: unknown): number | undefined {
@@ -174,7 +196,7 @@ function timestamp(value: unknown): number | undefined {
   return Number.isFinite(parsed) ? parsed : undefined;
 }
 
-type Outcome = Extract<AdapterEvent, { type: "turn.ended" }>["outcome"];
+type Outcome = "completed" | "interrupted" | "failed" | "refused";
 interface LiveTurn {
   readonly input: TurnSendInput;
   readonly admission: TurnAdmission & { readonly turnID: TurnID };
@@ -337,10 +359,10 @@ class AntigravityAdapter implements AdapterInstance {
 
   #signedOut(reason: string) {
     if (
-      this.#auth.state === "login-required" &&
+      this.#auth.state === "unauthenticated" &&
       this.#auth.reason === "native-auth-banner"
     ) return;
-    this.#auth = { state: "login-required", reason };
+    this.#auth = { state: "unauthenticated", reason };
     if (this.#start?.runtime?.caps) {
       this.#emit({ type: "auth.updated", status: this.#auth });
     }
@@ -528,7 +550,7 @@ class AntigravityAdapter implements AdapterInstance {
     const turn = state.turn?.published ? state.turn : undefined;
     return {
       id: state.id,
-      workspace: state.cwd,
+      workspace: state.cwd as WorkspaceRef,
       title: state.title,
       updatedAt: state.updatedAt,
       activity: {
@@ -540,6 +562,7 @@ class AntigravityAdapter implements AdapterInstance {
         activeTurnIDs: turn ? [turn.admission.turnID] : [],
         work: turn ? "active" : state.fresh ? "none" : "unknown",
       },
+      activeOptions: activeOptionsOf(state.options),
     };
   }
 
@@ -905,7 +928,8 @@ class AntigravityAdapter implements AdapterInstance {
       sessionID: state.id,
       turn: {
         id: turn.admission.turnID,
-        correlation: turn.admission.correlation,
+        trigger: "prompt",
+        consumedInputs: [turn.admission.correlation],
       },
     });
   }
@@ -1171,7 +1195,7 @@ class AntigravityAdapter implements AdapterInstance {
         type: "task.ended",
         sessionID: state.id,
         taskID,
-        status: tool.status === "error" ? "failed" : tool.status,
+        status: tool.status,
       });
     }
   }
@@ -1305,8 +1329,8 @@ class AntigravityAdapter implements AdapterInstance {
         try {
           for (const [key, value] of Object.entries(changes)) {
             this.#requireRuntime(start, runtime, call);
-            const option = state.options.find((option) => option.id === key);
-            if (!option?.choices?.some((choice) => choice.value === value)) {
+            const option = state.options.find((option) => option.key === key);
+            if (!option || !acceptsOptionValue(option, value)) {
               throw failure("invalid", "unsupported-acp-option-value");
             }
             const result = await this.#call(

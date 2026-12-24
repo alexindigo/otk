@@ -9,5 +9,5 @@ connectivity are reported separately.
 The stdio conformance fixture is an independent child process and also tests
 stray sign-in banners. The live tests take the verified Antigravity 1.5.25
 executable from `OTK_TEST_PROTO_ACP` and use a private profile. They verify the
-ACP v1 handshake and that native `-32000` updates auth to `login-required`
+ACP v1 handshake and that native `-32000` updates auth to `unauthenticated`
 without disconnecting.

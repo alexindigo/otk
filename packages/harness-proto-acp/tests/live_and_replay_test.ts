@@ -19,6 +19,7 @@ import {
   runAdapterConformance,
   type SessionID,
   transcriptMessages,
+  type WorkspaceRef,
 } from "@otk/adapter";
 import {
   createLocalHost,
@@ -33,6 +34,7 @@ import {
   withResources,
 } from "../../../tests/support/resources.ts";
 import { createAntigravityPrototype } from "../mod.ts";
+import { acceptsOptionValue, activeOptionsOf, optionsOf } from "../adapter.ts";
 import { unlessAborted } from "../rpc.ts";
 
 const liveBinary = Deno.env.get("OTK_TEST_PROTO_ACP");
@@ -327,6 +329,57 @@ Deno.test("Antigravity ACP conformance crosses a real stdio child process", () =
     );
   }));
 
+Deno.test("ACP config options map to session options, active values and accepted values", () => {
+  const options = optionsOf({
+    configOptions: [
+      {
+        id: "selected-mode",
+        category: "mode",
+        name: "Mode",
+        currentValue: "plan",
+        options: [
+          { value: "build", name: "Build" },
+          { name: "More", options: [{ value: "plan" }] },
+        ],
+      },
+      { id: "fast", name: "Fast", currentValue: true },
+      { id: "broken", currentValue: 3 },
+    ],
+  });
+  assertEquals(options, [
+    {
+      key: "mode",
+      nativeID: "selected-mode",
+      label: "Mode",
+      kind: "select",
+      value: "plan",
+      choices: [{ id: "build", label: "Build" }, { id: "plan", label: "plan" }],
+    },
+    {
+      key: "fast",
+      nativeID: "fast",
+      label: "Fast",
+      kind: "boolean",
+      value: true,
+    },
+  ]);
+  assertEquals(optionsOf({}), undefined);
+  assert(options);
+  const [mode, fast] = options;
+  assertEquals(
+    [
+      acceptsOptionValue(mode, "build"),
+      acceptsOptionValue(mode, "other"),
+      acceptsOptionValue(mode, true),
+      acceptsOptionValue(fast, false),
+      acceptsOptionValue(fast, "false"),
+    ],
+    [true, false, false, true, false],
+  );
+  assertEquals(activeOptionsOf(options), { mode: "plan", fast: true });
+  assertEquals(activeOptionsOf([]), undefined);
+});
+
 Deno.test("ACP replay preserves live identities, nested tools, and selected options", () =>
   withResources("ACP replay and options", async () => {
     const environment = await fixture("approval");
@@ -364,7 +417,7 @@ Deno.test("ACP replay preserves live identities, nested tools, and selected opti
         model: "large",
         thought_level: "high",
       }, owner.call());
-      assertEquals(options.map(({ id, value }) => [id, value]), [
+      assertEquals(options.map(({ key, value }) => [key, value]), [
         ["mode", "plan"],
         ["model", "large"],
         ["thought_level", "high"],
@@ -414,10 +467,10 @@ Deno.test("ACP replay preserves live identities, nested tools, and selected opti
       assertEquals(cold.items, live);
       const parts = live.flatMap((message) => message.parts);
       const child = parts.find((part) =>
-        part.kind === "tool" && part.exitCode === 7
+        part.kind === "tool" && part.error === "exit code 7"
       );
       assert(child?.kind === "tool" && child.parentPartID);
-      assertEquals(child.status, "error");
+      assertEquals(child.status, "failed");
       assert(
         parts.some((part) =>
           part.id === child.parentPartID && part.kind === "tool"
@@ -443,7 +496,7 @@ async function verifySignedOut(
     const { event } = envelope;
     if (
       event.type === "auth.updated" &&
-      event.status.state === "login-required" &&
+      event.status.state === "unauthenticated" &&
       event.status.reason === reason
     ) signIn.resolve();
   });
@@ -456,7 +509,7 @@ async function verifySignedOut(
       assertEquals(listed.authority, "unknown");
     }
     await bounded(reason, signIn.promise, 12000);
-    const expected = { state: "login-required", reason };
+    const expected = { state: "unauthenticated" as const, reason };
     assertEquals(await instance.auth?.status?.(owner.call()), expected);
     const reducer = createAdapterReducer(owner.binding.startToken);
     const final = envelopes.reduce(reducer.reduce, reducer.initial);
@@ -727,7 +780,9 @@ Deno.test("ACP recycles after losing a write receipt while its admitted turn is 
     try {
       const { turn } = await env.observe(
         "turn.started",
-        (event) => event.turn.correlation === first.correlation,
+        (event) =>
+          event.turn.consumedInputs?.includes(first.correlation) ===
+            true,
       );
       await env.observe(
         "part.delta",
@@ -1034,7 +1089,7 @@ Deno.test("ACP watchdog recycles a native peer that stopped reading stdin", () =
     );
     await env.observe("part.delta");
     const fillingPipe = sessions.list({
-      workspace: "a".repeat(2 * 1024 * 1024),
+      workspace: "a".repeat(2 * 1024 * 1024) as WorkspaceRef,
     }, env.call());
     void fillingPipe.catch(() => {});
     await bounded("ACP backpressure write", blocked.promise);
@@ -1090,8 +1145,8 @@ Deno.test("ACP replay normalizes coalesced text and final-only tool updates", ()
       before.kind === "text" && tool.kind === "tool" && after.kind === "text",
     );
     assertEquals([before.text, after.text], ["First 🐈 in chunks", " done."]);
-    assertEquals(tool.exitCode, 7);
-    assertEquals(tool.status, "error");
+    assertEquals(tool.error, "exit code 7");
+    assertEquals(tool.status, "failed");
   }));
 
 Deno.test("ACP stray lines leave the native peer connected for a real turn", () =>
@@ -1224,7 +1279,7 @@ Deno.test("ACP fences stale session inventory and preserves partial option effec
     assertEquals(applied.effect, "applied");
     assertEquals(
       (await options.list(target, env.call())).find((option) =>
-        option.id === "mode"
+        option.key === "mode"
       )?.value,
       "plan",
     );
@@ -1258,7 +1313,7 @@ Deno.test("ACP fences stale session inventory and preserves partial option effec
 
 Deno.test({
   name:
-    "Antigravity 1.5.25 reports native -32000 as login-required while staying connected",
+    "Antigravity 1.5.25 reports native -32000 as unauthenticated while staying connected",
   ignore: !liveBinary,
   fn: () =>
     withResources("Antigravity native auth-required", async () => {

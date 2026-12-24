@@ -21,6 +21,7 @@ import type {
   TurnID,
   WatchID,
 } from "./ids.ts";
+import { isOpenTaskStatus, turnTaskStatus } from "./task-status.ts";
 
 type Event<Type extends AdapterEvent["type"]> = Extract<
   AdapterEvent,
@@ -132,7 +133,7 @@ function projectPart(part: PartFact): PartFact {
         id: extra.id,
         kind: "unknown",
         nativeKind: extra.kind,
-        detail: part,
+        payload: part,
       };
     }
   }
@@ -360,7 +361,7 @@ function applyRestart(
 }
 
 function isOpenTask(task: TaskFact): boolean {
-  return task.status === "pending" || task.status === "running";
+  return isOpenTaskStatus(task.status);
 }
 
 function settleTurnTasks(
@@ -369,7 +370,7 @@ function settleTurnTasks(
 ): AdapterProjection["tasks"] {
   const entries = tasks.get(event.sessionID);
   if (!entries) return tasks;
-  const status = event.outcome === "refused" ? "failed" : event.outcome;
+  const status = turnTaskStatus(event.outcome);
   const updated = new Map(entries);
   for (const [id, task] of entries) {
     if (

@@ -2,10 +2,9 @@
 import type { AdapterCall, ReadCall } from "./errors.ts";
 import type {
   AuthStatus,
-  FilePart,
+  McpServerFact,
   MessageFact,
-  OpenString,
-  OptionValues,
+  PartFact,
   QuotaWindow,
   RequestOffer,
   RequestResponse,
@@ -23,6 +22,7 @@ import type {
   WatchID,
   WorkspaceRef,
 } from "./ids.ts";
+import type { OpenString, OptionValues } from "./open.ts";
 
 export interface Inventory<T> {
   readonly items: readonly T[];
@@ -97,7 +97,7 @@ export interface TurnSendInput {
   readonly sessionID: SessionID;
   readonly correlation: CorrelationID;
   readonly text: string;
-  readonly files?: readonly FilePart[];
+  readonly files?: readonly Extract<PartFact, { readonly kind: "file" }>[];
   readonly options?: OptionValues;
 }
 
@@ -225,12 +225,6 @@ export interface AuthCapability {
 
 export interface QuotaCapability {
   list?(call: ReadCall): Promise<readonly QuotaWindow[]>;
-}
-
-export interface McpServerFact {
-  readonly id: string;
-  readonly state: OpenString<"connected" | "disconnected" | "unavailable">;
-  readonly reason?: string;
 }
 
 export interface McpCapability {

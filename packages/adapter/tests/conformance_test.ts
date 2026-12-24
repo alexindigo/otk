@@ -175,7 +175,11 @@ function referenceDriver(mutant?: Mutant): ConformanceDriver {
           emit({
             type: "turn.started",
             sessionID,
-            turn: { id: turnID, correlation, messageID },
+            turn: {
+              id: turnID,
+              trigger: "prompt",
+              consumedInputs: [correlation],
+            },
           });
           append(row, {
             id: messageID,
@@ -209,8 +213,8 @@ function referenceDriver(mutant?: Mutant): ConformanceDriver {
             id: `${assistant}:tool` as PartID,
             kind: "tool" as const,
             name: "Fixture tool",
-            status: "error" as const,
-            exitCode: 7,
+            status: "failed" as const,
+            error: "exit code 7",
             input: { fixture: true },
             output: "fixture output",
           };

@@ -723,15 +723,16 @@ async function approve(started: Started, fixture: ConformanceFixture) {
   );
   requireEffect(gone, "none", "gone");
   if (fixture.toolExitCode !== undefined) {
+    const status = fixture.toolExitCode ? "failed" : "completed";
     const event = await started.observed.event(
       "part.final",
       (event) =>
         event.sessionID === id && event.part.kind === "tool" &&
-        event.part.exitCode === fixture.toolExitCode,
+        (event.part.status === "failed" || event.part.status === "completed"),
     );
     assert(
-      event.part.kind === "tool" &&
-        event.part.status === (fixture.toolExitCode ? "error" : "completed"),
+      event.part.kind === "tool" && event.part.status === status &&
+        (status === "completed" || Boolean(event.part.error)),
       "Tool exit status was mapped incorrectly",
     );
   }

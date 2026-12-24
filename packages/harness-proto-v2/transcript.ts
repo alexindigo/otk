@@ -6,7 +6,6 @@ import type {
   PartFact,
   PartID,
   SessionID,
-  ToolPart,
   WatchID,
 } from "@otk/adapter";
 import { parseJsonRecord } from "@otk/json";
@@ -32,6 +31,7 @@ interface Message {
   readonly parts: Map<PartID, Cell>;
 }
 type Emit = (event: AdapterEvent) => void;
+type ToolPart = Extract<PartFact, { readonly kind: "tool" }>;
 
 function slot(
   message: MessageID,
@@ -45,9 +45,10 @@ function toolStatus(value: unknown): ToolPart["status"] {
   switch (value) {
     case "running":
     case "completed":
-    case "error":
     case "cancelled":
       return value;
+    case "error":
+      return "failed";
     default:
       return "pending";
   }
@@ -61,7 +62,13 @@ export function toolResult(data: Row, status: ToolPart["status"]) {
   const output = rows(data.content).flatMap((item) =>
     typeof item.text === "string" ? [item.text] : []
   ).join("\n");
-  return { exitCode, output, status: exitCode ? "error" as const : status };
+  // v3 tool parts carry no exit code: a non-zero exit fails the tool and
+  // the code is reported in its error text.
+  return {
+    output,
+    status: exitCode ? "failed" as const : status,
+    error: exitCode ? `exit code ${exitCode}` : undefined,
+  };
 }
 
 function assistantCell(
@@ -84,10 +91,11 @@ function assistantCell(
         id: partID,
         kind,
         name: text(content.name) ?? "tool",
+        callID: text(content.id),
         input: state.input,
         ...result,
       },
-      final: result.status === "completed" || result.status === "error" ||
+      final: result.status === "completed" || result.status === "failed" ||
         result.status === "cancelled",
     };
   }
@@ -139,16 +147,16 @@ function fromNative(row: Row): Message {
     });
   }
   for (const [ordinal, file] of rows(row.files).entries()) {
-    const mimeType = text(file.mime);
+    const mime = text(file.mime);
     const bytes = text(file.data);
     const uri = text(file.uri) ??
-      (bytes !== undefined && mimeType
-        ? `data:${mimeType};base64,${bytes}`
+      (bytes !== undefined && mime
+        ? `data:${mime};base64,${bytes}`
         : undefined);
     if (!uri) continue;
     const partID = slot(messageID, "file", ordinal);
     parts.set(partID, {
-      fact: { id: partID, kind: "file", uri, name: text(file.name), mimeType },
+      fact: { id: partID, kind: "file", uri, name: text(file.name), mime },
       final: true,
     });
   }
@@ -426,6 +434,7 @@ export class Transcript {
         id: partID,
         kind: "tool",
         name: text(frame.data.name) ?? "tool",
+        callID: text(frame.data.id),
         status: "pending",
       };
     if (frame.type === "session.tool.called") {
@@ -438,13 +447,13 @@ export class Transcript {
         ...fact,
         ...toolResult(
           frame.data,
-          frame.type.endsWith(".failed") ? "error" : "completed",
+          frame.type.endsWith(".failed") ? "failed" : "completed",
         ),
       };
     } else if (frame.type !== "session.tool.input.started") return;
     this.#set(message, {
       fact,
-      final: fact.status === "completed" || fact.status === "error",
+      final: fact.status === "completed" || fact.status === "failed",
     });
   }
 

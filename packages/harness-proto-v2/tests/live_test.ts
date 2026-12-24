@@ -34,6 +34,7 @@ import {
   withResources,
 } from "../../../tests/support/resources.ts";
 import { createOpenCodeV2Prototype } from "../mod.ts";
+import { sessionActiveOptions } from "../adapter.ts";
 import { Connection, lines, type NativeEvent } from "../http.ts";
 import { coldMessages, Transcript } from "../transcript.ts";
 
@@ -413,17 +414,17 @@ Deno.test({
       );
       const available = await instance.options.list(session.id, call);
       const mode = available.find((option) =>
-        option.id === "mode" &&
-        option.choices?.some((choice) => choice.value === "plan")
+        option.key === "mode" && option.kind === "select" &&
+        option.choices?.some((choice) => choice.id === "plan")
       );
       assert(
         mode,
         `Native plan mode is unavailable: ${JSON.stringify(available)}`,
       );
-      const model = available.find((option) => option.id === "model");
+      const model = available.find((option) => option.key === "model");
       assertEquals(model?.value, "fake/scripted");
       assert(
-        model?.choices?.some((choice) => choice.value === "fake/alternate"),
+        model?.choices?.some((choice) => choice.id === "fake/alternate"),
       );
       await instance.options.set(session.id, {
         mode: "plan",
@@ -431,11 +432,11 @@ Deno.test({
       }, call);
       const updated = await instance.options.list(session.id, call);
       assertEquals(
-        updated.find((option) => option.id === "mode")?.value,
+        updated.find((option) => option.key === "mode")?.value,
         "plan",
       );
       assertEquals(
-        updated.find((option) => option.id === "model")?.value,
+        updated.find((option) => option.key === "model")?.value,
         "fake/alternate",
       );
       assertEquals(environment.provider.requests.at(-1)?.model, "scripted");
@@ -679,6 +680,21 @@ Deno.test("OpenCode rejects delayed overlap on an unfinished snapshot without a 
     kind: "text",
     text: "🐈 ready!",
   });
+});
+
+Deno.test("OpenCode session rows report their selected mode and model as active options", () => {
+  assertEquals(
+    sessionActiveOptions({
+      agent: "plan",
+      model: { providerID: "fake", id: "scripted" },
+    }),
+    { mode: "plan", model: "fake/scripted" },
+  );
+  assertEquals(sessionActiveOptions({ agent: "build" }), { mode: "build" });
+  assertEquals(
+    sessionActiveOptions({ model: { id: "no-provider" } }),
+    undefined,
+  );
 });
 
 Deno.test("OpenCode live inbox files match cold history", () => {
@@ -1051,9 +1067,9 @@ Deno.test({
         assertEquals((await listed).items, []);
         assertEquals(replies, 1);
         const part = await observe("part.final", (event) =>
-          event.part.kind === "tool" && event.part.exitCode === 7);
+          event.part.kind === "tool" && event.part.status === "failed");
         assert(part.part.kind === "tool");
-        assertEquals(part.part.status, "error");
+        assertEquals(part.part.error, "exit code 7");
         assertEquals((await observe("task.ended")).status, "failed");
       } finally {
         releaseReply.resolve();

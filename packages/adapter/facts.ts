@@ -9,100 +9,111 @@ import type {
   TurnID,
   WorkspaceRef,
 } from "./ids.ts";
+import type { OpenString, OptionValues } from "./open.ts";
 
-declare const openString: unique symbol;
-export type OpenString<Known extends string> =
-  | Known
-  | (string & { readonly [openString]?: never });
-export type OptionValues = Readonly<Record<string, string | boolean>>;
+export type RelationKind = OpenString<
+  "child" | "fork" | "attached" | "worker" | "branch"
+>;
+
+export interface SessionRelation {
+  readonly kind: RelationKind;
+  readonly sessionID: SessionID;
+  readonly label?: string;
+}
+
+export interface SessionActivity {
+  readonly authority: "live" | "cached" | "unknown";
+  readonly activeTurnIDs: readonly TurnID[];
+  readonly work: "active" | "none" | "unknown";
+  readonly pendingContinuation?: boolean | "unknown";
+}
 
 export interface SessionSummary {
   readonly id: SessionID;
   readonly workspace?: WorkspaceRef;
   readonly title?: string;
-  readonly relations?: readonly {
-    readonly kind: OpenString<"child" | "fork" | "attached" | "worker">;
-    readonly sessionID: SessionID;
-  }[];
+  readonly relations?: readonly SessionRelation[];
   readonly archived?: boolean;
   readonly createdAt?: number;
   readonly updatedAt?: number;
-  readonly activity: {
-    readonly authority: "live" | "cached" | "unknown";
-    readonly activeTurnIDs: readonly TurnID[];
-    readonly work: "active" | "none" | "unknown";
-    readonly pendingContinuation?: boolean | "unknown";
-  };
+  readonly activity: SessionActivity;
+  readonly activeOptions?: OptionValues;
 }
 
-interface PartBase {
-  readonly id: PartID;
+export type TurnTrigger = OpenString<
+  "prompt" | "steer" | "autonomous" | "resume"
+>;
+
+export interface TurnFact {
+  readonly id: TurnID;
+  readonly trigger?: TurnTrigger;
+  /** Zero, one, or many client input correlations consumed by this turn. */
+  readonly consumedInputs?: readonly CorrelationID[];
+  readonly startedAt?: number;
+  readonly appliedOptions?: OptionValues;
 }
-export interface TextPart extends PartBase {
-  readonly kind: "text" | "reasoning";
-  readonly text: string;
-}
-export interface FilePart extends PartBase {
-  readonly kind: "file";
-  readonly uri: string;
-  readonly name?: string;
-  readonly mimeType?: string;
-}
-export interface ToolPart extends PartBase {
-  readonly kind: "tool";
-  readonly name: string;
-  readonly parentPartID?: PartID;
-  readonly status: "pending" | "running" | "completed" | "error" | "cancelled";
-  readonly input?: unknown;
-  readonly output?: string;
-  readonly exitCode?: number;
-}
-export interface PlanPart extends PartBase {
-  readonly kind: "plan";
-  readonly steps: readonly { readonly text: string; readonly status: string }[];
-}
-export interface CompactionPart extends PartBase {
-  readonly kind: "compaction";
-  readonly summary?: string;
-}
-export interface UnknownPart extends PartBase {
-  readonly kind: "unknown";
-  readonly nativeKind: string;
-  readonly detail?: unknown;
-}
-export type PartFact =
-  | TextPart
-  | FilePart
-  | ToolPart
-  | PlanPart
-  | CompactionPart
-  | UnknownPart;
+
+export type MessageRole = OpenString<
+  "user" | "assistant" | "system" | "agent" | "external"
+>;
 
 export interface MessageFact {
   readonly id: MessageID;
+  /** Adapter-supplied total order within the session's current historyRevision. */
   readonly order: number | string;
-  readonly role: OpenString<
-    "user" | "assistant" | "system" | "agent" | "external"
-  >;
+  readonly role: MessageRole;
   readonly turnID?: TurnID;
   readonly createdAt?: number;
   readonly executedOptions?: OptionValues;
   readonly parts: readonly PartFact[];
 }
 
-export interface TurnFact {
-  readonly id: TurnID;
-  readonly correlation?: CorrelationID;
-  readonly messageID?: MessageID;
-  readonly startedAt?: number;
-}
-
-export interface UsageFact {
-  readonly inputTokens?: number;
-  readonly outputTokens?: number;
-  readonly cachedInputTokens?: number;
-  readonly reasoningTokens?: number;
-}
+export type PartFact =
+  | { readonly kind: "text"; readonly id: PartID; readonly text: string }
+  | { readonly kind: "reasoning"; readonly id: PartID; readonly text: string }
+  | {
+    readonly kind: "file";
+    readonly id: PartID;
+    readonly path?: string;
+    readonly name?: string;
+    readonly mime?: string;
+    readonly size?: number;
+    readonly uri?: string;
+  }
+  | {
+    readonly kind: "tool";
+    readonly id: PartID;
+    readonly name: string;
+    readonly callID?: string;
+    readonly parentPartID?: PartID;
+    readonly status: OpenString<
+      "pending" | "running" | "completed" | "failed" | "cancelled"
+    >;
+    readonly input?: unknown;
+    readonly output?: string;
+    readonly error?: string;
+  }
+  | {
+    readonly kind: "plan";
+    readonly id: PartID;
+    readonly steps: readonly {
+      readonly id?: string;
+      readonly title: string;
+      readonly status: string;
+    }[];
+  }
+  | {
+    readonly kind: "compaction";
+    readonly id: PartID;
+    readonly summary?: string;
+  }
+  | {
+    readonly kind: "unknown";
+    readonly id: PartID;
+    readonly nativeKind: string;
+    readonly summary?: string;
+    readonly payload?: unknown;
+  };
 
 export type RequestLifetime =
   | { readonly kind: "callback"; readonly runtimeID: string }
@@ -133,13 +144,14 @@ export interface TaskFact {
   readonly sessionID: SessionID;
   readonly turnID?: TurnID;
   readonly title?: string;
-  readonly status:
+  readonly status: OpenString<
     | "pending"
     | "running"
     | "completed"
     | "failed"
     | "cancelled"
-    | "interrupted";
+    | "interrupted"
+  >;
   readonly lifetime:
     | { readonly kind: "runtime"; readonly runtimeID: string }
     | { readonly kind: "durable" }
@@ -147,23 +159,52 @@ export interface TaskFact {
 }
 
 export interface SessionOption {
-  readonly id: string;
-  readonly title?: string;
-  readonly value: string | boolean;
+  /** e.g. "model", "agent", "variant", "effort", or a harness-specific key. */
+  readonly key: string;
+  readonly label: string;
+  readonly kind: OpenString<"select" | "boolean" | "text">;
+  readonly value?: string | boolean;
   readonly choices?: readonly {
-    readonly value: string | boolean;
-    readonly title: string;
+    readonly id: string;
+    readonly label: string;
+    readonly group?: string;
+    readonly variants?: readonly string[];
+    readonly meta?: Readonly<Record<string, unknown>>;
   }[];
 }
 
+export type UsageScope = OpenString<"turn" | "session" | "window">;
+
+export interface UsageFact {
+  readonly scope: UsageScope;
+  readonly inputTokens?: number;
+  readonly outputTokens?: number;
+  readonly reasoningTokens?: number;
+  readonly cacheReadTokens?: number;
+  readonly cacheWriteTokens?: number;
+  readonly cost?: { readonly amount: number; readonly currency: string };
+}
+
 export interface AuthStatus {
-  readonly state: OpenString<"authenticated" | "login-required" | "unknown">;
+  readonly state: "authenticated" | "unauthenticated" | "expired" | "unknown";
+  readonly account?: string;
+  readonly method?: string;
   readonly reason?: string;
 }
 
 export interface QuotaWindow {
   readonly id: string;
+  readonly label: string;
   readonly used?: number;
   readonly limit?: number;
+  readonly unit?: string;
   readonly resetsAt?: number;
+}
+
+export interface McpServerFact {
+  readonly name: string;
+  readonly status: OpenString<
+    "connected" | "disconnected" | "error" | "unknown"
+  >;
+  readonly reason?: string;
 }

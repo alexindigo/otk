@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { OpenString } from "./facts.ts";
+import type { OpenString } from "./open.ts";
 import type { OperationID } from "./ids.ts";
 
 export type AdapterErrorCategory = OpenString<

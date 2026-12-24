@@ -6,12 +6,13 @@ import type {
   PartFact,
   PartID,
   SessionID,
-  ToolPart,
   TurnID,
   WatchID,
 } from "@otk/adapter";
 import { parseJsonRecord } from "@otk/json";
 import { requiredText, type Row, rows, text } from "./rpc.ts";
+
+type ToolPart = Extract<PartFact, { readonly kind: "tool" }>;
 
 interface Part {
   fact: PartFact;
@@ -39,7 +40,6 @@ function toolStatus(update: Row, previous?: ToolPart): ToolPart["status"] {
     case "in_progress":
       return "running";
     case "failed":
-      return "error";
     case "completed":
     case "pending":
     case "cancelled":
@@ -52,14 +52,17 @@ function toolStatus(update: Row, previous?: ToolPart): ToolPart["status"] {
 function toolFact(
   update: Row,
   id: PartID,
+  callID: string,
   parentPartID: PartID | undefined,
   previous?: ToolPart,
 ): ToolPart {
   const raw = parseJsonRecord(update.rawOutput);
   const exit = raw.exitCode ?? raw.exit_code;
-  const exitCode = typeof exit === "number" && Number.isInteger(exit)
-    ? exit
-    : previous?.exitCode;
+  // v3 tool parts carry no exit code: a non-zero exit fails the tool and the
+  // code is reported in its error text.
+  const error = typeof exit === "number" && Number.isInteger(exit)
+    ? exit ? `exit code ${exit}` : undefined
+    : previous?.error;
   const status = toolStatus(update, previous);
   const content = rows(update.content).flatMap((row) => {
     const block = parseJsonRecord(row.content);
@@ -71,13 +74,14 @@ function toolFact(
     id,
     kind: "tool",
     name: text(update.title) ?? previous?.name ?? "Tool",
+    callID,
     parentPartID,
-    status: status === "completed" && exitCode ? "error" : status,
+    status: status === "completed" && error ? "failed" : status,
     input: update.rawInput ?? previous?.input,
     output:
       text(raw.combinedOutput ?? raw.combined_output ?? update.rawOutput) ??
         (content.length ? content.join("\n") : previous?.output),
-    exitCode,
+    error,
   };
 }
 
@@ -222,7 +226,7 @@ export class AcpHistory {
       const id = `${message.id}:plan` as PartID;
       const steps = rows(update.entries).flatMap((entry) =>
         typeof entry.content === "string"
-          ? [{ text: entry.content, status: text(entry.status) ?? "pending" }]
+          ? [{ title: entry.content, status: text(entry.status) ?? "pending" }]
           : []
       );
       this.#put(message, { id, kind: "plan", steps }, false);
@@ -248,7 +252,7 @@ export class AcpHistory {
               ? "cancelled"
               : syntheticParent && outcome === "completed"
               ? "completed"
-              : "error",
+              : "failed",
           };
         }
         this.#put(message, fact, true);
@@ -329,6 +333,7 @@ export class AcpHistory {
     const part = toolFact(
       update,
       id,
+      rawID,
       parentPartID,
       previous?.kind === "tool" ? previous : undefined,
     );
