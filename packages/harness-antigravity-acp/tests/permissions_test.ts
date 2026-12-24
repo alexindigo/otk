@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals } from "@std/assert";
-import { permissionRequest } from "../permissions.ts";
+import { assertEquals, assertRejects } from "@std/assert";
+import type { Context, RequestsReport, StreamID } from "@otk/contract";
+import { AdapterFailure } from "../acp.ts";
+import { antigravitySessionID as ids } from "../ids.ts";
+import { PermissionQueue, permissionRequest } from "../permissions.ts";
 import { toolUpdate } from "../protocol.ts";
 
 function request(
@@ -79,4 +82,93 @@ Deno.test("Antigravity approvals distinguish reviewable diffs from path-only too
   const unknown = request({ title: "Review", rawInput: [false] });
   assertEquals(unknown.detail, { kind: "generic", summary: "Review" });
   assertEquals(unknown.patterns, []);
+  assertEquals(unknown.fresh, true);
+});
+
+Deno.test("PermissionQueue stamps fresh on live asks, scopes ids, and enforces ownerSessionID on reply", async () => {
+  const reports: RequestsReport[] = [];
+  const stream = "stream-1" as StreamID;
+  const session = ids.encode("owner");
+  const other = ids.encode("other");
+  const context: Context = {
+    instanceID: "inst" as Context["instanceID"],
+    report: {
+      open: () => ({ stream }),
+      close() {},
+      status() {},
+      sessions() {},
+      transcript() {},
+      requests: (input) => reports.push(structuredClone(input)),
+      projects() {},
+    },
+    log() {},
+  };
+  const queue = new PermissionQueue(context, () => stream);
+  const live = queue.ask(stream, session, {
+    kind: "permission",
+    id: "req-1",
+    options: [{ id: "allow", label: "Allow", kind: "allow_once" }],
+  });
+  const stale = queue.ask(stream, other, {
+    kind: "permission",
+    id: "req-stale",
+    fresh: false,
+    options: [{ id: "allow", label: "Allow", kind: "allow_once" }],
+  });
+  assertEquals(reports[0].upsert?.[0].fresh, true);
+  assertEquals(reports[1].upsert?.[0].fresh, false);
+  assertEquals(queue.ids(session), ["req-1"]);
+  assertEquals(queue.ids(other), ["req-stale"]);
+
+  let effects = 0;
+  const call = {
+    signal: new AbortController().signal,
+    operation: {
+      intent: "permission.reply",
+      beforeEffect() {
+        effects++;
+        return Promise.resolve();
+      },
+      checkpoint: () => Promise.resolve(),
+      progress() {},
+      wait: <T>({ until }: { until: Promise<T> }) => until,
+    },
+  };
+  const mismatch = await assertRejects(
+    () =>
+      queue.reply({
+        requestID: "req-1",
+        ownerSessionID: other,
+        optionId: "allow",
+      }, call),
+    AdapterFailure,
+  );
+  assertEquals(mismatch.code, "permission");
+  assertEquals(effects, 0);
+  assertEquals(queue.ids(session), ["req-1"]);
+
+  const missing = await assertRejects(
+    () =>
+      queue.reply({
+        requestID: "req-missing",
+        ownerSessionID: session,
+        optionId: "allow",
+      }, call),
+    AdapterFailure,
+  );
+  assertEquals(missing.code, "permission");
+
+  await queue.reply({
+    requestID: "req-1",
+    ownerSessionID: session,
+    optionId: "allow",
+    note: "ignored because ACP has no note field",
+  }, call);
+  assertEquals(effects, 1);
+  assertEquals(await live, {
+    outcome: { outcome: "selected", optionId: "allow" },
+  });
+  assertEquals(queue.ids(session), []);
+  queue.retire(other);
+  assertEquals(await stale, { outcome: { outcome: "cancelled" } });
 });

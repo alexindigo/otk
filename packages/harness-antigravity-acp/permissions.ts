@@ -46,9 +46,12 @@ export function permissionRequest(
     options: offeredOptions(options),
     toolCall: expectText(tool.toolCallId),
     time: now,
+    fresh: true,
   };
 }
 
+// ACP's RequestPermissionOutcome only supports "selected" (with optionId) and
+// "cancelled"; the protocol defines no note/message field on replies.
 export function permissionResponse(optionId?: string) {
   return optionId === undefined
     ? { outcome: { outcome: "cancelled" as const } }
@@ -83,25 +86,49 @@ export class PermissionQueue {
     });
   }
 
+  ids(session: SessionID): string[] {
+    const ids: string[] = [];
+    for (const pending of this.#permissions.values()) {
+      if (pending.session === session) ids.push(pending.request.id);
+    }
+    return ids;
+  }
+
   ask(stream: StreamID, session: SessionID, request: RequestFact) {
+    const live = request.fresh === undefined
+      ? { ...request, fresh: true }
+      : request;
     const response = Promise.withResolvers<
       ReturnType<typeof permissionResponse>
     >();
-    this.#permissions.set(request.id, { request, response, session });
-    this.context.report.requests({ stream, session, upsert: [request] });
+    this.#permissions.set(live.id, { request: live, response, session });
+    this.context.report.requests({ stream, session, upsert: [live] });
     return response.promise;
   }
 
   async reply(input: PermissionReplyInput, { operation }: Call) {
     const pending = this.#permissions.get(input.requestID);
+    if (!pending) {
+      throw new AdapterFailure("permission", "Permission is no longer pending");
+    }
     if (
-      !pending?.request.options?.some((option) => option.id === input.optionId)
+      input.ownerSessionID !== undefined &&
+      input.ownerSessionID !== pending.session
+    ) {
+      throw new AdapterFailure(
+        "permission",
+        "Permission does not belong to that session",
+      );
+    }
+    if (
+      !pending.request.options?.some((option) => option.id === input.optionId)
     ) {
       throw new AdapterFailure(
         "permission",
         "Permission option is no longer offered",
       );
     }
+    // ACP's RequestPermissionOutcome has no field for input.note.
     await operation?.beforeEffect();
     if (this.#permissions.get(input.requestID) !== pending) {
       throw new AdapterFailure("permission", "Permission is no longer pending");

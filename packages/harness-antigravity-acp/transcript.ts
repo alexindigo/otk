@@ -53,6 +53,7 @@ export function acpActivityFact({
   outcome,
   cause,
   terminal,
+  live = false,
 }: {
   session: SessionID;
   title?: string;
@@ -64,6 +65,7 @@ export function acpActivityFact({
   outcome?: "idle" | "aborted" | "error";
   cause?: string;
   terminal?: AcpTerminal;
+  live?: boolean;
 }): ActivityFact {
   const id = runID ?? reply ?? session;
   const activity = {
@@ -105,12 +107,14 @@ export function acpActivityFact({
     ...activity,
     work: { keys: [], fresh: true, items: [] },
     ...(evidence && {
+      ...(live && evidence.outcome === "succeeded"
+        ? { completion: { pending: [], confirmed: evidence.at } }
+        : {}),
       terminal: {
         terminal: evidence.at,
         runID: evidence.runID,
         outcome: evidence.outcome,
-        origin: "live",
-        observedLive: true,
+        ...(live ? { origin: "live", observedLive: true } : {}),
       },
     }),
   };
@@ -458,9 +462,9 @@ export class Transcript {
     turn: Turn | undefined,
     at: number | undefined,
     settle: TurnSettlement,
-  ) {
+  ): boolean {
     const assistant = turn?.assistant;
-    if (!this.stream || (!assistant && !settle.failure)) return;
+    if (!this.stream || (!assistant && !settle.failure)) return false;
     this.report.sessions({
       stream: this.stream,
       activity: [acpActivityFact({
@@ -475,17 +479,18 @@ export class Transcript {
         reply: assistant?.id,
         runID: turn?.id,
         at,
+        live: true,
       })],
     });
+    return true;
   }
 
-  end(at?: number, settle: TurnSettlement = {}) {
+  end(at?: number, settle: TurnSettlement = {}): boolean {
     const turn = this.#turn;
     const assistant = turn?.assistant;
     this.#turn = undefined;
     if (!assistant) {
-      this.#endActivity(turn, at, settle);
-      return;
+      return this.#endActivity(turn, at, settle);
     }
     this.#settleTools(assistant, settle);
     const streamedParts = assistant.parts.filter(function streamed(part) {
@@ -523,6 +528,6 @@ export class Transcript {
       }),
     });
     this.#emit({ upsert: { messages: [cloneMessage(assistant)] } });
-    this.#endActivity(turn, at, settle);
+    return this.#endActivity(turn, at, settle);
   }
 }

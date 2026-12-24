@@ -8,7 +8,7 @@ import type {
   TranscriptReport,
 } from "@otk/contract";
 import { AdapterFailure } from "../acp.ts";
-import { promptBlocks, Transcript } from "../transcript.ts";
+import { acpActivityFact, promptBlocks, Transcript } from "../transcript.ts";
 import { directory, fake, fixture, id, updateText } from "./fixture.ts";
 import { wrapTranscriptInvariants } from "./transcript-invariants.ts";
 
@@ -284,4 +284,71 @@ Deno.test("Failed ACP turns emit ended/error activity with or without an assista
     }
     fixture.close();
   }
+});
+
+Deno.test("acpActivityFact emits live origin and confirmed completion only on live clean completion", () => {
+  const cleanLive = acpActivityFact({
+    session: id,
+    state: "ended",
+    outcome: "idle",
+    runID: "run-1",
+    at: 42,
+    live: true,
+  });
+  assertEquals(cleanLive.completion, { pending: [], confirmed: 42 });
+  assertEquals(cleanLive.terminal, {
+    terminal: 42,
+    runID: "run-1",
+    outcome: "succeeded",
+    origin: "live",
+    observedLive: true,
+  });
+
+  const republish = acpActivityFact({
+    session: id,
+    state: "idle",
+    terminal: { at: 42, runID: "run-1", outcome: "succeeded" },
+  });
+  assertEquals(republish.completion, undefined);
+  assertEquals(republish.terminal, {
+    terminal: 42,
+    runID: "run-1",
+    outcome: "succeeded",
+  });
+
+  const abortedLive = acpActivityFact({
+    session: id,
+    state: "ended",
+    outcome: "aborted",
+    runID: "run-2",
+    at: 50,
+    live: true,
+  });
+  assertEquals(abortedLive.completion, undefined);
+  assertEquals(abortedLive.terminal, {
+    terminal: 50,
+    runID: "run-2",
+    outcome: "interrupted",
+    origin: "live",
+    observedLive: true,
+  });
+});
+
+Deno.test("Transcript.end reports whether it emitted the live ended activity edge", () => {
+  const silent = transcriptFixture();
+  silent.turn.begin("no-reply", [], {}, 10);
+  assertEquals(silent.turn.end(11, { failed: true }), false);
+  assertEquals(silent.sessions, []);
+  silent.close();
+
+  const clean = transcriptFixture();
+  clean.turn.begin("clean", [], {}, 10);
+  clean.turn.update(updateText("agent_message_chunk", "Done"), {}, 11);
+  assertEquals(clean.turn.end(12), true);
+  assertEquals(clean.sessions.at(-1)?.activity?.[0].completion, {
+    pending: [],
+    confirmed: 12,
+  });
+  assertEquals(clean.sessions.at(-1)?.activity?.[0].terminal?.origin, "live");
+  clean.close();
 });
