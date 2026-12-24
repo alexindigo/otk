@@ -171,7 +171,7 @@ function extractNonce(args: readonly string[]): string {
   return match ? match[1] : "";
 }
 
-Deno.test("digitalocean descriptor disables snapshots and redacts secrets in publicConfig", () => {
+Deno.test("digitalocean advertises volume snapshots and redacts secrets in publicConfig", () => {
   const provider: TargetProvider = createDigitalOceanProvider();
   assertEquals(provider.kind, "digitalocean");
   assertEquals(provider.descriptor.modes, ["static", "pool"]);
@@ -179,8 +179,28 @@ Deno.test("digitalocean descriptor disables snapshots and redacts secrets in pub
     start: true,
     stop: true,
   });
-  assertEquals(provider.descriptor.supportedCapabilities.snapshots, undefined);
-  assertEquals(provider.snapshots, undefined);
+  const capabilities = {
+    list: true,
+    create: true,
+    revert: false,
+    delete: true,
+  };
+  assertEquals(
+    provider.descriptor.supportedCapabilities.snapshots,
+    capabilities,
+  );
+  assertEquals(
+    provider.snapshotCapabilitiesFor?.({ dropletId: 424242 }),
+    undefined,
+  );
+  assertEquals(
+    provider.snapshotCapabilitiesFor?.({
+      volumeId: "volume-id",
+      volumeName: "otk-vol-f-01",
+      mount: "/work",
+    }),
+    capabilities,
+  );
 
   const pub = publicDigitalOceanConfig({
     dropletId: 424242,

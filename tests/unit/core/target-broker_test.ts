@@ -1528,13 +1528,39 @@ function createFakePoolProvider(supportsOverrides = true) {
       ],
       supportedCapabilities: {
         lifecycle: { start: true, stop: true },
+        snapshots: { create: true },
       },
     },
     validateConfig(config) {
       return Promise.resolve({ ...config });
     },
     publicConfig(config) {
-      return { workspace: config.workspace ?? "/home/tester/work" };
+      const {
+        workspace,
+        dropletId,
+        volumeId,
+        volumeSnapshotId,
+        region,
+        mount,
+      } = config;
+      return {
+        workspace,
+        dropletId,
+        volumeId,
+        volumeSnapshotId,
+        region,
+        mount,
+      };
+    },
+    snapshotCapabilitiesFor(config) {
+      return config.volumeId ? { create: true } : undefined;
+    },
+    snapshots: {
+      list: () => Promise.resolve([]),
+      create: (_target, name) =>
+        Promise.resolve({ id: "saved-volume-snapshot", name, state: "ready" }),
+      revert: () => Promise.reject(new Error("Unsupported")),
+      delete: () => Promise.reject(new Error("Unsupported")),
     },
     workspaceOf(config) {
       return String(config.workspace ?? "/home/tester/work");
@@ -1616,7 +1642,19 @@ function createFakePoolProvider(supportsOverrides = true) {
         });
         return Promise.resolve({
           externalRef,
-          config: { workspace, externalRef },
+          config: {
+            workspace,
+            externalRef,
+            ...(input.overrides?.volumeSnapshot
+              ? {
+                dropletId: 42,
+                volumeId: "test-volume",
+                volumeSnapshotId: input.overrides.volumeSnapshot,
+                region: input.overrides.region,
+                mount: input.overrides.mount,
+              }
+              : {}),
+          },
           destroyMeta,
         });
       },
@@ -1764,6 +1802,60 @@ test("validatePoolForkOverrides delegates to DigitalOcean and rejects keys on fi
   );
 });
 
+test("a failed fork retains its allocated volume for exact-ID cleanup", async () => {
+  const db = new OtkDb(await fixture(), [computeTargetsMigrations], {
+    busyms: 5000,
+  });
+  const store = new ComputeTargetsStore(db);
+  const base = createFakePoolProvider().provider;
+  const externalRef = "volume:fork-volume";
+  const destroyMeta = { volumeId: "fork-volume", mount: "/work" };
+  let destroyed = false;
+  const feature = new TargetsFeature(store, [{
+    ...base,
+    pool: {
+      fork(_pool, input) {
+        input.recordDestroyMeta!(externalRef, destroyMeta);
+        assertEquals(store.getFork(input.instanceID)?.state, "creating");
+        assertEquals(store.getFork(input.instanceID)?.destroyMeta, destroyMeta);
+        return Promise.reject(new Error("Droplet failed to provision"));
+      },
+      destroy(meta, ref) {
+        assertEquals(meta, destroyMeta);
+        assertEquals(ref, externalRef);
+        destroyed = true;
+        return Promise.resolve();
+      },
+    },
+  }]);
+  const scope = { kind: "program", id: "volume-test" } as const;
+  try {
+    store.upsert({
+      id: "dev-pool",
+      label: "Dev Pool",
+      provider: base.kind,
+      mode: "pool",
+      config: { workspace: "/work" },
+      capabilities: {},
+    });
+    store.grant(scope, "dev-pool");
+    await assertRejects(
+      () => feature.forkFromPool(scope, "dev-pool", {}),
+      Error,
+      "Droplet failed to provision",
+    );
+    const [failed] = store.listFailedForks();
+    assertEquals(failed.externalRef, externalRef);
+    assertEquals(failed.destroyMeta, destroyMeta);
+    await feature.destroyFork(failed.id);
+    assert(destroyed);
+    assertEquals(store.getFork(failed.id), undefined);
+  } finally {
+    feature.close();
+    db.close();
+  }
+});
+
 test("TargetBroker enforces unified resolveForCaller, cross-scope fork isolation, pool-revoke descendant job cancellation, and real Python CLI fork/list/exec/destroy round-trip", async () => {
   const db = new OtkDb(await fixture(), [computeTargetsMigrations], {
     busyms: 5000,
@@ -1802,7 +1894,10 @@ test("TargetBroker enforces unified resolveForCaller, cross-scope fork isolation
       defaultTtlHours: 2,
       maxTtlHours: 8,
     },
-    capabilities: { lifecycle: { start: true, stop: true } },
+    capabilities: {
+      lifecycle: { start: true, stop: true },
+      snapshots: { create: true },
+    },
   });
   store.grant(scopeA, "static-box");
   store.grant(scopeA, "dev-pool");
@@ -1964,6 +2059,11 @@ test("TargetBroker enforces unified resolveForCaller, cross-scope fork isolation
       "--ssh-user=builder",
       "--workspace",
       "/home/builder/work",
+      "--volume-snapshot",
+      "warm-workspace",
+      "--volume-size-gb=200",
+      "--mount",
+      "/home/builder/data",
       "--override",
       "networkType=private",
       "--override=port=2222",
@@ -1977,6 +2077,16 @@ test("TargetBroker enforces unified resolveForCaller, cross-scope fork isolation
     assertEquals(forkedJson.label, "cli-ephemeral");
     assertEquals(forkedJson.state, "ready");
     assertEquals(forkedJson.workspace, "/home/builder/work");
+    const volume = {
+      dropletId: 42,
+      volumeId: "test-volume",
+      volumeSnapshotId: "warm-workspace",
+      region: "ams3",
+      mount: "/home/builder/data",
+    };
+    for (const [field, value] of Object.entries(volume)) {
+      assertEquals(forkedJson[field], value);
+    }
     assert(typeof forkedJson.ttlExpiresAt === "number");
     assertEquals(poolMock.live.size, 1);
     assertEquals([...poolMock.live.values()][0].overrides, {
@@ -1985,9 +2095,37 @@ test("TargetBroker enforces unified resolveForCaller, cross-scope fork isolation
       region: "ams3",
       sshUser: "builder",
       workspace: "/home/builder/work",
+      volumeSnapshot: "warm-workspace",
+      volumeSizeGb: "200",
+      mount: "/home/builder/data",
       networkType: "private",
       port: "2222",
       providerSetting: "a=b",
+    });
+    const status = await runCliWithEnv(installedA.cliPath, homeEnv, [
+      "status",
+      forkedJson.id,
+      "--json",
+    ]);
+    assertEquals(status.code, 0, status.stderr);
+    assertEquals(JSON.parse(status.stdout), {
+      id: forkedJson.id,
+      state: "running",
+      workspace: "/home/builder/work",
+      ...volume,
+    });
+    const snapshot = await runCliWithEnv(installedA.cliPath, homeEnv, [
+      "snapshot",
+      forkedJson.id,
+      "create",
+      "updated-workspace",
+      "--json",
+    ]);
+    assertEquals(snapshot.code, 0, snapshot.stderr);
+    assertEquals(JSON.parse(snapshot.stdout), {
+      id: "saved-volume-snapshot",
+      name: "updated-workspace",
+      state: "ready",
     });
 
     const listed = await runCliWithEnv(installedA.cliPath, homeEnv, [
@@ -2067,6 +2205,10 @@ test("TargetBroker enforces unified resolveForCaller, cross-scope fork isolation
     assertEquals(JSON.parse(destroyed.stdout), {
       id: forkedJson.id,
       destroyed: true,
+      dropletId: 42,
+      volumeId: "test-volume",
+      dropletDeleted: true,
+      volumeDeleted: true,
     });
     assertEquals(poolMock.live.size, 0);
     assertEquals(store.getFork(forkedJson.id), undefined);

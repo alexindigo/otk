@@ -220,6 +220,7 @@ export function toSafeTargetError(error: unknown): SafeTargetError {
 }
 
 export interface TargetSnapshot {
+  readonly id?: string;
   readonly name: string;
   readonly createdAt?: number;
   readonly state?: string;
@@ -231,6 +232,11 @@ export interface TargetPoolForkInput {
   readonly ttlExpiresAt: number;
   readonly name?: string;
   readonly overrides?: Readonly<Record<string, unknown>>;
+  /** Checkpoint allocated resources while the fork is still creating. */
+  readonly recordDestroyMeta?: (
+    externalRef: string,
+    destroyMeta: Readonly<Record<string, unknown>>,
+  ) => void;
 }
 
 /** Validate the shared request envelope. Providers own the meaning of its fields. */
@@ -339,6 +345,10 @@ export interface TargetProvider {
   publicConfig(
     config: Readonly<Record<string, unknown>>,
   ): Record<string, unknown>;
+  /** Narrow advertised snapshot support for an individual target. */
+  snapshotCapabilitiesFor?(
+    config: Readonly<Record<string, unknown>>,
+  ): TargetSnapshotCapabilities | undefined;
   workspaceOf(config: Readonly<Record<string, unknown>>): string;
   status(target: TargetRecord, signal?: AbortSignal): Promise<TargetStatus>;
   exec(

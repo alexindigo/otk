@@ -475,6 +475,28 @@ export class ComputeTargetsStore extends MetadataChanges {
     }, tx);
   }
 
+  checkpointForkResources(
+    id: string,
+    externalRef: string,
+    destroyMeta: Readonly<Record<string, unknown>>,
+  ): boolean {
+    return this.db.write((write) => {
+      const result = this.db.connection.prepare(
+        `UPDATE compute_target_instances
+         SET external_ref=?, destroy_meta_json=?, updated_at=?
+         WHERE id=? AND state='creating'`,
+      ).run(
+        key(externalRef),
+        JSON.stringify(destroyMeta),
+        this.clock(),
+        key(id),
+      );
+      if (!result.changes) return false;
+      this.changed(undefined, write);
+      return true;
+    });
+  }
+
   markForkReady(
     id: string,
     externalRef: string,

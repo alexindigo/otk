@@ -162,10 +162,13 @@ export class TargetReaper {
           }
           if (stuckMap.has(dbFork.id)) {
             stuckMap.delete(dbFork.id);
-            this.feature.store.markForkFailed(dbFork.id, {
-              externalRef: item.externalRef,
-              destroyMeta: item.destroyMeta,
-            });
+            this.feature.store.markForkFailed(
+              dbFork.id,
+              dbFork.externalRef ? undefined : {
+                externalRef: item.externalRef,
+                destroyMeta: item.destroyMeta,
+              },
+            );
             try {
               const result = await this.feature.destroyFork(dbFork.id, {
                 signal,
