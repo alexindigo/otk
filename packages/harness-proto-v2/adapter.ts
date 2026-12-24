@@ -8,6 +8,9 @@ import {
   type AdapterRegistration,
   type CorrelationID,
   type DeliveryEvidence,
+  type HookControlCapability,
+  type HookDecision,
+  type HookInvocation,
   type MessageID,
   type OptionCapability,
   type ReadCall,
@@ -29,13 +32,21 @@ import {
   type WorkspaceRef,
 } from "@otk/adapter";
 import {
+  type ApprovalGate,
+  approvalPayload,
+  type ApprovalVerdict,
+  createApprovalGate,
   createEventOutlet,
   createLocalLifetime,
+  createStartHooks,
   effectFence,
   type EventOutlet,
+  type HeldApproval,
   type HostFactory,
   hostForSettings,
   type LocalLifetime,
+  type StartHooks,
+  verdictReason,
 } from "@otk/harness-local";
 import { parseJsonRecord } from "@otk/json";
 import {
@@ -47,6 +58,7 @@ import {
   type Outcome,
   type TurnAdmission,
 } from "./delivery.ts";
+import { hookManifest, HookObserver } from "./hooks.ts";
 import {
   type Connection,
   fault,
@@ -162,7 +174,11 @@ function optionModel(value: string) {
   };
 }
 
-/** A native permission; one that names no action is left to a human. */
+/**
+ * A native permission. One that names no action is left to a human, and so is
+ * one that a policy of the server requires: no client of OpenCode answers it by
+ * itself either.
+ */
 export function nativeOffer(data: Row, runtimeID: string): RequestOffer {
   const action = text(data.action);
   const common = {
@@ -184,7 +200,9 @@ export function nativeOffer(data: Row, runtimeID: string): RequestOffer {
   }
   return {
     ...common,
-    automation: "allowed",
+    automation: parseJsonRecord(data.metadata).required === true
+      ? "human-only"
+      : "allowed",
     kind: "approval",
     action,
     detail: Array.isArray(data.resources) ? data.resources : undefined,
@@ -222,6 +240,23 @@ export function acceptedReceipt(response: RequestResponse): ReplyReceipt {
     : { status: "accepted" };
 }
 
+/** The reply that carries out what a hook decided. */
+export function verdictReply(
+  offer: RequestOffer,
+  verdict: Exclude<ApprovalVerdict, { readonly action: "ask" }>,
+): Row {
+  if (verdict.action === "allow") {
+    const { choiceID } = verdict;
+    const reply = permissionReply(offer, { kind: "approval", choiceID });
+    if (reply) return reply;
+  }
+  // The text tells the model why; without one, the whole step ends.
+  return {
+    decision: "reject",
+    ...(verdict.reason ? { message: verdict.reason } : {}),
+  };
+}
+
 interface LiveTurn {
   readonly correlation: CorrelationID;
   admission?: TurnAdmission;
@@ -236,6 +271,9 @@ type Undelivered = {
   readonly status: "lost" | "unknown";
   readonly admission?: undefined;
 };
+
+/** How a permission ended; "hook" when OTK's hook decided it. */
+type Resolution = "reply" | "native" | "hook" | "cancelled" | "expired";
 
 /** What this adapter does, reported by every start. */
 const capabilities: SessionCapabilities = {
@@ -253,6 +291,12 @@ interface Lifetime {
   readonly controller: AbortController;
   readonly signal: AbortSignal;
   readonly outlet: EventOutlet<AdapterEvent>;
+  readonly hooks: StartHooks<HookInvocation, HookDecision>;
+  readonly gate: ApprovalGate<
+    RequestOffer,
+    Omit<HookInvocation, "hook" | "startToken">
+  >;
+  readonly observer: HookObserver;
   /** Owns every process and forward of this start; closed by stop(). */
   local?: LocalLifetime;
   opening?: Promise<Connection>;
@@ -378,7 +422,17 @@ class V2Adapter implements AdapterInstance {
       throw fault("conflict", "adapter-already-started");
     }
     const controller = new AbortController();
+    const hooks = createStartHooks<HookInvocation, HookDecision>({
+      host: this.context.hooks,
+      manifest: hookManifest,
+      startToken: call.startToken,
+      signal: controller.signal,
+      refuse: fault,
+    });
     const life: Lifetime = this.#life = {
+      hooks,
+      gate: createApprovalGate(hooks),
+      observer: new HookObserver(),
       startToken: call.startToken,
       controller,
       signal: controller.signal,
@@ -403,6 +457,7 @@ class V2Adapter implements AdapterInstance {
         runtimeVersion: connection.version,
         storeID: text(this.context.settings.storeID),
         capabilities,
+        hooks: hookManifest,
       };
     } catch (error) {
       await this.stop(call);
@@ -466,6 +521,7 @@ class V2Adapter implements AdapterInstance {
         this.#offers.clear();
         this.#reserved.clear();
         this.#offerVersions.clear();
+        for (const offer of life.gate.drop()) this.#conclude(offer, "expired");
         await lost.close();
         life.signal.throwIfAborted();
         next = await this.#launch(life);
@@ -1098,12 +1154,11 @@ class V2Adapter implements AdapterInstance {
         if (this.#turns.get(input.sessionID) !== turn) {
           return { confirmed: false };
         }
-        const response = await connection.json(
-          `${pathFor(input.sessionID)}/interrupt`,
+        const confirmed = await this.#interrupt(
+          connection,
+          input.sessionID,
           call.signal,
-          {},
         );
-        const confirmed = response.interrupted === true;
         if (!input.clearQueued) return { confirmed };
         // An interrupted session keeps its queue until the next run.
         const remainingQueued = await this.#clearQueue(
@@ -1132,14 +1187,147 @@ class V2Adapter implements AdapterInstance {
     this.#emit({ type: "request.upsert", request: offer });
   }
 
-  #resolve(sessionID: SessionID, requestID: RequestID, by: "reply" | "native") {
+  #resolve(
+    sessionID: SessionID,
+    requestID: RequestID,
+    by: Resolution,
+    reason?: string,
+  ) {
     this.#offerVersions.set(requestID, ++this.#offerVersion);
     if (this.#offers.get(sessionID)?.delete(requestID)) {
       this.#closed.set(requestID, {
         sessionID,
-        receipt: { status: "already-resolved" },
+        receipt: { status: by === "expired" ? "expired" : "already-resolved" },
       });
-      this.#emit({ type: "request.resolved", sessionID, requestID, by });
+      this.#emit({
+        type: "request.resolved",
+        sessionID,
+        requestID,
+        by,
+        ...(reason === undefined ? {} : { reason }),
+      });
+    }
+  }
+
+  /** Reports a request that ended before the user was ever asked. */
+  #conclude(offer: RequestOffer, by: Resolution, reason?: string) {
+    this.#upsertOffer(offer);
+    this.#resolve(offer.sessionID, offer.id, by, reason);
+  }
+
+  /** Lets OTK's hook decide a pending permission first, if it subscribed. */
+  #receiveOffer(connection: Connection, offer: RequestOffer, data: Row) {
+    const life = this.#life;
+    const { id: requestID, sessionID } = offer;
+    if (!life) return;
+    this.#offerVersions.set(requestID, ++this.#offerVersion);
+    const callID = text(parseJsonRecord(data.source).id);
+    const held = !this.#offers.get(sessionID)?.has(requestID) &&
+      life.gate.hold({
+        request: offer,
+        allowOnce: offer.kind === "approval"
+          ? offer.choices.find(({ scope }) => scope === "once")?.id
+          : undefined,
+        subject: {
+          sessionID,
+          turnID: this.#runningTurn(sessionID),
+          payload: approvalPayload(offer, {
+            callID,
+            tool: this.#toolNames.get(sessionID)?.get(callID as TaskID),
+          }),
+        },
+        carryOut: (verdict, held) =>
+          this.#carryOut(life, connection, offer, verdict, held),
+      });
+    if (!held) this.#upsertOffer(offer);
+  }
+
+  async #carryOut(
+    life: Lifetime,
+    connection: Connection,
+    offer: RequestOffer,
+    verdict: ApprovalVerdict,
+    held: HeldApproval,
+  ) {
+    const by = verdict.action === "ask"
+      ? undefined
+      : await this.#replyForHook(connection, offer, verdict, life.signal);
+    if (life.signal.aborted || held.signal.aborted) return;
+    held.end();
+    if (by === undefined || verdict.action === "ask") this.#upsertOffer(offer);
+    else {
+      this.#conclude(
+        offer,
+        by,
+        by === "hook" ? verdictReason(verdict) : undefined,
+      );
+    }
+  }
+
+  /**
+   * Who ended the request, or undefined when the server still waits for an
+   * answer or does not say: then the user decides.
+   */
+  async #replyForHook(
+    connection: Connection,
+    offer: RequestOffer,
+    verdict: Exclude<ApprovalVerdict, { readonly action: "ask" }>,
+    signal: AbortSignal,
+  ): Promise<"hook" | "native" | undefined> {
+    const { id: requestID, sessionID } = offer;
+    try {
+      await connection.json(
+        `${pathFor(sessionID)}/permission/${
+          encodeURIComponent(requestID)
+        }/reply`,
+        signal,
+        verdictReply(offer, verdict),
+      );
+      return "hook";
+    } catch (error) {
+      if (isMissing(error)) return "native";
+    }
+    try {
+      const pending = await this.#permissions(connection, sessionID, signal);
+      return pending.some((row) => row.id === requestID) ? undefined : "hook";
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Interrupts the session. Hooks that decide one of its requests are over at
+   * once; a request that survives, because nothing was interrupted, goes to the
+   * user.
+   */
+  async #interrupt(
+    connection: Connection,
+    sessionID: SessionID,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    const life = this.#life!;
+    const cancelled = life.gate.cancel((offer) =>
+      offer.sessionID === sessionID
+    );
+    const version = ++this.#offerVersion;
+    let confirmed = false;
+    try {
+      const response = await connection.json(
+        `${pathFor(sessionID)}/interrupt`,
+        signal,
+        {},
+      );
+      confirmed = response.interrupted === true;
+      return confirmed;
+    } finally {
+      if (this.#life === life && life.connection === connection) {
+        for (const offer of cancelled) {
+          if (confirmed) this.#conclude(offer, "cancelled");
+          else if ((this.#offerVersions.get(offer.id) ?? 0) <= version) {
+            this.#upsertOffer(offer);
+          }
+        }
+      }
     }
   }
 
@@ -1164,10 +1352,13 @@ class V2Adapter implements AdapterInstance {
     const read = async (path: string) =>
       responseRows(await connection.json(path, signal));
     if (sessionID) return await read(`${pathFor(sessionID)}/permission`);
-    const known = [...this.#offers].filter(([, offers]) => offers.size);
+    const known = new Set([
+      ...[...this.#offers].flatMap(([id, { size }]) => size ? [id] : []),
+      ...this.#life?.gate.held().map((offer) => offer.sessionID) ?? [],
+    ]);
     const lists = await Promise.all([
       read("/api/permission/request"),
-      ...known.map(([id]) =>
+      ...[...known].map((id) =>
         read(`${pathFor(id)}/permission`).catch((error) => {
           if (isMissing(error)) return [];
           throw error;
@@ -1189,19 +1380,27 @@ class V2Adapter implements AdapterInstance {
           call.signal,
         );
         this.#requireConnection(connection, call);
-        const items = native.map((row) =>
-          nativeOffer(row, connection.runtimeID)
-        );
+        const { gate } = this.#life!;
+        const inScope = (id: SessionID) =>
+          sessionID === undefined || id === sessionID;
+        const pending = new Set(native.map((row) => row.id));
+        for (
+          const offer of gate.cancel((held) =>
+            inScope(held.sessionID) && !pending.has(held.id) &&
+            (this.#offerVersions.get(held.id) ?? 0) <= version
+          )
+        ) this.#conclude(offer, "native");
         const current = new Map<RequestID, RequestOffer>();
-        for (const offer of items) {
+        for (const row of native) {
+          const offer = nativeOffer(row, connection.runtimeID);
           if ((this.#offerVersions.get(offer.id) ?? 0) <= version) {
-            this.#upsertOffer(offer);
+            this.#receiveOffer(connection, offer, row);
           }
           const found = this.#offers.get(offer.sessionID)?.get(offer.id);
           if (found) current.set(found.id, found);
         }
         for (const [id, offers] of this.#offers) {
-          if (sessionID !== undefined && id !== sessionID) continue;
+          if (!inScope(id)) continue;
           for (const offer of offers.values()) {
             if (current.has(offer.id)) continue;
             if (
@@ -1216,8 +1415,13 @@ class V2Adapter implements AdapterInstance {
         }
         return {
           items: [...current.values()],
-          // A session elsewhere may hold a request no event told us about.
-          authority: sessionID ? "complete" as const : "partial" as const,
+          // A session elsewhere may hold a request no event told us about, and
+          // one that waits for a hook is not offered yet.
+          authority: sessionID && !gate.held().some((held) =>
+              inScope(held.sessionID)
+            )
+            ? "complete" as const
+            : "partial" as const,
           asOf,
         };
       } catch (error) {
@@ -1395,7 +1599,33 @@ class V2Adapter implements AdapterInstance {
     },
   };
 
+  readonly hooks: HookControlCapability = {
+    manifest: (call) => {
+      this.#opened(call);
+      return Promise.resolve(hookManifest);
+    },
+    configure: async (subscriptions, call) => {
+      this.#opened(call);
+      const apply = this.#life!.hooks.prepare(subscriptions);
+      await withEffect(call, () => Promise.resolve(apply()));
+    },
+  };
+
+  #runningTurn(sessionID: SessionID): TurnID | undefined {
+    const turn = this.#turns.get(sessionID);
+    return turn?.running ? turn.admission?.turnID : undefined;
+  }
+
+  #observeHooks(frame: NativeEvent) {
+    const native = this.#life?.observer.observe(frame);
+    if (!native) return;
+    const { hook, subject } = native;
+    const turnID = subject.sessionID && this.#runningTurn(subject.sessionID);
+    this.#life?.hooks.observe(hook, { ...subject, turnID });
+  }
+
   #nativeEvent(frame: NativeEvent) {
+    this.#observeHooks(frame);
     const sessionID = text(frame.data.sessionID) as SessionID | undefined;
     if (!sessionID) return;
     const connection = this.#life?.connection;
@@ -1403,16 +1633,20 @@ class V2Adapter implements AdapterInstance {
     switch (frame.type) {
       case "permission.asked": {
         if (!connection) return;
-        this.#upsertOffer(nativeOffer(frame.data, connection.runtimeID));
-        return;
-      }
-      case "permission.replied":
-        this.#resolve(
-          sessionID,
-          id(frame.data.requestID) as RequestID,
-          "native",
+        this.#receiveOffer(
+          connection,
+          nativeOffer(frame.data, connection.runtimeID),
+          frame.data,
         );
         return;
+      }
+      case "permission.replied": {
+        const requestID = id(frame.data.requestID) as RequestID;
+        const ended = this.#life?.gate.cancel((held) => held.id === requestID);
+        for (const offer of ended ?? []) this.#conclude(offer, "native");
+        this.#resolve(sessionID, requestID, "native");
+        return;
+      }
       case "session.tool.input.started": {
         const name = text(frame.data.name);
         if (name) {
@@ -1464,6 +1698,12 @@ class V2Adapter implements AdapterInstance {
           : frame.type.endsWith(".failed")
           ? "failed"
           : "interrupted";
+        if (outcome !== "completed") {
+          const ended = this.#life?.gate.cancel((held) =>
+            held.sessionID === sessionID
+          );
+          for (const offer of ended ?? []) this.#conclude(offer, "cancelled");
+        }
         if (turn?.running) this.#end(sessionID, outcome);
         else this.#finishTasks(sessionID, outcome);
         return;

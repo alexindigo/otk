@@ -10,7 +10,11 @@ import {
   type AuthStatus,
   type CorrelationID,
   type DeliveryEvidence,
+  type HookControlCapability,
+  type HookDecision,
+  type HookInvocation,
   type OptionCapability,
+  type PartFact,
   type ReadCall,
   type ReplyReceipt,
   type RequestCapability,
@@ -30,18 +34,32 @@ import {
   type WorkspaceRef,
 } from "@otk/adapter";
 import {
+  type ApprovalGate,
+  approvalPayload,
+  type ApprovalVerdict,
+  createApprovalGate,
   createEventOutlet,
   createLocalLifetime,
+  createStartHooks,
   effectFence,
   type EventOutlet,
+  type HeldApproval,
   type HostFactory,
   hostForSettings,
   type LocalHost,
   type LocalLifetime,
   type ProcessSpawnInput,
+  type StartHooks,
+  verdictReason,
 } from "@otk/harness-local";
 import { parseJsonRecord } from "@otk/json";
 import { AcpHistory } from "./history.ts";
+import {
+  allowOnceOption,
+  denyOutcome,
+  hookManifest,
+  isQuestion,
+} from "./hooks.ts";
 import { promptBlocks, type TextBlock } from "./prompt.ts";
 import {
   requiredText,
@@ -236,6 +254,11 @@ interface LiveTurn {
   readonly settled: PromiseWithResolvers<Outcome>;
   readonly accepted: PromiseWithResolvers<void>;
   readonly openTasks: Set<TaskID>;
+  /** Tool calls whose start or end the hooks were told about. */
+  readonly toldTools: {
+    readonly before: Set<TaskID>;
+    readonly after: Set<TaskID>;
+  };
   writeAttempted: boolean;
   cancelRequested: boolean;
   published: boolean;
@@ -257,6 +280,8 @@ interface Session {
   hydrated: boolean;
   turn?: LiveTurn;
   fresh: boolean;
+  /** Whether this start told the hooks that the session is live. */
+  announced: boolean;
 }
 
 interface Runtime {
@@ -282,6 +307,11 @@ interface Start {
   readonly controller: AbortController;
   readonly signal: AbortSignal;
   readonly outlet: EventOutlet<AdapterEvent>;
+  readonly hooks: StartHooks<HookInvocation, HookDecision>;
+  readonly gate: ApprovalGate<
+    ApprovalOffer,
+    Omit<HookInvocation, "hook" | "startToken">
+  >;
   /** Owns every child process of this start; closed by stop(). */
   local?: LocalLifetime;
   runtime?: Runtime;
@@ -291,7 +321,8 @@ interface Start {
 }
 
 type ApprovalOffer = Extract<RequestOffer, { readonly kind: "approval" }>;
-type Resolution = "reply" | "cancelled" | "expired" | "lost";
+/** How a request ended; "hook" when OTK's hook decided it. */
+type Resolution = "reply" | "hook" | "cancelled" | "expired" | "lost";
 
 /** ACP permission option kinds end in how long the answer lasts. */
 function choiceScope(kind: unknown): "once" | "always" | undefined {
@@ -322,7 +353,7 @@ export function approvalOffer(
         }]
         : [];
     }),
-    automation: "human-only",
+    automation: isQuestion(params) ? "human-only" : "allowed",
     lifetime: "callback",
   };
 }
@@ -349,6 +380,16 @@ export function acceptedReceipt(response: RequestResponse): ReplyReceipt {
   return undelivered
     ? { status: "accepted", reason: "acp-reply-text-not-delivered" }
     : { status: "accepted" };
+}
+
+/** The outcome that carries out what a hook decided about a request. */
+export function verdictOutcome(
+  params: Row,
+  verdict: Exclude<ApprovalVerdict, { readonly action: "ask" }>,
+): Row {
+  return verdict.action === "allow"
+    ? { outcome: "selected", optionId: verdict.choiceID }
+    : denyOutcome(params);
 }
 
 interface PendingApproval {
@@ -393,6 +434,8 @@ class AntigravityAdapter implements AdapterInstance {
   #auth: AuthStatus = { state: "unknown" };
   readonly #sessions = new Map<SessionID, Session>();
   readonly #offers = new Map<RequestID, PendingApproval>();
+  /** The callbacks of requests that OTK's hook has not decided yet. */
+  readonly #held = new Map<RequestID, PendingApproval["respond"]>();
   readonly #reserved = new Set<RequestID>();
   /** Requests of this start that ended, for replies that arrive too late. */
   readonly #closed = new Map<
@@ -535,7 +578,16 @@ class AntigravityAdapter implements AdapterInstance {
       throw failure("conflict", "acp-already-started");
     }
     const controller = new AbortController();
+    const hooks = createStartHooks<HookInvocation, HookDecision>({
+      host: this.context.hooks,
+      manifest: hookManifest,
+      startToken: call.startToken,
+      signal: controller.signal,
+      refuse: failure,
+    });
     const start: Start = {
+      hooks,
+      gate: createApprovalGate(hooks),
       startToken: call.startToken,
       controller,
       signal: controller.signal,
@@ -559,7 +611,11 @@ class AntigravityAdapter implements AdapterInstance {
       start.process = await this.#process(start);
       const runtime = await this.#launch(start);
       this.#connected();
-      return { runtimeVersion: runtime.caps?.version, capabilities };
+      return {
+        runtimeVersion: runtime.caps?.version,
+        capabilities,
+        hooks: hookManifest,
+      };
     } catch (error) {
       await this.stop(call);
       throw error;
@@ -642,6 +698,7 @@ class AntigravityAdapter implements AdapterInstance {
       } finally {
         this.#sessions.clear();
         this.#offers.clear();
+        this.#held.clear();
         this.#reserved.clear();
         this.#closed.clear();
         this.#replies.clear();
@@ -698,6 +755,7 @@ class AntigravityAdapter implements AdapterInstance {
       generation: ++this.#sessionGeneration,
       options: optionsOf(result) ?? [],
       fresh: false,
+      announced: false,
       hydrated: false,
     };
     this.#sessions.set(id, state);
@@ -775,6 +833,7 @@ class AntigravityAdapter implements AdapterInstance {
         throw failure("aborted", "stale-acp-load");
       }
       state.loaded = runtime.id;
+      this.#announce(state, runtime.caps?.resume ? "resume" : "load");
       this.#options(state, result);
     })().finally(() => state.loading = undefined);
     await state.loading;
@@ -882,6 +941,7 @@ class AntigravityAdapter implements AdapterInstance {
         state.loaded = runtime.id;
         state.fresh = true;
         state.hydrated = true;
+        this.#announce(state, "new");
         const session = this.#summary(state);
         this.#emit({ type: "session.upsert", session });
         return { session };
@@ -1049,8 +1109,42 @@ class AntigravityAdapter implements AdapterInstance {
     });
   }
 
+  /** Tells the hooks once per start that a session is live, not on reconnects. */
+  #announce(state: Session, origin: "new" | "resume" | "load") {
+    if (state.announced) return;
+    state.announced = true;
+    this.#start?.hooks.observe("session.start", {
+      sessionID: state.id,
+      payload: { origin, title: state.title },
+    });
+  }
+
+  /** Tells the hooks once when a tool of a live turn starts and when it ends. */
+  #observeTool(
+    state: Session,
+    turn: LiveTurn,
+    taskID: TaskID,
+    tool: Extract<PartFact, { readonly kind: "tool" }>,
+  ) {
+    const running = tool.status === "running" || tool.status === "pending";
+    const told = running ? turn.toldTools.before : turn.toldTools.after;
+    if (told.has(taskID)) return;
+    told.add(taskID);
+    const { name, callID, input, status, output, error } = tool;
+    const call = { tool: name, callID, input };
+    this.#start?.hooks.observe(running ? "tool.before" : "tool.after", {
+      sessionID: state.id,
+      turnID: turn.admission.turnID,
+      payload: running ? call : { ...call, status, output, error },
+    });
+  }
+
   /** Closes a pending approval; its callback cannot be answered again. */
-  #resolve({ id, sessionID }: ApprovalOffer, by: Resolution) {
+  #resolve(
+    { id, sessionID }: ApprovalOffer,
+    by: Resolution,
+    reason?: string,
+  ) {
     this.#offers.delete(id);
     this.#closed.set(id, {
       sessionID,
@@ -1060,7 +1154,20 @@ class AntigravityAdapter implements AdapterInstance {
           : "already-resolved",
       },
     });
-    this.#emit({ type: "request.resolved", sessionID, requestID: id, by });
+    this.#emit({
+      type: "request.resolved",
+      sessionID,
+      requestID: id,
+      by,
+      ...(reason === undefined ? {} : { reason }),
+    });
+  }
+
+  /** Reports a request that ended before the user was ever asked. */
+  #conclude(offer: ApprovalOffer, by: Resolution, reason?: string) {
+    this.#held.delete(offer.id);
+    this.#emit({ type: "request.upsert", request: offer });
+    this.#resolve(offer, by, reason);
   }
 
   /** The receipt of a request that ended; one never offered here is gone. */
@@ -1087,6 +1194,17 @@ class AntigravityAdapter implements AdapterInstance {
       }
       this.#resolve(approval.offer, canAnswer ? "cancelled" : "expired");
     }
+    const undecided = this.#start?.gate.cancel((held) =>
+      held.sessionID === sessionID
+    );
+    for (const offer of undecided ?? []) {
+      // The cancellation ACP wants for every open request, not a decision.
+      if (canAnswer) {
+        void this.#held.get(offer.id)?.({ outcome: { outcome: "cancelled" } })
+          .catch(() => {});
+      }
+      this.#conclude(offer, canAnswer ? "cancelled" : "expired");
+    }
   }
 
   #settle(state: Session, outcome: Outcome, canAnswer = true) {
@@ -1097,6 +1215,13 @@ class AntigravityAdapter implements AdapterInstance {
     state.generation = ++this.#sessionGeneration;
     turn.settled.resolve(outcome);
     if (!turn.published) return;
+    this.#start?.hooks.observe("turn.stop", {
+      sessionID: state.id,
+      turnID: turn.admission.turnID,
+      // This adapter never continues a finished turn.
+      stopHookActive: false,
+      payload: { outcome },
+    });
     state.deliveries.set(turn.correlation, {
       admission: turn.admission,
       status: endedStatus(outcome),
@@ -1148,6 +1273,7 @@ class AntigravityAdapter implements AdapterInstance {
         settled: Promise.withResolvers<Outcome>(),
         accepted: Promise.withResolvers<void>(),
         openTasks: new Set(),
+        toldTools: { before: new Set(), after: new Set() },
         writeAttempted: false,
         cancelRequested: false,
         published: false,
@@ -1323,6 +1449,7 @@ class AntigravityAdapter implements AdapterInstance {
     const tool = state.history.update(update, false);
     if (!tool) return;
     const taskID = tool.id as unknown as TaskID;
+    this.#observeTool(state, turn, taskID, tool);
     if (tool.status === "running" || tool.status === "pending") {
       turn.openTasks.add(taskID);
       this.#emit({
@@ -1365,22 +1492,69 @@ class AntigravityAdapter implements AdapterInstance {
       turnID: state.turn?.admission.turnID,
       runtimeID,
     });
-    this.#offers.set(offer.id, { offer, respond });
-    this.#emit({ type: "request.upsert", request: offer });
+    const start = this.#start!;
+    const tool = parseJsonRecord(params.toolCall);
+    const held = start.gate.hold({
+      request: offer,
+      allowOnce: allowOnceOption(params),
+      subject: {
+        sessionID: state.id,
+        turnID: offer.turnID,
+        payload: approvalPayload(offer, {
+          tool: text(tool.title),
+          callID: text(tool.toolCallId),
+        }),
+      },
+      carryOut: (verdict, held) =>
+        this.#carryOut(start, { offer, respond }, params, verdict, held),
+    });
+    if (held) this.#held.set(offer.id, respond);
+    else this.#publishOffer({ offer, respond });
     return true;
+  }
+
+  #publishOffer(approval: PendingApproval) {
+    this.#held.delete(approval.offer.id);
+    this.#offers.set(approval.offer.id, approval);
+    this.#emit({ type: "request.upsert", request: approval.offer });
+  }
+
+  async #carryOut(
+    start: Start,
+    approval: PendingApproval,
+    params: Row,
+    verdict: ApprovalVerdict,
+    held: HeldApproval,
+  ) {
+    if (verdict.action === "ask") {
+      held.end();
+      this.#publishOffer(approval);
+      return;
+    }
+    const written = await approval.respond({
+      outcome: verdictOutcome(params, verdict),
+    }).then(() => true, () => false);
+    if (this.#start !== start) return;
+    held.end();
+    if (written) this.#conclude(approval.offer, "hook", verdictReason(verdict));
+    else this.#conclude(approval.offer, "lost");
   }
 
   readonly requests: RequestCapability = {
     list: (id, call) => {
-      const { runtime } = this.#active(call);
+      const { start, runtime } = this.#active(call);
       const items = [...this.#offers.values()].map(({ offer }) => offer).filter(
         (offer) =>
           offer.runtimeID === runtime.id &&
           (id === undefined || offer.sessionID === id),
       );
+      // A request that waits for a hook is not offered yet.
+      const undecided = start.gate.held().some((held) =>
+        id === undefined || held.sessionID === id
+      );
       return Promise.resolve({
         items,
-        authority: "complete" as const,
+        authority: undecided ? "partial" as const : "complete" as const,
         asOf: this.context.sink.seq,
       });
     },
@@ -1487,6 +1661,18 @@ class AntigravityAdapter implements AdapterInstance {
           throw error;
         }
       });
+    },
+  };
+
+  readonly hooks: HookControlCapability = {
+    manifest: (call) => {
+      this.#active(call);
+      return Promise.resolve(hookManifest);
+    },
+    configure: async (subscriptions, call) => {
+      const { hooks } = this.#active(call).start;
+      const apply = hooks.prepare(subscriptions);
+      await withEffect(call, () => Promise.resolve(apply()));
     },
   };
 

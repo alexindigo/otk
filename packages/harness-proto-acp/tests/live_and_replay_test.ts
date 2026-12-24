@@ -5,6 +5,7 @@ import {
   type AdapterContext,
   AdapterError,
   type AdapterEvent,
+  type AdapterHookHost,
   type AdapterRegistration,
   type ConformanceFixture,
   type ConformanceScenario,
@@ -17,6 +18,7 @@ import {
   type OperationID,
   type RequestCapability,
   type RequestID,
+  type RequestOffer,
   runAdapterConformance,
   type SessionID,
   transcriptMessages,
@@ -29,6 +31,7 @@ import {
   type PipedProcess,
   type RunInput,
 } from "@otk/harness-local";
+import { recordingHooks } from "../../../tests/support/hook-host.ts";
 import {
   bounded,
   resources,
@@ -45,7 +48,9 @@ import {
   approvalOutcome,
   endedStatus,
   optionsOf,
+  verdictOutcome,
 } from "../adapter.ts";
+import { allowOnceOption } from "../hooks.ts";
 import { promptBlocks } from "../prompt.ts";
 import { unlessAborted } from "../rpc.ts";
 
@@ -210,6 +215,11 @@ function childTransport(
   };
 }
 
+/** How often the fixture peer appended to a file. */
+async function written(path: string): Promise<number> {
+  return (await Deno.stat(path).catch(() => ({ size: 0 }))).size;
+}
+
 /** Waits until the fixture peer has finished and saved a turn. */
 async function savedTurn(home: string, id: SessionID) {
   const path = `${home}/${id}.session.json`;
@@ -270,6 +280,16 @@ async function fixture(
     crash: transport.crash,
     promptWrites: () =>
       transport.methods.filter((method) => method === "session/prompt").length,
+    gatedTool: (automation: RequestOffer["automation"]) =>
+      `gated ${automation}`,
+    toolRuns: () => written(`${releasePath}-runs`),
+    savedApprovals: () => written(`${releasePath}-always`),
+    approvalReplies: () =>
+      transport.responses.filter(({ result }) =>
+        parseJsonRecord(parseJsonRecord(result).outcome).outcome === "selected"
+      ).length,
+    endRequest: (id: SessionID) =>
+      Deno.writeTextFile(`${releasePath}-end-${id}`, ""),
     async restart(instance, sessionID, call) {
       const initializations = () =>
         transport.methods.filter((method) => method === "initialize").length;
@@ -385,7 +405,7 @@ Deno.test("Antigravity ACP conformance crosses a real stdio child process", () =
     }
     assertEquals(
       report.rows.map((row) => row.state),
-      Array(11).fill("Conformance proven"),
+      Array(15).fill("Conformance proven"),
       JSON.stringify(report.rows),
     );
   }));
@@ -784,13 +804,14 @@ async function startObserved(
   scenario: FixtureName,
   writeHook?: WriteHook,
   highWaterMark?: number,
+  hooks?: AdapterHookHost,
 ) {
   const environment = await fixture(scenario, writeHook);
   let deliver: (envelope: EventEnvelope) => void = () => {};
   let stalled: Promise<void> | undefined;
   const scope = createStartScope(
     (envelope) => stalled?.then(() => deliver(envelope)) ?? deliver(envelope),
-    { highWaterMark },
+    { highWaterMark, hooks },
   );
   /** Stops consuming events; the returned function goes on with them. */
   function stall() {
@@ -1512,9 +1533,15 @@ Deno.test("ACP permission requests map to approvals with an honest receipt", () 
       { id: "2", label: "Always allow", scope: "always" },
       { id: "3", label: "3", scope: undefined },
     ],
-    automation: "human-only",
+    automation: "allowed",
     lifetime: "callback",
   });
+  assertEquals(
+    approvalOffer({ toolCall: { toolCallId: "interaction_1" } }, owner)
+      .automation,
+    "human-only",
+    "A question to the user was left to automation",
+  );
   const bare = approvalOffer({}, owner);
   assertEquals([bare.title, bare.action, bare.choices], ["Tool", "other", []]);
   assertEquals(
@@ -1681,3 +1708,262 @@ Deno.test({
       assertEquals(native.processes.size, 0);
     }),
 });
+
+Deno.test("ACP hook decisions pick only options that count once", () => {
+  const options = (...kinds: string[]) => ({
+    options: kinds.map((kind, index) => ({ optionId: `${index}`, kind })),
+  });
+  assertEquals(
+    [
+      allowOnceOption(options("allow_always", "reject_once", "allow_once")),
+      allowOnceOption(options("allow_always", "reject_once")),
+      allowOnceOption(options("allow_once", "allow_once")),
+      allowOnceOption({}),
+    ],
+    ["2", undefined, undefined, undefined],
+  );
+  const deny = { action: "deny", reason: "No" } as const;
+  assertEquals(
+    [
+      verdictOutcome(options("reject_always", "reject_once"), deny),
+      verdictOutcome(options("allow_once", "reject_always"), deny),
+      verdictOutcome(options("allow_once"), { action: "allow", choiceID: "0" }),
+    ],
+    [
+      { outcome: "selected", optionId: "1" },
+      { outcome: "cancelled" },
+      { outcome: "selected", optionId: "0" },
+    ],
+  );
+});
+
+const approvalHook = "approval.before";
+
+/** A session whose approvals the test decides through the hook. */
+async function startHooked(
+  onError: "fail-open" | "fail-closed" = "fail-closed",
+  highWaterMark?: number,
+) {
+  const hooks = recordingHooks(approvalHook);
+  const env = await startObserved(
+    "hook-approval",
+    undefined,
+    highWaterMark,
+    hooks.host,
+  );
+  const { instance, call } = env;
+  assert(instance.hooks?.configure && instance.sessions.create);
+  const observed = ["session.start", "tool.before", "tool.after", "turn.stop"];
+  const subscribe = () =>
+    instance.hooks!.configure!(
+      [approvalHook, ...observed].map((hook) => ({
+        hook,
+        policy: { timeoutMs: 20000, onError },
+      })),
+      env.call(),
+    );
+  await subscribe();
+  const { session: { id } } = await instance.sessions.create({}, call());
+  const send = (kind = "allowed", using = env) =>
+    instance.turns!.send(promptFor(id, `gated ${kind}`), using.call());
+  return { ...env, hooks, id, send, subscribe };
+}
+
+Deno.test("ACP hooks report the native facts of a session, a tool and a turn", () =>
+  withResources("ACP observed hooks", async () => {
+    const env = await startHooked();
+    const { hooks, id } = env;
+    const { turnID } = await env.send();
+    const { invocation, answer } = await hooks.question(approvalHook);
+    const { callID, requestID, ...asked } = invocation.payload;
+    assertEquals([typeof callID, typeof requestID], ["string", "string"]);
+    assertEquals({ ...asked, choices: undefined }, {
+      title: "Gated tool",
+      action: "execute",
+      automation: "allowed",
+      detail: { command: "gated command" },
+      tool: "Gated tool",
+      choices: undefined,
+    });
+    answer({ action: "allow", reason: "Known" });
+    assertEquals(
+      (await env.observe("request.resolved")).reason,
+      "Allowed: Known",
+    );
+    await env.observe("turn.ended");
+    const tool = {
+      tool: "Gated tool",
+      callID,
+      input: { command: "gated command" },
+    };
+    const about = { startToken: env.binding.startToken, sessionID: id };
+    assertEquals(
+      hooks.questions.filter(({ invocation }) =>
+        invocation.hook !== approvalHook
+      ).map(({ invocation }) => invocation),
+      [
+        {
+          ...about,
+          hook: "session.start",
+          payload: { origin: "new" },
+        },
+        { ...about, hook: "tool.before", turnID, payload: tool },
+        {
+          ...about,
+          hook: "tool.after",
+          turnID,
+          payload: { ...tool, status: "completed", output: "Gated output" },
+        },
+        {
+          ...about,
+          hook: "turn.stop",
+          turnID,
+          stopHookActive: false,
+          payload: { outcome: "completed" },
+        },
+      ],
+    );
+    assertEquals(env.responses.map(({ result }) => result), [{
+      outcome: { outcome: "selected", optionId: "once" },
+    }]);
+  }));
+
+Deno.test("ACP follows onError when no option allows a request just once", () =>
+  withResources("ACP unanswerable approval", async () => {
+    const closed = await startHooked("fail-closed");
+    await closed.send("unanswerable");
+    (await closed.hooks.question(approvalHook)).answer({ action: "allow" });
+    const resolved = await closed.observe("request.resolved");
+    assertEquals(resolved.by, "hook");
+    assert(resolved.reason?.startsWith("Denied"));
+    await closed.observe("turn.ended");
+    assertEquals(closed.responses.map(({ result }) => result), [{
+      outcome: { outcome: "cancelled" },
+    }]);
+
+    const open = await startHooked("fail-open");
+    await open.send("unanswerable");
+    (await open.hooks.question(approvalHook)).answer({ action: "allow" });
+    const { request } = await open.observe("request.upsert");
+    assert(request.kind === "approval");
+    assertEquals(request.choices.map(({ id }) => id), ["later"]);
+    assertEquals(open.responses, []);
+    assertEquals([await closed.toolRuns(), await open.toolRuns()], [0, 0]);
+  }));
+
+Deno.test("ACP answers an aborted request once, as cancelled, while its hook is open", () =>
+  withResources("ACP abort with an open hook", async () => {
+    const env = await startHooked();
+    const { turnID } = await env.send();
+    const { signal, answer } = await env.hooks.question(approvalHook);
+    assertEquals(
+      await env.instance.turns!.abort!(
+        { sessionID: env.id, turnID },
+        env.call(),
+      ),
+      { confirmed: true, remainingQueued: [] },
+    );
+    assert(signal.aborted);
+    answer({ action: "allow" });
+    assertEquals((await env.observe("request.resolved")).by, "cancelled");
+    await env.instance.sessions.list(undefined, env.call());
+    assertEquals(env.responses.map(({ result }) => result), [{
+      outcome: { outcome: "cancelled" },
+    }]);
+    assertEquals(await env.toolRuns(), 0);
+  }));
+
+Deno.test("ACP expires a request whose peer dies while its hook is open, and stays quiet about the session", () =>
+  withResources("ACP crash with an open hook", async () => {
+    const env = await startHooked();
+    const { hooks, events, id } = env;
+    await env.send();
+    const { signal, answer, invocation } = await hooks.question(approvalHook);
+    await env.crash();
+    const resolved = await env.observe("request.resolved");
+    assertEquals(
+      [resolved.requestID, resolved.by],
+      [invocation.payload.requestID as RequestID, "expired"],
+    );
+    const restarted = await env.observe("runtime.restarted");
+    await env.observe(
+      "status",
+      (event) => event.state === "connected",
+      events.indexOf(restarted),
+    );
+    assert(signal.aborted);
+    answer({ action: "allow" });
+    assertEquals([env.responses, await env.toolRuns()], [[], 0]);
+    assertEquals(
+      (await hooks.question("turn.stop")).invocation.payload,
+      { outcome: "interrupted" },
+    );
+    await env.send();
+    (await hooks.question(approvalHook, 1)).answer({ action: "allow" });
+    await env.observe("turn.ended", (event) => event.outcome === "completed");
+    assertEquals(await env.toolRuns(), 1);
+    assertEquals(
+      hooks.named("session.start").map(({ invocation }) =>
+        invocation.sessionID
+      ),
+      [id],
+      "A session was announced again after a reconnect",
+    );
+  }));
+
+Deno.test("ACP announces a saved session when a later start resumes it, and starts without subscriptions", () =>
+  withResources("ACP resumed session hooks", async () => {
+    const env = await startHooked();
+    const { hooks, instance, id } = env;
+    await env.send();
+    (await hooks.question(approvalHook)).answer({ action: "allow" });
+    await env.observe("turn.ended");
+    await env.stop();
+    const later = await env.start();
+    const count = hooks.questions.length;
+    await instance.sessions.list(undefined, later.call());
+    await instance.sessions.messages({ sessionID: id }, later.call());
+    await instance.transcripts!.watch(id, later.call());
+    await env.subscribe().then(
+      () => assert(false, "A call of the previous start was accepted"),
+      () => {},
+    );
+    assertEquals(hooks.questions.length, count);
+    await instance.hooks!.configure!([
+      {
+        hook: "session.start",
+        policy: { timeoutMs: 1000, onError: "fail-open" },
+      },
+    ], later.call());
+    await instance.sessions.messages({ sessionID: id }, later.call());
+    await instance.transcripts!.watch(id, later.call());
+    assertEquals(hooks.questions.length, count, "A history read was reported");
+    await env.send("allowed", { ...env, ...later });
+    const { invocation } = await hooks.question("session.start", 1);
+    assertEquals(
+      [invocation.payload.origin, invocation.startToken],
+      ["resume", later.binding.startToken],
+    );
+    const { request } = await later.observe("request.upsert");
+    assertEquals(request.sessionID, id, "A stopped start kept its hooks");
+    assertEquals(hooks.questions.length, count + 1);
+  }));
+
+Deno.test("ACP carries out a hook's decision while nothing consumes its events", () =>
+  withResources("ACP hook under backpressure", async () => {
+    const env = await startHooked("fail-closed", 1);
+    await env.send();
+    const { answer } = await env.hooks.question(approvalHook);
+    const resume = env.stall();
+    try {
+      await env.instance.sessions.create!({}, env.call());
+      answer({ action: "allow" });
+      await savedTurn(`${env.settings.cwd}/acp-regression`, env.id);
+      assertEquals(await env.toolRuns(), 1);
+      assert(!env.events.some((event) => event.type === "request.resolved"));
+    } finally {
+      resume();
+    }
+    assertEquals((await env.observe("request.resolved")).by, "hook");
+    assertEquals((await env.observe("turn.ended")).outcome, "completed");
+  }));

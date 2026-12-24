@@ -16,7 +16,7 @@ import type { OpenString } from "./open.ts";
  * | `prompt.before` | `parts` (`PromptPart[]`), `delivery?`, `correlation?`, `messageID?` |
  * | `tool.before` | `tool` (name), `input`, `callID?`, `parentCallID?`, `messageID?`, `agent?`, `mcpServer?` |
  * | `tool.after` | the keys of `tool.before`, `status` (`"completed"` or `"failed"`), `output?`, `error?`, `durationMs?` |
- * | `approval.before` | `requestID`, `title`, `action`, `detail?`, `choices` (`RequestChoice[]`), `tool?`, `callID?` |
+ * | `approval.before` | `requestID`, `title`, `action`, `automation` (with `"human-only"` an `allow` still asks the user), `detail?`, `choices` (`RequestChoice[]`), `tool?`, `callID?` |
  * | `subagent.start` | `agentID?`, `agentType?`, `childSessionID?`, `taskID?`, `startedAt?` |
  * | `subagent.stop` | the keys of `subagent.start`, `status`, `lastMessage?` |
  * | `turn.stop` | `outcome?`, `lastMessage?`, `backgroundTasks?` (`TaskID[]`) |
@@ -56,7 +56,10 @@ export type HookManifest = Readonly<Record<string, HookCapabilityEntry>>;
 
 export interface HookPolicy {
   readonly timeoutMs: number;
-  /** What the adapter does when no answer arrives in time. */
+  /**
+   * What the adapter does when no answer arrives in time, or one its manifest
+   * does not list for the hook.
+   */
   readonly onError: "fail-open" | "fail-closed";
 }
 
@@ -93,9 +96,11 @@ export type HookDecision =
 
 export interface AdapterHookHost {
   /**
-   * Asks OTK for a decision. It always settles: when the signal aborts, the
-   * policy's time is over, or the start stops or is revoked, it rejects with an
-   * `AdapterError` of effect "none", and the adapter follows `policy.onError`.
+   * Asks OTK for a decision. It always settles, or rejects with an
+   * `AdapterError` of effect "none". On a timeout or a failure the adapter
+   * follows `policy.onError`. Category "aborted" means that the signal aborted
+   * or the start is over: then nothing is decided and the adapter leaves the
+   * harness alone.
    */
   invoke(
     invocation: HookInvocation,

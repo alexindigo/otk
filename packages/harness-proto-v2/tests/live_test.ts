@@ -5,6 +5,7 @@ import {
   type AdapterContext,
   AdapterError,
   type AdapterEvent,
+  type AdapterHookHost,
   type ConformanceFixture,
   type ConformanceScenario,
   type CorrelationID,
@@ -16,6 +17,7 @@ import {
   type PartID,
   type PromptPart,
   type RequestID,
+  type RequestOffer,
   runAdapterConformance,
   type SessionID,
   transcriptMessages,
@@ -29,6 +31,7 @@ import {
   type PipedProcess,
 } from "@otk/harness-local";
 import { FakeLlm } from "../../../tests/support/fake-llm.ts";
+import { recordingHooks } from "../../../tests/support/hook-host.ts";
 import {
   bounded,
   resources,
@@ -42,9 +45,11 @@ import {
   optionValues,
   permissionReply,
   sessionActiveOptions,
+  verdictReply,
 } from "../adapter.ts";
 import { deliveredProgress, endedStatus } from "../delivery.ts";
 import { Connection, lines, type NativeEvent } from "../http.ts";
+import { HookObserver } from "../hooks.ts";
 import { nativePrompt } from "../prompt.ts";
 import { coldMessages, Transcript } from "../transcript.ts";
 
@@ -96,6 +101,11 @@ async function settings(
         },
       },
       permissions: [{ action: "shell", resource: "*", effect: "ask" }],
+      policies: [{
+        action: "experimental.tool.auto",
+        resource: "shell:*human-only*",
+        effect: "deny",
+      }],
     }),
   );
   return {
@@ -113,6 +123,7 @@ async function settings(
 }
 
 /** `owner` replaces the client request as the lifetime of the native request. */
+type Row = Record<string, unknown>;
 type Intercept = (
   request: Request,
   forward: (owner?: AbortSignal) => Promise<Response>,
@@ -132,6 +143,8 @@ function transport(
   let observedOverlap = false;
   let lostReceipt = false;
   let nativePrompts = 0;
+  let approvalReplies = 0;
+  let native: { readonly origin: URL; readonly headers: Headers } | undefined;
   let duringSessionList: (() => Promise<void>) | undefined;
   let monitored: Promise<void> | undefined;
 
@@ -177,6 +190,14 @@ function transport(
       async (request) => {
         const { pathname, search } = new URL(request.url);
         const target = new URL(pathname + search, destination);
+        native ??= {
+          origin: new URL(destination),
+          headers: new Headers({
+            authorization: request.headers.get("authorization") ?? "",
+            "content-type": "application/json",
+          }),
+        };
+        if (/\/permission\/[^/]+\/reply$/.test(pathname)) approvalReplies++;
         if (nativeEnd && !monitored && pathname === "/api/event") {
           monitored = monitor(new Request(target, request), nativeEnd);
           void monitored.catch(() => {});
@@ -271,6 +292,19 @@ function transport(
   return {
     host: wrapped,
     promptWrites: () => nativePrompts,
+    approvalReplies: () => approvalReplies,
+    /** Another client of the same server, past the adapter. */
+    async native(method: string, path: string, body?: Row) {
+      assert(native, "The adapter has not reached the server yet");
+      const response = await fetch(new URL(path, native.origin), {
+        method,
+        headers: native.headers,
+        body: body && JSON.stringify(body),
+      });
+      const text = await response.text();
+      assert(response.ok, `${method} ${path}: ${response.status} ${text}`);
+      return text ? parseJsonRecord(JSON.parse(text)).data : undefined;
+    },
     async nativeEnd() {
       assert(monitored, "The native stream is not monitored");
       await monitored;
@@ -311,6 +345,7 @@ async function fixture(
   ConformanceFixture & {
     readonly provider: FakeLlm;
     nativeEnd(): Promise<void>;
+    native(method: string, path: string, body?: Row): Promise<unknown>;
   }
 > {
   const root = await tempDir("v2-prototype-");
@@ -378,6 +413,60 @@ async function fixture(
   if (scenario === "effect-fence" || scenario === "runtime-restart") {
     provider.queue({ forPrompt: secondPrompt, chunks: [secondText] });
   }
+  /** The model asks for the same shell command each time. */
+  function gatedTool(automation: RequestOffer["automation"]) {
+    const gate = `gated ${automation} ${crypto.randomUUID()}`;
+    provider.queue({
+      forPrompt: gate,
+      tool: {
+        name: "shell",
+        input: {
+          command: `printf x >> ${automation}-runs`,
+          workdir: firstSettings.cwd,
+        },
+      },
+    }, { forPrompt: gate, chunks: ["Observed the gated tool."] });
+    return gate;
+  }
+  async function toolRuns() {
+    let runs = 0;
+    for (const automation of ["allowed", "human-only"]) {
+      const path = `${firstSettings.cwd}/${automation}-runs`;
+      runs += (await Deno.stat(path).catch(() => ({ size: 0 }))).size;
+    }
+    return runs;
+  }
+  const triggerHook: ConformanceFixture["triggerHook"] = async (
+    hook,
+    { instance, sessionID, call },
+  ) => {
+    const path = `/api/session/${sessionID}`;
+    if (hook === "session.end") {
+      const { session } = await instance.sessions.create!({}, call());
+      await observed.native("DELETE", `/api/session/${session.id}`);
+    } else if (hook === "context.compact") {
+      await observed.native("POST", `${path}/compact`, {});
+    } else if (hook === "subagent.start") {
+      const task = `delegated ${crypto.randomUUID()}`;
+      const gate = `delegate ${crypto.randomUUID()}`;
+      provider.queue(
+        {
+          forPrompt: gate,
+          tool: {
+            name: "subagent",
+            input: { agent: "general", description: "Fixture", prompt: task },
+          },
+        },
+        { forPrompt: gate, chunks: ["Delegated."] },
+        {
+          forPrompt: task,
+          chunks: ["Done."],
+        },
+      );
+      await instance.turns!.send(makePrompt(sessionID, gate), call());
+    }
+    await observed.native("POST", `/api/experimental${path.slice(4)}/wait`);
+  };
   const observed = transport(
     host,
     releaseOverlap,
@@ -408,10 +497,55 @@ async function fixture(
     highWaterMark: floodEnd ? 4 : undefined,
     armAdmissionFault: observed.arm,
     promptWrites: observed.promptWrites,
+    gatedTool,
+    toolRuns,
+    triggerHook,
+    approvalReplies: observed.approvalReplies,
+    native: observed.native,
+    async savedApprovals() {
+      const saved = await observed.native("GET", "/api/permission/saved");
+      assert(Array.isArray(saved));
+      return saved.length;
+    },
+    async endRequest(sessionID) {
+      const path = `/api/session/${sessionID}/permission`;
+      const pending = await observed.native("GET", path);
+      assert(Array.isArray(pending));
+      assertEquals(pending.length, 1, "Expected one native request");
+      await observed.native("POST", `${path}/${pending[0].id}/reply`, {
+        decision: "reject",
+      });
+    },
     restart: observed.crash,
     duringSessionList: observed.duringSessionList,
     assertClean: () => observed.assertClean(scenario),
     dispose: () => provider.stop(),
+  };
+}
+
+/** Hook scenarios also cut the event stream, and see the adapter recover. */
+async function openConformance(scenario: ConformanceScenario) {
+  if (!scenario.startsWith("hook-")) return await fixture(scenario);
+  const listed = new Set<() => void>();
+  const tap = sseTap(async (request, forward) => {
+    const response = await forward();
+    if (new URL(request.url).pathname === "/api/permission/request") {
+      for (const done of listed) done();
+    }
+    return response;
+  });
+  return {
+    ...await fixture(scenario, tap.intercept),
+    async reconnect() {
+      const before = tap.connections;
+      const { promise, resolve } = Promise.withResolvers<void>();
+      listed.add(resolve);
+      tap.disconnect();
+      // The adapter lists the pending requests once its stream is back.
+      await bounded("reconnected stream", promise, 12000);
+      listed.delete(resolve);
+      assertEquals(tap.connections, before + 1);
+    },
   };
 }
 
@@ -424,7 +558,7 @@ Deno.test({
         name: "OpenCode V2 2.5.1 live conformance",
         proof: "Live proven",
         deadlineMs: 30000,
-        open: (scenario) => fixture(scenario),
+        open: openConformance,
       });
       console.info(evidenceMarkdown(report));
       const reportPath = Deno.env.get("OTK_TEST_PROTO_V2_REPORT");
@@ -433,7 +567,7 @@ Deno.test({
       }
       assertEquals(
         report.rows.map((row) => row.state),
-        Array(11).fill("Live proven"),
+        Array(15).fill("Live proven"),
         JSON.stringify(report.rows),
       );
     }),
@@ -882,6 +1016,28 @@ Deno.test("OpenCode permissions map to approvals and keep an unnamed action for 
     permissionReply(offer, { kind: "form", values: {} }),
     undefined,
   );
+  assertEquals(
+    nativeOffer(
+      { ...row, action: "shell", metadata: { required: true } },
+      "runtime",
+    ).automation,
+    "human-only",
+    "A policy's mandatory approval was left to automation",
+  );
+  assertEquals(
+    [
+      verdictReply(offer, { action: "allow", choiceID: "once" }),
+      verdictReply(offer, { action: "allow", choiceID: "forever" }),
+      verdictReply(offer, { action: "deny", reason: "Use make" }),
+      verdictReply(unnamed, { action: "deny", reason: "" }),
+    ],
+    [
+      { decision: "once" },
+      { decision: "reject" },
+      { decision: "reject", message: "Use make" },
+      { decision: "reject" },
+    ],
+  );
   assertEquals(acceptedReceipt({ kind: "dismiss" }), { status: "accepted" });
   assertEquals(
     acceptedReceipt({
@@ -1029,6 +1185,7 @@ async function openObserved(
   scenario: ConformanceScenario,
   intercept?: Intercept,
   highWaterMark?: number,
+  hooks?: AdapterHookHost,
 ) {
   const fixtureEnvironment = await fixture(scenario, intercept);
   resources().defer("fixture provider", () => fixtureEnvironment.dispose?.());
@@ -1041,7 +1198,7 @@ async function openObserved(
   }
   const scope = createStartScope(
     (entry) => stalled?.then(() => deliver(entry)) ?? deliver(entry),
-    { highWaterMark },
+    { highWaterMark, hooks },
   );
   /** Stops consuming events; the returned function goes on with them. */
   function stall() {
@@ -2218,3 +2375,395 @@ for (const loss of ["transport disconnect", "caller abort"] as const) {
       }),
   });
 }
+
+Deno.test("OpenCode events map to observed hooks once per occurrence", () => {
+  const observer = new HookObserver();
+  const sessionID = "ses_1";
+  const observe = (type: string, data: Row = {}) => {
+    const native = observer.observe({ type, data: { sessionID, ...data } });
+    return native && JSON.parse(JSON.stringify([native.hook, native.subject]));
+  };
+  assertEquals(
+    [
+      observe("session.created", { title: "New", parentID: "ses_0" }),
+      observe("session.forked", { parentID: "ses_0" }),
+      observe("session.archived"),
+      observe("session.deleted"),
+      observe("session.compaction.started", { reason: "auto" }),
+      observe("session.compaction.ended", { reason: "auto", text: "Short" }),
+      observe("session.execution.failed"),
+    ],
+    [
+      ["session.start", {
+        sessionID,
+        payload: { origin: "new", title: "New", parentSessionID: "ses_0" },
+      }],
+      ["session.start", {
+        sessionID,
+        payload: { origin: "fork", parentSessionID: "ses_0" },
+      }],
+      ["session.end", { sessionID, payload: { reason: "archived" } }],
+      ["session.end", { sessionID, payload: { reason: "deleted" } }],
+      ["context.compact", {
+        sessionID,
+        payload: { phase: "before", trigger: "auto" },
+      }],
+      ["context.compact", {
+        sessionID,
+        payload: { phase: "after", trigger: "auto", summary: "Short" },
+      }],
+      ["turn.stop", {
+        sessionID,
+        stopHookActive: false,
+        payload: { outcome: "failed" },
+      }],
+    ],
+  );
+  const call = { id: "call_1", assistantMessageID: "msg_1" };
+  assertEquals(
+    observe("session.tool.input.started", { ...call, name: "shell" }),
+    undefined,
+  );
+  const known = {
+    tool: "shell",
+    callID: "call_1",
+    messageID: "msg_1",
+    input: { command: "ls" },
+  };
+  assertEquals(
+    observe("session.tool.called", { ...call, input: known.input }),
+    ["tool.before", { sessionID, payload: known }],
+  );
+  assertEquals(
+    observe("session.tool.failed", { ...call, error: { message: "No" } }),
+    ["tool.after", {
+      sessionID,
+      payload: { ...known, status: "failed", output: "", error: "No" },
+    }],
+  );
+  const job = (status: string, started = 1) =>
+    observe("experimental.job.updated", {
+      sessionID: undefined,
+      info: {
+        kind: "subagent",
+        id: "job_1",
+        sessionID,
+        childSessionID: "ses_2",
+        agent: "general",
+        status,
+        time: { started },
+      },
+    });
+  const subagent = {
+    agentID: "job_1",
+    agentType: "general",
+    childSessionID: "ses_2",
+    startedAt: 1,
+  };
+  assertEquals([job("running"), job("running"), job("error"), job("error")], [
+    ["subagent.start", { sessionID, payload: subagent }],
+    undefined,
+    ["subagent.stop", {
+      sessionID,
+      stopHookActive: false,
+      payload: { ...subagent, status: "failed" },
+    }],
+    undefined,
+  ]);
+  assertEquals(job("running", 2)[0], "subagent.start");
+  assertEquals(
+    observe("experimental.job.updated", {
+      info: { kind: "shell", id: "job_2", sessionID, status: "running" },
+    }),
+    undefined,
+  );
+});
+
+const approvalHook = "approval.before";
+
+/** A session whose approvals the test decides through the hook. */
+async function openHooked(
+  intercept?: Intercept,
+  onError: "fail-open" | "fail-closed" = "fail-closed",
+) {
+  const hooks = recordingHooks(approvalHook);
+  const observed = await openObserved(
+    "hook-approval",
+    intercept,
+    undefined,
+    hooks.host,
+  );
+  const { instance, call, gatedTool } = observed;
+  assert(instance.hooks?.configure && instance.sessions.create && gatedTool);
+  const policy = { timeoutMs: 20000, onError };
+  await instance.hooks.configure([{ hook: approvalHook, policy }], call());
+  const { session: { id } } = await instance.sessions.create({}, call());
+  /** Sends a prompt whose tool needs an approval, and awaits the question. */
+  async function ask() {
+    const index = hooks.named(approvalHook).length;
+    const { turnID } = await instance.turns!.send(
+      makePrompt(id, gatedTool!("allowed")),
+      call(),
+    );
+    const question = await hooks.question(approvalHook, index);
+    const requestID = question.invocation.payload.requestID as RequestID;
+    const resolved = () =>
+      observed.observe(
+        "request.resolved",
+        (event) => event.requestID === requestID,
+      );
+    const ended = () =>
+      observed.observe("turn.ended", (event) => event.turnID === turnID);
+    return { question, requestID, turnID, resolved, ended };
+  }
+  return { ...observed, hooks, id, ask };
+}
+
+Deno.test({
+  name:
+    "OpenCode 2.5.1 runs an allowed tool once, never a denied one, and saves no permission",
+  ignore: !binary,
+  fn: () =>
+    withResources("OpenCode hook decisions", async () => {
+      const env = await openHooked();
+      const { id, native, toolRuns, savedApprovals, provider } = env;
+      const path = `/api/session/${id}`;
+      const pending = () => native("GET", `${path}/permission`);
+      const allowed = await env.ask();
+      const { payload, turnID } = allowed.question.invocation;
+      assertEquals(turnID, allowed.turnID);
+      assertEquals(
+        [payload.action, payload.tool, payload.automation, payload.detail],
+        ["shell", "shell", "allowed", ["printf x >> allowed-runs"]],
+      );
+      assertEquals(typeof payload.callID, "string");
+      assertEquals([(await pending() as Row[]).length, await toolRuns!()], [
+        1,
+        0,
+      ]);
+      allowed.question.answer({ action: "allow" });
+      assertEquals((await allowed.resolved()).reason, "Allowed");
+      await allowed.ended();
+      assertEquals([await pending(), await toolRuns!()], [[], 1]);
+
+      const denied = await env.ask();
+      denied.question.answer({ action: "deny", reason: "Only once a day" });
+      assertEquals((await denied.resolved()).reason, "Denied: Only once a day");
+      assertEquals((await denied.ended()).outcome, "completed");
+      assertEquals([await pending(), await toolRuns!()], [[], 1]);
+      assertEquals(await savedApprovals!(), 0);
+      const messages = await native("GET", `${path}/message?limit=50`);
+      assert(Array.isArray(messages));
+      const states = messages.flatMap((message) =>
+        Array.isArray(message.content) ? message.content : []
+      ).filter((part) => part.type === "tool").map((part) => part.state.status);
+      assertEquals(states.toSorted(), ["completed", "error"]);
+      assert(
+        JSON.stringify(provider.requests.at(-1)).includes("Only once a day"),
+        "The model was not told why",
+      );
+    }),
+});
+
+Deno.test({
+  name:
+    "OpenCode 2.5.1 leaves a request to the user when a hook's reply does not arrive",
+  ignore: !binary,
+  fn: () =>
+    withResources("OpenCode lost hook replies", async () => {
+      let fault: "before" | "after" | undefined;
+      const env = await openHooked(async (request, forward) => {
+        if (!fault || !new URL(request.url).pathname.endsWith("/reply")) {
+          return await forward();
+        }
+        if (fault === "after") await (await forward()).body?.cancel();
+        fault = undefined;
+        return new Response("Fixture lost the reply", { status: 503 });
+      });
+      const { instance, call, id, observe, toolRuns } = env;
+      const lost = await env.ask();
+      fault = "after";
+      lost.question.answer({ action: "allow" });
+      assertEquals((await lost.resolved()).by, "hook");
+      await lost.ended();
+      assertEquals(await toolRuns!(), 1);
+
+      const unsent = await env.ask();
+      fault = "before";
+      unsent.question.answer({ action: "allow" });
+      const { request } = await observe("request.upsert", (event) =>
+        event.request.id === unsent.requestID);
+      const { items } = await instance.requests!.list(id, call());
+      assertEquals(items, [request]);
+      assertEquals(await toolRuns!(), 1);
+      await instance.requests!.reply({
+        sessionID: id,
+        requestID: request.id,
+        idempotencyKey: "user",
+        response: { kind: "dismiss" },
+      }, call());
+      assert((await unsent.resolved()).by !== "hook");
+      await unsent.ended();
+      assertEquals(env.hooks.named(approvalHook).length, 2);
+    }),
+});
+
+Deno.test({
+  name:
+    "OpenCode 2.5.1 asks the hook about a permission its event stream did not tell",
+  ignore: !binary,
+  fn: () =>
+    withResources("OpenCode missed permission event", async () => {
+      const env = await openHooked(async (request, forward) => {
+        const response = await forward();
+        if (new URL(request.url).pathname !== "/api/event" || !response.body) {
+          return response;
+        }
+        const hidden = response.body.pipeThrough(new TextDecoderStream())
+          .pipeThrough(
+            new TransformStream<string, string>({
+              transform: (chunk, controller) =>
+                controller.enqueue(
+                  chunk.replaceAll('"permission.asked"', '"permission.hidden"'),
+                ),
+            }),
+          ).pipeThrough(new TextEncoderStream());
+        return new Response(hidden, response);
+      });
+      const { instance, call, id, hooks, events } = env;
+      await instance.turns!.send(
+        makePrompt(id, env.gatedTool!("allowed")),
+        call(),
+      );
+      const listed = async () => {
+        while (!hooks.named(approvalHook).length) {
+          assertEquals((await instance.requests!.list(id, call())).items, []);
+        }
+      };
+      await bounded("listed permission", listed(), 12000);
+      const again = await instance.requests!.list(id, call());
+      assertEquals([again.items, again.authority], [[], "partial"]);
+      assertEquals(hooks.named(approvalHook).length, 1);
+      assert(!events.some((event) => event.type === "request.upsert"));
+      (await hooks.question(approvalHook)).answer({
+        action: "deny",
+        reason: "Missed",
+      });
+      assertEquals((await env.observe("request.resolved")).by, "hook");
+      await env.observe("turn.ended");
+      const after = await instance.requests!.list(id, call());
+      assertEquals([after.items, after.authority], [[], "complete"]);
+      assertEquals(await env.toolRuns!(), 0);
+    }),
+});
+
+Deno.test({
+  name:
+    "OpenCode 2.5.1 drops the hook of a permission that another client approved",
+  ignore: !binary,
+  fn: () =>
+    withResources("OpenCode hook overtaken by a client", async () => {
+      const env = await openHooked();
+      const { question, requestID, resolved, ended } = await env.ask();
+      await env.native(
+        "POST",
+        `/api/session/${env.id}/permission/${requestID}/reply`,
+        { decision: "once" },
+      );
+      assertEquals((await resolved()).by, "native");
+      assert(question.signal.aborted);
+      question.answer({ action: "deny", reason: "Too late" });
+      assertEquals((await ended()).outcome, "completed");
+      assertEquals([env.approvalReplies!(), await env.toolRuns!()], [0, 1]);
+    }),
+});
+
+Deno.test({
+  name:
+    "OpenCode 2.5.1 asks the user when an abort with an open hook interrupts nothing",
+  ignore: !binary,
+  fn: () =>
+    withResources("OpenCode unconfirmed abort", async () => {
+      const env = await openHooked(async (request, forward) => {
+        if (!new URL(request.url).pathname.endsWith("/interrupt")) {
+          return await forward();
+        }
+        return Response.json({ interrupted: false });
+      });
+      const { instance, call, id, observe } = env;
+      const { question, requestID, turnID, resolved, ended } = await env.ask();
+      assertEquals(
+        await instance.turns!.abort!({ sessionID: id, turnID }, call()),
+        { confirmed: false },
+      );
+      assert(question.signal.aborted);
+      question.answer({ action: "allow" });
+      const { request } = await observe("request.upsert");
+      assertEquals(request.id, requestID);
+      assertEquals([env.approvalReplies!(), await env.toolRuns!()], [0, 0]);
+      await instance.requests!.reply({
+        sessionID: id,
+        requestID,
+        idempotencyKey: "user",
+        response: { kind: "approval", choiceID: "once" },
+      }, call());
+      assert((await resolved()).by !== "hook");
+      await ended();
+      assertEquals(await env.toolRuns!(), 1);
+    }),
+});
+
+Deno.test({
+  name:
+    "OpenCode 2.5.1 expires a request whose server dies while its hook is open",
+  ignore: !binary,
+  fn: () =>
+    withResources("OpenCode crash with an open hook", async () => {
+      const env = await openHooked();
+      const { instance, call, id, observe, events } = env;
+      const { question, requestID, resolved } = await env.ask();
+      await env.restart!(instance, id, call());
+      assertEquals((await resolved()).by, "expired");
+      const restarted = await observe("runtime.restarted");
+      await observe(
+        "status",
+        (event) => event.state === "connected",
+        events.indexOf(restarted),
+      );
+      assert(question.signal.aborted);
+      question.answer({ action: "allow" });
+      assertEquals((await instance.requests!.list(id, call())).items, []);
+      assertEquals(
+        await instance.requests!.reply({
+          sessionID: id,
+          requestID,
+          idempotencyKey: "late",
+          response: { kind: "approval", choiceID: "once" },
+        }, call()),
+        { status: "expired" },
+      );
+      assertEquals([env.approvalReplies!(), await env.toolRuns!()], [0, 0]);
+      assertEquals(env.hooks.named(approvalHook).length, 1);
+    }),
+});
+
+Deno.test({
+  name:
+    "OpenCode 2.5.1 leaves a permission it does not understand to the user even if a hook allows it",
+  ignore: !binary,
+  fn: () =>
+    withResources("OpenCode unknown permission", async () => {
+      const tap = sseTap();
+      const env = await openHooked(tap.intercept);
+      const { hooks, id, observe } = env;
+      tap.emit("permission.asked", { id: "per_odd", sessionID: id });
+      const { invocation, answer } = await hooks.question(approvalHook);
+      assertEquals(
+        [invocation.payload.automation, invocation.payload.choices],
+        ["human-only", []],
+      );
+      answer({ action: "allow" });
+      assertEquals((await observe("request.upsert")).request.kind, "unknown");
+      assertEquals(env.approvalReplies!(), 0);
+    }),
+});

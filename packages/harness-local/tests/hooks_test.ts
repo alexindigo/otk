@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals, assertRejects } from "@std/assert";
+import { assert, assertEquals, assertRejects } from "@std/assert";
 import {
   type AdapterCall,
   type AdapterHookHost,
@@ -83,7 +83,7 @@ const silent: AdapterHookHost = {
     }),
 };
 
-Deno.test("a timeout, a failure and a cancelled wait all follow onError", async () => {
+Deno.test("a timeout and a failure follow onError, a cancelled wait decides nothing", async () => {
   const failing: AdapterHookHost = {
     invoke: () => Promise.reject(new Error("Plugin crashed")),
   };
@@ -94,24 +94,22 @@ Deno.test("a timeout, a failure and a cancelled wait all follow onError", async 
   };
   const waiting = { timeoutMs: 5000 };
   for (
-    const [host, wait, signal] of [
-      [silent, {}, idle],
-      [failing, waiting, idle],
-      [throwing, waiting, idle],
-      [silent, waiting, AbortSignal.abort()],
+    const [host, wait, reason] of [
+      [silent, {}, "in time"],
+      [failing, waiting, "no valid decision"],
+      [throwing, waiting, "no valid decision"],
     ] as const
   ) {
-    const outcomes = [];
-    for (const policy of [closed, open]) {
-      outcomes.push(
-        (await decideHook(host, gate, invocation, {
-          ...policy,
-          ...wait,
-        }, signal)).action,
-      );
-    }
-    assertEquals(outcomes, ["deny", "pass"]);
+    const ask = (policy: HookPolicy) =>
+      decideHook(host, gate, invocation, { ...policy, ...wait }, idle);
+    const denied = await ask(closed);
+    assert(denied?.action === "deny" && denied.reason.includes(reason));
+    assertEquals(await ask(open), { action: "pass" });
   }
+  assertEquals(
+    await decideHook(silent, gate, invocation, closed, AbortSignal.abort()),
+    undefined,
+  );
   const caller = new AbortController();
   const pending = decideHook(
     silent,
@@ -121,11 +119,51 @@ Deno.test("a timeout, a failure and a cancelled wait all follow onError", async 
     caller.signal,
   );
   caller.abort();
-  assertEquals((await pending).action, "deny");
+  assertEquals(await pending, undefined);
+});
+
+Deno.test("an answer the manifest does not list follows onError", async () => {
+  const ask = (answer: unknown, policy: HookPolicy, entry = gate) =>
+    decideHook(
+      { invoke: () => Promise.resolve(answer as HookDecision) },
+      entry,
+      invocation,
+      policy,
+      idle,
+    );
+  for (
+    const answer of [
+      { action: "modify", patch: {} },
+      { action: "stop" },
+      { action: "ask" },
+      { action: "Allow" },
+      { action: 1 },
+      {},
+      "allow",
+      null,
+      undefined,
+    ]
+  ) {
+    assertEquals(await ask(answer, closed), {
+      action: "deny",
+      reason: "OTK gave no valid decision for approval.before",
+    });
+    assertEquals(await ask(answer, open), { action: "pass" });
+  }
+  assertEquals(await ask({ action: "pass" }, closed), { action: "pass" });
+  assertEquals(await ask({ action: "allow" }, closed), { action: "allow" });
+  const observe = { mode: "observe", decisions: ["deny"] } as const;
+  for (const answer of [{ action: "deny", reason: "No" }, "garbage"]) {
+    assertEquals(
+      await ask(answer, closed, observe as unknown as typeof gate),
+      { action: "pass" },
+      "An observe-only hook was obeyed",
+    );
+  }
 });
 
 Deno.test("an answer in time is handed over unchanged", async () => {
-  const decision: HookDecision = { action: "modify", patch: { title: "New" } };
+  const decision: HookDecision = { action: "deny", reason: "Not here" };
   const seen: unknown[] = [];
   const host: AdapterHookHost = {
     invoke(...input) {
@@ -202,7 +240,9 @@ function referenceAdapter() {
           policy,
           lifetime.signal,
         );
-        switch (decision.action) {
+        switch (decision?.action) {
+          case undefined:
+            return "abandoned";
           case "allow":
           case "deny":
             return decision.action;
@@ -303,7 +343,7 @@ Deno.test("a decision travels from OTK through the start scope to the harness", 
   const open = approve("slow");
   binding.beginStop();
   await instance.stop(call);
-  assertEquals(await open, "deny", "A stopped start left its hook open");
+  assertEquals(await open, "abandoned", "A stopped start left its hook open");
   binding.revoke();
 
   const second = begin();
@@ -316,6 +356,10 @@ Deno.test("a decision travels from OTK through the start scope to the harness", 
   assertEquals(asked.at(-1)?.startToken, second.binding.startToken);
   second.binding.revoke();
   const count = asked.length;
-  assertEquals(await approve("safe"), "deny", "A revoked start was answered");
+  assertEquals(
+    await approve("safe"),
+    "abandoned",
+    "A revoked start was answered",
+  );
   assertEquals(asked.length, count);
 });

@@ -9,6 +9,7 @@ import type { AdapterEvent, AdapterSink, EventEnvelope } from "./events.ts";
 import type {
   MessageFact,
   PromptPart,
+  RequestOffer,
   SessionCapabilities,
   TurnSendInput,
 } from "./facts.ts";
@@ -21,6 +22,14 @@ import type {
 } from "./ids.ts";
 import type { AdapterSettings } from "./open.ts";
 import { undeclaredCapabilities } from "./capability-check.ts";
+import {
+  createHookDesk,
+  hookApproval,
+  hookEnd,
+  hookFailure,
+  hookManifest,
+  type HookStage,
+} from "./conformance-hooks.ts";
 import { createAdapterReducer, transcriptMessages } from "./reducer.ts";
 import {
   createStartScope,
@@ -50,6 +59,10 @@ const scenarios = [
   "instance-isolation",
   "pull-watermark",
   "backpressure",
+  "hook-manifest",
+  "hook-approval",
+  "hook-failure",
+  "hook-end",
 ] as const;
 export type ConformanceScenario = typeof scenarios[number];
 
@@ -96,6 +109,31 @@ export interface ConformanceFixture {
    * Leave it out when the harness cannot while its adapter reads nothing.
    */
   flooded?(): Promise<void>;
+  /**
+   * For the hook scenarios: a new prompt that makes the harness call one tool
+   * which needs an approval. It is always the same call, except that one for
+   * "human-only" needs a human to approve it.
+   */
+  gatedTool?(automation: RequestOffer["automation"]): string;
+  /** How often the harness really ran that tool. */
+  toolRuns?(): number | Promise<number>;
+  /** How many approvals and denials of a request the harness got from OTK. */
+  approvalReplies?(): number;
+  /** Ends the pending native request of a session without the adapter. */
+  endRequest?(sessionID: SessionID): Promise<void>;
+  /** How many lasting permissions the harness has saved. */
+  savedApprovals?(): number | Promise<number>;
+  /** Interrupts the adapter's stream; settles once the adapter is back. */
+  reconnect?(): Promise<void>;
+  /** Makes the harness do what a hook is about that a turn does not cause. */
+  triggerHook?(
+    hook: string,
+    session: {
+      readonly instance: AdapterInstance;
+      readonly sessionID: SessionID;
+      call(): AdapterCall;
+    },
+  ): Promise<void>;
   /** Observe native handles/routes after each stop, before the start is revoked. */
   assertClean?(): void | Promise<void>;
   dispose?(): void | Promise<void>;
@@ -340,9 +378,10 @@ async function openInstance(
   deadline: AbortSignal,
   second = false,
 ) {
+  const desk = createHookDesk();
   const scope: StartScope = createStartScope(
     (entry) => observed.consume(entry),
-    { highWaterMark: fixture.highWaterMark },
+    { highWaterMark: fixture.highWaterMark, hooks: desk.host },
   );
   const load = gauge(scope.sink, () => observed.events.length, deadline);
   const instance = fixture.registration.create({
@@ -381,6 +420,7 @@ async function openInstance(
     return closing ??= usingCleanup(async () => {
       binding.beginStop();
       await instance.stop(stopCall);
+      desk.requireSilence();
       await assertClean?.();
     }, () => {
       deadline.removeEventListener("abort", abort);
@@ -394,6 +434,7 @@ async function openInstance(
     deadline,
     observed,
     load,
+    desk,
     instance,
     result,
     startCall,
@@ -1531,6 +1572,24 @@ async function backpressure(started: Started, fixture: ConformanceFixture) {
   return `Held at ${peak} unconsumed events (mark ${scope.limits.high}) while lists, an abort and a stop were answered; ${published} events of one turn then arrived complete and in order.`;
 }
 
+function hookStage(started: Started, fixture: ConformanceFixture): HookStage {
+  const { instance, result, binding, desk, observed, call } = started;
+  return {
+    instance,
+    result,
+    startToken: binding.startToken,
+    fixture,
+    desk,
+    events: observed.events,
+    event: observed.event,
+    call,
+    createSession: () => create(started),
+    watch: (id) => watch(started, id),
+    project: () => project(started),
+    stop: () => started.close(fixture.assertClean),
+  };
+}
+
 async function exercise(
   scenario: ConformanceScenario,
   fixture: ConformanceFixture,
@@ -1560,6 +1619,14 @@ async function exercise(
         return await pullWatermark(started, fixture);
       case "backpressure":
         return await backpressure(started, fixture);
+      case "hook-manifest":
+        return await hookManifest(hookStage(started, fixture));
+      case "hook-approval":
+        return await hookApproval(hookStage(started, fixture));
+      case "hook-failure":
+        return await hookFailure(hookStage(started, fixture));
+      case "hook-end":
+        return await hookEnd(hookStage(started, fixture));
       default:
         throw new TypeError(`Unknown conformance scenario: ${scenario}`);
     }

@@ -26,6 +26,12 @@ import {
   type WatchID,
 } from "../mod.ts";
 import { undeclaredCapabilities } from "../capability-check.ts";
+import { repeatedHook } from "../conformance-hooks.ts";
+import {
+  type HookMutant,
+  type HookVariant,
+  ReferenceHooks,
+} from "./hook-reference.ts";
 
 function expect(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
@@ -48,7 +54,9 @@ type Mutant =
   | "idle-watermark"
   | "cached-inventory"
   | "ignored-ready"
-  | "dropped-events";
+  | "dropped-events"
+  | HookMutant
+  | HookVariant;
 const referenceCapabilities: SessionCapabilities = {
   watchTranscript: true,
   send: true,
@@ -99,6 +107,9 @@ interface ReferenceSession {
 
 function referenceDriver(mutant?: Mutant): ConformanceDriver {
   function open(scenario: ConformanceScenario) {
+    const counts = { toolRuns: 0, approvalReplies: 0, savedApprovals: 0 };
+    let hooks: ReferenceHooks | undefined;
+    let gates = 0;
     const releases = new Set<ReferenceTurn["finish"]>();
     const handles = new Set<{ close(): void }>();
     function openHandle() {
@@ -119,6 +130,7 @@ function referenceDriver(mutant?: Mutant): ConformanceDriver {
       displayName: "Reference fixture",
       description: "An independent in-memory adapter",
       check(settings) {
+        if (mutant === "probing-hooks") hooks?.observe("session.start");
         switch (settings.tool) {
           case "absent":
             return Promise.resolve({ status: "missing" });
@@ -175,6 +187,7 @@ function referenceDriver(mutant?: Mutant): ConformanceDriver {
           if (!state) throw error("not-found");
           return state;
         }
+        const ownHooks = hooks = new ReferenceHooks(context, counts, mutant);
         let ready: Promise<void> | undefined;
         function emit(event: AdapterEvent) {
           if (!startToken) return;
@@ -284,6 +297,7 @@ function referenceDriver(mutant?: Mutant): ConformanceDriver {
               });
             }
           }
+          const gated = /^gate (allowed|human-only) /.exec(text)?.[1];
           const taskID = `${assistant}:task` as TaskID;
           const tool = {
             id: `${assistant}:tool` as PartID,
@@ -294,7 +308,24 @@ function referenceDriver(mutant?: Mutant): ConformanceDriver {
             input: { fixture: true },
             output: "fixture output",
           };
-          if (
+          if (gated) {
+            ownHooks.askApproval({
+              id: crypto.randomUUID() as RequestID,
+              sessionID,
+              kind: "approval",
+              title: "Run the gated tool",
+              action: "fixture",
+              turnID,
+              runtimeID,
+              lifetime: "callback",
+              automation: gated === "allowed" ? "allowed" : "human-only",
+              choices: [{ id: "once", label: "Allow once", scope: "once" }],
+            }, {
+              emit,
+              finish,
+              offer: (request) => turn.offer = request,
+            });
+          } else if (
             text !== "second" &&
             (scenario === "approval" || scenario === "runtime-restart" ||
               scenario === "pull-watermark")
@@ -388,7 +419,7 @@ function referenceDriver(mutant?: Mutant): ConformanceDriver {
                 });
               }
               row.messages[order] = { ...row.messages[order], parts };
-            } else if (turn.offer) {
+            } else if (turn.offer && !gated) {
               emit({
                 type: "task.ended",
                 sessionID,
@@ -396,6 +427,7 @@ function referenceDriver(mutant?: Mutant): ConformanceDriver {
                 status: "interrupted",
               });
             }
+            if (gated) ownHooks.turnStopped(sessionID, turnID, outcome);
             emit({
               type: "turn.ended",
               sessionID,
@@ -414,10 +446,12 @@ function referenceDriver(mutant?: Mutant): ConformanceDriver {
             emit({ type: "status", state: "connected" });
             return Promise.resolve({
               capabilities: reportedCapabilities(mutant),
+              hooks: ownHooks.reported,
             });
           },
           stop(call) {
             if (call.startToken !== startToken) return Promise.resolve();
+            ownHooks.stop();
             startToken = undefined;
             if (mutant !== "leaking-stop") handle?.close();
             return Promise.resolve();
@@ -463,11 +497,15 @@ function referenceDriver(mutant?: Mutant): ConformanceDriver {
                   deliveries: new Map(),
                 });
                 emit({ type: "session.upsert", session: summary });
+                ownHooks.observe("session.start", id);
                 return { session: summary };
               });
             },
             messages(query, call) {
               const row = session(query.sessionID, call);
+              if (mutant === "replaying-hooks" && !row.turn) {
+                ownHooks.observe("tool.before", query.sessionID);
+              }
               return Promise.resolve({
                 sessionID: query.sessionID,
                 snapshotID: "snapshot",
@@ -483,6 +521,9 @@ function referenceDriver(mutant?: Mutant): ConformanceDriver {
             watch(id, call) {
               const row = session(id, call);
               const watchID = crypto.randomUUID() as WatchID;
+              if (mutant === "rewatching-hooks" && row.watch && !row.turn) {
+                ownHooks.observe("session.start", id);
+              }
               row.watch = watchID;
               if (row.turn) {
                 row.turn.revision = 0;
@@ -522,6 +563,7 @@ function referenceDriver(mutant?: Mutant): ConformanceDriver {
               if (row.turn) throw error("busy");
               return await fenced(call, () => {
                 writes++;
+                ownHooks.observe("prompt.before", input.sessionID);
                 const turn = startTurn(row, input.correlation, texts.join(""));
                 if (loseReceipt) {
                   loseReceipt = false;
@@ -545,6 +587,7 @@ function referenceDriver(mutant?: Mutant): ConformanceDriver {
               const turn = row.turn;
               if (!turn) return { confirmed: false };
               return await fenced(call, () => {
+                ownHooks.endRequest(input.sessionID, "cancelled");
                 turn.finish("interrupted");
                 if (turn.offer) {
                   row.closed.set(
@@ -572,9 +615,10 @@ function referenceDriver(mutant?: Mutant): ConformanceDriver {
           },
           requests: {
             list(id, call) {
+              if (mutant === "repeated-question") ownHooks.askAgain();
               return Promise.resolve({
                 items: pendingOffers(id, call),
-                authority: "complete",
+                authority: ownHooks.holding ? "partial" : "complete",
                 asOf: mutant === "boundless-watermark"
                   ? Number.MAX_SAFE_INTEGER
                   : watermark(),
@@ -596,12 +640,16 @@ function referenceDriver(mutant?: Mutant): ConformanceDriver {
                   requestID: input.requestID,
                   by: "reply",
                 });
+                if (input.response.kind === "approval") {
+                  ownHooks.toolRan(turn.offer!);
+                }
                 turn.offer = undefined;
                 turn.finish();
                 return { status: "accepted" as const };
               });
             },
           },
+          hooks: ownHooks.control((call) => active(call)),
         };
       },
     };
@@ -637,6 +685,14 @@ function referenceDriver(mutant?: Mutant): ConformanceDriver {
         duringSessionList(change) {
           duringSessionList = change;
         },
+        gatedTool: (automation) => `gate ${automation} ${++gates}`,
+        toolRuns: () => counts.toolRuns,
+        approvalReplies: () => counts.approvalReplies,
+        savedApprovals: () => counts.savedApprovals,
+        async endRequest(sessionID) {
+          await Promise.resolve();
+          hooks!.endRequest(sessionID, "native");
+        },
         assertClean() {
           expect(handles.size === 0, "Reference native handle leak");
         },
@@ -653,13 +709,29 @@ function referenceDriver(mutant?: Mutant): ConformanceDriver {
 Deno.test("reference passes every tightened adapter conformance proof", async () => {
   const report = await runAdapterConformance(referenceDriver());
   expect(
-    report.rows.length === 11 &&
+    report.rows.length === 15 &&
       report.rows.every((row) => row.state === "Conformance proven"),
     evidenceMarkdown(report),
   );
 });
 
-Deno.test("conformance detects stop leaks, broken cuts, wedged uncertain writes, silently changed input, dishonest reports, wrong watermarks, and ignored backpressure", async () => {
+Deno.test("only hooks bound to the turn or its one tool call may not repeat", () => {
+  const turn = ["model.before", "tool.before", "tool.after", "model.before"];
+  expect(!repeatedHook([...turn, "turn.stop"]), "A model request repeats");
+  for (const hook of ["tool.before", "tool.after"]) {
+    expect(repeatedHook([...turn, hook]) === hook, `${hook} was not caught`);
+  }
+});
+
+Deno.test("conformance accepts an adapter that reports several model requests of one turn", async () => {
+  const report = await runAdapterConformance(referenceDriver("model-requests"));
+  expect(
+    report.rows.every((row) => row.state === "Conformance proven"),
+    evidenceMarkdown(report),
+  );
+});
+
+Deno.test("conformance detects stop leaks, broken cuts, wedged uncertain writes, silently changed input, dishonest reports, wrong watermarks, ignored backpressure, and broken hooks", async () => {
   const mutants = [
     ["leaking-stop", "lifecycle", "Reference native handle leak"],
     ["dishonest-capabilities", "lifecycle", "quota.list"],
@@ -679,15 +751,55 @@ Deno.test("conformance detects stop leaks, broken cuts, wedged uncertain writes,
     ["idle-watermark", "pull-watermark", "sessions.list was stamped 0"],
     ["ignored-ready", "backpressure", "did not wait for ready: 2048"],
     ["dropped-events", "backpressure", "Live transcript has a gap"],
+    ["partial-manifest", "hook-manifest", "says nothing about model.before"],
+    ["split-manifest", "hook-manifest", "differs from what the start"],
+    ["idle-decisions", "hook-manifest", "lists 1 decisions but is observe"],
+    ["silent-claim", "hook-manifest", "claims turn.stop, but it was never"],
+    ["unlisted-hook", "hook-manifest", "tool.after was asked unclaimed"],
+    ["obliging-configure", "hook-manifest", "fail-open was not refused"],
+    ["careless-configure", "hook-manifest", "fail-closed was not refused"],
+    ["double-report", "hook-manifest", "tool.before was asked twice"],
+    ["missing-loop-guard", "hook-manifest", "stopHookActive undefined"],
+    ["native-payload", "hook-manifest", "not plain JSON"],
+    ["probing-hooks", "hook-manifest", "asked by a health check"],
+    ["replaying-hooks", "hook-manifest", "asked by a history read"],
+    ["rewatching-hooks", "hook-manifest", "asked by a new watch"],
+    ["deaf-unsubscribe", "hook-manifest", "after unsubscribing"],
+    ["eager-hooks", "lifecycle", "asked before hooks were configured"],
+    ["early-offer", "hook-approval", "offered while its hook was open"],
+    ["repeated-question", "hook-approval", "asked about"],
+    ["lasting-allow", "hook-approval", "its hook was not asked"],
+    ["saved-allow", "hook-approval", "lasting permission"],
+    ["ignored-allow", "hook-approval", "reported as ended by"],
+    ["ignored-deny", "hook-approval", "2 times instead of 1"],
+    ["hidden-decision", "hook-approval", "not reported together"],
+    ["wordless-decision", "hook-approval", "reported as ended by hook"],
+    ["deciding-ask", "hook-approval", "is not in the inventory"],
+    ["automated-human", "hook-approval", "is not in the inventory"],
+    ["timeout-allows", "hook-failure", "ended by hook: Allowed"],
+    ["failure-allows", "hook-failure", "ended by hook: Allowed"],
+    ["converted-decision", "hook-failure", "ended by hook: Allowed"],
+    ["always-closed", "hook-failure", "is not in the inventory"],
+    ["deaf-to-end", "hook-end", "after the request ended natively"],
+    ["deaf-to-abort", "hook-end", "after the turn was aborted"],
+    ["parting-denial", "hook-end", "after the start stopped"],
   ] as const;
+  const missed: string[] = [];
   for (const [mutant, scenario, detail] of mutants) {
-    const report = await runAdapterConformance(referenceDriver(mutant));
-    const failed = report.rows.find((row) => row.scenario === scenario);
-    expect(
-      failed?.state === "Failed" && failed.detail.includes(detail),
-      evidenceMarkdown(report),
-    );
+    const driver = referenceDriver(mutant);
+    const report = await runAdapterConformance({
+      ...driver,
+      open: async (name, signal) =>
+        name === scenario
+          ? await driver.open(name, signal)
+          : { state: "Unsupported", detail: "Not this mutant's scenario" },
+    });
+    const row = report.rows.find((row) => row.scenario === scenario);
+    if (row?.state !== "Failed" || !row.detail.includes(detail)) {
+      missed.push(`${mutant}: ${row?.state} ${row?.detail}`);
+    }
   }
+  expect(!missed.length, missed.join("\n"));
 });
 
 Deno.test("conformance bounds a stalled driver and leaves the original failure visible", async () => {
@@ -780,7 +892,7 @@ Deno.test("conformance report distinguishes exercised, skipped, and failed scena
     },
   });
   expect(
-    report.rows.length === 11 && report.rows[0].state === "Conformance proven",
+    report.rows.length === 15 && report.rows[0].state === "Conformance proven",
     "Probe was not classified as proven",
   );
   expect(

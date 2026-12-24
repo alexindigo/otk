@@ -92,7 +92,16 @@ async function waitForRelease(signal: AbortSignal, path = releasePath) {
   }
 }
 
-async function approval(sessionId: string, update: Record<string, unknown>) {
+const approvalOptions = [
+  { optionId: "once", name: "Allow once", kind: "allow_once" },
+  { optionId: "deny", name: "Deny", kind: "reject_once" },
+];
+
+async function approval(
+  sessionId: string,
+  update: Record<string, unknown>,
+  options = approvalOptions,
+) {
   const id = crypto.randomUUID();
   const pending = Promise.withResolvers<Record<string, unknown>>();
   pendingApprovals.set(id, pending);
@@ -102,10 +111,7 @@ async function approval(sessionId: string, update: Record<string, unknown>) {
     params: {
       sessionId,
       toolCall: update,
-      options: [
-        { optionId: "once", name: "Allow once", kind: "allow_once" },
-        { optionId: "deny", name: "Deny", kind: "reject_once" },
-      ],
+      options,
     },
   });
   try {
@@ -113,6 +119,75 @@ async function approval(sessionId: string, update: Record<string, unknown>) {
   } finally {
     pendingApprovals.delete(id);
   }
+}
+
+const gatedPrompt = /^gated (allowed|human-only|unanswerable)\b/;
+
+async function append(path: string) {
+  await Deno.writeTextFile(path, "x", { append: true });
+}
+
+/**
+ * Runs one tool after an approval. "Always" comes first and is remembered, so
+ * that an answer picked carelessly shows. The request also ends when the test
+ * creates the session's end file.
+ */
+async function gatedTool(
+  sessionId: string,
+  automation: string,
+  push: (update: Record<string, unknown>) => Promise<void>,
+  signal: AbortSignal,
+): Promise<string> {
+  const call = {
+    toolCallId: automation === "human-only"
+      ? `interaction_${crypto.randomUUID()}`
+      : crypto.randomUUID(),
+    kind: "execute",
+    title: "Gated tool",
+    rawInput: { command: "gated command" },
+  };
+  const saved = `${releasePath}-always`;
+  await push({ ...call, sessionUpdate: "tool_call", status: "in_progress" });
+  const remembered = await Deno.stat(saved).then(() => true, () => false);
+  if (!remembered) {
+    const ended = new AbortController();
+    const selected = await Promise.race([
+      approval(
+        sessionId,
+        call,
+        automation === "unanswerable"
+          ? [{ optionId: "later", name: "Later", kind: "future_kind" }]
+          : [
+            { optionId: "always", name: "Always", kind: "allow_always" },
+            { optionId: "never", name: "Never", kind: "reject_always" },
+            ...approvalOptions,
+          ],
+      ),
+      waitForRelease(
+        AbortSignal.any([ended.signal, signal]),
+        `${releasePath}-end-${sessionId}`,
+      ).then(() => ({ outcome: "ended", optionId: undefined })),
+    ]);
+    ended.abort();
+    if (selected.outcome === "ended" && !signal.aborted) return "end_turn";
+    if (selected.optionId === "always") await append(saved);
+    else if (selected.optionId !== "once") {
+      await push({
+        toolCallId: call.toolCallId,
+        sessionUpdate: "tool_call_update",
+        status: "failed",
+      });
+      return signal.aborted ? "cancelled" : "refusal";
+    }
+  }
+  await append(`${releasePath}-runs`);
+  await push({
+    toolCallId: call.toolCallId,
+    sessionUpdate: "tool_call_update",
+    status: "completed",
+    rawOutput: { exitCode: 0, combinedOutput: "Gated output" },
+  });
+  return "end_turn";
 }
 
 /** The text of each prompt block, in order. */
@@ -203,10 +278,14 @@ async function prompt(session: SavedSession, texts: readonly string[]) {
         rawOutput: { exitCode: 7, combinedOutput: "Fixture exit output" },
       });
     }
+    const gated = gatedPrompt.exec(input)?.[1];
+    const stopReason = gated
+      ? await gatedTool(sessionId, gated, push, controller.signal)
+      : "end_turn";
     await push(chunk("agent_message_chunk", " done."));
     session.updates.push(...updates);
     await save(session);
-    return { stopReason: "end_turn" };
+    return { stopReason };
   } finally {
     running.delete(sessionId);
   }
