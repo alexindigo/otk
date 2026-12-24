@@ -32,6 +32,7 @@ export interface DigitalOceanDroplet {
   readonly created_at?: string;
   readonly region?: { readonly slug?: string };
   readonly tags?: readonly string[];
+  readonly volume_ids?: readonly string[];
   readonly networks?: {
     readonly v4?: readonly DigitalOceanNetworkV4[];
   };
@@ -48,6 +49,37 @@ export interface DigitalOceanCreateDropletRequest {
   readonly ipv6?: boolean;
   readonly backups?: boolean;
   readonly monitoring?: boolean;
+  readonly volumes?: readonly string[];
+}
+
+export interface DigitalOceanVolume {
+  readonly id: string;
+  readonly name: string;
+  readonly region: { readonly slug: string };
+  readonly droplet_ids: readonly number[] | null;
+  readonly created_at?: string;
+  readonly tags?: readonly string[];
+}
+
+export interface DigitalOceanCreateVolumeRequest {
+  readonly name: string;
+  readonly region: string;
+  readonly size_gigabytes: number;
+  readonly snapshot_id?: string;
+  readonly filesystem_type?: "ext4";
+  readonly tags: readonly string[];
+}
+
+export interface DigitalOceanSnapshot {
+  readonly id: string;
+  readonly name: string;
+  readonly resource_type?: string;
+  readonly resource_id?: string;
+  readonly regions?: readonly string[];
+  readonly min_disk_size?: number;
+  readonly size_gigabytes?: number;
+  readonly created_at?: string;
+  readonly tags?: readonly string[];
 }
 
 export interface DigitalOceanAction {
@@ -230,17 +262,22 @@ function isInventoryDroplet(value: unknown): value is DigitalOceanDroplet {
           typeof value.region.slug === "string")));
 }
 
-function parseInventoryPage(data: unknown, endpoint: URL): {
-  readonly droplets: readonly DigitalOceanDroplet[];
+function parseInventoryPage<T>(
+  data: unknown,
+  endpoint: URL,
+  key: string,
+  isEntry: (value: unknown) => value is T,
+): {
+  readonly entries: readonly T[];
   readonly nextUrl?: string;
 } {
+  const entries = isRecord(data) ? data[key] : undefined;
   if (
-    !isRecord(data) || !Array.isArray(data.droplets) ||
-    !data.droplets.every(isInventoryDroplet)
+    !isRecord(data) || !Array.isArray(entries) || !entries.every(isEntry)
   ) {
     throw new TargetError(
       "do_api_error",
-      "DigitalOcean API returned a malformed droplet inventory page",
+      `DigitalOcean API returned a malformed ${key} inventory page`,
       { status: 502 },
     );
   }
@@ -261,11 +298,56 @@ function parseInventoryPage(data: unknown, endpoint: URL): {
   ) {
     throw new TargetError(
       "do_api_error",
-      "DigitalOcean API returned an invalid droplet inventory pagination link",
+      `DigitalOcean API returned an invalid ${key} inventory pagination link`,
       { status: 502 },
     );
   }
-  return { droplets: data.droplets, nextUrl: url?.href };
+  return { entries, nextUrl: url?.href };
+}
+
+function isStringArray(value: unknown): value is readonly string[] {
+  return Array.isArray(value) &&
+    value.every((entry: unknown) => typeof entry === "string");
+}
+
+function isVolume(value: unknown): value is DigitalOceanVolume {
+  return isRecord(value) && typeof value.id === "string" && !!value.id &&
+    typeof value.name === "string" && isRecord(value.region) &&
+    typeof value.region.slug === "string" &&
+    (value.droplet_ids === null || (Array.isArray(value.droplet_ids) &&
+      value.droplet_ids.every((id: unknown) => Number.isSafeInteger(id)))) &&
+    (value.tags == null || isStringArray(value.tags));
+}
+
+function isSnapshot(value: unknown): value is DigitalOceanSnapshot {
+  return isRecord(value) && typeof value.id === "string" && !!value.id &&
+    typeof value.name === "string" &&
+    (value.regions == null || isStringArray(value.regions)) &&
+    (value.tags == null || isStringArray(value.tags)) &&
+    (value.min_disk_size === undefined ||
+      (typeof value.min_disk_size === "number" &&
+        Number.isSafeInteger(value.min_disk_size) && value.min_disk_size >= 0));
+}
+
+function isAction(value: unknown): value is DigitalOceanAction {
+  return isRecord(value) && Number.isSafeInteger(value.id) &&
+    typeof value.status === "string" && typeof value.type === "string";
+}
+
+function parseResource<T>(
+  payload: unknown,
+  key: string,
+  isResource: (value: unknown) => value is T,
+): T {
+  const value = isRecord(payload) ? payload[key] : undefined;
+  if (!isResource(value)) {
+    throw new TargetError(
+      "do_api_error",
+      `DigitalOcean API returned a malformed ${key} response`,
+      { status: 502 },
+    );
+  }
+  return value;
 }
 
 /** DigitalOcean v2 REST client with bounded retries for idempotent requests and redacted errors. */
@@ -511,32 +593,191 @@ export class DigitalOceanApiClient {
   }
 
   /** List droplets matching a tag (`GET /v2/droplets?tag_name=<tag>&per_page=200`) across pages. */
-  async listDropletsByTag(
+  listDropletsByTag(
     token: string,
     tagName: string,
     signal?: AbortSignal,
   ): Promise<readonly DigitalOceanDroplet[]> {
-    const droplets: DigitalOceanDroplet[] = [];
     const endpoint = new URL(`${this.#baseUrl}/droplets`);
     endpoint.searchParams.set("tag_name", tagName);
+    return this.#list(token, endpoint, "droplets", isInventoryDroplet, signal);
+  }
+
+  #endpoint(path: string): URL {
+    return new URL(`${this.#baseUrl}${path}`);
+  }
+
+  async #list<T>(
+    token: string,
+    endpoint: URL,
+    key: string,
+    isEntry: (value: unknown) => value is T,
+    signal?: AbortSignal,
+  ): Promise<readonly T[]> {
+    const entries: T[] = [];
     endpoint.searchParams.set("per_page", "200");
     let nextUrl: string | undefined = endpoint.href;
 
     for (let page = 0; page < MAX_LIST_PAGES && nextUrl; page++) {
       const res = await this.#request("GET", nextUrl, token, { signal });
-      const result = parseInventoryPage(res.data, endpoint);
-      droplets.push(...result.droplets);
+      const result = parseInventoryPage(res.data, endpoint, key, isEntry);
+      entries.push(...result.entries);
       nextUrl = result.nextUrl;
     }
     if (nextUrl) {
       throw new TargetError(
         "do_api_error",
-        `DigitalOcean droplet inventory exceeds ${MAX_LIST_PAGES} pages`,
+        `DigitalOcean ${key} inventory exceeds ${MAX_LIST_PAGES} pages`,
         { status: 502 },
       );
     }
 
-    return droplets;
+    return entries;
+  }
+
+  async getSnapshot(token: string, id: string, signal?: AbortSignal) {
+    const result = await this.#request(
+      "GET",
+      `/snapshots/${encodeURIComponent(id)}`,
+      token,
+      { allowNotFound: true, signal },
+    );
+    if (result.status === 404) return undefined;
+    const snapshot = parseResource(result.data, "snapshot", isSnapshot);
+    if (snapshot.id !== id) {
+      throw new TargetError(
+        "do_api_error",
+        "DigitalOcean snapshot ID mismatch",
+        {
+          status: 502,
+        },
+      );
+    }
+    return snapshot;
+  }
+
+  listVolumeSnapshots(token: string, signal?: AbortSignal) {
+    const endpoint = this.#endpoint("/snapshots");
+    endpoint.searchParams.set("resource_type", "volume");
+    return this.#list(token, endpoint, "snapshots", isSnapshot, signal);
+  }
+
+  async createVolume(
+    token: string,
+    body: DigitalOceanCreateVolumeRequest,
+    signal?: AbortSignal,
+  ) {
+    const result = await this.#request("POST", "/volumes", token, {
+      body,
+      signal,
+    });
+    return parseResource(result.data, "volume", isVolume);
+  }
+
+  async getVolume(token: string, id: string, signal?: AbortSignal) {
+    const result = await this.#request(
+      "GET",
+      `/volumes/${encodeURIComponent(id)}`,
+      token,
+      { allowNotFound: true, signal },
+    );
+    if (result.status === 404) return undefined;
+    const volume = parseResource(result.data, "volume", isVolume);
+    if (volume.id !== id) {
+      throw new TargetError("do_api_error", "DigitalOcean volume ID mismatch", {
+        status: 502,
+      });
+    }
+    return volume;
+  }
+
+  async deleteVolume(token: string, id: string, signal?: AbortSignal) {
+    await this.#request("DELETE", `/volumes/${encodeURIComponent(id)}`, token, {
+      allowNotFound: true,
+      signal,
+    });
+  }
+
+  async volumeAction(
+    token: string,
+    id: string,
+    body: {
+      readonly type: "attach" | "detach";
+      readonly droplet_id: number;
+      readonly region: string;
+    },
+    signal?: AbortSignal,
+  ) {
+    const result = await this.#request(
+      "POST",
+      `/volumes/${encodeURIComponent(id)}/actions`,
+      token,
+      { body, signal },
+    );
+    return parseResource(result.data, "action", isAction);
+  }
+
+  async waitForVolumeAction(
+    token: string,
+    volumeID: string,
+    action: DigitalOceanAction,
+    pollMs: number,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const path = `/volumes/${
+      encodeURIComponent(volumeID)
+    }/actions/${action.id}`;
+    while (action.status === "in-progress") {
+      await this.#sleep(pollMs, signal);
+      const result = await this.#request("GET", path, token, { signal });
+      action = parseResource(result.data, "action", isAction);
+    }
+    if (action.status !== "completed") {
+      throw new TargetError(
+        "do_volume_action_failed",
+        `DigitalOcean volume ${action.type} action ${action.id} failed`,
+        { status: 502 },
+      );
+    }
+  }
+
+  async createVolumeSnapshot(
+    token: string,
+    id: string,
+    body: { readonly name: string; readonly tags: readonly string[] },
+    signal?: AbortSignal,
+  ) {
+    const result = await this.#request(
+      "POST",
+      `/volumes/${encodeURIComponent(id)}/snapshots`,
+      token,
+      { body, signal },
+    );
+    return parseResource(result.data, "snapshot", isSnapshot);
+  }
+
+  async deleteSnapshot(token: string, id: string, signal?: AbortSignal) {
+    await this.#request(
+      "DELETE",
+      `/snapshots/${encodeURIComponent(id)}`,
+      token,
+      {
+        allowNotFound: true,
+        signal,
+      },
+    );
+  }
+
+  async listVolumesByTag(token: string, tag: string, signal?: AbortSignal) {
+    // The volumes endpoint documents name/region filters, not a tag filter.
+    const volumes = await this.#list(
+      token,
+      this.#endpoint("/volumes"),
+      "volumes",
+      isVolume,
+      signal,
+    );
+    return volumes.filter((volume) => volume.tags?.includes(tag));
   }
 
   /** Trigger a lifecycle action (`power_on` or `shutdown`) on a droplet by exact ID. */

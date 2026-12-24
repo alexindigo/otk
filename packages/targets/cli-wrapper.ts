@@ -488,10 +488,14 @@ def cmd_snapshot(args: list[str]) -> None:
         for snap in snaps:
             print(f"{snap['name']}\\t{snap.get('state', '')}")
     elif action == "create":
-        if len(args) != 3:
-            fail("usage: otk-target snapshot <id> create <name>")
-        data = request_json("POST", f"/targets/{tid}/snapshots", {"name": args[2]})
-        print(f"created snapshot {data.get('name', args[2])}")
+        names = [arg for arg in args[2:] if arg != "--json"]
+        if len(names) != 1:
+            fail("usage: otk-target snapshot <id> create <name> [--json]")
+        data = request_json("POST", f"/targets/{tid}/snapshots", {"name": names[0]})
+        if "--json" in args[2:]:
+            print(json.dumps(data, indent=2))
+        else:
+            print(f"created snapshot {data.get('name', names[0])}")
     elif action == "revert":
         if len(args) != 3:
             fail("usage: otk-target snapshot <id> revert <name>")
@@ -511,7 +515,9 @@ def cmd_snapshot(args: list[str]) -> None:
 FORK_USAGE = (
     "usage: otk-target fork <pool-id> [name] [--ttl-hours N] [--json]\\n"
     "                       [--image IMAGE] [--size SIZE] [--region REGION]\\n"
-    "                       [--ssh-user USER] [--workspace PATH] [--override KEY=VALUE]..."
+    "                       [--ssh-user USER] [--workspace PATH]\\n"
+    "                       [--volume-snapshot SNAPSHOT] [--volume-size-gb GB] [--mount PATH]\\n"
+    "                       [--override KEY=VALUE]..."
 )
 FORK_OVERRIDE_FLAGS = {
     "--image": "image",
@@ -519,6 +525,9 @@ FORK_OVERRIDE_FLAGS = {
     "--region": "region",
     "--ssh-user": "sshUser",
     "--workspace": "workspace",
+    "--volume-snapshot": "volumeSnapshot",
+    "--volume-size-gb": "volumeSizeGb",
+    "--mount": "mount",
 }
 
 

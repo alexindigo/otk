@@ -55,6 +55,7 @@ interface FakeDoServer {
   }>;
   readonly injectedStatuses: Array<{
     readonly method: string;
+    readonly path?: string;
     readonly status: number;
     readonly headers?: Record<string, string>;
     readonly message?: string;
@@ -70,6 +71,7 @@ function startStatefulFakeDoServer(token: string): FakeDoServer {
   const requests: Array<{ method: string; path: string; search: string }> = [];
   const injectedStatuses: Array<{
     method: string;
+    path?: string;
     status: number;
     headers?: Record<string, string>;
     message?: string;
@@ -100,7 +102,8 @@ function startStatefulFakeDoServer(token: string): FakeDoServer {
       }
 
       const injectIdx = injectedStatuses.findIndex((item) =>
-        item.method === req.method || item.method === "*"
+        (item.method === req.method || item.method === "*") &&
+        (!item.path || item.path === url.pathname)
       );
       if (injectIdx >= 0) {
         const [inj] = injectedStatuses.splice(injectIdx, 1);
@@ -122,6 +125,10 @@ function startStatefulFakeDoServer(token: string): FakeDoServer {
           { message: "FORBIDDEN: tag-based bulk DELETE is prohibited" },
           { status: 400 },
         );
+      }
+
+      if (req.method === "GET" && url.pathname === "/v2/volumes") {
+        return Response.json({ volumes: [] });
       }
 
       // POST /v2/droplets
@@ -744,8 +751,18 @@ Deno.test("digitalocean listManaged discovers paginated orphans by otk-install t
 
   // Inject HTTP 429 (with Retry-After) + HTTP 503 before GET succeeds, and HTTP 502 before DELETE succeeds!
   fakeDo.injectedStatuses.push(
-    { method: "GET", status: 429, headers: { "retry-after": "1" } },
-    { method: "GET", status: 503, message: "Temporarily unavailable" },
+    {
+      method: "GET",
+      path: "/v2/droplets",
+      status: 429,
+      headers: { "retry-after": "1" },
+    },
+    {
+      method: "GET",
+      path: "/v2/droplets",
+      status: 503,
+      message: "Temporarily unavailable",
+    },
     { method: "DELETE", status: 502, message: "Bad gateway" },
   );
 
@@ -795,12 +812,14 @@ Deno.test("digitalocean listManaged discovers paginated orphans by otk-install t
     assertEquals(fakeDo.droplets.has(700_001), false);
 
     // Exhausting retries on persistent 429 throws do_rate_limited without leaking token.
-    fakeDo.injectedStatuses.push(
-      { method: "GET", status: 429, headers: { "retry-after": "0" } },
-      { method: "GET", status: 429, headers: { "retry-after": "0" } },
-      { method: "GET", status: 429, headers: { "retry-after": "0" } },
-      { method: "GET", status: 429, headers: { "retry-after": "0" } },
-    );
+    for (let attempt = 0; attempt <= 3; attempt++) {
+      fakeDo.injectedStatuses.push({
+        method: "GET",
+        path: "/v2/droplets",
+        status: 429,
+        headers: { "retry-after": "0" },
+      });
+    }
     const rateErr = await assertRejects(
       () => provider.pool.listManaged!(pool, "home-1"),
       TargetError,

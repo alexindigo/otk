@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { decodeBase64 } from "@std/encoding/base64";
 import {
+  type TargetCapabilities,
   TargetError,
   type TargetExecEvent,
   type TargetExecInput,
@@ -13,6 +14,7 @@ import {
   type TargetPullEvent,
   type TargetPullInput,
   type TargetRecord,
+  type TargetSnapshot,
   type TargetStatus,
   type TargetSyncInput,
   type TargetSyncResult,
@@ -34,7 +36,9 @@ import {
   formatDoForkTags,
   formatDoInstallTag,
   formatDropletName,
+  formatVolumeName,
   hasDoInstallTag,
+  OTK_DO_TARGET_TAG,
   parseDoImagePayload,
   parseDoInstanceTag,
   parseDoSshKeyIds,
@@ -47,8 +51,10 @@ import {
 import {
   defaultSleep,
   DigitalOceanApiClient,
+  type DigitalOceanDroplet,
   type DigitalOceanFetch,
   type DigitalOceanSleep,
+  type DigitalOceanVolume,
   mapDigitalOceanState,
   selectDropletIpv4,
 } from "./do-api.ts";
@@ -63,12 +69,25 @@ import {
   type DigitalOceanSecretResolver,
   parseDigitalOceanSecretRef,
 } from "./secret.ts";
+import {
+  DO_MOUNT_VOLUME_SCRIPT,
+  DO_UNMOUNT_VOLUME_SCRIPT,
+  findVolumeSnapshot,
+  isManagedVolumeSnapshot,
+  type MountedVolume,
+  mountedVolume,
+  resolveVolumePlan,
+  toTargetVolumeSnapshot,
+  volumeCommandArgs,
+} from "./volume.ts";
 
 export const DEFAULT_DO_READY_POLL_INTERVAL_MS = 2_000;
 export const DEFAULT_DO_READY_TIMEOUT_MS = 5 * 60_000;
 export const DEFAULT_DO_DESTROY_POLL_INTERVAL_MS = 500;
 export const DEFAULT_DO_DESTROY_POLL_MAX_INTERVAL_MS = 5_000;
 export const DEFAULT_DO_DESTROY_TIMEOUT_MS = 60_000;
+const DO_SNAPSHOT_TIMEOUT_MS = 30 * 60_000;
+const DO_VOLUME_SSH_TIMEOUT_MS = 30_000;
 
 export const CLOUD_INIT_EXIT_PENDING = 41;
 export const CLOUD_INIT_EXIT_ERROR = 42;
@@ -115,17 +134,32 @@ export interface DigitalOceanProviderPorts {
 }
 
 interface DigitalOceanDestroyMeta {
-  readonly dropletId: number;
+  readonly dropletId?: number;
+  readonly volumeId?: string;
   readonly apiTokenRef: string;
   readonly instanceID?: string;
   readonly installID?: string;
   readonly region?: string;
+  readonly connection?: SshTargetConnection;
+  readonly mounted?: MountedVolume;
 }
 
 function parseDestroyMeta(
   raw: Readonly<Record<string, unknown>>,
 ): DigitalOceanDestroyMeta {
-  const dropletId = validateDropletId(raw.dropletId, "destroyMeta.dropletId");
+  const dropletId = raw.dropletId === undefined
+    ? undefined
+    : validateDropletId(raw.dropletId, "destroyMeta.dropletId");
+  const volumeId = typeof raw.volumeId === "string" ? raw.volumeId : undefined;
+  if (dropletId === undefined && !volumeId) {
+    throw new TargetError(
+      "invalid_destroy_meta",
+      "Missing DigitalOcean resource ID",
+      {
+        status: 400,
+      },
+    );
+  }
   const apiTokenRef = typeof raw.apiTokenRef === "string"
     ? raw.apiTokenRef.trim()
     : "";
@@ -146,14 +180,31 @@ function parseDestroyMeta(
   const region = typeof raw.region === "string" && raw.region.trim()
     ? raw.region.trim()
     : undefined;
-  return { dropletId, apiTokenRef, instanceID, installID, region };
+  const connection = raw.connection as SshTargetConnection | undefined;
+  return {
+    dropletId,
+    volumeId,
+    apiTokenRef,
+    instanceID,
+    installID,
+    region,
+    connection,
+    mounted: mountedVolume(raw),
+  };
+}
+
+function externalRefFor(
+  meta: Pick<DigitalOceanDestroyMeta, "dropletId" | "volumeId">,
+): string {
+  return meta.dropletId !== undefined
+    ? String(meta.dropletId)
+    : `volume:${meta.volumeId}`;
 }
 
 /** DigitalOcean static droplet and ephemeral droplet-pool compute target provider. */
 export class DigitalOceanProvider implements TargetProvider {
   readonly kind = "digitalocean";
   readonly descriptor = DIGITALOCEAN_DESCRIPTOR;
-  // Snapshots are intentionally NOT implemented for DigitalOcean (prevents lingering paid snapshots).
 
   readonly #ssh: SshSpawner;
   readonly #api: DigitalOceanApiClient;
@@ -334,16 +385,219 @@ export class DigitalOceanProvider implements TargetProvider {
 
   async #cleanupFailedFork(
     token: string,
-    dropletId: number,
+    destroyMeta: Record<string, unknown>,
     instanceID: string,
     store: KnownHostsStore,
   ): Promise<void> {
     try {
-      await this.#destroyAndVerify404(token, dropletId);
+      if (
+        typeof destroyMeta.volumeName === "string" &&
+        destroyMeta.volumeId === undefined &&
+        typeof destroyMeta.installID === "string"
+      ) {
+        const tag = formatDoInstallTag(destroyMeta.installID);
+        // POST can succeed even when its response was lost. Look for the exact
+        // tagged allocation without replaying the create request.
+        const orphan = await this.#withLifecycleDeadline(
+          this.#destroyTimeoutMs,
+          undefined,
+          () =>
+            new TargetError(
+              "volume_inventory_timeout",
+              "DigitalOcean volume lookup timed out",
+            ),
+          async (signal) => {
+            const volumes = await this.#api.listVolumesByTag(
+              token,
+              tag,
+              signal,
+            );
+            return volumes.find((volume) =>
+              volume.name === destroyMeta.volumeName &&
+              volume.region.slug === destroyMeta.region &&
+              volume.tags?.includes(OTK_DO_TARGET_TAG) &&
+              parseDoInstanceTag(volume.tags) === instanceID
+            );
+          },
+        );
+        if (orphan) destroyMeta.volumeId = orphan.id;
+      }
+      if (
+        destroyMeta.dropletId !== undefined ||
+        destroyMeta.volumeId !== undefined
+      ) {
+        await this.#destroyResources(token, parseDestroyMeta(destroyMeta));
+      }
+      await store.forget(instanceID).catch(() => {});
     } catch {
       // Best-effort cleanup; durable intent row + otk-inst/otk-install tags allow reaper recovery.
     }
-    await store.forget(instanceID).catch(() => {});
+  }
+
+  async #runVolumeCommand(
+    conn: SshTargetConnection,
+    volume: MountedVolume,
+    operation: "mount" | "unmount",
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const error = () =>
+      new TargetError(
+        `volume_${operation}_failed`,
+        `Could not ${operation} DigitalOcean volume ${volume.volumeId} at ${volume.mount}`,
+        { status: operation === "unmount" ? 409 : 502 },
+      );
+    await this.#withLifecycleDeadline(
+      DO_VOLUME_SSH_TIMEOUT_MS,
+      signal,
+      error,
+      async (operationSignal) => {
+        let exitCode: number | undefined;
+        const script = operation === "mount"
+          ? DO_MOUNT_VOLUME_SCRIPT
+          : DO_UNMOUNT_VOLUME_SCRIPT;
+        for await (
+          const event of sshExec(
+            this.#ssh,
+            conn,
+            {
+              argv: volumeCommandArgs(script, volume, conn.sshUser),
+              signal: operationSignal,
+            },
+            { knownHostsStore: this.#knownHostsStore },
+          )
+        ) {
+          if (event.t === "exit") exitCode = event.code;
+        }
+        if (exitCode !== 0) throw error();
+      },
+    );
+  }
+
+  async #tryDetachVolume(
+    token: string,
+    meta: DigitalOceanDestroyMeta,
+    volumeID: string,
+    dropletID: number,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    // Droplet deletion releases the attachment even if a guest or detach action fails.
+    try {
+      await this.#withLifecycleDeadline(
+        this.#destroyTimeoutMs,
+        signal,
+        () =>
+          new TargetError(
+            "volume_detach_timeout",
+            "DigitalOcean volume detach timed out",
+          ),
+        async (operationSignal) => {
+          const volume = await this.#api.getVolume(
+            token,
+            volumeID,
+            operationSignal,
+          );
+          if (!volume?.droplet_ids?.includes(dropletID)) return;
+          const action = await this.#api.volumeAction(token, volumeID, {
+            type: "detach",
+            droplet_id: dropletID,
+            region: meta.region ?? volume.region.slug,
+          }, operationSignal);
+          await this.#api.waitForVolumeAction(
+            token,
+            volumeID,
+            action,
+            this.#destroyPollIntervalMs,
+            operationSignal,
+          );
+        },
+      );
+    } catch {
+      signal?.throwIfAborted();
+    }
+  }
+
+  async #destroyVolumeAndVerify404(
+    token: string,
+    id: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    await this.#withLifecycleDeadline(
+      this.#destroyTimeoutMs,
+      signal,
+      () =>
+        new TargetError(
+          "destroy_verification_timeout",
+          `DigitalOcean volume ${id} destruction not confirmed (expected HTTP 404)`,
+          { status: 504 },
+        ),
+      async (operationSignal, remainingMs) => {
+        let deleteRequested = false;
+        while (true) {
+          remainingMs();
+          const volume = await this.#api.getVolume(token, id, operationSignal);
+          if (!volume) return;
+          if (!deleteRequested && !volume.droplet_ids?.length) {
+            await this.#api.deleteVolume(token, id, operationSignal);
+            deleteRequested = true;
+            continue;
+          }
+          await this.#sleep(
+            Math.min(this.#destroyPollIntervalMs, remainingMs()),
+            operationSignal,
+          );
+        }
+      },
+    );
+  }
+
+  async #destroyResources(
+    token: string,
+    meta: DigitalOceanDestroyMeta,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const dropletID = meta.dropletId ??
+      await this.#findAttachedForkDroplet(token, meta, signal);
+    if (meta.volumeId && dropletID !== undefined) {
+      if (meta.mounted && meta.connection) {
+        await this.#runVolumeCommand(
+          meta.connection,
+          meta.mounted,
+          "unmount",
+          signal,
+        ).catch(() => {});
+      }
+      await this.#tryDetachVolume(
+        token,
+        meta,
+        meta.volumeId,
+        dropletID,
+        signal,
+      );
+    }
+    if (dropletID !== undefined) {
+      await this.#destroyAndVerify404(token, dropletID, signal);
+    }
+    if (meta.volumeId) {
+      await this.#destroyVolumeAndVerify404(token, meta.volumeId, signal);
+    }
+  }
+
+  async #findAttachedForkDroplet(
+    token: string,
+    meta: DigitalOceanDestroyMeta,
+    signal?: AbortSignal,
+  ): Promise<number | undefined> {
+    if (!meta.volumeId || !meta.instanceID || !meta.installID) return undefined;
+    const volume = await this.#api.getVolume(token, meta.volumeId, signal);
+    for (const id of volume?.droplet_ids ?? []) {
+      const lookup = await this.#api.getDroplet(token, id, signal);
+      if (
+        !lookup.notFound &&
+        hasDoInstallTag(lookup.droplet.tags, meta.installID) &&
+        parseDoInstanceTag(lookup.droplet.tags) === meta.instanceID
+      ) return id;
+    }
+    return undefined;
   }
 
   async #probeDropletReadiness(
@@ -476,6 +730,14 @@ export class DigitalOceanProvider implements TargetProvider {
     return publicDigitalOceanConfig(config);
   }
 
+  snapshotCapabilitiesFor(
+    config: Readonly<Record<string, unknown>>,
+  ): TargetCapabilities["snapshots"] {
+    return mountedVolume(config)
+      ? this.descriptor.supportedCapabilities.snapshots
+      : undefined;
+  }
+
   workspaceOf(config: Readonly<Record<string, unknown>>): string {
     const raw = typeof config.workspace === "string"
       ? config.workspace.trim()
@@ -569,6 +831,127 @@ export class DigitalOceanProvider implements TargetProvider {
     );
   }
 
+  #requireMountedVolume(target: TargetRecord): MountedVolume {
+    const volume = mountedVolume(target.config);
+    if (!volume) {
+      throw new TargetError(
+        "invalid_request",
+        "This DigitalOcean target has no mounted block volume",
+        { status: 400 },
+      );
+    }
+    return volume;
+  }
+
+  readonly snapshots: NonNullable<TargetProvider["snapshots"]> = {
+    list: async (target, signal) => {
+      this.#requireMountedVolume(target);
+      const cfg = validateDigitalOceanStaticConfig(target.config);
+      const token = await this.#resolveSecret(cfg.apiTokenRef);
+      return (await this.#api.listVolumeSnapshots(token, signal))
+        .filter(isManagedVolumeSnapshot).map(toTargetVolumeSnapshot);
+    },
+    create: async (target, name, signal): Promise<TargetSnapshot> => {
+      const volume = this.#requireMountedVolume(target);
+      const cfg = validateDigitalOceanStaticConfig(target.config);
+      const token = await this.#resolveSecret(cfg.apiTokenRef);
+      const attachment = await this.#api.getVolume(
+        token,
+        volume.volumeId,
+        signal,
+      );
+      if (
+        attachment?.droplet_ids?.length !== 1 ||
+        attachment.droplet_ids[0] !== cfg.dropletId
+      ) {
+        throw new TargetError(
+          "volume_not_attached",
+          "DigitalOcean volume is not exclusively attached to this droplet",
+          { status: 409 },
+        );
+      }
+      const host = await this.#resolveDropletHost(cfg, signal);
+      const connection = this.#sshConnection(target.id, cfg, host);
+      signal?.throwIfAborted();
+      try {
+        // Once started, let unmount report its outcome even if the caller leaves.
+        await this.#runVolumeCommand(connection, volume, "unmount");
+        return await this.#withLifecycleDeadline(
+          DO_SNAPSHOT_TIMEOUT_MS,
+          signal,
+          () =>
+            new TargetError(
+              "snapshot_publication_timeout",
+              "DigitalOcean volume snapshot did not become ready",
+              { status: 504 },
+            ),
+          async (operationSignal, remainingMs) => {
+            const created = await this.#api.createVolumeSnapshot(
+              token,
+              volume.volumeId,
+              { name, tags: [OTK_DO_TARGET_TAG] },
+              operationSignal,
+            );
+            while (true) {
+              const snapshot = await this.#api.getSnapshot(
+                token,
+                created.id,
+                operationSignal,
+              );
+              if (snapshot && (snapshot.size_gigabytes ?? 0) > 0) {
+                if (
+                  !isManagedVolumeSnapshot(snapshot) ||
+                  snapshot.resource_id !== volume.volumeId
+                ) {
+                  throw new TargetError(
+                    "do_api_error",
+                    "Published snapshot does not match the OTK volume",
+                    { status: 502 },
+                  );
+                }
+                return toTargetVolumeSnapshot(snapshot);
+              }
+              await this.#sleep(
+                Math.min(this.#readyPollIntervalMs, remainingMs()),
+                operationSignal,
+              );
+            }
+          },
+        );
+      } finally {
+        // A disconnected or cancelled caller must not stop workspace restoration.
+        await this.#runVolumeCommand(connection, volume, "mount");
+      }
+    },
+    revert: () =>
+      Promise.reject(
+        new TargetError(
+          "unsupported",
+          "DigitalOcean volume snapshots can be used to create a new fork",
+          { status: 400 },
+        ),
+      ),
+    delete: async (target, nameOrID, signal) => {
+      this.#requireMountedVolume(target);
+      const cfg = validateDigitalOceanStaticConfig(target.config);
+      const token = await this.#resolveSecret(cfg.apiTokenRef);
+      const snapshot = await findVolumeSnapshot(
+        this.#api,
+        token,
+        nameOrID,
+        signal,
+      );
+      if (!isManagedVolumeSnapshot(snapshot)) {
+        throw new TargetError(
+          "forbidden",
+          "Only otk-target-tagged DigitalOcean volume snapshots can be deleted",
+          { status: 403 },
+        );
+      }
+      await this.#api.deleteSnapshot(token, snapshot.id, signal);
+    },
+  };
+
   readonly pool: TargetPoolCapability = {
     validateForkOverrides(pool, overrides) {
       resolveDigitalOceanForkConfig(
@@ -581,10 +964,8 @@ export class DigitalOceanProvider implements TargetProvider {
       input: TargetPoolForkInput,
       signal?: AbortSignal,
     ): Promise<TargetPoolForkResult> => {
-      const poolCfg = resolveDigitalOceanForkConfig(
-        validateDigitalOceanPoolConfig(pool.config),
-        input.overrides,
-      );
+      const defaults = validateDigitalOceanPoolConfig(pool.config);
+      const poolCfg = resolveDigitalOceanForkConfig(defaults, input.overrides);
       if (signal?.aborted) {
         throw new DOMException("Droplet fork aborted", "AbortError");
       }
@@ -600,6 +981,15 @@ export class DigitalOceanProvider implements TargetProvider {
       }
 
       const token = await this.#resolveSecret(poolCfg.apiTokenRef);
+      const volumePlan = await resolveVolumePlan(
+        this.#api,
+        token,
+        poolCfg,
+        defaults,
+        Object.hasOwn(input.overrides ?? {}, "region"),
+        signal,
+      );
+      const region = volumePlan?.region ?? poolCfg.region;
       const hostKey = await this.#generateHostKey(`otk-${input.instanceID}`);
       const userData = buildCloudInitUserData({
         sshUser: poolCfg.sshUser,
@@ -611,27 +1001,64 @@ export class DigitalOceanProvider implements TargetProvider {
       const tags = formatDoForkTags(input.instanceID, input.installID);
       const { apiValues: sshKeys } = parseDoSshKeyIds(poolCfg.sshKeyIds);
 
-      const created = await this.#api.createDroplet(
-        token,
-        {
-          name: formatDropletName(input.instanceID, input.name),
-          region: poolCfg.region,
-          size: poolCfg.size,
-          image: parseDoImagePayload(poolCfg.image),
-          ssh_keys: sshKeys,
-          tags,
-          user_data: userData,
-          ipv6: false,
-          backups: false,
-          monitoring: false,
-        },
-        signal,
-      );
-
-      const dropletId = validateDropletId(created.id, "created droplet ID");
-      let waitingForAddress = true;
-
+      let mounted: MountedVolume | undefined;
+      const destroyMeta: Record<string, unknown> = {
+        provider: this.kind,
+        instanceID: input.instanceID,
+        installID: input.installID,
+        apiTokenRef: poolCfg.apiTokenRef,
+        region,
+      };
       try {
+        if (volumePlan) {
+          const name = formatVolumeName(input.instanceID);
+          destroyMeta.volumeName = name;
+          destroyMeta.mount = volumePlan.mount;
+          const volume = await this.#api.createVolume(token, {
+            name,
+            region,
+            size_gigabytes: volumePlan.sizeGb,
+            ...(volumePlan.snapshotID
+              ? { snapshot_id: volumePlan.snapshotID }
+              : { filesystem_type: "ext4" }),
+            tags,
+          }, signal);
+          mounted = {
+            volumeId: volume.id,
+            volumeName: name,
+            mount: volumePlan.mount,
+          };
+          Object.assign(destroyMeta, mounted);
+          input.recordDestroyMeta?.(externalRefFor(mounted), destroyMeta);
+          if (volume.name !== name || volume.region.slug !== region) {
+            throw new TargetError(
+              "do_api_error",
+              "DigitalOcean created a volume with an unexpected name or region",
+              { status: 502 },
+            );
+          }
+        }
+        const created = await this.#api.createDroplet(
+          token,
+          {
+            name: formatDropletName(input.instanceID, input.name),
+            region,
+            size: poolCfg.size,
+            image: parseDoImagePayload(poolCfg.image),
+            ssh_keys: sshKeys,
+            tags,
+            user_data: userData,
+            ipv6: false,
+            backups: false,
+            monitoring: false,
+            ...(mounted ? { volumes: [mounted.volumeId] } : {}),
+          },
+          signal,
+        );
+        const dropletId = validateDropletId(created.id, "created droplet ID");
+        destroyMeta.dropletId = dropletId;
+        if (mounted) input.recordDestroyMeta?.(String(dropletId), destroyMeta);
+        let waitingForAddress = true;
         return await this.#withLifecycleDeadline(
           this.#readyTimeoutMs,
           signal,
@@ -725,6 +1152,17 @@ export class DigitalOceanProvider implements TargetProvider {
               );
             }
 
+            if (mounted) {
+              destroyMeta.connection = probeConn;
+              input.recordDestroyMeta?.(String(dropletId), destroyMeta);
+              await this.#runVolumeCommand(
+                probeConn,
+                mounted,
+                "mount",
+                operationSignal,
+              );
+            }
+
             const forkConfig: DigitalOceanStaticConfig = {
               dropletId,
               apiTokenRef: poolCfg.apiTokenRef,
@@ -734,15 +1172,10 @@ export class DigitalOceanProvider implements TargetProvider {
               ...(poolCfg.port !== undefined ? { port: poolCfg.port } : {}),
               sshKeyPath: poolCfg.sshKeyPath,
               knownHosts: knownHostsPath,
-            };
-
-            const destroyMeta: Record<string, unknown> = {
-              provider: this.kind,
-              dropletId,
-              instanceID: input.instanceID,
-              installID: input.installID,
-              apiTokenRef: poolCfg.apiTokenRef,
-              region: poolCfg.region,
+              ...(mounted ? { ...mounted, region } : {}),
+              ...(volumePlan?.snapshotID
+                ? { volumeSnapshotId: volumePlan.snapshotID }
+                : {}),
             };
 
             return {
@@ -755,7 +1188,7 @@ export class DigitalOceanProvider implements TargetProvider {
       } catch (error) {
         await this.#cleanupFailedFork(
           token,
-          dropletId,
+          destroyMeta,
           input.instanceID,
           store,
         );
@@ -771,18 +1204,17 @@ export class DigitalOceanProvider implements TargetProvider {
       const meta = parseDestroyMeta(destroyMeta);
 
       if (externalRef && externalRef.trim()) {
-        const refId = validateDropletId(externalRef, "externalRef");
-        if (refId !== meta.dropletId) {
+        if (externalRef.trim() !== externalRefFor(meta)) {
           throw new TargetError(
             "destroy_ownership_mismatch",
-            "Refusing to destroy DigitalOcean droplet: externalRef does not match destroyMeta dropletId",
+            "Refusing to destroy DigitalOcean resources: externalRef does not match destroy metadata",
             { status: 409 },
           );
         }
       }
 
       const token = await this.#resolveSecret(meta.apiTokenRef);
-      await this.#destroyAndVerify404(token, meta.dropletId, signal);
+      await this.#destroyResources(token, meta, signal);
 
       if (meta.instanceID) {
         const store = this.#getKnownHostsStore();
@@ -800,39 +1232,55 @@ export class DigitalOceanProvider implements TargetProvider {
       const poolCfg = validateDigitalOceanPoolConfig(pool.config);
       const token = await this.#resolveSecret(poolCfg.apiTokenRef);
       const installTag = formatDoInstallTag(installID);
-      const droplets = await this.#api.listDropletsByTag(
-        token,
-        installTag,
-        signal,
-      );
+      const [droplets, volumes] = await Promise.all([
+        this.#api.listDropletsByTag(token, installTag, signal),
+        this.#api.listVolumesByTag(token, installTag, signal),
+      ]);
 
-      const managed: TargetManagedInstance[] = [];
+      const instances = new Map<string, {
+        droplet?: DigitalOceanDroplet;
+        volume?: DigitalOceanVolume;
+      }>();
       for (const droplet of droplets) {
         if (!hasDoInstallTag(droplet.tags, installID)) continue;
         const instanceID = parseDoInstanceTag(droplet.tags);
         if (!instanceID) continue;
 
-        const parsedCreated = droplet.created_at
-          ? Date.parse(droplet.created_at)
-          : NaN;
-        managed.push({
+        instances.set(instanceID, { droplet });
+      }
+      for (const volume of volumes) {
+        if (!volume.tags?.includes(OTK_DO_TARGET_TAG)) continue;
+        const instanceID = parseDoInstanceTag(volume.tags);
+        if (!instanceID || volume.name !== formatVolumeName(instanceID)) {
+          continue;
+        }
+        const resources = instances.get(instanceID) ?? {};
+        resources.volume = volume;
+        instances.set(instanceID, resources);
+      }
+      return [...instances].map(([instanceID, { droplet, volume }]) => {
+        const createdAt = Date.parse(
+          droplet?.created_at ?? volume?.created_at ?? "",
+        );
+        const meta = {
+          ...(droplet ? { dropletId: droplet.id } : {}),
+          ...(volume ? { volumeId: volume.id, volumeName: volume.name } : {}),
+        };
+        return {
           instanceID,
-          externalRef: String(droplet.id),
+          externalRef: externalRefFor(meta),
           destroyMeta: {
             provider: this.kind,
-            dropletId: droplet.id,
+            ...meta,
             instanceID,
             installID,
             apiTokenRef: poolCfg.apiTokenRef,
-            region: droplet.region?.slug ?? poolCfg.region,
+            region: volume?.region.slug ?? droplet?.region?.slug ??
+              poolCfg.region,
           },
-          ...(Number.isFinite(parsedCreated)
-            ? { createdAt: parsedCreated }
-            : {}),
-        });
-      }
-
-      return managed;
+          ...(Number.isFinite(createdAt) ? { createdAt } : {}),
+        };
+      });
     },
   };
 }
