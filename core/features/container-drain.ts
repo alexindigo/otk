@@ -227,6 +227,20 @@ export function drainBackoffMs(
   return schedule[index];
 }
 
+/** Next durable failure state and retry decision for a failing drain tree. */
+export function drainFailureTransition(
+  prevAttempts: number,
+  maxAttempts: number,
+): { attempts: number; state: "failed" | "blocked"; retry: boolean } {
+  const attempts = prevAttempts + 1;
+  const terminal = attempts >= maxAttempts;
+  return {
+    attempts,
+    state: terminal ? "failed" : "blocked",
+    retry: !terminal,
+  };
+}
+
 /** Project one profile's wire `ContainerDrainSummary` from durable + live state. */
 export function buildDrainSummary(
   record: ContainerDrainRecord,
@@ -1673,7 +1687,7 @@ export class ContainerDrainCoordinator {
         const discoveredChildren = new Map<string, readonly string[]>();
         const queue: string[] = [rootID];
         const seen = new Set<string>();
-        let missingOnSource = false;
+        let quiescenceFailureReason: string | undefined;
 
         while (queue.length) {
           signal.throwIfAborted();
@@ -1689,13 +1703,12 @@ export class ContainerDrainCoordinator {
             );
           } catch (cause) {
             if (signal.aborted) throw cause;
-            // If native reports session missing, skip and record missing on directory if appropriate.
             this.deps.diagnostic(
               "warn",
               `quiescence read failed (${sourceID}/${currentID})`,
               cause,
             );
-            missingOnSource = true;
+            quiescenceFailureReason = errorMessage(cause);
             break;
           }
           quiescenceByID.set(currentID, q);
@@ -1708,8 +1721,23 @@ export class ContainerDrainCoordinator {
           }
         }
 
-        if (missingOnSource) {
-          busySessions += knownGroup.size;
+        if (quiescenceFailureReason !== undefined) {
+          const affected = [...new Set([rootID, ...knownGroup])];
+          const next = drainFailureTransition(
+            existingStates.get(rootID)?.attempts ?? 0,
+            this.#maxAttempts,
+          );
+          this.deps.store.setSessionStates(drainID, affected, next.state, {
+            attempts: next.attempts,
+            reason: quiescenceFailureReason,
+          });
+          if (next.retry) {
+            busySessions += affected.length;
+            this.#scheduleTreeRetry(drainID, rootID, next.attempts);
+          } else {
+            blockedSessions += affected.length;
+            addReason(quiescenceFailureReason);
+          }
           continue;
         }
 
@@ -1850,21 +1878,20 @@ export class ContainerDrainCoordinator {
           reason: string,
         ) => {
           await cleanupAbortedTree(importedIDs);
-          const attempts = (existingStates.get(rootID)?.attempts ?? 0) + 1;
-          if (attempts >= this.#maxAttempts) {
-            this.deps.store.setSessionStates(drainID, treeIDs, "failed", {
-              attempts,
-              reason,
-            });
+          const next = drainFailureTransition(
+            existingStates.get(rootID)?.attempts ?? 0,
+            this.#maxAttempts,
+          );
+          this.deps.store.setSessionStates(drainID, treeIDs, next.state, {
+            attempts: next.attempts,
+            reason,
+          });
+          if (next.retry) {
+            busySessions += treeIDs.length;
+            this.#scheduleTreeRetry(drainID, rootID, next.attempts);
+          } else {
             blockedSessions += treeIDs.length;
             addReason(reason);
-          } else {
-            this.deps.store.setSessionStates(drainID, treeIDs, "blocked", {
-              attempts,
-              reason,
-            });
-            busySessions += treeIDs.length;
-            this.#scheduleTreeRetry(drainID, rootID, attempts);
           }
         };
 
