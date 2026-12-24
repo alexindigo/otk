@@ -16,6 +16,7 @@ import {
   type RequestEvent,
   type RequestRef,
   type ServerFrame,
+  type TaskProjectionReceipt,
   type TranscriptPosition,
 } from "@otk/protocol";
 import { fixtureMessagePolicy } from "../../support/message-pages.ts";
@@ -32,7 +33,8 @@ export type CallStatus =
   | "aborted"
   | "unscripted";
 export type HostReply =
-  | { result: unknown }
+  /** Task writes also carry the task facts their receipt proves. */
+  | { result: unknown; taskProjection?: TaskProjectionReceipt }
   | { error: PublicFailure }
   | { rejected: PublicFailure };
 
@@ -206,6 +208,12 @@ export class FakeHost {
   /** Script replies for `method` (a WebSocket RPC method or an HTTP path). */
   on(method: string, script: CallScript): this {
     this.#scripts.push({ ...script, method, used: 0 });
+    return this;
+  }
+  /** Answer the calls to `method` that no `on` or `hold` script takes, so a
+   * scripted server can stand behind the exceptions a story makes. */
+  otherwise(method: string, script: CallScript): this {
+    this.#builtins.push({ ...script, method, used: 0 });
     return this;
   }
   /** Hold `method`'s results behind a new gate and return it. */
@@ -576,7 +584,7 @@ export class FakeHost {
       seq: 2,
       outcome: "error" in reply
         ? { ok: false, error: reply.error }
-        : { ok: true, result: reply.result },
+        : { ok: true, ...reply },
     };
   }
 
@@ -595,11 +603,20 @@ export class FakeHost {
     const call = this.calls.find((item) =>
       item.transport === "ws" && item.ref?.key === ref.key
     );
+    const id = this.#current()!;
     if (!call) {
-      this.#violate(`resume of unknown request ${ref.key}`);
+      // Made while disconnected: the server asks for the request itself.
+      this.#send(id, {
+        t: "request.rejected",
+        ref,
+        error: {
+          code: "request.input-required",
+          retry: "same-intent",
+          diagnosticID: "story-input-required",
+        },
+      });
       return;
     }
-    const id = this.#current()!;
     if (after < 1) this.#send(id, this.#accepted(ref), call.order);
     if (call.reply) this.#deliver(call, call.deliveries > 0);
   }

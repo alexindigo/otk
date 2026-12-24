@@ -13,6 +13,7 @@ import { FakeHost, hostFailure } from "./fake-host.ts";
 import { Gate, GateClosed } from "./gate.ts";
 import { step, story, StoryFailure } from "./story.ts";
 import { clientPage } from "./client-page.ts";
+import { workspace } from "./workspace.ts";
 import { drain, eventually, until, WaitFailure } from "./waits.ts";
 
 /** A real client connection wired to the fake host and a manual environment. */
@@ -181,13 +182,6 @@ Deno.test("every kind of host violation ends a waiting step", async () => {
     [
       "unscripted subscription to s1",
       (_, socket) => socket.send('{"t":"subscribe","sessionID":"s1"}'),
-    ],
-    [
-      "resume of unknown request k",
-      (_, socket) =>
-        socket.send(
-          JSON.stringify({ t: "request.resume", items: [{ ref, after: 0 }] }),
-        ),
     ],
     [
       "unscripted ws call absent",
@@ -521,6 +515,97 @@ Deno.test("gates expose their transitions", async () => {
   closed.close();
   await assertRejects(() => abandoned, GateClosed);
   assertEquals(closed.state, "closed");
+});
+
+Deno.test("a request made while disconnected is asked for and sent once connected", async () => {
+  const { environment, host, app } = fixture();
+  host.on("permission.list", { reply: { result: [] } });
+  await connect(host, app);
+  host.disconnect();
+  const asked = permissions(app.connection, "s1");
+  await until(() => true, "nothing more");
+  assertEquals(host.callsTo("permission.list"), []);
+  await until(() => host.connected === 2, "the second connection", {
+    advance: { environment, stepMs: 500, maxMs: 60_000 },
+    abort: () => host.violation(),
+  });
+  assertEquals(await asked, []);
+  assertEquals(host.callsTo("permission.list").length, 1);
+  assertEquals(host.violations, []);
+  app.connection.stop();
+});
+
+Deno.test("a fallback answers only what no script takes", async () => {
+  const { host, app } = fixture();
+  host.otherwise("permission.list", { reply: { error: hostFailure() } });
+  host.on("permission.list", { times: 1, reply: { result: [] } });
+  await connect(host, app);
+  assertEquals(await permissions(app.connection, "s1"), []);
+  await assertRejects(() => permissions(app.connection, "s1"));
+  app.connection.stop();
+});
+
+Deno.test("a workspace answers from its state and publishes only when told", async () => {
+  const project = { sidecarId: "local", directory: "/project" };
+  const environment = manualEnvironment({ now: 1_000 });
+  const host = new FakeHost({ now: environment.now });
+  const server = workspace(host, {
+    directory: project.directory,
+    sessions: [{ id: "tstv1-root" }, {
+      id: "tstv1-child",
+      parentID: "tstv1-root",
+    }],
+    tasks: { One: ["tstv1-root"], Two: [] },
+    opened: ["tstv1-child", "tstv1-root"],
+  });
+  assertEquals(server.opened(), ["tstv1-child", "tstv1-root"]);
+  const page = clientPage({ environment, host, history: manualHistory() });
+  const { resources } = page.client;
+  const inbox = resources.inbox(project.sidecarId);
+  const opened = () => [...inbox.openedMarks().keys()].sort();
+  const names = () => inbox.state.inbox.tasks.map(({ id }) => id);
+  await story("a workspace's publications", {
+    host,
+    cleanup: [() => page.close()],
+  }, [
+    step("the baseline", async () => {
+      await page.start();
+      await until(() => host.connected, "the page's connection");
+      server.baseline();
+      assertEquals(names(), ["One", "Two"]);
+      assertEquals(opened(), ["tstv1-child", "tstv1-root"]);
+      assertEquals(
+        resources.entry("local", "tstv1-child")?.hierarchy?.taskID,
+        "One",
+      );
+    }),
+    step("a write is unpublished until told, then sent once", () => {
+      server.setOpened("tstv1-child", false);
+      server.create({ id: "tstv1-new" }, "Two");
+      assertEquals(opened(), ["tstv1-child", "tstv1-root"]);
+      server.publish();
+      assertEquals(opened(), ["tstv1-root"]);
+      assertEquals(
+        resources.entry("local", "tstv1-new")?.hierarchy?.taskID,
+        "Two",
+      );
+      const sent = host.deliveries.length;
+      server.publish();
+      assertEquals(host.deliveries.length, sent, "nothing changed since");
+    }),
+    step("a task write's receipt carries its facts", async () => {
+      host.on("tasks.close", { reply: server.replies.closeTask });
+      await resources.taskActions(project).close("One");
+      assertEquals(
+        inbox.state.inbox.tasks.find(({ id }) => id === "One")?.closed,
+        true,
+      );
+      assertEquals(server.opened(), []);
+      // Publishing the same write afterwards is accepted, not a gap.
+      server.publish();
+      assertEquals(opened(), []);
+    }),
+  ]);
 });
 
 Deno.test("a failed or rejected reply reaches the client as a failure", async () => {
