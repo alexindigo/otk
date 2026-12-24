@@ -29,6 +29,7 @@ import {
   slottedModelKey,
   toggleFavouriteSlottedModel,
 } from "../mod.ts";
+import { matchingSlottedKeys } from "../model-groups.ts";
 import { createProjectProjection } from "../project-projection.ts";
 import { promptPartition } from "../prompt-record.ts";
 import { cachedSessionDirectory } from "../session-actions.ts";
@@ -370,6 +371,93 @@ Deno.test("mergedModelGroups keys by [slot, provider, model], disambiguates coll
   assertEquals(defaultEntry?.name, "Adapter B (default model)");
   assertEquals(defaultEntry?.defaultOffer, true);
   assertEquals(defaultEntry?.ref.model, DEFAULT_MODEL_SENTINEL);
+});
+
+Deno.test("matchingSlottedKeys resolves only entries for the exact provider, model and optional slot", () => {
+  const model = { provider: "shared", model: "model-x" };
+  const sources = ["slot-a", "slot-b", "slot-c"].map((slot) => ({ slot }));
+  const keyA = slottedModelKey("slot-a", model);
+  const keyB = slottedModelKey("slot-b", model);
+  const keyC = slottedModelKey("slot-c", { ...model, provider: "other" });
+  const entries = new Map([[keyB, true], [keyC, true], [keyA, true]]);
+
+  assertEquals(matchingSlottedKeys({ model }, sources, entries), [keyA, keyB]);
+  assertEquals(
+    matchingSlottedKeys({ slot: "slot-b", model }, sources, entries),
+    [keyB],
+  );
+  assertEquals(
+    matchingSlottedKeys({ slot: "slot-c", model }, sources, entries),
+    [],
+  );
+});
+
+Deno.test("mergedModelGroups shows unslotted favourites and recents in every matching slot", () => {
+  const favourite = { provider: "shared", model: "favourite" };
+  const recent = { provider: "shared", model: "recent" };
+  const catalog: ModelCatalog = {
+    defaultState: "unknown",
+    providers: [{
+      id: "shared",
+      name: "Shared",
+      models: [favourite, recent].map(({ model }) => ({
+        id: model,
+        name: model,
+        variants: [],
+        status: "active",
+        free: null,
+      })),
+    }],
+  };
+  const groups = mergedModelGroups(
+    [
+      { slot: "slot-a", label: "Adapter A", catalog, connected: true },
+      { slot: "slot-b", label: "Adapter B", catalog, connected: true },
+    ],
+    migrateModelPreferences([favourite]),
+    migrateModelPreferences([favourite, recent]),
+  );
+  assertEquals(groups.map(({ label }) => label), ["Favourites", "Recent"]);
+  assertEquals(
+    groups.map(({ items }) =>
+      items.map(({ slot, ref, favourite, subtitle }) => ({
+        slot,
+        ref,
+        favourite,
+        subtitle,
+      }))
+    ),
+    [
+      [
+        {
+          slot: "slot-a",
+          ref: favourite,
+          favourite: true,
+          subtitle: "Shared (Adapter A)",
+        },
+        {
+          slot: "slot-b",
+          ref: favourite,
+          favourite: true,
+          subtitle: "Shared (Adapter B)",
+        },
+      ],
+      [
+        {
+          slot: "slot-a",
+          ref: recent,
+          favourite: false,
+          subtitle: "Shared (Adapter A)",
+        },
+        {
+          slot: "slot-b",
+          ref: recent,
+          favourite: false,
+          subtitle: "Shared (Adapter B)",
+        },
+      ],
+    ],
+  );
 });
 
 Deno.test("migrateModelPreferences, recordRecentSlottedModel, and toggleFavouriteSlottedModel preserve slot identity", () => {
