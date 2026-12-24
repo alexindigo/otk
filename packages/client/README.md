@@ -612,14 +612,21 @@ retaining another collection.
 Same-authority newest-page reconciliation retains acquired messages preceding
 its covered suffix. Covered absences, explicit removals, a complete source page
 and changed epoch or transcript version still retire their authoritative scope.
-Replacement pages and recovery parts preserve last-good unfinished text when
-native source coverage is shorter or empty. The existing stream stamp carries
-optional UTF-16 `sourceLength`, so Markdown presentation changes do not
-masquerade as source regression. Incoming epoch/replacement fences still apply;
-explicit removals and terminal snapshots remain authoritative. Retained event
-source stays refreshing across a transport gap; unaligned deltas cannot
-overwrite a newer replacement-only HTTP checkpoint. Terminal recovery reconciles
-the complete native source, including bytes missed during the outage.
+Clockless browser and held previews join through the same acquired-range owner:
+their identities can witness overlap, but never certify current page coverage. A
+held window keeps older cached rows and prunes only covered absences; an empty
+held window clears the cached preview. A disjoint newest page retains the older
+range behind a gap. Its key stays stable while the older range survives pruning.
+On-screen acquisition bridges that gap up to `bridgepages`, leaving the existing
+marker when the ranges remain disjoint. Replacement pages and recovery parts
+preserve last-good unfinished text when native source coverage is shorter or
+empty. The existing stream stamp carries optional UTF-16 `sourceLength`, so
+Markdown presentation changes do not masquerade as source regression. Incoming
+epoch/replacement fences still apply; explicit removals and terminal snapshots
+remain authoritative. Retained event source stays refreshing across a transport
+gap; unaligned deltas cannot overwrite a newer replacement-only HTTP checkpoint.
+Terminal recovery reconciles the complete native source, including bytes missed
+during the outage.
 
 `MessagePage.version` and `transcript.state.version` identify the producer
 generation/session-boundary revision, separately from demand-epoch sequencing.

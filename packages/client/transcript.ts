@@ -87,7 +87,6 @@ import {
   type TranscriptProjection,
   type TranscriptReply,
 } from "./transcript-projection.ts";
-import { reconcileKeyed } from "./reconcile-keyed.ts";
 import type { LocalCache } from "./local-cache.ts";
 
 function promptAfter(
@@ -216,53 +215,6 @@ export function newestCommittedWindow(
   );
   const slice = ids.length > limit ? ids.slice(-limit) : ids;
   return slice.map((id) => projection.state.messagesByID[id]);
-}
-
-export interface CachedPreviewMergePlan {
-  mode: "reconcile" | "replace";
-  items: readonly Message[];
-  removed: string[];
-}
-
-/** Reconcile a clockless cached preview with the first authoritative newest
- * MessagePage:
- * - Overlap (or page.older === null): reconcile in place via reconcileKeyed
- *   and remove held rows >= oldest(page.items) absent from page.items (reverts).
- * - Zero overlap with page.older !== null: replace the window cleanly with
- *   page.items (no disjoint gap islands). */
-export function planCachedPreviewMerge(
-  held: readonly Message[],
-  page: Pick<MessagePage, "items" | "older">,
-): CachedPreviewMergePlan {
-  if (!held.length) {
-    return { mode: "reconcile", items: [...page.items], removed: [] };
-  }
-  const pageIDs = new Set(page.items.map((message) => message.id));
-  const heldIDs = new Set(held.map((message) => message.id));
-  const overlaps = page.items.some((message) => heldIDs.has(message.id));
-  if (page.older === null || overlaps) {
-    const lower = page.items[0];
-    const removed: string[] = [];
-    for (const row of held) {
-      if (
-        !pageIDs.has(row.id) &&
-        (page.older === null ||
-          (lower !== undefined && compareMessages(row, lower) >= 0))
-      ) {
-        removed.push(row.id);
-      }
-    }
-    return {
-      mode: "reconcile",
-      items: reconcileKeyed(held, page.items, (message) => message.id),
-      removed,
-    };
-  }
-  return {
-    mode: "replace",
-    items: [...page.items],
-    removed: held.map((message) => message.id),
-  };
 }
 
 export function mergeQuestionTurns(
@@ -1634,7 +1586,6 @@ export function createTranscript(
     const held = projection.messages().filter((message) =>
       projection.committed(message.id)
     );
-    const wasCachedPreview = !hasBaseline && held.length > 0;
     const pageIDs = new Set(items.map((message) => message.id));
     const recovering = state.recovering.filter((value) =>
       !pageIDs.has(value.messageID)
@@ -1657,18 +1608,8 @@ export function createTranscript(
     uninterruptedLive = true;
     creation = false;
     setState((draft) => {
-      const deleted = wasCachedPreview
-        ? (() => {
-          const merge = planCachedPreviewMerge(held, page);
-          acquired.head(page, held, { same: false });
-          projection.reconcile(merge.items, page);
-          return merge.removed;
-        })()
-        : (() => {
-          const { deleted } = acquired.head(page, held, { same });
-          projection.reconcile(items, page);
-          return deleted;
-        })();
+      const { deleted } = acquired.head(page, held, { same });
+      projection.reconcile(items, page);
       let content: ContentState = attach({
         ...contentMetadata(draft.content),
         revert: info.revert || null,
@@ -1723,7 +1664,7 @@ export function createTranscript(
       const request = load;
       queueMicrotask(() => {
         if (request === load && state.temperature === "screen") {
-          void owner.bridge();
+          void owner.bridge(state.gaps[0]?.key);
         }
       });
     }
@@ -2048,6 +1989,7 @@ export function createTranscript(
       // Window lifetime changes do not turn projected local sends into native
       // input. Replace only the native window; pending entries survive it.
       projection.reset(paintCached ? cachedItems! : []);
+      if (paintCached) acquired.preview(cachedItems!, []);
       publishGaps(draft);
       draft.content = attach(emptyContent());
       draft.loading = !!selection && !paintCached;
@@ -2099,6 +2041,19 @@ export function createTranscript(
       void reacquireNewest("open");
     }
   };
+  const paintPreview = (items: readonly Message[]) => {
+    let content = attach(contentMetadata(state.content));
+    const held = projection.messages().filter((message) =>
+      projection.committed(message.id)
+    );
+    const { deleted } = acquired.preview(items, held);
+    projection.reconcile(items);
+    for (const messageID of deleted) {
+      content = apply(content, { op: "message.remove", messageID });
+    }
+    if (!items.length) applyAuthoritativeHeldPreview(projection, items);
+    return content;
+  };
   const seedHeld = (
     held: HeldMessageWindow,
     pending: NonNullable<typeof boundaryRead>,
@@ -2124,8 +2079,9 @@ export function createTranscript(
     }
     if (!held.items.length && state.syncState !== "cached") return;
     setState((draft) => {
-      const painted = applyAuthoritativeHeldPreview(projection, held.items);
-      draft.content = attach(contentMetadata(draft.content));
+      draft.content = paintPreview(held.items);
+      publishGaps(draft);
+      const painted = held.items.length > 0;
       draft.syncState = painted ? "cached" : "idle";
       draft.loading = !painted;
       draft.continuity = painted ? "ready" : "loading";
@@ -2381,8 +2337,8 @@ export function createTranscript(
         !items.length
       ) return;
       setState((draft) => {
-        applyAuthoritativeHeldPreview(projection, items);
-        draft.content = attach(contentMetadata(draft.content));
+        draft.content = paintPreview(items);
+        publishGaps(draft);
         draft.syncState = "cached";
         draft.loading = false;
         draft.continuity = "ready";
@@ -2392,8 +2348,8 @@ export function createTranscript(
     clearCachedPreview() {
       if (hasBaseline || state.syncState !== "cached") return;
       setState((draft) => {
-        applyAuthoritativeHeldPreview(projection, []);
-        draft.content = attach(contentMetadata(draft.content));
+        draft.content = paintPreview([]);
+        publishGaps(draft);
         draft.syncState = "idle";
         draft.loading = !!selected;
         draft.continuity = selected ? "loading" : "ready";

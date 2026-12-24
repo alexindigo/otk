@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals, assertStrictEquals } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
 import {
   type AssistantMessage,
   type AttentionEntry,
@@ -8,6 +8,7 @@ import {
   type EntityState,
   type InboxSnapshot,
   type Message,
+  MESSAGE_PAGE_SIZE,
   MESSAGE_WINDOW_SIZE,
   type MessagePolicy,
   type UserMessage,
@@ -15,10 +16,7 @@ import {
 import { SidecarConnection } from "../connection.ts";
 import { createEntityStateStore, presentedEntity } from "../entity-state.ts";
 import { createMemoryCacheStorage, LocalCache } from "../local-cache.ts";
-import {
-  newestCommittedWindow,
-  planCachedPreviewMerge,
-} from "../transcript.ts";
+import { newestCommittedWindow } from "../transcript.ts";
 import { createTranscriptProjection } from "../transcript-projection.ts";
 import {
   canAdmitTranscriptJob,
@@ -166,47 +164,6 @@ Deno.test("newestCommittedWindow caps at 50 committed rows and excludes uncommit
   assertEquals(snapshot.length, MESSAGE_WINDOW_SIZE);
   assertEquals(snapshot[0].id, "m15");
   assertEquals(snapshot.at(-1)?.id, "m64");
-});
-
-Deno.test("planCachedPreviewMerge reconciles overlapping pages with revert removal and replaces on zero overlap", () => {
-  const held: Message[] = [
-    msg("s1", "m1", 1),
-    msg("s1", "m2", 2),
-    msg("s1", "m3-reverted", 3),
-    msg("s1", "m4", 4),
-  ];
-
-  // 1. Overlap: preserves object reference for unchanged m2 via reconcileKeyed,
-  // removes m3-reverted (>= oldest m2, absent from page), keeps older m1.
-  const overlap = planCachedPreviewMerge(held, {
-    items: [
-      msg("s1", "m2", 2),
-      msg("s1", "m4", 4, "updated"),
-      msg("s1", "m5", 5),
-    ],
-    older: "cursor:m2",
-  });
-  assertEquals(overlap.mode, "reconcile");
-  assertEquals(overlap.removed, ["m3-reverted"]);
-  assertStrictEquals(overlap.items[0], held[1]);
-  assertEquals(overlap.items.map((m) => m.id), ["m2", "m4", "m5"]);
-
-  // 2. older === null: removes every held row absent from page.items.
-  const exhausted = planCachedPreviewMerge(held, {
-    items: [msg("s1", "m4", 4)],
-    older: null,
-  });
-  assertEquals(exhausted.mode, "reconcile");
-  assertEquals(exhausted.removed, ["m1", "m2", "m3-reverted"]);
-
-  // 3. Zero overlap with older !== null: replaces window cleanly (no gap island).
-  const disjoint = planCachedPreviewMerge(held, {
-    items: [msg("s1", "m90", 90), msg("s1", "m91", 91)],
-    older: "cursor:m90",
-  });
-  assertEquals(disjoint.mode, "replace");
-  assertEquals(disjoint.removed, ["m1", "m2", "m3-reverted", "m4"]);
-  assertEquals(disjoint.items.map((m) => m.id), ["m90", "m91"]);
 });
 
 Deno.test("cold boot paints cached transcript synchronously on frame 0 before welcome and refreshes quietly", async () => {
@@ -495,39 +452,144 @@ for (const temperature of ["screen", "warm"] as const) {
   });
 }
 
-Deno.test("zero-overlap newest page replaces cached preview cleanly with no disjoint gap island", async () => {
-  const policy: MessagePolicy = { ...fixtureMessagePolicy, coolms: 100 };
-  const f = fixture({ policy, principal: "alice" });
+for (const reverted of [false, true]) {
+  Deno.test(
+    `disjoint cached rows survive newest acquisition until automatic bridging ${
+      reverted ? "removes reverted rows" : "joins their range"
+    }`,
+    async () => {
+      const f = fixture({ policy: fixtureMessagePolicy, principal: "alice" });
+      try {
+        const all = Array.from({ length: 31 }, (_, i) => msg("a", `m${i}`, i));
+        const cached = reverted
+          ? [msg("a", "old-0", 0), msg("a", "old-1", 1)]
+          : all.slice(0, 2);
+        await f.cache.saveTranscript("a", cached);
+        const target = { sidecarId: "server", sessionID: "a" };
+        f.owner.setDemand({
+          scope: { sidecarId: "server", directory: "/a" },
+          sessions: [target],
+          selected: target,
+        });
+        const a = f.owner.get(target)!;
+        assertEquals(a.state.syncState, "cached");
+        assertEquals(a.state.messageIDs, cached.map(({ id }) => id));
+
+        replyRequest(
+          f.connection.rpc,
+          f.requests.shift()!,
+          fixturePage("a", all),
+        );
+        await flush();
+        assertEquals(a.state.syncState, "live");
+        assertEquals(
+          a.state.messageIDs,
+          [
+            ...cached,
+            ...all.slice(21),
+          ].map(({ id }) => id),
+        );
+        assertEquals(
+          a.state.gaps.map(({ key, newer, older }) => ({
+            key,
+            newer,
+            older,
+          })),
+          [{ key: `gap:${cached[1].id}`, newer: "m21", older: cached[1].id }],
+        );
+
+        for (
+          const before of reverted
+            ? ["fixture:21", "fixture:11", "fixture:1"]
+            : [
+              "fixture:21",
+              "fixture:11",
+            ]
+        ) {
+          const request = f.requests.shift();
+          assert(
+            request,
+            `automatic bridging continues to the cached range: ${
+              JSON.stringify({
+                before,
+                gaps: a.state.gaps,
+                olderCursor: a.state.olderCursor,
+                cached: cached.filter(({ id }) => a.state.messagesByID[id]).map(
+                  ({
+                    id,
+                  }) => id,
+                ),
+              })
+            }`,
+          );
+          assertEquals((request.params as { before: string }).before, before);
+          replyRequest(
+            f.connection.rpc,
+            request,
+            fixturePage("a", all, before),
+          );
+          await flush();
+        }
+        assertEquals(a.state.messageIDs, all.map(({ id }) => id));
+        assertEquals(a.state.gaps, []);
+        assertEquals(a.state.olderCursor, reverted ? null : "fixture:1");
+        assertEquals(a.state.exhausted, reverted);
+        assertEquals(f.requests.length, 0);
+        if (reverted) {
+          assertEquals(a.state.messagesByID["old-0"], undefined);
+          assertEquals(a.state.messagesByID["old-1"], undefined);
+        }
+      } finally {
+        f.stop();
+      }
+    },
+  );
+}
+
+Deno.test("a server held window of 50 keeps older overlapping cached rows and prunes covered absences", async () => {
+  const f = fixture({ policy: fixtureMessagePolicy, principal: "alice" });
   try {
-    await f.cache.saveTranscript("a", [
-      msg("a", "old-1", 1),
-      msg("a", "old-2", 2),
-    ]);
-    const aTarget = { sidecarId: "server", sessionID: "a" };
+    const all = Array.from({ length: 61 }, (_, i) => msg("a", `m${i}`, i));
+    await f.cache.saveTranscript("a", all.slice(0, 50));
+    const target = { sidecarId: "server", sessionID: "a" };
     f.owner.setDemand({
       scope: { sidecarId: "server", directory: "/a" },
-      sessions: [aTarget],
-      selected: aTarget,
+      sessions: [target],
+      selected: target,
     });
-    const a = f.owner.get(aTarget)!;
+    const a = f.owner.get(target)!;
+    const request = f.requests[0];
+    const held = all.slice(10).filter(({ id }) => id !== "m29");
+    assertEquals(held.length, MESSAGE_WINDOW_SIZE);
+    f.owner.receive("server", {
+      t: "load.chunk",
+      request: request.ref,
+      epoch: f.connection.viewEpoch,
+      load: {
+        id: request.ref.key,
+        scope: { kind: "session-messages", sessionID: "a" },
+        boundary: { kind: "page", limit: MESSAGE_PAGE_SIZE },
+        generation: "pending",
+        revision: 0,
+        state: "loading",
+      },
+      data: {
+        kind: "message-page",
+        page: null,
+        held: { generation: 0, items: held },
+      },
+    }, true);
     assertEquals(a.state.syncState, "cached");
-    assertEquals(a.state.messageIDs, ["old-1", "old-2"]);
-
-    const req = f.requests.shift()!;
-    const fresh = Array.from(
-      { length: 10 },
-      (_, i) => msg("a", `new-${i}`, 100 + i),
+    assertEquals(
+      a.state.messageIDs,
+      all.filter(({ id }) => id !== "m29").map(({
+        id,
+      }) => id),
     );
-    replyRequest(f.connection.rpc, req, {
-      ...fixturePage("a", fresh),
-      older: "cursor:new-0",
-    });
-    await flush();
-    assertEquals(a.state.syncState, "live");
-    assertEquals(a.state.messageIDs, fresh.map((m) => m.id));
-    assertEquals(a.state.messagesByID["old-1"], undefined);
-    assertEquals(a.state.olderCursor, "cursor:new-0");
+    assertEquals(a.state.messagesByID["m29"], undefined);
     assertEquals(a.state.gaps, []);
+    assertEquals(a.state.exhausted, false);
+    assertEquals(f.requests.length, 1);
   } finally {
     f.stop();
   }

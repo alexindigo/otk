@@ -23,12 +23,13 @@ interface PageLink {
 
 interface Range {
   key: string;
+  gap?: string;
   // In acquisition order. Links at or after `next` are parked, not proof.
   links: Map<MessageCursor | undefined, PageLink>;
   next: Frontier;
   ids: Map<string, Position>;
-  // Acquired from a raw page or uninterrupted live delivery. Replayed bodies
-  // may be retained in ids without witnessing page overlap.
+  // Raw pages, uninterrupted live delivery and clockless preview identities
+  // can witness overlap. Replayed bodies cannot.
   overlapIDs: Set<string>;
   observed: Set<string>;
 }
@@ -85,7 +86,7 @@ function newest(messages: readonly Message[]): Range {
 function joins(
   range: Range,
   page: readonly Message[],
-  older: MessageCursor | null,
+  older: Frontier,
   same: boolean,
 ) {
   return page.some(({ id }) => range.overlapIDs.has(id)) ||
@@ -137,7 +138,7 @@ function absorb(
 function absent(
   held: Iterable<Position>,
   items: readonly Message[],
-  older: MessageCursor | null,
+  older: Frontier,
   upper?: Position,
 ) {
   const lower = items[0];
@@ -198,6 +199,45 @@ export function createAcquiredRange() {
         ? [{ key, first: oldest.id, last: latest.id, next }]
         : [];
     });
+
+  function gapKey(id: string) {
+    const range = ranges.find(({ ids }) => ids.has(id))!;
+    if (range.gap) return range.gap;
+    const base = `gap:${id}`;
+    let key = base;
+    for (let suffix = 1; ranges.some(({ gap }) => gap === key); suffix++) {
+      key = `${base}:${suffix}`;
+    }
+    return range.gap = key;
+  }
+
+  function replaceHead(
+    head: Range,
+    items: readonly Message[],
+    held: readonly Message[],
+    same: boolean,
+    older: Frontier,
+  ) {
+    const loaded = new Set(head.ids.keys());
+    let count = 0;
+    for (const range of ranges) {
+      if (!joins(range, items, older, same)) break;
+      absorb(head, range, same, loaded);
+      count++;
+    }
+    const retained = ranges.slice(count);
+    if (!same) {
+      for (const range of retained) {
+        range.links.clear();
+        range.observed.clear();
+        if (range.next !== null) range.next = undefined;
+      }
+    }
+    const deleted = absent(held, items, older);
+    ranges = [head, ...retained];
+    prune(deleted, items, head);
+    return { joined: count > 0, deleted };
+  }
 
   function extend(
     key: string,
@@ -277,6 +317,21 @@ export function createAcquiredRange() {
       paging.clear();
       anchor.clear();
     },
+    preview(items: readonly Message[], held: readonly Message[]) {
+      const head = newest(items);
+      for (const message of items) {
+        head.ids.set(message.id, position(message));
+        head.overlapIDs.add(message.id);
+      }
+      const { deleted } = replaceHead(
+        head,
+        items,
+        held,
+        false,
+        items.length ? undefined : null,
+      );
+      return { deleted };
+    },
     head(
       page: Pick<MessagePage, "items" | "older">,
       held: readonly Message[],
@@ -284,25 +339,7 @@ export function createAcquiredRange() {
     ) {
       const head = newest(page.items);
       install(head, undefined, page.older, page.items);
-      const loaded = new Set(head.ids.keys());
-      let count = 0;
-      for (const range of ranges) {
-        if (!joins(range, page.items, page.older, same)) break;
-        absorb(head, range, same, loaded);
-        count++;
-      }
-      const retained = ranges.slice(count);
-      if (!same) {
-        for (const range of retained) {
-          range.links.clear();
-          range.observed.clear();
-          if (range.next !== null) range.next = undefined;
-        }
-      }
-      const deleted = absent(held, page.items, page.older);
-      ranges = [head, ...retained];
-      prune(deleted, page.items, head);
-      return { joined: count > 0, deleted };
+      return replaceHead(head, page.items, held, same, page.older);
     },
     extend,
     /** Read against the exact acquired range, not a key a replacement can reuse. */
@@ -362,7 +399,7 @@ export function createAcquiredRange() {
     gaps(): readonly CoverageGap[] {
       const rows = bounds();
       return rows.slice(1).map((older, i) => ({
-        key: `gap:${older.last}`,
+        key: gapKey(older.last),
         newer: rows[i].first,
         older: older.last,
       }));
@@ -456,6 +493,7 @@ export function createAcquiredRange() {
               [...ids.keys()].filter((id) => range.overlapIDs.has(id)),
             ),
             key: i === 0 ? range.key : `range:${last}`,
+            gap: i === 0 ? range.gap : undefined,
             links,
             next: frontier,
             observed: new Set([...ids.keys()].filter((id) => proof.has(id))),
