@@ -10,6 +10,7 @@ import {
   heldTranscriptsMigrations,
   permissionMigrations,
   placeEpochsMigrations,
+  pluginRetirementMigrations,
   pluginStorageMigrations,
   prefsMigrations,
   profileInstancesMigrations,
@@ -54,4 +55,5 @@ export const applicationMigrations = [
   heldTranscriptsMigrations,
   containerDrainsMigrations,
   computeTargetsMigrations,
+  pluginRetirementMigrations,
 ] as const;

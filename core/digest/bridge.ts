@@ -55,6 +55,7 @@ import type {
   UsageReadInput,
 } from "@otk/contract";
 import type { ReaderReadResult } from "./reader-generations.ts";
+import { providerAreaPath } from "./provider-area.ts";
 import { openInstanceStorage } from "./reader-storage.ts";
 import { imageListFact } from "../reports/capability-data.ts";
 import { usageReadFacts } from "../reports/hosted-reads.ts";
@@ -158,6 +159,10 @@ class ReaderGenerationEnded extends StoppedError {}
 export class DigestBridge implements DigestPort {
   readonly reportsAdmission = true;
   #adapterArea?: ReturnType<typeof openInstanceStorage>;
+  /** Where `adapterStorage` keeps its records on disk. */
+  get adapterAreaPath(): string {
+    return providerAreaPath(this.options.statePath, this.options.provider);
+  }
   get adapterStorage(): Storage {
     if (this.#stop) throw new StoppedError("Digest bridge is stopped");
     return (this.#adapterArea ??= openInstanceStorage(

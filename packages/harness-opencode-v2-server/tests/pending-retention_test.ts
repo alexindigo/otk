@@ -221,3 +221,41 @@ for (const kind of ["question", "permission"] as const) {
     }
   });
 }
+
+for (const listed of [true, false]) {
+  test(`V2 retention ${listed ? "protects the requests the runtime still lists" : "protects every unsettled request until all locations have listed theirs"}`, async () => {
+    const waiting = {
+      id: "per_wait",
+      sessionID: "ses_fixture",
+      action: "read",
+      resources: ["README.md"],
+    };
+    const { host: { native: { transcript, pending } } } =
+      await hostedTranscript(
+        function observeNativeRead(path) {
+          if (path === "/api/permission/request") {
+            return listed
+              ? Response.json({ location, data: [waiting] })
+              : new Response(null, { status: 500 });
+          }
+          if (path === "/api/form") {
+            return Response.json({ location, data: [] });
+          }
+          return undefined;
+        },
+        {},
+        policy,
+        undefined,
+        [location],
+      );
+    const protects = transcript.options.requestWaiting!;
+    assertEquals(pending.waiting("per_wait"), listed);
+    assertEquals(protects("per_wait"), true);
+    assertEquals(protects("per_gone"), !listed);
+    if (!listed) return;
+    pending.settle("permission", "per_wait", "ses_fixture");
+    assertEquals(protects("per_wait"), false);
+    pending.acceptPermission(undefined, { ...waiting, id: "per_unlocated" });
+    assertEquals(protects("per_unlocated"), true);
+  });
+}

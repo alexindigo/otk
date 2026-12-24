@@ -154,6 +154,27 @@ through the core diagnostics owner on stderr, never protocol stdout. This does
 not disable SQLite's native WAL-index mapping or contain a fatal native signal;
 durable installations still require process supervision.
 
+### Returning freed space
+
+Deleting rows leaves free pages in the file. Every new store file is created
+with `auto_vacuum=INCREMENTAL`, so those pages can go back to the filesystem. A
+commit through `transaction` or `write` arms one timer on the same connection.
+Each step releases at most `RECLAIM_PAGES` pages, and steps run 100 ms apart
+until `RECLAIM_RESERVE_PAGES` free pages are left for new rows. An open
+transaction or another writer's lock postpones a step without waiting for it.
+Failures are reported once to `observerError` and retried with a growing delay.
+The checkpoint worker then shortens the file.
+`reclaim: { pages, reservePages, intervalMs }` overrides the limits.
+
+SQLite fixes this format when it writes the first page. A file created earlier
+keeps `auto_vacuum=NONE`: it reuses its free pages but never shrinks. The
+[offline compaction](../../tools/migrations/README.md#compact-a-database)
+converts it. `openExclusiveDatabase(path)` gives such offline work sole use of
+an existing file and folds the write-ahead log in. With such a log, as every OTK
+uses it, it fails while any other connection is open. In a file without one an
+idle connection goes unnoticed, so stop every other user first.
+`createOfflineDatabase(path, format)` makes the new file in the current format.
+
 ### Composable writes and request receipts
 
 `CatalogSnapshots` and `catalogSnapshotsMigrations` add the optional

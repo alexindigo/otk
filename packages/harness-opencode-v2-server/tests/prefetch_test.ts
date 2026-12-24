@@ -226,6 +226,110 @@ Deno.test("recovered failure context enriches archive and durable origin without
     await f.value.stop();
   }
 });
+for (const first of ["live", "history"] as const) {
+  for (const named of [true, false]) {
+    Deno.test(`one execution failure keeps one record when ${first} delivery comes first (${named ? "native" : "no"} event ID)`, async () => {
+      const error = { type: "APIError", message: "Provider limit" };
+      const f = fixture(undefined, undefined, [{
+        id: "msg_19",
+        type: "idle",
+        outcome: "failed",
+        error,
+        time: { created: 19 },
+      } as NativeMessage]);
+      const live = () =>
+        f.value.executionFailure({
+          ...(named && { id: "evt_19" }),
+          type: "session.execution.failed",
+          created: 19,
+          data: { sessionID: "ses_prefetch", error },
+        });
+      const history = () => f.value.page(id);
+      const records = async () =>
+        (await f.value.requests.page(id, undefined, 10)).map((row) => row.id);
+      try {
+        await (first === "live" ? live() : history());
+        const once = await records();
+        assertEquals(once.length, 1);
+        if (named || first === "history") {
+          assertEquals(once, ["request:failure:execution:evt_19"]);
+        }
+        await (first === "live" ? history() : live());
+        await live();
+        assertEquals(await records(), once);
+        const page = await f.value.page(id);
+        assertEquals(
+          page.items.filter((row) => row.id.startsWith("request:failure:"))
+            .map((row) => row.id),
+          once,
+        );
+        // A later failure with the same cause is another fact.
+        await f.value.executionFailure({
+          type: "session.execution.failed",
+          created: 20,
+          data: { sessionID: "ses_prefetch", error },
+        });
+        assertEquals((await records()).length, 2);
+      } finally {
+        await f.value.stop();
+      }
+    });
+  }
+}
+for (const deliveries of [0, 1, 2]) {
+  for (const read of ["page", "archive"] as const) {
+    Deno.test(`two execution failures with one time and reason stay two records (${deliveries} unnamed live, ${read} first)`, async () => {
+      const error = { type: "APIError", message: "Provider limit" };
+      const f = fixture(
+        undefined,
+        undefined,
+        [18, 19].map((n) => ({
+          id: `msg_${n}`,
+          type: "idle",
+          outcome: "failed",
+          error,
+          time: { created: 19 },
+        } as NativeMessage)),
+      );
+      const live = (native?: string) =>
+        f.value.executionFailure({
+          ...(native && { id: native }),
+          type: "session.execution.failed",
+          created: 19,
+          data: { sessionID: "ses_prefetch", error },
+        });
+      const failures = (items: readonly { id: string }[]) =>
+        items.map((row) => row.id).filter((id) =>
+          id.startsWith("request:failure:")
+        ).sort();
+      const records = async () =>
+        failures(await f.value.requests.page(id, undefined, 10));
+      try {
+        for (let n = 0; n < deliveries; n++) await live();
+        if (read === "archive") {
+          const before = await records();
+          const archive = failures((await f.value.snapshot(id)).items);
+          assertEquals(new Set(archive).size, 2);
+          assertEquals(archive.length, 2);
+          assertEquals(await records(), before, "An archive retains nothing");
+        }
+        const both = failures((await f.value.page(id)).items);
+        assertEquals(new Set(both).size, 2);
+        assertEquals(both.length, 2);
+        assertEquals(await records(), both);
+        // Every later delivery and read of either failure finds its own record.
+        for (const native of [undefined, "evt_18", "evt_19"]) {
+          await live(native);
+        }
+        assertEquals(await records(), both);
+        assertEquals(failures((await f.value.page(id)).items), both);
+        assertEquals(failures((await f.value.snapshot(id)).items), both);
+      } finally {
+        await f.value.stop();
+      }
+    });
+  }
+}
 Deno.test("a retained failure's known parent remains its origin authority when later context disagrees", async () => {
   const error = { type: "APIError", message: "Provider limit", status: 403 };
   const f = fixture(

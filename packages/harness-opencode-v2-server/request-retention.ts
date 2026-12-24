@@ -3,6 +3,19 @@ import { parseJson } from "@otk/json";
 import type { Storage, StorageWrite } from "@otk/contract";
 import type { mapMessage } from "./classify.ts";
 import { putRecord, Records } from "./records.ts";
+import {
+  ageKey,
+  agePrefix,
+  LIFECYCLE_BATCH,
+  type LifecycleBackfill,
+  MAX_RETAINED_REQUESTS,
+  parseAgeKey,
+  parseBackfill,
+  parseRecordTail,
+  pointerDelta,
+  recordAge,
+  recountAfter,
+} from "./request-lifecycle.ts";
 
 type RetainedMessage = ReturnType<typeof mapMessage>;
 
@@ -33,6 +46,10 @@ export interface RetainedRequest {
   /** Stored without `sourceOrder`; the position projects it. */
   outcome?: RetainedMessage;
   position?: RequestPosition;
+  /** First observation of a record that has no outcome yet. */
+  observed?: number;
+  /** The native fact a record made without its ID turned out to describe. */
+  native?: string;
 }
 export interface RequestEdge {
   created: number;
@@ -57,6 +74,9 @@ export interface RequestRetention {
   observe(
     value: Required<Pick<RetainedRequest, "id" | "sessionID" | "request">>,
   ): Promise<void>;
+  /** The first native ID to claim a record keeps it; returns whether this one
+   * has it. */
+  claim(sessionID: string, id: string, native: string): Promise<boolean>;
   /** Next rank after the observations already placed at `after`. */
   rank(sessionID: string, after: number): Promise<number>;
   page(
@@ -70,6 +90,8 @@ export interface RequestRetention {
   /** Retires sequence-anchored observations at or after a committed boundary. */
   retire(sessionID: string, from: number): Promise<number>;
   remove(sessionID: string): Promise<void>;
+  /** One bounded migration or pruning step; false when nothing is left to do. */
+  maintain(): Promise<boolean>;
   close(): Promise<void>;
 }
 /** Projects a position into the protocol's numeric order. Never an integer. */
@@ -78,8 +100,6 @@ export function positionOrder(position: RequestPosition): number | undefined {
     ? undefined
     : position.after + position.rank / (position.rank + 1);
 }
-export const MAX_SETTLED_REQUESTS = 5000;
-
 /** Encode a thin index pointer referencing the single canonical identity payload. */
 export function encodeIndexPointer(id: string, sourceOrder?: number): string {
   return JSON.stringify(
@@ -108,6 +128,18 @@ export function decodeIndexEntry(
   return parsed as RetainedMessage;
 }
 
+/** The record an index row belongs to; undefined when the row names none. */
+export function indexOwner(raw: string): string | undefined {
+  let row: { ref?: unknown; id?: unknown } | null;
+  try {
+    row = parseJson(raw);
+  } catch {
+    return;
+  }
+  if (typeof row?.ref === "string") return row.ref;
+  return typeof row?.id === "string" ? requestKey(row.id) : undefined;
+}
+
 /** A settled request is a keyed transcript row, not a native message GET. */
 export async function retainedRequestMessage(
   requests: Pick<RequestRetention, "get" | "cutoff">,
@@ -127,15 +159,12 @@ export async function retainedRequestMessage(
 }
 const prefix = (sessionID: string, kind: string) =>
   `requests/${kind}/${encodeURIComponent(sessionID)}/`;
-const settledPrefix = "requests/settled/";
-const settledCountKey = "requests/settled-count";
-const ascending = (value: number) =>
-  String(Math.max(0, Math.min(Number.MAX_SAFE_INTEGER, Math.trunc(value))))
-    .padStart(16, "0");
-const settledKey = (sessionID: string, id: string, created: number) =>
-  `${settledPrefix}${ascending(created)}/${encodeURIComponent(sessionID)}/${
-    encodeURIComponent(id)
-  }`;
+const identityPrefix = "requests/identity/";
+const identityKey = (sessionID: string, id: string) =>
+  prefix(sessionID, "identity") + encodeURIComponent(id);
+const schemaKey = "requests/schema";
+const countKey = "requests/settled-count";
+const backfillKey = "requests/backfill";
 const reverseID = (id: string) =>
   Array.from(
     id.split(""),
@@ -153,27 +182,179 @@ function sequenceAfter(order: number): string | null | undefined {
   if (!fraction) return after < 1 ? null : descending(after - 1) + "/";
   return sequenceKey(after, Math.round(fraction / (1 - fraction)));
 }
+function indexRows(value: RetainedRequest): [string, string][] {
+  const { outcome, position } = value;
+  if (!outcome) return [];
+  const edge = { created: outcome.time.created, id: outcome.id };
+  const rows: [string, string][] = [[
+    prefix(value.sessionID, "timeline") + clockKey(edge),
+    encodeIndexPointer(value.id),
+  ]];
+  const order = position && positionOrder(position);
+  if (order !== undefined) {
+    rows.push([
+      prefix(value.sessionID, "sequence") +
+      sequenceKey(position!.after!, position!.rank),
+      encodeIndexPointer(value.id, order),
+    ]);
+  } else if (position) {
+    // Pending and clock positions keep a clock placement, so an
+    // interrupted resolution never leaves the record without a page index.
+    rows.push([
+      prefix(value.sessionID, "unanchored") + clockKey(edge),
+      encodeIndexPointer(value.id),
+    ]);
+  }
+  return rows;
+}
+const pointerOf = (value: RetainedRequest) =>
+  ageKey({
+    created: recordAge(value),
+    sessionID: value.sessionID,
+    id: value.id,
+  });
+/** The placement fields an unreadable record still carries, if any. */
+export function salvageRequest(
+  sessionID: string,
+  id: string,
+  raw: string | undefined,
+): RetainedRequest {
+  const bare = { sessionID, id };
+  let row: Partial<RetainedRequest> | null;
+  try {
+    row = raw === undefined ? null : parseJson(raw);
+  } catch {
+    return bare;
+  }
+  const outcome = row?.outcome, position = row?.position;
+  if (
+    typeof outcome?.id !== "string" ||
+    typeof outcome.time?.created !== "number"
+  ) {
+    return typeof row?.observed === "number"
+      ? { ...bare, observed: row.observed }
+      : bare;
+  }
+  return {
+    ...bare,
+    outcome,
+    ...(position && typeof position.rank === "number" &&
+        (position.after === null || typeof position.after === "number")
+      ? { position }
+      : {}),
+  };
+}
+/** Where the index rows of an unreadable record can be. Damaged fields may
+ * name the place of another record, so check each row's owner. */
+export function unreadableIndexKeys(
+  salvaged: RetainedRequest,
+  created: number,
+): string[] {
+  const { sessionID, id } = salvaged;
+  const keys = new Set(indexRows(salvaged).map(([key]) => key));
+  for (const messageID of [id, `request:${id}`]) {
+    for (const kind of ["timeline", "unanchored"]) {
+      keys.add(prefix(sessionID, kind) + clockKey({ created, id: messageID }));
+    }
+  }
+  return [...keys];
+}
+/** The record count is read, changed and written by exactly one instance. */
+const owners = new WeakMap<Storage, V2RequestRetention>();
 export class V2RequestRetention implements RequestRetention {
   readonly #records: Records;
+  readonly #cap: number;
+  readonly #waiting: (id: string) => boolean;
+  readonly #now: () => number;
+  readonly #diagnostic: (error: unknown) => void;
+  readonly #overdue: () => void;
+  #owned?: Storage;
+  #backfill?: LifecycleBackfill;
+  /** Pointers up to here all belong to waiting requests. */
+  #pruneAfter?: string;
   constructor(
     storage?: () => Storage | undefined,
-    readonly maxSettled = MAX_SETTLED_REQUESTS,
+    options: {
+      cap?: number;
+      /** Whether an unsettled request may still get an answer. */
+      waiting?(id: string): boolean;
+      now?(): number;
+      diagnostic?(error: unknown): void;
+      /** A write left more records than the cap: `maintain` has work again. */
+      overdue?(): void;
+    } = {},
   ) {
-    if (!Number.isSafeInteger(maxSettled) || maxSettled < 1) {
-      throw new TypeError("Invalid settled request retention cap");
+    this.#cap = options.cap ?? MAX_RETAINED_REQUESTS;
+    if (!Number.isSafeInteger(this.#cap) || this.#cap < 1) {
+      throw new TypeError("Invalid request retention cap");
     }
+    this.#waiting = options.waiting ?? (() => false);
+    this.#now = options.now ?? Date.now;
+    this.#diagnostic = options.diagnostic ?? (() => {});
+    this.#overdue = options.overdue ?? (() => {});
     this.#records = new Records(storage);
   }
   initialize(): Promise<void> {
     return this.#records.ordered(async () => {
       if (!this.#records.storage()) return;
-      const key = "requests/schema";
-      const previous = await this.#records.get(key);
-      if (previous !== undefined && previous !== "1") {
+      const schema = await this.#records.get(schemaKey);
+      if (schema !== undefined && schema !== "1" && schema !== "2") {
         throw new Error("Unsupported V2 request schema");
       }
-      await this.#records.persistStaged([putRecord(key, "1")]);
+      this.#claim();
+      this.#pruneAfter = undefined;
+      if (this.#records.staged) {
+        // Staged pointers were never part of the stored count: recount.
+        this.#backfill = { phase: "pointers" };
+        await this.#records.persistStaged([
+          putRecord(schemaKey, "1"),
+          putRecord(countKey, String(await this.#storedCount())),
+          putRecord(backfillKey, JSON.stringify(this.#backfill)),
+        ]);
+        return;
+      }
+      const current = schema === "2" || schema === undefined &&
+          !(await this.#records.keys(identityPrefix, 1)).length;
+      if (current) this.#backfill = undefined;
+      else {
+        this.#backfill = parseBackfill(await this.#records.get(backfillKey));
+      }
+      await this.#records.batch([putRecord(schemaKey, current ? "2" : "1")]);
     });
+  }
+  #claim(): void {
+    const storage = this.#records.storage();
+    if (!storage || storage === this.#owned) return;
+    if (owners.has(storage)) {
+      throw new Error("Retained requests already have an owner");
+    }
+    this.#release();
+    owners.set(this.#owned = storage, this);
+  }
+  #release(): void {
+    if (this.#owned) owners.delete(this.#owned);
+    this.#owned = undefined;
+  }
+  async #storedCount(): Promise<number> {
+    const count = Number(await this.#records.get(countKey) ?? 0);
+    return Number.isSafeInteger(count) && count > 0 ? count : 0;
+  }
+  /** The only path that writes age pointers, so the count and the running
+   * recount always change in the same batch as the pointers they describe. */
+  async #commit(
+    writes: StorageWrite[],
+    backfill = recountAfter(this.#backfill, writes),
+  ): Promise<{ count: number; delta: number }> {
+    this.#claim();
+    const delta = pointerDelta(writes);
+    const count = Math.max(0, await this.#storedCount() + delta);
+    if (delta) writes.push(putRecord(countKey, String(count)));
+    if (backfill && backfill !== this.#backfill) {
+      writes.push(putRecord(backfillKey, JSON.stringify(backfill)));
+    }
+    await this.#records.batch(writes);
+    this.#backfill = backfill;
+    return { count, delta };
   }
   get(sessionID: string, id: string): Promise<RetainedRequest | undefined> {
     return this.#records.ordered(() => this.#read(sessionID, id));
@@ -182,9 +363,7 @@ export class V2RequestRetention implements RequestRetention {
     sessionID: string,
     id: string,
   ): Promise<RetainedRequest | undefined> {
-    const value = await this.#records.get(
-      prefix(sessionID, "identity") + encodeURIComponent(id),
-    );
+    const value = await this.#records.get(identityKey(sessionID, id));
     if (!value) return;
     const row = parseJson<RetainedRequest & { version: unknown }>(value);
     if (row.version !== 1 || row.sessionID !== sessionID || row.id !== id) {
@@ -192,132 +371,219 @@ export class V2RequestRetention implements RequestRetention {
     }
     return row;
   }
-  #keys(value: RetainedRequest): [string, string][] {
-    const { outcome, position } = value;
-    if (!outcome) return [];
-    const edge = { created: outcome.time.created, id: outcome.id };
-    const keys: [string, string][] = [[
-      prefix(value.sessionID, "timeline") + clockKey(edge),
-      encodeIndexPointer(value.id),
-    ]];
-    const order = position && positionOrder(position);
-    if (order !== undefined) {
-      keys.push([
-        prefix(value.sessionID, "sequence") +
-        sequenceKey(position!.after!, position!.rank),
-        encodeIndexPointer(value.id, order),
-      ]);
-    } else if (position) {
-      // Pending and clock positions keep a clock placement, so an
-      // interrupted resolution never leaves the record without a page index.
-      keys.push([
-        prefix(value.sessionID, "unanchored") + clockKey(edge),
-        encodeIndexPointer(value.id),
-      ]);
+  /** A record, or what is left of one that can no longer be read. */
+  async #inspect(sessionID: string, id: string): Promise<
+    | { record: RetainedRequest | undefined }
+    | { salvaged: RetainedRequest; error: unknown }
+  > {
+    try {
+      const record = await this.#read(sessionID, id);
+      if (
+        record?.outcome && (typeof record.outcome.id !== "string" ||
+          typeof record.outcome.time?.created !== "number")
+      ) throw new Error("Invalid V2 retained outcome");
+      return { record };
+    } catch (error) {
+      let raw: string | undefined;
+      try {
+        raw = await this.#records.get(identityKey(sessionID, id));
+      } catch { /* the stored value itself is not a record */ }
+      return { salvaged: salvageRequest(sessionID, id, raw), error };
     }
-    return keys;
   }
-  #settledKeyOf(value: RetainedRequest): string | undefined {
-    return value.outcome
-      ? settledKey(value.sessionID, value.id, value.outcome.time.created)
-      : undefined;
+  async #present(key: string): Promise<boolean> {
+    return await this.#records.get(key) !== undefined;
   }
-  async #adjustSettledCount(
-    writes: StorageWrite[],
-    delta: number,
-  ): Promise<number> {
-    const current = Number(await this.#records.get(settledCountKey) ?? 0);
-    const next = Math.max(0, current + delta);
-    writes.push(putRecord(settledCountKey, String(next)));
-    return next;
-  }
-  async #pruneSettled(): Promise<void> {
-    let count = Number(await this.#records.get(settledCountKey) ?? 0);
-    if (count <= this.maxSettled) return;
-    let remaining = count - this.maxSettled;
-    while (remaining > 0) {
-      const batch = await this.#records.scan(
-        settledPrefix,
-        Math.min(remaining, 100),
-      );
-      if (!batch.length) {
-        await this.#records.batch([putRecord(settledCountKey, "0")]);
-        break;
-      }
-      const writes: StorageWrite[] = [];
-      let removed = 0;
-      for (const entry of batch) {
-        const tail = entry.key.slice(settledPrefix.length);
-        const parts = tail.split("/");
-        if (parts.length >= 3) {
-          const sessionID = decodeURIComponent(parts[1]);
-          const id = decodeURIComponent(parts.slice(2).join("/"));
-          const previous = await this.#read(sessionID, id);
-          if (previous) {
-            this.#replace(writes, previous);
-          } else {
-            writes.push({ kind: "delete", key: entry.key });
-          }
-        } else {
-          writes.push({ kind: "delete", key: entry.key });
-        }
+  /** One step towards the cap: oldest first, passing over waiting requests. */
+  async #prune(): Promise<{ progressed: boolean; more: boolean }> {
+    const excess = await this.#storedCount() - this.#cap;
+    if (excess <= 0) {
+      this.#pruneAfter = undefined;
+      return { progressed: false, more: false };
+    }
+    const keys = await this.#records.keys(
+      agePrefix,
+      LIFECYCLE_BATCH,
+      this.#pruneAfter,
+    );
+    if (!keys.length && this.#pruneAfter === undefined) {
+      await this.#records.batch([putRecord(countKey, "0")]);
+      return { progressed: true, more: false };
+    }
+    const writes: StorageWrite[] = [];
+    const unreadable: unknown[] = [];
+    let removed = 0;
+    for (const key of keys) {
+      if (removed === excess) break;
+      const pointer = parseAgeKey(key);
+      if (!pointer) {
+        writes.push({ kind: "delete", key });
         removed++;
-        remaining--;
+        continue;
       }
-      count = Math.max(0, count - removed);
-      writes.push(putRecord(settledCountKey, String(count)));
-      await this.#records.batch(writes);
+      const { sessionID, id, created } = pointer;
+      const found = await this.#inspect(sessionID, id);
+      const record = "record" in found ? found.record : undefined;
+      if (
+        (record || "error" in found) && !record?.outcome &&
+        this.#waiting(id)
+      ) continue;
+      if (record && pointerOf(record) !== key) {
+        // The record moved without this pointer: keep exactly its own one.
+        writes.push({ kind: "delete", key });
+        if (await this.#present(pointerOf(record))) removed++;
+        else writes.push(putRecord(pointerOf(record), ""));
+        continue;
+      }
+      if (record) await this.#replace(writes, record);
+      else {
+        const { salvaged, error } = "salvaged" in found ? found : {
+          salvaged: { sessionID, id },
+          error: new Error("Retained request is missing"),
+        };
+        unreadable.push(error);
+        writes.push(
+          { kind: "delete", key },
+          { kind: "delete", key: identityKey(sessionID, id) },
+        );
+        for (const key of unreadableIndexKeys(salvaged, created)) {
+          const row = await this.#records.get(key);
+          if (row !== undefined && (indexOwner(row) ?? id) === id) {
+            writes.push({ kind: "delete", key });
+          }
+        }
+      }
+      removed++;
     }
+    if (unreadable.length) {
+      this.#diagnostic(
+        new Error(
+          `Removed ${unreadable.length} unreadable retained request(s)`,
+          { cause: unreadable[0] },
+        ),
+      );
+    }
+    if (writes.length) {
+      this.#pruneAfter = undefined;
+      const { count } = await this.#commit(writes);
+      return { progressed: true, more: count > this.#cap };
+    }
+    const more = keys.length === LIFECYCLE_BATCH;
+    this.#pruneAfter = more ? keys.at(-1) : undefined;
+    return { progressed: false, more };
   }
-  #replace(
+  /** Schema 2: point at every older record, then count the pointers once. */
+  async #advanceBackfill(backfill: LifecycleBackfill): Promise<void> {
+    const pointers = backfill.phase === "pointers";
+    const keys = await this.#records.keys(
+      pointers ? identityPrefix : agePrefix,
+      LIFECYCLE_BATCH,
+      backfill.after,
+    );
+    const after = keys.at(-1) ?? backfill.after;
+    const done = keys.length < LIFECYCLE_BATCH;
+    if (backfill.phase === "count") {
+      const counted = backfill.counted + keys.length;
+      if (!done) {
+        await this.#commit([], { phase: "count", after, counted });
+        return;
+      }
+      await this.#records.batch([
+        putRecord(schemaKey, "2"),
+        putRecord(countKey, String(counted)),
+        { kind: "delete", key: backfillKey },
+      ]);
+      this.#backfill = undefined;
+      return;
+    }
+    const writes: StorageWrite[] = [];
+    for (const key of keys) {
+      const tail = parseRecordTail(key.slice(identityPrefix.length));
+      if (!tail) continue;
+      const found = await this.#inspect(tail.sessionID, tail.id);
+      const record = "record" in found ? found.record : found.salvaged;
+      const pointer = record && pointerOf(record);
+      if (pointer && !await this.#present(pointer)) {
+        writes.push(putRecord(pointer, ""));
+      }
+    }
+    await this.#commit(
+      writes,
+      done ? { phase: "count", counted: 0 } : { phase: "pointers", after },
+    );
+  }
+  maintain(): Promise<boolean> {
+    return this.#records.ordered(async () => {
+      if (!this.#records.storage()) return false;
+      const { progressed, more } = await this.#prune();
+      if (progressed) return true;
+      if (!this.#backfill) return more;
+      await this.#advanceBackfill(this.#backfill);
+      return true;
+    });
+  }
+  /** Replaces a record with all its rows; returns whether its index moved. */
+  async #replace(
     writes: StorageWrite[],
     previous: RetainedRequest | undefined,
     value?: RetainedRequest,
-  ): { moved: boolean; delta: number } {
+  ): Promise<boolean> {
+    const before = previous ? indexRows(previous) : [];
+    const after = value ? indexRows(value) : [];
     const moved = !!(
       previous?.outcome &&
-      JSON.stringify(this.#keys(previous).map(([key]) => key)) !==
-        JSON.stringify(value ? this.#keys(value).map(([key]) => key) : [])
+      JSON.stringify(before.map(([key]) => key)) !==
+        JSON.stringify(after.map(([key]) => key))
     );
-    const previousSettled = previous ? this.#settledKeyOf(previous) : undefined;
-    const nextSettled = value ? this.#settledKeyOf(value) : undefined;
-    if (previous) {
-      for (const [key] of this.#keys(previous)) {
-        writes.push({ kind: "delete", key });
-      }
-      if (previousSettled && previousSettled !== nextSettled) {
-        writes.push({ kind: "delete", key: previousSettled });
-      }
+    for (const [key] of before) writes.push({ kind: "delete", key });
+    for (const [key, row] of after) writes.push(putRecord(key, row));
+    const from = previous && pointerOf(previous);
+    const to = value && pointerOf(value);
+    // A record from before the backfill reaches it can lack its pointer.
+    if (from && from !== to && await this.#present(from)) {
+      writes.push({ kind: "delete", key: from });
     }
+    if (to && !await this.#present(to)) writes.push(putRecord(to, ""));
     if (value) {
-      for (const [key, row] of this.#keys(value)) {
-        writes.push(putRecord(key, row));
-      }
-      if (nextSettled && nextSettled !== previousSettled) {
-        writes.push(putRecord(nextSettled, ""));
-      }
       const { outcome, ...rest } = value;
-      if (outcome) {
-        const { sourceOrder: _, ...stored } = outcome;
-        writes.push(putRecord(
-          prefix(value.sessionID, "identity") + encodeURIComponent(value.id),
-          JSON.stringify({ ...rest, outcome: stored, version: 1 }),
-        ));
-      } else {
-        writes.push(putRecord(
-          prefix(value.sessionID, "identity") + encodeURIComponent(value.id),
-          JSON.stringify({ ...rest, version: 1 }),
-        ));
-      }
+      const { sourceOrder: _, ...stored } = outcome ?? {};
+      writes.push(putRecord(
+        identityKey(value.sessionID, value.id),
+        JSON.stringify({
+          ...rest,
+          ...(outcome && { outcome: stored }),
+          version: 1,
+        }),
+      ));
     } else if (previous) {
       writes.push({
         kind: "delete",
-        key: prefix(previous.sessionID, "identity") +
-          encodeURIComponent(previous.id),
+        key: identityKey(previous.sessionID, previous.id),
       });
     }
-    const delta = (nextSettled ? 1 : 0) - (previousSettled ? 1 : 0);
-    return { moved, delta };
+    return moved;
+  }
+  /** Writes one record; growth past the cap removes at most one batch. What that
+   * batch could not reach, or a request that just settled, is left to
+   * `maintain`. */
+  async #store(
+    previous: RetainedRequest | undefined,
+    value: RetainedRequest,
+  ): Promise<void> {
+    if (!value.outcome && value.observed === undefined) {
+      value = { ...value, observed: previous?.observed ?? this.#now() };
+    }
+    if (previous?.native !== undefined && value.native === undefined) {
+      value = { ...value, native: previous.native };
+    }
+    const writes: StorageWrite[] = [];
+    if (await this.#replace(writes, previous, value)) {
+      await this.#advanceRevision(writes, value.sessionID, 1);
+    }
+    const { count, delta } = await this.#commit(writes);
+    if (count <= this.#cap) return;
+    if (delta > 0) await this.#prune();
+    if (await this.#storedCount() > this.#cap) this.#overdue();
   }
   put(
     value: RetainedRequest & { position: RequestPosition },
@@ -338,21 +604,7 @@ export class V2RequestRetention implements RequestRetention {
             : await this.#nextRank(value.sessionID, position.after),
         };
       }
-      const writes: StorageWrite[] = [];
-      const { moved, delta } = this.#replace(writes, previous, {
-        ...value,
-        position,
-      });
-      if (moved) {
-        await this.#advanceRevision(writes, value.sessionID, 1);
-      }
-      const nextCount = delta !== 0
-        ? await this.#adjustSettledCount(writes, delta)
-        : 0;
-      await this.#records.batch(writes);
-      if (delta > 0 && nextCount > this.maxSettled) {
-        await this.#pruneSettled();
-      }
+      await this.#store(previous, { ...value, position });
       return position;
     });
   }
@@ -365,9 +617,18 @@ export class V2RequestRetention implements RequestRetention {
         previous?.outcome ||
         JSON.stringify(previous?.request) === JSON.stringify(value.request)
       ) return;
-      const writes: StorageWrite[] = [];
-      this.#replace(writes, previous, { ...previous, ...value });
-      await this.#records.batch(writes);
+      await this.#store(previous, { ...previous, ...value });
+    });
+  }
+  claim(sessionID: string, id: string, native: string): Promise<boolean> {
+    return this.#records.ordered(async () => {
+      const record = await this.#read(sessionID, id);
+      if (!record) return false;
+      if (record.native === undefined) {
+        await this.#store(record, { ...record, native });
+        return true;
+      }
+      return record.native === native;
     });
   }
   async #advanceRevision(
@@ -416,18 +677,24 @@ export class V2RequestRetention implements RequestRetention {
       after = start === undefined ? undefined : key + start;
     } else if (before) after = key + clockKey(before);
     return await this.#records.ordered(async () => {
-      const rows = await this.#records.scan(key, limit, after);
       const messages: RetainedMessage[] = [];
-      for (const { value } of rows) {
-        const parsed = parseJson(value) as { ref?: unknown };
-        const resolved = parsed && typeof parsed === "object" &&
-            typeof parsed.ref === "string"
-          ? await this.#read(sessionID, parsed.ref)
-          : undefined;
-        const message = decodeIndexEntry(value, () => resolved);
-        if (message) messages.push(message);
+      // A removed unreadable record can leave index rows behind. Callers take a
+      // short page as the end, so only the end of the index may cause one.
+      for (;;) {
+        const rows = await this.#records.scan(key, limit, after);
+        for (const { value } of rows) {
+          const parsed = parseJson(value) as { ref?: unknown };
+          const resolved = parsed && typeof parsed === "object" &&
+              typeof parsed.ref === "string"
+            ? await this.#read(sessionID, parsed.ref)
+            : undefined;
+          const message = decodeIndexEntry(value, () => resolved);
+          if (message) messages.push(message);
+          if (messages.length === limit) return messages;
+        }
+        if (rows.length < limit) return messages;
+        after = rows.at(-1)!.key;
       }
-      return messages;
     });
   }
   cutoff(sessionID: string, seq?: number | null): Promise<number | undefined> {
@@ -456,26 +723,18 @@ export class V2RequestRetention implements RequestRetention {
         if (!rows.length) break;
         const writes: StorageWrite[] = [];
         let moved = 0;
-        let delta = 0;
         for (const row of rows) {
-          const parsed = parseJson(row.value) as {
-            ref?: unknown;
-            id?: unknown;
-          };
-          const id = typeof parsed.ref === "string"
-            ? parsed.ref
-            : requestKey(String(parsed.id));
-          const previous = await this.#read(sessionID, id);
+          const id = indexOwner(row.value);
+          const previous = id === undefined
+            ? undefined
+            : await this.#read(sessionID, id);
           if (previous) {
-            const changed = this.#replace(writes, previous);
-            if (changed.moved) moved++;
-            delta += changed.delta;
+            if (await this.#replace(writes, previous)) moved++;
           } else writes.push({ kind: "delete", key: row.key });
           retired++;
         }
         if (moved) await this.#advanceRevision(writes, sessionID, moved);
-        if (delta !== 0) await this.#adjustSettledCount(writes, delta);
-        await this.#records.batch(writes);
+        await this.#commit(writes);
       }
       return retired;
     });
@@ -501,32 +760,28 @@ export class V2RequestRetention implements RequestRetention {
             }
             break;
           }
-          const rows = await this.#records.scan(scope, 100);
-          if (!rows.length) break;
+          const keys = await this.#records.keys(scope, 100);
+          if (!keys.length) break;
           const writes: StorageWrite[] = [];
-          let removedSettled = 0;
-          for (const row of rows) {
+          for (const key of keys) {
             if (kind === "identity") {
-              try {
-                const record = parseJson(row.value) as RetainedRequest;
-                const key = this.#settledKeyOf(record);
-                if (key && await this.#records.get(key) !== undefined) {
-                  writes.push({ kind: "delete", key });
-                  removedSettled++;
-                }
-              } catch { /* ignore malformed legacy row during removal */ }
+              const id = decodeURIComponent(key.slice(scope.length));
+              const found = await this.#inspect(sessionID, id);
+              const record = "record" in found ? found.record : found.salvaged;
+              const pointer = record && pointerOf(record);
+              if (pointer && await this.#present(pointer)) {
+                writes.push({ kind: "delete", key: pointer });
+              }
             }
-            writes.push({ kind: "delete", key: row.key });
+            writes.push({ kind: "delete", key });
           }
-          if (removedSettled) {
-            await this.#adjustSettledCount(writes, -removedSettled);
-          }
-          await this.#records.batch(writes);
+          await this.#commit(writes);
         }
       }
     });
   }
-  close(): Promise<void> {
-    return this.#records.close();
+  async close(): Promise<void> {
+    await this.#records.close();
+    this.#release();
   }
 }

@@ -36,6 +36,12 @@ export function storageProblem(cause: unknown): StorageProblem | undefined {
   }
   return error.cause !== cause ? storageProblem(error.cause) : undefined;
 }
+/** Deno's pinned node:sqlite exposes the SQLite busy message and generic code. */
+export function sqliteBusy(error: unknown): boolean {
+  return error instanceof Error &&
+    Reflect.get(error, "code") === "ERR_SQLITE_ERROR" &&
+    error.message === "database is locked";
+}
 /** The original native cause and the exact owning operation stay diagnostic. */
 export class StorageFailure extends Error {
   constructor(

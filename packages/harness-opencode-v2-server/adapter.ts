@@ -118,7 +118,7 @@ import { pendingReport, type PendingRoute, V2Pending } from "./pending.ts";
 import { V2Prompt } from "./prompt.ts";
 import { parkedShellResult, V2Shells } from "./shells.ts";
 import { createSessionTransfer, type SessionTransferDeps } from "./transfer.ts";
-import { requestFailureRecord } from "./request-failure.ts";
+import { operationFailureID, requestFailureRecord } from "./request-failure.ts";
 import { V2SessionCache } from "./session-cache.ts";
 import { sessionCreation } from "./session-create.ts";
 import { contractActions } from "./contract-actions.ts";
@@ -334,6 +334,8 @@ export class OpencodeV2ServerAdapter implements Adapter {
   #metadataRefresh = new Map<string, MetadataRefresh>();
   #inventoryChanges?: Map<string, PendingRoute | undefined>;
   #requestCoverage = new Set<string>();
+  /** Every loaded location has listed its pending requests at least once. */
+  #requestsListed = false;
   /** Sessions whose request coverage verdict has been reported this epoch. */
   #coverageReported = new Set<string>();
   #executionRevision = 0;
@@ -566,6 +568,9 @@ export class OpencodeV2ServerAdapter implements Adapter {
         },
       }),
       policy: config.messages,
+      // Until every location has answered, any unsettled request may be waiting.
+      requestWaiting: (id: string) =>
+        !this.#requestsListed || this.pending.waiting(id),
       recoveredFailure: (
         id: string,
         failure: PublicFailure,
@@ -992,6 +997,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
     await this.transcript.stop();
     await this.prompts.stop();
     this.pending.clear();
+    this.#requestsListed = false;
     this.#running.clear();
     this.#shells.clear();
     this.#finished.clear();
@@ -1408,7 +1414,14 @@ export class OpencodeV2ServerAdapter implements Adapter {
             outcome: error.outcome,
           },
         };
-        const message = requestFailureRecord(id, failure);
+        // The diagnostic names this attempt; the record names the operation.
+        const message = requestFailureRecord(
+          id,
+          failure,
+          undefined,
+          undefined,
+          operationFailureID(id, operation?.key?.key, Date.now(), failure),
+        );
         // Release the interactive turn while awaiting native I/O admission.
         const retained = this.transcript.failure(message, operation?.signal);
         await (operation?.wait ? operation.wait(retained) : retained);
@@ -2012,6 +2025,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
           for (const apply of inventories) apply();
           this.phase?.("v2-pending-locations-committed");
           this.#requestCoverage = coverage;
+          if (!errors.size) this.#requestsListed = true;
           if (reconnect) await transcriptCommit?.();
           this.phase?.("v2-transcript-resync-committed");
           if (projects) this.#reportProjects(projects);
@@ -2077,6 +2091,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
             });
           }
           if (!reconnect) this.phase?.("v2-inventory-idle");
+          this.transcript.maintainRequests();
         } finally {
           clearInventoryChanges();
         }

@@ -14,6 +14,7 @@ import {
   digestTurnCursor,
   digestWorkerDbOptions,
   processStorage,
+  sqliteBusy,
 } from "@otk/store";
 import { selectDigestProvider, type WorkerDigestSink } from "./providers.ts";
 import { helperObservation } from "./helper-observation.ts";
@@ -40,7 +41,7 @@ import type { FromWorker, ReaderDeliveries, ToWorker } from "./protocol.ts";
 import type { ReaderReadInput } from "@otk/contract";
 import { helper, snapshot, usage, write } from "./storage.ts";
 import { digestRequestPriority, DigestRequests } from "./requests.ts";
-import { sqliteBusy, sqliteRetry } from "./sqlite-lock.ts";
+import { sqliteRetry } from "./sqlite-lock.ts";
 import {
   DigestReadGate,
   digestReadLane,

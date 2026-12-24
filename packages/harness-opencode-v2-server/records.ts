@@ -43,6 +43,24 @@ export class Records {
       .map(([key, value]) => ({ key, value }));
   }
 
+  /** Keys only, so one unusable value cannot hide the rows around it. */
+  async keys(prefix: string, limit: number, after?: string): Promise<string[]> {
+    const storage = this.storage();
+    if (!storage) {
+      return (await this.scan(prefix, limit, after)).map(({ key }) => key);
+    }
+    const { items } = await storage.scan(
+      { prefix, cursor: after, limit },
+      this.#call,
+    );
+    return items.map(({ key }) => key);
+  }
+
+  /** Rows written before the storage was available. */
+  get staged(): boolean {
+    return this.#pending.size > 0;
+  }
+
   async batch(writes: readonly StorageWrite[]): Promise<void> {
     if (!writes.length) return;
     const storage = this.storage();
@@ -57,10 +75,11 @@ export class Records {
     }
   }
 
+  /** Explicit writes win over a staged value of the same key. */
   async persistStaged(writes: readonly StorageWrite[]): Promise<void> {
     await this.batch([
-      ...writes,
       ...Array.from(this.#pending, ([key, value]) => putRecord(key, value)),
+      ...writes,
     ]);
     this.#pending.clear();
   }

@@ -9,6 +9,7 @@ import type {
   ReaderReadInput,
   ReportPort,
   SessionID,
+  Storage,
 } from "@otk/contract";
 import {
   type Harness,
@@ -35,6 +36,7 @@ import {
   hostContractAdapter,
 } from "../../../../core/reports/host.ts";
 import { usageReadFacts } from "../../../../core/reports/hosted-reads.ts";
+import { recordsImported } from "../../../../core/reports/instance-storage.ts";
 import { declaredMembers } from "../../../../core/reports/legacy-capabilities.ts";
 import { reportedReads } from "../../../../core/reports/reads.ts";
 import { TranscriptPublication } from "../../../../core/transcript-publication.ts";
@@ -70,6 +72,7 @@ function fixture(
   reader?: Parameters<typeof hostContractAdapter>[0]["reader"],
   digest?: ContractHostOptions["digest"],
   startDigest?: ContractHostOptions["startDigest"],
+  adapterStorage?: ContractHostOptions["adapterStorage"],
 ) {
   const calls: unknown[][] = [];
   const publication = new TranscriptPublication({
@@ -320,6 +323,7 @@ function fixture(
     reader,
     digest,
     startDigest,
+    adapterStorage,
     bridgeDeps: {
       recoveryPolicy: reads?.message
         ? { recoveryconcurrency: 1, recoverypending: 4 }
@@ -348,6 +352,69 @@ function fixture(
       return reporter;
     },
   };
+}
+
+for (
+  const [own, failing, expected] of [
+    [true, false, ["imported", "start", "superseded"]],
+    [true, true, ["imported"]],
+    [false, false, ["start"]],
+  ] as const
+) {
+  Deno.test(`injected records are superseded only after a start from the adapter's own area (own ${own}, failing ${failing})`, async () => {
+    const records = new Map<string, unknown>();
+    const area: Storage = {
+      get: ({ key }) =>
+        Promise.resolve(
+          records.has(key) ? { value: records.get(key) } : {},
+        ),
+      put({ key, value }) {
+        records.set(key, value);
+        if (key === recordsImported) f.calls.push(["imported"]);
+        return Promise.resolve({});
+      },
+      delete: () => Promise.resolve({}),
+      scan: () => Promise.resolve({ items: [] }),
+      batch: () => Promise.resolve({}),
+    };
+    const f = fixture(
+      undefined,
+      true,
+      environment,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      failing ? () => Promise.reject(new Error("digest failed")) : undefined,
+      own ? () => area : undefined,
+    );
+    f.harness.storage!({
+      get: () => undefined,
+      set() {},
+      delete() {},
+      scan: () => [],
+      transaction: (run) => run(),
+    }, () => f.calls.push(["superseded"]));
+    try {
+      if (failing) {
+        await assertRejects(
+          () => f.harness.core.start(f.sink),
+          Error,
+          "digest",
+        );
+      } else await f.harness.core.start(f.sink);
+      assertEquals(
+        f.calls.map(([name]) => name).filter((name) =>
+          ["imported", "start", "superseded"].includes(String(name))
+        ),
+        [...expected],
+      );
+    } finally {
+      await f.harness.core.stop();
+    }
+  });
 }
 
 for (const hasDigest of [false, true]) {

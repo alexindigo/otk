@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { join } from "@std/path";
+import { DatabaseSync } from "node:sqlite";
 import { parseJson } from "@otk/json";
 import type { Call, Storage } from "@otk/contract";
 import { OtkDb, pluginStorageMigrations, PluginStore } from "@otk/store";
@@ -20,13 +22,45 @@ export function openInstanceStorage(
   return openReaderStorage(providerAreaPath(statePath, reader), writes);
 }
 
+const namespace = "reader";
+
+/** Read one record from the area file that is at this path now. An area already
+ * open keeps seeing its old file after a replacement. Never creates the file. */
+export function readAreaRecord(dataDir: string, key: string): unknown {
+  const path = join(dataDir, "otk.db");
+  try {
+    Deno.statSync(path);
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return;
+    throw error;
+  }
+  using area = new DatabaseSync(path, { readOnly: true });
+  const row = area.prepare(
+    "SELECT value FROM plugin_storage WHERE namespace=? AND key=?",
+  ).get(namespace, key);
+  return row && parseJson(String(row.value));
+}
+
+/** Put the area's committed records on disk. Commits only reach the log, which
+ * SQLite syncs at a checkpoint. The database file is left alone: closing any
+ * descriptor of it would drop the locks SQLite holds in this process. */
+export async function syncArea(dataDir: string): Promise<void> {
+  try {
+    using log = await Deno.open(join(dataDir, "otk.db-wal"));
+    await log.syncData();
+  } catch (error) {
+    // Without a log everything is already in the synced database file.
+    if (!(error instanceof Deno.errors.NotFound)) throw error;
+  }
+}
+
 /** Open the shared adapter/reader record area, never the serving index. */
 export function openReaderStorage(dataDir: string, writes?: StorageWrites): {
   storage: Storage;
   close(): void;
 } {
   const db = new OtkDb(dataDir, [pluginStorageMigrations], { busyms: 0 });
-  const records = new PluginStore(db).scope("reader");
+  const records = new PluginStore(db).scope(namespace);
 
   function check(call: Call): void {
     call.signal.throwIfAborted();

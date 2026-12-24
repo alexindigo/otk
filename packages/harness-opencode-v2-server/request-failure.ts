@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { createHash } from "node:crypto";
 import type { PublicFailureFact as PublicFailure } from "@otk/contract";
 import { outcomeTime } from "./native-outcome-time.ts";
 import { type FailureFacts, publicFailureReason } from "./native-failures.ts";
@@ -116,14 +117,60 @@ const object = (value: unknown): Record<string, unknown> =>
 const text = (value: unknown): string | undefined =>
   typeof value === "string" && value.trim() ? value : undefined;
 
+/** Names a failure whose source gave it no ID; the same fact always hashes
+ * to the same record. */
+export function failureFingerprint(
+  sessionID: string,
+  created: number,
+  code: string,
+  message: string | undefined,
+): string {
+  return createHash("sha256").update(
+    JSON.stringify([sessionID, created, code, message ?? ""]),
+  ).digest("hex").slice(0, 32);
+}
+/** Live events and history messages of one failure differ only in the prefix. */
+export const nativeFailureID = (nativeID: string): string =>
+  nativeID.replace(/^msg_/, "evt_");
+/** Live delivery and history name one native execution failure alike. */
+export function executionFailureID(
+  sessionID: string,
+  nativeID: string | undefined,
+  created: number,
+  reason: string | undefined,
+): string {
+  return `execution:${
+    nativeID === undefined
+      ? failureFingerprint(sessionID, created, "native.execution", reason)
+      : nativeFailureID(nativeID)
+  }`;
+}
+/** A repeated operation replaces its record instead of adding another one. */
+export function operationFailureID(
+  sessionID: string,
+  operationKey: string | undefined,
+  created: number,
+  failure: PublicFailure,
+): string {
+  return `operation:${
+    operationKey ??
+      failureFingerprint(
+        sessionID,
+        created,
+        failure.code,
+        failure.facts?.reason,
+      )
+  }`;
+}
 /** V2's retained request owner supplies its normal chronological position. */
 export function requestFailureRecord(
   sessionID: string,
   failure: PublicFailure,
   created?: number,
   replyTo?: string,
+  recordID = failure.diagnosticID,
 ) {
-  const id = `request:failure:${failure.diagnosticID}`;
+  const id = `request:failure:${recordID}`;
   const terminal = failure.code === "native.execution";
   failure = {
     ...failure,
