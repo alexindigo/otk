@@ -81,11 +81,11 @@ export interface FormsRpcMethods {
   };
   "form.reply": {
     params: { requestID: string; answer: FormAnswer };
-    result: null;
+    result: import("./pending-reply.ts").PendingReplyResult;
   };
   "form.cancel": {
     params: { requestID: string; message?: string };
-    result: null;
+    result: import("./pending-reply.ts").PendingReplyResult;
   };
 }
 /** Wire values remain typed; no answer coercion is performed at transport boundaries. */

@@ -83,6 +83,7 @@ export interface QuestionRequest {
   id: string;
   sessionID: string;
   toolSource?: ReplyToolSource;
+  fresh?: boolean;
   questions: QuestionFact[];
 }
 
@@ -156,9 +157,9 @@ export interface QuestionsCapability {
 }
 
 export type PendingObservation =
-  | { op: "permission.upsert"; request: PermissionRequest }
+  | { op: "permission.upsert"; request: PermissionRequest; fresh?: boolean }
   | { op: "permission.remove"; requestID: string; sessionID: string }
-  | { op: "question.upsert"; request: QuestionRequest }
+  | { op: "question.upsert"; request: QuestionRequest; fresh?: boolean }
   | { op: "question.remove"; requestID: string; sessionID: string }
   | { op: "form.upsert"; request: FormRequest }
   | { op: "form.remove"; requestID: string };

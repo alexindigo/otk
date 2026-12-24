@@ -284,9 +284,9 @@ Deno.test("stream close keeps live index projections and downgrades request auth
   const row = index.getMetadata(child)!;
   assertEquals(row.attention.permissions, 1);
   assertEquals(row.attention.error, "Failed");
-  assertEquals(row.activityAuthority, "unknown");
+  assertEquals(row.activityAuthority, "stale");
   assertEquals(index.getMetadata(session)?.attention.childPermissions, 1);
-  assertEquals(index.getMetadata(session)?.activityAuthority, "unknown");
+  assertEquals(index.getMetadata(session)?.activityAuthority, "stale");
 });
 
 Deno.test("a reported project has its count before hydration and sessions.list finishes its bounded load through the index", async function testReportedProjectList() {
@@ -578,7 +578,7 @@ Deno.test("complete session reports with current authority still refresh request
       ids: [session],
     },
   });
-  assertEquals(index.getMetadata(session)?.activityAuthority, "unknown");
+  assertEquals(index.getMetadata(session)?.activityAuthority, "current");
   bridge.requests({
     stream,
     session,
@@ -599,7 +599,7 @@ Deno.test("complete session reports with current authority still refresh request
     },
   });
   const row = index.getMetadata(session);
-  assertEquals(row?.activityAuthority, "unknown");
+  assertEquals(row?.activityAuthority, "current");
   assertEquals(row?.attention.permissions, 1);
-  assertEquals(row?.activity?.permissions, { keys: [], fresh: false });
+  assertEquals(row?.activity?.permissions, { keys: ["per_1"], fresh: true });
 });

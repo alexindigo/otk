@@ -22,6 +22,7 @@ export interface SessionTransitionFacts {
   helper: boolean;
   opened: boolean;
   questions: number;
+  forms?: number;
   permissions: number;
   work: boolean;
   operation?: "blocked";
@@ -133,6 +134,7 @@ const sessionRules = [
     () => ({ status: "none", state: "none" }),
   ],
   ["session.question", (f) => f.questions > 0, () => need("question")],
+  ["session.form", (f) => (f.forms ?? 0) > 0, () => need("form")],
   [
     "session.operation-blocked",
     (f) => f.operation === "blocked",
@@ -184,7 +186,8 @@ export function sessionTransition(
     confirmed,
   } = facts;
   const settled = fresh && !deleted && !archived && !operation && !work &&
-    facts.permissions === 0 && facts.questions === 0 && terminal > 0 &&
+    facts.permissions === 0 && facts.questions === 0 &&
+    (facts.forms ?? 0) === 0 && terminal > 0 &&
     confirmed === terminal && outcome;
   // D91: keep every attended helper, plus grey helpers the user opened.
   const helper =

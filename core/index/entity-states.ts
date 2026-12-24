@@ -90,7 +90,7 @@ export interface EntityFamily {
   hierarchy?: { identity(id: string): HierarchySession | undefined };
   requestID?(
     session: string,
-    kind: "permission" | "question",
+    kind: "permission" | "question" | "form",
     id: string,
   ): string;
   getMetadata(id: string): IndexMetadata | undefined;
@@ -2034,20 +2034,34 @@ export class EntityStates {
         : {}),
       permissions: inputs.permissions.length,
       questions: inputs.questions,
+      ...(inputs.forms ? { forms: inputs.forms } : {}),
       descendants: this.#ancestorActivity.counts(entry.id),
       ...(this.#permissions.get(entry.id)?.slot?.kind === "holding"
         ? { permissionSlotHeld: true as const }
         : {}),
-      requests: {
-        permissions: inputs.permissions.map((id) => ({
-          id: this.family.requestID?.(entry.id, "permission", id) ?? id,
-        })),
-        questions: inputs.questions > 0
-          ? (activity?.inputs?.keys ?? []).map((id) => ({
+      requests: (() => {
+        const questionKeys = inputs.questionKeys ??
+          (inputs.questions > 0
+            ? (activity?.questions?.keys ?? activity?.inputs?.keys ?? [])
+            : []);
+        const formKeys = inputs.formKeys ??
+          (inputs.forms ? (activity?.forms?.keys ?? []) : []);
+        return {
+          permissions: inputs.permissions.map((id) => ({
+            id: this.family.requestID?.(entry.id, "permission", id) ?? id,
+          })),
+          questions: questionKeys.map((id) => ({
             id: this.family.requestID?.(entry.id, "question", id) ?? id,
-          }))
-          : [],
-      },
+          })),
+          ...(formKeys.length
+            ? {
+              forms: formKeys.map((id) => ({
+                id: this.family.requestID?.(entry.id, "form", id) ?? id,
+              })),
+            }
+            : {}),
+        };
+      })(),
       ...(items.length > shells.length || liveWork.length ? { liveWork } : {}),
       ...(inputs.work && entry.status === "retry" && entry.retry
         ? { retry: { ...entry.retry } }

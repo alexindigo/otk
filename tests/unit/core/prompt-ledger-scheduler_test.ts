@@ -177,14 +177,30 @@ Deno.test("session conditions hold every prompt with their own reason", () => {
     { kind: "hold", reason: "session-unavailable" },
   );
   const asking = metadata("busy", {
+    activity: { questions: { keys: ["q1"], fresh: true } },
+  });
+  assertEquals(decideDelivery(record("a"), [], v2, facts(asking)), {
+    kind: "hold",
+    reason: "waiting-for-user",
+  });
+  // Stale attention counts without fresh activity evidence must not hold prompts.
+  const staleAttention = metadata("idle", {
     attention: {
-      permissions: 0,
+      permissions: 1,
       questions: 1,
       childPermissions: 0,
       childQuestions: 0,
     },
   });
-  assertEquals(decideDelivery(record("a"), [], v2, facts(asking)), {
+  assertEquals(decideDelivery(record("a"), [], v2, facts(staleAttention)), {
+    kind: "hand",
+    mode: "queue",
+  });
+  // Fresh forms hold prompts just like questions and permissions.
+  const askingForm = metadata("idle", {
+    activity: { forms: { keys: ["f1"], fresh: true } },
+  });
+  assertEquals(decideDelivery(record("a"), [], v2, facts(askingForm)), {
     kind: "hold",
     reason: "waiting-for-user",
   });
@@ -267,6 +283,7 @@ Deno.test("a command or shell record is handed at once, past a reply, the queue 
       childPermissions: 0,
       childQuestions: 0,
     },
+    activity: { permissions: { keys: ["p1"], fresh: true } },
   });
   const held = record("a", { phase: "waiting", reason: "current-reply" });
   for (const kind of ["command", "shell"] as const) {
@@ -329,6 +346,7 @@ const asking = (status: IndexMetadata["status"]) =>
       childPermissions: 0,
       childQuestions: 0,
     },
+    activity: { permissions: { keys: ["p1"], fresh: true } },
   });
 
 Deno.test("2.275: a selection blocker survives a permission ask and settle while native stays busy", () => {
@@ -424,7 +442,18 @@ Deno.test("heldBlocker restores a selection wait without memory as needing only 
 
 Deno.test("activity evidence ignores attention, titles and timestamps", () => {
   const busy = metadata("busy");
-  assertEquals(activityEvidence(asking("busy")), activityEvidence(busy));
+  assertEquals(
+    activityEvidence({
+      ...busy,
+      attention: {
+        permissions: 1,
+        questions: 1,
+        childPermissions: 0,
+        childQuestions: 0,
+      },
+    }),
+    activityEvidence(busy),
+  );
   assertEquals(
     activityEvidence({ ...busy, title: "Renamed", timeUpdated: 99 }),
     activityEvidence(busy),

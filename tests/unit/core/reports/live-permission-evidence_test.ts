@@ -54,7 +54,7 @@ Deno.test("live permission evidence starts grace without a viewer or inventory",
   function expectEvidence(keys: string[]) {
     const row = index.getMetadata(session);
     assertEquals(row?.activity?.permissions, { keys, fresh: keys.length > 0 });
-    assertEquals(row?.activityAuthority, "unknown");
+    assertEquals(row?.activityAuthority, "current");
   }
   try {
     bridge.sessions({
@@ -73,25 +73,40 @@ Deno.test("live permission evidence starts grace without a viewer or inventory",
     assertEquals(index.getMetadata(session)?.status, "busy");
     assertEquals(states.get(key)?.state, "working");
 
+    // Any non-stale permission on an open stream (even fresh: undefined, e.g. ACP) is live.
     bridge.requests({ stream, session, upsert: [permission] });
-    expectEvidence([]);
-    assertEquals(index.getMetadata(session)?.attention.permissions, 1);
-    assertEquals(clock.pending, 0);
-
-    const live = { ...permission, fresh: true };
-    bridge.requests({
-      stream,
-      session,
-      upsert: [live, { ...permission, id: "per_plain" }],
-    });
     expectEvidence([permission.id]);
+    assertEquals(index.getMetadata(session)?.attention.permissions, 1);
+    assertEquals(bridge.requestsCovered(session, "permission"), false);
     assertEquals(states.get(key)?.state, "working");
     assertEquals(clock.pending, 1);
     clock.runNext();
     assertEquals(states.get(key)?.state, "blocked");
     assertEquals(states.get(key)?.cause, "permission");
 
-    bridge.requests({ stream, session, remove: [permission.id] });
+    // Explicit fresh: false marks it stale and clears supervision evidence.
+    bridge.requests({
+      stream,
+      session,
+      upsert: [{ ...permission, fresh: false }],
+    });
+    expectEvidence([]);
+    assertEquals(states.get(key)?.state, "working");
+
+    const live = { ...permission, id: "per_second", fresh: true };
+    bridge.requests({
+      stream,
+      session,
+      upsert: [live, { ...permission, id: "per_plain", fresh: false }],
+    });
+    expectEvidence([live.id]);
+    assertEquals(states.get(key)?.state, "working");
+    assertEquals(clock.pending, 1);
+    clock.runNext();
+    assertEquals(states.get(key)?.state, "blocked");
+    assertEquals(states.get(key)?.cause, "permission");
+
+    bridge.requests({ stream, session, remove: [live.id, permission.id] });
     expectEvidence([]);
     assertEquals(index.getMetadata(session)?.attention.permissions, 1);
     assertEquals(states.get(key)?.state, "working");
@@ -101,9 +116,11 @@ Deno.test("live permission evidence starts grace without a viewer or inventory",
     bridge.requests({
       stream,
       session,
-      upsert: [{ ...permission, fresh: false }],
+      upsert: [{ ...live, fresh: false }],
     });
-    expectEvidence([permission.id]);
+    expectEvidence([]);
+    bridge.requests({ stream: other, session, upsert: [live] });
+    expectEvidence([live.id]);
     bridge.close({ stream: other });
     expectEvidence([]);
     assertEquals(index.getMetadata(session)?.attention.permissions, 2);

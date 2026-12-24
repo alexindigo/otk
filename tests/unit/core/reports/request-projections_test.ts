@@ -73,7 +73,7 @@ Deno.test("only declared request kinds start with unknown coverage", function te
   });
   bridge.requests({ stream, session });
   const row = index.getMetadata(session);
-  assertEquals(row?.activityAuthority, "unknown");
+  assertEquals(row?.activityAuthority, "current");
   assertEquals(row?.activity?.permissions, { keys: [], fresh: false });
   assertEquals(row?.activity?.inputs, { keys: [], fresh: true });
   assertEquals(bridge.requestViews(session), []);
@@ -96,17 +96,23 @@ Deno.test("a normalized feed-only declaration accepts live facts and waits for c
   assertEquals(bridge.requestViews(session).map((op) => op.op), [
     "form.upsert",
   ]);
-  assertEquals(index.getMetadata(session)?.activityAuthority, "unknown");
+  assertEquals(index.getMetadata(session)?.activityAuthority, "current");
   assertEquals(index.getMetadata(session)?.activity?.inputs, {
     keys: ["ask"],
-    fresh: false,
+    fresh: true,
   });
+  assertEquals(index.getMetadata(session)?.activity?.forms, {
+    keys: ["ask"],
+    fresh: true,
+  });
+  assertEquals(bridge.requestsCovered(session, "form"), false);
   bridge.requests({
     stream,
     session,
     complete: { kind: "form", authority: "current", ids: ["ask"] },
   });
   assertEquals(index.getMetadata(session)?.activityAuthority, "current");
+  assertEquals(bridge.requestsCovered(session, "form"), true);
   assertEquals(index.getMetadata(session)?.activity?.inputs, {
     keys: ["ask"],
     fresh: true,
@@ -164,7 +170,7 @@ Deno.test("request re-declaration resets changed kinds and preserves unchanged c
     "permissions.list",
     "questions.list",
   ]);
-  assertEquals(index.getMetadata(session)?.activityAuthority, "unknown");
+  assertEquals(index.getMetadata(session)?.activityAuthority, "current");
   assertEquals(index.getMetadata(session)?.activity?.inputs, {
     keys: [],
     fresh: false,
@@ -214,7 +220,7 @@ Deno.test("request re-declaration resets changed kinds and preserves unchanged c
     token,
     items: [{ kind: "question", id: "clear" }],
   });
-  assertEquals(index.getMetadata(session)?.activityAuthority, "unknown");
+  assertEquals(index.getMetadata(session)?.activityAuthority, "current");
   assertEquals(bridge.requestViews(session).map((op) => op.request.id), [
     "keep",
   ]);
@@ -243,6 +249,8 @@ Deno.test("activity upserts preserve fresh request evidence without promoting au
   });
   const expected = {
     inputs: { keys: ["ask"], fresh: true },
+    questions: { keys: ["ask"], fresh: true },
+    forms: { keys: [], fresh: true },
     permissions: { keys: ["approve"], fresh: true },
   };
   assertEquals(index.getMetadata(session)?.activity, expected);
@@ -318,7 +326,7 @@ Deno.test("incomplete inventory counts stale requests without fresh supervision 
       { id: other, workspace, activityAuthority: "current" },
     ],
   });
-  assertEquals(index.getMetadata(other)?.activityAuthority, "unknown");
+  assertEquals(index.getMetadata(other)?.activityAuthority, "current");
   bridge.requests({
     stream,
     session,
@@ -371,15 +379,19 @@ Deno.test("pending deltas do not look up unrelated ancestry", function testIncre
   const count = new RequestAttention.Reported(index);
   const direct = {
     permissions: ["permission"],
-    inputs: [],
+    questions: [],
+    forms: [],
     permissionsFresh: true,
-    inputsFresh: false,
+    questionsFresh: false,
+    formsFresh: false,
   };
   const fresh = {
     permissions: [],
-    inputs: [],
+    questions: [],
+    forms: [],
     permissionsFresh: true,
-    inputsFresh: true,
+    questionsFresh: true,
+    formsFresh: true,
   };
   const row = {
     title: "Session",
@@ -408,7 +420,7 @@ Deno.test("pending deltas do not look up unrelated ancestry", function testIncre
   lookups = 0;
   count.update("child", direct);
   assertEquals(index.getMetadata("root")?.attention.childPermissions, 1);
-  assertEquals(index.getMetadata("root")?.activityAuthority, "unknown");
+  assertEquals(index.getMetadata("root")?.activityAuthority, "current");
   assertEquals(index.getMetadata("child")?.activity?.permissions?.keys, [
     "permission",
   ]);
@@ -608,8 +620,8 @@ Deno.test("permission pulls and completeness never retire a question or form", f
     }),
     ["question.upsert", "form.upsert"],
   );
-  assertEquals(index.getMetadata(session)?.activityAuthority, "unknown");
-  assertEquals(index.getMetadata(session)?.attention.questions, 1);
+  assertEquals(index.getMetadata(session)?.activityAuthority, "current");
+  assertEquals(index.getMetadata(session)?.attention.questions, 2);
   bridge.requests({
     stream,
     session,
@@ -751,7 +763,7 @@ Deno.test("retained descendant requests reach a new recipient when an admitted a
   bridge.sessions({ stream, upsert: [{ id: parent, parentID: newRoot }] });
   assertEquals(recipients.slice(3), Array(3).fill([session, parent, newRoot]));
   assertEquals(index.getMetadata(oldRoot)?.attention.childQuestions, 0);
-  assertEquals(index.getMetadata(newRoot)?.attention.childQuestions, 1);
+  assertEquals(index.getMetadata(newRoot)?.attention.childQuestions, 2);
   assertEquals(
     bridge.requestViews(oldRoot).filter(function permission(op) {
       return op.op === "permission.upsert";

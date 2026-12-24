@@ -23,36 +23,28 @@ interface AttentionFacts {
 
 interface DirectRequests {
   permissions: readonly string[];
-  inputs: readonly string[];
+  questions: readonly string[];
+  forms: readonly string[];
   permissionsFresh: boolean;
-  inputsFresh: boolean;
-  /** Inventory and live keys are independent; only inventory proves absence. */
+  questionsFresh: boolean;
+  formsFresh: boolean;
+  /** Positive live presence or current inventory; stale items are excluded. */
   freshPermissions?: readonly string[];
-  livePermissions?: readonly string[];
-  freshInputs?: readonly string[];
+  freshQuestions?: readonly string[];
+  freshForms?: readonly string[];
   evidence?: boolean;
 }
 
 interface ChildRequests {
   permissions: number;
   inputs: number;
-  unknown: number;
-}
-
-interface ActivityAuthority {
-  value: IndexEntry["activityAuthority"];
-  reported: boolean;
 }
 
 /** Materializes reported request evidence on admitted rows, never legacy rows. */
 class ReportedRequestAttention {
   #requests = new Map<string, { facts: DirectRequests; path: string[] }>();
   #child = new Map<string, ChildRequests>();
-  #authority = new Map<string, ActivityAuthority>();
-  constructor(
-    private readonly index?: SessionIndexView,
-    private readonly preserveStaleActivity = false,
-  ) {}
+  constructor(private readonly index?: SessionIndexView) {}
 
   update(id: string, facts: DirectRequests): void {
     this.#replace(id, facts);
@@ -60,34 +52,16 @@ class ReportedRequestAttention {
 
   remove(id: string): void {
     this.#replace(id, undefined);
-    this.#authority.delete(id);
   }
 
-  recordAuthority(
-    id: string,
-    authority: IndexEntry["activityAuthority"],
-  ): void {
-    this.#authority.set(id, { value: authority, reported: true });
-  }
-
-  refresh(id: string, authority: IndexEntry["activityAuthority"]): void {
-    this.recordAuthority(id, authority);
-    this.reproject(id);
-  }
-
-  streamClosed(id: string): void {
-    this.#authority.set(id, { value: "stale", reported: false });
-  }
-
-  /** Restore request evidence after a row write, without recording authority. */
+  /** Restore request evidence after a row write without touching activityAuthority. */
   reproject(id: string): void {
-    if (this.#requests.has(id)) this.#row(id, false);
+    if (this.#requests.has(id)) this.#row(id);
   }
 
   clear(): void {
     this.#requests.clear();
     this.#child.clear();
-    this.#authority.clear();
   }
 
   #replace(id: string, facts: DirectRequests | undefined): void {
@@ -110,65 +84,61 @@ class ReportedRequestAttention {
   #apply(path: string[], facts: DirectRequests, delta: number): void {
     for (const ancestor of path) {
       const totals = this.#child.get(ancestor) ??
-        { permissions: 0, inputs: 0, unknown: 0 };
+        { permissions: 0, inputs: 0 };
       totals.permissions += delta * facts.permissions.length;
-      totals.inputs += delta * facts.inputs.length;
-      if (!facts.permissionsFresh || !facts.inputsFresh) {
-        totals.unknown += delta;
-      }
-      if (totals.permissions || totals.inputs || totals.unknown) {
+      totals.inputs += delta * (facts.questions.length + facts.forms.length);
+      if (totals.permissions || totals.inputs) {
         this.#child.set(ancestor, totals);
       } else this.#child.delete(ancestor);
     }
   }
 
-  #row(id: string, recordAuthority = true): void {
+  #row(id: string): void {
     const index = this.index!;
     const child = this.#child.get(id);
     const row = index.getMetadata(id);
     if (!row || index.snapshotEntry(id)?.deleted) return;
     const direct = this.#requests.get(id)?.facts;
-    const unknown = child?.unknown ||
-      direct && (!direct.permissionsFresh || !direct.inputsFresh);
-    const saved = this.#authority.get(id);
-    const authority = saved ??
-      { value: row.activityAuthority, reported: false };
-    if (!saved && recordAuthority) this.#authority.set(id, authority);
-    // Only a native report establishes stale activity despite missing requests.
-    const stale = authority.value === "stale" &&
-      (authority.reported || this.preserveStaleActivity);
-    const activityAuthority = unknown && !stale ? "unknown" : authority.value;
     const attention = {
       ...row.attention,
       permissions: direct?.permissions.length ?? 0,
-      questions: direct?.inputs.length ?? 0,
+      questions: direct ? direct.questions.length + direct.forms.length : 0,
       childPermissions: child?.permissions ?? 0,
       childQuestions: child?.inputs ?? 0,
     };
     const activity = direct && direct.evidence !== false
-      ? {
-        ...row.activity,
-        permissions: {
-          keys: [
-            ...new Set([
-              ...direct.freshPermissions ?? direct.permissions,
-              ...direct.livePermissions ?? [],
-            ]),
-          ],
-          fresh: direct.permissionsFresh || !!direct.livePermissions?.length,
-        },
-        inputs: {
-          keys: direct.freshInputs ?? direct.inputs,
-          fresh: direct.inputsFresh,
-        },
-      }
+      ? (() => {
+        const freshPermissions = direct.freshPermissions ?? direct.permissions;
+        const freshQuestions = direct.freshQuestions ?? direct.questions;
+        const freshForms = direct.freshForms ?? direct.forms;
+        const inputsKeys = [...new Set([...freshQuestions, ...freshForms])];
+        return {
+          ...row.activity,
+          permissions: {
+            keys: [...freshPermissions],
+            fresh: direct.permissionsFresh || freshPermissions.length > 0,
+          },
+          questions: {
+            keys: [...freshQuestions],
+            fresh: direct.questionsFresh || freshQuestions.length > 0,
+          },
+          forms: {
+            keys: [...freshForms],
+            fresh: direct.formsFresh || freshForms.length > 0,
+          },
+          inputs: {
+            keys: inputsKeys,
+            fresh: inputsKeys.length > 0 ||
+              (direct.questionsFresh && direct.formsFresh),
+          },
+        };
+      })()
       : row.activity;
     if (
-      activityAuthority !== row.activityAuthority ||
       JSON.stringify(attention) !== JSON.stringify(row.attention) ||
       JSON.stringify(activity) !== JSON.stringify(row.activity)
     ) {
-      index.upsertMetadata({ ...row, activityAuthority, activity, attention });
+      index.upsertMetadata({ ...row, activity, attention });
     }
   }
 }
@@ -199,6 +169,8 @@ export class RequestAttention implements FrameSource {
         !entry.deleted &&
         (entry.attention.permissions || entry.attention.questions ||
           entry.activity?.permissions?.keys.length ||
+          entry.activity?.questions?.keys.length ||
+          entry.activity?.forms?.keys.length ||
           entry.activity?.inputs?.keys.length)
       ) this.#pending.add(entry.id);
       else this.#pending.delete(entry.id);
@@ -248,18 +220,32 @@ export class RequestAttention implements FrameSource {
       if (row.presentation === "question") question = true;
       else formIDs.add(row.id);
     }
-    const inputs = activity?.inputs;
-    if (inputs?.fresh === true && inputs.keys.length) {
-      // A typed row's published ID is in the form namespace, even for a
-      // compatibility question. Only a matching form replaces a generic key.
-      const requestID = this.index.requestID;
-      question ||= !formIDs.size ||
-        inputs.keys.some((key) =>
-          !formIDs.has(requestID?.(id, "form", key) ?? key)
-        );
+    const hasSplit = activity?.questions !== undefined ||
+      activity?.forms !== undefined;
+    let hasForm = false;
+    if (hasSplit) {
+      if (
+        activity?.questions?.fresh === true && activity.questions.keys.length
+      ) {
+        question = true;
+      }
+      if (activity?.forms?.fresh === true && activity.forms.keys.length) {
+        hasForm = true;
+      }
+    } else {
+      const inputs = activity?.inputs;
+      if (inputs?.fresh === true && inputs.keys.length) {
+        // A typed row's published ID is in the form namespace, even for a
+        // compatibility question. Only a matching form replaces a generic key.
+        const requestID = this.index.requestID;
+        question ||= !formIDs.size ||
+          inputs.keys.some((key) =>
+            !formIDs.has(requestID?.(id, "form", key) ?? key)
+          );
+      }
     }
     if (question) kinds.push("question");
-    if (formIDs.size) kinds.push("form");
+    if (hasForm || formIDs.size) kinds.push("form");
     if (
       watermark !== undefined &&
       this.facts.transcriptFinish?.(id, watermark) !== undefined
@@ -312,12 +298,23 @@ export class RequestAttention implements FrameSource {
     };
     for (const id of this.#pending) {
       const entry = this.index.getMetadata(id);
-      if (!entry || entry.deleted) continue;
+      if (!entry || entry.deleted || entry.activityAuthority === "stale") {
+        continue;
+      }
+      const activity = entry.activity;
+      const freshPermKeys = activity?.permissions?.fresh
+        ? activity.permissions.keys
+        : [];
       const automatic = this.permissionRoute(id);
       const permissions = automatic === false
-        ? entry.attention.permissions
+        ? freshPermKeys.length
         : automatic.length;
-      const questions = entry.attention.questions;
+      const questions = activity?.questions !== undefined ||
+          activity?.forms !== undefined
+        ? (activity.questions?.fresh ? activity.questions.keys.length : 0) +
+          (activity.forms?.fresh ? activity.forms.keys.length : 0)
+        // Rows without split inventories publish their own combined count.
+        : (activity?.inputs?.fresh ? entry.attention.questions : 0);
       if (!permissions && !questions) continue;
       Object.assign(ensure(id), { permissions, questions });
       for (const parent of this.index.ancestors(id)) {
@@ -331,16 +328,37 @@ export class RequestAttention implements FrameSource {
   project(entry: IndexEntry, view: ViewLease): IndexEntry {
     const activity = entry.activity;
     const requestID = this.index.requestID;
-    if (requestID && (activity?.permissions || activity?.inputs)) {
-      const permissions = activity.permissions, inputs = activity.inputs;
+    if (
+      requestID &&
+      (activity?.permissions || activity?.questions || activity?.forms ||
+        activity?.inputs)
+    ) {
+      const permissions = activity.permissions;
+      const questions = activity.questions;
+      const forms = activity.forms;
+      const inputs = activity.inputs;
+      const formKeySet = new Set(forms?.keys ?? []);
+      const questionKeySet = new Set(questions?.keys ?? []);
       const permissionKeys = permissions?.keys.map((id) =>
         requestID(entry.id, "permission", id)
       );
-      const inputKeys = inputs?.keys.map((id) =>
+      const questionKeys = questions?.keys.map((id) =>
         requestID(entry.id, "question", id)
+      );
+      const formKeys = forms?.keys.map((id) => requestID(entry.id, "form", id));
+      const inputKeys = inputs?.keys.map((id) =>
+        requestID(
+          entry.id,
+          (questions || forms) && formKeySet.has(id) && !questionKeySet.has(id)
+            ? "form"
+            : "question",
+          id,
+        )
       );
       if (
         permissionKeys?.some((id, i) => id !== permissions?.keys[i]) ||
+        questionKeys?.some((id, i) => id !== questions?.keys[i]) ||
+        formKeys?.some((id, i) => id !== forms?.keys[i]) ||
         inputKeys?.some((id, i) => id !== inputs?.keys[i])
       ) {
         entry = {
@@ -349,6 +367,12 @@ export class RequestAttention implements FrameSource {
             ...activity,
             ...(permissions && permissionKeys
               ? { permissions: { ...permissions, keys: permissionKeys } }
+              : {}),
+            ...(questions && questionKeys
+              ? { questions: { ...questions, keys: questionKeys } }
+              : {}),
+            ...(forms && formKeys
+              ? { forms: { ...forms, keys: formKeys } }
               : {}),
             ...(inputs && inputKeys
               ? { inputs: { ...inputs, keys: inputKeys } }
@@ -390,6 +414,10 @@ export class RequestAttention implements FrameSource {
         permissions: automatic === false
           ? entry.activity?.permissions
           : { keys: automatic.map(({ id }) => id), fresh: true },
+        ...(entry.activity?.questions
+          ? { questions: entry.activity.questions }
+          : {}),
+        ...(entry.activity?.forms ? { forms: entry.activity.forms } : {}),
         inputs: entry.activity?.inputs,
       },
       digest: { state: "digesting", revision: 0, turns: {} },

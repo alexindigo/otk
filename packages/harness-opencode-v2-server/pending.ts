@@ -35,6 +35,7 @@ import {
 } from "./client.ts";
 import { opencodeV2SessionID as ids } from "./ids.ts";
 import { mapFileDiffs, record } from "./map.ts";
+import { parseJson } from "@otk/json";
 import { resolve } from "@std/path";
 
 export { permissionDecision, permissionOptions } from "./client.ts";
@@ -52,6 +53,13 @@ type NativeForm = Awaited<
   ReturnType<OpenCodeClient["form"]["list"]>
 >["data"][number];
 type Location = { directory: string; workspaceID?: string };
+export function locationKey(location: Location): string {
+  return JSON.stringify([location.directory, location.workspaceID ?? ""]);
+}
+function locationFromKey(key: string): Location {
+  const [directory, workspaceID] = parseJson<[string, string]>(key);
+  return { directory, ...(workspaceID ? { workspaceID } : {}) };
+}
 type Unlocated = { kind: "permission"; raw: NativePermission } | {
   kind: "form";
   raw: NativeForm;
@@ -61,10 +69,12 @@ export type PendingRoute = {
   kind: Unlocated["kind"];
   sessionID: string;
   directory: string;
+  workspaceID?: string;
 };
 
 function permissionFact(
   { sessionID, kind, options, ...request }: PermissionRequest,
+  fresh?: boolean,
 ): RequestFact {
   return {
     ...request,
@@ -72,17 +82,28 @@ function permissionFact(
     permissionKind: kind,
     options: [...options],
     ownerSessionID: sessionID as SessionID,
+    ...(fresh !== undefined ? { fresh } : {}),
   };
 }
 
 export function questionFact(
-  { sessionID, ...request }: QuestionRequest,
+  { sessionID, fresh, ...request }: QuestionRequest,
 ): RequestFact {
   return {
     ...request,
     kind: "question",
     ownerSessionID: sessionID as SessionID,
+    ...(fresh !== undefined ? { fresh } : {}),
   };
+}
+
+function questionFactWithFresh(
+  request: QuestionRequest,
+  fresh?: boolean,
+): RequestFact {
+  return questionFact(
+    fresh === undefined ? request : { ...request, fresh },
+  );
 }
 
 function formFact(
@@ -110,10 +131,9 @@ export function pendingReport(
         stream,
         session,
         upsert: [
-          withoutOwnerSession({
-            ...permissionFact(operation.request),
-            fresh: true,
-          }),
+          withoutOwnerSession(
+            permissionFact(operation.request, operation.fresh),
+          ),
         ],
       };
     }
@@ -121,7 +141,11 @@ export function pendingReport(
       return {
         stream,
         session,
-        upsert: [withoutOwnerSession(questionFact(operation.request))],
+        upsert: [
+          withoutOwnerSession(
+            questionFactWithFresh(operation.request, operation.fresh),
+          ),
+        ],
       };
     }
     case "form.upsert": {
@@ -155,15 +179,18 @@ function withoutOwnerSession(
 /** One canonical pending-request owner; routing location stays private to this adapter.
  * Every request it admits, from a live event or an inventory, is reported. */
 export class V2Pending {
-  #locations?: ReadonlySet<string>;
-  #stalePermissions = new Set<string>();
+  #locations?: Set<string>;
   #settled = new Set<string>();
   #verifying = new Map<string, { sessionID: string; settled: boolean }>();
   #unlocated = new Map<string, Unlocated>();
+  /** When each request last changed through a live event. */
+  #liveAt = new Map<string, number>();
+  #arrivals = 0;
   #permissions = new Map<
     string,
     {
       request: PermissionRequest;
+      fresh: boolean;
       location: Location;
       source?: NativePermission["source"];
       details?: Promise<void>;
@@ -173,6 +200,7 @@ export class V2Pending {
     string,
     {
       request: FormRequest;
+      fresh: boolean;
       native: string;
       location: Location;
       question?: QuestionRequest;
@@ -187,7 +215,7 @@ export class V2Pending {
       list: ({ id }, call) =>
         callRead(call, async (signal) => ({
           items: (await this.permissions.listPermissions(id, signal)).map(
-            permissionFact,
+            (row) => permissionFact(row, this.#permissions.get(row.id)?.fresh),
           ),
         })),
       reply: ({
@@ -214,8 +242,8 @@ export class V2Pending {
     questions: {
       list: ({ id }, call) =>
         callRead(call, async (signal) => ({
-          items: (await this.questions.listQuestions(id, signal)).map(
-            questionFact,
+          items: (await this.questions.listQuestions(id, signal)).map((row) =>
+            questionFactWithFresh(row, this.#forms.get(row.id)?.fresh)
           ),
         })),
       answer: ({ requestID, answers }, call) =>
@@ -277,6 +305,10 @@ export class V2Pending {
     readonly changedLocation: (
       value: Omit<LocationRequestsReport, "stream">,
     ) => void = () => {},
+    readonly resolveLocation?: (
+      nativeSessionID: string,
+      signal?: AbortSignal,
+    ) => Promise<Location | undefined>,
   ) {
     this.permissions = {
       pendingReply: {
@@ -296,7 +328,7 @@ export class V2Pending {
         signal?.throwIfAborted();
         for (const pending of this.#permissions.values()) {
           if (!belongsToSession(pending.request.sessionID, id, entry)) continue;
-          if (this.#stalePermissions.has(pending.request.id)) continue;
+          if (!pending.fresh) continue;
           const details = this.enrichPermission(pending.request.id, signal);
           if (!details) continue;
           if (retained) void details.catch(() => {/* Optional decoration. */});
@@ -309,7 +341,15 @@ export class V2Pending {
           .filter((x) => belongsToSession(x.sessionID, id, entry));
       },
       replyPermission: async (input, operation, verifySettlement) => {
-        const pending = this.#permissions.get(input.requestID);
+        let pending = this.#permissions.get(input.requestID);
+        if (!pending) {
+          await this.#tryLocate(
+            "permission",
+            input.requestID,
+            operation?.signal,
+          );
+          pending = this.#permissions.get(input.requestID);
+        }
         if (!pending) {
           return this.#requireSettlement("permission", input.requestID);
         }
@@ -365,6 +405,14 @@ export class V2Pending {
           });
           if (identity && witness) {
             if (witness.settled) return;
+            if (!this.#locationLoaded(identity)) {
+              // Nothing can be read there, which is not native absence.
+              throw new OperationFailure(
+                "unknown",
+                "permission.unconfirmed",
+                undefined,
+              );
+            }
             let offered: { raw: NativePermission } | undefined;
             try {
               offered = await this.#rawReplyPermission(
@@ -419,7 +467,9 @@ export class V2Pending {
         signal?.throwIfAborted();
         if (input.sessionID) ids.decode(input.sessionID);
         return Promise.resolve(
-          [...this.#forms.values()].map((x) => structuredClone(x.request))
+          [...this.#forms.values()]
+            .filter((x) => !x.question)
+            .map((x) => structuredClone(x.request))
             .filter((x) =>
               (!input.directory || x.directory === input.directory) &&
               (!input.sessionID ||
@@ -471,7 +521,11 @@ export class V2Pending {
         );
       },
       answerQuestion: async (id, answers, operation) => {
-        const pending = this.#forms.get(id);
+        let pending = this.#forms.get(id);
+        if (!pending) {
+          await this.#tryLocate("form", id, operation?.signal);
+          pending = this.#forms.get(id);
+        }
         if (!pending?.question) return this.#requireSettlement("form", id);
         if (answers === undefined) {
           return await this.forms.cancel(id, undefined, operation);
@@ -495,9 +549,20 @@ export class V2Pending {
       },
     };
   }
+  async #tryLocate(
+    kind: Unlocated["kind"],
+    id: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (!this.resolveLocation) return;
+    const waiting = this.#unlocated.get(`${kind}:${id}`);
+    if (!waiting) return;
+    const location = await this.resolveLocation(waiting.raw.sessionID, signal);
+    if (location) this.locateOwner(ids.encode(waiting.raw.sessionID), location);
+  }
   #observedPermission(identity: PendingReplyIdentity) {
     const row = this.#permissions.get(identity.requestID);
-    if (!row || this.#stalePermissions.has(identity.requestID)) return;
+    if (!row || !row.fresh) return;
     const route = replyIdentity(
       row.request.id,
       row.request.sessionID,
@@ -510,13 +575,29 @@ export class V2Pending {
     identity: PendingReplyIdentity,
     signal?: AbortSignal,
   ): Promise<PermissionRequest | undefined> {
+    const since = this.arrivals;
     const result = await this.#rawReplyPermission(identity, signal);
     if (!result) return;
-    this.#permission(result.location, result.raw);
+    this.#acceptInventory(
+      result.location,
+      { kind: "permission", raw: result.raw },
+      since,
+    );
     const row = this.#permissions.get(identity.requestID);
     return row?.request.sessionID === identity.sessionID
       ? row.request
       : undefined;
+  }
+  /** Every loaded location of a directory, plain or in a workspace. */
+  #loadedLocations(directory: string): Location[] {
+    if (!this.#locations) return [{ directory }];
+    return [...this.#locations].map(locationFromKey).filter((location) =>
+      location.directory === directory
+    );
+  }
+  #locationLoaded({ directory, workspaceID }: Location): boolean {
+    return !this.#locations ||
+      this.#locations.has(locationKey({ directory, workspaceID }));
   }
   async #rawReplyPermission(
     identity: PendingReplyIdentity,
@@ -527,7 +608,7 @@ export class V2Pending {
     const location = { directory, ...(workspaceID ? { workspaceID } : {}) };
     this.#assertCurrentClient(client, signal);
     const locations = this.#locations;
-    if (locations && !locations.has(directory)) return;
+    if (!this.#locationLoaded(identity)) return;
     const { data } = await client.read(
       (api) => api.permission.request.list({ location }, { signal }),
       signal,
@@ -558,6 +639,7 @@ export class V2Pending {
     const { requestID, sessionID, directory, workspaceID, tool } = identity;
     const location = { directory, ...(workspaceID ? { workspaceID } : {}) };
     const client = this.client();
+    const since = this.arrivals;
     const { data } = await client.read(
       (api) => api.form.list({ location }, { signal }),
       signal,
@@ -572,7 +654,7 @@ export class V2Pending {
           source.id === tool.callID && source.messageID === tool.messageID);
     });
     if (!raw) return;
-    this.#form(location, raw);
+    this.#acceptInventory(location, { kind: "form", raw }, since);
     return this.#forms.get(requestID)?.question?.sessionID === sessionID
       ? true
       : undefined;
@@ -667,21 +749,29 @@ export class V2Pending {
     owners: ReadonlySet<string>,
     locate: (id: string) => Location | undefined,
   ): void {
-    for (const { request } of this.#permissions.values()) {
+    for (const { request, fresh } of this.#permissions.values()) {
       if (owners.has(request.sessionID)) {
-        this.changed(request.sessionID, { op: "permission.upsert", request });
+        this.changed(request.sessionID, {
+          op: "permission.upsert",
+          request,
+          fresh,
+        });
       }
     }
-    for (const { request, question } of this.#forms.values()) {
-      if (
+    for (const { request, question, fresh } of this.#forms.values()) {
+      if (question) {
+        if (owners.has(question.sessionID)) {
+          this.changed(question.sessionID, {
+            op: "question.upsert",
+            request: question,
+            fresh,
+          });
+        }
+      } else if (
         request.owner.kind === "session" &&
         owners.has(request.owner.sessionID)
       ) {
-        const sessionID = request.owner.sessionID;
-        this.changed(sessionID, { op: "form.upsert", request });
-        if (question) {
-          this.changed(sessionID, { op: "question.upsert", request: question });
-        }
+        this.changed(request.owner.sessionID, { op: "form.upsert", request });
       }
     }
     for (const input of this.#unlocated.values()) {
@@ -709,10 +799,13 @@ export class V2Pending {
       if (request.sessionID === id) views.permission.push(request.id);
     }
     for (const { request, question } of this.#forms.values()) {
-      if (request.owner.kind === "session" && request.owner.sessionID === id) {
+      if (question) {
+        if (question.sessionID === id) views.question.push(question.id);
+      } else if (
+        request.owner.kind === "session" && request.owner.sessionID === id
+      ) {
         views.form.push(request.id);
       }
-      if (question?.sessionID === id) views.question.push(question.id);
     }
     return views;
   }
@@ -723,6 +816,9 @@ export class V2Pending {
         id,
         sessionID: ids.decode(request.sessionID),
         directory: location.directory,
+        ...(location.workspaceID !== undefined
+          ? { workspaceID: location.workspaceID }
+          : {}),
       };
     }
     for (const [id, { native, location }] of this.#forms) {
@@ -731,6 +827,9 @@ export class V2Pending {
         id,
         sessionID: native,
         directory: location.directory,
+        ...(location.workspaceID !== undefined
+          ? { workspaceID: location.workspaceID }
+          : {}),
       };
     }
   }
@@ -756,14 +855,20 @@ export class V2Pending {
           this.needsLocation(id, {
             op: "permission.upsert",
             request: this.#permissionValue(input.raw, undefined),
+            fresh: true,
           });
         } else {
           const { request, question } = this.#formValues(input.raw, "");
-          this.needsLocation(id, { op: "form.upsert", request });
           if (question) {
             this.needsLocation(id, {
               op: "question.upsert",
-              request: question,
+              request: { ...question, fresh: true },
+              fresh: true,
+            });
+          } else {
+            this.needsLocation(id, {
+              op: "form.upsert",
+              request: { ...request, fresh: true },
             });
           }
         }
@@ -778,12 +883,16 @@ export class V2Pending {
       kind,
       sessionID: raw.sessionID,
       directory: location.directory,
+      ...(location.workspaceID !== undefined
+        ? { workspaceID: location.workspaceID }
+        : {}),
     });
     if (kind === "form") this.#notify();
   }
   async #shellDetail(
     pending: {
       request: PermissionRequest;
+      fresh: boolean;
       location: Location;
       source?: NativePermission["source"];
     },
@@ -821,6 +930,7 @@ export class V2Pending {
     this.changed(pending.request.sessionID, {
       op: "permission.upsert",
       request: pending.request,
+      fresh: pending.fresh,
     });
   }
   async #answer(
@@ -829,7 +939,11 @@ export class V2Pending {
     message?: string,
     operation?: ActionOperation,
   ): Promise<void> {
-    const pending = this.#forms.get(id);
+    let pending = this.#forms.get(id);
+    if (!pending) {
+      await this.#tryLocate("form", id, operation?.signal);
+      pending = this.#forms.get(id);
+    }
     if (!pending) return this.#requireSettlement("form", id);
     const target = { sessionID: pending.native, formID: id };
     const options = pending.native === "global"
@@ -905,6 +1019,7 @@ export class V2Pending {
     }
     this.#settled.add(key);
     this.#unlocated.delete(key);
+    this.#liveAt.delete(key);
     if (waiting && owner && !existing) {
       const sessionID = ids.encode(owner);
       if (waiting.kind === "permission") {
@@ -914,13 +1029,14 @@ export class V2Pending {
           sessionID,
         });
       } else {
-        this.needsLocation(sessionID, { op: "form.remove", requestID: id });
         if (this.#formValues(waiting.raw, "").question) {
           this.needsLocation(sessionID, {
             op: "question.remove",
             requestID: id,
             sessionID,
           });
+        } else {
+          this.needsLocation(sessionID, { op: "form.remove", requestID: id });
         }
       }
     }
@@ -928,41 +1044,73 @@ export class V2Pending {
   }
   /** Loaded-directory absence retires routing ownership, not native settlement.
    * A reloaded directory may report the same still-unresolved request later. */
-  retainLocations(directories: ReadonlySet<string>): void {
-    this.#locations = new Set(directories);
+  retainLocations(locations: ReadonlySet<string>): void {
+    this.#locations = new Set(locations);
     for (const [id, pending] of this.#permissions) {
-      if (!directories.has(pending.location.directory)) {
+      if (!locations.has(locationKey(pending.location))) {
         this.#remove("permission", id);
       }
     }
     for (const [id, pending] of this.#forms) {
-      if (!directories.has(pending.location.directory)) {
+      if (!locations.has(locationKey(pending.location))) {
         this.#remove("form", id);
       }
     }
+  }
+  /** A location with a pending request stays readable, so a verified reply
+   * can never mistake an unread location for native absence. */
+  #registerLocation(location: Location): void {
+    this.#locations?.add(locationKey(location));
   }
   /** Retain pending payload and renderer identity, not fresh reply authority. */
   uncertain(
     preserve: ReadonlySet<string> = new Set(),
     preservePermissions: ReadonlySet<string> = new Set(),
+    failedLocations?: {
+      permission: ReadonlySet<string>;
+      form: ReadonlySet<string>;
+    },
   ): void {
-    for (const id of this.#permissions.keys()) {
-      if (!preservePermissions.has(id)) this.#stalePermissions.add(id);
+    for (const pending of this.#permissions.values()) {
+      const id = pending.request.id;
+      if (preservePermissions.has(id)) continue;
+      if (
+        failedLocations &&
+        !failedLocations.permission.has(locationKey(pending.location))
+      ) continue;
+      if (!pending.fresh) continue;
+      pending.fresh = false;
+      this.changed(pending.request.sessionID, {
+        op: "permission.upsert",
+        request: pending.request,
+        fresh: false,
+      });
     }
     let changed = false;
     for (const pending of this.#forms.values()) {
       if (preserve.has(pending.request.id)) continue;
-      if (pending.request.fresh === false) continue;
+      if (
+        failedLocations &&
+        !failedLocations.form.has(locationKey(pending.location))
+      ) continue;
+      if (!pending.fresh) continue;
+      pending.fresh = false;
       pending.request = { ...pending.request, fresh: false };
-      const { owner } = pending.request;
-      if (owner.kind === "session") {
-        this.changed(owner.sessionID, {
+      if (pending.question) {
+        pending.question = { ...pending.question, fresh: false };
+        this.changed(pending.question.sessionID, {
+          op: "question.upsert",
+          request: pending.question,
+          fresh: false,
+        });
+      } else if (pending.request.owner.kind === "session") {
+        this.changed(pending.request.owner.sessionID, {
           op: "form.upsert",
           request: pending.request,
         });
       } else {
         this.changedLocation({
-          directory: owner.directory,
+          directory: pending.request.owner.directory,
           upsert: [formFact(pending.request)],
         });
       }
@@ -975,12 +1123,14 @@ export class V2Pending {
       const pending = this.#permissions.get(id);
       if (!pending) return;
       this.#permissions.delete(id);
-      this.#stalePermissions.delete(id);
       this.routed({
         id,
         kind,
         sessionID: ids.decode(pending.request.sessionID),
         directory: pending.location.directory,
+        ...(pending.location.workspaceID !== undefined
+          ? { workspaceID: pending.location.workspaceID }
+          : {}),
       }, true);
       this.changed(pending.request.sessionID, {
         op: "permission.remove",
@@ -997,8 +1147,17 @@ export class V2Pending {
       kind,
       sessionID: pending.native,
       directory: pending.location.directory,
+      ...(pending.location.workspaceID !== undefined
+        ? { workspaceID: pending.location.workspaceID }
+        : {}),
     }, true);
-    if (pending.request.owner.kind === "session") {
+    if (pending.question) {
+      this.changed(pending.question.sessionID, {
+        op: "question.remove",
+        requestID: id,
+        sessionID: pending.question.sessionID,
+      });
+    } else if (pending.request.owner.kind === "session") {
       this.changed(pending.request.owner.sessionID, {
         op: "form.remove",
         requestID: id,
@@ -1007,13 +1166,6 @@ export class V2Pending {
       this.changedLocation({
         directory: pending.location.directory,
         remove: [id],
-      });
-    }
-    if (pending.question) {
-      this.changed(pending.question.sessionID, {
-        op: "question.remove",
-        requestID: id,
-        sessionID: pending.question.sessionID,
       });
     }
     this.#notify();
@@ -1035,6 +1187,31 @@ export class V2Pending {
       if (pending.native === native) this.settle("form", id, native);
     }
   }
+  /** Take before an inventory read: a request that arrives later is newer. */
+  get arrivals(): number {
+    return this.#arrivals;
+  }
+  #receiveLive(location: Location | undefined, input: Unlocated): void {
+    this.#liveAt.set(`${input.kind}:${input.raw.id}`, ++this.#arrivals);
+    this.#acceptLive(location, input);
+  }
+  #changedSince(since: number, kind: Unlocated["kind"], id: string): boolean {
+    return (this.#liveAt.get(`${kind}:${id}`) ?? 0) > since;
+  }
+  /** Every inventory row enters here. A live change after the read began is
+   * newer: the row can only supply a location that request still lacks. */
+  #acceptInventory(location: Location, input: Unlocated, since: number): void {
+    const { kind, raw } = input;
+    if (this.#changedSince(since, kind, raw.id)) {
+      const waiting = this.#unlocated.get(`${kind}:${raw.id}`);
+      if (waiting?.raw.sessionID === raw.sessionID) {
+        this.#acceptLive(location, waiting);
+      }
+      return;
+    }
+    if (kind === "permission") this.#permission(location, raw);
+    else this.#form(location, raw);
+  }
   replace(
     location: Location,
     permissions: readonly NativePermission[],
@@ -1047,18 +1224,21 @@ export class V2Pending {
     location: Location,
     permissions: readonly NativePermission[],
     preserve: ReadonlySet<string> = new Set(),
+    since = Infinity,
   ): void {
+    const scope = locationKey(location);
     for (const [key, value] of this.#permissions) {
       if (
-        value.location.directory === location.directory &&
+        locationKey(value.location) === scope &&
         !preserve.has(key) &&
         !permissions.some((x) => x.id === key)
       ) {
-        this.#settle("permission", key, ids.decode(value.request.sessionID));
+        this.#remove("permission", key);
       }
     }
     for (const raw of permissions) {
-      if (!preserve.has(raw.id)) this.#permission(location, raw);
+      if (preserve.has(raw.id)) continue;
+      this.#acceptInventory(location, { kind: "permission", raw }, since);
     }
   }
   async #currentPermissions(
@@ -1068,17 +1248,17 @@ export class V2Pending {
     ids.decode(id);
     const locations = new Map<string, Location>();
     const before = new Map(this.#permissions);
+    const since = this.arrivals;
     const directory = this.entry(id)?.directory;
     const active = this.#locations;
-    if (directory && (!active || active.has(directory))) {
-      locations.set(JSON.stringify([directory, null]), { directory });
+    if (directory) {
+      for (const location of this.#loadedLocations(directory)) {
+        locations.set(locationKey(location), location);
+      }
     }
     for (const { request, location } of before.values()) {
       if (belongsToSession(request.sessionID, id, this.entry)) {
-        locations.set(
-          JSON.stringify([location.directory, location.workspaceID ?? null]),
-          location,
-        );
+        locations.set(locationKey(location), location);
       }
     }
     const client = this.client();
@@ -1103,22 +1283,23 @@ export class V2Pending {
     }
     const current = new Set<string>();
     for (const { location, rows } of inventories) {
+      const scope = locationKey(location);
       const offered = new Set(rows.map((row) => row.id));
       for (const [key, pending] of before) {
         if (
-          pending.location.directory === location.directory &&
-          pending.location.workspaceID === location.workspaceID &&
-          this.#permissions.get(key) === pending && !offered.has(key)
+          locationKey(pending.location) === scope &&
+          this.#permissions.get(key) === pending && !offered.has(key) &&
+          !this.#changedSince(since, "permission", key)
         ) {
-          this.#settle(
-            "permission",
-            key,
-            ids.decode(pending.request.sessionID),
-          );
+          this.#remove("permission", key);
         }
       }
       for (const row of rows) {
-        this.#permission(location, row);
+        this.#acceptInventory(
+          location,
+          { kind: "permission", raw: row },
+          since,
+        );
         current.add(row.id);
       }
     }
@@ -1135,7 +1316,7 @@ export class V2Pending {
       typeof raw.action !== "string" || !Array.isArray(raw.resources) ||
       !raw.resources.every((resource) => typeof resource === "string")
     ) return false;
-    this.#acceptLive(location, {
+    this.#receiveLive(location, {
       kind: "permission",
       raw: raw as NativePermission,
     });
@@ -1143,13 +1324,12 @@ export class V2Pending {
   }
   #permission(location: Location, raw: NativePermission): void {
     if (this.settled("permission", raw.id)) return;
-    this.#stalePermissions.delete(raw.id);
+    this.#registerLocation(location);
     const waiting = this.#unlocated.get(`permission:${raw.id}`);
     if (
       waiting?.kind === "permission" && waiting.raw.sessionID === raw.sessionID
     ) {
       this.#unlocated.delete(`permission:${raw.id}`);
-      raw = waiting.raw;
     }
     const request = this.#permissionValue(raw, location.directory);
     const previous = this.#permissions.get(raw.id);
@@ -1165,15 +1345,23 @@ export class V2Pending {
       previous.source?.messageID === raw.source?.messageID
     ) {
       previous.request = request;
+      previous.fresh = true;
       previous.location = location;
       previous.source = raw.source;
-    } else {this.#permissions.set(raw.id, {
+    } else {
+      this.#permissions.set(raw.id, {
         request,
+        fresh: true,
         location,
         source: raw.source,
-      });}
+      });
+    }
     this.observed(request.sessionID, raw.id, structuredClone(raw));
-    this.changed(request.sessionID, { op: "permission.upsert", request });
+    this.changed(request.sessionID, {
+      op: "permission.upsert",
+      request,
+      fresh: true,
+    });
   }
 
   #permissionValue(
@@ -1217,18 +1405,21 @@ export class V2Pending {
     location: Location,
     forms: readonly NativeForm[],
     preserve: ReadonlySet<string> = new Set(),
+    since = Infinity,
   ): void {
+    const scope = locationKey(location);
     for (const [key, value] of this.#forms) {
       if (
-        value.location.directory === location.directory &&
+        locationKey(value.location) === scope &&
         !preserve.has(key) &&
         !forms.some((x) => x.id === key)
       ) {
-        this.settle("form", key, value.native);
+        this.#remove("form", key);
       }
     }
     for (const raw of forms) {
-      if (!preserve.has(raw.id)) this.#form(location, raw);
+      if (preserve.has(raw.id)) continue;
+      this.#acceptInventory(location, { kind: "form", raw }, since);
     }
     this.#notify();
   }
@@ -1243,54 +1434,80 @@ export class V2Pending {
         typeof record(value).type === "string"
       )
     ) return false;
-    this.#acceptLive(location, { kind: "form", raw: raw as NativeForm });
+    this.#receiveLive(location, { kind: "form", raw: raw as NativeForm });
     return true;
   }
   #form(location: Location, raw: NativeForm): void {
     if (this.settled("form", raw.id)) return;
+    this.#registerLocation(location);
     const waiting = this.#unlocated.get(`form:${raw.id}`);
     if (waiting?.kind === "form" && waiting.raw.sessionID === raw.sessionID) {
       this.#unlocated.delete(`form:${raw.id}`);
-      raw = waiting.raw;
     }
     const { request, question } = this.#formValues(raw, location.directory);
+    const freshRequest: FormRequest = { ...request, fresh: true };
+    const freshQuestion: QuestionRequest | undefined = question
+      ? { ...question, fresh: true }
+      : undefined;
     const previous = this.#forms.get(raw.id);
     this.#forms.set(raw.id, {
-      request,
+      request: freshRequest,
+      fresh: true,
       native: raw.sessionID,
       location,
-      ...(question ? { question } : {}),
+      ...(freshQuestion ? { question: freshQuestion } : {}),
     });
-    if (request.owner.kind === "session") {
-      this.observed(request.owner.sessionID, raw.id, structuredClone(raw));
-      this.changed(request.owner.sessionID, { op: "form.upsert", request });
+    if (freshRequest.owner.kind === "session") {
+      this.observed(freshRequest.owner.sessionID, raw.id, structuredClone(raw));
+    }
+    if (freshQuestion) {
+      if (previous && !previous.question) {
+        if (previous.request.owner.kind === "session") {
+          this.changed(previous.request.owner.sessionID, {
+            op: "form.remove",
+            requestID: raw.id,
+          });
+        } else {
+          this.changedLocation({
+            directory: previous.location.directory,
+            remove: [raw.id],
+          });
+        }
+      }
+      this.changed(freshQuestion.sessionID, {
+        op: "question.upsert",
+        request: freshQuestion,
+        fresh: true,
+      });
     } else {
-      if (
-        previous?.request.owner.kind === "location" &&
-        previous.location.directory !== location.directory
-      ) {
-        this.changedLocation({
-          directory: previous.location.directory,
-          remove: [raw.id],
+      if (previous?.question) {
+        this.changed(previous.question.sessionID, {
+          op: "question.remove",
+          requestID: raw.id,
+          sessionID: previous.question.sessionID,
         });
       }
-      this.changedLocation({
-        directory: location.directory,
-        upsert: [formFact(request)],
-      });
-    }
-    if (previous?.question && !question) {
-      this.changed(previous.question.sessionID, {
-        op: "question.remove",
-        requestID: raw.id,
-        sessionID: previous.question.sessionID,
-      });
-    }
-    if (question) {
-      this.changed(question.sessionID, {
-        op: "question.upsert",
-        request: question,
-      });
+      if (freshRequest.owner.kind === "session") {
+        this.changed(freshRequest.owner.sessionID, {
+          op: "form.upsert",
+          request: freshRequest,
+        });
+      } else {
+        if (
+          previous && !previous.question &&
+          previous.request.owner.kind === "location" &&
+          previous.location.directory !== location.directory
+        ) {
+          this.changedLocation({
+            directory: previous.location.directory,
+            remove: [raw.id],
+          });
+        }
+        this.changedLocation({
+          directory: location.directory,
+          upsert: [formFact(freshRequest)],
+        });
+      }
     }
   }
 
@@ -1355,12 +1572,13 @@ export class V2Pending {
         }),
       }
       : undefined;
-    if (question) request.presentation = "question";
     return { request, question };
   }
   clear(): void {
+    this.#locations = undefined;
     this.#verifying.clear();
     this.#unlocated.clear();
+    this.#liveAt.clear();
     this.#permissions.clear();
     this.#forms.clear();
     this.#settled.clear();

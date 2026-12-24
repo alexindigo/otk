@@ -44,7 +44,9 @@ export type PendingReplyInput =
     message?: string;
   }
   | { method: "question.reply"; answers: string[][] }
-  | { method: "question.reject" };
+  | { method: "question.reject" }
+  | { method: "form.reply"; answer: import("./forms.ts").FormAnswer }
+  | { method: "form.cancel"; message?: string };
 export type PendingReplyCustody = PendingReplyInput & {
   identity: PendingReplyIdentity;
   instance: string;

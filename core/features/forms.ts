@@ -2,6 +2,7 @@
 import { withHarnessFailure } from "../requests/harness-failure.ts";
 import type { Harness } from "@otk/harness";
 import {
+  type FormAnswer,
   formAnswer,
   type FormRequest,
   type FormsCapability,
@@ -12,14 +13,11 @@ import type { InstanceRuntime } from "../instances.ts";
 import type { FrameSource } from "../ws/connections.ts";
 import type { RpcRegistry } from "../ws/registry.ts";
 import { sessionID, text } from "../ws/params.ts";
-import {
-  nativeEffect,
-  nativeExecution,
-  readExecution,
-} from "../requests/policies.ts";
+import { nativeEffect, readExecution } from "../requests/policies.ts";
 import { completionReceipt } from "./session-receipts.ts";
 import { capability as requirePort } from "./session-capability.ts";
 import type { RequestHandles } from "./request-handles.ts";
+import { replyCustody } from "./reply-custody.ts";
 import { hostsReportedReads, reportedReads } from "../reports/reads.ts";
 import type { SessionAdmission } from "../index/ownership.ts";
 
@@ -256,6 +254,22 @@ export function register(
   ) return;
   const replied = completionReceipt("form-replied"),
     cancelled = completionReceipt("form-cancelled");
+  const reply = replyCustody({
+    scope: (p: { requestID: string; answer: FormAnswer }) => ({
+      resource: p.requestID,
+    }),
+    completion: "form-replied",
+    capture: (p) => ({ ...p, method: "form.reply" }),
+    handles,
+  });
+  const cancel = replyCustody({
+    scope: (p: { requestID: string; message?: string }) => ({
+      resource: p.requestID,
+    }),
+    completion: "form-cancelled",
+    capture: (p) => ({ ...p, method: "form.cancel" }),
+    handles,
+  });
   rpc.register("form.list", {
     legacyCapability: reports ? undefined : "forms",
     execution: readExecution((
@@ -272,20 +286,37 @@ export function register(
       const target = session && handles?.qualified
         ? ctx.sessionTarget(session)
         : undefined;
-      const retained = session
-        ? reportedReads(target?.harness.core ?? harness.core)?.requestViews(
-          session,
-        )
+      const reads = session
+        ? reportedReads(target?.harness.core ?? harness.core)
         : !handles?.qualified
-        ? reportedReads(harness.core)?.requestViews()
+        ? reportedReads(harness.core)
+        : undefined;
+      if (session && reads) {
+        await reads.ensureRequestCoverage?.(
+          session,
+          "form",
+          ctx.execution?.signal,
+        );
+      }
+      const retained = session
+        ? reads?.requestViews(session)
+        : !handles?.qualified
+        ? reads?.requestViews()
         : undefined;
       if (retained) {
-        return reportedFormRows(
+        const rows = reportedFormRows(
           retained,
           input.directory,
           handles,
           target?.sessionAdmission,
         );
+        if (!session && reads) {
+          const seen = new Set(rows.map((row) => row.id));
+          for (const form of reads.listLocationForms?.(input.directory) ?? []) {
+            if (!seen.has(form.id)) rows.push(form);
+          }
+        }
+        return rows;
       }
       if (!handles?.qualified) {
         return await requirePort({ harness }, "forms").list(
@@ -299,15 +330,34 @@ export function register(
         const port = target.harness.capabilities.forms;
         if (!owner.active() || target.available === false) return [];
         if (!port) {
-          const targetRetained = reportedReads(target.harness.core)
-            ?.requestViews(session);
+          const targetReads = reportedReads(target.harness.core);
+          if (session && targetReads) {
+            await targetReads.ensureRequestCoverage?.(
+              session,
+              "form",
+              ctx.execution?.signal,
+            );
+          }
+          const targetRetained = targetReads?.requestViews(session);
           if (targetRetained) {
-            return reportedFormRows(
+            const rows = reportedFormRows(
               targetRetained,
               input.directory,
               handles,
               owner,
             );
+            if (!session && targetReads) {
+              const seen = new Set(rows.map((row) => row.id));
+              for (
+                const form of targetReads.listLocationForms?.(
+                  input.directory,
+                ) ?? []
+              ) {
+                const qualified = handles.form(owner, form);
+                if (!seen.has(qualified.id)) rows.push(qualified);
+              }
+            }
+            return rows;
           }
           if (!input.sessionID) return [];
         }
@@ -330,17 +380,17 @@ export function register(
   });
   rpc.register("form.reply", {
     legacyCapability: "forms",
-    execution: nativeExecution(
-      (p: { requestID: string }) => ({ resource: p.requestID }),
-      replied,
-    ),
+    execution: reply.policy,
     params: (p) => ({
       requestID: text(p, "requestID")!,
       answer: formAnswer(p.answer),
     }),
-    handler: (ctx, p) => {
+    handler: async (ctx, p) => {
+      const owned = await reply.admitted(ctx);
+      if (owned) return owned.result;
       const target = handles?.route(ctx, "form", p.requestID) ??
         { harness, id: p.requestID };
+      await ctx.execution?.requireNativeReady?.(target);
       const port = requirePort(target, "forms");
       return nativeEffect(ctx, async (operation) => {
         await port.reply(target.id, p.answer, operation);
@@ -350,19 +400,19 @@ export function register(
   });
   rpc.register("form.cancel", {
     legacyCapability: "forms",
-    execution: nativeExecution(
-      (p: { requestID: string }) => ({ resource: p.requestID }),
-      cancelled,
-    ),
+    execution: cancel.policy,
     params: (p) => ({
       requestID: text(p, "requestID")!,
       ...(p.message === undefined
         ? {}
         : { message: text(p, "message", false) }),
     }),
-    handler: (ctx, p) => {
+    handler: async (ctx, p) => {
+      const owned = await cancel.admitted(ctx);
+      if (owned) return owned.result;
       const target = handles?.route(ctx, "form", p.requestID) ??
         { harness, id: p.requestID };
+      await ctx.execution?.requireNativeReady?.(target);
       const port = requirePort(target, "forms");
       return nativeEffect(ctx, async (operation) => {
         await port.cancel(target.id, p.message, operation);

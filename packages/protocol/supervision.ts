@@ -146,6 +146,8 @@ export interface SupervisionEvidence extends TerminalEvidence {
   delivered?: DeliveredEvidence;
   work?: EvidenceInventory;
   inputs?: EvidenceInventory;
+  questions?: EvidenceInventory;
+  forms?: EvidenceInventory;
   permissions?: EvidenceInventory;
   /** Monotone provider completion watermark, never an OTK observation clock. */
   terminal?: number;

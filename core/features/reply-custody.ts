@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
+  formAnswer,
   OperationFailure,
   type PendingReplyCustody,
   type PendingReplyInput,
@@ -90,6 +91,16 @@ export function parseReplyCustody(value: unknown): PendingReplyCustody {
       };
     case "question.reject":
       return { ...route, method: row.method };
+    case "form.reply":
+      return { ...route, method: row.method, answer: formAnswer(row.answer) };
+    case "form.cancel": {
+      const message = text(row, "message", true);
+      return {
+        ...route,
+        method: row.method,
+        ...(message === undefined ? {} : { message }),
+      };
+    }
     default:
       throw new TypeError("Invalid reply custody method");
   }
@@ -119,7 +130,11 @@ const pending = metadataReceipt("pending-reply-custody", parseReplyCustody);
 const absent = metadataReceipt("pending-reply-absent", parseAbsent);
 type Completion = Extract<
   keyof RequestReceipts,
-  "permission-replied" | "question-replied" | "question-rejected"
+  | "permission-replied"
+  | "question-replied"
+  | "question-rejected"
+  | "form-replied"
+  | "form-cancelled"
 >;
 type Scope<P> = RpcExecutionPolicy<P, PendingReplyResult>["scope"];
 
@@ -129,6 +144,8 @@ function replyPort(
 ): PendingReplyPort<PermissionRequest | true> | undefined {
   return method === "permission.reply"
     ? capability(target, "permissions").pendingReply
+    : method === "form.reply" || method === "form.cancel"
+    ? capability(target, "forms").pendingReply
     : capability(target, "questions").pendingReply;
 }
 
@@ -165,6 +182,8 @@ export function replyCustody<P>(options: {
       const { requestID, sessionID, ...input } = options.capture(params);
       const family = input.method === "permission.reply"
         ? "permission"
+        : input.method === "form.reply" || input.method === "form.cancel"
+        ? "form"
         : "question";
       const route = options.handles?.route(ctx, family, requestID);
       // A raw handle without a session can only identify on the default harness.
@@ -351,6 +370,18 @@ export function replyCustody<P>(options: {
             input,
             operation,
           ));
+      } else if (witness.method === "form.reply") {
+        await capability(target, "forms").reply(
+          requestID,
+          witness.answer,
+          operation,
+        );
+      } else if (witness.method === "form.cancel") {
+        await capability(target, "forms").cancel(
+          requestID,
+          witness.message,
+          operation,
+        );
       } else {
         await capability(target, "questions").answerQuestion(
           requestID,
@@ -384,7 +415,10 @@ export function replyCustody<P>(options: {
         }
         return { result: await send(ctx, target, witness, offered, false) };
       }
-      const port = capability(target, "questions").pendingReply!;
+      const port = witness.method === "form.reply" ||
+          witness.method === "form.cancel"
+        ? capability(target, "forms").pendingReply!
+        : capability(target, "questions").pendingReply!;
       const offered = await pendingRead(
         ctx,
         target,
