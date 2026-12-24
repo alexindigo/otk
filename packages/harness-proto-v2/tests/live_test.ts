@@ -34,7 +34,12 @@ import {
   withResources,
 } from "../../../tests/support/resources.ts";
 import { createOpenCodeV2Prototype } from "../mod.ts";
-import { sessionActiveOptions } from "../adapter.ts";
+import {
+  acceptedReceipt,
+  nativeOffer,
+  permissionReply,
+  sessionActiveOptions,
+} from "../adapter.ts";
 import { Connection, lines, type NativeEvent } from "../http.ts";
 import { coldMessages, Transcript } from "../transcript.ts";
 
@@ -697,6 +702,76 @@ Deno.test("OpenCode session rows report their selected mode and model as active 
   );
 });
 
+Deno.test("OpenCode permissions map to approvals and keep an unnamed action for a human", () => {
+  const row = { id: "per_1", sessionID: "ses_1", resources: ["ls"] };
+  const offer = nativeOffer(
+    { ...row, action: "shell", message: "Needs a shell" },
+    "runtime",
+  );
+  assert(offer.kind === "approval");
+  assertEquals(
+    [offer.title, offer.action, offer.description, offer.detail],
+    ["shell", "shell", "Needs a shell", ["ls"]],
+  );
+  assertEquals(
+    [offer.lifetime, offer.runtimeID, offer.automation],
+    ["callback", "runtime", "allowed"],
+  );
+  assertEquals(offer.choices.map(({ id, scope }) => [id, scope]), [
+    ["once", "once"],
+    ["always", "always"],
+    ["reject", undefined],
+  ]);
+  const unnamed = nativeOffer(row, "runtime");
+  assert(unnamed.kind === "unknown");
+  assertEquals(
+    [unnamed.nativeKind, unnamed.automation, unnamed.payload],
+    ["permission", "human-only", row],
+  );
+  assertEquals(
+    permissionReply(offer, { kind: "approval", choiceID: "always" }),
+    { decision: "always" },
+  );
+  assertEquals(
+    permissionReply(offer, {
+      kind: "approval",
+      choiceID: "reject",
+      note: "Use make",
+    }),
+    { decision: "reject", message: "Use make" },
+  );
+  for (const target of [offer, unnamed]) {
+    assertEquals(permissionReply(target, { kind: "dismiss" }), {
+      decision: "reject",
+    });
+  }
+  assertEquals(
+    permissionReply(offer, { kind: "approval", choiceID: "forever" }),
+    undefined,
+  );
+  assertEquals(
+    permissionReply(unnamed, { kind: "approval", choiceID: "once" }),
+    undefined,
+  );
+  assertEquals(
+    permissionReply(offer, { kind: "form", values: {} }),
+    undefined,
+  );
+  assertEquals(acceptedReceipt({ kind: "dismiss" }), { status: "accepted" });
+  assertEquals(
+    acceptedReceipt({
+      kind: "approval",
+      choiceID: "reject",
+      note: "Use make",
+    }),
+    { status: "accepted" },
+  );
+  assertEquals(acceptedReceipt({ kind: "dismiss", reason: "Not now" }), {
+    status: "accepted",
+    reason: "native-dismiss-reason-not-delivered",
+  });
+});
+
 Deno.test("OpenCode live inbox files match cold history", () => {
   const session = transcriptFixture();
   const watch = session.transcript.begin("watch" as WatchID);
@@ -964,6 +1039,7 @@ Deno.test({
         "task.upsert",
         (event) => event.task.sessionID === child,
       );
+      assertEquals([task.title, task.lifetime], ["fixture", "runtime"]);
       tap.emit("session.execution.interrupted", { sessionID: child });
       assertEquals(
         (await observe("task.ended", (event) => event.taskID === task.id))
@@ -1036,7 +1112,7 @@ Deno.test({
       const input = {
         sessionID: id,
         requestID: request.id,
-        response: { kind: "choice" as const, choice: "once" },
+        response: { kind: "approval" as const, choiceID: "once" },
         idempotencyKey: "first",
       };
       holdPoll = true;
@@ -1060,7 +1136,7 @@ Deno.test({
           AdapterError,
         );
         releaseReply.resolve();
-        assertEquals(await reply, { state: "settled" });
+        assertEquals(await reply, { status: "accepted" });
         await observe("request.resolved", (event) =>
           event.requestID === request.id);
         releasePoll.resolve();
@@ -1155,7 +1231,7 @@ Deno.test({
           sessionID,
           requestID,
           idempotencyKey: requestID,
-          response: { kind: "choice", choice: "once" },
+          response: { kind: "approval", choiceID: "once" },
         }, call());
       }
       try {
@@ -1223,7 +1299,7 @@ Deno.test({
         );
         assertEquals(offer.request.sessionID, permissionSession);
         assertEquals(await approve(permissionSession, requestID), {
-          state: "settled",
+          status: "accepted",
         });
         await observe("turn.ended", (event) => event.turnID === second.turnID);
         const next = await turns.send(
@@ -1278,31 +1354,26 @@ Deno.test({
       );
       const { request } = await observe("request.upsert", (event) =>
         event.request.sessionID === id);
-      const rejection = await assertRejects(() =>
-        requests.reply!(
-          {
+      const receipt = await requests.reply(
+        {
+          sessionID: id,
+          requestID: request.id,
+          idempotencyKey: "fixture",
+          response: { kind: "approval", choiceID: "once" },
+        },
+        call(async () => {
+          tap.emit("permission.replied", {
             sessionID: id,
             requestID: request.id,
-            idempotencyKey: "fixture",
-            response: { kind: "choice", choice: "once" },
-          },
-          call(async () => {
-            tap.emit("permission.replied", {
-              sessionID: id,
-              requestID: request.id,
-            });
-            await observe(
-              "request.resolved",
-              (event) =>
-                event.requestID === request.id,
-            );
-          }),
-        ), AdapterError);
-      assertEquals([rejection.category, rejection.effect, replies], [
-        "gone",
-        "none",
-        0,
-      ]);
+          });
+          await observe(
+            "request.resolved",
+            (event) =>
+              event.requestID === request.id,
+          );
+        }),
+      );
+      assertEquals([receipt, replies], [{ status: "already-resolved" }, 0]);
     }),
 });
 

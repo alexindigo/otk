@@ -11,9 +11,11 @@ import {
   type MessageID,
   type MessageQuery,
   type ReadCall,
+  type ReplyReceipt,
   type RequestID,
   type RequestOffer,
   type RequestReplyInput,
+  type RequestResponse,
   type SessionCapabilities,
   type SessionCreateInput,
   type SessionID,
@@ -130,21 +132,64 @@ function optionModel(value: string) {
   };
 }
 
-function nativeOffer(data: Row, runtimeID: string): RequestOffer {
-  return {
+/** A native permission; one that names no action is left to a human. */
+export function nativeOffer(data: Row, runtimeID: string): RequestOffer {
+  const action = text(data.action);
+  const common = {
     id: id(data.id) as RequestID,
     sessionID: id(data.sessionID) as SessionID,
-    kind: "permission",
-    title: text(data.action),
-    detail: Array.isArray(data.resources) ? data.resources : undefined,
+    runtimeID,
+    lifetime: "callback",
+    title: action ?? "Permission",
+    description: text(data.message),
+  } as const;
+  if (action === undefined) {
+    return {
+      ...common,
+      automation: "human-only",
+      kind: "unknown",
+      nativeKind: "permission",
+      payload: data,
+    };
+  }
+  return {
+    ...common,
     automation: "allowed",
-    lifetime: { kind: "callback", runtimeID },
+    kind: "approval",
+    action,
+    detail: Array.isArray(data.resources) ? data.resources : undefined,
     choices: [
-      { id: "once", title: "Allow once" },
-      { id: "always", title: "Always allow" },
-      { id: "reject", title: "Reject" },
+      { id: "once", label: "Allow once", scope: "once" },
+      { id: "always", label: "Always allow", scope: "always" },
+      { id: "reject", label: "Reject" },
     ],
   };
+}
+
+/** Native reply body, or undefined when the response does not fit the offer. */
+export function permissionReply(
+  offer: RequestOffer,
+  response: RequestResponse,
+): Row | undefined {
+  if (response.kind === "dismiss") return { decision: "reject" };
+  if (
+    response.kind !== "approval" || offer.kind !== "approval" ||
+    !offer.choices.some((choice) => choice.id === response.choiceID)
+  ) return;
+  return {
+    decision: response.choiceID,
+    ...(response.note ? { message: response.note } : {}),
+  };
+}
+
+/**
+ * A native rejection with text is feedback for the model, not a dismissal, so
+ * a dismiss reason stays here and the receipt says so.
+ */
+export function acceptedReceipt(response: RequestResponse): ReplyReceipt {
+  return response.kind === "dismiss" && response.reason
+    ? { status: "accepted", reason: "native-dismiss-reason-not-delivered" }
+    : { status: "accepted" };
 }
 
 interface LiveTurn {
@@ -186,9 +231,15 @@ class V2Adapter implements AdapterInstance {
   readonly #offers = new Map<SessionID, Map<RequestID, RequestOffer>>();
   readonly #offerVersions = new Map<RequestID, number>();
   readonly #reserved = new Map<RequestID, RequestOffer>();
+  /** Requests of this start that ended, for replies that arrive too late. */
+  readonly #closed = new Map<
+    RequestID,
+    { readonly sessionID: SessionID; readonly receipt: ReplyReceipt }
+  >();
   #offerVersion = 0;
   readonly #openTasks = new Map<SessionID, Set<TaskID>>();
-  readonly #replies = new Map<string, Promise<void>>();
+  readonly #toolNames = new Map<SessionID, Map<TaskID, string>>();
+  readonly #replies = new Map<string, Promise<ReplyReceipt>>();
   readonly #creations = new Map<string, Promise<{ session: SessionSummary }>>();
   readonly #deliveries = new Map<
     SessionID,
@@ -362,6 +413,15 @@ class V2Adapter implements AdapterInstance {
         for (const sessionID of this.#openTasks.keys()) {
           this.#finishTasks(sessionID, "interrupted");
         }
+        // runtime.restarted resolves these offers as expired for the client.
+        for (const [sessionID, offers] of this.#offers) {
+          for (const requestID of offers.keys()) {
+            this.#closed.set(requestID, {
+              sessionID,
+              receipt: { status: "expired" },
+            });
+          }
+        }
         this.#offers.clear();
         this.#reserved.clear();
         this.#offerVersions.clear();
@@ -437,7 +497,9 @@ class V2Adapter implements AdapterInstance {
         this.#offers.clear();
         this.#offerVersions.clear();
         this.#reserved.clear();
+        this.#closed.clear();
         this.#openTasks.clear();
+        this.#toolNames.clear();
         this.#replies.clear();
         this.#creations.clear();
         this.#deliveries.clear();
@@ -681,6 +743,7 @@ class V2Adapter implements AdapterInstance {
   #finishTasks(sessionID: SessionID, outcome: Outcome) {
     const tasks = this.#openTasks.get(sessionID);
     this.#openTasks.delete(sessionID);
+    this.#toolNames.delete(sessionID);
     for (const taskID of tasks ?? []) {
       this.#emit({
         type: "task.ended",
@@ -985,8 +1048,21 @@ class V2Adapter implements AdapterInstance {
   #resolve(sessionID: SessionID, requestID: RequestID, by: "reply" | "native") {
     this.#offerVersions.set(requestID, ++this.#offerVersion);
     if (this.#offers.get(sessionID)?.delete(requestID)) {
+      this.#closed.set(requestID, {
+        sessionID,
+        receipt: { status: "already-resolved" },
+      });
       this.#emit({ type: "request.resolved", sessionID, requestID, by });
     }
+  }
+
+  /** The receipt of a request that ended; one never offered here is gone. */
+  #closedReceipt(sessionID: SessionID, requestID: RequestID): ReplyReceipt {
+    const closed = this.#closed.get(requestID);
+    if (closed?.sessionID !== sessionID) {
+      throw fault("gone", "permission-no-longer-pending");
+    }
+    return closed.receipt;
   }
 
   readonly requests = {
@@ -1029,36 +1105,37 @@ class V2Adapter implements AdapterInstance {
         throw readError(error, call.signal);
       }
     },
-    reply: async (input: RequestReplyInput, call: AdapterCall) => {
+    reply: async (
+      input: RequestReplyInput,
+      call: AdapterCall,
+    ): Promise<ReplyReceipt> => {
       const connection = this.#opened(call);
       const { sessionID, requestID } = input;
       const key = JSON.stringify([sessionID, requestID, input.idempotencyKey]);
       const previous = this.#replies.get(key);
       if (previous) {
-        await previous;
-        return { state: "already-settled" as const };
+        const receipt = await previous;
+        return receipt.status === "accepted"
+          ? { status: "already-resolved" }
+          : receipt;
       }
       const offer = this.#offers.get(sessionID)?.get(requestID);
-      if (!offer) throw fault("gone", "permission-no-longer-pending");
+      if (!offer) return this.#closedReceipt(sessionID, requestID);
       if (this.#reserved.has(requestID)) {
         throw fault("busy", "permission-reply-in-progress");
       }
       const turn = this.#turns.get(sessionID);
-      const decision = input.response.kind === "choice"
-        ? input.response.choice
-        : input.response.kind === "dismiss"
-        ? "reject"
-        : undefined;
-      if (!offer.choices?.some((choice) => choice.id === decision)) {
-        throw fault("invalid", "invalid-permission-choice");
-      }
+      const body = permissionReply(offer, input.response);
+      if (!body) throw fault("invalid", "invalid-permission-response");
       this.#reserved.set(requestID, offer);
-      const pending = withAdapterEffect(call, async () => {
+      const pending = withAdapterEffect(call, async (): Promise<
+        ReplyReceipt
+      > => {
         this.#requireConnection(connection, call);
-        if (
-          this.#offers.get(sessionID)?.get(requestID) !== offer ||
-          this.#turns.get(sessionID) !== turn
-        ) {
+        if (this.#offers.get(sessionID)?.get(requestID) !== offer) {
+          return this.#closedReceipt(sessionID, requestID);
+        }
+        if (this.#turns.get(sessionID) !== turn) {
           throw fault("gone", "permission-no-longer-pending");
         }
         try {
@@ -1067,25 +1144,25 @@ class V2Adapter implements AdapterInstance {
               encodeURIComponent(requestID)
             }/reply`,
             call.signal,
-            { decision },
+            body,
           );
         } catch (error) {
           if (isMissing(error)) {
             if (this.#life?.connection === connection) {
               this.#resolve(sessionID, requestID, "native");
             }
-            throw fault("gone", "permission-no-longer-pending");
+            return this.#closedReceipt(sessionID, requestID);
           }
           throw error;
         }
         if (this.#life?.connection === connection) {
           this.#resolve(sessionID, requestID, "reply");
         }
+        return acceptedReceipt(input.response);
       });
       this.#replies.set(key, pending);
       try {
-        await pending;
-        return { state: "settled" as const };
+        return await pending;
       } catch (error) {
         if (this.#replies.get(key) === pending) this.#replies.delete(key);
         throw error;
@@ -1224,6 +1301,15 @@ class V2Adapter implements AdapterInstance {
           "native",
         );
         return;
+      case "session.tool.input.started": {
+        const name = text(frame.data.name);
+        if (name) {
+          const names = this.#toolNames.get(sessionID) ?? new Map();
+          names.set(id(frame.data.id) as TaskID, name);
+          this.#toolNames.set(sessionID, names);
+        }
+        break;
+      }
       case "session.tool.called":
       case "session.tool.success":
       case "session.tool.failed":
@@ -1266,8 +1352,10 @@ class V2Adapter implements AdapterInstance {
         return;
       }
       case "session.revert.committed":
+        this.#transcript(sessionID).invalidate("revert", true);
+        return;
       case "session.compacted":
-        this.#transcript(sessionID).invalidate("history-rewritten", true);
+        this.#transcript(sessionID).invalidate("compaction", true);
         return;
     }
     this.#transcript(sessionID).accept(frame);
@@ -1284,12 +1372,15 @@ class V2Adapter implements AdapterInstance {
         task: {
           id: taskID,
           sessionID,
+          runtimeID,
+          title: this.#toolNames.get(sessionID)?.get(taskID) ?? "tool",
           status: "running",
-          lifetime: { kind: "runtime", runtimeID },
+          lifetime: "runtime",
         },
       });
     } else {
       this.#openTasks.get(sessionID)?.delete(taskID);
+      this.#toolNames.get(sessionID)?.delete(taskID);
       const result = toolResult(
         frame.data,
         frame.type.endsWith(".failed") ? "failed" : "completed",

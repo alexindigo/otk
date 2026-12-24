@@ -15,10 +15,12 @@ import {
   evidenceMarkdown,
   type MessageFact,
   type OperationID,
+  type RequestID,
   type RequestReplyInput,
   runAdapterConformance,
   type SessionID,
   transcriptMessages,
+  type TurnID,
   type WorkspaceRef,
 } from "@otk/adapter";
 import {
@@ -34,7 +36,14 @@ import {
   withResources,
 } from "../../../tests/support/resources.ts";
 import { createAntigravityPrototype } from "../mod.ts";
-import { acceptsOptionValue, activeOptionsOf, optionsOf } from "../adapter.ts";
+import {
+  acceptedReceipt,
+  acceptsOptionValue,
+  activeOptionsOf,
+  approvalOffer,
+  approvalOutcome,
+  optionsOf,
+} from "../adapter.ts";
 import { unlessAborted } from "../rpc.ts";
 
 const liveBinary = Deno.env.get("OTK_TEST_PROTO_ACP");
@@ -153,6 +162,10 @@ function childTransport(
     arm(whileStreaming?: Promise<void>) {
       armedFault = { whileStreaming };
     },
+    async crash() {
+      assertEquals(processes.size, 1, "Expected just one owned native peer");
+      await [...processes][0].signal("KILL");
+    },
     assertClean(scenario: ConformanceScenario | RegressionScenario) {
       assertEquals(processes.size, 0, "Native fixture process still running");
       if (scenario === "effect-fence") {
@@ -209,6 +222,7 @@ async function fixture(
     release: () => Deno.writeTextFile(releasePath, ""),
     releaseSecond: () => Deno.writeTextFile(`${releasePath}-second`, ""),
     armAdmissionFault: transport.arm,
+    crash: transport.crash,
     promptWrites: () =>
       transport.methods.filter((method) => method === "session/prompt").length,
     async restart(instance, sessionID, call) {
@@ -227,6 +241,7 @@ async function fixture(
     readonly methods: readonly string[];
     readonly responses: readonly Record<string, unknown>[];
     releaseSecond(): Promise<void>;
+    crash(): Promise<void>;
   };
 }
 
@@ -441,10 +456,10 @@ Deno.test("ACP replay preserves live identities, nested tools, and selected opti
         (await instance.requests.reply({
           sessionID: session.id,
           requestID: request.id,
-          response: { kind: "choice", choice: "once" },
+          response: { kind: "approval", choiceID: "once" },
           idempotencyKey: "replay-approval",
-        }, owner.call())).state,
-        "settled",
+        }, owner.call())).status,
+        "accepted",
       );
       assertEquals(
         (await bounded("ACP tool turn", turn.promise, 12000)).outcome,
@@ -902,7 +917,7 @@ Deno.test("ACP calls end with their signal while the peer takes no input", () =>
             sessionID: id,
             requestID: request.id,
             idempotencyKey: "blocked",
-            response: { kind: "choice", choice: "once" },
+            response: { kind: "approval", choiceID: "once" },
           }, call), reached.promise),
         "uncertain",
       );
@@ -1190,7 +1205,7 @@ Deno.test("ACP serializes approval replies and signals cancellation of open offe
       sessionID: id,
       requestID: request.id,
       idempotencyKey: "first",
-      response: { kind: "choice", choice: "once" },
+      response: { kind: "approval", choiceID: "once" },
     };
     const waiting = Promise.withResolvers<void>();
     const resume = Promise.withResolvers<void>();
@@ -1218,8 +1233,7 @@ Deno.test("ACP serializes approval replies and signals cancellation of open offe
       assertEquals((await env.observe("task.ended")).status, "interrupted");
       assertEquals((await requests.list(id, env.call())).items, []);
       resume.resolve();
-      const stale = await assertRejects(() => reply, AdapterError);
-      assertEquals([stale.category, stale.effect], ["gone", "none"]);
+      assertEquals(await reply, { status: "already-resolved" });
       assertEquals(env.responses.map((frame) => frame.result), [{
         outcome: { outcome: "cancelled" },
       }]);
@@ -1227,6 +1241,125 @@ Deno.test("ACP serializes approval replies and signals cancellation of open offe
       resume.resolve();
     }
   }));
+
+Deno.test("ACP shows the approval of a crashed peer as expired and refuses a late reply", () =>
+  withResources("ACP expired approval", async () => {
+    const env = await startObserved("approval");
+    const { sessions, turns, requests } = env.instance;
+    assert(sessions.create && turns?.send && requests?.reply && requests.list);
+    const { session: { id } } = await sessions.create({}, env.call());
+    await turns.send(promptFor(id, "Approval of a peer that dies"), env.call());
+    const { request } = await env.observe("request.upsert");
+    const { task } = await env.observe("task.upsert");
+    assertEquals([task.title, task.runtimeID], [
+      "Fixture shell",
+      request.runtimeID,
+    ]);
+    await env.crash();
+    const restart = await env.observe("runtime.restarted");
+    assertEquals(restart.previousRuntimeID, request.runtimeID);
+    await env.observe(
+      "status",
+      (event) => event.state === "connected",
+      env.events.indexOf(restart),
+    );
+    assertEquals((await requests.list(id, env.call())).items, []);
+    const reply: RequestReplyInput = {
+      sessionID: id,
+      requestID: request.id,
+      idempotencyKey: "late",
+      response: { kind: "approval", choiceID: "once" },
+    };
+    assertEquals(await requests.reply(reply, env.call()), {
+      status: "expired",
+    });
+    const elsewhere = await assertRejects(
+      () =>
+        requests.reply!(
+          { ...reply, sessionID: "other" as SessionID },
+          env.call(),
+        ),
+      AdapterError,
+    );
+    assertEquals([elsewhere.category, elsewhere.effect], ["gone", "none"]);
+    assertEquals(env.responses, []);
+    const reducer = createAdapterReducer(env.binding.startToken);
+    const state = env.envelopes.reduce(reducer.reduce, reducer.initial);
+    assertEquals(state.requests.get(id)?.size, 0);
+    assertEquals(state.resolvedRequests.get(id)?.get(request.id), {
+      request,
+      by: "expired",
+      reason: undefined,
+    });
+    assertEquals(state.tasks.get(id)?.get(task.id)?.status, "interrupted");
+  }));
+
+Deno.test("ACP permission requests map to approvals with an honest receipt", () => {
+  const owner = {
+    id: "offer" as RequestID,
+    sessionID: "session" as SessionID,
+    turnID: "turn" as TurnID,
+    runtimeID: "runtime",
+  };
+  const offer = approvalOffer({
+    toolCall: {
+      title: "Run tests",
+      kind: "execute",
+      rawInput: { command: "test" },
+    },
+    options: [
+      { optionId: "1", name: "Allow", kind: "allow_once" },
+      { optionId: "2", name: "Always allow", kind: "allow_always" },
+      { optionId: "3", kind: "future_kind" },
+      { name: "No identifier" },
+    ],
+  }, owner);
+  assertEquals(offer, {
+    ...owner,
+    kind: "approval",
+    title: "Run tests",
+    action: "execute",
+    detail: { command: "test" },
+    choices: [
+      { id: "1", label: "Allow", scope: "once" },
+      { id: "2", label: "Always allow", scope: "always" },
+      { id: "3", label: "3", scope: undefined },
+    ],
+    automation: "human-only",
+    lifetime: "callback",
+  });
+  const bare = approvalOffer({}, owner);
+  assertEquals([bare.title, bare.action, bare.choices], ["Tool", "other", []]);
+  assertEquals(
+    approvalOutcome(offer, { kind: "approval", choiceID: "2" }),
+    { outcome: "selected", optionId: "2" },
+  );
+  assertEquals(approvalOutcome(offer, { kind: "dismiss" }), {
+    outcome: "cancelled",
+  });
+  assertEquals(
+    approvalOutcome(offer, { kind: "approval", choiceID: "4" }),
+    undefined,
+  );
+  assertEquals(
+    approvalOutcome(offer, { kind: "question", answers: {} }),
+    undefined,
+  );
+  assertEquals(acceptedReceipt({ kind: "approval", choiceID: "1" }), {
+    status: "accepted",
+  });
+  for (
+    const response of [
+      { kind: "approval", choiceID: "1", note: "Be careful" },
+      { kind: "dismiss", reason: "Not now" },
+    ] as const
+  ) {
+    assertEquals(acceptedReceipt(response), {
+      status: "accepted",
+      reason: "acp-reply-text-not-delivered",
+    });
+  }
+});
 
 Deno.test("ACP fences stale session inventory and preserves partial option effects", () =>
   withResources("ACP stale inventory and partial effects", async () => {

@@ -7,6 +7,7 @@ import {
   type PartFact,
   type PartID,
   type RequestID,
+  type RequestOffer,
   type SessionID,
   type TaskFact,
   type TaskID,
@@ -21,6 +22,13 @@ const messageID = "m" as MessageID;
 const partID = "p" as PartID;
 const watchID = "w" as WatchID;
 const turnID = "turn" as TurnID;
+const approval = {
+  kind: "approval",
+  title: "Run a command",
+  action: "shell",
+  choices: [{ id: "once", label: "Allow once", scope: "once" }],
+  automation: "allowed",
+} as const;
 
 function expect(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
@@ -143,21 +151,21 @@ Deno.test("runtime recycle expires its resources without closing continuing or u
   trace.push({
     type: "request.upsert",
     request: {
+      ...approval,
       id: callback,
       sessionID,
-      kind: "permission",
-      lifetime: { kind: "callback", runtimeID: "old" },
-      automation: "allowed",
+      lifetime: "callback",
+      runtimeID: "old",
     },
   });
   trace.push({
     type: "request.upsert",
     request: {
+      ...approval,
       id: callback,
       sessionID: other,
-      kind: "permission",
-      lifetime: { kind: "callback", runtimeID: "old" },
-      automation: "allowed",
+      lifetime: "callback",
+      runtimeID: "old",
     },
   });
   trace.push({
@@ -166,9 +174,12 @@ Deno.test("runtime recycle expires its resources without closing continuing or u
       id: durable,
       sessionID,
       kind: "extension",
-      lifetime: { kind: "durable" },
+      title: "Pick a sandbox",
+      lifetime: "durable",
+      runtimeID: "old",
       automation: "allowed",
-    },
+      sandboxes: ["a", "b"],
+    } as unknown as RequestOffer,
   });
   trace.push({
     type: "request.upsert",
@@ -176,7 +187,10 @@ Deno.test("runtime recycle expires its resources without closing continuing or u
       id: messageRequest,
       sessionID,
       kind: "question",
-      lifetime: { kind: "message", messageID },
+      title: "Which branch?",
+      fields: [{ id: "branch", label: "Branch", kind: "text" }],
+      lifetime: "message",
+      runtimeID: "old",
       automation: "human-only",
     },
   });
@@ -186,7 +200,9 @@ Deno.test("runtime recycle expires its resources without closing continuing or u
       id: runtimeTask,
       sessionID,
       turnID,
-      lifetime: { kind: "runtime", runtimeID: "old" },
+      title: "Runtime task",
+      lifetime: "runtime",
+      runtimeID: "old",
       status: "running",
     },
   });
@@ -196,7 +212,9 @@ Deno.test("runtime recycle expires its resources without closing continuing or u
       id: durableTask,
       sessionID,
       turnID,
-      lifetime: { kind: "durable" },
+      title: "Durable task",
+      lifetime: "durable",
+      runtimeID: "old",
       status: "running",
     },
   });
@@ -226,10 +244,18 @@ Deno.test("runtime recycle expires its resources without closing continuing or u
     offers && !offers.has(callback) && offers.has(messageRequest),
     "Wrong request lifetime expired",
   );
+  const expired = trace.state.resolvedRequests.get(sessionID);
+  expect(
+    expired?.size === 1 && expired.get(callback)?.by === "expired" &&
+      expired.get(callback)?.request?.title === approval.title,
+    "Expired callback vanished instead of resolving as expired",
+  );
   const fallback = offers.get(durable);
   expect(
     fallback?.kind === "unknown" && fallback.nativeKind === "extension" &&
-      fallback.automation === "human-only",
+      fallback.automation === "human-only" &&
+      fallback.title === "Pick a sandbox" &&
+      (fallback.payload as { sandboxes?: unknown[] }).sandboxes?.length === 2,
     "Unknown request did not become a safe visible fallback",
   );
   expect(
@@ -326,25 +352,28 @@ Deno.test("open taxonomy values stay visible and settle through safe fallbacks",
   const runtimeTask = "runtime-task" as TaskID;
   for (
     const task of [
-      { id: paused, lifetime: { kind: "turn", turnID }, status: "paused" },
-      { id: skipped, lifetime: { kind: "durable" }, status: "running" },
+      { id: paused, lifetime: "turn", turnID, status: "paused" },
+      { id: skipped, lifetime: "durable", status: "running" },
       {
         id: runtimeTask,
-        lifetime: { kind: "runtime", runtimeID: "old" },
+        lifetime: "runtime",
+        runtimeID: "old",
         status: "waiting",
       },
     ] as const
   ) {
-    trace.push({ type: "task.upsert", task: { ...task, sessionID } });
+    trace.push({
+      type: "task.upsert",
+      task: { ...task, sessionID, title: task.id },
+    });
   }
   trace.push({
     type: "request.upsert",
     request: {
+      ...approval,
       id: "offer" as RequestID,
       sessionID,
-      kind: "permission",
-      lifetime: { kind: "durable" },
-      automation: "allowed",
+      lifetime: "durable",
     },
   });
   trace.push({
@@ -391,8 +420,10 @@ Deno.test("open taxonomy values stay visible and settle through safe fallbacks",
     by: "superseded",
   });
   expect(
-    !trace.state.requests.get(sessionID)?.has("offer" as RequestID),
-    "Unknown resolution kind left the request pending",
+    !trace.state.requests.get(sessionID)?.has("offer" as RequestID) &&
+      trace.state.resolvedRequests.get(sessionID)?.get("offer" as RequestID)
+          ?.by === "superseded",
+    "Unknown resolution kind was lost or left the request pending",
   );
   trace.push({
     type: "transcript.invalid",
@@ -471,17 +502,19 @@ Deno.test("new runtime expires old resources and fences late envelopes", () => {
   ): AdapterEvent => ({
     type: "request.upsert",
     request: {
+      ...approval,
       id: id as RequestID,
       sessionID: owner,
-      kind: "permission",
-      lifetime: { kind: "callback", runtimeID },
-      automation: "allowed",
+      lifetime: "callback",
+      runtimeID,
     },
   });
   const task: TaskFact = {
     id: "runtime" as TaskID,
     sessionID,
-    lifetime: { kind: "runtime", runtimeID: "older" },
+    title: "Runtime task",
+    lifetime: "runtime",
+    runtimeID: "older",
     status: "running",
   };
   trace.push({ type: "task.upsert", task });
@@ -494,7 +527,9 @@ Deno.test("new runtime expires old resources and fences late envelopes", () => {
     runtimeID: "new",
   });
   expect(
-    trace.state.requests.get(sessionID)?.size === 1,
+    trace.state.requests.get(sessionID)?.size === 1 &&
+      trace.state.resolvedRequests.get(sessionID)?.get("obsolete" as RequestID)
+          ?.by === "expired",
     "Wrong callbacks expired",
   );
   expect(
@@ -541,6 +576,165 @@ Deno.test("new runtime expires old resources and fences late envelopes", () => {
   );
 });
 
+Deno.test("a restart that names its previous runtime leaves other runtimes alone", () => {
+  const trace = createTrace();
+  const other = "other" as SessionID;
+  const offer = (id: string, runtimeID?: string): AdapterEvent => ({
+    type: "request.upsert",
+    request: {
+      ...approval,
+      id: id as RequestID,
+      sessionID: other,
+      lifetime: "callback",
+      runtimeID,
+    },
+  });
+  const task = (id: string, runtimeID: string): AdapterEvent => ({
+    type: "task.upsert",
+    task: {
+      id: id as TaskID,
+      sessionID: other,
+      title: id,
+      lifetime: "runtime",
+      runtimeID,
+      status: "running",
+    },
+  });
+  trace.push({
+    type: "runtime.restarted",
+    scope: { sessionID: other },
+    runtimeID: "sibling",
+  });
+  trace.push(offer("lost", "old"));
+  trace.push(offer("sibling", "sibling"));
+  trace.push(offer("unattributed"));
+  trace.push(task("lost-task", "old"));
+  trace.push(task("sibling-task", "sibling"));
+  trace.push({
+    type: "runtime.restarted",
+    scope: "instance",
+    previousRuntimeID: "old",
+    runtimeID: "new",
+  });
+  const pending = () => [...trace.state.requests.get(other)?.keys() ?? []];
+  expect(
+    pending().join() === "sibling,unattributed",
+    `Named restart left ${pending()} pending`,
+  );
+  const resolved = trace.state.resolvedRequests.get(other);
+  expect(
+    resolved?.size === 1 &&
+      resolved.get("lost" as RequestID)?.by === "expired" &&
+      resolved.get("lost" as RequestID)?.reason === "runtime-restarted",
+    "Lost callback did not resolve as expired",
+  );
+  const tasks = trace.state.tasks.get(other);
+  expect(
+    tasks?.get("lost-task" as TaskID)?.status === "interrupted" &&
+      tasks.get("sibling-task" as TaskID)?.status === "running",
+    "Named restart settled the wrong runtime tasks",
+  );
+  expect(
+    trace.state.sessionRuntimes.get(other) === "sibling",
+    "Named restart forgot a runtime that is still live",
+  );
+  trace.push(offer("sibling-later", "sibling"));
+  trace.push(offer("lost-later", "old"));
+  expect(
+    pending().join() === "sibling,unattributed,sibling-later",
+    "Named restart fenced a live runtime or let a retired one return",
+  );
+});
+
+Deno.test("message requests end with a history rewrite, durable ones do not", () => {
+  const trace = createTrace();
+  const question = "question" as RequestID;
+  const form = "form" as RequestID;
+  const other = "other" as SessionID;
+  const fields = [{ id: "answer", label: "Answer", kind: "text" }] as const;
+  const ask = (owner: SessionID) =>
+    trace.push({
+      type: "request.upsert",
+      request: {
+        id: question,
+        sessionID: owner,
+        kind: "question",
+        title: "Continue?",
+        fields,
+        lifetime: "message",
+        automation: "human-only",
+      },
+    });
+  ask(sessionID);
+  ask(other);
+  trace.push({
+    type: "request.upsert",
+    request: {
+      id: form,
+      sessionID,
+      kind: "form",
+      title: "Settings",
+      fields,
+      lifetime: "durable",
+      automation: "allowed",
+    },
+  });
+  trace.push({
+    type: "transcript.invalid",
+    sessionID,
+    reason: "gap",
+    historyRevision: "same",
+  });
+  const pending = () => trace.state.requests.get(sessionID);
+  expect(pending()?.size === 2, "A stream gap ended a pending request");
+  trace.push({
+    type: "transcript.invalid",
+    sessionID,
+    reason: "revert",
+    historyRevision: "next",
+  });
+  const resolved = trace.state.resolvedRequests.get(sessionID);
+  expect(
+    !pending()?.has(question) && resolved?.get(question)?.by === "expired" &&
+      resolved.get(question)?.reason === "revert",
+    "History rewrite did not visibly end its message request",
+  );
+  const kept = pending()?.get(form);
+  expect(
+    kept?.kind === "form" && kept.automation === "allowed" &&
+      trace.state.requests.get(other)?.has(question),
+    "History rewrite reached a durable request or another session",
+  );
+  ask(sessionID);
+  expect(
+    pending()?.has(question) &&
+      !trace.state.resolvedRequests.get(sessionID)?.has(question),
+    "A request asked again was not pending again",
+  );
+});
+
+Deno.test("an unknown request is never open to automation", () => {
+  const trace = createTrace();
+  trace.push({
+    type: "request.upsert",
+    request: {
+      id: "odd" as RequestID,
+      sessionID,
+      kind: "unknown",
+      nativeKind: "device-check",
+      title: "Confirm on your device",
+      lifetime: "durable",
+      automation: "allowed",
+    },
+  });
+  const request = trace.state.requests.get(sessionID)?.get("odd" as RequestID);
+  expect(
+    request?.kind === "unknown" && request.nativeKind === "device-check" &&
+      request.automation === "human-only",
+    "An unknown request could be answered without a human",
+  );
+});
+
 Deno.test("turn settlement touches only its active turn-owned tasks, then session removal clears projections", () => {
   const trace = createTrace();
   trace.push({
@@ -562,11 +756,10 @@ Deno.test("turn settlement touches only its active turn-owned tasks, then sessio
   trace.push({
     type: "request.upsert",
     request: {
+      ...approval,
       id: "offer" as RequestID,
       sessionID,
-      kind: "permission",
-      lifetime: { kind: "durable" },
-      automation: "allowed",
+      lifetime: "durable",
     },
   });
   const otherTurn = "other-turn" as TurnID;
@@ -580,7 +773,9 @@ Deno.test("turn settlement touches only its active turn-owned tasks, then sessio
     task: {
       id: turnTask,
       sessionID,
-      lifetime: { kind: "turn", turnID },
+      turnID,
+      title: "Turn task",
+      lifetime: "turn",
       status: "pending",
     },
   });
@@ -590,7 +785,9 @@ Deno.test("turn settlement touches only its active turn-owned tasks, then sessio
       id: continuing,
       sessionID,
       turnID,
-      lifetime: { kind: "runtime", runtimeID: "current" },
+      title: "Continuing task",
+      lifetime: "runtime",
+      runtimeID: "current",
       status: "running",
     },
   });
@@ -599,7 +796,9 @@ Deno.test("turn settlement touches only its active turn-owned tasks, then sessio
     task: {
       id: otherTask,
       sessionID,
-      lifetime: { kind: "turn", turnID: otherTurn },
+      turnID: otherTurn,
+      title: "Other task",
+      lifetime: "turn",
       status: "running",
     },
   });
@@ -623,11 +822,18 @@ Deno.test("turn settlement touches only its active turn-owned tasks, then sessio
     tasks?.get(otherTask)?.status === "running",
     "Unrelated turn task ended",
   );
+  trace.push({
+    type: "request.resolved",
+    sessionID,
+    requestID: "never-offered" as RequestID,
+    by: "native",
+  });
   trace.push({ type: "session.remove", sessionID });
   const {
     sessions,
     transcripts,
     requests,
+    resolvedRequests,
     turns,
     endedTurns,
     options,
@@ -639,6 +845,7 @@ Deno.test("turn settlement touches only its active turn-owned tasks, then sessio
       sessions,
       transcripts,
       requests,
+      resolvedRequests,
       trace.state.tasks,
       turns,
       endedTurns,

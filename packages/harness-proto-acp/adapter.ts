@@ -12,9 +12,11 @@ import {
   type DeliveryEvidence,
   type MessageQuery,
   type ReadCall,
+  type ReplyReceipt,
   type RequestID,
   type RequestOffer,
   type RequestReplyInput,
+  type RequestResponse,
   type SessionCapabilities,
   type SessionCreateInput,
   type SessionID,
@@ -254,9 +256,69 @@ interface Start {
   recycling?: Promise<void>;
 }
 
+type ApprovalOffer = Extract<RequestOffer, { readonly kind: "approval" }>;
+type Resolution = "reply" | "cancelled" | "expired" | "lost";
+
+/** ACP permission option kinds end in how long the answer lasts. */
+function choiceScope(kind: unknown): "once" | "always" | undefined {
+  const value = text(kind);
+  if (value?.endsWith("_once")) return "once";
+  if (value?.endsWith("_always")) return "always";
+}
+
+export function approvalOffer(
+  params: Row,
+  owner: Pick<ApprovalOffer, "id" | "sessionID" | "turnID" | "runtimeID">,
+): ApprovalOffer {
+  const tool = parseJsonRecord(params.toolCall);
+  return {
+    ...owner,
+    kind: "approval",
+    title: text(tool.title) ?? "Tool",
+    // ACP leaves the kind of a tool out when it is "other".
+    action: text(tool.kind) ?? "other",
+    detail: tool.rawInput,
+    choices: rows(params.options).flatMap((option) => {
+      const id = text(option.optionId);
+      return id
+        ? [{
+          id,
+          label: text(option.name) ?? id,
+          scope: choiceScope(option.kind),
+        }]
+        : [];
+    }),
+    automation: "human-only",
+    lifetime: "callback",
+  };
+}
+
+/** ACP outcome, or undefined when the response does not fit the approval. */
+export function approvalOutcome(
+  offer: ApprovalOffer,
+  response: RequestResponse,
+): Row | undefined {
+  if (response.kind === "dismiss") return { outcome: "cancelled" };
+  if (
+    response.kind === "approval" &&
+    offer.choices.some((choice) => choice.id === response.choiceID)
+  ) return { outcome: "selected", optionId: response.choiceID };
+}
+
+/** ACP outcomes carry no text, so the receipt says when some was left out. */
+export function acceptedReceipt(response: RequestResponse): ReplyReceipt {
+  const undelivered = response.kind === "approval"
+    ? response.note
+    : response.kind === "dismiss"
+    ? response.reason
+    : undefined;
+  return undelivered
+    ? { status: "accepted", reason: "acp-reply-text-not-delivered" }
+    : { status: "accepted" };
+}
+
 interface PendingApproval {
-  readonly offer: RequestOffer;
-  readonly runtimeID: string;
+  readonly offer: ApprovalOffer;
   readonly respond: (result: Row) => Promise<void>;
 }
 
@@ -298,7 +360,12 @@ class AntigravityAdapter implements AdapterInstance {
   readonly #sessions = new Map<SessionID, Session>();
   readonly #offers = new Map<RequestID, PendingApproval>();
   readonly #reserved = new Set<RequestID>();
-  readonly #replies = new Map<string, Promise<void>>();
+  /** Requests of this start that ended, for replies that arrive too late. */
+  readonly #closed = new Map<
+    RequestID,
+    { readonly sessionID: SessionID; readonly receipt: ReplyReceipt }
+  >();
+  readonly #replies = new Map<string, Promise<ReplyReceipt>>();
   readonly #created = new Map<string, Promise<{ session: SessionSummary }>>();
   readonly #replays = new Set<Promise<AcpHistory>>();
   #sessionGeneration = 0;
@@ -538,6 +605,7 @@ class AntigravityAdapter implements AdapterInstance {
         this.#sessions.clear();
         this.#offers.clear();
         this.#reserved.clear();
+        this.#closed.clear();
         this.#replies.clear();
         this.#created.clear();
         this.#stopping = undefined;
@@ -934,22 +1002,39 @@ class AntigravityAdapter implements AdapterInstance {
     });
   }
 
+  /** Closes a pending approval; its callback cannot be answered again. */
+  #resolve({ id, sessionID }: ApprovalOffer, by: Resolution) {
+    this.#offers.delete(id);
+    this.#closed.set(id, {
+      sessionID,
+      receipt: {
+        status: by === "expired" || by === "lost"
+          ? "expired"
+          : "already-resolved",
+      },
+    });
+    this.#emit({ type: "request.resolved", sessionID, requestID: id, by });
+  }
+
+  /** The receipt of a request that ended; one never offered here is gone. */
+  #closedReceipt({ sessionID, requestID }: RequestReplyInput): ReplyReceipt {
+    const closed = this.#closed.get(requestID);
+    if (closed?.sessionID !== sessionID) {
+      throw failure("gone", "acp-approval-no-longer-live");
+    }
+    return closed.receipt;
+  }
+
   #cancelOffers(sessionID: SessionID, canAnswer = true) {
     for (const [requestID, approval] of this.#offers) {
       if (approval.offer.sessionID !== sessionID) continue;
-      this.#offers.delete(requestID);
       this.#reserved.delete(requestID);
       if (canAnswer) {
         void approval.respond({ outcome: { outcome: "cancelled" } }).catch(
           () => {},
         );
       }
-      this.#emit({
-        type: "request.resolved",
-        sessionID,
-        requestID,
-        by: canAnswer ? "cancelled" : "lost",
-      });
+      this.#resolve(approval.offer, canAnswer ? "cancelled" : "expired");
     }
   }
 
@@ -1185,8 +1270,10 @@ class AntigravityAdapter implements AdapterInstance {
           id: taskID,
           sessionID: state.id,
           turnID: turn.admission.turnID,
+          runtimeID,
+          title: tool.name,
           status: tool.status,
-          lifetime: { kind: "runtime", runtimeID },
+          lifetime: "runtime",
         },
       });
     } else {
@@ -1211,23 +1298,13 @@ class AntigravityAdapter implements AdapterInstance {
       void respond({ outcome: { outcome: "cancelled" } }).catch(() => {});
       return true;
     }
-    const tool = parseJsonRecord(params.toolCall);
-    const choices = rows(params.options).flatMap((option) => {
-      const id = text(option.optionId);
-      return id ? [{ id, title: text(option.name) ?? id }] : [];
-    });
-    const offer: RequestOffer = {
+    const offer = approvalOffer(params, {
       id: crypto.randomUUID() as RequestID,
       sessionID: state.id,
       turnID: state.turn?.admission.turnID,
-      kind: "permission",
-      title: text(tool.title),
-      detail: tool.rawInput,
-      choices,
-      automation: "human-only",
-      lifetime: { kind: "callback", runtimeID },
-    };
-    this.#offers.set(offer.id, { offer, runtimeID, respond });
+      runtimeID,
+    });
+    this.#offers.set(offer.id, { offer, respond });
     this.#emit({ type: "request.upsert", request: offer });
     return true;
   }
@@ -1235,12 +1312,17 @@ class AntigravityAdapter implements AdapterInstance {
   readonly requests = {
     list: (id: SessionID | undefined, call: ReadCall) => {
       const { runtime } = this.#active(call);
-      const items = [...this.#offers.values()].filter(({ offer, runtimeID }) =>
-        runtimeID === runtime.id && (id === undefined || offer.sessionID === id)
-      ).map(({ offer }) => offer);
+      const items = [...this.#offers.values()].map(({ offer }) => offer).filter(
+        (offer) =>
+          offer.runtimeID === runtime.id &&
+          (id === undefined || offer.sessionID === id),
+      );
       return Promise.resolve({ items, authority: "complete" as const });
     },
-    reply: async (input: RequestReplyInput, call: AdapterCall) => {
+    reply: async (
+      input: RequestReplyInput,
+      call: AdapterCall,
+    ): Promise<ReplyReceipt> => {
       const { start, runtime } = this.#active(call);
       const key = JSON.stringify([
         input.sessionID,
@@ -1249,40 +1331,33 @@ class AntigravityAdapter implements AdapterInstance {
       ]);
       const previous = this.#replies.get(key);
       if (previous) {
-        await previous;
-        return { state: "already-settled" as const };
-      }
-      const approval = this.#offers.get(input.requestID);
-      if (
-        !approval || approval.offer.sessionID !== input.sessionID ||
-        approval.runtimeID !== runtime.id
-      ) {
-        throw failure("gone", "acp-approval-no-longer-live");
+        const receipt = await previous;
+        return receipt.status === "accepted"
+          ? { status: "already-resolved" }
+          : receipt;
       }
       if (this.#reserved.has(input.requestID)) {
         throw failure("busy", "acp-approval-reply-in-progress");
       }
+      const approval = this.#offers.get(input.requestID);
+      if (!approval) return this.#closedReceipt(input);
+      if (
+        approval.offer.sessionID !== input.sessionID ||
+        approval.offer.runtimeID !== runtime.id
+      ) {
+        throw failure("gone", "acp-approval-no-longer-live");
+      }
       const state = this.#session(input.sessionID);
       const turn = state.turn;
-      const response = input.response;
-      if (
-        response.kind !== "dismiss" &&
-        (response.kind !== "choice" ||
-          !approval.offer.choices?.some((choice) =>
-            choice.id === response.choice
-          ))
-      ) {
-        throw failure("invalid", "invalid-acp-approval-choice");
-      }
-      const outcome = response.kind === "dismiss"
-        ? { outcome: "cancelled" }
-        : { outcome: "selected", optionId: response.choice };
+      const outcome = approvalOutcome(approval.offer, input.response);
+      if (!outcome) throw failure("invalid", "invalid-acp-approval-response");
       this.#reserved.add(input.requestID);
       const pending = withAdapterEffect(call, async () => {
         this.#requireRuntime(start, runtime, call);
-        if (
-          this.#offers.get(input.requestID) !== approval || state.turn !== turn
-        ) {
+        if (this.#offers.get(input.requestID) !== approval) {
+          return this.#closedReceipt(input);
+        }
+        if (state.turn !== turn) {
           throw failure("gone", "acp-approval-no-longer-live");
         }
         this.#offers.delete(input.requestID);
@@ -1291,20 +1366,13 @@ class AntigravityAdapter implements AdapterInstance {
           await unlessAborted(approval.respond({ outcome }), call.signal);
           by = "reply";
         } finally {
-          if (this.#start === start) {
-            this.#emit({
-              type: "request.resolved",
-              sessionID: input.sessionID,
-              requestID: input.requestID,
-              by,
-            });
-          }
+          if (this.#start === start) this.#resolve(approval.offer, by);
         }
+        return acceptedReceipt(input.response);
       });
       this.#replies.set(key, pending);
       try {
-        await pending;
-        return { state: "settled" as const };
+        return await pending;
       } catch (error) {
         if (this.#replies.get(key) === pending) this.#replies.delete(key);
         throw error;

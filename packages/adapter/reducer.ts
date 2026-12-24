@@ -21,6 +21,13 @@ import type {
   TurnID,
   WatchID,
 } from "./ids.ts";
+import {
+  endedByRestart,
+  expiresOnRestart,
+  isHistoryRewrite,
+  isOwnedByTurn,
+  isRuntimeOwned,
+} from "./lifetimes.ts";
 import { isOpenTaskStatus, turnTaskStatus } from "./task-status.ts";
 
 type Event<Type extends AdapterEvent["type"]> = Extract<
@@ -59,6 +66,13 @@ export interface TranscriptProjection {
   readonly messages: ReadonlyMap<MessageID, MessageProjection>;
 }
 
+/** How a request ended; `request` is absent when it was never offered here. */
+export interface ResolvedRequest {
+  readonly request?: RequestOffer;
+  readonly by: Event<"request.resolved">["by"];
+  readonly reason?: string;
+}
+
 export interface AdapterProjection {
   readonly startToken: string;
   readonly seq: number;
@@ -71,9 +85,15 @@ export interface AdapterProjection {
   readonly retiredSessionRuntimes: ReadonlyMap<SessionID, ReadonlySet<string>>;
   readonly sessions: ReadonlyMap<SessionID, SessionSummary>;
   readonly transcripts: ReadonlyMap<SessionID, TranscriptProjection>;
+  /** Requests that still wait for an answer. */
   readonly requests: ReadonlyMap<
     SessionID,
     ReadonlyMap<RequestID, RequestOffer>
+  >;
+  /** Requests that ended, including those that expired with their owner. */
+  readonly resolvedRequests: ReadonlyMap<
+    SessionID,
+    ReadonlyMap<RequestID, ResolvedRequest>
   >;
   readonly tasks: ReadonlyMap<SessionID, ReadonlyMap<TaskID, TaskFact>>;
   readonly turns: ReadonlyMap<SessionID, ReadonlyMap<TurnID, TurnFact>>;
@@ -139,14 +159,73 @@ function projectPart(part: PartFact): PartFact {
   }
 }
 
+/** Requests of a kind this package does not know stay visible, for a human. */
 function projectOffer(offer: RequestOffer): RequestOffer {
-  if (offer.kind === "permission" || offer.kind === "question") return offer;
+  switch (offer.kind) {
+    case "approval":
+    case "question":
+    case "form":
+      return offer;
+    case "unknown":
+      return { ...offer, automation: "human-only" };
+    default: {
+      const extra = offer as RequestOffer & { readonly kind: string };
+      return {
+        id: extra.id,
+        sessionID: extra.sessionID,
+        turnID: extra.turnID,
+        runtimeID: extra.runtimeID,
+        lifetime: extra.lifetime,
+        automation: "human-only",
+        createdAt: extra.createdAt,
+        expiresAt: extra.expiresAt,
+        title: extra.title,
+        description: extra.description,
+        kind: "unknown",
+        nativeKind: extra.kind,
+        payload: offer,
+      };
+    }
+  }
+}
+
+type Requests = Pick<AdapterProjection, "requests" | "resolvedRequests">;
+
+function resolveRequest(
+  { requests, resolvedRequests }: Requests,
+  sessionID: SessionID,
+  requestID: RequestID,
+  resolution: Omit<ResolvedRequest, "request">,
+): Requests {
+  const request = requests.get(sessionID)?.get(requestID) ??
+    resolvedRequests.get(sessionID)?.get(requestID)?.request;
   return {
-    ...offer,
-    kind: "unknown",
-    nativeKind: offer.nativeKind ?? offer.kind,
-    automation: "human-only",
+    requests: updateSession(
+      requests,
+      sessionID,
+      (pending) => remove(pending, requestID),
+    ),
+    resolvedRequests: updateSession(
+      resolvedRequests,
+      sessionID,
+      (resolved) => set(resolved, requestID, { request, ...resolution }),
+    ),
   };
+}
+
+/** Resolves a session's pending requests that lost their owner as expired. */
+function expireRequests(
+  rows: Requests,
+  sessionID: SessionID,
+  reason: string,
+  expires: (request: RequestOffer) => boolean,
+): Requests {
+  for (const [id, request] of rows.requests.get(sessionID) ?? []) {
+    if (expires(request)) {
+      rows = resolveRequest(rows, sessionID, id, { by: "expired", reason });
+    }
+  }
+  return rows;
 }
 
 function projectMessage(
@@ -305,7 +384,7 @@ function applyRestart(
       : state.retiredSessionRuntimes.get(sessionID),
   );
   function retire(id?: string) {
-    if (id !== undefined && id !== event.runtimeID) retired.add(id);
+    if (id !== undefined && endedByRestart(id, event)) retired.add(id);
   }
   retire(event.previousRuntimeID);
   if (sessionID === undefined) {
@@ -314,44 +393,44 @@ function applyRestart(
   } else {
     retire(state.sessionRuntimes.get(sessionID));
   }
-  let requests = state.requests;
-  let tasks = state.tasks;
-  for (const [sessionID, entries] of requests) {
-    if (!matches(sessionID)) continue;
-    const survivors = [...entries].filter(([, request]) => {
-      const lifetime = request.lifetime;
-      if (
-        lifetime.kind !== "callback" || lifetime.runtimeID === event.runtimeID
-      ) return true;
-      retire(lifetime.runtimeID);
-      return false;
-    });
-    if (survivors.length !== entries.size) {
-      requests = set(requests, sessionID, new Map(survivors));
+  let rows: Requests = state;
+  for (const [id, entries] of state.requests) {
+    if (!matches(id)) continue;
+    for (const request of entries.values()) {
+      if (expiresOnRestart(request, event)) retire(request.runtimeID);
     }
+    rows = expireRequests(
+      rows,
+      id,
+      "runtime-restarted",
+      (request) => expiresOnRestart(request, event),
+    );
   }
-  for (const [sessionID, entries] of tasks) {
-    if (!matches(sessionID)) continue;
+  let tasks = state.tasks;
+  for (const [id, entries] of state.tasks) {
+    if (!matches(id)) continue;
     const next = new Map(entries);
-    for (const [id, task] of entries) {
-      if (
-        task.lifetime.kind !== "runtime" ||
-        task.lifetime.runtimeID === event.runtimeID
-      ) {
-        continue;
+    for (const [taskID, task] of entries) {
+      if (!expiresOnRestart(task, event)) continue;
+      retire(task.runtimeID);
+      if (isOpenTask(task)) {
+        next.set(taskID, { ...task, status: "interrupted" });
       }
-      retire(task.lifetime.runtimeID);
-      if (isOpenTask(task)) next.set(id, { ...task, status: "interrupted" });
     }
-    tasks = set(tasks, sessionID, next);
+    tasks = set(tasks, id, next);
   }
   return {
     ...state,
-    requests,
+    requests: rows.requests,
+    resolvedRequests: rows.resolvedRequests,
     tasks,
     runtimeID: sessionID === undefined ? event.runtimeID : state.runtimeID,
     sessionRuntimes: sessionID === undefined
-      ? new Map()
+      ? new Map(
+        [...state.sessionRuntimes].filter(([, id]) =>
+          !endedByRestart(id, event)
+        ),
+      )
       : set(state.sessionRuntimes, sessionID, event.runtimeID),
     retiredRuntimes: sessionID === undefined ? retired : state.retiredRuntimes,
     retiredSessionRuntimes: sessionID === undefined
@@ -373,10 +452,7 @@ function settleTurnTasks(
   const status = turnTaskStatus(event.outcome);
   const updated = new Map(entries);
   for (const [id, task] of entries) {
-    if (
-      task.lifetime.kind === "turn" &&
-      task.lifetime.turnID === event.turnID && isOpenTask(task)
-    ) {
+    if (isOwnedByTurn(task, event.turnID) && isOpenTask(task)) {
       updated.set(id, { ...task, status });
     }
   }
@@ -394,14 +470,10 @@ function isRetired(state: AdapterProjection, envelope: EventEnvelope): boolean {
     sessionID = event.session.id;
   } else if (event.type === "request.upsert") {
     sessionID = event.request.sessionID;
-    if (event.request.lifetime.kind === "callback") {
-      runtimeID = event.request.lifetime.runtimeID;
-    }
+    if (isRuntimeOwned(event.request)) runtimeID = event.request.runtimeID;
   } else if (event.type === "task.upsert") {
     sessionID = event.task.sessionID;
-    if (event.task.lifetime.kind === "runtime") {
-      runtimeID = event.task.lifetime.runtimeID;
-    }
+    if (isRuntimeOwned(event.task)) runtimeID = event.task.runtimeID;
   }
   const retired = (id?: string) =>
     id !== undefined && (state.retiredRuntimes.has(id) ||
@@ -463,6 +535,11 @@ function reduceEvent(
         request.sessionID,
         (requests) => set(requests, request.id, request),
       ),
+      resolvedRequests: updateSession(
+        next.resolvedRequests,
+        request.sessionID,
+        (resolved) => remove(resolved, request.id),
+      ),
     };
   }
   if (event.type === "task.upsert") {
@@ -505,6 +582,7 @@ function reduceEvent(
         sessions: remove(next.sessions, event.sessionID),
         transcripts: remove(next.transcripts, event.sessionID),
         requests: remove(next.requests, event.sessionID),
+        resolvedRequests: remove(next.resolvedRequests, event.sessionID),
         tasks: remove(next.tasks, event.sessionID),
         turns: remove(next.turns, event.sessionID),
         endedTurns: remove(next.endedTurns, event.sessionID),
@@ -543,11 +621,10 @@ function reduceEvent(
     case "request.resolved":
       return {
         ...next,
-        requests: updateSession(
-          next.requests,
-          event.sessionID,
-          (requests) => remove(requests, event.requestID),
-        ),
+        ...resolveRequest(next, event.sessionID, event.requestID, {
+          by: event.by,
+          reason: event.reason,
+        }),
       };
     case "task.ended":
       return {
@@ -559,8 +636,21 @@ function reduceEvent(
             : tasks;
         }),
       };
+    case "transcript.invalid": {
+      const known = next.transcripts.get(event.sessionID)?.historyRevision;
+      const rewritten = isHistoryRewrite(event, known);
+      return {
+        ...next,
+        ...expireRequests(
+          next,
+          event.sessionID,
+          event.reason,
+          (request) => rewritten && request.lifetime === "message",
+        ),
+        transcripts: applyTranscript(next.transcripts, event, next.seq),
+      };
+    }
     case "transcript.reset":
-    case "transcript.invalid":
     case "message.upsert":
     case "message.remove":
     case "part.upsert":
@@ -588,6 +678,7 @@ export function createAdapterReducer(startToken: string): {
       sessions: new Map(),
       transcripts: new Map(),
       requests: new Map(),
+      resolvedRequests: new Map(),
       tasks: new Map(),
       turns: new Map(),
       endedTurns: new Map(),

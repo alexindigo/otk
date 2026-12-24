@@ -672,6 +672,28 @@ async function abortTurn(started: Started, fixture: ConformanceFixture) {
   return "Aborted an open streaming turn, with confirmation and an interrupted outcome.";
 }
 
+type Approval = Extract<
+  Observed<"request.upsert">["request"],
+  { kind: "approval" }
+>;
+
+/** A callback approval names its runtime, so a restart can expire exactly it. */
+function requireCallbackApproval(
+  request: Observed<"request.upsert">["request"],
+): asserts request is Approval & { readonly runtimeID: string } {
+  assert(request.kind === "approval", `Request is a ${request.kind}`);
+  assert(request.title && request.action, "Approval does not say what it asks");
+  assert(
+    request.lifetime === "callback" && request.runtimeID,
+    "Callback approval does not name its runtime",
+  );
+}
+
+function project(started: Started) {
+  const reducer = createAdapterReducer(started.binding.startToken);
+  return started.observed.events.reduce(reducer.reduce, reducer.initial);
+}
+
 async function approve(started: Started, fixture: ConformanceFixture) {
   const id = await create(started);
   await watch(started, id);
@@ -694,26 +716,40 @@ async function approve(started: Started, fixture: ConformanceFixture) {
     ),
     "Request missing from inventory",
   );
-  const choice = fixture.replyChoice ?? request.choices?.[0]?.id;
-  assert(choice, "Fixture approval has no choice");
+  requireCallbackApproval(request);
+  const choiceID = fixture.replyChoice ?? request.choices[0]?.id;
+  assert(choiceID, "Fixture approval has no choice");
   const input: RequestReplyInput = {
     sessionID: id,
     requestID: request.id,
-    response: { kind: "choice", choice },
+    response: { kind: "approval", choiceID },
     idempotencyKey: crypto.randomUUID(),
   };
   assert(
-    (await requests.reply(input, started.call())).state === "settled",
-    "Approval did not settle",
+    (await requests.reply(input, started.call())).status === "accepted",
+    "Approval was not accepted",
   );
   await started.observed.event(
     "request.resolved",
     (event) => event.sessionID === id && event.requestID === request.id,
   );
+  const projection = project(started);
   assert(
-    (await requests.reply(input, started.call())).state === "already-settled",
-    "Duplicate approval was not idempotent",
+    !projection.requests.get(id)?.has(request.id) &&
+      projection.resolvedRequests.get(id)?.get(request.id)?.request?.title ===
+        request.title,
+    "Answered approval is not visible as resolved",
   );
+  for (const idempotencyKey of [input.idempotencyKey, crypto.randomUUID()]) {
+    const { status } = await requests.reply(
+      { ...input, idempotencyKey },
+      started.call(),
+    );
+    assert(
+      status === "already-resolved",
+      `Repeated approval was reported as ${status}`,
+    );
+  }
   const gone = await reject(() =>
     requests.reply!({
       ...input,
@@ -743,7 +779,7 @@ async function approve(started: Started, fixture: ConformanceFixture) {
   );
   assert(end.outcome === "completed", `Approval turn ended as ${end.outcome}`);
   await compareTranscript(started, id, fixture.finalText);
-  return "Approval resolved, duplicate reply was idempotent, a gone request had no effect, and the complete tool transcript matched cold history.";
+  return "Approval resolved, repeated replies were already resolved, a gone request had no effect, and the complete tool transcript matched cold history.";
 }
 
 async function effectFence(started: Started, fixture: ConformanceFixture) {
@@ -905,6 +941,22 @@ async function replacementTurn(
   }
 }
 
+/**
+ * How a callback of a restarted runtime ends: as the adapter resolved it while
+ * the old runtime still ran, or else expired with that runtime.
+ */
+function callbackEnd(
+  started: Started,
+  requestID: RequestID,
+  restartSeq: number,
+): Observed<"request.resolved">["by"] {
+  const earlier = started.observed.events.find(({ event, seq }) =>
+    seq < restartSeq && event.type === "request.resolved" &&
+    event.requestID === requestID
+  )?.event;
+  return earlier?.type === "request.resolved" ? earlier.by : "expired";
+}
+
 async function restartRuntime(started: Started, fixture: ConformanceFixture) {
   assert(fixture.restart, "Missing runtime restart control");
   const id = await create(started);
@@ -922,20 +974,19 @@ async function restartRuntime(started: Started, fixture: ConformanceFixture) {
     "request.upsert",
     (event) => event.request.sessionID === id,
   );
-  assert(
-    request.lifetime.kind === "callback",
-    "Fixture request was not runtime-owned",
-  );
-  const lifetime = request.lifetime;
+  requireCallbackApproval(request);
   const { task } = await started.observed.event(
     "task.upsert",
-    (event) =>
-      event.task.sessionID === id && event.task.lifetime.kind === "runtime",
+    (event) => event.task.sessionID === id && event.task.lifetime === "runtime",
+  );
+  assert(
+    task.title && task.runtimeID === request.runtimeID,
+    "Runtime task does not name its title and runtime",
   );
   await fixture.restart(started.instance, id, started.call());
   const restart = await started.observed.event(
     "runtime.restarted",
-    (event) => event.previousRuntimeID === lifetime.runtimeID,
+    (event) => event.previousRuntimeID === request.runtimeID,
   );
   const ended = await started.observed.event(
     "turn.ended",
@@ -951,7 +1002,7 @@ async function restartRuntime(started: Started, fixture: ConformanceFixture) {
       event.state === "connected" && seq > eventSeq(started, restart),
   );
   assert(
-    restart.runtimeID !== lifetime.runtimeID,
+    restart.runtimeID !== request.runtimeID,
     "Runtime incarnation did not change",
   );
   assert(
@@ -960,30 +1011,30 @@ async function restartRuntime(started: Started, fixture: ConformanceFixture) {
     ),
     "Old callback survived recycling",
   );
-  requireEffect(
-    await reject(() =>
-      requests.reply!({
-        sessionID: id,
-        requestID: request.id,
-        response: { kind: "dismiss" },
-        idempotencyKey: crypto.randomUUID(),
-      }, started.call())
-    ),
-    "none",
-    "gone",
+  const late = await requests.reply({
+    sessionID: id,
+    requestID: request.id,
+    response: { kind: "dismiss" },
+    idempotencyKey: crypto.randomUUID(),
+  }, started.call());
+  const by = callbackEnd(started, request.id, eventSeq(started, restart));
+  assert(
+    late.status ===
+      (by === "expired" || by === "lost" ? "expired" : "already-resolved"),
+    `Late reply to a callback that ended as ${by} was reported as ${late.status}`,
   );
-  const reducer = createAdapterReducer(started.binding.startToken);
-  const state = started.observed.events.reduce(reducer.reduce, reducer.initial);
+  const state = project(started);
   assert(
     state.tasks.get(id)?.get(task.id)?.status === "interrupted",
     "Old runtime task did not settle",
   );
   assert(
-    !state.requests.get(id)?.has(request.id),
-    "Old callback is still visible",
+    !state.requests.get(id)?.has(request.id) &&
+      state.resolvedRequests.get(id)?.get(request.id)?.by === by,
+    `Old callback is not visible as ${by}`,
   );
   await replacementTurn(started, fixture, id);
-  return "Recycling interrupted the old turn and its task, expired its callback, and completed a new prompt in the same session.";
+  return `Recycling interrupted the old turn and its task, its callback stayed visible as ${by}, and it completed a new prompt in the same session.`;
 }
 
 async function isolate(

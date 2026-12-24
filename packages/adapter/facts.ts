@@ -115,35 +115,85 @@ export type PartFact =
     readonly payload?: unknown;
   };
 
-export type RequestLifetime =
-  | { readonly kind: "callback"; readonly runtimeID: string }
-  | { readonly kind: "durable" }
-  | { readonly kind: "message"; readonly messageID: MessageID };
+export type RequestLifetime = "callback" | "message" | "durable";
+
+export interface RequestChoice {
+  readonly id: string;
+  readonly label: string;
+  readonly description?: string;
+  readonly scope?: OpenString<"once" | "session" | "always">;
+}
+
+export interface RequestField {
+  readonly id: string;
+  readonly label: string;
+  readonly kind: OpenString<
+    "text" | "secret" | "boolean" | "select" | "multiselect"
+  >;
+  readonly required?: boolean;
+  readonly defaultValue?: unknown;
+  readonly choices?: readonly RequestChoice[];
+}
+
+export type RequestOffer =
+  & {
+    readonly id: RequestID;
+    readonly sessionID: SessionID;
+    readonly turnID?: TurnID;
+    /** Runtime incarnation that holds the callback of a `callback` request. */
+    readonly runtimeID?: string;
+    readonly lifetime: RequestLifetime;
+    readonly automation: "allowed" | "human-only";
+    readonly createdAt?: number;
+    readonly expiresAt?: number;
+    readonly title: string;
+    readonly description?: string;
+  }
+  & (
+    | {
+      readonly kind: "approval";
+      readonly action: string;
+      readonly detail?: unknown;
+      readonly choices: readonly RequestChoice[];
+    }
+    | { readonly kind: "question"; readonly fields: readonly RequestField[] }
+    | { readonly kind: "form"; readonly fields: readonly RequestField[] }
+    | {
+      readonly kind: "unknown";
+      readonly nativeKind: string;
+      readonly payload?: unknown;
+    }
+  );
 
 export type RequestResponse =
-  | { readonly kind: "choice"; readonly choice: string }
-  | { readonly kind: "text"; readonly text: string }
-  | { readonly kind: "dismiss" };
+  | {
+    readonly kind: "approval";
+    readonly choiceID: string;
+    readonly note?: string;
+  }
+  | {
+    readonly kind: "question";
+    readonly answers: Readonly<Record<string, unknown>>;
+  }
+  | {
+    readonly kind: "form";
+    readonly values: Readonly<Record<string, unknown>>;
+  }
+  | { readonly kind: "dismiss"; readonly reason?: string };
 
-export interface RequestOffer {
-  readonly id: RequestID;
-  readonly sessionID: SessionID;
-  readonly kind: OpenString<"permission" | "question" | "unknown">;
-  readonly nativeKind?: string;
-  readonly title?: string;
-  readonly detail?: unknown;
-  readonly choices?: readonly { readonly id: string; readonly title: string }[];
-  readonly automation: "allowed" | "human-only";
-  readonly lifetime: RequestLifetime;
-  readonly turnID?: TurnID;
-  readonly expiresAt?: number;
+export interface ReplyReceipt {
+  readonly status: "accepted" | "already-resolved" | "expired" | "rejected";
+  readonly reason?: string;
 }
 
 export interface TaskFact {
   readonly id: TaskID;
   readonly sessionID: SessionID;
   readonly turnID?: TurnID;
-  readonly title?: string;
+  /** Runtime incarnation that runs a `runtime` task. */
+  readonly runtimeID?: string;
+  readonly lifetime: "turn" | "runtime" | "durable";
+  readonly title: string;
   readonly status: OpenString<
     | "pending"
     | "running"
@@ -152,10 +202,9 @@ export interface TaskFact {
     | "cancelled"
     | "interrupted"
   >;
-  readonly lifetime:
-    | { readonly kind: "runtime"; readonly runtimeID: string }
-    | { readonly kind: "durable" }
-    | { readonly kind: "turn"; readonly turnID: TurnID };
+  readonly childSessionID?: SessionID;
+  readonly startedAt?: number;
+  readonly updatedAt?: number;
 }
 
 export interface SessionOption {

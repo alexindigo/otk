@@ -6,6 +6,7 @@ import type {
   MessageFact,
   PartFact,
   QuotaWindow,
+  ReplyReceipt,
   RequestOffer,
   RequestResponse,
   SessionOption,
@@ -162,10 +163,6 @@ export interface RequestReplyInput {
   readonly requestID: RequestID;
   readonly response: RequestResponse;
   readonly idempotencyKey: string;
-}
-
-export interface ReplyReceipt {
-  readonly state: "settled" | "already-settled";
 }
 
 export interface RequestCapability {

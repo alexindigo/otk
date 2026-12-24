@@ -12,6 +12,7 @@ import {
   type OperationID,
   type PartID,
   type ReadCall,
+  type ReplyReceipt,
   type RequestID,
   type RequestOffer,
   runAdapterConformance,
@@ -43,7 +44,9 @@ type Mutant =
   | "leaking-stop"
   | "bad-cut-offset"
   | "wedged-recovery"
-  | "dishonest-capabilities";
+  | "dishonest-capabilities"
+  | "anonymous-callback"
+  | "revived-callback";
 const referenceCapabilities: SessionCapabilities = {
   sessions: { list: true, get: true, create: true, messages: true },
   transcripts: { watch: true, unwatch: true },
@@ -67,7 +70,7 @@ interface ReferenceSession {
   readonly summary: SessionSummary;
   readonly messages: MessageFact[];
   readonly deliveries: Map<CorrelationID, ReferenceTurn["admission"]>;
-  readonly replies: Set<string>;
+  readonly closed: Map<RequestID, ReplyReceipt["status"]>;
   watch?: WatchID;
   turn?: ReferenceTurn;
 }
@@ -225,11 +228,16 @@ function referenceDriver(mutant?: Mutant): ConformanceDriver {
             turn.offer = {
               id: crypto.randomUUID() as RequestID,
               sessionID,
-              kind: "permission",
+              kind: "approval",
+              title: "Run the fixture tool",
+              action: "fixture",
               turnID,
-              lifetime: { kind: "callback", runtimeID },
+              runtimeID: mutant === "anonymous-callback"
+                ? undefined
+                : runtimeID,
+              lifetime: "callback",
               automation: "human-only",
-              choices: [{ id: "once", title: "Allow once" }],
+              choices: [{ id: "once", label: "Allow once", scope: "once" }],
             };
             emit({ type: "request.upsert", request: turn.offer });
             emit({
@@ -238,8 +246,10 @@ function referenceDriver(mutant?: Mutant): ConformanceDriver {
                 id: taskID,
                 sessionID,
                 turnID,
+                runtimeID,
+                title: "Fixture tool",
                 status: "running",
-                lifetime: { kind: "runtime", runtimeID },
+                lifetime: "runtime",
               },
             });
           } else {
@@ -364,7 +374,7 @@ function referenceDriver(mutant?: Mutant): ConformanceDriver {
                 sessions.set(id, {
                   summary,
                   messages: [],
-                  replies: new Set(),
+                  closed: new Map(),
                   deliveries: new Map(),
                 });
                 emit({ type: "session.upsert", session: summary });
@@ -439,6 +449,12 @@ function referenceDriver(mutant?: Mutant): ConformanceDriver {
               if (!turn) return { confirmed: false };
               return await withAdapterEffect(call, () => {
                 turn.finish("interrupted");
+                if (turn.offer) {
+                  row.closed.set(
+                    turn.offer.id,
+                    mutant === "revived-callback" ? "accepted" : "expired",
+                  );
+                }
                 if (scenario === "runtime-restart") {
                   const previousRuntimeID = runtimeID;
                   runtimeID = crypto.randomUUID();
@@ -464,15 +480,14 @@ function referenceDriver(mutant?: Mutant): ConformanceDriver {
             },
             async reply(input, call) {
               const row = session(input.sessionID, call);
-              if (row.replies.has(input.idempotencyKey)) {
-                return { state: "already-settled" as const };
-              }
+              const closed = row.closed.get(input.requestID);
+              if (closed) return { status: closed };
               const turn = row.turn;
               if (!turn || turn.offer?.id !== input.requestID) {
                 throw error("gone");
               }
               return await withAdapterEffect(call, () => {
-                row.replies.add(input.idempotencyKey);
+                row.closed.set(input.requestID, "already-resolved");
                 emit({
                   type: "request.resolved",
                   sessionID: input.sessionID,
@@ -481,7 +496,7 @@ function referenceDriver(mutant?: Mutant): ConformanceDriver {
                 });
                 turn.offer = undefined;
                 turn.finish();
-                return Promise.resolve({ state: "settled" as const });
+                return Promise.resolve({ status: "accepted" as const });
               });
             },
           },
@@ -537,12 +552,15 @@ Deno.test("reference passes every tightened adapter conformance proof", async ()
   );
 });
 
-Deno.test("conformance detects stop leaks, broken cuts, and wedged uncertain writes", async () => {
+Deno.test("conformance detects stop leaks, broken cuts, wedged uncertain writes, and dishonest callbacks", async () => {
   const mutants = [
     ["leaking-stop", "lifecycle", "Reference native handle leak"],
     ["dishonest-capabilities", "lifecycle", "quota.list"],
     ["bad-cut-offset", "mid-turn-watch", "wrong UTF-16 offset or revision"],
     ["wedged-recovery", "effect-fence", "busy"],
+    ["anonymous-callback", "approval", "does not name its runtime"],
+    ["anonymous-callback", "runtime-restart", "does not name its runtime"],
+    ["revived-callback", "runtime-restart", "reported as accepted"],
   ] as const;
   for (const [mutant, scenario, detail] of mutants) {
     const report = await runAdapterConformance(referenceDriver(mutant));
