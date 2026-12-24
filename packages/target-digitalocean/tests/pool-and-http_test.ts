@@ -55,6 +55,7 @@ interface FakeDoServer {
   }>;
   readonly injectedStatuses: Array<{
     readonly method: string;
+    readonly path?: string;
     readonly status: number;
     readonly headers?: Record<string, string>;
     readonly message?: string;
@@ -70,6 +71,7 @@ function startStatefulFakeDoServer(token: string): FakeDoServer {
   const requests: Array<{ method: string; path: string; search: string }> = [];
   const injectedStatuses: Array<{
     method: string;
+    path?: string;
     status: number;
     headers?: Record<string, string>;
     message?: string;
@@ -100,7 +102,8 @@ function startStatefulFakeDoServer(token: string): FakeDoServer {
       }
 
       const injectIdx = injectedStatuses.findIndex((item) =>
-        item.method === req.method || item.method === "*"
+        (item.method === req.method || item.method === "*") &&
+        (!item.path || item.path === url.pathname)
       );
       if (injectIdx >= 0) {
         const [inj] = injectedStatuses.splice(injectIdx, 1);
@@ -122,6 +125,10 @@ function startStatefulFakeDoServer(token: string): FakeDoServer {
           { message: "FORBIDDEN: tag-based bulk DELETE is prohibited" },
           { status: 400 },
         );
+      }
+
+      if (req.method === "GET" && url.pathname === "/v2/volumes") {
+        return Response.json({ volumes: [] });
       }
 
       // POST /v2/droplets
@@ -272,7 +279,7 @@ function makePoolRecord(
   };
 }
 
-Deno.test("digitalocean pool fork: cloud-init host-key injection, pre-pinned known_hosts (zero TOFU), readiness wait, and exact-ID 404 destroy", async () => {
+Deno.test("digitalocean pool fork: overrides reach create, cloud-init and pinned SSH readiness; destroy verifies exact-ID 404", async () => {
   const secretToken = "dop_v1_pool_happy_token";
   const fakeDo = startStatefulFakeDoServer(secretToken);
   const stateDir = await Deno.makeTempDir({ prefix: "otk-do-pool-happy-" });
@@ -356,21 +363,44 @@ Deno.test("digitalocean pool fork: cloud-init host-key injection, pre-pinned kno
     });
 
     const pool = makePoolRecord();
+    const blocked = await assertRejects(
+      () =>
+        provider.pool.fork(pool, {
+          instanceID: "f-aabbcc112233",
+          installID: "install-alpha",
+          ttlExpiresAt: now + 3_600_000,
+          overrides: { sshKeyIds: "123" },
+        }),
+      TargetError,
+      "Unsupported DigitalOcean fork override: sshKeyIds",
+    );
+    assertEquals([blocked.code, blocked.status], ["invalid_request", 400]);
+    assertEquals(fakeDo.requests, []);
+
     const result = await provider.pool.fork(pool, {
       instanceID: "f-aabbcc112233",
       installID: "install-alpha",
       ttlExpiresAt: now + 3_600_000,
       name: "pr7",
+      overrides: {
+        image: "253973116",
+        size: "c2-16vcpu-32gb-intel",
+        region: "ams3",
+        sshUser: "builder",
+        workspace: "/home/builder/work",
+        networkType: "private",
+        port: "2222",
+      },
     });
 
     const dropletId = Number(result.externalRef);
     assert(Number.isSafeInteger(dropletId) && dropletId >= 800_001);
 
-    // Verify POST /v2/droplets payload: operator-fixed size/region/image/keys + tags + cloud-init ssh_keys.
+    // The caller selects the image, size and region; SSH keys remain pool-owned.
     const rec = fakeDo.droplets.get(dropletId)!;
-    assertEquals(rec.createRequest?.image, 253848730);
-    assertEquals(rec.createRequest?.size, "s-8vcpu-16gb-480gb-intel");
-    assertEquals(rec.createRequest?.region, "sfo3");
+    assertEquals(rec.createRequest?.image, 253973116);
+    assertEquals(rec.createRequest?.size, "c2-16vcpu-32gb-intel");
+    assertEquals(rec.createRequest?.region, "ams3");
     assertEquals(rec.createRequest?.ssh_keys, [
       445566,
       "aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99",
@@ -387,15 +417,25 @@ Deno.test("digitalocean pool fork: cloud-init host-key injection, pre-pinned kno
         "-----BEGIN OPENSSH PRIVATE KEY-----\n",
       ),
     );
-    assert(rec.userData.includes("/home/tester/otk/tmp"));
+    assert(rec.userData.includes("/home/builder/work/tmp"));
+    assert(rec.userData.includes("runuser -u 'builder'"));
 
     // Extract injected public key from cloud-init and verify FIRST SSH call ALREADY pre-pinned it!
     const [keyType, keyBlob] = (cloudConfig.ssh_keys.ed25519_public as string)
       .split(/\s+/);
     assertEquals(keyType, "ssh-ed25519");
+    const privateIp = rec.droplet.networks?.v4?.find((net) =>
+      net.type === "private"
+    )?.ip_address;
+    assert(privateIp);
 
     assertEquals(sshCalls.length, 3);
     for (const call of sshCalls) {
+      assertEquals(call.args.slice(-5, -1), ["-l", "builder", "--", privateIp]);
+      assertEquals(call.args[call.args.indexOf("-p") + 1], "2222");
+      assert(call.args.includes("/home/user/.ssh/do_ed25519"));
+      const probe = decodeRemotePosixScript(call.args.at(-1) ?? "");
+      assert(probe?.includes("/home/builder/work"));
       assert(
         call.args.includes("StrictHostKeyChecking=yes"),
         "every SSH call including the first must enforce StrictHostKeyChecking=yes (zero TOFU)",
@@ -405,7 +445,9 @@ Deno.test("digitalocean pool fork: cloud-init host-key injection, pre-pinned kno
         "must never use accept-new on DO droplets",
       );
       assert(
-        call.knownHostsContent?.includes(`${keyType} ${keyBlob}`),
+        call.knownHostsContent?.includes(
+          `[${privateIp}]:2222 ${keyType} ${keyBlob}`,
+        ),
         "known_hosts must be pre-pinned with the exact cloud-init Ed25519 public key before first SSH",
       );
     }
@@ -413,6 +455,11 @@ Deno.test("digitalocean pool fork: cloud-init host-key injection, pre-pinned kno
     // Verify returned config and self-contained destroyMeta (no raw token).
     assertEquals(result.config.dropletId, dropletId);
     assertEquals(result.config.apiTokenRef, "env:DIGITALOCEAN_ACCESS_TOKEN");
+    assertEquals(result.config.sshKeyPath, "/home/user/.ssh/do_ed25519");
+    assertEquals(result.config.networkType, "private");
+    assertEquals(result.config.port, 2222);
+    assertEquals(result.config.sshUser, "builder");
+    assertEquals(provider.workspaceOf(result.config), "/home/builder/work");
     assertEquals(
       result.config.knownHosts,
       knownHostsStore.pathFor("f-aabbcc112233"),
@@ -423,7 +470,7 @@ Deno.test("digitalocean pool fork: cloud-init host-key injection, pre-pinned kno
       instanceID: "f-aabbcc112233",
       installID: "install-alpha",
       apiTokenRef: "env:DIGITALOCEAN_ACCESS_TOKEN",
-      region: "sfo3",
+      region: "ams3",
     });
     assert(!JSON.stringify(result).includes(secretToken));
 
@@ -704,8 +751,18 @@ Deno.test("digitalocean listManaged discovers paginated orphans by otk-install t
 
   // Inject HTTP 429 (with Retry-After) + HTTP 503 before GET succeeds, and HTTP 502 before DELETE succeeds!
   fakeDo.injectedStatuses.push(
-    { method: "GET", status: 429, headers: { "retry-after": "1" } },
-    { method: "GET", status: 503, message: "Temporarily unavailable" },
+    {
+      method: "GET",
+      path: "/v2/droplets",
+      status: 429,
+      headers: { "retry-after": "1" },
+    },
+    {
+      method: "GET",
+      path: "/v2/droplets",
+      status: 503,
+      message: "Temporarily unavailable",
+    },
     { method: "DELETE", status: 502, message: "Bad gateway" },
   );
 
@@ -755,12 +812,14 @@ Deno.test("digitalocean listManaged discovers paginated orphans by otk-install t
     assertEquals(fakeDo.droplets.has(700_001), false);
 
     // Exhausting retries on persistent 429 throws do_rate_limited without leaking token.
-    fakeDo.injectedStatuses.push(
-      { method: "GET", status: 429, headers: { "retry-after": "0" } },
-      { method: "GET", status: 429, headers: { "retry-after": "0" } },
-      { method: "GET", status: 429, headers: { "retry-after": "0" } },
-      { method: "GET", status: 429, headers: { "retry-after": "0" } },
-    );
+    for (let attempt = 0; attempt <= 3; attempt++) {
+      fakeDo.injectedStatuses.push({
+        method: "GET",
+        path: "/v2/droplets",
+        status: 429,
+        headers: { "retry-after": "0" },
+      });
+    }
     const rateErr = await assertRejects(
       () => provider.pool.listManaged!(pool, "home-1"),
       TargetError,

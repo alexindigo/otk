@@ -25,11 +25,13 @@ import type {
 import {
   type TargetCapabilities,
   TargetError,
+  type TargetPoolCapability,
   type TargetPreset,
   type TargetProvider,
   type TargetProviderDescriptor,
   type TargetProviderField,
   type TargetRecord,
+  validateTargetForkOverrides,
 } from "@otk/target-contract";
 import {
   localResultExecution,
@@ -247,6 +249,27 @@ export function poolLimitsOf(pool: TargetRecord): TargetPoolLimits {
     defaultTtlHours,
     maxTtlHours,
   };
+}
+
+export function validatePoolForkOverrides(
+  poolCapability: TargetPoolCapability,
+  pool: TargetRecord,
+  overrides: Readonly<Record<string, unknown>> | undefined,
+): void {
+  if (poolCapability.validateForkOverrides) {
+    poolCapability.validateForkOverrides(pool, overrides);
+    return;
+  }
+  const keys = Object.keys(overrides ?? {});
+  if (keys.length > 0) {
+    throw new TargetError(
+      "invalid_request",
+      `Pool provider "${pool.provider}" does not support fork overrides: ${
+        keys.sort().join(", ")
+      }`,
+      { status: 400 },
+    );
+  }
 }
 
 function toProtocolField(field: TargetProviderField): FormField {
@@ -620,6 +643,7 @@ export function isOperationAllowed(
 export interface ForkFromPoolInput {
   readonly name?: string;
   readonly ttlHours?: number;
+  readonly overrides?: Readonly<Record<string, unknown>>;
   readonly signal?: AbortSignal;
 }
 
@@ -689,7 +713,21 @@ export class TargetsFeature implements FrameSource {
   #effectiveCapabilities(row: StoredComputeTarget): TargetCapabilitiesView {
     const raw = row.capabilities as TargetCapabilitiesView;
     const provider = this.#providers.get(row.provider);
-    return provider ? intersectProviderCapabilities(raw, provider) : raw;
+    if (!provider) return raw;
+    if (!provider.snapshotCapabilitiesFor) {
+      return intersectProviderCapabilities(raw, provider);
+    }
+    const advertised = provider.descriptor.supportedCapabilities;
+    return intersectProviderCapabilities(
+      raw,
+      provider,
+      row.mode !== "pool"
+        ? {
+          ...advertised,
+          snapshots: provider.snapshotCapabilitiesFor(row.config),
+        }
+        : advertised,
+    );
   }
 
   #summary(row: StoredComputeTarget): ComputeTargetSummary {
@@ -711,13 +749,20 @@ export class TargetsFeature implements FrameSource {
     fork: StoredTargetFork,
     pool: TargetRecord,
   ): TargetRecord {
+    const provider = this.#providers.get(fork.provider);
+    const capabilities = provider?.snapshotCapabilitiesFor
+      ? intersectProviderCapabilities(pool.capabilities, provider, {
+        ...provider.descriptor.supportedCapabilities,
+        snapshots: provider.snapshotCapabilitiesFor(fork.config),
+      })
+      : pool.capabilities;
     return {
       id: fork.id,
       label: fork.label,
       provider: fork.provider,
       mode: "static",
       config: { ...fork.config },
-      capabilities: pool.capabilities,
+      capabilities,
       revision: pool.revision,
       createdAt: fork.createdAt,
       updatedAt: fork.updatedAt,
@@ -1044,6 +1089,8 @@ export class TargetsFeature implements FrameSource {
       );
     }
 
+    const overrides = validateTargetForkOverrides(input.overrides);
+    validatePoolForkOverrides(provider.pool, pool, overrides);
     const limits = poolLimitsOf(pool);
     const effectiveTtlHours = Math.min(
       input.ttlHours ?? limits.defaultTtlHours,
@@ -1099,6 +1146,24 @@ export class TargetsFeature implements FrameSource {
           installID,
           ttlExpiresAt,
           ...(trimmedName ? { name: trimmedName } : {}),
+          ...(overrides ? { overrides } : {}),
+          recordDestroyMeta: (externalRef, destroyMeta) => {
+            if (
+              !this.store.checkpointForkResources(
+                instanceID,
+                externalRef,
+                destroyMeta,
+              )
+            ) {
+              throw new TargetError(
+                "cancelled",
+                "Target fork was destroyed during creation",
+                {
+                  status: 409,
+                },
+              );
+            }
+          },
         },
         input.signal,
       );

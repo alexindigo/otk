@@ -10,6 +10,7 @@ import {
   type TargetRecord,
   type TargetState,
   toSafeTargetError,
+  validateTargetForkOverrides,
 } from "@otk/target-contract";
 import {
   captureOwnedSocket,
@@ -643,6 +644,16 @@ async function runTrackedJob(
   }
 }
 
+function brokerVolumeConfig(
+  provider: TargetProvider,
+  config: Readonly<Record<string, unknown>>,
+) {
+  const { dropletId, volumeId, volumeSnapshotId, region, mount } = provider
+    .publicConfig(config);
+  if (typeof volumeId !== "string") return undefined;
+  return { dropletId, volumeId, volumeSnapshotId, region, mount };
+}
+
 function requireSnapshotCapability(
   target: TargetRecord,
   provider: TargetProvider,
@@ -815,9 +826,24 @@ export async function answerTargetBrokerRequest(
           onError,
         );
         if (!fresh.ok) return fresh.response;
+        const volume = brokerVolumeConfig(
+          fresh.resolved.provider,
+          fresh.resolved.target.config,
+        );
         await feature.destroyFork(targetID, { signal: job.abort.signal });
         statusCache?.delete(targetID);
-        return jsonResponse({ id: targetID, destroyed: true });
+        return jsonResponse({
+          id: targetID,
+          destroyed: true,
+          ...(volume
+            ? {
+              dropletId: volume.dropletId,
+              volumeId: volume.volumeId,
+              dropletDeleted: true,
+              volumeDeleted: true,
+            }
+            : {}),
+        });
       },
       admitted.resolved.poolID,
     );
@@ -904,6 +930,7 @@ export async function answerTargetBrokerRequest(
             "invalid_request",
           );
         }
+        const overrides = validateTargetForkOverrides(body.overrides);
         // Re-check live grant and pool mode after awaiting request body.
         const fresh = resolveTargetForOperation(
           feature,
@@ -923,6 +950,7 @@ export async function answerTargetBrokerRequest(
         const created = await feature.forkFromPool(scope, targetID, {
           name: body.name,
           ttlHours: body.ttlHours,
+          overrides,
           signal: job.abort.signal,
         });
         return jsonResponse({
@@ -932,6 +960,7 @@ export async function answerTargetBrokerRequest(
           state: created.fork.state,
           workspace: created.workspace,
           ttlExpiresAt: created.fork.ttlExpiresAt,
+          ...brokerVolumeConfig(fresh.resolved.provider, created.fork.config),
         }, 201);
       },
       admitted.resolved.poolID,
@@ -962,6 +991,10 @@ export async function answerTargetBrokerRequest(
         state: status.state,
         workspace: status.workspace,
         ...(status.detail ? { detail: status.detail } : {}),
+        ...brokerVolumeConfig(
+          admitted.resolved.provider,
+          admitted.resolved.target.config,
+        ),
       });
     } catch (error) {
       return handleError(`status:${targetID}`, error);

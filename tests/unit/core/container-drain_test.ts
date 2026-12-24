@@ -41,8 +41,10 @@ import {
   ContainerDrainCoordinator,
   type ContainerDrainDeps,
   drainBackoffMs,
+  drainFailureTransition,
   findRootSessionID,
   formatModelSelection,
+  sanitizeDrainReason,
   witnessMatches,
 } from "../../../core/features/container-drain.ts";
 import { ProgramContainerRuntime } from "../../../core/features/program-container-runtime.ts";
@@ -233,6 +235,13 @@ async function createTestEnv(options: {
   withSecondarySlot?: boolean;
   startContainerHook?: (id: string) => Promise<void>;
   promoteProfileHook?: (id: string) => Promise<void>;
+  credentialPorts?: (
+    generation: number,
+    control: FakeTransferControl,
+  ) => Pick<
+    SessionTransferCapability,
+    "exportCredentials" | "importCredentials"
+  >;
 } = {}) {
   const dir = await tempDir("container-drain-");
   const db = new OtkDb(dir, [
@@ -278,7 +287,10 @@ async function createTestEnv(options: {
       transfers.set(id, control);
       const instance = instances.add(
         { id, kind: "stub" },
-        createHarnessWithTransfer(capability, control.providerListeners),
+        createHarnessWithTransfer({
+          ...capability,
+          ...options.credentialPorts?.(generation, control),
+        }, control.providerListeners),
       );
       const additional = [];
       if (options.withSecondarySlot) {
@@ -745,6 +757,94 @@ test("store query helpers: activeForScope, latestForInstance, quiet sets, unsett
     assertEquals(slots.slotsFor("prof-1").get("secondary"), sec);
   } finally {
     db.close();
+  }
+});
+
+test("upgrade seeds credentials before promotion and drains using the refreshed model list", async () => {
+  const steps: string[] = [];
+  const payload = {};
+  const model = { provider: "test-provider", model: "test-model" };
+  const env = await createTestEnv({
+    startContainerHook(id) {
+      if (id.startsWith("gen2-")) steps.push("start");
+      return Promise.resolve();
+    },
+    promoteProfileHook() {
+      steps.push("promote");
+      return Promise.resolve();
+    },
+    credentialPorts(generation, control) {
+      if (generation === 1) {
+        return {
+          exportCredentials() {
+            steps.push("export");
+            return Promise.resolve({ payload });
+          },
+        };
+      }
+      control.models = [];
+      return {
+        importCredentials(input) {
+          assert(input.payload === payload);
+          steps.push("import");
+          control.models = [{ ...model, variants: [] }];
+          return Promise.resolve();
+        },
+      };
+    },
+  });
+  try {
+    const sourceID = await env.runtime.start({
+      mode: "container",
+      scope: env.scope,
+      template: "debian",
+    });
+    env.registerSession(sourceID, "session-with-model", { model });
+    const { drainID } = env.coordinator.startUpgrade(sourceID);
+    await env.coordinator.waitForIdle(drainID);
+
+    const drain = env.drainsStore.get(drainID)!;
+    assertEquals(steps, ["start", "export", "import", "promote"]);
+    assertEquals(drain.state, "completed");
+    assertEquals(env.ownership.get("session-with-model"), drain.targetInstance);
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("credential import failure keeps the source current and stops the staged target", async () => {
+  const privateFailure = crypto.randomUUID();
+  const env = await createTestEnv({
+    credentialPorts(generation) {
+      return generation === 1
+        ? { exportCredentials: () => Promise.resolve({ payload: {} }) }
+        : {
+          importCredentials: () => Promise.reject(new Error(privateFailure)),
+        };
+    },
+  });
+  try {
+    const sourceID = await env.runtime.start({
+      mode: "container",
+      scope: env.scope,
+      template: "debian",
+    });
+    const { drainID } = env.coordinator.startUpgrade(sourceID);
+    await env.coordinator.waitForIdle(drainID);
+
+    const drain = env.drainsStore.get(drainID)!;
+    assert(drain.targetInstance);
+    assertEquals(drain.state, "failed");
+    assertEquals(env.promoted, []);
+    assertEquals(env.stopped, [drain.targetInstance]);
+    assert(env.runtime.isCurrent(sourceID));
+    assert(env.runtime.isStaged(drain.targetInstance));
+    assertEquals(
+      drain.error,
+      "Could not transfer provider credentials before promoting the container",
+    );
+  } finally {
+    await env.cleanup();
   }
 });
 
@@ -2166,5 +2266,109 @@ test("cancelled drain with unremoved target copy retries cleanup durably across 
   } finally {
     releaseImport.resolve();
     await env.cleanup();
+  }
+});
+
+test("drainFailureTransition retries until maxAttempts then marks terminal failed", () => {
+  assertEquals(drainFailureTransition(0, 3), {
+    attempts: 1,
+    state: "blocked",
+    retry: true,
+  });
+  assertEquals(drainFailureTransition(1, 3), {
+    attempts: 2,
+    state: "blocked",
+    retry: true,
+  });
+  assertEquals(drainFailureTransition(2, 3), {
+    attempts: 3,
+    state: "failed",
+    retry: false,
+  });
+  assertEquals(sanitizeDrainReason("   \0  "), "Quiescence read failed");
+  assertEquals(sanitizeDrainReason("bad\0msg"), "badmsg");
+  assertEquals(sanitizeDrainReason("x".repeat(5000)).length, 4096);
+});
+
+test("2.370: discovery quiescence read failure backs off and stops retrying at maxAttempts instead of spinning", async () => {
+  const env = await createTestEnv({ backoffMs: [500, 500], maxAttempts: 3 });
+  try {
+    const sourceID = await env.runtime.start({
+      mode: "container",
+      scope: env.scope,
+      template: "debian",
+    });
+    env.registerSession(sourceID, "sess-spin", {
+      model: { provider: "openai", model: "gpt-6.1-sol" },
+    });
+
+    const sourceControl = env.transfers.get(sourceID)!;
+    let calls = 0;
+    sourceControl.quiescenceHandler = () => {
+      calls++;
+      return Promise.reject(new Error("The operation has not completed"));
+    };
+
+    const { drainID } = env.coordinator.startUpgrade(sourceID);
+    await env.coordinator.waitForIdle(drainID);
+    assertEquals(calls, 1);
+
+    // Extra passes triggered during backoff must NOT re-call quiescence.
+    env.coordinator.schedulePass(drainID);
+    await env.coordinator.waitForIdle(drainID);
+    env.coordinator.schedulePass(drainID);
+    await env.coordinator.waitForIdle(drainID);
+    assertEquals(calls, 1);
+
+    const first = env.drainsStore.sessionStates(drainID).find((row) =>
+      row.sessionID === "sess-spin"
+    );
+    assertEquals(first?.attempts, 1);
+    assertEquals(first?.state, "blocked");
+  } finally {
+    await env.cleanup();
+  }
+
+  const terminalEnv = await createTestEnv({
+    backoffMs: [5, 5],
+    maxAttempts: 3,
+  });
+  try {
+    const sourceID = await terminalEnv.runtime.start({
+      mode: "container",
+      scope: terminalEnv.scope,
+      template: "debian",
+    });
+    terminalEnv.registerSession(sourceID, "sess-stop", {
+      model: { provider: "openai", model: "gpt-6.1-sol" },
+    });
+
+    const sourceControl = terminalEnv.transfers.get(sourceID)!;
+    let calls = 0;
+    sourceControl.quiescenceHandler = () => {
+      calls++;
+      return Promise.reject(new Error("The operation has not completed"));
+    };
+
+    const { drainID } = terminalEnv.coordinator.startUpgrade(sourceID);
+    const deadline = Date.now() + 2_000;
+    while (Date.now() < deadline) {
+      const row = terminalEnv.drainsStore.sessionStates(drainID).find((item) =>
+        item.sessionID === "sess-stop"
+      );
+      if (row?.state === "failed" && row.attempts >= 3) break;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    await terminalEnv.coordinator.waitForIdle(drainID);
+    assertEquals(calls, 3);
+
+    // Once terminal failed at maxAttempts, further schedulePass calls never invoke quiescence again.
+    terminalEnv.coordinator.schedulePass(drainID);
+    await terminalEnv.coordinator.waitForIdle(drainID);
+    terminalEnv.coordinator.schedulePass(drainID);
+    await terminalEnv.coordinator.waitForIdle(drainID);
+    assertEquals(calls, 3);
+  } finally {
+    await terminalEnv.cleanup();
   }
 });

@@ -10,6 +10,7 @@ import {
   type CapabilityName,
   type ClientFrame,
   type ClientRequestPolicy,
+  type HarnessRoster,
   PROTOCOL_VERSION,
   type PublicFailure,
   type RequestEvent,
@@ -97,6 +98,8 @@ export interface FakeHostOptions {
   capabilities?: readonly CapabilityName[];
   policy?: ClientRequestPolicy;
   principal?: string;
+  /** The harness instances it announces; one connected instance by default. */
+  roster?: HarnessRoster;
 }
 
 /** Client frames that are transport housekeeping, not requests. */
@@ -322,7 +325,7 @@ export class FakeHost {
         instance: `story-${this.#instance}`,
         harness: { kind: "story", version: "1", url: "", capabilities },
       },
-      roster: {
+      roster: this.#options.roster ?? {
         default: "story",
         instances: [{
           id: "story",

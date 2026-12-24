@@ -28,6 +28,7 @@ import {
   SessionOwners,
   SigningStore,
   Tasks,
+  writeExistingDatabase,
 } from "@otk/store";
 import { openApplicationStore } from "./core/application-store.ts";
 import {
@@ -130,6 +131,7 @@ export {
   openApplicationStore,
   ProfileInstancesStore,
   SessionOwners,
+  writeExistingDatabase,
 };
 export type { OtkDb, PlaceEpochsStore };
 

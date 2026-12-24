@@ -17,6 +17,8 @@ import { nativeListeningURL } from "./native-announcement.ts";
 import { announcedEndpoint } from "./bound-endpoint.ts";
 import { NativeStartup, NativeStartupFailure } from "./native-startup.ts";
 
+export { writeExistingDatabase as writeNativeFixtureDatabase } from "@otk/store";
+
 /** Stock managed V2 service, private HOME/XDG and test-owned discovery proxy. */
 export class OpencodeV2Test implements NativeFixture {
   readonly kind = "opencode-v2-server" as const;

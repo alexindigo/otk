@@ -57,7 +57,7 @@ export interface TranscriptDemand {
   scope?: ScopeRef;
   sessions: readonly BodyTarget[];
   selected?: BodyTarget;
-  /** Selected session awaiting index readiness: paint LocalCache preview without live RPC. */
+  /** An explicit cache-only preview without live RPC. */
   previewSelected?: BodyTarget;
 }
 export interface TranscriptRange {
@@ -100,8 +100,8 @@ export interface TranscriptsOwner {
   stop(): void;
 }
 
-/** Admission policy for queued transcript body reads: selected owns reserved
- * slot 1, while attention sessions warm one at a time in reserved slot 2. */
+/** The selected session can enter even when the shared pool is full.
+ * Attention sessions still warm one at a time. */
 export function canAdmitTranscriptJob(input: {
   limit: number | undefined;
   active: number;
@@ -110,8 +110,9 @@ export function canAdmitTranscriptJob(input: {
   isAttentionOnly: boolean;
   reserveForSelected: boolean;
 }): boolean {
-  if (input.limit === undefined || input.active >= input.limit) return false;
+  if (input.limit === undefined) return false;
   if (input.isSelected) return true;
+  if (input.active >= input.limit) return false;
   if (input.isAttentionOnly) {
     if (input.activeAttention >= 1) return false;
     if (
@@ -169,6 +170,7 @@ export function createTranscripts(o: {
   changes?(server: string): IndexChanges | undefined;
   entities?(server: string): import("./entity-state.ts").EntityStateStore;
   localCache?(server: string): LocalCache | undefined;
+  onSessionOwner?(target: BodyTarget, owner: string): void;
 }): TranscriptsOwner {
   const environment = o.environment ?? browserEnvironment();
   const clock = o.clock ?? transcriptClock(environment);
@@ -221,25 +223,22 @@ export function createTranscripts(o: {
   };
   const pump = () => {
     if (stopped || applying) return;
-    // Queue growth cannot admit work while every server is at capacity. In
-    // particular, warming a large scope must not repeatedly sort its blocked queue.
+    const selectedID = demand.selected && key(demand.selected);
+    // Avoid sorting a blocked warm queue unless the selected lane can run.
     if (
       ![...queued.keys()].some((server) => {
         const limit = policy(server)?.concurrency;
         return limit !== undefined && (active.get(server) ?? 0) < limit;
-      })
+      }) &&
+      !(demand.selected && policy(demand.selected.sidecarId) &&
+        queue.some((job) => job.id === selectedID))
     ) return;
     queue.sort((a, b) => rank(a.id) - rank(b.id) || a.order - b.order);
-    const selectedID = demand.selected && key(demand.selected);
     for (let i = 0; i < queue.length;) {
       const job = queue[i],
         server = job.target.sidecarId,
         limit = policy(server)?.concurrency,
         activeCount = active.get(server) ?? 0;
-      if (limit === undefined || activeCount >= limit) {
-        i++;
-        continue;
-      }
       const isSelected = selectedID !== undefined && job.id === selectedID;
       const serverAttention = !isSelected
         ? attentionSet.get(server)
@@ -340,6 +339,7 @@ export function createTranscripts(o: {
           o.reportOperation,
           verdicts,
           o.localCache?.(target.sidecarId),
+          o.onSessionOwner,
           environment,
         ),
       };
@@ -366,6 +366,7 @@ export function createTranscripts(o: {
     const retained = !!o.entities && (selected ||
       supervision.get(server)?.retained.has(sessionID));
     const attention = attentionSet.get(server)?.has(sessionID) ?? false;
+    const settings = policy(server);
     if (
       o.entry(server, sessionID)?.deleted ||
       !selected && !previewSelected && verdicts.refused(target) !== undefined
@@ -373,14 +374,10 @@ export function createTranscripts(o: {
       resources.get(id)?.owner.temperature("cold", false);
       return;
     }
-    if (
-      (selected || retained || attention || scopeWarm.has(id)) &&
-      policy(server)
-    ) {
+    if (settings && (selected || retained || attention || scopeWarm.has(id))) {
       resource(target).temperature(selected ? "screen" : "warm", !!retained);
-    } else if (previewSelected || (selected && !policy(server))) {
-      // Cold boot before welcome/index: paint cached transcript on frame 0 without
-      // admitting network reads until live policy and index readiness settle.
+    } else if (previewSelected || (selected && !settings)) {
+      // Paint cached bodies before welcome supplies a live read policy.
       const cache = o.localCache?.(server);
       if (cache) {
         if (cache.principal) principals.set(server, cache.principal);

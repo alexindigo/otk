@@ -860,11 +860,29 @@ Deno.test("Libvirt pool fork/destroy/listManaged tracks overlays strictly under 
       updatedAt: 1,
     };
 
-    // Fork 1 via virt-clone.
+    const overridesError = await assertRejects(
+      () =>
+        provider.pool.fork(poolRecord, {
+          instanceID: "f-111111111111",
+          installID: "install-alpha",
+          ttlExpiresAt: Date.now() + 3_600_000,
+          overrides: { workspace: "/other" },
+        }),
+      TargetError,
+      "Pool provider libvirt-local does not support fork overrides: workspace",
+    );
+    assertEquals([overridesError.code, overridesError.status], [
+      "invalid_request",
+      400,
+    ]);
+    assert(!fake.domains.has("otk-f-111111111111"));
+
+    // Fork 1 via virt-clone; an empty override object keeps the pool defaults.
     const fork1 = await provider.pool.fork(poolRecord, {
       instanceID: "f-111111111111",
       installID: "install-alpha",
       ttlExpiresAt: Date.now() + 3_600_000,
+      overrides: {},
     });
 
     assertEquals(fork1.config.domain, "otk-f-111111111111");

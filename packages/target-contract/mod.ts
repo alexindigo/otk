@@ -220,6 +220,7 @@ export function toSafeTargetError(error: unknown): SafeTargetError {
 }
 
 export interface TargetSnapshot {
+  readonly id?: string;
   readonly name: string;
   readonly createdAt?: number;
   readonly state?: string;
@@ -230,6 +231,54 @@ export interface TargetPoolForkInput {
   readonly installID: string;
   readonly ttlExpiresAt: number;
   readonly name?: string;
+  readonly overrides?: Readonly<Record<string, unknown>>;
+  /** Checkpoint allocated resources while the fork is still creating. */
+  readonly recordDestroyMeta?: (
+    externalRef: string,
+    destroyMeta: Readonly<Record<string, unknown>>,
+  ) => void;
+}
+
+/** Validate the shared request envelope. Providers own the meaning of its fields. */
+export function validateTargetForkOverrides(
+  value: unknown,
+): Readonly<Record<string, unknown>> | undefined {
+  if (value === undefined) return undefined;
+  const message = "overrides must be a JSON object";
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    throw new TargetError("invalid_request", message, { status: 400 });
+  }
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== null && prototype !== Object.prototype) {
+    throw new TargetError("invalid_request", message, { status: 400 });
+  }
+  for (const key of Object.keys(value)) {
+    if (key === "__proto__" || key === "constructor" || key === "prototype") {
+      throw new TargetError(
+        "invalid_request",
+        `Invalid fork override: ${key}`,
+        { status: 400 },
+      );
+    }
+  }
+  return { ...value };
+}
+
+/** Pools with fixed provisioning settings must not silently ignore overrides. */
+export function rejectUnsupportedForkOverrides(
+  provider: string,
+  overrides: TargetPoolForkInput["overrides"],
+): void {
+  const keys = Object.keys(overrides ?? {});
+  if (keys.length > 0) {
+    throw new TargetError(
+      "invalid_request",
+      `Pool provider ${provider} does not support fork overrides: ${
+        keys.join(", ")
+      }`,
+      { status: 400 },
+    );
+  }
 }
 
 export interface TargetPoolForkResult {
@@ -246,6 +295,11 @@ export interface TargetManagedInstance {
 }
 
 export interface TargetPoolCapability {
+  /** Check provider-specific overrides without side effects before reserving a fork. */
+  validateForkOverrides?(
+    pool: TargetRecord,
+    overrides: Readonly<Record<string, unknown>> | undefined,
+  ): void;
   fork(
     pool: TargetRecord,
     input: TargetPoolForkInput,
@@ -291,6 +345,10 @@ export interface TargetProvider {
   publicConfig(
     config: Readonly<Record<string, unknown>>,
   ): Record<string, unknown>;
+  /** Narrow advertised snapshot support for an individual target. */
+  snapshotCapabilitiesFor?(
+    config: Readonly<Record<string, unknown>>,
+  ): TargetSnapshotCapabilities | undefined;
   workspaceOf(config: Readonly<Record<string, unknown>>): string;
   status(target: TargetRecord, signal?: AbortSignal): Promise<TargetStatus>;
   exec(

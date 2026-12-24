@@ -266,6 +266,7 @@ export function buildRemoteExecScript(
   workspace: string,
   input: Pick<TargetExecInput, "argv" | "cwd" | "env">,
   nonce: string,
+  prepareWorkspaceTmp = true,
 ): string {
   const base = validateWorkspacePath(workspace);
   if (!NONCE_PATTERN.test(nonce)) {
@@ -299,6 +300,17 @@ export function buildRemoteExecScript(
   }
 
   const tmpDir = `${base}/tmp`;
+  const workspaceTmp = prepareWorkspaceTmp
+    ? [
+      `otk_tmp=${shellQuote(tmpDir)}`,
+      'if ! mkdir -p -- "$otk_tmp"; then',
+      "  otk_rc=$?",
+      '  otk_emit "$otk_rc" ""',
+      '  exit "$otk_rc"',
+      "fi",
+      'export TMPDIR="$otk_tmp"',
+    ]
+    : [];
   const quotedArgv = input.argv.map(shellQuote).join(" ");
   const lines: string[] = [
     `otk_nonce=${shellQuote(nonce)}`,
@@ -310,13 +322,7 @@ export function buildRemoteExecScript(
     '  pid="$2"',
     '  kill "-$sig" -- -"$pid" 2>/dev/null || kill "-$sig" -"$pid" 2>/dev/null || kill "-$sig" "$pid" 2>/dev/null || true',
     "}",
-    `otk_tmp=${shellQuote(tmpDir)}`,
-    'if ! mkdir -p -- "$otk_tmp"; then',
-    "  otk_rc=$?",
-    '  otk_emit "$otk_rc" ""',
-    '  exit "$otk_rc"',
-    "fi",
-    'export TMPDIR="$otk_tmp"',
+    ...workspaceTmp,
     ...envLines,
   ];
 
@@ -393,10 +399,16 @@ export function buildRemoteExecCommand(
   options: {
     readonly nonce?: string;
     readonly platform?: SshPlatform;
+    readonly prepareWorkspaceTmp?: boolean;
   } = {},
 ): { readonly command: string; readonly nonce: string } {
   const nonce = options.nonce ?? createJobNonce();
-  const script = buildRemoteExecScript(workspace, input, nonce);
+  const script = buildRemoteExecScript(
+    workspace,
+    input,
+    nonce,
+    options.prepareWorkspaceTmp,
+  );
   const command = encodeRemotePosixScript(script, options.platform ?? "linux");
   return { command, nonce };
 }

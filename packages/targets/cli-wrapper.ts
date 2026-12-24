@@ -488,10 +488,14 @@ def cmd_snapshot(args: list[str]) -> None:
         for snap in snaps:
             print(f"{snap['name']}\\t{snap.get('state', '')}")
     elif action == "create":
-        if len(args) != 3:
-            fail("usage: otk-target snapshot <id> create <name>")
-        data = request_json("POST", f"/targets/{tid}/snapshots", {"name": args[2]})
-        print(f"created snapshot {data.get('name', args[2])}")
+        names = [arg for arg in args[2:] if arg != "--json"]
+        if len(names) != 1:
+            fail("usage: otk-target snapshot <id> create <name> [--json]")
+        data = request_json("POST", f"/targets/{tid}/snapshots", {"name": names[0]})
+        if "--json" in args[2:]:
+            print(json.dumps(data, indent=2))
+        else:
+            print(f"created snapshot {data.get('name', names[0])}")
     elif action == "revert":
         if len(args) != 3:
             fail("usage: otk-target snapshot <id> revert <name>")
@@ -508,13 +512,47 @@ def cmd_snapshot(args: list[str]) -> None:
         fail(f"unknown snapshot subcommand: {action}")
 
 
+FORK_USAGE = (
+    "usage: otk-target fork <pool-id> [name] [--ttl-hours N] [--json]\\n"
+    "                       [--image IMAGE] [--size SIZE] [--region REGION]\\n"
+    "                       [--ssh-user USER] [--workspace PATH]\\n"
+    "                       [--volume-snapshot SNAPSHOT] [--volume-size-gb GB] [--mount PATH]\\n"
+    "                       [--override KEY=VALUE]..."
+)
+FORK_OVERRIDE_FLAGS = {
+    "--image": "image",
+    "--size": "size",
+    "--region": "region",
+    "--ssh-user": "sshUser",
+    "--workspace": "workspace",
+    "--volume-snapshot": "volumeSnapshot",
+    "--volume-size-gb": "volumeSizeGb",
+    "--mount": "mount",
+}
+
+
+def parse_fork_override(flag: str, value: str) -> tuple[str, str]:
+    if flag != "--override":
+        return FORK_OVERRIDE_FLAGS[flag], value
+    key, separator, override_value = value.partition("=")
+    if not separator or not key.strip():
+        fail("--override requires KEY=VALUE")
+    return key, override_value
+
+
 def cmd_fork(args: list[str]) -> None:
+    if "-h" in args or "--help" in args:
+        print(FORK_USAGE)
+        print("Value flags accept --flag VALUE or --flag=VALUE.")
+        return
     as_json = False
     ttl_hours: float | None = None
+    overrides: dict[str, str] = {}
     pos: list[str] = []
     i = 0
     while i < len(args):
         arg = args[i]
+        flag, separator, value = arg.partition("=")
         if arg == "--json":
             as_json = True
             i += 1
@@ -537,19 +575,30 @@ def cmd_fork(args: list[str]) -> None:
             if ttl_hours <= 0:
                 fail("--ttl-hours requires a positive number")
             i += 1
+        elif flag in FORK_OVERRIDE_FLAGS or flag == "--override":
+            if not separator:
+                if i + 1 >= len(args) or args[i + 1].startswith("--"):
+                    fail(f"{flag} requires a value")
+                i += 1
+                value = args[i]
+            key, override_value = parse_fork_override(flag, value)
+            overrides[key] = override_value
+            i += 1
         elif arg.startswith("-"):
             fail(f"unknown fork flag: {arg}")
         else:
             pos.append(arg)
             i += 1
     if len(pos) < 1 or len(pos) > 2:
-        fail("usage: otk-target fork <pool-id> [name] [--ttl-hours N] [--json]")
+        fail(FORK_USAGE)
     pool_id = pos[0]
     body: dict[str, object] = {}
     if len(pos) == 2:
         body["name"] = pos[1]
     if ttl_hours is not None:
         body["ttlHours"] = ttl_hours
+    if overrides:
+        body["overrides"] = overrides
     pid = urllib.parse.quote(pool_id, safe="")
     data = request_json("POST", f"/targets/{pid}/fork", body)
     if as_json:
@@ -587,6 +636,7 @@ def main() -> None:
         print(
             "usage: otk-target <list|status|start|stop|exec|sync|pull|snapshot|fork|destroy> ..."
         )
+        print(FORK_USAGE)
         sys.exit(0)
     cmd, rest = args[0], args[1:]
     if cmd == "list":

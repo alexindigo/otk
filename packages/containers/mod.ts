@@ -16,6 +16,7 @@ export {
   validateContainerPaths,
 } from "./config.ts";
 export type { DockerConfig, DockerProfile } from "./config.ts";
+export { seedUpgradeHome } from "./upgrade-seed.ts";
 export { bindLegacyOther, legacyOtherCustody } from "./custody.ts";
 export {
   type ContainerTemplate,

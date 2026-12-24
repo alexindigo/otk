@@ -68,6 +68,8 @@ import TurnPath, {
   TurnPathSkillStop,
 } from "./TurnPath.tsx";
 import { TurnPathStepFold } from "./TurnPathFold.tsx";
+import { QuestionCallRecord } from "./QuestionAnswers.tsx";
+import { settledQuestionCalls } from "./question-answers.ts";
 import {
   projectReplyTurnPath,
   turnPathErrorStop,
@@ -238,6 +240,13 @@ export default function Message(
           }
           : {}),
       }];
+  const unprojectedQuestions = createMemo(() =>
+    props.message.role === "assistant" && !props.inlineWork
+      ? settledQuestionCalls(segments())
+      : []
+  );
+  const hasEndContent = () =>
+    !!props.endContent || unprojectedQuestions().length > 0;
   const framing = createMemo(() =>
     layout.update(
       props.ownerID ?? props.message.id,
@@ -514,7 +523,7 @@ export default function Message(
     if (!path || streaming() || progress()) return false;
     if (
       hasMessageBody() ||
-      props.endContent ||
+      hasEndContent() ||
       props.recovery
     ) return false;
     return path.before.length > 0 || path.after.length > 0 ||
@@ -523,7 +532,7 @@ export default function Message(
   function showReplyRow() {
     const path = turnPath();
     if (
-      props.endContent && !hasMessageBody() && !progress() && !props.recovery
+      hasEndContent() && !hasMessageBody() && !progress() && !props.recovery
     ) {
       return false;
     }
@@ -705,6 +714,9 @@ export default function Message(
           )}
         </Show>
         {props.endContent}
+        <For each={unprojectedQuestions()} keyed={(call) => call.callID}>
+          {(call) => <QuestionCallRecord call={call()} />}
+        </For>
         <Show when={promptBubble()}>
           {(view) => (
             <PromptBubble

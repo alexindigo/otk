@@ -1,0 +1,17 @@
+{
+  "files": [
+    ".claude.json",
+    ".claude/.credentials.json",
+    ".claude/settings.json",
+    ".claude/settings.local.json",
+    ".gitconfig"
+  ],
+  "directories": [
+    ".gemini",
+    ".otk-antigravity/profile",
+    ".ssh",
+    ".gnupg",
+    ".config/gh"
+  ],
+  "database": "opencode.db"
+}

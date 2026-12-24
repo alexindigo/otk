@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals } from "@std/assert";
 import {
+  assert,
+  assertEquals,
+  assertNotStrictEquals,
+  assertThrows,
+} from "@std/assert";
+import {
+  rejectUnsupportedForkOverrides,
   type TargetCapabilities,
   TargetError,
   type TargetExecEvent,
@@ -11,7 +17,55 @@ import {
   type TargetScope,
   type TargetStatus,
   toSafeTargetError,
+  validateTargetForkOverrides,
 } from "../mod.ts";
+
+Deno.test("fork overrides copy plain records and reject non-records and prototype keys", () => {
+  const input = Object.assign(Object.create(null), {
+    option: { choice: "example" },
+  });
+  const validated = validateTargetForkOverrides(input);
+  assertEquals(validated, { option: { choice: "example" } });
+  assertNotStrictEquals(validated, input);
+  assertEquals(validateTargetForkOverrides(undefined), undefined);
+
+  for (
+    const invalid of [
+      [],
+      null,
+      "value",
+      1,
+      new Date(0),
+      Object.create({ inherited: true }),
+    ]
+  ) {
+    const err = assertThrows(
+      () => validateTargetForkOverrides(invalid),
+      TargetError,
+      "overrides must be a JSON object",
+    );
+    assertEquals([err.code, err.status], ["invalid_request", 400]);
+  }
+  for (const key of ["__proto__", "constructor", "prototype"]) {
+    const err = assertThrows(
+      () => validateTargetForkOverrides({ [key]: "value" }),
+      TargetError,
+      key,
+    );
+    assertEquals([err.code, err.status], ["invalid_request", 400]);
+  }
+});
+
+Deno.test("providers with fixed provisioning settings accept omitted and empty overrides only", () => {
+  rejectUnsupportedForkOverrides("fixed", undefined);
+  rejectUnsupportedForkOverrides("fixed", {});
+  const err = assertThrows(
+    () => rejectUnsupportedForkOverrides("fixed", { workspace: "/work" }),
+    TargetError,
+    "Pool provider fixed does not support fork overrides: workspace",
+  );
+  assertEquals([err.code, err.status], ["invalid_request", 400]);
+});
 
 Deno.test("target-contract exports pure structural types for providers and broker", () => {
   const scope: TargetScope = { kind: "program", id: "prog-1" };

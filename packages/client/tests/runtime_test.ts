@@ -1,18 +1,26 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertStrictEquals } from "@std/assert";
+import type { CapabilityName } from "@otk/protocol";
 import { manualEnvironment } from "../../../tests/support/manual-environment.ts";
 import { manualHistory } from "../../../tests/support/manual-history.ts";
-import { FakeHost } from "../../../tests/story/kit/fake-host.ts";
+import { fixturePage } from "../../../tests/support/message-pages.ts";
+import {
+  FakeHost,
+  type FakeHostOptions,
+} from "../../../tests/story/kit/fake-host.ts";
 import { drain, until } from "../../../tests/story/kit/waits.ts";
 import { createDisclosures } from "../disclosure.ts";
 import { createClientRuntime } from "../runtime.ts";
 import { createState } from "../state.ts";
 
-const api = new URL("http://otk.test/");
+const { api } = new FakeHost();
 
 /** A runtime on a manual environment, plain state and a scripted host. */
-function runtime(environment = manualEnvironment()) {
-  const host = new FakeHost({ now: environment.now });
+function runtime(
+  environment = manualEnvironment(),
+  hostOptions: FakeHostOptions = {},
+) {
+  const host = new FakeHost({ now: environment.now, ...hostOptions });
   const reports: unknown[] = [];
   const reloads: number[] = [];
   const built = createClientRuntime(environment, {
@@ -70,6 +78,48 @@ Deno.test("client runtime checkpoints on page exit only until disposed", async (
   client.dispose();
   environment.exitPage();
   assertEquals(written(), []);
+});
+
+Deno.test("a page's session owner reaches the runtime's resources before the index names it", async () => {
+  const instance = (id: string, capabilities: CapabilityName[]) => ({
+    id,
+    kind: id,
+    version: "1",
+    label: id,
+    status: "connected" as const,
+    capabilities,
+  });
+  const { runtime: client, environment, host } = runtime(undefined, {
+    roster: {
+      default: "host",
+      instances: [instance("host", []), instance("ctr", ["prompt"])],
+    },
+  });
+  const page = fixturePage("s1");
+  host.on("session.messages", {
+    reply: {
+      result: { ...page, session: { ...page.session, owner: "ctr" } },
+    },
+  }).allowSubscriptions("s1");
+  try {
+    await client.reload.ready;
+    client.sidecars.start();
+    await until(() => host.connected, "the server welcomed", {
+      advance: { environment, stepMs: 500, maxMs: 30_000 },
+    });
+    assertEquals(client.resources.declares("local", "prompt", "s1"), false);
+    client.session.open({ sidecarId: "local", sessionID: "s1" });
+    await until(
+      () => client.session.state.info?.owner === "ctr",
+      "the session page",
+      { observe: () => host.calls.map((c) => [c.method, c.status]) },
+    );
+    assertEquals(client.index.getMetadata("local", "s1"), undefined);
+    assertEquals(client.resources.declares("local", "prompt", "s1"), true);
+  } finally {
+    client.resources.stop();
+    client.dispose();
+  }
 });
 
 Deno.test("a recreated client runtime reuses the retained tab scope", async () => {

@@ -19,6 +19,95 @@ import {
 } from "../../pages/attention.ts";
 
 test.use({ profile: "contract-attention-native" });
+
+test("attention.answered-question-stays-visible-after-permission-split", {
+  tag: ["@attention", "@messages", "@isolated"],
+}, async ({ isolatedState: state, page }, info) => {
+  await page.setViewportSize({ width: 1440, height: 960 });
+  const session = await seed(state, "Question after three silent tool turns");
+  await openSession(state, page, session.id);
+  const continuation = "Here is the same thing in plain words.";
+  const permission = page.locator(".otk-permission-dock");
+  const commands = ["echo first", "echo second", "echo third"];
+  for (const command of commands) {
+    await tool(state, "bash", { command, description: command });
+  }
+  await tool(state, "question", { questions: [questions[0]] });
+  await state.queue([continuation]);
+  await prompt(page, "Run three checks, ask a question, then continue");
+
+  for (const command of commands) {
+    await expect(permission.locator(".otk-permission-command")).toHaveText(
+      command,
+    );
+    await permission.getByRole("button", { name: "Allow once" }).click();
+  }
+  const dock = page.getByRole("region", { name: "Pending question" });
+  const transcript = page.getByRole("region", {
+    name: "Transcript",
+    exact: true,
+  });
+  const exchange = transcript.locator(".otk-question-exchange");
+  await expect(dock.getByRole("button", { name: /^Typed/ })).toBeVisible();
+  await expect(exchange).toHaveCount(0);
+  const pendingReply = transcript.locator("article[data-role=assistant]")
+    .last();
+  await pendingReply.evaluate((article) => {
+    article.setAttribute("data-test-pending", "");
+  });
+  await dock.getByRole("button", { name: /^Typed/ }).click();
+  await dock.getByRole("button", { name: "Send answer", exact: true }).click();
+  await expect(exchange.getByText("Choose the output")).toBeVisible();
+  await expect(exchange.locator(".otk-user-bubble")).toHaveText("Typed");
+  await expect(
+    transcript.locator("article[data-test-pending]").locator(
+      ".otk-question-exchange",
+    ),
+  ).toBeVisible();
+  await reply(page, session.id, continuation);
+
+  const history = await state.product("session.messages", {
+    sessionID: session.id,
+  });
+  if ("items" in history) {
+    await info.attach("question-boundaries", {
+      body: JSON.stringify({
+        boundaries: history.questionTurns ?? [],
+        rows: history.items.map((message) => ({
+          id: message.id,
+          role: message.role,
+          tools: message.parts.flatMap((part) =>
+            part.kind === "tool"
+              ? [{ tool: part.call.tool, id: part.call.callID }]
+              : []
+          ),
+        })),
+      }),
+      contentType: "application/json",
+    });
+  }
+  const fold = page.getByRole("button", { name: /^3 silent turns/ });
+  await expect(fold).toBeVisible();
+  await expect(fold).toHaveAttribute("aria-expanded", "false");
+  await expect(exchange.locator("dd")).toHaveCSS("justify-self", "end");
+  const prose = transcript.getByText(continuation, { exact: true });
+  const order = await exchange.evaluate((record) => {
+    const transcript = record.closest(".otk-messages")!;
+    const replies = Array.from(
+      transcript.querySelectorAll("article[data-role=assistant]"),
+    );
+    const nextReply = replies[
+      replies.findIndex((reply) => reply.contains(record)) + 1
+    ];
+    return {
+      nextReply: nextReply?.textContent,
+      recordBottom: record.getBoundingClientRect().bottom,
+    };
+  });
+  expect(order.nextReply).toContain(continuation);
+  expect(order.recordBottom).toBeLessThan((await prose.boundingBox())!.y);
+});
+
 test("attention.question-dismiss-moves-typed-answer-to-composer", {
   tag: ["@attention", "@composer", "@isolated"],
 }, async ({ isolatedState: state, page }) => {

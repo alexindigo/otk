@@ -113,7 +113,7 @@ Deno.test("an authoritative tombstone does not admit the live composer before th
   }
 });
 
-Deno.test("removing a server retires its catalog readiness before a new direct selection", () => {
+Deno.test("removing a server retires its selection and a new direct selection reads before the index", () => {
   const calls: string[] = [];
   const c = {
     attention: new RequestLifetimes(),
@@ -144,13 +144,12 @@ Deno.test("removing a server retires its catalog readiness before a new direct s
   );
   try {
     session.open({ sidecarId: "local", sessionID: "tstv1-first" });
-    assertEquals(calls, []);
-    session.receive("local", { t: "index.snapshot", rev: 0, entries: [] });
     assertEquals(calls, ["session.messages"]);
-    session.open();
     Reflect.apply(Reflect.get(session, "removeServer"), session, ["local"]);
+    assertEquals(session.state.selection, undefined);
+    assertEquals(session.models, undefined);
     session.open({ sidecarId: "local", sessionID: "tstv1-next" });
-    assertEquals(calls.length, 1);
+    assertEquals(calls.length, 2);
     session.receive("local", { t: "index.snapshot", rev: 0, entries: [] });
     assertEquals(calls.length, 2);
   } finally {

@@ -21,13 +21,14 @@ export function createSession(
   retireTranscriptScope?: Parameters<typeof clientSession>[9],
   reportOperation?: Parameters<typeof clientSession>[10],
   localCache?: Parameters<typeof clientSession>[11],
+  onSessionOwner?: Parameters<typeof clientSession>[12],
 ): ClientSession {
   const session = clientSession(
     connection,
     entry,
     solidState,
     catalogConnection,
-    true,
+    undefined,
     changes,
     catalogs,
     entities,
@@ -35,6 +36,7 @@ export function createSession(
     retireTranscriptScope,
     reportOperation,
     localCache,
+    onSessionOwner,
   );
   if (catalogConnection) {
     createEffect(() => {

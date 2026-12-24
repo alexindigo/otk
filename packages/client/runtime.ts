@@ -270,7 +270,7 @@ export function createClientRuntime(
     entry,
     factory,
     catalogConnection,
-    true,
+    undefined,
     (id) => resources.indexChanges(id),
     (target, directory) =>
       resources.declares(target.sidecarId, "catalogs", target.sessionID)
@@ -288,6 +288,8 @@ export function createClientRuntime(
     o.retireTranscriptScope,
     o.reportOperation,
     (id) => resources.localCache?.(id),
+    (target, owner) =>
+      resources.rememberSessionOwner(target.sidecarId, target.sessionID, owner),
   );
   const hasServer = (id: string) =>
     sidecars.state.list.some((server) => server.id === id);

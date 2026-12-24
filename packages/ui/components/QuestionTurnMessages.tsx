@@ -4,6 +4,7 @@ import type { ComponentProps } from "solid-js";
 import type { QuestionTranscriptTurn } from "@otk/client";
 import Message from "./Message.tsx";
 import { QuestionCallRecord } from "./QuestionAnswers.tsx";
+import { isSettledQuestion } from "./question-answers.ts";
 import "./QuestionTurnMessages.css" with { type: "text" };
 
 export default function QuestionTurnMessages(props: {
@@ -35,10 +36,7 @@ export default function QuestionTurnMessages(props: {
   return (
     <For each={props.turns} keyed={(turn) => turn.boundary.firstID}>
       {(turn, index) => {
-        const settledCalls = () =>
-          turn().questions.filter((call) =>
-            call.status !== "running" && call.status !== "pending"
-          );
+        const settledCalls = () => turn().questions.filter(isSettledQuestion);
         return (
           <Message
             {...props.messageProps}

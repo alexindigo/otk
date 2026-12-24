@@ -3,6 +3,7 @@ import { isAbsolute } from "@std/path";
 import {
   TargetError,
   type TargetProviderDescriptor,
+  validateTargetForkOverrides,
 } from "@otk/target-contract";
 import { validateSshUser, validateWorkspacePath } from "@otk/target-ssh-core";
 import { parseDocument } from "yaml";
@@ -19,6 +20,12 @@ export const OTK_DO_TARGET_TAG = "otk-target";
 /** Allowlist of fields safe to return in `publicConfig` (NEVER includes `apiTokenRef` or secrets). */
 export const DIGITALOCEAN_PUBLIC_CONFIG_KEYS = [
   "dropletId",
+  "volumeId",
+  "volumeName",
+  "volumeSnapshotId",
+  "volumeSnapshot",
+  "volumeSizeGb",
+  "mount",
   "networkType",
   "port",
   "sshUser",
@@ -38,7 +45,7 @@ export const DIGITALOCEAN_DESCRIPTOR: TargetProviderDescriptor = {
   kind: "digitalocean",
   label: "DigitalOcean VPS",
   description:
-    "Static DigitalOcean droplet or ephemeral droplet pool with host secret-ref API tokens, cloud-init Ed25519 host-key injection (zero TOFU), and exact-ID HTTP 404 destroy verification. Snapshots are disabled.",
+    "Static DigitalOcean droplet or ephemeral droplet pool with pinned SSH, optional block storage, and volume snapshots.",
   modes: ["static", "pool"],
   fields: [
     {
@@ -54,7 +61,7 @@ export const DIGITALOCEAN_DESCRIPTOR: TargetProviderDescriptor = {
       key: "networkType",
       title: "Network interface",
       description:
-        "Select public IPv4 or private VPC IPv4; OTK never falls back across network types.",
+        "Select public IPv4 or private VPC IPv4. Pools use this as the default; OTK never falls back across network types.",
       type: "string",
       required: true,
       default: "public",
@@ -76,7 +83,7 @@ export const DIGITALOCEAN_DESCRIPTOR: TargetProviderDescriptor = {
       key: "image",
       title: "Image slug or snapshot ID",
       description:
-        "Operator-fixed DigitalOcean image slug (e.g. ubuntu-24-04-x64) or numeric snapshot ID.",
+        "Default DigitalOcean image slug (e.g. ubuntu-24-04-x64) or numeric snapshot ID; can be overridden per fork.",
       type: "string",
       required: true,
       placeholder: "ubuntu-24-04-x64",
@@ -86,7 +93,7 @@ export const DIGITALOCEAN_DESCRIPTOR: TargetProviderDescriptor = {
       key: "size",
       title: "Droplet size",
       description:
-        "Operator-fixed droplet size slug (right-sized default: s-4vcpu-8gb).",
+        "Default droplet size slug (s-4vcpu-8gb); can be overridden per fork.",
       type: "string",
       required: true,
       default: DEFAULT_DO_POOL_SIZE,
@@ -106,10 +113,34 @@ export const DIGITALOCEAN_DESCRIPTOR: TargetProviderDescriptor = {
     {
       key: "region",
       title: "Region",
-      description: "Operator-fixed DigitalOcean region slug (e.g. sfo3, nyc1).",
+      description:
+        "Default DigitalOcean region slug (e.g. sfo3, nyc1); can be overridden per fork.",
       type: "string",
       required: true,
       placeholder: "sfo3",
+      when: [{ key: "mode", op: "eq", value: "pool" }],
+    },
+    {
+      key: "volumeSnapshot",
+      title: "Volume snapshot (optional)",
+      description: "Volume snapshot ID, name prefix, or latest.",
+      type: "string",
+      when: [{ key: "mode", op: "eq", value: "pool" }],
+    },
+    {
+      key: "volumeSizeGb",
+      title: "Volume size in GB (optional)",
+      description:
+        "Requested volume size. When cloning, the request is at least the snapshot minimum.",
+      type: "integer",
+      minimum: 1,
+      when: [{ key: "mode", op: "eq", value: "pool" }],
+    },
+    {
+      key: "mount",
+      title: "Volume mount path (optional)",
+      description: "Absolute guest mount path. Defaults to the workspace.",
+      type: "string",
       when: [{ key: "mode", op: "eq", value: "pool" }],
     },
     {
@@ -125,6 +156,7 @@ export const DIGITALOCEAN_DESCRIPTOR: TargetProviderDescriptor = {
     {
       key: "sshUser",
       title: "SSH user",
+      description: "SSH login account. Pools use this as the default.",
       type: "string",
       required: true,
       default: "tester",
@@ -133,7 +165,8 @@ export const DIGITALOCEAN_DESCRIPTOR: TargetProviderDescriptor = {
     {
       key: "workspace",
       title: "Guest workspace",
-      description: "Disk-backed absolute path inside the droplet (never /tmp).",
+      description:
+        "Disk-backed absolute path inside the droplet (never /tmp). Pools use this as the default.",
       type: "string",
       required: true,
       placeholder: "/home/tester/work",
@@ -141,6 +174,8 @@ export const DIGITALOCEAN_DESCRIPTOR: TargetProviderDescriptor = {
     {
       key: "port",
       title: "SSH port (optional)",
+      description:
+        "Port the image's SSH server listens on. Pools use this as the default.",
       type: "integer",
       minimum: 1,
       maximum: 65535,
@@ -187,9 +222,9 @@ export const DIGITALOCEAN_DESCRIPTOR: TargetProviderDescriptor = {
       when: [{ key: "mode", op: "eq", value: "pool" }],
     },
   ],
-  // Snapshots are explicitly disabled for DigitalOcean to prevent lingering paid snapshots.
   supportedCapabilities: {
     lifecycle: { start: true, stop: true },
+    snapshots: { list: true, create: true, revert: false, delete: true },
   },
 };
 
@@ -218,6 +253,9 @@ export interface DigitalOceanPoolConfig extends Record<string, unknown> {
   readonly maxInstances: number;
   readonly maxTtlHours: number;
   readonly cloudInitExtra?: string;
+  readonly volumeSnapshot?: string;
+  readonly volumeSizeGb?: number;
+  readonly mount?: string;
 }
 
 const IMAGE_ID_PATTERN = /^[1-9][0-9]{0,15}$/;
@@ -443,6 +481,53 @@ export function validateDoRegion(value: unknown): string {
     );
   }
   return trimmed;
+}
+
+export function validateDoVolumeSnapshot(value: unknown): string | undefined {
+  if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) {
+    return String(value);
+  }
+  const snapshot = optionalNonEmptyString(
+    { volumeSnapshot: value },
+    "volumeSnapshot",
+  );
+  if (snapshot && hasControlChars(snapshot)) {
+    throw new TargetError("invalid_config", "Invalid volumeSnapshot", {
+      status: 400,
+    });
+  }
+  return snapshot;
+}
+
+export function validateDoVolumeSizeGb(value: unknown): number | undefined {
+  if (value === undefined || value === null || value === "") return undefined;
+  const size = typeof value === "string" && /^\d+$/.test(value.trim())
+    ? Number(value)
+    : value;
+  if (typeof size !== "number" || !Number.isSafeInteger(size) || size < 1) {
+    throw new TargetError(
+      "invalid_config",
+      "volumeSizeGb must be a positive integer",
+      { status: 400 },
+    );
+  }
+  return size;
+}
+
+export function validateVolumeMount(value: string): string {
+  try {
+    const mount = validateWorkspacePath(value);
+    if (mount === "/") throw new Error("cannot mount a volume at /");
+    return mount;
+  } catch (cause) {
+    throw new TargetError(
+      "invalid_config",
+      `Invalid mount: ${
+        cause instanceof Error ? cause.message : String(cause)
+      }`,
+      { status: 400, cause },
+    );
+  }
 }
 
 /** Parse and validate comma-separated DigitalOcean SSH key IDs and/or MD5 fingerprints. */
@@ -678,6 +763,11 @@ export function formatDropletName(
   return sanitized || "otk-droplet";
 }
 
+export function formatVolumeName(instanceID: string): string {
+  return `otk-vol-${instanceID.toLowerCase().replaceAll(/[^a-z0-9-]/g, "-")}`
+    .slice(0, 64).replace(/-+$/, "");
+}
+
 /** Allowlist-driven public projection stripping `apiTokenRef` and any credentials or unknown keys. */
 export function publicDigitalOceanConfig(
   config: Readonly<Record<string, unknown>>,
@@ -758,18 +848,89 @@ export function validateDigitalOceanStaticConfig(
   };
 }
 
+const FORK_OVERRIDE_KEYS = new Set([
+  "image",
+  "size",
+  "region",
+  "sshUser",
+  "workspace",
+  "networkType",
+  "port",
+  "volumeSnapshot",
+  "volumeSizeGb",
+  "mount",
+]);
+
+function validateDigitalOceanForkFields(
+  raw: Readonly<Record<string, unknown>>,
+) {
+  const ssh = validateCommonSshFields(raw);
+  const volumeSnapshot = validateDoVolumeSnapshot(raw.volumeSnapshot);
+  const volumeSizeGb = validateDoVolumeSizeGb(raw.volumeSizeGb);
+  const mountPath = optionalNonEmptyString(raw, "mount");
+  const mount = mountPath && validateVolumeMount(mountPath);
+  if (!mount && (volumeSnapshot || volumeSizeGb)) {
+    validateVolumeMount(ssh.workspace);
+  }
+  return {
+    image: validateDoImage(raw.image),
+    size: validateDoSize(raw.size),
+    region: validateDoRegion(raw.region),
+    networkType: validateNetworkType(raw.networkType),
+    ...ssh,
+    volumeSnapshot,
+    volumeSizeGb,
+    mount,
+  };
+}
+
+/** Apply caller-selected provisioning fields without changing host-owned settings. */
+export function resolveDigitalOceanForkConfig(
+  poolCfg: DigitalOceanPoolConfig,
+  overrides: Readonly<Record<string, unknown>> | undefined,
+): DigitalOceanPoolConfig {
+  const requested = validateTargetForkOverrides(overrides) ?? {};
+  const keys = Object.keys(requested);
+  if (keys.length === 0) return poolCfg;
+  for (const key of keys) {
+    if (!FORK_OVERRIDE_KEYS.has(key)) {
+      throw new TargetError(
+        "invalid_request",
+        `Unsupported DigitalOcean fork override: ${key}`,
+        { status: 400 },
+      );
+    }
+  }
+  if (
+    Object.hasOwn(requested, "port") &&
+    typeof requested.port !== "number" && typeof requested.port !== "string"
+  ) {
+    throw new TargetError("invalid_request", "port must be a number", {
+      status: 400,
+    });
+  }
+  try {
+    const fields = validateDigitalOceanForkFields({ ...poolCfg, ...requested });
+    // An explicit port of 22 normalizes to omission, even when the pool has a custom port.
+    const { port: _port, ...defaults } = poolCfg;
+    return { ...defaults, ...fields };
+  } catch (error) {
+    if (!(error instanceof TargetError)) throw error;
+    throw new TargetError("invalid_request", error.safeMessage, {
+      status: 400,
+      cause: error,
+    });
+  }
+}
+
 /** Validate and normalize a DigitalOcean ephemeral droplet pool configuration. */
 export function validateDigitalOceanPoolConfig(
   raw: Readonly<Record<string, unknown>>,
   existing?: Readonly<Record<string, unknown>>,
 ): DigitalOceanPoolConfig {
   const apiTokenRef = resolveApiTokenRef(raw, existing);
-  const image = validateDoImage(raw.image);
-  const size = validateDoSize(raw.size);
-  const region = validateDoRegion(raw.region);
-  const networkType = validateNetworkType(raw.networkType);
+  const fork = validateDigitalOceanForkFields(raw);
   const { normalized: sshKeyIds } = parseDoSshKeyIds(raw.sshKeyIds);
-  const ssh = validateCommonSshFields(raw);
 
   const sshKeyPath = validateOptionalAbsolutePath(raw, "sshKeyPath");
   if (!sshKeyPath) {
@@ -818,12 +979,8 @@ export function validateDigitalOceanPoolConfig(
 
   return {
     apiTokenRef,
-    image,
-    size,
-    region,
-    networkType,
+    ...fork,
     sshKeyIds,
-    ...ssh,
     sshKeyPath,
     maxInstances,
     maxTtlHours,

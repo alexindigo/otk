@@ -736,6 +736,74 @@ Deno.test("composer cycles share client choice intents and shell projection omit
   f.owner.dispose();
 });
 
+Deno.test("new-session composer stars and unstars a model across adapter slots", async () => {
+  const drafts = createDrafts();
+  const prefs = {
+    "models.favourite": [] as ModelRef[],
+    "models.recent": [] as ModelRef[],
+  };
+  const owner = createComposerSelection({
+    draft: () => drafts.get("draft"),
+    change: drafts.writer("draft"),
+    context: () => undefined,
+    connection: () => ({
+      key: "new-session",
+      connected: true,
+      agents: false,
+      models: true,
+    }),
+    load: {
+      agents: () => Promise.resolve([]),
+      models: () => Promise.resolve(catalog),
+    },
+    slottedModels: () => [
+      { slot: "slot-a", label: "Adapter A", catalog, connected: true },
+      { slot: "slot-b", label: "Adapter B", catalog, connected: true },
+    ],
+    prefs: {
+      get: () => prefs,
+      publishFirst: true,
+      set: (key, value) => {
+        prefs[key] = value;
+        return Promise.resolve();
+      },
+    },
+  });
+  try {
+    const modelStars = () =>
+      (owner.modelPicker().rows ?? []).flatMap(({ items }) =>
+        items.filter(({ ref }) =>
+          ref.provider === first.provider && ref.model === first.model
+        ).map(({ favourite }) => favourite)
+      );
+    assertEquals(modelStars(), [false, false]);
+
+    const add = owner.toggleFavourite(first);
+    const favourites = owner.modelPicker().rows?.find(({ key }) =>
+      key === "favourites"
+    );
+    assertEquals(favourites?.label, "Favourites");
+    assertEquals(favourites?.items.map(({ slot }) => slot), [
+      "slot-a",
+      "slot-b",
+    ]);
+    assertEquals(modelStars(), [true, true]);
+    await add;
+    assertEquals(prefs["models.favourite"], [first]);
+
+    const remove = owner.toggleFavourite(first);
+    assertEquals(
+      owner.modelPicker().rows?.some(({ key }) => key === "favourites"),
+      false,
+    );
+    assertEquals(modelStars(), [false, false]);
+    await remove;
+    assertEquals(prefs["models.favourite"], []);
+  } finally {
+    owner.dispose();
+  }
+});
+
 Deno.test("composer serializes favourite writes, recovers from failure and records only successful normal sends using captured model identity", async () => {
   const drafts = createDrafts(),
     prefs = {

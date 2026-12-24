@@ -34,6 +34,7 @@ import {
   parseDoSshKeyIds,
   parseRetryDelayMs,
   publicDigitalOceanConfig,
+  resolveDigitalOceanForkConfig,
   selectDropletIpv4,
   validateCloudInitExtra,
   validateDigitalOceanPoolConfig,
@@ -43,6 +44,98 @@ import {
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
+
+Deno.test("DigitalOcean fork overrides preserve host settings and use pool defaults for omitted fields", () => {
+  const defaults = validateDigitalOceanPoolConfig({
+    apiTokenRef: "env:DO_API_TOKEN",
+    image: "ubuntu-24-04-x64",
+    size: "s-4vcpu-8gb",
+    region: "sfo3",
+    sshUser: "tester",
+    workspace: "/home/tester/work",
+    port: 2222,
+    sshKeyPath: "/home/user/.ssh/do_ed25519",
+    sshKeyIds: "445566",
+    maxInstances: 3,
+    maxTtlHours: 2,
+    cloudInitExtra: "packages: [rsync]",
+  });
+
+  assertEquals(resolveDigitalOceanForkConfig(defaults, undefined), defaults);
+  assertEquals(resolveDigitalOceanForkConfig(defaults, {}), defaults);
+  const resolved = resolveDigitalOceanForkConfig(defaults, {
+    image: 253973116,
+    size: "c2-16vcpu-32gb-intel",
+    region: "ams3",
+    sshUser: "builder",
+    workspace: "/home/builder/work",
+    networkType: "private",
+    port: "2200",
+  });
+  assertEquals(resolved, {
+    ...defaults,
+    image: "253973116",
+    size: "c2-16vcpu-32gb-intel",
+    region: "ams3",
+    sshUser: "builder",
+    workspace: "/home/builder/work",
+    networkType: "private",
+    port: 2200,
+  });
+  for (const image of ["253973116", "custom-image-slug"]) {
+    assertEquals(resolveDigitalOceanForkConfig(defaults, { image }), {
+      ...defaults,
+      image,
+    });
+  }
+  assertEquals(
+    resolveDigitalOceanForkConfig(defaults, { port: "22" }).port,
+    undefined,
+  );
+  assertEquals(defaults.port, 2222);
+
+  for (
+    const key of [
+      "apiTokenRef",
+      "sshKeyPath",
+      "sshKeyIds",
+      "maxInstances",
+      "maxTtlHours",
+      "cloudInitExtra",
+      "dropletId",
+      "knownHosts",
+      "unknown",
+      "__proto__",
+      "constructor",
+      "prototype",
+    ]
+  ) {
+    const err = assertThrows(
+      () => resolveDigitalOceanForkConfig(defaults, { [key]: "override" }),
+      TargetError,
+      key,
+    );
+    assertEquals([err.code, err.status], ["invalid_request", 400]);
+  }
+  for (
+    const overrides of [
+      { image: -10 },
+      { size: "not a slug" },
+      { region: "not a region" },
+      { sshUser: "wrong user" },
+      { workspace: "/tmp/work" },
+      { networkType: "overlay" },
+      { port: "70000" },
+      { port: true },
+    ]
+  ) {
+    const err = assertThrows(
+      () => resolveDigitalOceanForkConfig(defaults, overrides),
+      TargetError,
+    );
+    assertEquals([err.code, err.status], ["invalid_request", 400]);
+  }
+});
 
 function streamFromBytes(bytes: Uint8Array): ReadableStream<Uint8Array> {
   return new ReadableStream<Uint8Array>({
@@ -78,7 +171,7 @@ function extractNonce(args: readonly string[]): string {
   return match ? match[1] : "";
 }
 
-Deno.test("digitalocean descriptor disables snapshots and redacts secrets in publicConfig", () => {
+Deno.test("digitalocean advertises volume snapshots and redacts secrets in publicConfig", () => {
   const provider: TargetProvider = createDigitalOceanProvider();
   assertEquals(provider.kind, "digitalocean");
   assertEquals(provider.descriptor.modes, ["static", "pool"]);
@@ -86,8 +179,28 @@ Deno.test("digitalocean descriptor disables snapshots and redacts secrets in pub
     start: true,
     stop: true,
   });
-  assertEquals(provider.descriptor.supportedCapabilities.snapshots, undefined);
-  assertEquals(provider.snapshots, undefined);
+  const capabilities = {
+    list: true,
+    create: true,
+    revert: false,
+    delete: true,
+  };
+  assertEquals(
+    provider.descriptor.supportedCapabilities.snapshots,
+    capabilities,
+  );
+  assertEquals(
+    provider.snapshotCapabilitiesFor?.({ dropletId: 424242 }),
+    undefined,
+  );
+  assertEquals(
+    provider.snapshotCapabilitiesFor?.({
+      volumeId: "volume-id",
+      volumeName: "otk-vol-f-01",
+      mount: "/work",
+    }),
+    capabilities,
+  );
 
   const pub = publicDigitalOceanConfig({
     dropletId: 424242,

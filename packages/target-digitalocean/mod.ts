@@ -19,6 +19,7 @@ export {
   parseDoInstanceTag,
   parseDoSshKeyIds,
   publicDigitalOceanConfig,
+  resolveDigitalOceanForkConfig,
   validateCloudInitExtra,
   validateDigitalOceanPoolConfig,
   validateDigitalOceanStaticConfig,
