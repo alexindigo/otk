@@ -6,6 +6,9 @@ profile under the `home` setting (default `cwd`). A wedged cancellation retires
 the peer and its callback approvals. Provider authentication and process
 connectivity are reported separately.
 
+Prompts are text only and sent one at a time; other parts and delivery modes are
+refused.
+
 The stdio conformance fixture is an independent child process and also tests
 stray sign-in banners. The live tests take the verified Antigravity 1.5.25
 executable from `OTK_TEST_PROTO_ACP` and use a private profile. They verify the

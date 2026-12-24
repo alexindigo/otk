@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
+  type AdapterCall,
   AdapterError,
   type AdapterEvent,
   type AdapterRegistration,
   type ConformanceDriver,
   type ConformanceScenario,
   type CorrelationID,
+  type DeliveryEvidence,
   evidenceMarkdown,
   type MessageFact,
   type MessageID,
-  type OperationID,
   type PartID,
   type ReadCall,
   type ReplyReceipt,
@@ -20,24 +21,14 @@ import {
   type SessionID,
   type SessionSummary,
   type TaskID,
-  type TurnAdmission,
+  type TurnCapability,
   type TurnID,
   type WatchID,
-  withAdapterEffect,
 } from "../mod.ts";
 import { undeclaredCapabilities } from "../capability-check.ts";
 
 function expect(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
-}
-
-async function rejects(action: () => unknown | Promise<unknown>) {
-  try {
-    await action();
-  } catch (error) {
-    return error;
-  }
-  throw new Error("Expected rejection");
 }
 
 type Mutant =
@@ -46,19 +37,41 @@ type Mutant =
   | "wedged-recovery"
   | "dishonest-capabilities"
   | "anonymous-callback"
-  | "revived-callback";
+  | "revived-callback"
+  | "unreported-abort"
+  | "dropped-part"
+  | "converted-delivery"
+  | "silent-queue"
+  | "frozen-evidence";
 const referenceCapabilities: SessionCapabilities = {
-  sessions: { list: true, get: true, create: true, messages: true },
-  transcripts: { watch: true, unwatch: true },
-  turns: { send: true, lookup: true, abort: true },
-  requests: { list: true, reply: true },
+  watchTranscript: true,
+  send: true,
+  deliveryModes: ["send"],
+  abort: true,
+  createSession: true,
+  requests: true,
 };
+
+function reportedCapabilities(mutant?: Mutant): SessionCapabilities {
+  switch (mutant) {
+    case "dishonest-capabilities":
+      return { ...referenceCapabilities, quota: true };
+    case "unreported-abort":
+      return { ...referenceCapabilities, abort: undefined };
+    default:
+      return referenceCapabilities;
+  }
+}
+
 const firstPrefix = "First 🐈";
 const secondPrefix = "Second 🐕";
 const suffix = " done.";
 
+type Admission = Awaited<ReturnType<TurnCapability["send"]>>;
+
 interface ReferenceTurn {
-  readonly admission: TurnAdmission & { readonly turnID: TurnID };
+  readonly admission: Admission & { readonly turnID: TurnID };
+  status: DeliveryEvidence["status"];
   readonly uncertain: boolean;
   revision: number;
   replacementCut: boolean;
@@ -69,7 +82,7 @@ interface ReferenceTurn {
 interface ReferenceSession {
   readonly summary: SessionSummary;
   readonly messages: MessageFact[];
-  readonly deliveries: Map<CorrelationID, ReferenceTurn["admission"]>;
+  readonly deliveries: Map<CorrelationID, ReferenceTurn>;
   readonly closed: Map<RequestID, ReplyReceipt["status"]>;
   watch?: WatchID;
   turn?: ReferenceTurn;
@@ -127,6 +140,15 @@ function referenceDriver(mutant?: Mutant): ConformanceDriver {
             !startToken || call.startToken !== startToken || call.signal.aborted
           ) throw error("aborted");
         }
+        /** In-memory mutations cannot fail halfway, so only the fence can. */
+        async function fenced<T>(call: AdapterCall, mutate: () => T) {
+          try {
+            await call.beforeEffect();
+          } catch {
+            throw error("aborted");
+          }
+          return mutate();
+        }
         function session(id: SessionID, call: ReadCall) {
           active(call);
           const state = sessions.get(id);
@@ -168,13 +190,14 @@ function referenceDriver(mutant?: Mutant): ConformanceDriver {
           const part = { id: partID, kind: "text" as const, text: prefix };
           const turn: ReferenceTurn = {
             admission,
+            status: "running",
             revision: 1,
             replacementCut: false,
             uncertain: loseReceipt,
             finish,
           };
           row.turn = turn;
-          row.deliveries.set(correlation, admission);
+          row.deliveries.set(correlation, turn);
           emit({
             type: "turn.started",
             sessionID,
@@ -260,6 +283,9 @@ function referenceDriver(mutant?: Mutant): ConformanceDriver {
           function finish(outcome: "completed" | "interrupted" = "completed") {
             if (row.turn !== turn) return;
             releases.delete(finish);
+            if (mutant !== "frozen-evidence") {
+              turn.status = outcome === "completed" ? "completed" : "failed";
+            }
             if (!(turn.uncertain && mutant === "wedged-recovery")) {
               row.turn = undefined;
             }
@@ -333,9 +359,7 @@ function referenceDriver(mutant?: Mutant): ConformanceDriver {
             handle = openHandle();
             emit({ type: "status", state: "connected" });
             return Promise.resolve({
-              capabilities: mutant === "dishonest-capabilities"
-                ? { ...referenceCapabilities, quota: { list: true } }
-                : referenceCapabilities,
+              capabilities: reportedCapabilities(mutant),
             });
           },
           stop(call) {
@@ -361,7 +385,7 @@ function referenceDriver(mutant?: Mutant): ConformanceDriver {
             },
             async create(_input, call) {
               active(call);
-              return await withAdapterEffect(call, () => {
+              return await fenced(call, () => {
                 const id = crypto.randomUUID() as SessionID;
                 const summary: SessionSummary = {
                   id,
@@ -378,7 +402,7 @@ function referenceDriver(mutant?: Mutant): ConformanceDriver {
                   deliveries: new Map(),
                 });
                 emit({ type: "session.upsert", session: summary });
-                return Promise.resolve({ session: summary });
+                return { session: summary };
               });
             },
             messages(query, call) {
@@ -422,32 +446,43 @@ function referenceDriver(mutant?: Mutant): ConformanceDriver {
           turns: {
             async send(input, call) {
               const row = session(input.sessionID, call);
+              const texts = input.parts.flatMap((part) =>
+                part.kind === "text" ? [part.text] : []
+              );
+              if (
+                (texts.length !== input.parts.length &&
+                  mutant !== "dropped-part") ||
+                ((input.delivery ?? "send") !== "send" &&
+                  mutant !== "converted-delivery")
+              ) throw error("unsupported");
               const prior = row.deliveries.get(input.correlation);
-              if (prior) return prior;
+              if (prior) return prior.admission;
               if (row.turn) throw error("busy");
-              return await withAdapterEffect(call, () => {
+              return await fenced(call, () => {
                 writes++;
-                const turn = startTurn(row, input.correlation, input.text);
+                const turn = startTurn(row, input.correlation, texts.join(""));
                 if (loseReceipt) {
                   loseReceipt = false;
                   throw error("unavailable", "uncertain");
                 }
-                return Promise.resolve(turn.admission);
+                return turn.admission;
               });
             },
             lookup(id, correlation, call) {
-              const admission = session(id, call).deliveries.get(correlation);
-              return Promise.resolve(
-                admission
-                  ? { state: "accepted" as const, admission }
-                  : { state: "not-accepted" as const },
-              );
+              const turn = session(id, call).deliveries.get(correlation);
+              if (!turn) return Promise.resolve({ status: "lost" as const });
+              const { turnID, messageID } = turn.admission;
+              return Promise.resolve({
+                status: turn.status,
+                turnID,
+                messageID,
+              });
             },
             async abort(input, call) {
               const row = session(input.sessionID, call);
               const turn = row.turn;
               if (!turn) return { confirmed: false };
-              return await withAdapterEffect(call, () => {
+              return await fenced(call, () => {
                 turn.finish("interrupted");
                 if (turn.offer) {
                   row.closed.set(
@@ -466,7 +501,10 @@ function referenceDriver(mutant?: Mutant): ConformanceDriver {
                   });
                   emit({ type: "status", state: "connected" });
                 }
-                return Promise.resolve({ confirmed: true });
+                return {
+                  confirmed: true,
+                  ...(mutant === "silent-queue" ? {} : { remainingQueued: [] }),
+                };
               });
             },
           },
@@ -486,7 +524,7 @@ function referenceDriver(mutant?: Mutant): ConformanceDriver {
               if (!turn || turn.offer?.id !== input.requestID) {
                 throw error("gone");
               }
-              return await withAdapterEffect(call, () => {
+              return await fenced(call, () => {
                 row.closed.set(input.requestID, "already-resolved");
                 emit({
                   type: "request.resolved",
@@ -496,7 +534,7 @@ function referenceDriver(mutant?: Mutant): ConformanceDriver {
                 });
                 turn.offer = undefined;
                 turn.finish();
-                return Promise.resolve({ status: "accepted" as const });
+                return { status: "accepted" as const };
               });
             },
           },
@@ -552,10 +590,15 @@ Deno.test("reference passes every tightened adapter conformance proof", async ()
   );
 });
 
-Deno.test("conformance detects stop leaks, broken cuts, wedged uncertain writes, and dishonest callbacks", async () => {
+Deno.test("conformance detects stop leaks, broken cuts, wedged uncertain writes, silently changed input, and dishonest reports", async () => {
   const mutants = [
     ["leaking-stop", "lifecycle", "Reference native handle leak"],
     ["dishonest-capabilities", "lifecycle", "quota.list"],
+    ["unreported-abort", "abort", "did not report abort"],
+    ["dropped-part", "admission-and-stream", "Unsupported part kind"],
+    ["converted-delivery", "admission-and-stream", "Unsupported delivery mode"],
+    ["silent-queue", "abort", "no queued prompt remains"],
+    ["frozen-evidence", "effect-fence", "Completed prompt was reported as"],
     ["bad-cut-offset", "mid-turn-watch", "wrong UTF-16 offset or revision"],
     ["wedged-recovery", "effect-fence", "busy"],
     ["anonymous-callback", "approval", "does not name its runtime"],
@@ -615,41 +658,6 @@ Deno.test("conformance bounds a stalled driver and leaves the original failure v
   expect(
     report.rows[1].detail === "Original failure",
     evidenceMarkdown(report),
-  );
-});
-
-Deno.test("effect fence distinguishes rejected admission from lost confirmation", async () => {
-  const signal = new AbortController().signal;
-  const before = {
-    signal,
-    startToken: "start",
-    operationID: "op" as OperationID,
-  };
-  let mutations = 0;
-  const mutate = () => {
-    mutations++;
-    return Promise.reject(new Error("Confirmation lost"));
-  };
-  const none = await rejects(() =>
-    withAdapterEffect({
-      ...before,
-      beforeEffect: () => Promise.reject(new Error("Fence denied")),
-    }, mutate)
-  );
-  expect(
-    none instanceof AdapterError && none.effect === "none" && mutations === 0,
-    "Fence did not stop the mutation",
-  );
-  const uncertain = await rejects(() =>
-    withAdapterEffect(
-      { ...before, beforeEffect: () => Promise.resolve() },
-      mutate,
-    )
-  );
-  expect(
-    uncertain instanceof AdapterError && uncertain.effect === "uncertain" &&
-      Number(mutations) === 1,
-    "Post-effect error was not uncertain",
   );
 });
 
@@ -753,22 +761,34 @@ Deno.test("probe cases the driver does not supply stay unverified", async () => 
   );
 });
 
-Deno.test("undeclared capabilities name flagged methods the instance lacks", () => {
+Deno.test("undeclared capabilities name the methods behind each reported flag", () => {
   const instance = {
     sessions: { list() {}, get() {} },
+    transcripts: { watch() {} },
     turns: { send() {} },
+    requests: { list() {}, reply() {} },
   } as unknown as Parameters<typeof undeclaredCapabilities>[0];
   expect(
     undeclaredCapabilities(instance, {
-      sessions: { list: true, get: false, create: true },
-      turns: { send: true },
-      quota: { list: true },
-    }).join(",") === "sessions.create,quota.list",
+      watchTranscript: true,
+      send: true,
+      deliveryModes: ["send"],
+      abort: false,
+      createSession: true,
+      requests: true,
+      quota: true,
+    }).join(",") === "transcripts.unwatch,sessions.create,quota.list",
     "Missing methods were not reported",
   );
   expect(
-    undeclaredCapabilities(instance, { sessions: { list: true } }).length ===
-      0,
+    undeclaredCapabilities(instance, { send: true, deliveryModes: [] })
+      .length === 0,
     "An implemented method was reported",
+  );
+  expect(
+    undeclaredCapabilities({ ...instance, turns: undefined }, {
+      deliveryModes: ["queue"],
+    }).join(",") === "turns.send",
+    "Delivery modes without send were not reported",
   );
 });

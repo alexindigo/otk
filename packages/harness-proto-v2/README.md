@@ -7,6 +7,11 @@ executable, working directory, and its private provider configuration; `home`
 (default `cwd`) names the adapter's private directory. The server chooses a free
 loopback port.
 
+A prompt carries one text and any number of files or images; files are given by
+absolute path. The server places attachments after the text and reads their type
+from the content. Queued and steered delivery are refused. An abort with
+`clearQueued` also cancels prompts other clients queued on the session.
+
 The live test uses the provisioned 2.5.1 executable and a loopback provider. Set
 `OTK_TEST_PROTO_V2` to the verified executable to run that test. The native
 prompt and interrupt endpoints are `/prompt` and `/interrupt` under the session

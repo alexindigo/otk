@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { AdapterError, type AdapterSettings } from "@otk/adapter";
+import { type AdapterContext, AdapterError } from "@otk/adapter";
 import type { Forward, LocalHost, PipedProcess } from "@otk/harness-local";
 import { parseJson, parseJsonRecord } from "@otk/json";
 
@@ -51,7 +51,10 @@ export function fault(
   });
 }
 
-export function processSettings(settings: AdapterSettings, home: string) {
+export function processSettings(
+  settings: AdapterContext["settings"],
+  home: string,
+) {
   const binary = text(settings.binary) ?? "opencode";
   const cwd = text(settings.cwd) ?? home;
   const env = Object.fromEntries(
@@ -169,24 +172,35 @@ export class Connection {
     });
   }
 
-  async json(
+  json(
     path: string,
     signal: AbortSignal,
     body?: Row,
     onHttpRejection?: () => void,
   ): Promise<Row> {
-    const write = body !== undefined;
+    const method = body === undefined ? "GET" : "POST";
+    return this.#exchange(method, path, signal, body, onHttpRejection);
+  }
+
+  async remove(path: string, signal: AbortSignal): Promise<void> {
+    await this.#exchange("DELETE", path, signal);
+  }
+
+  async #exchange(
+    method: "GET" | "POST" | "DELETE",
+    path: string,
+    signal: AbortSignal,
+    body?: Row,
+    onHttpRejection?: () => void,
+  ): Promise<Row> {
+    const write = method !== "GET";
     try {
       const response = await this.#fetch(
         path,
-        write
+        body
           ? { accept: "application/json", "content-type": "application/json" }
           : { accept: "application/json" },
-        {
-          signal,
-          method: write ? "POST" : "GET",
-          body: write ? JSON.stringify(body) : undefined,
-        },
+        { signal, method, body: body && JSON.stringify(body) },
       );
       if (!response.ok) {
         onHttpRejection?.();
@@ -291,7 +305,7 @@ export class Connection {
 
 export async function launch(
   host: LocalHost,
-  settings: AdapterSettings,
+  settings: AdapterContext["settings"],
   lifetime: AbortSignal,
   receive: (event: NativeEvent) => void,
 ): Promise<Connection> {

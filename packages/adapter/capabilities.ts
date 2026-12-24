@@ -2,16 +2,20 @@
 import type { AdapterCall, ReadCall } from "./errors.ts";
 import type {
   AuthStatus,
+  DeliveryEvidence,
+  Inventory,
   McpServerFact,
   MessageFact,
-  PartFact,
   QuotaWindow,
   ReplyReceipt,
   RequestOffer,
   RequestResponse,
+  SessionCapabilities,
   SessionOption,
   SessionSummary,
   TaskFact,
+  TurnAbortInput,
+  TurnSendInput,
 } from "./facts.ts";
 import type {
   CorrelationID,
@@ -25,55 +29,48 @@ import type {
 } from "./ids.ts";
 import type { OpenString, OptionValues } from "./open.ts";
 
-export interface Inventory<T> {
-  readonly items: readonly T[];
-  readonly nextCursor?: string;
-  readonly authority: "complete" | "partial" | "unknown";
-}
-
-export interface SessionListQuery {
-  readonly workspace?: WorkspaceRef;
-  readonly cursor?: string;
-  readonly limit?: number;
-  readonly changedSince?: number;
-}
-
-export interface MessageQuery {
-  readonly sessionID: SessionID;
-  readonly cursor?: string;
-  readonly limit?: number;
-  readonly snapshotID?: string;
-}
-
-export interface MessagePage {
-  readonly sessionID: SessionID;
-  readonly snapshotID: string;
-  readonly historyRevision: string;
-  readonly items: readonly MessageFact[];
-  readonly olderCursor?: string;
-  readonly coverage: "complete" | "range" | "tail";
-  readonly authority: Inventory<MessageFact>["authority"];
-}
-
-export interface SessionCreateInput {
-  readonly workspace?: WorkspaceRef;
-  readonly title?: string;
-  readonly idempotencyKey?: string;
-  readonly options?: OptionValues;
-}
-
 export interface SessionStoreCapability {
   list(
-    query: SessionListQuery | undefined,
+    query: {
+      readonly workspace?: WorkspaceRef;
+      readonly cursor?: string;
+      readonly limit?: number;
+      readonly changedSince?: number;
+    } | undefined,
     call: ReadCall,
-  ): Promise<Inventory<SessionSummary>>;
+  ): Promise<{
+    readonly items: readonly SessionSummary[];
+    readonly nextCursor?: string;
+    readonly authority: "complete" | "partial" | "unknown";
+  }>;
   get(sessionID: SessionID, call: ReadCall): Promise<{
     readonly session: SessionSummary | null;
     readonly authority: "live" | "cached" | "unknown";
   }>;
-  messages(query: MessageQuery, call: ReadCall): Promise<MessagePage>;
+  messages(
+    query: {
+      readonly sessionID: SessionID;
+      readonly cursor?: string;
+      readonly limit?: number;
+      readonly snapshotID?: string;
+    },
+    call: ReadCall,
+  ): Promise<{
+    readonly sessionID: SessionID;
+    readonly snapshotID: string;
+    readonly historyRevision: string;
+    readonly items: readonly MessageFact[];
+    readonly olderCursor?: string;
+    readonly coverage: "complete" | "range" | "tail";
+    readonly authority: "complete" | "partial" | "unknown";
+  }>;
   create?(
-    input: SessionCreateInput,
+    input: {
+      readonly workspace?: WorkspaceRef;
+      readonly title?: string;
+      readonly idempotencyKey?: string;
+      readonly options?: OptionValues;
+    },
     call: AdapterCall,
   ): Promise<{ readonly session: SessionSummary }>;
   capabilities?(
@@ -94,35 +91,16 @@ export interface TranscriptWatchCapability {
   ): Promise<void>;
 }
 
-export interface TurnSendInput {
-  readonly sessionID: SessionID;
-  readonly correlation: CorrelationID;
-  readonly text: string;
-  readonly files?: readonly Extract<PartFact, { readonly kind: "file" }>[];
-  readonly options?: OptionValues;
-}
-
-export interface TurnAdmission {
-  readonly correlation: CorrelationID;
-  readonly disposition: OpenString<
-    "started" | "queued" | "steered" | "handled"
-  >;
-  readonly turnID?: TurnID;
-  readonly messageID?: MessageID;
-  readonly appliedOptions?: OptionValues;
-}
-
-export type DeliveryEvidence =
-  | { readonly state: "accepted"; readonly admission: TurnAdmission }
-  | { readonly state: "not-accepted" | "unknown"; readonly reason?: string };
-
-export interface TurnAbortInput {
-  readonly sessionID: SessionID;
-  readonly turnID?: TurnID;
-}
-
 export interface TurnCapability {
-  send(input: TurnSendInput, call: AdapterCall): Promise<TurnAdmission>;
+  send(input: TurnSendInput, call: AdapterCall): Promise<{
+    readonly correlation: CorrelationID;
+    readonly disposition: OpenString<
+      "started" | "queued" | "steered" | "handled"
+    >;
+    readonly turnID?: TurnID;
+    readonly messageID?: MessageID;
+    readonly appliedOptions?: OptionValues;
+  }>;
   lookup?(
     sessionID: SessionID,
     correlation: CorrelationID,
@@ -146,40 +124,59 @@ export interface TurnCapability {
   ): Promise<{ readonly turnID?: TurnID }>;
 }
 
-export interface OptionCapability {
-  list?(
-    sessionID: SessionID | undefined,
-    call: ReadCall,
-  ): Promise<readonly SessionOption[]>;
-  set?(
-    sessionID: SessionID,
-    options: OptionValues,
-    call: AdapterCall,
-  ): Promise<readonly SessionOption[]>;
-}
-
-export interface RequestReplyInput {
-  readonly sessionID: SessionID;
-  readonly requestID: RequestID;
-  readonly response: RequestResponse;
-  readonly idempotencyKey: string;
-}
-
 export interface RequestCapability {
-  list?(
+  list(
     sessionID: SessionID | undefined,
     call: ReadCall,
   ): Promise<Inventory<RequestOffer>>;
-  reply?(input: RequestReplyInput, call: AdapterCall): Promise<ReplyReceipt>;
+  reply(
+    input: {
+      readonly sessionID: SessionID;
+      readonly requestID: RequestID;
+      readonly idempotencyKey: string;
+      readonly response: RequestResponse;
+    },
+    call: AdapterCall,
+  ): Promise<ReplyReceipt>;
+}
+
+export interface OptionCapability {
+  list(
+    sessionID: SessionID | undefined,
+    call: ReadCall,
+  ): Promise<{ readonly options: readonly SessionOption[] }>;
+  set?(
+    input: { readonly sessionID: SessionID; readonly options: OptionValues },
+    call: AdapterCall,
+  ): Promise<{ readonly applied: OptionValues }>;
 }
 
 export interface TaskCapability {
-  list?(sessionID: SessionID, call: ReadCall): Promise<Inventory<TaskFact>>;
+  list(
+    sessionID: SessionID | undefined,
+    call: ReadCall,
+  ): Promise<Inventory<TaskFact>>;
+  output?(
+    taskID: TaskID,
+    offset: number | undefined,
+    call: ReadCall,
+  ): Promise<{
+    readonly text: string;
+    readonly nextOffset: number;
+    readonly done: boolean;
+  }>;
+  messages?(
+    taskID: TaskID,
+    cursor: string | undefined,
+    call: ReadCall,
+  ): Promise<{
+    readonly items: readonly MessageFact[];
+    readonly olderCursor?: string;
+  }>;
   cancel?(
-    sessionID: SessionID,
     taskID: TaskID,
     call: AdapterCall,
-  ): Promise<{ readonly confirmed: boolean }>;
+  ): Promise<{ readonly cancelled: boolean }>;
 }
 
 export interface SessionActionsCapability {
@@ -187,66 +184,68 @@ export interface SessionActionsCapability {
     sessionID: SessionID,
     title: string,
     call: AdapterCall,
-  ): Promise<SessionSummary>;
+  ): Promise<void>;
   archive?(
     sessionID: SessionID,
     archived: boolean,
     call: AdapterCall,
-  ): Promise<SessionSummary>;
-  remove?(sessionID: SessionID, call: AdapterCall): Promise<void>;
+  ): Promise<void>;
+  delete?(sessionID: SessionID, call: AdapterCall): Promise<void>;
   fork?(
     sessionID: SessionID,
-    messageID: MessageID | undefined,
+    atMessageID: MessageID | undefined,
     call: AdapterCall,
-  ): Promise<SessionSummary>;
+  ): Promise<{ readonly session: SessionSummary }>;
+  compact?(sessionID: SessionID, call: AdapterCall): Promise<void>;
 }
 
 export interface RevertCapability {
-  history?(
+  revertHistory?(
     sessionID: SessionID,
-    messageID: MessageID,
+    toMessageID: MessageID,
     call: AdapterCall,
   ): Promise<{ readonly historyRevision: string }>;
-  files?(
+  revertFiles?(
     sessionID: SessionID,
-    messageID: MessageID,
+    toMessageID: MessageID,
     call: AdapterCall,
   ): Promise<void>;
 }
 
+/** For harnesses whose history is a branching tree. */
+export interface SessionTreeCapability {
+  tree(sessionID: SessionID, call: ReadCall): Promise<{
+    readonly activeLeafID?: MessageID;
+    readonly nodes: readonly {
+      readonly id: MessageID;
+      readonly parentID?: MessageID;
+      readonly label?: string;
+    }[];
+  }>;
+  selectLeaf?(
+    sessionID: SessionID,
+    leafID: MessageID,
+    call: AdapterCall,
+  ): Promise<{ readonly historyRevision: string }>;
+}
+
 export interface AuthCapability {
-  status?(call: ReadCall): Promise<AuthStatus>;
-  login?(call: AdapterCall): Promise<AuthStatus>;
-  logout?(call: AdapterCall): Promise<AuthStatus>;
+  status(call: ReadCall): Promise<AuthStatus>;
+  signIn?(call: AdapterCall): Promise<{
+    readonly url?: string;
+    readonly code?: string;
+    readonly instructions?: string;
+  }>;
+  signOut?(call: AdapterCall): Promise<void>;
 }
 
 export interface QuotaCapability {
-  list?(call: ReadCall): Promise<readonly QuotaWindow[]>;
+  list(call: ReadCall): Promise<{ readonly windows: readonly QuotaWindow[] }>;
 }
 
 export interface McpCapability {
-  list?(
+  list(
     sessionID: SessionID | undefined,
     call: ReadCall,
-  ): Promise<Inventory<McpServerFact>>;
-  connect?(serverID: string, call: AdapterCall): Promise<McpServerFact>;
-  disconnect?(serverID: string, call: AdapterCall): Promise<McpServerFact>;
-}
-
-type MethodFlags<Capability> = {
-  readonly [Method in keyof Capability]?: boolean;
-};
-
-export interface SessionCapabilities {
-  readonly sessions?: MethodFlags<SessionStoreCapability>;
-  readonly transcripts?: MethodFlags<TranscriptWatchCapability>;
-  readonly turns?: MethodFlags<TurnCapability>;
-  readonly options?: MethodFlags<OptionCapability>;
-  readonly requests?: MethodFlags<RequestCapability>;
-  readonly tasks?: MethodFlags<TaskCapability>;
-  readonly sessionActions?: MethodFlags<SessionActionsCapability>;
-  readonly revert?: MethodFlags<RevertCapability>;
-  readonly auth?: MethodFlags<AuthCapability>;
-  readonly quota?: MethodFlags<QuotaCapability>;
-  readonly mcp?: MethodFlags<McpCapability>;
+  ): Promise<{ readonly servers: readonly McpServerFact[] }>;
 }

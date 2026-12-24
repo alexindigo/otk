@@ -478,6 +478,16 @@ export class Transcript {
       });
       return;
     }
+    if (frame.type === "session.inbox.cancelled") {
+      const messageID = id(frame.data.inboxID) as MessageID;
+      if (!this.#messages.delete(messageID)) return;
+      this.#publish({
+        type: "message.remove",
+        sessionID: this.sessionID,
+        messageID,
+      });
+      return;
+    }
     const messageID = text(frame.data.assistantMessageID) as
       | MessageID
       | undefined;

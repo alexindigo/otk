@@ -2,10 +2,10 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { parseJsonRecord } from "@otk/json";
 import {
+  type AdapterContext,
   AdapterError,
   type AdapterEvent,
   type AdapterRegistration,
-  type AdapterSettings,
   type ConformanceFixture,
   type ConformanceScenario,
   type CorrelationID,
@@ -15,8 +15,8 @@ import {
   evidenceMarkdown,
   type MessageFact,
   type OperationID,
+  type RequestCapability,
   type RequestID,
-  type RequestReplyInput,
   runAdapterConformance,
   type SessionID,
   transcriptMessages,
@@ -40,11 +40,16 @@ import {
   acceptedReceipt,
   acceptsOptionValue,
   activeOptionsOf,
+  appliedOptions,
   approvalOffer,
   approvalOutcome,
+  endedStatus,
   optionsOf,
 } from "../adapter.ts";
+import { promptBlocks } from "../prompt.ts";
 import { unlessAborted } from "../rpc.ts";
+
+type ReplyInput = Parameters<RequestCapability["reply"]>[0];
 
 const liveBinary = Deno.env.get("OTK_TEST_PROTO_ACP");
 
@@ -188,7 +193,7 @@ async function fixture(
   const root = await tempDir("acp-prototype-");
   const releasePath = `${root}/release`;
   const transport = childTransport(await createLocalHost(root), writeHook);
-  const settings: AdapterSettings = {
+  const settings: AdapterContext["settings"] = {
     binary: Deno.execPath(),
     args: [
       "run",
@@ -248,7 +253,7 @@ async function fixture(
 /** One instance and one start of it, owned the way OTK owns them. */
 function startOwner(
   registration: AdapterRegistration,
-  settings: AdapterSettings,
+  settings: AdapterContext["settings"],
   instanceID: string,
   listen: (event: EventEnvelope) => void = () => {},
 ) {
@@ -393,6 +398,46 @@ Deno.test("ACP config options map to session options, active values and accepted
   );
   assertEquals(activeOptionsOf(options), { mode: "plan", fast: true });
   assertEquals(activeOptionsOf([]), undefined);
+  assertEquals(appliedOptions(options, { mode: "plan" }), { mode: "plan" });
+  assertEquals(appliedOptions(options, {}), {});
+});
+
+Deno.test("ACP prompts carry text blocks and refuse every other input", () => {
+  const text = (value: string) => ({ kind: "text" as const, text: value });
+  assertEquals(promptBlocks({ parts: [text("a"), text("b")] }), {
+    blocks: [{ type: "text", text: "a" }, { type: "text", text: "b" }],
+  });
+  assertEquals(
+    promptBlocks({ parts: [text("a")], delivery: "send" }),
+    { blocks: [{ type: "text", text: "a" }] },
+  );
+  for (
+    const parts of [
+      [text("a"), { kind: "file" as const, path: "/tmp/a" }],
+      [{ kind: "image" as const, mime: "image/png", dataBase64: "AA==" }],
+    ]
+  ) {
+    assertEquals(promptBlocks({ parts }), {
+      refused: { category: "unsupported", code: "acp-prototype-text-only" },
+    });
+  }
+  for (const delivery of ["queue", "steer", "inject", "future"]) {
+    assertEquals(promptBlocks({ parts: [text("a")], delivery }), {
+      refused: { category: "unsupported", code: "acp-delivery-mode" },
+    });
+  }
+  assertEquals(promptBlocks({ parts: [] }), {
+    refused: { category: "invalid", code: "acp-prompt-is-empty" },
+  });
+});
+
+Deno.test("ACP delivery evidence reports every incomplete turn as failed", () => {
+  assertEquals(
+    (["completed", "interrupted", "failed", "refused"] as const).map(
+      endedStatus,
+    ),
+    ["completed", "failed", "failed", "failed"],
+  );
 });
 
 Deno.test("ACP replay preserves live identities, nested tools, and selected options", () =>
@@ -427,25 +472,27 @@ Deno.test("ACP replay preserves live identities, nested tools, and selected opti
           instance.options.list,
       );
       const { session } = await instance.sessions.create({}, owner.call());
-      const options = await instance.options.set(session.id, {
-        mode: "plan",
-        model: "large",
-        thought_level: "high",
-      }, owner.call());
-      assertEquals(options.map(({ key, value }) => [key, value]), [
-        ["mode", "plan"],
-        ["model", "large"],
-        ["thought_level", "high"],
-      ]);
+      const selected = { mode: "plan", model: "large", thought_level: "high" };
       assertEquals(
-        await instance.options.list(session.id, owner.call()),
-        options,
+        await instance.options.set({
+          sessionID: session.id,
+          options: selected,
+        }, owner.call()),
+        { applied: selected },
       );
+      const { options } = await instance.options.list(
+        session.id,
+        owner.call(),
+      );
+      assertEquals(activeOptionsOf(options), selected);
       await instance.transcripts.watch(session.id, owner.call());
       await instance.turns.send({
         sessionID: session.id,
         correlation: "replay" as CorrelationID,
-        text: "Exercise a nested tool.",
+        parts: [
+          { kind: "text", text: "Exercise a nested tool, " },
+          { kind: "text", text: "then reply." },
+        ],
       }, owner.call());
       const { request } = await bounded(
         "ACP callback",
@@ -501,7 +548,7 @@ Deno.test("ACP replay preserves live identities, nested tools, and selected opti
 
 async function verifySignedOut(
   registration: AdapterRegistration,
-  settings: AdapterSettings,
+  settings: AdapterContext["settings"],
   reason: "native-auth-banner" | "native-auth-required",
 ) {
   const envelopes: EventEnvelope[] = [];
@@ -722,28 +769,32 @@ async function startObserved(
 }
 
 function promptFor(sessionID: SessionID, text: string) {
-  return { sessionID, text, correlation: crypto.randomUUID() as CorrelationID };
+  return {
+    sessionID,
+    parts: [{ kind: "text" as const, text }],
+    correlation: crypto.randomUUID() as CorrelationID,
+  };
 }
 
 Deno.test("ACP keeps the first prompt and completes a second after uncertain stdio delivery", () =>
   withResources("ACP lost write receipt", async () => {
     const env = await startObserved("effect-fence");
     const { sessions, turns } = env.instance;
-    assert(sessions.create && turns?.send && turns.lookup);
+    assert(sessions.create && turns && turns.lookup);
     const { session: { id } } = await sessions.create({}, env.call());
     const first = promptFor(id, "Uncertain first prompt");
     env.armAdmissionFault();
     const uncertain = await assertRejects(
-      () => turns.send!(first, env.call()),
+      () => turns.send(first, env.call()),
       AdapterError,
     );
     assertEquals(uncertain.effect, "uncertain");
     const receipt = await turns.lookup(id, first.correlation, env.call());
-    assert(receipt.state === "accepted");
+    assert(receipt.turnID, `Lookup reported ${receipt.status}`);
     assertEquals(
       (await env.observe(
         "turn.ended",
-        (event) => event.turnID === receipt.admission.turnID,
+        (event) => event.turnID === receipt.turnID,
       )).outcome,
       "completed",
     );
@@ -759,7 +810,7 @@ Deno.test("ACP keeps the first prompt and completes a second after uncertain std
       ...env.call(),
       beforeEffect: () => Promise.reject("duplicate write"),
     });
-    assertEquals(duplicate, receipt.admission);
+    assertEquals(duplicate.turnID, receipt.turnID);
     const next = await turns.send(
       promptFor(id, "Replacement prompt"),
       env.call(),
@@ -782,7 +833,7 @@ Deno.test("ACP recycles after losing a write receipt while its admitted turn is 
     const env = await startObserved("streaming-write-loss");
     const { sessions, turns, transcripts } = env.instance;
     assert(
-      sessions.create && turns?.send && turns.lookup && transcripts?.watch,
+      sessions.create && turns && turns.lookup && transcripts?.watch,
     );
     const { session: { id } } = await sessions.create({}, env.call());
     await transcripts.watch(id, env.call());
@@ -827,8 +878,7 @@ Deno.test("ACP recycles after losing a write receipt while its admitted turn is 
         interruptedAt,
       );
       const recovered = await turns.lookup(id, first.correlation, env.call());
-      assert(recovered.state === "accepted");
-      assertEquals(recovered.admission.turnID, turn.id);
+      assertEquals(recovered, { status: "failed", turnID: turn.id });
 
       const next = await turns.send(
         promptFor(id, "Replacement-second"),
@@ -890,7 +940,7 @@ Deno.test("ACP calls end with their signal while the peer takes no input", () =>
       return blocked.promise;
     });
     const { sessions, turns, requests } = env.instance;
-    assert(sessions.create && turns?.send && requests?.reply);
+    assert(sessions.create && turns && requests);
     const { session: { id } } = await sessions.create({}, env.call());
     const { session: other } = await sessions.create({}, env.call());
     await turns.send(promptFor(id, "Approval over a full pipe"), env.call());
@@ -913,7 +963,7 @@ Deno.test("ACP calls end with their signal while the peer takes no input", () =>
     try {
       assertEquals(
         await giveUp((call) =>
-          requests.reply!({
+          requests.reply({
             sessionID: id,
             requestID: request.id,
             idempotencyKey: "blocked",
@@ -928,7 +978,7 @@ Deno.test("ACP calls end with their signal while the peer takes no input", () =>
       );
       assertEquals(
         await giveUp((call) =>
-          turns.send!(promptFor(other.id, "Never read"), call)
+          turns.send(promptFor(other.id, "Never read"), call)
         ),
         "uncertain",
       );
@@ -941,13 +991,13 @@ Deno.test("ACP replaces a watched transcript by the saved one after losing its p
   withResources("ACP unsaved turn", async () => {
     const env = await startObserved("streaming-write-loss");
     const { sessions, turns, transcripts } = env.instance;
-    assert(sessions.create && turns?.send && transcripts?.watch);
+    assert(sessions.create && turns && transcripts);
     const { session: { id } } = await sessions.create({}, env.call());
     const { watchID } = await transcripts.watch(id, env.call());
     const loseReceipt = Promise.withResolvers<void>();
     env.armAdmissionFault(loseReceipt.promise);
     const lost = assertRejects(
-      () => turns.send!(promptFor(id, "Never saved"), env.call()),
+      () => turns.send(promptFor(id, "Never saved"), env.call()),
       AdapterError,
     );
     void lost.catch(() => {});
@@ -993,23 +1043,23 @@ Deno.test("ACP replaces a watched transcript by the saved one after losing its p
     env.assertClean();
   }));
 
-Deno.test("ACP only reports not-accepted for a known pre-write rejection in this start", () =>
+Deno.test("ACP only reports a prompt lost after a known pre-write rejection in this start", () =>
   withResources("ACP lookup lifetime", async () => {
     const env = await startObserved("resume-failure");
     const { sessions, turns } = env.instance;
-    assert(sessions.create && turns?.send && turns.lookup);
+    assert(sessions.create && turns && turns.lookup);
     const { session: { id } } = await sessions.create({}, env.call());
     const denied = promptFor(id, "Denied prompt");
     await assertRejects(
       () =>
-        turns.send!(denied, {
+        turns.send(denied, {
           ...env.call(),
           beforeEffect: () => Promise.reject("denied"),
         }),
       AdapterError,
     );
     assertEquals(await turns.lookup(id, denied.correlation, env.call()), {
-      state: "not-accepted",
+      status: "lost",
     });
     const original = promptFor(id, "Original prompt");
     const admission = await turns.send(original, env.call());
@@ -1025,19 +1075,19 @@ Deno.test("ACP only reports not-accepted for a known pre-write rejection in this
     assertEquals(restored.session.activity.work, "unknown");
     assertEquals(
       await turns.lookup(id, original.correlation, reopened.call()),
-      { state: "unknown" },
+      { status: "unknown" },
     );
     assertEquals(await turns.lookup(id, denied.correlation, reopened.call()), {
-      state: "unknown",
+      status: "unknown",
     });
     const missing = promptFor(id, "Resume must fail");
     const error = await assertRejects(
-      () => turns.send!(missing, reopened.call()),
+      () => turns.send(missing, reopened.call()),
       AdapterError,
     );
     assertEquals(error.effect, "none");
     assertEquals(await turns.lookup(id, missing.correlation, reopened.call()), {
-      state: "not-accepted",
+      status: "lost",
     });
     assertEquals(
       env.methods.filter((method) => method === "session/prompt").length,
@@ -1050,7 +1100,7 @@ Deno.test("ACP abort suspended at its fence cannot cancel a replacement turn", (
   withResources("ACP abort fence", async () => {
     const env = await startObserved("abort-fence");
     const { sessions, turns, transcripts } = env.instance;
-    assert(sessions.create && turns?.send && turns.abort && transcripts?.watch);
+    assert(sessions.create && turns && turns.abort && transcripts?.watch);
     const { session: { id } } = await sessions.create({}, env.call());
     await transcripts.watch(id, env.call());
     const a = await turns.send(promptFor(id, "Held first"), env.call());
@@ -1095,7 +1145,7 @@ Deno.test("ACP watchdog recycles a native peer that stopped reading stdin", () =
       if (frame.method === "session/list") blocked.resolve();
     });
     const { sessions, turns, transcripts } = env.instance;
-    assert(sessions.create && turns?.send && turns.abort && transcripts?.watch);
+    assert(sessions.create && turns && turns.abort && transcripts?.watch);
     const { session: { id } } = await sessions.create({}, env.call());
     await transcripts.watch(id, env.call());
     const a = await turns.send(
@@ -1113,7 +1163,7 @@ Deno.test("ACP watchdog recycles a native peer that stopped reading stdin", () =
         "ACP cancel despite backpressure",
         turns.abort({ sessionID: id, turnID: a.turnID }, env.call()),
       ),
-      { confirmed: true },
+      { confirmed: true, remainingQueued: [] },
     );
     assertEquals(
       (await env.observe("turn.ended", (event) => event.turnID === a.turnID))
@@ -1192,7 +1242,7 @@ Deno.test("ACP serializes approval replies and signals cancellation of open offe
     const env = await startObserved("approval");
     const { sessions, turns, requests } = env.instance;
     assert(
-      sessions.create && turns?.send && turns.abort && requests?.reply &&
+      sessions.create && turns && turns.abort && requests?.reply &&
         requests.list,
     );
     const { session: { id } } = await sessions.create({}, env.call());
@@ -1201,7 +1251,7 @@ Deno.test("ACP serializes approval replies and signals cancellation of open offe
       env.call(),
     );
     const { request } = await env.observe("request.upsert");
-    const input: RequestReplyInput = {
+    const input: ReplyInput = {
       sessionID: id,
       requestID: request.id,
       idempotencyKey: "first",
@@ -1221,13 +1271,13 @@ Deno.test("ACP serializes approval replies and signals cancellation of open offe
       await bounded("ACP reply fence", waiting.promise);
       const second = await assertRejects(
         () =>
-          requests.reply!({ ...input, idempotencyKey: "second" }, env.call()),
+          requests.reply({ ...input, idempotencyKey: "second" }, env.call()),
         AdapterError,
       );
       assertEquals([second.category, second.effect], ["busy", "none"]);
       assertEquals(
         await turns.abort({ sessionID: id, turnID: turn.turnID }, env.call()),
-        { confirmed: true },
+        { confirmed: true, remainingQueued: [] },
       );
       assertEquals((await env.observe("request.resolved")).by, "cancelled");
       assertEquals((await env.observe("task.ended")).status, "interrupted");
@@ -1264,7 +1314,7 @@ Deno.test("ACP shows the approval of a crashed peer as expired and refuses a lat
       env.events.indexOf(restart),
     );
     assertEquals((await requests.list(id, env.call())).items, []);
-    const reply: RequestReplyInput = {
+    const reply: ReplyInput = {
       sessionID: id,
       requestID: request.id,
       idempotencyKey: "late",
@@ -1275,7 +1325,7 @@ Deno.test("ACP shows the approval of a crashed peer as expired and refuses a lat
     });
     const elsewhere = await assertRejects(
       () =>
-        requests.reply!(
+        requests.reply(
           { ...reply, sessionID: "other" as SessionID },
           env.call(),
         ),
@@ -1374,7 +1424,7 @@ Deno.test("ACP fences stale session inventory and preserves partial option effec
     );
     const fenced = promptFor(id, "Stale peer frames cannot admit this turn");
     await assertRejects(() =>
-      staleTurns.send!(fenced, {
+      staleTurns.send(fenced, {
         ...stale.call(),
         async beforeEffect() {
           await sessions.list(undefined, stale.call());
@@ -1383,7 +1433,7 @@ Deno.test("ACP fences stale session inventory and preserves partial option effec
       }), AdapterError);
     assertEquals(
       await staleTurns.lookup(id, fenced.correlation, stale.call()),
-      { state: "not-accepted" },
+      { status: "lost" },
     );
     assert(!stale.events.some((event) => event.type === "turn.started"));
     assert(!stale.methods.includes("session/prompt"));
@@ -1397,7 +1447,7 @@ Deno.test("ACP fences stale session inventory and preserves partial option effec
     const options = env.instance.options;
     const turns = env.instance.turns;
     assert(
-      env.instance.sessions.create && options?.set && options.list &&
+      env.instance.sessions.create && options?.set &&
         turns?.send,
     );
     const { session: { id: target } } = await env.instance.sessions.create(
@@ -1406,12 +1456,12 @@ Deno.test("ACP fences stale session inventory and preserves partial option effec
     );
     const values = { mode: "plan", model: "large" };
     const applied = await assertRejects(
-      () => options.set!(target, values, env.call()),
+      () => options.set!({ sessionID: target, options: values }, env.call()),
       AdapterError,
     );
     assertEquals(applied.effect, "applied");
     assertEquals(
-      (await options.list(target, env.call())).find((option) =>
+      (await options.list(target, env.call())).options.find((option) =>
         option.key === "mode"
       )?.value,
       "plan",
@@ -1424,9 +1474,22 @@ Deno.test("ACP fences stale session inventory and preserves partial option effec
             env.call(),
           ),
         () =>
-          turns.send!({
+          turns.send({
             ...promptFor(target, "Options not supported"),
             options: { mode: "plan" },
+          }, env.call()),
+        () =>
+          turns.send({
+            ...promptFor(target, "Read the file"),
+            parts: [
+              { kind: "text", text: "Read the file" },
+              { kind: "file", path: "/fixture" },
+            ],
+          }, env.call()),
+        () =>
+          turns.send({
+            ...promptFor(target, "Wait your turn"),
+            delivery: "queue",
           }, env.call()),
       ]
     ) {
@@ -1436,9 +1499,10 @@ Deno.test("ACP fences stale session inventory and preserves partial option effec
         "none",
       ]);
     }
+    assertEquals(env.promptWrites(), 0);
     fault = true;
     const uncertain = await assertRejects(
-      () => options.set!(target, values, env.call()),
+      () => options.set!({ sessionID: target, options: values }, env.call()),
       AdapterError,
     );
     assertEquals(uncertain.effect, "uncertain");

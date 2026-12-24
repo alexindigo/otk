@@ -115,6 +115,52 @@ export type PartFact =
     readonly payload?: unknown;
   };
 
+export type PromptPart =
+  | { readonly kind: "text"; readonly text: string }
+  | { readonly kind: "file"; readonly path: string; readonly mime?: string }
+  | {
+    readonly kind: "image";
+    readonly mime: string;
+    readonly dataBase64?: string;
+    readonly path?: string;
+  };
+
+export type DeliveryMode = OpenString<"send" | "queue" | "steer" | "inject">;
+
+/** An adapter refuses a part kind or delivery mode it cannot honour, before any effect. */
+export interface TurnSendInput {
+  readonly sessionID: SessionID;
+  readonly correlation: CorrelationID;
+  readonly parts: readonly PromptPart[];
+  readonly delivery?: DeliveryMode;
+  readonly options?: OptionValues;
+}
+
+export interface TurnAbortInput {
+  readonly sessionID: SessionID;
+  readonly turnID?: TurnID;
+  /** Also drop queued prompts; the result then lists any that remain. */
+  readonly clearQueued?: boolean;
+}
+
+export interface DeliveryEvidence {
+  /**
+   * `lost`: the harness does not hold the input and will not run it, so it may
+   * be sent again. `failed`: its turn ended without completing. `unknown` with
+   * IDs: the input was admitted, but how it ended cannot be told.
+   */
+  readonly status:
+    | "unknown"
+    | "queued"
+    | "running"
+    | "completed"
+    | "failed"
+    | "withdrawn"
+    | "lost";
+  readonly turnID?: TurnID;
+  readonly messageID?: MessageID;
+}
+
 export type RequestLifetime = "callback" | "message" | "durable";
 
 export interface RequestChoice {
@@ -184,6 +230,11 @@ export type RequestResponse =
 export interface ReplyReceipt {
   readonly status: "accepted" | "already-resolved" | "expired" | "rejected";
   readonly reason?: string;
+}
+
+export interface Inventory<T> {
+  readonly items: readonly T[];
+  readonly authority: "complete" | "partial" | "unknown";
 }
 
 export interface TaskFact {
@@ -256,4 +307,29 @@ export interface McpServerFact {
     "connected" | "disconnected" | "error" | "unknown"
   >;
   readonly reason?: string;
+}
+
+/** What a harness really does; an absent flag means it does not. */
+export interface SessionCapabilities {
+  readonly watchTranscript?: boolean;
+  readonly send?: boolean;
+  /** Modes `TurnSendInput.delivery` accepts; every other mode is refused. */
+  readonly deliveryModes?: readonly DeliveryMode[];
+  readonly abort?: boolean;
+  readonly resume?: boolean;
+  readonly createSession?: boolean;
+  readonly archive?: boolean;
+  readonly delete?: boolean;
+  readonly rename?: boolean;
+  readonly fork?: boolean;
+  readonly compact?: boolean;
+  readonly revertHistory?: boolean;
+  readonly revertFiles?: boolean;
+  readonly tree?: boolean;
+  readonly requests?: boolean;
+  readonly tasks?: boolean;
+  readonly options?: boolean;
+  readonly auth?: boolean;
+  readonly quota?: boolean;
+  readonly mcp?: boolean;
 }

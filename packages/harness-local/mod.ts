@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+export * from "./effect.ts";
 export * from "./files.ts";
 export * from "./forward.ts";
 export * from "./host.ts";

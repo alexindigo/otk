@@ -13,3 +13,6 @@ export type OpenString<Known extends string> =
 
 /** v3's `Readonly<Record<string, string | boolean>>` option values. */
 export type OptionValues = Readonly<Record<string, string | boolean>>;
+
+/** v3's `Readonly<Record<string, unknown>>` instance settings. */
+export type AdapterSettings = Readonly<Record<string, unknown>>;

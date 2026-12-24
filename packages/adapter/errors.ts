@@ -55,34 +55,3 @@ export interface AdapterCall extends ReadCall {
   /** Await once before the first native mutation. A failed fence has no effect. */
   beforeEffect(): Promise<void>;
 }
-
-export async function withAdapterEffect<T>(
-  call: AdapterCall,
-  mutate: () => Promise<T>,
-): Promise<T> {
-  try {
-    call.signal.throwIfAborted();
-    await call.beforeEffect();
-    call.signal.throwIfAborted();
-  } catch (cause) {
-    throw new AdapterError({
-      category: "aborted",
-      effect: "none",
-      retry: "safe",
-      code: "effect-fence",
-      message: "Call stopped before admission",
-    }, { cause });
-  }
-  try {
-    return await mutate();
-  } catch (cause) {
-    if (cause instanceof AdapterError) throw cause;
-    throw new AdapterError({
-      category: "unavailable",
-      effect: "uncertain",
-      retry: "reconcile-first",
-      code: "effect-unconfirmed",
-      message: "Native mutation could not be confirmed",
-    }, { cause });
-  }
-}

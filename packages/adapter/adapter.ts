@@ -7,16 +7,16 @@ import type {
   RequestCapability,
   RevertCapability,
   SessionActionsCapability,
-  SessionCapabilities,
   SessionStoreCapability,
+  SessionTreeCapability,
   TaskCapability,
   TranscriptWatchCapability,
   TurnCapability,
 } from "./capabilities.ts";
 import type { AdapterCall, ReadCall } from "./errors.ts";
 import type { AdapterSink } from "./events.ts";
-
-export type AdapterSettings = Readonly<Record<string, unknown>>;
+import type { SessionCapabilities } from "./facts.ts";
+import type { AdapterSettings } from "./open.ts";
 
 export interface AdapterContext {
   readonly instanceID: string;
@@ -45,13 +45,14 @@ export interface AdapterInstance {
   /** Ends the start named by `call.startToken`; idempotent. */
   stop(call: ReadCall): Promise<void>;
   readonly sessions: SessionStoreCapability;
-  readonly transcripts?: Partial<TranscriptWatchCapability>;
-  readonly turns?: Partial<TurnCapability>;
-  readonly options?: OptionCapability;
+  readonly transcripts?: TranscriptWatchCapability;
+  readonly turns?: TurnCapability;
   readonly requests?: RequestCapability;
+  readonly options?: OptionCapability;
   readonly tasks?: TaskCapability;
-  readonly sessionActions?: SessionActionsCapability;
+  readonly actions?: SessionActionsCapability;
   readonly revert?: RevertCapability;
+  readonly tree?: SessionTreeCapability;
   readonly auth?: AuthCapability;
   readonly quota?: QuotaCapability;
   readonly mcp?: McpCapability;

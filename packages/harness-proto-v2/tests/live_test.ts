@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals, assertRejects } from "@std/assert";
+import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
 import { parseJsonRecord } from "@otk/json";
 import {
+  type AdapterContext,
   AdapterError,
   type AdapterEvent,
-  type AdapterSettings,
   type ConformanceFixture,
   type ConformanceScenario,
   type CorrelationID,
@@ -14,6 +14,7 @@ import {
   evidenceMarkdown,
   type OperationID,
   type PartID,
+  type PromptPart,
   type RequestID,
   runAdapterConformance,
   type SessionID,
@@ -37,10 +38,13 @@ import { createOpenCodeV2Prototype } from "../mod.ts";
 import {
   acceptedReceipt,
   nativeOffer,
+  optionValues,
   permissionReply,
   sessionActiveOptions,
 } from "../adapter.ts";
+import { deliveredProgress, endedStatus } from "../delivery.ts";
 import { Connection, lines, type NativeEvent } from "../http.ts";
+import { nativePrompt } from "../prompt.ts";
 import { coldMessages, Transcript } from "../transcript.ts";
 
 const binary = Deno.env.get("OTK_TEST_PROTO_V2");
@@ -51,7 +55,7 @@ const last = " done.";
 async function settings(
   root: string,
   provider: FakeLlm,
-): Promise<AdapterSettings> {
+): Promise<AdapterContext["settings"]> {
   const env = Object.fromEntries(
     Object.entries({
       HOME: "home",
@@ -407,17 +411,26 @@ Deno.test({
           instance.options.set && instance.turns?.send,
       );
       const { session } = await instance.sessions.create({}, call);
-      await instance.options.set(session.id, { model: "fake/scripted" }, call);
+      assertEquals(
+        await instance.options.set({
+          sessionID: session.id,
+          options: { model: "fake/scripted" },
+        }, call),
+        { applied: { model: "fake/scripted" } },
+      );
       await instance.turns.send({
         sessionID: session.id,
         correlation: "native-catalog" as CorrelationID,
-        text: "Initialize the fixture model.",
+        parts: [{ kind: "text", text: "Initialize the fixture model." }],
       }, call);
       assertEquals(
         await bounded("fixture turn", settled.promise, 12000),
         "completed",
       );
-      const available = await instance.options.list(session.id, call);
+      const { options: available } = await instance.options.list(
+        session.id,
+        call,
+      );
       const mode = available.find((option) =>
         option.key === "mode" && option.kind === "select" &&
         option.choices?.some((choice) => choice.id === "plan")
@@ -431,11 +444,18 @@ Deno.test({
       assert(
         model?.choices?.some((choice) => choice.id === "fake/alternate"),
       );
-      await instance.options.set(session.id, {
-        mode: "plan",
-        model: "fake/alternate",
-      }, call);
-      const updated = await instance.options.list(session.id, call);
+      const selected = { mode: "plan", model: "fake/alternate" };
+      assertEquals(
+        await instance.options.set({
+          sessionID: session.id,
+          options: selected,
+        }, call),
+        { applied: selected },
+      );
+      const { options: updated } = await instance.options.list(
+        session.id,
+        call,
+      );
       assertEquals(
         updated.find((option) => option.key === "mode")?.value,
         "plan",
@@ -500,7 +520,10 @@ Deno.test({
       const input = {
         sessionID: session.id,
         correlation: "cold-admission" as CorrelationID,
-        text: "Preserve the same native admission.",
+        parts: [{
+          kind: "text" as const,
+          text: "Preserve the same native admission.",
+        }],
       };
       const admitted = await first.instance.turns.send(input, first.call);
       assert(admitted.messageID?.startsWith("msg_"));
@@ -518,6 +541,18 @@ Deno.test({
           Promise.reject(new Error("Retry attempted a second native write")),
       });
       assertEquals(recovered, { ...admitted, disposition: "handled" });
+      assertEquals(
+        await second.instance.turns.lookup?.(
+          session.id,
+          input.correlation,
+          second.call,
+        ),
+        {
+          status: "completed",
+          turnID: admitted.turnID,
+          messageID: admitted.messageID,
+        },
+      );
       await second.stop();
       await environment.assertClean?.();
     }),
@@ -772,6 +807,95 @@ Deno.test("OpenCode permissions map to approvals and keep an unnamed action for 
   });
 });
 
+Deno.test("OpenCode prompts map parts to native text and attachments, or are refused", () => {
+  const text = { kind: "text", text: "Read these" } as const;
+  assertEquals(nativePrompt({ parts: [text], delivery: "send" }), {
+    text: "Read these",
+    files: undefined,
+  });
+  assertEquals(
+    nativePrompt({
+      parts: [
+        { kind: "file", path: "/work/a b#1.txt", mime: "text/plain" },
+        text,
+        { kind: "image", mime: "image/png", dataBase64: "AA==" },
+        { kind: "image", mime: "image/png", path: "/work/shot.png" },
+      ],
+    }),
+    {
+      text: "Read these",
+      files: [
+        { uri: "file:///work/a%20b%231.txt", name: "a b#1.txt" },
+        { uri: "data:image/png;base64,AA==" },
+        { uri: "file:///work/shot.png", name: "shot.png" },
+      ],
+    },
+  );
+  const refused = [
+    [{ parts: [text], delivery: "queue" }, "unsupported"],
+    [{ parts: [text], delivery: "future" }, "unsupported"],
+    [{ parts: [text, text] }, "unsupported"],
+    [
+      { parts: [text, { kind: "audio" } as unknown as PromptPart] },
+      "unsupported",
+    ],
+    [{ parts: [{ kind: "file", path: "relative.txt" }] }, "invalid"],
+    [{ parts: [{ kind: "image", mime: "image/png" }] }, "invalid"],
+    [{ parts: [] }, "invalid"],
+  ] as const;
+  for (const [input, category] of refused) {
+    const error = assertThrows(() => nativePrompt(input), AdapterError);
+    assertEquals([error.category, error.effect], [category, "none"]);
+  }
+});
+
+Deno.test("OpenCode delivery evidence follows the run of the newest input", () => {
+  const session = (idle: number, busy: number, outcome?: string) => ({
+    time: { idle, busy },
+    outcome,
+  });
+  const newest = { createdAt: 10, newest: true };
+  assertEquals(deliveredProgress(session(5, 11), newest), {
+    status: "running",
+  });
+  assertEquals(deliveredProgress(session(20, 11, "succeeded"), newest), {
+    status: "completed",
+    outcome: "completed",
+  });
+  assertEquals(deliveredProgress(session(20, 11, "interrupted"), newest), {
+    status: "failed",
+    outcome: "interrupted",
+  });
+  assertEquals(deliveredProgress(session(20, 11), newest), {
+    status: "unknown",
+    outcome: undefined,
+  });
+  const older = { createdAt: 10, newest: false };
+  assertEquals(deliveredProgress(session(5, 11), older), {
+    status: "unknown",
+  });
+  assertEquals(deliveredProgress(session(20, 11, "succeeded"), older), {
+    status: "unknown",
+    outcome: "completed",
+  });
+  assertEquals(deliveredProgress({}, { newest: true }), { status: "unknown" });
+  assertEquals(
+    (["completed", "interrupted", "failed"] as const).map(endedStatus),
+    ["completed", "failed", "failed"],
+  );
+});
+
+Deno.test("OpenCode reports the applied value of each changed option", () => {
+  const options = [
+    { key: "mode", label: "Mode", kind: "select", value: "plan" },
+    { key: "model", label: "Model", kind: "select", value: "fake/scripted" },
+    { key: "unset", label: "Unset", kind: "text" },
+  ];
+  assertEquals(optionValues(options, ["mode", "unset", "absent"]), {
+    mode: "plan",
+  });
+});
+
 Deno.test("OpenCode live inbox files match cold history", () => {
   const session = transcriptFixture();
   const watch = session.transcript.begin("watch" as WatchID);
@@ -797,6 +921,18 @@ Deno.test("OpenCode live inbox files match cold history", () => {
   const [cold] = history;
   assertEquals(cold.parts.length, 2);
   assertEquals(session.messages(), [cold]);
+  for (const inboxID of ["user", "never-seen"]) {
+    session.transcript.accept({
+      type: "session.inbox.cancelled",
+      data: { inboxID },
+    });
+  }
+  assertEquals(session.messages(), []);
+  assertEquals(
+    session.events.filter(({ event }) => event.type === "message.remove")
+      .length,
+    1,
+  );
 });
 
 async function openObserved(
@@ -861,7 +997,7 @@ function makePrompt(sessionID: SessionID, value: string) {
   return {
     sessionID,
     correlation: crypto.randomUUID() as CorrelationID,
-    text: value,
+    parts: [{ kind: "text" as const, text: value }],
   };
 }
 
@@ -1102,7 +1238,7 @@ Deno.test({
       );
       const { sessions, requests, turns, transcripts } = instance;
       assert(
-        sessions.create && requests?.list && requests.reply && turns?.send &&
+        sessions.create && requests && turns?.send &&
           transcripts?.watch,
       );
       const { session: { id } } = await sessions.create({}, call());
@@ -1132,7 +1268,7 @@ Deno.test({
         void reply.catch(() => {});
         await bounded("reply reserved", fenced.promise);
         await assertRejects(
-          () => requests.reply!({ ...input, idempotencyKey: "second" }, call()),
+          () => requests.reply({ ...input, idempotencyKey: "second" }, call()),
           AdapterError,
         );
         releaseReply.resolve();
@@ -1227,7 +1363,7 @@ Deno.test({
         chunks: ["Tool allowed."],
       });
       function approve(sessionID: SessionID, requestID: RequestID) {
-        return requests!.reply!({
+        return requests!.reply({
           sessionID,
           requestID,
           idempotencyKey: requestID,
@@ -1445,7 +1581,7 @@ Deno.test({
           async () =>
             await sessions.create!({ options: { mode: "plan" } }, call(fence)),
           () =>
-            turns.send!({
+            turns.send({
               ...makePrompt(id, "Unsupported"),
               options: { mode: "plan" },
             }, call(fence)),
@@ -1475,7 +1611,7 @@ Deno.test({
       );
       const { turns, sessions, transcripts } = instance;
       assert(
-        turns?.abort && turns.send && sessions.create && transcripts?.watch,
+        turns?.abort && sessions.create && transcripts?.watch,
       );
       const { session: { id } } = await sessions.create({}, call());
       await transcripts.watch(id, call());
@@ -1576,6 +1712,7 @@ async function openForeignClient() {
           ? { metadata: { "otk.adapter.correlation": correlation } }
           : {}),
       }),
+    inbox: (id: SessionID) => request(`${id}/inbox`),
   };
 }
 
@@ -1588,7 +1725,7 @@ Deno.test({
       const { instance, provider, call, observe, events, prompt } =
         await openForeignClient();
       const { turns, sessions, transcripts } = instance;
-      assert(turns?.send && sessions.create && transcripts?.watch);
+      assert(turns && sessions.create && transcripts);
       const { session: { id } } = await sessions.create({}, call());
       await transcripts.watch(id, call());
       const running = provider.queueHeld({
@@ -1621,6 +1758,144 @@ Deno.test({
 });
 
 Deno.test({
+  name: "OpenCode 2.5.1 receives file and image parts with the prompt",
+  ignore: !binary,
+  fn: () =>
+    withResources("OpenCode prompt parts", async () => {
+      const { instance, settings, provider, call, observe } =
+        await openObserved("lifecycle");
+      const { turns, sessions, transcripts } = instance;
+      assert(turns && sessions.create && transcripts);
+      const { session: { id } } = await sessions.create({}, call());
+      await transcripts.watch(id, call());
+      const path = `${settings.cwd}/note one.txt`;
+      await Deno.writeTextFile(path, "Attached fixture note");
+      const png =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+      const sent = await turns.send({
+        ...makePrompt(id, "Read the attachments"),
+        parts: [
+          { kind: "text", text: "Read the attachments" },
+          { kind: "file", path },
+          { kind: "image", mime: "image/png", dataBase64: png },
+        ],
+      }, call());
+      assertEquals(
+        (await observe("turn.ended", (event) => event.turnID === sent.turnID))
+          .outcome,
+        "completed",
+      );
+      const { items } = await sessions.messages({ sessionID: id }, call());
+      const parts = items.find((message) => message.role === "user")?.parts
+        .map((part) =>
+          part.kind === "file"
+            ? [part.name, part.mime, part.uri?.split(",")[1]]
+            : part.kind === "text"
+            ? part.text
+            : part.kind
+        );
+      assertEquals(parts, [
+        "Read the attachments",
+        ["note one.txt", "text/plain", btoa("Attached fixture note")],
+        [undefined, "image/png", png],
+      ]);
+      assert(
+        JSON.stringify(provider.requests).includes("Attached fixture note"),
+        "The model did not receive the attached file",
+      );
+    }),
+});
+
+Deno.test({
+  name: "OpenCode 2.5.1 abort clears prompts queued by another client",
+  ignore: !binary,
+  fn: () =>
+    withResources("OpenCode queue clearing", async () => {
+      const { instance, provider, call, observe, prompt, inbox } =
+        await openForeignClient();
+      const { turns, sessions, transcripts } = instance;
+      assert(turns?.abort && sessions.create && transcripts);
+      const { session: { id } } = await sessions.create({}, call());
+      await transcripts.watch(id, call());
+      provider.queueHeld({ forPrompt: "Held turn", chunks: ["held"] });
+      const turn = await turns.send(makePrompt(id, "Held turn"), call());
+      await observe("part.delta", (event) => event.text === "held");
+      for (const delivery of ["queue", "steer"]) {
+        await prompt(id, `Foreign ${delivery}`, delivery);
+      }
+      const waiting = await inbox(id);
+      assert(Array.isArray(waiting));
+      assertEquals(waiting.length, 2);
+      assertEquals(
+        await turns.abort(
+          { sessionID: id, turnID: turn.turnID, clearQueued: true },
+          call(),
+        ),
+        { confirmed: true, remainingQueued: [] },
+      );
+      assertEquals(
+        (await observe("turn.ended", (event) => event.turnID === turn.turnID))
+          .outcome,
+        "interrupted",
+      );
+      for (const item of waiting) {
+        await observe("message.remove", (event) => event.messageID === item.id);
+      }
+      assertEquals(await inbox(id), []);
+      const { items } = await sessions.messages({ sessionID: id }, call());
+      assertEquals(
+        items.filter((message) => message.role === "user").length,
+        1,
+      );
+    }),
+});
+
+Deno.test({
+  name:
+    "OpenCode 2.5.1 reports its own queued prompt as withdrawn once cleared",
+  ignore: !binary,
+  fn: () =>
+    withResources("OpenCode queued prompt withdrawal", async () => {
+      const { instance, provider, call, observe, prompt } =
+        await openForeignClient();
+      const { turns, sessions, transcripts } = instance;
+      assert(turns?.abort && turns.lookup && sessions.create && transcripts);
+      const { session: { id } } = await sessions.create({}, call());
+      await transcripts.watch(id, call());
+      provider.queueHeld({ forPrompt: "Foreign turn", chunks: ["held"] });
+      await prompt(id, "Foreign turn", "queue");
+      await observe("part.delta", (event) => event.text === "held");
+      const own = makePrompt(id, "Waits behind the foreign turn");
+      const { turnID, messageID } = await turns.send(own, call());
+      assertEquals(await turns.lookup(id, own.correlation, call()), {
+        status: "queued",
+        turnID,
+        messageID,
+      });
+      assertEquals(
+        await turns.abort({ sessionID: id, turnID, clearQueued: true }, call()),
+        { confirmed: true, remainingQueued: [] },
+      );
+      assertEquals(
+        (await observe("turn.ended", (event) => event.turnID === turnID))
+          .outcome,
+        "interrupted",
+      );
+      assertEquals(await turns.lookup(id, own.correlation, call()), {
+        status: "withdrawn",
+        turnID,
+        messageID,
+      });
+      const next = await turns.send(makePrompt(id, "Runs normally"), call());
+      assertEquals(
+        (await observe("turn.ended", (event) => event.turnID === next.turnID))
+          .outcome,
+        "completed",
+      );
+    }),
+});
+
+Deno.test({
   name:
     "OpenCode 2.5.1 clears definitively absent 5xx prompts and accepts the next prompt",
   ignore: !binary,
@@ -1646,17 +1921,18 @@ Deno.test({
         },
       );
       const { turns, sessions } = instance;
-      assert(turns?.send && turns.lookup && sessions.create);
+      assert(turns && turns.lookup && sessions.create);
       const { session: { id } } = await sessions.create({}, call());
       const a = makePrompt(id, "Read reconciliation");
-      await assertRejects(() => turns.send!(a, call()), AdapterError);
+      await assertRejects(() => turns.send(a, call()), AdapterError);
       assertEquals(await turns.lookup(id, a.correlation, call()), {
-        state: "not-accepted",
+        status: "lost",
       });
       const b = makePrompt(id, "Retry reconciliation");
-      await assertRejects(() => turns.send!(b, call()), AdapterError);
-      assertEquals((await turns.send(b, call())).disposition, "not-accepted");
-      assertEquals(prompts, 2);
+      await assertRejects(() => turns.send(b, call()), AdapterError);
+      const retried = await turns.send(b, call());
+      assertEquals([retried.disposition, prompts], ["started", 3]);
+      await observe("turn.ended", (event) => event.turnID === retried.turnID);
       const next = await turns.send(
         makePrompt(id, "Replacement after failed POST"),
         call(),
@@ -1670,7 +1946,7 @@ Deno.test({
         (await sessions.messages({ sessionID: id }, call())).items.filter(
           (message) => message.role === "user",
         ).length,
-        1,
+        2,
       );
     }),
 });
@@ -1705,7 +1981,7 @@ for (const loss of ["transport disconnect", "caller abort"] as const) {
           },
         );
         const { sessions, turns } = instance;
-        assert(sessions.create && turns?.send && turns.lookup);
+        assert(sessions.create && turns && turns.lookup);
         const { session: { id } } = await sessions.create({}, call());
         const input = makePrompt(id, "Unconfirmed admission");
         const abort = new AbortController();
@@ -1724,7 +2000,7 @@ for (const loss of ["transport disconnect", "caller abort"] as const) {
             "uncertain",
           ]);
           assertEquals(await turns.lookup(id, input.correlation, call()), {
-            state: "unknown",
+            status: "unknown",
           });
         } finally {
           release.resolve();

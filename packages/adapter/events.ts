@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { SessionCapabilities } from "./capabilities.ts";
 import type { AdapterErrorInit } from "./errors.ts";
 import type {
   AuthStatus,
@@ -7,6 +6,7 @@ import type {
   PartFact,
   QuotaWindow,
   RequestOffer,
+  SessionCapabilities,
   SessionOption,
   SessionSummary,
   TaskFact,

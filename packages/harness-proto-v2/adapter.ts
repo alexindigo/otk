@@ -9,35 +9,42 @@ import {
   type CorrelationID,
   type DeliveryEvidence,
   type MessageID,
-  type MessageQuery,
+  type OptionCapability,
   type ReadCall,
   type ReplyReceipt,
+  type RequestCapability,
   type RequestID,
   type RequestOffer,
-  type RequestReplyInput,
   type RequestResponse,
   type SessionCapabilities,
-  type SessionCreateInput,
   type SessionID,
-  type SessionListQuery,
   type SessionOption,
+  type SessionStoreCapability,
   type SessionSummary,
   type TaskID,
-  type TurnAbortInput,
-  type TurnAdmission,
+  type TranscriptWatchCapability,
+  type TurnCapability,
   type TurnID,
-  type TurnSendInput,
   type WatchID,
-  withAdapterEffect,
   type WorkspaceRef,
 } from "@otk/adapter";
 import {
   createLocalLifetime,
+  effectFence,
   type HostFactory,
   hostForSettings,
   type LocalLifetime,
 } from "@otk/harness-local";
 import { parseJsonRecord } from "@otk/json";
+import {
+  deliveredProgress,
+  type Delivery,
+  deliveryEvidence,
+  endedStatus,
+  type NativeInput,
+  type Outcome,
+  type TurnAdmission,
+} from "./delivery.ts";
 import {
   type Connection,
   fault,
@@ -54,6 +61,7 @@ import {
   rows,
   text,
 } from "./http.ts";
+import { nativePrompt } from "./prompt.ts";
 import {
   coldMessages,
   toolResult,
@@ -65,6 +73,7 @@ const pathFor = (sessionID: SessionID) =>
   `/api/session/${encodeURIComponent(sessionID)}`;
 const defaultPageSize = 50;
 const inputSearchSize = 100;
+const withEffect = effectFence(AdapterError);
 
 function queryURL(
   path: string,
@@ -91,10 +100,17 @@ function inboxCorrelation(item: Row): string | undefined {
     : undefined;
 }
 
+/** A failure after an earlier write of the same call took effect. */
+function afterEffect(error: unknown): unknown {
+  return error instanceof AdapterError && error.effect === "none"
+    ? fault(error.category, error.code, "applied")
+    : error;
+}
+
 function createAdmission(
   correlation: CorrelationID,
   messageID: MessageID,
-): TurnAdmission & { readonly turnID: TurnID } {
+): TurnAdmission {
   return {
     correlation,
     disposition: "started",
@@ -119,6 +135,18 @@ export function sessionActiveOptions(row: Row): OptionValues | undefined {
     model: modelOption(row.model),
   }).filter((entry): entry is [string, string] => entry[1] !== undefined);
   return values.length ? Object.fromEntries(values) : undefined;
+}
+
+/** The values the harness now reports for the changed options. */
+export function optionValues(
+  options: readonly SessionOption[],
+  keys: readonly string[],
+): OptionValues {
+  return Object.fromEntries(
+    options.flatMap(({ key, value }) =>
+      keys.includes(key) && value !== undefined ? [[key, value]] : []
+    ),
+  );
 }
 
 function optionModel(value: string) {
@@ -194,22 +222,28 @@ export function acceptedReceipt(response: RequestResponse): ReplyReceipt {
 
 interface LiveTurn {
   readonly correlation: CorrelationID;
-  admission?: ReturnType<typeof createAdmission>;
+  admission?: TurnAdmission;
   postSettled: boolean;
   writeAttempted: boolean;
   running: boolean;
   readonly delivered: Set<MessageID>;
 }
 
-type Outcome = "completed" | "interrupted" | "failed";
+/** An input the harness does not hold, or cannot be asked about. */
+type Undelivered = {
+  readonly status: "lost" | "unknown";
+  readonly admission?: undefined;
+};
 
-/** Methods this adapter implements, reported by every start. */
+/** What this adapter does, reported by every start. */
 const capabilities: SessionCapabilities = {
-  sessions: { list: true, get: true, create: true, messages: true },
-  transcripts: { watch: true, unwatch: true },
-  turns: { send: true, lookup: true, abort: true },
-  requests: { list: true, reply: true },
-  options: { list: true, set: true },
+  watchTranscript: true,
+  send: true,
+  deliveryModes: ["send"],
+  abort: true,
+  createSession: true,
+  requests: true,
+  options: true,
 };
 
 interface Lifetime {
@@ -243,7 +277,7 @@ class V2Adapter implements AdapterInstance {
   readonly #creations = new Map<string, Promise<{ session: SessionSummary }>>();
   readonly #deliveries = new Map<
     SessionID,
-    Map<CorrelationID, TurnAdmission>
+    Map<CorrelationID, Delivery>
   >();
 
   constructor(
@@ -548,8 +582,8 @@ class V2Adapter implements AdapterInstance {
     return result;
   }
 
-  readonly sessions = {
-    list: async (query: SessionListQuery | undefined, call: ReadCall) => {
+  readonly sessions: SessionStoreCapability = {
+    list: async (query, call) => {
       const connection = this.#opened(call);
       const limit = query?.limit ?? defaultPageSize;
       try {
@@ -577,7 +611,7 @@ class V2Adapter implements AdapterInstance {
         throw readError(error, call.signal);
       }
     },
-    get: async (sessionID: SessionID, call: ReadCall) => {
+    get: async (sessionID, call) => {
       const connection = this.#opened(call);
       try {
         const session = this.#summary(
@@ -592,7 +626,7 @@ class V2Adapter implements AdapterInstance {
         throw readError(error, call.signal);
       }
     },
-    create: (input: SessionCreateInput, call: AdapterCall) => {
+    create: (input, call) => {
       const connection = this.#opened(call);
       if (Object.keys(input.options ?? {}).length) {
         throw fault("unsupported", "create-options-not-supported");
@@ -604,7 +638,7 @@ class V2Adapter implements AdapterInstance {
         directory: input.workspace ??
           processSettings(this.context.settings, this.#home()).cwd,
       };
-      const pending = withAdapterEffect(call, async () => {
+      const pending = withEffect(call, async () => {
         this.#requireConnection(connection, call);
         const response = await connection.json("/api/session", call.signal, {
           title: input.title,
@@ -625,7 +659,7 @@ class V2Adapter implements AdapterInstance {
       }
       return pending;
     },
-    messages: async (query: MessageQuery, call: ReadCall) => {
+    messages: async (query, call) => {
       const connection = this.#opened(call);
       const transcript = this.#transcript(query.sessionID);
       const { historyRevision, historyGeneration } = transcript;
@@ -690,8 +724,8 @@ class V2Adapter implements AdapterInstance {
     }
   }
 
-  readonly transcripts = {
-    watch: async (sessionID: SessionID, call: ReadCall) => {
+  readonly transcripts: TranscriptWatchCapability = {
+    watch: async (sessionID, call) => {
       const connection = this.#opened(call);
       const watchID = crypto.randomUUID() as WatchID;
       await this.#reset(
@@ -702,17 +736,21 @@ class V2Adapter implements AdapterInstance {
       );
       return { watchID };
     },
-    unwatch: (sessionID: SessionID, watchID: WatchID, call: ReadCall) => {
+    unwatch: (sessionID, watchID, call) => {
       this.#opened(call);
       this.#transcripts.get(sessionID)?.cancel(watchID);
       return Promise.resolve();
     },
   };
 
-  #remember(sessionID: SessionID, admission: TurnAdmission) {
+  #remember(sessionID: SessionID, delivery: Delivery) {
     const entries = this.#deliveries.get(sessionID) ?? new Map();
-    entries.set(admission.correlation, admission);
+    entries.set(delivery.admission.correlation, delivery);
     this.#deliveries.set(sessionID, entries);
+  }
+
+  #delivery(sessionID: SessionID, correlation: CorrelationID) {
+    return this.#deliveries.get(sessionID)?.get(correlation);
   }
 
   #admit(
@@ -720,10 +758,10 @@ class V2Adapter implements AdapterInstance {
     correlation: CorrelationID,
     messageID: MessageID,
   ) {
-    const recorded = this.#deliveries.get(sessionID)?.get(correlation);
-    if (recorded) return recorded;
+    const recorded = this.#delivery(sessionID, correlation);
+    if (recorded) return recorded.admission;
     const admission = createAdmission(correlation, messageID);
-    this.#remember(sessionID, admission);
+    this.#remember(sessionID, { admission, status: "unknown" });
     const turn = this.#turns.get(sessionID);
     if (turn?.correlation !== correlation) return admission;
     turn.admission = admission;
@@ -754,13 +792,20 @@ class V2Adapter implements AdapterInstance {
     }
   }
 
-  #end(sessionID: SessionID, outcome: Outcome) {
+  #end(
+    sessionID: SessionID,
+    outcome: Outcome,
+    status: DeliveryEvidence["status"] = endedStatus(outcome),
+  ) {
     this.#finishTasks(sessionID, outcome);
     const turn = this.#turns.get(sessionID);
     if (!turn) return;
     this.#turns.delete(sessionID);
     if (!turn.admission) return;
-    this.#remember(sessionID, { ...turn.admission, disposition: "handled" });
+    this.#remember(sessionID, {
+      admission: { ...turn.admission, disposition: "handled" },
+      status,
+    });
     this.#emit({
       type: "turn.ended",
       sessionID,
@@ -776,17 +821,20 @@ class V2Adapter implements AdapterInstance {
     sessionID: SessionID,
     correlation: CorrelationID,
     signal: AbortSignal,
-  ): Promise<
-    { messageID: MessageID; delivered: boolean; createdAt?: number } | undefined
-  > {
+  ): Promise<NativeInput | undefined> {
     const path = pathFor(sessionID);
     const inbox = await connection.json(`${path}/inbox`, signal);
     const queued = responseRows(inbox).find((row) =>
       inboxCorrelation(row) === correlation
     );
     if (queued) {
-      return { messageID: id(queued.id) as MessageID, delivered: false };
+      return {
+        messageID: id(queued.id) as MessageID,
+        delivered: false,
+        newest: true,
+      };
     }
+    let newest = true;
     let cursor: string | undefined;
     const visited = new Set<string>();
     do {
@@ -794,16 +842,19 @@ class V2Adapter implements AdapterInstance {
         queryURL(`${path}/message`, { limit: inputSearchSize, cursor }),
         signal,
       );
-      const delivered = responseRows(page).find((row) =>
-        row.type === "user" && inputCorrelation(row.metadata) === correlation
+      const inputs = responseRows(page).filter((row) => row.type === "user");
+      const index = inputs.findIndex((row) =>
+        inputCorrelation(row.metadata) === correlation
       );
-      if (delivered) {
+      if (index >= 0) {
         return {
-          messageID: id(delivered.id) as MessageID,
+          messageID: id(inputs[index].id) as MessageID,
           delivered: true,
-          createdAt: number(parseJsonRecord(delivered.time).created),
+          createdAt: number(parseJsonRecord(inputs[index].time).created),
+          newest: newest && index === 0,
         };
       }
+      newest &&= !inputs.length;
       cursor = nextPage(page, inputSearchSize);
       if (!cursor) break;
       if (visited.has(cursor)) {
@@ -818,7 +869,7 @@ class V2Adapter implements AdapterInstance {
     sessionID: SessionID,
     correlation: CorrelationID,
     call: ReadCall,
-  ): Promise<DeliveryEvidence> {
+  ): Promise<Delivery | Undelivered> {
     const turn = this.#turns.get(sessionID);
     const input = await this.#findInput(
       connection,
@@ -827,75 +878,88 @@ class V2Adapter implements AdapterInstance {
       call.signal,
     );
     this.#requireConnection(connection, call);
-    const remembered = this.#deliveries.get(sessionID)?.get(correlation);
-    if (remembered?.disposition === "handled") {
-      return { state: "accepted", admission: remembered };
-    }
+    const owned = () =>
+      this.#turns.get(sessionID) === turn && turn?.correlation === correlation
+        ? turn
+        : undefined;
+    const remembered = this.#delivery(sessionID, correlation);
+    if (remembered?.admission.disposition === "handled") return remembered;
     if (input) {
-      let terminal: Outcome | undefined;
-      if (input.delivered && input.createdAt !== undefined) {
+      let progress: ReturnType<typeof deliveredProgress> = { status: "queued" };
+      if (input.delivered) {
         const session = await this.#sessionRow(
           connection,
           sessionID,
           call.signal,
         );
         this.#requireConnection(connection, call);
-        const time = parseJsonRecord(session.time);
-        const idle = number(time.idle);
-        if (
-          idle !== undefined && idle >= input.createdAt &&
-          idle >= (number(time.busy) ?? idle)
-        ) {
-          terminal =
-            session.outcome === "failed" || session.outcome === "interrupted"
-              ? session.outcome
-              : session.outcome === "succeeded"
-              ? "completed"
-              : undefined;
+        progress = deliveredProgress(session, input);
+        const running = owned();
+        if (running) {
+          running.delivered.add(input.messageID);
+          running.running = true;
         }
       }
-      if (
-        input.delivered && this.#turns.get(sessionID) === turn &&
-        turn?.correlation === correlation
-      ) {
-        turn.delivered.add(input.messageID);
-        turn.running = true;
-      }
+      const { status, outcome } = progress;
       const admission = this.#admit(sessionID, correlation, input.messageID);
-      if (
-        terminal && this.#turns.get(sessionID) === turn &&
-        turn?.correlation === correlation
-      ) {
-        this.#end(sessionID, terminal);
+      if (outcome) {
+        if (owned()) this.#end(sessionID, outcome);
+        else {
+          this.#remember(sessionID, {
+            admission: { ...admission, disposition: "handled" },
+            status,
+          });
+        }
       }
-      if (terminal) {
-        this.#remember(sessionID, { ...admission, disposition: "handled" });
-      }
+      const delivery = this.#delivery(sessionID, correlation)!;
+      if (delivery.admission.disposition === "handled") return delivery;
       return {
-        state: "accepted",
-        admission: this.#deliveries.get(sessionID)!.get(correlation)!,
+        admission,
+        status: owned()?.running ? "running" : status,
       };
     }
-    if (remembered) return { state: "accepted", admission: remembered };
+    if (remembered) {
+      return {
+        ...remembered,
+        status: owned()?.running ? "running" : "unknown",
+      };
+    }
     if (this.#turns.get(sessionID)?.correlation === correlation) {
       if (!turn?.postSettled || this.#turns.get(sessionID) !== turn) {
-        return { state: "unknown" };
+        return { status: "unknown" };
       }
       this.#turns.delete(sessionID);
     }
-    return { state: "not-accepted" };
+    return { status: "lost" };
   }
 
-  readonly turns = {
-    send: async (input: TurnSendInput, call: AdapterCall) => {
+  /** Cancels prompts the agent has not taken yet; returns those still queued. */
+  async #clearQueue(
+    connection: Connection,
+    sessionID: SessionID,
+    signal: AbortSignal,
+  ): Promise<readonly string[]> {
+    const path = `${pathFor(sessionID)}/inbox`;
+    const queued = async () =>
+      responseRows(await connection.json(path, signal))
+        .filter((row) => row.type === "user").map((row) => id(row.id));
+    for (const inboxID of await queued()) {
+      await connection.remove(`${path}/${encodeURIComponent(inboxID)}`, signal);
+    }
+    return await queued();
+  }
+
+  readonly turns: TurnCapability = {
+    send: async (input, call) => {
       const connection = this.#opened(call);
       const { sessionID, correlation } = input;
+      const prompt = nativePrompt(input);
       if (Object.keys(input.options ?? {}).length) {
         throw fault("unsupported", "send-options-not-supported");
       }
       const active = this.#turns.get(sessionID);
-      const old = this.#deliveries.get(sessionID)?.get(correlation);
-      if (old && active?.correlation !== correlation) return old;
+      const old = this.#delivery(sessionID, correlation);
+      if (old && active?.correlation !== correlation) return old.admission;
       if (active?.correlation === correlation) {
         const evidence = await this.#recoverInput(
           connection,
@@ -903,12 +967,10 @@ class V2Adapter implements AdapterInstance {
           correlation,
           call,
         );
-        if (evidence.state === "accepted") return evidence.admission;
-        if (evidence.state === "not-accepted") {
-          return { correlation, disposition: "not-accepted" };
-        }
+        if (evidence.admission) return evidence.admission;
       }
-      if (active) {
+      // A lost input has just given up its turn, so this call sends it again.
+      if (this.#turns.has(sessionID)) {
         throw fault("busy", "turn-already-active");
       }
       const turn: LiveTurn = {
@@ -927,10 +989,10 @@ class V2Adapter implements AdapterInstance {
           correlation,
           call,
         );
-        if (evidence.state === "accepted") {
+        if (evidence.admission) {
           return evidence.admission;
         }
-        return await withAdapterEffect(call, async () => {
+        return await withEffect(call, async () => {
           this.#requireConnection(connection, call);
           if (this.#turns.get(sessionID) !== turn) {
             throw fault("unavailable", "native-runtime-changed");
@@ -940,12 +1002,8 @@ class V2Adapter implements AdapterInstance {
             `${pathFor(sessionID)}/prompt`,
             call.signal,
             {
+              ...prompt,
               metadata: { "otk.adapter.correlation": correlation },
-              text: input.text,
-              files: input.files?.map((file) => ({
-                uri: file.uri,
-                name: file.name,
-              })),
             },
             () => {
               turn.postSettled = true;
@@ -976,38 +1034,43 @@ class V2Adapter implements AdapterInstance {
       }
     },
     lookup: async (
-      sessionID: SessionID,
-      correlation: CorrelationID,
-      call: ReadCall,
+      sessionID,
+      correlation,
+      call,
     ): Promise<DeliveryEvidence> => {
       const connection = this.#opened(call);
-      const old = this.#deliveries.get(sessionID)?.get(correlation);
-      if (old && this.#turns.get(sessionID)?.correlation !== correlation) {
-        return { state: "accepted", admission: old };
+      const old = this.#delivery(sessionID, correlation);
+      if (old?.admission.disposition === "handled") {
+        return deliveryEvidence(old);
       }
       try {
-        return await this.#recoverInput(
+        const found = await this.#recoverInput(
           connection,
           sessionID,
           correlation,
           call,
         );
+        return found.admission
+          ? deliveryEvidence(found)
+          : { status: found.status };
       } catch (error) {
         if (
           old && this.#life?.connection === connection && !call.signal.aborted
         ) {
-          return { state: "accepted", admission: old };
+          return deliveryEvidence(
+            this.#delivery(sessionID, correlation) ?? old,
+          );
         }
         if (
           isMissing(error) && !call.signal.aborted &&
           this.#life?.connection === connection
         ) {
-          return { state: "not-accepted" };
+          return { status: "lost" };
         }
         throw readError(error, call.signal);
       }
     },
-    abort: (input: TurnAbortInput, call: AdapterCall) => {
+    abort: (input, call) => {
       const connection = this.#opened(call);
       const turn = this.#turns.get(input.sessionID);
       if (
@@ -1016,7 +1079,7 @@ class V2Adapter implements AdapterInstance {
       ) {
         return Promise.resolve({ confirmed: false });
       }
-      return withAdapterEffect(call, async () => {
+      return withEffect(call, async () => {
         this.#requireConnection(connection, call);
         if (this.#turns.get(input.sessionID) !== turn) {
           return { confirmed: false };
@@ -1026,7 +1089,17 @@ class V2Adapter implements AdapterInstance {
           call.signal,
           {},
         );
-        return { confirmed: response.interrupted === true };
+        const confirmed = response.interrupted === true;
+        if (!input.clearQueued) return { confirmed };
+        // An interrupted session keeps its queue until the next run.
+        const remainingQueued = await this.#clearQueue(
+          connection,
+          input.sessionID,
+          call.signal,
+        ).catch((error) => {
+          throw afterEffect(error);
+        });
+        return { confirmed, remainingQueued };
       });
     },
   };
@@ -1065,8 +1138,8 @@ class V2Adapter implements AdapterInstance {
     return closed.receipt;
   }
 
-  readonly requests = {
-    list: async (sessionID: SessionID | undefined, call: ReadCall) => {
+  readonly requests: RequestCapability = {
+    list: async (sessionID, call) => {
       const connection = this.#opened(call);
       const path = sessionID
         ? `${pathFor(sessionID)}/permission`
@@ -1105,10 +1178,7 @@ class V2Adapter implements AdapterInstance {
         throw readError(error, call.signal);
       }
     },
-    reply: async (
-      input: RequestReplyInput,
-      call: AdapterCall,
-    ): Promise<ReplyReceipt> => {
+    reply: async (input, call): Promise<ReplyReceipt> => {
       const connection = this.#opened(call);
       const { sessionID, requestID } = input;
       const key = JSON.stringify([sessionID, requestID, input.idempotencyKey]);
@@ -1128,7 +1198,7 @@ class V2Adapter implements AdapterInstance {
       const body = permissionReply(offer, input.response);
       if (!body) throw fault("invalid", "invalid-permission-response");
       this.#reserved.set(requestID, offer);
-      const pending = withAdapterEffect(call, async (): Promise<
+      const pending = withEffect(call, async (): Promise<
         ReplyReceipt
       > => {
         this.#requireConnection(connection, call);
@@ -1224,8 +1294,8 @@ class V2Adapter implements AdapterInstance {
     ];
   }
 
-  readonly options = {
-    list: async (sessionID: SessionID | undefined, call: ReadCall) => {
+  readonly options: OptionCapability = {
+    list: async (sessionID, call) => {
       const connection = this.#opened(call);
       try {
         const options = await this.#listOptions(
@@ -1234,12 +1304,12 @@ class V2Adapter implements AdapterInstance {
           call.signal,
         );
         this.#requireConnection(connection, call);
-        return options;
+        return { options };
       } catch (error) {
         throw readError(error, call.signal);
       }
     },
-    set: (sessionID: SessionID, input: OptionValues, call: AdapterCall) => {
+    set: ({ sessionID, options: input }, call) => {
       const connection = this.#opened(call);
       const changes = Object.entries(input).map(([key, value]) => {
         if (typeof value !== "string" || !value) {
@@ -1251,7 +1321,7 @@ class V2Adapter implements AdapterInstance {
         }
         throw fault("unsupported", "unknown-session-option");
       });
-      return withAdapterEffect(call, async () => {
+      return withEffect(call, async () => {
         let applied = false;
         try {
           for (const { path, body } of changes) {
@@ -1270,14 +1340,9 @@ class V2Adapter implements AdapterInstance {
           );
           this.#requireConnection(connection, call);
           this.#emit({ type: "options.updated", sessionID, options });
-          return options;
+          return { applied: optionValues(options, Object.keys(input)) };
         } catch (error) {
-          if (
-            applied && error instanceof AdapterError && error.effect === "none"
-          ) {
-            throw fault(error.category, error.code, "applied");
-          }
-          throw error;
+          throw applied ? afterEffect(error) : error;
         }
       });
     },
@@ -1328,6 +1393,11 @@ class V2Adapter implements AdapterInstance {
             turn.correlation,
             id(frame.data.inboxID) as MessageID,
           );
+        }
+        break;
+      case "session.inbox.cancelled":
+        if (turn?.admission?.messageID === frame.data.inboxID) {
+          this.#end(sessionID, "interrupted", "withdrawn");
         }
         break;
       case "session.inbox.delivered": {

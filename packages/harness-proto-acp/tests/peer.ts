@@ -115,13 +115,20 @@ async function approval(sessionId: string, update: Record<string, unknown>) {
   }
 }
 
-async function prompt(session: SavedSession, input: string) {
+/** The text of each prompt block, in order. */
+function promptTexts(params: Record<string, unknown>): string[] {
+  const blocks = Array.isArray(params.prompt) ? params.prompt : [];
+  return blocks.map((block) => String(parseJsonRecord(block).text));
+}
+
+async function prompt(session: SavedSession, texts: readonly string[]) {
+  const input = texts.join("");
   const sessionId = session.sessionId;
   const controller = new AbortController();
   running.set(sessionId, controller);
-  const updates: Record<string, unknown>[] = [
-    chunk("user_message_chunk", input),
-  ];
+  const updates: Record<string, unknown>[] = texts.map((value) =>
+    chunk("user_message_chunk", value)
+  );
   const push = async (update: Record<string, unknown>) => {
     updates.push(update);
     await publish(sessionId, update);
@@ -259,13 +266,8 @@ async function request(method: string, params: Record<string, unknown>) {
   const sessionId = String(params.sessionId);
   const session = await load(sessionId);
   switch (method) {
-    case "session/prompt": {
-      const content = Array.isArray(params.prompt)
-        ? parseJsonRecord(params.prompt[0])
-        : {};
-      const input = String(content.text);
-      return await prompt(session, input);
-    }
+    case "session/prompt":
+      return await prompt(session, promptTexts(params));
     case "session/load":
       for (
         const update of scenario === "reshaped-replay"
@@ -357,10 +359,7 @@ function dispatch(line: string) {
     (typeof id === "number" || typeof id === "string")
   ) {
     if (scenario === "blocked-cancel" && method === "session/prompt") {
-      const content = Array.isArray(params.prompt)
-        ? parseJsonRecord(params.prompt[0])
-        : {};
-      stopReading = !String(content.text).endsWith("-second");
+      stopReading = !promptTexts(params).join("").endsWith("-second");
     }
     void answer(id, method, params).catch(() => {});
   } else if (method === "session/cancel" && scenario !== "runtime-restart") {

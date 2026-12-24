@@ -6,34 +6,32 @@ import {
   type AdapterEvent,
   type AdapterInstance,
   type AdapterRegistration,
-  type AdapterSettings,
+  type AuthCapability,
   type AuthStatus,
   type CorrelationID,
   type DeliveryEvidence,
-  type MessageQuery,
+  type OptionCapability,
   type ReadCall,
   type ReplyReceipt,
+  type RequestCapability,
   type RequestID,
   type RequestOffer,
-  type RequestReplyInput,
   type RequestResponse,
   type SessionCapabilities,
-  type SessionCreateInput,
   type SessionID,
-  type SessionListQuery,
   type SessionOption,
+  type SessionStoreCapability,
   type SessionSummary,
   type TaskID,
-  type TurnAbortInput,
-  type TurnAdmission,
+  type TranscriptWatchCapability,
+  type TurnCapability,
   type TurnID,
-  type TurnSendInput,
   type WatchID,
-  withAdapterEffect,
   type WorkspaceRef,
 } from "@otk/adapter";
 import {
   createLocalLifetime,
+  effectFence,
   type HostFactory,
   hostForSettings,
   type LocalHost,
@@ -42,6 +40,7 @@ import {
 } from "@otk/harness-local";
 import { parseJsonRecord } from "@otk/json";
 import { AcpHistory } from "./history.ts";
+import { promptBlocks, type TextBlock } from "./prompt.ts";
 import {
   requiredText,
   type Row,
@@ -62,6 +61,8 @@ const initialize = {
 };
 const authBanner = "Open the following link to authenticate the ACP server:";
 
+const withEffect = effectFence(AdapterError);
+
 function failure(
   category: AdapterError["category"],
   code: string,
@@ -80,7 +81,7 @@ function budget(signal: AbortSignal, milliseconds = 10000): AbortSignal {
   return AbortSignal.any([signal, AbortSignal.timeout(milliseconds)]);
 }
 
-function binarySettings(settings: AdapterSettings) {
+function binarySettings(settings: AdapterContext["settings"]) {
   return {
     command: text(settings.binary) ?? "agy",
     args: Array.isArray(settings.args) ? settings.args.map(requiredText) : [],
@@ -198,10 +199,38 @@ function timestamp(value: unknown): number | undefined {
   return Number.isFinite(parsed) ? parsed : undefined;
 }
 
+/** The values the session now reports for the changed options. */
+export function appliedOptions(
+  options: readonly SessionOption[],
+  changes: OptionValues,
+): OptionValues {
+  return Object.fromEntries(
+    Object.entries(activeOptionsOf(options) ?? {}).filter(([key]) =>
+      key in changes
+    ),
+  );
+}
+
 type Outcome = "completed" | "interrupted" | "failed" | "refused";
+type TurnAdmission = Awaited<ReturnType<TurnCapability["send"]>> & {
+  readonly turnID: TurnID;
+};
+
+/** An admitted prompt and how far its turn got. */
+interface Delivery {
+  readonly admission: TurnAdmission;
+  readonly status: DeliveryEvidence["status"];
+}
+
+/** `DeliveryEvidence` has no interrupted status; `turn.ended` carries it. */
+export function endedStatus(outcome: Outcome): DeliveryEvidence["status"] {
+  return outcome === "completed" ? "completed" : "failed";
+}
+
 interface LiveTurn {
-  readonly input: TurnSendInput;
-  readonly admission: TurnAdmission & { readonly turnID: TurnID };
+  readonly correlation: CorrelationID;
+  readonly blocks: readonly TextBlock[];
+  readonly admission: TurnAdmission;
   readonly settled: PromiseWithResolvers<Outcome>;
   readonly accepted: PromiseWithResolvers<void>;
   readonly openTasks: Set<TaskID>;
@@ -214,7 +243,7 @@ interface Session {
   readonly id: SessionID;
   readonly cwd: string;
   history: AcpHistory;
-  readonly deliveries: Map<CorrelationID, TurnAdmission>;
+  readonly deliveries: Map<CorrelationID, Delivery>;
   readonly rejected: Set<CorrelationID>;
   generation: number;
   title?: string;
@@ -234,14 +263,16 @@ interface Runtime {
   caps?: ReturnType<typeof startupCapabilities>;
 }
 
-/** Methods this adapter implements, reported by every start. */
+/** What this adapter does, reported by every start. */
 const capabilities: SessionCapabilities = {
-  sessions: { list: true, get: true, create: true, messages: true },
-  transcripts: { watch: true, unwatch: true },
-  turns: { send: true, lookup: true, abort: true },
-  requests: { list: true, reply: true },
-  options: { list: true, set: true },
-  auth: { status: true },
+  watchTranscript: true,
+  send: true,
+  deliveryModes: ["send"],
+  abort: true,
+  createSession: true,
+  requests: true,
+  options: true,
+  auth: true,
 };
 
 interface Start {
@@ -742,8 +773,8 @@ class AntigravityAdapter implements AdapterInstance {
     await state.loading;
   }
 
-  readonly sessions = {
-    list: async (query: SessionListQuery | undefined, call: ReadCall) => {
+  readonly sessions: SessionStoreCapability = {
+    list: async (query, call) => {
       const { start, runtime } = this.#active(call);
       const cwd = query?.workspace ?? start.process!.cwd!;
       const summary = (state: Session) => this.#summary(state);
@@ -796,7 +827,7 @@ class AntigravityAdapter implements AdapterInstance {
         throw failure("unavailable", "invalid-acp-inventory");
       }
     },
-    get: async (id: SessionID, call: ReadCall) => {
+    get: async (id, call) => {
       this.#active(call);
       if (!this.#sessions.has(id)) {
         const inventory = await this.sessions.list(undefined, call);
@@ -812,7 +843,7 @@ class AntigravityAdapter implements AdapterInstance {
       const session = this.#summary(this.#session(id));
       return { session, authority: session.activity.authority };
     },
-    create: (input: SessionCreateInput, call: AdapterCall) => {
+    create: (input, call) => {
       const { start, runtime } = this.#active(call);
       if (Object.keys(input.options ?? {}).length) {
         throw failure("unsupported", "acp-create-options-not-supported");
@@ -821,7 +852,7 @@ class AntigravityAdapter implements AdapterInstance {
       const previous = key && this.#created.get(key);
       if (previous) return previous;
       const cwd = input.workspace ?? start.process!.cwd!;
-      const created = withAdapterEffect(call, async () => {
+      const created = withEffect(call, async () => {
         this.#requireRuntime(start, runtime, call);
         const result = await this.#call(
           runtime,
@@ -853,7 +884,7 @@ class AntigravityAdapter implements AdapterInstance {
       }
       return created;
     },
-    messages: async (query: MessageQuery, call: ReadCall) => {
+    messages: async (query, call) => {
       const { start, runtime } = this.#active(call);
       const state = this.#session(query.sessionID);
       const { historyRevision } = state.history;
@@ -966,8 +997,8 @@ class AntigravityAdapter implements AdapterInstance {
     signal.throwIfAborted();
   }
 
-  readonly transcripts = {
-    watch: async (sessionID: SessionID, call: ReadCall) => {
+  readonly transcripts: TranscriptWatchCapability = {
+    watch: async (sessionID, call) => {
       const { start, runtime } = this.#active(call);
       const state = this.#session(sessionID);
       await this.#hydrate(start, runtime, state, call.signal);
@@ -976,7 +1007,7 @@ class AntigravityAdapter implements AdapterInstance {
       state.history.watch(watchID);
       return { watchID };
     },
-    unwatch: (sessionID: SessionID, watchID: WatchID, call: ReadCall) => {
+    unwatch: (sessionID, watchID, call) => {
       this.#active(call);
       this.#session(sessionID).history.unwatch(watchID);
       return Promise.resolve();
@@ -988,8 +1019,12 @@ class AntigravityAdapter implements AdapterInstance {
     turn.published = true;
     state.fresh = false;
     state.generation = ++this.#sessionGeneration;
-    state.history.user(turn.input.text);
-    state.deliveries.set(turn.input.correlation, turn.admission);
+    // A replay joins adjacent text blocks the same way.
+    state.history.user(turn.blocks.map((block) => block.text).join(""));
+    state.deliveries.set(turn.correlation, {
+      admission: turn.admission,
+      status: "running",
+    });
     turn.accepted.resolve();
     this.#emit({
       type: "turn.started",
@@ -997,7 +1032,7 @@ class AntigravityAdapter implements AdapterInstance {
       turn: {
         id: turn.admission.turnID,
         trigger: "prompt",
-        consumedInputs: [turn.admission.correlation],
+        consumedInputs: [turn.correlation],
       },
     });
   }
@@ -1017,7 +1052,11 @@ class AntigravityAdapter implements AdapterInstance {
   }
 
   /** The receipt of a request that ended; one never offered here is gone. */
-  #closedReceipt({ sessionID, requestID }: RequestReplyInput): ReplyReceipt {
+  #closedReceipt(
+    { sessionID, requestID }: Pick<RequestOffer, "sessionID"> & {
+      readonly requestID: RequestID;
+    },
+  ): ReplyReceipt {
     const closed = this.#closed.get(requestID);
     if (closed?.sessionID !== sessionID) {
       throw failure("gone", "acp-approval-no-longer-live");
@@ -1046,6 +1085,10 @@ class AntigravityAdapter implements AdapterInstance {
     state.generation = ++this.#sessionGeneration;
     turn.settled.resolve(outcome);
     if (!turn.published) return;
+    state.deliveries.set(turn.correlation, {
+      admission: turn.admission,
+      status: endedStatus(outcome),
+    });
     state.history.finish(outcome);
     for (const taskID of turn.openTasks) {
       this.#emit({
@@ -1061,13 +1104,17 @@ class AntigravityAdapter implements AdapterInstance {
       turnID: turn.admission.turnID,
       outcome,
       resumable: outcome === "interrupted",
-      consumedInputs: [turn.input.correlation],
+      consumedInputs: [turn.correlation],
     });
   }
 
-  readonly turns = {
-    send: async (input: TurnSendInput, call: AdapterCall) => {
+  readonly turns: TurnCapability = {
+    send: async (input, call) => {
       const { start, runtime } = this.#active(call);
+      const prompt = promptBlocks(input);
+      if ("refused" in prompt) {
+        throw failure(prompt.refused.category, prompt.refused.code);
+      }
       const state = this.#session(input.sessionID);
       if (Object.keys(input.options ?? {}).length) {
         throw failure("unsupported", "acp-send-options-not-supported");
@@ -1075,14 +1122,12 @@ class AntigravityAdapter implements AdapterInstance {
       await this.#hydrate(start, runtime, state, call.signal);
       this.#requireRuntime(start, runtime, call);
       const previous = state.deliveries.get(input.correlation);
-      if (previous) return previous;
+      if (previous) return previous.admission;
       if (state.turn) throw failure("busy", "acp-turn-already-active");
-      if (input.files?.length) {
-        throw failure("unsupported", "acp-prototype-text-only");
-      }
       state.rejected.delete(input.correlation);
       const turn: LiveTurn = {
-        input,
+        correlation: input.correlation,
+        blocks: prompt.blocks,
         admission: {
           correlation: input.correlation,
           disposition: "started",
@@ -1096,7 +1141,7 @@ class AntigravityAdapter implements AdapterInstance {
         published: false,
       };
       state.turn = turn;
-      return await withAdapterEffect(call, async () => {
+      return await withEffect(call, async () => {
         this.#requireRuntime(start, runtime, call);
         if (state.turn !== turn) throw failure("aborted", "acp-turn-replaced");
         await this.#loadForMutation(runtime, state, call.signal);
@@ -1104,7 +1149,7 @@ class AntigravityAdapter implements AdapterInstance {
         if (state.turn !== turn) throw failure("aborted", "acp-turn-replaced");
         const pending = runtime.peer.submit("session/prompt", {
           sessionId: state.id,
-          prompt: [{ type: "text", text: input.text }],
+          prompt: turn.blocks,
         }, start.signal);
         turn.writeAttempted = true;
         const current = () =>
@@ -1155,20 +1200,21 @@ class AntigravityAdapter implements AdapterInstance {
         throw error;
       });
     },
-    lookup: async (
-      id: SessionID,
-      correlation: CorrelationID,
-      call: ReadCall,
-    ): Promise<DeliveryEvidence> => {
+    lookup: async (id, correlation, call): Promise<DeliveryEvidence> => {
       const start = this.#runningStart(call);
       const state = this.#sessions.get(id);
-      if (!state) return { state: "unknown" };
-      const previous = state.deliveries.get(correlation);
-      if (previous) return { state: "accepted", admission: previous };
+      if (!state) return { status: "unknown" };
+      const evidence = (): DeliveryEvidence | undefined => {
+        const delivery = state.deliveries.get(correlation);
+        return delivery &&
+          { status: delivery.status, turnID: delivery.admission.turnID };
+      };
+      const previous = evidence();
+      if (previous) return previous;
       const turn = state.turn;
-      if (turn?.input.correlation !== correlation) {
+      if (turn?.correlation !== correlation) {
         return {
-          state: state.rejected.has(correlation) ? "not-accepted" : "unknown",
+          status: state.rejected.has(correlation) ? "lost" : "unknown",
         };
       }
       const deadline = budget(
@@ -1187,14 +1233,12 @@ class AntigravityAdapter implements AdapterInstance {
           ]);
         }
         this.#runningStart(call);
-        return turn.published
-          ? { state: "accepted", admission: turn.admission }
-          : { state: "unknown" };
+        return evidence() ?? { status: "unknown" };
       } finally {
         deadline.removeEventListener("abort", cancel);
       }
     },
-    abort: (input: TurnAbortInput, call: AdapterCall) => {
+    abort: (input, call) => {
       const { start, runtime } = this.#active(call);
       const state = this.#session(input.sessionID);
       const turn = state.turn;
@@ -1208,7 +1252,7 @@ class AntigravityAdapter implements AdapterInstance {
       const watchdog = typeof configured === "number" && configured > 0
         ? configured
         : 2000;
-      return withAdapterEffect(call, async () => {
+      return withEffect(call, async () => {
         this.#requireRuntime(start, runtime, call);
         if (state.turn !== turn) return { confirmed: false };
         turn.cancelRequested = true;
@@ -1219,12 +1263,14 @@ class AntigravityAdapter implements AdapterInstance {
           this.#cancelOffers(input.sessionID);
           return write;
         });
+        // ACP has no prompt queue, and this adapter refuses a second prompt.
+        const remainingQueued: readonly string[] = [];
         if (outcome !== "wedged") {
-          return { confirmed: outcome === "interrupted" };
+          return { confirmed: outcome === "interrupted", remainingQueued };
         }
         start.signal.throwIfAborted();
         await this.#recycle(start, runtime);
-        return { confirmed: true };
+        return { confirmed: true, remainingQueued };
       });
     },
   };
@@ -1309,8 +1355,8 @@ class AntigravityAdapter implements AdapterInstance {
     return true;
   }
 
-  readonly requests = {
-    list: (id: SessionID | undefined, call: ReadCall) => {
+  readonly requests: RequestCapability = {
+    list: (id, call) => {
       const { runtime } = this.#active(call);
       const items = [...this.#offers.values()].map(({ offer }) => offer).filter(
         (offer) =>
@@ -1319,10 +1365,7 @@ class AntigravityAdapter implements AdapterInstance {
       );
       return Promise.resolve({ items, authority: "complete" as const });
     },
-    reply: async (
-      input: RequestReplyInput,
-      call: AdapterCall,
-    ): Promise<ReplyReceipt> => {
+    reply: async (input, call): Promise<ReplyReceipt> => {
       const { start, runtime } = this.#active(call);
       const key = JSON.stringify([
         input.sessionID,
@@ -1352,7 +1395,7 @@ class AntigravityAdapter implements AdapterInstance {
       const outcome = approvalOutcome(approval.offer, input.response);
       if (!outcome) throw failure("invalid", "invalid-acp-approval-response");
       this.#reserved.add(input.requestID);
-      const pending = withAdapterEffect(call, async () => {
+      const pending = withEffect(call, async () => {
         this.#requireRuntime(start, runtime, call);
         if (this.#offers.get(input.requestID) !== approval) {
           return this.#closedReceipt(input);
@@ -1382,15 +1425,15 @@ class AntigravityAdapter implements AdapterInstance {
     },
   };
 
-  readonly options = {
-    list: (id: SessionID | undefined, call: ReadCall) => {
+  readonly options: OptionCapability = {
+    list: (id, call) => {
       this.#active(call);
-      return Promise.resolve(id ? this.#session(id).options : []);
+      return Promise.resolve({ options: id ? this.#session(id).options : [] });
     },
-    set: (id: SessionID, changes: OptionValues, call: AdapterCall) => {
+    set: ({ sessionID, options: changes }, call) => {
       const { start, runtime } = this.#active(call);
-      const state = this.#session(id);
-      return withAdapterEffect(call, async () => {
+      const state = this.#session(sessionID);
+      return withEffect(call, async () => {
         this.#requireRuntime(start, runtime, call);
         await this.#loadForMutation(runtime, state, call.signal);
         let applied = false;
@@ -1412,7 +1455,7 @@ class AntigravityAdapter implements AdapterInstance {
             this.#requireRuntime(start, runtime, call);
             this.#options(state, result);
           }
-          return state.options;
+          return { applied: appliedOptions(state.options, changes) };
         } catch (error) {
           if (
             applied && error instanceof AdapterError && error.effect === "none"
@@ -1425,8 +1468,8 @@ class AntigravityAdapter implements AdapterInstance {
     },
   };
 
-  readonly auth = {
-    status: (call: ReadCall) => {
+  readonly auth: AuthCapability = {
+    status: (call) => {
       this.#active(call);
       return Promise.resolve(this.#auth);
     },

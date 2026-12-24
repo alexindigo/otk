@@ -2,19 +2,24 @@
 import type {
   AdapterInstance,
   AdapterRegistration,
-  AdapterSettings,
   StartResult,
 } from "./adapter.ts";
-import type { RequestReplyInput, TurnSendInput } from "./capabilities.ts";
 import { type AdapterCall, AdapterError, type ReadCall } from "./errors.ts";
 import type { AdapterEvent, EventEnvelope } from "./events.ts";
-import type { MessageFact } from "./facts.ts";
+import type {
+  MessageFact,
+  PromptPart,
+  SessionCapabilities,
+  TurnSendInput,
+} from "./facts.ts";
 import type {
   CorrelationID,
   OperationID,
   RequestID,
   SessionID,
+  TurnID,
 } from "./ids.ts";
+import type { AdapterSettings } from "./open.ts";
 import { undeclaredCapabilities } from "./capability-check.ts";
 import { createAdapterReducer, transcriptMessages } from "./reducer.ts";
 import {
@@ -411,7 +416,22 @@ async function restartAfterStop(
   }
 }
 
+/** What a scenario proves, the start must also have reported. */
+function requireReported(
+  started: Started,
+  ...flags: readonly (keyof SessionCapabilities)[]
+) {
+  const unreported = flags.filter((flag) =>
+    started.result.capabilities[flag] !== true
+  );
+  assert(
+    !unreported.length,
+    `Start did not report ${unreported.join(", ")}`,
+  );
+}
+
 async function create(started: Started): Promise<SessionID> {
+  requireReported(started, "createSession");
   const sessions = started.instance.sessions;
   assert(sessions.create, "Missing sessions.create()");
   const { session } = await sessions.create({}, started.call());
@@ -429,8 +449,9 @@ async function create(started: Started): Promise<SessionID> {
 }
 
 async function watch(started: Started, id: SessionID) {
+  requireReported(started, "watchTranscript");
   const transcripts = started.instance.transcripts;
-  assert(transcripts?.watch, "Missing transcripts.watch()");
+  assert(transcripts, "Missing transcripts.watch()");
   const { watchID } = await transcripts.watch(id, started.call());
   await started.observed.event(
     "transcript.reset",
@@ -440,7 +461,65 @@ async function watch(started: Started, id: SessionID) {
 }
 
 function prompt(sessionID: SessionID, text = "Say hello."): TurnSendInput {
-  return { sessionID, text, correlation: crypto.randomUUID() as CorrelationID };
+  return {
+    sessionID,
+    parts: [{ kind: "text", text }],
+    correlation: crypto.randomUUID() as CorrelationID,
+  };
+}
+
+/** Whether one user message holds exactly the text the prompt sent. */
+function hasPrompt(
+  messages: readonly MessageFact[],
+  input: TurnSendInput,
+): boolean {
+  const joined = (parts: readonly { kind: string; text?: string }[]) =>
+    parts.map((part) => part.kind === "text" ? part.text : "").join("");
+  return messages.some((message) =>
+    message.role === "user" && joined(message.parts) === joined(input.parts)
+  );
+}
+
+function requireTurns(started: Started) {
+  requireReported(started, "send");
+  const turns = started.instance.turns;
+  assert(turns, "Missing turns.send()");
+  return turns;
+}
+
+/** Input the adapter cannot carry is refused whole, before any effect. */
+async function refuseUnsupported(
+  started: Started,
+  fixture: ConformanceFixture,
+  id: SessionID,
+) {
+  const input = prompt(id, fixture.prompt);
+  const kind = "conformance-unsupported";
+  const cases = [
+    ["part kind", {
+      ...input,
+      parts: [...input.parts, { kind } as unknown as PromptPart],
+    }],
+    ["delivery mode", { ...input, delivery: kind }],
+  ] as const;
+  const turns = requireTurns(started);
+  const writes = fixture.promptWrites?.();
+  for (const [label, unsupported] of cases) {
+    let fences = 0;
+    const outcome = await turns.send(
+      unsupported,
+      started.call(() => {
+        fences++;
+        return Promise.reject(new Error("Unsupported input crossed the fence"));
+      }),
+    ).catch((error: unknown) => error);
+    assert(
+      outcome instanceof AdapterError && fences === 0 &&
+        outcome.category === "unsupported" && outcome.effect === "none" &&
+        fixture.promptWrites?.() === writes,
+      `Unsupported ${label} was not refused before any effect`,
+    );
+  }
 }
 
 function assistantText(messages: readonly MessageFact[]): string {
@@ -531,9 +610,13 @@ async function streamTurn(
 ) {
   const id = await create(started);
   await watch(started, id);
-  const turns = started.instance.turns;
-  assert(turns?.send, "Missing turns.send()");
-  const input = prompt(id, fixture.prompt);
+  const turns = requireTurns(started);
+  if (!midTurn) await refuseUnsupported(started, fixture, id);
+  const { deliveryModes } = started.result.capabilities;
+  const input: TurnSendInput = {
+    ...prompt(id, fixture.prompt),
+    ...(deliveryModes?.includes("send") ? { delivery: "send" } : {}),
+  };
   const admission = await turns.send(input, started.call());
   assert(
     admission.correlation === input.correlation && admission.turnID,
@@ -560,7 +643,7 @@ async function streamTurn(
   let cut: { seq: number; prefix: string } | undefined;
   if (midTurn) {
     const transcripts = started.instance.transcripts;
-    assert(transcripts?.unwatch, "Missing transcripts.unwatch()");
+    assert(transcripts, "Missing transcripts.unwatch()");
     const previous = inspectTranscript(started, id).watchID;
     await transcripts.unwatch(id, previous, started.call());
     const replacement = await watch(started, id);
@@ -629,6 +712,10 @@ async function streamTurn(
   );
   assert(ended.outcome === "completed", `Turn ended as ${ended.outcome}`);
   await compareTranscript(started, id, fixture.finalText);
+  assert(
+    hasPrompt(transcriptMessages(inspectTranscript(started, id)), input),
+    "The prompt is not in the transcript as it was sent",
+  );
   if (
     fixture.finalText &&
     /[\uD800-\uDBFF][\uDC00-\uDFFF]/.test(fixture.finalText)
@@ -643,22 +730,25 @@ async function streamTurn(
   }
   return midTurn
     ? "Replaced a watch during streaming; final text and IDs matched cold history."
-    : "Observed admission before completion, text deltas, part finalization, and a completed turn.";
+    : "Refused an unsupported part and delivery mode without effect; observed admission before completion, text deltas, part finalization, and a completed turn.";
 }
 
 async function abortTurn(started: Started, fixture: ConformanceFixture) {
   const id = await create(started);
   await watch(started, id);
-  const turns = started.instance.turns;
-  assert(turns?.send && turns.abort, "Missing send or abort");
+  requireReported(started, "abort");
+  const turns = requireTurns(started);
+  assert(turns.abort, "Missing abort");
   const { turnID } = await turns.send(
     prompt(id, fixture.prompt),
     started.call(),
   );
   assert(turnID, "Missing turn ID");
   await started.observed.event("part.delta", (event) => event.sessionID === id);
+  const clearing = await clearQueued(started, { sessionID: id, turnID });
   assert(
-    (await turns.abort({ sessionID: id, turnID }, started.call())).confirmed,
+    clearing ??
+      (await turns.abort({ sessionID: id, turnID }, started.call())).confirmed,
     "Abort was not confirmed",
   );
   const ended = await started.observed.event(
@@ -669,7 +759,42 @@ async function abortTurn(started: Started, fixture: ConformanceFixture) {
     ended.outcome === "interrupted",
     `Aborted turn ended as ${ended.outcome}`,
   );
-  return "Aborted an open streaming turn, with confirmation and an interrupted outcome.";
+  return `Aborted an open streaming turn, with confirmation and an interrupted outcome; clearing the queue was ${
+    clearing === undefined ? "refused without effect" : "confirmed"
+  }.`;
+}
+
+/**
+ * Aborts and clears the queue: either that is confirmed by listing what
+ * remains (nothing), or it is refused before any effect (undefined).
+ */
+async function clearQueued(
+  started: Started,
+  input: { readonly sessionID: SessionID; readonly turnID: TurnID },
+): Promise<boolean | undefined> {
+  let fences = 0;
+  const outcome = await started.instance.turns!.abort!(
+    { ...input, clearQueued: true },
+    started.call(() => {
+      fences++;
+      return Promise.resolve();
+    }),
+  ).catch((error: unknown) => error);
+  if (outcome instanceof AdapterError && outcome.category === "unsupported") {
+    requireEffect(outcome, "none");
+    assert(fences === 0, "Refused queue clearing crossed the fence");
+    return;
+  }
+  if (outcome instanceof Error) throw outcome;
+  const { confirmed, remainingQueued } = outcome as {
+    readonly confirmed: boolean;
+    readonly remainingQueued?: readonly string[];
+  };
+  assert(
+    remainingQueued?.length === 0,
+    "Abort did not say that no queued prompt remains",
+  );
+  return confirmed;
 }
 
 type Approval = Extract<
@@ -697,11 +822,10 @@ function project(started: Started) {
 async function approve(started: Started, fixture: ConformanceFixture) {
   const id = await create(started);
   await watch(started, id);
-  const { turns, requests } = started.instance;
-  assert(
-    turns?.send && requests?.list && requests.reply,
-    "Missing send, request listing, or reply",
-  );
+  requireReported(started, "requests");
+  const turns = requireTurns(started);
+  const { requests } = started.instance;
+  assert(requests, "Missing request listing or reply");
   const { turnID } = await turns.send(
     prompt(id, fixture.prompt),
     started.call(),
@@ -719,10 +843,10 @@ async function approve(started: Started, fixture: ConformanceFixture) {
   requireCallbackApproval(request);
   const choiceID = fixture.replyChoice ?? request.choices[0]?.id;
   assert(choiceID, "Fixture approval has no choice");
-  const input: RequestReplyInput = {
+  const input = {
     sessionID: id,
     requestID: request.id,
-    response: { kind: "approval", choiceID },
+    response: { kind: "approval" as const, choiceID },
     idempotencyKey: crypto.randomUUID(),
   };
   assert(
@@ -751,7 +875,7 @@ async function approve(started: Started, fixture: ConformanceFixture) {
     );
   }
   const gone = await reject(() =>
-    requests.reply!({
+    requests.reply({
       ...input,
       requestID: crypto.randomUUID() as RequestID,
       idempotencyKey: crypto.randomUUID(),
@@ -784,9 +908,9 @@ async function approve(started: Started, fixture: ConformanceFixture) {
 
 async function effectFence(started: Started, fixture: ConformanceFixture) {
   const id = await create(started);
-  const turns = started.instance.turns;
+  const turns = requireTurns(started);
   assert(
-    turns?.send && turns.lookup && fixture.armAdmissionFault &&
+    turns.lookup && fixture.armAdmissionFault &&
       fixture.promptWrites,
     "Missing delivery recovery or transport fault control",
   );
@@ -794,7 +918,7 @@ async function effectFence(started: Started, fixture: ConformanceFixture) {
   const writes = fixture.promptWrites();
   let fences = 0;
   const none = await reject(() =>
-    turns.send!(
+    turns.send(
       before,
       started.call(() => {
         fences++;
@@ -808,15 +932,15 @@ async function effectFence(started: Started, fixture: ConformanceFixture) {
     fixture.promptWrites() === writes,
     "Pre-fence rejection wrote a native prompt",
   );
+  const denied = await turns.lookup(id, before.correlation, started.call());
   assert(
-    (await turns.lookup(id, before.correlation, started.call())).state ===
-      "not-accepted",
-    "Rejected mutation was observed natively",
+    denied.status === "lost" && !denied.turnID && !denied.messageID,
+    `Rejected prompt was reported as ${denied.status}`,
   );
   await fixture.armAdmissionFault();
   const after = prompt(id, fixture.prompt);
   const uncertain = await reject(() =>
-    turns.send!(
+    turns.send(
       after,
       started.call(() => {
         fences++;
@@ -835,15 +959,14 @@ async function effectFence(started: Started, fixture: ConformanceFixture) {
   );
   const evidence = await turns.lookup(id, after.correlation, started.call());
   assert(
-    evidence.state === "accepted" &&
-      evidence.admission.correlation === after.correlation,
-    "Lookup did not recover delivery",
+    evidence.turnID &&
+      ["queued", "running", "completed"].includes(evidence.status),
+    `Lookup did not recover delivery: ${evidence.status}`,
   );
   await fixture.release?.();
   const ended = await started.observed.event(
     "turn.ended",
-    (event) =>
-      event.sessionID === id && event.turnID === evidence.admission.turnID,
+    (event) => event.sessionID === id && event.turnID === evidence.turnID,
   );
   assert(
     ended.outcome === "completed",
@@ -868,6 +991,11 @@ async function effectFence(started: Started, fixture: ConformanceFixture) {
     history.items.filter((message) => message.role === "user").length === 1,
     "Recovered history did not contain exactly one user message",
   );
+  const settled = await turns.lookup(id, after.correlation, started.call());
+  assert(
+    settled.status === "completed" && settled.turnID === evidence.turnID,
+    `Completed prompt was reported as ${settled.status}`,
+  );
   const duplicate = await turns.send(
     after,
     started.call(() =>
@@ -875,7 +1003,7 @@ async function effectFence(started: Started, fixture: ConformanceFixture) {
     ),
   );
   assert(
-    duplicate.turnID === evidence.admission.turnID,
+    duplicate.turnID === evidence.turnID,
     "Retry returned a different admission",
   );
   assert(
@@ -897,9 +1025,7 @@ async function replacementTurn(
 ) {
   await watch(started, id);
   const input = prompt(id, fixture.secondPrompt ?? "Replacement prompt");
-  const turns = started.instance.turns;
-  assert(turns?.send, "Missing turns.send()");
-  const admission = await turns.send(input, started.call());
+  const admission = await requireTurns(started).send(input, started.call());
   assert(admission.turnID, "Replacement prompt has no turn ID");
   const began = await started.observed.event(
     "turn.started",
@@ -925,12 +1051,7 @@ async function replacementTurn(
     started.call(),
   )).items;
   assert(
-    messages.some((message) =>
-      message.role === "user" &&
-      message.parts.some((part) =>
-        part.kind === "text" && part.text === input.text
-      )
-    ),
+    hasPrompt(messages, input),
     "Replacement prompt is missing from cold history",
   );
   if (fixture.secondText) {
@@ -960,11 +1081,9 @@ function callbackEnd(
 async function restartRuntime(started: Started, fixture: ConformanceFixture) {
   assert(fixture.restart, "Missing runtime restart control");
   const id = await create(started);
-  const { turns, requests } = started.instance;
-  assert(
-    turns?.send && requests?.list && requests.reply,
-    "Missing turn and approval capabilities",
-  );
+  const turns = requireTurns(started);
+  const { requests } = started.instance;
+  assert(requests, "Missing approval capability");
   await watch(started, id);
   const admission = await turns.send(
     prompt(id, fixture.prompt),
@@ -1063,12 +1182,8 @@ async function isolate(
     const firstBefore = started.observed.events.length;
     const secondBefore = second.observed.events.length;
     await Promise.all([watch(started, firstID), watch(second, secondID)]);
-    const firstTurns = started.instance.turns;
-    const secondTurns = second.instance.turns;
-    assert(
-      firstTurns?.send && secondTurns?.send,
-      "Missing send in one instance",
-    );
+    const firstTurns = requireTurns(started);
+    const secondTurns = requireTurns(second);
     const [first, last] = await Promise.all([
       firstTurns.send(prompt(firstID, fixture.prompt), started.call()),
       secondTurns.send(prompt(secondID, fixture.secondPrompt), second.call()),
