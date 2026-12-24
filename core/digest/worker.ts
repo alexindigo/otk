@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
+  coverageOnlyDirty,
   type DigestExecution,
   type DigestPublication,
   DigestScheduler,
@@ -1619,6 +1620,8 @@ function handle(message: ToWorker): void {
                     ) scheduler!.enqueue(identity, "attention");
                     continue;
                   }
+                  // Event coverage alone never introduces a session.
+                  if (!row && coverageOnlyDirty(dirty)) continue;
                   if (
                     !row || dirty.reason === "presence" ||
                     dirty.reason === "metadata"
@@ -1629,6 +1632,7 @@ function handle(message: ToWorker): void {
                     dirty.sessionID,
                     dirty.revision,
                     dirty.messages,
+                    dirty.sequence,
                   );
                   scheduler!.enqueue(
                     {

@@ -1928,6 +1928,7 @@ export class OpencodeV1DigestSink {
     id: string,
     revision: number,
     _messages?: readonly string[],
+    _sequence?: { from: number; through: number },
   ): void {
     this.#lists.invalidate();
     this.#invalidateScan(id, revision);

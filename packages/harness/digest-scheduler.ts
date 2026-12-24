@@ -4,6 +4,7 @@ import type {
   DigestExecution,
   DigestIdentity,
   DigestJob,
+  DigestJobKeys,
   DigestPolicy,
   DigestPriority,
   DigestScope,
@@ -11,7 +12,12 @@ import type {
   DirtySession,
 } from "./digest.ts";
 import { ReadyQueue } from "./ready-queue.ts";
-import { digestRowFloor } from "./digest.ts";
+import {
+  digestJobKeys,
+  digestRowFloor,
+  limitDigestJobKeys,
+  mergeDigestJobKeys,
+} from "./digest.ts";
 const rank: Record<DigestPriority, number> = {
   interactive: 0,
   attention: 1,
@@ -82,6 +88,15 @@ export class DigestRowCost {
       Math.max(digestRowFloor(policy), Math.floor(policy.slicems / perRow)),
     );
   }
+}
+/** A job always names its key list; coverage only when it has some. */
+export function admittedKeys(
+  keys: DigestJobKeys,
+): Pick<DigestJob, "messages" | "sequence"> {
+  return {
+    messages: keys.messages,
+    ...(keys.sequence ? { sequence: keys.sequence } : {}),
+  };
 }
 /** One cooperative executor. Waiting lifetimes have no executing turn. */
 export class DigestScheduler {
@@ -225,12 +240,14 @@ export class DigestScheduler {
         pending.job.revision,
         dirty?.revision ?? 0,
       );
-      pending.job.messages = pending.job.messages && dirty?.messages
-        ? [...new Set([...pending.job.messages, ...dirty.messages])]
-        : undefined;
-      if ((pending.job.messages?.length ?? 0) > this.policy.maxpending) {
-        pending.job.messages = undefined;
-      }
+      const keys = mergeDigestJobKeys(
+        pending.job,
+        digestJobKeys(dirty),
+        this.policy.maxpending,
+      );
+      pending.job.messages = keys.messages;
+      if (keys.sequence) pending.job.sequence = keys.sequence;
+      else delete pending.job.sequence;
       pending.changed = true;
       if (!pending.active) this.#jobs.add(pending);
       this.#reindexTurns();
@@ -240,10 +257,9 @@ export class DigestScheduler {
         job: {
           ...identity,
           revision: dirty?.revision ?? 0,
-          messages: dirty?.messages?.length &&
-              dirty.messages.length <= this.policy.maxpending
-            ? [...new Set(dirty.messages)]
-            : undefined,
+          ...admittedKeys(
+            limitDigestJobKeys(digestJobKeys(dirty), this.policy.maxpending),
+          ),
         },
         priority,
         order: this.#order++,

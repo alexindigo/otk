@@ -155,6 +155,16 @@ export interface TranscriptReport {
   delivered?: DeliveryFact[];
 }
 
+/** One contiguous range of a session's native durable event sequence whose
+ * transcript effects the adapter has already reported on this stream.
+ * @implementedBy adapter */
+export interface TranscriptSequenceReport {
+  stream: StreamID;
+  session: SessionID;
+  from: number;
+  through: number;
+}
+
 /** Design section 2.4: an in-stream cut, not a pulled list. @implementedBy adapter */
 export interface RequestsComplete {
   ids: string[];
@@ -206,6 +216,8 @@ export interface ReportPort {
   status(input: StatusReport): void;
   sessions(input: SessionsReport): void;
   transcript(input: TranscriptReport): void;
+  /** Optional: adapters without durable sequences never call it. */
+  transcriptSequence?(input: TranscriptSequenceReport): void;
   requests(input: RequestsReport): void;
   requestsAtLocation?(input: LocationRequestsReport): void;
   projects(input: ProjectsReport): void;
