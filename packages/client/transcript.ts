@@ -485,6 +485,7 @@ export function createTranscript(
   reportOperation?: import("./failure-features.ts").OperationReportPort,
   verdicts?: SessionVerdicts,
   cache?: LocalCache,
+  onSessionOwner?: (target: BodyTarget, owner: string) => void,
 ): TranscriptOwner {
   // This transcript owns its read failures (plan decision 3): one notice
   // cause per failure kind, retired when a read of this session succeeds.
@@ -553,7 +554,8 @@ export function createTranscript(
     }
     subscribed = false;
   }
-  const reportNotices = (info: ContentSession) => {
+  function reportSessionMetadata(info: ContentSession) {
+    if (info.owner) onSessionOwner?.(target, info.owner);
     for (const notice of info.notices ?? []) {
       if (notice.code === "queued-messages.unsupported") continue;
       const options = {
@@ -565,7 +567,7 @@ export function createTranscript(
       const cause = new RequestFailure(notice);
       reportOperation?.(operationFailure(cause, options));
     }
-  };
+  }
   const requests = connection(target.sidecarId).attention;
   const requestEntry = (id: string) => entry(target.sidecarId, id);
   const projection = createTranscriptProjection();
@@ -682,7 +684,7 @@ export function createTranscript(
       }
       draft.info = page.session;
     });
-    reportNotices(page.session);
+    reportSessionMetadata(page.session);
     readRecovered();
     if (readFacts) readStage("ready", readFacts.generation, page.items.length);
     queueMicrotask(reserve);
@@ -1711,7 +1713,7 @@ export function createTranscript(
       if (clearLoad) draft.load = undefined;
     });
     persistCachedWindow();
-    if (info) reportNotices(info);
+    reportSessionMetadata(info);
     // Head repair's caller will run the batch. Otherwise only an on-screen
     // transcript bridges automatically, after newest waiters can settle.
     if (

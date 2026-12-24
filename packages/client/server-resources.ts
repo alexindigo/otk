@@ -362,6 +362,7 @@ export interface ServerResources {
   server(id: string): SidecarState | undefined;
   connected(id: string): boolean;
   linked(id: string, sessionID?: string): boolean;
+  rememberSessionOwner(id: string, sessionID: string, owner: string): void;
   advertised(
     id: string,
     capability: CapabilityName,
@@ -2710,6 +2711,9 @@ export function createServerResources(o: {
     server,
     connected,
     linked,
+    rememberSessionOwner(id, sessionID, owner) {
+      rememberSessionOwners(id, [[sessionID, owner]]);
+    },
     declares,
     advertised,
     instanceReady,
