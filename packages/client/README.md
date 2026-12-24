@@ -612,14 +612,21 @@ retaining another collection.
 Same-authority newest-page reconciliation retains acquired messages preceding
 its covered suffix. Covered absences, explicit removals, a complete source page
 and changed epoch or transcript version still retire their authoritative scope.
-Replacement pages and recovery parts preserve last-good unfinished text when
-native source coverage is shorter or empty. The existing stream stamp carries
-optional UTF-16 `sourceLength`, so Markdown presentation changes do not
-masquerade as source regression. Incoming epoch/replacement fences still apply;
-explicit removals and terminal snapshots remain authoritative. Retained event
-source stays refreshing across a transport gap; unaligned deltas cannot
-overwrite a newer replacement-only HTTP checkpoint. Terminal recovery reconciles
-the complete native source, including bytes missed during the outage.
+Clockless browser and held previews join through the same acquired-range owner:
+their identities can witness overlap, but never certify current page coverage. A
+held window keeps older cached rows and prunes only covered absences; an empty
+held window clears the cached preview. A disjoint newest page retains the older
+range behind a gap. Its key stays stable while the older range survives pruning.
+On-screen acquisition bridges that gap up to `bridgepages`, leaving the existing
+marker when the ranges remain disjoint. Replacement pages and recovery parts
+preserve last-good unfinished text when native source coverage is shorter or
+empty. The existing stream stamp carries optional UTF-16 `sourceLength`, so
+Markdown presentation changes do not masquerade as source regression. Incoming
+epoch/replacement fences still apply; explicit removals and terminal snapshots
+remain authoritative. Retained event source stays refreshing across a transport
+gap; unaligned deltas cannot overwrite a newer replacement-only HTTP checkpoint.
+Terminal recovery reconciles the complete native source, including bytes missed
+during the outage.
 
 `MessagePage.version` and `transcript.state.version` identify the producer
 generation/session-boundary revision, separately from demand-epoch sequencing.
@@ -651,24 +658,54 @@ Helper updates preserve parent source/native completion clocks and unrelated
 reply identities; removal, cooling and replacement release the source-free link
 index. No helper RPC, child transcript cache or timer belongs to the view.
 
-`createTranscripts({connection, entry, entities?, factory?, clock?})` owns one
-canonical `createTranscript` per `sessionKey(server, session)`. `setDemand`
-replaces active scope/screen demand, `interact` refreshes that scope's clock,
-and `preload` gives an attention scope its temporary lease. Resources wait for
-an explicit/welcomed policy. One shared queue bounds page reads per server and
-prioritizes selection, attention and recently interacted scopes. Atomic body
-pushes can paint before scalar metadata, but the shared admission slot belongs
-to the full page request until coverage completes or it retires. Warm hydration
-cannot turn early painting into unbounded unfinished metadata. Hydration
-publishes newest10 before acquiring next10. `viewport({first,last})` uses native
-message identities to refill at `MESSAGE_ADMISSION_WATERMARK` (20), with a
-ten-message reserve; `ensure(id)` follows the same cursor chain and `pin(ids)`
-retains interaction identities. Screen and warm consumers borrow the same
-bodies, not a snapshot cache. Visited pages survive while warm; a background
-live tail stays bounded. Warm owners also reduce live permission/question
-changes, so returning to a session cannot restore an already answered approval
-target. Cooling aborts reads and releases subscriptions, replay and message
-maps.
+`createTranscripts({connection, entry, entities?, factory?, clock?, projectReleased?, retainEntry?})`
+owns one canonical `createTranscript` per `sessionKey(server, session)`.
+`setDemand` replaces active scope/screen demand, `interact` refreshes that
+scope's clock, and `preload` gives an attention scope its temporary lease.
+Resources wait for an explicit/welcomed policy. One shared queue bounds page
+reads per server and prioritizes selection, attention, recently interacted
+scopes, supervised sessions, then idle opened history. Preview-only selection
+paints cached rows without admitting a read or taking an opened-entry lease. A
+never-opened preview goes cold and clears its body when left; a previously
+opened session keeps its body and lease while previewed. Atomic body pushes can
+paint before scalar metadata, but the shared admission slot belongs to the full
+page request until coverage completes or it retires. Warm hydration cannot turn
+early painting into unbounded unfinished metadata. Hydration publishes newest10
+before acquiring next10. `viewport({first,last})` uses native message identities
+to refill at `MESSAGE_ADMISSION_WATERMARK` (20), with a ten-message reserve.
+On-screen geometry keeps filling short folded history toward two screens,
+including when a live tail needs its unknown cursor repaired. A fresh
+post-prepend sample survives read settlement; each sample can continue one
+bounded gap bridge silently until the ranges join or the viewport fills.
+Exhaustion or a page failure stops automatic filling; the existing Retry remains
+available. `ensure(id)` follows the same cursor chain and `pin(ids)` retains
+interaction identities. Screen and warm consumers borrow the same bodies, not a
+snapshot cache. A session opened on screen keeps all loaded history and its
+subscription for the page lifetime, across scope changes and `coolms`. Each
+opened record borrows exactly one index-entry reference through `retainEntry`,
+so off-screen project and deletion facts remain available through the existing
+view lease. Dropping that record releases its reference; late metadata uses
+ordinary structural index reconciliation. Deletion, a Directory refusal or
+project release ends that retention when the session is no longer selected.
+Removing a server drops its opened targets; a different signed-in user releases
+every body on that server, including selection, without saving the previous
+user's history to the new cache. Opened selected and preview targets renew their
+entry leases; selection reacquires from nothing or the new user's own cache.
+Reconnecting as the same user retains the bodies. Never-opened background live
+tails keep their existing trimming, parking, reserve and timed cooling. Warm
+owners also reduce live permission/question changes, so returning to a session
+cannot restore an already answered approval target. Cooling aborts reads and
+releases subscriptions, replay and message maps.
+
+ServerResources releases off-screen bodies when the shared project row moves to
+Inactive or Archived, or the project disappears from a complete inbox. The
+placement owner, not the inactive policy flag, decides whether work is live.
+Release decisions wait for fresh entities and completed history discovery, then
+recompute; ordinary updates inspect only changed project keys.
+`FrameObserver.projects` forwards the change to `transcripts.projectsChanged`.
+Unknown sessions are not released and selection stays resident until left. Body
+release preserves tabs, drafts, local pending/unsent entries and the source-free
+reading anchor. Reactivated projects acquire bodies normally on demand.
 
 `latest(signal?)` joins that same owner's initial/reconnect newest-page and
 live-tail authority. A current live tail resolves without another read; a
@@ -726,10 +763,10 @@ session; crumbs and quiet task members remain metadata-only. In addition, the
 transcript collection borrows the canonical entity verdict for working, blocked
 and finished-unseen sessions, including outside the current project and on other
 sidecars. Those sessions and selection retain their own native tail
-independently of timed scope warmth. Stale evidence keeps last-good content, but
-cannot admit new residency or prove fresh attention. Visibility/Settings
-releases screen demand. Metadata, drafts and seen/finish state are independent
-of body cooling.
+independently of timed scope warmth, as do previously opened sessions. Stale
+evidence keeps last-good content, but cannot admit new residency or prove fresh
+attention. Visibility/Settings releases screen demand. Metadata, drafts and
+seen/finish state are independent of body cooling.
 
 `rpc.call(method, params, signal?)` derives its input and result types from
 `@otk/protocol`'s declaration-mergeable `RpcMethods` interface. Callers do not

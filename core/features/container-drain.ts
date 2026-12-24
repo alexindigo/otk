@@ -804,6 +804,7 @@ export class ContainerDrainCoordinator {
           }
         }
       } else if (drain.state === "active" && drain.targetInstance) {
+        this.deps.store.resetFailedSessions(drain.id);
         liveTargets.add(drain.targetInstance);
         this.#attachDrainWatchers(
           drain.id,
@@ -1673,6 +1674,28 @@ export class ContainerDrainCoordinator {
         continue;
       }
 
+      const recordFailedAttempt = (
+        ids: readonly string[],
+        reason: string,
+        count = ids.length,
+      ) => {
+        const next = drainFailureTransition(
+          prevState?.attempts ?? 0,
+          this.#maxAttempts,
+        );
+        this.deps.store.setSessionStates(drainID, ids, next.state, {
+          attempts: next.attempts,
+          reason,
+        });
+        if (next.retry) {
+          busySessions += count;
+          this.#scheduleTreeRetry(drainID, rootID, next.attempts);
+        } else {
+          blockedSessions += count;
+          addReason(reason);
+        }
+      };
+
       const initialFenceIDs = new Set<string>([
         rootID,
         ...knownGroup,
@@ -1733,21 +1756,7 @@ export class ContainerDrainCoordinator {
         if (quiescenceFailureReason !== undefined) {
           const reason = sanitizeDrainReason(quiescenceFailureReason);
           const affected = [...new Set([rootID, ...knownGroup])];
-          const next = drainFailureTransition(
-            existingStates.get(rootID)?.attempts ?? 0,
-            this.#maxAttempts,
-          );
-          this.deps.store.setSessionStates(drainID, affected, next.state, {
-            attempts: next.attempts,
-            reason,
-          });
-          if (next.retry) {
-            busySessions += knownGroup.size;
-            this.#scheduleTreeRetry(drainID, rootID, next.attempts);
-          } else {
-            blockedSessions += knownGroup.size;
-            addReason(reason);
-          }
+          recordFailedAttempt(affected, reason, knownGroup.size);
           continue;
         }
 
@@ -1840,12 +1849,16 @@ export class ContainerDrainCoordinator {
         // session's effective selection once no subagent is running on source).
         const rootQ = quiescenceByID.get(rootID)!;
         const targetCatalog = await readTargetCatalog(rootQ.directory);
+        signal.throwIfAborted();
         const modelVerdict = checkTreeModelAvailability(
           rootQ.effectiveSelection,
           targetCatalog,
         );
         if (modelVerdict.state === "unknown") {
-          // Catalog unreadable: hold without setting missingModels / red light.
+          recordFailedAttempt(
+            treeIDs,
+            "Could not read available models on target container",
+          );
           continue;
         }
         if (modelVerdict.state === "missing") {
@@ -1892,21 +1905,7 @@ export class ContainerDrainCoordinator {
             reason,
             "Session transfer failed",
           );
-          const next = drainFailureTransition(
-            existingStates.get(rootID)?.attempts ?? 0,
-            this.#maxAttempts,
-          );
-          this.deps.store.setSessionStates(drainID, treeIDs, next.state, {
-            attempts: next.attempts,
-            reason: safeReason,
-          });
-          if (next.retry) {
-            busySessions += treeIDs.length;
-            this.#scheduleTreeRetry(drainID, rootID, next.attempts);
-          } else {
-            blockedSessions += treeIDs.length;
-            addReason(safeReason);
-          }
+          recordFailedAttempt(treeIDs, safeReason);
         };
 
         const stepOutcome = await this.#withSessionLock(treeIDs, async () => {

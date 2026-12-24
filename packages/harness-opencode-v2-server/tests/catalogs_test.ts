@@ -15,8 +15,15 @@ import {
   type NativeModel,
   type NativeProvider,
 } from "../catalog-readers.ts";
-import { V2Client } from "../client.ts";
+import {
+  isLocationNotFoundError,
+  readWithLocationFallback,
+  V2Client,
+  V2HttpFailure,
+} from "../client.ts";
 import { CatalogExecutor, V2Catalogs } from "../catalogs.ts";
+import { readAvailableModels } from "../transfer.ts";
+import { V2OperationFailure } from "../native-failures.ts";
 import type { NativeCatalogReads } from "../catalog-facts.ts";
 import { CatalogFiles } from "../catalog-files.ts";
 import { tempDir, test } from "../../../tests/support/resources.ts";
@@ -60,6 +67,185 @@ const config: NativeConfig = [{ type: "directory", path: "/config" }, {
   },
 }];
 const zero = { input: 0, output: 0, cache: { read: 0, write: 0 } };
+
+Deno.test("V2 missing location recognizes native errors and their HTTP wrappers", () => {
+  const kind = "LocationNotFoundError";
+  const message = "Location not found: /deleted-worktree";
+  const native = { _tag: kind, message };
+  const http = new V2HttpFailure(404, { message }, undefined, native);
+  const operation = new V2OperationFailure(
+    "unavailable",
+    "native.unavailable",
+    http,
+  );
+  for (
+    const error of [
+      native,
+      { detail: { kind } },
+      { data: { name: kind } },
+      new V2HttpFailure(404, { message, kind }),
+      new V2HttpFailure(404, { message }, undefined, { name: kind }),
+      new V2OperationFailure("unavailable", "native.unavailable", undefined, {
+        status: 404,
+        reason: message,
+      }),
+      operation,
+    ]
+  ) assert(isLocationNotFoundError(error));
+  for (
+    const error of [
+      new V2HttpFailure(404, { message }, "SessionNotFoundError"),
+      new V2HttpFailure(401, { message }, kind, native),
+      new V2HttpFailure(500, { message }, kind, native),
+      new V2HttpFailure(404, { message: "Not found" }),
+      new TypeError(message),
+    ]
+  ) assertFalse(isLocationNotFoundError(error));
+});
+
+Deno.test("V2 missing location fallback makes one unscoped attempt and propagates its failure", async () => {
+  const scoped = { _tag: "LocationNotFoundError" };
+  const unscoped = new V2HttpFailure(404, {
+    message: "Location not found: /instance",
+  });
+  const locations: (string | undefined)[] = [];
+  const error = await assertRejects(() =>
+    readWithLocationFallback((location) => {
+      locations.push(location?.directory);
+      return Promise.reject(location ? scoped : unscoped);
+    }, "/deleted-worktree")
+  );
+  assertEquals(locations, ["/deleted-worktree", undefined]);
+  assert(error === unscoped);
+});
+
+Deno.test("V2 catalog restarts all model reads at instance scope when a location disappears", async () => {
+  const directory = "/deleted-worktree";
+  const location = { directory: "/instance" };
+  const nativeModel = model();
+  const calls: [string, string | null][] = [];
+  const lifetime = new AbortController();
+  const client = new V2Client(
+    { endpoint: { url: "http://127.0.0.1:42" }, version: "2.5.1", pid: 42 },
+    10_000,
+    lifetime.signal,
+    (input) => {
+      const url = new URL(String(input));
+      const path = url.pathname;
+      const requested = url.searchParams.get("location[directory]");
+      calls.push([path, requested]);
+      if (requested && path !== "/api/model") {
+        return Promise.resolve(Response.json({
+          _tag: "LocationNotFoundError",
+          message: `Location not found: ${directory}`,
+        }, { status: 404 }));
+      }
+      const data = {
+        "/api/agent": [{ id: "build", name: "Build", mode: "primary" }],
+        "/api/model": [requested ? model("discard-this-model") : nativeModel],
+        "/api/provider": [provider],
+        "/api/model/default": nativeModel,
+      };
+      assert(path === "/api/config" || Object.hasOwn(data, path));
+      return Promise.resolve(Response.json(
+        path === "/api/config"
+          ? config
+          : { location, data: data[path as keyof typeof data] },
+      ));
+    },
+  );
+  const readers = catalogReaders(() => client);
+  const catalogs = new V2Catalogs(
+    () => client,
+    () => Promise.resolve(directory),
+    cfg().digest,
+    { pending: 4, concurrency: 2, requestms: 10_000 },
+    () => {},
+  );
+  try {
+    const agents = await readers["catalog.agents"]!(
+      { directory },
+      lifetime.signal,
+    );
+    assertEquals(agents.map((agent) => agent.id), ["build"]);
+    assertEquals(calls.splice(0), [
+      ["/api/agent", directory],
+      ["/api/agent", null],
+    ]);
+    const catalog = await readers["catalog.models"]!(
+      { directory },
+      lifetime.signal,
+    );
+    assertEquals(catalog.default, { provider: "provider", model: "model" });
+    assertEquals(catalog.defaultVariant, "high");
+    assertEquals(catalog.providers[0].models.map(({ id }) => id), ["model"]);
+    assertEquals(calls.splice(0), [
+      ["/api/model", directory],
+      ["/api/provider", directory],
+      ["/api/model", null],
+      ["/api/provider", null],
+      ["/api/model/default", null],
+      ["/api/config", null],
+    ]);
+    assertEquals(
+      await readAvailableModels(
+        {
+          client: () => client,
+          catalogs: () => catalogs,
+        },
+        { directory },
+        lifetime.signal,
+      ),
+      { items: [{ provider: "provider", model: "model", variants: ["high"] }] },
+    );
+  } finally {
+    lifetime.abort();
+    await catalogs.stop();
+    await client.join();
+  }
+});
+
+Deno.test("V2 agent and model catalogs propagate unrelated errors without retrying at instance scope", async () => {
+  const location = { directory: "/deleted-worktree" };
+  const failure = {
+    _tag: "LocationNotFoundError",
+    message: "Location not found: /deleted-worktree",
+  };
+  const cases = [
+    { status: 404, body: { ...failure, _tag: "SessionNotFoundError" } },
+    { status: 404, body: { message: "Not found" } },
+    { status: 401, body: failure },
+    { status: 500, body: failure },
+    { status: undefined },
+  ];
+  for (const { status, body } of cases) {
+    const lifetime = new AbortController();
+    const calls: (string | null)[] = [];
+    const client = new V2Client(
+      { endpoint: { url: "http://127.0.0.1:42" }, version: "2.5.1", pid: 42 },
+      10_000,
+      lifetime.signal,
+      (input) => {
+        calls.push(
+          new URL(String(input)).searchParams.get("location[directory]"),
+        );
+        return status === undefined
+          ? Promise.reject(new TypeError("network error"))
+          : Promise.resolve(Response.json(body, { status }));
+      },
+    );
+    try {
+      const readers = catalogReaders(() => client);
+      for (const kind of ["catalog.agents", "catalog.models"] as const) {
+        await assertRejects(() => readers[kind]!(location, lifetime.signal));
+        assertEquals(calls.splice(0), [location.directory]);
+      }
+    } finally {
+      lifetime.abort();
+      await client.join();
+    }
+  }
+});
 
 Deno.test("CatalogExecutor restarts native reads after stop", async () => {
   const lifetime = new AbortController();

@@ -291,8 +291,14 @@ export function createClientRuntime(
     (id) => resources.localCache?.(id),
     (target, owner) =>
       resources.rememberSessionOwner(target.sidecarId, target.sessionID, owner),
+    resources.projectReleased,
+    (target) =>
+      resources.retainSessionReference(target.sidecarId, target.sessionID),
     environment,
   );
+  scope.add(resources.observe({
+    projects: (id) => session.transcripts.projectsChanged(id),
+  }));
   const hasServer = (id: string) =>
     sidecars.state.list.some((server) => server.id === id);
   const tabStorage = area("sessionStorage");

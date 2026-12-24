@@ -15,10 +15,16 @@ import type {
   PermissionRequest,
   QuestionRequest,
 } from "@otk/protocol";
-import { createTranscripts, type TranscriptClock } from "../transcripts.ts";
+import {
+  createTranscripts,
+  openedReleased,
+  type TranscriptClock,
+} from "../transcripts.ts";
 import { resolveSessionSelectionContext } from "../prompt-selection.ts";
 import { SidecarConnection } from "../connection.ts";
 import { RequestReleased } from "../failures.ts";
+import { createDrafts } from "../drafts.ts";
+import { sessionKey } from "../index.ts";
 import {
   notificationFailure,
   operationFailureNote,
@@ -87,6 +93,8 @@ function fixture(
     undefined,
   entities?: ReturnType<typeof createEntityStateStore>,
   reportOperation?: OperationReportPort,
+  projectReleased?: Parameters<typeof createTranscripts>[0]["projectReleased"],
+  retainEntry?: (value: ReturnType<typeof target>) => () => void,
 ) {
   const time = clock();
   const requests: Extract<ClientFrame, { t: "request" }>[] = [];
@@ -112,13 +120,16 @@ function fixture(
     if (enabled) subscriptions.add(id);
     else subscriptions.delete(id);
   };
-  const owner = createTranscripts({
+  const options = {
     connection: () => connection,
-    entry: (_sidecar, id) => entry(id),
+    entry: (_sidecar: string, id: string) => entry(id),
     clock: time.value,
     entities: entities ? () => entities : undefined,
     reportOperation,
-  });
+    projectReleased,
+    retainEntry,
+  };
+  const owner = createTranscripts(options);
   const messages = (id: string, count = 80): Message[] =>
     Array.from({ length: count }, (_, i) => ({
       id: `${id}-${String(i).padStart(3, "0")}`,
@@ -171,6 +182,366 @@ const policy = {
   concurrency: 4,
 };
 
+Deno.test("openedReleased keeps selection and releases only real invalidation", () => {
+  for (const selected of [false, true]) {
+    for (const deleted of [false, true]) {
+      for (const refused of [false, true]) {
+        for (const projectReleased of [false, true]) {
+          assertEquals(
+            openedReleased({ selected, deleted, refused, projectReleased }),
+            !selected && (deleted || refused || projectReleased),
+          );
+        }
+      }
+    }
+  }
+});
+
+for (
+  const drop of [
+    "project",
+    "deletion",
+    "refusal",
+    "principal",
+    "server",
+    "stop",
+  ] as const
+) {
+  Deno.test(`opened entry lease survives offscreen reselection and releases once on ${drop}`, async () => {
+    let released = false, deleted = false;
+    const leases: { id: string; releases: number }[] = [];
+    const f = fixture(
+      policy,
+      (id) =>
+        deleted
+          ? {
+            id,
+            deleted: { at: 2, how: "otk" },
+          } as import("@otk/protocol").IndexEntry
+          : undefined,
+      undefined,
+      undefined,
+      () => released,
+      (value) => {
+        const lease = { id: value.sessionID, releases: 0 };
+        leases.push(lease);
+        return () => lease.releases++;
+      },
+    );
+    const a = target("a");
+    const welcome = (principal: string) =>
+      f.owner.receive("server", {
+        t: "welcome",
+        messages: policy,
+        requests: { ...fixtureRequests(), principal },
+      } as never, true);
+    try {
+      welcome("first");
+      f.owner.setDemand({ sessions: [], previewSelected: a });
+      f.owner.setDemand({ sessions: [a], selected: a });
+      while (f.requests.length) await f.reply(0, 1);
+      f.owner.setDemand({ sessions: [] });
+      f.time.advance(101);
+      f.owner.setDemand({ sessions: [a], selected: a });
+      f.owner.setDemand({ sessions: [] });
+      assertEquals(leases, [{ id: "a", releases: 0 }]);
+      switch (drop) {
+        case "project":
+          released = true;
+          f.owner.projectsChanged("server");
+          f.owner.projectsChanged("server");
+          break;
+        case "deletion":
+          deleted = true;
+          f.owner.receive("server", {
+            t: "index.snapshot",
+            rev: 1,
+            entries: [],
+          }, true);
+          break;
+        case "refusal": {
+          const read = f.owner.get(a)!.refetch();
+          const request = f.requests.shift()!;
+          replyRequest(
+            f.connection.rpc,
+            request,
+            undefined,
+            fixtureFailure("session.missing"),
+          );
+          await read;
+          await turns();
+          break;
+        }
+        case "principal":
+          welcome("second");
+          break;
+        case "server":
+          f.owner.removeServer("server");
+          break;
+        case "stop":
+          f.owner.stop();
+          break;
+      }
+      assertEquals(leases, [{ id: "a", releases: 1 }]);
+      assertEquals(f.subscriptions.has("a"), false);
+      f.owner.stop();
+      f.owner.removeServer("server");
+      assertEquals(leases, [{ id: "a", releases: 1 }]);
+    } finally {
+      f.stop();
+    }
+  });
+}
+
+for (const preview of [false, true]) {
+  Deno.test(`principal replacement renews the ${preview ? "preview" : "selected"} entry lease`, async () => {
+    const releases: number[] = [];
+    const f = fixture(
+      policy,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      () => {
+        const index = releases.push(0) - 1;
+        return () => releases[index]++;
+      },
+    );
+    const a = target("a");
+    const demand = preview
+      ? { sessions: [], previewSelected: a }
+      : { sessions: [a], selected: a };
+    const welcome = (principal: string) =>
+      f.owner.receive("server", {
+        t: "welcome",
+        messages: policy,
+        requests: { ...fixtureRequests(), principal },
+      } as never, true);
+    try {
+      welcome("first");
+      f.owner.setDemand({ sessions: [a], selected: a });
+      while (f.requests.length) await f.reply(0, 1);
+      f.owner.setDemand(demand);
+      assertEquals(f.requests, []);
+      welcome("second");
+      assertEquals(releases, [1, 0]);
+      f.owner.setDemand(demand);
+      assertEquals(releases, [1, 0]);
+      f.owner.stop();
+      assertEquals(releases, [1, 1]);
+    } finally {
+      f.stop();
+    }
+  });
+}
+
+Deno.test("preview-only selection waits for the catalog without admitting a body read", async () => {
+  const f = fixture(policy);
+  const a = target("a");
+  try {
+    f.owner.setDemand({ sessions: [], previewSelected: a });
+    await turns();
+    assertEquals(f.requests, []);
+    assertEquals(f.subscriptions.size, 0);
+    f.owner.setDemand({ sessions: [a], selected: a });
+    assertEquals(f.requests.length, 1);
+    assertEquals(f.subscriptions.has("a"), true);
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("abandoned preview-only selection takes no entry lease or later body read", async () => {
+  const leases: string[] = [];
+  const f = fixture(
+    policy,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    (value) => {
+      leases.push(value.sessionID);
+      return () => leases.push(`released:${value.sessionID}`);
+    },
+  );
+  const a = target("a");
+  try {
+    f.owner.setDemand({ sessions: [], previewSelected: a });
+    await turns();
+    assertEquals(f.requests, []);
+    assertEquals(f.subscriptions.size, 0);
+    f.owner.setDemand({ sessions: [] });
+    f.owner.projectsChanged("server");
+    f.owner.setDemand({ sessions: [] });
+    await turns();
+    assertEquals(f.requests, []);
+    assertEquals(f.subscriptions.size, 0);
+    assertEquals(f.owner.get(a), undefined);
+    assertEquals(leases, []);
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("preview-only selection keeps an already-held body unchanged", async () => {
+  const leases: number[] = [];
+  const f = fixture(
+    policy,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    () => {
+      const index = leases.push(0) - 1;
+      return () => leases[index]++;
+    },
+  );
+  const a = target("a");
+  try {
+    f.owner.setDemand({ sessions: [a], selected: a });
+    await f.reply(0, 1);
+    const transcript = f.owner.get(a)!;
+    const row = transcript.state.messagesByID["a-000"];
+    f.owner.setDemand({ sessions: [], previewSelected: a });
+    assertEquals(transcript.state.temperature, "screen");
+    assertEquals(transcript.state.messageIDs, ["a-000"]);
+    assertStrictEquals(transcript.state.messagesByID["a-000"], row);
+    assertEquals(f.requests, []);
+    assertEquals(f.subscriptions.has("a"), true);
+    f.owner.projectsChanged("server");
+    assertEquals(leases, [0]);
+    assertStrictEquals(transcript.state.messagesByID["a-000"], row);
+    assertEquals(f.requests, []);
+    f.owner.setDemand({ sessions: [] });
+    f.time.advance(101);
+    assertEquals(transcript.state.temperature, "warm");
+    assertStrictEquals(transcript.state.messagesByID["a-000"], row);
+    assertEquals(f.subscriptions.has("a"), true);
+    assertEquals(leases, [0]);
+    f.owner.stop();
+    assertEquals(leases, [1]);
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("project release is read only after selected demand is left", () => {
+  const queried: string[] = [];
+  const f = fixture(policy, undefined, undefined, undefined, (target) => {
+    queried.push(target.sessionID);
+    return false;
+  });
+  const a = target("a");
+  try {
+    f.owner.setDemand({ sessions: [], previewSelected: a });
+    f.owner.setDemand({ sessions: [a], selected: a });
+    assertEquals(queried, []);
+    f.owner.setDemand({ sessions: [] });
+    assertEquals(queried, ["a"]);
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("project release keeps selected history until left and removes inactive scope warmth", async () => {
+  let released = false;
+  const f = fixture(
+    policy,
+    undefined,
+    undefined,
+    undefined,
+    (t) => released && t.sessionID === "a",
+  );
+  const aTarget = target("a");
+  const demand = { scope: scope(), sessions: [aTarget], selected: aTarget };
+  try {
+    f.owner.setDemand(demand);
+    while (f.requests.length) await f.reply();
+    const a = f.owner.get(aTarget)!;
+    const ids = [...a.state.messageIDs];
+    released = true;
+    f.owner.setDemand(demand);
+    f.owner.projectsChanged("server");
+    assertEquals(a.state.temperature, "screen");
+    assertEquals(a.state.messageIDs, ids);
+    f.owner.setDemand({ scope: scope("/b"), sessions: [] });
+    assertEquals(a.state.temperature, "cold");
+    assertEquals(a.state.messageIDs, []);
+    released = false;
+    f.owner.interact(scope());
+    assertEquals(a.state.temperature, "cold");
+    assertEquals(f.subscriptions.size, 0);
+    assertEquals(f.requests, []);
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("projectsChanged releases only that server's offscreen bodies and preserves local input and anchor", async () => {
+  let released = false;
+  const f = fixture(policy, undefined, undefined, undefined, () => released);
+  const aTarget = target("a");
+  const anchor = { key: "a-070", offset: 21, messageID: "a-070" };
+  const drafts = createDrafts();
+  const draftKey = sessionKey("server", "a");
+  const draft = drafts.writer(draftKey)({
+    input: "unsent composer draft",
+    chips: [],
+    mode: "normal",
+  });
+  try {
+    f.owner.setDemand({
+      scope: scope(),
+      sessions: [aTarget],
+      selected: aTarget,
+    });
+    while (f.requests.length) await f.reply();
+    const a = f.owner.get(aTarget)!;
+    a.interaction.anchor(anchor);
+    for (const phase of ["pending", "failed"] as const) {
+      a.send!({
+        intent: { clientID: "tab", key: phase },
+        message: {
+          id: phase,
+          sessionID: "a",
+          role: "user",
+          time: { created: 90 },
+          parts: [],
+        },
+        phase,
+      });
+    }
+    const input = a.projection.entry("pending")!.send;
+    f.owner.setDemand({ scope: scope("/b"), sessions: [] });
+    released = true;
+    const owner = f.owner;
+    owner.projectsChanged("other");
+    assertEquals(a.state.temperature, "warm");
+    owner.projectsChanged("server");
+    assertEquals(a.state.temperature, "cold");
+    assertEquals(a.state.messageIDs, ["pending", "failed"]);
+    assertEquals(a.projection.entry("pending")!.send, input);
+    assertEquals(a.projection.entry("failed")!.send?.phase, "failed");
+    assertEquals(a.interaction.anchor(), anchor);
+    assertStrictEquals(drafts.current(draftKey), draft);
+    assertEquals(f.subscriptions.has("a"), false);
+    released = false;
+    f.owner.setDemand({
+      scope: scope(),
+      sessions: [aTarget],
+      selected: aTarget,
+    });
+    assertEquals(a.state.temperature, "screen");
+    assertEquals(f.subscriptions.has("a"), true);
+    while (f.requests.length) await f.reply();
+    assert(a.state.messageIDs.includes("a-079"));
+    assertEquals(a.projection.entry("pending")!.send?.phase, "pending");
+    assertEquals(a.interaction.anchor(), anchor);
+  } finally {
+    f.stop();
+  }
+});
+
 Deno.test("out-of-view canonical retention warms before selection and survives cooling and stale evidence", async () => {
   const states: Record<string, EntityState> = {};
   const entities = createEntityStateStore({ read: () => states });
@@ -206,9 +577,10 @@ Deno.test("out-of-view canonical retention warms before selection and survives c
     assertEquals(f.requests.length, 0);
     f.owner.setDemand({ sessions: [] });
     await turns();
-    assertEquals(transcript.state.temperature, "cold");
-    assertEquals(transcript.state.messageIDs, []);
-    assertEquals(f.subscriptions.size, 0);
+    assertEquals(transcript.state.temperature, "warm");
+    assertEquals(transcript.state.messageIDs, tail);
+    assertStrictEquals(transcript.state.messagesByID[tail[0]], retained);
+    assertEquals(f.subscriptions.has(session.sessionID), true);
   } finally {
     f.stop();
     entities.stop();
@@ -283,7 +655,9 @@ Deno.test("a retained transcript keeps its last reading range after viewport det
     const drift = "reading-013";
     const first = "reading-011", last = "reading-015";
     const saved = transcript.state.messagesByID[drift];
+    const outsideViewport = transcript.state.messagesByID["reading-019"];
     assert(saved);
+    assert(outsideViewport);
     transcript.viewport({ first, last });
     transcript.interaction.anchor({ key: first, offset: 21, messageID: first });
     transcript.viewport(undefined);
@@ -292,7 +666,10 @@ Deno.test("a retained transcript keeps its last reading range after viewport det
     f.time.advance(200);
     assertEquals(transcript.state.temperature, "warm");
     assertStrictEquals(transcript.state.messagesByID[drift], saved);
-    assertEquals(transcript.state.messagesByID["reading-019"], undefined);
+    assertStrictEquals(
+      transcript.state.messagesByID["reading-019"],
+      outsideViewport,
+    );
     f.owner.setDemand({ selected: active, sessions: [active] });
     assertStrictEquals(transcript.state.messagesByID[drift], saved);
     assertEquals(f.requests.length, 0);
@@ -1725,7 +2102,9 @@ Deno.test("selection alone opens a standalone transcript without supervision or 
     assertEquals(t.state.temperature, "screen");
     assertEquals(t.state.messageIDs, ["standalone-000"]);
     f.owner.setDemand({ sessions: [] });
-    assertEquals(t.state.temperature, "cold");
+    assertEquals(t.state.temperature, "warm");
+    assertEquals(t.state.messageIDs, ["standalone-000"]);
+    assertEquals([...f.subscriptions], [selected.sessionID]);
   } finally {
     f.stop();
   }
@@ -1774,13 +2153,111 @@ Deno.test("transcripts wait for policy, admit selected first and share a four-re
   }
 });
 
-Deno.test("temperature retains visited bodies, cools on one deadline timer, aborts queued work and fences late frames", async () => {
+Deno.test("reconnect queues selected, attention, recent scopes, supervision, then idle opened history", async () => {
+  const states: Record<string, EntityState> = {};
+  const entities = createEntityStateStore({ read: () => states });
+  const settings = { ...policy, concurrency: 1 };
+  const f = fixture(settings, undefined, entities);
+  try {
+    f.owner.attachServer("server");
+    f.owner.setDemand({
+      scope: scope("/idle"),
+      sessions: [target("idle")],
+      selected: target("idle"),
+    });
+    await f.reply(0, 1);
+    f.time.advance(101);
+    f.owner.setDemand({
+      scope: scope("/recent"),
+      sessions: [target("recent")],
+      selected: target("selected"),
+    });
+    while (f.requests.length) await f.reply(0, 1);
+    for (
+      const [id, state] of [
+        ["working", "working"],
+        ["blocked", "blocked"],
+        ["finished", "finished"],
+      ] as const
+    ) {
+      const key = entityKey("session", id);
+      states[key] = presentedEntity("session", id, state);
+      entities.observe([key], "live");
+    }
+    await turns();
+    while (f.requests.length) await f.reply(0, 1);
+    f.owner.receive("server", {
+      t: "inbox.snapshot",
+      generation: "fixture",
+      revision: 1,
+      inbox: {
+        projects: [],
+        tasks: [],
+        seen: {},
+        finishes: {},
+        pathTemplates: [],
+        attention: [{ sessionID: "attention", kinds: ["permission"] }],
+      },
+    }, true);
+    while (f.requests.length) await f.reply(0, 1);
+    f.owner.receive("server", {
+      t: "welcome",
+      messages: settings,
+    } as never, true);
+    const order: string[] = [];
+    while (f.requests.length) {
+      assertEquals(f.requests.length, 1);
+      order.push((f.requests[0].params as { sessionID: string }).sessionID);
+      await f.reply(0, 1);
+    }
+    assertEquals(order, [
+      "selected",
+      "attention",
+      "recent",
+      "working",
+      "blocked",
+      "finished",
+      "idle",
+    ]);
+  } finally {
+    f.stop();
+    entities.stop();
+  }
+});
+
+Deno.test("new supervision reads precede queued idle opened history", async () => {
+  const states: Record<string, EntityState> = {};
+  const entities = createEntityStateStore({ read: () => states });
+  const f = fixture({ ...policy, concurrency: 1 }, undefined, entities);
+  try {
+    f.owner.attachServer("server");
+    f.owner.setDemand({ sessions: [], selected: target("idle") });
+    await f.reply(0, 1);
+    f.owner.setDemand({ sessions: [], selected: target("selected") });
+    const idle = f.owner.get(target("idle"))!.refetch();
+    const key = entityKey("session", "working");
+    states[key] = presentedEntity("session", "working", "working");
+    entities.observe([key], "live");
+    await turns();
+    const order: string[] = [];
+    while (f.requests.length) {
+      order.push((f.requests[0].params as { sessionID: string }).sessionID);
+      await f.reply(0, 1);
+    }
+    await idle;
+    assertEquals(order, ["selected", "working", "idle"]);
+  } finally {
+    f.stop();
+    entities.stop();
+  }
+});
+
+Deno.test("never-opened bodies cool on one deadline timer, abort queued work and fence late frames", async () => {
   const f = fixture(policy);
   try {
     f.owner.setDemand({
       scope: scope(),
       sessions: [target("a")],
-      selected: target("a"),
     });
     await f.reply();
     await f.reply();
@@ -1848,6 +2325,92 @@ Deno.test("attention edges expire despite repeated metadata, never navigate or m
   }
 });
 
+Deno.test("a never-opened preload still trims its live tail and cools", async () => {
+  const f = fixture(policy);
+  try {
+    f.owner.preload(target("a"), scope(), [target("a")]);
+    while (f.requests.length) await f.reply();
+    const a = f.owner.get(target("a"))!;
+    assertEquals(a.state.messageIDs.length, 20);
+    for (let i = 80; i < 180; i++) {
+      f.owner.receive("server", {
+        t: "content",
+        sessionID: "a",
+        clock: { epoch: "fixture", seq: i - 79 },
+        event: { op: "message.upsert", message: f.messages("a", 180)[i] },
+      }, true);
+    }
+    assertEquals(
+      a.state.messageIDs,
+      f.messages("a", 180).slice(-20).map(({ id }) => id),
+    );
+    f.time.advance(policy.preloadms);
+    assertEquals(a.state.temperature, "cold");
+    assertEquals(a.state.messageIDs, []);
+    assertEquals(f.subscriptions.size, 0);
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("opened history releases on deletion and server removal", async () => {
+  let deleted = false;
+  const f = fixture(policy, (id) =>
+    deleted && id === "a"
+      ? {
+        id,
+        directory: "/a",
+        title: id,
+        projectID: "p",
+        timeCreated: 1,
+        timeUpdated: 2,
+        status: "idle",
+        archived: false,
+        attention: {
+          permissions: 0,
+          questions: 0,
+          childPermissions: 0,
+          childQuestions: 0,
+        },
+        digest: { state: "ready", revision: 0, turns: {} },
+        deleted: { at: 2, how: "otk" },
+      }
+      : undefined);
+  try {
+    f.owner.setDemand({
+      scope: scope(),
+      sessions: [target("a")],
+      selected: target("a"),
+    });
+    while (f.requests.length) await f.reply();
+    const a = f.owner.get(target("a"))!;
+    f.owner.setDemand({
+      scope: scope("/b"),
+      sessions: [target("b")],
+      selected: target("b"),
+    });
+    while (f.requests.length) await f.reply();
+    deleted = true;
+    f.owner.receive(
+      "server",
+      { t: "index.snapshot", rev: 1, entries: [] },
+      true,
+    );
+    assertEquals(a.state.temperature, "cold");
+    assertEquals(a.state.messageIDs, []);
+    assertEquals(f.subscriptions.has("a"), false);
+    const b = f.owner.get(target("b"))!;
+    f.owner.removeServer("server");
+    assertEquals(b.state.messageIDs, []);
+    assertEquals(f.owner.get(target("b")), undefined);
+    assertEquals(f.subscriptions.size, 0);
+    f.owner.setDemand({ sessions: [] });
+    assertEquals(f.subscriptions.size, 0);
+  } finally {
+    f.stop();
+  }
+});
+
 Deno.test("native-message viewport reserve refills at twenty and reverse motion reuses retained identities", async () => {
   const f = fixture(policy);
   try {
@@ -1873,7 +2436,7 @@ Deno.test("native-message viewport reserve refills at twenty and reverse motion 
   }
 });
 
-Deno.test("warm return preserves current tail authority when only unused historical reserve was evicted", async () => {
+Deno.test("warm return preserves all opened history and current tail authority", async () => {
   const f = fixture(policy);
   try {
     const demand = {
@@ -1892,7 +2455,7 @@ Deno.test("warm return preserves current tail authority when only unused histori
     const tail = a.state.messagesByID["a-070"];
     a.viewport(undefined);
     f.owner.setDemand({ scope: scope("/b"), sessions: [] });
-    assertEquals(a.state.messageIDs.length, 20);
+    assertEquals(a.state.messageIDs.length, 40);
     f.owner.setDemand(demand);
     assertEquals(
       f.requests,
@@ -1901,35 +2464,32 @@ Deno.test("warm return preserves current tail authority when only unused histori
     );
     assertEquals(a.state.messagesByID["a-070"], tail);
     assert(a.state.messagesByID["a-070"] === tail);
-    const older = a.ensure("a-055");
+    const older = a.ensure("a-035");
     assertEquals(f.requests.length, 1);
     assertEquals(
       (f.requests[0].params as { before?: string }).before,
-      "fixture:60",
+      "fixture:40",
     );
     await f.reply();
     await older;
     assert(a.state.messagesByID["a-070"] === tail);
-    assert(a.state.messagesByID["a-055"]);
+    assert(a.state.messagesByID["a-035"]);
   } finally {
     f.stop();
   }
 });
 
-Deno.test("warm live tails stay bounded, visited pages survive until cooling and cold content cannot resurrect", async () => {
+Deno.test("never-opened warm live tails stay bounded, visited bodies survive until cooling and cold content cannot resurrect", async () => {
   const f = fixture(policy);
   try {
     f.owner.setDemand({
       scope: scope(),
       sessions: [target("a")],
-      selected: target("a"),
     });
     await f.reply();
     await f.reply();
     const a = f.owner.get(target("a"))!;
     a.viewport({ first: "a-070", last: "a-079" });
-    await f.reply();
-    await f.reply();
     f.owner.setDemand({ scope: scope("/b"), sessions: [] });
     const event = (seq: number, event: ContentOp) =>
       f.owner.receive("server", {
@@ -1980,7 +2540,6 @@ Deno.test("scope interaction alone refreshes cooling and policy changes re-evalu
     f.owner.setDemand({
       scope: scope(),
       sessions: [target("a")],
-      selected: target("a"),
     });
     await f.reply();
     await f.reply();
@@ -2010,7 +2569,6 @@ Deno.test("a bounded live tail reacquires its current native cursor before trave
     f.owner.setDemand({
       scope: scope(),
       sessions: [target("a")],
-      selected: target("a"),
     });
     await f.reply();
     await f.reply();
@@ -2062,7 +2620,6 @@ Deno.test("a warm tail admits a newly observed message within its retained chron
     f.owner.setDemand({
       scope: scope(),
       sessions: [target("a")],
-      selected: target("a"),
     });
     await f.reply();
     await f.reply();

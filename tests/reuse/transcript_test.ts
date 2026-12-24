@@ -16,7 +16,7 @@ test("public transcript consumer pages native source, resnapshots a lost baselin
   );
   const earliest = session.messages[0];
   const app = await SidecarTest.start(native);
-  let now = 0, serial = 0;
+  let now = 0, serial = 0, released = false;
   const timers = new Map<number, { at: number; run(): void }>();
   const consumer = await transcriptConsumer(app.url, {
     now: () => now,
@@ -28,7 +28,7 @@ test("public transcript consumer pages native source, resnapshots a lost baselin
     clear(id) {
       timers.delete(id as number);
     },
-  });
+  }, () => released);
   resources().defer("public transcript consumer", () => consumer.stop());
   await waitFor(() => consumer.connection.messages, Boolean);
   const target = { sidecarId: "consumer", sessionID: session.id };
@@ -82,6 +82,10 @@ test("public transcript consumer pages native source, resnapshots a lost baselin
       timer.run();
     }
   }
+  assertEquals(transcript.state.temperature, "warm");
+  assertEquals(transcript.state.messageIDs.length, 25);
+  released = true;
+  consumer.owner.projectsChanged("consumer");
   assertEquals(transcript.state.temperature, "cold");
   assertEquals(transcript.state.messageIDs, []);
   assertEquals(Object.keys(transcript.state.messagesByID), []);

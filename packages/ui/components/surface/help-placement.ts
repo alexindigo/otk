@@ -4,15 +4,28 @@ export const HELP_SIDES = ["after", "before", "above", "below"] as const;
 type Side = typeof HELP_SIDES[number];
 type Bounds = Pick<DOMRectReadOnly, "left" | "top" | "right" | "bottom">;
 
+function unionBounds(a: Bounds, b: Bounds): Bounds {
+  return {
+    left: Math.min(a.left, b.left),
+    top: Math.min(a.top, b.top),
+    right: Math.max(a.right, b.right),
+    bottom: Math.max(a.bottom, b.bottom),
+  };
+}
+
 export function chooseHelpSide(
   viewport: Bounds,
   protectedControls: readonly Bounds[],
-  measure: (side: Side) => Bounds,
+  measure: (side: Side) => { panel: Bounds; face: Bounds },
 ): Side | undefined {
   return HELP_SIDES.find((side) => {
-    const face = measure(side);
-    return face.left >= viewport.left && face.right <= viewport.right &&
-      face.top >= viewport.top && face.bottom <= viewport.bottom &&
+    const { panel, face } = measure(side);
+    const outer = unionBounds(panel, face);
+    const fitsInline = (side !== "after" && side !== "before") ||
+      face.right - face.left <= panel.right - panel.left;
+    return fitsInline &&
+      outer.left >= viewport.left && outer.right <= viewport.right &&
+      outer.top >= viewport.top && outer.bottom <= viewport.bottom &&
       !protectedControls.some((control) =>
         face.left < control.right && face.right > control.left &&
         face.top < control.bottom && face.bottom > control.top
@@ -69,7 +82,10 @@ export function placeHelp(
     protectedControls,
     (side) => {
       panel.dataset.helpSide = side;
-      return face.getBoundingClientRect();
+      return {
+        panel: panel.getBoundingClientRect(),
+        face: face.getBoundingClientRect(),
+      };
     },
   ) !== undefined;
 }

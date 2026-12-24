@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertStrictEquals } from "@std/assert";
-import type { CapabilityName } from "@otk/protocol";
+import { type CapabilityName, entityKey, type IndexEntry } from "@otk/protocol";
 import { manualEnvironment } from "../../../tests/support/manual-environment.ts";
 import { manualHistory } from "../../../tests/support/manual-history.ts";
 import {
@@ -14,10 +14,31 @@ import {
 } from "../../../tests/story/kit/fake-host.ts";
 import { drain, until } from "../../../tests/story/kit/waits.ts";
 import { createDisclosures } from "../disclosure.ts";
+import { presentedEntity } from "../entity-state.ts";
 import { createClientRuntime } from "../runtime.ts";
 import { createState } from "../state.ts";
 
 const { api } = new FakeHost();
+
+function sessionRow(id: string, directory: string): IndexEntry {
+  return {
+    id,
+    directory,
+    projectID: "p",
+    title: id,
+    status: "idle",
+    archived: false,
+    timeCreated: 1,
+    timeUpdated: 1,
+    digest: { state: "ready", revision: 1, turns: {} },
+    attention: {
+      permissions: 0,
+      questions: 0,
+      childPermissions: 0,
+      childQuestions: 0,
+    },
+  };
+}
 
 /** A runtime on a manual environment, plain state and a scripted host. */
 function runtime(
@@ -154,6 +175,65 @@ Deno.test("a transcript timer inside the runtime fires only when its environment
       { observe: () => [reads(), client.session.state.continuity] },
     );
     assertEquals(reads(), 2);
+  } finally {
+    client.session.stop();
+    client.resources.stop();
+    client.dispose();
+  }
+});
+
+Deno.test("an opened transcript stays loaded until its project is put away", async () => {
+  const { runtime: client, host } = runtime();
+  const opened = { sidecarId: "local", sessionID: "s1" };
+  const inbox = (inactive: boolean) => ({
+    projects: [{ directory: "/p", lastVisit: 1, inactive, added: true }],
+    tasks: [],
+    pathTemplates: [],
+    seen: {},
+    finishes: {},
+    entities: {
+      [entityKey("project", "/p")]: presentedEntity("project", "/p", "none"),
+    },
+  });
+  host.on("session.messages", {
+    reply: (call) => ({
+      result: fixturePage((call.params as { sessionID: string }).sessionID),
+    }),
+  }).allowSubscriptions("s1", "s2");
+  const temperature = () =>
+    client.session.transcripts.get(opened)?.state.temperature;
+  try {
+    await client.reload.ready;
+    client.sidecars.start();
+    await until(() => host.connected, "the server welcomed");
+    host.push({
+      t: "index.snapshot",
+      rev: 1,
+      entries: ["s1", "s2"].map((id) => sessionRow(id, "/p")),
+    });
+    host.push({
+      t: "inbox.snapshot",
+      generation: "retention",
+      revision: 0,
+      inbox: inbox(false),
+    });
+    client.session.open(opened);
+    await until(
+      () => client.session.state.continuity === "ready",
+      "the opened session",
+    );
+    client.session.open({ ...opened, sessionID: "s2" });
+    await drain();
+    assertEquals(temperature(), "warm");
+    host.push({
+      t: "inbox.patch",
+      generation: "retention",
+      from: 0,
+      revision: 1,
+      ops: [{ op: "project.upsert", project: inbox(true).projects[0] }],
+    });
+    await drain();
+    assertEquals(temperature(), "cold");
   } finally {
     client.session.stop();
     client.resources.stop();
