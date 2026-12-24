@@ -7,7 +7,12 @@ import type {
 } from "@otk/protocol";
 import { OperationFailure } from "@otk/protocol";
 import { setTimeout as delay } from "node:timers/promises";
-import { type DockerConfig, templateOf, validateMounts } from "./config.ts";
+import {
+  type DockerConfig,
+  dockerPrivateHome,
+  templateOf,
+  validateMounts,
+} from "./config.ts";
 import { createImageDriftChecker } from "./image.ts";
 import { type PodmanRunner, runPodman } from "./podman.ts";
 import { containerSignIn } from "./sign-in.ts";
@@ -75,7 +80,7 @@ export interface DockerPaths {
 
 export function dockerPaths(config: DockerConfig): DockerPaths {
   const control = join(config.data, "otk");
-  const home = join(config.data, "home");
+  const home = dockerPrivateHome(config.data);
   return {
     control,
     home,

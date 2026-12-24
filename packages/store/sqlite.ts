@@ -38,6 +38,24 @@ export interface SqliteOptions {
 
 export const FALLBACK_WAL_AUTOCHECKPOINT = 1000;
 
+/** One transaction on an existing, externally managed SQLite database.
+ * The caller supplies the schema-specific work; OTK applies no migrations. */
+export function writeExistingDatabase(
+  path: string,
+  write: (db: Pick<DatabaseSync, "prepare">) => void,
+): void {
+  if (!Deno.lstatSync(path).isFile) {
+    throw new Error("Expected an existing regular database file");
+  }
+  const busyTimeoutMs = 5000;
+  using db = new DatabaseSync(path, { timeout: busyTimeoutMs });
+  db.exec(`PRAGMA busy_timeout=${busyTimeoutMs}`);
+  if (db.prepare("PRAGMA database_list").get()?.file !== path) {
+    throw new Error("Opened database differs from the registered path");
+  }
+  transaction(db, () => write(db));
+}
+
 /** Restores inline SQLite WAL autocheckpointing when the worker fails. */
 export function restoreWalAutocheckpoint(
   db: DatabaseSync,

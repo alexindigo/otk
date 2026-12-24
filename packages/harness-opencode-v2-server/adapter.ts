@@ -117,7 +117,7 @@ import { commands } from "./commands.ts";
 import { pendingReport, type PendingRoute, V2Pending } from "./pending.ts";
 import { V2Prompt } from "./prompt.ts";
 import { parkedShellResult, V2Shells } from "./shells.ts";
-import { createSessionTransfer } from "./transfer.ts";
+import { createSessionTransfer, type SessionTransferDeps } from "./transfer.ts";
 import { requestFailureRecord } from "./request-failure.ts";
 import { V2SessionCache } from "./session-cache.ts";
 import { sessionCreation } from "./session-create.ts";
@@ -136,6 +136,11 @@ export interface OpencodeV2ServerConfig {
   serviceFile: string;
   /** This service's own database in the start environment, if host-mappable. */
   nativeDbPath?: string;
+  /** The managed container's transaction port for the private auth handoff. */
+  upgradeDatabase?: Pick<
+    NonNullable<SessionTransferDeps["credentials"]>,
+    "root" | "write"
+  >;
   harness: {
     requestms: number;
     reconnectmax: number;
@@ -865,6 +870,13 @@ export class OpencodeV2ServerAdapter implements Adapter {
           catalogs: () => this.catalogs,
           messages: () => this.transcript.reader,
           shells: () => this.#shells,
+          ...(config.upgradeDatabase && config.nativeDbPath && {
+            credentials: {
+              ...config.upgradeDatabase,
+              database: config.nativeDbPath,
+              changed: () => this.providers.changed(),
+            },
+          }),
         }),
         "projects.native": {
           ...projectEdit,

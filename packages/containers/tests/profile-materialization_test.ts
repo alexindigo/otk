@@ -4,6 +4,7 @@ import { join } from "@std/path";
 import {
   createDockerProfile,
   createMaterializedDockerProfile,
+  dockerLocations,
   loadDockerProfile,
   recordedDockerProfiles,
 } from "../config.ts";
@@ -58,6 +59,42 @@ Deno.test("createMaterializedDockerProfile stages profile.pending.json, runs mat
       throw err;
     });
     assertEquals(finalized.map(({ key }) => key), [profile.key]);
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test("a staged profile seeds the private home before materialization", async () => {
+  const root = await Deno.makeTempDir();
+  try {
+    const env = { HOME: join(root, "host") };
+    const sourceHome = join(root, "previous", "home");
+    const workspace = join(env.HOME, "workspace");
+    await Deno.mkdir(workspace, { recursive: true });
+    await Deno.mkdir(sourceHome, { recursive: true });
+    await Deno.writeTextFile(join(sourceHome, ".gitconfig"), "source identity");
+    await Deno.writeTextFile(join(env.HOME, ".gitconfig"), "host identity");
+    const profile = await createMaterializedDockerProfile(
+      { ...SHIPPED_TEMPLATE, mounts: [workspace], shared: [] },
+      { kind: "program", id: "work" },
+      2,
+      join(root, "state"),
+      env,
+      {
+        staged: true,
+        sourceHome,
+        signal: new AbortController().signal,
+        runner: unoccupiedPodman,
+        async materialize(instance) {
+          const { data } = dockerLocations(instance, env);
+          const identity = await Deno.readTextFile(
+            join(data, "home/.gitconfig"),
+          );
+          assert(identity === "source identity");
+        },
+      },
+    );
+    assertEquals(profile.staged, true);
   } finally {
     await Deno.remove(root, { recursive: true });
   }

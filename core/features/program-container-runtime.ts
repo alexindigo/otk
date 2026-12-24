@@ -179,7 +179,7 @@ export class ProgramContainerRuntime {
         overrides: readonly ContainerPathOverride[];
         materialize(instance: string): void;
       },
-      options?: { staged?: boolean },
+      options?: { staged?: boolean; sourceHome?: string },
     ) => Promise<Managed>,
     readonly diagnostic?: DiagnosticSink,
     readonly pathPort?: ContainerPathsPort,
@@ -880,7 +880,7 @@ export class ProgramContainerRuntime {
         this.#nextGeneration(source.scope),
         this.#abort.signal,
         this.#stagedUpgradePaths(sourceID),
-        { staged: true },
+        { staged: true, sourceHome: source.privateHome },
       );
       const id = created.instance.descriptor.id;
       const registered = this.#profiles.get(id);

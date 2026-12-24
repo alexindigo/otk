@@ -750,6 +750,20 @@ export interface SessionImportResult {
   reason?: string;
 }
 
+/** Input for exporting a private upgrade handoff. @implementedBy otk */
+// deno-lint-ignore no-empty-interface -- additional input fields are optional.
+export interface CredentialExportInput {}
+
+/** An absent payload means the source has no saved credentials. @implementedBy adapter */
+export interface CredentialExportResult {
+  payload?: unknown;
+}
+
+/** In-memory only: OTK must never store or report the payload. @implementedBy otk */
+export interface CredentialImportInput {
+  payload: unknown;
+}
+
 /** Input for removing an unowned target copy after failed/cancelled transfer. @implementedBy otk */
 export interface SessionRemoveUnownedCopyInput {
   sessionID: string;
@@ -782,6 +796,16 @@ export interface SessionTransferCapability {
     input: SessionImportInput,
     call: Call,
   ): Promise<SessionImportResult>;
+  /** Private upgrade handoff. No payload means the source has no saved credentials. */
+  exportCredentials?(
+    input: CredentialExportInput,
+    call: Call,
+  ): Promise<CredentialExportResult>;
+  /** Private upgrade handoff. The payload must never be stored or reported by OTK. */
+  importCredentials?(
+    input: CredentialImportInput,
+    call: Call,
+  ): Promise<void>;
   removeUnownedCopy?(
     input: SessionRemoveUnownedCopyInput,
     call: Call,

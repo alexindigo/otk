@@ -290,7 +290,7 @@ test("promoteStagedProfile keeps profile staged if durable persistence fails", a
   assertEquals(runtime.isCurrent("p-dst"), false);
 });
 
-test("createStagedUpgradeProfile copies source path overrides without consuming scope defaults", async () => {
+test("createStagedUpgradeProfile passes the source home and overrides without consuming scope defaults", async () => {
   const path = await fixture();
   const db = new OtkDb(path, [programsMigrations], { busyms: 5000 });
   try {
@@ -314,6 +314,7 @@ test("createStagedUpgradeProfile copies source path overrides without consuming 
     ];
     store.paths.replace({ instance: "p-src" }, sourceOverrides);
     store.paths.replace({ scope }, scopeDefaults);
+    const sourceHome = "/private/source/home";
 
     const runtime: ProgramContainerRuntime = new ProgramContainerRuntime(
       "debian",
@@ -321,6 +322,7 @@ test("createStagedUpgradeProfile copies source path overrides without consuming 
       undefined,
       (desired, generation, _signal, paths, options) => {
         const id = `p-dst-${generation}`;
+        assertEquals(options?.sourceHome, sourceHome);
         paths?.materialize(id);
         const instance = registry.add({ id, kind: "stub" }, stub());
         return Promise.resolve(runtime.add({
@@ -344,6 +346,7 @@ test("createStagedUpgradeProfile copies source path overrides without consuming 
       scope,
       template: "debian",
       generation: 1,
+      privateHome: sourceHome,
     });
 
     const targetID = await runtime.createStagedUpgradeProfile("p-src");
