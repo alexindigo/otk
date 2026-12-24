@@ -593,7 +593,7 @@ export class FakeHost {
 
   #resume(ref: RequestRef, after: number): void {
     const call = this.calls.find((item) =>
-      item.transport === "ws" && item.ref?.key === ref.key
+      item.transport === "ws" && sameRequest(item.ref, ref)
     );
     if (!call) {
       this.#violate(`resume of unknown request ${ref.key}`);
@@ -634,27 +634,29 @@ export class FakeHost {
     init?: RequestInit,
   ): Promise<Response> {
     const call = this.calls.find((item) =>
-      item.transport === "http" && item.ref?.key === body?.ref.key
+      item.transport === "http" && sameRequest(item.ref, body?.ref)
     );
     if (!call || !body) {
       this.#violate(`request-events for unknown request`);
       throw new TypeError("unknown request");
     }
-    const signal = init?.signal;
-    const aborted = new Promise<never>((_, reject) => {
-      const abort = () => {
-        call.status = "aborted";
-        reject(signal!.reason ?? new DOMException("aborted", "AbortError"));
-      };
-      if (signal?.aborted) abort();
-      else signal?.addEventListener("abort", abort, { once: true });
+    const { aborted, release } = watchAbort(init?.signal, () => {
+      call.status = "aborted";
     });
-    aborted.catch(() => {});
-    const reply = await Promise.race([this.#results.get(call.order)!, aborted]);
-    // An abandoned reply never arrives; only the client's abort ends the read.
-    if (!reply) return await aborted;
-    call.deliveries++;
-    return new Response(JSON.stringify(this.#outcome(body.ref, reply)) + "\n");
+    try {
+      const reply = await Promise.race([
+        this.#results.get(call.order)!,
+        aborted,
+      ]);
+      // An abandoned reply never arrives; only the client's abort ends the read.
+      if (!reply) return await aborted;
+      call.deliveries++;
+      return new Response(
+        JSON.stringify(this.#outcome(body.ref, reply)) + "\n",
+      );
+    } finally {
+      release();
+    }
   }
 
   #requests() {
@@ -664,6 +666,32 @@ export class FakeHost {
       principal: this.#options.principal ?? "story",
     };
   }
+}
+
+type RequestName = Pick<RequestRef, "clientID" | "key">;
+
+/** A client numbers its own requests: only both fields name one request. */
+export function sameRequest(a?: RequestName, b?: RequestName): boolean {
+  return !!a && !!b && a.clientID === b.clientID && a.key === b.key;
+}
+
+/** Reject `aborted` and call `onAbort` when the signal aborts, until released. */
+export function watchAbort(
+  signal: AbortSignal | null | undefined,
+  onAbort: () => void,
+): { aborted: Promise<never>; release: () => void } {
+  const { promise: aborted, reject } = Promise.withResolvers<never>();
+  aborted.catch(() => {});
+  const abort = () => {
+    onAbort();
+    reject(signal!.reason ?? new DOMException("aborted", "AbortError"));
+  };
+  if (signal?.aborted) abort();
+  else signal?.addEventListener("abort", abort, { once: true });
+  return {
+    aborted,
+    release: () => signal?.removeEventListener("abort", abort),
+  };
 }
 
 function statusOf(reply: HostReply): CallStatus {
