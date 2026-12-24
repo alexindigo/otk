@@ -67,6 +67,57 @@ export async function until<T>(
   }
 }
 
+/** How long `eventually` lets real I/O go without the awaited state. It bounds
+ * a broken story; it is not a speed check. */
+export const FAILURE_BOUND_MS = 30_000;
+
+/** For stories over real storage: re-read whenever an owner reports a change,
+ * and resolve with the first truthy value. Nothing is polled. */
+export function eventually<T>(
+  subscribe: (changed: () => void) => () => void,
+  read: () => T | false | null | undefined,
+  awaited: string,
+  options: { observe?: () => unknown; boundMs?: number } = {},
+): Promise<NonNullable<T>> {
+  const boundMs = options.boundMs ?? FAILURE_BOUND_MS;
+  return new Promise((resolve, reject) => {
+    let release = () => {};
+    let settled = false;
+    const settle = (finish: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(bound);
+      release();
+      finish();
+    };
+    const check = () => {
+      if (settled) return;
+      try {
+        const value = read();
+        if (value) settle(() => resolve(value as NonNullable<T>));
+      } catch (cause) {
+        settle(() => reject(cause));
+      }
+    };
+    const bound = setTimeout(
+      () =>
+        settle(() =>
+          reject(
+            new WaitFailure(
+              awaited,
+              options.observe?.(),
+              "no reported change reached it",
+            ),
+          )
+        ),
+      boundMs,
+    );
+    release = subscribe(check);
+    if (settled) release();
+    else check();
+  });
+}
+
 /** A compact, cycle-safe rendering of observed state for failure messages. */
 export function show(value: unknown): string {
   if (value === undefined) return "(nothing observed)";

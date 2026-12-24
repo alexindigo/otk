@@ -65,28 +65,45 @@ export async function story(
   steps: readonly (StoryStep | false | null | undefined)[],
 ): Promise<void> {
   const completed: string[] = [];
-  try {
-    for (const current of steps) {
-      if (!current) continue;
-      try {
-        await current.run();
-        const violation = options.host?.violation();
-        if (violation) throw new Error(`host violation: ${violation}`);
-      } catch (cause) {
-        throw new StoryFailure(
-          name,
-          current.label,
-          report(options, completed),
-          cause,
-        );
-      }
-      completed.push(current.label);
+  let failure: StoryFailure | undefined;
+  for (const current of steps) {
+    if (!current) continue;
+    try {
+      await current.run();
+      const violation = options.host?.violation();
+      if (violation) throw new Error(`host violation: ${violation}`);
+    } catch (cause) {
+      failure = new StoryFailure(
+        name,
+        current.label,
+        report(options, completed),
+        cause,
+      );
+      break;
     }
-  } finally {
-    for (const dispose of [...(options.cleanup ?? [])].reverse()) {
+    completed.push(current.label);
+  }
+  const errors = await cleanUp(options.cleanup ?? []);
+  // A failed step often breaks its cleanup too; the step is what to report.
+  if (failure) throw failure;
+  if (errors.length) {
+    throw new AggregateError(errors, `story "${name}" failed to clean up`);
+  }
+}
+
+/** Run every disposal, last first, and return what they threw. */
+async function cleanUp(
+  disposals: readonly (() => void | Promise<void>)[],
+): Promise<unknown[]> {
+  const errors: unknown[] = [];
+  for (const dispose of [...disposals].reverse()) {
+    try {
       await dispose();
+    } catch (cause) {
+      errors.push(cause);
     }
   }
+  return errors;
 }
 
 function report(options: StoryOptions, completed: string[]): StoryReport {
@@ -95,12 +112,21 @@ function report(options: StoryOptions, completed: string[]): StoryReport {
     completed: [...completed],
     revisions: {
       ...(host ? { host: host.accepted } : {}),
-      ...(options.revisions ? { client: options.revisions() } : {}),
+      ...(options.revisions ? { client: observed(options.revisions) } : {}),
     },
     pending: host?.pending ?? [],
     subscriptions: host?.subscriptions ?? [],
     violations: host?.violations ?? [],
   };
+}
+
+/** A broken step can leave nothing to read; say so instead of hiding it. */
+function observed(read: () => unknown): unknown {
+  try {
+    return read();
+  } catch (cause) {
+    return `(unreadable: ${message(cause)})`;
+  }
 }
 
 function message(cause: unknown): string {

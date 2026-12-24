@@ -22,7 +22,7 @@ browser can show.
 
 - Name the file `<journey>.story.ts` (or `*_test.ts` for kit self-tests); put it
   under `tests/story/<area>/`. Every file under `tests/story/` runs in the fast
-  lane.
+  lane. Run one story by its path: `deno test <directory>` skips `.story.ts`.
 - Script the outside world; never sleep or wait for wall-clock time. Advance
   time explicitly.
 - Assert outcomes the user depends on (destination, records, requests sent and

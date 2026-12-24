@@ -8,10 +8,12 @@ import {
   type ManualEnvironment,
   manualEnvironment,
 } from "../../support/manual-environment.ts";
+import { manualHistory } from "../../support/manual-history.ts";
 import { FakeHost, hostFailure } from "./fake-host.ts";
 import { Gate, GateClosed } from "./gate.ts";
 import { step, story, StoryFailure } from "./story.ts";
-import { until, WaitFailure } from "./waits.ts";
+import { clientPage } from "./client-page.ts";
+import { eventually, until, WaitFailure } from "./waits.ts";
 
 /** A real client connection wired to the fake host and a manual environment. */
 function client(host: FakeHost, environment: ManualEnvironment) {
@@ -252,6 +254,42 @@ Deno.test("a failing step reports its label, pending calls and open subscription
   assert(text.includes("last accepted revisions:"), text);
 });
 
+Deno.test("a failing cleanup or report never hides the failed step, and a failing cleanup fails a passing story", async () => {
+  const cleaned: string[] = [];
+  const cleanup = [
+    () => void cleaned.push("first"),
+    () => {
+      cleaned.push("second");
+      throw new Error("broken cleanup");
+    },
+  ];
+  const failure = await assertRejects(
+    () =>
+      story("step", {
+        cleanup,
+        revisions: () => {
+          throw new Error("already closed");
+        },
+      }, [
+        step("breaks", () => {
+          throw new Error("the cause");
+        }),
+      ]),
+    StoryFailure,
+    "the cause",
+  );
+  assertEquals(failure.step, "breaks");
+  assertEquals(failure.report.revisions, {
+    client: "(unreadable: already closed)",
+  });
+  await assertRejects(
+    () => story("cleanup", { cleanup }, [step("passes", () => {})]),
+    AggregateError,
+    'story "cleanup" failed to clean up',
+  );
+  assertEquals(cleaned, ["second", "first", "second", "first"]);
+});
+
 Deno.test("waits report what they awaited and move time only when told", async () => {
   const environment = manualEnvironment({ now: 5_000 });
   const failure = await assertRejects(
@@ -286,6 +324,71 @@ Deno.test("waits report what they awaited and move time only when told", async (
     WaitFailure,
     "host broke",
   );
+});
+
+Deno.test("eventually re-reads on reported changes and releases its subscription", async () => {
+  const listeners = new Set<() => void>();
+  const subscribe = (changed: () => void) => {
+    listeners.add(changed);
+    return () => listeners.delete(changed);
+  };
+  let phase = "started";
+  const done = track(
+    eventually(subscribe, () => phase === "done" && phase, "the end"),
+  );
+  for (const listener of listeners) listener();
+  await Promise.resolve();
+  assertEquals(done.state, "pending");
+  phase = "done";
+  for (const listener of listeners) listener();
+  await until(() => done.state === "resolved", "the reported change");
+  assertEquals([done.value, listeners.size], ["done", 0]);
+
+  const failure = await assertRejects(
+    () =>
+      eventually(subscribe, () => false, "the impossible", {
+        observe: () => ({ phase }),
+        boundMs: 0,
+      }),
+    WaitFailure,
+    "the impossible",
+  );
+  assertEquals([failure.observed, listeners.size], [{ phase: "done" }, 0]);
+  await assertRejects(
+    () =>
+      eventually(subscribe, () => {
+        throw new Error("broken read");
+      }, "a broken read"),
+    Error,
+    "broken read",
+  );
+  assertEquals(listeners.size, 0);
+});
+
+Deno.test("a client page connects, reaches its session, and is silent once closed", async () => {
+  const environment = manualEnvironment({ now: 1_000 });
+  const host = new FakeHost({ now: environment.now });
+  const page = clientPage({ environment, host, history: manualHistory() });
+  const { client } = page;
+  const frames: string[] = [];
+  const receive = client.session.transcripts.receive;
+  client.session.transcripts.receive = (id, frame, accepted) => {
+    frames.push(frame.t);
+    receive(id, frame, accepted);
+  };
+  await page.start();
+  await until(() => host.connected, "the page's connection", {
+    abort: () => host.violation(),
+  });
+  assertEquals(client.sidecars.state.list[0].status, "connected");
+  assertEquals(frames, ["welcome"], "accepted frames reach the session");
+  page.close();
+  page.close();
+  assertEquals(host.connections.map(({ state }) => state), ["closed"]);
+  environment.advance(60_000);
+  await until(() => true, "nothing more");
+  assertEquals(host.connections.length, 1, "a closed page never reconnects");
+  assertEquals([page.reports, host.violations], [[], []]);
 });
 
 Deno.test("gates expose their transitions", async () => {
