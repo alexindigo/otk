@@ -1105,8 +1105,10 @@ framework-free scope owner.
 
 `Shell({ theme, api, policy? })` binds `createShellState({api, policy?})` and
 composes the reusable three-region shell with selected UI registrations. The
-thin Solid binding constructs client resource, session-action, input-guard and
-shell-navigation owners, injects browser confirmation/presence and installs
+thin Solid binding builds `browserEnvironment()` and calls `createClientRuntime`
+with `solidState` for the client owners. It injects browser confirmation,
+presence, after-paint acknowledgement, page reload and checkpoint download,
+keeps UI-only bindings (text size, Work, list scopes, preferences) and installs
 split view/tab effects. Shell registers commands, observes frames and renders
 chrome through those ports. `ProjectInbox` renders the shared client projection
 in its column and 48px rail; it does not recompute roll-ups, unread or ageing.

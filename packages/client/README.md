@@ -747,6 +747,18 @@ compose one `SidecarConnection` directly. Navigation accepts an injected
 history/location environment, so its accepted-route model is usable without
 browser globals.
 
+`createClientRuntime(environment, options)` is the shell's composition: index,
+server resources and sidecars, session, drafts, reload checkpoint, actions,
+rename, project rename, revert, input guard, branch history, shell navigation,
+storage and prompt reconciliation, legacy-send upgrade and transcript scopes. It
+takes a `ClientEnvironment` (the page's `browserEnvironment()` in the shell),
+`options.factory` (`createState`, or the UI's reactive store) and ports for what
+only a UI or page can supply: the disclosure owner's builder, presence, the
+render acknowledgement, page reload, checkpoint export, optionally
+history/location and network boundaries. `dispose()` releases its subscriptions
+and page-exit listener. Its module graph imports no UI framework
+(`tests/arch/runtime-graph_test.ts`).
+
 `ConnectionOptions.policy` injects application-owned initial request policy for
 first contact, including a failed very first session read. Checked session and
 welcome policy replace it with target-server authority. `createSidecars`
