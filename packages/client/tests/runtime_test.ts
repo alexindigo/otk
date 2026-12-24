@@ -298,3 +298,94 @@ Deno.test("a runtime with two servers connects through test boundaries and dispo
     globals.restore();
   }
 });
+
+Deno.test("a runtime without local storage never reads the page's principal", () => {
+  const page = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  const read: string[] = [];
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    get() {
+      read.push("localStorage");
+      return undefined;
+    },
+  });
+  try {
+    const environment = manualEnvironment();
+    const { runtime: client } = runtime({
+      ...environment,
+      storage: {
+        area: (kind) =>
+          kind === "localStorage" ? undefined : environment.areas[kind],
+        inPage: () => true,
+      },
+    });
+    assertEquals(client.storage, null);
+    client.resources.localCache?.("local");
+    client.resources.stop();
+    client.dispose();
+    assertEquals(read, []);
+  } finally {
+    if (page) Object.defineProperty(globalThis, "localStorage", page);
+    else Reflect.deleteProperty(globalThis, "localStorage");
+  }
+});
+
+Deno.test("the runtime tells the user when the principal or server list cannot be saved", async () => {
+  for (const failing of ["otk.cache.principal.v1:", "otk.sidecars"]) {
+    const environment = manualEnvironment({ now: 1_000 });
+    const { localStorage } = environment.areas;
+    localStorage.setItem(
+      "otk.sidecars",
+      JSON.stringify([
+        { id: "remote", label: "Remote", baseUrl: "http://remote.test" },
+      ]),
+    );
+    const save = localStorage.setItem.bind(localStorage);
+    localStorage.setItem = (key, value) => {
+      if (key.startsWith(failing)) {
+        throw new DOMException("full", "QuotaExceededError");
+      }
+      save(key, value);
+    };
+    const { runtime: client, host, reports } = runtime(environment);
+    const notices = () =>
+      reports.filter((report) =>
+        JSON.stringify(report).includes("Browser storage is unavailable")
+      ).length;
+    try {
+      await client.reload.ready;
+      assertEquals(notices(), 0);
+      client.sidecars.remove("remote");
+      client.sidecars.start();
+      await until(() => host.connected, "the server welcomed");
+      assertEquals(notices(), 1, failing);
+    } finally {
+      client.resources.stop();
+      client.dispose();
+    }
+  }
+});
+
+Deno.test("transcript read progress runs on the runtime's environment", async () => {
+  const { runtime: client, environment, host } = runtime();
+  host.hold("session.messages");
+  host.allowSubscriptions("s1");
+  try {
+    await client.reload.ready;
+    client.sidecars.start();
+    await until(() => host.connected, "the server welcomed");
+    client.session.open({ sidecarId: "local", sessionID: "s1" });
+    await until(() => host.pending().length > 0, "the held read");
+    const { progress } = client.session.transcripts.get({
+      sidecarId: "local",
+      sessionID: "s1",
+    })!;
+    assertEquals(progress!().stalled, undefined);
+    environment.advance(60_000);
+    assertEquals(progress!().stalled, true);
+  } finally {
+    client.session.stop();
+    client.resources.stop();
+    client.dispose();
+  }
+});
