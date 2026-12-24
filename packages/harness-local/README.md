@@ -9,5 +9,10 @@ the lifetime's host closes when the adapter closes that lifetime in `stop()`.
 Events leave a start through one outlet, which keeps them in order and holds
 them back while OTK asks to wait; readers of the native stream wait for it too.
 
+`decideHook` asks OTK for one hook decision and turns a timeout or a failure
+into what the policy's `onError` asks for. `hookErrorDecision` tells beforehand
+when a harness cannot honour a policy, so that the adapter can refuse to
+subscribe.
+
 Adapters take a host factory as their test seam, so tests can wrap the host to
 observe or fault the native transport.

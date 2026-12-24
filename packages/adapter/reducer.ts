@@ -19,6 +19,7 @@ import type {
   TaskFact,
   TurnFact,
 } from "./facts.ts";
+import type { HookManifest } from "./hooks.ts";
 import type {
   MessageID,
   PartID,
@@ -108,6 +109,8 @@ export interface AdapterProjection {
   readonly status?: Event<"status">;
   readonly auth?: AuthStatus;
   readonly quota: readonly QuotaWindow[];
+  /** The latest reported manifest, with hook names OTK does not know. */
+  readonly hooks?: HookManifest;
   readonly runtimeID?: string;
   readonly sessionRuntimes: ReadonlyMap<SessionID, string>;
   readonly retiredRuntimes: ReadonlySet<string>;
@@ -656,6 +659,8 @@ function reduceEvent(
       return { ...next, auth: event.status };
     case "quota.updated":
       return { ...next, quota: event.windows };
+    case "hooks.updated":
+      return { ...next, hooks: event.manifest };
     case "runtime.restarted":
       return applyRestart(next, event);
     case "capabilities.updated":

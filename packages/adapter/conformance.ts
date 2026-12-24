@@ -350,6 +350,7 @@ async function openInstance(
     settings: second
       ? fixture.secondSettings ?? fixture.settings
       : fixture.settings,
+    ...scope.channels,
     sink: load.sink,
   });
   const binding = scope.begin();

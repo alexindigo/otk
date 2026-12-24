@@ -13,6 +13,7 @@ import type {
   TurnFact,
   UsageFact,
 } from "./facts.ts";
+import type { HookManifest } from "./hooks.ts";
 import type {
   CorrelationID,
   MessageID,
@@ -142,7 +143,8 @@ export type AdapterEvent =
   | {
     readonly type: "quota.updated";
     readonly windows: readonly QuotaWindow[];
-  };
+  }
+  | { readonly type: "hooks.updated"; readonly manifest: HookManifest };
 
 export interface EmitReceipt {
   /** Sequence OTK assigned to the event, or -1 when the start is revoked. */

@@ -302,7 +302,7 @@ function startOwner(
   const instance = registration.create({
     settings,
     instanceID,
-    sink: scope.sink,
+    ...scope.channels,
   });
   const binding = scope.begin();
   function call() {
@@ -804,7 +804,7 @@ async function startObserved(
   const instance = environment.registration.create({
     settings: environment.settings,
     instanceID: "regression",
-    sink: scope.sink,
+    ...scope.channels,
   });
   async function start() {
     const events: AdapterEvent[] = [];

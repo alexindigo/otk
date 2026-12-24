@@ -3,6 +3,7 @@ import {
   type AdapterEvent,
   type CorrelationID,
   createAdapterReducer,
+  type HookManifest,
   type MessageID,
   type PartFact,
   type PartID,
@@ -435,6 +436,33 @@ Deno.test("open taxonomy values stay visible and settle through safe fallbacks",
   expect(
     transcript?.needsRewatch === true && transcript.historyRevision === "next",
     "Unknown invalidation reason did not require a rewatch",
+  );
+});
+
+Deno.test("the latest hook manifest is projected with hook names OTK does not know", () => {
+  const trace = createTrace();
+  expect(trace.state.hooks === undefined, "A manifest was made up");
+  const observe = { mode: "observe", decisions: [] } as const;
+  trace.push({
+    type: "hooks.updated",
+    manifest: { "turn.stop": observe, "session.end": observe },
+  });
+  const manifest: HookManifest = {
+    "turn.stop": { mode: "intercept", decisions: ["continue", "retry"] },
+    "elicitation.before": {
+      mode: "intercept",
+      decisions: ["deny"],
+      scope: "extension",
+    },
+  };
+  trace.push({ type: "hooks.updated", manifest });
+  trace.push({
+    type: "hooks.updated",
+    manifest: { "turn.stop": observe },
+  }, "revoked");
+  expect(
+    JSON.stringify(trace.state.hooks) === JSON.stringify(manifest),
+    `Projected ${JSON.stringify(trace.state.hooks)}`,
   );
 });
 

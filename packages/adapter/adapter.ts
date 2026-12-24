@@ -16,6 +16,11 @@ import type {
 import type { AdapterCall, ReadCall } from "./errors.ts";
 import type { AdapterSink } from "./events.ts";
 import type { SessionCapabilities } from "./facts.ts";
+import type {
+  AdapterHookHost,
+  HookControlCapability,
+  HookManifest,
+} from "./hooks.ts";
 import type { AdapterSettings } from "./open.ts";
 
 export interface AdapterContext {
@@ -23,6 +28,8 @@ export interface AdapterContext {
   readonly settings: AdapterSettings;
   /** Stable OTK-owned sink; each start() binds it to that call's startToken. */
   readonly sink: AdapterSink;
+  /** Stable like the sink; absent when OTK decides no hooks. */
+  readonly hooks?: AdapterHookHost;
 }
 
 export interface AdapterHealth {
@@ -37,6 +44,7 @@ export interface StartResult {
    *  instances that point at one shared store. */
   readonly storeID?: string;
   readonly capabilities: SessionCapabilities;
+  readonly hooks?: HookManifest;
 }
 
 export interface AdapterInstance {
@@ -56,6 +64,7 @@ export interface AdapterInstance {
   readonly auth?: AuthCapability;
   readonly quota?: QuotaCapability;
   readonly mcp?: McpCapability;
+  readonly hooks?: HookControlCapability;
 }
 
 export interface AdapterRegistration {

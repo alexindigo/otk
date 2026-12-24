@@ -456,7 +456,7 @@ Deno.test({
       const instance = environment.registration.create({
         settings: environment.settings,
         instanceID: "options",
-        sink: scope.sink,
+        ...scope.channels,
       });
       const start = scope.begin();
       const call = {
@@ -560,7 +560,7 @@ Deno.test({
         const instance = environment.registration.create({
           settings: environment.settings,
           instanceID,
-          sink: scope.sink,
+          ...scope.channels,
         });
         const binding = scope.begin();
         const call = {
@@ -1055,7 +1055,7 @@ async function openObserved(
   const instance = fixtureEnvironment.registration.create({
     settings: fixtureEnvironment.settings,
     instanceID: "regression",
-    sink: scope.sink,
+    ...scope.channels,
   });
   const start = scope.begin();
   function call(beforeEffect = () => Promise.resolve()) {
