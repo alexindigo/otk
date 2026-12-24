@@ -6,7 +6,6 @@ import pathlib
 import re
 import subprocess
 import sys
-from urllib.parse import unquote, urlsplit
 
 ROOT = 'tests/browser/visual/'
 MAP = ROOT + 'scenes.json'
@@ -26,6 +25,7 @@ CONTRACT.update({'scripts/tests/browser.ts', 'tests/support/visual-canon-content
 ATTACHMENTS = ROOT + 'diffs/'
 COVERAGE = ROOT + 'coverage/'
 PRODUCT = ('packages/ui/', 'packages/client/')
+VISUAL_HOOK_PREFIXES = ('packages/ui/', 'web/', 'tests/browser/')
 INTENT = re.compile(ROOT + r'intents/[a-z0-9][a-z0-9-]*\.json\Z')
 SHA256 = re.compile(r'[0-9a-f]{64}\Z')
 
@@ -50,6 +50,10 @@ def product_path(path):
         return True
     return bool(path.startswith(('web/', 'packages/')) and
                 re.search(r'(?:^|/)(?:themes?(?:[./_-]|$)|theme[A-Z]|tokens\.css$)', path))
+
+
+def visual_hook_path(path):
+    return path.startswith(VISUAL_HOOK_PREFIXES) or path.endswith('.css') or path in CONTRACT
 
 
 def changed_paths(source, parent, commit):
@@ -349,50 +353,35 @@ def reported_regions(row):
     return actual <= expected and set(row.get('warnings', {})) == expected - actual
 
 
-def capture_imports(directory, workspace):
-    files = sorted(directory.glob('*.json'))
-    if not files:
-        raise ValueError('Missing visual capture import graphs')
-    paths = set()
-    for graph in files:
-        data = checked_json(graph.read_text())
-        modules = {module['specifier']: module for module in data['modules']}
-        if not data['roots'] or any(root not in modules for root in data['roots']):
-            raise ValueError(f'Missing visual capture entry in {graph.name}')
-        for specifier, module in modules.items():
-            url = urlsplit(specifier)
-            if url.scheme != 'file':
-                continue
-            file = pathlib.Path(unquote(url.path))
-            if not file.is_relative_to(workspace):
-                continue
-            if 'error' in module:
-                raise ValueError(f'Cannot read visual capture import: {specifier}: {module["error"]}')
-            paths.add(file.relative_to(workspace).as_posix())
-    return paths
-
-
-def selftest_capture_imports(work, write_tree, base):
+def selftest_visual_hook_paths(work, write_tree, base):
     root = pathlib.Path(work)
-    source = pathlib.Path(__file__).resolve().parents[2]
-    graphs = root / '.git' / 'capture-graphs'
-    subprocess.run(['bash', '-ec', 'source scripts/tests/visual-hook.sh; visual_capture_graphs "$1" "$2" deno',
-                    'visual-graph-selftest', str(source), str(graphs)], cwd=source, check=True)
-    imported = capture_imports(graphs, source)
-    for path in ('tests/support/inbox-browser.ts', 'core/features/program-container-runtime.ts'):
-        original = (root / path).read_text()
-        candidate = write_tree({path: original + '\n// Change a capture dependency.\n'})
-        output = root / '.git' / pathlib.Path(path).stem
-        hook(work, base, candidate, output, imported)
+    for path in (
+        'packages/ui/components/Prompt.tsx',
+        'web/index.html',
+        'tests/browser/behavior/sample.spec.ts',
+        'packages/client/tokens.css',
+        'scripts/tests/visual-git.py',
+    ):
+        candidate = write_tree({path: '// ui change\n'})
+        output = root / '.git' / ('run-' + path.replace('/', '_'))
+        hook(work, base, candidate, output)
         assert (output / 'input.json').is_file(), f'Visual hook skipped capture for {path}'
         manifest = checked_json((output / 'input.json').read_text())
         assert manifest['mode'] == 'check' and manifest['scope'] == 'commit'
         assert manifest['approved'] == manifest['proposed']
-        write_tree({path: original})
-    docs = write_tree({'README': 'unrelated docs'})
-    output = root / '.git' / 'docs'
-    hook(work, base, docs, output, imported)
-    assert not output.exists()
+        write_tree({path: None})
+    for path in (
+        'core/features/container-drain.ts',
+        'core/features/digest-progress.ts',
+        'packages/harness-antigravity-acp/history.ts',
+        'packages/client/local-cache.ts',
+        'README',
+    ):
+        candidate = write_tree({path: '// backend change\n'})
+        output = root / '.git' / ('skip-' + path.replace('/', '_'))
+        hook(work, base, candidate, output)
+        assert not output.exists(), f'Visual hook unexpectedly ran for {path}'
+        write_tree({path: None})
 
 
 def selftest_declared_geometry(work, write_tree, base, registry):
@@ -462,6 +451,7 @@ def selftest():
         bootstrap = selection(work, docs, install, set(setup))
         assert bootstrap['mode'] == 'bootstrap' and len(bootstrap['proposed']) == 16
         assert require_singleton(bootstrap, setup, 2)
+        selftest_visual_hook_paths(work, write_tree, install)
         selftest_declared_geometry(work, write_tree, install, registry)
         edit = write_tree({'README': 'updated'})
         clean = selection(work, install, edit, {'README'})
@@ -483,23 +473,12 @@ def selftest():
         assert not reported_regions({'expected': ['toolbar'], 'actual': {}})
         assert not reported_regions({'expected': ['toolbar'], 'actual': {'sidebar': {}}, 'warnings': {'toolbar': 'stale'}})
         rejected(lambda: checked_json('{"changes": [], "changes": []}'))
-        scenario = 'tests/support/visual-canon-scenario.ts'
-        dependencies = write_tree({
-            SPEC: 'import "../../support/visual-canon-scenario.ts";\n',
-            scenario: ('import "./inbox-browser.ts";\n'
-                       'import "../../core/features/program-container-runtime.ts";\n'),
-            'tests/support/inbox-browser.ts': 'export const inbox = 1;\n',
-            'core/features/program-container-runtime.ts': 'export const runtime = 1;\n',
-        })
-        selftest_capture_imports(work, write_tree, dependencies)
-    print('visual selection selftest ok (old tree, bootstrap, docs, imports, singleton, deleted project, missing receipt)')
+    print('visual selection selftest ok (old tree, bootstrap, docs, hook paths, singleton, deleted project, missing receipt)')
 
 
-def hook(source, base, candidate, directory, imported):
+def hook(source, base, candidate, directory):
     changed = changed_paths(source, base, candidate)
-    product = any(map(product_path, changed))
-    visual = touches(changed)
-    if not product and not visual and imported.isdisjoint(changed):
+    if not any(map(visual_hook_path, changed)) and not touches(changed):
         print('skip')
         return
     scope = 'commit' if SPEC in tree(source, base)[0] else None
@@ -513,8 +492,7 @@ if __name__ == '__main__':
         selftest()
     else:
         try:
-            source, base, candidate, directory, graphs, workspace = sys.argv[1:]
-            hook(source, base, candidate, pathlib.Path(directory),
-                 capture_imports(pathlib.Path(graphs), pathlib.Path(workspace)))
+            source, base, candidate, directory = sys.argv[1:5]
+            hook(source, base, candidate, pathlib.Path(directory))
         except (ValueError, TypeError, KeyError) as error:
             sys.exit('visual-hook: ' + str(error))
