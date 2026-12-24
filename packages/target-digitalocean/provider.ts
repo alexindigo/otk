@@ -96,7 +96,7 @@ const HOST_KEY_MISMATCH_PATTERN =
   /host key verification failed|remote host identification has changed/i;
 const textDecoder = new TextDecoder();
 
-/** Portable POSIX readiness check: waits for cloud-init completion + writable disk-backed workspace & tmp. */
+/** Wait for cloud-init, and check workspace writability when a path is supplied. */
 export const DO_READINESS_PROBE_SCRIPT: string = [
   "if command -v cloud-init >/dev/null 2>&1; then",
   '  ci="$(cloud-init status 2>/dev/null || true)"',
@@ -108,7 +108,9 @@ export const DO_READINESS_PROBE_SCRIPT: string = [
   "elif [ -d /var/lib/cloud ] && [ ! -f /var/lib/cloud/instance/boot-finished ]; then",
   `  exit ${CLOUD_INIT_EXIT_PENDING}`,
   "fi",
-  '[ -d "$1" ] && [ -w "$1" ] && [ -d "$1/tmp" ] && [ -w "$1/tmp" ]',
+  'if [ "$#" -gt 0 ]; then',
+  '  [ -d "$1" ] && [ -w "$1" ] && [ -d "$1/tmp" ] && [ -w "$1/tmp" ]',
+  "fi",
 ].join("\n");
 
 export interface DigitalOceanProviderPorts {
@@ -221,6 +223,7 @@ export class DigitalOceanProvider implements TargetProvider {
   readonly #destroyPollIntervalMs: number;
   readonly #destroyPollMaxIntervalMs: number;
   readonly #destroyTimeoutMs: number;
+  readonly #activeVolumeSnapshots = new Set<string>();
 
   constructor(ports: DigitalOceanProviderPorts = {}) {
     this.#ssh = ports.ssh ?? defaultSshSpawner;
@@ -463,7 +466,10 @@ export class DigitalOceanProvider implements TargetProvider {
               argv: volumeCommandArgs(script, volume, conn.sshUser),
               signal: operationSignal,
             },
-            { knownHostsStore: this.#knownHostsStore },
+            {
+              knownHostsStore: this.#knownHostsStore,
+              prepareWorkspaceTmp: false,
+            },
           )
         ) {
           if (event.t === "exit") exitCode = event.code;
@@ -602,7 +608,7 @@ export class DigitalOceanProvider implements TargetProvider {
 
   async #probeDropletReadiness(
     conn: SshTargetConnection,
-    workspace: string,
+    workspace: string | undefined,
     signal?: AbortSignal,
   ): Promise<
     | { readonly state: "ready" }
@@ -628,12 +634,16 @@ export class DigitalOceanProvider implements TargetProvider {
               "-c",
               DO_READINESS_PROBE_SCRIPT,
               "otk-ready",
-              workspace,
+              ...(workspace ? [workspace] : []),
             ],
             signal,
           },
           // A read-only readiness check does not need remote command grace.
-          { knownHostsStore: this.#knownHostsStore, abortGraceMs: 0 },
+          {
+            knownHostsStore: this.#knownHostsStore,
+            abortGraceMs: 0,
+            prepareWorkspaceTmp: false,
+          },
         )
       ) {
         if (ev.t === "exit") {
@@ -695,6 +705,98 @@ export class DigitalOceanProvider implements TargetProvider {
           ? "cloud-init still running"
           : `readiness probe exited with code ${exitCode ?? "unknown"}`),
     };
+  }
+
+  async #withReadyDroplet<T>(
+    token: string,
+    {
+      dropletId,
+      networkType,
+      initialDroplet,
+      workspace,
+      connect,
+      onReady,
+    }: {
+      dropletId: number;
+      networkType: DigitalOceanStaticConfig["networkType"];
+      initialDroplet?: DigitalOceanDroplet;
+      workspace?: string;
+      connect: (ip: string) =>
+        | SshTargetConnection
+        | Promise<SshTargetConnection>;
+      onReady: (conn: SshTargetConnection, signal: AbortSignal) => Promise<T>;
+    },
+    signal?: AbortSignal,
+  ): Promise<T> {
+    let waitingForAddress = true;
+    return await this.#withLifecycleDeadline(
+      this.#readyTimeoutMs,
+      signal,
+      () =>
+        waitingForAddress
+          ? new TargetError(
+            "droplet_ready_timeout",
+            `DigitalOcean droplet ${dropletId} did not become active with a ${networkType} IPv4 address in time`,
+            { status: 504 },
+          )
+          : new TargetError(
+            "droplet_ssh_ready_timeout",
+            `DigitalOcean droplet ${dropletId} SSH/cloud-init workspace did not become ready in time`,
+            { status: 504 },
+          ),
+      async (operationSignal, remainingMs) => {
+        let droplet = initialDroplet;
+        let ip: string | undefined;
+        while (!ip) {
+          if (droplet?.status === "active") {
+            ip = selectDropletIpv4(droplet, networkType);
+            if (ip) break;
+          }
+          if (droplet) {
+            await this.#sleep(
+              Math.min(this.#readyPollIntervalMs, remainingMs()),
+              operationSignal,
+            );
+          }
+          remainingMs();
+          const lookup = await this.#api.getDroplet(
+            token,
+            dropletId,
+            operationSignal,
+          );
+          if (lookup.notFound) {
+            throw new TargetError(
+              "droplet_disappeared",
+              `DigitalOcean droplet ${dropletId} disappeared before becoming active`,
+              { status: 502 },
+            );
+          }
+          droplet = lookup.droplet;
+        }
+
+        remainingMs();
+        waitingForAddress = false;
+        const connection = await connect(ip);
+        while (true) {
+          remainingMs();
+          const probe = await this.#probeDropletReadiness(
+            connection,
+            workspace,
+            operationSignal,
+          );
+          if (probe.state === "ready") {
+            return await onReady(connection, operationSignal);
+          }
+          if (probe.state === "fatal") {
+            throw new TargetError(probe.code, probe.message, { status: 502 });
+          }
+          await this.#sleep(
+            Math.min(this.#readyPollIntervalMs, remainingMs()),
+            operationSignal,
+          );
+        }
+      },
+    );
   }
 
   validateConfig(
@@ -779,8 +881,19 @@ export class DigitalOceanProvider implements TargetProvider {
 
   async start(target: TargetRecord, signal?: AbortSignal): Promise<void> {
     const cfg = validateDigitalOceanStaticConfig(target.config);
+    const volume = mountedVolume(target.config);
     const token = await this.#resolveSecret(cfg.apiTokenRef);
     await this.#api.runDropletAction(token, cfg.dropletId, "power_on", signal);
+    if (volume) {
+      await this.#withReadyDroplet(token, {
+        dropletId: cfg.dropletId,
+        networkType: cfg.networkType,
+        // A pre-existing fork may have no writable workspace until we mount it.
+        connect: (ip) => this.#sshConnection(target.id, cfg, ip),
+        onReady: (connection, operationSignal) =>
+          this.#runVolumeCommand(connection, volume, "mount", operationSignal),
+      }, signal);
+    }
   }
 
   async stop(target: TargetRecord, signal?: AbortSignal): Promise<void> {
@@ -843,6 +956,56 @@ export class DigitalOceanProvider implements TargetProvider {
     return volume;
   }
 
+  async #publishVolumeSnapshot(
+    token: string,
+    volumeID: string,
+    name: string,
+    signal?: AbortSignal,
+  ): Promise<TargetSnapshot> {
+    return await this.#withLifecycleDeadline(
+      DO_SNAPSHOT_TIMEOUT_MS,
+      signal,
+      () =>
+        new TargetError(
+          "snapshot_publication_timeout",
+          "DigitalOcean volume snapshot did not become ready",
+          { status: 504 },
+        ),
+      async (operationSignal, remainingMs) => {
+        const created = await this.#api.createVolumeSnapshot(
+          token,
+          volumeID,
+          { name, tags: [OTK_DO_TARGET_TAG] },
+          operationSignal,
+        );
+        while (true) {
+          const snapshot = await this.#api.getSnapshot(
+            token,
+            created.id,
+            operationSignal,
+          );
+          if (snapshot && (snapshot.size_gigabytes ?? 0) > 0) {
+            if (
+              !isManagedVolumeSnapshot(snapshot) ||
+              snapshot.resource_id !== volumeID
+            ) {
+              throw new TargetError(
+                "do_api_error",
+                "Published snapshot does not match the OTK volume",
+                { status: 502 },
+              );
+            }
+            return toTargetVolumeSnapshot(snapshot);
+          }
+          await this.#sleep(
+            Math.min(this.#readyPollIntervalMs, remainingMs()),
+            operationSignal,
+          );
+        }
+      },
+    );
+  }
+
   readonly snapshots: NonNullable<TargetProvider["snapshots"]> = {
     list: async (target, signal) => {
       this.#requireMountedVolume(target);
@@ -853,74 +1016,51 @@ export class DigitalOceanProvider implements TargetProvider {
     },
     create: async (target, name, signal): Promise<TargetSnapshot> => {
       const volume = this.#requireMountedVolume(target);
-      const cfg = validateDigitalOceanStaticConfig(target.config);
-      const token = await this.#resolveSecret(cfg.apiTokenRef);
-      const attachment = await this.#api.getVolume(
-        token,
-        volume.volumeId,
-        signal,
-      );
-      if (
-        attachment?.droplet_ids?.length !== 1 ||
-        attachment.droplet_ids[0] !== cfg.dropletId
-      ) {
+      const { volumeId } = volume;
+      if (this.#activeVolumeSnapshots.has(volumeId)) {
         throw new TargetError(
-          "volume_not_attached",
-          "DigitalOcean volume is not exclusively attached to this droplet",
+          "conflict",
+          `A volume snapshot is already in progress for volume ${volumeId}`,
           { status: 409 },
         );
       }
-      const host = await this.#resolveDropletHost(cfg, signal);
-      const connection = this.#sshConnection(target.id, cfg, host);
-      signal?.throwIfAborted();
+      this.#activeVolumeSnapshots.add(volumeId);
       try {
-        // Once started, let unmount report its outcome even if the caller leaves.
-        await this.#runVolumeCommand(connection, volume, "unmount");
-        return await this.#withLifecycleDeadline(
-          DO_SNAPSHOT_TIMEOUT_MS,
-          signal,
-          () =>
-            new TargetError(
-              "snapshot_publication_timeout",
-              "DigitalOcean volume snapshot did not become ready",
-              { status: 504 },
-            ),
-          async (operationSignal, remainingMs) => {
-            const created = await this.#api.createVolumeSnapshot(
-              token,
-              volume.volumeId,
-              { name, tags: [OTK_DO_TARGET_TAG] },
-              operationSignal,
-            );
-            while (true) {
-              const snapshot = await this.#api.getSnapshot(
-                token,
-                created.id,
-                operationSignal,
-              );
-              if (snapshot && (snapshot.size_gigabytes ?? 0) > 0) {
-                if (
-                  !isManagedVolumeSnapshot(snapshot) ||
-                  snapshot.resource_id !== volume.volumeId
-                ) {
-                  throw new TargetError(
-                    "do_api_error",
-                    "Published snapshot does not match the OTK volume",
-                    { status: 502 },
-                  );
-                }
-                return toTargetVolumeSnapshot(snapshot);
-              }
-              await this.#sleep(
-                Math.min(this.#readyPollIntervalMs, remainingMs()),
-                operationSignal,
-              );
-            }
-          },
-        );
+        const cfg = validateDigitalOceanStaticConfig(target.config);
+        const token = await this.#resolveSecret(cfg.apiTokenRef);
+        const attachment = await this.#api.getVolume(token, volumeId, signal);
+        if (
+          attachment?.droplet_ids?.length !== 1 ||
+          attachment.droplet_ids[0] !== cfg.dropletId
+        ) {
+          throw new TargetError(
+            "volume_not_attached",
+            "DigitalOcean volume is not exclusively attached to this droplet",
+            { status: 409 },
+          );
+        }
+        const host = await this.#resolveDropletHost(cfg, signal);
+        const connection = this.#sshConnection(target.id, cfg, host);
+        signal?.throwIfAborted();
+        let unmounted = false;
+        try {
+          // Once started, let unmount report its outcome even if the caller leaves.
+          await this.#runVolumeCommand(connection, volume, "unmount");
+          unmounted = true;
+          return await this.#publishVolumeSnapshot(
+            token,
+            volumeId,
+            name,
+            signal,
+          );
+        } finally {
+          // A disconnected or cancelled caller must not stop workspace restoration.
+          if (unmounted) {
+            await this.#runVolumeCommand(connection, volume, "mount");
+          }
+        }
       } finally {
-        // A disconnected or cancelled caller must not stop workspace restoration.
-        await this.#runVolumeCommand(connection, volume, "mount");
+        this.#activeVolumeSnapshots.delete(volumeId);
       }
     },
     revert: () =>
@@ -1058,56 +1198,13 @@ export class DigitalOceanProvider implements TargetProvider {
         const dropletId = validateDropletId(created.id, "created droplet ID");
         destroyMeta.dropletId = dropletId;
         if (mounted) input.recordDestroyMeta?.(String(dropletId), destroyMeta);
-        let waitingForAddress = true;
-        return await this.#withLifecycleDeadline(
-          this.#readyTimeoutMs,
-          signal,
-          () =>
-            waitingForAddress
-              ? new TargetError(
-                "droplet_ready_timeout",
-                `DigitalOcean droplet ${dropletId} did not become active with a ${poolCfg.networkType} IPv4 address in time`,
-                { status: 504 },
-              )
-              : new TargetError(
-                "droplet_ssh_ready_timeout",
-                `DigitalOcean droplet ${dropletId} SSH/cloud-init workspace did not become ready in time`,
-                { status: 504 },
-              ),
-          async (operationSignal, remainingMs) => {
-            // 1. Poll until droplet is `active` AND has an IPv4 matching `networkType`.
-            let droplet = created;
-            let ip = droplet.status === "active"
-              ? selectDropletIpv4(droplet, poolCfg.networkType)
-              : undefined;
-
-            while (droplet.status !== "active" || !ip) {
-              await this.#sleep(
-                Math.min(this.#readyPollIntervalMs, remainingMs()),
-                operationSignal,
-              );
-              remainingMs();
-              const lookup = await this.#api.getDroplet(
-                token,
-                dropletId,
-                operationSignal,
-              );
-              if (lookup.notFound) {
-                throw new TargetError(
-                  "droplet_disappeared",
-                  `DigitalOcean droplet ${dropletId} disappeared before becoming active`,
-                  { status: 502 },
-                );
-              }
-              droplet = lookup.droplet;
-              ip = droplet.status === "active"
-                ? selectDropletIpv4(droplet, poolCfg.networkType)
-                : undefined;
-            }
-
-            // 2. Pre-pin the generated Ed25519 public host key BEFORE the first SSH packet (zero internet TOFU!).
-            remainingMs();
-            waitingForAddress = false;
+        return await this.#withReadyDroplet(token, {
+          dropletId,
+          networkType: poolCfg.networkType,
+          initialDroplet: created,
+          workspace: poolCfg.workspace,
+          connect: async (ip) => {
+            // Pre-pin the generated Ed25519 host key before the first SSH packet.
             const knownHostsLine = formatKnownHostsLine(
               ip,
               hostKey.publicKey,
@@ -1118,8 +1215,7 @@ export class DigitalOceanProvider implements TargetProvider {
               knownHostsLine,
             );
 
-            // 3. Wait for SSH + cloud-init completion + writable disk-backed workspace & tmp.
-            const probeConn = this.#sshConnection(
+            return this.#sshConnection(
               input.instanceID,
               {
                 sshUser: poolCfg.sshUser,
@@ -1130,33 +1226,13 @@ export class DigitalOceanProvider implements TargetProvider {
               },
               ip,
             );
-
-            while (true) {
-              remainingMs();
-              const probe = await this.#probeDropletReadiness(
-                probeConn,
-                poolCfg.workspace,
-                operationSignal,
-              );
-              if (probe.state === "ready") {
-                break;
-              }
-              if (probe.state === "fatal") {
-                throw new TargetError(probe.code, probe.message, {
-                  status: 502,
-                });
-              }
-              await this.#sleep(
-                Math.min(this.#readyPollIntervalMs, remainingMs()),
-                operationSignal,
-              );
-            }
-
+          },
+          onReady: async (connection, operationSignal) => {
             if (mounted) {
-              destroyMeta.connection = probeConn;
+              destroyMeta.connection = connection;
               input.recordDestroyMeta?.(String(dropletId), destroyMeta);
               await this.#runVolumeCommand(
-                probeConn,
+                connection,
                 mounted,
                 "mount",
                 operationSignal,
@@ -1171,7 +1247,7 @@ export class DigitalOceanProvider implements TargetProvider {
               workspace: poolCfg.workspace,
               ...(poolCfg.port !== undefined ? { port: poolCfg.port } : {}),
               sshKeyPath: poolCfg.sshKeyPath,
-              knownHosts: knownHostsPath,
+              knownHosts: connection.knownHosts,
               ...(mounted ? { ...mounted, region } : {}),
               ...(volumePlan?.snapshotID
                 ? { volumeSnapshotId: volumePlan.snapshotID }
@@ -1184,7 +1260,7 @@ export class DigitalOceanProvider implements TargetProvider {
               destroyMeta,
             };
           },
-        );
+        }, signal);
       } catch (error) {
         await this.#cleanupFailedFork(
           token,

@@ -43,7 +43,7 @@ export async function resolveVolumePlan(
     ? defaults.volumeSnapshot ?? volumeSnapshot
     : volumeSnapshot;
   if (SNAPSHOT_ID_PATTERN.test(selector)) {
-    snapshot = await api.getSnapshot(token, selector, signal);
+    snapshot = await findExactVolumeSnapshot(api, token, selector, signal);
   } else {
     const snapshots = await api.listVolumeSnapshots(token, signal);
     snapshot = snapshots
@@ -114,27 +114,36 @@ export function toTargetVolumeSnapshot(
   };
 }
 
+async function findExactVolumeSnapshot(
+  api: DigitalOceanApiClient,
+  token: string,
+  nameOrID: string,
+  signal?: AbortSignal,
+): Promise<DigitalOceanSnapshot | undefined> {
+  if (SNAPSHOT_ID_PATTERN.test(nameOrID)) {
+    const snapshot = await api.getSnapshot(token, nameOrID, signal);
+    if (snapshot) return snapshot;
+  }
+  const matches = (await api.listVolumeSnapshots(token, signal))
+    .filter((snapshot) => snapshot.name === nameOrID);
+  if (matches.length > 1) {
+    throw new TargetError(
+      "invalid_request",
+      "Multiple DigitalOcean snapshots have that name; use the snapshot ID",
+      { status: 400 },
+    );
+  }
+  return matches[0];
+}
+
 export async function findVolumeSnapshot(
   api: DigitalOceanApiClient,
   token: string,
   nameOrID: string,
   signal?: AbortSignal,
 ): Promise<DigitalOceanSnapshot> {
-  if (SNAPSHOT_ID_PATTERN.test(nameOrID)) {
-    const snapshot = await api.getSnapshot(token, nameOrID, signal);
-    if (snapshot) return snapshot;
-  } else {
-    const matches = (await api.listVolumeSnapshots(token, signal))
-      .filter((snapshot) => snapshot.name === nameOrID);
-    if (matches.length > 1) {
-      throw new TargetError(
-        "invalid_request",
-        "Multiple DigitalOcean snapshots have that name; use the snapshot ID",
-        { status: 400 },
-      );
-    }
-    if (matches.length === 1) return matches[0];
-  }
+  const snapshot = await findExactVolumeSnapshot(api, token, nameOrID, signal);
+  if (snapshot) return snapshot;
   throw new TargetError("not_found", "DigitalOcean volume snapshot not found", {
     status: 404,
   });
@@ -151,10 +160,12 @@ test "$(as_root blkid -s TYPE -o value "$device")" = ext4
 uuid=$(as_root blkid -s UUID -o value "$device")
 test -n "$uuid"`;
 
-export const DO_MOUNT_VOLUME_SCRIPT = `set -eu
+export const DO_MOUNT_VOLUME_SCRIPT = String.raw`set -eu
 ${ROOT_COMMAND}
 ${VOLUME_IDENTITY}
 owner=$3
+volume_name=$4
+case "$volume_name" in ''|*[!a-z0-9-]*) exit 1 ;; esac
 as_root mkdir -p -- "$mount"
 mount=$(realpath -- "$mount")
 test "$mount" = "$2"
@@ -171,10 +182,37 @@ done <<< "$points"
 if ! mountpoint -q -- "$mount"; then
   as_root mount -o defaults,noatime -- "$device" "$mount"
 fi
-test "$(findmnt -rn -T "$mount" -o UUID)" = "$uuid"
+test "$(findmnt -rn -M "$mount" -o UUID)" = "$uuid"
 as_root chown -- "$owner:$owner" "$mount"
 mkdir -p -- "$mount/tmp"
-test -w "$mount/tmp"`;
+test -w "$mount/tmp"
+as_root bash -eu -s -- "$uuid" "$mount" "$volume_name" <<'OTK_FSTAB'
+uuid=$1
+mount_field=$(printf '%s' "$2" | sed -e 's/\\/\\134/g' -e 's/ /\\040/g' -e 's/\t/\\011/g')
+tag=otk-target-volume:$3
+fstab=$(realpath -- /etc/fstab)
+
+# Serialize edits from all OTK volume mounts on this droplet.
+exec 9>/run/lock/otk-target-volume-fstab.lock
+flock -x 9
+staged=$(mktemp -- "$fstab.otk.XXXXXX")
+trap 'rm -f -- "$staged"' EXIT
+entry=$(printf 'UUID=%s %s ext4 defaults,noatime,nofail 0 2 # %s' "$uuid" "$mount_field" "$tag")
+OTK_FSTAB_ENTRY="$entry" awk -v tag="$tag" '
+  NF >= 2 && $(NF-1) == "#" && $NF == tag {
+    if (!written) print ENVIRON["OTK_FSTAB_ENTRY"]
+    written = 1
+    next
+  }
+  { print }
+  END { if (!written) print ENVIRON["OTK_FSTAB_ENTRY"] }
+' "$fstab" > "$staged"
+if ! cmp -s -- "$fstab" "$staged"; then
+  chown --reference="$fstab" -- "$staged"
+  chmod --reference="$fstab" -- "$staged"
+  mv -f -- "$staged" "$fstab"
+fi
+OTK_FSTAB`;
 
 export const DO_UNMOUNT_VOLUME_SCRIPT = `set -eu
 ${ROOT_COMMAND}
@@ -196,5 +234,6 @@ export function volumeCommandArgs(
     `/dev/disk/by-id/scsi-0DO_Volume_${volume.volumeName}`,
     volume.mount,
     sshUser,
+    volume.volumeName,
   ];
 }

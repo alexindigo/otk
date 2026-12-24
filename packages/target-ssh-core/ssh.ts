@@ -65,6 +65,8 @@ export interface SshTargetConnection {
 
 export interface SshRunOptions {
   readonly knownHostsStore?: KnownHostsStore;
+  /** Set false for lifecycle commands that run before a workspace is mounted. */
+  readonly prepareWorkspaceTmp?: boolean;
   readonly abortGraceMs?: number;
   readonly maxQueuedChunks?: number;
   readonly maxQueuedBytes?: number;
@@ -174,7 +176,7 @@ export async function* sshExec(
   const { command: remoteCommand, nonce } = buildRemoteExecCommand(
     conn.workspace,
     input,
-    { platform },
+    { platform, prepareWorkspaceTmp: options.prepareWorkspaceTmp },
   );
   const lease = await resolveHostKeyLease(conn, options);
 

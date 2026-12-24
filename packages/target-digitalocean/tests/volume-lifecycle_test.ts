@@ -74,6 +74,8 @@ function fixture(stateDir: string) {
     volume: false,
     region: "sfo2",
     droplet: false,
+    powerOnPolls: 0,
+    pendingReadinessProbes: 0,
     attached: false,
     snapshotCreated: false,
     publicationGets: 0,
@@ -81,6 +83,7 @@ function fixture(stateDir: string) {
     rejectDroplet: false,
     loseDropletResponse: false,
     rejectMount: false,
+    holdMount: undefined as (() => Promise<void>) | undefined,
     rejectUnmount: false,
     rejectSnapshot: false,
     abortSnapshot: undefined as AbortController | undefined,
@@ -151,7 +154,16 @@ function fixture(stateDir: string) {
         if (state.loseDropletResponse) throw new Error("response lost");
         return Response.json({ droplet });
       case "GET /droplets/42":
-        return state.droplet ? Response.json({ droplet }) : absent();
+        if (!state.droplet) return absent();
+        if (state.powerOnPolls > 0) {
+          state.powerOnPolls--;
+          return Response.json({ droplet: { ...droplet, status: "off" } });
+        }
+        return Response.json({ droplet });
+      case "POST /droplets/42/actions":
+        return Response.json({ action: { id: 8, status: "in-progress" } });
+      case "GET /snapshots/123":
+        return absent();
       case `GET /volumes/${VOLUME}`:
         return state.volume ? Response.json({ volume: getVolume() }) : absent();
       case `POST /volumes/${VOLUME}/actions`:
@@ -198,15 +210,21 @@ function fixture(stateDir: string) {
     calls.push(`ssh ${command}`);
     const code = (
         (command === "mount" && state.rejectMount) ||
-        (command === "unmount" && state.rejectUnmount)
+        (command === "unmount" && state.rejectUnmount) ||
+        (command === "readiness" && state.pendingReadinessProbes > 0)
       )
       ? 1
       : 0;
+    if (command === "readiness" && state.pendingReadinessProbes > 0) {
+      state.pendingReadinessProbes--;
+    }
+    const hold = command === "mount" ? state.holdMount : undefined;
+    if (hold) state.holdMount = undefined;
     return {
       stdin: new WritableStream<Uint8Array>(),
       stdout: stream(""),
       stderr: stream(`\nOTK-EXIT:${nonce}:${code}:\n`),
-      status: Promise.resolve({ code }),
+      status: hold ? hold().then(() => ({ code })) : Promise.resolve({ code }),
       kill() {},
     };
   };
@@ -233,6 +251,16 @@ async function withFixture(
   } finally {
     await Deno.remove(stateDir, { recursive: true });
   }
+}
+
+async function forkWithVolume(
+  provider: ReturnType<typeof fixture>["provider"],
+): Promise<TargetRecord> {
+  const fork = await provider.pool.fork(pool, {
+    ...request,
+    overrides: { volumeSnapshot: SOURCE },
+  });
+  return { ...pool, id: INSTANCE, mode: "static", config: fork.config };
 }
 
 Deno.test("DigitalOcean clones a workspace snapshot in its region, mounts the exact ext4 UUID, and verifies both resources deleted", async () => {
@@ -272,7 +300,7 @@ Deno.test("DigitalOcean clones a workspace snapshot in its region, mounts the ex
       scripts[1].includes("/dev/disk/by-id/scsi-0DO_Volume_otk-vol-f-abc123"),
     );
     assert(scripts[1].includes("blkid -s UUID"));
-    assert(scripts[1].includes("findmnt -rn -T"));
+    assert(scripts[1].includes('test "$(findmnt -rn -M "$mount" -o UUID)"'));
     assert(scripts[1].includes("chown"));
     calls.length = 0;
     await provider.pool.destroy(fork.destroyMeta, fork.externalRef);
@@ -383,16 +411,7 @@ Deno.test("DigitalOcean reaper inventory can destroy a volume left without a dro
 
 Deno.test("DigitalOcean snapshot waits for exact publication, remounts on failure, and deletes only tagged volumes", async () => {
   await withFixture(async ({ provider, calls, bodies, state }) => {
-    const fork = await provider.pool.fork(pool, {
-      ...request,
-      overrides: { volumeSnapshot: SOURCE },
-    });
-    const target: TargetRecord = {
-      ...pool,
-      id: INSTANCE,
-      mode: "static",
-      config: fork.config,
-    };
+    const target = await forkWithVolume(provider);
     calls.length = 0;
     const snapshot = await provider.snapshots.create(target, "save");
     assertEquals(snapshot.id, SAVED);
@@ -434,12 +453,21 @@ Deno.test("DigitalOcean snapshot waits for exact publication, remounts on failur
     ]);
     state.rejectUnmount = true;
     calls.length = 0;
-    await assertRejects(
+    const failedUnmount = await assertRejects(
       () => provider.snapshots.create(target, "busy"),
       TargetError,
     );
-    assertEquals(calls.slice(-2), ["ssh unmount", "ssh mount"]);
-    assert(!calls.includes(`POST /volumes/${VOLUME}/snapshots`));
+    assertEquals([failedUnmount.code, failedUnmount.status], [
+      "volume_unmount_failed",
+      409,
+    ]);
+    assertEquals(calls, [
+      `GET /volumes/${VOLUME}`,
+      "GET /droplets/42",
+      "ssh unmount",
+    ]);
+    state.rejectUnmount = false;
+    assertEquals((await provider.snapshots.create(target, "retry")).id, SAVED);
     state.snapshots.push(saved);
     assertEquals(
       (await provider.snapshots.list(target)).map((entry) => entry.id),
@@ -453,5 +481,104 @@ Deno.test("DigitalOcean snapshot waits for exact publication, remounts on failur
     assert(!calls.includes(`DELETE /snapshots/${SOURCE}`));
     await provider.snapshots.delete(target, "save");
     assertEquals(calls.at(-1), `DELETE /snapshots/${SAVED}`);
+  });
+});
+
+Deno.test("DigitalOcean rejects concurrent snapshots of the same volume until remount finishes", async () => {
+  await withFixture(async ({ provider, calls, state }) => {
+    const target = await forkWithVolume(provider);
+    const remountStarted = Promise.withResolvers<void>();
+    const releaseRemount = Promise.withResolvers<void>();
+    state.holdMount = () => {
+      remountStarted.resolve();
+      return releaseRemount.promise;
+    };
+    const first = provider.snapshots.create(target, "first");
+    try {
+      await Promise.race([remountStarted.promise, first]);
+      calls.length = 0;
+      const conflict = await assertRejects(
+        () => provider.snapshots.create({ ...target, id: "alias" }, "second"),
+        TargetError,
+        `A volume snapshot is already in progress for volume ${VOLUME}`,
+      );
+      assertEquals([conflict.code, conflict.status], ["conflict", 409]);
+      assertEquals(calls, []);
+    } finally {
+      releaseRemount.resolve();
+      await first;
+    }
+    assertEquals((await provider.snapshots.create(target, "retry")).id, SAVED);
+  });
+});
+
+Deno.test("DigitalOcean start waits for an active droplet and SSH before verifying the attached volume", async () => {
+  await withFixture(async ({ provider, calls, bodies, state, scripts }) => {
+    const target = await forkWithVolume(provider);
+    state.powerOnPolls = 1;
+    state.pendingReadinessProbes = 1;
+    calls.length = 0;
+    scripts.length = 0;
+    await provider.start(target);
+    assertEquals(bodies["POST /droplets/42/actions"], { type: "power_on" });
+    assertEquals(calls, [
+      "POST /droplets/42/actions",
+      "GET /droplets/42",
+      "GET /droplets/42",
+      "ssh readiness",
+      "ssh readiness",
+      "ssh mount",
+    ]);
+    assert(
+      scripts.every((script) => !script.includes('mkdir -p -- "$otk_tmp"')),
+      "Restart readiness and mount must run even without a workspace directory",
+    );
+    assert(scripts[2].includes("blkid -s UUID"));
+    assert(
+      scripts[2].includes("/dev/disk/by-id/scsi-0DO_Volume_otk-vol-f-abc123"),
+    );
+    state.rejectMount = true;
+    const error = await assertRejects(
+      () => provider.start(target),
+      TargetError,
+    );
+    assertEquals(error.code, "volume_mount_failed");
+  });
+});
+
+Deno.test("DigitalOcean falls back to exact snapshot names after an ID lookup misses", async () => {
+  await withFixture(async ({ provider, calls, bodies, state }) => {
+    const target = await forkWithVolume(provider);
+    state.snapshots.push(
+      { ...saved, name: "123" },
+      { ...saved, id: "other", name: "123-newer", created_at: "2026-12-22" },
+      { ...saved, name: SOURCE },
+    );
+    calls.length = 0;
+    await provider.snapshots.delete(target, "123");
+    assertEquals(calls, [
+      "GET /snapshots/123",
+      "GET /snapshots",
+      `DELETE /snapshots/${SAVED}`,
+    ]);
+
+    calls.length = 0;
+    const forbidden = await assertRejects(
+      () => provider.snapshots.delete(target, SOURCE),
+      TargetError,
+    );
+    assertEquals(forbidden.status, 403);
+    assertEquals(calls, [`GET /snapshots/${SOURCE}`]);
+
+    calls.length = 0;
+    await provider.pool.fork(pool, {
+      ...request,
+      overrides: { volumeSnapshot: "123" },
+    });
+    assertEquals(calls.slice(0, 2), ["GET /snapshots/123", "GET /snapshots"]);
+    assertEquals(
+      (bodies["POST /volumes"] as { snapshot_id: string }).snapshot_id,
+      SAVED,
+    );
   });
 });
