@@ -41,6 +41,22 @@ function questionAnswer(
   }];
 }
 
+/** A boundary belongs to the run containing its closing native step.
+ * Undefined means disjoint; null means the local slice would leave a gap. */
+export function matchBoundaryInReply(
+  reply: Pick<TranscriptReply, "messageIDs">,
+  boundary: QuestionTurnBoundary,
+  next: number,
+): { first: number; last: number } | undefined | null {
+  const last = reply.messageIDs.indexOf(boundary.lastID);
+  if (last < 0) return undefined;
+  const start = reply.messageIDs.indexOf(boundary.firstID);
+  // A permission row or page edge can remove the start of the first slice.
+  const first = start < 0 ? 0 : start;
+  if (first !== next || last < first) return null;
+  return { first, last };
+}
+
 /** Presentation only: native IDs, prompt membership and clocks remain unchanged. */
 export function projectQuestionTranscript(
   reply: TranscriptReply,
@@ -53,12 +69,10 @@ export function projectQuestionTranscript(
   let next = 0;
   for (const boundary of boundaries) {
     if (boundary.turnID !== turnID) continue;
-    const first = reply.messageIDs.indexOf(boundary.firstID);
-    const last = reply.messageIDs.indexOf(boundary.lastID);
-    // Chronological context can split one native turn into several reply runs.
-    // Ignore disjoint boundaries, but require complete coverage of this run.
-    if (first < 0 && last < 0) continue;
-    if (first !== next || last < first) return [];
+    const slice = matchBoundaryInReply(reply, boundary, next);
+    if (slice === undefined) continue;
+    if (slice === null) return [];
+    const { first, last } = slice;
     next = last + 1;
     const header = messages[boundary.lastID];
     if (header?.role !== "assistant") return [];
@@ -81,11 +95,14 @@ export function projectQuestionTranscript(
         !boundary.calls.includes(part.call.callID)
       ),
     }));
+    const firstID = reply.messageIDs[first];
     result.push({
-      boundary,
+      boundary: firstID === boundary.firstID
+        ? boundary
+        : { ...boundary, firstID },
       message: {
         ...header,
-        id: boundary.firstID,
+        id: firstID,
         parts: segments.flatMap((s) => s.parts),
       },
       segments,

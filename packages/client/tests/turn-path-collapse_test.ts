@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertStrictEquals } from "@std/assert";
 import type { AssistantMessage, ToolCall } from "@otk/protocol";
-import { overlayTurnPathCollapse } from "../turn-path-collapse.ts";
+import {
+  isCollapsibleSilentTurn,
+  overlayTurnPathCollapse,
+} from "../turn-path-collapse.ts";
 import { createTranscriptProjection } from "../transcript-projection.ts";
 
 function assistant(
@@ -59,6 +62,41 @@ Deno.test("settled turn-path collapse is published with transcript records befor
   assertEquals(projectedKeys(), ["silent-turns:reply:first"]);
   projection.apply({ op: "message.remove", messageID: first.id });
   assertEquals(projectedKeys(), ["reply:second"]);
+});
+
+Deno.test("settled questions stay visible after a fold of silent tool turns", () => {
+  const projection = createTranscriptProjection();
+  const question = assistant("question", 400);
+  question.parts = [{
+    id: "question:part",
+    kind: "tool",
+    call: {
+      tool: "question",
+      callID: "q1",
+      status: "completed",
+      time: { start: 410, end: 420 },
+      questions: [{ text: "Continue?", options: [], answer: ["Yes"] }],
+    },
+  }];
+  projection.reset([
+    assistant("a", 1),
+    assistant("b", 100),
+    assistant("c", 200),
+    question,
+  ]);
+
+  const { repliesByID, turnPathCollapse } = projection.state;
+  assertEquals(isCollapsibleSilentTurn(repliesByID["reply:question"]), false);
+  assertEquals(turnPathCollapse.keys, [
+    "silent-turns:reply:a",
+    "reply:question",
+  ]);
+  assertEquals(
+    turnPathCollapse.folds.get("silent-turns:reply:a")?.turns.map(({ key }) =>
+      key
+    ),
+    ["reply:a", "reply:b", "reply:c"],
+  );
 });
 
 Deno.test("turn-path overlay reuses its base unless an override protects a folded row", () => {

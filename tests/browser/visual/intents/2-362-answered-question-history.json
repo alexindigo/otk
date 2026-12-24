@@ -1,0 +1,15 @@
+{
+  "issue": "2.362",
+  "frames": {
+    "question-answered@1280": {
+      "transcript": {
+        "expect": "With no native question boundary, the saved reply keeps its prose and shows the inline A3 question and right-aligned answer together under a question bead."
+      }
+    },
+    "question-answered@600": {
+      "transcript": {
+        "expect": "The narrow saved reply keeps the inline A3 question and right-aligned answer inside the transcript, without relying on the Work log."
+      }
+    }
+  }
+}

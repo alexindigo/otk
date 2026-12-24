@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { QuestionCall } from "@otk/protocol";
+import type { Part, QuestionCall } from "@otk/protocol";
 
 export interface QuestionAnswer {
   topic?: string;
@@ -7,6 +7,24 @@ export interface QuestionAnswer {
   answer: string;
   answered?: boolean;
   at?: number;
+}
+
+export function isSettledQuestion(call: QuestionCall): boolean {
+  return call.status !== "running" && call.status !== "pending";
+}
+
+/** Retained question calls can arrive before, or without, their native cut. */
+export function settledQuestionCalls(
+  segments: readonly { parts: readonly Part[] }[],
+): QuestionCall[] {
+  return segments.flatMap(({ parts }) =>
+    parts.flatMap((part) =>
+      part.kind === "tool" && part.call.tool === "question" &&
+        isSettledQuestion(part.call)
+        ? [part.call]
+        : []
+    )
+  );
 }
 
 function questionStatus(call: QuestionCall) {

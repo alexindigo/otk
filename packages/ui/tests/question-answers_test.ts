@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
-import type { QuestionCall } from "@otk/protocol";
-import { questionCallAnswers } from "../components/question-answers.ts";
+import type { Part, QuestionCall } from "@otk/protocol";
+import {
+  isSettledQuestion,
+  questionCallAnswers,
+  settledQuestionCalls,
+} from "../components/question-answers.ts";
 
 const call: QuestionCall = {
   tool: "question",
@@ -35,5 +39,31 @@ Deno.test("settled answers keep response time and answer text per item without t
   assertEquals(
     questionCallAnswers({ ...call, status: "denied" })[2].answer,
     "Dismissed",
+  );
+});
+
+Deno.test("fallback transcript records include settled questions in source order", () => {
+  const statuses = [
+    "pending",
+    "completed",
+    "running",
+    "denied",
+    "error",
+  ] as const;
+  const parts = statuses.map((status): Part => ({
+    id: status,
+    kind: "tool",
+    call: { ...call, callID: status, status },
+  }));
+  assertEquals(
+    statuses.filter((status) => isSettledQuestion({ ...call, status })),
+    ["completed", "denied", "error"],
+  );
+  assertEquals(
+    settledQuestionCalls([
+      { parts: parts.slice(0, 2) },
+      { parts: parts.slice(2) },
+    ]).map(({ callID }) => callID),
+    ["completed", "denied", "error"],
   );
 });
