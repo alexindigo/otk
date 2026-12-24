@@ -311,6 +311,7 @@ export {
 } from "./session-tree.ts";
 export * from "./forms.ts";
 export * from "./request-lifetime.ts";
+export * from "./request-docks.ts";
 export {
   type ProjectBranch,
   projectBranchPresentation,

@@ -579,7 +579,8 @@ The plain `shell/session-ports.ts` binding captures a selection once and
 delegates session operations to the client SessionActions owner. Its ordinary
 capabilities follow declared metadata through reconnects; history requires an
 advertised capability on at least one connected server. All resource reads
-remain live.
+remain live. Its permission and question memos only remember the previous value;
+the client's `request-docks.ts` decides the next one.
 
 Features can provide triggers and autocomplete sources, key handling,
 paste/drop, submission transforms, completion hooks, chips, actions and

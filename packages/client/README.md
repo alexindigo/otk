@@ -1833,6 +1833,13 @@ accepted question/form removals; permission settlement remains independent.
 Retained inputs bypass concurrent permission grace but never create blocked
 activity when upstream supervision has already cleared it.
 
+`nextPermissionDock(previous, facts)` and `nextQuestionSurface(previous, facts)`
+decide which request a session's composer dock shows; `requestDockFacts` reads
+their facts from the server resources. A permission answered elsewhere stays
+`held`, without controls, until its evidence is gone. Dismissing it or losing
+its server clears it. The dock returns its previous object while nothing
+changed; the question list is a new array of the same request objects.
+
 `createApprovals(rpc, lookup, factory?)` is a per-sidecar authoritative policy
 and activity resource. Welcome invalidates older operations; `approvals` frames
 publish the server's effective decisions. `setAuto` sends an intent only; its
