@@ -716,21 +716,32 @@ async function captureCanonical(
             // serves message snapshots, not clocked transcript updates.
             await view(child, () => page.reload());
             const reply = transcript(page);
-            await expect(reply.getByText("I will retain the full record.", {
-              exact: true,
-            })).toBeVisible();
-            // P2 / D111: remove the legacy Work log path after P2 lands.
+            const proseText = "I will retain the full record.";
+            const prose = reply.getByText(proseText, { exact: true });
+            await expect(prose).toBeVisible();
             const answer = reply.getByRole("group", {
               name: "Question record",
+            });
+            const continuation = reply.getByRole("article").filter({
+              has: page.getByText(proseText, { exact: true }),
+            });
+            const questionArticle = reply.getByRole("article", {
+              name: /^(?:Question|Which result should we keep\?)$/,
             });
             const work = reply.getByRole("button", { name: /^Work log:/ });
             await expect(answer.or(work).filter({ visible: true }).first())
               .toBeVisible();
+            if (!native) {
+              // This fixture retains the tool call and prose in one message.
+              await expect(continuation.getByRole("group", {
+                name: "Question record",
+              })).toBeVisible();
+              await expect(answer.locator(".otk-question-exchange"))
+                .toBeInViewport();
+            }
             const hasAnswer = await answer.isVisible();
             if (hasAnswer) {
-              const question = reply.getByRole("article", {
-                name: /^(?:Question|Which result should we keep\?)$/,
-              });
+              const question = native ? questionArticle : continuation;
               await expect(
                 question.getByText("Which result should we keep?", {
                   exact: true,
@@ -744,15 +755,20 @@ async function captureCanonical(
                 answer.getByRole("img", { name: "Question", exact: true }),
               )
                 .toBeVisible();
-              const continuation = reply.getByRole("article").filter({
-                has: page.getByText("I will retain the full record.", {
-                  exact: true,
-                }),
-              });
               await expect(continuation).toHaveCount(1);
-              await expect(continuation.and(question)).toHaveCount(0);
+              if (native) {
+                await expect(continuation.and(question)).toHaveCount(0);
+              } else {
+                await expect(answer.locator(".otk-question-exchange-reply"))
+                  .toHaveCSS("justify-self", "end");
+              }
             }
-            if (checksAnsweredQuestionInWorkLog(native, hasAnswer)) {
+            if (
+              checksAnsweredQuestionInWorkLog(
+                native,
+                await questionArticle.isVisible(),
+              )
+            ) {
               await work.click();
               const panel = regions["sessions-panel"]();
               await panel.getByRole("button", {
@@ -774,9 +790,7 @@ async function captureCanonical(
               }).click();
               await expect(regions["sessions-panel"]()).toBeHidden();
             }
-            await expect(reply.getByText("I will retain the full record.", {
-              exact: true,
-            })).toBeInViewport();
+            await expect(prose).toBeInViewport();
             await page.evaluate(() =>
               (document.activeElement as HTMLElement)?.blur()
             );

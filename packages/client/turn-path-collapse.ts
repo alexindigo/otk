@@ -65,6 +65,7 @@ interface ReplyCollapseFacts {
   errors: number;
   live: boolean;
   hasProse: boolean;
+  hasQuestion: boolean;
   stops: StopFact[];
 }
 
@@ -77,6 +78,7 @@ export function summarizeReplyCollapseFacts(
     errors: 0,
     live: false,
     hasProse: false,
+    hasQuestion: false,
     stops: [],
   };
   for (const { parts } of segments) {
@@ -84,6 +86,7 @@ export function summarizeReplyCollapseFacts(
       if (workLogBookkeeping(part) || isRunAttemptRecord(part)) continue;
       if (part.kind === "text") facts.hasProse = true;
       if (part.kind === "tool") {
+        if (part.call.tool === "question") facts.hasQuestion = true;
         const status: string = part.call.status;
         const failed = !!toolFailure(part.call);
         facts.live ||= status === "running" || status === "pending" ||
@@ -130,7 +133,7 @@ export function isCollapsibleSilentTurn(
   facts: ReplyCollapseFacts = summarizeReplyCollapseFacts(reply.segments),
 ): boolean {
   return isReplyTurnSettled(reply, facts.live) && facts.actions > 0 &&
-    !facts.hasProse;
+    !facts.hasProse && !facts.hasQuestion;
 }
 
 export function shouldCompactTurnSteps(
