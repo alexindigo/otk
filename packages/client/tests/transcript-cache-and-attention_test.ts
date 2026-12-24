@@ -107,6 +107,7 @@ function fixture(options?: {
   policy?: MessagePolicy;
   cache?: LocalCache;
   principal?: string;
+  retainEntry?: Parameters<typeof createTranscripts>[0]["retainEntry"];
 }) {
   const requests: Extract<ClientFrame, { t: "request" }>[] = [];
   const subscriptions = new Set<string>();
@@ -138,6 +139,7 @@ function fixture(options?: {
     entry: () => undefined,
     clock: time.clock,
     localCache: () => cache,
+    retainEntry: options?.retainEntry,
   });
   return {
     owner,
@@ -228,6 +230,98 @@ Deno.test("cold boot paints cached transcript synchronously on frame 0 before we
     await flush();
     assertEquals(t.state.syncState, "live");
     assertEquals(t.state.messageIDs, ["m1", "m2", "m3"]);
+  } finally {
+    f.stop();
+  }
+});
+
+for (const welcomed of [false, true]) {
+  Deno.test(`abandoned cached preview-only selection releases its body without a lease or read: welcomed=${welcomed}`, async () => {
+    const leases: number[] = [];
+    const f = fixture({
+      policy: welcomed ? fixtureMessagePolicy : undefined,
+      principal: "alice",
+      retainEntry: () => {
+        const index = leases.push(0) - 1;
+        return () => leases[index]++;
+      },
+    });
+    const target = { sidecarId: "server", sessionID: "a" };
+    try {
+      await f.cache.saveTranscript("a", [msg("a", "cached", 1)]);
+      f.owner.setDemand({ sessions: [], previewSelected: target });
+      const transcript = f.owner.get(target)!;
+      assertEquals(transcript.state.temperature, "screen");
+      assertEquals(transcript.state.messageIDs, ["cached"]);
+      assertEquals(f.requests, []);
+      assertEquals(f.subscriptions.size, 0);
+      f.owner.projectsChanged("server");
+      assertEquals(f.requests, []);
+      f.owner.setDemand({ sessions: [] });
+      f.owner.projectsChanged("server");
+      if (!welcomed) {
+        f.owner.receive("server", {
+          t: "welcome",
+          messages: fixtureMessagePolicy,
+          requests: { principal: "alice" },
+        } as never, true);
+      }
+      f.owner.setDemand({ sessions: [] });
+      await flush();
+      assertEquals(transcript.state.temperature, "cold");
+      assertEquals(transcript.state.messageIDs, []);
+      assertEquals(Object.keys(transcript.state.messagesByID), []);
+      assertEquals(Object.keys(transcript.state.repliesByID), []);
+      assertEquals(f.requests, []);
+      assertEquals(f.subscriptions.size, 0);
+      assertEquals(leases, []);
+    } finally {
+      f.stop();
+    }
+  });
+}
+
+Deno.test("selected cached history waiting for welcome retains its entry lease", async () => {
+  const leases: number[] = [];
+  const f = fixture({
+    principal: "alice",
+    retainEntry: () => {
+      const index = leases.push(0) - 1;
+      return () => leases[index]++;
+    },
+  });
+  const target = { sidecarId: "server", sessionID: "a" };
+  const demand = { sessions: [target], selected: target };
+  try {
+    await f.cache.saveTranscript("a", [msg("a", "cached", 1)]);
+    f.owner.setDemand(demand);
+    const transcript = f.owner.get(target)!;
+    f.owner.projectsChanged("server");
+    f.owner.setDemand(demand);
+    assertEquals(transcript.state.temperature, "screen");
+    assertEquals(transcript.state.messageIDs, ["cached"]);
+    assertEquals(leases, [0]);
+    assertEquals(f.requests, []);
+    assertEquals(f.subscriptions.size, 0);
+    f.owner.receive("server", {
+      t: "welcome",
+      messages: fixtureMessagePolicy,
+      requests: { principal: "alice" },
+    } as never, true);
+    assertEquals(f.requests.length, 1);
+    assertEquals(leases, [0]);
+    replyRequest(
+      f.connection.rpc,
+      f.requests.shift()!,
+      fixturePage("a", [msg("a", "cached", 1)]),
+    );
+    await flush();
+    f.owner.setDemand({ sessions: [] });
+    assertEquals(transcript.state.temperature, "warm");
+    assertEquals(transcript.state.messageIDs, ["cached"]);
+    assertEquals(leases, [0]);
+    f.owner.stop();
+    assertEquals(leases, [1]);
   } finally {
     f.stop();
   }

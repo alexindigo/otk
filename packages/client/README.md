@@ -665,35 +665,37 @@ scope's clock, and `preload` gives an attention scope its temporary lease.
 Resources wait for an explicit/welcomed policy. One shared queue bounds page
 reads per server and prioritizes selection, attention, recently interacted
 scopes, supervised sessions, then idle opened history. Preview-only selection
-keeps any held body without admitting a read before the catalog is ready. Atomic
-body pushes can paint before scalar metadata, but the shared admission slot
-belongs to the full page request until coverage completes or it retires. Warm
-hydration cannot turn early painting into unbounded unfinished metadata.
-Hydration publishes newest10 before acquiring next10. `viewport({first,last})`
-uses native message identities to refill at `MESSAGE_ADMISSION_WATERMARK` (20),
-with a ten-message reserve. On-screen geometry keeps filling short folded
-history toward two screens, including when a live tail needs its unknown cursor
-repaired. A fresh post-prepend sample survives read settlement; each sample can
-continue one bounded gap bridge silently until the ranges join or the viewport
-fills. Exhaustion or a page failure stops automatic filling; the existing Retry
-remains available. `ensure(id)` follows the same cursor chain and `pin(ids)`
-retains interaction identities. Screen and warm consumers borrow the same
-bodies, not a snapshot cache. A session opened on screen keeps all loaded
-history and its subscription for the page lifetime, across scope changes and
-`coolms`. Each opened record borrows exactly one index-entry reference through
-`retainEntry`, so off-screen project and deletion facts remain available through
-the existing view lease. Dropping that record releases its reference; late
-metadata uses ordinary structural index reconciliation. Deletion, a Directory
-refusal or project release ends that retention when the session is no longer
-selected. Removing a server drops its opened targets; a different signed-in user
-releases every body on that server, including selection, without saving the
-previous user's history to the new cache. Selected and preview targets renew
-their entry leases; selection reacquires from nothing or the new user's own
-cache. Reconnecting as the same user retains the bodies. Never-opened background
-live tails keep their existing trimming, parking, reserve and timed cooling.
-Warm owners also reduce live permission/question changes, so returning to a
-session cannot restore an already answered approval target. Cooling aborts reads
-and releases subscriptions, replay and message maps.
+paints cached rows without admitting a read or taking an opened-entry lease. A
+never-opened preview goes cold and clears its body when left; a previously
+opened session keeps its body and lease while previewed. Atomic body pushes can
+paint before scalar metadata, but the shared admission slot belongs to the full
+page request until coverage completes or it retires. Warm hydration cannot turn
+early painting into unbounded unfinished metadata. Hydration publishes newest10
+before acquiring next10. `viewport({first,last})` uses native message identities
+to refill at `MESSAGE_ADMISSION_WATERMARK` (20), with a ten-message reserve.
+On-screen geometry keeps filling short folded history toward two screens,
+including when a live tail needs its unknown cursor repaired. A fresh
+post-prepend sample survives read settlement; each sample can continue one
+bounded gap bridge silently until the ranges join or the viewport fills.
+Exhaustion or a page failure stops automatic filling; the existing Retry remains
+available. `ensure(id)` follows the same cursor chain and `pin(ids)` retains
+interaction identities. Screen and warm consumers borrow the same bodies, not a
+snapshot cache. A session opened on screen keeps all loaded history and its
+subscription for the page lifetime, across scope changes and `coolms`. Each
+opened record borrows exactly one index-entry reference through `retainEntry`,
+so off-screen project and deletion facts remain available through the existing
+view lease. Dropping that record releases its reference; late metadata uses
+ordinary structural index reconciliation. Deletion, a Directory refusal or
+project release ends that retention when the session is no longer selected.
+Removing a server drops its opened targets; a different signed-in user releases
+every body on that server, including selection, without saving the previous
+user's history to the new cache. Opened selected and preview targets renew their
+entry leases; selection reacquires from nothing or the new user's own cache.
+Reconnecting as the same user retains the bodies. Never-opened background live
+tails keep their existing trimming, parking, reserve and timed cooling. Warm
+owners also reduce live permission/question changes, so returning to a session
+cannot restore an already answered approval target. Cooling aborts reads and
+releases subscriptions, replay and message maps.
 
 ServerResources releases off-screen bodies when the shared project row moves to
 Inactive or Archived, or the project disappears from a complete inbox. The

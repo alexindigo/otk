@@ -707,7 +707,6 @@ export function createTranscripts(o: {
       const previous = demand;
       demand = value;
       if (value.selected) retainOpened(value.selected);
-      if (value.previewSelected) retainOpened(value.previewSelected);
       if (value.scope) {
         const id = scopeKey(value.scope), existing = scopes.get(id);
         const changed = !previous.scope || scopeKey(previous.scope) !== id ||

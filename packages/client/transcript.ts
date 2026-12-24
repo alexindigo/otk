@@ -2404,7 +2404,7 @@ export function createTranscript(
         persistCachedWindow();
         readProgress.stop();
         projection.releaseCommittedSends();
-        open();
+        open(undefined, true);
         setState((draft) => {
           draft.recovering = [];
         });

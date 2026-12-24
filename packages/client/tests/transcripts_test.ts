@@ -319,8 +319,10 @@ for (const preview of [false, true]) {
       } as never, true);
     try {
       welcome("first");
-      f.owner.setDemand(demand);
+      f.owner.setDemand({ sessions: [a], selected: a });
       while (f.requests.length) await f.reply(0, 1);
+      f.owner.setDemand(demand);
+      assertEquals(f.requests, []);
       welcome("second");
       assertEquals(releases, [1, 0]);
       f.owner.setDemand(demand);
@@ -349,8 +351,51 @@ Deno.test("preview-only selection waits for the catalog without admitting a body
   }
 });
 
+Deno.test("abandoned preview-only selection takes no entry lease or later body read", async () => {
+  const leases: string[] = [];
+  const f = fixture(
+    policy,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    (value) => {
+      leases.push(value.sessionID);
+      return () => leases.push(`released:${value.sessionID}`);
+    },
+  );
+  const a = target("a");
+  try {
+    f.owner.setDemand({ sessions: [], previewSelected: a });
+    await turns();
+    assertEquals(f.requests, []);
+    assertEquals(f.subscriptions.size, 0);
+    f.owner.setDemand({ sessions: [] });
+    f.owner.projectsChanged("server");
+    f.owner.setDemand({ sessions: [] });
+    await turns();
+    assertEquals(f.requests, []);
+    assertEquals(f.subscriptions.size, 0);
+    assertEquals(f.owner.get(a), undefined);
+    assertEquals(leases, []);
+  } finally {
+    f.stop();
+  }
+});
+
 Deno.test("preview-only selection keeps an already-held body unchanged", async () => {
-  const f = fixture(policy);
+  const leases: number[] = [];
+  const f = fixture(
+    policy,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    () => {
+      const index = leases.push(0) - 1;
+      return () => leases[index]++;
+    },
+  );
   const a = target("a");
   try {
     f.owner.setDemand({ sessions: [a], selected: a });
@@ -363,6 +408,18 @@ Deno.test("preview-only selection keeps an already-held body unchanged", async (
     assertStrictEquals(transcript.state.messagesByID["a-000"], row);
     assertEquals(f.requests, []);
     assertEquals(f.subscriptions.has("a"), true);
+    f.owner.projectsChanged("server");
+    assertEquals(leases, [0]);
+    assertStrictEquals(transcript.state.messagesByID["a-000"], row);
+    assertEquals(f.requests, []);
+    f.owner.setDemand({ sessions: [] });
+    f.time.advance(101);
+    assertEquals(transcript.state.temperature, "warm");
+    assertStrictEquals(transcript.state.messagesByID["a-000"], row);
+    assertEquals(f.subscriptions.has("a"), true);
+    assertEquals(leases, [0]);
+    f.owner.stop();
+    assertEquals(leases, [1]);
   } finally {
     f.stop();
   }
