@@ -91,6 +91,24 @@ export function modelGroups(
   return groups.filter((group) => group.items.length);
 }
 
+/** Resolve an explicit slot, or every slot offering a persisted ModelRef. */
+export function matchingSlottedKeys(
+  item: SlottedModelPreference,
+  sources: readonly Pick<SlottedModelCatalog, "slot">[],
+  entries: ReadonlyMap<string, unknown>,
+): string[] {
+  if (item.slot) {
+    const key = slottedModelKey(item.slot, item.model);
+    return entries.has(key) ? [key] : [];
+  }
+  const keys: string[] = [];
+  for (const source of sources) {
+    const key = slottedModelKey(source.slot, item.model);
+    if (entries.has(key)) keys.push(key);
+  }
+  return keys;
+}
+
 /** Unified U10 picker keyed by `[slot, provider, model]`, preventing adapter
  * collisions and offering a single A14 default-model row when a connected
  * adapter has no cached models yet (or a stopped container's adapter default). */
@@ -134,7 +152,7 @@ export function mergedModelGroups(
         const key = slottedModelKey(source.slot, ref);
         const collided = (refCounts.get(modelKey(ref)) ?? 0) > 1;
         const favourite = favouriteKeys.has(key) ||
-          (!multiple && legacyFavouriteKeys.has(modelKey(ref)));
+          legacyFavouriteKeys.has(modelKey(ref));
         entries.set(key, {
           key,
           ref,
@@ -169,21 +187,18 @@ export function mergedModelGroups(
   }
   const included = new Set<string>();
   const section = (items: readonly SlottedModelPreference[]) =>
-    items.flatMap((item) => {
-      const key = item.slot
-        ? slottedModelKey(item.slot, item.model)
-        : !multiple && sources[0]
-        ? slottedModelKey(sources[0].slot, item.model)
-        : "";
-      const entry = key ? entries.get(key) : undefined;
-      if (!entry || included.has(key)) return [];
-      included.add(key);
-      const subtitle = multiple && entry.slotLabel &&
-          entry.providerName !== entry.slotLabel
-        ? `${entry.providerName} (${entry.slotLabel})`
-        : entry.providerName;
-      return [{ ...entry, subtitle }];
-    });
+    items.flatMap((item) =>
+      matchingSlottedKeys(item, sources, entries).flatMap((key) => {
+        const entry = entries.get(key);
+        if (!entry || included.has(key)) return [];
+        included.add(key);
+        const subtitle = multiple && entry.slotLabel &&
+            entry.providerName !== entry.slotLabel
+          ? `${entry.providerName} (${entry.slotLabel})`
+          : entry.providerName;
+        return [{ ...entry, subtitle }];
+      })
+    );
   const groups: ModelPickerGroup[] = [
     { key: "favourites", label: "Favourites", items: section(favourites) },
     { key: "recent", label: "Recent", items: section(recent) },
