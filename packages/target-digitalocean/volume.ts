@@ -102,6 +102,13 @@ export function isManagedVolumeSnapshot(
     snapshot.tags?.includes(OTK_DO_TARGET_TAG) === true;
 }
 
+export function isPublishedVolumeSnapshot(
+  snapshot: DigitalOceanSnapshot,
+): boolean {
+  return snapshot.resource_type === "volume" &&
+    Array.isArray(snapshot.regions) && snapshot.regions.length > 0;
+}
+
 export function toTargetVolumeSnapshot(
   snapshot: DigitalOceanSnapshot,
 ): TargetSnapshot {

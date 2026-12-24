@@ -74,6 +74,7 @@ import {
   DO_UNMOUNT_VOLUME_SCRIPT,
   findVolumeSnapshot,
   isManagedVolumeSnapshot,
+  isPublishedVolumeSnapshot,
   type MountedVolume,
   mountedVolume,
   resolveVolumePlan,
@@ -1019,7 +1020,7 @@ export class DigitalOceanProvider implements TargetProvider {
             created.id,
             operationSignal,
           );
-          if (snapshot && (snapshot.size_gigabytes ?? 0) > 0) {
+          if (snapshot && isPublishedVolumeSnapshot(snapshot)) {
             if (
               !isManagedVolumeSnapshot(snapshot) ||
               snapshot.resource_id !== volumeID

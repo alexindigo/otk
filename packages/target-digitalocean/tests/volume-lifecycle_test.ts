@@ -9,6 +9,7 @@ import {
 import { createDigitalOceanProvider, formatDoForkTags } from "../mod.ts";
 import { formatVolumeName } from "../config.ts";
 import type { DigitalOceanFetch, DigitalOceanSnapshot } from "../do-api.ts";
+import { isPublishedVolumeSnapshot } from "../volume.ts";
 
 const SOURCE = "ca810c87-5542-47b2-ba2a-461e15eb04c7";
 const SAVED = "effa15ae-c5dc-4ba8-8cf8-64ebfaf23d85";
@@ -79,7 +80,7 @@ function fixture(stateDir: string) {
     pendingReadinessProbes: 0,
     attached: false,
     snapshotCreated: false,
-    publicationGets: 0,
+    publication: [undefined] as Array<DigitalOceanSnapshot | undefined>,
     loseVolumeResponse: false,
     rejectDroplet: false,
     loseDropletResponse: false,
@@ -124,11 +125,13 @@ function fixture(stateDir: string) {
     switch (call) {
       case `GET /snapshots/${SOURCE}`:
         return Response.json({ snapshot: source });
-      case `GET /snapshots/${SAVED}`:
-        if (!state.snapshotCreated || state.publicationGets++ === 0) {
-          return absent();
-        }
-        return Response.json({ snapshot: saved });
+      case `GET /snapshots/${SAVED}`: {
+        if (!state.snapshotCreated) return absent();
+        const snapshot = state.publication.length > 0
+          ? state.publication.shift()
+          : saved;
+        return snapshot ? Response.json({ snapshot }) : absent();
+      }
       case "GET /snapshots":
         assertEquals(url.searchParams.get("resource_type"), "volume");
         return Response.json({ snapshots: state.snapshots });
@@ -425,6 +428,7 @@ Deno.test("DigitalOcean reaper inventory can destroy a volume left without a dro
 Deno.test("DigitalOcean snapshot waits for exact publication, remounts on failure, and deletes only tagged volumes", async () => {
   await withFixture(async ({ provider, calls, bodies, state }) => {
     const target = await forkWithVolume(provider);
+    state.publication.push({ ...saved, regions: [] });
     calls.length = 0;
     const snapshot = await provider.snapshots.create(target, "save");
     assertEquals(snapshot.id, SAVED);
@@ -436,6 +440,7 @@ Deno.test("DigitalOcean snapshot waits for exact publication, remounts on failur
     assertEquals(calls.slice(2), [
       "ssh unmount",
       `POST /volumes/${VOLUME}/snapshots`,
+      `GET /snapshots/${SAVED}`,
       `GET /snapshots/${SAVED}`,
       `GET /snapshots/${SAVED}`,
       "ssh mount",
@@ -504,6 +509,32 @@ Deno.test("DigitalOcean snapshot waits for exact publication, remounts on failur
     assert(!calls.includes(`DELETE /snapshots/${SOURCE}`));
     await provider.snapshots.delete(target, "save");
     assertEquals(calls.at(-1), `DELETE /snapshots/${SAVED}`);
+  });
+});
+
+Deno.test("DigitalOcean volume snapshot publication requires a volume and available regions", () => {
+  assert(isPublishedVolumeSnapshot({ ...saved, size_gigabytes: 0 }));
+  assert(!isPublishedVolumeSnapshot({ ...saved, regions: [] }));
+  assert(!isPublishedVolumeSnapshot({ ...saved, regions: undefined }));
+  assert(!isPublishedVolumeSnapshot({ ...saved, resource_type: "droplet" }));
+});
+
+Deno.test("DigitalOcean accepts a published zero-size volume snapshot on the first lookup", async () => {
+  await withFixture(async ({ provider, calls, state }) => {
+    const target = await forkWithVolume(provider);
+    state.publication = [{ ...saved, size_gigabytes: 0 }];
+    calls.length = 0;
+
+    const snapshot = await provider.snapshots.create(target, "save");
+
+    assertEquals(snapshot.id, SAVED);
+    assertEquals(snapshot.state, "ready");
+    assertEquals(calls.slice(2), [
+      "ssh unmount",
+      `POST /volumes/${VOLUME}/snapshots`,
+      `GET /snapshots/${SAVED}`,
+      "ssh mount",
+    ]);
   });
 });
 
