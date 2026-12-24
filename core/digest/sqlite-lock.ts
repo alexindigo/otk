@@ -1,10 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-/** Deno's pinned node:sqlite exposes the SQLite busy message and generic code. */
-export function sqliteBusy(error: unknown): boolean {
-  return error instanceof Error &&
-    Reflect.get(error, "code") === "ERR_SQLITE_ERROR" &&
-    error.message === "database is locked";
-}
+import { sqliteBusy } from "@otk/store";
 
 /** Retry fail-fast lock admission through the caller's cooperative wait port. */
 export async function sqliteRetry<T>(

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { DatabaseSync } from "node:sqlite";
 import { assert, assertEquals } from "@std/assert";
-import { DigestDb, digestMigrations } from "@otk/store";
+import { DigestDb, digestMigrations, sqliteBusy } from "@otk/store";
 import { tempDir, test } from "../../support/resources.ts";
-import { sqliteBusy, sqliteRetry } from "../../../core/digest/sqlite-lock.ts";
+import { sqliteRetry } from "../../../core/digest/sqlite-lock.ts";
 import { DigestScheduler } from "@otk/harness";
 import { bounded } from "../../support/resources.ts";
 

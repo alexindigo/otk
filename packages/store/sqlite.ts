@@ -22,6 +22,13 @@ import {
   migrate,
   validateMigrations,
 } from "./migrations.ts";
+import {
+  reclaimable,
+  type ReclaimConfig,
+  resolveReclaimConfig,
+  selectIncrementalVacuum,
+  SpaceReclaimer,
+} from "./reclaim.ts";
 
 export interface SqliteOptions {
   /** Zero is fail-fast: an external cooperative owner waits/retries lock readiness. */
@@ -34,6 +41,8 @@ export interface SqliteOptions {
   backgroundCheckpoint?: boolean;
   /** Optional threshold overrides for the background WAL checkpoint worker. */
   checkpoint?: Partial<CheckpointConfig>;
+  /** Optional overrides for returning freed pages to the filesystem. */
+  reclaim?: Partial<ReclaimConfig>;
 }
 
 export const FALLBACK_WAL_AUTOCHECKPOINT = 1000;
@@ -54,6 +63,52 @@ export function writeExistingDatabase(
     throw new Error("Opened database differs from the registered path");
   }
   transaction(db, () => write(db));
+}
+
+/** Sole use of an existing database for offline work, held until it is closed.
+ * With a write-ahead log, as every OTK uses it, this fails at once while any
+ * other connection is open. Without one an idle connection goes unnoticed, so
+ * stop every other user first. The log is folded in, so the file alone holds
+ * everything. Never open and close the same file another way meanwhile: that
+ * would drop the lock. */
+export function openExclusiveDatabase(path: string): DatabaseSync {
+  if (!Deno.lstatSync(path).isFile) {
+    throw new Error("Expected an existing regular database file");
+  }
+  const db = new DatabaseSync(path);
+  try {
+    db.exec("PRAGMA busy_timeout=0; PRAGMA synchronous=FULL");
+    // Leaving WAL needs every other connection gone. It comes first because an
+    // exclusive connection would keep its rollback journal beside the file.
+    db.exec("PRAGMA journal_mode=DELETE");
+    db.exec("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT");
+    const mode = db.prepare("PRAGMA journal_mode").get()?.journal_mode;
+    if (mode !== "delete") {
+      throw new Error(`Expected journal_mode=delete, got ${mode}`);
+    }
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
+
+/** A new database for offline work, private from its first byte, in the format
+ * that can return freed pages. The path must not exist. */
+export function createOfflineDatabase(
+  path: string,
+  format: { pageSize: number; encoding: string },
+): DatabaseSync {
+  Deno.openSync(path, { createNew: true, write: true, mode: 0o600 }).close();
+  const db = new DatabaseSync(path);
+  try {
+    db.exec(`PRAGMA page_size=${format.pageSize};
+      PRAGMA encoding='${format.encoding}'; PRAGMA auto_vacuum=INCREMENTAL`);
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
 }
 
 /** Restores inline SQLite WAL autocheckpointing when the worker fails. */
@@ -178,6 +233,7 @@ export class SqliteDb {
   readonly #probeWrite: () => void;
   readonly #storage: StorageConnection;
   readonly #checkpointer?: WalCheckpointController;
+  readonly #reclaimer?: SpaceReclaimer;
   #closed = false;
   constructor(
     statePath: string,
@@ -276,8 +332,11 @@ export class SqliteDb {
     try {
       guard("permissions", () => Deno.chmodSync(path, 0o600));
       // Install the lock wait before WAL selection (concurrent first open).
+      db.exec(`PRAGMA busy_timeout=${options.busyms}`);
+      // WAL selection writes the first page.
+      selectIncrementalVacuum(db);
       db.exec(
-        `PRAGMA busy_timeout=${options.busyms}; PRAGMA journal_mode=WAL; PRAGMA mmap_size=0; PRAGMA foreign_keys=ON`,
+        `PRAGMA journal_mode=WAL; PRAGMA mmap_size=0; PRAGMA foreign_keys=ON`,
       );
       if (filename === "otk.db") db.exec("PRAGMA synchronous=NORMAL");
       migrate(db, migrations);
@@ -307,6 +366,14 @@ export class SqliteDb {
               observerError: this.observerError,
             }),
         );
+      }
+      if (reclaimable(db)) {
+        this.#reclaimer = new SpaceReclaimer(db, {
+          config: resolveReclaimConfig(options.reclaim),
+          available: () => !this.#storage.failure(),
+          reclaimed: () => this.#checkpointer?.notifyCommit(),
+          failed: this.observerError,
+        });
       }
       // A real committed page, not SELECT/free-space estimates, proves recovery.
       this.#probeWrite = () =>
@@ -342,6 +409,7 @@ export class SqliteDb {
     if (failure) throw failure;
     const result = transaction(this.connection, run);
     this.#checkpointer?.notifyCommit();
+    this.#reclaimer?.notifyCommit();
     return result;
   }
   /** An explicit replacement owner must prove a commit, not merely reopen. */
@@ -363,6 +431,7 @@ export class SqliteDb {
   }
   close(): void {
     this.#closed = true;
+    this.#reclaimer?.close();
     this.#checkpointer?.terminate();
     try {
       this.connection.close();

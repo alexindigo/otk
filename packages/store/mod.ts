@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 /** SQLite storage and caller-composed feature migrations, without app policy. */
 export { OtkDb, type StoreWrite } from "./db.ts";
-export { writeExistingDatabase } from "./sqlite.ts";
+export {
+  createOfflineDatabase,
+  openExclusiveDatabase,
+  writeExistingDatabase,
+} from "./sqlite.ts";
 export {
   type CheckpointConfig,
   type CheckpointDrainResult,
@@ -31,6 +35,7 @@ export {
 } from "./features/saved-branches.ts";
 export {
   processStorage,
+  sqliteBusy,
   StorageAvailability,
   StorageFailure,
   storageProblem,

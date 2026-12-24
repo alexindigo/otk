@@ -427,9 +427,12 @@ their stored keys. An adapter with its own record area copies that namespace
 once at start. `core/storage/namespace-retirement.ts` then removes the copied
 namespace in bounded batches, as long as the area on disk still carries the
 import marker, and records completion in `plugin_retirements`. From then on the
-area is the only owner. The schema runner stays SQL-only. Reference rewrites run
-through the [offline migration tools](../tools/migrations/README.md), not
-application startup. Subprocess fixtures launch `main.ts` directly.
+area is the only owner. The store then
+[returns the freed space](../packages/store/README.md#returning-freed-space) if
+the file's format allows it. The schema runner stays SQL-only. Reference
+rewrites run through the
+[offline migration tools](../tools/migrations/README.md), not application
+startup. Subprocess fixtures launch `main.ts` directly.
 `startCore({ cfg, instances, store, prefs, rpc, staticRoot })` starts that
 backend and the application's reflective Pathfinder HTTP/WS service. Its
 `CoreServer` exposes `server`, `instances`, the default `backend` projection,
