@@ -149,7 +149,13 @@ export class FakeHost {
   /** Every client frame, in order, with its connection number. */
   readonly frames: { socket: number; frame: ClientFrame }[] = [];
   /** Unscripted or malformed client traffic; any entry fails the story. */
-  readonly violations: string[] = [];
+  get violations(): readonly string[] {
+    return this.#violations;
+  }
+  /** Resolves with the first violation, so a waiting step can end. */
+  get violated(): Promise<string> {
+    return this.#violated.promise;
+  }
   /** The latest revisions the client reported as applied. */
   readonly accepted: {
     index?: { epoch: number; rev: number };
@@ -157,6 +163,8 @@ export class FakeHost {
   } = {};
   readonly window: { id: string; expiresAt: number };
 
+  #violations: string[] = [];
+  #violated = Promise.withResolvers<string>();
   #order = 0;
   #scripts: Script[] = [];
   #builtins: Script[] = [];
@@ -253,9 +261,7 @@ export class FakeHost {
   disconnect(): void {
     const id = this.#current();
     if (id === undefined) throw new Error("host has no open socket to drop");
-    const socket = this.#sockets.get(id)!;
-    this.#closed(id);
-    socket.onclose?.(new CloseEvent("close", { code: 1006 }));
+    this.#lose(id);
   }
 
   // ---- observing -------------------------------------------------------
@@ -368,7 +374,7 @@ export class FakeHost {
       socket.readyState = OPEN;
       socket.onopen?.(new Event("open"));
     };
-    if (gate) gate.wait().then(open, () => this.#closed(id));
+    if (gate) gate.wait().then(open, () => this.#lose(id));
     else queueMicrotask(open);
     return socket as unknown as WebSocket;
   };
@@ -378,12 +384,12 @@ export class FakeHost {
     try {
       frame = JSON.parse(data);
     } catch {
-      this.violations.push(`socket ${id}: unparseable client frame`);
+      this.#violate(`socket ${id}: unparseable client frame`);
       return;
     }
     this.frames.push({ socket: id, frame });
     if (this.connections[id - 1].state !== "open") {
-      this.violations.push(`socket ${id}: ${frame.t} sent on a closed socket`);
+      this.#violate(`socket ${id}: ${frame.t} sent on a closed socket`);
       return;
     }
     switch (frame.t) {
@@ -417,7 +423,7 @@ export class FakeHost {
         return;
       default:
         if (!housekeeping.has(frame.t)) {
-          this.violations.push(`socket ${id}: unscripted frame ${frame.t}`);
+          this.#violate(`socket ${id}: unscripted frame ${frame.t}`);
         }
     }
   }
@@ -432,7 +438,19 @@ export class FakeHost {
     };
     this.subscriptions.push(sub);
     if (this.#allowed.has(sessionID)) sub.state = "active";
-    else this.violations.push(`unscripted subscription to ${sessionID}`);
+    else this.#violate(`unscripted subscription to ${sessionID}`);
+  }
+
+  #violate(violation: string): void {
+    this.#violations.push(violation);
+    this.#violated.resolve(violation);
+  }
+
+  /** The network ends a connection the client still holds, and says so. */
+  #lose(id: number): void {
+    if (this.connections[id - 1].state === "closed") return;
+    this.#closed(id);
+    this.#sockets.get(id)!.onclose?.(new CloseEvent("close", { code: 1006 }));
   }
 
   #closed(id: number): void {
@@ -491,7 +509,7 @@ export class FakeHost {
     const script = this.#script(method, params);
     if (!script || !ref) {
       call.status = "unscripted";
-      this.violations.push(
+      this.#violate(
         `unscripted ${transport} call ${method} ${
           JSON.stringify(params) ?? ""
         }`,
@@ -578,7 +596,7 @@ export class FakeHost {
       item.transport === "ws" && item.ref?.key === ref.key
     );
     if (!call) {
-      this.violations.push(`resume of unknown request ${ref.key}`);
+      this.#violate(`resume of unknown request ${ref.key}`);
       return;
     }
     const id = this.#current()!;
@@ -619,7 +637,7 @@ export class FakeHost {
       item.transport === "http" && item.ref?.key === body?.ref.key
     );
     if (!call || !body) {
-      this.violations.push(`request-events for unknown request`);
+      this.#violate(`request-events for unknown request`);
       throw new TypeError("unknown request");
     }
     const signal = init?.signal;

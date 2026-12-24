@@ -32,8 +32,19 @@ export interface WaitOptions {
   abort?: () => string | undefined;
 }
 
+/** Refuse a budget that would never run out or never be spent. */
+function checkBudget(name: string, value: number, positive = false): void {
+  if (Number.isFinite(value) && (positive ? value > 0 : value >= 0)) return;
+  throw new RangeError(
+    `${name} must be finite and ${
+      positive ? "positive" : "not negative"
+    }, got ${value}`,
+  );
+}
+
 /** Let every queued microtask (and the ones they queue) run. */
 export async function drain(turns = DEFAULT_TURNS): Promise<void> {
+  checkBudget("turns", turns);
   for (let turn = 0; turn < turns; turn++) await Promise.resolve();
 }
 
@@ -44,6 +55,11 @@ export async function until<T>(
   options: WaitOptions = {},
 ): Promise<NonNullable<T>> {
   const turns = options.turns ?? DEFAULT_TURNS;
+  checkBudget("turns", turns);
+  if (options.advance) {
+    checkBudget("advance.stepMs", options.advance.stepMs, true);
+    checkBudget("advance.maxMs", options.advance.maxMs);
+  }
   const observe = options.observe ?? (() => undefined);
   let advanced = 0;
   for (;;) {

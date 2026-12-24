@@ -13,7 +13,7 @@ import { FakeHost, hostFailure } from "./fake-host.ts";
 import { Gate, GateClosed } from "./gate.ts";
 import { step, story, StoryFailure } from "./story.ts";
 import { clientPage } from "./client-page.ts";
-import { eventually, until, WaitFailure } from "./waits.ts";
+import { drain, eventually, until, WaitFailure } from "./waits.ts";
 
 /** A real client connection wired to the fake host and a manual environment. */
 function client(host: FakeHost, environment: ManualEnvironment) {
@@ -146,6 +146,113 @@ Deno.test("an unscripted call fails the story at its step", async () => {
   assertEquals(failure.step, "call an unscripted method");
   assert(failure.message.includes("unscripted ws call question.list"));
   assertEquals(host.callsTo("question.list")[0].status, "unscripted");
+});
+
+Deno.test("a step awaiting an unscripted call fails at once and is cleaned up", async () => {
+  const { host, app } = fixture();
+  const cleaned: string[] = [];
+  const failure = await assertRejects(
+    () =>
+      story("awaited", {
+        host,
+        cleanup: [() => {
+          app.connection.stop();
+          cleaned.push("connection");
+        }],
+      }, [
+        step("connect", () => connect(host, app)),
+        step("await an unscripted method", async () => {
+          await app.connection.rpc.call("question.list", { sessionID: "s1" });
+        }),
+      ]),
+    StoryFailure,
+    "host violation: unscripted ws call question.list",
+  );
+  assertEquals(failure.step, "await an unscripted method");
+  assertEquals(failure.report.completed, ["connect"]);
+  assertEquals(cleaned, ["connection"]);
+});
+
+Deno.test("every kind of host violation ends a waiting step", async () => {
+  const ref = { clientID: "c", key: "k" };
+  const kinds: [string, (host: FakeHost, socket: WebSocket) => void][] = [
+    ["unparseable client frame", (_, socket) => socket.send("{")],
+    ["unscripted frame", (_, socket) => socket.send('{"t":"unknown"}')],
+    [
+      "unscripted subscription to s1",
+      (_, socket) => socket.send('{"t":"subscribe","sessionID":"s1"}'),
+    ],
+    [
+      "resume of unknown request k",
+      (_, socket) =>
+        socket.send(
+          JSON.stringify({ t: "request.resume", items: [{ ref, after: 0 }] }),
+        ),
+    ],
+    [
+      "unscripted ws call absent",
+      (_, socket) =>
+        socket.send(JSON.stringify({ t: "request", method: "absent", ref })),
+    ],
+    ["sent on a closed socket", (host, socket) => {
+      host.disconnect();
+      socket.send('{"t":"pong"}');
+    }],
+    ["request-events for unknown request", (host) => {
+      track(host.fetcher(new URL("request-events", host.api), {
+        method: "POST",
+        body: JSON.stringify({ ref, after: 0 }),
+      }));
+    }],
+  ];
+  for (const [violation, violate] of kinds) {
+    const host = new FakeHost();
+    const socket = host.socket(host.api);
+    await until(() => socket.readyState === 1, "the open socket");
+    const failure = await assertRejects(
+      () =>
+        story(violation, { host }, [
+          step("waits", () => {
+            violate(host, socket);
+            return new Promise<void>(() => {});
+          }),
+        ]),
+      StoryFailure,
+      violation,
+    );
+    assertEquals(failure.report.violations.length, 1);
+  }
+});
+
+Deno.test("a held connection that ends tells the client, unless it already left", async () => {
+  const { environment, host, app } = fixture();
+  const gate = host.holdNextConnection();
+  await story("ended connection", {
+    host,
+    cleanup: [() => app.connection.stop()],
+  }, [
+    step("the held connection ends", async () => {
+      void app.connection.connect();
+      await until(() => gate.started, "the held connection");
+      gate.close();
+      await until(
+        () => app.statuses.at(-1) === "reconnecting",
+        "the client to notice, with no time passing",
+        { observe: () => app.statuses },
+      );
+      assertEquals(environment.now(), 1_000);
+      assertEquals(host.connections[0].state, "closed");
+    }),
+  ]);
+  const left = new FakeHost();
+  const abandoned = left.holdNextConnection();
+  const socket = left.socket(left.api);
+  const closes: string[] = [];
+  socket.onclose = () => closes.push("close");
+  socket.close();
+  abandoned.close();
+  await drain();
+  assertEquals(closes, []);
 });
 
 Deno.test("a held reply lets other work run", async () => {
@@ -443,4 +550,43 @@ Deno.test("a failed or rejected reply reaches the client as a failure", async ()
       );
     }),
   ]);
+});
+
+Deno.test("waits refuse budgets that never run out and keep zero as one check", async () => {
+  const environment = manualEnvironment();
+  const bounded = { environment, stepMs: 1, maxMs: 1 };
+  for (const turns of [NaN, Infinity, -1]) {
+    await assertRejects(() => drain(turns), RangeError, "turns");
+    await assertRejects(
+      () => until(() => true, "bad turns", { turns }),
+      RangeError,
+      "turns",
+    );
+    await assertRejects(
+      () =>
+        until(() => true, "a bad limit", {
+          advance: { ...bounded, maxMs: turns },
+        }),
+      RangeError,
+      "advance.maxMs",
+    );
+  }
+  for (const stepMs of [0, NaN, Infinity, -1]) {
+    await assertRejects(
+      () =>
+        until(() => true, "a bad step", { advance: { ...bounded, stepMs } }),
+      RangeError,
+      "advance.stepMs",
+    );
+  }
+  await drain(0);
+  const zero = { turns: 0, advance: { ...bounded, maxMs: 0 } };
+  let checks = 0;
+  assertEquals(await until(() => ++checks, "an immediate check", zero), 1);
+  await assertRejects(
+    () => until(() => false, "an immediate failure", zero),
+    WaitFailure,
+    "0 ms advanced",
+  );
+  assertEquals(environment.now(), 0);
 });

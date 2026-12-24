@@ -69,9 +69,7 @@ export async function story(
   for (const current of steps) {
     if (!current) continue;
     try {
-      await current.run();
-      const violation = options.host?.violation();
-      if (violation) throw new Error(`host violation: ${violation}`);
+      await runStep(current, options.host);
     } catch (cause) {
       failure = new StoryFailure(
         name,
@@ -89,6 +87,18 @@ export async function story(
   if (errors.length) {
     throw new AggregateError(errors, `story "${name}" failed to clean up`);
   }
+}
+
+/** Run one step until it ends or the host records a violation: the host never
+ * answers an unscripted call, so a step awaiting one would not end by itself. */
+async function runStep(current: StoryStep, host?: FakeHost): Promise<void> {
+  if (!host) return await current.run();
+  const refuse = (violation: string): never => {
+    throw new Error(`host violation: ${violation}`);
+  };
+  await Promise.race([current.run(), host.violated.then(refuse)]);
+  const violation = host.violation();
+  if (violation) refuse(violation);
 }
 
 /** Run every disposal, last first, and return what they threw. */
