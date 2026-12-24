@@ -153,7 +153,12 @@ async function prompt(session: SavedSession, texts: readonly string[]) {
       return { stopReason: "cancelled" };
     }
     if (
-      ["approval", "runtime-restart", "reshaped-replay"].includes(scenario) &&
+      [
+        "approval",
+        "runtime-restart",
+        "reshaped-replay",
+        "pull-watermark",
+      ].includes(scenario) &&
       !input.endsWith("-second")
     ) {
       const toolCallId = scenario === "reshaped-replay"

@@ -147,7 +147,7 @@ export type AdapterEvent =
 export interface AdapterSink {
   /** Token of the start this sink is bound to. */
   readonly startToken: string;
-  /** Latest sequence assigned on this start (0 before its first emit). */
+  /** Latest sequence of this start (0 before its first emit); stamps `asOf`. */
   readonly seq: number;
   /** Returns the assigned sequence, or -1 when the start is revoked. */
   emit(event: AdapterEvent): number;

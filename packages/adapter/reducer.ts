@@ -1,4 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type {
+  OptionCapability,
+  QuotaCapability,
+  RequestCapability,
+  SessionStoreCapability,
+  TaskCapability,
+} from "./capabilities.ts";
 import type { AdapterEvent, EventEnvelope } from "./events.ts";
 import type {
   AuthStatus,
@@ -29,6 +36,17 @@ import {
   isRuntimeOwned,
 } from "./lifetimes.ts";
 import { isOpenTaskStatus, turnTaskStatus } from "./task-status.ts";
+import {
+  changedAfter,
+  eventKey,
+  eventSession,
+  optionsKey,
+  quotaKey,
+  requestKey,
+  sessionKey,
+  stamp,
+  taskKey,
+} from "./watermarks.ts";
 
 type Event<Type extends AdapterEvent["type"]> = Extract<
   AdapterEvent,
@@ -73,6 +91,17 @@ export interface ResolvedRequest {
   readonly reason?: string;
 }
 
+/**
+ * How far this start's state is known, as sequences. Marks outlive what they
+ * name, so an older pull cannot bring it back.
+ */
+export interface PullWatermarks {
+  /** Per entity: its last event, or the later pull that last changed it. */
+  readonly entities: ReadonlyMap<string, number>;
+  /** Per session: the last event or pull that named it in any way. */
+  readonly sessions: ReadonlyMap<SessionID, number>;
+}
+
 export interface AdapterProjection {
   readonly startToken: string;
   readonly seq: number;
@@ -90,7 +119,10 @@ export interface AdapterProjection {
     SessionID,
     ReadonlyMap<RequestID, RequestOffer>
   >;
-  /** Requests that ended, including those that expired with their owner. */
+  /**
+   * Requests that ended, including those that expired with their owner or went
+   * missing from a complete inventory.
+   */
   readonly resolvedRequests: ReadonlyMap<
     SessionID,
     ReadonlyMap<RequestID, ResolvedRequest>
@@ -109,6 +141,7 @@ export interface AdapterProjection {
     SessionID | undefined,
     SessionCapabilities
   >;
+  readonly watermarks: PullWatermarks;
 }
 
 function set<Key, Value>(
@@ -210,6 +243,24 @@ function resolveRequest(
       sessionID,
       (resolved) => set(resolved, requestID, { request, ...resolution }),
     ),
+  };
+}
+
+/**
+ * A pending request that a complete inventory leaves out ended without anybody
+ * saying how. It stays visible as lost until an event tells or it is offered
+ * again.
+ */
+function loseRequest(
+  state: AdapterProjection,
+  { sessionID, id }: RequestOffer,
+): AdapterProjection {
+  return {
+    ...state,
+    ...resolveRequest(state, sessionID, id, {
+      by: "lost",
+      reason: "absent-from-inventory",
+    }),
   };
 }
 
@@ -459,27 +510,37 @@ function settleTurnTasks(
   return set(tasks, event.sessionID, updated);
 }
 
+function isRetiredRuntime(
+  state: AdapterProjection,
+  sessionID: SessionID | undefined,
+  runtimeID: string | undefined,
+): boolean {
+  if (runtimeID === undefined) return false;
+  return state.retiredRuntimes.has(runtimeID) ||
+    (sessionID !== undefined &&
+      state.retiredSessionRuntimes.get(sessionID)?.has(runtimeID) === true);
+}
+
+/** Whether a request or task belongs to a runtime that a restart ended. */
+function hasRetiredOwner(
+  state: AdapterProjection,
+  item: RequestOffer | TaskFact,
+): boolean {
+  return isRuntimeOwned(item) &&
+    isRetiredRuntime(state, item.sessionID, item.runtimeID);
+}
+
 function isRetired(state: AdapterProjection, envelope: EventEnvelope): boolean {
   const { event } = envelope;
-  let sessionID = "sessionID" in event ? event.sessionID : undefined;
-  let runtimeID: string | undefined;
+  const sessionID = eventSession(event);
+  if (isRetiredRuntime(state, sessionID, envelope.runtimeID)) return true;
   if (event.type === "runtime.restarted") {
-    sessionID = event.scope === "instance" ? undefined : event.scope.sessionID;
-    runtimeID = event.runtimeID;
-  } else if (event.type === "session.upsert") {
-    sessionID = event.session.id;
-  } else if (event.type === "request.upsert") {
-    sessionID = event.request.sessionID;
-    if (isRuntimeOwned(event.request)) runtimeID = event.request.runtimeID;
-  } else if (event.type === "task.upsert") {
-    sessionID = event.task.sessionID;
-    if (isRuntimeOwned(event.task)) runtimeID = event.task.runtimeID;
+    return isRetiredRuntime(state, sessionID, event.runtimeID);
   }
-  const retired = (id?: string) =>
-    id !== undefined && (state.retiredRuntimes.has(id) ||
-      (sessionID !== undefined &&
-        state.retiredSessionRuntimes.get(sessionID)?.has(id)));
-  return Boolean(retired(envelope.runtimeID) || retired(runtimeID));
+  if (event.type === "request.upsert") {
+    return hasRetiredOwner(state, event.request);
+  }
+  return event.type === "task.upsert" && hasRetiredOwner(state, event.task);
 }
 
 export function transcriptMessages(
@@ -515,45 +576,80 @@ function reduce(
     );
   }
   if (isRetired(state, envelope)) return next;
-  return reduceEvent(next, event) ?? next;
+  return stamp(next, reduceEvent(next, event) ?? next, seq, {
+    keys: [eventKey(event)],
+    sessionID: eventSession(event),
+  });
+}
+
+function putSession(
+  state: AdapterProjection,
+  session: SessionSummary,
+): AdapterProjection {
+  return { ...state, sessions: set(state.sessions, session.id, session) };
+}
+
+function removeSession(
+  state: AdapterProjection,
+  id: SessionID,
+): AdapterProjection {
+  return {
+    ...state,
+    sessions: remove(state.sessions, id),
+    transcripts: remove(state.transcripts, id),
+    requests: remove(state.requests, id),
+    resolvedRequests: remove(state.resolvedRequests, id),
+    tasks: remove(state.tasks, id),
+    turns: remove(state.turns, id),
+    endedTurns: remove(state.endedTurns, id),
+    options: remove(state.options, id),
+    capabilities: remove(state.capabilities, id),
+    sessionRuntimes: remove(state.sessionRuntimes, id),
+    retiredSessionRuntimes: remove(state.retiredSessionRuntimes, id),
+  };
+}
+
+function putRequest(
+  state: AdapterProjection,
+  offer: RequestOffer,
+): AdapterProjection {
+  const request = projectOffer(offer);
+  return {
+    ...state,
+    requests: updateSession(
+      state.requests,
+      request.sessionID,
+      (requests) => set(requests, request.id, request),
+    ),
+    resolvedRequests: updateSession(
+      state.resolvedRequests,
+      request.sessionID,
+      (resolved) => remove(resolved, request.id),
+    ),
+  };
+}
+
+function putTask(state: AdapterProjection, task: TaskFact): AdapterProjection {
+  return {
+    ...state,
+    tasks: updateSession(
+      state.tasks,
+      task.sessionID,
+      (tasks) => set(tasks, task.id, task),
+    ),
+  };
 }
 
 function reduceEvent(
   next: AdapterProjection,
   event: AdapterEvent,
 ): AdapterProjection | undefined {
-  if (event.type === "session.upsert") {
-    const session = event.session;
-    return { ...next, sessions: set(next.sessions, session.id, session) };
-  }
-  if (event.type === "request.upsert") {
-    const request = projectOffer(event.request);
-    return {
-      ...next,
-      requests: updateSession(
-        next.requests,
-        request.sessionID,
-        (requests) => set(requests, request.id, request),
-      ),
-      resolvedRequests: updateSession(
-        next.resolvedRequests,
-        request.sessionID,
-        (resolved) => remove(resolved, request.id),
-      ),
-    };
-  }
-  if (event.type === "task.upsert") {
-    const task = event.task;
-    return {
-      ...next,
-      tasks: updateSession(
-        next.tasks,
-        task.sessionID,
-        (tasks) => set(tasks, task.id, task),
-      ),
-    };
-  }
+  if (event.type === "task.upsert") return putTask(next, event.task);
   switch (event.type) {
+    case "session.upsert":
+      return putSession(next, event.session);
+    case "request.upsert":
+      return putRequest(next, event.request);
     case "status":
       return { ...next, status: event };
     case "auth.updated":
@@ -577,23 +673,7 @@ function reduceEvent(
         options: set(next.options, event.sessionID, event.options),
       };
     case "session.remove":
-      return {
-        ...next,
-        sessions: remove(next.sessions, event.sessionID),
-        transcripts: remove(next.transcripts, event.sessionID),
-        requests: remove(next.requests, event.sessionID),
-        resolvedRequests: remove(next.resolvedRequests, event.sessionID),
-        tasks: remove(next.tasks, event.sessionID),
-        turns: remove(next.turns, event.sessionID),
-        endedTurns: remove(next.endedTurns, event.sessionID),
-        options: remove(next.options, event.sessionID),
-        capabilities: remove(next.capabilities, event.sessionID),
-        sessionRuntimes: remove(next.sessionRuntimes, event.sessionID),
-        retiredSessionRuntimes: remove(
-          next.retiredSessionRuntimes,
-          event.sessionID,
-        ),
-      };
+      return removeSession(next, event.sessionID);
     case "turn.started":
       return {
         ...next,
@@ -663,10 +743,230 @@ function reduceEvent(
   }
 }
 
-export function createAdapterReducer(startToken: string): {
+type SessionsQuery = Parameters<SessionStoreCapability["list"]>[0];
+type SessionsPull = Awaited<ReturnType<SessionStoreCapability["list"]>>;
+type SessionPull = Awaited<ReturnType<SessionStoreCapability["get"]>>;
+type RequestsPull = Awaited<ReturnType<RequestCapability["list"]>>;
+type TasksPull = Awaited<ReturnType<TaskCapability["list"]>>;
+type OptionsPull = Awaited<ReturnType<OptionCapability["list"]>>;
+type QuotaPull = Awaited<ReturnType<QuotaCapability["list"]>>;
+
+interface PullRows<Row> {
+  key(row: Row): string;
+  put(state: AdapterProjection, row: Row): AdapterProjection;
+  drop(state: AdapterProjection, row: Row): AdapterProjection;
+  /** Whether newer state rules out a listed row, whatever its own mark says. */
+  outdated?(row: Row): boolean;
+  /** Whether newer state shows that a row the pull leaves out still exists. */
+  retained?(row: Row): boolean;
+}
+
+/**
+ * The one watermark rule: a pull changes only what nothing newer reported on,
+ * and drops only `covered` rows, those it would list if they still existed.
+ */
+function mergePull<Row>(
+  state: AdapterProjection,
+  asOf: number,
+  rows: PullRows<Row>,
+  listed: readonly Row[],
+  covered: readonly Row[],
+): AdapterProjection {
+  const known = (row: Row) => changedAfter(state, rows.key(row), asOf);
+  const current = listed.filter((row) => !known(row) && !rows.outdated?.(row));
+  const present = new Set(listed.map(rows.key));
+  const gone = covered.filter((row) =>
+    !present.has(rows.key(row)) && !known(row) && !rows.retained?.(row)
+  );
+  const next = gone.reduce(rows.drop, current.reduce(rows.put, state));
+  return stamp(state, next, asOf, { keys: current.map(rows.key) });
+}
+
+/** Whether a session ended after a pull with this `asOf` began. */
+function sessionEndedAfter(
+  state: AdapterProjection,
+  id: SessionID,
+  asOf: number,
+): boolean {
+  return !state.sessions.has(id) && changedAfter(state, sessionKey(id), asOf);
+}
+
+function mergeSessions(
+  state: AdapterProjection,
+  asOf: number,
+  listed: readonly SessionSummary[],
+  covered: readonly SessionSummary[],
+): AdapterProjection {
+  return mergePull(
+    state,
+    asOf,
+    {
+      key: ({ id }) => sessionKey(id),
+      put: putSession,
+      drop: (next, { id }) => removeSession(next, id),
+      retained: ({ id }) => (state.watermarks.sessions.get(id) ?? 0) > asOf,
+    },
+    listed,
+    covered,
+  );
+}
+
+/** Whether a list would hold this session if it still existed. */
+function coversSession(
+  query: SessionsQuery,
+  list: SessionsPull,
+  session: SessionSummary,
+): boolean {
+  return list.authority === "complete" && list.nextCursor === undefined &&
+    query?.cursor === undefined && query?.changedSince === undefined &&
+    (query?.workspace === undefined || query.workspace === session.workspace);
+}
+
+function applySessionsList(
+  state: AdapterProjection,
+  startToken: string,
+  query: SessionsQuery,
+  list: SessionsPull,
+): AdapterProjection {
+  if (startToken !== state.startToken) return state;
+  const covered = [...state.sessions.values()].filter((session) =>
+    coversSession(query, list, session)
+  );
+  return mergeSessions(state, list.asOf, list.items, covered);
+}
+
+function applySessionGet(
+  state: AdapterProjection,
+  startToken: string,
+  sessionID: SessionID,
+  { session, authority, asOf }: SessionPull,
+): AdapterProjection {
+  if (startToken !== state.startToken) return state;
+  if (session) return mergeSessions(state, asOf, [session], []);
+  const known = state.sessions.get(sessionID);
+  return mergeSessions(
+    state,
+    asOf,
+    [],
+    known && authority === "live" ? [known] : [],
+  );
+}
+
+/** Rows a complete inventory of one session, or of all, would list. */
+function coveredRows<ID, Row>(
+  rows: ReadonlyMap<SessionID, ReadonlyMap<ID, Row>>,
+  sessionID: SessionID | undefined,
+  { authority }: Pick<RequestsPull, "authority">,
+): readonly Row[] {
+  if (authority !== "complete") return [];
+  const sessions = sessionID === undefined
+    ? [...rows.values()]
+    : [rows.get(sessionID)];
+  return sessions.flatMap((session) => [...session?.values() ?? []]);
+}
+
+/** Whether a listed request or task outlived its session or runtime. */
+function hasEndedOwner(
+  state: AdapterProjection,
+  row: RequestOffer | TaskFact,
+  asOf: number,
+): boolean {
+  return sessionEndedAfter(state, row.sessionID, asOf) ||
+    hasRetiredOwner(state, row);
+}
+
+function applyRequestInventory(
+  state: AdapterProjection,
+  startToken: string,
+  sessionID: SessionID | undefined,
+  inventory: RequestsPull,
+): AdapterProjection {
+  if (startToken !== state.startToken) return state;
+  return mergePull(
+    state,
+    inventory.asOf,
+    {
+      key: ({ id }) => requestKey(id),
+      put: putRequest,
+      drop: loseRequest,
+      outdated: (row) => hasEndedOwner(state, row, inventory.asOf),
+    },
+    inventory.items,
+    coveredRows(state.requests, sessionID, inventory),
+  );
+}
+
+function applyTaskInventory(
+  state: AdapterProjection,
+  startToken: string,
+  sessionID: SessionID | undefined,
+  inventory: TasksPull,
+): AdapterProjection {
+  if (startToken !== state.startToken) return state;
+  return mergePull(
+    state,
+    inventory.asOf,
+    {
+      key: ({ id }) => taskKey(id),
+      put: putTask,
+      drop: (next, task) => ({
+        ...next,
+        tasks: updateSession(
+          next.tasks,
+          task.sessionID,
+          (tasks) => remove(tasks, task.id),
+        ),
+      }),
+      outdated: (row) => hasEndedOwner(state, row, inventory.asOf),
+    },
+    inventory.items,
+    coveredRows(state.tasks, sessionID, inventory),
+  );
+}
+
+function applyOptionsList(
+  state: AdapterProjection,
+  startToken: string,
+  sessionID: SessionID | undefined,
+  { options, asOf }: OptionsPull,
+): AdapterProjection {
+  const key = optionsKey(sessionID);
+  if (
+    startToken !== state.startToken || changedAfter(state, key, asOf) ||
+    (sessionID !== undefined && sessionEndedAfter(state, sessionID, asOf))
+  ) return state;
+  const next = { ...state, options: set(state.options, sessionID, options) };
+  return stamp(state, next, asOf, { keys: [key], sessionID });
+}
+
+function applyQuotaList(
+  state: AdapterProjection,
+  startToken: string,
+  { windows, asOf }: QuotaPull,
+): AdapterProjection {
+  if (
+    startToken !== state.startToken || changedAfter(state, quotaKey, asOf)
+  ) return state;
+  return stamp(state, { ...state, quota: windows }, asOf, { keys: [quotaKey] });
+}
+
+/** Folds one start's events, and the pulls made during it, into its state. */
+export interface AdapterReducer {
   readonly initial: AdapterProjection;
   reduce(state: AdapterProjection, envelope: EventEnvelope): AdapterProjection;
-} {
+  /**
+   * Each `apply` takes the start token and the arguments its pull was made
+   * with. A pull of another start changes nothing.
+   */
+  applySessionsList: typeof applySessionsList;
+  applySessionGet: typeof applySessionGet;
+  applyRequestInventory: typeof applyRequestInventory;
+  applyTaskInventory: typeof applyTaskInventory;
+  applyOptionsList: typeof applyOptionsList;
+  applyQuotaList: typeof applyQuotaList;
+}
+
+export function createAdapterReducer(startToken: string): AdapterReducer {
   return {
     initial: {
       startToken,
@@ -684,7 +984,14 @@ export function createAdapterReducer(startToken: string): {
       endedTurns: new Map(),
       options: new Map(),
       capabilities: new Map(),
+      watermarks: { entities: new Map(), sessions: new Map() },
     },
     reduce,
+    applySessionsList,
+    applySessionGet,
+    applyRequestInventory,
+    applyTaskInventory,
+    applyOptionsList,
+    applyQuotaList,
   };
 }

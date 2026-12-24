@@ -42,7 +42,11 @@ type Mutant =
   | "dropped-part"
   | "converted-delivery"
   | "silent-queue"
-  | "frozen-evidence";
+  | "frozen-evidence"
+  | "late-watermark"
+  | "boundless-watermark"
+  | "idle-watermark"
+  | "cached-inventory";
 const referenceCapabilities: SessionCapabilities = {
   watchTranscript: true,
   send: true,
@@ -103,6 +107,7 @@ function referenceDriver(mutant?: Mutant): ConformanceDriver {
     }
     let writes = 0;
     let loseReceipt = false;
+    let duringSessionList: (() => Promise<void>) | undefined;
     const registration: AdapterRegistration = {
       apiVersion: 1,
       kind: "reference",
@@ -148,6 +153,16 @@ function referenceDriver(mutant?: Mutant): ConformanceDriver {
             throw error("aborted");
           }
           return mutate();
+        }
+        function watermark(): number {
+          return mutant === "idle-watermark" ? 0 : context.sink.seq;
+        }
+        let cachedOffers: readonly RequestOffer[] = [];
+        function pendingOffers(id: SessionID | undefined, call: ReadCall) {
+          const offer = id && session(id, call).turn?.offer;
+          if (offer) cachedOffers = [offer];
+          if (mutant === "cached-inventory") return cachedOffers;
+          return offer ? [offer] : [];
         }
         function session(id: SessionID, call: ReadCall) {
           active(call);
@@ -246,7 +261,8 @@ function referenceDriver(mutant?: Mutant): ConformanceDriver {
           };
           if (
             text !== "second" &&
-            (scenario === "approval" || scenario === "runtime-restart")
+            (scenario === "approval" || scenario === "runtime-restart" ||
+              scenario === "pull-watermark")
           ) {
             turn.offer = {
               id: crypto.randomUUID() as RequestID,
@@ -369,18 +385,25 @@ function referenceDriver(mutant?: Mutant): ConformanceDriver {
             return Promise.resolve();
           },
           sessions: {
-            list(_query, call) {
+            async list(_query, call) {
               active(call);
-              return Promise.resolve({
-                items: [...sessions.values()].map((row) => row.summary),
+              const asOf = watermark();
+              const items = [...sessions.values()].map((row) => row.summary);
+              const change = duringSessionList;
+              duringSessionList = undefined;
+              await change?.();
+              return {
+                items,
                 authority: "complete",
-              });
+                asOf: mutant === "late-watermark" ? watermark() : asOf,
+              };
             },
             get(id, call) {
               active(call);
               return Promise.resolve({
                 session: sessions.get(id)?.summary ?? null,
                 authority: "live",
+                asOf: watermark(),
               });
             },
             async create(_input, call) {
@@ -414,6 +437,7 @@ function referenceDriver(mutant?: Mutant): ConformanceDriver {
                 items: structuredClone(row.messages),
                 authority: "complete",
                 coverage: "complete",
+                asOf: watermark(),
               });
             },
           },
@@ -510,10 +534,12 @@ function referenceDriver(mutant?: Mutant): ConformanceDriver {
           },
           requests: {
             list(id, call) {
-              const request = id && session(id, call).turn?.offer;
               return Promise.resolve({
-                items: request ? [request] : [],
+                items: pendingOffers(id, call),
                 authority: "complete",
+                asOf: mutant === "boundless-watermark"
+                  ? Number.MAX_SAFE_INTEGER
+                  : watermark(),
               });
             },
             async reply(input, call) {
@@ -568,6 +594,9 @@ function referenceDriver(mutant?: Mutant): ConformanceDriver {
         async restart(instance, sessionID, call) {
           await instance.turns!.abort!({ sessionID }, call);
         },
+        duringSessionList(change) {
+          duringSessionList = change;
+        },
         assertClean() {
           expect(handles.size === 0, "Reference native handle leak");
         },
@@ -584,13 +613,13 @@ function referenceDriver(mutant?: Mutant): ConformanceDriver {
 Deno.test("reference passes every tightened adapter conformance proof", async () => {
   const report = await runAdapterConformance(referenceDriver());
   expect(
-    report.rows.length === 9 &&
+    report.rows.length === 10 &&
       report.rows.every((row) => row.state === "Conformance proven"),
     evidenceMarkdown(report),
   );
 });
 
-Deno.test("conformance detects stop leaks, broken cuts, wedged uncertain writes, silently changed input, and dishonest reports", async () => {
+Deno.test("conformance detects stop leaks, broken cuts, wedged uncertain writes, silently changed input, dishonest reports, and wrong watermarks", async () => {
   const mutants = [
     ["leaking-stop", "lifecycle", "Reference native handle leak"],
     ["dishonest-capabilities", "lifecycle", "quota.list"],
@@ -604,6 +633,10 @@ Deno.test("conformance detects stop leaks, broken cuts, wedged uncertain writes,
     ["anonymous-callback", "approval", "does not name its runtime"],
     ["anonymous-callback", "runtime-restart", "does not name its runtime"],
     ["revived-callback", "runtime-restart", "reported as accepted"],
+    ["late-watermark", "pull-watermark", "created while it was read"],
+    ["boundless-watermark", "pull-watermark", "early request inventory"],
+    ["cached-inventory", "pull-watermark", "current request inventory"],
+    ["idle-watermark", "pull-watermark", "sessions.list was stamped 0"],
   ] as const;
   for (const [mutant, scenario, detail] of mutants) {
     const report = await runAdapterConformance(referenceDriver(mutant));
@@ -705,7 +738,7 @@ Deno.test("conformance report distinguishes exercised, skipped, and failed scena
     },
   });
   expect(
-    report.rows.length === 9 && report.rows[0].state === "Conformance proven",
+    report.rows.length === 10 && report.rows[0].state === "Conformance proven",
     "Probe was not classified as proven",
   );
   expect(

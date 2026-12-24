@@ -29,6 +29,10 @@ import type {
 } from "./ids.ts";
 import type { OpenString, OptionValues } from "./open.ts";
 
+// Every pull result carries `asOf`: `AdapterSink.seq` as it was before the
+// adapter began to read native state. A change during the read then has a
+// higher sequence, and the reducer keeps it over the pull.
+
 export interface SessionStoreCapability {
   list(
     query: {
@@ -41,11 +45,14 @@ export interface SessionStoreCapability {
   ): Promise<{
     readonly items: readonly SessionSummary[];
     readonly nextCursor?: string;
+    /** "complete" only when nothing the query asks for is missing. */
     readonly authority: "complete" | "partial" | "unknown";
+    readonly asOf: number;
   }>;
   get(sessionID: SessionID, call: ReadCall): Promise<{
     readonly session: SessionSummary | null;
     readonly authority: "live" | "cached" | "unknown";
+    readonly asOf: number;
   }>;
   messages(
     query: {
@@ -63,6 +70,7 @@ export interface SessionStoreCapability {
     readonly olderCursor?: string;
     readonly coverage: "complete" | "range" | "tail";
     readonly authority: "complete" | "partial" | "unknown";
+    readonly asOf: number;
   }>;
   create?(
     input: {
@@ -144,7 +152,10 @@ export interface OptionCapability {
   list(
     sessionID: SessionID | undefined,
     call: ReadCall,
-  ): Promise<{ readonly options: readonly SessionOption[] }>;
+  ): Promise<{
+    readonly options: readonly SessionOption[];
+    readonly asOf: number;
+  }>;
   set?(
     input: { readonly sessionID: SessionID; readonly options: OptionValues },
     call: AdapterCall,
@@ -221,6 +232,7 @@ export interface SessionTreeCapability {
       readonly parentID?: MessageID;
       readonly label?: string;
     }[];
+    readonly asOf: number;
   }>;
   selectLeaf?(
     sessionID: SessionID,
@@ -240,12 +252,18 @@ export interface AuthCapability {
 }
 
 export interface QuotaCapability {
-  list(call: ReadCall): Promise<{ readonly windows: readonly QuotaWindow[] }>;
+  list(call: ReadCall): Promise<{
+    readonly windows: readonly QuotaWindow[];
+    readonly asOf: number;
+  }>;
 }
 
 export interface McpCapability {
   list(
     sessionID: SessionID | undefined,
     call: ReadCall,
-  ): Promise<{ readonly servers: readonly McpServerFact[] }>;
+  ): Promise<{
+    readonly servers: readonly McpServerFact[];
+    readonly asOf: number;
+  }>;
 }

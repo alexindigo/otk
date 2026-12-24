@@ -48,6 +48,7 @@ const scenarios = [
   "effect-fence",
   "runtime-restart",
   "instance-isolation",
+  "pull-watermark",
 ] as const;
 export type ConformanceScenario = typeof scenarios[number];
 
@@ -80,6 +81,11 @@ export interface ConformanceFixture {
     sessionID: SessionID,
     call: AdapterCall,
   ): Promise<void>;
+  /**
+   * Runs `change` once the harness has answered the adapter's next native
+   * session list, and hands that answer over only after `change` is done.
+   */
+  duringSessionList?(change: () => Promise<void>): void;
   /** Observe native handles/routes after each stop, before the start is revoked. */
   assertClean?(): void | Promise<void>;
   dispose?(): void | Promise<void>;
@@ -1226,6 +1232,139 @@ async function isolate(
   }, () => second.close());
 }
 
+type Pull = () => Promise<{ readonly asOf: number }>;
+
+/** Every pull this instance has, by name. */
+function pullsOf({ instance, call }: Started, sessionID: SessionID) {
+  const { sessions, requests, options, tasks, tree, quota, mcp } = instance;
+  const pulls: Record<string, Pull | undefined> = {
+    "sessions.list": () => sessions.list(undefined, call()),
+    "sessions.get": () => sessions.get(sessionID, call()),
+    "sessions.messages": () => sessions.messages({ sessionID }, call()),
+    "requests.list": requests && (() => requests.list(sessionID, call())),
+    "options.list": options && (() => options.list(sessionID, call())),
+    "tasks.list": tasks && (() => tasks.list(sessionID, call())),
+    "tree.tree": tree && (() => tree.tree(sessionID, call())),
+    "quota.list": quota && (() => quota.list(call())),
+    "mcp.list": mcp && (() => mcp.list(sessionID, call())),
+  };
+  return Object.entries(pulls).filter((entry): entry is [string, Pull] =>
+    entry[1] !== undefined
+  );
+}
+
+/** A pull made now covers at least every event published before it. */
+async function requireWatermarks(started: Started, id: SessionID) {
+  const { sink } = started.scope;
+  const pulls = pullsOf(started, id);
+  for (const [name, pull] of pulls) {
+    const before = sink.seq;
+    const { asOf } = await pull();
+    assert(
+      Number.isSafeInteger(asOf) && asOf >= before && asOf <= sink.seq,
+      `${name} was stamped ${asOf}, outside ${before} to ${sink.seq}`,
+    );
+  }
+  return pulls.map(([name]) => name);
+}
+
+/** A session created while the list was read is newer than the list. */
+async function listAcrossCreation(
+  started: Started,
+  duringSessionList: NonNullable<ConformanceFixture["duringSessionList"]>,
+  id: SessionID,
+) {
+  const { sessions } = started.instance;
+  const { session } = await sessions.get(id, started.call());
+  const query = { workspace: session?.workspace };
+  let created: SessionID | undefined;
+  duringSessionList(async () => {
+    created = (await sessions.create!(query, started.call())).session.id;
+  });
+  const list = await sessions.list(query, started.call());
+  assert(created, "No session was created while the list was read");
+  const upsert = await started.observed.event(
+    "session.upsert",
+    (event) => event.session.id === created,
+  );
+  const { startToken } = started.binding;
+  const { applySessionsList } = createAdapterReducer(startToken);
+  const state = applySessionsList(project(started), startToken, query, list);
+  assert(
+    list.asOf < eventSeq(started, upsert) && state.sessions.has(created),
+    "sessions.list claims to cover a session created while it was read",
+  );
+}
+
+async function pullWatermark(
+  started: Started,
+  fixture: ConformanceFixture,
+): Promise<Outcome> {
+  const id = await create(started);
+  requireReported(started, "requests");
+  const { requests } = started.instance;
+  assert(requests, "Missing request listing or reply");
+  if (!fixture.duringSessionList) {
+    return {
+      state: "Unverified",
+      detail: "Not supplied: a change during a native session list.",
+    };
+  }
+  await listAcrossCreation(started, fixture.duringSessionList, id);
+  const { startToken } = started.binding;
+  const { applyRequestInventory } = createAdapterReducer(startToken);
+  const { turnID } = await requireTurns(started).send(
+    prompt(id, fixture.prompt),
+    started.call(),
+  );
+  const { request } = await started.observed.event(
+    "request.upsert",
+    (event) => event.request.sessionID === id,
+  );
+  requireCallbackApproval(request);
+  const choiceID = fixture.replyChoice ?? request.choices[0]?.id;
+  assert(choiceID, "Fixture approval has no choice");
+  const early = await requests.list(id, started.call());
+  assert(
+    applyRequestInventory(project(started), startToken, id, early)
+      .requests.get(id)?.has(request.id),
+    "Pending request is missing after its inventory was applied",
+  );
+  await requests.reply({
+    sessionID: id,
+    requestID: request.id,
+    idempotencyKey: crypto.randomUUID(),
+    response: { kind: "approval", choiceID },
+  }, started.call());
+  await started.observed.event(
+    "request.resolved",
+    (event) => event.sessionID === id && event.requestID === request.id,
+  );
+  const current = await requests.list(id, started.call());
+  for (const [label, inventory] of Object.entries({ early, current })) {
+    const state = applyRequestInventory(
+      project(started),
+      startToken,
+      id,
+      inventory,
+    );
+    assert(
+      !state.requests.get(id)?.has(request.id) &&
+        state.resolvedRequests.get(id)?.has(request.id),
+      `The ${label} request inventory brought back an answered request`,
+    );
+  }
+  await fixture.release?.();
+  await started.observed.event(
+    "turn.ended",
+    (event) => event.sessionID === id && event.turnID === turnID,
+  );
+  const names = await requireWatermarks(started, id);
+  return `A session created during a list read outlived that list, a late inventory left an answered request resolved, and current stamps came with ${
+    names.join(", ")
+  }.`;
+}
+
 async function exercise(
   scenario: ConformanceScenario,
   fixture: ConformanceFixture,
@@ -1251,6 +1390,8 @@ async function exercise(
         return await restartRuntime(started, fixture);
       case "instance-isolation":
         return await isolate(started, fixture, deadline);
+      case "pull-watermark":
+        return await pullWatermark(started, fixture);
       default:
         throw new TypeError(`Unknown conformance scenario: ${scenario}`);
     }

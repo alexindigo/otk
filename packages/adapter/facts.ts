@@ -234,7 +234,10 @@ export interface ReplyReceipt {
 
 export interface Inventory<T> {
   readonly items: readonly T[];
+  /** Only a "complete" inventory says that what it leaves out is gone. */
   readonly authority: "complete" | "partial" | "unknown";
+  /** `AdapterSink.seq` before the adapter began to read native state. */
+  readonly asOf: number;
 }
 
 export interface TaskFact {

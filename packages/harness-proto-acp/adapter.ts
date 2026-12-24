@@ -776,6 +776,7 @@ class AntigravityAdapter implements AdapterInstance {
   readonly sessions: SessionStoreCapability = {
     list: async (query, call) => {
       const { start, runtime } = this.#active(call);
+      const asOf = this.context.sink.seq;
       const cwd = query?.workspace ?? start.process!.cwd!;
       const summary = (state: Session) => this.#summary(state);
       if (!runtime.caps?.list) {
@@ -784,6 +785,7 @@ class AntigravityAdapter implements AdapterInstance {
             state.cwd === cwd
           ).map(summary),
           authority: "partial" as const,
+          asOf,
         };
       }
       try {
@@ -817,11 +819,15 @@ class AntigravityAdapter implements AdapterInstance {
         return {
           items,
           nextCursor,
-          authority: nextCursor ? "partial" as const : "complete" as const,
+          // Without a workspace only the default directory was listed.
+          authority: nextCursor || query?.cursor || !query?.workspace
+            ? "partial" as const
+            : "complete" as const,
+          asOf,
         };
       } catch (error) {
         if (error instanceof AdapterError && error.category === "auth") {
-          return { items: [], authority: "unknown" as const };
+          return { items: [], authority: "unknown" as const, asOf };
         }
         if (error instanceof AdapterError) throw error;
         throw failure("unavailable", "invalid-acp-inventory");
@@ -829,19 +835,16 @@ class AntigravityAdapter implements AdapterInstance {
     },
     get: async (id, call) => {
       this.#active(call);
+      const asOf = this.context.sink.seq;
       if (!this.#sessions.has(id)) {
-        const inventory = await this.sessions.list(undefined, call);
+        await this.sessions.list(undefined, call);
         if (!this.#sessions.has(id)) {
-          return {
-            session: null,
-            authority: inventory.authority === "complete"
-              ? "live" as const
-              : "unknown" as const,
-          };
+          // It may still exist in a directory that was not listed.
+          return { session: null, authority: "unknown" as const, asOf };
         }
       }
       const session = this.#summary(this.#session(id));
-      return { session, authority: session.activity.authority };
+      return { session, authority: session.activity.authority, asOf };
     },
     create: (input, call) => {
       const { start, runtime } = this.#active(call);
@@ -886,6 +889,7 @@ class AntigravityAdapter implements AdapterInstance {
     },
     messages: async (query, call) => {
       const { start, runtime } = this.#active(call);
+      const asOf = this.context.sink.seq;
       const state = this.#session(query.sessionID);
       const { historyRevision } = state.history;
       if (query.snapshotID && query.snapshotID !== historyRevision) {
@@ -920,6 +924,7 @@ class AntigravityAdapter implements AdapterInstance {
         authority: partial || beginning || query.cursor
           ? "partial" as const
           : "complete" as const,
+        asOf,
       };
     },
   };
@@ -1363,7 +1368,11 @@ class AntigravityAdapter implements AdapterInstance {
           offer.runtimeID === runtime.id &&
           (id === undefined || offer.sessionID === id),
       );
-      return Promise.resolve({ items, authority: "complete" as const });
+      return Promise.resolve({
+        items,
+        authority: "complete" as const,
+        asOf: this.context.sink.seq,
+      });
     },
     reply: async (input, call): Promise<ReplyReceipt> => {
       const { start, runtime } = this.#active(call);
@@ -1428,7 +1437,10 @@ class AntigravityAdapter implements AdapterInstance {
   readonly options: OptionCapability = {
     list: (id, call) => {
       this.#active(call);
-      return Promise.resolve({ options: id ? this.#session(id).options : [] });
+      return Promise.resolve({
+        options: id ? this.#session(id).options : [],
+        asOf: this.context.sink.seq,
+      });
     },
     set: ({ sessionID, options: changes }, call) => {
       const { start, runtime } = this.#active(call);

@@ -20,6 +20,7 @@ import {
   type SessionID,
   transcriptMessages,
   type WatchID,
+  type WorkspaceRef,
 } from "@otk/adapter";
 import {
   createLocalHost,
@@ -130,6 +131,7 @@ function transport(
   let observedOverlap = false;
   let lostReceipt = false;
   let nativePrompts = 0;
+  let duringSessionList: (() => Promise<void>) | undefined;
 
   function inspectSSE(response: Response): Response {
     if (!releaseOverlap || !response.body) return response;
@@ -171,6 +173,18 @@ function transport(
         const response =
           await (intercept ? intercept(request, forward) : forward());
         if (pathname === "/api/event") return inspectSSE(response);
+        const change = duringSessionList;
+        if (
+          change && request.method === "GET" && pathname === "/api/session"
+        ) {
+          duringSessionList = undefined;
+          const body = await response.arrayBuffer();
+          await change();
+          return new Response(body, {
+            status: response.status,
+            headers: response.headers,
+          });
+        }
         if (
           dropPromptResponse && request.method === "POST" &&
           pathname.endsWith("/prompt")
@@ -243,6 +257,9 @@ function transport(
     arm() {
       dropPromptResponse = true;
     },
+    duringSessionList(change: () => Promise<void>) {
+      duringSessionList = change;
+    },
     async crash() {
       assertEquals(children.size, 1, "Expected just one owned native runtime");
       await [...children][0].signal("KILL");
@@ -300,7 +317,10 @@ async function fixture(
     finalText = first + last;
   } else if (scenario === "abort") {
     provider.queueHeld({ forPrompt: prompt, chunks: [first] });
-  } else if (scenario === "approval" || scenario === "runtime-restart") {
+  } else if (
+    scenario === "approval" || scenario === "runtime-restart" ||
+    scenario === "pull-watermark"
+  ) {
     toolExitCode = 7;
     provider.queue({
       forPrompt: prompt,
@@ -343,6 +363,7 @@ async function fixture(
     armAdmissionFault: observed.arm,
     promptWrites: observed.promptWrites,
     restart: observed.crash,
+    duringSessionList: observed.duringSessionList,
     assertClean: () => observed.assertClean(scenario),
     dispose: () => provider.stop(),
   };
@@ -366,7 +387,7 @@ Deno.test({
       }
       assertEquals(
         report.rows.map((row) => row.state),
-        Array(9).fill("Live proven"),
+        Array(10).fill("Live proven"),
         JSON.stringify(report.rows),
       );
     }),
@@ -1232,7 +1253,7 @@ Deno.test({
           headers: result.headers,
         });
       };
-      const { instance, call, observe, prompt } = await openObserved(
+      const { instance, call, observe, prompt, events } = await openObserved(
         "approval",
         intercept,
       );
@@ -1276,7 +1297,16 @@ Deno.test({
         await observe("request.resolved", (event) =>
           event.requestID === request.id);
         releasePoll.resolve();
-        assertEquals((await listed).items, []);
+        const inventoryPull = await listed;
+        assertEquals(inventoryPull.items, []);
+        // This start's events are numbered from 1 in the order they came.
+        const resolved = events.findIndex((event) =>
+          event.type === "request.resolved"
+        ) + 1;
+        assert(
+          inventoryPull.asOf < resolved,
+          "The inventory claims to cover a reply made while it was read",
+        );
         assertEquals(replies, 1);
         const part = await observe("part.final", (event) =>
           event.part.kind === "tool" && event.part.status === "failed");
@@ -1287,6 +1317,37 @@ Deno.test({
         releaseReply.resolve();
         releasePoll.resolve();
       }
+    }),
+});
+
+Deno.test({
+  name:
+    "OpenCode 2.5.1 keeps a permission of another directory in the list of all requests",
+  ignore: !binary,
+  fn: () =>
+    withResources("OpenCode permission directories", async () => {
+      const { instance, call, observe, prompt, events, settings } =
+        await openObserved("approval");
+      const { sessions, requests, turns } = instance;
+      assert(sessions.create && requests && turns?.send && turns.abort);
+      const elsewhere = `${settings.cwd}-elsewhere`;
+      await Deno.mkdir(elsewhere);
+      const { session: { id, workspace } } = await sessions.create(
+        { workspace: elsewhere as WorkspaceRef },
+        call(),
+      );
+      assertEquals(workspace, elsewhere as WorkspaceRef);
+      await turns.send(makePrompt(id, prompt!), call());
+      const { request } = await observe("request.upsert");
+      const all = await requests.list(undefined, call());
+      assertEquals(all.items.map((item) => item.id), [request.id]);
+      assertEquals(all.authority, "partial");
+      assert(!events.some((event) => event.type === "request.resolved"));
+      const own = await requests.list(id, call());
+      assertEquals(own.items.map((item) => item.id), [request.id]);
+      assertEquals(own.authority, "complete");
+      await turns.abort({ sessionID: id }, call());
+      await observe("turn.ended", (event) => event.sessionID === id);
     }),
 });
 
@@ -1559,6 +1620,14 @@ Deno.test({
         "complete",
         "complete",
       ]);
+      await sessions.create({}, call());
+      const newest = await sessions.list({ limit: 1 }, call());
+      const rest = await sessions.list(
+        { limit: 5, cursor: newest.nextCursor },
+        call(),
+      );
+      assertEquals(rest.nextCursor, undefined);
+      assertEquals([newest.authority, rest.authority], ["partial", "partial"]);
       inject = "429";
       const rateLimit = await assertRejects(
         () => sessions.messages({ sessionID: id }, call()),

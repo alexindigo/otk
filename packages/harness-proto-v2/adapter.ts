@@ -585,6 +585,7 @@ class V2Adapter implements AdapterInstance {
   readonly sessions: SessionStoreCapability = {
     list: async (query, call) => {
       const connection = this.#opened(call);
+      const asOf = this.context.sink.seq;
       const limit = query?.limit ?? defaultPageSize;
       try {
         const response = await connection.json(
@@ -605,7 +606,10 @@ class V2Adapter implements AdapterInstance {
         return {
           items,
           nextCursor,
-          authority: nextCursor ? "partial" as const : "complete" as const,
+          authority: nextCursor || query?.cursor
+            ? "partial" as const
+            : "complete" as const,
+          asOf,
         };
       } catch (error) {
         throw readError(error, call.signal);
@@ -613,15 +617,16 @@ class V2Adapter implements AdapterInstance {
     },
     get: async (sessionID, call) => {
       const connection = this.#opened(call);
+      const asOf = this.context.sink.seq;
       try {
         const session = this.#summary(
           await this.#sessionRow(connection, sessionID, call.signal),
         );
         this.#requireConnection(connection, call);
-        return { session, authority: "live" as const };
+        return { session, authority: "live" as const, asOf };
       } catch (error) {
         if (isMissing(error)) {
-          return { session: null, authority: "live" as const };
+          return { session: null, authority: "live" as const, asOf };
         }
         throw readError(error, call.signal);
       }
@@ -661,6 +666,7 @@ class V2Adapter implements AdapterInstance {
     },
     messages: async (query, call) => {
       const connection = this.#opened(call);
+      const asOf = this.context.sink.seq;
       const transcript = this.#transcript(query.sessionID);
       const { historyRevision, historyGeneration } = transcript;
       if (query.snapshotID && query.snapshotID !== historyRevision) {
@@ -694,6 +700,7 @@ class V2Adapter implements AdapterInstance {
           authority: olderCursor || query.cursor
             ? "partial" as const
             : "complete" as const,
+          asOf,
         };
       } catch (error) {
         throw readError(error, call.signal);
@@ -1138,17 +1145,44 @@ class V2Adapter implements AdapterInstance {
     return closed.receipt;
   }
 
+  /**
+   * Pending native permissions. The server lists those of all sessions only for
+   * its default directory, so sessions with a known offer are asked by name.
+   */
+  async #permissions(
+    connection: Connection,
+    sessionID: SessionID | undefined,
+    signal: AbortSignal,
+  ): Promise<readonly Row[]> {
+    const read = async (path: string) =>
+      responseRows(await connection.json(path, signal));
+    if (sessionID) return await read(`${pathFor(sessionID)}/permission`);
+    const known = [...this.#offers].filter(([, offers]) => offers.size);
+    const lists = await Promise.all([
+      read("/api/permission/request"),
+      ...known.map(([id]) =>
+        read(`${pathFor(id)}/permission`).catch((error) => {
+          if (isMissing(error)) return [];
+          throw error;
+        })
+      ),
+    ]);
+    return lists.flat();
+  }
+
   readonly requests: RequestCapability = {
     list: async (sessionID, call) => {
       const connection = this.#opened(call);
-      const path = sessionID
-        ? `${pathFor(sessionID)}/permission`
-        : "/api/permission/request";
+      const asOf = this.context.sink.seq;
       const version = this.#offerVersion;
       try {
-        const response = await connection.json(path, call.signal);
+        const native = await this.#permissions(
+          connection,
+          sessionID,
+          call.signal,
+        );
         this.#requireConnection(connection, call);
-        const items = responseRows(response).map((row) =>
+        const items = native.map((row) =>
           nativeOffer(row, connection.runtimeID)
         );
         const current = new Map<RequestID, RequestOffer>();
@@ -1173,7 +1207,12 @@ class V2Adapter implements AdapterInstance {
             }
           }
         }
-        return { items: [...current.values()], authority: "complete" as const };
+        return {
+          items: [...current.values()],
+          // A session elsewhere may hold a request no event told us about.
+          authority: sessionID ? "complete" as const : "partial" as const,
+          asOf,
+        };
       } catch (error) {
         throw readError(error, call.signal);
       }
@@ -1297,6 +1336,7 @@ class V2Adapter implements AdapterInstance {
   readonly options: OptionCapability = {
     list: async (sessionID, call) => {
       const connection = this.#opened(call);
+      const asOf = this.context.sink.seq;
       try {
         const options = await this.#listOptions(
           connection,
@@ -1304,7 +1344,7 @@ class V2Adapter implements AdapterInstance {
           call.signal,
         );
         this.#requireConnection(connection, call);
-        return { options };
+        return { options, asOf };
       } catch (error) {
         throw readError(error, call.signal);
       }

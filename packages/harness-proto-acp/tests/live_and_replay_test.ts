@@ -75,6 +75,7 @@ function childTransport(
   const responses: Record<string, unknown>[] = [];
   let armedFault: { readonly whileStreaming?: Promise<void> } | undefined;
   let admittedBeforeFault = false;
+  let duringSessionList: (() => Promise<void>) | undefined;
 
   const wrapped: LocalHost = {
     ...host,
@@ -89,23 +90,39 @@ function childTransport(
         let promptReceipt:
           | { id: unknown; complete: PromiseWithResolvers<void> }
           | undefined;
+        let heldList:
+          | { id: unknown; change: () => Promise<void> }
+          | undefined;
         const decoder = new TextDecoder();
+        const encoder = new TextEncoder();
         let tail = "";
         const stdout = process.stdout.pipeThrough(
           new TransformStream<Uint8Array, Uint8Array>({
             transform(bytes, controller) {
-              controller.enqueue(bytes);
               const lines = (tail + decoder.decode(bytes, { stream: true }))
                 .split("\n");
               tail = lines.pop()!;
               for (const line of lines) {
+                const deliver = () =>
+                  controller.enqueue(encoder.encode(`${line}\n`));
                 const receipt = promptReceipt;
                 const frame = parseJsonRecord(line);
+                if (heldList && frame.id === heldList.id) {
+                  // Later lines overtake this answer until the change is done.
+                  void heldList.change().then(
+                    deliver,
+                    (error) => controller.error(error),
+                  );
+                  heldList = undefined;
+                } else deliver();
                 if (receipt && frame.id === receipt.id && "result" in frame) {
                   promptReceipt = undefined;
                   queueMicrotask(receipt.complete.resolve);
                 }
               }
+            },
+            flush(controller) {
+              if (tail) controller.enqueue(encoder.encode(tail));
             },
           }),
         );
@@ -113,6 +130,10 @@ function childTransport(
           async write(bytes) {
             const frame = parseJsonRecord(new TextDecoder().decode(bytes));
             await writeHook?.(frame);
+            if (frame.method === "session/list" && duringSessionList) {
+              heldList = { id: frame.id, change: duringSessionList };
+              duringSessionList = undefined;
+            }
             let lost: Promise<void> | undefined;
             if (frame.method === "session/prompt" && armedFault) {
               const { whileStreaming } = armedFault;
@@ -166,6 +187,9 @@ function childTransport(
     responses,
     arm(whileStreaming?: Promise<void>) {
       armedFault = { whileStreaming };
+    },
+    duringSessionList(change: () => Promise<void>) {
+      duringSessionList = change;
     },
     async crash() {
       assertEquals(processes.size, 1, "Expected just one owned native peer");
@@ -227,6 +251,7 @@ async function fixture(
     release: () => Deno.writeTextFile(releasePath, ""),
     releaseSecond: () => Deno.writeTextFile(`${releasePath}-second`, ""),
     armAdmissionFault: transport.arm,
+    duringSessionList: transport.duringSessionList,
     crash: transport.crash,
     promptWrites: () =>
       transport.methods.filter((method) => method === "session/prompt").length,
@@ -344,7 +369,7 @@ Deno.test("Antigravity ACP conformance crosses a real stdio child process", () =
     }
     assertEquals(
       report.rows.map((row) => row.state),
-      Array(9).fill("Conformance proven"),
+      Array(10).fill("Conformance proven"),
       JSON.stringify(report.rows),
     );
   }));
@@ -569,6 +594,7 @@ async function verifySignedOut(
     assertEquals(listed.items, []);
     if (reason === "native-auth-required") {
       assertEquals(listed.authority, "unknown");
+      assert(listed.asOf > 0 && listed.asOf <= owner.scope.sink.seq);
     }
     await bounded(reason, signIn.promise, 12000);
     const expected = { state: "unauthenticated" as const, reason };
@@ -1422,6 +1448,23 @@ Deno.test("ACP fences stale session inventory and preserves partial option effec
       page.items.find((item) => item.id === id)?.title,
       "Newer streamed title",
     );
+    assert(
+      page.asOf <
+        stale.events.findIndex((event) =>
+            event.type === "session.upsert" &&
+            event.session.title === "Newer streamed title"
+          ) + 1,
+      "The list claims to cover a title that arrived while it was read",
+    );
+    assertEquals(page.authority, "partial");
+    const { workspace } = page.items[0];
+    const directory = await sessions.list({ workspace }, stale.call());
+    assertEquals(directory.authority, "complete");
+    const lastPage = await sessions.list(
+      { workspace, cursor: "last" },
+      stale.call(),
+    );
+    assertEquals(lastPage.authority, "partial");
     const fenced = promptFor(id, "Stale peer frames cannot admit this turn");
     await assertRejects(() =>
       staleTurns.send(fenced, {
