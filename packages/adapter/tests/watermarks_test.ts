@@ -485,9 +485,9 @@ Deno.test("a pull from an earlier start is ignored, and a new start knows no mar
 
 Deno.test("a change during a native read is not masked by the pull", async () => {
   let state = reducer.initial;
-  const scope = createStartScope((entry) =>
-    state = reducer.reduce(state, entry)
-  );
+  const scope = createStartScope((entry) => {
+    state = reducer.reduce(state, entry);
+  });
   scope.begin(token);
   scope.sink.emit(asked(request(r)));
   const answer = Promise.withResolvers<readonly RequestOffer[]>();

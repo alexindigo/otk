@@ -30,8 +30,10 @@ import {
   type WorkspaceRef,
 } from "@otk/adapter";
 import {
+  createEventOutlet,
   createLocalLifetime,
   effectFence,
+  type EventOutlet,
   type HostFactory,
   hostForSettings,
   type LocalHost,
@@ -279,6 +281,7 @@ interface Start {
   readonly startToken: string;
   readonly controller: AbortController;
   readonly signal: AbortSignal;
+  readonly outlet: EventOutlet<AdapterEvent>;
   /** Owns every child process of this start; closed by stop(). */
   local?: LocalLifetime;
   runtime?: Runtime;
@@ -407,8 +410,7 @@ class AntigravityAdapter implements AdapterInstance {
   ) {}
 
   #emit(event: AdapterEvent) {
-    const start = this.#start;
-    if (start && !start.signal.aborted) this.context.sink.emit(event);
+    this.#start?.outlet.emit(event);
   }
 
   #runningStart(call: ReadCall): Start {
@@ -490,6 +492,7 @@ class AntigravityAdapter implements AdapterInstance {
             this.#signedOut("native-auth-banner");
           }
         },
+        ready: () => start.outlet.ready,
       });
       const runtime: Runtime = { id: runtimeID, peer };
       start.runtime = runtime;
@@ -536,6 +539,10 @@ class AntigravityAdapter implements AdapterInstance {
       startToken: call.startToken,
       controller,
       signal: controller.signal,
+      outlet: createEventOutlet(
+        (event) => this.context.sink.emit(event),
+        controller.signal,
+      ),
     };
     this.#start = start;
     this.#auth = { state: "unknown" };
@@ -1182,10 +1189,10 @@ class AntigravityAdapter implements AdapterInstance {
         void completed.catch(() => {});
         const signal = AbortSignal.any([call.signal, start.signal]);
         await unlessAborted(pending.written, signal);
-        await unlessAborted(
+        await runtime.peer.expedite(unlessAborted(
           Promise.race([turn.accepted.promise, completed]),
           signal,
-        );
+        ));
         if (!turn.published) {
           throw failure(
             "unavailable",
@@ -1231,11 +1238,12 @@ class AntigravityAdapter implements AdapterInstance {
       deadline.addEventListener("abort", cancel, { once: true });
       try {
         if (!deadline.aborted) {
-          await Promise.race([
+          const known = Promise.race([
             turn.accepted.promise,
             turn.settled.promise,
             stopped.promise,
           ]);
+          await (start.runtime?.peer.expedite(known) ?? known);
         }
         this.#runningStart(call);
         return evidence() ?? { status: "unknown" };
@@ -1261,13 +1269,15 @@ class AntigravityAdapter implements AdapterInstance {
         this.#requireRuntime(start, runtime, call);
         if (state.turn !== turn) return { confirmed: false };
         turn.cancelRequested = true;
-        const outcome = await cancellationDeadline(turn, watchdog, () => {
-          const write = runtime.peer.notify("session/cancel", {
-            sessionId: input.sessionID,
-          });
-          this.#cancelOffers(input.sessionID);
-          return write;
-        });
+        const outcome = await runtime.peer.expedite(
+          cancellationDeadline(turn, watchdog, () => {
+            const write = runtime.peer.notify("session/cancel", {
+              sessionId: input.sessionID,
+            });
+            this.#cancelOffers(input.sessionID);
+            return write;
+          }),
+        );
         // ACP has no prompt queue, and this adapter refuses a second prompt.
         const remainingQueued: readonly string[] = [];
         if (outcome !== "wedged") {

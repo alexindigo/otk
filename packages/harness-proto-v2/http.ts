@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { type AdapterContext, AdapterError } from "@otk/adapter";
-import type { Forward, LocalHost, PipedProcess } from "@otk/harness-local";
+import {
+  type Forward,
+  type LocalHost,
+  type PipedProcess,
+  settledOrAborted,
+} from "@otk/harness-local";
 import { parseJson, parseJsonRecord } from "@otk/json";
 
 export type Row = Record<string, unknown>;
@@ -65,28 +70,33 @@ export function processSettings(
   return { binary, cwd, env };
 }
 
+/** Reads line by line; a promise from `consume` holds back the next line. */
 export async function lines(
   stream: ReadableStream<Uint8Array>,
-  consume: (line: string) => void,
-  signal?: AbortSignal,
+  consume: (line: string) => Promise<void> | void,
+  signal: AbortSignal,
 ): Promise<void> {
   const reader = stream.getReader();
   const cancel = () => void reader.cancel().catch(() => {});
-  signal?.addEventListener("abort", cancel, { once: true });
+  signal.addEventListener("abort", cancel, { once: true });
   const decoder = new TextDecoder();
   let partial = "";
   try {
-    while (!signal?.aborted) {
+    while (!signal.aborted) {
       const item = await reader.read();
       if (item.done) break;
       partial += decoder.decode(item.value, { stream: true });
       const complete = partial.split("\n");
       partial = complete.pop()!;
-      for (const line of complete) consume(line.replace(/\r$/, ""));
+      for (const line of complete) {
+        const busy = consume(line.replace(/\r$/, ""));
+        if (busy) await settledOrAborted(busy, signal);
+        if (signal.aborted) break;
+      }
     }
-    if (!signal?.aborted && partial) consume(partial + decoder.decode());
+    if (!signal.aborted && partial) await consume(partial + decoder.decode());
   } finally {
-    signal?.removeEventListener("abort", cancel);
+    signal.removeEventListener("abort", cancel);
     await reader.cancel().catch(() => {});
     reader.releaseLock();
   }
@@ -97,6 +107,9 @@ export interface NativeEvent {
   readonly data: Row;
   readonly created?: number;
 }
+
+/** Takes one event; a promise says when to read the next one. */
+type Receive = (event: NativeEvent) => Promise<void> | void;
 
 function retryAfter(value: string | null): number | undefined {
   if (!value) return;
@@ -149,7 +162,7 @@ export class Connection {
     readonly route: Forward,
     parent: AbortSignal,
     readonly password: string,
-    readonly receive: (event: NativeEvent) => void,
+    readonly receive: Receive,
   ) {
     this.signal = AbortSignal.any([this.#life.signal, parent]);
   }
@@ -250,7 +263,7 @@ export class Connection {
       }
       if (event.type === "server.connected") ready.resolve();
       else if (typeof event.type === "string") {
-        this.receive({
+        return this.receive({
           type: event.type,
           data: parseJsonRecord(event.data),
           created: number(event.created),
@@ -307,7 +320,7 @@ export async function launch(
   host: LocalHost,
   settings: AdapterContext["settings"],
   lifetime: AbortSignal,
-  receive: (event: NativeEvent) => void,
+  receive: Receive,
 ): Promise<Connection> {
   const { binary, cwd, env } = processSettings(settings, host.home);
   const password = crypto.randomUUID();

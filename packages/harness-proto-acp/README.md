@@ -6,6 +6,10 @@ profile under the `home` setting (default `cwd`). A wedged cancellation retires
 the peer and its callback approvals. Provider authentication and process
 connectivity are reported separately.
 
+While OTK asks to wait, the adapter reads no output of the peer, unless a call
+needs an answer: answers share the pipe with updates, so it then reads on and
+queues the updates in order.
+
 Prompts are text only and sent one at a time; other parts and delivery modes are
 refused.
 

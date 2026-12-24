@@ -5,7 +5,7 @@ import type {
   StartResult,
 } from "./adapter.ts";
 import { type AdapterCall, AdapterError, type ReadCall } from "./errors.ts";
-import type { AdapterEvent, EventEnvelope } from "./events.ts";
+import type { AdapterEvent, AdapterSink, EventEnvelope } from "./events.ts";
 import type {
   MessageFact,
   PromptPart,
@@ -49,6 +49,7 @@ const scenarios = [
   "runtime-restart",
   "instance-isolation",
   "pull-watermark",
+  "backpressure",
 ] as const;
 export type ConformanceScenario = typeof scenarios[number];
 
@@ -86,6 +87,15 @@ export interface ConformanceFixture {
    * session list, and hands that answer over only after `change` is done.
    */
   duringSessionList?(change: () => Promise<void>): void;
+  /** Mark for a harness that cannot stream enough events for the default. */
+  readonly highWaterMark?: number;
+  /**
+   * For "backpressure", where the first prompt streams more events than OTK
+   * takes from an adapter that never waits, and each prompt then stays open:
+   * settles once the harness has sent them all.
+   * Leave it out when the harness cannot while its adapter reads nothing.
+   */
+  flooded?(): Promise<void>;
   /** Observe native handles/routes after each stop, before the start is revoked. */
   assertClean?(): void | Promise<void>;
   dispose?(): void | Promise<void>;
@@ -144,9 +154,21 @@ function trace(signal: AbortSignal) {
     (entry: EventEnvelope) => void,
     (error: unknown) => void
   >();
+  let stalled: PromiseWithResolvers<void> | undefined;
   function accept(entry: EventEnvelope) {
     events.push(entry);
     for (const notify of waiting.keys()) notify(entry);
+  }
+  function consume(entry: EventEnvelope): void | Promise<void> {
+    return stalled ? stalled.promise.then(() => accept(entry)) : accept(entry);
+  }
+  /** Stops consuming events until resume(). */
+  function stall() {
+    stalled ??= Promise.withResolvers<void>();
+  }
+  function resume() {
+    stalled?.resolve();
+    stalled = undefined;
   }
   function event<Type extends AdapterEvent["type"]>(
     type: Type,
@@ -180,8 +202,51 @@ function trace(signal: AbortSignal) {
       reject(signal.reason ?? new Error("Trace closed"));
     }
     waiting.clear();
+    resume();
   }
-  return { events, accept, event, dispose };
+  return { events, consume, event, stall, resume, dispose };
+}
+
+/** Measures how many events the adapter leaves unconsumed. */
+function gauge(sink: AdapterSink, consumed: () => number, signal: AbortSignal) {
+  let peak = 0;
+  let asked = Promise.withResolvers<void>();
+  const observed: AdapterSink = {
+    get startToken() {
+      return sink.startToken;
+    },
+    get seq() {
+      return sink.seq;
+    },
+    emit(event) {
+      const receipt = sink.emit(event);
+      peak = Math.max(peak, sink.seq - consumed());
+      if (receipt.ready) asked.resolve();
+      return receipt;
+    },
+  };
+  return {
+    sink: observed,
+    get peak() {
+      return peak;
+    },
+    reset() {
+      peak = 0;
+      asked = Promise.withResolvers<void>();
+    },
+    /** Settles once OTK has asked the adapter to wait since the last reset. */
+    async asked() {
+      const { promise, reject } = Promise.withResolvers<never>();
+      const cancel = () => reject(signal.reason);
+      signal.addEventListener("abort", cancel, { once: true });
+      try {
+        signal.throwIfAborted();
+        await Promise.race([asked.promise, promise]);
+      } finally {
+        signal.removeEventListener("abort", cancel);
+      }
+    },
+  };
 }
 
 async function usingCleanup<T>(
@@ -275,13 +340,17 @@ async function openInstance(
   deadline: AbortSignal,
   second = false,
 ) {
-  const scope: StartScope = createStartScope((entry) => observed.accept(entry));
+  const scope: StartScope = createStartScope(
+    (entry) => observed.consume(entry),
+    { highWaterMark: fixture.highWaterMark },
+  );
+  const load = gauge(scope.sink, () => observed.events.length, deadline);
   const instance = fixture.registration.create({
     instanceID: crypto.randomUUID(),
     settings: second
       ? fixture.secondSettings ?? fixture.settings
       : fixture.settings,
-    sink: scope.sink,
+    sink: load.sink,
   });
   const binding = scope.begin();
   const signal = AbortSignal.any([binding.signal, deadline]);
@@ -309,6 +378,7 @@ async function openInstance(
   let closing: Promise<void> | undefined;
   function close(assertClean?: ConformanceFixture["assertClean"]) {
     return closing ??= usingCleanup(async () => {
+      binding.beginStop();
       await instance.stop(stopCall);
       await assertClean?.();
     }, () => {
@@ -322,6 +392,7 @@ async function openInstance(
     binding,
     deadline,
     observed,
+    load,
     instance,
     result,
     startCall,
@@ -371,7 +442,7 @@ async function lifecycle(started: Started, fixture: ConformanceFixture) {
   );
   const count = observed.events.length;
   assert(
-    scope.sink.emit({ type: "status", state: "connected" }) === -1,
+    scope.sink.emit({ type: "status", state: "connected" }).seq === -1,
     "Old sink was not revoked",
   );
   assert(
@@ -414,6 +485,7 @@ async function restartAfterStop(
       "aborted",
     );
     await instance.sessions.list(undefined, newCall(binding, signal));
+    binding.beginStop();
     await instance.stop(stopCall);
     await fixture.assertClean?.();
   } finally {
@@ -1365,6 +1437,99 @@ async function pullWatermark(
   }.`;
 }
 
+/** Sends a prompt whose events nobody consumes, until OTK asks to wait. */
+async function flood(started: Started, id: SessionID, text?: string) {
+  started.load.reset();
+  started.observed.stall();
+  const { turnID } = await requireTurns(started).send(
+    prompt(id, text),
+    started.call(),
+  );
+  await started.load.asked();
+  requirePatience(started);
+  return turnID;
+}
+
+/** Only what one native frame brings may still come after OTK asked to wait. */
+function requirePatience({ binding, load, scope }: Started) {
+  const burst = Math.min(32, scope.limits.high);
+  assert(
+    !binding.revoked && load.peak <= scope.limits.high + burst,
+    `The adapter did not wait for ready: ${load.peak} events were unconsumed, ${scope.limits.high} is the mark`,
+  );
+}
+
+/**
+ * The adapter answers calls while it waits. Every answer gives one that does
+ * not wait the time to publish more, so ask until an answer brings nothing.
+ */
+async function answerUnderLoad(started: Started, id: SessionID) {
+  const { sessions, requests } = started.instance;
+  const { load } = started;
+  let before: number;
+  do {
+    before = load.peak;
+    const failure = await Promise.all([
+      sessions.list(undefined, started.call()),
+      requests?.list(id, started.call()),
+    ]).then(() => undefined, (error: unknown) => error);
+    requirePatience(started);
+    if (failure) throw failure;
+  } while (load.peak > before);
+}
+
+async function backpressure(started: Started, fixture: ConformanceFixture) {
+  const { observed, load, scope } = started;
+  const id = await create(started);
+  await watch(started, id);
+  const turnID = await flood(started, id, fixture.prompt);
+  await fixture.flooded?.();
+  await answerUnderLoad(started, id);
+  const { peak } = load;
+  observed.resume();
+  await fixture.release?.();
+  const ended = await observed.event(
+    "turn.ended",
+    (event) => event.sessionID === id && event.turnID === turnID,
+  );
+  assert(ended.outcome === "completed", `Turn ended as ${ended.outcome}`);
+  await compareTranscript(started, id, fixture.finalText);
+  assert(
+    observed.events.every(({ seq }, index) => seq === index + 1),
+    "Events were lost or reordered on their way to the consumer",
+  );
+  const began = await observed.event(
+    "turn.started",
+    (event) => event.turn.id === turnID,
+  );
+  const published = eventSeq(started, ended) - eventSeq(started, began);
+  assert(
+    published > scope.limits.revoke,
+    `Fixture published only ${published} events in the turn; an adapter that never waits needs ${scope.limits.revoke} to be noticed`,
+  );
+  const abortedID = await flood(started, id, fixture.secondPrompt);
+  assert(
+    (await requireTurns(started).abort!(
+      { sessionID: id, turnID: abortedID },
+      started.call(),
+    )).confirmed,
+    "Abort was not confirmed while events were unconsumed",
+  );
+  requirePatience(started);
+  observed.resume();
+  const aborted = await observed.event(
+    "turn.ended",
+    (event) => event.sessionID === id && event.turnID === abortedID,
+  );
+  assert(
+    aborted.outcome === "interrupted",
+    `Aborted turn ended as ${aborted.outcome}`,
+  );
+  await flood(started, id, fixture.secondPrompt);
+  await started.close(fixture.assertClean);
+  return `Held at ${peak} unconsumed events (mark ${scope.limits.high}) while lists, an abort and a stop were answered; ${published} events of one turn then arrived complete and in order.`;
+}
+
 async function exercise(
   scenario: ConformanceScenario,
   fixture: ConformanceFixture,
@@ -1392,6 +1557,8 @@ async function exercise(
         return await isolate(started, fixture, deadline);
       case "pull-watermark":
         return await pullWatermark(started, fixture);
+      case "backpressure":
+        return await backpressure(started, fixture);
       default:
         throw new TypeError(`Unknown conformance scenario: ${scenario}`);
     }

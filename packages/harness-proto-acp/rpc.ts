@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { PipedProcess } from "@otk/harness-local";
+import { type PipedProcess, settledOrAborted } from "@otk/harness-local";
 import { parseJson, parseJsonRecord } from "@otk/json";
 
 export type Row = Record<string, unknown>;
@@ -48,6 +48,8 @@ export interface RpcHandlers {
   notification(method: string, params: Row): void;
   request(method: string, params: Row, respond: Responder): boolean;
   stray(line: string): void;
+  /** While this is pending no frame is read, unless something expedites it. */
+  ready?(): Promise<void> | undefined;
 }
 
 export class RpcPeer {
@@ -55,6 +57,8 @@ export class RpcPeer {
   readonly #lifetime = new AbortController();
   readonly #pending = new Map<number, PromiseWithResolvers<Row>>();
   readonly done: Promise<void>;
+  readonly #expedited = new Set<Promise<unknown>>();
+  #urgent = Promise.withResolvers<void>();
   #next = 0;
   #stopped?: Promise<void>;
 
@@ -74,10 +78,43 @@ export class RpcPeer {
       JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\n",
     );
     try {
-      await this.#writer.write(bytes);
+      // A peer that waits for its output to be read may not read its input.
+      await this.expedite(this.#writer.write(bytes));
     } catch (error) {
       this.#lifetime.abort(error);
       throw error;
+    }
+  }
+
+  /**
+   * Reads on until `work` settles, whatever `ready` says: answers share the
+   * pipe with the frames that are held back.
+   */
+  expedite<T>(work: Promise<T>): Promise<T> {
+    this.#expedited.add(work);
+    this.#urgent.resolve();
+    const done = () => this.#expedited.delete(work);
+    void work.then(done, done);
+    return work;
+  }
+
+  /** What the next frame has to wait for, if anything. */
+  #hold(): Promise<void> | undefined {
+    return this.#expedited.size ? undefined : this.handlers.ready?.();
+  }
+
+  async #held() {
+    const { signal } = this.#lifetime;
+    for (
+      let ready = this.#hold();
+      ready && !signal.aborted;
+      ready = this.#hold()
+    ) {
+      this.#urgent = Promise.withResolvers<void>();
+      await settledOrAborted(
+        Promise.race([ready, this.#urgent.promise]),
+        signal,
+      );
     }
   }
 
@@ -104,7 +141,7 @@ export class RpcPeer {
 
   async call(method: string, params: Row, signal: AbortSignal): Promise<Row> {
     // The result also fails with the write and with the signal.
-    return await this.submit(method, params, signal).result;
+    return await this.expedite(this.submit(method, params, signal).result);
   }
 
   notify(method: string, params: Row): Promise<void> {
@@ -189,7 +226,11 @@ export class RpcPeer {
         const lines = (partial + decoder.decode(item.value, { stream: true }))
           .split("\n");
         partial = lines.pop()!;
-        for (const line of lines) this.#onLine(line);
+        for (const line of lines) {
+          if (this.#hold()) await this.#held();
+          if (signal.aborted) break;
+          this.#onLine(line);
+        }
       }
       if (!signal.aborted) this.#onLine(partial + decoder.decode());
     } finally {

@@ -147,6 +147,15 @@ async function prompt(session: SavedSession, texts: readonly string[]) {
         : releasePath;
       await waitForRelease(controller.signal, path);
     }
+    if (scenario === "backpressure") {
+      for (let sent = 0; sent < 2500 && !controller.signal.aborted; sent++) {
+        await push(chunk("agent_message_chunk", "x"));
+      }
+      await waitForRelease(
+        controller.signal,
+        input.endsWith("-second") ? `${releasePath}-second` : releasePath,
+      );
+    }
     if (controller.signal.aborted) {
       session.updates.push(...updates);
       await save(session);

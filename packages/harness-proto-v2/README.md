@@ -7,6 +7,9 @@ executable, working directory, and its private provider configuration; `home`
 (default `cwd`) names the adapter's private directory. The server chooses a free
 loopback port.
 
+While OTK asks to wait, the adapter stops reading the event stream; calls use
+their own HTTP requests and go on.
+
 A prompt carries one text and any number of files or images; files are given by
 absolute path. The server places attachments after the text and reads their type
 from the content. Queued and steered delivery are refused. An abort with

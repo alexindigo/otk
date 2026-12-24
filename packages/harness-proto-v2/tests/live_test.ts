@@ -122,6 +122,7 @@ function transport(
   host: LocalHost,
   releaseOverlap?: () => void,
   intercept?: Intercept,
+  nativeEnd?: string,
 ) {
   const children = new Set<PipedProcess>();
   const routes = new Set<Forward>();
@@ -132,6 +133,18 @@ function transport(
   let lostReceipt = false;
   let nativePrompts = 0;
   let duringSessionList: (() => Promise<void>) | undefined;
+  let monitored: Promise<void> | undefined;
+
+  /** Watches the native stream apart from the adapter until `text` was sent. */
+  async function monitor(request: Request, text: string) {
+    const done = new AbortController();
+    const feed = await fetch(request, { signal: done.signal });
+    assert(feed.body);
+    await lines(feed.body, (line) => {
+      if (line.startsWith("data:") && line.includes(text)) done.abort();
+    }, done.signal);
+    assert(done.signal.aborted, "The native stream ended too early");
+  }
 
   function inspectSSE(response: Response): Response {
     if (!releaseOverlap || !response.body) return response;
@@ -164,6 +177,10 @@ function transport(
       async (request) => {
         const { pathname, search } = new URL(request.url);
         const target = new URL(pathname + search, destination);
+        if (nativeEnd && !monitored && pathname === "/api/event") {
+          monitored = monitor(new Request(target, request), nativeEnd);
+          void monitored.catch(() => {});
+        }
         const forward = (owner: AbortSignal = request.signal) => {
           if (request.method === "POST" && pathname.endsWith("/prompt")) {
             nativePrompts++;
@@ -254,6 +271,10 @@ function transport(
   return {
     host: wrapped,
     promptWrites: () => nativePrompts,
+    async nativeEnd() {
+      assert(monitored, "The native stream is not monitored");
+      await monitored;
+    },
     arm() {
       dropPromptResponse = true;
     },
@@ -286,7 +307,12 @@ function transport(
 async function fixture(
   scenario: ConformanceScenario,
   intercept?: Intercept,
-): Promise<ConformanceFixture & { readonly provider: FakeLlm }> {
+): Promise<
+  ConformanceFixture & {
+    readonly provider: FakeLlm;
+    nativeEnd(): Promise<void>;
+  }
+> {
   const root = await tempDir("v2-prototype-");
   const host = await createLocalHost(root);
   const provider = new FakeLlm();
@@ -300,7 +326,17 @@ async function fixture(
   let finalText: string | undefined;
   let releaseOverlap: (() => void) | undefined;
   let toolExitCode: number | undefined;
-  if (scenario === "mid-turn-watch") {
+  let release = () => provider.releaseAll();
+  const floodEnd = scenario === "backpressure" ? " flooded" : undefined;
+  if (floodEnd) {
+    const flood = (size: number) => [first, ...Array(size).fill("x"), floodEnd];
+    const chunks = flood(1000);
+    ({ release } = provider.queueHeld({ forPrompt: prompt, chunks }));
+    for (let turn = 0; turn < 2; turn++) {
+      provider.queueHeld({ forPrompt: secondPrompt, chunks: flood(50) });
+    }
+    finalText = chunks.join("");
+  } else if (scenario === "mid-turn-watch") {
     const stepped = provider.queueStepped({
       forPrompt: prompt,
       chunks: [first, overlap, last],
@@ -342,7 +378,13 @@ async function fixture(
   if (scenario === "effect-fence" || scenario === "runtime-restart") {
     provider.queue({ forPrompt: secondPrompt, chunks: [secondText] });
   }
-  const observed = transport(host, releaseOverlap, intercept);
+  const observed = transport(
+    host,
+    releaseOverlap,
+    intercept,
+    floodEnd ??
+      (scenario === "approval" ? "session.execution.succeeded" : undefined),
+  );
   return {
     registration: createOpenCodeV2Prototype({
       host: () => Promise.resolve(observed.host),
@@ -359,7 +401,11 @@ async function fixture(
     secondText,
     toolExitCode,
     replyChoice: "once",
-    release: () => provider.releaseAll(),
+    release,
+    flooded: floodEnd ? observed.nativeEnd : undefined,
+    nativeEnd: observed.nativeEnd,
+    // The server joins the deltas of about 100 ms into one event.
+    highWaterMark: floodEnd ? 4 : undefined,
     armAdmissionFault: observed.arm,
     promptWrites: observed.promptWrites,
     restart: observed.crash,
@@ -377,7 +423,7 @@ Deno.test({
       const report = await runAdapterConformance({
         name: "OpenCode V2 2.5.1 live conformance",
         proof: "Live proven",
-        deadlineMs: 12000,
+        deadlineMs: 30000,
         open: (scenario) => fixture(scenario),
       });
       console.info(evidenceMarkdown(report));
@@ -387,7 +433,7 @@ Deno.test({
       }
       assertEquals(
         report.rows.map((row) => row.state),
-        Array(10).fill("Live proven"),
+        Array(11).fill("Live proven"),
         JSON.stringify(report.rows),
       );
     }),
@@ -612,6 +658,29 @@ const snapshotPrefix = (value: string) => ({
     time: { created: 30 },
     content: [{ type: "text", text: value }],
   }],
+});
+
+Deno.test("OpenCode reads no further line while one is held, until the stream is given up", async () => {
+  const lifetime = new AbortController();
+  const held = [
+    Promise.withResolvers<void>(),
+    Promise.withResolvers<void>(),
+  ];
+  const reached = Promise.withResolvers<void>();
+  const seen: string[] = [];
+  const body = new Response("a\nb\nc\n").body!;
+  const reading = lines(body, (line) => {
+    seen.push(line);
+    if (line === "b") reached.resolve();
+    return held[seen.length - 1]?.promise;
+  }, lifetime.signal);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assertEquals(seen, ["a"]);
+  held[0].resolve();
+  await reached.promise;
+  lifetime.abort();
+  await reading;
+  assertEquals(seen, ["a", "b"]);
 });
 
 Deno.test("OpenCode SSE readiness removes its cancellation listener", async () => {
@@ -959,15 +1028,30 @@ Deno.test("OpenCode live inbox files match cold history", () => {
 async function openObserved(
   scenario: ConformanceScenario,
   intercept?: Intercept,
+  highWaterMark?: number,
 ) {
   const fixtureEnvironment = await fixture(scenario, intercept);
   resources().defer("fixture provider", () => fixtureEnvironment.dispose?.());
   const events: AdapterEvent[] = [];
   const waiters = new Set<(event: AdapterEvent) => void>();
-  const scope = createStartScope(({ event }) => {
+  let stalled: Promise<void> | undefined;
+  function deliver({ event }: EventEnvelope) {
     events.push(event);
     for (const wait of waiters) wait(event);
-  });
+  }
+  const scope = createStartScope(
+    (entry) => stalled?.then(() => deliver(entry)) ?? deliver(entry),
+    { highWaterMark },
+  );
+  /** Stops consuming events; the returned function goes on with them. */
+  function stall() {
+    const gate = Promise.withResolvers<void>();
+    stalled = gate.promise;
+    return () => {
+      stalled = undefined;
+      gate.resolve();
+    };
+  }
   const instance = fixtureEnvironment.registration.create({
     settings: fixtureEnvironment.settings,
     instanceID: "regression",
@@ -1011,7 +1095,16 @@ async function openObserved(
       waiters.delete(waiter);
     }
   }
-  return { ...fixtureEnvironment, instance, call, observe, events };
+  const { sink } = scope;
+  return {
+    ...fixtureEnvironment,
+    instance,
+    call,
+    observe,
+    events,
+    sink,
+    stall,
+  };
 }
 
 function makePrompt(sessionID: SessionID, value: string) {
@@ -1135,6 +1228,53 @@ Deno.test({
           held = undefined;
         }
       }
+    }),
+});
+
+Deno.test({
+  name: "OpenCode 2.5.1 answers an approval while nothing consumes its events",
+  ignore: !binary,
+  fn: () =>
+    withResources("OpenCode reply under backpressure", async () => {
+      const environment = await openObserved("approval", undefined, 1);
+      const { instance, call, observe, events, sink, stall, prompt } =
+        environment;
+      const { sessions, turns, requests } = instance;
+      assert(sessions.create && turns && requests && prompt);
+      const { session: { id } } = await sessions.create({}, call());
+      await turns.send(makePrompt(id, prompt), call());
+      const { request } = await observe("request.upsert");
+      const resume = stall();
+      const since = events.length;
+      try {
+        await sessions.create({}, call());
+        assertEquals(
+          await requests.reply({
+            sessionID: id,
+            requestID: request.id,
+            idempotencyKey: "loaded",
+            response: { kind: "approval", choiceID: "once" },
+          }, call()),
+          { status: "accepted" },
+        );
+        assertEquals((await sessions.list(undefined, call())).items.length, 2);
+        await bounded("native turn", environment.nativeEnd(), 12000);
+        const { session } = await sessions.get(id, call());
+        assertEquals(
+          session?.activity.work,
+          "active",
+          "The adapter kept reading its event stream",
+        );
+        assertEquals([sink.seq - events.length, events.length], [1, since]);
+      } finally {
+        resume();
+      }
+      assertEquals((await observe("turn.ended")).outcome, "completed");
+      const order = events.slice(since).map((event) => event.type);
+      assertEquals(
+        order.filter((type) => type !== "task.upsert"),
+        ["session.upsert", "request.resolved", "task.ended", "turn.ended"],
+      );
     }),
 });
 

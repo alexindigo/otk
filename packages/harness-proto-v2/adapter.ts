@@ -29,8 +29,10 @@ import {
   type WorkspaceRef,
 } from "@otk/adapter";
 import {
+  createEventOutlet,
   createLocalLifetime,
   effectFence,
+  type EventOutlet,
   type HostFactory,
   hostForSettings,
   type LocalLifetime,
@@ -250,6 +252,7 @@ interface Lifetime {
   readonly startToken: string;
   readonly controller: AbortController;
   readonly signal: AbortSignal;
+  readonly outlet: EventOutlet<AdapterEvent>;
   /** Owns every process and forward of this start; closed by stop(). */
   local?: LocalLifetime;
   opening?: Promise<Connection>;
@@ -286,8 +289,7 @@ class V2Adapter implements AdapterInstance {
   ) {}
 
   #emit(event: AdapterEvent) {
-    const life = this.#life;
-    if (life && !life.signal.aborted) this.context.sink.emit(event);
+    this.#life?.outlet.emit(event);
   }
 
   #home(): string {
@@ -344,6 +346,7 @@ class V2Adapter implements AdapterInstance {
           );
         }
       }
+      return life.outlet.ready;
     };
     const opening = launch(
       life.local!.host,
@@ -379,6 +382,10 @@ class V2Adapter implements AdapterInstance {
       startToken: call.startToken,
       controller,
       signal: controller.signal,
+      outlet: createEventOutlet(
+        (event) => this.context.sink.emit(event),
+        controller.signal,
+      ),
     };
     // The call bounds only the start itself, not the started lifetime.
     const cancel = () => controller.abort(call.signal.reason);

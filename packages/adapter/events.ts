@@ -144,13 +144,24 @@ export type AdapterEvent =
     readonly windows: readonly QuotaWindow[];
   };
 
+export interface EmitReceipt {
+  /** Sequence OTK assigned to the event, or -1 when the start is revoked. */
+  readonly seq: number;
+  /**
+   * Present when too many events wait to be consumed: await it before reading
+   * more from the harness. The event itself was accepted. It never rejects, and
+   * it also settles when the start stops or is revoked.
+   */
+  readonly ready?: Promise<void>;
+}
+
 export interface AdapterSink {
   /** Token of the start this sink is bound to. */
   readonly startToken: string;
   /** Latest sequence of this start (0 before its first emit); stamps `asOf`. */
   readonly seq: number;
-  /** Returns the assigned sequence, or -1 when the start is revoked. */
-  emit(event: AdapterEvent): number;
+  /** Queues the event for OTK; an accepted event is never dropped. */
+  emit(event: AdapterEvent): EmitReceipt;
 }
 
 export interface EventEnvelope {

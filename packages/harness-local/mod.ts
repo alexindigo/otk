@@ -4,4 +4,5 @@ export * from "./files.ts";
 export * from "./forward.ts";
 export * from "./host.ts";
 export * from "./lifetime.ts";
+export * from "./pacing.ts";
 export * from "./process.ts";

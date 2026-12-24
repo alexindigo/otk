@@ -46,7 +46,9 @@ type Mutant =
   | "late-watermark"
   | "boundless-watermark"
   | "idle-watermark"
-  | "cached-inventory";
+  | "cached-inventory"
+  | "ignored-ready"
+  | "dropped-events";
 const referenceCapabilities: SessionCapabilities = {
   watchTranscript: true,
   send: true,
@@ -70,6 +72,9 @@ function reportedCapabilities(mutant?: Mutant): SessionCapabilities {
 const firstPrefix = "First 🐈";
 const secondPrefix = "Second 🐕";
 const suffix = " done.";
+/** More events than OTK queues before it revokes a start. */
+const floodChunks = 2100;
+const floodText = "x".repeat(floodChunks);
 
 type Admission = Awaited<ReturnType<TurnCapability["send"]>>;
 
@@ -170,8 +175,13 @@ function referenceDriver(mutant?: Mutant): ConformanceDriver {
           if (!state) throw error("not-found");
           return state;
         }
+        let ready: Promise<void> | undefined;
         function emit(event: AdapterEvent) {
-          if (startToken) context.sink.emit(event);
+          if (!startToken) return;
+          const asked = context.sink.emit(event).ready;
+          if (!asked || asked === ready) return;
+          ready = asked;
+          void asked.then(() => ready = undefined);
         }
         function transcript(row: ReferenceSession, event: AdapterEvent) {
           if (row.watch) emit(event);
@@ -201,7 +211,7 @@ function referenceDriver(mutant?: Mutant): ConformanceDriver {
             messageID,
           };
           const partID = `${assistant}:text` as PartID;
-          const prefix = text === "second" ? secondPrefix : firstPrefix;
+          let prefix = text === "second" ? secondPrefix : firstPrefix;
           const part = { id: partID, kind: "text" as const, text: prefix };
           const turn: ReferenceTurn = {
             admission,
@@ -249,6 +259,31 @@ function referenceDriver(mutant?: Mutant): ConformanceDriver {
             baseRevision: 0,
             revision: 1,
           });
+          /** Streams one character per event, waiting whenever OTK asks to. */
+          async function flood() {
+            for (const text of floodText) {
+              if (mutant !== "ignored-ready" && mutant !== "dropped-events") {
+                await ready;
+              }
+              if (row.turn !== turn) return;
+              const offset = prefix.length;
+              prefix += text;
+              const parts = [{ ...part, text: prefix }];
+              row.messages[order] = { ...row.messages[order], parts };
+              if (mutant === "dropped-events" && ready) continue;
+              transcript(row, {
+                type: "part.delta",
+                sessionID,
+                messageID: assistant,
+                partID,
+                field: "text",
+                offset,
+                text,
+                baseRevision: turn.revision,
+                revision: ++turn.revision,
+              });
+            }
+          }
           const taskID = `${assistant}:task` as TaskID;
           const tool = {
             id: `${assistant}:tool` as PartID,
@@ -291,6 +326,9 @@ function referenceDriver(mutant?: Mutant): ConformanceDriver {
                 lifetime: "runtime",
               },
             });
+          } else if (scenario === "backpressure") {
+            const flooding = flood();
+            releases.add(() => void flooding.then(() => finish()));
           } else {
             releases.add(finish);
           }
@@ -579,6 +617,8 @@ function referenceDriver(mutant?: Mutant): ConformanceDriver {
             scenario === "mid-turn-watch" ||
             scenario === "instance-isolation" || scenario === "approval"
           ? firstPrefix + suffix
+          : scenario === "backpressure"
+          ? firstPrefix + floodText + suffix
           : undefined,
         secondText: secondPrefix + suffix,
         toolExitCode: 7,
@@ -613,13 +653,13 @@ function referenceDriver(mutant?: Mutant): ConformanceDriver {
 Deno.test("reference passes every tightened adapter conformance proof", async () => {
   const report = await runAdapterConformance(referenceDriver());
   expect(
-    report.rows.length === 10 &&
+    report.rows.length === 11 &&
       report.rows.every((row) => row.state === "Conformance proven"),
     evidenceMarkdown(report),
   );
 });
 
-Deno.test("conformance detects stop leaks, broken cuts, wedged uncertain writes, silently changed input, dishonest reports, and wrong watermarks", async () => {
+Deno.test("conformance detects stop leaks, broken cuts, wedged uncertain writes, silently changed input, dishonest reports, wrong watermarks, and ignored backpressure", async () => {
   const mutants = [
     ["leaking-stop", "lifecycle", "Reference native handle leak"],
     ["dishonest-capabilities", "lifecycle", "quota.list"],
@@ -637,6 +677,8 @@ Deno.test("conformance detects stop leaks, broken cuts, wedged uncertain writes,
     ["boundless-watermark", "pull-watermark", "early request inventory"],
     ["cached-inventory", "pull-watermark", "current request inventory"],
     ["idle-watermark", "pull-watermark", "sessions.list was stamped 0"],
+    ["ignored-ready", "backpressure", "did not wait for ready: 2048"],
+    ["dropped-events", "backpressure", "Live transcript has a gap"],
   ] as const;
   for (const [mutant, scenario, detail] of mutants) {
     const report = await runAdapterConformance(referenceDriver(mutant));
@@ -738,7 +780,7 @@ Deno.test("conformance report distinguishes exercised, skipped, and failed scena
     },
   });
   expect(
-    report.rows.length === 10 && report.rows[0].state === "Conformance proven",
+    report.rows.length === 11 && report.rows[0].state === "Conformance proven",
     "Probe was not classified as proven",
   );
   expect(

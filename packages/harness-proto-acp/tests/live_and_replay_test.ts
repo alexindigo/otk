@@ -210,6 +210,19 @@ function childTransport(
   };
 }
 
+/** Waits until the fixture peer has finished and saved a turn. */
+async function savedTurn(home: string, id: SessionID) {
+  const path = `${home}/${id}.session.json`;
+  let updates: unknown;
+  while (!Array.isArray(updates) || !updates.length) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    // The peer may be writing the file.
+    ({ updates } = await Deno.readTextFile(path).then(JSON.parse).catch(
+      () => ({}),
+    ));
+  }
+}
+
 async function fixture(
   scenario: ConformanceScenario | RegressionScenario,
   writeHook?: WriteHook,
@@ -230,7 +243,7 @@ async function fixture(
       releasePath,
     ],
     cwd: root,
-    abortWatchdogMs: 160,
+    abortWatchdogMs: scenario === "backpressure" ? 2000 : 160,
   };
   return {
     registration: createAntigravityPrototype({
@@ -244,7 +257,9 @@ async function fixture(
     expectedVersion: "0.1.0",
     prompt: `fixture-${scenario}-first`,
     secondPrompt: `fixture-${scenario}-second`,
-    finalText: "First 🐈 done.",
+    finalText: scenario === "backpressure"
+      ? `First 🐈${"x".repeat(2500)} done.`
+      : "First 🐈 done.",
     secondText: "Second 🐕 done.",
     toolExitCode: 7,
     replyChoice: "once",
@@ -280,9 +295,10 @@ function startOwner(
   registration: AdapterRegistration,
   settings: AdapterContext["settings"],
   instanceID: string,
-  listen: (event: EventEnvelope) => void = () => {},
+  listen: Parameters<typeof createStartScope>[0] = () => {},
+  highWaterMark?: number,
 ) {
-  const scope = createStartScope(listen);
+  const scope = createStartScope(listen, { highWaterMark });
   const instance = registration.create({
     settings,
     instanceID,
@@ -369,7 +385,7 @@ Deno.test("Antigravity ACP conformance crosses a real stdio child process", () =
     }
     assertEquals(
       report.rows.map((row) => row.state),
-      Array(10).fill("Conformance proven"),
+      Array(11).fill("Conformance proven"),
       JSON.stringify(report.rows),
     );
   }));
@@ -725,15 +741,66 @@ Deno.test({
     }),
 });
 
+Deno.test({
+  name:
+    "Antigravity 1.5.25 answers a call and a stop while nothing consumes its events",
+  ignore: !liveBinary,
+  fn: () =>
+    withResources("Antigravity native backpressure", async () => {
+      const root = await tempDir("agy-native-stall-");
+      const native = observeNativeReplies(await createLocalHost(root));
+      const offered: EventEnvelope[] = [];
+      const owner = startOwner(
+        createAntigravityPrototype({
+          host: () => Promise.resolve(native.host),
+        }),
+        { binary: liveBinary, cwd: root },
+        "stalled",
+        (envelope) => {
+          offered.push(envelope);
+          return new Promise(() => {});
+        },
+        1,
+      );
+      try {
+        await owner.start();
+        const list = await owner.instance.sessions.list(
+          undefined,
+          owner.call(),
+        );
+        assertEquals([list.items, list.authority], [[], "unknown"]);
+        assertEquals(native.errorCodes, [-32000]);
+      } finally {
+        await owner.stop();
+      }
+      assertEquals([offered.length, owner.scope.sink.seq], [1, 1]);
+      assertEquals(native.processes.size, 0);
+    }),
+});
+
 type FixtureName = Parameters<typeof fixture>[0];
 
 async function startObserved(
   scenario: FixtureName,
   writeHook?: WriteHook,
+  highWaterMark?: number,
 ) {
   const environment = await fixture(scenario, writeHook);
   let deliver: (envelope: EventEnvelope) => void = () => {};
-  const scope = createStartScope((envelope) => deliver(envelope));
+  let stalled: Promise<void> | undefined;
+  const scope = createStartScope(
+    (envelope) => stalled?.then(() => deliver(envelope)) ?? deliver(envelope),
+    { highWaterMark },
+  );
+  /** Stops consuming events; the returned function goes on with them. */
+  function stall() {
+    const gate = Promise.withResolvers<void>();
+    stalled = gate.promise;
+    return () => {
+      stalled = undefined;
+      gate.resolve();
+    };
+  }
   const instance = environment.registration.create({
     settings: environment.settings,
     instanceID: "regression",
@@ -791,7 +858,7 @@ async function startObserved(
     }
     return { scope, binding, call, events, envelopes, observe, stop };
   }
-  return { ...environment, instance, start, ...(await start()) };
+  return { ...environment, instance, start, stall, ...(await start()) };
 }
 
 function promptFor(sessionID: SessionID, text: string) {
@@ -1260,6 +1327,50 @@ Deno.test("ACP stray lines leave the native peer connected for a real turn", () 
     assertEquals(
       env.methods.filter((method) => method === "initialize").length,
       1,
+    );
+  }));
+
+Deno.test("ACP answers an approval while nothing consumes its events", () =>
+  withResources("ACP reply under backpressure", async () => {
+    const env = await startObserved("approval", undefined, 1);
+    const { sessions, turns, requests } = env.instance;
+    assert(sessions.create && turns && requests);
+    const { session: { id } } = await sessions.create({}, env.call());
+    await turns.send(promptFor(id, "Approve under load"), env.call());
+    const { request } = await env.observe("request.upsert");
+    const since = env.events.length;
+    const resume = env.stall();
+    try {
+      await sessions.create({}, env.call());
+      assertEquals(
+        await requests.reply({
+          sessionID: id,
+          requestID: request.id,
+          idempotencyKey: "loaded",
+          response: { kind: "approval", choiceID: "once" },
+        }, env.call()),
+        { status: "accepted" },
+      );
+      await savedTurn(`${env.settings.cwd}/acp-regression`, id);
+      const { session } = await sessions.get(id, env.call());
+      assertEquals(
+        session?.activity.work,
+        "active",
+        "The adapter kept reading its peer",
+      );
+      assertEquals(
+        (await sessions.list(undefined, env.call())).items.length,
+        2,
+      );
+      assertEquals(env.scope.sink.seq - env.events.length, 1);
+      assertEquals(env.events.length, since);
+    } finally {
+      resume();
+    }
+    assertEquals((await env.observe("turn.ended")).outcome, "completed");
+    assertEquals(
+      env.events.slice(since).map((event) => event.type),
+      ["session.upsert", "request.resolved", "task.ended", "turn.ended"],
     );
   }));
 
