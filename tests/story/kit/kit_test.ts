@@ -12,6 +12,7 @@ import { manualHistory } from "../../support/manual-history.ts";
 import { fixture as stateDirectory } from "../../support/config.ts";
 import { test } from "../../support/resources.ts";
 import { composer } from "./composer.ts";
+import { conversation, REVERT_CAPABILITIES } from "./conversation.ts";
 import {
   FakeHost,
   hostFailure,
@@ -1073,4 +1074,74 @@ Deno.test("waits refuse budgets that never run out and keep zero as one check", 
     "0 ms advanced",
   );
   assertEquals(environment.now(), 0);
+});
+
+Deno.test("a conversation reverts, saves and settles copies as the server does", async () => {
+  const environment = manualEnvironment({ now: 1_000 });
+  const host = new FakeHost({
+    now: environment.now,
+    capabilities: REVERT_CAPABILITIES,
+  });
+  const talk = conversation(host, { sessionID: "s", directory: "/project" });
+  talk.exchange("a", "one", "one reply");
+  talk.exchange("b", "two", "two reply");
+  const app = client(host, environment);
+  const { rpc } = app.connection;
+  const profile = crypto.randomUUID();
+  const copy = (id: string) => ({ profile, id });
+  const begin = (id: string, restoredIDs?: string[]) =>
+    rpc.call("savedBranches.begin", {
+      ...copy(id),
+      sessionID: "s",
+      boundary: "b",
+      created: 1,
+      restoredIDs,
+    });
+  const capture = (id: string) =>
+    rpc.call("savedBranches.capture", {
+      ...copy(id),
+      sessionID: "s",
+      drafts: 0,
+    });
+  const refused = async (work: Promise<unknown>) => {
+    await assertRejects(() => outcome(work, "the refusal"), Error);
+  };
+
+  await story("a conversation", {
+    host,
+    cleanup: [() => app.connection.stop()],
+  }, [
+    step("connect", () => connect(host, app)),
+    step("no copy without a staged revert", () => refused(begin("early"))),
+    step("a staged revert hides its messages and can be copied", async () => {
+      talk.stage("b");
+      assertEquals(talk.shown(), ["a", "a-reply"]);
+      assertEquals(talk.revert?.messageIDs, ["b", "b-reply"]);
+      await outcome(begin("first"), "the capture to begin");
+      assertEquals(talk.copies(), [], "not published before its capture");
+      await outcome(capture("first"), "the capture");
+      assertEquals(talk.copies().map(({ ids }) => ids), [["b", "b-reply"]]);
+      await refused(rpc.call("savedBranches.settle", copy("first")));
+      await refused(begin("restored", ["b", "b-reply"]));
+    }),
+    step("a commit drops them and settles the copy as replaced", async () => {
+      const staged = talk.boundary();
+      talk.commit(7);
+      assertEquals(staged === null, false);
+      assertEquals(talk.boundary(), null);
+      assertEquals(talk.shown(), ["a", "a-reply"]);
+      await outcome(
+        rpc.call("savedBranches.settle", copy("first")),
+        "the settlement",
+      );
+      assertEquals(
+        talk.copies().map(({ pending, committedAt }) => [pending, committedAt]),
+        [[false, 7]],
+      );
+    }),
+    step("a deleted copy is gone", async () => {
+      await outcome(rpc.call("savedBranches.delete", copy("first")), "Delete");
+      assertEquals(talk.copies(), []);
+    }),
+  ]);
 });
