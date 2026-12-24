@@ -17,6 +17,11 @@ import { createSessionVerdicts } from "./session-verdicts.ts";
 import { createState, type StateFactory } from "./state.ts";
 import type { LocalCache } from "./local-cache.ts";
 import {
+  browserEnvironment,
+  type ClientEnvironment,
+  type EnvironmentTimer,
+} from "./environment.ts";
+import {
   MAX_WARM_FINISHED,
   selectAttentionWarm,
   selectSupervisionRetained,
@@ -122,11 +127,16 @@ const key = (target: BodyTarget) =>
   sessionKey(target.sidecarId, target.sessionID);
 const scopeKey = (scope: ScopeRef) =>
   JSON.stringify([scope.sidecarId, scope.directory, scope.taskID]);
-const systemClock: TranscriptClock = {
-  now: Date.now,
-  set: (run, ms) => setTimeout(run, ms),
-  clear: (timer) => clearTimeout(timer as ReturnType<typeof setTimeout>),
-};
+/** The collection's deadlines run on the client environment's clock. */
+export function transcriptClock(
+  environment: ClientEnvironment,
+): TranscriptClock {
+  return {
+    now: () => environment.now(),
+    set: (run, ms) => environment.setTimeout(run, ms),
+    clear: (timer) => environment.clearTimeout(timer as EnvironmentTimer),
+  };
+}
 interface Scope {
   ref: ScopeRef;
   targets: readonly BodyTarget[];
@@ -154,11 +164,14 @@ export function createTranscripts(o: {
   entry(sidecar: string, session: string): IndexEntry | undefined;
   factory?: StateFactory;
   clock?: TranscriptClock;
+  /** Timers and clock for every body; the browser page by default. */
+  environment?: ClientEnvironment;
   changes?(server: string): IndexChanges | undefined;
   entities?(server: string): import("./entity-state.ts").EntityStateStore;
   localCache?(server: string): LocalCache | undefined;
 }): TranscriptsOwner {
-  const clock = o.clock ?? systemClock;
+  const environment = o.environment ?? browserEnvironment();
+  const clock = o.clock ?? transcriptClock(environment);
   const resources = new Map<
     string,
     { target: BodyTarget; owner: TranscriptOwner }
@@ -327,6 +340,7 @@ export function createTranscripts(o: {
           o.reportOperation,
           verdicts,
           o.localCache?.(target.sidecarId),
+          environment,
         ),
       };
       resources.set(key(target), value);

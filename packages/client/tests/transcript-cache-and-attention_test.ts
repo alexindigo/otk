@@ -13,6 +13,10 @@ import {
   type UserMessage,
 } from "@otk/protocol";
 import { SidecarConnection } from "../connection.ts";
+import {
+  type ManualEnvironment,
+  manualEnvironment,
+} from "../../../tests/support/manual-environment.ts";
 import { createEntityStateStore, presentedEntity } from "../entity-state.ts";
 import { createMemoryCacheStorage, LocalCache } from "../local-cache.ts";
 import {
@@ -105,6 +109,7 @@ function fixture(options?: {
   policy?: MessagePolicy;
   cache?: LocalCache;
   principal?: string;
+  environment?: ManualEnvironment;
 }) {
   const requests: Extract<ClientFrame, { t: "request" }>[] = [];
   const subscriptions = new Set<string>();
@@ -136,6 +141,7 @@ function fixture(options?: {
     entry: () => undefined,
     clock: time.clock,
     localCache: () => cache,
+    environment: options?.environment,
   });
   return {
     owner,
@@ -352,6 +358,45 @@ Deno.test("cold switch A -> B -> A retains newest 50 rows in LocalCache and pain
     assert(a.state.messagesByID["a-60"]);
     assertEquals(a.state.olderCursor, "cursor:50");
     assertEquals(a.state.gaps, []);
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("the terminal-reply cache save waits out its debounce on the environment's clock", async () => {
+  const environment = manualEnvironment();
+  const f = fixture({
+    policy: fixtureMessagePolicy,
+    principal: "alice",
+    environment,
+  });
+  const target = { sidecarId: "server", sessionID: "a" };
+  const cachedIDs = () => f.cache.transcript("a")?.items.map(({ id }) => id);
+  try {
+    f.owner.setDemand({
+      scope: { sidecarId: "server", directory: "/a" },
+      sessions: [target],
+      selected: target,
+    });
+    replyRequest(
+      f.connection.rpc,
+      f.requests.shift()!,
+      fixturePage("a", [msg("a", "initial", 1)]),
+    );
+    await flush();
+    assertEquals(cachedIDs(), ["initial"]);
+    f.owner.receive("server", {
+      t: "content",
+      sessionID: "a",
+      clock: { epoch: "fixture", seq: 1 },
+      event: { op: "message.upsert", message: msg("a", "prompt", 2) },
+    }, true);
+    environment.advance(499);
+    await flush();
+    assertEquals(cachedIDs(), ["initial"]);
+    environment.advance(1);
+    await flush();
+    assertEquals(cachedIDs(), ["initial", "prompt"]);
   } finally {
     f.stop();
   }
