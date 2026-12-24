@@ -87,6 +87,7 @@ export function registerGlobalForms(
                             rpc,
                             {
                               presentation: "feature-owned",
+                              intent: rpc.intent(),
                             },
                           );
                         }}
@@ -99,6 +100,7 @@ export function registerGlobalForms(
                             rpc,
                             {
                               presentation: "feature-owned",
+                              intent: rpc.intent(),
                             },
                           );
                         }}
@@ -129,12 +131,13 @@ export function registerFormTakeover(
           keyed={(r) => r.id}
         >
           {(request) => {
-            const inputs = bindFormDock(request, session.requests);
-            const target = () => {
+            const inputs = bindFormDock(request, session.requests, session);
+            const ownerSessionID = () => {
               const owner = request().owner;
-              const id = owner.kind === "session"
-                ? owner.sessionID
-                : session.sessionID();
+              return owner.kind === "session" ? owner.sessionID : undefined;
+            };
+            const target = () => {
+              const id = ownerSessionID() ?? session.sessionID();
               const entry = session.entry(id);
               return {
                 ...session.failureTarget?.(),
@@ -146,33 +149,42 @@ export function registerFormTakeover(
             return (
               <FormDock
                 {...inputs}
+                notice={props?.notice}
+                focusNotice={props?.focusNotice}
                 opened={props?.opened}
                 entities={session.entities?.()}
-                connected={session.connected?.() ?? true}
                 request={request()}
+                childTitle={(() => {
+                  const id = ownerSessionID();
+                  return id && id !== session.sessionID()
+                    ? session.entry(id)?.title || id
+                    : undefined;
+                })()}
                 onDismiss={session.requests && (() => {
                   session.requests!.dismiss("form", request().id);
                 })}
                 failureTarget={target()}
                 onDirty={(value, text) => session.dirty("forms", value, text)}
                 onReply={(answer) =>
-                  session.requests!.dispatch(
-                    { kind: "form", requestID: request().id, answer },
-                    { call: session.rpc },
-                    {
-                      facts: { target: target() },
-                      presentation: "feature-owned",
-                    },
-                  )}
+                  session.replyForm?.({ requestID: request().id, answer }) ??
+                    session.requests!.dispatch(
+                      { kind: "form", requestID: request().id, answer },
+                      { call: session.rpc },
+                      {
+                        facts: { target: target() },
+                        presentation: "feature-owned",
+                      },
+                    )}
                 onCancel={(message) =>
-                  session.requests!.dispatch(
-                    { kind: "form", requestID: request().id, message },
-                    { call: session.rpc },
-                    {
-                      facts: { target: target() },
-                      presentation: "feature-owned",
-                    },
-                  )}
+                  session.replyForm?.({ requestID: request().id, message }) ??
+                    session.requests!.dispatch(
+                      { kind: "form", requestID: request().id, message },
+                      { call: session.rpc },
+                      {
+                        facts: { target: target() },
+                        presentation: "feature-owned",
+                      },
+                    )}
               />
             );
           }}

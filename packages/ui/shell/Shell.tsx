@@ -288,6 +288,7 @@ export default function Shell(
     navigation,
     listInteraction,
     disclosures,
+    activePermissions,
     work,
     liveClock,
     toggles,
@@ -1211,6 +1212,7 @@ export default function Shell(
             visibleCommands: resources.visibleCommands,
             knowledgeSearch: resources.knowledgeSearch,
             approvals,
+            activePermissions,
             reportFailure: fail,
             taskNavigation: navigation.taskNavigation.current,
             taskMembers: (id) => {
@@ -2056,7 +2058,7 @@ export default function Shell(
                                             fail,
                                           )}
                                       permissions={liveTarget()
-                                        ? session.state.content.permissions
+                                        ? activePermissions(liveTarget()!)
                                         : []}
                                       prefs={toggles.state.prefs}
                                       info={liveTarget() ? info() : undefined}

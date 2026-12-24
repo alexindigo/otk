@@ -9,7 +9,8 @@ import type {
 import { fixture } from "./config.ts";
 import {
   coreBackendFixture,
-  publishFixturePermissions,
+  publishFixtureRequests,
+  requestIDs,
 } from "./core-backend.ts";
 import { inboxBrowserFixture } from "./inbox-browser.ts";
 import { consumerAssets } from "./consumer-builds.ts";
@@ -119,11 +120,9 @@ export async function menusScenario(profile: Profile) {
       listPermissions: () => Promise.resolve(pendingPermissions()),
       replyPermission: (input) => {
         replies.push(input);
-        publishFixturePermissions(
-          f.app,
-          permission.sessionID,
-          pendingPermissions(),
-        );
+        publishFixtureRequests(f.app, permission.sessionID, {
+          permissions: requestIDs(pendingPermissions()),
+        });
         return Promise.resolve();
       },
     };
@@ -169,11 +168,12 @@ export async function menusScenario(profile: Profile) {
         : undefined,
     );
   if (capabilities.permissions) {
-    publishFixturePermissions(
-      f.app,
-      permission.sessionID,
-      pendingPermissions(),
-    );
+    publishFixtureRequests(f.app, permission.sessionID, {
+      permissions: requestIDs(pendingPermissions()),
+    });
+  }
+  if (capabilities.questions) {
+    publishFixtureRequests(f.app, "tstv1-core", { questions: ["question"] });
   }
   if ("add" in f) {
     f.add({ ...f.entries[0], id: "tstv1-second", title: "Second session" });

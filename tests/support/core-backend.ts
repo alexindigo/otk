@@ -6,30 +6,73 @@ import {
   type Harness,
   type HarnessSink,
 } from "@otk/harness";
-import type { PermissionRequest, SessionMetadata } from "@otk/protocol";
+import type { SessionMetadata } from "@otk/protocol";
 import { startApplication } from "../../application.ts";
 import { InstanceRegistry } from "../../core/instances.ts";
 import { cfg } from "./config.ts";
 import { resources } from "./resources.ts";
 import { fixturePage } from "./message-pages.ts";
 
-/** External backend scenes publish both their payloads and native input keys. */
-export function publishFixturePermissions(
+/** Pending request IDs a fixture scene serves through its capabilities. */
+export interface FixtureRequests {
+  permissions?: readonly string[];
+  questions?: readonly string[];
+  forms?: readonly string[];
+}
+
+/** External backend scenes publish both their payloads and native input keys:
+ * a permission, question or form dock is admitted only when its ID is in fresh
+ * session evidence. This is the one shape every fixture scene publishes.
+ * Omitted kinds keep their current facts. Questions and forms use the split
+ * inventories (which replace the legacy combined `inputs` keys); forms count
+ * toward `attention.questions`, as the native adapters report them. */
+export function fixtureRequestFacts(
+  entry: Pick<SessionMetadata, "attention" | "activity">,
+  requests: FixtureRequests,
+): Pick<SessionMetadata, "attention" | "activity"> {
+  const activity = { ...entry.activity };
+  const attention = { ...entry.attention };
+  const inventory = (keys: readonly string[]) => ({
+    keys: [...keys],
+    fresh: true,
+  });
+  if (requests.permissions) {
+    activity.permissions = inventory(requests.permissions);
+    attention.permissions = requests.permissions.length;
+  }
+  if (requests.questions || requests.forms) {
+    const split = activity.questions !== undefined ||
+      activity.forms !== undefined;
+    const questions = requests.questions
+      ? inventory(requests.questions)
+      : (split ? activity.questions : activity.inputs) ?? inventory([]);
+    const forms = requests.forms
+      ? inventory(requests.forms)
+      : activity.forms ?? inventory([]);
+    activity.questions = questions;
+    activity.forms = forms;
+    attention.questions = questions.keys.length + forms.keys.length;
+  }
+  return { attention, activity };
+}
+
+/** Publish a core-backed scene's pending request IDs (see fixtureRequestFacts). */
+export function publishFixtureRequests(
   app: Awaited<ReturnType<typeof startApplication>>,
   sessionID: string,
-  pending: readonly PermissionRequest[],
+  requests: FixtureRequests,
 ): void {
   const entry = app.index.getMetadata(sessionID);
   if (!entry) throw new Error(`Missing fixture session: ${sessionID}`);
   app.index.upsertMetadata({
     ...entry,
-    attention: { ...entry.attention, permissions: pending.length },
-    activity: {
-      ...entry.activity,
-      permissions: { keys: pending.map(({ id }) => id), fresh: true },
-    },
+    ...fixtureRequestFacts(entry, requests),
   });
 }
+
+/** Request IDs of pending payloads. */
+export const requestIDs = (pending: readonly { id: string }[]): string[] =>
+  pending.map(({ id }) => id);
 
 /** Real core composition with caller-supplied optional backend capabilities. */
 export async function coreBackendFixture(

@@ -131,7 +131,34 @@ async function formInputs() {
   }
 }
 
+function formConnection() {
+  const request: FormRequest = {
+    id: "connected",
+    title: "Choose",
+    directory: "/project",
+    owner: { kind: "session", sessionID: "s" },
+    fields: [],
+  };
+  let connected = false;
+  const mounted = createRoot((dispose) => ({
+    dispose,
+    input: bindFormDock(() => request, undefined, {
+      requestConnected: () => connected,
+    }),
+  }));
+  try {
+    assertEquals(mounted.input.connected, false);
+    connected = true;
+    assertEquals(mounted.input.connected, true);
+    connected = false;
+    assertEquals(mounted.input.connected, false);
+  } finally {
+    mounted.dispose();
+  }
+}
+
 if (import.meta.main) {
+  formConnection();
   questionInputs();
   permissionInputs();
   await formInputs();

@@ -599,7 +599,8 @@ export async function visualCanonScenario(
     asking = on;
     f.update(VISUAL_CHILD, {}, {
       permissions: [],
-      inputs: on ? [question.id] : [],
+      questions: on ? [question.id] : [],
+      forms: [],
     });
     f.publish(
       VISUAL_CHILD,
@@ -614,7 +615,8 @@ export async function visualCanonScenario(
     pendingPermission = on;
     f.update(VISUAL_REVIEW, {}, {
       permissions: on ? [permission.id] : [],
-      inputs: [],
+      questions: [],
+      forms: [],
     });
     f.publish(
       VISUAL_REVIEW,
@@ -675,7 +677,11 @@ export async function visualCanonScenario(
           }
           if (pendingForm) {
             pendingForm = undefined;
-            f.update(VISUAL_REVIEW, {}, { permissions: [], inputs: [] });
+            f.update(VISUAL_REVIEW, {}, {
+              permissions: [],
+              questions: [],
+              forms: [],
+            });
             formWatchers.forEach((notify) => notify());
           }
           lease = undefined;
@@ -866,7 +872,8 @@ export async function visualCanonScenario(
                 };
                 f.update(VISUAL_REVIEW, {}, {
                   permissions: [],
-                  inputs: [pendingForm.id],
+                  questions: [],
+                  forms: [pendingForm.id],
                 });
                 formWatchers.forEach((notify) => notify());
                 break;

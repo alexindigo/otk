@@ -1050,6 +1050,7 @@ export class SidecarConnection {
     this.#retry = undefined;
     this.#welcomed = false;
     this.attention.resetPermissionScopes();
+    this.attention.markUnverified();
     this.requests.disconnect();
     const socket = this.#socket;
     this.#socket = undefined;

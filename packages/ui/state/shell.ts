@@ -90,11 +90,61 @@ export interface ShellWork extends WorkSessionActions {
   step(delta: -1 | 1): boolean;
 }
 
+/** Reactive, settlement-aware permission selector for transcript and work log.
+ * Uses presentation = false so hiding a dock never hides awaiting tool state. */
+export function createActivePermissions(
+  attention: (
+    sidecarId: string,
+  ) => Pick<
+    import("@otk/client").RequestLifetimes,
+    "permissions" | "subscribe"
+  >,
+  entry: (
+    sidecarId: string,
+    id: string,
+  ) => import("@otk/protocol").IndexEntry | undefined,
+): (target: Selection) => import("@otk/protocol").PermissionRequest[] {
+  const revisions = new WeakMap<
+    Pick<import("@otk/client").RequestLifetimes, "permissions" | "subscribe">,
+    () => number
+  >();
+  const releases: (() => void)[] = [];
+  const readRevision = (
+    owner: Pick<
+      import("@otk/client").RequestLifetimes,
+      "permissions" | "subscribe"
+    >,
+  ) => {
+    let read = revisions.get(owner);
+    if (!read) {
+      const [rev, setRev] = createSignal(0);
+      releases.push(owner.subscribe(() => setRev((n) => n + 1)));
+      read = rev;
+      revisions.set(owner, read);
+    }
+    return read();
+  };
+  onCleanup(() => {
+    for (const stop of releases.splice(0)) stop();
+  });
+  return (target: Selection) => {
+    const owner = attention(target.sidecarId);
+    readRevision(owner);
+    return owner.permissions(
+      target.sessionID,
+      (id) => entry(target.sidecarId, id),
+      false,
+    );
+  };
+}
 export interface ShellState {
   textSize: ReturnType<typeof createTextSize>;
   reload: import("@otk/client").Reload;
   listInteraction(project: ProjectSelection, task?: string): ListInteraction;
   disclosures: Disclosures;
+  activePermissions(
+    target: Selection,
+  ): import("@otk/protocol").PermissionRequest[];
   work: ShellWork;
   liveClock: import("../components/live-clock.ts").LiveClock;
   toggles: Toggles;
@@ -334,6 +384,10 @@ export function createShellState(
     retain: workClock.retain,
   };
   onCleanup(workClock.stop);
+  const activePermissions = createActivePermissions(
+    (sidecarId) => sidecars.connection(sidecarId).attention,
+    entry,
+  );
   const workModels = new WeakMap<
     TranscriptOwner,
     ReturnType<typeof createWorkModel>
@@ -350,12 +404,7 @@ export function createShellState(
         directory: entry(target.sidecarId, target.sessionID)?.directory,
         paths: session.directoryCatalog?.state.catalog?.paths,
       });
-      const permissions = () =>
-        sidecars.connection(target.sidecarId).attention.permissions(
-          target.sessionID,
-          (id) => entry(target.sidecarId, id),
-          true,
-        );
+      const permissions = () => activePermissions(target);
       let revision = {
         prefs: prefs(),
         ...context(),
@@ -901,6 +950,7 @@ export function createShellState(
     },
     listInteraction: listScopes.get,
     disclosures,
+    activePermissions,
     work,
     liveClock,
     toggles,

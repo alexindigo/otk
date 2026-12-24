@@ -102,11 +102,12 @@ export default function Toasts(
       );
     const attention =
       items.filter((item) =>
-        item.note.kind === "permission" || item.note.kind === "question"
+        item.note.kind === "permission" || item.note.kind === "question" ||
+        item.note.kind === "form"
       ).length;
     const other =
       items.filter((item) =>
-        !["error", "permission", "question"].includes(item.note.kind)
+        !["error", "permission", "question", "form"].includes(item.note.kind)
       ).length;
     return [
       failures

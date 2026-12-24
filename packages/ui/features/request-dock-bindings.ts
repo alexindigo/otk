@@ -112,6 +112,7 @@ export function bindPermissionDock(
 export function bindFormDock(
   request: () => FormRequest,
   retention?: RequestLifetimes,
+  session?: Pick<SessionPorts, "connected" | "requestConnected">,
 ): FormDockInputs {
   const form = createForm(request(), solidState, retention);
   const response = bindRequestResponse(
@@ -125,6 +126,10 @@ export function bindFormDock(
     },
     get response() {
       return response();
+    },
+    // A spread would copy the value once and freeze it at mount.
+    get connected() {
+      return session?.requestConnected?.() ?? session?.connected?.();
     },
     onSettled() {
       forgetForm(request().id);

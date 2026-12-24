@@ -472,6 +472,9 @@ export function createConversationPorts(o: {
     replyQuestion(input) {
       return livePorts()?.replyQuestion?.(input) ?? unavailable();
     },
+    replyForm(input) {
+      return livePorts()?.replyForm?.(input) ?? unavailable();
+    },
     questionResponse(id) {
       return livePorts()?.questionResponse?.(id);
     },

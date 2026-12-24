@@ -18,6 +18,7 @@ import {
   type ClientFrame,
   type ContentOp,
   type ContentSession,
+  isAttentionOp,
   type Message,
   MESSAGE_PAGE_SIZE,
   type PublicFailure,
@@ -88,13 +89,15 @@ function fixture() {
     );
   };
   let sequence = 0;
-  const event = (event: ContentOp) =>
+  const event = (event: ContentOp) => {
+    if (isAttentionOp(event)) connection.attention.receive(event);
     owner.receive("server", {
       t: "content",
       sessionID: "s",
       event,
       clock: { epoch: "fixture", seq: ++sequence },
     });
+  };
   const until = (predicate: () => boolean): Promise<void> =>
     new Promise((resolve, reject) => {
       let release = () => {};

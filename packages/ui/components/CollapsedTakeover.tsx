@@ -46,7 +46,7 @@ export default function CollapsedTakeover(props: {
       responseFeedback={props.resolvedAbsent
         ? {
           kind: "info",
-          text: "This request ended before your answer reached opencode.",
+          text: "This request ended before your answer reached the agent.",
         }
         : props.feedback}
       description={props.resolvedAbsent?.input.length

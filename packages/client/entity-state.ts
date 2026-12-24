@@ -295,8 +295,9 @@ export function lampRunning(
   return entityWorking(freshEntity(source, key));
 }
 
-export function permissionVisible(
+export function requestVisible(
   store: EntityStateStore,
+  kind: "permission" | "question" | "form",
   sessionID: string,
   id: string,
   presentation: "fresh" | "cached-draft" = "fresh",
@@ -307,8 +308,21 @@ export function permissionVisible(
   const evidence = presentation === "cached-draft"
     ? store.get(key)?.evidence
     : sessionEvidence(store, key);
-  return evidence?.requests
-    ?.permissions.some((request) => request.id === id) ?? false;
+  const requests = kind === "permission"
+    ? evidence?.requests?.permissions
+    : kind === "question"
+    ? evidence?.requests?.questions
+    : evidence?.requests?.forms;
+  return requests?.some((request) => request.id === id) ?? false;
+}
+
+export function permissionVisible(
+  store: EntityStateStore,
+  sessionID: string,
+  id: string,
+  presentation: "fresh" | "cached-draft" = "fresh",
+): boolean {
+  return requestVisible(store, "permission", sessionID, id, presentation);
 }
 
 /** D92 composes checkout lamps without treating collection rows as evidence. */

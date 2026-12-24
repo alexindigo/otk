@@ -14,6 +14,7 @@ import type {
 import { startApplication } from "../../application.ts";
 import { InstanceRegistry } from "../../core/instances.ts";
 import { cfg, fixture } from "./config.ts";
+import { fixtureRequestFacts, requestIDs } from "./core-backend.ts";
 import { fixturePage } from "./message-pages.ts";
 import { nativeBinary, nativeVersion } from "./native.ts";
 import { resources } from "./resources.ts";
@@ -138,13 +139,17 @@ export async function runningTranscriptScenario() {
   const emit = (op: import("@otk/protocol").ContentOp) =>
     replay.publish(id, op);
   const metadata = () => {
-    entry.attention.permissions = permissions.length;
-    entry.attention.questions = questions.length;
-    entry.activity = {
-      work: { keys: ["native-run"], fresh: true },
-      permissions: { keys: permissions.map((p) => p.id), fresh: true },
-      inputs: { keys: questions.map((q) => q.id), fresh: true },
-    };
+    Object.assign(
+      entry,
+      fixtureRequestFacts({
+        attention: entry.attention,
+        activity: { work: { keys: ["native-run"], fresh: true } },
+      }, {
+        permissions: requestIDs(permissions),
+        questions: requestIDs(questions),
+        forms: requestIDs(forms.filter((r) => r.owner.kind === "session")),
+      }),
+    );
     sink.indexUpsert({ ...entry, attention: { ...entry.attention } });
   };
   const removePermission = (requestID: string) => {
@@ -489,6 +494,7 @@ export async function runningTranscriptScenario() {
               ),
             }];
             for (const listener of formListeners) listener();
+            metadata();
           } else if (action === "succeed" && sessionID === id) {
             const seconds = retrySeconds.shift() ?? 1;
             entry.status = "retry";

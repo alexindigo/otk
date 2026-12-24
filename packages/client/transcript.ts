@@ -793,7 +793,6 @@ export function createTranscript(
     uninterrupted = false,
   ): ContentState => {
     if (isAttentionOp(op)) {
-      requests.receive(op);
       return attach(contentMetadata(content));
     }
     if (
@@ -1529,13 +1528,7 @@ export function createTranscript(
               requestEntry,
               [...attention.events.values()],
             );
-            let content = attach(contentMetadata(draft.content));
-            for (const op of attention.events.values()) {
-              if (op.op === "question.upsert" || op.op === "question.remove") {
-                content = apply(content, op);
-              }
-            }
-            draft.content = content;
+            draft.content = attach(contentMetadata(draft.content));
           });
         }
         // Inventory RPCs themselves fence successful reads to a ready native
@@ -2693,7 +2686,6 @@ export function createTranscript(
         return;
       }
       if (indexed) {
-        requests.retireSessions((id) => !!entry(sidecarId, id)?.deleted);
         const busyChanged = syncWork();
         if (projection.helpers(helper) || busyChanged) {
           setState((draft) => {

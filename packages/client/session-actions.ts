@@ -2,6 +2,7 @@
 import type {
   ComposerInput,
   ContentSession,
+  FormAnswer,
   IndexEntry,
   ModelRef,
   OutboxInput,
@@ -157,6 +158,14 @@ export interface SessionActions {
   familyEntries(target: Selection): IndexEntry[];
   permission(input: PermissionReply & { sidecarId?: string }): Promise<void>;
   question(input: { requestID: string; answers?: string[][] }): Promise<void>;
+  form(
+    input:
+      & (
+        | { requestID: string; answer: FormAnswer }
+        | { requestID: string; message?: string }
+      )
+      & { sidecarId?: string; sessionID?: string },
+  ): Promise<void>;
   location(target: Selection, id: string): string;
   inTask(target: Selection): boolean;
   family(selection: Selection): Selection;
@@ -1511,6 +1520,56 @@ export function createSessionActions(o: {
         (send) => act(target, send),
       );
       if (asking !== target.sessionID) acknowledgeAsking();
+    },
+    async form(input) {
+      const { sidecarId, sessionID, ...rest } = input;
+      const viewed = session.state.selection;
+      const context = current.context();
+      const id = sidecarId ?? context.selection.sidecarId;
+      const { attention } = resources.sidecars.connection(id);
+      const rpc = id === context.selection.sidecarId
+        ? context.rpc
+        : resources.sidecars.connection(id).rpc;
+      const ownerID = sessionID ?? context.selection.sessionID;
+      const asking = attention.get("form", rest.requestID)?.sessionID ??
+        ownerID;
+      const target = { sidecarId: id, sessionID: ownerID };
+      const acknowledgeAsking = captureFinish(id, asking);
+      const acknowledgeViewed = viewed && captureFinish(id, viewed.sessionID);
+      const reply = "answer" in rest
+        ? {
+          kind: "form" as const,
+          requestID: rest.requestID,
+          answer: rest.answer,
+        }
+        : {
+          kind: "form" as const,
+          requestID: rest.requestID,
+          message: rest.message,
+        };
+      await attention.dispatch(
+        reply,
+        rpc,
+        {
+          owner: ownerID,
+          presentation: "feature-owned",
+          intent: rpc.intent(),
+          facts: {
+            target: {
+              sidecarId: id,
+              sessionID: asking,
+              directory: resources.entry(id, asking)?.directory,
+              label: resources.entry(id, asking)?.title,
+            },
+          },
+        },
+        (send) => act(target, send),
+      );
+      if (asking !== ownerID) acknowledgeAsking();
+      if (
+        viewed && viewed.sidecarId === id && viewed.sessionID !== ownerID &&
+        viewed.sessionID !== asking
+      ) acknowledgeViewed?.();
     },
     location(target, id) {
       const value = resources.entry(target.sidecarId, id);

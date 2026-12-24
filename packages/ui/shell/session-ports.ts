@@ -4,23 +4,25 @@ import {
   type ClientTabs,
   createLiveWork,
   entityFacts,
+  formsWithoutQuestion,
   lamp,
   liveWork as entityLiveWork,
   loadHistory,
   oldestPermission,
-  permissionVisible,
+  requestVisible,
   type Selection,
   type ServerResources,
   type SessionActions,
+  sessionEvidence,
   sessionFactMetadata,
   sessionShells,
   surfaceRequest,
   terminalBoxFor,
 } from "@otk/client";
 import {
-  belongsToSession,
   derivedValue,
   entityKey,
+  type FormRequest,
   instanceLabel,
   type PermissionRequest,
   type Preferences,
@@ -62,8 +64,25 @@ export function sessionPorts(o: {
   const transport = () => resources.connected(target.sidecarId);
   const ready = ({ sessionID }: { sessionID: string }) =>
     resources.linked(target.sidecarId, sessionID);
+  const sending =
+    (kind: "permission" | "question" | "form") => ({ id }: { id: string }) =>
+      connection.attention.get(kind, id)?.response?.state === "sending";
   const visiblePermission = (request: PermissionRequest) =>
-    permissionVisible(entities(), request.sessionID, request.id);
+    requestVisible(entities(), "permission", request.sessionID, request.id);
+  const visibleQuestion = (request: QuestionRequest) =>
+    requestVisible(entities(), "question", request.sessionID, request.id);
+  const visibleForm = (request: FormRequest) => {
+    if (request.owner.kind !== "session") return false;
+    if (connection.attention.get("form", request.id)?.form?.fresh === false) {
+      return undefined;
+    }
+    return requestVisible(
+      entities(),
+      "form",
+      request.owner.sessionID,
+      request.id,
+    );
+  };
   const emptyDock = {};
   const permissionDock = createMemo((previous?: {
     request?: PermissionRequest;
@@ -77,6 +96,7 @@ export function sessionPorts(o: {
         ready,
         visiblePermission,
         ({ id }) => connection.attention.draft("permission", id) !== undefined,
+        sending("permission"),
       ),
       target.sessionID,
       entry,
@@ -89,8 +109,10 @@ export function sessionPorts(o: {
     ) {
       return emptyDock;
     }
-    const evidence = entities().get(entityKey("session", held.sessionID))
-      ?.evidence;
+    const evidence = sessionEvidence(
+      entities(),
+      entityKey("session", held.sessionID),
+    );
     // The native tombstone can precede the inbox phase. Never keep controls
     // actionable during that gap, but do not collapse their layout either.
     if (
@@ -111,11 +133,26 @@ export function sessionPorts(o: {
       previous[0],
       transport(),
       ready,
-      (request) =>
-        connection.attention.get("question", request.id)?.form?.fresh === false
-          ? undefined
-          : true,
+      visibleQuestion,
       ({ id }) => connection.attention.draft("question", id) !== undefined,
+      sending("question"),
+    )
+  );
+  const pendingForms = bindRequestResponse(() => {
+    void session.state.content;
+    return connection.attention.forms(target.sessionID, entry, true);
+  }, (listener) => connection.attention.subscribe(listener));
+  const forms = createMemo((previous: FormRequest[] = []) =>
+    surfaceRequest(
+      formsWithoutQuestion(pendingForms(), pendingQuestions()),
+      previous[0],
+      transport(),
+      (request) =>
+        request.owner.kind === "session" &&
+        resources.linked(target.sidecarId, request.owner.sessionID),
+      visibleForm,
+      ({ id }) => connection.attention.draft("form", id) !== undefined,
+      sending("form"),
     )
   );
   const liveWork = createLiveWork({
@@ -255,6 +292,12 @@ export function sessionPorts(o: {
     replyPermission: (input) =>
       actions.permission({ ...input, sidecarId: target.sidecarId }),
     replyQuestion: (input) => actions.question(input),
+    replyForm: (input) =>
+      actions.form({
+        ...input,
+        sidecarId: target.sidecarId,
+        sessionID: target.sessionID,
+      }),
     questionResponse: (id) => connection.attention.questionResponse(id),
     observeQuestionResponse(listener) {
       return connection.attention.subscribe(listener);
@@ -267,20 +310,7 @@ export function sessionPorts(o: {
     permissionVisible: visiblePermission,
     permissionDock,
     questions,
-    forms: () =>
-      resources.forms(target.sidecarId).filter((f) =>
-        !connection.attention.get("form", f.id)?.dismissed &&
-        f.owner.kind === "session" &&
-        f.presentation !== "question" &&
-        !session.state.content.questions.some((question) =>
-          question.id === f.id
-        ) &&
-        belongsToSession(
-          f.owner.sessionID,
-          target.sessionID,
-          (id) => resources.entry(target.sidecarId, id),
-        )
-      ),
+    forms,
     prefs: o.prefs,
     dirty: (owner, dirty, input) => o.guard.mark(owner, dirty, input),
     act: (action) => actions.act(target, action),

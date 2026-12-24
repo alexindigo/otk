@@ -5,7 +5,8 @@ import { join } from "@std/path";
 import type { PermissionRequest } from "@otk/protocol";
 import {
   coreBackendFixture,
-  publishFixturePermissions,
+  publishFixtureRequests,
+  requestIDs,
 } from "./core-backend.ts";
 import { inboxBrowserFixture } from "./inbox-browser.ts";
 import { fixture } from "./config.ts";
@@ -74,7 +75,7 @@ export async function attentionScenario(profile: Profile) {
     })
     : await inboxBrowserFixture(root);
   function publish(requestID?: string) {
-    publishFixturePermissions(f.app, id, pending);
+    publishFixtureRequests(f.app, id, { permissions: requestIDs(pending) });
     if (requestID) {
       f.app.connections.content(id, {
         op: "permission.remove",

@@ -91,7 +91,6 @@ export const adapterBoundaryBaseline: readonly BaselineEntry[] = [
   { path: "packages/store/tests/plugin-storage_test.ts", rule: "name", count: 3 },
   { path: "packages/store/tests/requests_test.ts", rule: "name", count: 1 },
   { path: "packages/store/tests/saved-branches_test.ts", rule: "name", count: 3 },
-  { path: "packages/ui/components/CollapsedTakeover.tsx", rule: "name", count: 1 },
   { path: "packages/ui/components/Settings.tsx", rule: "name", count: 1 },
   { path: "packages/ui/features/program-container-settings.tsx", rule: "name", count: 5 },
   { path: "packages/ui/tests/activity-fallback_test.ts", rule: "name", count: 4 },
