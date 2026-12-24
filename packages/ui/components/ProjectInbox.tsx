@@ -134,6 +134,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
   layout?: ShellLayout;
   ready: boolean;
   projectsReady?: boolean;
+  failed?: string;
   history?: import("solid-js").Element;
   regionID?: string;
   collapseToggle?: import("solid-js").Element;
@@ -149,6 +150,25 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
 }): import("solid-js").Element {
   const projectsState = () =>
     collectionState(props.projectsReady ?? props.ready, props.projects.length);
+  const projectsFailure = () => {
+    if (props.failed) return props.failed;
+    if (projectsState() !== "loading" || !props.servers.length) {
+      return undefined;
+    }
+    if (
+      props.servers.every((s) =>
+        s.status !== "connecting" && s.status !== "connected" &&
+        s.status !== "login required" && s.status !== "setup required"
+      )
+    ) {
+      const status = props.servers[0].status;
+      if (status === "client outdated" || status === "protocol mismatch") {
+        return "Update required to load projects.";
+      }
+      return "Disconnected from server. Reconnecting...";
+    }
+    return undefined;
+  };
   const disclosure = props.disclosure;
   const inactiveDisclosure = disclosure.bind("inactive", {
     scope: "",
@@ -1784,7 +1804,12 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
         <Switch>
           <Match when={projectsState() === "loading"}>
             <PaneState placement="flow" class="otk-empty">
-              <ProgressStatus text="Loading projects..." />
+              <Show
+                when={projectsFailure()}
+                fallback={<ProgressStatus text="Loading projects..." />}
+              >
+                {(message) => <p class="otk-muted">{message()}</p>}
+              </Show>
             </PaneState>
           </Match>
           <Match when={projectsState() === "empty"}>

@@ -22,3 +22,21 @@ export function collectionState(
 ): CollectionState {
   return count > 0 ? "items" : answered ? "empty" : "loading";
 }
+
+/** What a pane without items says. A failed read is never reported as empty. */
+export function emptyPaneState(
+  state: CollectionState,
+  failed: boolean,
+): "failed" | "empty" | "loading" {
+  return failed ? "failed" : state === "empty" ? "empty" : "loading";
+}
+
+/** Whether an older-page control (or its progress) shows. After a failed older
+ * page it stays, so that read can be retried even with no rows yet. */
+export function olderPageVisible(input: {
+  state?: CollectionState;
+  failed: boolean;
+  exhausted: boolean;
+}): boolean {
+  return input.state === "loading" ? !input.failed : !input.exhausted;
+}

@@ -40,6 +40,7 @@ import {
   type Drafts,
   durableSends,
   type DurableStore,
+  freshEntity,
   type InputGuard,
   keyedReload,
   type ListInteraction,
@@ -59,6 +60,7 @@ import {
   sessionKey,
   type SessionRename,
   type SessionRevert,
+  sessionUnseenCount,
   type ShellNavigation,
   toolWaitingForPermission,
   type TranscriptOwner,
@@ -835,7 +837,8 @@ export function createShellState(
     const project = selected ? undefined : navigation.state.project;
     const sidecar = selected?.sidecarId ?? project?.sidecarId;
     const run = selected &&
-      resources.entities(selected.sidecarId).get(
+      freshEntity(
+        resources.entities(selected.sidecarId),
         entityKey("session", selected.sessionID),
       );
     return {
@@ -887,11 +890,13 @@ export function createShellState(
     textSize,
     interact() {
       const selected = session.state.selection;
-      const run = selected &&
-        resources.entities(selected.sidecarId).get(
+      const unseen = selected
+        ? sessionUnseenCount(
+          resources.entities(selected.sidecarId),
           entityKey("session", selected.sessionID),
-        );
-      presence.reconcile((run?.counts.unseen ?? 0) > 0);
+        ) > 0
+        : false;
+      presence.reconcile(unseen);
       transcriptScopes.interact();
     },
     listInteraction: listScopes.get,

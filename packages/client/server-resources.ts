@@ -38,6 +38,7 @@ import {
   type EntryChanges,
 } from "./entry-observations.ts";
 import type { SidecarConnection } from "./connection.ts";
+import { freshEntity } from "./entity-state.ts";
 import type { RequestOptions } from "./requests.ts";
 import {
   createProjectSettingChoices,
@@ -200,6 +201,7 @@ export interface DraftCatalogBorrower {
   dispose(): void;
 }
 
+export type ProjectContentsState = CollectionState | "failed";
 export interface ServerResources {
   knowledgeSearch(sidecarId: string): KnowledgeSearch;
   adapterSettings(id: string): readonly AdapterSetting[] | undefined;
@@ -413,7 +415,7 @@ export interface ServerResources {
     sessionID: string,
   ): MergedMetadata | undefined;
   sessionRows(project: ProjectSelection, query?: string): SessionListRow[];
-  projectContents(project: ProjectSelection): CollectionState;
+  projectContents(project: ProjectSelection): ProjectContentsState;
   sessionCollection(project: ProjectSelection, query?: string): {
     state: ReadState<SessionListRow[]>;
     rows: SessionListRow[];
@@ -1749,9 +1751,7 @@ export function createServerResources(o: {
         entry: (sessionID) => entry(id, sessionID),
         ids: () => o.index.ids(id),
         entity: (sessionID) =>
-          inbox(id).entities.isStale
-            ? undefined
-            : inbox(id).entities.get(entityKey("session", sessionID)),
+          freshEntity(inbox(id).entities, entityKey("session", sessionID)),
         factory,
       });
       projections.set(id, owner);
@@ -1853,7 +1853,7 @@ export function createServerResources(o: {
   };
   const entries = (): MergedEntry[] =>
     sidecars.state.list.flatMap((s) => [...o.index.partition(s.id)]);
-  const pendingEntityFreshness = new Set<string>();
+  const pendingEntityFreshness = new Map<string, Set<string> | "all">();
   const inbox = (id: string): InboxModel => {
     live();
     let model = inboxes.get(id);
@@ -1877,12 +1877,26 @@ export function createServerResources(o: {
       const current = model;
       current.entities.stale(!attached(id));
       current.observeChanges((changes) => {
-        if (changes.baseline || changes.entities) {
+        if (changes.baseline && current.state.ready) {
           if (attached(id)) {
             pendingEntityFreshness.delete(id);
             current.entities.stale(false);
           } else {
-            pendingEntityFreshness.add(id);
+            pendingEntityFreshness.set(id, "all");
+            current.entities.stale(true);
+          }
+        } else if (changes.entities?.length) {
+          if (attached(id)) {
+            if (current.entities.isStale) {
+              current.entities.markFresh?.(changes.entities);
+            }
+          } else {
+            const queued = pendingEntityFreshness.get(id);
+            if (queued !== "all") {
+              const next = queued ?? new Set<string>();
+              for (const key of changes.entities) next.add(key);
+              pendingEntityFreshness.set(id, next);
+            }
             current.entities.stale(true);
           }
         }
@@ -2323,7 +2337,12 @@ export function createServerResources(o: {
     // that preceded attachment can make the replica fresh as soon as it attaches.
     for (const [id, model] of inboxes) {
       if (!attached(id)) model.entities.stale(true);
-      else if (pendingEntityFreshness.delete(id)) model.entities.stale(false);
+      else {
+        const pending = pendingEntityFreshness.get(id);
+        pendingEntityFreshness.delete(id);
+        if (pending === "all") model.entities.stale(false);
+        else if (pending?.size) model.entities.markFresh?.([...pending]);
+      }
     }
     for (const id of projections.keys()) projection(id);
   });
@@ -2948,11 +2967,16 @@ export function createServerResources(o: {
     projectContents: (p) => {
       const { state } = sessionCollection(p);
       const resolved = projectOwner(p.sidecarId).resolve(p.directory);
+      if (state.tag === "failed" && !state.value?.length) {
+        return "failed";
+      }
       if (inbox(p.sidecarId).projectTasks(resolved) === undefined) {
         return "loading";
       }
       return state.value?.some((row) => row.kind === "session" || !!row.group)
         ? "items"
+        : state.tag === "failed"
+        ? "failed"
         : state.tag === "empty" ||
             (state.tag === "loading" && state.refreshing === true &&
               state.value !== undefined)

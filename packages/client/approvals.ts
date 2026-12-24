@@ -68,6 +68,7 @@ type Flight = Choice & {
   scheduled?: true;
   restored?: true;
   revision?: number;
+  epoch?: number;
 };
 type Pair = IntentFlight<Flight>;
 
@@ -133,6 +134,24 @@ function confirms(
         decision.enabled === choice);
 }
 
+/** Revisions count from zero in each server process. A choice that crossed a
+ * reconnect can hold an older process's higher receipt, so the snapshot's
+ * confirmation settles it without comparing counters. */
+export function choiceSettled(
+  flight: Pick<Flight, "restored" | "started" | "revision" | "epoch">,
+  epoch: number,
+  revision: number,
+  proved: boolean,
+): boolean {
+  if (
+    flight.restored && proved &&
+    (!flight.started || flight.revision !== undefined)
+  ) return true;
+  return flight.revision !== undefined &&
+    (flight.epoch === undefined || flight.epoch === epoch) &&
+    revision >= flight.revision && (proved || revision > flight.revision);
+}
+
 function restoreChoice(
   value: unknown,
   clientID: string,
@@ -185,6 +204,7 @@ export function createApprovals(
     activity: { tag: "loading" },
   };
   let epoch = 0, activityRevision = 0, stopped = false;
+  let lastPrincipal = custody?.principal();
   const choices = new Map<string, Pair>();
   const placed = new Map<string, CreatedSessionApproval>();
   const retained = new Map<
@@ -297,12 +317,7 @@ export function createApprovals(
       for (let pair = choices.get(id); pair; pair = choices.get(id)) {
         const { flight } = pair;
         const proved = confirms(snapshot, id, flight.value);
-        if (
-          !(flight.restored && !flight.started && proved ||
-            flight.revision !== undefined &&
-              snapshot.revision >= flight.revision &&
-              (proved || snapshot.revision > flight.revision))
-        ) break;
+        if (!choiceSettled(flight, epoch, snapshot.revision, proved)) break;
         advanceIntent(choices, id, pair, (_id, choice) => choice);
         keepChoice(id);
       }
@@ -329,6 +344,7 @@ export function createApprovals(
   }
   async function sendChoice(id: string, pair: Pair) {
     const { flight } = pair;
+    const sendEpoch = epoch;
     try {
       const receipt = await rpc.call(
         "permission.auto",
@@ -347,12 +363,14 @@ export function createApprovals(
           }
           : undefined,
       );
-      if (choices.get(id) !== pair) return;
+      if (choices.get(id) !== pair || sendEpoch !== epoch) return;
       flight.revision = receipt.revision;
+      flight.epoch = sendEpoch;
       settleChoices(value.snapshot);
       publish({});
       pumpChoices();
     } catch (cause) {
+      if (choices.get(id) !== pair || sendEpoch !== epoch) return;
       finishChoice(id, pair, cause);
     }
   }
@@ -434,15 +452,44 @@ export function createApprovals(
       if (stopped) return;
       if (frame.t === "welcome") {
         epoch++;
+        const nextPrincipal = frame.requests?.principal;
+        const nextKey = custody
+          ? JSON.stringify([custody.key, custody.clientID, custody.principal()])
+          : undefined;
+        const principalChanged =
+          (lastPrincipal !== undefined && nextPrincipal !== undefined &&
+            nextPrincipal !== lastPrincipal) ||
+          (custody !== undefined && storageKey !== undefined &&
+            nextKey !== storageKey);
+        if (nextPrincipal !== undefined) lastPrincipal = nextPrincipal;
+        else if (custody) lastPrincipal = custody.principal();
+        if (principalChanged) {
+          placed.clear();
+          choices.clear();
+          retained.clear();
+        } else {
+          for (const pair of choices.values()) {
+            // A choice sent before this welcome can still be answered with a
+            // revision counted by the previous server process.
+            if (pair.flight.started) pair.flight.restored = true;
+            pair.flight.started = undefined;
+            pair.flight.scheduled = undefined;
+            pair.flight.revision = undefined;
+            pair.flight.epoch = undefined;
+          }
+        }
         loadChoices();
         running?.controller.abort();
         running = undefined;
         publish({
           ready: false,
+          ...(principalChanged
+            ? { snapshot: { enabled: [], revision: -1 } }
+            : {}),
           activity: {
             tag: "loading",
             sessionID: value.activity.sessionID,
-            value: value.activity.value,
+            value: principalChanged ? undefined : value.activity.value,
           },
         });
       }

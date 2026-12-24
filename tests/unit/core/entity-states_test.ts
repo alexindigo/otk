@@ -2166,7 +2166,7 @@ test("C1: program:* aggregates member projects independently, includes foreign h
   assertEquals(states.get(entityKey("project", "/proj-b"))?.counts.working, 1);
   assertEquals(states.get(entityKey("program", "prog"))?.counts.working, 1);
 
-  // archive:* forwards checkout operations from #locations(...).
+  // Axiom 1 (G2): blocked checkout operation keeps an unknown-repo checkout out of Archived.
   states.placement({
     directory: "/unknown-dir",
     archived: true,
@@ -2178,9 +2178,11 @@ test("C1: program:* aggregates member projects independently, includes foreign h
     },
   });
   states.checkoutOperation("/unknown-dir", "blocked");
+  const unknownCheckout = states.get(entityKey("checkout", "/unknown-dir"));
+  assertEquals(unknownCheckout?.state, "blocked");
+  assertEquals(unknownCheckout?.cause, "operation");
   const archive = states.get(
     entityKey("archive", "otk:unknown-repository"),
   );
-  assertEquals(archive?.state, "blocked");
-  assertEquals(archive?.cause, "operation");
+  assertEquals(archive?.state, "none");
 });

@@ -197,6 +197,7 @@ export default function ProjectTabs(props: {
   /** Optional chrome content in its own in-flow trailing slot. */
   trailing?: Element;
   ready: boolean;
+  failed?: string;
   /** Guarded navigation; its accepted route reconciles the session's owning tab. */
   onOpen(id: string): boolean;
   onEmpty(): boolean;
@@ -612,7 +613,15 @@ export default function ProjectTabs(props: {
         )}
         <Show
           when={!props.model.membershipPending()}
-          fallback={<ProgressStatus text="Loading tasks..." />}
+          fallback={props.failed
+            ? <span class="otk-muted" role="status">{props.failed}</span>
+            : !props.ready
+            ? (
+              <span class="otk-muted" role="status">
+                Disconnected — waiting to reconnect.
+              </span>
+            )
+            : <ProgressStatus text="Loading tasks..." />}
         >
           <ScrollRegion
             axis="x"

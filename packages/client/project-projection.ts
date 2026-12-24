@@ -8,13 +8,16 @@ import {
 } from "@otk/protocol";
 import {
   emphasis,
-  entityState,
+  entityFresh,
   type EntityStateStore,
+  entityUnseenCount,
+  freshEntity,
 } from "./entity-state.ts";
 import { createSessionTree } from "./session-tree.ts";
 import type { TabInput } from "./tabs.ts";
 import type { MergedMetadata } from "./index.ts";
 import {
+  classifyProject,
   createProjectDirectoryIndex,
   type InboxChanges,
   type InboxProject,
@@ -22,7 +25,6 @@ import {
 } from "./inbox.ts";
 import { createState, type StateFactory } from "./state.ts";
 import { checkoutLabel, projectLabel } from "./project-names.ts";
-import { placeProjectRow } from "./project-placement.ts";
 import { sidebarTimer } from "./sidebar-timer.ts";
 
 export interface ProjectProjectionRow extends InboxProject {
@@ -65,6 +67,8 @@ export function createProjectProjection(o: {
     discovered: boolean;
     ids?: string;
     row?: ProjectProjectionRow;
+    rowUnseenCount?: number | null;
+    rowStale?: boolean;
     metadata?: MergedMetadata[];
     structure?: MergedMetadata[];
     tasks: TaskRecord[];
@@ -107,6 +111,8 @@ export function createProjectProjection(o: {
     ].sort();
   };
   const visible = new Set<string>();
+  let boundEntities: EntityStateStore | undefined;
+  let releaseEntities: (() => void) | undefined;
   const ensure = (directory: string) => {
     let p = projects.get(directory);
     if (!p) {
@@ -130,12 +136,15 @@ export function createProjectProjection(o: {
       p.input = undefined;
       const addedLive = !!p.record?.added &&
         (o.inboxReady ? o.inboxReady() : true);
-      const present = !!(p.members.size || p.tasks.length || addedLive ||
-        p.record?.inactive || p.discovered ||
-        p.summary?.hasSessions || p.summary?.locationForms ||
-        p.summary?.dependencies ||
-        (p.summary?.sessionCount ?? 0) > 0 ||
-        p.summary && p.summary.hasSessions === undefined);
+      const { present } = classifyProject({
+        summary: p.summary,
+        record: p.record,
+        discovered: p.discovered,
+        memberCount: p.members.size,
+        liveMember: p.members.size > 0,
+        tasksCount: p.tasks.length,
+        addedLive,
+      });
       if (!present && !p.tasks.length) {
         projects.delete(directory);
       }
@@ -234,10 +243,37 @@ export function createProjectProjection(o: {
       ...(color && { color }),
     };
   };
+  const entities = (keys: readonly string[] | "all") => {
+    const dirty = new Set<string>();
+    const prefix = entityKey("project", "");
+    for (const directory of projects.keys()) {
+      if (keys === "all" || keys.includes(prefix + directory)) {
+        dirty.add(directory);
+      }
+    }
+    publish(dirty);
+  };
+  const bindEntities = (): EntityStateStore | undefined => {
+    const store = o.entities?.();
+    if (store !== boundEntities) {
+      releaseEntities?.();
+      boundEntities = store;
+      releaseEntities = store?.observeChanges((keys) => {
+        if (keys === "all") entities("all");
+      });
+    }
+    return store;
+  };
+  bindEntities();
   return {
     update,
     resolve,
     scopes,
+    stop() {
+      releaseEntities?.();
+      releaseEntities = undefined;
+      boundEntities = undefined;
+    },
     label(directory: string) {
       return label(resolve(directory));
     },
@@ -420,16 +456,7 @@ export function createProjectProjection(o: {
       update(ids, dirty);
     },
     /** Rows re-read the entity states the inbox accepted for them. */
-    entities(keys: readonly string[] | "all") {
-      const dirty = new Set<string>();
-      const prefix = entityKey("project", "");
-      for (const directory of projects.keys()) {
-        if (keys === "all" || keys.includes(prefix + directory)) {
-          dirty.add(directory);
-        }
-      }
-      publish(dirty);
-    },
+    entities,
     directories() {
       void clock.state.revision;
       return [...visible];
@@ -448,25 +475,27 @@ export function createProjectProjection(o: {
       const summaryReady = summary !== undefined;
       // Decision 62: the project entity is the row's state; absent or stale
       // state is grey (D6).
-      const store = o.entities?.(), key = entityKey("project", directory);
-      const status = store ? entityState(store, key) : "none";
-      const entity = store && !store.isStale ? store.get(key) : undefined;
-      const dependencies = entity?.dependencies;
-      const unread = store ? emphasis(store, key) : false;
-      const record = p.record;
-      const archived = summary?.archived === true;
-      const hasSessions = summary?.hasSessions ??
-        (summary?.sessionCount != null
-          ? summary.sessionCount > 0
-          : p.members.size > 0 || summaryReady);
-      const placement = placeProjectRow({
-        lifecycle: summary,
-        status,
-        dependencies,
-        liveWork: entity?.liveWork,
-        inactive: !!record?.inactive,
-        hasSessions,
+      const store = bindEntities(), key = entityKey("project", directory);
+      const isStale = !store || !entityFresh(store, key);
+      const entity = freshEntity(store, key);
+      const addedLive = !!p.record?.added &&
+        (o.inboxReady ? o.inboxReady() : true);
+      const { status, dependencies, archived, placement } = classifyProject({
+        summary,
+        record: p.record,
+        discovered: p.discovered,
+        entity,
+        memberCount: p.members.size,
+        liveMember: p.members.size > 0,
+        tasksCount: p.tasks.length,
+        addedLive,
+        summaryReady,
       });
+      const unread = store ? emphasis(store, key) : false;
+      const unseenCount = !isStale && store
+        ? entityUnseenCount(store, key)
+        : null;
+      const record = p.record;
       const timer = sidebarTimer(status, entity?.runStartedAt, now, record);
       if (
         !p.row || p.row.timer?.kind !== timer?.kind ||
@@ -475,9 +504,12 @@ export function createProjectProjection(o: {
         p.row.status !== status ||
         p.row.section !== placement.section ||
         p.row.unread !== unread || p.row.dependencies !== dependencies ||
+        p.rowUnseenCount !== unseenCount || p.rowStale !== isStale ||
         p.row.parentLabel !== parentLabel || p.row.displayName !== displayName
       ) {
         p.ids ??= [...p.members.keys()].join(" ");
+        p.rowUnseenCount = unseenCount;
+        p.rowStale = isStale;
         p.row = {
           ...(record ?? {
             directory,
@@ -495,9 +527,7 @@ export function createProjectProjection(o: {
           status,
           dependencies,
           unread,
-          unseenCount: store && !store.isStale
-            ? store.get(key)?.counts.unseen ?? 0
-            : null,
+          unseenCount,
           timer,
           sessionIDs: p.ids,
           sessionCount: p.summary ? p.summary.sessionCount : p.members.size,

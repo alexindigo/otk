@@ -328,12 +328,10 @@ export default function ProjectSessions(
                 </SidebarFrame>
               )}
               node={() => (
-                <Show when={entry()} fallback={<SessionsIcon />}>
-                  <StatusLight
-                    state={lamp(entities(), stateKey)}
-                    running={lampRunning(entities(), stateKey)}
-                  />
-                </Show>
+                <StatusLight
+                  state={lamp(entities(), stateKey)}
+                  running={lampRunning(entities(), stateKey)}
+                />
               )}
               feedback={() => (
                 <Show

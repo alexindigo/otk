@@ -3424,10 +3424,18 @@ Deno.test("shell navigation first-view and finish seen rules observe readiness, 
   assertEquals(f.calls, []);
   f.presence.focused = false;
   f.presence.visible = false;
-  f.navigation.observeView(view);
+  f.navigation.observeView({ ...view, unseen: true });
   await settled();
   assertEquals(f.calls, [
     ["local", "projects.visit", { directory: "/p" }],
+    ["local", "sessions.seen", { sessionID: "tstv1-selected", terminal: 0 }],
+  ]);
+  f.calls.length = 0;
+  f.presence.focused = true;
+  f.presence.visible = true;
+  f.navigation.observeView({ ...view, unseen: true });
+  await settled();
+  assertEquals(f.calls, [
     [
       "local",
       "sessions.seen",
@@ -3445,13 +3453,15 @@ Deno.test("shell navigation first-view and finish seen rules observe readiness, 
     },
   });
   f.calls.length = 0;
-  f.navigation.observeView({ ...view, finish: 2 });
+  f.presence.focused = false;
+  f.presence.visible = false;
+  f.navigation.observeView({ ...view, finish: 2, unseen: true });
   f.presence.focused = true;
-  f.navigation.observeView({ ...view, finish: 2 });
+  f.navigation.observeView({ ...view, finish: 2, unseen: true });
   assertEquals(f.calls, []);
   f.presence.visible = true;
-  f.navigation.observeView({ ...view, finish: 2 });
-  f.navigation.observeView({ ...view, finish: 2 });
+  f.navigation.observeView({ ...view, finish: 2, unseen: true });
+  f.navigation.observeView({ ...view, finish: 2, unseen: true });
   await settled();
   assertEquals(f.calls, [["local", "sessions.seen", {
     sessionID: "tstv1-selected",
@@ -3459,7 +3469,7 @@ Deno.test("shell navigation first-view and finish seen rules observe readiness, 
   }]]);
   f.calls.length = 0;
   f.navigation.observeView({ ...view, selected: undefined });
-  f.navigation.observeView(view);
+  f.navigation.observeView({ ...view, unseen: true });
   await settled();
   assertEquals(f.calls.length, 2);
   f.stop();
@@ -3476,10 +3486,17 @@ for (const finishOrder of ["before open", "after open"] as const) {
       finish: finishOrder === "before open" ? 41 : 0,
     };
     try {
-      f.navigation.observeView(view);
+      f.navigation.observeView({
+        ...view,
+        unseen: finishOrder === "before open",
+      });
       await settled();
       for (const finish of [41, 41, 0, 41]) {
-        f.navigation.observeView({ ...view, finish });
+        f.navigation.observeView({
+          ...view,
+          finish,
+          unseen: finishOrder === "after open" && finish === 41 ? true : false,
+        });
       }
       await settled();
       assertEquals(
@@ -3514,7 +3531,7 @@ Deno.test("URL visits and same-session clicks acknowledge through the ready view
     f.external("#/local/tstv1-selected");
     await settled();
     assertEquals(writes(), []);
-    f.navigation.observeView(view);
+    f.navigation.observeView({ ...view, unseen: true });
     await settled();
     const seen = ["local", "sessions.seen", {
       sessionID: selected.sessionID,
@@ -3529,8 +3546,8 @@ Deno.test("URL visits and same-session clicks acknowledge through the ready view
     f.navigation.observeView({ ...view, loading: true });
     await settled();
     assertEquals(writes(), [seen]);
-    f.navigation.observeView(view);
-    f.navigation.observeView(view);
+    f.navigation.observeView({ ...view, unseen: true });
+    f.navigation.observeView({ ...view, unseen: true });
     await settled();
     assertEquals(writes(), [seen, seen]);
   } finally {

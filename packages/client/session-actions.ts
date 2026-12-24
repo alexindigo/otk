@@ -19,7 +19,7 @@ import {
   isDiscoveredRoot,
   randomID,
 } from "@otk/protocol";
-import { sessionEvidence, sessionRunning } from "./entity-state.ts";
+import { sessionActivity, sessionEvidence } from "./entity-state.ts";
 import type { ComposerMode, SessionActivity } from "./primary-action.ts";
 import type { CommandAvailability } from "./commands.ts";
 import type { CurrentClient } from "./current.ts";
@@ -35,7 +35,7 @@ import {
 } from "./session-submission.ts";
 import { familySelection, sessionFamily } from "./session-tree.ts";
 import { IntentGroup, type RequestOptions } from "./requests.ts";
-import type { InboxRpc } from "./inbox.ts";
+import { type InboxRpc, unseenSessionFinish } from "./inbox.ts";
 import {
   prepareAttachments,
   validateAttachmentBatch,
@@ -537,6 +537,17 @@ export function createSessionActions(o: {
       { sessionID: target.sessionID },
     )).directory;
   };
+  /** Capture the unseen finish on screen when an action starts. A finish that
+   * arrives while the action runs was not shown and stays unseen. */
+  const captureFinish = (id: string, sessionID: string) => {
+    const inbox = resources.inbox(id);
+    const terminal = unseenSessionFinish(inbox.entities, sessionID)?.terminal;
+    return function acknowledge() {
+      if (terminal === undefined) return;
+      void inbox.acknowledgeIfUnseen(sessionID, undefined, terminal)
+        .catch(() => {});
+    };
+  };
   const act = async <T>(
     target: Selection,
     action: (directory: string) => Promise<T>,
@@ -595,7 +606,7 @@ export function createSessionActions(o: {
               through: choice.through,
             }, options);
           case "delete":
-            if (!options.choice?.admission && working(target)) {
+            if (!options.choice?.admission && activityFor(target).abortable) {
               await rpc.call("session.abort", { sessionID }, interrupt);
             }
             await rpc.call("session.delete", { sessionID }, options);
@@ -682,11 +693,16 @@ export function createSessionActions(o: {
         )).items,
     );
   };
-  const working = (target: Selection) =>
-    sessionRunning(
+  const activityFor = (target: Selection, ledgerView?: PromptLedgerView) => {
+    const mounted = ledgerView ??
+      ledgers.get(sessionKey(target.sidecarId, target.sessionID))?.view;
+    return sessionActivity(
       resources.inbox(target.sidecarId).entities,
       entityKey("session", target.sessionID),
+      (mounted?.running().length ?? 0) > 0,
     );
+  };
+  const working = (target: Selection) => activityFor(target).running;
   const compacting = (target: Selection) =>
     resources.sidecars.connection(target.sidecarId).requests.operations(
       target.sessionID,
@@ -1222,11 +1238,12 @@ export function createSessionActions(o: {
     activity(target = session.state.selection) {
       if (!target) return { running: false, unstarted: 0 };
       void stopChanges.state.revision;
+      const ledgerView = ledger(target);
       return {
         // A command or shell command native is running counts as work, as
         // when the browser held its request (D106).
-        running: working(target) || ledger(target).running().length > 0,
-        unstarted: ledger(target).unstarted().length,
+        running: activityFor(target, ledgerView).running,
+        unstarted: ledgerView.unstarted().length,
         stopping: stopping.has(sessionKey(target.sidecarId, target.sessionID)),
       };
     },
@@ -1245,7 +1262,7 @@ export function createSessionActions(o: {
         const recoverShared = !!(o.recallRecords || o.takeRecalledPrompt);
         let initial: Promise<PromiseSettledResult<void>> | undefined;
         function interruptRunning() {
-          if (!initial && (working(target) || recoverShared)) {
+          if (!initial && (activityFor(target).abortable || recoverShared)) {
             const abort = recoverShared
               ? rpc.call("session.abort", {
                 sessionID: target.sessionID,
@@ -1273,7 +1290,9 @@ export function createSessionActions(o: {
           release();
         }
         const interrupt = await initial;
-        if (!initial && working(target)) await actions.abort(target);
+        if (!initial && activityFor(target).abortable) {
+          await actions.abort(target);
+        }
         if (interrupt?.status === "rejected") throw interrupt.reason;
         if (recoverShared) {
           const ids = await rpc.call("session.outbox.stopped", {
@@ -1449,18 +1468,26 @@ export function createSessionActions(o: {
     },
     async permission(input) {
       const { sidecarId, ...reply } = input;
+      const viewed = session.state.selection;
       const id = sidecarId ?? current.context().selection.sidecarId;
+      const acknowledgeViewed = viewed &&
+        captureFinish(id, viewed.sessionID);
       const { attention, rpc } = resources.sidecars.connection(id);
       await attention.dispatch({ kind: "permission", input: reply }, rpc, {
         presentation: "feature-owned",
         intent: rpc.intent(),
       }, (send) => act({ sidecarId: id, sessionID: reply.sessionID }, send));
+      if (
+        viewed && viewed.sidecarId === id &&
+        viewed.sessionID !== reply.sessionID
+      ) acknowledgeViewed?.();
     },
     async question(input) {
       const { selection: target, rpc } = current.context();
       const { attention } = resources.sidecars.connection(target.sidecarId);
       const asking = attention.get("question", input.requestID)?.sessionID ??
         target.sessionID;
+      const acknowledgeAsking = captureFinish(target.sidecarId, asking);
       await attention.dispatch(
         {
           kind: "question",
@@ -1483,11 +1510,7 @@ export function createSessionActions(o: {
         },
         (send) => act(target, send),
       );
-      if (asking !== target.sessionID) {
-        void resources.inbox(target.sidecarId)
-          .acknowledgeIfUnseen(asking)
-          .catch(() => {});
-      }
+      if (asking !== target.sessionID) acknowledgeAsking();
     },
     location(target, id) {
       const value = resources.entry(target.sidecarId, id);

@@ -139,7 +139,12 @@ Deno.test("S9 accepts only the selected session entity as the terminal highlight
         'entityKey("session", ctx.sessionID())',
         'entityKey("session", "someone-else")',
       ],
-      [binder, "))?.terminals,", "))?.shells,"],
+      [binder, "sessionTerminals(", "sessionShells("],
+      [
+        binder,
+        `sessionTerminals(\n        ctx.entities?.(),\n        entityKey("session", ctx.sessionID()),\n      )`,
+        `ctx.entities?.()?.get(entityKey("session", ctx.sessionID()))?.terminals`,
+      ],
     ] as const
   ) {
     const mutant = actual[path].replace(before, after);

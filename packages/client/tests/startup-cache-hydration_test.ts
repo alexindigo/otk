@@ -700,10 +700,53 @@ Deno.test("2.318b eager mount hydration paints projects, tasks, session rows, an
       task: taskA,
     });
     await flush();
+    // One RPC carries two meanings: the viewed-save receipt (terminal 0) and a
+    // finish acknowledgement (terminal > 0). Count meanings, not calls.
+    const seenCalls = (finish: boolean) =>
+      f.calls.filter((call) =>
+        call[1] === "sessions.seen" &&
+        ((call[2] as { terminal?: number }).terminal ?? 0) > 0 === finish
+      ).map((call) => call[2]);
     assertEquals(
-      f.calls.filter((call) => call[1] === "sessions.seen").length,
+      seenCalls(false),
+      [{ sessionID: "tstv1-a", terminal: 0 }],
+      "deferred observeView must replay the viewed-save receipt immediately after live destination settles",
+    );
+    assertEquals(
+      seenCalls(true),
+      [],
+      "finish acknowledgement must remain fenced while entities are stale",
+    );
+    // Once selectedEntity marks tstv1-a fresh on the live connection, observeView acknowledges the finish.
+    f.receive({
+      t: "inbox.selectedEntity",
+      epoch: f.resources.sidecars.connection("local").viewEpoch,
+      generation: "g-live",
+      entityRevision: 1,
+      sessionID: "tstv1-a",
+      value: {
+        kind: "session",
+        id: "tstv1-a",
+        state: "finished",
+        previous: "working",
+        terminal: 100,
+        counts: { blocked: 0, working: 0, finished: 1, unseen: 1 },
+      },
+    });
+    f.navigation.observeView({
+      selected: { sidecarId: "local", sessionID: "tstv1-a" },
+      directory: "/alpha",
+      loading: false,
+      settings: false,
+      connected: true,
+      finish: 100,
+      unseen: true,
+    });
+    await flush();
+    assertEquals(
+      seenCalls(true).length,
       1,
-      "deferred observeView must replay sessions.seen immediately after live destination settles",
+      "finish acknowledgement must fire once selectedEntity makes the session fresh",
     );
     assertEquals(
       f.resources.projects(1000).map((p) => p.directory),

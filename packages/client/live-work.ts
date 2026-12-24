@@ -8,6 +8,7 @@ import {
   type TaskHelpers,
 } from "@otk/protocol";
 import { age, elapsed, type TimeText } from "./format.ts";
+import { entityWorking, lampRunning } from "./entity-state.ts";
 
 export interface RunningWork {
   id: string;
@@ -128,6 +129,26 @@ export function helperRoster(
       lamp: helpers.lamps?.groups[part.kind],
     };
   });
+}
+
+/** One helper row's lamp and stop affordance. The fresh child entity is the
+ * authority when it is in the window; otherwise the row borrows its roster
+ * group's published lamp. Views render this; they never derive a lamp copy. */
+export function helperRowState(
+  child: EntityState | undefined,
+  group: { kind: HelperDisposition; lamp?: EntityLamp },
+): { lamp?: EntityLamp; stoppable: boolean } {
+  if (child) {
+    const working = entityWorking(child);
+    return {
+      lamp: { state: child.state, ...(working ? { working: true } : {}) },
+      stoppable: working,
+    };
+  }
+  return {
+    lamp: group.lamp,
+    stoppable: lampRunning(group.lamp) || group.kind === "running",
+  };
 }
 
 /** One clock per published disposition; an earlier run cannot date a wait. */

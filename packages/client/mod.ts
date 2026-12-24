@@ -55,6 +55,7 @@ export {
   helperCountParts,
   helperCountsLabel,
   helperRoster,
+  helperRowState,
   type LiveWorkOwner,
   type RunningWork,
 } from "./live-work.ts";

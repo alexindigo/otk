@@ -12,9 +12,11 @@ import {
   type ActionControl,
   ActivityPresence,
   type EntityStateStore,
+  freshEntity,
   helperClock,
   helperCountsLabel,
   helperRoster,
+  helperRowState,
   lamp,
   lampRunning,
   type LiveWorkOwner,
@@ -188,12 +190,8 @@ export default function Subagents(
                     // The key is the immutable identity for this row's lifetime.
                     const id = item();
                     const key = entityKey("session", id);
-                    const evidence = () => {
-                      const store = entities();
-                      return store && !store.isStale
-                        ? store.get(key)
-                        : undefined;
-                    };
+                    const evidence = () => freshEntity(entities(), key);
+                    const row = () => helperRowState(evidence(), group());
                     const clock = createMemo(() =>
                       helperClock(evidence(), now())
                     );
@@ -215,8 +213,8 @@ export default function Subagents(
                             <SelectionContent>
                               <StatusLight
                                 small
-                                state={lamp(group().lamp)}
-                                running={lampRunning(entities(), key)}
+                                state={lamp(row().lamp)}
+                                running={lampRunning(row().lamp)}
                               />
                               <span
                                 class="otk-control-label"
@@ -270,7 +268,7 @@ export default function Subagents(
                           </MetaRow>
                         </div>
                         <div class="otk-subagent-terminate">
-                          <Show when={group().kind === "running"}>
+                          <Show when={row().stoppable}>
                             <TerminateButton
                               action={termination.action(id, props.title(id))}
                               name={props.title(id)}

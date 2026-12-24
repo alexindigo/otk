@@ -956,7 +956,7 @@ export default function Shell(
       revert.matches(target) && !target.rootID && !info()?.parentID &&
       resources.connected(target.sidecarId) &&
       resources.advertised(target.sidecarId, capability, target.sessionID) &&
-      (!actions.working(target) ||
+      (!actions.activity(target).running ||
         (interrupt &&
           resources.advertised(
             target.sidecarId,
@@ -1176,6 +1176,8 @@ export default function Shell(
               messages: () => session.state.content.messages,
               records: () => {
                 void session.state.content;
+                void session.state.error;
+                void session.transcript?.state.pageError;
                 return session.transcript;
               },
               exhausted: () => session.state.exhausted,

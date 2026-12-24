@@ -37,6 +37,10 @@ export interface EntityStateStore {
   ): void;
   /** Connection lost: every selector reads "none" until fresh state (D6). */
   stale(value: boolean): void;
+  /** Expose only specific keys as fresh while the rest of the replica stays stale. */
+  markFresh?(keys: readonly string[]): void;
+  /** Whether a specific key is fresh (either replica is fresh or key was refreshed). */
+  isFresh?(key: string): boolean;
   get(key: string): EntityState | undefined;
   /** Borrow the accepted baseline; no presentation or second replica. */
   values(): Iterable<EntityState>;
@@ -70,6 +74,7 @@ export function createEntityStateStore(o: {
     string,
     Set<(keys: readonly string[] | "all") => void>
   >();
+  const freshKeys = new Set<string>();
   let stale = false, stopped = false;
   const read = (k: string) => o.read()?.[k];
   const publish = (keys: readonly string[] | "all") => {
@@ -132,13 +137,37 @@ export function createEntityStateStore(o: {
       }
     },
     stale(value) {
-      if (stale === value) return;
+      const hadFresh = value && freshKeys.size > 0;
+      if (stale === value && !hadFresh) return;
       stale = value;
+      const cleared = freshKeys.size ? [...freshKeys] : [];
+      freshKeys.clear();
       store.update((s) => {
         s.stale = value;
         s.revision++;
+        for (const key of cleared) s.keys[key] = (s.keys[key] ?? 0) + 1;
       });
       publish("all");
+    },
+    markFresh(keys) {
+      if (stopped || !stale || o.connected?.() === false) return;
+      const added: string[] = [];
+      for (const key of keys) {
+        if (freshKeys.has(key)) continue;
+        freshKeys.add(key);
+        added.push(key);
+      }
+      if (!added.length) return;
+      store.update((s) => {
+        s.revision++;
+        for (const key of added) s.keys[key] = (s.keys[key] ?? 0) + 1;
+      });
+      publish(added);
+    },
+    isFresh(k) {
+      void store.state.stale;
+      void store.state.keys[k];
+      return o.connected?.() !== false && (!stale || freshKeys.has(k));
     },
     get(k) {
       void store.state.keys[k];
@@ -225,6 +254,32 @@ export function lamp(
   return source && "state" in source ? source.state : entityState(source, key);
 }
 
+export function entityFresh(
+  store:
+    | (
+      & Pick<EntityStateStore, "get">
+      & Partial<Pick<EntityStateStore, "isStale" | "isFresh">>
+    )
+    | undefined,
+  key: string | undefined,
+): boolean {
+  if (!store || !key) return false;
+  if (!store.isStale) return true;
+  return store.isFresh?.(key) ?? false;
+}
+
+export function freshEntity(
+  store:
+    | (
+      & Pick<EntityStateStore, "get">
+      & Partial<Pick<EntityStateStore, "isStale" | "isFresh">>
+    )
+    | undefined,
+  key: string | undefined,
+): EntityState | undefined {
+  return entityFresh(store, key) ? store!.get(key!) : undefined;
+}
+
 /** Read whether work is still running underneath a published lamp or entity. */
 export function lampRunning(publication: EntityLamp | undefined): boolean;
 export function lampRunning(
@@ -237,7 +292,7 @@ export function lampRunning(
 ): boolean {
   if (!source) return false;
   if ("state" in source) return source.working === true;
-  return !source.isStale && !!key && entityWorking(source.get(key));
+  return entityWorking(freshEntity(source, key));
 }
 
 export function permissionVisible(
@@ -279,14 +334,14 @@ export function entityState(
   store: EntityStateStore | undefined,
   k: string | undefined,
 ): ProjectStatus {
-  return !store || !k || store.isStale ? "none" : store.get(k)?.state ?? "none";
+  return freshEntity(store, k)?.state ?? "none";
 }
 
 export function taskHelpers(
   store: EntityStateStore,
   key?: string,
 ): TaskHelpers | undefined {
-  return store.isStale || !key ? undefined : store.get(key)?.helpers;
+  return freshEntity(store, key)?.helpers;
 }
 
 export function taskHelpersState(
@@ -301,15 +356,36 @@ export function sessionShells(
   store: EntityStateStore,
   key: string,
 ): RunningShells | undefined {
-  return store.isStale ? undefined : store.get(key)?.shells;
+  return freshEntity(store, key)?.shells;
 }
 
 export function sessionShellsState(
   store?: EntityStateStore,
   key?: string,
 ): CollectionState {
-  const session = !store || !key || store.isStale ? undefined : store.get(key);
+  const session = freshEntity(store, key);
   return collectionState(session !== undefined, session?.shells?.count ?? 0);
+}
+
+export function sessionTerminals(
+  store: EntityStateStore | undefined,
+  key: string | undefined,
+): EntityState["terminals"] {
+  return freshEntity(store, key)?.terminals;
+}
+
+export function entityUnseenCount(
+  store: EntityStateStore | undefined,
+  key: string | undefined,
+): number {
+  return freshEntity(store, key)?.counts.unseen ?? 0;
+}
+
+export function sessionUnseenCount(
+  store: EntityStateStore | undefined,
+  key: string | undefined,
+): number {
+  return entityUnseenCount(store, key);
 }
 
 /** Own-session evidence only. Descendant counts retain their explicit scope. */
@@ -317,7 +393,40 @@ export function sessionEvidence(
   store: EntityStateStore,
   k: string,
 ): SessionEvidence | undefined {
-  return store.isStale ? undefined : store.get(k)?.evidence;
+  return freshEntity(store, k)?.evidence;
+}
+
+export interface SessionActivityState {
+  /** Own native run, retry backoff, continuation, or ledger work. Background
+   * shells and helpers (work evidence alone) never count as the session's run. */
+  running: boolean;
+  /** Whether stop, delete, or undo should abort active work. */
+  abortable: boolean;
+  /** Whether revert or undo must interrupt active work before proceeding. */
+  blocksRevert: boolean;
+  /** Whether incoming prompts render as queued behind active work. */
+  queuesPrompts: boolean;
+}
+
+/** Single activity selector covering native runs, retry backoff, continuation,
+ * and optional ledger-running commands or shells (E1). Work evidence is left out:
+ * background jobs never take over the composer or queue prompts. */
+export function sessionActivity(
+  store: EntityStateStore | undefined,
+  key: string | undefined,
+  ledgerRunning = false,
+): SessionActivityState {
+  const evidence = store && key ? sessionEvidence(store, key) : undefined;
+  const active = ledgerRunning ||
+    evidence?.nativeRun === true ||
+    evidence?.continuation === true ||
+    evidence?.retry !== undefined;
+  return {
+    running: active,
+    abortable: active,
+    blocksRevert: active,
+    queuesPrompts: active,
+  };
 }
 
 /** Compatibility observation for session-row consumers. This is work evidence,
@@ -348,12 +457,11 @@ export function label(state: ProjectStatus, _cause?: BlockedCause): string {
 }
 /** Names are emphasized while the entity has unseen finishes. */
 export function emphasis(store: EntityStateStore, k: string): boolean {
-  const value = store.get(k);
-  return !store.isStale && (value?.counts.unseen ?? 0) > 0;
+  return entityUnseenCount(store, k) > 0;
 }
 /** Published unseen runs of this session and its full subtree (D70). */
 export function attentionCount(store: EntityStateStore, k: string): number {
-  const value = store.isStale ? undefined : store.get(k);
+  const value = freshEntity(store, k);
   return (value?.counts.unseen ?? 0) +
     (value?.evidence?.descendants.unseen ?? 0);
 }
@@ -362,15 +470,14 @@ export function attention(
   store: EntityStateStore,
   k: string,
 ): { blocked: number; finished: number } {
-  const value = store.isStale ? undefined : store.get(k)?.counts;
+  const value = freshEntity(store, k)?.counts;
   return { blocked: value?.blocked ?? 0, finished: value?.finished ?? 0 };
 }
 /** Counts unique sessions across live sidecars, rather than delivery receipts. */
 export function globalAttention(stores: Iterable<EntityStateStore>): number {
   let total = 0;
   for (const store of stores) {
-    if (store.isStale) continue;
-    const counts = store.get(entityKey("global", "global"))?.counts;
+    const counts = freshEntity(store, entityKey("global", "global"))?.counts;
     if (counts) total += counts.blocked + counts.finished;
   }
   return total;
@@ -379,8 +486,7 @@ export function liveWork(
   store: EntityStateStore,
   k: string,
 ): SessionEvidence["liveWork"] {
-  if (store.isStale) return undefined;
-  return store.get(k)?.evidence?.liveWork;
+  return freshEntity(store, k)?.evidence?.liveWork;
 }
 
 /** Read the server's selected composer verdict, with the usual stale fence. */
@@ -388,7 +494,6 @@ export function sessionComposerLink(
   store: EntityStateStore | undefined,
   sessionID: string,
 ): ComposerLinkState {
-  return !store || store.isStale
-    ? "none"
-    : store.get(entityKey("session", sessionID))?.composerLink ?? "none";
+  return freshEntity(store, entityKey("session", sessionID))?.composerLink ??
+    "none";
 }
