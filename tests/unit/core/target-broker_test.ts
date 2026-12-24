@@ -1,5 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals, assertMatch, assertRejects } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertMatch,
+  assertRejects,
+  assertThrows,
+} from "@std/assert";
 import { encodeBase64 } from "@std/encoding/base64";
 import { join } from "@std/path";
 import { createHash } from "node:crypto";
@@ -10,15 +16,21 @@ import {
   OtkDb,
 } from "@otk/store";
 import {
+  rejectUnsupportedForkOverrides,
   TargetError,
   type TargetExecEvent,
   type TargetProvider,
   type TargetPullEvent,
+  type TargetRecord,
   type TargetSnapshot,
 } from "@otk/target-contract";
+import { createDigitalOceanProvider } from "@otk/target-digitalocean";
 import { installTargets } from "@otk/targets";
 import { RpcRegistry } from "../../../core/mod.ts";
-import { TargetsFeature } from "../../../core/features/targets.ts";
+import {
+  TargetsFeature,
+  validatePoolForkOverrides,
+} from "../../../core/features/targets.ts";
 import {
   type ActiveTargetJob,
   answerTargetBrokerRequest,
@@ -1485,7 +1497,7 @@ test("real Python otk-target CLI round-trips via broker.json + Bearer auth, v1 c
   }
 });
 
-function createFakePoolProvider() {
+function createFakePoolProvider(supportsOverrides = true) {
   let seq = 0;
   const live = new Map<
     string,
@@ -1578,7 +1590,11 @@ function createFakePoolProvider() {
       return Promise.resolve();
     },
     pool: {
+      ...(supportsOverrides ? { validateForkOverrides() {} } : {}),
       fork(pool, input) {
+        if (!supportsOverrides) {
+          rejectUnsupportedForkOverrides(pool.provider, input.overrides);
+        }
         const externalRef = `pool-ext-${++seq}`;
         const workspace = typeof input.overrides?.workspace === "string"
           ? input.overrides.workspace
@@ -1635,6 +1651,118 @@ function createFakePoolProvider() {
     },
   };
 }
+
+test("TargetBroker rejects unsupported fork overrides without consuming a one-slot pool", async () => {
+  const db = new OtkDb(await fixture(), [computeTargetsMigrations], {
+    busyms: 5000,
+  });
+  const store = new ComputeTargetsStore(db);
+  const poolMock = createFakePoolProvider(false);
+  const feature = new TargetsFeature(store, [poolMock.provider]);
+  const scope = { kind: "program", id: "prog-a" } as const;
+  const caller: TargetBrokerCaller = { leaseID: "lease-a", scope };
+  const activeJobs = new Map<string, ActiveTargetJob>();
+
+  try {
+    store.upsert({
+      id: "dev-pool",
+      label: "Dev Pool",
+      provider: poolMock.provider.kind,
+      mode: "pool",
+      config: { maxInstances: 1 },
+      capabilities: {},
+    });
+    store.grant(scope, "dev-pool");
+
+    const rejected = await answerTargetBrokerRequest(
+      new Request("http://localhost/targets/dev-pool/fork", {
+        method: "POST",
+        body: JSON.stringify({ overrides: { image: "custom-image" } }),
+      }),
+      caller,
+      feature,
+      activeJobs,
+    );
+    assertEquals(rejected.status, 400);
+    assertEquals((await rejected.json()).code, "invalid_request");
+
+    const forksAfterRejection = store.listForks();
+    const retry = await answerTargetBrokerRequest(
+      new Request("http://localhost/targets/dev-pool/fork", {
+        method: "POST",
+        body: "{}",
+      }),
+      caller,
+      feature,
+      activeJobs,
+    );
+    const fork = await retry.json();
+    assertEquals(retry.status, 201, JSON.stringify(fork));
+    assertEquals(forksAfterRejection, []);
+    assertEquals(fork.state, "ready");
+    assertEquals(store.listForks().map(({ id, state }) => ({ id, state })), [
+      { id: fork.id, state: "ready" },
+    ]);
+  } finally {
+    feature.close();
+    db.close();
+  }
+});
+
+test("validatePoolForkOverrides delegates to DigitalOcean and rejects keys on fixed pools", () => {
+  const pool: TargetRecord = {
+    id: "dev-pool",
+    label: "Dev Pool",
+    provider: "digitalocean",
+    mode: "pool",
+    config: {
+      apiTokenRef: "env:DO_API_TOKEN",
+      image: "ubuntu-24-04-x64",
+      size: "s-4vcpu-8gb",
+      region: "sfo3",
+      sshUser: "tester",
+      workspace: "/home/tester/work",
+      sshKeyPath: "/home/user/.ssh/do_ed25519",
+      sshKeyIds: "445566",
+    },
+    capabilities: {},
+    revision: 1,
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  const digitalOcean = createDigitalOceanProvider();
+  validatePoolForkOverrides(digitalOcean.pool, pool, { image: 253973116 });
+  const rejected = assertThrows(
+    () =>
+      validatePoolForkOverrides(digitalOcean.pool, pool, { sshKeyIds: "123" }),
+    TargetError,
+    "Unsupported DigitalOcean fork override: sshKeyIds",
+  );
+  assertEquals([rejected.code, rejected.status], ["invalid_request", 400]);
+
+  const { provider } = createFakePoolProvider(false);
+  const { pool: fixedCapability } = provider;
+  assert(fixedCapability);
+  const fixedPool = { ...pool, provider: provider.kind, config: {} };
+  validatePoolForkOverrides(fixedCapability, fixedPool, undefined);
+  validatePoolForkOverrides(fixedCapability, fixedPool, {});
+  const rejectedFixed = assertThrows(
+    () =>
+      validatePoolForkOverrides(fixedCapability, fixedPool, {
+        workspace: "/work",
+        image: "custom-image",
+      }),
+    TargetError,
+  );
+  assertEquals([rejectedFixed.code, rejectedFixed.status], [
+    "invalid_request",
+    400,
+  ]);
+  assertEquals(
+    rejectedFixed.safeMessage,
+    'Pool provider "fake-pool-vm" does not support fork overrides: image, workspace',
+  );
+});
 
 test("TargetBroker enforces unified resolveForCaller, cross-scope fork isolation, pool-revoke descendant job cancellation, and real Python CLI fork/list/exec/destroy round-trip", async () => {
   const db = new OtkDb(await fixture(), [computeTargetsMigrations], {

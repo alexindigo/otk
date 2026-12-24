@@ -289,6 +289,11 @@ export interface TargetManagedInstance {
 }
 
 export interface TargetPoolCapability {
+  /** Check provider-specific overrides without side effects before reserving a fork. */
+  validateForkOverrides?(
+    pool: TargetRecord,
+    overrides: Readonly<Record<string, unknown>> | undefined,
+  ): void;
   fork(
     pool: TargetRecord,
     input: TargetPoolForkInput,

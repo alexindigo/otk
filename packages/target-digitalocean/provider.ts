@@ -570,6 +570,12 @@ export class DigitalOceanProvider implements TargetProvider {
   }
 
   readonly pool: TargetPoolCapability = {
+    validateForkOverrides(pool, overrides) {
+      resolveDigitalOceanForkConfig(
+        validateDigitalOceanPoolConfig(pool.config),
+        overrides,
+      );
+    },
     fork: async (
       pool: TargetRecord,
       input: TargetPoolForkInput,
