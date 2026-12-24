@@ -10,6 +10,7 @@ import {
   type TargetRecord,
   type TargetState,
   toSafeTargetError,
+  validateTargetForkOverrides,
 } from "@otk/target-contract";
 import {
   captureOwnedSocket,
@@ -904,6 +905,7 @@ export async function answerTargetBrokerRequest(
             "invalid_request",
           );
         }
+        const overrides = validateTargetForkOverrides(body.overrides);
         // Re-check live grant and pool mode after awaiting request body.
         const fresh = resolveTargetForOperation(
           feature,
@@ -923,6 +925,7 @@ export async function answerTargetBrokerRequest(
         const created = await feature.forkFromPool(scope, targetID, {
           name: body.name,
           ttlHours: body.ttlHours,
+          overrides,
           signal: job.abort.signal,
         });
         return jsonResponse({

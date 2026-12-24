@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
+  rejectUnsupportedForkOverrides,
   TargetError,
   type TargetExecEvent,
   type TargetExecInput,
@@ -508,6 +509,7 @@ export class ProxmoxLxcProvider implements TargetProvider {
       input: TargetPoolForkInput,
       signal?: AbortSignal,
     ): Promise<TargetPoolForkResult> => {
+      rejectUnsupportedForkOverrides(pool.provider, input.overrides);
       const poolCfg: ProxmoxLxcPoolConfig = validateProxmoxLxcPoolConfig(
         pool.config,
       );

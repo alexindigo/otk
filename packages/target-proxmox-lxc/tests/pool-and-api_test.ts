@@ -453,10 +453,28 @@ Deno.test("pool (SSH pct): merges nesting=1 preserving existing features, overwr
   state.raceCollisionCtids.add(9001);
 
   const provider = createProxmoxLxcProvider({ pct: runner });
+  const overridesError = await assertRejects(
+    () =>
+      provider.pool.fork(sshPoolTarget(), {
+        instanceID: "f-1234abcd",
+        installID: "install-alpha",
+        ttlExpiresAt: Date.now() + 3600_000,
+        overrides: { workspace: "/other" },
+      }),
+    TargetError,
+    "Pool provider proxmox-lxc does not support fork overrides: workspace",
+  );
+  assertEquals([overridesError.code, overridesError.status], [
+    "invalid_request",
+    400,
+  ]);
+  assertEquals(state.commands, []);
+
   const fork = await provider.pool.fork(sshPoolTarget(), {
     instanceID: "f-1234abcd",
     installID: "install-alpha",
     ttlExpiresAt: Date.now() + 3600_000,
+    overrides: {},
   });
 
   // Skipped 9000 (occupied), retried past 9001 (race collision), landed on 9002!

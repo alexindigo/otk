@@ -3,6 +3,7 @@ import { isAbsolute } from "@std/path";
 import {
   TargetError,
   type TargetProviderDescriptor,
+  validateTargetForkOverrides,
 } from "@otk/target-contract";
 import { validateSshUser, validateWorkspacePath } from "@otk/target-ssh-core";
 import { parseDocument } from "yaml";
@@ -54,7 +55,7 @@ export const DIGITALOCEAN_DESCRIPTOR: TargetProviderDescriptor = {
       key: "networkType",
       title: "Network interface",
       description:
-        "Select public IPv4 or private VPC IPv4; OTK never falls back across network types.",
+        "Select public IPv4 or private VPC IPv4. Pools use this as the default; OTK never falls back across network types.",
       type: "string",
       required: true,
       default: "public",
@@ -76,7 +77,7 @@ export const DIGITALOCEAN_DESCRIPTOR: TargetProviderDescriptor = {
       key: "image",
       title: "Image slug or snapshot ID",
       description:
-        "Operator-fixed DigitalOcean image slug (e.g. ubuntu-24-04-x64) or numeric snapshot ID.",
+        "Default DigitalOcean image slug (e.g. ubuntu-24-04-x64) or numeric snapshot ID; can be overridden per fork.",
       type: "string",
       required: true,
       placeholder: "ubuntu-24-04-x64",
@@ -86,7 +87,7 @@ export const DIGITALOCEAN_DESCRIPTOR: TargetProviderDescriptor = {
       key: "size",
       title: "Droplet size",
       description:
-        "Operator-fixed droplet size slug (right-sized default: s-4vcpu-8gb).",
+        "Default droplet size slug (s-4vcpu-8gb); can be overridden per fork.",
       type: "string",
       required: true,
       default: DEFAULT_DO_POOL_SIZE,
@@ -106,7 +107,8 @@ export const DIGITALOCEAN_DESCRIPTOR: TargetProviderDescriptor = {
     {
       key: "region",
       title: "Region",
-      description: "Operator-fixed DigitalOcean region slug (e.g. sfo3, nyc1).",
+      description:
+        "Default DigitalOcean region slug (e.g. sfo3, nyc1); can be overridden per fork.",
       type: "string",
       required: true,
       placeholder: "sfo3",
@@ -125,6 +127,7 @@ export const DIGITALOCEAN_DESCRIPTOR: TargetProviderDescriptor = {
     {
       key: "sshUser",
       title: "SSH user",
+      description: "SSH login account. Pools use this as the default.",
       type: "string",
       required: true,
       default: "tester",
@@ -133,7 +136,8 @@ export const DIGITALOCEAN_DESCRIPTOR: TargetProviderDescriptor = {
     {
       key: "workspace",
       title: "Guest workspace",
-      description: "Disk-backed absolute path inside the droplet (never /tmp).",
+      description:
+        "Disk-backed absolute path inside the droplet (never /tmp). Pools use this as the default.",
       type: "string",
       required: true,
       placeholder: "/home/tester/work",
@@ -141,6 +145,8 @@ export const DIGITALOCEAN_DESCRIPTOR: TargetProviderDescriptor = {
     {
       key: "port",
       title: "SSH port (optional)",
+      description:
+        "Port the image's SSH server listens on. Pools use this as the default.",
       type: "integer",
       minimum: 1,
       maximum: 65535,
@@ -758,18 +764,75 @@ export function validateDigitalOceanStaticConfig(
   };
 }
 
+const FORK_OVERRIDE_KEYS = new Set([
+  "image",
+  "size",
+  "region",
+  "sshUser",
+  "workspace",
+  "networkType",
+  "port",
+]);
+
+function validateDigitalOceanForkFields(
+  raw: Readonly<Record<string, unknown>>,
+) {
+  return {
+    image: validateDoImage(raw.image),
+    size: validateDoSize(raw.size),
+    region: validateDoRegion(raw.region),
+    networkType: validateNetworkType(raw.networkType),
+    ...validateCommonSshFields(raw),
+  };
+}
+
+/** Apply caller-selected provisioning fields without changing host-owned settings. */
+export function resolveDigitalOceanForkConfig(
+  poolCfg: DigitalOceanPoolConfig,
+  overrides: Readonly<Record<string, unknown>> | undefined,
+): DigitalOceanPoolConfig {
+  const requested = validateTargetForkOverrides(overrides) ?? {};
+  const keys = Object.keys(requested);
+  if (keys.length === 0) return poolCfg;
+  for (const key of keys) {
+    if (!FORK_OVERRIDE_KEYS.has(key)) {
+      throw new TargetError(
+        "invalid_request",
+        `Unsupported DigitalOcean fork override: ${key}`,
+        { status: 400 },
+      );
+    }
+  }
+  if (
+    Object.hasOwn(requested, "port") &&
+    typeof requested.port !== "number" && typeof requested.port !== "string"
+  ) {
+    throw new TargetError("invalid_request", "port must be a number", {
+      status: 400,
+    });
+  }
+  try {
+    const fields = validateDigitalOceanForkFields({ ...poolCfg, ...requested });
+    // An explicit port of 22 normalizes to omission, even when the pool has a custom port.
+    const { port: _port, ...defaults } = poolCfg;
+    return { ...defaults, ...fields };
+  } catch (error) {
+    if (!(error instanceof TargetError)) throw error;
+    throw new TargetError("invalid_request", error.safeMessage, {
+      status: 400,
+      cause: error,
+    });
+  }
+}
+
 /** Validate and normalize a DigitalOcean ephemeral droplet pool configuration. */
 export function validateDigitalOceanPoolConfig(
   raw: Readonly<Record<string, unknown>>,
   existing?: Readonly<Record<string, unknown>>,
 ): DigitalOceanPoolConfig {
   const apiTokenRef = resolveApiTokenRef(raw, existing);
-  const image = validateDoImage(raw.image);
-  const size = validateDoSize(raw.size);
-  const region = validateDoRegion(raw.region);
-  const networkType = validateNetworkType(raw.networkType);
+  const fork = validateDigitalOceanForkFields(raw);
   const { normalized: sshKeyIds } = parseDoSshKeyIds(raw.sshKeyIds);
-  const ssh = validateCommonSshFields(raw);
 
   const sshKeyPath = validateOptionalAbsolutePath(raw, "sshKeyPath");
   if (!sshKeyPath) {
@@ -818,12 +881,8 @@ export function validateDigitalOceanPoolConfig(
 
   return {
     apiTokenRef,
-    image,
-    size,
-    region,
-    networkType,
+    ...fork,
     sshKeyIds,
-    ...ssh,
     sshKeyPath,
     maxInstances,
     maxTtlHours,

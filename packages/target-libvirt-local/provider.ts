@@ -2,6 +2,7 @@
 import { parseJson } from "@otk/json";
 import { join, normalize } from "@std/path";
 import {
+  rejectUnsupportedForkOverrides,
   TargetError,
   type TargetExecEvent,
   type TargetExecInput,
@@ -884,6 +885,7 @@ export class LibvirtLocalProvider implements TargetProvider {
       input: TargetPoolForkInput,
       signal?: AbortSignal,
     ): Promise<TargetPoolForkResult> => {
+      rejectUnsupportedForkOverrides(pool.provider, input.overrides);
       const poolCfg = validateLibvirtPoolConfig(pool.config);
       const hv = extractHypervisorConfig(poolCfg);
       const virsh = this.#virshFor(hv);
