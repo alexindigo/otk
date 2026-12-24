@@ -26,6 +26,7 @@ import {
   id,
   nativeConfig,
   streamedPrompt,
+  updateText,
 } from "./fixture.ts";
 
 function memoryStorage(initial = new Map<string, unknown>()): {
@@ -434,6 +435,10 @@ Deno.test("ACP adapter serves identity, list entry, and live history before the 
       midTurnPage.items.map((item) => [item.id, item.role]),
       [["first-turn", "user"], ["first-turn:assistant", "assistant"]],
     );
+    assertEquals(midTurnPage.items.map(({ sourceOrder }) => sourceOrder), [
+      0,
+      1,
+    ]);
     assertEquals(loadedMidTurn, false);
     assertEquals(pipesMidTurn, 1);
 
@@ -588,6 +593,12 @@ Deno.test("ACP history overlays the second live turn onto persisted replay", asy
     const pipesAfterRead = peer.pipes();
     await prompt.abort(id);
     await pending;
+    await prompt.prompt({
+      sessionID: id,
+      mode: "normal",
+      messageID: "third-turn",
+      parts: [{ kind: "text", text: "No tool" }],
+    });
 
     assertEquals(pipesAfterRead, pipesBeforeRead + 1);
     assertEquals(live.items.map((message) => message.id), [
@@ -599,9 +610,66 @@ Deno.test("ACP history overlays the second live turn onto persisted replay", asy
     const reply = live.items.at(-1);
     assert(reply?.role === "assistant");
     assertEquals(reply.replyTo, "second-turn");
+    assertEquals(live.items.map(({ sourceOrder }) => sourceOrder), [
+      0,
+      1,
+      2,
+      3,
+    ]);
+    assertEquals(
+      f.events.flatMap((event) =>
+        event.op === "message.upsert" && event.message.id === "third-turn"
+          ? [event.message.sourceOrder]
+          : []
+      ),
+      [4],
+    );
     assertEquals(live.recovering, []);
     assertEquals(f.diagnostics, []);
     assertEquals(f.invalidations, []);
+  } finally {
+    await core.stop();
+  }
+});
+
+Deno.test("ACP keeps timestamp-free replay in native order across pages", async () => {
+  const nativeID = ids.decode(id);
+  const turnCount = 21;
+  const peer = fake(false, {
+    extraSessions: [{ sessionId: nativeID, cwd: directory }],
+    async beforeRequest(method, params, server) {
+      if (method !== "session/load") return;
+      for (let turn = 0; turn < turnCount; turn++) {
+        await server.notify({
+          sessionId: params.sessionId,
+          update: updateText("user_message_chunk", `Prompt ${turn}`),
+        });
+        await server.notify({
+          sessionId: params.sessionId,
+          update: updateText("agent_message_chunk", `Reply ${turn}`),
+        });
+      }
+    },
+  });
+  const f = fixture(peer), { core } = f.adapter;
+  await core.start(f.sink);
+  try {
+    let page = await core.listMessages(id, {});
+    const messages = [...page.items];
+    while (page.older !== null) {
+      page = await core.listMessages(id, { before: page.older });
+      messages.unshift(...page.items);
+    }
+    const users = messages.filter(({ role }) => role === "user");
+    assertEquals(
+      users.map(({ id }) => id),
+      Array.from({ length: turnCount }, (_, turn) => `acp:${turn * 2}:user`),
+    );
+    assert(messages.every(({ time }) => time.created === 0));
+    assertEquals(
+      messages.map(({ sourceOrder }) => sourceOrder),
+      Array.from({ length: turnCount * 2 }, (_, order) => order),
+    );
   } finally {
     await core.stop();
   }

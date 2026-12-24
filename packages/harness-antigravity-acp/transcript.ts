@@ -215,6 +215,7 @@ export class Transcript {
     readonly report: ReportPort,
     readonly stream?: StreamID,
     private readonly title?: () => string | undefined,
+    private readonly baseOrder?: number,
   ) {
     this.#sessionNativeId = ids.decode(sessionID);
   }
@@ -229,9 +230,15 @@ export class Transcript {
     }
   }
 
-  #add(message: MessageFact) {
+  #add(message: MessageFact, includeParts = false) {
+    if (this.baseOrder !== undefined) {
+      message.sourceOrder = this.baseOrder + this.messages.length;
+    }
     this.messages.push(message);
-    this.#emit({ upsert: { messages: [{ ...message, parts: [] }] } });
+    const published = includeParts
+      ? cloneMessage(message)
+      : { ...message, parts: [] };
+    this.#emit({ upsert: { messages: [published] } });
   }
 
   open(turnID: string, at: number, user?: MessageFact) {
@@ -251,9 +258,8 @@ export class Transcript {
       parts: buildUserParts(messageID, blocks),
       ...selection,
     };
-    this.messages.push(user);
     this.open(messageID, at, user);
-    this.#emit({ upsert: { messages: [cloneMessage(user)] } });
+    this.#add(user, true);
   }
 
   snapshot(): MessageFact[] {

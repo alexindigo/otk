@@ -1,7 +1,25 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
 import type { MessageFact } from "@otk/contract";
-import { mergeLiveTurnHistory } from "../history.ts";
+import { assignHistoryOrder, mergeLiveTurnHistory } from "../history.ts";
+
+Deno.test("ACP assigns history order without mutating decoder facts", () => {
+  const messages: MessageFact[] = [
+    { id: "acp:8:user", role: "user", time: { created: 0 }, parts: [] },
+    {
+      id: "acp:10:user",
+      role: "user",
+      time: { created: 0 },
+      sourceOrder: 42,
+      parts: [],
+    },
+  ];
+  assertEquals(assignHistoryOrder(messages), [
+    { ...messages[0], sourceOrder: 0 },
+    { ...messages[1], sourceOrder: 1 },
+  ]);
+  assertEquals(messages.map(({ sourceOrder }) => sourceOrder), [undefined, 42]);
+});
 
 Deno.test("ACP live history merge preserves replay order and skips duplicate live IDs", function testHistoryMerge() {
   const replayed: MessageFact = {
