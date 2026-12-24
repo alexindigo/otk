@@ -270,7 +270,7 @@ test(
 
 test.describe("top-edge transcript progress", () => {
   test.use({ profile: "contract-messages-window" });
-  test("progress.top-edge-page-takes-precedence-over-indexing", {
+  test("progress.open-session-shows-page-loading-without-background-indexing", {
     tag: ["@load", "@sessions", "@messages", "@transport"],
   }, async ({ isolatedState: state, page }) => {
     const socket = await wire(page);
@@ -298,7 +298,7 @@ test.describe("top-edge transcript progress", () => {
         advanced: now,
       })),
     });
-    await expect(status).toHaveText("Indexing sessions: 80 of 251");
+    await expect(status).toHaveText("");
 
     socket.hold((frame, request) =>
       request?.method === "session.messages" &&
@@ -316,6 +316,6 @@ test.describe("top-edge transcript progress", () => {
     socket.release();
     await expect.poll(() => viewport.evaluate((el) => el.scrollTop))
       .toBeGreaterThan(1);
-    await expect(status).toHaveText("Indexing sessions: 80 of 251");
+    await expect(status).toHaveText("");
   });
 });
