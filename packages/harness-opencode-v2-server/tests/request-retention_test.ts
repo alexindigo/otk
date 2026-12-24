@@ -10,7 +10,6 @@ import { opencodeV2SessionID as ids } from "../ids.ts";
 import {
   decodeIndexEntry,
   encodeIndexPointer,
-  MAX_SETTLED_REQUESTS,
   positionOrder,
   type RequestPosition,
   V2RequestRetention,
@@ -320,11 +319,10 @@ test("V2 observation positions rank within a native sequence gap, bound pages, k
   assertEquals(await retention.page(sid, undefined, 10), []);
 });
 
-test("V2RequestRetention deduplicates index payloads, reads legacy full-JSON entries, and prunes beyond maxSettled", async () => {
+test("V2RequestRetention deduplicates index payloads, reads legacy full-JSON entries, and prunes beyond the cap", async () => {
   const root = await tempDir("v2-request-retention-bounds-");
   const { store, close } = testPluginRecords(root);
   resources().defer("bounded retention storage", close);
-  assertEquals(MAX_SETTLED_REQUESTS, 5000);
   assertEquals(encodeIndexPointer("req1"), '{"ref":"req1"}');
   assertEquals(
     encodeIndexPointer("req1", 7.5),
@@ -332,7 +330,7 @@ test("V2RequestRetention deduplicates index payloads, reads legacy full-JSON ent
   );
   const scope = store.scope("opencode-v2-server");
   const storage = legacyRecordStorage(scope);
-  const retention = new V2RequestRetention(() => storage, 3);
+  const retention = new V2RequestRetention(() => storage, { cap: 3 });
   await retention.initialize();
   const largePayload = "x".repeat(400);
   for (let i = 1; i <= 5; i++) {

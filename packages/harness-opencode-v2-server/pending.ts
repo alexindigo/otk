@@ -1022,6 +1022,12 @@ export class V2Pending {
   settled(kind: "permission" | "form", id: string): boolean {
     return this.#settled.has(`${kind}:${id}`);
   }
+  /** Still unanswered in the live runtime, even when its directory is unknown. */
+  waiting(id: string): boolean {
+    return this.#permissions.has(id) || this.#forms.has(id) ||
+      this.#unlocated.has(`permission:${id}`) ||
+      this.#unlocated.has(`form:${id}`);
+  }
   retireSession(native: string): void {
     for (const { kind, raw } of this.#unlocated.values()) {
       if (raw.sessionID === native) this.#settle(kind, raw.id, native);

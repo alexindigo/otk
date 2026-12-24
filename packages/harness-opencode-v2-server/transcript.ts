@@ -87,12 +87,22 @@ import {
 } from "./map.ts";
 import { mapTool } from "./tool-interpretation.ts";
 import { HelperEdges } from "./helper-edges.ts";
-import { requestFailureRecord } from "./request-failure.ts";
+import {
+  LIFECYCLE_BATCH,
+  maintenanceLoop,
+  runRequestMaintenance,
+} from "./request-lifecycle.ts";
+import {
+  executionFailureID,
+  nativeFailureID,
+  requestFailureRecord,
+} from "./request-failure.ts";
 import {
   positionOrder,
   requestKey,
   type RequestPosition,
   type RequestRetention,
+  type RetainedRequest,
   retainedRequestMessage,
   V2RequestRetention,
 } from "./request-retention.ts";
@@ -608,6 +618,7 @@ export class Transcript {
     if (this.#lifetime.signal.aborted) {
       this.#lifetime = new AbortController();
       this.#archiveGeneration = crypto.randomUUID();
+      this.#maintenance = undefined;
     }
     this.#checking = true;
     for (const [id, work] of this.#history) this.#armHistory(id, work);
@@ -907,6 +918,7 @@ export class Transcript {
     return task;
   }
   readonly requests: RequestRetention;
+  #maintenance?: () => Promise<void>;
   readonly helperEdges: HelperEdges;
   #executionFailures = new Map<string, Promise<Message>>();
   constructor(
@@ -941,6 +953,8 @@ export class Transcript {
           },
         ): Promise<PrefetchPage>;
         diagnostic(error: unknown): void;
+        /** Whether an unsettled request may still get an answer. */
+        requestWaiting?(id: string): boolean;
         /** Live context recovery enriches an existing observation, never an archive read. */
         recoveredFailure?(
           id: string,
@@ -953,7 +967,13 @@ export class Transcript {
       } | LegacyTranscriptFixtureOptions),
   ) {
     this.#reports = options.reports && new V2TranscriptReports(options.reports);
-    this.requests = options.requests ?? new V2RequestRetention(options.storage);
+    this.requests = options.requests ??
+      new V2RequestRetention(options.storage, {
+        waiting: options.requestWaiting,
+        diagnostic: options.diagnostic,
+        // Before the inventory starts maintenance there is nothing to resume.
+        overdue: () => this.#maintenance && this.maintainRequests(),
+      });
     this.helperEdges = new HelperEdges(options.diagnostic, options.storage);
     this.reader = new Messages(() => this.#client ?? options.client());
     if (
@@ -1050,6 +1070,20 @@ export class Transcript {
       reconcile: (id) => this.#publish(id, { op: "stream.reconcile" }),
       failed: options.diagnostic,
     });
+  }
+
+  /** Migrate and prune retained requests between other work, one run at a time. */
+  maintainRequests(): void {
+    this.#maintenance ??= maintenanceLoop(
+      () =>
+        runRequestMaintenance(
+          () => this.requests.maintain(),
+          this.#lifetime.signal,
+          this.options.diagnostic,
+        ),
+      this.#lifetime.signal,
+    );
+    this.#own(this.#maintenance());
   }
 
   /** The repair owner requests one native point, not a replacement page. */
@@ -2462,6 +2496,7 @@ export class Transcript {
       // Normalize native failures once for both read-only archives and live
       // materialization. Only the live owner may retain or announce the result.
       const failures = new Map<string, Message>();
+      const claimed = snapshot ? new Set<string>() : undefined;
       for (const raw of page.items) {
         if (raw.type === "idle" && raw.outcome === "failed") {
           const args = [
@@ -2479,7 +2514,7 @@ export class Transcript {
           const value = await this.#executionFailureValue(
             ...args,
             signal,
-            snapshot,
+            claimed,
           );
           const order = value.position && positionOrder(value.position);
           failures.set(
@@ -3240,7 +3275,9 @@ export class Transcript {
     signal = this.#lifetime.signal,
   ): Promise<Message> {
     signal.throwIfAborted();
-    const key = `${id}/${nativeID ?? crypto.randomUUID()}`;
+    const key = `${id}/${
+      nativeID ?? this.#unnamedExecutionFailure(id, created, error)
+    }`;
     const pending = this.#executionFailures.get(key);
     if (pending) {
       if (!context?.replyTo) return pending;
@@ -3282,16 +3319,27 @@ export class Transcript {
     nativeOrder?: number,
     signal = this.#lifetime.signal,
   ): Promise<Message> {
-    const value = await this.#executionFailureValue(
-      id,
-      nativeID,
-      error,
-      created,
-      context,
-      label,
-      nativeOrder,
-      signal,
-    );
+    const read = () =>
+      this.#executionFailureValue(
+        id,
+        nativeID,
+        error,
+        created,
+        context,
+        label,
+        nativeOrder,
+        signal,
+      );
+    let value = await read();
+    if (
+      nativeID && value.previous && value.previous.native === undefined &&
+      value.key !==
+        `failure:${executionFailureID(id, nativeID, created, undefined)}` &&
+      !await this.requests.claim(id, value.key, nativeFailureID(nativeID))
+    ) {
+      // Another failure claimed the unnamed record meanwhile.
+      value = await read();
+    }
     if (value.message !== value.previous?.outcome) {
       await this.#observe(
         id,
@@ -3312,6 +3360,60 @@ export class Transcript {
     }
     return value.message;
   }
+  #unnamedExecutionFailure(
+    id: string,
+    created: number,
+    error: unknown,
+  ): string {
+    const { reason } = this.reader.client().failureFacts(error);
+    return executionFailureID(id, undefined, created, reason);
+  }
+  /** Older builds deliver an execution failure without its native ID, while
+   * history always has one. Whichever came first owns the record. The first
+   * native ID that matches an unnamed record claims it for good, so another
+   * failure with the same time and reason gets its own.
+   *
+   * An archive read may not store a claim; it only remembers its own matches
+   * in `claimed`. If an archive is the first reader of two such failures and
+   * they fall on different archive pages, both still show under one ID there.
+   * This needs an OpenCode build whose failure events carry no ID. */
+  async #sameExecutionFailure(
+    id: string,
+    nativeID: string | undefined,
+    created: number,
+    error: unknown,
+    claimed?: Set<string>,
+  ): Promise<RetainedRequest | undefined> {
+    const unnamed = this.#unnamedExecutionFailure(id, created, error);
+    if (nativeID) {
+      const record = await this.requests.get(id, `failure:${unnamed}`);
+      if (!record) return;
+      const free = record.native === undefined
+        ? !claimed?.has(record.id)
+        : record.native === nativeFailureID(nativeID);
+      if (!free) return;
+      claimed?.add(record.id);
+      return record;
+    }
+    const rows = await this.requests.page(
+      id,
+      { created, id: "\uffff" },
+      LIFECYCLE_BATCH,
+    );
+    const known = rows.find(function sameFailure(row) {
+      if (row.time.created !== created) return false;
+      return row.parts.some((part) =>
+        part.kind === "external" && part.failure?.code === "native.execution" &&
+        executionFailureID(
+            id,
+            undefined,
+            created,
+            part.failure.facts?.reason,
+          ) === unnamed
+      );
+    });
+    return known && await this.requests.get(id, requestKey(known.id));
+  }
   /** Construction may read existing identity/position, but never acquires live
    * publication, retention, watermarks or a sequence probe for an archive. */
   async #executionFailureValue(
@@ -3323,14 +3425,28 @@ export class Transcript {
     label?: string,
     nativeOrder?: number,
     signal = this.#lifetime.signal,
-    estimateRank = false,
+    /** Unnamed records matched earlier in the same archive page. */
+    claimed?: Set<string>,
   ) {
     signal.throwIfAborted();
-    const diagnosticID = nativeID
-      ? `execution:${nativeID.replace(/^msg_/, "evt_")}`
-      : crypto.randomUUID();
-    const key = `failure:${diagnosticID}`;
-    const previous = await this.requests.get(id, key);
+    let diagnosticID = nativeID
+      ? executionFailureID(id, nativeID, created, undefined)
+      : this.#unnamedExecutionFailure(id, created, error);
+    let key = `failure:${diagnosticID}`;
+    let previous = await this.requests.get(id, key);
+    if (!previous) {
+      previous = await this.#sameExecutionFailure(
+        id,
+        nativeID,
+        created,
+        error,
+        claimed,
+      );
+      if (previous) {
+        key = previous.id;
+        diagnosticID = key.slice("failure:".length);
+      }
+    }
     signal.throwIfAborted();
     const parent =
       previous?.outcome?.role === "context" && previous.outcome.replyTo ||
@@ -3424,7 +3540,7 @@ export class Transcript {
       message,
       position: after === undefined ? undefined : {
         after,
-        rank: estimateRank ? await this.requests.rank(id, after) : 0,
+        rank: claimed ? await this.requests.rank(id, after) : 0,
         basis: "stream" as const,
       },
     };
@@ -3433,7 +3549,7 @@ export class Transcript {
     id: string,
     requestID: string,
     outcome: Message,
-    previous: import("./request-retention.ts").RetainedRequest | undefined,
+    previous: RetainedRequest | undefined,
     nativePosition?: RequestPosition,
     signal = this.#lifetime.signal,
   ): Promise<void> {

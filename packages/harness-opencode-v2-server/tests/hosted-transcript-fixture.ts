@@ -19,6 +19,7 @@ export async function hostedTranscript(
   sink: Partial<Pick<HostedSink, "content" | "invalidate">>,
   messages = cfg().messages,
   publication = testPublication(messages),
+  locations: readonly { directory: string }[] = [],
 ) {
   const connected = Promise.withResolvers<void>();
   const encoder = new TextEncoder();
@@ -34,7 +35,7 @@ export async function hostedTranscript(
         case "/api/info":
           return Response.json({ version: "2.2.6", pid: 42 });
         case "/api/debug/location":
-          return Response.json([]);
+          return Response.json(locations);
         case "/api/session/active":
           return Response.json({ data: {} });
         case "/api/shell":
