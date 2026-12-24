@@ -479,7 +479,8 @@ export function createShellNavigation(o: {
   // A helper's text box has its own explicit Open intent. Keep it in the
   // tab checkpoint, independently of the server's D91 roster retention.
   const composers = (o.factory ?? createState)({ opened: [] as string[] });
-  let revision = 0,
+  let stopped = false,
+    revision = 0,
     viewed = "",
     viewedFinish = 0,
     viewedRun: string | undefined,
@@ -3356,6 +3357,8 @@ export function createShellNavigation(o: {
     },
     start: navigation.start,
     stop() {
+      if (stopped) return;
+      stopped = true;
       recoveryController?.abort();
       advanceIntent();
       acknowledging = undefined;

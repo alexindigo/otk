@@ -9,7 +9,7 @@ import {
   manualEnvironment,
 } from "../../support/manual-environment.ts";
 import { manualHistory } from "../../support/manual-history.ts";
-import { FakeHost, hostFailure } from "./fake-host.ts";
+import { FakeHost, hostFailure, sameRequest, watchAbort } from "./fake-host.ts";
 import { Gate, GateClosed } from "./gate.ts";
 import { step, story, StoryFailure } from "./story.ts";
 import { clientPage } from "./client-page.ts";
@@ -216,6 +216,110 @@ Deno.test("every kind of host violation ends a waiting step", async () => {
     );
     assertEquals(failure.report.violations.length, 1);
   }
+});
+
+Deno.test("a request is named by its client and its key", () => {
+  const ref = { clientID: "a", key: "k" };
+  assert(sameRequest(ref, { ...ref }));
+  assert(!sameRequest(ref, { ...ref, clientID: "b" }));
+  assert(!sameRequest(ref, { ...ref, key: "other" }));
+  assert(!sameRequest(undefined, ref));
+  assert(!sameRequest(undefined, undefined));
+});
+
+/** Read a request's events over HTTP, as the client does. */
+const readEvents = (
+  host: FakeHost,
+  ref: { clientID: string; key: string },
+  signal?: AbortSignal,
+) =>
+  host.fetcher(new URL("request-events", host.api), {
+    method: "POST",
+    body: JSON.stringify({ ref, after: 0 }),
+    signal,
+  });
+const submit = (
+  host: FakeHost,
+  path: string,
+  ref: { clientID: string; key: string },
+) =>
+  host.fetcher(new URL(path, host.api), {
+    method: "POST",
+    body: JSON.stringify({ ref }),
+  });
+
+Deno.test("two clients using the same key each replay their own result", async () => {
+  const host = new FakeHost();
+  const refs = ["a", "b"].map((clientID) => ({ clientID, key: "k" }));
+  host.on("who", { reply: (call) => ({ result: call.ref!.clientID }) });
+  for (const ref of refs) await submit(host, "who", ref);
+  for (const ref of refs) {
+    const event = await (await readEvents(host, ref)).json();
+    assertEquals(event.ref, ref);
+    assertEquals(event.outcome, { ok: true, result: ref.clientID });
+  }
+
+  const socket = host.socket(host.api);
+  await until(() => socket.readyState === 1, "the open socket");
+  socket.send('{"t":"hello"}');
+  for (const ref of refs) {
+    socket.send(JSON.stringify({ t: "request", method: "who", ref }));
+  }
+  // The second round repeats a request the same client already resumed.
+  for (const ref of [...refs, ...refs]) {
+    socket.send(
+      JSON.stringify({ t: "request.resume", items: [{ ref, after: 1 }] }),
+    );
+    const frame = host.deliveries.at(-1)!.frame;
+    assert(frame.t === "request.result");
+    assertEquals(frame.ref, ref);
+    assertEquals(frame.outcome, { ok: true, result: ref.clientID });
+  }
+  assertEquals(host.violations, []);
+});
+
+Deno.test("an abort after the events were read leaves the call replied; an abandoned read still ends by abort", async () => {
+  const host = new FakeHost();
+  const ref = { clientID: "a", key: "read" };
+  host.on("done", { reply: { result: 1 } });
+  await submit(host, "done", ref);
+  const finished = new AbortController();
+  await readEvents(host, ref, finished.signal);
+  finished.abort();
+  assertEquals(host.callsTo("done")[0].status, "replied");
+
+  const gate = host.hold("never");
+  const lost = { clientID: "a", key: "lost" };
+  await submit(host, "never", lost);
+  const waiting = new AbortController();
+  const read = track(readEvents(host, lost, waiting.signal));
+  gate.close();
+  await drain();
+  assertEquals(host.callsTo("never")[0].status, "abandoned");
+  assertEquals(read.state, "pending");
+  waiting.abort();
+  await drain();
+  assertEquals(read.state, "rejected");
+  assertEquals(host.callsTo("never")[0].status, "aborted");
+});
+
+Deno.test("an abort watch reports an abort only until it is released", async () => {
+  const seen: string[] = [];
+  const watch = (name: string, signal?: AbortSignal) =>
+    watchAbort(signal, () => void seen.push(name));
+  const controller = new AbortController();
+  const released = watch("released", controller.signal);
+  const live = watch("live", controller.signal);
+  released.release();
+  controller.abort(new Error("left"));
+  await assertRejects(() => live.aborted, Error, "left");
+  await assertRejects(
+    () => watch("already", controller.signal).aborted,
+    Error,
+    "left",
+  );
+  watch("no signal").release();
+  assertEquals(seen, ["live", "already"]);
 });
 
 Deno.test("a held connection that ends tells the client, unless it already left", async () => {
@@ -464,6 +568,32 @@ Deno.test("eventually re-reads on reported changes and releases its subscription
     "broken read",
   );
   assertEquals(listeners.size, 0);
+});
+
+Deno.test("eventually rejects when releasing or observing throws", async () => {
+  const broken = (what: string) => () => {
+    throw new Error(`broken ${what}`);
+  };
+  const released = track(
+    eventually(() => broken("release"), () => true, "a reached state"),
+  );
+  await drain();
+  assertEquals(released.state, "rejected");
+  const observed = track(
+    eventually(() => () => {}, () => false, "the impossible", {
+      observe: broken("observe"),
+      boundMs: 0,
+    }),
+  );
+  // Queued after the wait's own bound, so the bound has fired by then.
+  await new Promise((done) => setTimeout(done, 0));
+  await drain();
+  assertEquals(observed.state, "rejected");
+  await assertRejects(
+    () => eventually(() => broken("release"), () => true, "a reached state"),
+    Error,
+    "broken release",
+  );
 });
 
 Deno.test("a client page connects, reaches its session, and is silent once closed", async () => {
