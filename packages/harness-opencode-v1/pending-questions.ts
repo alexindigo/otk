@@ -8,6 +8,7 @@ export interface PendingQuestion {
   request: QuestionRequest;
   directory?: string;
   generation: number;
+  fresh: boolean;
 }
 interface Capture {
   directory: string;
@@ -35,6 +36,9 @@ export class PendingQuestions {
   }
   uncertain(): void {
     this.#known.clear();
+    for (const [id, value] of this.#values) {
+      if (value.fresh) this.#values.set(id, { ...value, fresh: false });
+    }
   }
   get size(): number {
     return this.#values.size;
@@ -58,11 +62,12 @@ export class PendingQuestions {
       value.directory === directory
     ).map(({ request }) => structuredClone(request));
   }
-  upsert(request: QuestionRequest, directory?: string): void {
-    const value = {
+  upsert(request: QuestionRequest, directory?: string, fresh = true): void {
+    const value: PendingQuestion = {
       request: structuredClone(request),
       directory,
       generation: this.#generation,
+      fresh,
     };
     const before = this.#values.get(request.id);
     if (before && before.directory !== directory) {
@@ -128,6 +133,7 @@ export class PendingQuestions {
             request: structuredClone(request),
             directory,
             generation: this.#generation,
+            fresh: true,
           }]),
         );
         for (const [id, value] of capture.changes) {
@@ -157,14 +163,18 @@ export class PendingQuestions {
   }
   reset(values: Iterable<PendingQuestion>, known: Iterable<string>): void {
     this.clear();
+    const knownSet = new Set(known);
     for (const value of values) {
       this.#values.set(value.request.id, {
         ...value,
         generation: this.#generation,
+        fresh: value.fresh &&
+          value.directory !== undefined &&
+          knownSet.has(value.directory),
       });
       this.observed(value.request);
     }
-    this.#known = new Set(known);
+    this.#known = knownSet;
   }
   clear(): void {
     this.#generation++;
