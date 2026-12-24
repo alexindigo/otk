@@ -423,7 +423,11 @@ holds descriptors and runtimes; shipped boot still selects only
 `instances.default`. A runtime's generation and startup status describe the
 adapter lifetime, not the native connection. Plugin storage uses the instance
 ID; existing instances keep their frozen kind-based namespaces without rewriting
-their stored keys. The schema runner stays SQL-only. Reference rewrites run
+their stored keys. An adapter with its own record area copies that namespace
+once at start. `core/storage/namespace-retirement.ts` then removes the copied
+namespace in bounded batches, as long as the area on disk still carries the
+import marker, and records completion in `plugin_retirements`. From then on the
+area is the only owner. The schema runner stays SQL-only. Reference rewrites run
 through the [offline migration tools](../tools/migrations/README.md), not
 application startup. Subprocess fixtures launch `main.ts` directly.
 `startCore({ cfg, instances, store, prefs, rpc, staticRoot })` starts that

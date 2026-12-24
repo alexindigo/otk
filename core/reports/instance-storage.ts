@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Call, Storage, StorageWrite } from "@otk/contract";
 
-const imported = "host/legacy-records-imported";
+/** Set in an instance's own area once it holds every retained record. */
+export const recordsImported = "host/legacy-records-imported";
 
 /** Copy retained records once before the adapter starts using the shared area. */
 export async function importInstanceRecords(
@@ -9,7 +10,9 @@ export async function importInstanceRecords(
   current: Storage,
   call: Call,
 ): Promise<void> {
-  if ((await current.get({ key: imported }, call)).value === true) return;
+  if ((await current.get({ key: recordsImported }, call)).value === true) {
+    return;
+  }
   let cursor: string | undefined;
   do {
     const page = await previous.scan({ cursor, limit: 64 }, call);
@@ -22,5 +25,5 @@ export async function importInstanceRecords(
     if (writes.length) await current.batch({ writes }, call);
     cursor = page.cursor;
   } while (cursor !== undefined);
-  await current.put({ key: imported, value: true }, call);
+  await current.put({ key: recordsImported, value: true }, call);
 }

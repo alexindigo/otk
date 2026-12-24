@@ -279,8 +279,13 @@ export interface Harness {
   catalogSnapshots?(
     snapshots: import("./directory-catalogs.ts").DirectoryCatalogSnapshots,
   ): void;
-  /** Composition injects this plugin's isolated, semantics-free storage before start. */
-  storage?(storage: import("./plugin-storage.ts").PluginStorage): void;
+  /** Composition injects this plugin's isolated, semantics-free storage before start.
+   * A host that keeps its records elsewhere calls `superseded` once it runs from
+   * there; composition may then remove the injected copy. */
+  storage?(
+    storage: import("./plugin-storage.ts").PluginStorage,
+    superseded?: () => void,
+  ): void;
   readonly core: HarnessCore;
   readonly capabilities: Readonly<Capabilities>;
   /** In-process only: retain isolated model work for an admitted selection. */

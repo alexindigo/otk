@@ -746,6 +746,7 @@ export function hostContractAdapter(
   // Composition installs the existing instance namespace after constructing
   // the harness and before start. Do not hand the adapter the install hook.
   let storage: Context["storage"];
+  let storageSuperseded: (() => void) | undefined;
   let catalogSnapshots: Context["catalogSnapshots"];
   const adapter = options.adapter(report, {
     get storage() {
@@ -1348,6 +1349,8 @@ export function hostContractAdapter(
         // Startup includes installing the project seeds it reported.
         await bridge.projectsSettled();
         started = true;
+        // The import above completed, so the injected copy has no reader left.
+        if (storage && options.adapterStorage) storageSuperseded?.();
       } catch (error) {
         const stopped = startupSignal.aborted &&
           error instanceof DOMException && error.name === "AbortError";
@@ -2121,8 +2124,9 @@ export function hostContractAdapter(
         activeReportBridge()?.observeDurableRemoval(id as SessionID);
       }
     },
-    storage(records) {
+    storage(records, superseded) {
       storage = legacyRecordStorage(records);
+      storageSuperseded = superseded;
     },
     catalogSnapshots(snapshots) {
       catalogSnapshots = hostedCatalogSnapshots(snapshots);

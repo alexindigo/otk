@@ -35,7 +35,11 @@ export { NativeReadiness, type WaitForNativeRead } from "./native-readiness.ts";
 export { createSerializedReview, reviewActivity } from "./activity-review.ts";
 export { cachedStatements } from "./sqlite-statements.ts";
 export { StartupTerminalOrder } from "./startup-terminal-order.ts";
-export { assertServingTurn, runServingTurn } from "./serving-turn.ts";
+export {
+  assertServingTurn,
+  runServingTurn,
+  waitServingDuty,
+} from "./serving-turn.ts";
 export { applyStartupChunks, startupHistory } from "./startup-chunks.ts";
 export { DeliveryBackfill } from "./delivery-backfill.ts";
 export { DeliveryJoin } from "./delivery-join.ts";

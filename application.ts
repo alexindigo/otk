@@ -11,9 +11,11 @@ import {
   Finishes,
   Frecency,
   HeldTranscripts,
+  instanceNamespace,
   type OtkDb,
   PermissionStore,
   PlaceEpochsStore,
+  PluginRetirements,
   PluginStore,
   Prefs,
   ProfileInstancesStore,
@@ -31,6 +33,7 @@ import {
   writeExistingDatabase,
 } from "@otk/store";
 import { openApplicationStore } from "./core/application-store.ts";
+import { NamespaceRetirement } from "./core/storage/namespace-retirement.ts";
 import {
   type CoreServer,
   type DiagnosticSink,
@@ -280,8 +283,21 @@ export async function startApplication(
         }
       },
     );
+    const retirement = new NamespaceRetirement(new PluginRetirements(store), {
+      diagnostic: (text, error) => diagnostic("warn", text, error),
+    });
+    sources.push({ listen: () => () => {}, close: () => retirement.close() });
     const installStorage = (owner: typeof instance): Promise<void> => {
-      owner.harness.storage?.(pluginStorage.scopeInstance(owner.descriptor));
+      const { descriptor, digest } = owner;
+      owner.harness.storage?.(
+        pluginStorage.scopeInstance(descriptor),
+        digest && function superseded() {
+          retirement.retire(
+            instanceNamespace(descriptor),
+            digest.bridge.adapterAreaPath,
+          );
+        },
+      );
       owner.harness.catalogSnapshots?.(
         directoryCatalogSnapshots(catalogSnapshots, owner.descriptor.id),
       );

@@ -37,9 +37,14 @@ export {
 } from "./availability.ts";
 export type { StorageProblem, StorageStatus } from "./availability.ts";
 export {
+  instanceNamespace,
   pluginStorageMigrations,
   PluginStore,
 } from "./features/plugin-storage.ts";
+export {
+  pluginRetirementMigrations,
+  PluginRetirements,
+} from "./features/plugin-retirement.ts";
 export {
   type KeyPolicy,
   MAX_METADATA_KEY,
