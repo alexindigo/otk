@@ -5,5 +5,6 @@ import { staticResponse } from "../../static.ts";
 const handler: Handler = (request, context) =>
   staticResponse(request.path, context.app, {
     dest: request._raw.headers.get("sec-fetch-dest"),
+    acceptEncoding: request._raw.headers.get("accept-encoding"),
   });
 export default handler;

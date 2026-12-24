@@ -20,8 +20,12 @@ import {
   type PermissionRequest,
   type PermissionsCapability,
   type RequestEvent,
+  type ViewLease,
 } from "@otk/protocol";
-import { PermissionFeature } from "../../../core/features/approvals.ts";
+import {
+  approvalsPayloadSignature,
+  PermissionFeature,
+} from "../../../core/features/approvals.ts";
 import {
   IndexStore,
   RequestCoordinator,
@@ -1195,6 +1199,50 @@ test("permission activity journals manual outcomes, errors and shutdown uncertai
       !belongsToSession("tstv1-child", "tstv1-root", (id) => index.get(id)),
       "The helper is absent from the live family while its historical activity remains complete",
     );
+  } finally {
+    feature.close();
+    db.close();
+  }
+});
+
+test("2.375: PermissionFeature.open suppresses identical approvals snapshots on unrelated index entry changes", async () => {
+  const db = new OtkDb(await fixture(), [permissionMigrations], {
+    busyms: 5000,
+  });
+  const store = new PermissionStore(db);
+  const index = new IndexStore();
+  const feature = new PermissionFeature(store, index, undefined);
+  try {
+    const entries = new Set<string>(["tstv1-a"]);
+    const view: ViewLease = {
+      directory: "/proj",
+      selected: "tstv1-a",
+      epoch: 1,
+      crumbs: [],
+      rows: [],
+    };
+    const socket = feature.open(
+      () => view,
+      "sock-1",
+      () => entries,
+    );
+    const frames: unknown[] = [];
+    const unlisten = socket.listen((frame) => frames.push(frame));
+    const snap = await socket.snapshot?.();
+    assert(snap?.t === "approvals");
+    assertEquals(
+      approvalsPayloadSignature(snap.approvals),
+      approvalsPayloadSignature(structuredClone(snap.approvals)),
+    );
+
+    // Adding unrelated sessions without approval policies must emit zero duplicate frames.
+    entries.add("tstv1-b");
+    socket.entriesChanged!(["tstv1-b"]);
+    entries.add("tstv1-c");
+    socket.entriesChanged!(["tstv1-c"]);
+    assertEquals(frames.length, 0);
+
+    unlisten();
   } finally {
     feature.close();
     db.close();
