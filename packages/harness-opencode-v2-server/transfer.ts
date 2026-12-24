@@ -1031,7 +1031,7 @@ async function exportCredentials(
   }
   signal?.throwIfAborted();
   try {
-    using db = new DatabaseSync(path, { readOnly: true });
+    using db = new DatabaseSync(path, { readOnly: true, timeout: 5000 });
     if (db.prepare("PRAGMA database_list").get()?.file !== path) {
       throw new Error();
     }
@@ -1073,9 +1073,9 @@ function insertCredentialRows(
   });
   if (!shared.length) throw new Error();
   const insert = db.prepare(
-    `INSERT OR IGNORE INTO ${sqlIdentifier(table)} (${
+    `INSERT INTO ${sqlIdentifier(table)} (${
       shared.map(({ name }) => sqlIdentifier(name)).join(", ")
-    }) VALUES (${shared.map(() => "?").join(", ")})`,
+    }) VALUES (${shared.map(() => "?").join(", ")}) ON CONFLICT DO NOTHING`,
   );
   for (const row of rows) {
     if (!Array.isArray(row) || row.length !== columns.length) throw new Error();

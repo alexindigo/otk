@@ -47,7 +47,9 @@ export function writeExistingDatabase(
   if (!Deno.lstatSync(path).isFile) {
     throw new Error("Expected an existing regular database file");
   }
-  using db = new DatabaseSync(path);
+  const busyTimeoutMs = 5000;
+  using db = new DatabaseSync(path, { timeout: busyTimeoutMs });
+  db.exec(`PRAGMA busy_timeout=${busyTimeoutMs}`);
   if (db.prepare("PRAGMA database_list").get()?.file !== path) {
     throw new Error("Opened database differs from the registered path");
   }

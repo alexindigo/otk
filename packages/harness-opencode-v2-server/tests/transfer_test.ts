@@ -52,7 +52,7 @@ function makeSession(
   };
 }
 
-Deno.test("credential transfer preserves target rows and intersects schemas before refreshing providers", async () => {
+Deno.test("credential transfer skips duplicate primary keys on repeated imports and intersects schemas", async () => {
   const dir = await Deno.makeTempDir();
   const source = join(dir, "source.db");
   const target = join(dir, "target.db");
@@ -67,6 +67,10 @@ Deno.test("credential transfer preserves target rows and intersects schemas befo
     assert(
       db.prepare("SELECT 1 FROM credential WHERE id = ? AND value = ?")
         .get("fresh", carried),
+    );
+    assert(
+      db.prepare("SELECT 1 FROM credential WHERE id = ? AND value = ?")
+        .get("existing", original),
     );
     reloads++;
     return new Response(null, { status: 204 });
@@ -138,6 +142,70 @@ Deno.test("credential transfer preserves target rows and intersects schemas befo
     );
     assertEquals(reloads, 2);
     assertEquals(refreshes, 2);
+  } finally {
+    await close();
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("credential transfer rejects a missing required target column and rolls back earlier rows", async () => {
+  const dir = await Deno.makeTempDir();
+  const source = join(dir, "source.db");
+  const target = join(dir, "target.db");
+  let reloads = 0;
+  let refreshes = 0;
+  const { client, close } = makeClient(() => {
+    reloads++;
+    return new Response(null, { status: 204 });
+  });
+  try {
+    {
+      using db = new DatabaseSync(source);
+      db.exec(`
+        CREATE TABLE credential (id TEXT PRIMARY KEY);
+        INSERT INTO credential VALUES ('fresh');
+        CREATE TABLE account (id TEXT PRIMARY KEY);
+        INSERT INTO account VALUES ('source-account');
+      `);
+    }
+    {
+      using db = new DatabaseSync(target);
+      db.exec(`
+        CREATE TABLE credential (id TEXT PRIMARY KEY);
+        CREATE TABLE account (id TEXT PRIMARY KEY, required_value TEXT NOT NULL);
+      `);
+    }
+    const sourceTransfer = createSessionTransfer({
+      client: () => client,
+      credentials: {
+        root: dir,
+        database: source,
+        write: writeNativeFixtureDatabase,
+        changed() {},
+      },
+    });
+    const targetTransfer = createSessionTransfer({
+      client: () => client,
+      credentials: {
+        root: dir,
+        database: target,
+        write: writeNativeFixtureDatabase,
+        changed: () => refreshes++,
+      },
+    });
+    const { payload } = await sourceTransfer.exportCredentials!({});
+    assert(payload !== undefined);
+    await assertRejects(
+      () => targetTransfer.importCredentials!({ payload }),
+      Error,
+      "Could not import provider credentials",
+    );
+    assertEquals(
+      (await targetTransfer.exportCredentials!({})).payload,
+      undefined,
+    );
+    assertEquals(reloads, 0);
+    assertEquals(refreshes, 0);
   } finally {
     await close();
     await Deno.remove(dir, { recursive: true });
