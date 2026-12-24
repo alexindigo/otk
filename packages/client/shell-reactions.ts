@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 /** The shell's decision reactions: what the runtime re-observes when its
  * state changes (model catalog connection, rename observation, history
- * neighbours, branch-history selection, transcript scopes, the view
- * observation and project tabs). Each reads only what its decision depends
- * on, through narrow ports, and acts through one owner call. */
+ * neighbours, branch-history selection, transcript scopes, the committed
+ * session pane, the view observation and project tabs). Each reads only what
+ * its decision depends on, through narrow ports, and acts through one owner
+ * call. */
 import { entityKey, type EntityState } from "@otk/protocol";
 import type { ModelCatalogConnection } from "./model-catalog.ts";
 import type { NavigationHistory } from "./navigation.ts";
@@ -86,6 +87,18 @@ export function branchSelectionReaction(o: {
   return {
     read: () => [o.selection()],
     apply: ([target]) => o.select(target),
+  };
+}
+
+/** Navigation settles an Open once the shell shows its session. */
+export function paneObservationReaction(o: {
+  session(): Selection | undefined;
+  observe(session: Selection | undefined): void;
+}): Reaction<[Selection | undefined]> {
+  // By identity: a replaced selection is a new selection.
+  return {
+    read: () => [o.session()],
+    apply: ([session]) => o.observe(session),
   };
 }
 

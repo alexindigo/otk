@@ -759,11 +759,13 @@ history/location and network boundaries. `dispose()` releases its subscriptions
 and page-exit listener. Its module graph imports no UI framework
 (`tests/arch/runtime-graph_test.ts`). The runtime's decisions about what to
 re-observe (model catalog connection, rename observation, history neighbours,
-branch-history selection, transcript scopes, the view observation and project
-tabs) are `shell-reactions.ts` reactions: `createReactions()` watches every
-store built through the runtime's factory, re-reads each reaction once per
-microtask after a change (and on presence changes) and applies the ones whose
-shallow reading changed, in registration order.
+branch-history selection, transcript scopes, the committed session pane, the
+view observation and project tabs) are `shell-reactions.ts` reactions:
+`createReactions()` watches every store built through the runtime's factory,
+re-reads each reaction once per microtask after a change (and on presence
+changes) and applies the ones whose shallow reading changed, in registration
+order. The runtime also delivers every accepted server frame to the session, and
+drops a removed server from it (`session-frames.ts`).
 
 `ConnectionOptions.policy` injects application-owned initial request policy for
 first contact, including a failed very first session read. Checked session and

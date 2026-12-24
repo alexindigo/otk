@@ -298,3 +298,121 @@ Deno.test("a runtime with two servers connects through test boundaries and dispo
     globals.restore();
   }
 });
+
+Deno.test("the runtime delivers accepted frames to the session and a removal retires its server", async () => {
+  const { runtime: client, environment, host } = runtime();
+  host.on("session.messages", { reply: { result: fixturePage("s1") } })
+    .allowSubscriptions("s1");
+  const frames: string[] = [];
+  const { receive, removeServer } = client.session;
+  client.session.receive = (id, frame) => {
+    if (!frame.t.startsWith("request.")) frames.push(`${id} ${frame.t}`);
+    receive(id, frame);
+  };
+  const removed: string[] = [];
+  client.session.removeServer = (id) => {
+    removed.push(id);
+    removeServer(id);
+  };
+  try {
+    await client.reload.ready;
+    client.sidecars.start();
+    await until(() => host.connected, "the server welcomed", {
+      advance: { environment, stepMs: 500, maxMs: 30_000 },
+    });
+    client.session.open({ sidecarId: "local", sessionID: "s1" });
+    await until(
+      () => client.session.state.continuity === "ready",
+      "the session page",
+    );
+    assertEquals(frames, ["local welcome"]);
+    // A patch without its baseline is refused by the index.
+    client.resources.receive("local", {
+      t: "index.patch",
+      rev: 7,
+      ops: [],
+    });
+    assertEquals(frames, ["local welcome"], "a refused frame stops there");
+    client.resources.receive("local", {
+      t: "index.snapshot",
+      rev: 1,
+      entries: [],
+    });
+    assertEquals(frames, ["local welcome", "local index.snapshot"]);
+
+    client.resources.remove("local");
+    assertEquals(removed, ["local"]);
+    assertEquals(client.session.state.selection, undefined);
+    assertEquals(
+      client.session.transcripts.get({ sidecarId: "local", sessionID: "s1" }),
+      undefined,
+    );
+  } finally {
+    client.session.stop();
+    client.resources.stop();
+    client.dispose();
+  }
+});
+
+/** Record the session panes the runtime commits to navigation. */
+function observedPanes(client: ReturnType<typeof runtime>["runtime"]) {
+  const panes: (string | undefined)[] = [];
+  const { observePane } = client.navigation;
+  client.navigation.observePane = (selection) => {
+    panes.push(selection?.sessionID);
+    observePane(selection);
+  };
+  return panes;
+}
+
+Deno.test("Settings covers the session pane until it closes", async () => {
+  const { runtime: client } = runtime();
+  const panes = observedPanes(client);
+  await client.reload.ready;
+  client.session.open({ sidecarId: "local", sessionID: "s1" });
+  await drain();
+  assertEquals(panes.at(-1), "s1");
+  client.navigation.showSettings();
+  await drain();
+  assertEquals(panes.at(-1), undefined);
+  client.navigation.closeSettings();
+  await drain();
+  assertEquals(panes.at(-1), "s1");
+  client.dispose();
+  const count = panes.length;
+  client.navigation.showSettings();
+  await drain();
+  assertEquals(panes.length, count, "a disposed runtime observes nothing");
+  client.session.stop();
+  client.resources.stop();
+});
+
+Deno.test("sign-in covers the session pane", async () => {
+  const { runtime: client, host } = runtime();
+  host.on("session", {
+    reply: () => ({
+      result: {
+        ...host.sessionStatus() as Record<string, unknown>,
+        authenticated: false,
+        authType: "password",
+      },
+    }),
+  });
+  const panes = observedPanes(client);
+  await client.reload.ready;
+  client.session.open({ sidecarId: "local", sessionID: "s1" });
+  await drain();
+  assertEquals(panes.at(-1), "s1");
+  client.sidecars.start();
+  await until(
+    () => client.sidecars.state.list[0].status === "login required",
+    "the server to ask for sign-in",
+    { observe: () => client.sidecars.state.list[0].status },
+  );
+  await drain();
+  assertEquals(client.session.state.selection?.sessionID, "s1");
+  assertEquals(panes.at(-1), undefined);
+  client.session.stop();
+  client.resources.stop();
+  client.dispose();
+});

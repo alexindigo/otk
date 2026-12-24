@@ -56,14 +56,20 @@ import {
   createSessionActions,
   type SessionActions,
 } from "./session-actions.ts";
+import { sessionFrameObserver } from "./session-frames.ts";
 import { createSessionRename, type SessionRename } from "./session-rename.ts";
 import { createSessionRevert, type SessionRevert } from "./session-revert.ts";
-import { type ClientSidecars, createSidecars } from "./sidecars.ts";
+import {
+  type ClientSidecars,
+  createSidecars,
+  LOCAL_SIDECAR,
+} from "./sidecars.ts";
 import { createReactions } from "./reactions.ts";
 import {
   branchSelectionReaction,
   historyNeighborsReaction,
   modelCatalogReaction,
+  paneObservationReaction,
   renameObservationReaction,
   selectedRun,
   tabSyncReaction,
@@ -73,6 +79,7 @@ import {
 } from "./shell-reactions.ts";
 import {
   type ConfirmActionOptions,
+  conversationPane,
   createShellNavigation,
   type ShellNavigation,
 } from "./shell-navigation.ts";
@@ -600,6 +607,8 @@ export function createClientRuntime(
     transcriptScopes.stop();
     actions.dispose();
   });
+  // After the runtime's own observers, so the session reads what they settled.
+  scope.add(resources.observe(sessionFrameObserver(session)));
   let presence = 0;
   scope.add(
     o.observePresence?.(() => {
@@ -607,6 +616,16 @@ export function createClientRuntime(
       reactions.notify();
     }),
   );
+  // First, so the view observation below sees the committed pane.
+  reactions.add(paneObservationReaction({
+    session: () =>
+      conversationPane({
+        settings: navigation.state.settings,
+        status: resources.server(LOCAL_SIDECAR)?.status,
+        pane: () => navigation.pane(),
+      }).session,
+    observe: (selected) => navigation.observePane(selected),
+  }));
   reactions.add(modelCatalogReaction({
     selection: () => session.state.selection,
     connection: catalogConnection,

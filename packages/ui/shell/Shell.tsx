@@ -39,6 +39,7 @@ import {
   type ClientTabs,
   CommandHub,
   type ConfirmActionOptions,
+  conversationPane,
   type Draft,
   type DraftChange,
   drainCancelInstance,
@@ -640,14 +641,6 @@ export default function Shell(
     },
     removed: (id) => notifications.remove(id),
   }));
-  onCleanup(
-    resources.observe({
-      frame: (id, frame, accepted) => {
-        if (accepted) session.receive(id, frame);
-      },
-      removed: session.removeServer,
-    }),
-  );
   onCleanup(resources.observe({
     frame: (id, frame) => {
       if (id === LOCAL_SIDECAR) toggles.receive(frame);
@@ -824,18 +817,10 @@ export default function Shell(
     }),
   );
   const local = createMemo(() => resources.server(LOCAL_SIDECAR)!);
-  function sessionPane() {
-    if (settings()) return;
-    const status = local().status;
-    if (status === "setup required" || status === "login required") return;
-    return pane().session;
-  }
-  function waitingPane() {
-    if (settings()) return;
-    const status = local().status;
-    if (status === "setup required" || status === "login required") return;
-    return pane().waiting;
-  }
+  const conversation = () =>
+    conversationPane({ settings: settings(), status: local().status, pane });
+  const sessionPane = () => conversation().session;
+  const waitingPane = () => conversation().waiting;
   const conversationScope = createMemo(() => {
     const target = sessionPane();
     if (target) return navigation.scopeKeyFor(target);
@@ -843,7 +828,6 @@ export default function Shell(
     if (waiting) return sessionKey(waiting.target.sidecarId, waiting.id);
     return undefined;
   });
-  createEffect(sessionPane, navigation.observePane);
   const selectedSidecar = createMemo(() =>
     resources.server(session.state.selection?.sidecarId ?? "")
   );
