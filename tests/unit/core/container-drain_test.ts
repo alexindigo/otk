@@ -44,6 +44,7 @@ import {
   drainFailureTransition,
   findRootSessionID,
   formatModelSelection,
+  sanitizeDrainReason,
   witnessMatches,
 } from "../../../core/features/container-drain.ts";
 import { ProgramContainerRuntime } from "../../../core/features/program-container-runtime.ts";
@@ -2284,6 +2285,9 @@ test("drainFailureTransition retries until maxAttempts then marks terminal faile
     state: "failed",
     retry: false,
   });
+  assertEquals(sanitizeDrainReason("   \0  "), "Quiescence read failed");
+  assertEquals(sanitizeDrainReason("bad\0msg"), "badmsg");
+  assertEquals(sanitizeDrainReason("x".repeat(5000)).length, 4096);
 });
 
 test("2.370: discovery quiescence read failure backs off and stops retrying at maxAttempts instead of spinning", async () => {

@@ -241,6 +241,15 @@ export function drainFailureTransition(
   };
 }
 
+/** Sanitize a drain failure reason so ContainerDrainsStore's key() check never rejects it. */
+export function sanitizeDrainReason(
+  raw: string,
+  fallback = "Quiescence read failed",
+): string {
+  const cleaned = raw.replaceAll("\0", "").trim().slice(0, 4096).trim();
+  return cleaned.length ? cleaned : fallback;
+}
+
 /** Project one profile's wire `ContainerDrainSummary` from durable + live state. */
 export function buildDrainSummary(
   record: ContainerDrainRecord,
@@ -1722,6 +1731,7 @@ export class ContainerDrainCoordinator {
         }
 
         if (quiescenceFailureReason !== undefined) {
+          const reason = sanitizeDrainReason(quiescenceFailureReason);
           const affected = [...new Set([rootID, ...knownGroup])];
           const next = drainFailureTransition(
             existingStates.get(rootID)?.attempts ?? 0,
@@ -1729,14 +1739,14 @@ export class ContainerDrainCoordinator {
           );
           this.deps.store.setSessionStates(drainID, affected, next.state, {
             attempts: next.attempts,
-            reason: quiescenceFailureReason,
+            reason,
           });
           if (next.retry) {
-            busySessions += affected.length;
+            busySessions += knownGroup.size;
             this.#scheduleTreeRetry(drainID, rootID, next.attempts);
           } else {
-            blockedSessions += affected.length;
-            addReason(quiescenceFailureReason);
+            blockedSessions += knownGroup.size;
+            addReason(reason);
           }
           continue;
         }
@@ -1878,20 +1888,24 @@ export class ContainerDrainCoordinator {
           reason: string,
         ) => {
           await cleanupAbortedTree(importedIDs);
+          const safeReason = sanitizeDrainReason(
+            reason,
+            "Session transfer failed",
+          );
           const next = drainFailureTransition(
             existingStates.get(rootID)?.attempts ?? 0,
             this.#maxAttempts,
           );
           this.deps.store.setSessionStates(drainID, treeIDs, next.state, {
             attempts: next.attempts,
-            reason,
+            reason: safeReason,
           });
           if (next.retry) {
             busySessions += treeIDs.length;
             this.#scheduleTreeRetry(drainID, rootID, next.attempts);
           } else {
             blockedSessions += treeIDs.length;
-            addReason(reason);
+            addReason(safeReason);
           }
         };
 
