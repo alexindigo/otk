@@ -114,7 +114,7 @@ Deno.test("Invalid ACP prompt images are rejected before resuming or applying na
   }
 });
 
-function transcriptFixture(live = true) {
+function transcriptFixture(live = true, baseOrder?: number) {
   const reports: TranscriptReport[] = [];
   const sessions: SessionsReport[] = [];
   const stream = "test" as StreamID;
@@ -127,7 +127,13 @@ function transcriptFixture(live = true) {
     requests() {},
     projects() {},
   });
-  const turn = new Transcript(id, report, live ? stream : undefined);
+  const turn = new Transcript(
+    id,
+    report,
+    live ? stream : undefined,
+    undefined,
+    baseOrder,
+  );
   return {
     turn,
     reports,
@@ -135,6 +141,34 @@ function transcriptFixture(live = true) {
     close: () => report.close({ stream }),
   };
 }
+
+Deno.test("ACP publishes and settles live messages after the known history", () => {
+  const { turn, reports, close } = transcriptFixture(true, 42);
+  try {
+    turn.begin("prompt", [{ type: "text", text: "Continue" }], {}, 100);
+    turn.update(updateText("agent_message_chunk", "Reply"), {}, 100);
+    turn.end(100);
+    assertEquals(turn.snapshot().map(({ sourceOrder }) => sourceOrder), [
+      42,
+      43,
+    ]);
+    assertEquals(
+      reports.flatMap(({ upsert }) =>
+        upsert?.messages?.map(({ sourceOrder }) => sourceOrder) ?? []
+      ),
+      [42, 43, 43],
+    );
+  } finally {
+    close();
+  }
+});
+
+Deno.test("ACP assigns order zero to the first decoded user when the base is zero", () => {
+  const { turn } = transcriptFixture(false, 0);
+  turn.update(updateText("user_message_chunk", "Prompt"), {}, 0);
+  turn.update(updateText("agent_message_chunk", "Reply"), {}, 0);
+  assertEquals(turn.snapshot().map(({ sourceOrder }) => sourceOrder), [0, 1]);
+});
 
 function openTool(turn: Transcript, callID: string, status: string) {
   turn.update(

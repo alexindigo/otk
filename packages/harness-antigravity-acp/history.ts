@@ -28,6 +28,7 @@ export type HistoryRecord = {
   config?: ConfigCatalog;
   loaded?: AcpPeer;
   turn?: Transcript;
+  historyCount?: number;
   snapshot?: Promise<void>;
   fresh?: boolean;
   persisted?: boolean;
@@ -98,6 +99,12 @@ export function mergeLiveTurnHistory(
   ];
 }
 
+export function assignHistoryOrder(
+  messages: readonly MessageFact[],
+): MessageFact[] {
+  return messages.map((message, sourceOrder) => ({ ...message, sourceOrder }));
+}
+
 export class SessionHistory {
   readonly #snapshotted = new Set<SessionID>();
 
@@ -143,13 +150,22 @@ export class SessionHistory {
     };
   }
 
+  #ordered(record: HistoryRecord, messages: readonly MessageFact[]) {
+    const ordered = assignHistoryOrder(messages);
+    // A replay can finish after a live turn has already advanced the count.
+    record.historyCount = Math.max(record.historyCount ?? 0, ordered.length);
+    return ordered;
+  }
+
   async #history(
     record: HistoryRecord,
     signal: AbortSignal,
   ): Promise<MessageFact[]> {
     const ports = this.ports;
     signal.throwIfAborted();
-    if (record.turn && !record.persisted) return record.turn.snapshot();
+    if (record.turn && !record.persisted) {
+      return this.#ordered(record, record.turn.snapshot());
+    }
     const { load, peer: live, generation } = ports.state();
     if (!load) {
       throw new AdapterFailure(
@@ -157,7 +173,9 @@ export class SessionHistory {
         "ACP history replay is unavailable",
       );
     }
-    if (record.fresh && record.loaded === live) return [];
+    if (record.fresh && record.loaded === live) {
+      return this.#ordered(record, []);
+    }
     const lifetime = new AbortController(),
       channel = ports.signal(AbortSignal.any([signal, lifetime.signal]), false);
     const id = record.value.id, native = ids.decode(id);
@@ -200,7 +218,7 @@ export class SessionHistory {
               "unavailable",
             );
           }
-          return [];
+          return this.#ordered(record, []);
         }
         if (isProviderAuthError(error)) ports.authUnavailable();
         throw nativeFailure(error, false);
@@ -216,9 +234,10 @@ export class SessionHistory {
           "unavailable",
         );
       }
-      return record.turn
+      const merged = record.turn
         ? mergeLiveTurnHistory(replay.messages, record.turn.snapshot())
         : replay.messages;
+      return this.#ordered(record, merged);
     } finally {
       lifetime.abort();
       await peer.close();

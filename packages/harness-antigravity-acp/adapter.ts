@@ -882,6 +882,7 @@ export class AntigravityAdapter implements Adapter {
         this.context.report,
         this.#stream,
         () => record.value.title,
+        record.historyCount,
       );
       const response = peer.call("session/prompt", {
         sessionId,
@@ -974,6 +975,11 @@ export class AntigravityAdapter implements Adapter {
     };
     record.activeRun = undefined;
     record.turn = undefined;
+    const lastOrder = turn.messages.at(-1)?.sourceOrder;
+    if (lastOrder !== undefined) {
+      // History read during this turn may already include its messages.
+      record.historyCount = Math.max(record.historyCount ?? 0, lastOrder + 1);
+    }
     turn.end(endedAt, {
       ...settlement,
       failure: failure && { kind: failure.kind, message: failure.message },
@@ -1150,6 +1156,7 @@ export class AntigravityAdapter implements Adapter {
       this.context.report,
       stream,
       () => record.value.title,
+      record.historyCount,
     );
     turn.open(run.id, at);
     if (record.failure || !record.failureRevision) {

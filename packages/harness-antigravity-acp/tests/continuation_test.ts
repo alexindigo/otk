@@ -143,6 +143,7 @@ Deno.test("ACP out-of-prompt permission is offered and the chosen option reaches
 
 Deno.test("ACP live resume can open a continuation and block the overlapping prompt", async () => {
   const agent = scriptedAgent({
+    load: true,
     async request({ method }, connection) {
       if (method === "session/resume") {
         await connection.update(scriptedID, wake);
@@ -159,6 +160,7 @@ Deno.test("ACP live resume can open a continuation and block the overlapping pro
     });
     assert(!agent.methods().includes("session/prompt"));
     assertEquals(continuation().length, 1);
+    assertEquals(continuation()[0].sourceOrder, 0);
     time.advance(100);
     assertEquals(continuation().at(-1)?.terminal, true);
   } finally {

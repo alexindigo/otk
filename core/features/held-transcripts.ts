@@ -30,6 +30,19 @@ function decodeHeld(body: string): Message {
   };
 }
 
+export function retainsHeldOlderRow(
+  row: Message,
+  first: Message | undefined,
+  pageIds: ReadonlySet<string>,
+): boolean {
+  if (pageIds.has(row.id)) return false;
+  if (!first) return true;
+  if (first.sourceOrder !== undefined && row.sourceOrder === undefined) {
+    return false;
+  }
+  return compareMessages(row, first) < 0;
+}
+
 /** Compose the protocol codec with the sidecar's one durable window owner. */
 export class HeldTranscriptWindow {
   constructor(readonly store: HeldTranscripts) {}
@@ -79,9 +92,7 @@ export class HeldTranscriptWindow {
     const ids = new Set(items.map(({ id }) => id));
     const older = page.older === null
       ? []
-      : previous.filter((row) =>
-        !ids.has(row.id) && (!first || compareMessages(row, first) < 0)
-      );
+      : previous.filter((row) => retainsHeldOlderRow(row, first, ids));
     this.#save(key, [...older, ...items], generation);
   }
 
