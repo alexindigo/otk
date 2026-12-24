@@ -590,7 +590,7 @@ export function createTranscript(
       }, signal),
     limit: SOURCE_RESULTS,
   });
-  const readProgress = createProgress(factory);
+  const readProgress = createProgress(factory, environment);
   let readFacts: import("@otk/protocol").ProgressFacts | undefined;
   let readLabel = "Loading messages";
   let boundaryRead: {

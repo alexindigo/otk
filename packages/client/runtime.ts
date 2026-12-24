@@ -207,7 +207,8 @@ export function createClientRuntime(
     // area and dates entries by its clock (the page database stays the
     // cache's own; without one it caches nothing).
     localCacheOptions: () => ({
-      principalStore: storage ?? undefined,
+      principalStore: storage,
+      environment,
       now: environment.now,
     }),
     layoutStorage: {
