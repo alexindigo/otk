@@ -316,6 +316,8 @@ export function createShellState(
     (scope) => panel.retire(scope),
     o.reportOperation,
     (id) => resources.localCache?.(id),
+    (target, owner) =>
+      resources.rememberSessionOwner(target.sidecarId, target.sessionID, owner),
   );
   const [workNow, setWorkNow] = createSignal<number>();
   const workClock = createLiveClock(setWorkNow);

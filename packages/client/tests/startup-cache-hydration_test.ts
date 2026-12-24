@@ -395,7 +395,7 @@ Deno.test("2.318b inbox seeded project tasks populate projectTasks, survive welc
   }
 });
 
-Deno.test("2.318b waitForIndex session paints LocalCache transcript before welcome without admitting live RPC", async () => {
+Deno.test("2.318b selected session paints LocalCache transcript before welcome without admitting live RPC", async () => {
   const storage = createMemoryCacheStorage();
   const principalStore = fakePrincipalStore();
   const cache = new LocalCache("http://127.0.0.1:1502", {
@@ -443,11 +443,11 @@ Deno.test("2.318b waitForIndex session paints LocalCache transcript before welco
   try {
     session.open({ sidecarId: "local", sessionID: "tstv1-cached" });
     await flush();
-    assertEquals(calls, [], "must not issue live RPC before welcome/index");
+    assertEquals(calls, [], "must not issue live RPC before welcome");
     assertEquals(
       session.state.content.messages.map((m) => m.id),
       ["m1"],
-      "waitForIndex session must paint LocalCache transcript preview on frame 0",
+      "selected session must paint LocalCache transcript preview on frame 0",
     );
     assertEquals(session.state.catalogReady, true);
     assertEquals(session.state.loading, false);

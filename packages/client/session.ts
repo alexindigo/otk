@@ -23,6 +23,7 @@ import {
 } from "./model-catalog.ts";
 import { createSessionUsage, type SessionUsageOwner } from "./session-usage.ts";
 import {
+  type BodyTarget,
   createTranscripts,
   type TranscriptDemand,
   type TranscriptsOwner,
@@ -43,6 +44,14 @@ export interface Selection {
   /** The accepted route already has task ownership proof, even before the replica. */
   taskMember?: true;
 }
+/** An open route admits bodies unless it carries an authoritative tombstone. */
+function canSelectSessionBody(
+  selected: Selection | undefined,
+  data: IndexEntry | undefined,
+): selected is Selection {
+  return !!selected && !selected.metadataOnly && !data?.deleted;
+}
+
 export function route(hash: string): Selection | undefined {
   const parts = hash.match(/^#\/([^/]+)\/([^/]+)(?:\/([^/]+))?$/);
   if (!parts) return;
@@ -142,7 +151,8 @@ export function createSession(
   entry: (sidecarId: string, id: string) => IndexEntry | undefined,
   factory: StateFactory = createState,
   catalogConnection?: (selection: Selection) => ModelCatalogConnection,
-  waitForIndex = false,
+  // Retain the old positional slot for callers; the index no longer gates selection.
+  _waitForIndex = false,
   metadataChanges?: (server: string) => IndexChanges | undefined,
   catalogs?: (
     target: Selection,
@@ -157,6 +167,7 @@ export function createSession(
   localCache?: (
     server: string,
   ) => import("./local-cache.ts").LocalCache | undefined,
+  onSessionOwner?: (target: BodyTarget, owner: string) => void,
 ): ClientSession {
   const store = factory<SessionState>({
     content: emptyContent(),
@@ -183,6 +194,7 @@ export function createSession(
     retireScope: retireTranscriptScope,
     reportOperation,
     localCache,
+    onSessionOwner,
   });
   let selected: Selection | undefined, resource: TranscriptOwner | undefined;
   let release: (() => void) | undefined,
@@ -201,17 +213,13 @@ export function createSession(
     catalogKey = undefined;
   };
   let external: TranscriptDemand | undefined, version = 0, stopped = false;
-  const indexed = new Set<string>();
   const sync = () => {
     const data = selected && entry(selected.sidecarId, selected.sessionID);
     const deleted = data?.deleted;
-    const ready = !!selected && !selected.metadataOnly && !deleted &&
-      (!waitForIndex || indexed.has(selected.sidecarId) || !!data);
-    const hasCachedPreview = !deleted && resource?.state.syncState === "cached";
+    const ready = canSelectSessionBody(selected, data);
     store.update((draft) => {
       draft.selection = selected;
-      draft.catalogReady = !selected || (!selected.metadataOnly &&
-        (ready || hasCachedPreview));
+      draft.catalogReady = !selected || ready;
       draft.view = deleted ? "deleted" : "content";
       draft.deleted = deleted ? data : undefined;
       if (deleted) {
@@ -233,7 +241,7 @@ export function createSession(
         draft.clock = undefined;
         draft.latestPrompt = undefined;
         draft.error = undefined;
-      } else if (resource && (ready || resource.state.syncState === "cached")) {
+      } else if (resource && ready) {
         const value = resource.state;
         draft.presence = value.presence;
         draft.info = value.info;
@@ -264,61 +272,52 @@ export function createSession(
   };
   const bind = () => {
     if (stopped) return;
-    const data = selected && entry(selected.sidecarId, selected.sessionID);
-    const ready = selected && !selected.metadataOnly && !data?.deleted &&
-      (!waitForIndex || indexed.has(selected.sidecarId) || data);
-    // A new index baseline can temporarily hide data for the same selected
-    // session. Keep its borrowed ports alive; their own generation fences
-    // handle the reconnect. Retire them only when this selection actually ends.
-    if (!selected || selected.metadataOnly || data?.deleted) {
+    const selection = selected;
+    const data = selection && entry(selection.sidecarId, selection.sessionID);
+    const ready = canSelectSessionBody(selection, data);
+    if (!ready) {
       const hadModels = !!models || !!catalog;
       models?.dispose();
       models = undefined;
       releaseCatalog();
       if (hadModels) bumpCatalog();
     }
-    const preview = !ready && selected && !selected.metadataOnly &&
-        !data?.deleted
-      ? (external ? external.selected : selected)
-      : undefined;
     const value = external
       ? {
         ...external,
-        sessions: selected?.metadataOnly ? [] : external.sessions,
+        sessions: selection?.metadataOnly ? [] : external.sessions,
         selected: ready ? external.selected : undefined,
-        previewSelected: preview,
       }
       : {
-        scope: selected
+        scope: selection
           ? {
-            sidecarId: selected.sidecarId,
-            directory: data?.directory ?? `session:${selected.sessionID}`,
+            sidecarId: selection.sidecarId,
+            directory: data?.directory ?? `session:${selection.sessionID}`,
           }
           : undefined,
-        sessions: ready ? [selected!] : [],
-        selected: ready ? selected : undefined,
-        previewSelected: preview,
+        sessions: ready ? [selection] : [],
+        selected: ready ? selection : undefined,
       };
     transcripts.setDemand(value);
-    const next = selected ? transcripts.get(selected) : undefined;
+    const next = selection ? transcripts.get(selection) : undefined;
     if (next !== resource) {
       release?.();
       resource?.selected(false);
       resource = next;
       release = resource?.subscribe(sync);
     }
-    resource?.selected(!!ready);
+    resource?.selected(ready);
     let folderChanged = false;
     if (ready && data?.directory) {
       const desiredKey = sessionCatalogBindingKey(!!catalogs, data);
       if (desiredKey !== catalogKey) {
         if (catalog) {
           releaseCatalog();
-          catalog = catalogs?.(selected!, data.directory);
+          catalog = catalogs?.(selection, data.directory);
           catalogKey = sessionCatalogBindingKey(!!catalog, data);
           folderChanged = true;
         } else {
-          const nextCatalog = catalogs?.(selected!, data.directory);
+          const nextCatalog = catalogs?.(selection, data.directory);
           const nextKey = sessionCatalogBindingKey(!!nextCatalog, data);
           if (nextKey !== catalogKey) {
             catalog = nextCatalog;
@@ -329,7 +328,7 @@ export function createSession(
       }
     }
     if (ready && (!models || folderChanged)) {
-      const target = selected!, sidecar = connection(target.sidecarId);
+      const target = selection, sidecar = connection(target.sidecarId);
       models ??= createCatalogBinding<ModelCatalog>(factory);
       models.bind(
         catalog?.directory.view("models") ?? createModelCatalog({
@@ -461,10 +460,8 @@ export function createSession(
       if (stopped) return;
       usage.receive(server, frame);
       if (frame.t === "welcome") {
-        indexed.delete(server);
         if (selected?.sidecarId === server) version++;
       }
-      if (frame.t === "index.snapshot") indexed.add(server);
       transcripts.receive(server, frame, true);
       if (frame.t === "welcome") bind();
       if (frame.t === "index.snapshot" || frame.t === "index.patch") {
@@ -495,7 +492,6 @@ export function createSession(
       }
     },
     removeServer(server) {
-      indexed.delete(server);
       usage.removeServer(server);
       if (selected?.sidecarId === server) open();
       transcripts.removeServer(server);

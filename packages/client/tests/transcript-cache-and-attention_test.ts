@@ -572,11 +572,11 @@ Deno.test("warm retainedWindow trim remains untouched while warm", async () => {
   }
 });
 
-Deno.test("canAdmitTranscriptJob reserves slot 1 for selected and limits attention warming to one at a time", () => {
+Deno.test("canAdmitTranscriptJob admits selected even at capacity and limits attention warming", () => {
   assertEquals(
     canAdmitTranscriptJob({
       limit: 4,
-      active: 0,
+      active: 4,
       activeAttention: 0,
       isSelected: true,
       isAttentionOnly: false,
