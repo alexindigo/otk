@@ -30,6 +30,7 @@ import {
   type TargetProviderDescriptor,
   type TargetProviderField,
   type TargetRecord,
+  validateTargetForkOverrides,
 } from "@otk/target-contract";
 import {
   localResultExecution,
@@ -620,6 +621,7 @@ export function isOperationAllowed(
 export interface ForkFromPoolInput {
   readonly name?: string;
   readonly ttlHours?: number;
+  readonly overrides?: Readonly<Record<string, unknown>>;
   readonly signal?: AbortSignal;
 }
 
@@ -1044,6 +1046,7 @@ export class TargetsFeature implements FrameSource {
       );
     }
 
+    const overrides = validateTargetForkOverrides(input.overrides);
     const limits = poolLimitsOf(pool);
     const effectiveTtlHours = Math.min(
       input.ttlHours ?? limits.defaultTtlHours,
@@ -1099,6 +1102,7 @@ export class TargetsFeature implements FrameSource {
           installID,
           ttlExpiresAt,
           ...(trimmedName ? { name: trimmedName } : {}),
+          ...(overrides ? { overrides } : {}),
         },
         input.signal,
       );

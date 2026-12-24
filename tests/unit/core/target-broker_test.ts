@@ -1495,6 +1495,7 @@ function createFakePoolProvider() {
       readonly externalRef: string;
       readonly workspace: string;
       readonly destroyMeta: Record<string, unknown>;
+      readonly overrides?: Readonly<Record<string, unknown>>;
     }
   >();
   let execStarted: (() => void) | undefined;
@@ -1579,7 +1580,9 @@ function createFakePoolProvider() {
     pool: {
       fork(pool, input) {
         const externalRef = `pool-ext-${++seq}`;
-        const workspace = `/home/tester/forks/${input.instanceID}`;
+        const workspace = typeof input.overrides?.workspace === "string"
+          ? input.overrides.workspace
+          : `/home/tester/forks/${input.instanceID}`;
         const destroyMeta = {
           provider: "fake-pool-vm",
           poolID: pool.id,
@@ -1593,6 +1596,7 @@ function createFakePoolProvider() {
           externalRef,
           workspace,
           destroyMeta,
+          overrides: input.overrides,
         });
         return Promise.resolve({
           externalRef,
@@ -1757,14 +1761,85 @@ test("TargetBroker enforces unified resolveForCaller, cross-scope fork isolation
       assertEquals(resp.status, 403);
     }
 
+    for (
+      const invalid of [
+        "null",
+        "true",
+        "[]",
+        "42",
+        '"value"',
+        '{"__proto__": {}}',
+        '{"constructor": {}}',
+        '{"prototype": {}}',
+      ]
+    ) {
+      const response = await answerTargetBrokerRequest(
+        new Request("http://localhost/targets/dev-pool/fork", {
+          method: "POST",
+          body: `{"overrides": ${invalid}}`,
+        }),
+        callerA,
+        feature,
+        activeJobs,
+      );
+      assertEquals(response.status, 400, invalid);
+      assertEquals((await response.json()).code, "invalid_request", invalid);
+    }
+    assertEquals(poolMock.live.size, 0);
+    assertEquals(store.listForks(), []);
+
+    // An internal caller cannot bypass the override envelope check.
+    const invalidOverride = await assertRejects(
+      () =>
+        feature.forkFromPool(scopeA, "dev-pool", {
+          overrides: Object.create({ workspace: "/other" }),
+        }),
+      TargetError,
+      "overrides must be a JSON object",
+    );
+    assertEquals([invalidOverride.code, invalidOverride.status], [
+      "invalid_request",
+      400,
+    ]);
+    assertEquals(store.listForks(), []);
+
     // Real Python CLI round-trip over Unix socket: fork -> list -> exec -> destroy!
     const homeEnv = { HOME: homeA };
+    const help = await runCliWithEnv(installedA.cliPath, homeEnv, [
+      "fork",
+      "--help",
+    ]);
+    assertEquals(help.code, 0, help.stderr);
+    assert(help.stdout.includes("--override KEY=VALUE"));
+    for (const args of [["--image", "--json"], ["--override=missing_equals"]]) {
+      const invalid = await runCliWithEnv(installedA.cliPath, homeEnv, [
+        "fork",
+        "dev-pool",
+        ...args,
+      ]);
+      assertEquals(invalid.code, 1, invalid.stderr);
+      assert(invalid.stderr.includes("requires"));
+    }
+    assertEquals(store.listForks(), []);
+
     const forked = await runCliWithEnv(installedA.cliPath, homeEnv, [
       "fork",
       "dev-pool",
       "cli-ephemeral",
       "--ttl-hours",
       "1",
+      "--image",
+      "253973116",
+      "--size=c2-16vcpu-32gb-intel",
+      "--region",
+      "ams3",
+      "--ssh-user=builder",
+      "--workspace",
+      "/home/builder/work",
+      "--override",
+      "networkType=private",
+      "--override=port=2222",
+      "--override=providerSetting=a=b",
       "--json",
     ]);
     assertEquals(forked.code, 0, forked.stderr);
@@ -1773,8 +1848,19 @@ test("TargetBroker enforces unified resolveForCaller, cross-scope fork isolation
     assertEquals(forkedJson.poolID, "dev-pool");
     assertEquals(forkedJson.label, "cli-ephemeral");
     assertEquals(forkedJson.state, "ready");
+    assertEquals(forkedJson.workspace, "/home/builder/work");
     assert(typeof forkedJson.ttlExpiresAt === "number");
     assertEquals(poolMock.live.size, 1);
+    assertEquals([...poolMock.live.values()][0].overrides, {
+      image: "253973116",
+      size: "c2-16vcpu-32gb-intel",
+      region: "ams3",
+      sshUser: "builder",
+      workspace: "/home/builder/work",
+      networkType: "private",
+      port: "2222",
+      providerSetting: "a=b",
+    });
 
     const listed = await runCliWithEnv(installedA.cliPath, homeEnv, [
       "list",

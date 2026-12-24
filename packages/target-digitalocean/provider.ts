@@ -30,7 +30,6 @@ import {
 } from "@otk/target-ssh-core";
 import {
   DIGITALOCEAN_DESCRIPTOR,
-  type DigitalOceanPoolConfig,
   type DigitalOceanStaticConfig,
   formatDoForkTags,
   formatDoInstallTag,
@@ -40,6 +39,7 @@ import {
   parseDoInstanceTag,
   parseDoSshKeyIds,
   publicDigitalOceanConfig,
+  resolveDigitalOceanForkConfig,
   validateDigitalOceanPoolConfig,
   validateDigitalOceanStaticConfig,
   validateDropletId,
@@ -575,8 +575,9 @@ export class DigitalOceanProvider implements TargetProvider {
       input: TargetPoolForkInput,
       signal?: AbortSignal,
     ): Promise<TargetPoolForkResult> => {
-      const poolCfg: DigitalOceanPoolConfig = validateDigitalOceanPoolConfig(
-        pool.config,
+      const poolCfg = resolveDigitalOceanForkConfig(
+        validateDigitalOceanPoolConfig(pool.config),
+        input.overrides,
       );
       if (signal?.aborted) {
         throw new DOMException("Droplet fork aborted", "AbortError");
