@@ -135,7 +135,6 @@ export const adapterBoundaryBaseline: readonly BaselineEntry[] = [
   { path: "tests/browser/behavior/attention/failed-helper-open.spec.ts", rule: "name", count: 1 },
   { path: "tests/browser/behavior/attention/notification-settlement.spec.ts", rule: "name", count: 1 },
   { path: "tests/browser/behavior/attention/project-timer.spec.ts", rule: "name", count: 1 },
-  { path: "tests/browser/behavior/attention/reply-restart.spec.ts", rule: "name", count: 1 },
   { path: "tests/browser/behavior/composer/busy-handoff.spec.ts", rule: "name", count: 1 },
   { path: "tests/browser/behavior/composer/commands.spec.ts", rule: "name", count: 2 },
   { path: "tests/browser/behavior/composer/failure-pointer-ownership.spec.ts", rule: "name", count: 3 },

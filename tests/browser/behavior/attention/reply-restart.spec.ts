@@ -199,7 +199,7 @@ for (
       result: unknown;
     };
     const absentCopy =
-      "This request ended before your answer reached opencode.";
+      "This request ended before your answer reached the agent.";
     if (resumedPending) {
       expect(result).toMatchObject({ ok: true, result: null });
       if (!rejecting) await reply(page, session.id, end);
