@@ -5,6 +5,7 @@ import {
   createTranscriptPaintReporter,
   intersectsViewport,
   observeTranscriptPaint,
+  shouldAutoResyncPaintDrift,
   transcriptPaintFailed,
 } from "../components/transcript-paint.ts";
 
@@ -84,7 +85,7 @@ Deno.test("paint witness waits for an unchanged blank layout and cancels on inva
     frames.clear();
     for (const frame of batch) frame(0);
   };
-  let blank: TranscriptPaintWitness | undefined = {
+  let blank: TranscriptPaintWitness | null | undefined = {
     sessionID: "opcv2-ses_paint",
     temperature: "screen",
     messageCount: 1,
@@ -95,12 +96,14 @@ Deno.test("paint witness waits for an unchanged blank layout and cancels on inva
     clientHeight: 100,
   };
   const reports: TranscriptPaintWitness[] = [];
+  let healthy = 0;
   const observe = () =>
     observeTranscriptPaint(
       () => blank,
       (value) => reports.push(value),
       request,
       cancel,
+      () => healthy++,
     );
   const stop = observe();
   paint();
@@ -120,6 +123,82 @@ Deno.test("paint witness waits for an unchanged blank layout and cancels on inva
   blank = undefined;
   paint();
   assertEquals(reports.length, 1);
+  assertEquals(healthy, 1);
+  observe();
+  blank = null;
+  paint();
+  assertEquals(healthy, 1);
+});
+
+Deno.test("a session and row count get one automatic resync per blank episode", () => {
+  const key = JSON.stringify(["session-paint", 1]);
+  assertEquals(shouldAutoResyncPaintDrift(key, undefined), true);
+  assertEquals(shouldAutoResyncPaintDrift(key, key), false);
+  assertEquals(
+    shouldAutoResyncPaintDrift(JSON.stringify(["session-paint", 2]), key),
+    true,
+  );
+  assertEquals(
+    shouldAutoResyncPaintDrift(JSON.stringify(["session-next", 1]), key),
+    true,
+  );
+});
+
+Deno.test("a healthy paint rearms resync; a persistent blank reports after one retry", () => {
+  const witness: TranscriptPaintWitness = {
+    sessionID: "session-paint",
+    temperature: "screen",
+    messageCount: 1,
+    groupedKeysCount: 1,
+    virtualRange: null,
+    scrollTop: 0,
+    scrollHeight: 100,
+    clientHeight: 100,
+  };
+  const key = JSON.stringify([witness.sessionID, witness.groupedKeysCount]);
+  const frames: FrameRequestCallback[] = [];
+  const outcomes: string[] = [];
+  let sample: TranscriptPaintWitness | undefined = witness;
+  let resyncedKey: string | undefined;
+  function observe() {
+    observeTranscriptPaint(
+      () => sample,
+      () => {
+        if (shouldAutoResyncPaintDrift(key, resyncedKey)) {
+          resyncedKey = key;
+          outcomes.push("resync");
+          observe();
+        } else {
+          outcomes.push("report");
+        }
+      },
+      (frame) => frames.push(frame),
+      () => {},
+      () => {
+        resyncedKey = undefined;
+        outcomes.push("healthy");
+      },
+    );
+  }
+
+  observe();
+  frames.shift()!(0);
+  frames.shift()!(0);
+  assertEquals(outcomes, ["resync"]);
+  sample = undefined;
+  frames.shift()!(0);
+  assertEquals(outcomes, ["resync", "healthy"]);
+
+  sample = witness;
+  observe();
+  frames.shift()!(0);
+  frames.shift()!(0);
+  assertEquals(outcomes, ["resync", "healthy", "resync"]);
+  frames.shift()!(0);
+  assertEquals(outcomes, ["resync", "healthy", "resync"]);
+  frames.shift()!(0);
+  assertEquals(outcomes, ["resync", "healthy", "resync", "report"]);
+  assertEquals(frames, []);
 });
 
 Deno.test("a retired viewport cannot publish an already dispatched blank paint", () => {

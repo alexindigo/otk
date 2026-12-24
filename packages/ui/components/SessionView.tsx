@@ -142,6 +142,7 @@ import {
   createTranscriptPaintReporter,
   intersectsViewport,
   observeTranscriptPaint,
+  shouldAutoResyncPaintDrift,
   transcriptPaintFailed,
 } from "./transcript-paint.ts";
 export default function SessionView(props: {
@@ -1058,11 +1059,11 @@ export default function SessionView(props: {
   });
   onCleanup(() => releaseHighlighting?.());
   const transcriptWindow = "Transcript messages";
-  const samplePaint = (): TranscriptPaintWitness | undefined => {
+  const samplePaint = (): TranscriptPaintWitness | null | undefined => {
     const metrics = following?.paintMetrics();
-    if (!list?.isConnected || !metrics?.clientHeight) return;
+    if (!list?.isConnected || !metrics?.clientHeight) return null;
     const sessionID = props.info?.id;
-    if (!sessionID) return;
+    if (!sessionID) return null;
     const temperature = props.transcript?.state.temperature ?? "screen";
     const paint = temperature === "screen"
       ? virtualWindow()?.paint?.()
@@ -1089,11 +1090,14 @@ export default function SessionView(props: {
       ...metrics,
     };
   };
-  const showMessages = () => {
+  function resyncTranscriptPaint() {
     interaction.anchor(null);
     interaction.resetMeasurements();
     following?.follow();
     setPaintAttempt((attempt) => attempt + 1);
+  }
+  const showMessages = () => {
+    resyncTranscriptPaint();
     setPaintFailure(undefined);
     list?.focus({ preventScroll: true });
   };
@@ -1101,6 +1105,20 @@ export default function SessionView(props: {
     // The branch owner chooses a single viewport. The live geometry and its
     // diagnostics only exist while that viewport owns the transcript slot.
     let settledCursor = props.transcript?.state.olderCursor;
+    let observedSessionID: string | undefined;
+    let lastAutoResyncKey: string | undefined;
+    function resetAutoResync() {
+      lastAutoResyncKey = undefined;
+    }
+    function handleBlankPaint(witness: TranscriptPaintWitness) {
+      const key = JSON.stringify([witness.sessionID, witness.groupedKeysCount]);
+      if (shouldAutoResyncPaintDrift(key, lastAutoResyncKey)) {
+        lastAutoResyncKey = key;
+        resyncTranscriptPaint();
+        return;
+      }
+      setPaintFailure(witness);
+    }
     createEffect(() => {
       const snapshot = geometry(), transcript = props.transcript;
       const state = transcript?.state;
@@ -1136,13 +1154,24 @@ export default function SessionView(props: {
       keys: renderableRows().keys,
       revision: recordGroups().revision,
       paint: paintRevision(),
+      attempt: paintAttempt(),
       geometry: geometry()?.revision,
       temperature: props.transcript?.state.temperature,
       ready: !props.loading && !props.paging,
       failed: !!paintFailure(),
-    }), ({ keys, ready, failed }) => {
+    }), ({ sessionID, keys, ready, failed }) => {
+      if (sessionID !== observedSessionID) {
+        observedSessionID = sessionID;
+        resetAutoResync();
+      }
       if (!keys.length || !ready || failed) return;
-      return observeTranscriptPaint(samplePaint, setPaintFailure);
+      return observeTranscriptPaint(
+        samplePaint,
+        handleBlankPaint,
+        requestAnimationFrame,
+        cancelAnimationFrame,
+        resetAutoResync,
+      );
     });
     const reportPaint = createTranscriptPaintReporter();
     createEffect(
