@@ -3,10 +3,14 @@ import { assert, assertEquals, assertStrictEquals } from "@std/assert";
 import type { CapabilityName } from "@otk/protocol";
 import { manualEnvironment } from "../../../tests/support/manual-environment.ts";
 import { manualHistory } from "../../../tests/support/manual-history.ts";
-import { fixturePage } from "../../../tests/support/message-pages.ts";
+import {
+  fixtureMessagePolicy,
+  fixturePage,
+} from "../../../tests/support/message-pages.ts";
 import {
   FakeHost,
   type FakeHostOptions,
+  hostFailure,
 } from "../../../tests/story/kit/fake-host.ts";
 import { drain, until } from "../../../tests/story/kit/waits.ts";
 import { createDisclosures } from "../disclosure.ts";
@@ -117,6 +121,41 @@ Deno.test("a page's session owner reaches the runtime's resources before the ind
     assertEquals(client.index.getMetadata("local", "s1"), undefined);
     assertEquals(client.resources.declares("local", "prompt", "s1"), true);
   } finally {
+    client.resources.stop();
+    client.dispose();
+  }
+});
+
+Deno.test("a transcript timer inside the runtime fires only when its environment advances", async () => {
+  const { runtime: client, environment, host } = runtime();
+  host.on("session.messages", {
+    times: 1,
+    reply: { error: { ...hostFailure("busy"), retry: "same-intent" } },
+  }).on("session.messages", { reply: { result: fixturePage("s1") } })
+    .allowSubscriptions("s1");
+  const reads = () => host.callsTo("session.messages").length;
+  try {
+    await client.reload.ready;
+    client.sidecars.start();
+    await until(() => host.connected, "the server welcomed");
+    client.session.open({ sidecarId: "local", sessionID: "s1" });
+    await until(
+      () => client.session.state.continuity === "missing",
+      "the failed read",
+      { observe: () => client.session.state },
+    );
+    environment.advance(fixtureMessagePolicy.retryms - 1);
+    await drain();
+    assertEquals(reads(), 1, "the retry waits for the environment");
+    environment.advance(1);
+    await until(
+      () => client.session.state.continuity === "ready",
+      "the retried read",
+      { observe: () => [reads(), client.session.state.continuity] },
+    );
+    assertEquals(reads(), 2);
+  } finally {
+    client.session.stop();
     client.resources.stop();
     client.dispose();
   }

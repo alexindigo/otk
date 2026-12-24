@@ -290,6 +290,7 @@ export function createClientRuntime(
     (id) => resources.localCache?.(id),
     (target, owner) =>
       resources.rememberSessionOwner(target.sidecarId, target.sessionID, owner),
+    environment,
   );
   const hasServer = (id: string) =>
     sidecars.state.list.some((server) => server.id === id);
