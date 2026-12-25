@@ -320,6 +320,15 @@ def stage_inputs(source, selected, directory):
     (directory / 'input.json').write_text(json.dumps(selected))
 
 
+def stage_baselines(source, ref, directory):
+    ref = subprocess.check_output(
+        ['git', '-C', source, 'rev-parse', '--verify', ref + '^{commit}'],
+        text=True).strip()
+    selected = selection(source, ref, ref, [], scope=None)
+    stage_inputs(source, selected, directory)
+    print(selected['tracked'])
+
+
 def receipt_errors(receipt, selected):
     if (receipt.get('schema') != 1 or receipt.get('stage') != selected['stage'] or
             any(receipt.get(k) != selected[k] for k in ('base', 'candidate', 'tracked', 'mode')) or
@@ -451,6 +460,21 @@ def selftest():
         bootstrap = selection(work, docs, install, set(setup))
         assert bootstrap['mode'] == 'bootstrap' and len(bootstrap['proposed']) == 16
         assert require_singleton(bootstrap, setup, 2)
+        commit = subprocess.check_output(
+            [*git, '-c', 'user.name=Visual Test', '-c', 'user.email=visual@example.test',
+             'commit-tree', install, '-m', 'baseline'], text=True).strip()
+        subprocess.run([*git, 'update-ref', 'HEAD', commit], check=True)
+        baseline_dir = root / '.git' / 'nightly-input'
+        staged = subprocess.check_output(
+            [sys.executable, __file__, '--baselines', work, 'HEAD', str(baseline_dir)],
+            text=True).strip()
+        baseline = checked_json((baseline_dir / 'input.json').read_text())
+        assert baseline['mode'] == 'check' and baseline['expected'] == []
+        assert baseline['scope'] is None and staged == baseline['tracked']
+        assert baseline['base'] == commit and baseline['candidate'] == commit
+        assert baseline['approved'] == baseline['proposed']
+        for path in PNGS:
+            assert (baseline_dir / 'approved' / path).read_text() == path
         selftest_visual_hook_paths(work, write_tree, install)
         selftest_declared_geometry(work, write_tree, install, registry)
         edit = write_tree({'README': 'updated'})
@@ -492,7 +516,11 @@ if __name__ == '__main__':
         selftest()
     else:
         try:
-            source, base, candidate, directory = sys.argv[1:5]
-            hook(source, base, candidate, pathlib.Path(directory))
+            if sys.argv[1] == '--baselines':
+                _, source, ref, directory = sys.argv[1:]
+                stage_baselines(source, ref, pathlib.Path(directory))
+            else:
+                source, base, candidate, directory = sys.argv[1:5]
+                hook(source, base, candidate, pathlib.Path(directory))
         except (ValueError, TypeError, KeyError) as error:
             sys.exit('visual-hook: ' + str(error))
