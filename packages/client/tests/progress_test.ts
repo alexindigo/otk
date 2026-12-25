@@ -7,6 +7,8 @@ import {
 } from "../progress.ts";
 import type { ProgressFacts } from "@otk/protocol";
 import { ManualClock } from "../../../tests/support/manual-clock.ts";
+import { manualEnvironment } from "../../../tests/support/manual-environment.ts";
+import { createState } from "../state.ts";
 const facts = (completed = 0, activeMs = 0): ProgressFacts => ({
   generation: "one",
   phase: "summaries",
@@ -198,6 +200,35 @@ Deno.test("scoped progress follows directory evidence and publishes phase change
     assertEquals(owner.has("/ready"), false);
     assertEquals(owner.phase("/ready"), undefined);
     assertEquals(display("/ready").text, `${label}: 12 of 100`);
+  } finally {
+    release();
+    owner.stop();
+  }
+});
+
+Deno.test("progress publishes and dates its display by its environment", () => {
+  const environment = manualEnvironment({ now: 1_000 });
+  const owner = createProgress(createState, environment);
+  let publications = 0;
+  const release = owner.subscribe(() => publications++);
+  const live = { ...facts(5, 500), started: 1_000, advanced: 1_000 };
+  try {
+    owner.receive("scope", live);
+    assertEquals(environment.clock.pending, 1);
+    environment.advance(1_000);
+    assertEquals(publications, 1);
+    environment.advance(60_000);
+    assertEquals(
+      owner.display("scope", "Summaries"),
+      owner.display("scope", "Summaries", 62_000),
+    );
+    assert(
+      owner.display("scope", "Summaries").text !==
+        owner.display("scope", "Summaries", 1_000).text,
+      "the display depends on the time it is read",
+    );
+    owner.stop();
+    assertEquals(environment.clock.pending, 0);
   } finally {
     release();
     owner.stop();

@@ -1,0 +1,88 @@
+{
+  "spawns the native harness binary": [
+    "packages/harness-opencode-v1/tests/bootstrap-activity_test.ts",
+    "packages/harness-opencode-v1/tests/bootstrap-authority_test.ts",
+    "packages/harness-opencode-v1/tests/message-pages_test.ts",
+    "packages/harness-opencode-v1/tests/pending-routing_test.ts",
+    "packages/harness-opencode-v1/tests/permission-directory_test.ts",
+    "packages/harness-opencode-v1/tests/permission-state_test.ts",
+    "packages/harness-opencode-v1/tests/project-summary-budget_test.ts",
+    "packages/harness-opencode-v2-server/tests/activity-native_test.ts",
+    "packages/harness-opencode-v2-server/tests/activity-review_test.ts",
+    "packages/harness-opencode-v2-server/tests/project-inventory_test.ts",
+    "packages/harness-opencode-v2-server/tests/startup-resync_test.ts",
+    "packages/harness-opencode-v2-server/tests/transfer_test.ts",
+    "tests/reuse/client_test.ts",
+    "tests/reuse/digest_test.ts",
+    "tests/reuse/harness_test.ts",
+    "tests/reuse/transcript_test.ts",
+    "tests/support/history-fixture_test.ts",
+    "tests/support/sidecar_test.ts",
+    "tests/unit/core/approvals_test.ts",
+    "tests/unit/core/capability-effects_test.ts",
+    "tests/unit/core/capability-reads_test.ts",
+    "tests/unit/core/digest-batch_test.ts",
+    "tests/unit/core/digest-channel_test.ts",
+    "tests/unit/core/digest-deletion-channel_test.ts",
+    "tests/unit/core/digest-new-deletion_test.ts",
+    "tests/unit/core/digest-publication-priority_test.ts",
+    "tests/unit/core/digest-read-cancel_test.ts",
+    "tests/unit/core/digest-recovery_test.ts",
+    "tests/unit/core/digest-replay-validity_test.ts",
+    "tests/unit/core/digest-worker_test.ts",
+    "tests/unit/core/error-boundaries_test.ts",
+    "tests/unit/core/held-publication_test.ts",
+    "tests/unit/core/helper-discovery_test.ts",
+    "tests/unit/core/identity-batch_test.ts",
+    "tests/unit/core/idle-ingress_test.ts",
+    "tests/unit/core/instance-digest_test.ts",
+    "tests/unit/core/manual-worker-clock_test.ts",
+    "tests/unit/core/message-admission_test.ts",
+    "tests/unit/core/revert-attachment-owner_test.ts",
+    "tests/unit/core/service-lifetime_test.ts",
+    "tests/unit/core/service_test.ts",
+    "tests/unit/core/session-handoff_test.ts",
+    "tests/unit/core/session-reads_test.ts",
+    "tests/unit/delivery-retention_test.ts",
+    "tests/unit/held-native-lanes_test.ts",
+    "tests/unit/native-render-owner-loss_test.ts",
+    "tests/unit/notices-scenario_test.ts",
+    "tests/unit/pending-inventory_test.ts",
+    "tests/unit/request-lifetime_test.ts",
+    "tests/unit/scale-readiness_test.ts",
+    "tests/unit/supervision-adapters_test.ts",
+    "tests/unit/v1-first-turn-setup_test.ts",
+    "tests/unit/v2-synthetic-startup_test.ts",
+    "tests/unit/visual-run-failed_test.ts",
+    "tests/unit/ws-client-index_test.ts"
+  ],
+  "binds a Unix socket whose TMPDIR path can exceed SUN_LEN": [
+    "packages/signing/tests/git-wrapper_test.ts",
+    "tests/unit/core/signing-broker_test.ts",
+    "tests/unit/core/target-broker_test.ts"
+  ],
+  "needs the prepared terminal binary under build/": [
+    "tests/unit/core/terminals/binary_test.ts"
+  ],
+  "asserts the prepare:test output of the unit runner": [
+    "tests/unit/unit-worker-errors_test.ts"
+  ],
+  "checks the npm/Playwright browser inventory": [
+    "scripts/tests/selection_test.ts"
+  ],
+  "registers no tests": [
+    "packages/ui/tests/capability_types_test.ts",
+    "packages/ui/tests/highlight-leases_test.ts",
+    "tests/unit/core/reader-connection_test.ts"
+  ],
+  "drives a real browser through Playwright": [
+    "packages/ui/tests/command-sentinel_test.ts"
+  ],
+  "races on lock release under the parallel lane (failed 1 of 7 runs; runs in test:unit)": [
+    "tests/unit/core/state-lock_test.ts"
+  ],
+  "reopens a database right after closing it and can find it locked under the parallel lane (runs in test:unit)": [
+    "tests/unit/core/provider-area_test.ts",
+    "tests/unit/core/reader-storage_test.ts"
+  ]
+}

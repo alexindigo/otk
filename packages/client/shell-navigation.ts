@@ -62,6 +62,7 @@ import {
 } from "./session.ts";
 import { createState, type StateFactory } from "./state.ts";
 import { LOCAL_SIDECAR } from "./sidecars.ts";
+import { browserEnvironment, type ClientEnvironment } from "./environment.ts";
 import {
   buildDraftCreateParams,
   type CreateSessionIntent,
@@ -419,6 +420,16 @@ export interface ShellNavigation {
   start(): void;
   stop(): void;
 }
+/** The pause after a waiting creation's row turns ready, before its draft
+ * moves to the created session. */
+export const READY_ROW_PAUSE_MS = 180;
+/** Wait out the ready-row pause on the given environment's clock. */
+export function readyRowPause(environment: ClientEnvironment): Promise<void> {
+  return new Promise((resolve) =>
+    environment.setTimeout(resolve, READY_ROW_PAUSE_MS)
+  );
+}
+
 /** One owner for accepted routes, creation intents and viewed-session bookkeeping. */
 export function createShellNavigation(o: {
   resources: ServerResources;
@@ -433,12 +444,16 @@ export function createShellNavigation(o: {
   ): boolean | Promise<boolean>;
   forkReplyTime(at: number): string;
   environment?: NavigationEnvironment;
+  /** Clock and timers; the browser page by default. (`environment` is the
+   * history/location seam this owner already had.) */
+  clientEnvironment?: ClientEnvironment;
   factory?: StateFactory;
   /** Only for synchronous consumers, whose pane reads are already committed. */
   synchronousOpenPane?: boolean;
   reportOperation?: import("./failure-features.ts").OperationReportPort;
 }): ShellNavigation {
   const { resources, actions, guard, session } = o;
+  const clientEnvironment = o.clientEnvironment ?? browserEnvironment();
   const store = (o.factory ?? createState)<ShellNavigationState>({
     settings: false,
     revisit: 0,
@@ -448,7 +463,8 @@ export function createShellNavigation(o: {
   // A helper's text box has its own explicit Open intent. Keep it in the
   // tab checkpoint, independently of the server's D91 roster retention.
   const composers = (o.factory ?? createState)({ opened: [] as string[] });
-  let revision = 0,
+  let stopped = false,
+    revision = 0,
     viewed = "",
     viewedFinish = 0,
     viewedRun: string | undefined,
@@ -2578,7 +2594,7 @@ export function createShellNavigation(o: {
       if (!recovery) {
         pending.row = { ...pending.row, phase: "ready" };
         taskNavigation.waiting(target, pending.row);
-        await new Promise((resolve) => setTimeout(resolve, 180));
+        await readyRowPause(clientEnvironment);
         if (!currentRequest()) return;
         const draftKey = sessionKey(sidecarId, pending.row.id);
         const draft = o.drafts.current(draftKey);
@@ -3325,6 +3341,8 @@ export function createShellNavigation(o: {
     },
     start: navigation.start,
     stop() {
+      if (stopped) return;
+      stopped = true;
       recoveryController?.abort();
       advanceIntent();
       acknowledging = undefined;

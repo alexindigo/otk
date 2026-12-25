@@ -88,6 +88,11 @@ import {
   type TranscriptReply,
 } from "./transcript-projection.ts";
 import type { LocalCache } from "./local-cache.ts";
+import {
+  browserEnvironment,
+  type ClientEnvironment,
+  type EnvironmentTimer,
+} from "./environment.ts";
 
 function promptAfter(
   previous: LatestPrompt | undefined,
@@ -444,6 +449,7 @@ export function createTranscript(
   verdicts?: SessionVerdicts,
   cache?: LocalCache,
   onSessionOwner?: (target: BodyTarget, owner: string) => void,
+  environment: ClientEnvironment = browserEnvironment(),
 ): TranscriptOwner {
   // This transcript owns its read failures (plan decision 3): one notice
   // cause per failure kind, retired when a read of this session succeeds.
@@ -542,7 +548,7 @@ export function createTranscript(
       }, signal),
     limit: SOURCE_RESULTS,
   });
-  const readProgress = createProgress(factory);
+  const readProgress = createProgress(factory, environment);
   let readFacts: import("@otk/protocol").ProgressFacts | undefined;
   let readLabel = "Loading messages";
   let boundaryRead: {
@@ -591,7 +597,7 @@ export function createTranscript(
     generation: string,
     messages = 0,
   ) => {
-    const now = Date.now();
+    const now = environment.now();
     readFacts = {
       generation,
       phase,
@@ -1085,11 +1091,11 @@ export function createTranscript(
       : undefined;
   };
   let resuming = false;
-  let missing = false, retry: ReturnType<typeof setTimeout> | undefined;
+  let missing = false, retry: EnvironmentTimer | undefined;
   let retryAttempt = 0;
   let pendingRecovery: (() => void) | undefined;
   let hasBaseline = false;
-  let cacheSaveTimer: ReturnType<typeof setTimeout> | undefined;
+  let cacheSaveTimer: EnvironmentTimer | undefined;
   const persistCachedWindow = () => {
     if (
       !cache || cache.principal !== cachePrincipal || !hasBaseline ||
@@ -1100,7 +1106,7 @@ export function createTranscript(
     if (snapshot.length) void cache.saveTranscript(target.sessionID, snapshot);
   };
   const cancelCacheSave = () => {
-    clearTimeout(cacheSaveTimer);
+    environment.clearTimeout(cacheSaveTimer);
     cacheSaveTimer = undefined;
   };
   const scheduleCacheSave = (message: Message) => {
@@ -1113,7 +1119,7 @@ export function createTranscript(
     ) return;
     const principal = cache.principal;
     cancelCacheSave();
-    cacheSaveTimer = setTimeout(() => {
+    cacheSaveTimer = environment.setTimeout(() => {
       cacheSaveTimer = undefined;
       if (cache.principal === principal) persistCachedWindow();
     }, 500);
@@ -1366,7 +1372,7 @@ export function createTranscript(
   const current = (id: number, request: number) =>
     id === generation && request === load;
   function cancelReadRetry(): void {
-    clearTimeout(retry);
+    environment.clearTimeout(retry);
     retry = undefined;
     pendingRecovery = undefined;
   }
@@ -1400,7 +1406,7 @@ export function createTranscript(
     }
     pendingRecovery = recover;
     const id = generation;
-    retry = setTimeout(
+    retry = environment.setTimeout(
       () => {
         cancelReadRetry();
         if (selected && id === generation) recover();

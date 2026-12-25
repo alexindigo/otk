@@ -156,9 +156,14 @@ export * from "./server-notes.ts";
 export {
   browserStorage,
   browserStorageNotice,
+  type EnvironmentStorage,
   onBrowserStorageUnavailable,
+  type StorageEnvironment,
   tryStorageOperation,
+  type WebStorageArea,
 } from "./browser-storage.ts";
+export * from "./environment.ts";
+export * from "./runtime.ts";
 export * from "./text-size.ts";
 export * from "./server-resources.ts";
 export * from "./knowledge-search.ts";

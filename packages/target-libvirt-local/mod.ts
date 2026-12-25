@@ -27,6 +27,7 @@ export {
   LibvirtLocalProvider,
   type LibvirtProviderPorts,
   parseUvmForkResult,
+  uvmForkArtifactPaths,
 } from "./provider.ts";
 export type { SshProcess, SshSpawner } from "@otk/target-ssh-core";
 export {
