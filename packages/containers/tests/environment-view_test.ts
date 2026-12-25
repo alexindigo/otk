@@ -160,6 +160,19 @@ Deno.test("container view has epoch/home and uses argv for lookups and stdin for
   f.exit();
 });
 
+Deno.test("run and pipe pass unset names to the launcher", async function passUnset() {
+  for (const kind of ["run", "pipe"] as const) {
+    const f = fixture();
+    const p = f.view().facets.process!;
+    await p[kind]!({ argv: ["cat"], unset: ["INHERITED"] }, call);
+    assertEquals(
+      String(f.input[0]).split("\n")[1],
+      '{"argv":["cat"],"env":{},"unset":["INHERITED"]}',
+    );
+    f.exit();
+  }
+});
+
 Deno.test("attached run handles expose output and are fenced by instance and epoch", async function handleOwnership() {
   const f = fixture();
   const p = f.view().facets.process!;

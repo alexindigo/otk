@@ -91,6 +91,10 @@ export interface Home {
 export interface ProcessInput {
   argv: readonly string[];
   env?: Readonly<Record<string, string>>;
+  /** Names removed from the environment the process would inherit. A name that
+   * is also in env ends up set.
+   */
+  unset?: readonly string[];
   cwd?: string;
   stdin?: Uint8Array;
 }
@@ -114,6 +118,10 @@ export interface RunResult {
 export interface PipeInput {
   argv: readonly string[];
   env?: Readonly<Record<string, string>>;
+  /** Names removed from the environment the process would inherit. A name that
+   * is also in env ends up set.
+   */
+  unset?: readonly string[];
   cwd?: string;
 }
 
