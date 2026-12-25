@@ -37,6 +37,8 @@ export interface Frame {
   supersedes?: readonly string[];
   tool_use_result?: unknown;
   tool_result_meta?: unknown;
+  /** Set when nobody was there to answer an ask. */
+  toolDenialUnanswered?: unknown;
 }
 
 export type Changes = Omit<TranscriptReport, "stream" | "session">;
@@ -56,6 +58,8 @@ interface Entry {
   framed: Record<StreamKind, number>;
   blocks: Map<number, Block>;
   uuids: Set<string>;
+  /** The last stored entry of the message, its tool results included. */
+  last?: string;
   lastAt: number;
 }
 
@@ -141,7 +145,10 @@ function endedCalls(frame: Frame): Map<string, Ended> {
     objects(frame.tool_result_meta).flatMap((row): [string, Ended][] => {
       const id = text(row.id);
       if (!id) return [];
-      if (/^stopped/.test(text(row.call_ended) ?? "")) {
+      if (
+        frame.toolDenialUnanswered !== undefined ||
+        /^stopped/.test(text(row.call_ended) ?? "")
+      ) {
         return [[id, "stopped"]];
       }
       return refused.test(text(row.non_execution_kind) ?? "")
@@ -194,6 +201,22 @@ export class Conversation {
 
   has(id: string): boolean {
     return this.#byID.has(id);
+  }
+
+  /** Claude Code's own ID of the end of a message, to cut a fork there. */
+  boundary(id: string): string | undefined {
+    const entry = this.#byID.get(id);
+    return entry && (entry.last ?? entry.fact.id);
+  }
+
+  /** What a turn cost belongs to the turn; it is shown on its last reply. */
+  charge(cost: number) {
+    const entry = this.#entries.findLast(({ fact }) =>
+      fact.role === "assistant"
+    );
+    if (!entry) return;
+    entry.fact.cost = cost;
+    this.#changed(entry);
   }
 
   tool(callID: string) {
@@ -258,7 +281,7 @@ export class Conversation {
     if (results.length) {
       const ended = endedCalls(frame);
       for (const result of results) {
-        this.#result(result, frame.tool_use_result, ended, at);
+        this.#result(result, frame.tool_use_result, ended, at, uuid);
       }
       return;
     }
@@ -309,7 +332,10 @@ export class Conversation {
     const id = text(message?.id) ?? frame.uuid;
     if (!message || !id) return;
     const entry = this.#reply(id, text(message.model), at);
-    if (frame.uuid) entry.uuids.add(frame.uuid);
+    if (frame.uuid) {
+      entry.uuids.add(frame.uuid);
+      entry.last = frame.uuid;
+    }
     entry.lastAt = at;
     if (message.stop_reason != null || !entry.fact.tokens) {
       const tokens = tokenFact(message.usage);
@@ -394,6 +420,7 @@ export class Conversation {
     detail: unknown,
     ended: ReadonlyMap<string, Ended>,
     at: number,
+    uuid?: string,
   ) {
     const callID = text(block.tool_use_id);
     const known = callID ? this.#tools.get(callID) : undefined;
@@ -408,13 +435,14 @@ export class Conversation {
         (agent ? this.ports.agent?.(agent) : undefined),
     });
     known.entry.lastAt = at;
+    known.entry.last = uuid ?? known.entry.last;
     this.#partChanged(known.entry, known.part);
   }
 
   /** A subagent became known while its call is still running. */
-  link(callID: string, child: SessionID) {
-    const known = this.#tools.get(callID);
-    if (!known?.part.call || known.part.call.childSessionID === child) return;
+  startedAgent(callID: string, agent: string) {
+    const child = this.ports.agent?.(agent), known = this.#tools.get(callID);
+    if (!child || !known?.part.call) return;
     known.part.call = { ...known.part.call, childSessionID: child };
     this.#partChanged(known.entry, known.part);
   }

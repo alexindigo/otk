@@ -93,10 +93,14 @@ export async function realAdapter(
       clearTimeout(timer);
       assert(test(), `never happened: ${test}`);
     },
-    async create() {
+    /** How many sessions of `claude` were started. */
+    started: () =>
+      place.inputs.filter(({ argv }) => argv.includes("--input-format")).length,
+    async create(title?: string) {
       const { session } = await adapter.capabilities["sessions.create"]!
         .create!({
           workspace: { kind: "directory", path: place.project },
+          title,
           idempotencyKey: crypto.randomUUID(),
         }, call());
       await adapter.capabilities["sessions.live"]!.hold!(

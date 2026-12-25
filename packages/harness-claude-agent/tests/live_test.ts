@@ -5,6 +5,7 @@ import {
   LiveSession,
   PromptQueue,
   resultProblem,
+  taskOutcome,
   type Timing,
 } from "../live.ts";
 import { type Changes, Conversation } from "../messages.ts";
@@ -18,7 +19,9 @@ export function manualTiming() {
   const timers = new Set<{ ms: number; run: () => void }>();
   const timing: Timing = {
     stopms: 1000,
+    shutdownms: 500,
     refreshms: 10,
+    agentms: 20,
     after(ms, run) {
       const timer = { ms, run };
       timers.add(timer);
@@ -38,7 +41,11 @@ export function manualTiming() {
   };
 }
 
-function session({ stored = false }: { stored?: boolean } = {}) {
+function session(
+  { stored = false, exits = true }: { stored?: boolean; exits?: boolean } = {},
+) {
+  const exited = Promise.withResolvers<void>();
+  if (exits) exited.resolve();
   const frames = new PromptQueue() as unknown as {
     push(frame: unknown): void;
     end(): void;
@@ -78,6 +85,7 @@ function session({ stored = false }: { stored?: boolean } = {}) {
       activity: () =>
         states.push(live.turn ? "busy" : live.terminal?.outcome ?? "idle"),
       ended: () => states.push("ended"),
+      exited: () => exited.promise,
       stored: () => Promise.resolve(stored),
     },
     (queue) => {
@@ -101,6 +109,7 @@ function session({ stored = false }: { stored?: boolean } = {}) {
     changes,
     clock,
     interrupted,
+    exited,
     sent: () => prompts[Symbol.asyncIterator](),
     async frame(...values: unknown[]) {
       for (const value of values) frames.push(value);
@@ -280,7 +289,7 @@ Deno.test("subagent output never enters the parent's conversation", async () => 
 Deno.test("a failed turn tells why", async () => {
   const s = session();
   void s.send(one);
-  await s.frame(lifecycle(one, "started"), {
+  await s.frame(lifecycle(one, "started"), reply("e", "API Error: no"), {
     ...success,
     is_error: true,
     result: "API Error: no",
@@ -289,6 +298,11 @@ Deno.test("a failed turn tells why", async () => {
     "failed",
     "API Error: no",
   ]);
+  assertEquals(
+    s.live.conversation.messages.at(-1)?.interrupted,
+    false,
+    "nobody stopped it",
+  );
   assertEquals(resultProblem({ errors: ["a", 1, "b"] }), "a\nb");
   assertEquals(resultProblem({}), "Claude Code failed.");
 });
@@ -383,7 +397,117 @@ Deno.test("housekeeping tasks are not work", () => {
       kind: "execution",
       title: "Look",
       startedAt: undefined,
-      agent: "a",
     }],
   );
+});
+
+Deno.test("a subagent is told apart from its parent until it ends", async () => {
+  const s = session();
+  void s.send(one);
+  await s.frame(lifecycle(one, "started"), {
+    type: "system",
+    subtype: "task_started",
+    task_id: "a1",
+    task_type: "local_agent",
+    tool_use_id: "t",
+    description: "Look",
+  });
+  assertEquals(s.live.run("a1")?.title, "Look");
+  await s.frame({
+    type: "system",
+    subtype: "task_updated",
+    task_id: "a1",
+    patch: { status: "running" },
+  });
+  assertEquals(s.live.run("a1") !== undefined, true);
+  await s.frame({
+    type: "system",
+    subtype: "task_notification",
+    task_id: "a1",
+    status: "completed",
+  });
+  assertEquals(s.live.run("a1"), undefined);
+  assertEquals(
+    ["completed", "failed", "killed", "stopped", "running"].map(taskOutcome),
+    ["succeeded", "failed", "interrupted", "interrupted", undefined],
+  );
+});
+
+Deno.test("a turn costs what the total grew by, on its last reply", async () => {
+  const s = session();
+  const cost = () => s.live.conversation.messages.at(-1)?.cost;
+  void s.send(one);
+  await s.frame(lifecycle(one, "started"), reply("m1", "a"), {
+    ...success,
+    total_cost_usd: 3,
+  });
+  assertEquals(cost(), null, "what the session cost before is not known");
+  void s.send(two);
+  await s.frame(lifecycle(two, "started"), reply("m2", "b"), {
+    ...success,
+    total_cost_usd: 5,
+  });
+  assertEquals(cost(), 2);
+});
+
+Deno.test("a missing sign-in is told as what to do about it", async () => {
+  const s = session();
+  void s.send(one);
+  await s.frame(
+    lifecycle(one, "started"),
+    { ...reply("m1", "Please run /login"), error: "authentication_failed" },
+    { ...success, is_error: true, result: "Please run /login" },
+  );
+  assertEquals(s.live.problem, "Run claude auth login in this container.");
+});
+
+Deno.test("a session is over only when its process is gone", async () => {
+  const s = session({ exits: false });
+  let done = false;
+  void s.live.close().then(() => done = true);
+  await s.frame();
+  s.live.query.close();
+  await tick();
+  assertEquals([s.live.over, done], [true, false]);
+  s.exited.resolve();
+  await s.live.done;
+});
+
+Deno.test("shutting down interrupts a turn first, but does not wait for ever", async () => {
+  const s = session();
+  void s.send(one);
+  await s.frame(lifecycle(one, "started"));
+  const ended = s.live.shutdown();
+  await tick();
+  assertEquals([s.calls, s.clock.pending()], [["interrupt"], [500]]);
+  await s.frame({ ...success, is_error: true });
+  await ended;
+  assertEquals([s.calls, s.clock.pending()], [["interrupt", "close"], []]);
+  assertEquals(s.live.terminal?.outcome, "interrupted");
+  const stuck = session();
+  void stuck.send(one);
+  await stuck.frame(lifecycle(one, "started"));
+  const killed = stuck.live.shutdown();
+  stuck.clock.fire(500);
+  await killed;
+  assertEquals(stuck.live.terminal?.outcome, "interrupted");
+});
+
+Deno.test("an older claude that announces nothing still confirms its prompts", async () => {
+  const s = session(), first = s.send(one);
+  await s.frame(
+    { type: "system", subtype: "init" },
+    reply("m1", "Hi"),
+    success,
+  );
+  assertEquals(await first, "started");
+  const second = s.send(two);
+  await s.frame(success);
+  assertEquals(await second, "started");
+  assertEquals(s.live.conversation.messages.map(({ id }) => id), [
+    one,
+    "m1",
+    two,
+  ]);
+  assertEquals(s.live.settled, true);
 });

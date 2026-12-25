@@ -74,7 +74,8 @@ async function setup() {
     `${agent}.meta.json`,
     line({ toolUseId: "task", description: "Look around" }),
   );
-  const place = localPlace({ HOME: home, PATH: Deno.env.get("PATH")! });
+  // No `claude` here: whatever these reads do, they do without it.
+  const place = localPlace({ HOME: home, PATH: "/usr/bin:/bin" });
   const recording = recordingContext();
   const adapter = new ClaudeAdapter(
     recording.context,

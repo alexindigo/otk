@@ -26,6 +26,14 @@ Approvals and questions live only as long as the process that asked. An ask that
 needs a person, a session grant and a plan have option kinds of their own, so
 OTK never takes them automatically.
 
+Rename, remove and fork go through the SDK's session functions; compacting sends
+`/compact`. A session is never removed under a running process: a working one is
+refused, an idle one is ended first. A subagent is a session under the call that
+started it, read-only, shown from its own file. A turn's cost is the difference
+between two running totals and is shown on its last reply; the first turn after
+a restart has no known start and shows none. A missing sign-in is a problem of
+an instance that stays connected.
+
 This package is not registered in production yet.
 
 ## Tests
@@ -41,3 +49,5 @@ the real `claude` with a scripted model server, and need no login:
 - `tests/real-live.ts`: turns, steer, stop, background work, models, and that
   live and stored conversations are equal.
 - `tests/real-requests.ts`: approvals, session grants, questions and plans.
+- `tests/real-actions.ts`: rename, fork, remove, compact, subagents, cost and a
+  missing sign-in.

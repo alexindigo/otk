@@ -14,11 +14,7 @@ Deno.test("a new session streams, runs a command, and reads the same after a res
     allowBash,
   );
   const id = await otk.create();
-  assertEquals(
-    otk.place.inputs.filter(({ argv }) => argv[0] !== "python3"),
-    [],
-    "nothing is started before the first prompt",
-  );
+  assertEquals(otk.started(), 0, "the first prompt starts it");
   const receipt = await otk.send(id, "say hello");
   assertEquals(receipt.state, "started");
   await otk.until(() => otk.ended(id));
@@ -52,13 +48,11 @@ Deno.test("a session goes on in the same process, and after a restart in a new o
   await otk.until(() => otk.ended(id));
   await otk.send(id, "second");
   await otk.until(() => otk.ended(id));
-  const started = () =>
-    otk.place.inputs.filter(({ argv }) => argv[0].endsWith("claude")).length;
-  assertEquals(started(), 1);
+  assertEquals(otk.started(), 1);
   await otk.restart();
   await otk.send(id, "third");
   await otk.until(() => otk.ended(id));
-  assertEquals(started(), 2);
+  assertEquals(otk.started(), 2);
   assertEquals(texts(await otk.history(id)), [
     ["user", "first"],
     ["assistant", "One"],
@@ -203,6 +197,16 @@ Deno.test("a chosen model and effort are used; the list comes from Claude Code",
   await otk.until(() => otk.ended(id));
   assert(asked()?.model.includes("opus"), asked()?.model);
   assertEquals(asked()?.output_config?.effort, "high");
+});
+
+Deno.test("a title given at the start stays", async () => {
+  await using otk = await realAdapter(() => say("Yes."));
+  const id = await otk.create("Named before");
+  await otk.send(id, "first");
+  await otk.until(() => otk.ended(id));
+  await otk.restart();
+  const { session } = await otk.adapter.sessions.get({ id }, call());
+  assertEquals(session.title, "Named before");
 });
 
 Deno.test("a sent prompt can be found again after a restart; an unsent one is absent", async () => {

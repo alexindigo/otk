@@ -16,12 +16,20 @@ import type {
   StopResult,
   StreamID,
 } from "@otk/contract";
+import { readSignIn, signedOutProblem, signInState } from "./account.ts";
+import { actionTarget, SessionActions } from "./actions.ts";
 import { activityFact, failureFact } from "./activity.ts";
 import { AdapterFailure, object, text, unavailable } from "./failure.ts";
 import { PlaceFiles } from "./files.ts";
-import { ClaudeHistory, historyPage } from "./history.ts";
+import { ClaudeHistory, historyPage, untitled } from "./history.ts";
 import { decodeID, encodeID, isSessionID, promptUUID } from "./ids.ts";
-import { LiveSession, PromptQueue, systemTiming, type Timing } from "./live.ts";
+import {
+  type AgentRun,
+  LiveSession,
+  PromptQueue,
+  systemTiming,
+  type Timing,
+} from "./live.ts";
 import { type Changes, Conversation } from "./messages.ts";
 import { listedModel, ModelCatalog, modelCatalog } from "./models.ts";
 import { chosen, promptContent, promptText } from "./prompt.ts";
@@ -32,8 +40,9 @@ import {
   loadSdk,
   type SdkFunctions,
 } from "./sdk.ts";
-import type { ClaudeProcess } from "./spawn.ts";
+import type { ClaudeProcess, PlaceChild } from "./spawn.ts";
 import { ClaudeStore, isAbsent } from "./store.ts";
+import { turnUsage } from "./usage.ts";
 
 /** One start of the adapter in one place. */
 interface Life {
@@ -46,6 +55,7 @@ interface Life {
     >;
   sdk(): Promise<SdkFunctions>;
   history(): Promise<ClaudeHistory>;
+  actions(): Promise<SessionActions>;
   /** Sessions that exist only here until their first prompt. */
   fresh: Promise<Map<SessionID, SessionFact>>;
 }
@@ -56,6 +66,13 @@ interface Failure {
 }
 
 const freshPrefix = "fresh/";
+
+function stillWorking() {
+  return new AdapterFailure(
+    "native-busy",
+    "Claude Code is still working in this session.",
+  );
+}
 
 /** Load once; a failed load can be tried again. */
 function lazy<T>(load: () => Promise<T>): () => Promise<T> {
@@ -78,6 +95,10 @@ export class ClaudeAdapter implements Adapter {
   readonly #failures = new Map<SessionID, Failure>();
   readonly #models: ModelCatalog;
   readonly #requests: RequestQueue;
+  /** What was last reported of each held subagent. */
+  readonly #published = new Map<SessionID, Map<string, string>>();
+  readonly #rereads = new Set<SessionID>();
+  #signedOut = false;
   #revision = 0;
   #life?: Life;
 
@@ -157,6 +178,7 @@ export class ClaudeAdapter implements Adapter {
       release: ({ ids }) => {
         for (const id of ids) {
           this.#held.delete(id);
+          this.#published.delete(id);
           if (!this.#live.has(id)) this.#snapshotted.delete(id);
           this.#closeIdle(id);
         }
@@ -205,6 +227,27 @@ export class ClaudeAdapter implements Adapter {
         Promise.resolve({ items: this.#requests.list(id, "question") }),
       answer: (input, call) => this.#requests.answer(input, call),
     },
+    "sessions.actions": {
+      rename: ({ id, title }, call) => this.#rename(id, title, call),
+      remove: ({ id }, call) => this.#remove(id, call),
+      fork: ({ id, through }, call) => this.#fork(id, through, call),
+      compact: async ({ id }, call) => {
+        const sent = await this.#send({
+          id,
+          correlation: crypto.randomUUID(),
+          parts: [{ kind: "text", text: "/compact" }],
+        }, call);
+        if (sent.state === "blocked") throw stillWorking();
+        return {};
+      },
+    },
+    usage: {
+      get: async ({ id, turnID }, { signal }) =>
+        turnUsage(
+          (await this.#conversation(id, this.#signal(signal))).messages,
+          turnID,
+        ),
+    },
     "prompt.delivery": {
       queue: "after-idle",
       steer: true,
@@ -218,7 +261,7 @@ export class ClaudeAdapter implements Adapter {
         this.#models.demand(input, this.#signal(signal)),
       refresh: async () => {
         this.#active();
-        await this.#models.refresh();
+        await Promise.all([this.#models.refresh(), this.#checkSignIn()]);
         return {};
       },
     },
@@ -248,15 +291,21 @@ export class ClaudeAdapter implements Adapter {
     const { report } = this.context, { stream } = report.open({});
     const controller = new AbortController(), sdk = lazy(this.load);
     const files = new PlaceFiles(process);
+    const stored = lazy(async () => {
+      const functions = await sdk(), store = new ClaudeStore(files, functions);
+      const history = new ClaudeHistory(store, functions);
+      return {
+        history,
+        actions: new SessionActions(store, history, functions),
+      };
+    });
     this.#life = {
       controller,
       stream,
       process: process as Life["process"],
       sdk,
-      history: lazy(async () => {
-        const functions = await sdk();
-        return new ClaudeHistory(new ClaudeStore(files, functions), functions);
-      }),
+      history: async () => (await stored()).history,
+      actions: async () => (await stored()).actions,
       fresh: this.#storedFresh(controller.signal),
     };
     report.status({
@@ -266,6 +315,7 @@ export class ClaudeAdapter implements Adapter {
     });
     report.projects({ stream, authority: "unknown" });
     report.sessions({ stream, bootstrapped: true });
+    void this.#checkSignIn();
     return Promise.resolve({});
   }
 
@@ -273,7 +323,7 @@ export class ClaudeAdapter implements Adapter {
     const life = this.#life;
     if (!life) return {};
     const running = [...this.#live.values()];
-    await Promise.all(running.map((live) => live.close(true)));
+    await Promise.all(running.map((live) => live.shutdown()));
     this.#life = undefined;
     life.controller.abort();
     this.#live.clear();
@@ -281,6 +331,8 @@ export class ClaudeAdapter implements Adapter {
     this.#held.clear();
     this.#snapshotted.clear();
     this.#facts.clear();
+    this.#published.clear();
+    this.#signedOut = false;
     this.context.report.close({ stream: life.stream });
     return {};
   }
@@ -323,11 +375,7 @@ export class ClaudeAdapter implements Adapter {
     try {
       const fact = await (await life.history()).get(id, signal);
       const fresh = await life.fresh;
-      if (fresh.delete(id)) {
-        void this.context.storage?.delete({ key: freshPrefix + id }, {
-          signal: AbortSignal.timeout(10_000),
-        }).catch(() => {});
-      }
+      if (fresh.delete(id)) void this.#dropFresh(id);
       this.#facts.set(id, fact);
       return fact;
     } catch (error) {
@@ -341,19 +389,32 @@ export class ClaudeAdapter implements Adapter {
   async #conversation(id: SessionID, signal: AbortSignal) {
     const life = this.#active(), live = this.#live.get(id);
     if (live) return live.conversation;
+    const { session } = decodeID(id);
     try {
-      return await (await life.history()).conversation(id, signal);
+      return await (await life.history()).conversation(
+        id,
+        signal,
+        this.#agentRun(id) !== undefined,
+      );
     } catch (error) {
       if (isAbsent(error) && (await life.fresh).has(id)) {
-        return new Conversation();
+        return new Conversation({ agent: (agent) => encodeID(session, agent) });
       }
       throw error;
     }
   }
 
+  /** The current run of a subagent, known from its running parent. */
+  #agentRun(id: SessionID) {
+    const { session, agent } = decodeID(id);
+    return agent === undefined
+      ? undefined
+      : this.#live.get(encodeID(session))?.run(agent);
+  }
+
   /** A session with what only this process knows about it. */
   #described(fact: SessionFact): SessionFact {
-    const { id } = fact, live = this.#live.get(id);
+    const { id } = fact, live = this.#live.get(id), agent = this.#agentRun(id);
     const failure = this.#failure(id);
     const selection = live?.current ?? fact.selection;
     return {
@@ -361,7 +422,7 @@ export class ClaudeAdapter implements Adapter {
       ...(selection && { selection }),
       ...(failure && { failure }),
       activity: activityFact(id, {
-        run: live?.turn,
+        run: live?.turn ?? (agent && { id: agent.agent, at: agent.at }),
         tasks: live?.tasks,
         terminal: live?.terminal,
         retry: live?.retry,
@@ -398,8 +459,15 @@ export class ClaudeAdapter implements Adapter {
   #snapshot(id: SessionID, conversation: Conversation) {
     if (!this.#life || this.#snapshotted.has(id)) return;
     this.#snapshotted.add(id);
+    const { messages } = conversation;
+    if (decodeID(id).agent !== undefined) {
+      this.#published.set(
+        id,
+        new Map(messages.map((row) => [row.id, JSON.stringify(row)])),
+      );
+    }
     this.#publish(id, {
-      snapshot: { messages: conversation.messages, complete: true },
+      snapshot: { messages, complete: true },
       state: {
         selection: this.#live.get(id)?.current ?? this.#selection(conversation),
       },
@@ -439,7 +507,7 @@ export class ClaudeAdapter implements Adapter {
       workspace.kind !== "directory" || !directory?.startsWith("/") ||
       directory.includes("\0")
     ) throw new AdapterFailure("params", "A session directory is required.");
-    const life = this.#active(), fresh = await life.fresh;
+    this.#active();
     await operation?.beforeEffect();
     signal.throwIfAborted();
     const now = this.#now(), id = encodeID(crypto.randomUUID());
@@ -447,17 +515,13 @@ export class ClaudeAdapter implements Adapter {
       id,
       workspace: { kind: "directory", path: directory },
       nativeProject: directory,
-      title: title || "Untitled session",
+      title: title?.trim() || untitled,
       created: now,
       updated: now,
       archived: false,
       ...(model && { selection: { model } }),
     };
-    await this.context.storage?.put(
-      { key: freshPrefix + id, value: session },
-      { signal: this.#signal(signal) },
-    );
-    fresh.set(id, session);
+    await this.#keepFresh(session, this.#signal(signal));
     this.#facts.set(id, session);
     this.#publishSession(id);
     return { session: this.#described(session) };
@@ -565,13 +629,15 @@ export class ClaudeAdapter implements Adapter {
       ...(selection?.variant && { variant: selection.variant }),
     };
     const { model, effort } = chosen(wanted);
+    let child: PlaceChild | undefined;
     const live = new LiveSession(
       conversation,
       {
         now: () => this.#now(),
         publish: (changes) => this.#publish(id, changes),
         activity: () => this.#activity(id),
-        ended: () => this.#ended(id, live),
+        ended: () => this.#requests.retire(id),
+        exited: () => child?.ended ?? Promise.resolve(),
         stored: async (uuid) =>
           (await (await life.history()).conversation(
             id,
@@ -579,6 +645,7 @@ export class ClaudeAdapter implements Adapter {
           ))
             .has(uuid),
         observe: (frame) => this.#observe(frame),
+        agent: (run) => this.#agent(id, run),
       },
       (prompt) =>
         sdk.query({
@@ -588,10 +655,12 @@ export class ClaudeAdapter implements Adapter {
               process: life.process,
               executable,
               lifetime: life.controller.signal,
+              spawned: (value) => child = value,
             }),
             ...cliBehavior,
             cwd: fact.workspace?.path,
             ...(isNew ? { sessionId: session } : { resume: session }),
+            ...(isNew && fact.title !== untitled && { title: fact.title }),
             includePartialMessages: true,
             canUseTool: this.#requests.asks(id),
             ...(model && { model }),
@@ -600,13 +669,176 @@ export class ClaudeAdapter implements Adapter {
         }),
       wanted,
       this.timing,
+      isNew ? 0 : undefined,
     );
     this.#live.set(id, live);
+    void live.done.then(() => this.#ended(id, live));
+    // The session can have gone on in a terminal since it was last read.
+    this.#snapshotted.delete(id);
     this.#snapshot(id, conversation);
     return live;
   }
 
+  /** A subagent is a session of its own under the one that started it. */
+  #agent(parentID: SessionID, { agent, title, at, end }: AgentRun) {
+    const life = this.#life, parent = this.#facts.get(parentID);
+    if (!life || !parent) return;
+    const id = encodeID(decodeID(parentID).session, agent);
+    const fact: SessionFact = {
+      id,
+      parentID,
+      workspace: parent.workspace,
+      nativeProject: parent.nativeProject,
+      title,
+      created: at,
+      updated: end?.at ?? this.#now(),
+      archived: false,
+    };
+    const changed = !this.#facts.has(id) || end;
+    this.#facts.set(id, fact);
+    if (changed) {
+      this.context.report.sessions({
+        stream: life.stream,
+        upsert: [{
+          ...fact,
+          activity: activityFact(id, {
+            ...(end
+              ? { terminal: { ...end, runID: agent } }
+              : { run: { id: agent, at } }),
+          }),
+          activityAuthority: "current",
+        }],
+      });
+    }
+    this.#reread(id);
+  }
+
+  /** Its output is shown from its own file, so it reads the same later. */
+  #reread(id: SessionID) {
+    if (!this.#held.has(id) || this.#rereads.has(id)) return;
+    this.#rereads.add(id);
+    this.timing.after(this.timing.agentms, () => {
+      this.#rereads.delete(id);
+      void this.#publishAgent(id);
+    });
+  }
+
+  async #publishAgent(id: SessionID) {
+    const life = this.#life, known = this.#published.get(id);
+    if (!life || !known) return;
+    try {
+      const { messages } = await this.#conversation(id, life.controller.signal);
+      const changed = messages.filter((row) =>
+        known.get(row.id) !== JSON.stringify(row)
+      );
+      if (this.#life !== life || !changed.length) return;
+      for (const row of changed) known.set(row.id, JSON.stringify(row));
+      this.#publish(id, { upsert: { messages: changed } });
+    } catch { /* The next output, or the next read, tries again. */ }
+  }
+
+  async #checkSignIn() {
+    const life = this.#active(), { signal } = life.controller;
+    try {
+      const { path } = await life.process.which({ name: "claude" }, { signal });
+      const state = path && await readSignIn(life.process, path, signal);
+      if (this.#life === life && typeof state === "boolean") {
+        this.#signIn(state);
+      }
+    } catch {
+      // An unknown sign-in is not a missing one; the first prompt will tell.
+    }
+  }
+
+  #signIn(valid: boolean) {
+    if (this.#signedOut !== valid) return;
+    this.#signedOut = !valid;
+    this.context.report.status({
+      state: "connected",
+      problem: valid ? null : signedOutProblem,
+    });
+  }
+
+  async #rename(id: SessionID, title: string, { signal, operation }: Call) {
+    actionTarget(id);
+    const life = this.#active(), owned = this.#signal(signal);
+    const name = title.trim(), known = await this.#session(id, owned);
+    if (!name) throw new AdapterFailure("params", "A title is required.");
+    await operation?.beforeEffect();
+    signal.throwIfAborted();
+    const fresh = await life.fresh;
+    if (fresh.has(id)) await this.#keepFresh({ ...known, title: name }, owned);
+    else await (await life.actions()).rename(id, name, owned);
+    const session = await this.#session(id, owned);
+    this.#publishSession(id);
+    return { session: this.#described(session) };
+  }
+
+  /** Never under a running process: an idle one is ended first. */
+  async #remove(id: SessionID, { signal, operation }: Call) {
+    actionTarget(id);
+    const life = this.#active(), owned = this.#signal(signal);
+    await this.#session(id, owned);
+    const live = this.#live.get(id);
+    if (this.#opening.has(id) || live && !live.idle && !live.over) {
+      throw stillWorking();
+    }
+    await operation?.beforeEffect();
+    signal.throwIfAborted();
+    if (live && !live.idle && !live.over) throw stillWorking();
+    await live?.close();
+    if ((await life.fresh).delete(id)) await this.#dropFresh(id);
+    else await (await life.actions()).remove(id, owned);
+    for (
+      const kept of [
+        this.#facts,
+        this.#held,
+        this.#snapshotted,
+        this.#failures,
+      ]
+    ) kept.delete(id);
+    this.context.report.sessions({ stream: life.stream, remove: [id] });
+    return {};
+  }
+
+  async #fork(
+    id: SessionID,
+    through: string | undefined,
+    { signal, operation }: Call,
+  ) {
+    actionTarget(id);
+    const life = this.#active(), owned = this.#signal(signal);
+    await this.#session(id, owned);
+    if ((await life.fresh).has(id)) {
+      throw new AdapterFailure("params", "There is nothing to fork yet.");
+    }
+    await operation?.beforeEffect();
+    signal.throwIfAborted();
+    const fork = await (await life.actions()).fork(id, through, owned);
+    const session = await this.#session(fork, owned);
+    this.#publishSession(fork);
+    return { session: this.#described(session) };
+  }
+
+  async #keepFresh(session: SessionFact, signal: AbortSignal) {
+    await this.context.storage?.put(
+      { key: freshPrefix + session.id, value: session },
+      { signal },
+    );
+    (await this.#active().fresh).set(session.id, session);
+  }
+
+  async #dropFresh(id: SessionID) {
+    await this.context.storage?.delete({ key: freshPrefix + id }, {
+      signal: AbortSignal.timeout(10_000),
+    }).catch(() => {
+      this.context.log({ text: "Could not forget a used Claude session." });
+    });
+  }
+
   #observe(frame: Record<string, unknown>) {
+    const signedIn = signInState(frame);
+    if (signedIn !== undefined) this.#signIn(signedIn);
     const version = frame.subtype === "init" && text(frame.claude_code_version);
     if (version) this.context.report.status({ runtimeVersion: version });
   }
@@ -659,7 +891,6 @@ export class ClaudeAdapter implements Adapter {
 
   #ended(id: SessionID, live: LiveSession) {
     if (this.#live.get(id) !== live) return;
-    this.#requests.retire(id);
     this.#live.delete(id);
     this.#publishSession(id);
     if (!this.#held.has(id)) this.#snapshotted.delete(id);

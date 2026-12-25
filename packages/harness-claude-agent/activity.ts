@@ -16,10 +16,6 @@ export interface Task {
   kind: "shell" | "execution";
   title: string;
   startedAt?: number;
-  /** The tool call that started it. */
-  call?: string;
-  /** The subagent, when the task is one. */
-  agent?: string;
 }
 
 /** A turn makes a session busy. Background tasks go on without one, and are

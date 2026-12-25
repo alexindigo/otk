@@ -244,6 +244,18 @@ Deno.test("a call that was stopped while it ran is not a refused one", () => {
   assertEquals(conversation.tool("t1")?.status, "error");
 });
 
+Deno.test("an ask nobody could answer is not a refusal", () => {
+  const conversation = storedConversation([
+    user("u", "go"),
+    reply("a", "m", call),
+    user("r", [{ ...result, is_error: true }], {
+      toolDenialUnanswered: "stream-closed",
+      tool_result_meta: [{ id: "t1", non_execution_kind: "permission-rule" }],
+    }),
+  ]);
+  assertEquals(conversation.tool("t1")?.status, "error");
+});
+
 Deno.test("a call without a result is interrupted unless its session runs", () => {
   const open = stored.slice(0, 4);
   const status = (running: boolean) =>

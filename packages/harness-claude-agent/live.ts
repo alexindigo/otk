@@ -5,6 +5,7 @@ import type {
   SDKUserMessage,
 } from "@anthropic-ai/claude-agent-sdk";
 import type { DeliveryFact, SelectionFact } from "@otk/contract";
+import { signInState, signInText } from "./account.ts";
 import type { Task, Terminal } from "./activity.ts";
 import {
   AdapterFailure,
@@ -17,6 +18,7 @@ import {
 } from "./failure.ts";
 import { isUUID } from "./ids.ts";
 import type { Changes, Conversation, Frame } from "./messages.ts";
+import { CostMeter } from "./usage.ts";
 import { chosen, type PromptContent, promptText } from "./prompt.ts";
 
 export type LiveQuery =
@@ -27,14 +29,20 @@ export type LiveQuery =
 export interface Timing {
   /** How long a stop may take before the process is ended instead. */
   stopms: number;
+  /** How long a turn may take to end when OTK stops. */
+  shutdownms: number;
   /** How often growing tool arguments are shown. */
   refreshms: number;
+  /** How long output of a subagent is collected before it is read again. */
+  agentms: number;
   after(ms: number, run: () => void): () => void;
 }
 
 export const systemTiming: Timing = {
   stopms: 15_000,
+  shutdownms: 3_000,
   refreshms: 250,
+  agentms: 1000,
   after(ms, run) {
     const timer = setTimeout(run, ms);
     return () => clearTimeout(timer);
@@ -47,12 +55,25 @@ export interface LivePorts {
   publish(changes: Changes): void;
   /** Turn, tasks or outcome changed. */
   activity(): void;
-  /** Everything the process still held is gone. Called once. */
+  /** Nothing can be asked or answered any more. Called once. */
   ended(): void;
-  /** Frames this session does not use itself. */
+  /** A subagent started, worked or ended. */
+  agent?(run: AgentRun): void;
+  /** Every frame, before this session uses it. */
   observe?(frame: ObjectValue): void;
+  /** The process is gone. It still writes its transcript after its last
+   * message, so nobody else may touch the session before this. */
+  exited(): Promise<void>;
   /** Whether a prompt is in the stored transcript. */
   stored(uuid: string): Promise<boolean>;
+}
+
+/** One run of a subagent. Without an end it is still running. */
+export interface AgentRun {
+  agent: string;
+  title: string;
+  at: number;
+  end?: { at: number; outcome: Terminal["outcome"] };
 }
 
 type Admission = "queued" | "started";
@@ -100,6 +121,11 @@ export class LiveSession {
   readonly #sends = new Map<string, Send>();
   readonly #done = Promise.withResolvers<void>();
   readonly #query: LiveQuery;
+  readonly #agents = new Map<string, AgentRun>();
+  readonly #cost: CostMeter;
+  #announces = false;
+  #signedOut = false;
+  #replied = false;
   #tasks: Task[] = [];
   #turn?: { id: string; at: number };
   #retry?: { attempt: number; cause: string };
@@ -107,6 +133,7 @@ export class LiveSession {
   #closing = false;
   #over = false;
   #refresh?: () => void;
+  #turnEnded?: PromiseWithResolvers<void>;
   /** The prompt of a command that Claude Code stores after its effect. */
   #later?: () => void;
   #terminal?: Terminal;
@@ -118,7 +145,10 @@ export class LiveSession {
     start: (prompt: PromptQueue) => LiveQuery,
     private selection: SelectionFact = {},
     private readonly timing: Timing = systemTiming,
+    /** What the session had cost before, when that is known. */
+    spent?: number,
   ) {
+    this.#cost = new CostMeter(spent);
     this.#query = start(this.#prompts);
     void this.#pump();
   }
@@ -138,6 +168,9 @@ export class LiveSession {
   /** Why the last turn failed, in words for the user. */
   get problem() {
     return this.#problem;
+  }
+  run(agent: string): AgentRun | undefined {
+    return this.#agents.get(agent);
   }
   get current(): SelectionFact {
     return this.selection;
@@ -213,7 +246,7 @@ export class LiveSession {
     this.#stopping = this.timing.after(this.timing.stopms, () => {
       this.#problem =
         "Claude Code did not stop in time, so its process was ended.";
-      this.close(true);
+      this.kill();
     });
     try {
       await this.#query.interrupt();
@@ -228,12 +261,31 @@ export class LiveSession {
     this.#stopping = undefined;
   }
 
-  /** End the process: after its own cleanup, or at once. */
-  close(force = false): Promise<void> {
+  /** End an idle process after its own cleanup. */
+  close(): Promise<void> {
     this.#closing = true;
     this.#prompts.end();
-    if (force) this.#query.close();
     return this.done;
+  }
+
+  kill(): Promise<void> {
+    void this.close();
+    this.#query.close();
+    return this.done;
+  }
+
+  /** End the process although it may be working. Without the interrupt Claude
+   * Code would take an open ask as refused and go on until it is killed. */
+  async shutdown(): Promise<void> {
+    if (this.#turn) {
+      const ended = this.#turnEnded = Promise.withResolvers<void>();
+      const clear = this.timing.after(this.timing.shutdownms, ended.resolve);
+      this.#stopping ??= () => {};
+      void this.#query.interrupt().catch(() => {});
+      await ended.promise;
+      clear();
+    }
+    await this.kill();
   }
 
   async #pump() {
@@ -261,10 +313,14 @@ export class LiveSession {
     this.#stopped();
     this.#refresh?.();
     this.#tasks = [];
+    for (const agent of [...this.#agents.keys()]) {
+      this.#agentEnded(agent, "interrupted");
+    }
     const sends = [...this.#sends.values()];
     this.#sends.clear();
     this.ports.activity();
     this.ports.ended();
+    await this.ports.exited();
     for (const send of sends) await this.#unanswered(send, failure);
     this.#done.resolve();
   }
@@ -298,20 +354,42 @@ export class LiveSession {
     const now = this.ports.now();
     this.ports.observe?.(frame);
     for (const uuid of consumed(frame)) this.#started(uuid, now);
+    this.#unannounced(frame, now);
     if (frame.type === "command_lifecycle") this.#lifecycle(frame, now);
     else if (frame.type === "result") this.#result(frame, now);
     else if (frame.type === "system") this.#system(frame, now);
-    else if (frame.parent_tool_use_id == null) {
+    else if (frame.parent_tool_use_id != null) {
+      const run = this.#agents.get(text(frame.agent_id) ?? "");
+      if (run) this.ports.agent?.(run);
+    } else {
       if (frame.type === "stream_event") {
         this.#begin(now);
         this.conversation.stream(frame.event, now);
       } else if (frame.type === "assistant" || frame.type === "user") {
         this.#begin(now, frame);
         if (frame.local_command_run) this.#later?.();
+        if (frame.type === "assistant") {
+          this.#replied = true;
+          this.#signedOut = signInState(frame) === false;
+        }
         this.conversation.apply(frame as unknown as Frame, now);
       }
     }
     this.#flush();
+  }
+
+  /** A `claude` that does not announce its prompts takes them in order: work
+   * that begins is the answer to the oldest one. */
+  #unannounced(frame: ObjectValue, now: number) {
+    if (frame.type === "command_lifecycle") this.#announces = true;
+    if (this.#announces || this.#turn || frame.parent_tool_use_id != null) {
+      return;
+    }
+    const [oldest] = this.#sends.keys();
+    if (
+      oldest &&
+      ["assistant", "result", "stream_event"].includes(text(frame.type) ?? "")
+    ) this.#started(oldest, now);
   }
 
   #flush() {
@@ -377,6 +455,7 @@ export class LiveSession {
     this.#turn = { id: id ?? `turn:${crypto.randomUUID()}`, at: now };
     this.#terminal = undefined;
     this.#problem = undefined;
+    this.#replied = false;
     this.ports.activity();
   }
 
@@ -395,12 +474,18 @@ export class LiveSession {
         this.#tasks = backgroundTasks(frame);
         this.ports.activity();
         break;
-      case "task_started": {
-        const id = text(frame.task_id),
-          task = this.#tasks.find((task) => task.id === id);
-        if (task) task.call = text(frame.tool_use_id);
+      case "task_started":
+        this.#agentStarted(frame, now);
         break;
-      }
+      case "task_updated":
+        this.#agentEnded(
+          text(frame.task_id),
+          taskOutcome(object(frame.patch)?.status),
+        );
+        break;
+      case "task_notification":
+        this.#agentEnded(text(frame.task_id), taskOutcome(frame.status));
+        break;
       case "api_retry":
         this.#begin(now);
         this.#retry = {
@@ -411,12 +496,36 @@ export class LiveSession {
     }
   }
 
+  #agentStarted(frame: ObjectValue, now: number) {
+    const agent = text(frame.task_id), call = text(frame.tool_use_id);
+    if (!agent || frame.task_type !== "local_agent") return;
+    const run = {
+      agent,
+      title: text(frame.description) || "Subagent",
+      at: now,
+    };
+    this.#agents.set(agent, run);
+    if (call) this.conversation.startedAgent(call, agent);
+    this.ports.agent?.(run);
+  }
+
+  #agentEnded(agent: string | undefined, outcome?: Terminal["outcome"]) {
+    const run = this.#agents.get(agent ?? "");
+    if (!run || !outcome) return;
+    this.#agents.delete(run.agent);
+    this.ports.agent?.({ ...run, end: { at: this.ports.now(), outcome } });
+  }
+
   #result(frame: ObjectValue, now: number) {
+    const cost = this.#cost.take(count(frame.total_cost_usd));
     if (!this.#turn) return;
+    if (cost !== undefined && this.#replied) this.conversation.charge(cost);
     const stopped = this.#stopping !== undefined ||
       /^aborted/.test(text(frame.terminal_reason) ?? "");
     const failed = frame.is_error === true && !stopped;
-    if (failed) this.#problem = resultProblem(frame);
+    if (failed) {
+      this.#problem = this.#signedOut ? signInText : resultProblem(frame);
+    }
     this.#finish(
       failed ? "failed" : stopped ? "interrupted" : "succeeded",
       { interrupted: stopped, at: now },
@@ -437,12 +546,23 @@ export class LiveSession {
     this.#later?.();
     this.#turn = undefined;
     this.#retry = undefined;
+    this.#turnEnded?.resolve();
     this.#terminal = { at, runID: turn.id, outcome };
-    this.conversation.finish({
-      interrupted: interrupted || outcome === "failed",
-      at,
-    });
+    this.conversation.finish({ interrupted, at });
     this.#flush();
+  }
+}
+
+/** Undefined: the task goes on. */
+export function taskOutcome(status: unknown): Terminal["outcome"] | undefined {
+  switch (status) {
+    case "completed":
+      return "succeeded";
+    case "failed":
+      return "failed";
+    case "killed":
+    case "stopped":
+      return "interrupted";
   }
 }
 
@@ -464,7 +584,6 @@ export function backgroundTasks(frame: ObjectValue): Task[] {
       kind: agent ? "execution" as const : "shell" as const,
       title: text(task.description) || "Background task",
       startedAt: count(task.start_time),
-      ...(agent && { agent: id }),
     }];
   });
 }

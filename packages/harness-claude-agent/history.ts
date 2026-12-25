@@ -27,6 +27,7 @@ import {
 } from "./store.ts";
 
 const pageSize = 20;
+export const untitled = "Untitled session";
 
 export function sessionFact(info: SDKSessionInfo): SessionFact {
   const directory = info.cwd === noFolder ? undefined : info.cwd;
@@ -37,7 +38,7 @@ export function sessionFact(info: SDKSessionInfo): SessionFact {
       workspace: { kind: "directory", path: directory },
       nativeProject: directory,
     }),
-    title: title.slice(0, 200) || "Untitled session",
+    title: title.slice(0, 200) || untitled,
     ...(info.createdAt !== undefined && { created: info.createdAt }),
     updated: info.lastModified,
     archived: false,
