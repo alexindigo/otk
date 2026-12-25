@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
   compareMessages,
+  type ContentSession,
   type Message,
   type MessageCursor,
   type MessagePage,
@@ -160,7 +161,14 @@ function absent(
   return deleted;
 }
 
-/** No page boundary covers a queue row, but every newest page lists the whole
+/** A newest page says so when the server could not read its queue. */
+export function listsQueue(session: Pick<ContentSession, "notices">): boolean {
+  return !session.notices?.some(({ code }) =>
+    code === "queued-messages.unsupported"
+  );
+}
+
+/** No page boundary covers a queue row, but a newest page lists the whole
  * native queue: a held queue row it omits was delivered or cancelled unseen,
  * however old that row is. */
 function departed(
@@ -349,14 +357,14 @@ export function createAcquiredRange() {
     head(
       page: Pick<MessagePage, "items" | "older">,
       held: readonly Message[],
-      { same }: { same: boolean },
+      { same, queue = true }: { same: boolean; queue?: boolean },
     ) {
       const head = newest(page.items);
       install(head, undefined, page.older, page.items);
       const deleted = [
         ...new Set([
           ...absent(held, page.items, page.older),
-          ...departed(held, page.items),
+          ...(queue ? departed(held, page.items) : []),
         ]),
       ];
       const { joined } = replaceHead(

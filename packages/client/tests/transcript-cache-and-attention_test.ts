@@ -994,6 +994,45 @@ Deno.test("a reload drops a saved queue row that was delivered while away and ke
   }
 });
 
+Deno.test("a page that could not read the queue keeps a saved waiting prompt", async () => {
+  const f = fixture({ policy: fixtureMessagePolicy, principal: "alice" });
+  try {
+    await f.cache.saveTranscript("a", [
+      msg("a", "old", 1),
+      { ...msg("a", "waiting", 2), inbox: { delivery: "queue" } },
+    ]);
+    const target = { sidecarId: "server", sessionID: "a" };
+    f.owner.setDemand({
+      scope: { sidecarId: "server", directory: "/a" },
+      sessions: [target],
+      selected: target,
+    });
+    const a = f.owner.get(target)!;
+    const page = fixturePage("a", [
+      msg("a", "old", 1),
+      ...Array.from({ length: 12 }, (_, i) => msg("a", `new${i}`, 20 + i)),
+    ]);
+    page.session.notices = [{
+      code: "queued-messages.unsupported",
+      retry: "none",
+      diagnosticID: "diagnostic",
+      facts: {
+        actionLabel: "Loading queued messages",
+        target: { sessionID: "a" },
+        reason: "Queued messages aren't available on this server.",
+        origin: "session",
+      },
+    }];
+    replyRequest(f.connection.rpc, f.requests.shift()!, page);
+    await flush();
+    assertEquals(a.state.syncState, "live");
+    assertEquals(a.state.messageIDs.at(-1), "waiting");
+    assertEquals([...a.state.queuedIDs], ["waiting"]);
+  } finally {
+    f.stop();
+  }
+});
+
 Deno.test("a server held window of 50 keeps older overlapping cached rows and prunes covered absences", async () => {
   const f = fixture({ policy: fixtureMessagePolicy, principal: "alice" });
   try {
