@@ -34,6 +34,10 @@ between two running totals and is shown on its last reply; the first turn after
 a restart has no known start and shows none. A missing sign-in is a problem of
 an instance that stays connected.
 
+Prompt recall searches each session from its end, inside the container, and
+sends only the prompts: at most 50, from at most 64 sessions and 8 MiB of each.
+Attached data stays there until it is asked for.
+
 This package is not registered in production yet.
 
 ## Tests
@@ -51,3 +55,4 @@ the real `claude` with a scripted model server, and need no login:
 - `tests/real-requests.ts`: approvals, session grants, questions and plans.
 - `tests/real-actions.ts`: rename, fork, remove, compact, subagents, cost and a
   missing sign-in.
+- `tests/real-recall.ts`: earlier prompts and their attachments.

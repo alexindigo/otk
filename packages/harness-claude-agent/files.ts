@@ -165,6 +165,54 @@ def remove(top, args):
     finally: os.close(parent)
     answer({})
 
+def prompt(line):
+    # A cheap look first: most lines are answers and tool output.
+    if b'"type":"user"' not in line and b'"queued_command"' not in line: return None
+    try: row = json.loads(line)
+    except ValueError: return None
+    if not isinstance(row, dict) or row.get('isSidechain') or row.get('isMeta') or row.get('isCompactSummary'): return None
+    queued = row.get('attachment') if row.get('type') == 'attachment' else None
+    if isinstance(queued, dict) and queued.get('type') == 'queued_command':
+        if queued.get('commandMode') != 'prompt' or queued.get('isMeta'): return None
+        uuid, content, origin = queued.get('source_uuid'), queued.get('prompt'), queued.get('origin')
+    elif row.get('type') == 'user' and isinstance(row.get('message'), dict):
+        uuid, content, origin = row.get('uuid'), row['message'].get('content'), row.get('origin')
+    else: return None
+    blocks = [{'type': 'text', 'text': content}] if isinstance(content, str) else content
+    if not uuid or not isinstance(blocks, list): return None
+    result = []
+    for block in blocks:
+        if not isinstance(block, dict) or block.get('type') == 'tool_result': return None
+        source = block.get('source')
+        if isinstance(source, dict) and isinstance(source.get('data'), str):
+            data = source['data']
+            size = len(data.encode()) if source.get('type') == 'text' else len(data) * 3 // 4 - data[-2:].count('=')
+            block = {**block, 'source': {**source, 'data': None, 'size': size}}
+        result.append(block)
+    return {'uuid': uuid, 'timestamp': row.get('timestamp'), 'content': result, 'origin': origin}
+
+def prompts(top, args):
+    # Backwards from the end, until enough prompts or the byte limit.
+    rows = []
+    parent = enter(top, args['project'])
+    try: fd = regular(parent, args['id'] + '.jsonl')
+    finally: os.close(parent)
+    try:
+        end = os.fstat(fd).st_size
+        floor, rest = max(0, end - args['most']), b''
+        while end > floor and len(rows) < args['count']:
+            start = max(floor, end - (1 << 20))
+            block = span(fd, start, end) + rest
+            lines = block.split(b'\n')
+            rest = lines.pop(0)
+            if start == 0: lines, rest = [rest, *lines], b''
+            for line in reversed(lines):
+                row = prompt(line)
+                if row and len(rows) < args['count']: rows.append(row)
+            end = start
+    finally: os.close(fd)
+    return rows
+
 def agents(top, args):
     rows = []
     def visit(fd, path):
@@ -199,6 +247,7 @@ def main():
         if operation == 'scan': answer({'rows': scan(top, args.get('ids'))})
         elif operation == 'summaries': answer({'rows': summaries(top, args)})
         elif operation == 'agents': answer({'rows': agents(top, args)})
+        elif operation == 'prompts': answer({'rows': prompts(top, args)})
         elif operation == 'load': load(top, args)
         elif operation == 'append': append(top, args)
         elif operation == 'remove': remove(top, args)
@@ -222,6 +271,12 @@ export interface TranscriptKey {
   project: string;
   id: string;
   subpath?: string;
+}
+export interface StoredPrompt {
+  uuid: string;
+  timestamp?: string;
+  content: unknown;
+  origin?: unknown;
 }
 type Answer = Record<string, unknown> & { error?: string };
 
@@ -325,6 +380,15 @@ export class PlaceFiles {
       { files, ...limits },
       signal,
     );
+  }
+
+  /** The last prompts of a session, newest first, without attached data. */
+  prompts(
+    key: TranscriptKey,
+    limits: { count: number; most: number },
+    signal: AbortSignal,
+  ) {
+    return this.#rows<StoredPrompt>("prompts", { ...key, ...limits }, signal);
   }
 
   agents(key: TranscriptKey, signal: AbortSignal) {

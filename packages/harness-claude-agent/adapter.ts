@@ -33,6 +33,7 @@ import {
 import { type Changes, Conversation } from "./messages.ts";
 import { listedModel, ModelCatalog, modelCatalog } from "./models.ts";
 import { chosen, promptContent, promptText } from "./prompt.ts";
+import { PromptRecall } from "./recall.ts";
 import { RequestQueue } from "./requests.ts";
 import {
   cliBehavior,
@@ -56,6 +57,7 @@ interface Life {
   sdk(): Promise<SdkFunctions>;
   history(): Promise<ClaudeHistory>;
   actions(): Promise<SessionActions>;
+  recall(): Promise<PromptRecall>;
   /** Sessions that exist only here until their first prompt. */
   fresh: Promise<Map<SessionID, SessionFact>>;
 }
@@ -241,6 +243,33 @@ export class ClaudeAdapter implements Adapter {
         return {};
       },
     },
+    history: {
+      entry: async ({ id, message }, { signal }) => {
+        const recall = await this.#active().recall();
+        const entry = await recall.entry(id, message, this.#signal(signal));
+        return entry ? { entry } : {};
+      },
+      list: async ({ workspace }, { signal }) => ({
+        items: await (await this.#active().recall()).list(
+          workspace?.path,
+          this.#signal(signal),
+        ),
+      }),
+      attachment: async ({ ref }, { signal }) => ({
+        attachment: await (await this.#active().recall()).attachment(
+          ref,
+          this.#signal(signal),
+        ),
+      }),
+      attachments: async ({ refs }, { signal }) => {
+        const recall = await this.#active().recall();
+        const owned = this.#signal(signal), items = [];
+        for (const ref of refs) {
+          items.push({ ref, attachment: await recall.attachment(ref, owned) });
+        }
+        return { items };
+      },
+    },
     usage: {
       get: async ({ id, turnID }, { signal }) =>
         turnUsage(
@@ -297,6 +326,7 @@ export class ClaudeAdapter implements Adapter {
       return {
         history,
         actions: new SessionActions(store, history, functions),
+        recall: new PromptRecall(store),
       };
     });
     this.#life = {
@@ -306,6 +336,7 @@ export class ClaudeAdapter implements Adapter {
       sdk,
       history: async () => (await stored()).history,
       actions: async () => (await stored()).actions,
+      recall: async () => (await stored()).recall,
       fresh: this.#storedFresh(controller.signal),
     };
     report.status({
@@ -538,7 +569,9 @@ export class ClaudeAdapter implements Adapter {
           : "A subagent only takes work from the session that started it.",
       );
     }
-    const content = promptContent(input.parts);
+    const content = promptContent(
+      await this.#recalled(input.parts, this.#signal(signal)),
+    );
     if (!content.length) {
       throw new AdapterFailure("params", "The prompt is empty.");
     }
@@ -568,6 +601,19 @@ export class ClaudeAdapter implements Adapter {
     const sent = live.send({ uuid, correlation, content }, steer);
     const state = await (operation?.wait({ until: sent }) ?? sent);
     return { correlation, message: uuid, state };
+  }
+
+  /** Attachments of an earlier prompt are sent again from the transcript. */
+  async #recalled(parts: PromptSendInput["parts"], signal: AbortSignal) {
+    return await Promise.all(parts.map(async (part) => {
+      const { source, message, part: id } = part;
+      if (source !== "history" || !message || !id) return part;
+      const recall = await this.#active().recall();
+      return {
+        ...part,
+        ...await recall.attachment({ message, part: id }, signal),
+      };
+    }));
   }
 
   async #receipt(id: SessionID, correlation: string, signal: AbortSignal) {

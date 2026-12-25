@@ -129,8 +129,18 @@ export function typedText(value: string): string {
   return name === undefined ? value : `${name} ${args ?? ""}`.trim();
 }
 
+/** What a person typed. Undefined: Claude Code's own note in a user message. */
+export function promptWords(value: string): string | undefined {
+  return interruption.test(value) || localOutput.test(value) ||
+      /^\s*<(?:bash-|task-notification)/.test(value)
+    ? undefined
+    : typedText(value);
+}
+
 /** Only what a person wrote is a prompt. */
-function syntheticUser(frame: Frame): boolean {
+export function syntheticUser(
+  frame: Pick<Frame, "origin" | "isSynthetic" | "is_meta">,
+): boolean {
   const kind = text(object(frame.origin)?.kind);
   return frame.isSynthetic === true || frame.is_meta === true ||
     kind !== undefined && kind !== "human";
