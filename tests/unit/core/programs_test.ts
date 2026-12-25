@@ -35,7 +35,10 @@ import {
   effectiveProgram,
   ProjectPrograms,
 } from "../../../core/features/programs.ts";
-import { ProgramContainerRuntime } from "../../../core/features/program-container-runtime.ts";
+import {
+  inAdapterOrder,
+  ProgramContainerRuntime,
+} from "../../../core/features/program-container-runtime.ts";
 import { PlacementResolver } from "../../../core/placement.ts";
 import { InstanceRegistry, InstanceRuntime } from "../../../core/instances.ts";
 import { OwnershipMap } from "../../../core/index/ownership.ts";
@@ -350,6 +353,52 @@ test("a fresh primary can replace a place-only profile without restarting its co
   assertEquals(runtime.detachAdditional(descriptor.id, "secondary"), secondary);
   assertEquals(runtime.instancesFor(desired), []);
   assertEquals(runtime.statusFor(descriptor.id), "running");
+});
+
+test("additional adapters keep registration order, whatever order they attach in", () => {
+  const harness = stub();
+  const instances = new InstanceRegistry<
+    { id: string; kind: string; adapterKind?: string }
+  >({ id: "host", kind: "stub" }, harness);
+  function owner(id: string, adapterKind?: string) {
+    return instances.add({ id, kind: "stub", adapterKind }, harness);
+  }
+  const first = owner("one", "first"), second = owner("two", "second");
+  const other = owner("three");
+  const kinds = ["first", "second"];
+  assertEquals(inAdapterOrder([other, second, first], kinds), [
+    first,
+    second,
+    other,
+  ]);
+  assertEquals(inAdapterOrder([second, first], []), [second, first]);
+
+  const idle = () => Promise.resolve();
+  const desired = {
+    mode: "container",
+    scope: { kind: "program", id: "work" },
+    template: "debian",
+  } as const;
+  const runtime = new ProgramContainerRuntime(
+    "debian",
+    [],
+    undefined,
+    () => Promise.reject(new Error("Unexpected profile creation")),
+  );
+  runtime.add({
+    instance: new InstanceRuntime({ id: "p-work", kind: "stub" }, harness),
+    placeOnly: true,
+    additional: [first, second],
+    lifecycle: { startContainer: idle, stopContainer: idle },
+    scope: desired.scope,
+    template: desired.template,
+    generation: 1,
+  });
+  assertEquals(runtime.instancesFor(desired), ["one", "two"]);
+  runtime.detachAdditional("p-work", "one");
+  assertEquals(runtime.instancesFor(desired), ["two"]);
+  runtime.attachAdditional("p-work", first, kinds);
+  assertEquals(runtime.instancesFor(desired), ["one", "two"]);
 });
 
 test("execution profile publications follow lifecycle and retain old containers after a policy change", async () => {

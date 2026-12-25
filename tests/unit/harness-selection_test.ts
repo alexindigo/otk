@@ -10,10 +10,12 @@ import {
 } from "../../harness-selection.ts";
 import {
   configuredHostKind,
+  containerAdapterSettings,
   hostAdapterKinds,
   usedAdapterKinds,
 } from "../../main.ts";
 import { cfg } from "../support/config.ts";
+import { containerAgent } from "../support/container-agent.ts";
 import { loadContainerTemplates, SHIPPED_TEMPLATE } from "@otk/containers";
 
 Deno.test("startup selects only enabled host kinds, without probing disabled targets", async function enabledSelection() {
@@ -90,6 +92,16 @@ Deno.test("upgrade enables used kinds and probes auto only for a used host", asy
     ),
     new Set(["secondary", second.kind]),
   );
+});
+
+Deno.test("a container adapter's settings row comes from its registration", function settingsRow() {
+  const { registration } = containerAgent("some-agent");
+  assertEquals(containerAdapterSettings(registration), {
+    kind: "some-agent",
+    label: registration.displayName,
+    description: registration.description,
+    runtimeKinds: ["some-agent"],
+  });
 });
 
 Deno.test("auto falls back only for an absent registration; bad registrations never probe V1", async () => {

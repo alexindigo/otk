@@ -30,9 +30,12 @@ import {
   registration as containerAdapter,
 } from "@otk/harness-antigravity-acp";
 import type {
+  Adapter,
   BackgroundIndexCapability,
+  Context,
   EnvironmentView,
   InstanceID,
+  Registration,
   SessionCodes,
 } from "@otk/contract";
 import { hostEnvironmentFiles } from "./core/files/environment.ts";
@@ -146,6 +149,29 @@ export const hostAdapterKinds = {
   second: v2SettingsIdentity,
 } as const;
 
+export type ContainerAdapterRegistration = Omit<Registration, "create"> & {
+  /** Shown in the adapter settings. */
+  description: string;
+  create(context: Context): Adapter;
+};
+
+/** Adapters that run inside containers, in order. The first enabled one serves
+ * a container that has no primary adapter. Add new ones at the end. */
+const shippedContainerAdapters: readonly ContainerAdapterRegistration[] = [
+  containerAdapter,
+];
+
+export interface StartOptions {
+  /** Test-only registrations, placed after the shipped ones. */
+  extraContainerAdapters?: readonly ContainerAdapterRegistration[];
+}
+
+export function containerAdapterSettings(
+  { kind, displayName, description }: ContainerAdapterRegistration,
+) {
+  return { kind, label: displayName, description, runtimeKinds: [kind] };
+}
+
 export function configuredHostKind(type: string): string | undefined {
   return Object.values(hostAdapterKinds).find(function matches(row) {
     return (row.runtimeKinds as readonly string[]).includes(type);
@@ -257,6 +283,7 @@ export async function start(
   signal?: AbortSignal,
   diagnostic: DiagnosticSink = diagnosticsLog(cfg.log.level),
   phase?: StartupPhase,
+  options: StartOptions = {},
 ): Promise<CoreServer> {
   const store = openApplicationStore(cfg.state.path, {
     ...cfg.storage,
@@ -264,7 +291,15 @@ export async function start(
   });
   try {
     phase?.("otk-store-open-migrated");
-    return await compose(cfg, store, diagnostics, signal, diagnostic, phase);
+    return await compose(
+      cfg,
+      store,
+      diagnostics,
+      signal,
+      diagnostic,
+      phase,
+      [...shippedContainerAdapters, ...options.extraContainerAdapters ?? []],
+    );
   } catch (error) {
     if (store.connection.isOpen) await store.closeAsync();
     throw error;
@@ -278,7 +313,9 @@ async function compose(
   signal: AbortSignal | undefined,
   diagnostic: DiagnosticSink,
   phase: StartupPhase | undefined,
+  containerAdapters: readonly ContainerAdapterRegistration[],
 ): Promise<CoreServer> {
+  const containerKinds = containerAdapters.map(({ kind }) => kind);
   const env = Deno.env.toObject();
   let templates = await loadContainerTemplates(env);
   const home = env.HOME ?? "";
@@ -363,19 +400,16 @@ async function compose(
   const registrations = [
     hostAdapterKinds.first,
     hostAdapterKinds.second,
-    {
-      kind: containerAdapter.kind,
-      label: containerAdapter.displayName,
-      description: containerAdapter.description,
-      runtimeKinds: [containerAdapter.kind],
-    },
+    ...containerAdapters.map(containerAdapterSettings),
   ];
   const ragSessionCodes = new Set<string>();
   function collectSessionCodes({ mint, accept }: SessionCodes): void {
     ragSessionCodes.add(mint);
     for (const code of accept) ragSessionCodes.add(code);
   }
-  collectSessionCodes(containerAdapter.sessionCodes);
+  for (const entry of containerAdapters) {
+    collectSessionCodes(entry.sessionCodes);
+  }
   const settings = new AdapterSettingsStore(store);
   const profiles = new ProfileInstancesStore(store);
   async function upgradeEvidence() {
@@ -416,14 +450,14 @@ async function compose(
   });
   phase?.("harness-selected");
   const containersEnabled = !cfg.adapters.override ||
-    enabled(hostAdapterKinds.second.kind) || enabled(containerAdapter.kind);
+    enabled(hostAdapterKinds.second.kind) || containerKinds.some(enabled);
   const instance = selected && describeInstance(cfg, selected, env);
   const applied = new Set<string>();
   for (const row of registrations) if (enabled(row.kind)) applied.add(row.kind);
   const index = new IndexStore(diagnostics?.section);
   type ProfileAdapterDescriptor = {
     id: string;
-    kind: typeof containerAdapter.kind;
+    kind: string;
     adapterKind?: string;
     label: string;
     displayName: string;
@@ -543,21 +577,21 @@ async function compose(
           primary.transcript,
         );
       }
-      if (kind !== containerAdapter.kind) return;
-      const id = profileInstances.instanceFor(
-        profile.key,
-        containerAdapter.kind,
+      const registration = containerAdapters.find((entry) =>
+        entry.kind === kind
       );
+      if (!registration) return;
+      const id = profileInstances.instanceFor(profile.key, kind);
       const publication = new TranscriptPublication(cfg.messages);
       const hosted = hostContractAdapter({
-        registration: containerAdapter,
+        registration,
         environment: function environment() {
           return lifecycle.environmentView(id);
         },
         settings: {},
         publication,
         adapter(report) {
-          return containerAdapter.create({
+          return registration.create({
             instanceID: id as InstanceID,
             report,
             log({ text }) {
@@ -581,12 +615,10 @@ async function compose(
       const owner = instances.add(
         {
           id,
-          kind: containerAdapter.kind,
-          adapterKind: containerAdapter.kind,
-          label: `${
-            instanceLabel(descriptor)
-          }: ${containerAdapter.displayName}`,
-          displayName: containerAdapter.displayName,
+          kind,
+          adapterKind: kind,
+          label: `${instanceLabel(descriptor)}: ${registration.displayName}`,
+          displayName: registration.displayName,
           profileID: profile.key,
           upgradeOwner: null,
         },
@@ -608,14 +640,14 @@ async function compose(
     const primary = enabled(hostAdapterKinds.second.kind)
       ? makeAdapter(hostAdapterKinds.second.kind)
       : undefined;
-    const secondary = enabled(containerAdapter.kind)
-      ? makeAdapter(containerAdapter.kind)
-      : undefined;
+    const additional = containerKinds.filter(enabled).flatMap((kind) =>
+      makeAdapter(kind) ?? []
+    );
     return programContainers.add({
       instance: new InstanceRuntime(descriptor, noHarness),
       primary,
       placeOnly: !primary,
-      additional: secondary ? [secondary] : [],
+      additional,
       makeAdapter,
       forgetAdapter,
       lifecycle,
@@ -1043,7 +1075,7 @@ async function compose(
         if (!owner) continue;
         if (change.kind === primaryKind) {
           programContainers.setPrimaryInstance(id, owner);
-        } else programContainers.attachAdditional(id, owner);
+        } else programContainers.attachAdditional(id, owner, containerKinds);
         void life.attach(owner);
       }
       if (change.kind === primaryKind) {
