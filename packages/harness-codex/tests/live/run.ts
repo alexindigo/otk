@@ -10,6 +10,8 @@ import type {
   SessionID,
   TranscriptReport,
 } from "@otk/contract";
+import { handshake } from "../../profile.ts";
+import { CodexError, CodexPeer } from "../../rpc.ts";
 import { codexConfig, modelServer } from "./model-server.ts";
 import { realAdapter, realPlace } from "./place.ts";
 
@@ -339,6 +341,99 @@ if (await exists("/etc/codex/requirements.toml")) {
     assertEquals(reply.parts[0].call?.status, "completed");
   });
 } else console.log("skip human-only: no managed requirements here");
+
+await step("recall: earlier prompts, a steer and an image return", async () => {
+  const pixel =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+  const before = ended(id);
+  await prompt.send!({
+    id,
+    correlation: "picture",
+    parts: [{ kind: "text", text: "say seen" }, {
+      kind: "file",
+      source: "upload",
+      name: "a.png",
+      mime: "image/png",
+      dataBase64: pixel,
+    }],
+  }, call);
+  await f.until(() => ended(id) > before);
+  const history = ports.history!;
+  const { items } = await history.list!({ workspace }, call);
+  const inputs = items.map((item) => item.input);
+  assertEquals(inputs[0], "say seen");
+  assertEquals(inputs.at(-1), "say one two three");
+  assert(inputs.includes("say steered reply"), inputs.join("; "));
+  assert(items.every((item, at) => !at || item.time <= items[at - 1].time));
+  const [, image] = items[0].parts;
+  assertEquals([image.source, image.mime, image.size], [
+    "history",
+    "image/png",
+    70,
+  ]);
+  const ref = { message: image.messageID!, part: image.partID! };
+  assertEquals(
+    (await history.attachment!({ ref }, call)).attachment.dataBase64,
+    pixel,
+  );
+  assertEquals(
+    (await history.entry!({ id, message: "picture" }, call)).entry,
+    items[0],
+  );
+  const again = ended(id);
+  await prompt.send!({
+    id,
+    correlation: "again",
+    parts: [{ kind: "text", text: "say again" }, {
+      kind: "file",
+      source: "history",
+      ...ref,
+    }],
+  }, call);
+  await f.until(() => ended(id) > again);
+  assertEquals(
+    JSON.stringify(model.requests.at(-1)!.input).split(pixel).length - 1,
+    2,
+  );
+});
+
+await step("recall: threads in the older format take part", async () => {
+  // OTK makes no such threads, but an existing installation has them.
+  const child = await place.pipe({
+    argv: ["codex", "app-server"],
+  }, call);
+  const settled = Promise.withResolvers<void>();
+  const peer = new CodexPeer(child.stdout, child.stdin, {
+    notification: (method) => {
+      if (method === "turn/completed") settled.resolve();
+    },
+    request: () => Promise.reject(new CodexError(-32601)),
+    dropped() {},
+  });
+  await handshake(peer, call.signal);
+  const old = `${root}/older`;
+  await Deno.mkdir(old);
+  const { thread } = await peer.call("thread/start", {
+    cwd: old,
+    historyMode: "legacy",
+  }) as { thread: { id: string } };
+  await peer.call("turn/start", {
+    threadId: thread.id,
+    input: [
+      { type: "text", text: "say old", text_elements: [] },
+      { type: "image", url: "data:image/png;base64,AAAA" },
+    ],
+  });
+  await settled.promise;
+  await peer.close();
+  place.children.splice(1);
+  const { items } = await ports.history!.list!({
+    workspace: { kind: "directory", path: old },
+  }, call);
+  assertEquals(items.map((item) => [item.input, item.parts[1]?.size]), [
+    ["say old", 3],
+  ]);
+});
 
 const actions = ports["sessions.actions"]!;
 

@@ -9,10 +9,10 @@ import {
 } from "../../../tests/support/contract-host.ts";
 import { CodexAdapter, registration } from "../adapter.ts";
 import { threadReplies } from "./fixture.ts";
-import { ScriptedServer } from "./server.ts";
+import { type Reply, ScriptedServer } from "./server.ts";
 
-Deno.test("OTK's bridge accepts a whole Codex turn without complaint", async () => {
-  const server = new ScriptedServer(threadReplies());
+function hosted(replies: Record<string, Reply> = {}) {
+  const server = new ScriptedServer(threadReplies(replies));
   const publication = new TranscriptPublication({
     replayops: 128,
     replaybytes: 64 * 1024,
@@ -56,7 +56,21 @@ Deno.test("OTK's bridge accepts a whole Codex turn without complaint", async () 
       recoveryPolicy: { recoveryconcurrency: 1, recoverypending: 4 },
     },
   });
-  await core.core.start(sink);
+  return {
+    server,
+    core,
+    ops,
+    diagnostics,
+    start: () => core.core.start(sink),
+    async until(ready: () => unknown) {
+      while (!ready()) await arrival.promise;
+    },
+  };
+}
+
+Deno.test("OTK's bridge accepts a whole Codex turn without complaint", async () => {
+  const { server, core, ops, diagnostics, start, until } = hosted();
+  await start();
   core.core.subscriptions("cdxv1-th", 1);
   await core.capabilities.prompt!.prompt({
     sessionID: "cdxv1-th",
@@ -93,10 +107,83 @@ Deno.test("OTK's bridge accepts a whole Codex turn without complaint", async () 
       op.op === "message.upsert" && op.message.role === "assistant" &&
       op.message.terminal
     );
-  while (!finished()) await arrival.promise;
+  await until(finished);
   const end = finished();
   const [part] = end?.op === "message.upsert" ? end.message.parts : [];
   assertEquals(JSON.stringify(part).includes("Hi there"), true);
   assertEquals(diagnostics, []);
+  await core.core.stop();
+});
+
+Deno.test("OTK offers everything the adapter can do", async () => {
+  const { core, start, diagnostics } = hosted({
+    "account/read": () => ({ account: null, requiresOpenaiAuth: true }),
+    "thread/name/set": () => ({}),
+  });
+  await start();
+  const { capabilities } = core;
+  // OTK hides a whole group when one of its members is missing.
+  for (
+    const name of [
+      "prompt",
+      "permissions",
+      "questions",
+      "sessionActions",
+      "sessionArchive",
+      "history",
+      "providers",
+    ] as const
+  ) assertEquals([name, !!capabilities[name]], [name, true]);
+  const [account] = await capabilities.providers!.list({});
+  const [method] = account.methods;
+  assertEquals(
+    method.kind === "external" && [method.source?.state, method.source?.reason],
+    ["signed-out", "Run codex login in this container."],
+  );
+  const renamed = await capabilities.sessionActions!.rename("cdxv1-th", "New");
+  assertEquals(renamed.title, "New");
+  assertEquals(diagnostics, []);
+  await core.core.stop();
+});
+
+Deno.test("OTK shows a human-only approval but cannot pick it by itself", async () => {
+  const { server, core, ops, start, until } = hosted();
+  await start();
+  core.core.subscriptions("cdxv1-th", 1);
+  await core.capabilities.prompt!.prompt({
+    sessionID: "cdxv1-th",
+    messageID: "m1",
+    mode: "normal",
+    parts: [{ kind: "text", text: "Hello" }],
+  });
+  const reply = server.child.ask(0, "item/commandExecution/requestApproval", {
+    threadId: "th",
+    turnId: "t1",
+    itemId: "c1",
+    kind: "humanCommand",
+    command: "deploy",
+    availableDecisions: ["accept", "decline", "cancel"],
+  });
+  const asked = () => ops.find((op) => op.op === "permission.upsert");
+  await until(asked);
+  const op = asked();
+  if (op?.op !== "permission.upsert") throw new Error("No permission shown");
+  const { options, id: requestID, sessionID } = op.request;
+  // OTK picks nothing but a sole `allow_once`.
+  assertEquals(options.map(({ label, kind }) => [label, kind]), [
+    ["Allow once", "codex.accept-once"],
+    ["Decline", "reject_once"],
+    ["Decline and stop", "reject_once"],
+  ]);
+  await core.capabilities.permissions!.replyPermission({
+    sessionID,
+    requestID,
+    optionId: "accept",
+  });
+  assertEquals((await reply).result, { decision: "accept" });
+  assertEquals(
+    await core.capabilities.permissions!.listPermissions("cdxv1-th"),
+    [],
+  );
   await core.core.stop();
 });

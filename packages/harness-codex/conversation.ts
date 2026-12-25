@@ -7,6 +7,7 @@ import type {
   PromptBlocked,
   PromptCheckSubmissionResult,
   PromptFindSubmissionInput,
+  PromptPartInput,
   PromptReceipt,
   PromptSendInput,
   SessionCreateInput,
@@ -38,6 +39,11 @@ type ConversationPorts = {
   /** Ends with the instance or the request budget, never with a caller. */
   budget(): AbortSignal;
   session(id: SessionID, signal: AbortSignal): Promise<SessionFact>;
+  /** Attachments of an earlier prompt, as if they were attached again. */
+  restored(
+    parts: readonly PromptPartInput[],
+    signal: AbortSignal,
+  ): Promise<PromptPartInput[]>;
 };
 
 function blocked(
@@ -154,7 +160,9 @@ export class Conversation {
         "Codex has no shell prompts.",
       );
     }
-    const content = promptInput(input.parts);
+    const content = promptInput(
+      await this.ports.restored(input.parts, call.signal),
+    );
     const peer = await this.ports.ready(call.signal);
     const record = await this.record(input.id, call.signal);
     if (record.sending) return blocked(correlation, "native-busy");

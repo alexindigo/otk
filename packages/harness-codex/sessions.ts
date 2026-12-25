@@ -19,7 +19,13 @@ import {
 } from "./values.ts";
 
 /** Codex lists only its own interactive kinds unless every kind is named. */
-const rootKinds = ["cli", "vscode", "exec", "appServer", "unknown"] as const;
+export const rootKinds = [
+  "cli",
+  "vscode",
+  "exec",
+  "appServer",
+  "unknown",
+] as const;
 const childKinds = [
   "subAgent",
   "subAgentReview",

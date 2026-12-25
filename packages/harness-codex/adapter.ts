@@ -30,6 +30,7 @@ import { codexSessionID as ids, sessionCode } from "./ids.ts";
 import { CodexLink, linkUnavailable } from "./link.ts";
 import type { Defer } from "./live.ts";
 import { checkDependencies, codexArgv, handshake } from "./profile.ts";
+import { Recall } from "./recall.ts";
 import { Requests } from "./requests.ts";
 import {
   childSessions,
@@ -57,6 +58,7 @@ export class CodexAdapter implements Adapter {
   readonly #catalogs = new Catalogs((method, params, signal) =>
     this.#read(method, params, signal)
   );
+  readonly #recall: Recall;
   readonly #account = new Account({
     read: (method, params, signal) => this.#read(method, params, signal),
     restart: async (signal) => {
@@ -81,7 +83,16 @@ export class CodexAdapter implements Adapter {
       stale: (record) => void this.#refresh(record),
       defer: timing.defer,
     });
+    this.#recall = new Recall({
+      read: (method, params, signal) => this.#read(method, params, signal),
+      history: this.#history,
+      now: () => this.#now(),
+      skipped: () => {
+        context.log({ text: "Skipped a Codex session in prompt history." });
+      },
+    });
     this.#conversation = new Conversation({
+      restored: (parts, signal) => this.#recall.restored(parts, signal),
       threads: this.#threads,
       history: this.#history,
       ready: async (signal) => {
@@ -175,6 +186,7 @@ export class CodexAdapter implements Adapter {
         shellPrompt: false,
       },
       providers: this.#account.capability,
+      history: this.#recall,
       "catalogs.session": {
         models: async ({ id }, { signal }) => {
           const { selection } = await this.#session(id, signal);

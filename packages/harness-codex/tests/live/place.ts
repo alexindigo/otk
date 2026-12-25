@@ -34,6 +34,7 @@ export function realPlace(codexHome: string) {
   const process = { pipe } as Pick<Process, "pipe"> as Process;
   return {
     children,
+    pipe,
     environment: { id: "real", epoch: 1, facets: { process } },
   };
 }
