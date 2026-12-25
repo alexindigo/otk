@@ -24,6 +24,24 @@ extras. Reports live under
 `~/TemporaryFiles/otk/plans/test-suite-rearchitecture/evidence/c16/`. Transport
 never imports product code or runs a host workload.
 
+## Fast lane
+
+`deno task test:fast` runs every test file that passes with no `prepare:test`,
+no native binary and no browser, plus everything under `tests/story/` (see
+`tests/story/README.md`). It runs in the test guest like every other tier.
+`scripts/tests/fast.ts` lists the root directories; `fast-exclusions.json` lists
+files under them that the lane cannot run, each with its reason. A new test file
+under a root joins the lane. The lane clears `OTK_TEST_*` and browser settings
+from its environment and runs files in parallel. Add `-- --list` to print the
+files. The other tiers are unchanged.
+
+Measured on one 4-vCPU Debian guest on 2026-12-23 (measurements, not gates):
+
+| # | Run                                   | Wall          | Tests                               |
+| - | ------------------------------------- | ------------- | ----------------------------------- |
+| 1 | Before: `test:unit`, then `test:arch` | 730 s + 211 s | 6063 + 749, after `prepare:test`    |
+| 2 | `test:fast`, three consecutive runs   | 231-256 s     | 1253 files, 6589, no `prepare:test` |
+
 ## Selection and lanes
 
 `test:commit --changed-paths FILE` takes repository-relative NUL-delimited

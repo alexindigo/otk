@@ -1,4 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import {
+  type ManualEnvironment,
+  manualEnvironment,
+} from "../../../tests/support/manual-environment.ts";
 import { assert, assertEquals } from "@std/assert";
 import {
   type AssistantMessage,
@@ -108,6 +112,7 @@ function fixture(options?: {
   cache?: LocalCache;
   principal?: string;
   retainEntry?: Parameters<typeof createTranscripts>[0]["retainEntry"];
+  environment?: ManualEnvironment;
 }) {
   const requests: Extract<ClientFrame, { t: "request" }>[] = [];
   const subscriptions = new Set<string>();
@@ -140,6 +145,7 @@ function fixture(options?: {
     clock: time.clock,
     localCache: () => cache,
     retainEntry: options?.retainEntry,
+    environment: options?.environment,
   });
   return {
     owner,
@@ -661,6 +667,45 @@ Deno.test("same principal reconnect retains opened bodies and row identity while
     assert(a.state.messagesByID["alice-a"] === rowA);
     assert(b.state.messagesByID["alice-b"] === rowB);
     assertEquals([...f.subscriptions].sort(), ["a", "b"]);
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("the terminal-reply cache save waits out its debounce on the environment's clock", async () => {
+  const environment = manualEnvironment();
+  const f = fixture({
+    policy: fixtureMessagePolicy,
+    principal: "alice",
+    environment,
+  });
+  const target = { sidecarId: "server", sessionID: "a" };
+  const cachedIDs = () => f.cache.transcript("a")?.items.map(({ id }) => id);
+  try {
+    f.owner.setDemand({
+      scope: { sidecarId: "server", directory: "/a" },
+      sessions: [target],
+      selected: target,
+    });
+    replyRequest(
+      f.connection.rpc,
+      f.requests.shift()!,
+      fixturePage("a", [msg("a", "initial", 1)]),
+    );
+    await flush();
+    assertEquals(cachedIDs(), ["initial"]);
+    f.owner.receive("server", {
+      t: "content",
+      sessionID: "a",
+      clock: { epoch: "fixture", seq: 1 },
+      event: { op: "message.upsert", message: msg("a", "prompt", 2) },
+    }, true);
+    environment.advance(499);
+    await flush();
+    assertEquals(cachedIDs(), ["initial"]);
+    environment.advance(1);
+    await flush();
+    assertEquals(cachedIDs(), ["initial", "prompt"]);
   } finally {
     f.stop();
   }
