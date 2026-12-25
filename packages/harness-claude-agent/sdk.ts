@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Options, SpawnOptions } from "@anthropic-ai/claude-agent-sdk";
+import { claudeFolder } from "./environment.ts";
 import { type ClaudeProcess, PlaceChild } from "./spawn.ts";
 
 type Sdk = typeof import("@anthropic-ai/claude-agent-sdk");
@@ -33,7 +34,7 @@ export function launchOptions(
 ): LaunchOptions {
   return {
     pathToClaudeCodeExecutable: executable,
-    env: {},
+    ...claudeFolder(),
     spawnClaudeCodeProcess(options: SpawnOptions) {
       const child = new PlaceChild(process, options, lifetime);
       spawned?.(child);

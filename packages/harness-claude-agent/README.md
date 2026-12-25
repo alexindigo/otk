@@ -8,8 +8,21 @@ installed there.
 The SDK is loaded on first use. The child gets the container's environment plus
 what the SDK sets for it; OTK's own environment never reaches it.
 
+Sessions and history come from Claude Code's own files, read with short
+`python3` commands in the container and interpreted by the SDK's session
+functions. Reading never starts `claude`. Lists read a bounded part of each
+file: a title set far from both ends of a large file is only seen once the file
+has grown while OTK was watching it.
+
 This package is not registered in production yet.
 
-`tests/real-claude.ts` runs the adapter against a real `claude` and a scripted
-model server. It needs no login and is started by path, because CI has no
-`claude`.
+## Tests
+
+`tests/*_test.ts` run everywhere and never load the SDK, which needs the
+`--allow-sys=homedir` permission OTK's test lanes do not have. CI therefore does
+not cover these scripts, which are started by path. They use the real SDK and
+the real `claude` with a scripted model server, and need no login:
+
+- `tests/real-claude.ts`: the process bridge and the child's environment.
+- `tests/real-history.ts`: sessions of the plain CLI, and that a bounded list
+  equals a full read.

@@ -7,40 +7,7 @@ import { launchOptions, loadSdk } from "../sdk.ts";
 import type { PlaceChild } from "../spawn.ts";
 import { assertNothingForeign, foreignEnvironment } from "./foreign-env.ts";
 import { lastText, lastToolResult, modelServer } from "./model-server.ts";
-import { localPlace } from "./place.ts";
-
-async function realPlace(modelURL: string) {
-  const home = await Deno.makeTempDir({ prefix: "claude-home-" });
-  const project = `${home}/project`, temporary = `${home}/tmp`;
-  for (const path of [`${home}/.claude`, project, temporary]) {
-    await Deno.mkdir(path);
-  }
-  await Deno.writeTextFile(
-    `${home}/.claude/settings.json`,
-    JSON.stringify({
-      env: {
-        ANTHROPIC_BASE_URL: modelURL,
-        ANTHROPIC_API_KEY: "dummy",
-        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
-      },
-    }),
-  );
-  const place = localPlace({
-    HOME: home,
-    PATH: Deno.env.get("PATH")!,
-    TMPDIR: temporary,
-    CLAUDE_CODE_TMPDIR: temporary,
-  });
-  const { path } = await place.process.which({ name: "claude" });
-  assert(path, "claude is not on PATH");
-  return {
-    ...place,
-    home,
-    project,
-    executable: path,
-    [Symbol.asyncDispose]: () => Deno.remove(home, { recursive: true }),
-  };
-}
+import { realPlace } from "./place-real.ts";
 
 Deno.test("a prompt runs an approved command in the place and ends cleanly", async () => {
   using _foreign = foreignEnvironment();

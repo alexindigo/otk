@@ -17,6 +17,13 @@ export const parentSessionMarkers = [
   "CLAUDE_PID",
 ] as const;
 
+/** Which Claude folder to use, for `claude` and for reading its sessions. Set
+ * nothing: both then follow the container, `CLAUDE_CONFIG_DIR` or `~/.claude`.
+ * This is the only place that decides it. */
+export function claudeFolder(): { env: Record<string, string> } {
+  return { env: {} };
+}
+
 /** Split the SDK's environment into what to set and what must not be inherited. */
 export function childEnvironment(
   env: Readonly<Record<string, string | undefined>>,

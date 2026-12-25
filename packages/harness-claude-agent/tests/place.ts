@@ -92,5 +92,5 @@ export function localPlace(placeEnv: Record<string, string>) {
     spawn: () => Promise.reject(new Error("Unused")),
     adopt: () => Promise.reject(new Error("Unused")),
   };
-  return { process: process satisfies Process, inputs, children };
+  return { process: process satisfies Process, placeEnv, inputs, children };
 }
