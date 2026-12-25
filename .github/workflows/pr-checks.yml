@@ -288,6 +288,7 @@ jobs:
           sudo chown -R 0:0 "$RUNNER_TEMP/visual-out/work" "$RUNNER_TEMP/visual-out/home" "$RUNNER_TEMP/visual-out/tmp"
           docker run --rm --init --network=none --read-only --cap-drop=ALL \
             --security-opt=no-new-privileges --user=0:0 --shm-size=512m \
+            --tmpfs /tmp:rw,nosuid,nodev --tmpfs /var/tmp:rw,nosuid,nodev --tmpfs /run:rw,nosuid,nodev \
             --pids-limit=1024 --memory=8g --memory-swap=8g --cpus="$(nproc)" \
             --env HOME=/output/home --env TMPDIR=/output/tmp --env XDG_DATA_HOME=/output/home/data \
             --env SHELL=/bin/bash --env NO_COLOR=1 --env TERM=dumb \
