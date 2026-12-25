@@ -166,13 +166,22 @@ function waitForExecExit(
   });
 }
 
-/** Podman passes on the exit code of the process. When Podman itself was
- * killed, or its status could not be read, nothing is known about the process.
+/** Podman ends with 125 for its own errors, and with 255 (its -1) when it could
+ * not attach to the process or read its exit code. */
+const podmanFailureCodes: readonly number[] = [125, 255];
+
+/** Podman passes on the exit code of the process. When Podman itself failed or
+ * was killed, or its status could not be read, nothing is known about the
+ * process. A process that really ends with one of Podman's own failure codes
+ * cannot be told apart from that, so it is reported as unknown too.
  */
 export function processOutcome(
   status?: Pick<Deno.CommandStatus, "code" | "signal">,
 ): ProcessWaitResult {
-  return !status || status.signal ? {} : { code: status.code };
+  if (!status || status.signal || podmanFailureCodes.includes(status.code)) {
+    return {};
+  }
+  return { code: status.code };
 }
 
 type FileBind = { path: string; local: string };
