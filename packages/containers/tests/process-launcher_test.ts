@@ -115,7 +115,7 @@ Deno.test("launcher removes unset names from the inherited environment before ap
         argv: [
           "python3",
           "-c",
-          "import json, os; print(json.dumps({k: v for k, v in os.environ.items() if k.startswith('OTK_')}))",
+          "import json, os; print(json.dumps({k: os.environ[k] for k in ('OTK_KEPT', 'OTK_GONE') if k in os.environ}))",
         ],
       }),
       undefined,
