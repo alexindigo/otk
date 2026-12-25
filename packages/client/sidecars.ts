@@ -125,8 +125,9 @@ export function createSidecars(
   options: SidecarsOptions = {},
   factory: StateFactory = createState,
 ): ClientSidecars {
+  const environment = options.connection?.environment;
   const storage = options.storage === undefined
-    ? browserStorage()
+    ? browserStorage("localStorage", environment)
     : options.storage;
   const initial = readSidecars(storage, options.diagnostic);
   const initialSidecar = (item: SidecarSpec): SidecarState => ({
@@ -173,7 +174,11 @@ export function createSidecars(
     const bytes = JSON.stringify(
       [...specs.values()].filter((spec) => spec.id !== LOCAL_SIDECAR),
     );
-    tryStorageOperation(() => storage?.setItem("otk.sidecars", bytes));
+    tryStorageOperation(
+      () => storage?.setItem("otk.sidecars", bytes),
+      "localStorage",
+      environment,
+    );
   };
   const install = (spec: SidecarSpec) => {
     const connection = new SidecarConnection(
@@ -250,6 +255,10 @@ export function createSidecars(
           autoUpgrade: options.connection?.autoUpgrade,
           afterRender: options.connection?.afterRender,
           policy: options.connection?.policy,
+          // One client environment and network boundary for every server.
+          environment,
+          socket: options.connection?.socket,
+          fetcher: options.connection?.fetcher,
           retireRequestDisclosures: options.connection
             ?.retireRequestDisclosures,
           requests: {

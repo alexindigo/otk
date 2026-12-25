@@ -6,7 +6,9 @@ import {
   createEntityStateStore,
   lamp,
   presentedEntity,
+  resolveSubagentsTaskKey,
   sessionComposerLink,
+  sessionTaskKey,
   taskHelpers,
 } from "../entity-state.ts";
 import type {
@@ -95,6 +97,58 @@ Deno.test("composer link and helper lamp read separate published scopes", () => 
   assertEquals(sessionComposerLink(store, "missing"), "none");
   store.stale(true);
   assertEquals(sessionComposerLink(store, "root"), "none");
+});
+
+Deno.test("sessionTaskKey and resolveSubagentsTaskKey prefer server taskKey and respect staleness", () => {
+  const serverTaskKey = "task:task/main-checkout-task";
+  const store = createEntityStateStore({
+    read: () => ({
+      [serverTaskKey]: {
+        ...presentedEntity("task", "task/main-checkout-task", "working"),
+        helpers,
+      },
+      "session:root": {
+        ...presentedEntity("session", "root", "none"),
+        composerLink: "running",
+        taskKey: serverTaskKey,
+      },
+      "session:untagged": presentedEntity("session", "untagged", "none"),
+    }),
+  });
+  assertEquals(sessionTaskKey(store, "root"), serverTaskKey);
+  assertEquals(sessionTaskKey(store, "untagged"), undefined);
+  assertEquals(sessionTaskKey(store, "missing"), undefined);
+  assertEquals(sessionTaskKey(undefined, "root"), undefined);
+
+  assertEquals(
+    resolveSubagentsTaskKey(store, "root", "task:session/root"),
+    serverTaskKey,
+  );
+  assertEquals(resolveSubagentsTaskKey(store, "root"), serverTaskKey);
+  assertEquals(
+    taskHelpers(
+      store,
+      resolveSubagentsTaskKey(store, "root", "task:session/root"),
+    ),
+    helpers,
+  );
+  assertEquals(
+    resolveSubagentsTaskKey(store, "untagged", "task:session/untagged"),
+    "task:session/untagged",
+  );
+  assertEquals(resolveSubagentsTaskKey(store, "untagged"), undefined);
+  assertEquals(
+    resolveSubagentsTaskKey(undefined, "root", "task:session/root"),
+    "task:session/root",
+  );
+
+  store.stale(true);
+  assertEquals(sessionTaskKey(store, "root"), undefined);
+  assertEquals(
+    resolveSubagentsTaskKey(store, "root", "task:session/root"),
+    "task:session/root",
+  );
+  assertEquals(resolveSubagentsTaskKey(store, "root"), undefined);
 });
 
 Deno.test("live-work stop capability and admission survive presentation replacement", async () => {
