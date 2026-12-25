@@ -4,6 +4,10 @@
 
 #### Fix
 
+- **Delivered prompts leave the queue:** a prompt that started while its session
+  was off screen no longer stays at the bottom as "Waiting in opencode's queue",
+  with its old reply below newer ones, or comes back after a page reload. It
+  also no longer hides the "Earlier messages not loaded" marker above it.
 - **Opened history stays in the tab:** a session you opened keeps every loaded
   turn for the page lifetime instead of shrinking to its newest 20 rows after a
   switch or cooling. Its history is released when the session is deleted, its

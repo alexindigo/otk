@@ -19,6 +19,68 @@ const page = (
 const same = { same: true };
 const changed = { same: false };
 
+// Every read places the queue after the history it was read with.
+const queued = (n: number, created = n): Message => ({
+  ...messages(n)[0],
+  role: "user",
+  time: { created },
+  inbox: { delivery: "queue" },
+});
+
+Deno.test("a disjoint head retires every queue row it no longer lists", () => {
+  const coverage = createAcquiredRange();
+  const held = [...messages(1, 2), queued(3), queued(4)];
+  coverage.head({ items: held, older: null }, [], changed);
+  // Both prompts are older than this page, so its rows alone prove nothing
+  // about them. Its queue does: m3 left it, m4 still waits.
+  const next = {
+    items: [...page("b20", 20, 21).items, queued(4, 22)],
+    older: "b20",
+  };
+  assertEquals(coverage.head(next, held, changed).deleted, ["m3"]);
+  assertEquals(coverage.known("m3"), false);
+  assertEquals(coverage.known("m4"), true);
+  // Committed history outside the page stays held behind the gap.
+  assertEquals(coverage.known("m1"), true);
+  assertEquals(coverage.gaps().map(({ older }) => older), ["m2"]);
+});
+
+Deno.test("a queue row never joins histories it was not part of", () => {
+  for (const source of ["head", "preview", "live"] as const) {
+    for (const delivered of [false, true]) {
+      const coverage = createAcquiredRange();
+      const held = [...messages(1, 2), queued(3)];
+      if (source === "head") {
+        coverage.head({ items: held, older: null }, [], changed);
+      } else if (source === "preview") coverage.preview(held, []);
+      else {
+        coverage.head({ items: messages(1, 2), older: null }, [], changed);
+        coverage.observe(held[2], true);
+      }
+      // The same prompt is on both sides, waiting or since delivered, but
+      // the rows between m2 and m20 were never read.
+      const prompt = delivered
+        ? { ...messages(3)[0], time: { created: 21 } }
+        : queued(3, 21);
+      const next = { items: [...messages(20), prompt], older: "b20" };
+      assertEquals(coverage.head(next, held, changed), {
+        joined: false,
+        deleted: [],
+      });
+      assertEquals(coverage.gaps().map(({ newer, older }) => [older, newer]), [
+        ["m2", "m20"],
+      ]);
+    }
+  }
+});
+
+Deno.test("a preview does not retire queue rows it cannot vouch for", () => {
+  const coverage = createAcquiredRange();
+  const held = [...messages(1), queued(2)];
+  coverage.head({ items: held, older: null }, [], changed);
+  assertEquals(coverage.preview(messages(20, 21), held).deleted, []);
+});
+
 Deno.test("a gap keeps its key after pruning the row that named it", () => {
   const coverage = createAcquiredRange();
   coverage.preview(messages(1, 2), []);
