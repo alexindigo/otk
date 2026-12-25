@@ -81,6 +81,8 @@ export class IndexStore extends SessionIndex {
       latest: Map<string, SessionMetadata>;
     } | undefined;
     const admit = ({ id, parentID }: SessionMetadata) => claim(id, parentID);
+    const admitInventory = ({ id, parentID, status }: SessionMetadata) =>
+      claim(id, parentID, { inventory: true, status });
     const tag = (entry: SessionMetadata): SessionMetadata => {
       const value = admission.placement?.(entry.id) ??
         (entry.parentID ? admission.placement?.(entry.parentID) : undefined);
@@ -145,7 +147,7 @@ export class IndexStore extends SessionIndex {
       this.publishCatalog(
         entries.map(tag),
         merge && ((entry, previous) => tag(merge(entry, previous))),
-        admit,
+        admitInventory,
       );
     const snapshotEntries = () =>
       active()
@@ -193,7 +195,7 @@ export class IndexStore extends SessionIndex {
       },
       reset: (entries) => {
         if (!active()) return;
-        const accepted = entries.filter(admit).map(tag);
+        const accepted = entries.filter(admitInventory).map(tag);
         // A partial/conflicting inventory is not evidence to evict anything.
         if (accepted.length !== entries.length) {
           return catalog(accepted);
