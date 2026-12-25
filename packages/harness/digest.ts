@@ -55,8 +55,86 @@ export interface DirtySession {
     | "helper-hint"
     | "delivery";
   messages?: string[];
+  /** Native durable events whose transcript effects are keyed by `messages`. */
+  sequence?: SequenceCoverage;
   /** Native acquisition hints for this parent, never evidence. */
   delivery?: { witnesses?: DeliveryWitness[]; refresh?: boolean };
+}
+/** A contiguous range of one session's native durable event sequence. */
+export interface SequenceCoverage {
+  from: number;
+  through: number;
+}
+/** Fine keys of a job or dirty session. No `messages` means full
+ * reconciliation; an empty list stays targeted only with coverage. */
+export interface DigestJobKeys {
+  messages?: string[];
+  sequence?: SequenceCoverage;
+}
+/** Overlapping or adjacent ranges join. A gap keeps the lower range, so a job
+ * never claims events whose keys it may not hold. */
+export function mergeSequenceCoverage(
+  a: SequenceCoverage | undefined,
+  b: SequenceCoverage | undefined,
+): SequenceCoverage | undefined {
+  if (!a || !b) return a ?? b;
+  const [low, high] = a.from <= b.from ? [a, b] : [b, a];
+  if (high.from > low.through + 1) return { ...low };
+  return { from: low.from, through: Math.max(low.through, high.through) };
+}
+/** Normalized keys of one dirty session or job, unique and in order. */
+export function digestJobKeys(
+  dirty: Readonly<DigestJobKeys> | undefined,
+): DigestJobKeys {
+  if (!dirty?.messages || (!dirty.messages.length && !dirty.sequence)) {
+    return {};
+  }
+  return {
+    messages: [...new Set(dirty.messages)],
+    ...(dirty.sequence ? { sequence: { ...dirty.sequence } } : {}),
+  };
+}
+/** Keys over the pending budget become a full reconciliation. */
+export function limitDigestJobKeys(
+  keys: DigestJobKeys,
+  maxpending: number,
+): DigestJobKeys {
+  return (keys.messages?.length ?? 0) > maxpending ? {} : keys;
+}
+/** Coalesce two key sets; either side being full makes the result full. */
+export function mergeDigestJobKeys(
+  a: Readonly<DigestJobKeys>,
+  b: Readonly<DigestJobKeys>,
+  maxpending: number,
+): DigestJobKeys {
+  const left = digestJobKeys(a), right = digestJobKeys(b);
+  if (!left.messages || !right.messages) return {};
+  const sequence = mergeSequenceCoverage(left.sequence, right.sequence);
+  return limitDigestJobKeys(
+    digestJobKeys({
+      messages: [...left.messages, ...right.messages],
+      ...(sequence ? { sequence } : {}),
+    }),
+    maxpending,
+  );
+}
+/** The dirty session for one reported event range: coverage, no own keys. */
+export function sequenceDirty(
+  report: { session: string; from: number; through: number },
+): DirtySession {
+  return {
+    sessionID: report.session,
+    revision: 0,
+    reason: "messages",
+    messages: [],
+    sequence: { from: report.from, through: report.through },
+  };
+}
+/** Coverage without keys says nothing about a session the digest never saw. */
+export function coverageOnlyDirty(
+  dirty: Pick<DirtySession, "messages" | "sequence">,
+): boolean {
+  return !!dirty.sequence && dirty.messages?.length === 0;
 }
 export interface DigestScope {
   directory?: string;
@@ -149,6 +227,8 @@ export interface DigestJob extends DigestIdentity {
   revision: number;
   /** Undefined keys means full reconciliation, never no work. */
   messages?: string[];
+  /** Native events reflected once every key above is digested. */
+  sequence?: SequenceCoverage;
 }
 export interface DigestBudget {
   rows: number;

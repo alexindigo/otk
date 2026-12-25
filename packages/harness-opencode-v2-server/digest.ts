@@ -80,6 +80,16 @@ import { readSessionActivity, withSessionActivity } from "./recency.ts";
 import { opencodeV2SessionID as ids } from "./ids.ts";
 import { catalogReaders } from "./catalog-readers.ts";
 import { HistoryReader } from "./history.ts";
+import {
+  coverageAdvance,
+  foldEventTail,
+  reconcilableDomain,
+  reconcileRoute,
+  sameScanDomain,
+  scanSource,
+  scanUpToDate,
+  type SequenceCoverage,
+} from "./transcript-events.ts";
 import { apiImageAttachment, sqlImageAttachment } from "./task-images.ts";
 import { Messages, type NativeSession, SCAN_ROWS } from "./messages.ts";
 import { millis, record, reported, text, tokens } from "./map.ts";
@@ -134,6 +144,8 @@ interface DigestJob {
   boundary?: DigestBoundary;
   cursor?: string;
   messages?: string[];
+  /** Native durable events reflected once every key above is digested. */
+  sequence?: SequenceCoverage;
 }
 interface DigestBudget {
   rows: number;
@@ -1638,9 +1650,12 @@ export class OpencodeV2DigestSink {
   pending(id: string): boolean {
     return this.#transcripts.pending(id);
   }
-  invalidate(id: string, revision: number, messages?: readonly string[]): void {
+  /** Hands over every argument, so none can be dropped on the way. */
+  invalidate(
+    ...change: Parameters<OpencodeV2TranscriptDigestSink["invalidate"]>
+  ): void {
     this.#lists.invalidate();
-    this.#transcripts.invalidate(id, revision, messages);
+    this.#transcripts.invalidate(...change);
   }
   invalidateHelper(id: string): void {
     this.#transcripts.invalidateHelper(id);
@@ -1750,6 +1765,10 @@ interface Scan {
   api_cursor: string | null;
   targeted: number;
   target_offset: number;
+  /** Highest native message seq the marks below were taken with. */
+  head_seq: number | null;
+  /** Native event_sequence the digest reflects; NULL is unknown. */
+  event_seq: number | null;
 }
 /** Selected by the application's one worker: no serving-isolate SQLite owner. */
 export class OpencodeV2TranscriptDigestSink {
@@ -1882,8 +1901,7 @@ export class OpencodeV2TranscriptDigestSink {
       }
       this.#client = client;
       this.#provenNative = native;
-      this.#source =
-        `sql:${native.identity}:${client.service.pid}:connection:${this.#connection}`;
+      this.#source = scanSource(native, this.#connection);
       return activity
         ? { ...cached.raw, activity: native.facts([id])[0]?.activity }
         : cached.raw;
@@ -1908,8 +1926,7 @@ export class OpencodeV2TranscriptDigestSink {
     try {
       proveTranscriptSession(native.db, raw);
       this.#provenNative = native;
-      this.#source =
-        `sql:${native.identity}:${client.service.pid}:connection:${this.#connection}`;
+      this.#source = scanSource(native, this.#connection);
       this.#sourceError = undefined;
     } catch (error) {
       signal.throwIfAborted();
@@ -1998,28 +2015,118 @@ export class OpencodeV2TranscriptDigestSink {
     return Promise.resolve({ entries: [], complete: true });
   }
   discoveryProject(_directory: string, _active: boolean): void {}
+  /** A complete scan is pending only when its domain changed or, with native
+   * sequences, the session's durable sequence moved past its mark. */
   pending(id: string): boolean {
     const scan = this.#scan(id);
-    return !scan?.complete ||
-      !scan.source?.endsWith(`:connection:${this.#connection}`);
+    if (!scan?.complete) return true;
+    const native = this.source.native();
+    return !scanUpToDate(scan, {
+      source: native && scanSource(native, this.#connection),
+      connection: this.#connection,
+      nativeSeq: native && scan.source?.startsWith("sql:")
+        ? this.#nativeSeq(native, id)
+        : undefined,
+    });
+  }
+  #nativeSeq(native: V2NativeDb, id: string): number | undefined {
+    if (!native.eventSequences) return;
+    const key = ids.decode(id);
+    return native.eventSequence([key]).get(key);
   }
   #scan(id: string): Scan | undefined {
     return this.storage.sql.prepare(
-      "SELECT generation,revision,complete,exhausted,source,after_seq,api_cursor,targeted,target_offset FROM opcv2_transcript_scan WHERE session_id=?",
+      "SELECT generation,revision,complete,exhausted,source,after_seq,api_cursor,targeted,target_offset,head_seq,event_seq FROM opcv2_transcript_scan WHERE session_id=?",
     ).get(id) as unknown as Scan | undefined;
   }
-  invalidate(id: string, revision = 0, messages?: readonly string[]): void {
-    const next = Math.max(revision, (this.#scan(id)?.revision ?? 0) + 1);
+  /** Keys (or event coverage) target an exhausted scan. Without keys an
+   * exhausted SQL scan keeps its cursor and marks and reconciles at its next
+   * step; anything else restarts the scan. */
+  invalidate(
+    id: string,
+    revision = 0,
+    messages?: readonly string[],
+    sequence?: SequenceCoverage,
+  ): void {
+    const scan = this.#scan(id);
+    const next = Math.max(revision, (scan?.revision ?? 0) + 1);
     this.#sessionProofs.delete(id);
-    if (messages?.length && this.#scan(id)?.exhausted) {
+    const keyed = !!messages && (messages.length > 0 || !!sequence);
+    if (keyed && scan?.exhausted) {
       this.storage.sql.prepare(
         "UPDATE opcv2_transcript_scan SET revision=?,complete=0,targeted=1,target_offset=0 WHERE session_id=?",
       ).run(next, id);
       return;
     }
+    if (!keyed && scan?.exhausted && reconcilableDomain(scan.source)) {
+      this.storage.sql.prepare(
+        "UPDATE opcv2_transcript_scan SET revision=?,complete=0 WHERE session_id=?",
+      ).run(next, id);
+      return;
+    }
     this.storage.sql.prepare(
-      "INSERT INTO opcv2_transcript_scan(session_id,revision) VALUES (?,?) ON CONFLICT(session_id) DO UPDATE SET revision=excluded.revision,complete=0,exhausted=0,source=NULL,after_seq=NULL,api_cursor=NULL,targeted=0,target_offset=0",
+      "INSERT INTO opcv2_transcript_scan(session_id,revision) VALUES (?,?) ON CONFLICT(session_id) DO UPDATE SET revision=excluded.revision,complete=0,exhausted=0,source=NULL,after_seq=NULL,api_cursor=NULL,targeted=0,target_offset=0,head_seq=NULL,event_seq=NULL",
     ).run(id, next);
+  }
+  /** Native rows past the head mark plus replies the digest holds open. */
+  #tailKeys(id: string, headSeq: number | null): string[] | undefined {
+    const native = this.#native;
+    if (!native) return;
+    const fresh = native.prepare(
+      "SELECT id FROM session_message WHERE session_id=? AND seq>? ORDER BY seq LIMIT ?",
+    ).all(ids.decode(id), headSeq ?? -1, SCAN_ROWS).map((row) =>
+      String(row.id)
+    );
+    const open = this.storage.sql.prepare(
+      "SELECT message_id FROM opcv2_transcript_header WHERE session_id=? AND type='assistant' AND json_extract(scalar,'$.completed') IS NULL LIMIT ?",
+    ).all(id, SCAN_ROWS).map((row) => String(row.message_id));
+    if (fresh.length >= SCAN_ROWS || open.length >= SCAN_ROWS) return;
+    return [...new Set([...fresh, ...open])];
+  }
+  /** Keys that bring an exhausted scan from its marks to `nativeSeq`, or
+   * undefined when only a rewind can (unknown marks, gaps, unmapped events). */
+  #reconcileKeys(
+    id: string,
+    scan: Scan,
+    nativeSeq: number,
+  ): string[] | undefined {
+    const native = this.source.native();
+    const route = reconcileRoute(scan.event_seq, nativeSeq);
+    if (!native || route === "rewind") return;
+    const keys = new Set<string>();
+    if (route === "events") {
+      const after = scan.event_seq!;
+      if (!native.eventLog || nativeSeq - after > SCAN_ROWS) return;
+      const effects = foldEventTail(
+        native.eventTail(ids.decode(id), after, nativeSeq - after),
+        after,
+        nativeSeq,
+      );
+      if (!effects) return;
+      for (const key of effects.ids) keys.add(key);
+      for (const to of effects.reverts) {
+        const removed = this.#revertKeys(id, to);
+        if (!removed) return;
+        for (const key of removed) keys.add(key);
+      }
+    }
+    const tail = this.#tailKeys(id, scan.head_seq);
+    if (!tail) return;
+    for (const key of tail) keys.add(key);
+    return keys.size < SCAN_ROWS ? [...keys] : undefined;
+  }
+  /** Digested messages from a committed revert's boundary onward. */
+  #revertKeys(id: string, to: string): string[] | undefined {
+    const boundary = this.storage.sql.prepare(
+      "SELECT seq FROM opcv2_transcript_header WHERE session_id=? AND message_id=?",
+    ).get(id, to);
+    if (!boundary) return;
+    const keys = this.storage.sql.prepare(
+      "SELECT message_id FROM opcv2_transcript_header WHERE session_id=? AND seq>=? ORDER BY seq LIMIT ?",
+    ).all(id, Number(boundary.seq), SCAN_ROWS).map((row) =>
+      String(row.message_id)
+    );
+    return keys.length < SCAN_ROWS ? keys : undefined;
   }
   invalidateHelper(id: string): void {
     this.#helperDirty.add(id);
@@ -2115,6 +2222,11 @@ export class OpencodeV2TranscriptDigestSink {
     if (job.projection === "helper") {
       return await this.#helperStep(job, budget, signal, execution);
     }
+    // The native durable sequence is read before the session and any row, so
+    // the marks never claim a change those reads could have missed.
+    const sampled = this.source.native() ??
+      (await this.source.prepare(signal)).native;
+    const sampledSeq = sampled && this.#nativeSeq(sampled, job.sessionID);
     const raw = await this.#ensure(job.sessionID, signal),
       entry = metadata(raw),
       source = this.#source;
@@ -2123,14 +2235,36 @@ export class OpencodeV2TranscriptDigestSink {
     // transaction instead of committing before native reads.
     const stored = this.#scan(job.sessionID);
     let scan: Scan | undefined = stored, persist = false;
+    const proven = this.#native ? this.source.native() : undefined;
+    // A sample of a replaced database says nothing about this one.
+    if (proven && proven !== sampled) return "reconcile";
+    const nativeSeq = proven && sampledSeq;
+    // An exhausted SQL scan in its domain catches up from its marks: lost fine
+    // keys, untargeted invalidation and a moved native sequence all reconcile
+    // instead of rewinding when the marks prove which messages changed.
+    const reconcile = !!scan && nativeSeq !== undefined && !!scan.exhausted &&
+      sameScanDomain(scan.source, source) &&
+      (scan.complete
+        ? !scanUpToDate(scan, { source, connection, nativeSeq })
+        : !scan.targeted || !job.messages);
+    let caughtUp = reconcile
+      ? this.#reconcileKeys(job.sessionID, scan!, nativeSeq!)
+      : undefined;
+    if (reconcile && !caughtUp) {
+      this.#sessionProofs.delete(job.sessionID);
+      scan = { ...scan!, source: null };
+    }
     // Fine keys belong to the admitted job, not durable authority. Coalescing or
     // restart can retire them; an exhausted cursor cannot then certify refresh.
     // Selected replacement requires SQL, never an unrelated opaque API page.
-    if (scan?.targeted && (!job.messages?.length || !this.#native)) {
+    if (
+      !reconcile && scan?.targeted && (!job.messages || !this.#native)
+    ) {
       this.#sessionProofs.delete(job.sessionID);
       scan = { ...scan, revision: scan.revision + 1, source: null };
     }
-    if (!scan || scan.source !== source) {
+    if (!scan || !sameScanDomain(scan.source, source)) {
+      caughtUp = undefined;
       scan = {
         generation: (scan?.generation ?? 0) + 1,
         revision: scan?.revision ?? 0,
@@ -2141,23 +2275,44 @@ export class OpencodeV2TranscriptDigestSink {
         api_cursor: null,
         targeted: 0,
         target_offset: 0,
+        head_seq: null,
+        event_seq: nativeSeq ?? null,
       };
       persist = true;
     }
-    if (scan.complete) return;
-    const admitted = { ...scan };
-    const selected = scan.targeted && job.messages?.length
-      ? job.messages.slice(
-        scan.target_offset,
-        scan.target_offset + Math.min(budget.rows, SCAN_ROWS),
-      )
+    if (scan.complete && !caughtUp) return;
+    const admitted = caughtUp
+      ? { ...scan, targeted: 1, target_offset: 0 }
+      : { ...scan };
+    const keyed = caughtUp ??
+      (scan.targeted && job.messages ? job.messages : undefined);
+    const selected = caughtUp ?? keyed?.slice(
+      scan.target_offset,
+      scan.target_offset + Math.min(budget.rows, SCAN_ROWS),
+    );
+    // A keyed job that finishes its list certifies its event coverage, after
+    // also re-reading rows past the head mark and replies held open.
+    let advance = !caughtUp && selected &&
+        scan.target_offset + selected.length >= keyed!.length
+      ? coverageAdvance(scan.event_seq, job.sequence)
+      : caughtUp
+      ? nativeSeq
       : undefined;
-    let rows = scan.exhausted && !selected ? [] : this.transcript.sqlHeaders(
-        job.sessionID,
-        scan.after_seq ?? undefined,
-        Math.min(budget.rows, SCAN_ROWS),
-        selected,
-      ),
+    let replaced = selected;
+    if (advance !== undefined && !caughtUp) {
+      const tail = this.#tailKeys(job.sessionID, scan.head_seq);
+      const joined = tail && [...new Set([...selected!, ...tail])];
+      if (joined && joined.length < SCAN_ROWS) replaced = joined;
+      else advance = undefined;
+    }
+    let rows = scan.exhausted && !replaced?.length
+        ? []
+        : this.transcript.sqlHeaders(
+          job.sessionID,
+          scan.after_seq ?? undefined,
+          replaced ? SCAN_ROWS : Math.min(budget.rows, SCAN_ROWS),
+          replaced,
+        ),
       next: string | undefined;
     if (rows && !scan.exhausted) {
       this.source.native()?.observe?.("headers", {
@@ -2186,27 +2341,43 @@ export class OpencodeV2TranscriptDigestSink {
         source !== this.#source ||
         (["generation", "revision", "complete", "exhausted", "source"] as const)
           .some((key) => current?.[key] !== stored?.[key]) ||
-        (["after_seq", "api_cursor", "targeted", "target_offset"] as const)
+        ([
+          "after_seq",
+          "api_cursor",
+          "targeted",
+          "target_offset",
+          "head_seq",
+          "event_seq",
+        ] as const)
           .some((key) => current?.[key] !== stored?.[key]) ||
         this.storage.read(job.sessionID)?.deleted
       ) return undefined;
       if (persist) {
         this.storage.sql.prepare(
-          "INSERT INTO opcv2_transcript_scan(session_id,generation,source,revision) VALUES (?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET generation=excluded.generation,source=excluded.source,revision=excluded.revision,after_seq=NULL,api_cursor=NULL,complete=0,exhausted=0,targeted=0,target_offset=0",
-        ).run(job.sessionID, admitted.generation, source, admitted.revision);
+          "INSERT INTO opcv2_transcript_scan(session_id,generation,source,revision,event_seq) VALUES (?,?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET generation=excluded.generation,source=excluded.source,revision=excluded.revision,after_seq=NULL,api_cursor=NULL,complete=0,exhausted=0,targeted=0,target_offset=0,head_seq=NULL,event_seq=excluded.event_seq",
+        ).run(
+          job.sessionID,
+          admitted.generation,
+          source,
+          admitted.revision,
+          admitted.event_seq,
+        );
       }
-      return this.#apply(
-        job,
+      const result = this.#apply(
+        caughtUp ? { ...job, messages: caughtUp } : job,
         budget,
         raw,
         entry,
         source,
         admitted,
         rows!,
-        selected,
+        replaced,
         next,
         native,
+        selected?.length,
       );
+      this.#mark(job.sessionID, rows!, !!selected, advance, !!caughtUp);
+      return result;
     });
     if (!outcome) return "reconcile";
     await this.storage.publish({
@@ -2216,6 +2387,26 @@ export class OpencodeV2TranscriptDigestSink {
       delta: outcome.delta,
     });
     return outcome.finished ? undefined : "continue";
+  }
+  /** Durable marks join the step's transaction. A generation raises its head
+   * mark; a certified keyed or reconcile step also moves the event mark. */
+  #mark(
+    id: string,
+    rows: readonly ScalarMessage[],
+    keyed: boolean,
+    advance: number | undefined,
+    reconciled: boolean,
+  ): void {
+    if (!this.#native || (keyed && advance === undefined)) return;
+    const head = rows.reduce((max, row) => Math.max(max, row.seq), -1);
+    this.storage.sql.prepare(
+      "UPDATE opcv2_transcript_scan SET head_seq=max(coalesce(head_seq,-1),?),event_seq=coalesce(?,event_seq) WHERE session_id=?",
+    ).run(head, advance ?? null, id);
+    if (reconciled) {
+      this.storage.sql.prepare(
+        "UPDATE opcv2_transcript_scan SET targeted=0,target_offset=0 WHERE session_id=?",
+      ).run(id);
+    }
   }
   /** One synchronous step body inside the caller's transaction. */
   #apply(
@@ -2229,10 +2420,11 @@ export class OpencodeV2TranscriptDigestSink {
     selected: string[] | undefined,
     next: string | undefined,
     native: boolean,
+    consumed = selected?.length ?? 0,
   ): { delta: DigestDelta; revision: number; finished: boolean } {
     const admitted = scan;
     let complete = selected
-      ? scan.target_offset + selected.length >= job.messages!.length
+      ? scan.target_offset + consumed >= job.messages!.length
       : !!scan.exhausted ||
         (native ? rows.length < Math.min(budget.rows, SCAN_ROWS) : !next);
     const turns = new Set<string>();
@@ -2306,7 +2498,7 @@ export class OpencodeV2TranscriptDigestSink {
     if (selected) {
       this.storage.sql.prepare(
         "UPDATE opcv2_transcript_scan SET target_offset=? WHERE session_id=?",
-      ).run(scan.target_offset + selected.length, job.sessionID);
+      ).run(scan.target_offset + consumed, job.sessionID);
     } else {this.storage.sql.prepare(
         "UPDATE opcv2_transcript_scan SET after_seq=?,api_cursor=?,complete=?,exhausted=? WHERE session_id=?",
       ).run(
@@ -2316,7 +2508,9 @@ export class OpencodeV2TranscriptDigestSink {
         complete ? 1 : 0,
         job.sessionID,
       );}
-    if (complete && !selected && !scan.targeted) {
+    // A scan never completes over headers of an older generation, whichever
+    // step finishes it: keyed and reconcile steps can interrupt this sweep.
+    if (complete) {
       const stale = this.storage.sql.prepare(
         "SELECT message_id,turn_id FROM opcv2_transcript_header WHERE session_id=? AND generation<>? LIMIT ?",
       ).all(job.sessionID, admitted.generation, budget.rows);

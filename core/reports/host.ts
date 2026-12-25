@@ -23,6 +23,7 @@ import type {
   Settings,
   Storage,
   TranscriptReport,
+  TranscriptSequenceReport,
   UsageReadInput,
 } from "@otk/contract";
 import {
@@ -142,6 +143,7 @@ export interface ContractHostOptions {
       observeRemoval?(id: string, metadata?: SessionMetadata): void;
       observeMetadata?(row: SessionMetadata, previous?: SessionMetadata): void;
       observeTranscript?(report: TranscriptReport, row?: SessionMetadata): void;
+      observeSequence?(report: TranscriptSequenceReport): void;
       attention?(id: string): void;
       observeProjectPopulation?(directory: string): void;
       withRemovalIntent?(
@@ -627,7 +629,9 @@ export function hostContractAdapter(
     return sink && !life.signal.aborted ? bridge : undefined;
   }
 
-  const report: ReportPort = {
+  // Every port method is forwarded, optional ones too: the adapter would skip a
+  // missing one without an error.
+  const report: Required<ReportPort> = {
     open(value) {
       const target = sink;
       const current = activeReportBridge();
@@ -725,6 +729,9 @@ export function hostContractAdapter(
     },
     transcript(value) {
       activeReportBridge()?.transcript(value);
+    },
+    transcriptSequence(value) {
+      activeReportBridge()?.transcriptSequence?.(value);
     },
     requests(value) {
       activeReportBridge()?.requests(value);
@@ -1259,6 +1266,9 @@ export function hostContractAdapter(
             options.digest,
           ),
           observeTranscript: options.digest?.observeTranscript?.bind(
+            options.digest,
+          ),
+          observeSequence: options.digest?.observeSequence?.bind(
             options.digest,
           ),
           observeAttention: options.digest?.attention?.bind(options.digest),

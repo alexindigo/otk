@@ -1,15 +1,20 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
+  type DigestJobKeys,
+  digestJobKeys,
   type DigestPolicy,
   type DigestPort,
   type DigestPublication,
   type DigestScope,
   type DirtySession,
   exactHistoryAttachments,
+  limitDigestJobKeys,
+  mergeDigestJobKeys,
   type ProviderReadCodec,
   type ProviderReadCodecs,
   type ProviderReadKinds,
   type ProviderReadOptions,
+  sequenceDirty,
 } from "@otk/harness";
 import type { SessionMetadata, TurnUsageSnapshot } from "@otk/protocol";
 import { OperationFailure, StoppedError } from "@otk/protocol";
@@ -46,6 +51,7 @@ import type {
   SessionIdentitiesResult,
   Storage,
   TranscriptReport,
+  TranscriptSequenceReport,
   UsageReadInput,
 } from "@otk/contract";
 import type { ReaderReadResult } from "./reader-generations.ts";
@@ -116,6 +122,23 @@ function mergeDeliveryHints(
     witnesses: [...keys.values()].slice(0, limit),
     refresh: previous?.refresh || next.refresh || keys.size > limit,
   };
+}
+/** Fine keys and event coverage a session keeps after observing `item`:
+ * attention and delivery never change them; a first key-bearing observation
+ * sets them; later ones coalesce, and a full one clears them. */
+export function coalesceDirtyKeys(
+  old:
+    | (DigestJobKeys & { reasons: ReadonlySet<DirtySession["reason"]> })
+    | undefined,
+  item: DirtySession,
+  maxpending: number,
+): DigestJobKeys {
+  const passive = (reason: DirtySession["reason"]) =>
+    reason === "attention" || reason === "delivery";
+  if (passive(item.reason)) return digestJobKeys(old);
+  return old && ![...old.reasons].every(passive)
+    ? mergeDigestJobKeys(old, item, maxpending)
+    : limitDigestJobKeys(digestJobKeys(item), maxpending);
 }
 interface QueuedDeletion {
   connection: number;
@@ -1349,23 +1372,13 @@ export class DigestBridge implements DigestPort {
     if (this.#stop || connection !== this.#connection) return;
     for (const item of dirty) {
       const old = this.#dirty.get(item.sessionID);
-      const messages = item.reason === "attention" || item.reason === "delivery"
-        ? old?.messages
-        : old &&
-            ![...old.reasons].every((reason) =>
-              reason === "attention" || reason === "delivery"
-            )
-        ? old.messages && item.messages
-          ? [...new Set([...old.messages, ...item.messages])]
-          : undefined
-        : item.messages && [...new Set(item.messages)];
-      const retained =
-        messages && messages.length <= this.options.policy.maxpending
-          ? messages
-          : undefined;
+      const keys = coalesceDirtyKeys(old, item, this.options.policy.maxpending);
+      const retained = keys.messages;
       this.#fineKeys += (retained?.length ?? 0) - (old?.messages?.length ?? 0);
+      const { sequence: _sequence, ...fields } = item;
       this.#dirty.set(item.sessionID, {
-        ...item,
+        ...fields,
+        ...(keys.sequence ? { sequence: keys.sequence } : {}),
         metadata: item.metadata ?? old?.metadata,
         revision: item.reason === "delivery"
           ? old?.revision ?? 0
@@ -1382,7 +1395,10 @@ export class DigestBridge implements DigestPort {
         reasons: new Set([...(old?.reasons ?? []), item.reason]),
       });
       if (this.#fineKeys > this.options.policy.maxpending) {
-        for (const pending of this.#dirty.values()) delete pending.messages;
+        for (const pending of this.#dirty.values()) {
+          delete pending.messages;
+          delete pending.sequence;
+        }
         this.#fineKeys = 0;
       }
     }
@@ -1458,6 +1474,12 @@ export class DigestBridge implements DigestPort {
     }
     this.observe(this.#connection, changes);
   }
+  /** A reported event range carries no message keys of its own: the keys of
+   * its events were observed before it. The worker joins both into one job. */
+  observeSequence(report: TranscriptSequenceReport): void {
+    if (!this.options.managedReader) return;
+    this.observe(this.#connection, [sequenceDirty(report)]);
+  }
   attention(sessionID: string): void {
     this.observe(this.#connection, [{
       sessionID,
@@ -1495,6 +1517,7 @@ export class DigestBridge implements DigestPort {
                 : pending.revision,
               reason,
               messages: pending.messages,
+              ...(pending.sequence ? { sequence: pending.sequence } : {}),
               metadata: pending.metadata,
               ...(reason === "delivery" && { delivery: pending.delivery }),
             });

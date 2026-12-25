@@ -348,6 +348,19 @@ export class V2TranscriptReports {
     }
   }
 
+  /** Durable events whose transcript effects were already reported. */
+  sequence(session: string, from: number, through: number): void {
+    const stream = this.target.stream();
+    if (stream !== undefined) {
+      this.target.port.transcriptSequence?.({
+        stream,
+        session: session as SessionID,
+        from,
+        through,
+      });
+    }
+  }
+
   activity(session: string, fact: Omit<ActivityFact, "session">) {
     const stream = this.target.stream();
     if (stream !== undefined) {

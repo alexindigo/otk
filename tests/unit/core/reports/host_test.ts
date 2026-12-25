@@ -426,6 +426,34 @@ for (const hasDigest of [false, true]) {
   });
 }
 
+Deno.test("the adapter's report port forwards sequence coverage to the digest", async function hostedSequence() {
+  const observed: unknown[] = [];
+  const f = fixture(
+    undefined,
+    true,
+    environment,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    {
+      scope() {},
+      release() {},
+      hydrate: () => Promise.resolve(),
+      observeSequence: (report) => observed.push(report),
+    },
+  );
+  try {
+    await f.harness.core.start(f.sink);
+    const report = { stream: f.liveStream(), session: id, from: 3, through: 4 };
+    f.reporter.transcriptSequence?.(report);
+    assertEquals(observed, [report]);
+  } finally {
+    await f.harness.core.stop();
+  }
+});
+
 for (const snapshot of [true, false]) {
   Deno.test(`Hosted V2 stale completed page cannot retire a newer retry or restore its finish marker (snapshot: ${snapshot})`, async function hostedStaleCompletion() {
     const old: MessageFact = {

@@ -31,6 +31,7 @@ import type {
   TranscriptAppend,
   TranscriptPartKey,
   TranscriptReport,
+  TranscriptSequenceReport,
   TranscriptSnapshot,
   WorkEvidenceFact,
 } from "@otk/contract";
@@ -135,6 +136,7 @@ export interface ReportBridgeOptions {
   retainRemoval?(id: SessionID, metadata?: SessionMetadata): void;
   observeMetadata?(row: SessionMetadata, previous?: SessionMetadata): void;
   observeTranscript?(report: TranscriptReport, row?: SessionMetadata): void;
+  observeSequence?(report: TranscriptSequenceReport): void;
   observeAttention?(id: SessionID): void;
   observeProjectPopulation?(directory: string): void;
   readProjects?(signal: AbortSignal): Promise<NativeProjectListResult>;
@@ -1177,6 +1179,7 @@ export function createReportBridge(
     retainRemoval,
     observeMetadata,
     observeTranscript,
+    observeSequence,
     observeAttention,
     observeProjectPopulation,
     readProjects,
@@ -3030,6 +3033,16 @@ export function createReportBridge(
       log({ report: "deliveryFor", session, error });
     }
   }
+  /** Sequence coverage only feeds the digest owner; views never see it. */
+  function transcriptSequence(input: TranscriptSequenceReport): void {
+    try {
+      const stream = accept(input.stream, "transcriptSequence");
+      if (!stream || deleted.has(input.session)) return;
+      observeSequence?.(input);
+    } catch (error) {
+      log({ report: "transcriptSequence", session: input.session, error });
+    }
+  }
   function transcript(input: TranscriptReport): void {
     try {
       const stream = accept(input.stream, "transcript");
@@ -4016,6 +4029,7 @@ export function createReportBridge(
     status,
     sessions,
     transcript,
+    transcriptSequence,
     requests,
     requestsAtLocation,
     formCut,

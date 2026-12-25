@@ -1,4 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import {
+  liveSequenceCoverable,
+  transcriptEventEffect,
+} from "./transcript-events.ts";
 import { isAssistantTerminal, isRealPrompt } from "./native-message-state.ts";
 import type { PublicFailureFact as PublicFailure } from "@otk/contract";
 import { parseJson, parseJsonRecord } from "@otk/json";
@@ -521,6 +525,8 @@ export class Transcript {
   #revisions = 0;
   /** Last durable sequence per session aggregate delivered on this connection. */
   #watermarks = new Map<string, number>();
+  /** Message key the digest-facing archive observation reported per event. */
+  #archived = new WeakMap<V2Event, string | null>();
   /** Observations awaiting the next durable event of their session, in order. */
   #anchors = new Map<string, string[]>();
   #client?: V2Client;
@@ -3671,6 +3677,7 @@ export class Transcript {
     try {
       parent?.throwIfAborted();
       await this.#event(event, signal);
+      this.#reportSequence(event);
     } catch (error) {
       parent?.throwIfAborted();
       const sid = text(event.data.sessionID);
@@ -3679,7 +3686,7 @@ export class Transcript {
     }
   }
   /** Native body changes can bypass the offscreen transcript projector. */
-  #observeArchiveEvent(id: string, event: V2Event): void {
+  #observeArchiveEvent(id: string, event: V2Event): string | undefined {
     const { type, data } = event;
     const sourceID = event.id?.replace(/^evt_/, "msg_");
     const messageID = type === "session.message.content.updated"
@@ -3697,6 +3704,7 @@ export class Transcript {
     if (messageID) {
       if (this.#reports) this.#reports.transcript(id, { changed: [messageID] });
       else this.replay.observeWitness(id, messageID);
+      return messageID;
     } else if (
       this.#reports &&
       /^session\.(step\.|tool\.(called|success|failed)$|usage\.updated|compaction\.|inbox\.delivered)/
@@ -3704,6 +3712,21 @@ export class Transcript {
     ) {
       this.#reports.transcript(id, { changed: [] });
     }
+  }
+  /** After an event's own reports: its durable position joins digest event
+   * coverage only when the digest can reproduce its transcript effect. */
+  #reportSequence(event: V2Event): void {
+    const sid = text(event.data.sessionID);
+    if (!this.#reports || !sid || sid === "global") return;
+    const seq = sessionEventSequence(event, sid);
+    if (seq === undefined) return;
+    const effect = transcriptEventEffect(event.type, event.data);
+    if (
+      !liveSequenceCoverable(effect, this.#archived.get(event) ?? undefined)
+    ) {
+      return;
+    }
+    this.#reports.sequence(ids.encode(sid), seq, seq);
   }
   #compactionID(id: string, event: V2Event, sourceID?: string) {
     const known = this.#compactions.get(id);
@@ -3771,7 +3794,9 @@ export class Transcript {
     const covered = coveredSeq !== undefined &&
       sequence !== undefined && sequence <= coveredSeq &&
       knownSessionEvent(event.type);
-    if (!covered) this.#observeArchiveEvent(id, event);
+    if (!covered) {
+      this.#archived.set(event, this.#observeArchiveEvent(id, event) ?? null);
+    }
     if (!covered && sequence !== undefined) await this.#advance(id, sequence);
     // Inbox cancellation retires a synthetic row, not a durable message body.
     if (

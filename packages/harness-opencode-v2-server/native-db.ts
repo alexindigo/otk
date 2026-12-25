@@ -121,6 +121,8 @@ export class V2NativeDb {
   readonly hasMessageTimeIndex: boolean;
   readonly legacySessions: boolean;
   readonly eventSequences: boolean;
+  /** Whether the native `event` log can be read (stock opencode leaves it empty). */
+  readonly eventLog: boolean;
   readonly worktreeColumns: Set<string>;
   constructor(
     readonly file: string,
@@ -175,6 +177,14 @@ export class V2NativeDb {
       this.eventSequences = ["aggregate_id", "seq"].every((name) =>
         sequences.has(name)
       );
+      const events = new Set(
+        db.prepare("PRAGMA table_info(event)").all().map((row) =>
+          String(row.name)
+        ),
+      );
+      this.eventLog = ["aggregate_id", "seq", "type", "data"].every((name) =>
+        events.has(name)
+      );
       this.worktreeColumns = new Set(
         db.prepare("PRAGMA table_info(worktree)").all().map((row) =>
           String(row.name)
@@ -184,6 +194,34 @@ export class V2NativeDb {
       db.close();
       throw error;
     }
+  }
+  /** Current durable sequence per native session ID; -1 without a row. */
+  eventSequence(sessions: readonly string[]): Map<string, number> {
+    const result = new Map(sessions.map((id) => [id, -1]));
+    if (!this.eventSequences || !sessions.length) return result;
+    this.observe?.("event-sequence");
+    for (
+      const row of this.db.prepare(
+        "SELECT aggregate_id,seq FROM event_sequence WHERE aggregate_id IN (SELECT value FROM json_each(?))",
+      ).all(JSON.stringify([...new Set(sessions)]))
+    ) result.set(String(row.aggregate_id), Number(row.seq));
+    return result;
+  }
+  /** Durable events of one native session after `after`, in order. */
+  eventTail(
+    session: string,
+    after: number,
+    limit: number,
+  ): { seq: number; type: string; data: unknown }[] {
+    if (!this.eventLog) return [];
+    this.observe?.("event-tail");
+    return this.db.prepare(
+      "SELECT seq,type,CASE WHEN json_valid(data) THEN data ELSE 'null' END AS data FROM event WHERE aggregate_id=? AND seq>? ORDER BY seq LIMIT ?",
+    ).all(session, after, limit).map((row) => ({
+      seq: Number(row.seq),
+      type: String(row.type),
+      data: parseJson(String(row.data)),
+    }));
   }
   fileIdentity(): string {
     const s = Deno.statSync(this.file);
