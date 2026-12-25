@@ -83,20 +83,21 @@ function isSessionTerminalPublication(
   n: t.Node | undefined,
   ctx: t.Node | undefined,
 ): boolean {
-  if (!member(n) || source.key(n) !== "terminals" || !call(n.object)) {
+  if (!call(n) || n.arguments.length !== 2) return false;
+  const selector = source.importOrigin(n.callee);
+  if (
+    selector?.module !== "@otk/client" || selector.name !== "sessionTerminals"
+  ) {
     return false;
   }
-  const { callee, arguments: args } = n.object;
-  if (!member(callee) || source.key(callee) !== "get" || !call(callee.object)) {
-    return false;
-  }
-  const port = source.ref(callee.object.callee);
-  const key = args[0];
+  const [entitiesArg, key] = n.arguments;
+  if (!call(entitiesArg) || entitiesArg.arguments.length) return false;
+  const port = source.ref(entitiesArg.callee);
   if (
     port?.node.type !== "Identifier" ||
     source.origin(port.node)?.declaration !== ctx ||
-    port.keys.join(".") !== "entities" || callee.object.arguments.length ||
-    args.length !== 1 || !call(key)
+    port.keys.join(".") !== "entities" ||
+    !call(key)
   ) return false;
   const origin = source.importOrigin(key.callee);
   const [kind, sessionID] = key.arguments;

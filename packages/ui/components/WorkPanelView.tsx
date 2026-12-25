@@ -2,6 +2,10 @@
 import {
   type ActionControl,
   collectionState,
+  emptyPaneState,
+  errorFeedback,
+  type FailureValue,
+  type Feedback,
   messageOutcomeAt,
   messagePresentation,
   messageTimeValue,
@@ -121,6 +125,7 @@ export default function WorkPanelView(props: {
   entry?: IndexEntry;
   answered: boolean;
   exhausted: boolean;
+  error?: Feedback | FailureValue;
   permissions: PermissionRequest[];
   reportFailure?(cause: unknown): void;
 }): Element {
@@ -169,6 +174,15 @@ export default function WorkPanelView(props: {
       props.answered,
       Number(!!(reply() && work() && records())),
     );
+  const readError = () => {
+    const raw = props.error ?? props.records?.state.error ??
+      props.records?.state.pageError;
+    if (!raw) return undefined;
+    return typeof raw === "object" && "kind" in raw && "text" in raw
+      ? raw as Feedback
+      : errorFeedback(raw as FailureValue);
+  };
+  const paneState = () => emptyPaneState(state(), !!readError());
   const identity = () => ({
     ...session(),
     ownerID: reply()?.key,
@@ -228,10 +242,19 @@ export default function WorkPanelView(props: {
               fallback="Choose a session to view its Work log."
             >
               <Show
-                when={state() === "empty"}
-                fallback={<ProgressStatus text="Loading Work log..." />}
+                when={paneState() === "failed" && readError()}
+                fallback={
+                  <Show
+                    when={paneState() === "empty"}
+                    fallback={<ProgressStatus text="Loading Work log..." />}
+                  >
+                    No work in this session yet.
+                  </Show>
+                }
               >
-                No work in this session yet.
+                {(failure) => (
+                  <PaneState class="otk-muted" feedback={failure()} />
+                )}
               </Show>
             </Show>
           </PaneState>

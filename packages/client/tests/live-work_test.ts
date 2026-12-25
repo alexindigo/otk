@@ -142,3 +142,45 @@ Deno.test("live-work stop capability and admission survive presentation replacem
   await first;
   assertEquals(owner.stopping("helper/h"), false);
 });
+
+Deno.test("helperRowState: a fresh child entity owns the row lamp and stop; otherwise the roster group lamp does", () => {
+  const child = (
+    state: EntityState["state"],
+    working: number,
+  ): EntityState => ({
+    kind: "session",
+    id: "h1",
+    state,
+    previous: "none",
+    counts: { blocked: 0, working, finished: 0, unseen: 0 },
+  });
+  assertEquals(work.helperRowState(child("working", 1), { kind: "finished" }), {
+    lamp: { state: "working", working: true },
+    stoppable: true,
+  });
+  assertEquals(
+    work.helperRowState(child("blocked", 0), {
+      kind: "running",
+      lamp: { state: "working", working: true },
+    }),
+    { lamp: { state: "blocked" }, stoppable: false },
+  );
+  assertEquals(
+    work.helperRowState(undefined, {
+      kind: "needsYou",
+      lamp: { state: "blocked", working: true },
+    }),
+    { lamp: { state: "blocked", working: true }, stoppable: true },
+  );
+  assertEquals(work.helperRowState(undefined, { kind: "running" }), {
+    lamp: undefined,
+    stoppable: true,
+  });
+  assertEquals(
+    work.helperRowState(undefined, {
+      kind: "finished",
+      lamp: { state: "finished" },
+    }),
+    { lamp: { state: "finished" }, stoppable: false },
+  );
+});

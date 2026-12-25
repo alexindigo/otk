@@ -65,6 +65,25 @@ export function createQuestionForm(
   const questions = request.questions;
   const review = questions.length;
   const hasReview = review > 1;
+  const questionRetention: import("./forms.ts").FormRetention | undefined =
+    retention && "draft" in retention && typeof retention.draft === "function"
+      ? {
+        getFormDraft: (id) =>
+          (retention as {
+            draft(kind: "question", id: string, value?: unknown): unknown;
+          }).draft("question", id) as
+            | import("./forms.ts").FormState
+            | undefined,
+        saveFormDraft: (id, value) =>
+          (retention as {
+            draft(kind: "question", id: string, value?: unknown): unknown;
+          }).draft("question", id, value),
+        forgetFormDraft: (id) =>
+          (retention as {
+            draft(kind: "question", id: string, value?: unknown): unknown;
+          }).draft("question", id, undefined),
+      }
+      : retention;
   const form = createForm(
     {
       id: request.id,
@@ -74,7 +93,7 @@ export function createQuestionForm(
       fields: questionFields(request),
     },
     factory,
-    retention,
+    questionRetention,
   );
   const draft = (index: number): QuestionDraft =>
     form.state.drafts[`q${index}`]?.choice ?? empty();

@@ -2,6 +2,7 @@
 import type { FormAnswer, FormRequest } from "../forms.ts";
 import type { OperationContext } from "../requests.ts";
 export interface FormsCapability {
+  pendingReply?: import("../pending-reply.ts").PendingReplyPort<true>;
   list(
     input?: { sessionID?: string; directory?: string },
     signal?: AbortSignal,

@@ -19,6 +19,7 @@ import type {
 } from "@otk/client";
 import type {
   CapabilityName,
+  FormAnswer,
   HistoryEntry,
   IndexEntry,
   ModelRef,
@@ -95,6 +96,11 @@ export interface SessionPorts {
   replyPermission?(input: PermissionReply): Promise<void>;
   replyQuestion?(
     input: { requestID: string; answers?: string[][] },
+  ): Promise<void>;
+  replyForm?(
+    input:
+      | { requestID: string; answer: FormAnswer }
+      | { requestID: string; message?: string },
   ): Promise<void>;
   questionResponse?(id: string): QuestionResponse | undefined;
   observeQuestionResponse?(listener: () => void): () => void;

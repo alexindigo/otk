@@ -1,7 +1,20 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
-import type { MessageFact } from "@otk/contract";
-import { assignHistoryOrder, mergeLiveTurnHistory } from "../history.ts";
+import type {
+  MessageFact,
+  ReportPort,
+  SessionFact,
+  StreamID,
+  TranscriptReport,
+} from "@otk/contract";
+import { antigravitySessionID as ids } from "../ids.ts";
+import {
+  assignHistoryOrder,
+  mergeLiveTurnHistory,
+  SessionHistory,
+} from "../history.ts";
+import { AcpPeer } from "../rpc.ts";
+import { directory } from "./fixture.ts";
 
 Deno.test("ACP assigns history order without mutating decoder facts", () => {
   const messages: MessageFact[] = [
@@ -73,4 +86,92 @@ Deno.test("ACP coalesces only a matching trailing synthetic user and preserves l
     unrelated,
     live,
   ]);
+});
+
+Deno.test("SessionHistory.reset fences an in-flight snapshot from re-marking the session snapshotted", async () => {
+  const reports: TranscriptReport[] = [];
+  const loadEntered = Promise.withResolvers<void>();
+  const releaseLoad = Promise.withResolvers<void>();
+  const stream = "stream-1" as StreamID;
+  const sessionID = ids.encode("in-flight-history");
+  const session: SessionFact = {
+    id: sessionID,
+    workspace: { kind: "directory", path: directory },
+  };
+  const report: ReportPort = {
+    open: () => ({ stream }),
+    close() {},
+    status() {},
+    sessions() {},
+    transcript: (input) => reports.push(structuredClone(input)),
+    requests() {},
+    projects() {},
+  };
+  let calls = 0;
+  const peer = new AcpPeer(
+    new ReadableStream(),
+    new WritableStream(),
+    {
+      notification() {},
+      request: () => Promise.reject(new Error("unexpected")),
+    },
+  );
+  const history = new SessionHistory({
+    report,
+    state: () => ({ stream, peer, load: true, generation: "gen-1" }),
+    active: () => peer,
+    record: () => Promise.resolve({ value: session }),
+    pipe: () => {
+      const command = new TransformStream<Uint8Array, Uint8Array>();
+      const response = new TransformStream<Uint8Array, Uint8Array>();
+      const server = new AcpPeer(command.readable, response.writable, {
+        notification() {},
+        async request(method) {
+          if (method === "initialize") {
+            return { protocolVersion: 1, agentCapabilities: {} };
+          }
+          calls++;
+          if (calls === 1) {
+            loadEntered.resolve();
+            await releaseLoad.promise;
+          }
+          return {};
+        },
+      });
+      const done = server.done.catch(() => {});
+      return Promise.resolve({
+        handle: `pipe-${calls}`,
+        stdout: response.readable,
+        stdin: command.writable,
+        stderr: new ReadableStream(),
+        exit: done.then(() => ({ code: 0 })),
+      });
+    },
+    signal: (signal) => signal,
+    requestSignal: (_method, signal) => signal ?? new AbortController().signal,
+    diagnostics: () => ({ stray() {}, dropped() {} }),
+    read: (target, method, params, signal) =>
+      target.call(method, params, signal),
+    setup: () => ({ sessionId: ids.decode(sessionID), cwd: directory }),
+    setCatalog() {},
+    recoverAuth() {},
+    authUnavailable() {},
+  });
+  const record = { value: session };
+  const signal = new AbortController().signal;
+  const first = history.ensureSnapshot(record, signal);
+  await loadEntered.promise;
+  history.reset();
+  // Both start before the superseded load ends: one new load serves them.
+  const next = Promise.all([
+    history.ensureSnapshot(record, signal),
+    history.ensureSnapshot(record, signal),
+  ]);
+  releaseLoad.resolve();
+  await first;
+  assertEquals(reports, []);
+  await next;
+  assertEquals(reports.length, 1);
+  assertEquals(calls, 2);
+  await peer.close();
 });

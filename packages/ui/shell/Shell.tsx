@@ -288,6 +288,7 @@ export default function Shell(
     navigation,
     listInteraction,
     disclosures,
+    activePermissions,
     work,
     liveClock,
     toggles,
@@ -956,7 +957,7 @@ export default function Shell(
       revert.matches(target) && !target.rootID && !info()?.parentID &&
       resources.connected(target.sidecarId) &&
       resources.advertised(target.sidecarId, capability, target.sessionID) &&
-      (!actions.working(target) ||
+      (!actions.activity(target).running ||
         (interrupt &&
           resources.advertised(
             target.sidecarId,
@@ -1176,6 +1177,8 @@ export default function Shell(
               messages: () => session.state.content.messages,
               records: () => {
                 void session.state.content;
+                void session.state.error;
+                void session.transcript?.state.pageError;
                 return session.transcript;
               },
               exhausted: () => session.state.exhausted,
@@ -1209,6 +1212,7 @@ export default function Shell(
             visibleCommands: resources.visibleCommands,
             knowledgeSearch: resources.knowledgeSearch,
             approvals,
+            activePermissions,
             reportFailure: fail,
             taskNavigation: navigation.taskNavigation.current,
             taskMembers: (id) => {
@@ -2054,7 +2058,7 @@ export default function Shell(
                                             fail,
                                           )}
                                       permissions={liveTarget()
-                                        ? session.state.content.permissions
+                                        ? activePermissions(liveTarget()!)
                                         : []}
                                       prefs={toggles.state.prefs}
                                       info={liveTarget() ? info() : undefined}

@@ -5,7 +5,8 @@ import {
 } from "../fixtures/permission-options.ts";
 import {
   coreBackendFixture,
-  publishFixturePermissions,
+  publishFixtureRequests,
+  requestIDs,
 } from "./core-backend.ts";
 import { typedFormScenario } from "./typed-form-scenario.ts";
 import { messagesScenario } from "./messages-scenario.ts";
@@ -131,8 +132,32 @@ export async function contractScenario(profile: Profile) {
       multiple: false,
     }],
   };
+  const initialQuestion: QuestionRequest = {
+    id: "initial-question",
+    sessionID,
+    questions: [{
+      text: "Initial question",
+      options: [],
+      multiple: false,
+      custom: true,
+    }],
+  };
   const capabilities: Capabilities = {};
   const pendingPermissions = () => done ? [] : [permission];
+  const emptyQuestion = profile === "contract-empty-question";
+  const initial = profile === "contract-initial-question" || emptyQuestion;
+  const pendingQuestions = () =>
+    done ? [] : [initial ? initialQuestion : question];
+  // Serve payloads and publish the same native request keys (dock admission).
+  const publishRequests = () =>
+    publishFixtureRequests(f.app, sessionID, {
+      ...(capabilities.permissions
+        ? { permissions: requestIDs(pendingPermissions()) }
+        : {}),
+      ...(capabilities.questions
+        ? { questions: requestIDs(pendingQuestions()) }
+        : {}),
+    });
   const reply = async () => {
     calls++;
     await held.promise;
@@ -144,9 +169,7 @@ export async function contractScenario(profile: Profile) {
       );
     }
     done = true;
-    if (capabilities.permissions) {
-      publishFixturePermissions(f.app, sessionID, pendingPermissions());
-    }
+    publishRequests();
     f.app.connections.content(sessionID, {
       op: permissionFeedback ? "permission.remove" : "question.remove",
       sessionID,
@@ -169,29 +192,17 @@ export async function contractScenario(profile: Profile) {
     profile === "contract-reconnect" || profile === "contract-question-feedback"
   ) {
     capabilities.questions = {
-      listQuestions: () => Promise.resolve(done ? [] : [question]),
+      listQuestions: () => Promise.resolve(pendingQuestions()),
       answerQuestion: reply,
     };
   }
-  const emptyQuestion = profile === "contract-empty-question";
-  if (profile === "contract-initial-question" || emptyQuestion) {
+  if (initial) {
     capabilities.questions = {
-      listQuestions: () =>
-        Promise.resolve(
-          done ? [] : [{
-            id: "initial-question",
-            sessionID,
-            questions: [{
-              text: "Initial question",
-              options: [],
-              multiple: false,
-              custom: true,
-            }],
-          }],
-        ),
+      listQuestions: () => Promise.resolve(pendingQuestions()),
       answerQuestion: (requestID) => {
         calls++;
         done = emptyQuestion;
+        publishRequests();
         f.app.connections.content(sessionID, {
           op: "question.remove",
           requestID,
@@ -212,9 +223,7 @@ export async function contractScenario(profile: Profile) {
     : await coreBackendFixture(root, capabilities, sessionID, {
       emptyTranscript: emptyQuestion,
     });
-  if (capabilities.permissions) {
-    publishFixturePermissions(f.app, sessionID, pendingPermissions());
-  }
+  if (capabilities.permissions || capabilities.questions) publishRequests();
   resources().defer("release contract scenario", () => {
     held.resolve();
   });

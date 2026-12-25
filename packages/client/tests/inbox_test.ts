@@ -381,6 +381,28 @@ Deno.test("opening a project or session and all action wrappers reset the same s
   await model.openProject("/p");
   assertEquals(visit, 1);
   now = 2;
+  model.receive({
+    t: "inbox.snapshot",
+    generation: "g",
+    revision: 0,
+    inbox: {
+      projects: [],
+      tasks: [],
+      seen: {},
+      finishes: {},
+      pathTemplates: [],
+      entities: {
+        "session:s": {
+          kind: "session",
+          id: "s",
+          state: "finished",
+          previous: "working",
+          terminal: 2,
+          counts: { blocked: 0, working: 0, finished: 1, unseen: 1 },
+        },
+      },
+    },
+  });
   await model.openSession("s", "/p");
   assertEquals([visit, seen], [2, 2]);
   for (const action of ["send", "approve", "answer", "interrupt"]) {
@@ -711,6 +733,28 @@ Deno.test("2.314 openSession delivers sessions.seen even when projects.visit rej
     undefined,
     (error) => reported.push(error),
   );
+  model.receive({
+    t: "inbox.snapshot",
+    generation: "g",
+    revision: 0,
+    inbox: {
+      projects: [],
+      tasks: [],
+      seen: {},
+      finishes: {},
+      pathTemplates: [],
+      entities: {
+        "session:s": {
+          kind: "session",
+          id: "s",
+          state: "finished",
+          previous: "working",
+          terminal: 42,
+          counts: { blocked: 0, working: 0, finished: 1, unseen: 1 },
+        },
+      },
+    },
+  });
   await model.openSession("s", "/p", 42);
   assertEquals(calls, [
     ["projects.visit", { directory: "/p" }],

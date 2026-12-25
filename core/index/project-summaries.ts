@@ -698,6 +698,13 @@ export class ProjectSummaries {
       },
       () => {},
       clock,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      (directory) => this.touch(directory),
     );
   }
   ensure(directory: string): void {
@@ -806,6 +813,7 @@ export class ProjectSummaries {
   entry(
     entry: IndexMetadata,
     acknowledged?: IdentityChange,
+    beforeFlush?: () => void,
   ): readonly IndexMetadata[] {
     const before = this.#sessions.get(entry.id);
     const instance = this.instance(entry.id);
@@ -836,10 +844,11 @@ export class ProjectSummaries {
     repo.add(entry.id);
     this.#repoSessions.set(key, repo);
     this.#resident(directory, instance, entry, 1);
-    this.#contribute(entry, 1, directory, instance);
+    this.#contribute(entry, 1, directory, instance, !beforeFlush);
     const dirty = new Set([directory, ...before ? [before.leaf] : []]);
     const affected = change.repos.size ? this.#reconcile(change, dirty) : [];
     if (change.directories.size) this.admit?.([], change.directories);
+    beforeFlush?.();
     this.#flush(dirty);
     if (change.repos.size) this.retain(this.#known);
     return affected;
@@ -924,8 +933,9 @@ export class ProjectSummaries {
     sign: 1 | -1,
     directory: string,
     instance: string,
+    interpret = true,
   ): void {
-    if (sign > 0) {
+    if (sign > 0 && interpret) {
       // The owner interprets the session once; this summary reads its state.
       const marks = this.marks(entry.id);
       this.states.session(entry, marks.seen, marks.finish);
@@ -1178,7 +1188,18 @@ export class ProjectSummaries {
           ...new Set(summaries.flatMap((s) => s.scopes ?? [s.directory])),
         ]),
       }
-      : direct;
+      : project.state === direct.status &&
+          (direct.unseenCount === null ||
+            project.counts.unseen === direct.unseenCount)
+      ? direct
+      : {
+        ...direct,
+        direct,
+        status: project.state,
+        ...(direct.unseenCount === null
+          ? {}
+          : { unseenCount: project.counts.unseen }),
+      };
     // Inventory topology is retained independently of row materialization.
     // Empty untracked checkouts are not fabricated projects on the wire.
     if (

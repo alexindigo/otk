@@ -253,7 +253,7 @@ export default function ComposerTakeovers(
         <div class="otk-composer-reopen">
           <For each={absent()} keyed={(row) => row.id}>
             {(row) => (
-              <Show when={row().permission ?? row().question}>
+              <Show when={row().permission ?? row().question ?? row().form}>
                 {(request) => (
                   <CollapsedTakeover
                     request={request()}
@@ -272,7 +272,12 @@ export default function ComposerTakeovers(
                     request={request()}
                     entities={entities()}
                     feedback={row().response?.state === "sending"
-                      ? { kind: "pending", text: "Dismissing question..." }
+                      ? {
+                        kind: "pending",
+                        text: `Dismissing ${
+                          attentionRequestKind(request())
+                        }...`,
+                      }
                       : requestRefusal(row().response)}
                     dismissDisabled={row().response?.state === "sending" ||
                       session.connected?.() === false}

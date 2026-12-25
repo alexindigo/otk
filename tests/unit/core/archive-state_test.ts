@@ -84,9 +84,10 @@ Deno.test("archive state follows the unchanged C3 placement, checkout deltas, ac
     topology: { ...facts.topology, canonicalRoot: UNKNOWN_REPOSITORY },
   });
   put({ work: { keys: ["run"], fresh: true }, terminal: 30 });
-  assertEquals(archive(UNKNOWN_REPOSITORY)?.state, "working"); // No fabricated live parent.
+  assertEquals(archive(UNKNOWN_REPOSITORY)?.state, "none"); // Axiom 1: active unknown-repo checkouts remain live.
+  assertEquals(archive(UNKNOWN_REPOSITORY)?.counts.working, 0);
   states.checkout(row.directory, 1);
-  assertEquals(archive(UNKNOWN_REPOSITORY)?.state, "blocked");
+  assertEquals(archive(UNKNOWN_REPOSITORY)?.state, "none");
   states.drop(row.directory);
   assertEquals(archive(UNKNOWN_REPOSITORY)?.state, "none");
   assertEquals(archive(UNKNOWN_REPOSITORY)?.counts.working, 0);

@@ -29,11 +29,12 @@ export function registerWorkPanel(
           answered={shell.transcript.answered?.() === true}
           exhausted={shell.transcript.exhausted()}
           permissions={session()
-            ? shell.connection(session()!.sidecarId).attention.permissions(
-              session()!.sessionID,
-              (id) => shell.entry(session()!.sidecarId, id),
-              true,
-            )
+            ? shell.activePermissions?.(session()!) ??
+              shell.connection(session()!.sidecarId).attention.permissions(
+                session()!.sessionID,
+                (id) => shell.entry(session()!.sidecarId, id),
+                false,
+              )
             : []}
           reportFailure={(cause) => shell.reportFailure?.(cause)}
         />

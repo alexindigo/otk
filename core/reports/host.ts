@@ -755,7 +755,7 @@ export function hostContractAdapter(
 
   function pullRequests(
     id: SessionID,
-    kind: "permission" | "question",
+    kind: "permission" | "question" | "form",
     signal = life.signal,
   ): Promise<void> {
     if (signal.aborted) {
@@ -766,7 +766,11 @@ export function hostContractAdapter(
     const key = `${kind}:${id}`;
     const pending = requestPulls.get(key);
     if (pending) return awaitWithSignal(pending, signal);
-    const group = kind === "permission" ? "permissions" : "questions";
+    const group = kind === "permission"
+      ? "permissions"
+      : kind === "question"
+      ? "questions"
+      : "forms";
     const port = adapter.capabilities?.[group];
     const owner = bridge;
     const sharedSignal = life.signal;
@@ -800,6 +804,7 @@ export function hostContractAdapter(
           await Promise.all([
             pullRequests(id, "permission", signal),
             pullRequests(id, "question", signal),
+            pullRequests(id, "form", signal),
           ]);
         } catch (error) {
           if (!signal.aborted) {
@@ -2082,7 +2087,7 @@ export function hostContractAdapter(
 
   function ensureRequestCoverage(
     session: string,
-    kind: "permission" | "question",
+    kind: "permission" | "question" | "form",
     signal?: AbortSignal,
   ): Promise<void> {
     const owner = bridge;

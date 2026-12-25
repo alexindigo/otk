@@ -74,6 +74,9 @@ export interface ShellPorts {
   visibleCommands?: import("@otk/client").ServerResources["visibleCommands"];
   knowledgeSearch: import("@otk/client").ServerResources["knowledgeSearch"];
   approvals(id: string): ApprovalModel;
+  activePermissions?(
+    target: Selection,
+  ): import("@otk/protocol").PermissionRequest[];
   reportFailure?(cause: unknown): void;
   openProject(project: ProjectSelection): void;
   openProjectDraft?(project: ProjectSelection): void;

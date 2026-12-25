@@ -36,6 +36,17 @@ export default function SessionStateMeta(
           </MetaItem>
         )}
       </Show>
+      <Show when={evidence()?.forms}>
+        {(count) => (
+          <MetaItem
+            rank={2}
+            title="This session's pending forms"
+            aria-label="Pending forms"
+          >
+            <ChromeMeta>F {count()}</ChromeMeta>
+          </MetaItem>
+        )}
+      </Show>
       <Show when={evidence()?.descendants.blocked}>
         {(count) => (
           <MetaItem

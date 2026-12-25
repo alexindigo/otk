@@ -17,6 +17,8 @@ import { createWelcomeEpochWaiters } from "../welcome-waiters.ts";
 import { createTargets } from "../targets.ts";
 import { createSigning, signingDefaultScope } from "../signing.ts";
 import { createTranscripts } from "../transcripts.ts";
+import { createServerResources } from "../server-resources.ts";
+import { createIndex } from "../index.ts";
 import { createState } from "../state.ts";
 import {
   connectRequests,
@@ -114,6 +116,29 @@ Deno.test("Item #7b client: stale lower-revision forms.pending frame cannot over
   connection.subscribe = () => {};
   connectRequests(connection.rpc);
 
+  const index = createIndex();
+  const resources = createServerResources({
+    index,
+    sidecars: () => ({
+      state: {
+        list: [{
+          id: "local",
+          baseUrl: "http://example.test",
+          label: "local",
+          status: "connected",
+          harness: "connected",
+          capabilities: [],
+          connectionVersion: 1,
+        }],
+      },
+      subscribe: () => () => {},
+      connection: () => connection,
+      start() {},
+      stop() {},
+      add: () => Promise.resolve("local"),
+      remove() {},
+    }),
+  });
   const transcripts = createTranscripts({
     connection: () => connection,
     entry: () => undefined,
@@ -127,15 +152,26 @@ Deno.test("Item #7b client: stale lower-revision forms.pending frame cannot over
   });
 
   try {
-    // Newer live push arrives first (revision 5).
+    // Direct transcripts.receive must not write forms into RequestLifetimes (D2 single writer).
     transcripts.receive(
+      "local",
+      {
+        t: "forms.pending",
+        revision: 1,
+        requests: [form("ignored-direct")],
+      } as never,
+      true,
+    );
+    assertEquals(connection.attention.forms("s1"), []);
+
+    // Newer live push arrives first via ServerResources (revision 5).
+    resources.receive(
       "local",
       {
         t: "forms.pending",
         revision: 5,
         requests: [form("new-form")],
       } as never,
-      true,
     );
     assertEquals(
       connection.attention.forms("s1").map((f) => f.id),
@@ -143,14 +179,13 @@ Deno.test("Item #7b client: stale lower-revision forms.pending frame cannot over
     );
 
     // Older snapshot arrives late (revision 3) -> MUST NOT overwrite revision 5!
-    transcripts.receive(
+    resources.receive(
       "local",
       {
         t: "forms.pending",
         revision: 3,
         requests: [form("old-form")],
       } as never,
-      true,
     );
     assertEquals(
       connection.attention.forms("s1").map((f) => f.id),
@@ -159,6 +194,7 @@ Deno.test("Item #7b client: stale lower-revision forms.pending frame cannot over
     );
   } finally {
     transcripts.stop();
+    resources.stop();
     connection.rpc.close();
   }
 });

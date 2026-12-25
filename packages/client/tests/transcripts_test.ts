@@ -1485,19 +1485,22 @@ Deno.test("child retirement updates the open parent without reacquiring its body
     await f.reply();
     await f.reply();
     const parent = f.owner.get(target("a"))!;
+    const orphan = {
+      op: "question.upsert" as const,
+      request: { id: "orphan", sessionID: "child", questions: [] },
+    };
+    f.connection.attention.receive(orphan);
     f.owner.receive("server", {
       t: "content",
       sessionID: "child",
-      event: {
-        op: "question.upsert",
-        request: { id: "orphan", sessionID: "child", questions: [] },
-      },
+      event: orphan,
     }, true);
     assertEquals(parent.state.content.questions.length, 1);
     entries.set("child", {
       ...entries.get("child")!,
       deleted: { at: 2, how: "provider" },
     });
+    f.connection.attention.retireSessions((id) => !!entries.get(id)?.deleted);
     f.owner.receive("server", { t: "index.patch" } as never, true);
     assertEquals(parent.state.content.questions, []);
   } finally {
@@ -1924,12 +1927,14 @@ Deno.test("warm transcripts reduce permission and question replacement before re
       sessionID: "a",
       questions: [],
     };
-    const deliver = (event: ContentOp) =>
+    const deliver = (event: ContentOp) => {
+      f.connection.attention.receive(event);
       f.owner.receive("server", {
         t: "content",
         sessionID: "a",
         event,
       }, true);
+    };
     deliver({ op: "permission.upsert", request: permission });
     deliver({ op: "question.upsert", request: question });
     assertEquals(a.state.content.permissions, [permission]);
@@ -1986,13 +1991,15 @@ Deno.test("form publication leaves the transcript clock and live reply intact", 
       title: "Plan approval",
       fields: [],
     };
-    const receive = (event: ContentOp, seq?: number) =>
+    const receive = (event: ContentOp, seq?: number) => {
+      f.connection.attention.receive(event);
       f.owner.receive("server", {
         t: "content",
         sessionID: "a",
         event,
         ...(seq === undefined ? {} : { clock: { epoch: "fixture", seq } }),
       }, true);
+    };
     receive({ op: "form.upsert", request: form });
     assertEquals(transcript.state.content.forms, [form]);
     receive({ op: "form.remove", requestID: form.id });

@@ -28,8 +28,8 @@ Deno.test("placement keeps unproven lifecycle live and respects manual inactivit
   );
 });
 
-Deno.test("a checkout with an unknown repository is never placed as a live project", () => {
-  for (const status of ["working", "blocked", "none"] as const) {
+Deno.test("a checkout with an unknown repository stays live while active, and archives when idle or unseen-finished (2.31)", () => {
+  for (const status of ["working", "blocked", "finished", "none"] as const) {
     assertEquals(
       projectPlacement({
         lifecycle: {
@@ -45,7 +45,7 @@ Deno.test("a checkout with an unknown repository is never placed as a live proje
         inactive: false,
         hasSessions: true,
       }).section,
-      "archived",
+      status === "working" || status === "blocked" ? "live" : "archived",
     );
   }
 });

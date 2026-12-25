@@ -89,7 +89,12 @@ Deno.test("native dismiss moves typed answers once before dispatch, even across 
       "Existing prompt\n\nUnsent text\n  with spacing",
     );
     assertEquals(form.state.drafts[0].own, "");
-    assertEquals(owner.getFormDraft(request.id)?.drafts.q0.choice?.own, "");
+    assertEquals(
+      (owner.draft("question", request.id) as
+        | { drafts: { q0: { choice?: { own: string } } } }
+        | undefined)?.drafts.q0.choice?.own,
+      "",
+    );
     return Promise.reject(new Error("Native refusal"));
   }
   function dismiss() {

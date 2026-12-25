@@ -2,7 +2,9 @@
 import { projectTree } from "./project-tree.ts";
 import {
   createEntityStateStore,
+  entityFresh,
   type EntityStateStore,
+  freshEntity,
 } from "./entity-state.ts";
 import { entityKey, FailureCause, inboxSnapshotRecord } from "@otk/protocol";
 import type {
@@ -358,6 +360,50 @@ export function projectHierarchy<
   return result;
 }
 export { projectGroup } from "./project-placement.ts";
+/** Shared project classification used by both `inboxProjects` and `ProjectProjection`. */
+export function classifyProject(input: {
+  summary?: ProjectSummary;
+  record?: ProjectRecord;
+  discovered?: boolean;
+  entity?: EntityState;
+  memberCount: number;
+  liveMember: boolean;
+  tasksCount: number;
+  addedLive: boolean;
+  summaryReady?: boolean;
+}): {
+  present: boolean;
+  hasSessions: boolean;
+  status: InboxStatus;
+  dependencies: number | undefined;
+  archived: boolean;
+  placement: ReturnType<typeof placeProjectRow>;
+} {
+  const { summary, record, entity } = input;
+  const status = entity?.state ?? "none";
+  const dependencies = entity?.dependencies;
+  const archived = summary?.archived === true;
+  const hasSessions = summary?.hasSessions ??
+    (summary?.sessionCount != null
+      ? summary.sessionCount > 0
+      : input.liveMember || input.summaryReady === true);
+  const present = !!(input.memberCount || input.tasksCount ||
+    input.addedLive || record?.inactive || input.discovered ||
+    summary?.hasSessions || summary?.locationForms ||
+    summary?.dependencies || (dependencies ?? 0) > 0 ||
+    (summary?.sessionCount ?? 0) > 0 ||
+    summary && summary.hasSessions === undefined);
+  const placement = placeProjectRow({
+    lifecycle: summary,
+    status,
+    dependencies,
+    liveWork: entity?.liveWork,
+    inactive: !!record?.inactive,
+    hasSessions,
+  });
+  return { present, hasSessions, status, dependencies, archived, placement };
+}
+
 /** One projection shared by the column, collapsed rail and tab badges. */
 export function inboxProjects(
   entries: readonly (IndexMetadata & OperationAttention)[],
@@ -378,31 +424,48 @@ export function inboxProjects(
       records.set(directory, { ...record, directory });
     }
   }
-  const hasSessions = (directory: string, sessions: readonly IndexMetadata[]) =>
-    inbox.summaries?.[directory]?.hasSessions ??
-      ((inbox.summaries?.[directory]?.sessionCount ?? 0) > 0 ||
-        sessions.some((entry) => !entry.deleted));
+  const sessionsByDir = new Map<string, IndexMetadata[]>();
+  for (const entry of entries) {
+    const list = sessionsByDir.get(entry.directory) ?? [];
+    list.push(entry);
+    sessionsByDir.set(entry.directory, list);
+  }
   const stateFor = (directory: string) =>
     inbox.entities?.[entityKey("project", directory)];
-  const statusFor = (directory: string) => stateFor(directory)?.state ?? "none";
-  const tracked = [...records.values()].filter((project) =>
-    project.inactive || inbox.discovered?.includes(project.directory) ||
-    (stateFor(project.directory)?.dependencies ?? 0) > 0 ||
-    hasSessions(
-      project.directory,
-      entries.filter((entry) => entry.directory === project.directory),
-    )
-  ).map(
+  const classify = (
+    directory: string,
+    record?: ProjectRecord,
+    memberCount = 0,
+  ) => {
+    const dirSessions = sessionsByDir.get(directory) ?? [];
+    return classifyProject({
+      summary: inbox.summaries?.[directory],
+      record,
+      discovered: inbox.discovered?.includes(directory),
+      entity: stateFor(directory),
+      memberCount,
+      liveMember: dirSessions.some((entry) => !entry.deleted),
+      tasksCount: 0,
+      addedLive: false,
+    });
+  };
+  const tracked = [...records.values()].filter((project) => {
+    const info = classify(project.directory, project);
+    return project.inactive || inbox.discovered?.includes(project.directory) ||
+      (info.dependencies ?? 0) > 0 || info.hasSessions ||
+      !!inbox.summaries?.[project.directory]?.locationForms;
+  }).map(
     (project) => {
-      const status = statusFor(project.directory);
+      const entity = stateFor(project.directory);
+      const status = entity?.state ?? "none";
       return {
         ...project,
         source: "tracked" as const,
         status,
-        unread: (stateFor(project.directory)?.counts.unseen ?? 0) > 0,
+        unread: (entity?.counts.unseen ?? 0) > 0,
         timer: sidebarTimer(
           status,
-          stateFor(project.directory)?.runStartedAt,
+          entity?.runStartedAt,
           now,
           project,
         ),
@@ -420,7 +483,8 @@ export function inboxProjects(
   for (const summary of Object.values(inbox.summaries ?? {})) {
     if (
       !known.has(summary.directory) &&
-      (summary.hasSessions || stateFor(summary.directory)?.dependencies) &&
+      (summary.hasSessions || summary.locationForms ||
+        stateFor(summary.directory)?.dependencies) &&
       !indexed.has(summary.directory) &&
       resolve(summary.directory) === summary.directory
     ) {
@@ -429,19 +493,21 @@ export function inboxProjects(
   }
   const discovered = [...indexed.keys()].map((directory): InboxProject => {
     known.add(directory);
+    const entity = stateFor(directory);
+    const status = entity?.state ?? "none";
     return {
       directory,
       source: "index",
       added: false,
       inactive: false,
       lastVisit: 0,
-      status: statusFor(directory),
+      status,
       timer: sidebarTimer(
-        statusFor(directory),
-        stateFor(directory)?.runStartedAt,
+        status,
+        entity?.runStartedAt,
         now,
       ),
-      unread: (stateFor(directory)?.counts.unseen ?? 0) > 0,
+      unread: (entity?.counts.unseen ?? 0) > 0,
     };
   });
   const templates = [
@@ -459,25 +525,24 @@ export function inboxProjects(
   return projectHierarchy(
     [...tracked, ...discovered, ...templates].map((row) => {
       const summary = inbox.summaries?.[row.directory];
-      const archived = summary?.archived === true;
       const entity = stateFor(row.directory);
-      const placement = placeProjectRow({
-        lifecycle: summary,
-        status: row.status,
-        dependencies: entity?.dependencies,
-        liveWork: entity?.liveWork,
-        inactive: row.inactive,
-        hasSessions: indexed.has(row.directory) || hasSessions(
-          row.directory,
-          entries.filter((entry) => entry.directory === row.directory),
-        ),
+      const info = classifyProject({
+        summary,
+        record: row,
+        discovered: inbox.discovered?.includes(row.directory),
+        entity,
+        memberCount: indexed.has(row.directory) ? 1 : 0,
+        liveMember: indexed.has(row.directory) ||
+          (sessionsByDir.get(row.directory) ?? []).some((e) => !e.deleted),
+        tasksCount: 0,
+        addedLive: false,
       });
       return {
         ...row,
-        ...placement,
-        dependencies: entity?.dependencies,
+        ...info.placement,
+        dependencies: info.dependencies,
         unseenCount: entity?.counts.unseen ?? null,
-        archived,
+        archived: info.archived,
         topology: summary?.topology,
         availability: summary?.availability,
       };
@@ -557,17 +622,38 @@ export interface InboxModel {
     sessionID: string,
     directory: string,
     terminal?: number,
-  ): Promise<void>;
+    policy?: {
+      focused?: boolean;
+      visible?: boolean;
+      unseen?: boolean;
+      runID?: string;
+    },
+  ): Promise<boolean>;
+  /** Single `sessions.seen` policy gate enforcing freshness, focus/visibility,
+   * unseen state, positive terminal, and runID (F2). */
+  acknowledgeView?(input: {
+    sessionID: string;
+    directory?: string;
+    terminal?: number;
+    runID?: string;
+    unseen?: boolean;
+    focused: boolean;
+    visible: boolean;
+    visit?: boolean;
+    options?: RequestOptions;
+  }): Promise<boolean>;
   acknowledge(
     scope: AcknowledgeScope,
     options?: RequestOptions,
   ): Promise<AcknowledgedSessions>;
   clearAttention(scope: AcknowledgeScope, signal?: AbortSignal): Promise<void>;
   visit(directory: string, options?: RequestOptions): Promise<unknown>;
-  /** Acknowledge the session's current unseen finish, if any. */
+  /** Acknowledge the session's current unseen finish, if any. With `displayed`,
+   * only while that captured terminal is still the unseen one. */
   acknowledgeIfUnseen(
     sessionID: string,
     options?: RequestOptions,
+    displayed?: number,
   ): Promise<unknown>;
   act<T>(
     directory: string,
@@ -577,12 +663,24 @@ export interface InboxModel {
   ): Promise<T>;
 }
 
+export function changedEntityKeys(
+  before: InboxSnapshot["entities"],
+  after: InboxSnapshot["entities"],
+): string[] {
+  return [
+    ...new Set([...Object.keys(before ?? {}), ...Object.keys(after ?? {})]),
+  ]
+    .filter((key) => !equalRecordContent(before?.[key], after?.[key]));
+}
+
 /** Authoritative unseen finish target for a session (`counts.unseen > 0`). */
 export function unseenSessionFinish(
-  entities: Pick<EntityStateStore, "get">,
+  entities:
+    & Pick<EntityStateStore, "get">
+    & Partial<Pick<EntityStateStore, "isStale" | "isFresh">>,
   sessionID: string,
 ): { sessionID: string; terminal: number; runID?: string } | undefined {
-  const value = entities.get(entityKey("session", sessionID));
+  const value = freshEntity(entities, entityKey("session", sessionID));
   const terminal = value?.terminal ?? 0;
   if (!value || (value.counts.unseen ?? 0) <= 0 || terminal <= 0) {
     return undefined;
@@ -648,10 +746,32 @@ export function createInbox(
     }),
   };
   const clock = factory({ revision: 0 });
-  const retainedTaskAnswers = new Map<string, TaskRecord[]>();
-  const taskAnswers = new Map<string, TaskRecord[]>();
-  const liveProjectTasks = new Map<string, TaskRecord[]>();
-  const projectTasks = new Map<string, TaskRecord[]>();
+  interface ScopedTaskTable {
+    tasks: TaskRecord[];
+    live: boolean;
+    baselineRevision: number;
+    evidence: Map<string, { revision: number; cut?: number; receipt?: true }>;
+    receipts: Map<string, { revision: number; task: TaskRecord }>;
+  }
+  const createTaskTable = (): ScopedTaskTable => ({
+    tasks: [],
+    live: false,
+    baselineRevision: -1,
+    evidence: new Map(),
+    receipts: new Map(),
+  });
+  const taskTables = new Map<string, ScopedTaskTable>();
+  const unscopedTasks = createTaskTable();
+  const tableFor = (scope: string | undefined): ScopedTaskTable => {
+    if (scope === undefined) return unscopedTasks;
+    let table = taskTables.get(scope);
+    if (!table) taskTables.set(scope, table = createTaskTable());
+    return table;
+  };
+  const resolvedTasks = new Map<
+    string,
+    { tasks: TaskRecord[]; live: boolean }
+  >();
   let directoryIndex: ProjectDirectoryIndex | undefined;
   const currentDirectoryIndex = (): ProjectDirectoryIndex =>
     directoryIndex ??= createProjectDirectoryIndex(
@@ -660,25 +780,35 @@ export function createInbox(
   const resolveDirectory = (directory: string, repoID?: string): string =>
     currentDirectoryIndex().resolve(directory, repoID);
   let taskScope: string | undefined;
+  const activeTaskTable = (): ScopedTaskTable => tableFor(taskScope);
   const resolveTasks = () => {
-    projectTasks.clear();
-    liveProjectTasks.clear();
+    resolvedTasks.clear();
     const index = currentDirectoryIndex();
-    for (const [scope, tasks] of retainedTaskAnswers) {
-      projectTasks.set(index.resolve(scope), tasks);
+    for (const [scope, table] of taskTables) {
+      if (table.live) continue;
+      resolvedTasks.set(index.resolve(scope), {
+        tasks: table.tasks,
+        live: false,
+      });
     }
-    for (const [scope, tasks] of taskAnswers) {
-      const leaf = index.resolve(scope);
-      liveProjectTasks.set(leaf, tasks);
-      projectTasks.set(leaf, tasks);
+    for (const [scope, table] of taskTables) {
+      if (!table.live) continue;
+      resolvedTasks.set(index.resolve(scope), {
+        tasks: table.tasks,
+        live: true,
+      });
     }
   };
   const answerTasks = (scope: string) => {
-    const leaf = resolveDirectory(scope);
-    retainedTaskAnswers.delete(scope);
-    retainedTaskAnswers.delete(leaf);
-    taskAnswers.delete(scope);
-    taskAnswers.set(scope, current.inbox.tasks);
+    const index = currentDirectoryIndex();
+    const leaf = index.resolve(scope);
+    for (const [key, entry] of taskTables) {
+      if (key !== scope && !entry.live && index.resolve(key) === leaf) {
+        taskTables.delete(key);
+      }
+    }
+    const table = tableFor(scope);
+    table.live = true;
     resolveTasks();
   };
   const advance = () => {
@@ -687,13 +817,14 @@ export function createInbox(
   };
   const invalidateProjectTasks = () => {
     taskScope = undefined;
-    if (!taskAnswers.size) return;
-    retainProjectTasks(
-      retainedTaskAnswers,
-      taskAnswers,
-      currentDirectoryIndex(),
-    );
-    taskAnswers.clear();
+    let hadLive = false;
+    for (const table of taskTables.values()) {
+      if (table.live) {
+        table.live = false;
+        hadLive = true;
+      }
+    }
+    if (!hadLive) return;
     resolveTasks();
     advance();
   };
@@ -702,19 +833,24 @@ export function createInbox(
     factory,
     connected,
   });
+  let entitySequence = 0;
+  const entitySequences = new Map<string, number>();
   type Choice = {
     intent: ClientIntent;
     opened: boolean;
     order: number;
-    /** The accepted server row before this provisional change. */
-    base: NonNullable<InboxSnapshot["entities"]>[string] | undefined;
+    /** Monotonic entity sequence before this provisional change. */
+    baseSeq: number;
     saved?: true;
   };
   const choices = new Map<string, Choice[]>();
   let openOrder = 0;
-  let openQueue: Promise<unknown> = Promise.resolve();
+  let choiceEpoch = 0;
+  const openQueues = new Map<string, Promise<unknown>>();
   const openedEntity = (id: string) =>
     current.inbox.entities?.[entityKey("session", id)];
+  const sessionSeq = (id: string) =>
+    entitySequences.get(entityKey("session", id)) ?? 0;
   function projectOpenedChoice(
     marks: Map<string, OpenedMark>,
     id: string,
@@ -722,7 +858,7 @@ export function createInbox(
   ) {
     if (choice.opened) {
       if (!marks.has(id)) marks.set(id, { pendingOrder: choice.order });
-    } else if (openedEntity(id) === choice.base) marks.delete(id);
+    } else if (sessionSeq(id) === choice.baseSeq) marks.delete(id);
   }
   const openedMarks = (): ReadonlyMap<string, OpenedMark> => {
     void clock.state.revision;
@@ -757,12 +893,13 @@ export function createInbox(
   function reconcileOpenedChoices(): void {
     for (const [id, changes] of choices) {
       const accepted = openedEntity(id);
+      const seq = sessionSeq(id);
       for (const choice of [...changes]) {
         // A receipt can precede the replica. Keep the provisional projection
-        // only until the replica agrees or replaces the original row.
+        // only until the replica agrees or advances past baseSeq.
         if (
           choice.saved &&
-          (!!accepted?.opened === choice.opened || accepted !== choice.base)
+          (!!accepted?.opened === choice.opened || seq > choice.baseSeq)
         ) {
           settle(id, choice.intent);
         }
@@ -783,23 +920,18 @@ export function createInbox(
   };
   let generation: string | undefined, revision = -1, epoch = 0, alive = true;
   let taskGeneration: string | undefined;
-  let baselineTaskRevision = -1;
-  // Generation-scoped task fence shared by baselines, patches and receipts.
-  const taskEvidence = new Map<
-    string,
-    { revision: number; cut?: number; receipt?: true }
-  >();
-  const taskReceipts = new Map<
-    string,
-    { revision: number; task: TaskRecord }
-  >();
+  function resetTaskTableEvidence(table: ScopedTaskTable): void {
+    table.baselineRevision = -1;
+    table.evidence.clear();
+    table.receipts.clear();
+  }
   function resetTaskEvidence(nextGeneration?: string): void {
     taskGeneration = nextGeneration;
-    baselineTaskRevision = -1;
-    taskEvidence.clear();
-    taskReceipts.clear();
+    resetTaskTableEvidence(unscopedTasks);
+    for (const table of taskTables.values()) resetTaskTableEvidence(table);
   }
   function acceptTaskEvidence(
+    table: ScopedTaskTable,
     id: string,
     stamp: number,
     evidence: { generation: string; cut?: number },
@@ -807,21 +939,21 @@ export function createInbox(
     if (taskGeneration !== evidence.generation) {
       resetTaskEvidence(evidence.generation);
     }
-    const before = taskEvidence.get(id);
+    const before = table.evidence.get(id);
     const floor = evidence.cut === undefined
-      ? Math.max(before?.revision ?? -1, baselineTaskRevision)
+      ? Math.max(before?.revision ?? -1, table.baselineRevision)
       : (before?.revision ?? -1);
     if (evidence.cut === undefined ? stamp <= floor : stamp < floor) {
       return false;
     }
-    taskEvidence.set(id, {
+    table.evidence.set(id, {
       revision: stamp,
       cut: evidence.cut === undefined
         ? before?.cut
         : Math.max(before?.cut ?? -1, evidence.cut),
       ...(evidence.cut === undefined ? { receipt: true as const } : {}),
     });
-    if (evidence.cut !== undefined) taskReceipts.delete(id);
+    if (evidence.cut !== undefined) table.receipts.delete(id);
     return true;
   }
   const entityReceipts = new Map<
@@ -835,7 +967,7 @@ export function createInbox(
   const entityVersions = new Map<string, number>();
   let baselineEntityVersion = -1;
   let entityReceiptGeneration: string | undefined;
-  function paintEntity(
+  function writeEntity(
     key: string,
     value: NonNullable<InboxSnapshot["entities"]>[string] | null,
   ) {
@@ -844,6 +976,11 @@ export function createInbox(
     }
     if (value) (current.inbox.entities ??= {})[key] = value;
     else delete current.inbox.entities?.[key];
+    return true;
+  }
+  function paintEntity(...change: Parameters<typeof writeEntity>): boolean {
+    if (!writeEntity(...change)) return false;
+    entitySequences.set(change[0], ++entitySequence);
     return true;
   }
   let summaryRevision = 0;
@@ -885,32 +1022,47 @@ export function createInbox(
     if (taskGeneration !== value.generation) {
       resetTaskEvidence(value.generation);
     }
+    const hasValidEpoch = value.epoch !== undefined &&
+      value.epoch >= (currentEpoch?.() ?? 0);
+    const nextScope = hasValidEpoch ? currentScope?.() : undefined;
+    const table = tableFor(nextScope);
     const baseTaskStamp = value.taskRevision ?? -1;
-    baselineTaskRevision = Math.max(baselineTaskRevision, baseTaskStamp);
+    table.baselineRevision = Math.max(table.baselineRevision, baseTaskStamp);
     const taskCut = { generation: value.generation, cut: value.revision };
     const incomingTasks = new Map(value.inbox.tasks.map((t) => [t.id, t]));
     const nextTasks: TaskRecord[] = [];
     for (const task of value.inbox.tasks) {
-      const accepted = acceptTaskEvidence(task.id, baseTaskStamp, taskCut);
+      const accepted = acceptTaskEvidence(
+        table,
+        task.id,
+        baseTaskStamp,
+        taskCut,
+      );
       const protectedReceipt = !accepted
-        ? taskReceipts.get(task.id)
+        ? table.receipts.get(task.id)
         : undefined;
       nextTasks.push(protectedReceipt ? protectedReceipt.task : task);
     }
-    for (const prev of current.inbox.tasks) {
+    for (const prev of table.tasks) {
       if (incomingTasks.has(prev.id)) continue;
-      if (!acceptTaskEvidence(prev.id, baseTaskStamp, taskCut)) {
-        const protectedReceipt = taskReceipts.get(prev.id);
+      if (!acceptTaskEvidence(table, prev.id, baseTaskStamp, taskCut)) {
+        const protectedReceipt = table.receipts.get(prev.id);
         nextTasks.push(protectedReceipt ? protectedReceipt.task : prev);
       }
     }
-    for (const [id, receipt] of taskReceipts) {
+    for (const [id, receipt] of table.receipts) {
       if (receipt.revision <= baseTaskStamp) {
-        taskReceipts.delete(id);
+        table.receipts.delete(id);
       } else if (!nextTasks.some((t) => t.id === id)) {
         nextTasks.push(receipt.task);
       }
     }
+    const reconciledTasks = reconcileKeyed(
+      table.tasks,
+      nextTasks,
+      (task) => task.id,
+    );
+    table.tasks = reconciledTasks;
     baselineEntityVersion = value.entityRevision ?? -1;
     entityVersions.clear();
     summaryRevision = value.summaryRevision ?? 0;
@@ -919,11 +1071,7 @@ export function createInbox(
       projects: reconcileKeyed(current.inbox.projects, [
         ...value.inbox.projects,
       ], (project) => project.directory),
-      tasks: reconcileKeyed(
-        current.inbox.tasks,
-        nextTasks,
-        (task) => task.id,
-      ),
+      tasks: reconciledTasks,
       seen: { ...value.inbox.seen },
       finishes: { ...value.inbox.finishes },
       ...(value.inbox.summaries
@@ -947,7 +1095,7 @@ export function createInbox(
     for (const [key, receipt] of entityReceipts) {
       if (receipt.revision <= baselineEntityVersion) entityReceipts.delete(key);
       else {
-        paintEntity(
+        writeEntity(
           key,
           receipt.selected
             ? withCreditedWorkList(receipt.value, next.entities?.[key])
@@ -955,11 +1103,15 @@ export function createInbox(
         );
       }
     }
+    // Only the content left after newer receipts counts as a change.
+    for (
+      const key of changedEntityKeys(previous.entities, current.inbox.entities)
+    ) entitySequences.set(key, ++entitySequence);
     const equal = equalRecordContent(previous, current.inbox);
     if (equal) current.inbox = previous;
-    if (value.epoch !== undefined && value.epoch >= (currentEpoch?.() ?? 0)) {
-      taskScope = currentScope?.();
-      if (taskScope) answerTasks(taskScope);
+    if (hasValidEpoch) {
+      taskScope = nextScope;
+      if (taskScope !== undefined) answerTasks(taskScope);
       else resolveTasks();
     } else resolveTasks();
     current.ready = true;
@@ -1094,20 +1246,25 @@ export function createInbox(
     }
     return true;
   };
-  const paintTask = (task: TaskRecord): boolean => {
+  const paintTask = (table: ScopedTaskTable, task: TaskRecord): boolean => {
     const scope = currentScope?.() ?? taskScope;
     if (
-      !current.inbox.tasks.some(({ id }) => id === task.id) && (
+      !table.tasks.some(({ id }) => id === task.id) && (
         !scope ||
         resolveDirectory(task.directory) !== resolveDirectory(scope)
       )
     ) return false;
     // Task answers may borrow the previous array, so don't mutate that identity.
-    const saved = current.inbox.tasks;
+    const saved = table.tasks;
     const before = saved.find((item) => item.id === task.id);
     if (equalRecordContent(before, task)) return true;
-    current.inbox.tasks = [...saved];
-    apply(current.inbox, { op: "task.upsert", task });
+    const next = [...saved];
+    const at = next.findIndex((t) => t.id === task.id);
+    if (at < 0) next.push(task);
+    else next[at] = task;
+    next.sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
+    table.tasks = next;
+    if (scope === taskScope) current.inbox.tasks = next;
     return true;
   };
   const paintEntityReceipt = (
@@ -1131,16 +1288,19 @@ export function createInbox(
         : value,
     );
   };
-  const publishEntityReceipts = (changed: string[], accepted: boolean) => {
+  const publishEntityReceipts = (
+    changed: string[],
+    acceptedKeys: string[],
+  ) => {
     if (changed.length) {
       advance();
       entityStates.observe(changed, "historical");
-    } else if (!accepted || !entityStates.isStale) {
+    } else if (!acceptedKeys.length || !entityStates.isStale) {
       return;
     }
     publish({
       baseline: false,
-      entities: changed,
+      entities: [...new Set([...changed, ...acceptedKeys])],
       projects: [],
       sessions: [],
       tasks: false,
@@ -1168,7 +1328,7 @@ export function createInbox(
     );
     publishEntityReceipts(
       changed ? [key] : [],
-      frame.value !== null && changed !== undefined,
+      frame.value !== null && changed !== undefined ? [key] : [],
     );
   };
   const lamps = (frame: Extract<ServerFrame, { t: "inbox.lamps" }>): void => {
@@ -1179,38 +1339,44 @@ export function createInbox(
     ) return;
     entityReceiptGeneration = frame.generation;
     const changed: string[] = [];
-    let accepted = false;
+    const acceptedKeys: string[] = [];
     for (const [key, value] of Object.entries(frame.entities)) {
       const painted = paintEntityReceipt(key, value, frame.entityRevision);
       if (painted === undefined) continue;
-      accepted = true;
+      acceptedKeys.push(key);
       if (painted) changed.push(key);
     }
-    publishEntityReceipts(changed, accepted);
+    publishEntityReceipts(changed, acceptedKeys);
   };
   return {
     taskProjection(facts) {
       if (facts.generation !== generation) return false;
       let changed = false;
-      const entities: string[] = [];
+      const entities: string[] = [], accepted: string[] = [];
       for (const { key, value } of facts.entities) {
-        if (paintEntityReceipt(key, value, facts.entityRevision)) {
-          entities.push(key);
-        }
+        const painted = paintEntityReceipt(key, value, facts.entityRevision);
+        if (painted === undefined) continue;
+        accepted.push(key);
+        if (painted) entities.push(key);
       }
+      // An accepted but unchanged value still proves its key fresh.
+      const proven = entityStates.isStale ? accepted : entities;
+      const scope = currentScope?.() ?? taskScope;
+      const table = tableFor(scope);
       for (const task of facts.tasks) {
         if (
-          !acceptTaskEvidence(task.id, facts.revision, {
+          !acceptTaskEvidence(table, task.id, facts.revision, {
             generation: facts.generation,
           })
         ) continue;
-        if (!paintTask(task)) continue;
-        taskReceipts.set(task.id, { revision: facts.revision, task });
+        if (!paintTask(table, task)) continue;
+        table.receipts.set(task.id, { revision: facts.revision, task });
         changed = true;
       }
-      if (changed || entities.length) {
-        const scope = currentScope?.() ?? taskScope;
-        if (changed && scope) answerTasks(scope);
+      if (changed || proven.length) {
+        // Receipts can fill a scope before its first baseline; only a baseline
+        // makes its list complete.
+        if (changed) resolveTasks();
         advance();
         if (entities.length) entityStates.observe(entities, "historical");
         publish({
@@ -1218,7 +1384,7 @@ export function createInbox(
           projects: [],
           sessions: [],
           tasks: changed,
-          entities,
+          entities: proven,
           discovery: false,
         });
       }
@@ -1226,11 +1392,12 @@ export function createInbox(
     },
     projectTasks(directory) {
       void clock.state.revision;
-      return projectTasks.get(directory);
+      return resolvedTasks.get(directory)?.tasks;
     },
     tasksRevalidating(directory) {
       void clock.state.revision;
-      return projectTasks.has(directory) && !liveProjectTasks.has(directory);
+      const entry = resolvedTasks.get(directory);
+      return !!entry && !entry.live;
     },
     seed(cached) {
       if (current.ready || generation !== undefined) return;
@@ -1246,15 +1413,6 @@ export function createInbox(
             summaries: inboxRecords(current.inbox.summaries, cached.summaries),
           }
           : {}),
-        ...(cached.tasks
-          ? {
-            tasks: reconcileKeyed(
-              current.inbox.tasks,
-              [...cached.tasks],
-              (task) => task.id,
-            ),
-          }
-          : {}),
       });
       directoryIndex = undefined;
       if (cached.tasks) {
@@ -1267,9 +1425,10 @@ export function createInbox(
           byProject.set(leaf, list);
         }
         for (const [leaf, list] of byProject) {
-          retainedTaskAnswers.set(
-            leaf,
-            list.sort((a, b) => a.order - b.order || a.id.localeCompare(b.id)),
+          const table = tableFor(leaf);
+          table.live = false;
+          table.tasks = list.sort((a, b) =>
+            a.order - b.order || a.id.localeCompare(b.id)
           );
         }
       }
@@ -1298,24 +1457,9 @@ export function createInbox(
           a.order - b.order || a.id.localeCompare(b.id)
         );
         byLeaf.set(leaf, sorted);
-      }
-      const kept = current.inbox.tasks.filter((existing) =>
-        !byLeaf.has(index.resolve(existing.directory))
-      );
-      const next = [...kept, ...[...byLeaf.values()].flat()].sort((a, b) =>
-        a.order - b.order || a.id.localeCompare(b.id)
-      );
-      const reconciled = reconcileKeyed(
-        current.inbox.tasks,
-        next,
-        (task) => task.id,
-      );
-      current.inbox = serializableInbox({
-        ...current.inbox,
-        tasks: reconciled,
-      });
-      for (const [leaf, sorted] of byLeaf) {
-        retainedTaskAnswers.set(leaf, sorted);
+        const table = tableFor(leaf);
+        table.live = false;
+        table.tasks = reconcileKeyed(table.tasks, sorted, (task) => task.id);
       }
       resolveTasks();
       advance();
@@ -1332,11 +1476,14 @@ export function createInbox(
     },
     clearSeed() {
       if (current.ready || generation !== undefined) return;
-      retainedTaskAnswers.clear();
-      taskAnswers.clear();
+      choiceEpoch++;
+      choices.clear();
+      taskTables.clear();
+      unscopedTasks.tasks = [];
+      unscopedTasks.live = false;
+      resetTaskTableEvidence(unscopedTasks);
       taskScope = undefined;
-      projectTasks.clear();
-      liveProjectTasks.clear();
+      resolvedTasks.clear();
       directoryIndex = undefined;
       current.inbox = serializableInbox({
         projects: [],
@@ -1358,15 +1505,25 @@ export function createInbox(
       const incoming = new Map(tasks.map((task) => [task.id, task]));
       const index = currentDirectoryIndex();
       const leaf = index.resolve(directory);
+      const isActiveScope = taskScope !== undefined &&
+        index.resolve(taskScope) === leaf;
+      const targetKey = isActiveScope
+        ? taskScope!
+        : !taskTables.has(directory) && directory !== leaf &&
+            taskTables.has(leaf) && !taskTables.get(leaf)!.live
+        ? leaf
+        : directory;
+      const hadAnswer = taskTables.has(targetKey);
+      const table = tableFor(targetKey);
       const next: TaskRecord[] = [];
-      for (const existing of current.inbox.tasks) {
+      for (const existing of table.tasks) {
         const sameProject = index.resolve(existing.directory) === leaf;
         if (!sameProject) {
           next.push(existing);
           continue;
         }
         const replacement = incoming.get(existing.id);
-        const fenced = taskEvidence.has(existing.id);
+        const fenced = table.evidence.has(existing.id);
         if (fenced) {
           next.push(existing);
           incoming.delete(existing.id);
@@ -1376,28 +1533,22 @@ export function createInbox(
         }
       }
       for (const task of incoming.values()) {
-        if (!taskEvidence.has(task.id)) next.push(task);
+        if (!table.evidence.has(task.id)) next.push(task);
       }
       next.sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
       const reconciled = reconcileKeyed(
-        current.inbox.tasks,
+        table.tasks,
         next,
         (task) => task.id,
       );
-      const leafTasks = reconciled.filter((task) =>
-        index.resolve(task.directory) === leaf
-      );
-      const hadAnswer = projectTasks.has(leaf);
-      const unchanged = equalRecordContent(current.inbox.tasks, reconciled);
+      const unchanged = equalRecordContent(table.tasks, reconciled);
       if (unchanged && hadAnswer) return;
-      if (!unchanged) {
+      table.tasks = reconciled;
+      if (isActiveScope) {
         current.inbox = serializableInbox({
           ...current.inbox,
           tasks: reconciled,
         });
-      }
-      if (!liveProjectTasks.has(leaf)) {
-        retainedTaskAnswers.set(leaf, leafTasks);
       }
       resolveTasks();
       advance();
@@ -1426,13 +1577,15 @@ export function createInbox(
       const intent = rpc.intent?.();
       const params = { sessionID, opened, ...(opened && task && { task }) };
       if (!intent) return rpc.call("sessions.opened", params);
+      const capturedEpoch = choiceEpoch;
       const choice: Choice = {
         intent,
         opened,
         order: ++openOrder,
-        base: openedEntity(sessionID),
+        baseSeq: sessionSeq(sessionID),
       };
-      const saved = openQueue.then(async () => {
+      const prior = openQueues.get(sessionID) ?? Promise.resolve();
+      const saved = prior.then(async () => {
         try {
           const result = await rpc.call("sessions.opened", params, {
             intent,
@@ -1441,6 +1594,7 @@ export function createInbox(
               target: { sessionID, ...(title ? { label: title } : {}) },
             },
           });
+          if (capturedEpoch !== choiceEpoch) return result;
           // A stale positive intent has no publication to wait for. Recovered
           // receipts take the same path as live results.
           if (opened && result === false) settle(sessionID, intent, false);
@@ -1448,11 +1602,17 @@ export function createInbox(
           advance();
           return result;
         } catch (error) {
-          if (settle(sessionID, intent)) advance();
+          if (capturedEpoch === choiceEpoch && settle(sessionID, intent)) {
+            advance();
+          }
           throw error;
         }
       });
-      openQueue = saved.then(() => {}, () => {});
+      const tail = saved.then(() => {}, () => {});
+      openQueues.set(sessionID, tail);
+      void tail.finally(() => {
+        if (openQueues.get(sessionID) === tail) openQueues.delete(sessionID);
+      });
       const existing = choices.get(sessionID) ?? [];
       choices.set(sessionID, [...existing, choice]);
       advance();
@@ -1598,6 +1758,7 @@ export function createInbox(
         }
         revision = frame.revision;
         const content: InboxOp[] = [];
+        const refreshedEntities = new Set<string>();
         let refreshEntityLink = false;
         for (const op of frame.ops) {
           if (op.op === "entity.upsert" || op.op === "entity.remove") {
@@ -1620,15 +1781,23 @@ export function createInbox(
             }
             entityReceipts.delete(key);
             entityVersions.set(key, stamp);
-            refreshEntityLink = entityStates.isStale;
+            if (entityStates.isStale) {
+              refreshEntityLink = true;
+              refreshedEntities.add(key);
+            }
           }
           if (op.op === "task.upsert" || op.op === "task.remove") {
             const id = op.op === "task.upsert" ? op.task.id : op.id;
             if (
-              !acceptTaskEvidence(id, frame.taskRevision ?? -1, {
-                generation: frame.generation,
-                cut: frame.revision,
-              })
+              !acceptTaskEvidence(
+                activeTaskTable(),
+                id,
+                frame.taskRevision ?? -1,
+                {
+                  generation: frame.generation,
+                  cut: frame.revision,
+                },
+              )
             ) continue;
           }
           if (apply(current.inbox, op)) content.push(op);
@@ -1637,7 +1806,7 @@ export function createInbox(
           if (refreshEntityLink) {
             publish({
               baseline: false,
-              entities: [],
+              entities: [...refreshedEntities],
               projects: [],
               sessions: [],
               tasks: false,
@@ -1647,12 +1816,14 @@ export function createInbox(
           return;
         }
         if (
-          taskScope && taskScope === currentScope?.() &&
           content.some((op) =>
             op.op === "task.upsert" || op.op === "task.remove"
           )
         ) {
-          answerTasks(taskScope);
+          activeTaskTable().tasks = current.inbox.tasks;
+          if (taskScope !== undefined && taskScope === currentScope?.()) {
+            answerTasks(taskScope);
+          } else resolveTasks();
         }
         advance();
         const projects = new Set<string>(),
@@ -1705,7 +1876,7 @@ export function createInbox(
         publish({
           baseline: false,
           ...(entities.size || refreshEntityLink
-            ? { entities: [...entities] }
+            ? { entities: [...new Set([...entities, ...refreshedEntities])] }
             : {}),
           ...(frame.admitted ? { admitted: true } : {}),
           projects: [...projects],
@@ -1718,24 +1889,70 @@ export function createInbox(
     async openProject(directory: string): Promise<void> {
       await rpc.call("projects.visit", { directory });
     },
+    async acknowledgeView(input): Promise<boolean> {
+      if (input.visit && input.directory) {
+        try {
+          await rpc.call(
+            "projects.visit",
+            { directory: input.directory },
+            input.options,
+          );
+        } catch (error) {
+          reportDiagnostic(report, error);
+        }
+      }
+      const key = entityKey("session", input.sessionID);
+      const fresh = entityFresh(entityStates, key);
+      const value = fresh ? entityStates.get(key) : undefined;
+      const terminal = value
+        ? (input.terminal ?? value.terminal ?? 0)
+        : (input.terminal ?? 0);
+      const unseen = value
+        ? (input.unseen ?? ((value.counts.unseen ?? 0) > 0))
+        : input.unseen === true;
+      const canAckFinish = input.focused && input.visible && fresh && unseen &&
+        terminal > 0;
+      if (canAckFinish) {
+        const runID = value
+          ? (value.terminal === terminal ? value.runID : input.runID)
+          : input.runID;
+        await rpc.call("sessions.seen", {
+          sessionID: input.sessionID,
+          terminal,
+          ...(runID ? { runID } : {}),
+        }, input.options);
+        return true;
+      }
+      if (input.visit) {
+        // Always save viewed state on session open with terminal: 0 so
+        // viewed-save receipts complete without clearing an unseen finish.
+        await rpc.call("sessions.seen", {
+          sessionID: input.sessionID,
+          terminal: 0,
+        }, input.options);
+      }
+      return false;
+    },
     async openSession(
       sessionID: string,
       directory: string,
-      terminal =
-        current.inbox.entities?.[entityKey("session", sessionID)]?.terminal ??
-          0,
-    ): Promise<void> {
-      const value = entityStates.get(entityKey("session", sessionID));
-      const runID = value?.terminal === terminal ? value.runID : undefined;
-      try {
-        await rpc.call("projects.visit", { directory });
-      } catch (error) {
-        reportDiagnostic(report, error);
-      }
-      await rpc.call("sessions.seen", {
+      terminal?: number,
+      policy?: {
+        focused?: boolean;
+        visible?: boolean;
+        unseen?: boolean;
+        runID?: string;
+      },
+    ): Promise<boolean> {
+      return await this.acknowledgeView!({
         sessionID,
+        directory,
         terminal,
-        ...(runID ? { runID } : {}),
+        runID: policy?.runID,
+        unseen: policy?.unseen,
+        focused: policy?.focused ?? true,
+        visible: policy?.visible ?? true,
+        visit: true,
       });
     },
     acknowledge,
@@ -1752,9 +1969,15 @@ export function createInbox(
     visit(directory: string, options?: RequestOptions) {
       return rpc.call("projects.visit", { directory, active: true }, options);
     },
-    acknowledgeIfUnseen(sessionID: string, options?: RequestOptions) {
+    acknowledgeIfUnseen(
+      sessionID: string,
+      options?: RequestOptions,
+      displayed?: number,
+    ) {
       const target = unseenSessionFinish(entityStates, sessionID);
-      if (!target) return Promise.resolve(undefined);
+      if (
+        !target || displayed !== undefined && target.terminal !== displayed
+      ) return Promise.resolve(undefined);
       return rpc.call("sessions.seen", target, options);
     },
     /** Wrap approve/answer/interrupt so every successful action resets visits

@@ -163,8 +163,31 @@ export interface SessionInputs extends ReturnType<typeof sessionWork> {
   continuation?: boolean;
   /** Own pending permissions left after the approval policy. */
   permissions: readonly string[];
-  /** Own pending questions and forms. */
+  /** Own pending questions. */
   questions: number;
+  /** Own pending non-question session forms. */
+  forms?: number;
+  questionKeys?: readonly string[];
+  formKeys?: readonly string[];
+}
+
+/** Whether a metadata row has any fresh pending user input across permissions, questions, or forms. */
+export function hasFreshPendingInputs(
+  entry: IndexMetadata | undefined,
+): boolean {
+  if (!entry || entry.deleted || entry.activityAuthority === "stale") {
+    return false;
+  }
+  const activity = entry.activity;
+  if (activity?.permissions?.fresh && activity.permissions.keys.length > 0) {
+    return true;
+  }
+  if (activity?.questions !== undefined || activity?.forms !== undefined) {
+    return !!(activity?.questions?.fresh &&
+      activity.questions.keys.length > 0) ||
+      !!(activity?.forms?.fresh && activity.forms.keys.length > 0);
+  }
+  return !!(activity?.inputs?.fresh && activity.inputs.keys.length > 0);
 }
 
 /** The sole server-side interpreter of adapter evidence and OTK acknowledgements.
@@ -226,11 +249,12 @@ export class SessionSupervision {
       return false;
     }
     const before = previous.activity, after = entry.activity;
-    const newKey = (kind: "work" | "inputs") =>
+    const newKey = (kind: "work" | "inputs" | "questions" | "forms") =>
       !!after?.[kind]?.fresh &&
       after[kind].keys.some((id) => !before?.[kind]?.keys.includes(id));
     return verdict.state === "working" && newKey("work") ||
-      verdict.state === "needsYou" && newKey("inputs") ||
+      verdict.state === "needsYou" &&
+        (newKey("inputs") || newKey("questions") || newKey("forms")) ||
       this.inputs(entry).permissions.some((id) =>
         !before?.permissions?.keys.includes(id)
       ) ||
@@ -251,16 +275,38 @@ export class SessionSupervision {
   /** Fresh, human-owned native input evidence, independent of work details. */
   pendingInputs(
     entry: IndexMetadata,
-  ): Pick<SessionInputs, "permissions" | "questions"> {
-    if (!this.#fresh(entry)) return { permissions: [], questions: 0 };
+  ): Pick<
+    SessionInputs,
+    "permissions" | "questions" | "forms" | "questionKeys" | "formKeys"
+  > {
+    if (!this.#fresh(entry)) {
+      return {
+        permissions: [],
+        questions: 0,
+        forms: 0,
+        questionKeys: [],
+        formKeys: [],
+      };
+    }
     const evidence = entry.activity;
     const keys = evidence?.permissions?.fresh ? evidence.permissions.keys : [];
     const selected = keys.length && this.#permissions
       ? new Set(this.#permissions(entry.id, keys))
       : undefined;
+    const hasSplit = evidence?.questions !== undefined ||
+      evidence?.forms !== undefined;
+    const questionKeys = hasSplit
+      ? (evidence?.questions?.fresh ? evidence.questions.keys : [])
+      : (evidence?.inputs?.fresh ? evidence.inputs.keys : []);
+    const formKeys = hasSplit
+      ? (evidence?.forms?.fresh ? evidence.forms.keys : [])
+      : [];
     return {
       permissions: selected ? keys.filter((id) => selected.has(id)) : keys,
-      questions: evidence?.inputs?.fresh ? evidence.inputs.keys.length : 0,
+      questions: questionKeys.length,
+      forms: formKeys.length,
+      questionKeys,
+      formKeys,
     };
   }
   session(
@@ -352,7 +398,8 @@ export class SessionSupervision {
       // Durable checkout policy tracks native activity, not received OTK
       // operations that temporarily color the same entity.
       nativeActive: !entry.deleted &&
-        (inputs.work || inputs.permissions.length > 0 || inputs.questions > 0),
+        (inputs.work || inputs.permissions.length > 0 || inputs.questions > 0 ||
+          (inputs.forms ?? 0) > 0),
       terminal,
       ...detail,
       ...(outcome ? { outcome } : {}),
@@ -368,7 +415,14 @@ export class SessionSupervision {
       state: "active",
     }));
     if (!this.#fresh(entry)) {
-      return { ...sessionWork(ptys), permissions: [], questions: 0 };
+      return {
+        ...sessionWork(ptys),
+        permissions: [],
+        questions: 0,
+        forms: 0,
+        questionKeys: [],
+        formKeys: [],
+      };
     }
     const projection = sessionWork([...activityRecords(entry), ...ptys]);
     const continuation = projection.items.some(({ kind }) =>

@@ -1,6 +1,23 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertThrows } from "@std/assert";
 import { type ProjectSeed, runServingTurn } from "@otk/harness";
+import { IndexStore } from "../../../core/index/store.ts";
+import { InboxFeature } from "../../../core/features/inbox.ts";
+import {
+  Finishes,
+  finishesMigrations,
+  OtkDb,
+  Projects,
+  projectsMigrations,
+  ProjectTemplates,
+  projectTemplatesMigrations,
+  Seen,
+  seenMigrations,
+  Tasks,
+  tasksMigrations,
+} from "@otk/store";
+import { fixture } from "../../support/config.ts";
+import { test } from "../../support/resources.ts";
 import {
   canYieldProjectionRetry,
   MAX_SLICED_PROJECTION_RETRIES,
@@ -959,5 +976,112 @@ Deno.test("native seed publishes the latest hierarchy under continuous session a
   } finally {
     stopped = true;
     await churn;
+  }
+});
+
+test("C3: InboxFeature reorders membershipChanged before summaries.touch, refreshes foreign helper project summaries, and runs states.session once after placement", async () => {
+  const db = new OtkDb(await fixture(), [
+    projectsMigrations,
+    tasksMigrations,
+    seenMigrations,
+    finishesMigrations,
+    projectTemplatesMigrations,
+  ], { busyms: 5000 });
+  const stores = {
+    projects: new Projects(db),
+    tasks: new Tasks(db),
+    seen: new Seen(db),
+    finishes: new Finishes(db),
+    templates: new ProjectTemplates(db),
+  };
+  const index = new IndexStore();
+  const inbox = new InboxFeature(
+    stores,
+    index,
+    "alice",
+    () => Promise.resolve([]),
+  );
+  try {
+    inbox.summaries.authority("current");
+    // 1. index.observe places member BEFORE calling states.session() once (even with a new finish).
+    const calls: { memberFirst: boolean; id: string }[] = [];
+    const realMember = inbox.states.member.bind(inbox.states);
+    const realSession = inbox.states.session.bind(inbox.states);
+    const placed = new Set<string>();
+    inbox.states.member = (id, checkout) => {
+      if (checkout) placed.add(id);
+      else placed.delete(id);
+      return realMember(id, checkout);
+    };
+    inbox.states.session = (meta, ack, retained, obs) => {
+      calls.push({ memberFirst: placed.has(meta.id), id: meta.id });
+      return realSession(meta, ack, retained, obs);
+    };
+    index.upsert({
+      ...entry("unlisted-fin"),
+      directory: "/proj-a",
+      parentID: "missing-parent",
+      activity: { terminal: 100, outcome: "succeeded" },
+    });
+    assertEquals(calls, [{ memberFirst: true, id: "unlisted-fin" }]);
+    assertEquals(inbox.summaries.values.get("/proj-a")?.status, "finished");
+    assertEquals(inbox.summaries.values.get("/proj-a")?.unseenCount, 1);
+
+    // 2. Creating an open task on /proj-a updates membership BEFORE summaries.touch,
+    // suppressing the unlisted finish on ProjectSummary[/proj-a] immediately.
+    const taskA = stores.tasks.create("/proj-a", "Task A", []);
+    assertEquals(inbox.summaries.values.get("/proj-a")?.status, "none");
+    assertEquals(inbox.summaries.values.get("/proj-a")?.unseenCount, 0);
+
+    // Closing a task with an assigned finished session updates ProjectSummary immediately
+    // (proving membershipChanged runs before summaries.touch).
+    const taskClose = stores.tasks.create("/proj-close", "Close Me", ["fin-c"]);
+    index.upsert({
+      ...entry("fin-c"),
+      directory: "/proj-close",
+      status: "idle",
+      activity: { terminal: 150, outcome: "succeeded" },
+    });
+    assertEquals(inbox.summaries.values.get("/proj-close")?.status, "finished");
+    assertEquals(inbox.summaries.values.get("/proj-close")?.unseenCount, 1);
+    stores.tasks.close(taskClose.id);
+    assertEquals(inbox.summaries.values.get("/proj-close")?.status, "none");
+    assertEquals(inbox.summaries.values.get("/proj-close")?.unseenCount, 0);
+
+    // 3. A helper in checkout /proj-b working for taskA refreshes single-checkout ProjectSummary[/proj-a].
+    index.upsert({
+      ...entry("root-a"),
+      directory: "/proj-a",
+      status: "idle",
+    });
+    stores.tasks.sessions(taskA.id, ["root-a"]);
+    index.upsert({
+      ...entry("helper-b"),
+      directory: "/proj-b",
+      parentID: "root-a",
+      status: "busy",
+      activity: { work: { keys: ["run-b"], fresh: true } },
+    });
+    assertEquals(inbox.summaries.values.get("/proj-a")?.status, "working");
+    assertEquals(
+      inbox.summaries.values.get("/proj-a")?.direct?.status,
+      "none",
+    );
+    index.upsert({
+      ...entry("helper-b"),
+      directory: "/proj-b",
+      parentID: "root-a",
+      status: "idle",
+      activity: { terminal: 200, outcome: "succeeded" },
+    });
+    assertEquals(inbox.summaries.values.get("/proj-a")?.status, "none");
+
+    // Removing the task restores the unlisted finish immediately on ProjectSummary[/proj-a].
+    stores.tasks.remove(taskA.id);
+    assertEquals(inbox.summaries.values.get("/proj-a")?.status, "finished");
+    assertEquals(inbox.summaries.values.get("/proj-a")?.unseenCount, 1);
+  } finally {
+    inbox.close();
+    db.close();
   }
 });

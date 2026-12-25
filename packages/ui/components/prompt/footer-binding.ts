@@ -7,6 +7,7 @@ import {
   effectiveSelection,
   type SelectionField,
   selectionProvenance,
+  sessionTerminals,
 } from "@otk/client";
 import {
   commandHints,
@@ -230,7 +231,10 @@ export function bindComposerFooter(
   const box = () => ctx.terminalBox?.();
   const terminals = () =>
     composerTerminalState(
-      ctx.entities?.()?.get(entityKey("session", ctx.sessionID()))?.terminals,
+      sessionTerminals(
+        ctx.entities?.(),
+        entityKey("session", ctx.sessionID()),
+      ),
     );
   const terminalCommand = "prompt.terminal";
   const terminalEnabled = () => !ctx.props.suspended && !!box();

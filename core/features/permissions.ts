@@ -10,7 +10,7 @@ import type { RequestHandles } from "./request-handles.ts";
 import { replyCustody } from "./reply-custody.ts";
 import {
   hostsReportedReads,
-  reportedPermissions,
+  provenReportedPermissions,
   reportedReads,
 } from "../reports/reads.ts";
 
@@ -51,7 +51,7 @@ export function register(
           ctx.execution?.signal,
         );
       }
-      const rows = reportedPermissions(target.harness.core, id) ??
+      const rows = provenReportedPermissions(target.harness.core, id) ??
         await requirePort(target, "permissions").listPermissions(
           id,
           ctx.execution?.signal,

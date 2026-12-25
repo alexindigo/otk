@@ -24,14 +24,16 @@ export function projectPlacement(input: {
     input.status === "blocked" ||
     input.status === "dependencies" || (input.dependencies ?? 0) > 0;
   const archived = input.lifecycle?.archived === true;
-  // Without a repository there is no live parent: it is never a project row.
+  // Without a repository there is no live parent: it is never a project row
+  // once idle, but active work must never be hidden (Axiom 1). An unseen finish
+  // stays under Archived; the Archived header carries its lamp and count (2.31).
   const unknown =
     input.lifecycle?.topology?.canonicalRoot === UNKNOWN_REPOSITORY;
   const child = input.lifecycle?.topology;
   const groupedChild = child?.parentDirectory && remoteProjectGroup(child);
-  const section = unknown || archived && !live
+  const section = (unknown || archived) && !live
     ? "archived"
-    : input.inactive && !groupedChild && input.status === "none"
+    : input.inactive && !groupedChild && input.status === "none" && !live
     ? "inactive"
     : input.hasSessions || input.status !== "none"
     ? "live"

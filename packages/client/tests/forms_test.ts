@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals } from "@std/assert";
 import type { FormRequest } from "@otk/protocol";
-import { createForm, deriveForm, forgetForm } from "../forms.ts";
+import {
+  createForm,
+  deriveForm,
+  forgetForm,
+  formAnswerText,
+  formsWithoutQuestion,
+} from "../forms.ts";
 const request: FormRequest = {
   id: "typed-all",
   owner: { kind: "location", directory: "/repo" },
@@ -191,4 +197,48 @@ Deno.test("typed formats reject invalid dates and preserve date-time offsets; hi
   assertEquals(f.derive().issues, {});
   assertEquals(f.derive().answer.time, "2026-11-09T12:30:00-08:00");
   forgetForm(r.id);
+});
+
+Deno.test("form answers stay readable in the form's own labels after it is gone", () => {
+  forgetForm(request.id);
+  const form = createForm(request);
+  // Offered defaults are part of the answer the form submits.
+  assertEquals(formAnswerText(request, form.state), [
+    "mode: Deploy now",
+    "secret: (hidden value)",
+    "dependent: visible",
+  ]);
+  form.pick("mode", "later");
+  form.text("rate", "2.5");
+  form.set("enabled", false);
+  form.pick("tags", "alpha");
+  form.customText("tags", "beta");
+  form.setDeclineFeedback("Not today");
+  assertEquals(formAnswerText(request, form.state), [
+    "mode: Later",
+    "rate: 2.5",
+    "enabled: No",
+    "tags: Alpha label, beta",
+    "Not today",
+  ]);
+  forgetForm(request.id);
+});
+
+Deno.test("a form shows once while its compatibility question is pending", () => {
+  const form = (id: string, extra: Partial<FormRequest> = {}): FormRequest => ({
+    ...request,
+    id,
+    owner: { kind: "session", sessionID: "s" },
+    ...extra,
+  });
+  const forms = [
+    form("typed"),
+    form("own", { presentation: "question" }),
+    form("linked", { presentation: "question", questionID: "q" }),
+  ];
+  const ids = (questions: { id: string }[]) =>
+    formsWithoutQuestion(forms, questions).map(({ id }) => id);
+  assertEquals(ids([{ id: "own" }, { id: "q" }]), ["typed"]);
+  // Without its question the form is the only way to answer: it stays.
+  assertEquals(ids([]), ["typed", "own", "linked"]);
 });

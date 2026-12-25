@@ -26,6 +26,7 @@ import type {
 } from "@otk/store";
 import type { OwnershipMap } from "../index/ownership.ts";
 import type { IndexStore } from "../index/store.ts";
+import { hasFreshPendingInputs } from "../index/supervision.ts";
 import type { InstanceRegistry, InstanceRuntime } from "../instances.ts";
 import type { MigratingSessions } from "../requests/migrating.ts";
 import { terminalOwner } from "../terminals/ownership.ts";
@@ -1259,7 +1260,7 @@ export class ContainerDrainCoordinator {
       if (meta.status !== "idle") {
         return { state: "busy", reason: "Session is busy" };
       }
-      if (meta.attention.permissions > 0 || meta.attention.questions > 0) {
+      if (hasFreshPendingInputs(meta)) {
         return {
           state: "busy",
           reason: "Session has pending user attention",

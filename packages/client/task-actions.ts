@@ -24,9 +24,11 @@ import type { InboxTab } from "./tabs.ts";
 type TaskMutation =
   | "tasks.createSession"
   | "tasks.rename"
+  | "tasks.reorder"
   | "tasks.close"
   | "tasks.moveSession"
   | "tasks.addSession"
+  | "tasks.removeSession"
   | "tasks.promote";
 type TaskChoice = {
   [M in TaskMutation]: { method: M; params: RpcParams<M>; directory?: string };
@@ -38,9 +40,11 @@ type TaskFlight = HeldIntent<TaskChoice> & {
 const taskMethods = new Set<TaskMutation>([
   "tasks.createSession",
   "tasks.rename",
+  "tasks.reorder",
   "tasks.close",
   "tasks.moveSession",
   "tasks.addSession",
+  "tasks.removeSession",
   "tasks.promote",
 ]);
 
@@ -237,7 +241,10 @@ export function taskPendingPreview(
         break;
       case "tasks.close":
       case "tasks.addSession":
+      case "tasks.removeSession":
         working.add(value.params.id);
+        break;
+      case "tasks.reorder":
         break;
       case "tasks.moveSession":
         working.add(value.params.id);
@@ -455,7 +462,7 @@ export function createTaskActions(
       await write("tasks.rename", { id, name }, id);
     },
     async reorder(ids) {
-      await rpc.call("tasks.reorder", { directory, ids });
+      await write("tasks.reorder", { directory, ids }, directory);
     },
     async close(id) {
       await write("tasks.close", { id }, id);
@@ -467,7 +474,7 @@ export function createTaskActions(
           id: task.id,
           sessionID,
         },
-        task.id,
+        sessionID,
         options,
       );
     },
@@ -477,10 +484,10 @@ export function createTaskActions(
       write("tasks.promote", { sessionID, name }, sessionID),
     move: (params) => write("tasks.moveSession", params, params.sessionID),
     async remove(task, sessionID) {
-      await rpc.call("tasks.removeSession", {
+      await write("tasks.removeSession", {
         id: task.id,
         sessionID,
-      }, { owner: task.id });
+      }, sessionID);
     },
   };
 }

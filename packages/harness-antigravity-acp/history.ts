@@ -29,7 +29,7 @@ export type HistoryRecord = {
   loaded?: AcpPeer;
   turn?: Transcript;
   historyCount?: number;
-  snapshot?: Promise<void>;
+  snapshot?: { stream: StreamID; epoch: number; task: Promise<void> };
   fresh?: boolean;
   persisted?: boolean;
 };
@@ -107,30 +107,47 @@ export function assignHistoryOrder(
 
 export class SessionHistory {
   readonly #snapshotted = new Set<SessionID>();
+  #epoch = 0;
 
   constructor(private readonly ports: HistoryPorts) {}
 
   reset() {
+    this.#epoch++;
     this.#snapshotted.clear();
   }
 
-  async ensureSnapshot(record: HistoryRecord, signal: AbortSignal) {
+  async ensureSnapshot(
+    record: HistoryRecord,
+    signal: AbortSignal,
+  ): Promise<void> {
     signal.throwIfAborted();
     const { id } = record.value, { stream, load } = this.ports.state();
     if (!stream || this.#snapshotted.has(id) || !load) return;
-    record.snapshot ??= this.#history(
+    const epoch = this.#epoch, active = record.snapshot;
+    if (active && active.epoch === epoch && active.stream === stream) {
+      return await joined(active.task, signal);
+    }
+    if (active) {
+      // Its report is fenced off; load again once it has released the record.
+      await joined(active.task.catch(() => {}), signal);
+      return await this.ensureSnapshot(record, signal);
+    }
+    const task = this.#history(
       record,
       this.ports.requestSignal("session/load"),
     ).then((messages) => {
-      if (this.ports.state().stream !== stream) return;
+      if (this.ports.state().stream !== stream || this.#epoch !== epoch) return;
       this.ports.report.transcript({
         stream,
         session: id,
         snapshot: { messages, complete: true },
       });
       this.#snapshotted.add(id);
-    }).finally(() => record.snapshot = undefined);
-    await joined(record.snapshot, signal);
+    }).finally(() => {
+      if (record.snapshot?.task === task) record.snapshot = undefined;
+    });
+    record.snapshot = { stream, epoch, task };
+    await joined(task, signal);
   }
 
   async listMessages({ id, before }: MessagesListInput, signal: AbortSignal) {

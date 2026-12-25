@@ -23,9 +23,10 @@ import {
   type OperationReport,
   type OperationReportPort,
   permissionNoteDetail,
-  permissionVisible,
+  presentedOnScreen,
   reportOperationDiagnostic,
   requestIdle,
+  requestVisible,
   type Selection,
   type SendNotice,
   SERVER_DISMISS_OUTAGE,
@@ -396,18 +397,16 @@ export function applicationNotifications(input: {
   const receipts = new Map<string, Note>();
   const publish = (incoming: Note, previous?: Note) => {
     if (candidates.get(incoming.id) !== incoming) return;
-    const ref = incoming.sessionRef!;
     const receipt = previous ? receipts.get(incoming.id) : undefined;
     const delivered = previous
       ? receipt && hub.replace(receipt, incoming)
       : hub.publish(incoming);
     if (delivered) receipts.set(incoming.id, delivered);
     const ctx = context();
-    if (
-      ctx.focused && ctx.visible && ctx.open?.sidecar === ref.sidecar &&
-      ctx.open.session === ref.session
-    ) {
-      hub.viewed(ref.sidecar, ref.session);
+    if (incoming.dismissOnView !== false && presentedOnScreen(incoming, ctx)) {
+      candidates.delete(incoming.id);
+      receipts.delete(incoming.id);
+      hub.retract(incoming.id);
     }
   };
   const retract = (id: string) => {
@@ -417,7 +416,10 @@ export function applicationNotifications(input: {
   };
   const triggers = new NotificationTriggers(
     (incoming, previous) => {
-      if (incoming.kind === "permission" || incoming.kind === "question") {
+      if (
+        incoming.kind === "permission" || incoming.kind === "question" ||
+        incoming.kind === "form"
+      ) {
         const ref = incoming.sessionRef!;
         const idle = requestIdle(
           input.entry(ref.sidecar, ref.session)?.timeUpdated,
@@ -430,43 +432,54 @@ export function applicationNotifications(input: {
       }
       candidates.set(incoming.id, incoming);
       const ref = incoming.sessionRef!;
-      if (
-        incoming.kind === "question" &&
-        input.connection(ref.sidecar).supports("questions")
-      ) {
-        void input.connection(ref.sidecar).rpc.call("question.list", {
-          sessionID: ref.session,
-        }).then((requests) => {
-          if (candidates.get(incoming.id) !== incoming) return;
-          // The key prefers an episode; it does not prove the root is clear
-          // if that episode resolved before the inventory was read.
-          const request = requests.find((request) =>
-            incoming.dismissalKey === `question/${request.id}`
-          ) ?? requests[0];
-          if (!request) {
-            return retract(incoming.id);
-          }
-          const idle = requestIdle(
-            input.entry(ref.sidecar, request.sessionID)?.timeUpdated,
-            Date.now(),
-          );
-          const enriched = {
-            ...incoming,
-            dismissalKey: `question/${request.id}`,
-            context: idle.lead ? idle : undefined,
-          };
-          candidates.set(incoming.id, enriched);
-          publish(enriched, previous);
-        }, (error) => {
-          if (candidates.get(incoming.id) !== incoming) {
+      if (incoming.kind === "question" || incoming.kind === "form") {
+        const kind = incoming.kind;
+        const conn = input.connection(ref.sidecar);
+        if (!conn.supports(kind === "question" ? "questions" : "forms")) {
+          publish(incoming, previous);
+          return;
+        }
+        const lookup = (id: string) => input.entry(ref.sidecar, id);
+        const entities = input.entities(ref.sidecar);
+        const requests = kind === "question"
+          ? conn.attention.questions(ref.session, lookup)
+          : conn.attention.forms(ref.session, lookup);
+        const ownerOf = (
+          request: (typeof requests)[number],
+        ): string | undefined =>
+          "sessionID" in request
+            ? request.sessionID
+            : request.owner.kind === "session"
+            ? request.owner.sessionID
+            : undefined;
+        const visible = requests.filter((request) => {
+          const ownerID = ownerOf(request);
+          return !!ownerID &&
+            requestVisible(entities, kind, ownerID, request.id);
+        });
+        const request = visible.find((request) =>
+          incoming.dismissalKey === `${kind}/${request.id}`
+        ) ?? visible[0];
+        if (!request) {
+          if (requests.length > 0) {
+            retract(incoming.id);
             return;
           }
           publish(incoming, previous);
-          fail(error, {
-            action: "question.list",
-            target: target(ref.sidecar, ref.session),
-          });
-        });
+          return;
+        }
+        const idle = requestIdle(
+          input.entry(ref.sidecar, ownerOf(request) ?? ref.session)
+            ?.timeUpdated,
+          Date.now(),
+        );
+        const enriched = {
+          ...incoming,
+          dismissalKey: `${kind}/${request.id}`,
+          context: idle.lead ? idle : undefined,
+        };
+        candidates.set(incoming.id, enriched);
+        publish(enriched, previous);
         return;
       }
       if (
@@ -485,8 +498,9 @@ export function applicationNotifications(input: {
         if (candidates.get(incoming.id) !== incoming) return;
         const request = oldestPermission(
           requests.filter((request) =>
-            permissionVisible(
+            requestVisible(
               input.entities(ref.sidecar),
+              "permission",
               request.sessionID,
               request.id,
             ) &&
@@ -545,19 +559,14 @@ export function applicationNotifications(input: {
     const ctx = context();
     if (ctx.focused && ctx.visible) {
       hub.retractChannel("os");
-      if (ctx.open) {
-        for (const [id, note] of candidates) {
-          if (
-            note.dismissOnView !== false &&
-            note.sessionRef?.sidecar === ctx.open.sidecar &&
-            note.sessionRef.session === ctx.open.session
-          ) {
-            candidates.delete(id);
-            receipts.delete(id);
-          }
+      for (const [id, note] of candidates) {
+        if (note.dismissOnView !== false && presentedOnScreen(note, ctx)) {
+          candidates.delete(id);
+          receipts.delete(id);
+          hub.retract(id);
         }
-        hub.viewed(ctx.open.sidecar, ctx.open.session);
       }
+      if (ctx.open) hub.viewed(ctx.open.sidecar, ctx.open.session);
     }
     hub.refresh();
   };

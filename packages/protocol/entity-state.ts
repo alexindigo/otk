@@ -79,12 +79,14 @@ export interface SessionEvidence {
   nativeRun?: true;
   permissions: number;
   questions: number;
+  forms?: number;
   descendants: EntityCounts;
   /** Reserve the dock without retaining an actionable permission. */
   permissionSlotHeld?: true;
   requests?: {
     permissions: readonly EntityRequestEvidence[];
     questions: readonly EntityRequestEvidence[];
+    forms?: readonly EntityRequestEvidence[];
   };
   liveWork?: readonly {
     id: string;

@@ -23,7 +23,11 @@ import RequestDismiss from "./RequestDismiss.tsx";
 import { bindDirtyInput } from "../state/dirty-input.ts";
 import FeedbackStatus from "./FeedbackStatus.tsx";
 import FormField from "./FormField.tsx";
-import { ownedAction, useOperationReporter } from "../keyboard/context.tsx";
+import {
+  ownedAction,
+  useCommandPorts,
+  useOperationReporter,
+} from "../keyboard/context.tsx";
 import type { TakeoverPorts } from "../registries/shell.ts";
 import "./QuestionDock.css" with { type: "text" };
 import "./FormDock.css" with { type: "text" };
@@ -46,6 +50,7 @@ export interface FormDockInputs {
   >;
   identity: ReturnType<typeof requestDisclosureIdentity>;
   response?: RequestResponse;
+  connected?: boolean;
   onSettled(): void;
 }
 
@@ -54,6 +59,10 @@ export default function FormDock(
     request: FormRequest;
     entities?: import("@otk/client").EntityStateStore;
     connected?: boolean;
+    notice?: () => SolidElement;
+    focusNotice?(): void;
+    childTitle?: string;
+    where?: string;
     failureTarget?: import("@otk/protocol").FailureTarget;
     onReply(answer: FormAnswer): Promise<void>;
     onCancel(message?: string): Promise<void>;
@@ -74,8 +83,9 @@ export default function FormDock(
   } as const;
   const message = () => form.state.declineFeedback ?? "";
   let alive = true;
+  let card!: HTMLElement;
   let trigger: HTMLButtonElement | undefined;
-  onSettled(() => props.opened?.(() => trigger));
+  const ports = useCommandPorts();
   const report = useOperationReporter();
   const derived = () => form.derive();
   bindDirtyInput(() => ({
@@ -85,6 +95,25 @@ export default function FormDock(
       "\n",
     ),
   }), (dirty, text) => props.onDirty?.(dirty, text));
+  // Several form docks can mount at once (session and location forms), so the
+  // close action is owner-scoped, not a singleton command.
+  const close = ownedAction(
+    "form.close",
+    () => props.onDismiss ? props.onDismiss() : fold.set(false),
+    { description: "Close form layer" },
+  );
+  onSettled(() => {
+    props.opened?.(() => trigger);
+    const release = ports.keyboard?.layer(
+      close.commandId,
+      () => card.contains(document.activeElement),
+      20,
+    );
+    return () => {
+      release?.();
+      alive = false;
+    };
+  });
   onCleanup(() => {
     alive = false;
   });
@@ -131,14 +160,18 @@ export default function FormDock(
   return (
     <section
       class="otk-form-dock"
+      tabindex={-1}
       aria-label="Pending form"
       data-form={props.request.id}
       data-form-owner={props.request.owner.kind}
+      ref={(element) => {
+        card = element;
+      }}
       onKeyDown={(event) => {
-        if (event.key === "Escape" && props.onDismiss) {
+        if (event.key === "Escape") {
           event.preventDefault();
           event.stopPropagation();
-          props.onDismiss();
+          void close();
         }
       }}
     >
@@ -151,10 +184,12 @@ export default function FormDock(
         layout={(decline) => (
           <Takeover
             request={props.request}
+            notice={props.notice}
             responseFeedback={pending()
               ? feedbackPending
               : requestRefusal(response())}
             triggerRef={(button) => trigger = button}
+            focusHome={props.focusNotice}
             fold={{ binding: fold, name: "form" }}
             peek={() => (
               <p class="otk-form-peek">
@@ -167,7 +202,8 @@ export default function FormDock(
                 ? `session:${props.request.owner.sessionID}`
                 : `project:${props.request.owner.directory}`,
               title: props.request.title,
-              where: props.request.directory,
+              where: props.where ?? props.request.directory,
+              childTitle: props.childTitle,
             })}
             actions={() => (
               <div class="otk-form-actions">

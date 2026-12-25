@@ -626,9 +626,10 @@ test("V2 permission burst is incremental and does not put inventories or history
       until(() => f.events.includes("session.message.content.updated")),
     );
     assertEquals(
-      f.calls,
-      [],
-      "No native inventory, family, or body read per permission event",
+      f.calls.every((path) => path === "/api/session/ses_dispatch") &&
+        f.calls.length <= 1,
+      true,
+      "At most one deduped owner lookup (B2); no per-permission inventory, family, or body read",
     );
     assertEquals(
       f.events.filter((type) => type === "permission.replied").length,
@@ -652,6 +653,44 @@ test("V2 permission burst is incremental and does not put inventories or history
     );
     assertEquals(f.diagnostics, []);
   } finally {
+    await f.close();
+  }
+});
+
+test("V2 requests that arrive during an owner lookup share its answer", async () => {
+  const f = await fixture(), release = Promise.withResolvers<void>();
+  const lookups = () =>
+    f.calls.filter((path) => path === "/api/session/ses_dispatch").length;
+  const ask = (id: string) =>
+    f.send({
+      type: "permission.asked",
+      data: {
+        sessionID: "ses_dispatch",
+        id,
+        action: "read",
+        resources: ["README.md"],
+      },
+    });
+  try {
+    f.hold(release.promise);
+    ask("per_first");
+    await until(() => lookups() === 1);
+    ask("per_during");
+    await until(() =>
+      f.events.filter((type) => type === "permission.asked").length === 2
+    );
+    release.resolve();
+    await until(() => [...f.adapter.pending.routes()].length === 2);
+    // The rename's own read runs after everything queued before it.
+    f.native.title = "Renamed after the lookup";
+    f.send({ type: "session.renamed", data: { sessionID: "ses_dispatch" } });
+    await until(() =>
+      f.index.getMetadata("opcv2-ses_dispatch")?.title === f.native.title
+    );
+    assertEquals(lookups(), 2);
+    assertEquals([...f.adapter.pending.unlocatedOwners()], []);
+  } finally {
+    release.resolve();
     await f.close();
   }
 });

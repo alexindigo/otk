@@ -65,6 +65,7 @@ async function verifySessionPorts() {
   });
   const resources = createServerResources({
     index,
+    factory: solidState,
     sidecars: () => ({
       state,
       subscribe: () => () => {},
@@ -187,40 +188,85 @@ async function verifySessionPorts() {
   ports.dirty("permissions", true);
   assertEquals(dirty, [["permissions", true]]);
   assertStrictEquals(ports.prefs(), DEFAULT_PREFS);
-  resources.forms = () => [
-    {
-      id: "question-form",
-      presentation: "question",
-      owner: { kind: "session", sessionID: "original" },
-      directory: "/original",
-      title: "Question projection",
-      fields: [],
-    },
-    {
+  const localAttention = connections.get("local")!.attention;
+  localAttention.receive({
+    op: "form.upsert",
+    request: {
       id: "typed-form",
       owner: { kind: "session", sessionID: "original" },
       directory: "/original",
       title: "Typed form",
       fields: [],
     },
-  ];
-  session.state.content.questions = [{
-    id: "question-form",
-    sessionID: "original",
-    questions: [],
-  }];
-  connections.get("local")!.attention.receive({
+  });
+  localAttention.receive({
     op: "question.upsert",
-    request: session.state.content.questions[0],
+    request: {
+      id: "question-form",
+      sessionID: "original",
+      questions: [],
+    },
+  });
+  // Unlisted question/form stay hidden even if present in RequestLifetimes.
+  localAttention.receive({
+    op: "question.upsert",
+    request: { id: "hidden-q", sessionID: "original", questions: [] },
+  });
+  localAttention.receive({
+    op: "form.upsert",
+    request: {
+      id: "hidden-f",
+      owner: { kind: "session", sessionID: "original" },
+      directory: "/original",
+      title: "Hidden form",
+      fields: [],
+    },
   });
   flush();
   assertEquals(ports.questions(), []);
+  assertEquals(ports.forms!(), []);
   sidecarsState.update(({ list }) => {
     list[0].status = "connected";
     list[0].harness = "connecting";
   });
   flush();
+  resources.receive("local", {
+    t: "inbox.snapshot",
+    generation: "target",
+    revision: 1,
+    summaryRevision: 0,
+    inbox: {
+      projects: [],
+      tasks: [task],
+      seen: {},
+      finishes: {},
+      pathTemplates: [],
+      entities: {
+        "session:original": {
+          kind: "session",
+          id: "original",
+          state: "blocked",
+          previous: "none",
+          counts: { blocked: 1, working: 0, finished: 0, unseen: 0 },
+          evidence: {
+            work: false,
+            permissions: 0,
+            questions: 1,
+            forms: 1,
+            descendants: { blocked: 0, working: 0, finished: 0, unseen: 0 },
+            requests: {
+              permissions: [],
+              questions: [{ id: "question-form" }],
+              forms: [{ id: "typed-form" }],
+            },
+          },
+        },
+      },
+    },
+  });
+  flush();
   assertEquals(ports.questions(), []);
+  assertEquals(ports.forms!(), []);
   sidecarsState.update(({ list }) => {
     list[0].harness = "connected";
   });
@@ -229,9 +275,36 @@ async function verifySessionPorts() {
     "question-form",
   ]);
   assertEquals(ports.forms!().map((request) => request.id), ["typed-form"]);
+  // The same input reported as a question-presented form shows only once.
+  localAttention.receive({
+    op: "form.upsert",
+    request: {
+      id: "question-form",
+      owner: { kind: "session", sessionID: "original" },
+      directory: "/original",
+      title: "Question form",
+      presentation: "question",
+      fields: [],
+    },
+  });
+  flush();
+  assertEquals(ports.forms!().map((request) => request.id), ["typed-form"]);
+  // Stale form (fresh: false) stays visible while already displayed, never newly admitted.
+  localAttention.receive({
+    op: "form.upsert",
+    request: {
+      id: "typed-form",
+      owner: { kind: "session", sessionID: "original" },
+      directory: "/original",
+      title: "Typed form",
+      fields: [],
+      fresh: false,
+    },
+  });
+  flush();
+  assertEquals(ports.forms!().map((request) => request.id), ["typed-form"]);
   // Content arrays are projections; the one request owner receives retirement.
-  session.state.content.questions = [];
-  connections.get("local")!.attention.receive({
+  localAttention.receive({
     op: "question.remove",
     requestID: "question-form",
     sessionID: "original",
@@ -239,6 +312,123 @@ async function verifySessionPorts() {
   flush();
   assertEquals(ports.questions(), []);
   assertEquals(ports.forms!().map((request) => request.id), ["typed-form"]);
+  // Newly arriving stale form (fresh: false) is not admitted.
+  resources.receive("local", {
+    t: "inbox.snapshot",
+    generation: "target",
+    revision: 2,
+    summaryRevision: 0,
+    inbox: {
+      projects: [],
+      tasks: [task],
+      seen: {},
+      finishes: {},
+      pathTemplates: [],
+      entities: {
+        "session:original": {
+          kind: "session",
+          id: "original",
+          state: "blocked",
+          previous: "none",
+          counts: { blocked: 1, working: 0, finished: 0, unseen: 0 },
+          evidence: {
+            work: false,
+            permissions: 0,
+            questions: 0,
+            forms: 2,
+            descendants: { blocked: 0, working: 0, finished: 0, unseen: 0 },
+            requests: {
+              permissions: [],
+              questions: [],
+              forms: [{ id: "typed-form" }, { id: "stale-new" }],
+            },
+          },
+        },
+      },
+    },
+  });
+  localAttention.receive({
+    op: "form.upsert",
+    request: {
+      id: "stale-new",
+      owner: { kind: "session", sessionID: "original" },
+      directory: "/original",
+      title: "Stale new form",
+      fields: [],
+      fresh: false,
+    },
+  });
+  flush();
+  assertEquals(ports.forms!().map((request) => request.id), ["typed-form"]);
+  // Permission dock held-slot clears when entity evidence goes stale.
+  resources.receive("local", {
+    t: "inbox.snapshot",
+    generation: "target",
+    revision: 3,
+    summaryRevision: 0,
+    inbox: {
+      projects: [],
+      tasks: [task],
+      seen: {},
+      finishes: {},
+      pathTemplates: [],
+      entities: {
+        "session:original": {
+          kind: "session",
+          id: "original",
+          state: "blocked",
+          previous: "none",
+          counts: { blocked: 1, working: 0, finished: 0, unseen: 0 },
+          evidence: {
+            work: false,
+            permissions: 1,
+            questions: 0,
+            descendants: { blocked: 0, working: 0, finished: 0, unseen: 0 },
+            permissionSlotHeld: true,
+            requests: {
+              permissions: [{ id: "perm-held" }],
+              questions: [],
+            },
+          },
+        },
+      },
+    },
+  });
+  localAttention.receive({
+    op: "permission.upsert",
+    request: {
+      id: "perm-held",
+      sessionID: "original",
+      kind: "bash",
+      title: "Run",
+      detail: { kind: "bash", command: "ls" },
+      patterns: ["ls"],
+      alwaysPatterns: [],
+      options: [],
+      time: 1,
+    },
+  });
+  flush();
+  assertEquals(ports.permissionDock!().request?.id, "perm-held");
+  localAttention.receive({
+    op: "permission.remove",
+    requestID: "perm-held",
+    sessionID: "original",
+  });
+  flush();
+  assertEquals(ports.permissionDock!().held?.id, "perm-held");
+  resources.inbox("local").entities.stale(true);
+  flush();
+  assertEquals(ports.permissionDock!().held, undefined);
+  resources.inbox("local").entities.stale(false);
+  // replyForm routes through SessionActions (intent + act acknowledgement).
+  const beforeReply = calls.length;
+  await ports.replyForm!({ requestID: "typed-form", answer: { ok: true } });
+  const afterReply = calls.slice(beforeReply);
+  assertEquals(
+    afterReply.map((item) => (item as unknown[])[1]),
+    ["form.reply", "projects.visit"],
+  );
   const inbox = resources.inbox("local");
   const facts = () =>
     ports.entityFacts!({

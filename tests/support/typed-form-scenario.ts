@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { FormAnswer, FormRequest, FormsCapability } from "@otk/protocol";
 import { OperationFailure } from "@otk/protocol";
-import { coreBackendFixture } from "./core-backend.ts";
+import {
+  coreBackendFixture,
+  publishFixtureRequests,
+  requestIDs,
+} from "./core-backend.ts";
 import { fixture } from "./config.ts";
 import { nativeBinary, nativeVersion } from "./native.ts";
 import { resources } from "./resources.ts";
@@ -116,13 +120,8 @@ export async function typedFormScenario() {
   const notify = () => {
     for (const listener of listeners) listener();
     if (f) {
-      const entry = f.app.index.get(id)!;
-      f.app.index.upsertMetadata({
-        ...entry,
-        attention: {
-          ...entry.attention,
-          questions: pending.filter((r) => r.owner.kind === "session").length,
-        },
+      publishFixtureRequests(f.app, id, {
+        forms: requestIDs(pending.filter((r) => r.owner.kind === "session")),
       });
     }
   };

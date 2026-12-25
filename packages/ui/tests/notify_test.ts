@@ -12,6 +12,7 @@ import {
   operationFailure,
   operationFailureNote,
   RequestFailure,
+  RequestLifetimes,
   SidecarConnection,
 } from "@otk/client";
 import {
@@ -36,7 +37,7 @@ import {
 import { ManualClock } from "../../../tests/support/manual-clock.ts";
 import { registerToastChannel } from "../features/notify/toast.ts";
 
-Deno.test("a pending question alert survives when the keyed question resolves before enrichment", async () => {
+Deno.test("a pending question alert survives when the keyed question resolves before enrichment", () => {
   const clock = new ManualClock();
   using _timers = clock.install();
   const globals = {
@@ -78,13 +79,23 @@ Deno.test("a pending question alert survives when the keyed question resolves be
       childQuestions: 0,
     },
   };
-  const entities = createEntityStateStore({ read: () => ({}) });
+  const entitiesState: Record<string, EntityState> = {};
+  const entities = createEntityStateStore({ read: () => entitiesState });
   let emit: ((changes: EntryChanges) => void) | undefined;
-  let reply = Promise.withResolvers<{ id: string; sessionID: string }[]>();
+  let rpcCalls = 0;
+  const attention = new RequestLifetimes();
   const connection = {
-    supports: (kind: string) => kind === "questions",
+    supports: (kind: string) => kind === "questions" || kind === "forms",
+    attention,
     requests: { observeOperations: () => () => {} },
-    rpc: { call: () => reply.promise },
+    rpc: {
+      call: () => {
+        rpcCalls++;
+        return Promise.reject(
+          new Error("raw question.list must not be called"),
+        );
+      },
+    },
   } as unknown as SidecarConnection;
   const app = applicationNotifications({
     commands: new CommandHub(),
@@ -129,6 +140,8 @@ Deno.test("a pending question alert survives when the keyed question resolves be
         },
       },
     };
+    entitiesState[`session:${id}`] = entity;
+    entities.observe([`session:${id}`], "live");
     emit?.({
       generation: "fixed",
       baseline: revision === 0,
@@ -145,23 +158,220 @@ Deno.test("a pending question alert survives when the keyed question resolves be
       message: "Do not emit a separate diagnostic",
     });
     publish([]);
+    attention.receive({
+      op: "question.upsert",
+      request: { id: "first", sessionID: id, questions: [] },
+    });
+    attention.receive({
+      op: "question.upsert",
+      request: { id: "second", sessionID: id, questions: [] },
+    });
     publish(["first", "second"]);
-    publish(["second"]);
-    reply.resolve([{ id: "second", sessionID: id }]);
-    await reply.promise;
     assertEquals(key(), "question/second");
-    reply = Promise.withResolvers();
-    publish(["third", "second"]);
-    reply.resolve([{ id: "second", sessionID: id }, {
-      id: "third",
+    attention.receive({
+      op: "question.remove",
+      requestID: "first",
       sessionID: id,
-    }]);
-    await reply.promise;
+    });
+    publish(["second"]);
+    assertEquals(key(), "question/second");
+    attention.receive({
+      op: "question.upsert",
+      request: { id: "third", sessionID: id, questions: [] },
+    });
+    publish(["third", "second"]);
     assertEquals(key(), "question/third");
-    reply = Promise.withResolvers();
-    publish(["fourth", "third"]);
-    reply.resolve([]);
-    await reply.promise;
+    // When RequestLifetimes has pending requests that EntityStateStore hides, retract.
+    entitiesState[`session:${id}`] = {
+      ...entitiesState[`session:${id}`],
+      evidence: {
+        work: false,
+        descendants: { blocked: 0, working: 0, finished: 0, unseen: 0 },
+        questions: 0,
+        permissions: 0,
+        requests: { permissions: [], questions: [] },
+      },
+    };
+    entities.observe([`session:${id}`], "live");
+    emit?.({
+      generation: "fixed",
+      baseline: false,
+      revision: revision++,
+      changes: [{
+        id,
+        after: entry,
+        entity: {
+          id,
+          kind: "session",
+          state: "blocked",
+          previous: "none",
+          counts: { blocked: 1, working: 0, finished: 0, unseen: 0 },
+          evidence: {
+            work: false,
+            descendants: { blocked: 1, working: 0, finished: 0, unseen: 0 },
+            questions: 2,
+            permissions: 0,
+            requests: {
+              permissions: [],
+              questions: [{ id: "fourth" }, { id: "third" }],
+            },
+          },
+        },
+      }],
+    });
+    assertEquals(app.toast.state.items, []);
+    assertEquals(rpcCalls, 0);
+  } finally {
+    app.stop();
+    entities.stop();
+    for (const [key, descriptor] of saved) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  }
+});
+
+Deno.test("form notifications use RequestLifetimes and presentedOnScreen clears descendant notes", () => {
+  const clock = new ManualClock();
+  using _timers = clock.install();
+  const globals = {
+    document: Object.assign(new EventTarget(), {
+      querySelector: () => null,
+      createElement: () => ({ remove() {} }),
+      head: { append() {} },
+      documentElement: {},
+      hasFocus: () => true,
+      visibilityState: "visible",
+    }),
+    getComputedStyle: () => ({ getPropertyValue: () => "" }),
+    MutationObserver: class {
+      observe() {}
+      disconnect() {}
+    },
+  };
+  const saved = Object.keys(globals).map((key) =>
+    [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const
+  );
+  for (const [key, value] of Object.entries(globals)) {
+    Object.defineProperty(globalThis, key, { configurable: true, value });
+  }
+  const makeEntry = (id: string, parentID?: string): IndexEntry => ({
+    id,
+    parentID,
+    directory: "/fixture",
+    title: id,
+    projectID: "fixture",
+    timeCreated: 1,
+    timeUpdated: 2,
+    archived: false,
+    status: "idle",
+    digest: { state: "digesting", revision: 0, turns: {} },
+    attention: {
+      permissions: 0,
+      questions: 0,
+      childPermissions: 0,
+      childQuestions: 0,
+    },
+  });
+  const entries = new Map<string, IndexEntry>([
+    ["parent", makeEntry("parent")],
+    ["child", makeEntry("child", "parent")],
+  ]);
+  const entitiesState: Record<string, EntityState> = {};
+  const entities = createEntityStateStore({ read: () => entitiesState });
+  let emit: ((changes: EntryChanges) => void) | undefined;
+  let selected: { sidecarId: string; sessionID: string } | undefined;
+  const attention = new RequestLifetimes();
+  const connection = {
+    supports: (kind: string) => kind === "forms",
+    attention,
+    requests: { observeOperations: () => () => {} },
+    rpc: { call: () => Promise.reject(new Error("unexpected rpc")) },
+  } as unknown as SidecarConnection;
+  const app = applicationNotifications({
+    commands: new CommandHub(),
+    prefs: () => ({
+      ...DEFAULT_PREFS,
+      "notify.toast": true,
+      "notify.os": false,
+      "notify.sound": false,
+    }),
+    selection: () => selected,
+    viewing: () => !!selected,
+    transcript: () => false, // Saved branch view: ctx.open is undefined, ctx.requests is live.
+    entry: (_, id) => entries.get(id),
+    observeEntries: (_, listener) => {
+      emit = listener;
+      return () => emit = undefined;
+    },
+    entities: () => entities,
+    connection: () => connection,
+  });
+  let revision = 0;
+  const publishForm = (id: string, forms: string[]) => {
+    const counts = {
+      blocked: +!!forms.length,
+      working: 0,
+      finished: 0,
+      unseen: 0,
+    };
+    const entity: EntityState = {
+      id,
+      kind: "session",
+      state: forms.length ? "blocked" : "none",
+      previous: "none",
+      counts,
+      evidence: {
+        work: false,
+        descendants: counts,
+        permissions: 0,
+        questions: 0,
+        ...(forms.length ? { forms: forms.length } : {}),
+        requests: {
+          permissions: [],
+          questions: [],
+          ...(forms.length ? { forms: forms.map((fid) => ({ id: fid })) } : {}),
+        },
+      },
+    };
+    entitiesState[`session:${id}`] = entity;
+    entities.observe([`session:${id}`], "live");
+    emit?.({
+      generation: "fixed",
+      baseline: revision === 0,
+      revision: revision++,
+      changes: [{ id, after: entries.get(id), entity }],
+    });
+  };
+  try {
+    app.receive("local", {
+      t: "error",
+      code: "fixture",
+      reason: "client-outdated",
+      message: "init",
+    });
+    publishForm("parent", []);
+    attention.receive({
+      op: "form.upsert",
+      request: {
+        id: "f-child",
+        owner: { kind: "session", sessionID: "child" },
+        directory: "/fixture",
+        title: "Child form",
+        fields: [],
+      },
+    });
+    publishForm("child", ["f-child"]);
+    assertEquals(
+      app.toast.state.items.map((item) => [
+        item.note.kind,
+        item.note.dismissalKey,
+      ]),
+      [["form", "form/f-child"]],
+    );
+    // Switching to parent's saved branch keeps ctx.requests live and retracts descendant form note via presentedOnScreen.
+    selected = { sidecarId: "local", sessionID: "parent" };
+    app.update();
     assertEquals(app.toast.state.items, []);
   } finally {
     app.stop();

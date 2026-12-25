@@ -23,6 +23,7 @@ export interface Note {
     | "done"
     | "permission"
     | "question"
+    | "form"
     | "error"
     | "conflict"
     | "warning"

@@ -64,11 +64,31 @@ Deno.test("native handoff keeps a displayed request, not a retained draft or new
     ),
     [],
   );
+  // An in-flight reply keeps the displayed identity even after native
+  // retirement reaches evidence (offered false), never admits a new one.
+  const sendingPick = (
+    previous: PermissionRequest | undefined,
+    inFlight: boolean,
+  ) =>
+    surfaceRequest(
+      owner.permissions(),
+      previous,
+      true,
+      () => true,
+      () => false,
+      () => false,
+      ({ id }) => inFlight && id === permission.id,
+    );
+  assertEquals(sendingPick(permission, true), [permission]);
+  assertEquals(sendingPick(permission, false), []);
+  assertEquals(sendingPick(undefined, true), []);
   owner.receive({
     op: "permission.remove",
     requestID: permission.id,
     sessionID: permission.sessionID,
   });
+  // Retirement settles custody: a removed lifetime is no longer a candidate.
+  assertEquals(sendingPick(permission, true), []);
   assertEquals(pick(permission, false), []);
   assertEquals(pick(permission, true), [next]);
 });
@@ -202,13 +222,13 @@ Deno.test("native retirement wins over a late refusal for the same request", asy
   assertEquals(owner.get("question", question.id)?.response, undefined);
 });
 
-Deno.test("only explicit compatibility handles alias a form and question", () => {
+Deno.test("question and form lifetimes stay strictly separate without cross-kind aliasing or synthesis", () => {
   const owner = new RequestLifetimes();
-  const a = { ...question, id: "question-a", sessionID: "a" };
+  const a = { ...question, id: "shared-id", sessionID: "a" };
   const b = { ...question, id: "question-b", sessionID: "b" };
   owner.receive({ op: "question.upsert", request: a });
   owner.receive({ op: "question.upsert", request: b });
-  owner.draft("question", a.id, "first draft");
+  owner.draft("question", a.id, "question draft");
   owner.draft("question", b.id, "other owner draft");
   const compatible: FormRequest = {
     id: "form-a",
@@ -219,15 +239,132 @@ Deno.test("only explicit compatibility handles alias a form and question", () =>
     title: "Question projection",
     fields: [],
   };
-  owner.replace("form", [compatible]);
-  owner.replace("question", [a, b]);
-  assertEquals(owner.get("form", compatible.id), owner.get("question", a.id));
-  assertEquals(owner.get("question", a.id)?.question?.id, a.id);
-  assertEquals(owner.draft("form", compatible.id), "first draft");
+  const sameID: FormRequest = {
+    ...compatible,
+    id: "shared-id",
+    questionID: undefined,
+    presentation: undefined,
+  };
+  owner.replace("form", [compatible, sameID]);
+  owner.draft("form", sameID.id, "form draft");
+  assertEquals(owner.get("form", compatible.id)?.question, undefined);
+  assertEquals(owner.get("question", a.id)?.form, undefined);
+  assertEquals(owner.draft("question", a.id), "question draft");
+  assertEquals(owner.draft("form", sameID.id), "form draft");
   owner.replace("form", []);
-  assertEquals(owner.get("question", a.id)?.state, "retired");
+  assertEquals(owner.get("form", compatible.id)?.state, "retired");
+  assertEquals(owner.get("form", sameID.id)?.state, "retired");
+  assertEquals(owner.get("question", a.id)?.state, "pending");
   assertEquals(owner.get("question", b.id)?.state, "pending");
+  assertEquals(owner.draft("question", a.id), "question draft");
   assertEquals(owner.draft("question", b.id), "other owner draft");
+});
+
+Deno.test("markUnverified hides pending requests on disconnect while preserving drafts, dismissal and reply custody", () => {
+  const owner = new RequestLifetimes();
+  owner.receive({ op: "permission.upsert", request: permission });
+  owner.receive({ op: "question.upsert", request: question });
+  owner.receive({
+    op: "form.upsert",
+    request: { ...form, presentation: undefined },
+  });
+  owner.draft("permission", permission.id, "perm draft");
+  owner.draft("question", question.id, "question draft");
+  owner.draft("form", form.id, "form draft");
+  owner.dismiss("question", question.id);
+  let changes = 0;
+  owner.subscribe(() => changes++);
+  owner.markUnverified();
+  assertEquals(changes, 1);
+  assertEquals(owner.permissions(), []);
+  assertEquals(owner.questions(), []);
+  assertEquals(owner.forms(), []);
+  assertEquals(owner.draft("permission", permission.id), "perm draft");
+  assertEquals(owner.draft("question", question.id), "question draft");
+  assertEquals(owner.draft("form", form.id), "form draft");
+  assertEquals(owner.get("question", question.id)?.dismissed, true);
+  // Idempotent when already unverified.
+  owner.markUnverified();
+  assertEquals(changes, 1);
+  // Re-verification restores pending state without losing drafts or dismissal.
+  owner.receive({ op: "permission.upsert", request: permission });
+  owner.receive({ op: "question.upsert", request: question });
+  owner.receive({
+    op: "form.upsert",
+    request: { ...form, presentation: undefined },
+  });
+  assertEquals(owner.permissions(), [permission]);
+  assertEquals(owner.questions(), [question]);
+  assertEquals(owner.questions(undefined, undefined, true), []);
+  assertEquals(owner.forms().map((item) => item.id), [form.id]);
+  assertEquals(owner.draft("form", form.id), "form draft");
+});
+
+Deno.test("form.reply and form.cancel forward intent and reconcile restored reply results", async () => {
+  for (
+    const [action, method] of [
+      ["reply", "form.reply"],
+      ["cancel", "form.cancel"],
+    ] as const
+  ) {
+    const owner = new RequestLifetimes();
+    const standalone: FormRequest = { ...form, presentation: undefined };
+    owner.receive({ op: "form.upsert", request: standalone });
+    owner.draft("form", standalone.id, {
+      review: false,
+      step: 0,
+      drafts: {
+        q0: { choice: { picked: [], own: "keep form text", ownChosen: true } },
+      },
+    });
+    const sent = Promise.withResolvers<null>();
+    const intent = { key: `${action}-intent`, clientID: "client" };
+    const pending = owner.dispatch(
+      action === "reply"
+        ? { kind: "form", requestID: standalone.id, answer: { q0: "yes" } }
+        : { kind: "form", requestID: standalone.id, message: "no" },
+      { call: () => sent.promise as never },
+      { intent },
+    );
+    assertEquals(
+      owner.get("form", standalone.id)?.replyIntent?.key,
+      intent.key,
+    );
+    const restored = new RequestLifetimes();
+    restored.restore(owner.snapshot());
+    assertEquals(restored.forms(), []);
+    const state = {
+      method,
+      phase: "succeeded",
+      connection: "connected",
+      seq: 2,
+      ref: { ...intent, window: "w", id: "op" },
+    } as const;
+    restored.receiveReplyResult(state, { state: "resolved-absent" });
+    assertEquals(
+      restored.absentReplies("parent", entry).map((row) => row.form?.id),
+      [standalone.id],
+    );
+    assertEquals(restored.get("form", standalone.id)?.replyIntent, undefined);
+
+    const succeeded = new RequestLifetimes();
+    succeeded.restore(owner.snapshot());
+    succeeded.receiveReplyResult(state, null);
+    assertEquals(
+      succeeded.get("form", standalone.id)?.state,
+      "settled-locally",
+    );
+    assertEquals(succeeded.get("form", standalone.id)?.draft, undefined);
+
+    const failed = new RequestLifetimes();
+    failed.restore(owner.snapshot());
+    failed.receiveReplyResult({ ...state, phase: "failed" });
+    assertEquals(failed.get("form", standalone.id)?.replyIntent, undefined);
+    assertEquals(failed.get("form", standalone.id)?.response, undefined);
+
+    sent.resolve(null);
+    await pending;
+  }
 });
 
 Deno.test("only the retired request loses its retained fold choices", async () => {
@@ -873,28 +1010,17 @@ Deno.test("inventory scope witnesses bridge missing ancestry but never override 
   assertEquals(owner.questions("other", lookup), [question]);
 });
 
-Deno.test("question and typed form are one lifetime through replacement and retirement", () => {
+Deno.test("replace on question never retires a form and form.upsert never synthesizes a question", () => {
   const owner = new RequestLifetimes();
   owner.receive({ op: "form.upsert", request: form });
-  assertEquals(owner.questions("parent", entry).length, 1);
-  assertEquals(owner.get("question", "q"), owner.get("form", "q"));
-  owner.receive({
-    op: "form.upsert",
-    request: {
-      ...form,
-      presentation: undefined,
-      fields: [{ key: "ok", type: "boolean" }],
-    },
-  });
-  owner.receive({ op: "question.remove", requestID: "q", sessionID: "child" });
+  assertEquals(owner.questions("parent", entry), []);
+  assertEquals(owner.forms("parent", entry).map((item) => item.id), ["q"]);
+  owner.receive({ op: "question.upsert", request: question });
+  assertEquals(owner.questions("parent", entry).map((item) => item.id), ["q"]);
+  owner.replace("question", [], "parent", entry);
   assertEquals(owner.questions(), []);
-  assertEquals(owner.forms().length, 1);
-  owner.replace("question", [question], "parent", entry);
-  assertEquals(owner.questions(), []);
+  assertEquals(owner.forms("parent", entry).map((item) => item.id), ["q"]);
   owner.receive({ op: "form.remove", requestID: "q" });
-  assertEquals(owner.questions(), []);
-  assertEquals(owner.forms(), []);
-  owner.receive({ op: "form.upsert", request: form });
   assertEquals(owner.forms(), []);
 });
 for (const kind of ["question", "form", "permission"] as const) {
@@ -1005,4 +1131,38 @@ Deno.test("live attention beats an older inventory before absence retirement", (
     request: question,
   }]);
   assertEquals(owner.questions("parent", entry), [question]);
+});
+
+Deno.test("an older saved question-form row restores as its question only, with the draft", () => {
+  const question: QuestionRequest = { id: "f", sessionID: "s", questions: [] };
+  const form: FormRequest = {
+    id: "f",
+    owner: { kind: "session", sessionID: "s" },
+    directory: "/repo",
+    title: "Continue?",
+    presentation: "question",
+    fields: [],
+  };
+  const requests = new RequestLifetimes();
+  requests.restore([["input:f", {
+    id: "f",
+    kind: "input",
+    state: "pending",
+    sessionID: "s",
+    question,
+    form,
+    draft: "Kept",
+  }], ["input:g", {
+    id: "g",
+    kind: "input",
+    state: "pending",
+    sessionID: "s",
+    form: { ...form, id: "g", presentation: undefined },
+    draft: "Typed",
+  }]]);
+  requests.receive({ op: "question.upsert", request: question });
+  assertEquals(requests.draft("question", "f"), "Kept");
+  assertEquals(requests.questions("s").map(({ id }) => id), ["f"]);
+  assertEquals(requests.forms("s"), []);
+  assertEquals(requests.draft("form", "g"), "Typed");
 });

@@ -739,7 +739,7 @@ export async function themeScenario() {
                 : undefined,
             }, {
               permissions: permissions.map(({ id }) => id),
-              inputs: questions.map(({ id }) => id),
+              questions: questions.map(({ id }) => id),
             });
             if (contentState.startsWith("usage-")) {
               if (!usageSeeded) {

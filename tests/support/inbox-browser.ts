@@ -7,6 +7,7 @@ import { startApplication } from "../../application.ts";
 import { openApplicationStore } from "../../core/application-store.ts";
 import { InstanceRegistry } from "../../core/instances.ts";
 import { cfg } from "./config.ts";
+import { fixtureRequestFacts, type FixtureRequests } from "./core-backend.ts";
 import { resources } from "./resources.ts";
 import { fixturePage } from "./message-pages.ts";
 import { copyTree } from "./snapshots.ts";
@@ -110,7 +111,6 @@ export async function inboxBrowserFixture(
   const evidence = (
     entry: IndexEntry,
     previous?: IndexEntry,
-    requests?: { permissions: string[]; inputs: string[] },
   ): IndexEntry["activity"] => ({
     terminal: entry.status === "idle" && previous?.activity?.work?.keys.length
       ? (setup?.now() ?? Date.now())
@@ -124,14 +124,14 @@ export async function inboxBrowserFixture(
       fresh: true,
     },
     inputs: {
-      keys: requests?.inputs ?? Array.from(
+      keys: Array.from(
         { length: entry.attention.questions },
         (_, n) => `question:${entry.id}:${n}`,
       ),
       fresh: true,
     },
     permissions: {
-      keys: requests?.permissions ?? Array.from(
+      keys: Array.from(
         { length: entry.attention.permissions },
         (_, n) => `permission:${entry.id}:${n}`,
       ),
@@ -141,7 +141,7 @@ export async function inboxBrowserFixture(
   const update = (
     id: string,
     patch: Partial<IndexEntry>,
-    requests?: { permissions: string[]; inputs: string[] },
+    requests?: FixtureRequests,
   ) => {
     const at = entries.findIndex((e) => e.id === id), previous = entries[at];
     const entry: IndexEntry = {
@@ -149,14 +149,8 @@ export async function inboxBrowserFixture(
       ...patch,
       timeUpdated: previous.timeUpdated + 1,
     };
-    if (requests) {
-      entry.attention = {
-        ...entry.attention,
-        permissions: requests.permissions.length,
-        questions: requests.inputs.length,
-      };
-    }
-    entry.activity = patch.activity ?? evidence(entry, previous, requests);
+    entry.activity = patch.activity ?? evidence(entry, previous);
+    if (requests) Object.assign(entry, fixtureRequestFacts(entry, requests));
     entries[at] = entry;
     publisher(entry).indexUpsert(entry);
   };

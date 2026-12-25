@@ -20,6 +20,7 @@ Deno.test("pending reports carry permission details and form views without recip
     pendingReport("stream", session, {
       op: "permission.upsert",
       request: { ...permission, sessionID: session },
+      fresh: true,
     }),
     {
       stream: "stream",
@@ -28,6 +29,23 @@ Deno.test("pending reports carry permission details and form views without recip
         ...expected,
         kind: "permission",
         fresh: true,
+        permissionKind: kind,
+      }],
+    },
+  );
+  assertEquals(
+    pendingReport("stream", session, {
+      op: "permission.upsert",
+      request: { ...permission, sessionID: session },
+      fresh: false,
+    }),
+    {
+      stream: "stream",
+      session,
+      upsert: [{
+        ...expected,
+        kind: "permission",
+        fresh: false,
         permissionKind: kind,
       }],
     },
@@ -190,10 +208,8 @@ Deno.test("native settlement retires reported requests before the owner's locati
   pending.locateOwner("opcv2-owner", { directory: "/work" });
   assertEquals(operations, [
     "permission.upsert",
-    "form.upsert",
     "question.upsert",
     "permission.remove",
-    "form.remove",
     "question.remove",
   ]);
 });

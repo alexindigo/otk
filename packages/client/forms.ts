@@ -314,3 +314,49 @@ export function formQuestionID(form: FormRequest): string | undefined {
     ? form.questionID ?? form.id
     : undefined;
 }
+
+/** A form whose compatibility question is pending shows once, as the question. */
+export function formsWithoutQuestion(
+  forms: readonly FormRequest[],
+  questions: readonly Pick<QuestionRequest, "id">[],
+): FormRequest[] {
+  const shown = new Set(questions.map(({ id }) => id));
+  return forms.filter((form) => {
+    const id = formQuestionID(form);
+    return id === undefined || !shown.has(id);
+  });
+}
+
+function answerText(field: FormField, value: FormValue): string {
+  if (typeof value === "boolean") return value ? "Yes" : "No";
+  const options = "options" in field ? field.options ?? [] : [];
+  return (Array.isArray(value) ? value : [value]).map((item) =>
+    options.find((option) => option.value === item)?.label ?? String(item)
+  ).join(", ");
+}
+
+/** The answers in a form draft, labelled so they can be given again after the
+ * form itself is gone: everything it submits, plus text it would leave out. */
+export function formAnswerText(
+  form: Pick<FormRequest, "fields">,
+  state: FormState,
+): string[] {
+  const { answer, hidden } = deriveForm(form.fields, state.drafts);
+  const rows = form.fields.flatMap((field) => {
+    const draft = state.drafts[field.key];
+    if (!draft) return [];
+    const label = field.title ?? field.key;
+    if (hidden.includes(field)) {
+      return field.key in answer ? [`${label}: (hidden value)`] : [];
+    }
+    const value = answer[field.key] ??
+      (draft.touched ? draft.value ?? draft.text : undefined);
+    const texts = [
+      ...(value === undefined ? [] : [answerText(field, value)]),
+      draft.customValue ?? "",
+      draft.custom ?? "",
+    ].filter(Boolean);
+    return texts.length ? [`${label}: ${[...new Set(texts)].join(", ")}`] : [];
+  });
+  return state.declineFeedback ? [...rows, state.declineFeedback] : rows;
+}

@@ -93,6 +93,7 @@ type SessionState = HistoryRecord & {
   activeRun?: TurnRun;
   lastTerminal?: AcpTerminal;
   activating?: Promise<void>;
+  permissionsStream?: StreamID;
   failure?: SessionFailureFact;
   failureRevision: number;
 };
@@ -115,7 +116,12 @@ export class AntigravityAdapter implements Adapter {
   #native?: ReturnType<typeof agentCapabilities>;
   #life?: AbortController;
   #environment?: EnvironmentView;
-  #availability: "connecting" | "connected" | "auth-unavailable" = "connecting";
+  #availability:
+    | "connecting"
+    | "connected"
+    | "auth-unavailable"
+    | "unavailable" = "connecting";
+  #recycled = false;
   #bootstrapped = false;
   // Keep the publication watermark even when stop() clears session records.
   #failureRevision = 0;
@@ -306,12 +312,14 @@ export class AntigravityAdapter implements Adapter {
         signal.throwIfAborted();
         if (!isProviderAuthError(cause)) throw cause;
         this.#native = native;
+        this.#flushRecycle();
         this.#reportAuthUnavailable();
         return;
       }
     }
     signal.throwIfAborted();
     this.#native = native;
+    this.#flushRecycle();
     this.#reportConnected();
   }
 
@@ -378,28 +386,51 @@ export class AntigravityAdapter implements Adapter {
     });
   }
 
+  #invalidateTranscripts(stream: StreamID) {
+    for (const session of this.#records.keys()) {
+      this.context.report.transcript({ stream, session, invalid: {} });
+    }
+  }
+
+  #flushRecycle() {
+    if (!this.#recycled) return;
+    this.#recycled = false;
+    this.#history.reset();
+    if (this.#stream) this.#invalidateTranscripts(this.#stream);
+  }
+
   #disconnect(life: AbortController) {
     if (this.#life !== life || life.signal.aborted) return;
+    this.#recycled = false;
     this.#permissions.retire();
     if (this.#stream) {
-      for (const session of this.#records.keys()) {
-        this.context.report.transcript({
-          stream: this.#stream,
-          session,
-          invalid: {},
-        });
-      }
+      this.#invalidateTranscripts(this.#stream);
       this.context.report.close({ stream: this.#stream });
       this.#stream = undefined;
     }
     life.abort();
-    this.#availability = "connecting";
+    this.#availability = "unavailable";
     this.#bootstrapped = false;
     this.#generation = crypto.randomUUID();
-    this.context.report.status({ state: "reconnecting" });
+    this.context.report.status({
+      state: "unavailable",
+      problem: {
+        outcome: "unavailable",
+        code: "native.unavailable",
+        text:
+          "Antigravity stopped responding and could not be restarted after 3 attempts.",
+      },
+      changed: ["catalogs.directory"],
+    });
   }
 
   #retireRuns(reason?: string) {
+    if (reason) {
+      this.#recycled = true;
+      if (this.#availability === "connected") {
+        this.#availability = "connecting";
+      }
+    }
     const removed: SessionID[] = [];
     const failure = {
       kind: "native",
@@ -432,6 +463,7 @@ export class AntigravityAdapter implements Adapter {
     this.#link = undefined;
     this.#native = undefined;
     this.#availability = "connecting";
+    this.#recycled = false;
     this.#bootstrapped = false;
     if (this.#stream) this.context.report.close({ stream: this.#stream });
     this.#stream = undefined;
@@ -980,11 +1012,11 @@ export class AntigravityAdapter implements Adapter {
       // History read during this turn may already include its messages.
       record.historyCount = Math.max(record.historyCount ?? 0, lastOrder + 1);
     }
-    turn.end(endedAt, {
+    const ended = turn.end(endedAt, {
       ...settlement,
       failure: failure && { kind: failure.kind, message: failure.message },
     });
-    this.#publish(record, endedAt, idle);
+    this.#publish(record, endedAt, idle, { emit: !ended, live: !ended });
   }
 
   #timeoutRun(
@@ -1065,7 +1097,12 @@ export class AntigravityAdapter implements Adapter {
         : undefined);
   }
 
-  #publish(record: SessionState, liveAt?: number, idle = false) {
+  #publish(
+    record: SessionState,
+    liveAt?: number,
+    idle = false,
+    terminal: { emit: boolean; live?: boolean } = { emit: true, live: false },
+  ) {
     const stream = this.#stream, session = record.value.id;
     if (!stream) return;
     if (liveAt !== undefined) {
@@ -1087,11 +1124,24 @@ export class AntigravityAdapter implements Adapter {
           title: record.value.title,
           runID: run?.id,
           startedAt: run?.startedAt,
-          terminal: run ? undefined : record.lastTerminal,
+          terminal: run || !terminal.emit ? undefined : record.lastTerminal,
+          live: terminal.live ?? false,
         }),
         activityAuthority: "current",
       }],
     });
+    if (record.permissionsStream !== stream) {
+      record.permissionsStream = stream;
+      this.context.report.requests({
+        stream,
+        session,
+        complete: {
+          kind: "permission",
+          ids: this.#permissions.ids(session),
+          authority: "current",
+        },
+      });
+    }
   }
 
   #update(raw: unknown) {

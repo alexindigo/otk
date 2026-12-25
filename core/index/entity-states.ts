@@ -90,7 +90,7 @@ export interface EntityFamily {
   hierarchy?: { identity(id: string): HierarchySession | undefined };
   requestID?(
     session: string,
-    kind: "permission" | "question",
+    kind: "permission" | "question" | "form",
     id: string,
   ): string;
   getMetadata(id: string): IndexMetadata | undefined;
@@ -239,6 +239,39 @@ function tally(): Tally {
     runStarts: new Map(),
   };
 }
+function cloneTally(source: Tally): Tally {
+  return {
+    counts: { ...source.counts },
+    dependencies: source.dependencies,
+    graced: source.graced,
+    requests: new Map(source.requests),
+    runStarts: new Map(source.runStarts),
+  };
+}
+function sameTally(a: Tally, b: Tally): boolean {
+  if (
+    !equalCounts(a.counts, b.counts) ||
+    a.dependencies !== b.dependencies ||
+    a.graced !== b.graced ||
+    a.requests.size !== b.requests.size ||
+    a.runStarts.size !== b.runStarts.size
+  ) return false;
+  for (const [k, v] of a.requests) if (b.requests.get(k) !== v) return false;
+  for (const [k, v] of a.runStarts) if (b.runStarts.get(k) !== v) return false;
+  return true;
+}
+function isEmptyTally(value: Tally): boolean {
+  return !value.counts.blocked && !value.counts.working &&
+    !value.counts.finished && !value.counts.unseen &&
+    !value.dependencies && !value.graced &&
+    !value.requests.size && !value.runStarts.size;
+}
+interface GlobalCheckoutContribution {
+  tally: Tally;
+  forms: number;
+  dependencies: number;
+  operation?: "working" | "blocked";
+}
 function add(target: Tally, value: Contribution | Tally, sign: 1 | -1): void {
   target.counts.blocked += sign * value.counts.blocked;
   target.counts.working += sign * value.counts.working;
@@ -337,7 +370,13 @@ export class EntityStates {
   #taskTallies = new Map<string, Tally>();
   #helperEvidence = new Map<string, TaskHelperEvidence>();
   #taskRosters = new Map<string, TaskHelperRoster>();
-  #global = tally();
+  #unplacedGlobal = tally();
+  #globalCheckouts = new Map<string, GlobalCheckoutContribution>();
+  #globalTally = tally();
+  #globalForms = 0;
+  #globalDependencies = 0;
+  #globalWorkingOps = 0;
+  #globalBlockedOps = 0;
   /** S22: received OTK operations by target session. */
   #operations = new Map<string, "blocked">();
   /** S22: received operations without a session, by checkout directory. */
@@ -360,6 +399,7 @@ export class EntityStates {
       family.getMetadata(id)?.directory,
     readonly taskClosed: (id: string) => boolean = () => false,
     readonly hasOpenTasks: (checkout: string) => boolean = () => false,
+    readonly onProjectRefresh?: (directory: string) => void,
   ) {}
   get(key: string): EntityState | undefined {
     return this.#states.get(key);
@@ -470,7 +510,13 @@ export class EntityStates {
     this.#taskTallies.clear();
     this.#helperEvidence.clear();
     this.#taskRosters.clear();
-    this.#global = tally();
+    this.#unplacedGlobal = tally();
+    this.#globalCheckouts.clear();
+    this.#globalTally = tally();
+    this.#globalForms = 0;
+    this.#globalDependencies = 0;
+    this.#globalWorkingOps = 0;
+    this.#globalBlockedOps = 0;
     this.#operations.clear();
     this.#checkoutOperations.clear();
   }
@@ -601,8 +647,9 @@ export class EntityStates {
       }
     }
     this.#refreshTasks(dirty, upserts, removals);
-    this.#refreshHelperProjects(projects, upserts);
+    const refreshed = this.#refreshHelperProjects(projects, upserts);
     if (upserts.length || removals.length) this.publish(upserts, removals);
+    for (const directory of refreshed) this.onProjectRefresh?.(directory);
   }
 
   taskOf(id: string): string | undefined {
@@ -630,12 +677,29 @@ export class EntityStates {
     if (before) {
       if (task) this.#list(before, task, -1);
       this.#addCheckoutContribution(before, contribution, bucket, -1);
+    } else if (checkout) {
+      this.#addUnplacedGlobal(
+        checkoutContribution(contribution, bucket === "suppressed"),
+        -1,
+      );
     }
     if (checkout) {
       this.#checkoutOf.set(id, checkout);
       if (task) this.#list(checkout, task, 1);
       this.#addCheckoutContribution(checkout, contribution, bucket, 1);
-    } else this.#checkoutOf.delete(id);
+    } else {
+      this.#checkoutOf.delete(id);
+      if (before) {
+        this.#addUnplacedGlobal(
+          checkoutContribution(contribution, bucket === "suppressed"),
+          1,
+        );
+      }
+    }
+    let globalChanged = !before !== !checkout;
+    if (before && this.#updateGlobalCheckout(before)) globalChanged = true;
+    if (checkout && this.#updateGlobalCheckout(checkout)) globalChanged = true;
+    if (globalChanged) this.#publishGlobal(upserts);
     if (before) this.#checkout(before, upserts);
     if (checkout) this.#checkout(checkout, upserts);
     if (upserts.length) this.publish(upserts, []);
@@ -731,6 +795,7 @@ export class EntityStates {
     this.#leaves.delete(directory);
     this.#forms.delete(directory);
     this.#checkoutDependencies.delete(directory);
+    this.#syncGlobalCheckout(directory, upserts, true);
     const program = this.#programOf.get(directory);
     if (program) this.#program(program, upserts);
     if (upserts.length || removals.length) this.publish(upserts, removals);
@@ -853,8 +918,9 @@ export class EntityStates {
       this.#checkout(checkout, upserts);
     }
     this.#refreshTasks(tasks, upserts, removals);
-    this.#refreshHelperProjects(projects, upserts);
+    const refreshed = this.#refreshHelperProjects(projects, upserts);
     if (upserts.length || removals.length) this.publish(upserts, removals);
+    for (const directory of refreshed) this.onProjectRefresh?.(directory);
     return verdict;
   }
   /** A session left the index: its state is none and its entity is gone. */
@@ -882,8 +948,9 @@ export class EntityStates {
     }
     this.#checkoutOf.delete(id);
     this.#refreshTasks(tasks, upserts, removals);
-    this.#refreshHelperProjects(projects, upserts);
+    const refreshed = this.#refreshHelperProjects(projects, upserts);
     if (upserts.length || removals.length) this.publish(upserts, removals);
+    for (const directory of refreshed) this.onProjectRefresh?.(directory);
   }
   #contribution(id: string): Contribution {
     const counts = this.#own.get(id);
@@ -1134,20 +1201,20 @@ export class EntityStates {
       if (checkout) {
         this.#addCheckoutContribution(checkout, contribution, beforeBucket, -1);
         this.#addCheckoutContribution(checkout, contribution, afterBucket, 1);
-      }
-      const beforeGlobal = checkoutContribution(
-        contribution,
-        beforeBucket === "suppressed",
-      );
-      const afterGlobal = checkoutContribution(
-        contribution,
-        afterBucket === "suppressed",
-      );
-      if (JSON.stringify(beforeGlobal) !== JSON.stringify(afterGlobal)) {
-        add(this.#global, beforeGlobal, -1);
-        add(this.#global, afterGlobal, 1);
-        const value = this.#aggregate("global", "global", this.#global, 0);
-        if (this.#set(value)) upserts.push(value);
+      } else {
+        const beforeGlobal = checkoutContribution(
+          contribution,
+          beforeBucket === "suppressed",
+        );
+        const afterGlobal = checkoutContribution(
+          contribution,
+          afterBucket === "suppressed",
+        );
+        if (JSON.stringify(beforeGlobal) !== JSON.stringify(afterGlobal)) {
+          this.#addUnplacedGlobal(beforeGlobal, -1);
+          this.#addUnplacedGlobal(afterGlobal, 1);
+          this.#publishGlobal(upserts);
+        }
       }
     }
     if (
@@ -1255,8 +1322,9 @@ export class EntityStates {
       this.#packet = undefined;
       const upserts: EntityState[] = [], removals: string[] = [];
       this.#refreshTasks(tasks, upserts, removals);
-      this.#refreshHelperProjects(projects, upserts);
+      const refreshed = this.#refreshHelperProjects(projects, upserts);
       if (upserts.length || removals.length) this.publish(upserts, removals);
+      for (const directory of refreshed) this.onProjectRefresh?.(directory);
     }
   }
 
@@ -1339,23 +1407,29 @@ export class EntityStates {
       this.#addCheckoutContribution(checkout, before, bucket, -1);
       this.#addCheckoutContribution(checkout, after, bucket, 1);
       this.#checkout(checkout, upserts);
+    } else {
+      const beforeGlobal = checkoutContribution(
+        before,
+        bucket === "suppressed",
+      );
+      const afterGlobal = checkoutContribution(after, bucket === "suppressed");
+      this.#addUnplacedGlobal(beforeGlobal, -1);
+      this.#addUnplacedGlobal(afterGlobal, 1);
+      this.#publishGlobal(upserts);
     }
-    const beforeGlobal = checkoutContribution(before, bucket === "suppressed");
-    const afterGlobal = checkoutContribution(after, bucket === "suppressed");
-    add(this.#global, beforeGlobal, -1);
-    add(this.#global, afterGlobal, 1);
-    const value = this.#aggregate("global", "global", this.#global, 0);
-    if (this.#set(value)) upserts.push(value);
   }
   /** Place durable unseen activity without constructing or admitting a row. */
   restoredFinish(id: string, checkout?: string): readonly string[] {
     const tasks = new Set<string>();
     const changed = this.#applyRestoredFinish(id, checkout, tasks);
-    if (tasks.size) {
-      const upserts: EntityState[] = [], removals: string[] = [];
-      this.#refreshTasks(tasks, upserts, removals);
-      if (upserts.length || removals.length) this.publish(upserts, removals);
+    const upserts: EntityState[] = [], removals: string[] = [];
+    let globalChanged = false;
+    for (const dir of changed) {
+      if (this.#updateGlobalCheckout(dir)) globalChanged = true;
     }
+    if (globalChanged) this.#publishGlobal(upserts);
+    if (tasks.size) this.#refreshTasks(tasks, upserts, removals);
+    if (upserts.length || removals.length) this.publish(upserts, removals);
     return changed;
   }
 
@@ -1507,6 +1581,79 @@ export class EntityStates {
     else this.#listed.delete(checkout);
     if (!!before !== !!count) this.#listingRevision++;
   }
+  #addUnplacedGlobal(value: Contribution, sign: 1 | -1): void {
+    add(this.#unplacedGlobal, value, sign);
+    add(this.#globalTally, value, sign);
+  }
+  #updateGlobalCheckout(directory: string, removed = false): boolean {
+    const previous = this.#globalCheckouts.get(directory);
+    let next: GlobalCheckoutContribution | undefined;
+    if (!removed) {
+      const effective = this.#effectiveCheckoutTally(directory);
+      const forms = this.#forms.get(directory) ?? 0;
+      const dependencies = this.#checkoutDependencies.get(directory) ?? 0;
+      const operation = this.#checkoutOperations.get(directory);
+      if (
+        forms || dependencies || operation !== undefined ||
+        !isEmptyTally(effective)
+      ) {
+        next = { tally: effective, forms, dependencies, operation };
+      }
+    }
+    if (!previous && !next) return false;
+    if (
+      previous && next &&
+      previous.forms === next.forms &&
+      previous.dependencies === next.dependencies &&
+      previous.operation === next.operation &&
+      sameTally(previous.tally, next.tally)
+    ) return false;
+    if (previous) {
+      add(this.#globalTally, previous.tally, -1);
+      this.#globalForms -= previous.forms;
+      this.#globalDependencies -= previous.dependencies;
+      if (previous.operation === "blocked") this.#globalBlockedOps--;
+      else if (previous.operation === "working") this.#globalWorkingOps--;
+    }
+    if (next) {
+      const stored: GlobalCheckoutContribution = {
+        ...next,
+        tally: cloneTally(next.tally),
+      };
+      this.#globalCheckouts.set(directory, stored);
+      add(this.#globalTally, stored.tally, 1);
+      this.#globalForms += stored.forms;
+      this.#globalDependencies += stored.dependencies;
+      if (stored.operation === "blocked") this.#globalBlockedOps++;
+      else if (stored.operation === "working") this.#globalWorkingOps++;
+    } else this.#globalCheckouts.delete(directory);
+    return true;
+  }
+  #syncGlobalCheckout(
+    directory: string,
+    upserts: EntityState[],
+    removed = false,
+  ): void {
+    if (this.#updateGlobalCheckout(directory, removed)) {
+      this.#publishGlobal(upserts);
+    }
+  }
+  #publishGlobal(upserts: EntityState[]): void {
+    const operation = this.#globalBlockedOps
+      ? "blocked"
+      : this.#globalWorkingOps
+      ? "working"
+      : undefined;
+    const value = this.#aggregate(
+      "global",
+      "global",
+      this.#globalTally,
+      this.#globalForms,
+      operation,
+      this.#globalDependencies + this.#unplacedGlobal.dependencies,
+    );
+    if (this.#set(value)) upserts.push(value);
+  }
   #checkout(directory: string, upserts: EntityState[]): void {
     const value = this.#aggregate(
       "checkout",
@@ -1517,26 +1664,26 @@ export class EntityStates {
       this.#checkoutDependencies.get(directory) ?? 0,
     );
     if (this.#set(value)) upserts.push(value);
+    this.#syncGlobalCheckout(directory, upserts);
     this.#placeArchive(directory, upserts);
     for (const project of this.#projectsOf.get(directory) ?? []) {
       this.#project(project, upserts);
     }
   }
-  #locations(leaves: Iterable<string>) {
+  #locations(leaves: Iterable<string>, suppressUnlisted?: boolean) {
     const members = tally();
     let forms = 0;
     let dependencies = 0;
     const operations: ("working" | "blocked")[] = [];
     const leafList = [...leaves];
-    const suppressUnlisted = leafList.some((leaf) =>
-      this.#checkoutHasOpenTasks(leaf)
-    );
+    const suppress = suppressUnlisted ??
+      leafList.some((leaf) => this.#checkoutHasOpenTasks(leaf));
     for (const leaf of leafList) {
       if (
         this.#checkoutTallies.has(leaf) ||
-        (!suppressUnlisted && this.#unlistedCheckoutFinishes.has(leaf))
+        (!suppress && this.#unlistedCheckoutFinishes.has(leaf))
       ) {
-        add(members, this.#effectiveCheckoutTally(leaf, suppressUnlisted), 1);
+        add(members, this.#effectiveCheckoutTally(leaf, suppress), 1);
       }
       forms += this.#forms.get(leaf) ?? 0;
       dependencies += this.#checkoutDependencies.get(leaf) ?? 0;
@@ -1576,20 +1723,31 @@ export class EntityStates {
       projects.add(active);
     }
   }
-  #refreshHelperProjects(projects: Set<string>, upserts: EntityState[]): void {
+  #refreshHelperProjects(
+    projects: Set<string>,
+    upserts: EntityState[],
+  ): string[] {
+    const refreshed: string[] = [];
     for (const directory of projects) {
       if (this.#packet) this.#packet.projects.add(directory);
-      else if (this.#leaves.has(directory)) this.#project(directory, upserts);
+      else if (this.#leaves.has(directory)) {
+        this.#project(directory, upserts);
+        refreshed.push(directory);
+      }
     }
+    return refreshed;
   }
   #addForeignHelperWork(
     directory: string,
-    leaves: readonly string[],
+    excludedLeaves: ReadonlySet<string>,
     members: Tally,
+    counted?: Set<string>,
   ): void {
     for (const id of this.#runningHelpers.get(directory) ?? []) {
+      if (counted?.has(id)) continue;
       const checkout = this.#checkoutOf.get(id);
-      if (checkout && leaves.includes(checkout)) continue;
+      if (checkout && excludedLeaves.has(checkout)) continue;
+      counted?.add(id);
       const work = this.#contribution(id);
       // Only current work crosses the ownership boundary, never unseen or PTYs.
       add(members, {
@@ -1604,7 +1762,7 @@ export class EntityStates {
   #project(directory: string, upserts: EntityState[]): void {
     const leaves = this.#leaves.get(directory) ?? [directory];
     const { members, forms, operation, dependencies } = this.#locations(leaves);
-    this.#addForeignHelperWork(directory, leaves, members);
+    this.#addForeignHelperWork(directory, new Set(leaves), members);
     const value = this.#aggregate(
       "project",
       directory,
@@ -1618,12 +1776,42 @@ export class EntityStates {
     if (program) this.#program(program, upserts);
   }
   #program(id: string, upserts: EntityState[]): void {
-    const leaves = new Set(
-      this.#programProjects.get(id)!.flatMap((directory) =>
-        this.#leaves.get(directory) ?? [directory]
-      ),
+    const projects = this.#programProjects.get(id) ?? [];
+    const members = tally();
+    let forms = 0;
+    let dependencies = 0;
+    const operations: ("working" | "blocked")[] = [];
+    const projectLeaves = projects.map((directory) => ({
+      directory,
+      leaves: this.#leaves.get(directory) ?? [directory],
+    }));
+    const allLeaves = new Set<string>(
+      projectLeaves.flatMap(({ leaves }) => leaves),
     );
-    const { members, forms, operation, dependencies } = this.#locations(leaves);
+    const seenLeaves = new Set<string>();
+    const countedHelpers = new Set<string>();
+    for (const { directory, leaves } of projectLeaves) {
+      const suppressUnlisted = leaves.some((leaf) =>
+        this.#checkoutHasOpenTasks(leaf)
+      );
+      const uniqueLeaves = leaves.filter((leaf) => {
+        if (seenLeaves.has(leaf)) return false;
+        seenLeaves.add(leaf);
+        return true;
+      });
+      if (uniqueLeaves.length) {
+        const part = this.#locations(uniqueLeaves, suppressUnlisted);
+        add(members, part.members, 1);
+        forms += part.forms;
+        dependencies += part.dependencies;
+        if (part.operation) operations.push(part.operation);
+      }
+      this.#addForeignHelperWork(directory, allLeaves, members, countedHelpers);
+    }
+    const state = rollupStatus(...operations);
+    const operation = state === "blocked" || state === "working"
+      ? state
+      : undefined;
     const value = this.#aggregate(
       "program",
       id,
@@ -1665,7 +1853,7 @@ export class EntityStates {
     }
     for (const id of new Set([before, next])) {
       if (!id) continue;
-      const { members, forms, dependencies } = this.#locations(
+      const { members, forms, operation, dependencies } = this.#locations(
         this.#archiveLeaves.get(id) ?? [],
       );
       const value = this.#aggregate(
@@ -1673,7 +1861,7 @@ export class EntityStates {
         id,
         members,
         forms,
-        undefined,
+        operation,
         dependencies,
       );
       if (this.#set(value)) upserts.push(value);
@@ -1846,20 +2034,34 @@ export class EntityStates {
         : {}),
       permissions: inputs.permissions.length,
       questions: inputs.questions,
+      ...(inputs.forms ? { forms: inputs.forms } : {}),
       descendants: this.#ancestorActivity.counts(entry.id),
       ...(this.#permissions.get(entry.id)?.slot?.kind === "holding"
         ? { permissionSlotHeld: true as const }
         : {}),
-      requests: {
-        permissions: inputs.permissions.map((id) => ({
-          id: this.family.requestID?.(entry.id, "permission", id) ?? id,
-        })),
-        questions: inputs.questions > 0
-          ? (activity?.inputs?.keys ?? []).map((id) => ({
+      requests: (() => {
+        const questionKeys = inputs.questionKeys ??
+          (inputs.questions > 0
+            ? (activity?.questions?.keys ?? activity?.inputs?.keys ?? [])
+            : []);
+        const formKeys = inputs.formKeys ??
+          (inputs.forms ? (activity?.forms?.keys ?? []) : []);
+        return {
+          permissions: inputs.permissions.map((id) => ({
+            id: this.family.requestID?.(entry.id, "permission", id) ?? id,
+          })),
+          questions: questionKeys.map((id) => ({
             id: this.family.requestID?.(entry.id, "question", id) ?? id,
-          }))
-          : [],
-      },
+          })),
+          ...(formKeys.length
+            ? {
+              forms: formKeys.map((id) => ({
+                id: this.family.requestID?.(entry.id, "form", id) ?? id,
+              })),
+            }
+            : {}),
+        };
+      })(),
       ...(items.length > shells.length || liveWork.length ? { liveWork } : {}),
       ...(inputs.work && entry.status === "retry" && entry.retry
         ? { retry: { ...entry.retry } }

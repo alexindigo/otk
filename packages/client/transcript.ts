@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { entityKey, randomID, sessionMissingReason } from "@otk/protocol";
-import { type EntityStateStore, sessionRunning } from "./entity-state.ts";
+import { type EntityStateStore, sessionActivity } from "./entity-state.ts";
 import {
   type ClockedContent,
   compareOwnedTranscriptVersion,
@@ -793,7 +793,6 @@ export function createTranscript(
     uninterrupted = false,
   ): ContentState => {
     if (isAttentionOp(op)) {
-      requests.receive(op);
       return attach(contentMetadata(content));
     }
     if (
@@ -975,7 +974,8 @@ export function createTranscript(
   const workKey = entities && entityKey("session", target.sessionID);
   const syncWork = () =>
     projection.busy(
-      !!workKey && !!entities && sessionRunning(entities, workKey),
+      !!workKey && !!entities &&
+        sessionActivity(entities, workKey).queuesPrompts,
     );
   let updating = false;
   const setState = (change: (draft: TranscriptState) => void) => {
@@ -1385,18 +1385,18 @@ export function createTranscript(
   function schedule(
     recover = recoverNewest,
     immediate = false,
-  ): void {
+  ): boolean {
     if (
       !selected || state.temperature === "cold" ||
       verdicts?.refused(selected) !== undefined
-    ) return;
-    if (retry !== undefined && !immediate) return;
+    ) return false;
+    if (retry !== undefined && !immediate) return true;
     const settings = policy();
-    if (!settings) return;
+    if (!settings) return false;
     cancelReadRetry();
     if (immediate) {
       recover();
-      return;
+      return true;
     }
     pendingRecovery = recover;
     const id = generation;
@@ -1407,6 +1407,7 @@ export function createTranscript(
       },
       transcriptRetryDelayMs(retryAttempt++, settings.retryms),
     );
+    return true;
   }
   function failNewest(error: unknown, label: string, automatic = false): void {
     const disposition = handleReadFailure(error, label, automatic);
@@ -1417,13 +1418,13 @@ export function createTranscript(
     fetching = false;
     missing = true;
     controller?.abort();
-    if (transient) schedule();
+    const retrying = transient && schedule();
     setState((draft) => {
-      draft.loading = transient && !hasBaseline && !draft.messageIDs.length;
+      draft.loading = retrying && !hasBaseline && !draft.messageIDs.length;
       draft.paging = false;
       draft.continuity = "missing";
       draft.load = undefined;
-      draft.pageError = draft.error = transient
+      draft.pageError = draft.error = retrying
         ? undefined
         : failureValue(error);
     });
@@ -1527,13 +1528,7 @@ export function createTranscript(
               requestEntry,
               [...attention.events.values()],
             );
-            let content = attach(contentMetadata(draft.content));
-            for (const op of attention.events.values()) {
-              if (op.op === "question.upsert" || op.op === "question.remove") {
-                content = apply(content, op);
-              }
-            }
-            draft.content = content;
+            draft.content = attach(contentMetadata(draft.content));
           });
         }
         // Inventory RPCs themselves fence successful reads to a ready native
@@ -2691,7 +2686,6 @@ export function createTranscript(
         return;
       }
       if (indexed) {
-        requests.retireSessions((id) => !!entry(sidecarId, id)?.deleted);
         const busyChanged = syncWork();
         if (projection.helpers(helper) || busyChanged) {
           setState((draft) => {

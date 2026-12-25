@@ -192,6 +192,7 @@ export interface ReportBridge extends ReportPort {
     session: string,
     kind: "permission" | "question" | "form",
   ): boolean;
+  listLocationForms(directory?: string): FormRequest[];
   formCut(): number;
   mergeLocationForms(
     items: FormRequest[],
@@ -383,26 +384,26 @@ function mergeSessionMetadata(
 ): SessionMetadata {
   if (!current) return next;
   const metadata = current.timeUpdated > next.timeUpdated ? current : next;
-  if (metadata === current) return current;
-  const activity = scalar && next.activityAuthority === "unknown"
-    ? current
-    : next;
+  const keepCurrentActivity = scalar && next.activityAuthority === "unknown";
+  const activity = keepCurrentActivity ? current : next;
+  const nextActivity = keepCurrentActivity
+    ? current.activity
+    : current.activity || next.activity
+    ? {
+      ...withoutTerminal(current.activity),
+      ...withoutTerminal(next.activity),
+      ...latestTerminal(current.activity, next.activity),
+    }
+    : undefined;
+  const attentionSource = keepCurrentActivity ? current : metadata;
   return {
     ...metadata,
     status: activity.status,
     retry: activity.retry,
     activityAuthority: activity.activityAuthority,
-    ...(current.activity || next.activity
-      ? {
-        activity: {
-          ...withoutTerminal(current.activity),
-          ...withoutTerminal(next.activity),
-          ...latestTerminal(current.activity, next.activity),
-        },
-      }
-      : {}),
+    ...(nextActivity ? { activity: nextActivity } : {}),
     attention: {
-      ...activity.attention,
+      ...attentionSource.attention,
       permissions: current.attention.permissions,
       questions: current.attention.questions,
       childPermissions: current.attention.childPermissions,
@@ -1005,13 +1006,14 @@ interface PageEdits {
   release(): void;
 }
 type RequestMark = { position: number; stream: StreamID };
+interface RequestEntry {
+  op: RequestUpsert;
+  fresh: boolean;
+  streams: Set<StreamID>;
+}
 interface RequestState {
-  present: Map<string, RequestUpsert>;
+  present: Map<string, RequestEntry>;
   live: Map<string, RequestMark>;
-  // Positive observations do not establish inventory coverage or absence.
-  livePermissions: Map<string, Set<StreamID>>;
-  stalePermissions: Set<string>;
-  staleInputs: Set<string>;
   removed: Map<string, RequestMark>;
   coverage: Map<RequestView, { authority: ReportAuthority; stream?: StreamID }>;
   missingOptions: Set<string>;
@@ -1026,33 +1028,46 @@ function requestViewKey(kind: string, id: string): string {
   return `${kind}.upsert:${id}`;
 }
 
-function retireLivePermission(
-  state: RequestState,
-  key: string,
-  stream?: StreamID,
-): void {
-  const owners = state.livePermissions.get(key);
-  if (stream !== undefined) owners?.delete(stream);
-  if (stream === undefined || !owners?.size) state.livePermissions.delete(key);
+function requestKindOfOp(op: RequestUpsert): RequestView {
+  return op.op.slice(0, -".upsert".length) as RequestView;
 }
 
-function retireRequestStream(state: RequestState, stream: StreamID): boolean {
+function isRequestView(kind: string): kind is RequestView {
+  return kind === "permission" || kind === "question" || kind === "form";
+}
+
+function projectedRequestOp(entry: RequestEntry): RequestUpsert {
+  return entry.op.op === "form.upsert" && !entry.fresh &&
+      entry.op.request.fresh !== false
+    ? { ...entry.op, request: { ...entry.op.request, fresh: false } }
+    : entry.op;
+}
+
+function retireRequestStream(
+  state: RequestState,
+  stream: StreamID,
+  isCurrent: (kind: RequestView) => boolean,
+): boolean {
   let affected = false;
-  for (const key of state.present.keys()) {
-    if (state.live.get(key)?.stream === stream) {
-      state.live.delete(key);
-      affected = true;
-    }
-  }
-  for (const [key, owners] of state.livePermissions) {
-    if (!owners.has(stream)) continue;
-    retireLivePermission(state, key, stream);
-    affected = true;
-  }
   for (const [kind, coverage] of state.coverage) {
     if (coverage.stream !== stream) continue;
     state.coverage.set(kind, { authority: "unknown" });
     if (coverage.authority !== "unknown") affected = true;
+  }
+  for (const [key, entry] of state.present) {
+    let touched = false;
+    if (state.live.get(key)?.stream === stream) {
+      state.live.delete(key);
+      touched = true;
+    }
+    if (entry.streams.delete(stream)) touched = true;
+    if (!entry.streams.size && !isCurrent(requestKindOfOp(entry.op))) {
+      if (entry.fresh) {
+        entry.fresh = false;
+        touched = true;
+      }
+    }
+    if (touched) affected = true;
   }
   return affected;
 }
@@ -1233,10 +1248,7 @@ export function createReportBridge(
     { task?: Promise<void>; after: number; attempts: number }
   >();
   let routes = new AbortController();
-  const requestRoutes = new RequestAttention.Reported(
-    sink.index,
-    legacyPackets,
-  );
+  const requestRoutes = new RequestAttention.Reported(sink.index);
   let requestSourceEpoch = 0;
   let stopRequestRoutes: (() => void) | undefined;
   const cuts = new WeakMap<RequestToken, RequestCut>();
@@ -1421,11 +1433,17 @@ export function createReportBridge(
               }
               : {}),
           };
-          requestRoutes.streamClosed(id);
           sink.indexUpsert(indexed.value);
         }
         const request = pending.get(id);
-        if (request && retireRequestStream(request, stream)) {
+        if (
+          request &&
+          retireRequestStream(
+            request,
+            stream,
+            (kind) => requestIsCurrent(request, kind),
+          )
+        ) {
           requestRefresh.push(id);
           projectRequestAttention(id, request);
         }
@@ -1548,7 +1566,7 @@ export function createReportBridge(
       else sink.indexRemove(id);
     }
     function refreshSessionRequestProjection(value: SessionMetadata): void {
-      requestRoutes.refresh(value.id, value.activityAuthority);
+      requestRoutes.reproject(value.id);
       if (!pending.has(value.id as SessionID)) {
         projectRequestAttention(
           value.id,
@@ -1565,10 +1583,7 @@ export function createReportBridge(
         const row = metadata.get(id)?.value;
         if (row) rows.push(row);
         const reported = upserts.get(id);
-        if (reported) {
-          requestRoutes.recordAuthority(id, reported.activityAuthority);
-          resetRows.push(reported);
-        }
+        if (reported) resetRows.push(reported);
         stream.sessions.add(id);
         upserts.delete(id);
       }
@@ -1646,9 +1661,7 @@ export function createReportBridge(
         const row = mergeSessionMetadata(previous, next, true);
         if (row !== previous) {
           sink.indexUpsert(row);
-          if (next.activityAuthority !== "unknown") {
-            requestRoutes.refresh(row.id, row.activityAuthority);
-          }
+          requestRoutes.reproject(row.id);
         }
         const accepted = index.getMetadata(next.id);
         if (accepted) rows.push(accepted);
@@ -1902,24 +1915,48 @@ export function createReportBridge(
         return record.value;
       });
     for (const entry of rows) {
+      const hasWork = !!entry.activity?.work?.keys.length ||
+        !!entry.activity?.work?.items?.length;
+      const hasContinuation = !!entry.activity?.completion?.continuation
+        ?.length;
       if (
-        entry.status === "idle" || deleted.has(entry.id) ||
+        (entry.status === "idle" && !hasWork && !hasContinuation) ||
+        deleted.has(entry.id) ||
         active.has(entry.id as SessionID) ||
         ("deleted" in entry && entry.deleted)
       ) continue;
       const row = sink.index?.getMetadata(entry.id) ??
         metadata.get(entry.id as SessionID)?.value;
       if (!row) continue;
+      const work = row.activity?.work
+        ? {
+          keys: [],
+          fresh: true,
+          ...(row.activity.work.shellsComplete !== undefined
+            ? { shellsComplete: row.activity.work.shellsComplete }
+            : {}),
+        }
+        : undefined;
+      const completion = row.activity?.completion?.continuation?.length
+        ? { ...row.activity.completion, continuation: [] }
+        : row.activity?.completion;
       const value: SessionMetadata = {
         ...row,
         status: "idle",
         retry: undefined,
-        ...(row.activity?.work
-          ? { activity: { ...row.activity, work: { keys: [], fresh: false } } }
+        ...(row.activity
+          ? {
+            activity: {
+              ...row.activity,
+              ...(work ? { work } : {}),
+              ...(completion !== undefined ? { completion } : {}),
+            },
+          }
           : {}),
       };
       metadata.set(entry.id as SessionID, { stream: input.stream, value });
       sink.indexUpsert(value);
+      requestRoutes.reproject(value.id);
     }
   }
   function restoreOutcomes(stream: Stream): void {
@@ -3127,9 +3164,6 @@ export function createReportBridge(
       {
         present: new Map(),
         live: new Map(),
-        livePermissions: new Map(),
-        stalePermissions: new Set<string>(),
-        staleInputs: new Set<string>(),
         removed: new Map(),
         coverage: new Map(),
         missingOptions: new Set<string>(),
@@ -3211,42 +3245,43 @@ export function createReportBridge(
     state: RequestState,
     evidence = true,
   ): void {
-    const permissions = new Set<string>(), inputs = new Set<string>();
-    const inventoryPermissions = new Set<string>();
-    const livePermissions = new Set<string>();
-    const staleInputs = new Set<string>();
-    const permissionsFresh = requestIsCurrent(state, "permission");
-    for (const [key, op] of state.present) {
+    const permissions = new Set<string>();
+    const questions = new Set<string>();
+    const forms = new Set<string>();
+    const freshPermissions = new Set<string>();
+    const freshQuestions = new Set<string>();
+    const freshForms = new Set<string>();
+    for (const entry of state.present.values()) {
+      const { op, fresh } = entry;
       if (op.op === "permission.upsert") {
         const id = op.request.id;
         permissions.add(id);
-        if (permissionsFresh && !state.stalePermissions.has(key)) {
-          inventoryPermissions.add(id);
-        }
-        if (state.livePermissions.has(key)) livePermissions.add(id);
+        if (fresh) freshPermissions.add(id);
+      } else if (op.op === "question.upsert") {
+        const id = op.request.id;
+        questions.add(id);
+        if (fresh) freshQuestions.add(id);
       } else if (
-        op.op === "question.upsert" || op.request.owner.kind === "session"
+        op.op === "form.upsert" && op.request.owner.kind === "session"
       ) {
-        inputs.add(op.request.id);
-        if (
-          (op.op === "form.upsert" && op.request.fresh === false) ||
-          state.staleInputs.has(key)
-        ) {
-          staleInputs.add(op.request.id);
-        }
+        const id = op.request.id;
+        forms.add(id);
+        if (fresh) freshForms.add(id);
       }
     }
+    const permissionsCurrent = requestIsCurrent(state, "permission");
+    const questionsCurrent = requestIsCurrent(state, "question");
+    const formsCurrent = requestIsCurrent(state, "form");
     requestRoutes.update(session, {
       permissions: [...permissions],
-      inputs: [...inputs],
-      permissionsFresh,
-      inputsFresh: requestIsCurrent(state, "form") &&
-        requestIsCurrent(state, "question"),
-      freshPermissions: [...inventoryPermissions],
-      livePermissions: [...livePermissions],
-      freshInputs: [...inputs].filter(function notStale(id) {
-        return !staleInputs.has(id);
-      }),
+      questions: [...questions],
+      forms: [...forms],
+      permissionsFresh: permissionsCurrent || freshPermissions.size > 0,
+      questionsFresh: questionsCurrent || freshQuestions.size > 0,
+      formsFresh: formsCurrent || freshForms.size > 0,
+      freshPermissions: [...freshPermissions],
+      freshQuestions: [...freshQuestions],
+      freshForms: [...freshForms],
       evidence,
     });
   }
@@ -3257,8 +3292,8 @@ export function createReportBridge(
       for (const session of sink.index?.descendants(id) ?? []) {
         const state = pending.get(session as SessionID);
         if (state) projectRequestAttention(session, state);
-        for (const op of state?.present.values() ?? []) {
-          publishRequest(session, op);
+        for (const entry of state?.present.values() ?? []) {
+          publishRequest(session, projectedRequestOp(entry));
         }
         if (state?.present.size) {
           acquireRequestRoute(session, liveStream(state));
@@ -3352,12 +3387,21 @@ export function createReportBridge(
       ) continue;
       const directory = index?.getMetadata(id)?.directory;
       for (
-        const operation of pending.get(id as SessionID)?.present.values() ?? []
+        const entry of pending.get(id as SessionID)?.present.values() ?? []
       ) {
-        result.push(structuredClone(locatedRequest(operation, directory)));
+        result.push(
+          structuredClone(locatedRequest(projectedRequestOp(entry), directory)),
+        );
       }
     }
     return result;
+  }
+
+  function sessionKindCovered(id: string, kind: RequestView): boolean {
+    const state = pending.get(id as SessionID);
+    return state
+      ? requestIsCurrent(state, kind)
+      : initialRequestCoverage(declaredRequestKinds.has(kind)) === "current";
   }
 
   function uncoveredRequestSessions(
@@ -3375,11 +3419,7 @@ export function createReportBridge(
       if (index && id !== session && !index.getMetadata(id)?.directory) {
         continue;
       }
-      const state = pending.get(id as SessionID);
-      const covered = state
-        ? requestIsCurrent(state, kind)
-        : initialRequestCoverage(declaredRequestKinds.has(kind)) === "current";
-      if (!covered) uncovered.push(id as SessionID);
+      if (!sessionKindCovered(id, kind)) uncovered.push(id as SessionID);
     }
     return uncovered;
   }
@@ -3391,9 +3431,11 @@ export function createReportBridge(
     const index = sink.index;
     for (const id of index ? index.descendants(session) : [session]) {
       if (index?.snapshotEntry(id)?.deleted) continue;
-      if (index && !index.getMetadata(id)?.directory) return false;
-      const state = pending.get(id as SessionID);
-      if (!state || !requestIsCurrent(state, kind)) return false;
+      if (
+        index && !index.getMetadata(id)?.directory &&
+        declaredRequestKinds.has(kind)
+      ) return false;
+      if (!sessionKindCovered(id, kind)) return false;
     }
     return true;
   }
@@ -3410,26 +3452,6 @@ export function createReportBridge(
     await routeReads.get(session)?.task;
     signal?.throwIfAborted();
   }
-  function recordPermissionFreshness(
-    state: RequestState,
-    key: string,
-    fresh: boolean | undefined,
-    stream?: StreamID,
-  ): void {
-    if (fresh === undefined) return;
-    if (!fresh) {
-      state.stalePermissions.add(key);
-      retireLivePermission(state, key, stream);
-      return;
-    }
-    state.stalePermissions.delete(key);
-    // Pulls can establish coverage, but only an open stream owns live evidence.
-    if (stream === undefined) return;
-    const owners = state.livePermissions.get(key) ?? new Set<StreamID>();
-    owners.add(stream);
-    state.livePermissions.set(key, owners);
-  }
-
   function putRequest(
     session: SessionID,
     state: RequestState,
@@ -3450,15 +3472,33 @@ export function createReportBridge(
         message: "permission request without options",
       });
     }
-    const key = requestViewKey(fact.kind, fact.id);
-    if (op.op === "permission.upsert") {
-      recordPermissionFreshness(state, key, fact.fresh, stream);
-    } else if (fact.fresh === false) {
-      state.staleInputs.add(key);
+    const kind = requestKindOfOp(op);
+    const key = requestViewKey(kind, fact.id);
+    const prior = state.present.get(key);
+    const owners = prior?.streams ?? new Set<StreamID>();
+    let fresh: boolean;
+    if (fact.fresh === false) {
+      fresh = false;
+      if (stream !== undefined) owners.delete(stream);
+      else owners.clear();
+      if (
+        declaredRequestKinds.has(kind) &&
+        state.coverage.get(kind)?.authority === "current"
+      ) {
+        state.coverage.set(kind, {
+          authority: "unknown",
+          ...(stream !== undefined ? { stream } : {}),
+        });
+      }
+    } else if (stream !== undefined) {
+      // Positive observation on an open stream is actionable immediately for
+      // every request kind, without establishing absence coverage.
+      owners.add(stream);
+      fresh = true;
     } else {
-      state.staleInputs.delete(key);
+      fresh = true;
     }
-    state.present.set(key, op);
+    state.present.set(key, { op, fresh, streams: owners });
     publishRequest(session, op);
   }
   function removeRequest(
@@ -3466,7 +3506,7 @@ export function createReportBridge(
     state: RequestState,
     key: string,
   ): void {
-    const prior = state.present.get(key);
+    const prior = state.present.get(key)?.op;
     if (!prior) return;
     const requestID = prior.request.id;
     const op: RequestRemoval = prior.op === "form.upsert"
@@ -3479,9 +3519,6 @@ export function createReportBridge(
         sessionID: session,
       };
     state.present.delete(key);
-    state.livePermissions.delete(key);
-    state.stalePermissions.delete(key);
-    state.staleInputs.delete(key);
     publishRequest(session, op);
   }
   function declaredRequestReport(
@@ -3533,15 +3570,20 @@ export function createReportBridge(
       const state = requestState(session);
       const mark = { stream: input.stream, position: ++position };
       let formChanged = false;
+      const staleKinds = new Set<RequestView>();
       for (const fact of input.upsert ?? []) {
         if (fact.kind === "form") formChanged = true;
+        if (fact.fresh === false && isRequestView(fact.kind)) {
+          staleKinds.add(fact.kind);
+        }
         state.live.set(requestViewKey(fact.kind, fact.id), mark);
         putRequest(session, state, fact, input.stream);
       }
       for (const id of input.remove ?? []) {
         if (input.view === undefined) state.removed.set(id, mark);
         else state.live.set(requestViewKey(input.view, id), mark);
-        for (const [key, op] of state.present) {
+        for (const [key, entry] of state.present) {
+          const op = entry.op;
           if (
             op.request.id === id && (input.view === undefined ||
               op.op === `${input.view}.upsert`)
@@ -3559,7 +3601,7 @@ export function createReportBridge(
             (complete.kind === undefined || complete.kind === kind)
           ) {
             state.coverage.set(kind, {
-              authority: complete.authority,
+              authority: staleKinds.has(kind) ? "unknown" : complete.authority,
               stream: input.stream,
             });
           }
@@ -3567,14 +3609,17 @@ export function createReportBridge(
       }
       if (complete?.authority === "current") {
         const ids = new Set(complete.ids);
-        for (const [key, op] of state.present) {
+        for (const [key, entry] of state.present) {
+          const op = entry.op;
+          const kind = requestKindOfOp(op);
           if (
-            complete.kind !== undefined && op.op !== `${complete.kind}.upsert`
+            (complete.kind !== undefined && kind !== complete.kind) ||
+            staleKinds.has(kind)
           ) continue;
           const prior = state.live.get(key)?.stream;
           if (prior && prior !== input.stream && streams.has(prior)) {
             if (!ids.has(op.request.id)) {
-              retireLivePermission(state, key, input.stream);
+              entry.streams.delete(input.stream);
             }
             continue;
           }
@@ -3637,6 +3682,18 @@ export function createReportBridge(
   function formCut(): number {
     synchronizeStart();
     return position;
+  }
+
+  function listLocationForms(directory?: string): FormRequest[] {
+    synchronizeStart();
+    const result: FormRequest[] = [];
+    for (const [path, changes] of locationForms) {
+      if (directory !== undefined && directory !== path) continue;
+      for (const change of changes.values()) {
+        if (change.request) result.push(structuredClone(change.request));
+      }
+    }
+    return result;
   }
 
   function mergeLocationForms(
@@ -3705,8 +3762,19 @@ export function createReportBridge(
       const keys = new Set(items.map(function requestKey(fact) {
         return requestViewKey(fact.kind, fact.id);
       }));
-      for (const [key, op] of state.present) {
-        if (!pullCovers(cut, op.op.slice(0, -".upsert".length))) continue;
+      const staleKinds = new Set<RequestView>();
+      for (const fact of items) {
+        if (
+          pullCovers(cut, fact.kind) && fact.fresh === false &&
+          isRequestView(fact.kind)
+        ) {
+          staleKinds.add(fact.kind);
+        }
+      }
+      for (const [key, entry] of state.present) {
+        const op = entry.op;
+        const kind = requestKindOfOp(op);
+        if (!pullCovers(cut, kind) || staleKinds.has(kind)) continue;
         if (!keys.has(key) && !changedAfter(state, key, op.request.id, cut)) {
           removeRequest(session, state, key);
         }
@@ -3720,7 +3788,9 @@ export function createReportBridge(
         }
       }
       if (cut.kind && pullCovers(cut, cut.kind)) {
-        state.coverage.set(cut.kind, { authority: "current" });
+        state.coverage.set(cut.kind, {
+          authority: staleKinds.has(cut.kind) ? "unknown" : "current",
+        });
       }
       projectRequestAttention(session, state);
     } catch (error) {
@@ -4019,6 +4089,7 @@ export function createReportBridge(
     requests,
     requestsAtLocation,
     formCut,
+    listLocationForms,
     mergeLocationForms,
     projects,
     projectsSettled: function projectsSettled() {

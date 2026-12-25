@@ -188,3 +188,22 @@ test("seen v5 upgrade retains untimed Open marks and persists distinct Open cloc
     db.close();
   }
 });
+
+test("runTokens lists each user's highest run-scoped acknowledgement per session", async () => {
+  const path = await tempDir("supervision-run-tokens-");
+  const db = new OtkDb(path, [seenMigrations], { busyms: 5000 });
+  try {
+    const seen = new Seen(db);
+    seen.acknowledge("alice", "s", 100);
+    assertEquals(seen.runTokens(), []);
+    seen.acknowledge("alice", "s", 250, undefined, "run-1");
+    seen.acknowledge("alice", "s", 180, undefined, "run-2");
+    seen.acknowledge("bob", "s", 900, undefined, "run-b");
+    assertEquals(seen.runTokens(), [
+      { user: "alice", session: "s", terminal: 250 },
+      { user: "bob", session: "s", terminal: 900 },
+    ]);
+  } finally {
+    db.close();
+  }
+});

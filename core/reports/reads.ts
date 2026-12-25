@@ -7,7 +7,7 @@ import type { ReportBridge } from "./bridge.ts";
 export interface ReportedReads extends ReportBridge {
   ensureRequestCoverage?(
     session: string,
-    kind: "permission" | "question",
+    kind: "permission" | "question" | "form",
     signal?: AbortSignal,
   ): Promise<void>;
 }

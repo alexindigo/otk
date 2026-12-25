@@ -277,14 +277,16 @@ export function shouldSkipRedundantExplicitRevisit(input: {
 
 export type ProjectLandingState =
   | CollectionState
+  | "failed"
   | "unselected"
   | "unavailable";
 
 export function resolveProjectLanding(
   selection: ProjectSelectionPhase | undefined,
-  contents: CollectionState,
+  contents: CollectionState | "failed",
 ): ProjectLandingState {
   if (selection === "unavailable") return "unavailable";
+  if (contents === "failed") return "failed";
   if (contents === "loading") return "loading";
   if (contents === "empty") return "empty";
   // A held default lookup must not replace already-known items with a hero.
@@ -316,10 +318,12 @@ export function projectLandingPresentation(input: {
       readout: input.progress || "Loading sessions...",
     };
   }
-  if (input.state === "unavailable") {
+  if (input.state === "failed" || input.state === "unavailable") {
     return {
       ...rest,
-      readout: "Sessions unavailable. Reconnect or choose a different project.",
+      readout: input.state === "failed"
+        ? "Could not load sessions. Reconnect or retry."
+        : "Sessions unavailable. Reconnect or choose a different project.",
     };
   }
   if (input.state === "unselected") {
@@ -3263,29 +3267,52 @@ export function createShellNavigation(o: {
       }
       const target = value.selected,
         key = sessionKey(target.sidecarId, target.sessionID);
-      if (viewed !== key || viewedRevisit !== store.state.revisit) {
-        viewed = key;
-        viewedFinish = 0;
-        viewedRun = undefined;
-        viewedRevisit = store.state.revisit;
+      const presence = o.presence();
+      const inbox = resources.inbox(target.sidecarId);
+      const sendSeen = (visit: boolean) => {
         const token: SeenAcknowledgementToken = {
           key,
           finish: value.finish,
           runID: value.runID,
         };
-        acknowledging = token;
-        void resources.inbox(target.sidecarId).openSession(
-          target.sessionID,
-          seenDirectory,
-          value.finish,
-        ).then(() => {
-          if (viewed === key && value.finish >= viewedFinish) {
+        if (presence.focused && presence.visible) acknowledging = token;
+        const request = visit
+          ? inbox.openSession(
+            target.sessionID,
+            seenDirectory,
+            value.finish,
+            {
+              focused: presence.focused,
+              visible: presence.visible,
+              unseen: value.unseen,
+              runID: value.runID,
+            },
+          )
+          : inbox.acknowledgeView
+          ? inbox.acknowledgeView({
+            sessionID: target.sessionID,
+            terminal: value.finish,
+            runID: value.runID,
+            unseen: value.unseen,
+            focused: presence.focused,
+            visible: presence.visible,
+          })
+          : Promise.resolve(false);
+        void request.then((sent) => {
+          if (sent && viewed === key && value.finish >= viewedFinish) {
             viewedFinish = value.finish;
             viewedRun = value.runID;
           }
         }, fail).finally(() => {
           if (acknowledging === token) acknowledging = undefined;
         });
+      };
+      if (viewed !== key || viewedRevisit !== store.state.revisit) {
+        viewed = key;
+        viewedFinish = 0;
+        viewedRun = undefined;
+        viewedRevisit = store.state.revisit;
+        sendSeen(true);
       } else if (
         needsSeenAcknowledgement({
           key,
@@ -3295,32 +3322,10 @@ export function createShellNavigation(o: {
           viewedFinish,
           viewedRun,
           acknowledging,
-        })
+        }) &&
+        presence.focused && presence.visible
       ) {
-        const presence = o.presence();
-        if (presence.focused && presence.visible) {
-          const token: SeenAcknowledgementToken = {
-            key,
-            finish: value.finish,
-            runID: value.runID,
-          };
-          acknowledging = token;
-          void resources.sidecars.connection(target.sidecarId).rpc.call(
-            "sessions.seen",
-            {
-              sessionID: target.sessionID,
-              terminal: value.finish,
-              ...(value.runID ? { runID: value.runID } : {}),
-            },
-          ).then(() => {
-            if (viewed === key && value.finish >= viewedFinish) {
-              viewedFinish = value.finish;
-              viewedRun = value.runID;
-            }
-          }, fail).finally(() => {
-            if (acknowledging === token) acknowledging = undefined;
-          });
-        }
+        sendSeen(false);
       }
     },
     start: navigation.start,

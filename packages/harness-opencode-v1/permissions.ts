@@ -42,6 +42,7 @@ export interface PendingPermission {
   request: PermissionRequest;
   directory?: string;
   generation?: number;
+  fresh: boolean;
   tool?: RawPermission["tool"];
 }
 export function permissions(
@@ -118,9 +119,9 @@ export function permissions(
         signal.throwIfAborted();
         ids.decode(id);
         return Promise.resolve({
-          items: [...pending()].flatMap(function owned({ request }) {
+          items: [...pending()].flatMap(function owned({ request, fresh }) {
             return request.sessionID === id
-              ? [permissionFact(request, true)]
+              ? [permissionFact(request, fresh)]
               : [];
           }),
         });

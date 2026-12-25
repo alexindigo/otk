@@ -93,12 +93,19 @@ Deno.test("ACP process exit retires both open sessions and relaunches on the sam
           !!event.value.state?.failure?.observations.length
         ),
       );
+      const failedTerminals = f.observed.flatMap((event) =>
+        event.kind === "sessions" ? event.value.activity ?? [] : []
+      ).filter((fact) =>
+        fact.session === id && fact.terminal?.outcome === "failed"
+      );
+      assertEquals(failedTerminals.length, 1);
+      assertEquals(failedTerminals[0].state, "ended");
+      assertEquals(failedTerminals[0].terminal?.origin, "live");
       assert(
-        f.observed.some((event) =>
+        !f.observed.some((event) =>
           event.kind === "sessions" &&
           event.value.upsert?.some((row) =>
-            row.id === id && row.activity?.state === "idle" &&
-            row.activity.terminal?.outcome === "failed"
+            row.id === id && row.activity?.terminal?.outcome === "failed"
           )
         ),
       );
@@ -135,10 +142,23 @@ Deno.test("ACP process exit retires both open sessions and relaunches on the sam
     assertEquals(f.observed.filter(({ kind }) => kind === "close").length, 0);
     assert(
       !f.observed.some((event) =>
-        event.kind === "status" && event.value.state === "reconnecting" ||
-        event.kind === "transcript" && !!event.value.invalid
+        event.kind === "status" && event.value.state === "reconnecting"
       ),
     );
+    assertEquals(
+      f.observed.filter((event) =>
+        event.kind === "status" && event.value.state === "connected"
+      ).length,
+      2,
+    );
+    for (const id of [scriptedID, scriptedOther]) {
+      assert(
+        f.observed.some((event) =>
+          event.kind === "transcript" && event.value.session === id &&
+          !!event.value.invalid
+        ),
+      );
+    }
   } finally {
     release.resolve();
     initialize.resolve();
@@ -147,7 +167,7 @@ Deno.test("ACP process exit retires both open sessions and relaunches on the sam
   }
 });
 
-Deno.test("ACP reports reconnecting after three failed replacement launches", async () => {
+Deno.test("ACP reports unavailable after three failed replacement launches", async () => {
   const agent = scriptedAgent({
     request(frame) {
       if (frame.pipe > 1 && frame.method === "initialize") {
@@ -161,10 +181,62 @@ Deno.test("ACP reports reconnecting after three failed replacement launches", as
   try {
     await agent.connections[0].close();
     await f.waitFor((event) =>
-      event.kind === "status" && event.value.state === "reconnecting"
+      event.kind === "status" && event.value.state === "unavailable"
+    );
+    const unavailable = f.observed.findLast((event) =>
+      event.kind === "status" && event.value.state === "unavailable"
+    );
+    assert(unavailable?.kind === "status");
+    assertEquals(unavailable.value.problem?.outcome, "unavailable");
+    assertEquals(unavailable.value.problem?.code, "native.unavailable");
+    assert(
+      !f.observed.some((event) =>
+        event.kind === "status" && event.value.state === "reconnecting"
+      ),
     );
     assertEquals(agent.pipes(), 4);
     assertEquals(agent.stopped, [1, 2, 3, 4]);
+  } finally {
+    await f.native.stop();
+  }
+});
+
+Deno.test("ACP recycle clears snapshotted history so hold re-snapshots after replacement", async () => {
+  const agent = scriptedAgent({ load: true, resume: false });
+  const f = scriptedHarness(agent);
+  await f.start();
+  try {
+    await f.native.capabilities["sessions.live"]!.hold!(
+      { ids: [scriptedID] },
+      call,
+    );
+    const snapshots = () =>
+      f.observed.filter((event) =>
+        event.kind === "transcript" && event.value.session === scriptedID &&
+        !!event.value.snapshot
+      ).length;
+    assertEquals(snapshots(), 1);
+
+    await agent.connections[0].close();
+    await f.waitFor((event) =>
+      event.kind === "status" &&
+      event.value.state === "connected" &&
+      f.observed.filter((entry) =>
+          entry.kind === "status" && entry.value.state === "connected"
+        ).length === 2
+    );
+    assert(
+      f.observed.some((event) =>
+        event.kind === "transcript" && event.value.session === scriptedID &&
+        !!event.value.invalid
+      ),
+    );
+
+    await f.native.capabilities["sessions.live"]!.hold!(
+      { ids: [scriptedID] },
+      call,
+    );
+    assertEquals(snapshots(), 2);
   } finally {
     await f.native.stop();
   }

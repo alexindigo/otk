@@ -2,6 +2,7 @@
 import { assert, assertEquals } from "@std/assert";
 import { AntigravityAdapter } from "../adapter.ts";
 import { antigravitySessionID as ids } from "../ids.ts";
+import { directory } from "./fixture.ts";
 import {
   call,
   fakeScheduler,
@@ -101,12 +102,22 @@ Deno.test("ACP wake publishes busy, assistant content, then idle without per-tur
     assert(terminal.terminal && !("tokens" in terminal));
     assertEquals(terminal.replyTo, undefined);
     assertEquals(terminal.parts.map(({ text }) => text), [wake.content.text]);
+    const terminalActivity = f.observed.flatMap((event) =>
+      event.kind === "sessions" ? event.value.activity ?? [] : []
+    ).filter((fact) => fact.terminal?.runID === reply.id);
+    assertEquals(terminalActivity.length, 1);
+    assertEquals(terminalActivity[0].state, "ended");
+    assertEquals(terminalActivity[0].terminal?.origin, "live");
+    assertEquals(terminalActivity[0].terminal?.observedLive, true);
+    assertEquals(
+      terminalActivity[0].completion,
+      { pending: [], confirmed: terminalActivity[0].terminal?.terminal },
+    );
     assert(
-      f.observed.some((event) =>
+      !f.observed.some((event) =>
         event.kind === "sessions" &&
         event.value.upsert?.some((row) =>
-          row.activity?.state === "idle" &&
-          row.activity.terminal?.runID === reply.id
+          row.activity?.terminal?.runID === reply.id
         )
       ),
     );
@@ -208,8 +219,89 @@ Deno.test("ACP session/load history and activation replay open no continuation",
   try {
     assertEquals((await send()).state, "started");
     assertEquals(continuation(), []);
-    assert(!f.observed.some((event) => event.kind === "requests"));
+    assert(
+      !f.observed.some((event) =>
+        event.kind === "requests" && !!event.value.upsert?.length
+      ),
+    );
     assertEquals(time.timers(), 0);
+  } finally {
+    await f.native.stop();
+  }
+});
+
+Deno.test("ACP emits empty permission coverage on create, hold, and adopt and keeps metadata republishes non-live", async () => {
+  const { agent, f, send } = setup();
+  await f.start();
+  try {
+    const created = await f.native.capabilities["sessions.create"]!.create!(
+      {
+        idempotencyKey: "cov-create",
+        workspace: { kind: "directory", path: directory },
+      },
+      call,
+    );
+    await f.native.capabilities["sessions.live"]!.hold!(
+      { ids: [scriptedOther] },
+      call,
+    );
+    await send();
+    const coverage = (session: string) =>
+      f.observed.filter((event) =>
+        event.kind === "requests" &&
+        event.value.session === session &&
+        event.value.complete !== undefined
+      ).map((event) =>
+        event.kind === "requests" ? event.value.complete : undefined
+      );
+    for (const session of [created.session.id, scriptedOther, scriptedID]) {
+      assertEquals(coverage(session), [{
+        kind: "permission",
+        ids: [],
+        authority: "current",
+      }]);
+    }
+    const response = agent.connections[0].ask(approval);
+    void response.catch(() => {});
+    await f.waitFor((event) =>
+      event.kind === "requests" && !!event.value.upsert?.length
+    );
+    const asked = f.observed.findLast((event) =>
+      event.kind === "requests" && !!event.value.upsert?.length
+    );
+    assert(asked?.kind === "requests");
+    assertEquals(asked.value.upsert?.[0].fresh, true);
+    const permissions = f.native.capabilities.permissions!;
+    await permissions.reply!({
+      requestID: asked.value.upsert![0].id,
+      ownerSessionID: scriptedID,
+      optionId: "yes",
+    }, call);
+    await response;
+
+    await agent.connections[0].update(scriptedID, {
+      sessionUpdate: "session_info_update",
+      title: "Renamed after finish",
+    });
+    await f.waitFor((event) =>
+      event.kind === "sessions" &&
+      !!event.value.upsert?.some((row) =>
+        row.id === scriptedID && row.title === "Renamed after finish"
+      )
+    );
+    const renamed = f.observed.findLast((event) =>
+      event.kind === "sessions" &&
+      !!event.value.upsert?.some((row) =>
+        row.id === scriptedID && row.title === "Renamed after finish"
+      )
+    );
+    assert(renamed?.kind === "sessions");
+    const renamedActivity = renamed.value.upsert!.find((row) =>
+      row.id === scriptedID
+    )?.activity;
+    assertEquals(renamedActivity?.completion, undefined);
+    assertEquals(renamedActivity?.terminal?.origin, undefined);
+    assertEquals(renamedActivity?.terminal?.observedLive, undefined);
   } finally {
     await f.native.stop();
   }

@@ -61,7 +61,19 @@ test("native permission 404 retires automatic reply through resync and snapshot 
       false,
     );
     absence.resolve();
-    await waitFor(() => pending.settled("permission", request.id), Boolean);
+    await waitFor(
+      async () =>
+        (await pending.permissions.listPermissions(root)).length === 0,
+      Boolean,
+    );
+    assertEquals(
+      pending.settled("permission", request.id),
+      false,
+      "Inventory absence must not permanently tombstone in #settled (B1)",
+    );
+    assertEquals(posts, 1);
+    assertEquals(store.list([root], undefined, 100).length, 1);
+    pending.settle("permission", request.id, "ses_root");
     for (let n = 0; n < 4; n++) {
       pending.replacePermissions(location, [request]);
       pending.acceptPermission(location, request);

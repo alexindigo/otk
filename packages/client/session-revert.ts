@@ -16,6 +16,7 @@ import {
   placeFailure,
 } from "./failure-features.ts";
 import { type Feedback, RequestFailure } from "./failures.ts";
+import type { SessionActivityState } from "./entity-state.ts";
 import type { SessionActions } from "./session-actions.ts";
 import {
   type ClientSession,
@@ -241,6 +242,7 @@ export function createSessionRevert(options: {
   server?(target: Selection): string;
   status: {
     working(target: Selection): boolean;
+    activity?(target: Selection): Pick<SessionActivityState, "blocksRevert">;
     subscribe(listener: () => void): () => void;
   };
   factory?: StateFactory;
@@ -640,7 +642,11 @@ export function createSessionRevert(options: {
     const group = options.actions.group?.(captured);
     const interrupt = group?.options("interrupt", captured.sessionID);
     const change = group?.options("boundary", captured.sessionID);
-    const stopping = kind === "undo" && options.status.working(captured);
+    const blocksRevert = (item: Selection) =>
+      options.status.activity
+        ? options.status.activity(item).blocksRevert
+        : options.status.working(item);
+    const stopping = kind === "undo" && blocksRevert(captured);
     const previousBoundary = options.session.state.content.revert?.boundaryID;
     const previousEpoch = options.session.state.clock?.epoch;
     const active = () => {
@@ -676,7 +682,7 @@ export function createSessionRevert(options: {
         await options.actions.abort(captured, interrupt);
         if (!active()) return;
         await waitFor(
-          () => !options.status.working(captured),
+          () => !blocksRevert(captured),
           options.status.subscribe,
           controller.signal,
         );

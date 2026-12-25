@@ -150,7 +150,7 @@ import { CatalogExecutor } from "./catalog-executor.ts";
 import { contractReads, directoryCatalog } from "./contract-reads.ts";
 import { contractActions, type NativePorts } from "./contract-actions.ts";
 import { type PendingQuestion, PendingQuestions } from "./pending-questions.ts";
-import type { QuestionRequest } from "./pending-facts.ts";
+import type { PermissionRequest, QuestionRequest } from "./pending-facts.ts";
 const BOOTSTRAP_EVENT_LIMIT = 128;
 const BOOTSTRAP_TEXT_BUDGET = 4 * 1024 * 1024;
 type ObservedExecution = { key: string; generation: number; startedAt: number };
@@ -429,10 +429,6 @@ export class OpencodeV1Adapter implements Adapter {
     this.#questions = new PendingQuestions(
       cfg.catalogs.pending,
       (before, after) => {
-        if (before && before.request.id !== after?.request.id) {
-          this.#questionFresh.delete(before.request.id);
-        }
-        if (after) this.#questionFresh.set(after.request.id, this.#connection);
         const old = before?.request.sessionID, next = after?.request.sessionID;
         if (old && old !== next) {
           this.#sink?.requests(old, {
@@ -442,7 +438,7 @@ export class OpencodeV1Adapter implements Adapter {
         }
         if (after) {
           this.#sink?.requests(after.request.sessionID, {
-            upsert: [questionFact(after.request, true)],
+            upsert: [questionFact(after.request, after.fresh)],
           });
         }
         for (
@@ -1353,21 +1349,15 @@ export class OpencodeV1Adapter implements Adapter {
           ),
         );
       }
-      const inputs = [...this.#questions.values()].filter((p) =>
-        p.request.sessionID === entry.id &&
-        this.#questionFresh.get(p.request.id) === this.#connection
-      ).map((p) => p.request.id);
-      const permissions = [...this.#permissions.values()].filter((p) =>
-        p.request.sessionID === entry.id && p.generation === this.#connection
-      ).map((p) => p.request.id);
+      const connected = !signal.aborted && !!this.#controller &&
+        !this.#controller.signal.aborted;
       const terminal = this.#terminals.get(entry.id);
       const execution = this.#liveWork.get(entry.id);
       return ({
         ...entry,
         activity: {
           ...terminal,
-          completion: !signal.aborted && this.#controller &&
-              !this.#controller.signal.aborted
+          completion: connected
             ? this.#completionEvidence(entry.id)
             : undefined,
           ...(terminal?.terminal !== undefined &&
@@ -1377,8 +1367,11 @@ export class OpencodeV1Adapter implements Adapter {
             : {}),
           work: {
             keys: execution ? [execution.key] : [],
-            fresh: !signal.aborted &&
-              execution?.generation === this.#connection,
+            fresh: connected &&
+              (execution
+                ? execution.generation === this.#connection
+                : entry.status === "idle" &&
+                  entry.activityAuthority === "current"),
             items: execution
               ? [{
                 id: execution.key,
@@ -1388,18 +1381,6 @@ export class OpencodeV1Adapter implements Adapter {
                 startedAt: execution.startedAt,
               }]
               : [],
-          },
-          inputs: {
-            keys: inputs,
-            fresh: !signal.aborted &&
-              (inputs.length > 0 || this.#questions.known(entry.directory)),
-          },
-          permissions: {
-            keys: permissions,
-            fresh: !signal.aborted &&
-              (permissions.length > 0 ||
-                this.#permissionInventories.get(entry.directory) ===
-                  this.#connection),
           },
         },
       });
@@ -1594,8 +1575,270 @@ export class OpencodeV1Adapter implements Adapter {
   }
   #terminalCandidates = new Map<string, TerminalEvidence>();
   #idle = new Map<string, number>();
-  #questionFresh = new Map<string, number>();
   #permissionInventories = new Map<string, number>();
+  #permissionCaptures = new Set<{
+    directory: string;
+    connection: number;
+    changes: Map<string, PendingPermission | undefined>;
+  }>();
+  #pendingCoverageReads = new Map<string, { sessions: Set<string> }>();
+  #coverageReads = new Set<Promise<void>>();
+  #markPermissionsUncertain(): void {
+    for (const [id, value] of this.#permissions) {
+      if (value.fresh) this.#permissions.set(id, { ...value, fresh: false });
+    }
+  }
+  #recordPermissionChange(
+    directory: string | undefined,
+    id: string,
+    value: PendingPermission | undefined,
+  ): void {
+    for (const capture of this.#permissionCaptures) {
+      if (
+        capture.connection === this.#connection &&
+        (value === undefined
+          ? directory === undefined || capture.directory === directory
+          : capture.directory === directory)
+      ) {
+        capture.changes.set(id, value);
+      }
+    }
+  }
+  #retainPermission(request: PermissionRequest): void {
+    void this.#errors.retainHistory(
+      request.sessionID,
+      `permission.observe:${request.id}`,
+      () =>
+        this.#retention.retainObservation(
+          request.sessionID,
+          `permission:${request.id}`,
+          { ...request },
+          request.time,
+        ),
+    ).catch((error) =>
+      this.diagnostic("warn", "pending permission history", error)
+    );
+  }
+  /** A session deleted during an inventory read keeps its requests retired. */
+  #liveOwnerRows<T extends { sessionID: string }>(rows: readonly T[]): T[] {
+    return rows.filter(({ sessionID }) => !this.#retired.has(sessionID));
+  }
+  #emitSessionRequestCoverage(
+    sessionID: string,
+    directory: string,
+    connection: number,
+    kinds: readonly ("permission" | "question")[] = ["permission", "question"],
+  ): void {
+    const stream = this.#stream;
+    if (
+      !stream || this.#connection !== connection || this.#retired.has(sessionID)
+    ) return;
+    for (const kind of kinds) {
+      const known = kind === "permission"
+        ? this.#permissionInventories.get(directory) === connection
+        : this.#questions.known(directory);
+      if (!known) continue;
+      const ids = kind === "permission"
+        ? [...this.#permissions.values()]
+          .filter((p) => p.request.sessionID === sessionID)
+          .map((p) => p.request.id)
+        : [...this.#questions.values()]
+          .filter((q) => q.request.sessionID === sessionID)
+          .map((q) => q.request.id);
+      this.cfg.report.requests({
+        stream,
+        session: sessionID as SessionID,
+        complete: {
+          kind,
+          ids,
+          authority: "current",
+        },
+      });
+    }
+  }
+  #ensureSessionRequestCoverage(
+    sessionID: string,
+    directory: string,
+    controller: AbortController,
+  ): void {
+    if (!this.#current(controller)) return;
+    const connection = this.#connection;
+    this.#emitSessionRequestCoverage(sessionID, directory, connection);
+    const needPermissions =
+      this.#permissionInventories.get(directory) !== connection;
+    const needQuestions = !this.#questions.known(directory);
+    if (!needPermissions && !needQuestions) return;
+    const key = `${connection}\0${directory}`;
+    const existing = this.#pendingCoverageReads.get(key);
+    if (existing) {
+      existing.sessions.add(sessionID);
+      return;
+    }
+    const entry = { sessions: new Set([sessionID]) };
+    this.#pendingCoverageReads.set(key, entry);
+    const task = this.#readDirectoryPending(
+      directory,
+      entry.sessions,
+      controller,
+      connection,
+    ).finally(() => {
+      if (this.#pendingCoverageReads.get(key) === entry) {
+        this.#pendingCoverageReads.delete(key);
+      }
+      this.#coverageReads.delete(task);
+    });
+    this.#coverageReads.add(task);
+  }
+  async #readDirectoryPending(
+    directory: string,
+    sessions: ReadonlySet<string>,
+    controller: AbortController,
+    connection: number,
+  ): Promise<void> {
+    const deadline = new AbortController();
+    const budget = this.cfg.harness.requestms > 0
+      ? this.cfg.harness.requestms
+      : 60_000;
+    const timer = setTimeout(() => deadline.abort(), budget);
+    const signal = AbortSignal.any([controller.signal, deadline.signal]);
+    const options = {
+      owner: JSON.stringify(["activity", directory, connection]),
+      priority: "attention" as const,
+      signal,
+    };
+    const emit = (kind: "permission" | "question") => {
+      if (!this.#current(controller) || this.#connection !== connection) return;
+      for (const sessionID of sessions) {
+        this.#emitSessionRequestCoverage(sessionID, directory, connection, [
+          kind,
+        ]);
+      }
+    };
+    try {
+      if (this.#permissionInventories.get(directory) !== connection) {
+        const capture = {
+          directory,
+          connection,
+          changes: new Map<string, PendingPermission | undefined>(),
+        };
+        this.#permissionCaptures.add(capture);
+        try {
+          const rows = this.#liveOwnerRows(
+            await this.#catalogExecutor.read(
+              "activity.permissions",
+              { directory },
+              options,
+            ),
+          );
+          if (
+            !this.#current(controller) || this.#connection !== connection
+          ) return;
+          signal.throwIfAborted();
+          const next = new Map<string, PendingPermission>(
+            rows.map((request) => {
+              this.#retainPermission(request);
+              const previous = this.#permissions.get(request.id);
+              return [
+                request.id,
+                {
+                  directory,
+                  generation: connection,
+                  fresh: true,
+                  tool: previous?.tool,
+                  request: {
+                    ...request,
+                    time: previous?.request.time ?? request.time,
+                  },
+                },
+              ];
+            }),
+          );
+          for (const [id, value] of capture.changes) {
+            if (value) next.set(id, value);
+            else next.delete(id);
+          }
+          for (const [id, value] of this.#permissions) {
+            if (value.directory === directory && !next.has(id)) {
+              this.#permissions.delete(id);
+              this.#sink.requests(value.request.sessionID, { remove: [id] });
+            }
+          }
+          for (const [id, value] of next) {
+            const previous = this.#permissions.get(id);
+            if (
+              previous && previous.request.sessionID !== value.request.sessionID
+            ) {
+              this.#sink.requests(previous.request.sessionID, { remove: [id] });
+            }
+            this.#permissions.set(id, value);
+            this.#sink.requests(value.request.sessionID, {
+              upsert: [permissionFact(value.request, value.fresh)],
+            });
+          }
+          this.#permissionInventories.set(directory, connection);
+          emit("permission");
+        } catch (error) {
+          if (this.#current(controller) && this.#connection === connection) {
+            this.diagnostic(
+              "warn",
+              `session.created directory ${
+                JSON.stringify(directory)
+              } activity.permissions`,
+              error,
+            );
+          }
+        } finally {
+          this.#permissionCaptures.delete(capture);
+        }
+      }
+      if (
+        this.#current(controller) && this.#connection === connection &&
+        !this.#questions.known(directory)
+      ) {
+        try {
+          for (let attempt = 0; attempt < 2; attempt++) {
+            const capture = this.#questions.capture(directory);
+            try {
+              const rows = this.#liveOwnerRows(
+                await this.#catalogExecutor.read(
+                  "catalog.questions",
+                  { directory },
+                  options,
+                ),
+              );
+              if (
+                !this.#current(controller) || this.#connection !== connection
+              ) return;
+              signal.throwIfAborted();
+              if (capture.commit(rows)) {
+                this.catalogs.update(
+                  directory,
+                  "questions",
+                  this.#questions.directory(directory),
+                );
+                emit("question");
+                break;
+              }
+            } finally {
+              capture.release();
+            }
+          }
+        } catch (error) {
+          if (this.#current(controller) && this.#connection === connection) {
+            this.diagnostic(
+              "warn",
+              `session.created directory ${
+                JSON.stringify(directory)
+              } catalog.questions`,
+              error,
+            );
+          }
+        }
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  }
   async #shutdown(): Promise<void> {
     this.#textReports.release();
     for (const release of this.#modelLeases.values()) release();
@@ -1612,10 +1855,13 @@ export class OpencodeV1Adapter implements Adapter {
     this.#transcript.release();
     await this.catalogs.stop();
     await this.#catalogExecutor.stop();
+    await Promise.allSettled(this.#coverageReads);
+    this.#coverageReads.clear();
+    this.#pendingCoverageReads.clear();
+    this.#permissionCaptures.clear();
     this.#files = undefined;
     this.#permissions.clear();
     this.#questions.clear();
-    this.#questionFresh.clear();
     this.#permissionInventories.clear();
     this.#liveWork.clear();
     this.#pendingPrompts.clear();
@@ -2084,6 +2330,7 @@ export class OpencodeV1Adapter implements Adapter {
             if (event.payload.type === "server.connected") {
               if (bootstrapping) return;
               bootstrapping = true;
+              this.#markPermissionsUncertain();
               this.#questions.uncertain();
               this.catalogs.reset();
               backoff.connected();
@@ -2172,11 +2419,6 @@ export class OpencodeV1Adapter implements Adapter {
           activity: {
             ...entry.activity,
             work: { keys: entry.activity?.work?.keys ?? [], fresh: false },
-            inputs: { keys: entry.activity?.inputs?.keys ?? [], fresh: false },
-            permissions: {
-              keys: entry.activity?.permissions?.keys ?? [],
-              fresh: false,
-            },
           },
           activityAuthority: "stale",
         });
@@ -2449,18 +2691,25 @@ export class OpencodeV1Adapter implements Adapter {
     const directories = new Set<string>();
     if (hints) await each(hints, (directory) => directories.add(directory));
     else {
-      for (const id of this.#inventoryReferences) {
-        const directory = (entries.get(id) ?? this.#cache.row(id))?.directory;
-        if (directory) directories.add(directory);
-      }
       await each(this.#cache.entries(), (entry) => {
-        if (
-          entry.status !== "idle" || entry.attention.error ||
-          pendingOwners.has(entry.id)
-        ) {
+        if (entry.status !== "idle" || entry.attention.error) {
           directories.add(entry.directory);
         }
       });
+    }
+    for (const id of this.#inventoryReferences) {
+      const directory = (entries.get(id) ?? this.#cache.row(id))?.directory;
+      if (directory) directories.add(directory);
+    }
+    for (const id of pendingOwners) {
+      const directory = (entries.get(id) ?? this.#cache.row(id))?.directory;
+      if (directory) directories.add(directory);
+    }
+    for (const pending of this.#permissions.values()) {
+      if (pending.directory) directories.add(pending.directory);
+    }
+    for (const pending of this.#questions.values()) {
+      if (pending.directory) directories.add(pending.directory);
     }
     // Native hints prioritize cold discovery; they are not authority to omit a
     // directory whose work was already observed on the preceding connection.
@@ -2564,19 +2813,7 @@ export class OpencodeV1Adapter implements Adapter {
       if (permissions) {
         this.#permissionInventories.set(directory, this.#connection);
         await each(permissions, (request) => {
-          void this.#errors.retainHistory(
-            request.sessionID,
-            `permission.observe:${request.id}`,
-            () =>
-              this.#retention.retainObservation(
-                request.sessionID,
-                `permission:${request.id}`,
-                { ...request },
-                request.time,
-              ),
-          ).catch((error) =>
-            this.diagnostic("warn", "pending permission history", error)
-          );
+          this.#retainPermission(request);
           routing.add(request.sessionID);
           if (!entries.has(request.sessionID)) {
             entries.set(
@@ -2589,6 +2826,7 @@ export class OpencodeV1Adapter implements Adapter {
             {
               directory,
               generation: this.#connection,
+              fresh: true,
               request: {
                 ...request,
                 time: previousPermissions.get(request.id)?.request.time ??
@@ -2599,7 +2837,9 @@ export class OpencodeV1Adapter implements Adapter {
         });
       } else {
         await each(previousPermissions, ([id, pending]) => {
-          if (pending.directory === directory) nextPermissions.set(id, pending);
+          if (pending.directory === directory) {
+            nextPermissions.set(id, { ...pending, fresh: false });
+          }
         });
       }
       if (questions) {
@@ -2615,13 +2855,14 @@ export class OpencodeV1Adapter implements Adapter {
             request,
             directory,
             generation: this.#connection,
+            fresh: true,
           });
         });
         knownQuestionDirectories.add(directory);
       } else {
         await each(this.#questions.values(), (pending) => {
           if (pending.directory === directory) {
-            nextQuestions.set(pending.request.id, pending);
+            nextQuestions.set(pending.request.id, { ...pending, fresh: false });
           }
         });
       }
@@ -2682,16 +2923,6 @@ export class OpencodeV1Adapter implements Adapter {
     if (!this.#current(controller)) return;
     this.#permissions = nextPermissions;
     this.#questions.reset(nextQuestions.values(), knownQuestionDirectories);
-    for (const id of this.#questionFresh.keys()) {
-      if (!nextQuestions.has(id)) this.#questionFresh.delete(id);
-    }
-    for (const pending of nextQuestions.values()) {
-      if (
-        pending.directory && knownQuestionDirectories.has(pending.directory)
-      ) {
-        this.#questionFresh.set(pending.request.id, this.#connection);
-      }
-    }
     if (!this.#current(controller)) return;
     if (this.#usesBackgroundIndex) {
       // The scoped sink reconciles catalog packets without replacing absent
@@ -2720,17 +2951,14 @@ export class OpencodeV1Adapter implements Adapter {
       }
       return value;
     };
-    await each(this.#permissions.values(), ({ request, generation }) => {
+    await each(this.#permissions.values(), ({ request, fresh }) => {
       group(request.sessionID).permission.push(
-        permissionFact(request, generation === connection),
+        permissionFact(request, fresh),
       );
     });
-    await each(this.#questions.values(), ({ request }) => {
+    await each(this.#questions.values(), ({ request, fresh }) => {
       group(request.sessionID).question.push(
-        questionFact(
-          request,
-          this.#questionFresh.get(request.id) === connection,
-        ),
+        questionFact(request, fresh),
       );
     });
     await each(entries.values(), (entry) => {
@@ -2837,13 +3065,12 @@ export class OpencodeV1Adapter implements Adapter {
     for (const [key, pending] of this.#permissions) {
       if (pending.request.sessionID !== id) continue;
       this.#permissions.delete(key);
+      this.#recordPermissionChange(pending.directory, key, undefined);
       sink.requests(id, { remove: [key] });
     }
     for (const { request } of this.#questions.values()) {
       if (request.sessionID !== id) continue;
-      const key = request.id;
-      this.#question(key);
-      sink.requests(id, { remove: [key], view: "question" });
+      this.#question(request.id);
     }
     this.#reverts.delete(id);
     this.#revertRecords.delete(id);
@@ -2926,6 +3153,7 @@ export class OpencodeV1Adapter implements Adapter {
       this.#stream = this.#openNativeReport(true);
       this.#abortCommands();
       this.#errors.reset();
+      this.#markPermissionsUncertain();
       this.#questions.uncertain();
       this.catalogs.reset(event.directory);
       try {
@@ -3058,6 +3286,13 @@ export class OpencodeV1Adapter implements Adapter {
       }
       this.#errorEntry(mapped);
       this.#sink.session(mapped);
+      if (type === "session.created") {
+        this.#ensureSessionRequestCoverage(
+          mapped.id,
+          mapped.directory,
+          controller,
+        );
+      }
       if (type === "session.created" && this.#usesBackgroundIndex) {
         await this.#refreshProjectScope(controller, mapped.directory);
       }
@@ -3318,16 +3553,22 @@ export class OpencodeV1Adapter implements Adapter {
       if (typeof request.id !== "string" || !request.id) {
         throw new Error("Malformed permission.asked: request id missing");
       }
-      const time = this.#permissions.get(request.id)?.request.time ??
-        Date.now();
+      const before = this.#permissions.get(request.id);
+      const time = before?.request.time ?? Date.now();
       const mapped = mapPermission(request, time);
-      const previous = this.#permissions.get(request.id)?.request.sessionID;
-      this.#permissions.set(request.id, {
+      const previous = before?.request.sessionID;
+      const entry: PendingPermission = {
         request: mapped,
         directory: event.directory,
         generation: this.#connection,
+        fresh: true,
         tool: request.tool,
-      });
+      };
+      this.#permissions.set(request.id, entry);
+      if (before && before.directory !== event.directory) {
+        this.#recordPermissionChange(before.directory, request.id, undefined);
+      }
+      this.#recordPermissionChange(event.directory, request.id, entry);
       if (previous !== sessionID) {
         if (previous) {
           sink.requests(previous, { remove: [request.id] });
@@ -3349,10 +3590,12 @@ export class OpencodeV1Adapter implements Adapter {
       return;
     }
     if (type === "permission.replied") {
-      const previous = this.#permissions.get(String(p.requestID));
-      this.#permissions.delete(String(p.requestID));
+      const id = String(p.requestID);
+      const previous = this.#permissions.get(id);
+      this.#permissions.delete(id);
+      this.#recordPermissionChange(previous?.directory, id, undefined);
       const owner = previous?.request.sessionID ?? sessionID;
-      sink.requests(owner, { remove: [String(p.requestID)] });
+      sink.requests(owner, { remove: [id] });
       const key = `permission:${String(p.requestID)}`;
       await this.#errors.retainHistory(sessionID, key, async () => {
         const retained = await this.#retention.read(sessionID, key);

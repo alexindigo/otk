@@ -163,6 +163,7 @@ for (
         assertEquals(transcriptActivity()?.work, busy);
       }
 
+      const beforeEnd = row();
       f.setNow(130);
       if (outcome === "interrupted") await prompt.abort({ id }, call);
       peer.finishPrompt.resolve();
@@ -178,12 +179,15 @@ for (
         origin: "live",
         observedLive: true,
       };
+      const completion = outcome === "succeeded"
+        ? { completion: { pending: [], confirmed: 130 } }
+        : {};
       assertEquals(latestUpsert().updated, 130);
       assertEquals(latestUpsert().activity, {
         session: id,
         state: "idle",
         work,
-        terminal,
+        ...(promptWithoutReply ? { terminal, ...completion } : {}),
       });
       assertEquals(
         transcriptActivity(),
@@ -198,15 +202,33 @@ for (
             ? "aborted"
             : "idle",
           work,
+          ...completion,
           terminal,
         },
       );
+      const terminalEmissions = f.sessionReports.flatMap((report) => [
+        ...(report.activity ?? []).filter((fact) => fact.terminal),
+        ...(report.upsert ?? []).filter((fact) => fact.activity?.terminal),
+      ]);
+      assertEquals(terminalEmissions.length, 1);
       assertEquals(supervision.inputs(row()).work, false);
+      const verdict = supervision.session(row(), 0);
       assertEquals(
-        lamp(),
+        verdict.state,
         outcome === "failed" ? "needsYou" : "finishedUnseen",
       );
-      assertEquals(supervision.session(row(), 0).runID, runID);
+      assertEquals(verdict.runID, runID);
+      if (outcome === "succeeded") {
+        assertEquals(verdict.settlement, {
+          id: 130,
+          live: true,
+          unseen: true,
+          outcome: "succeeded",
+        });
+        assertEquals(supervision.newAttention(row(), beforeEnd, verdict), true);
+      } else {
+        assertEquals(verdict.settlement, undefined);
+      }
     } finally {
       await core.stop();
       peer.publishPromptUpdate.resolve();

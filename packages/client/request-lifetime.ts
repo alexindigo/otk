@@ -16,11 +16,11 @@ import {
 import { type EntryChanges, permissionRouting } from "./entry-observations.ts";
 import type { ParkDeletedInput } from "./input-guard.ts";
 import type { DisclosureIdentity } from "./disclosure.ts";
-import { formQuestionID } from "./forms.ts";
 import { type Feedback, RequestFailure } from "./failures.ts";
 import { actionFeedback, errorFeedback } from "./failure-features.ts";
 import type { ClientIntent, RequestOptions } from "./requests.ts";
 import type { QuestionResponse, Rpc } from "./rpc.ts";
+import { formAnswerText } from "./forms.ts";
 import { createQuestionForm, type QuestionForm } from "./question-form.ts";
 import type { StateFactory } from "./state.ts";
 
@@ -53,20 +53,33 @@ export type AttentionRequest =
   | FormRequest;
 
 /** An interruption can retain a displayed identity, never admit a new one.
- * Candidates are verified, pending, non-dismissed lifetimes. */
-export function surfaceRequest<T extends PermissionRequest | QuestionRequest>(
+ * Candidates are verified, pending, non-dismissed lifetimes. An in-flight
+ * reply is a retention reason too: the displayed request stays surfaced as an
+ * honest "sending" state until its result or its retirement settles, even when
+ * native retirement reaches session evidence first. */
+export function surfaceRequest<
+  T extends PermissionRequest | QuestionRequest | FormRequest,
+>(
   candidates: readonly T[],
   previous: T | undefined,
   transport: boolean,
   ready: (request: T) => boolean,
   offered: (request: T) => boolean | undefined,
   dirty: (request: T) => boolean = () => false,
+  sending: (request: T) => boolean = () => false,
 ): T[] {
+  const ownerKey = (request: T) =>
+    "owner" in request
+      ? request.owner.kind === "session"
+        ? `session:${request.owner.sessionID}`
+        : `location:${request.owner.directory}`
+      : `session:${request.sessionID}`;
   const retained = previous &&
     candidates.find((request) =>
-      request.id === previous.id && request.sessionID === previous.sessionID
+      request.id === previous.id && ownerKey(request) === ownerKey(previous)
     );
   if (!transport) return retained && dirty(retained) ? [retained] : [];
+  if (retained && sending(retained)) return [retained];
   // Loss of freshness and the readiness frame can arrive in either order.
   // An explicit absence still drops the identity from candidates entirely.
   if (retained && (!ready(retained) || offered(retained) === undefined)) {
@@ -117,8 +130,7 @@ export interface RequestLifetime extends InputPhase {
   /** Client-local receipt clock of this identity; never a server timestamp. */
   arrivedAt?: number;
 }
-const key = (kind: RequestKind, id: string) =>
-  `${kind === "permission" ? "permission" : "input"}:${id}`;
+const key = (kind: RequestKind, id: string) => `${kind}:${id}`;
 type DeletionLookup = (
   id: string,
 ) =>
@@ -167,7 +179,6 @@ export class RequestLifetimes {
   #records = new Map<string, RequestLifetime>();
   #unverified = new WeakSet<RequestLifetime>();
   #restoredReplies = new WeakSet<RequestLifetime>();
-  #questionForms = new Map<string, string>();
   #consumed = new WeakSet<RequestLifetime>();
   #listeners = new Set<() => void>();
   #revision = 0;
@@ -211,7 +222,7 @@ export class RequestLifetimes {
     );
   }
   restore(value: unknown): void {
-    for (const [key, row] of value as [string, RequestLifetime][]) {
+    for (const [storedKey, row] of value as [string, RequestLifetime][]) {
       // Saved input is custody, not fresh server authority or a new arrival.
       const restored: RequestLifetime = { ...row, arrivedAt: undefined };
       if (row.replyIntent) {
@@ -222,10 +233,14 @@ export class RequestLifetimes {
         };
       }
       this.#unverified.add(restored);
-      this.#records.set(key, restored);
-      if (row.form?.questionID) {
-        this.#questionForms.set(row.form.questionID, row.form.id);
-      }
+      const legacy = storedKey.startsWith("input:");
+      // One older row held a question-presented form and its question. The
+      // question owns that identity and the draft; the form is not a second one.
+      if (legacy && row.question) restored.form = undefined;
+      const restoredKey = legacy
+        ? key(row.question ? "question" : "form", row.id)
+        : storedKey;
+      this.#records.set(restoredKey, restored);
     }
     this.#changed();
   }
@@ -262,9 +277,18 @@ export class RequestLifetimes {
     }
   }
   get(kind: RequestKind, id: string): RequestLifetime | undefined {
-    return this.#records.get(
-      key(kind, kind === "question" ? this.#questionForms.get(id) ?? id : id),
-    );
+    return this.#records.get(key(kind, id));
+  }
+  /** Mark pending requests unverified on disconnect without losing drafts or reply custody. */
+  markUnverified(): void {
+    let changed = false;
+    for (const row of this.#records.values()) {
+      if (row.state === "pending" && !this.#unverified.has(row)) {
+        this.#unverified.add(row);
+        changed = true;
+      }
+    }
+    if (changed) this.#changed();
   }
   /** Transcript and background delivery lease the same scoped inventory. */
   readPermissions(
@@ -697,15 +721,6 @@ export class RequestLifetimes {
       op.op === "permission.remove" || op.op === "question.remove" ||
       op.op === "form.remove"
     ) {
-      const row = this.get(kind, op.requestID);
-      if (
-        kind === "question" && row?.form && row.form.presentation !== "question"
-      ) {
-        this.#retireDisclosure("question", row.question);
-        row.question = undefined;
-        this.#changed();
-        return;
-      }
       this.retire(kind, op.requestID, "settled-remotely", "native retirement");
       return;
     }
@@ -713,29 +728,9 @@ export class RequestLifetimes {
       op.op !== "permission.upsert" && op.op !== "question.upsert" &&
       op.op !== "form.upsert"
     ) return;
-    if (op.op === "form.upsert" && op.request.questionID) {
-      const questionID = formQuestionID(op.request);
-      if (questionID && questionID !== op.request.id) {
-        const source = key("question", questionID),
-          target = key("form", op.request.id);
-        const question = this.#records.get(source);
-        if (question && !this.#records.has(target)) {
-          question.id = op.request.id;
-          this.#records.set(target, question);
-        }
-        this.#records.delete(source);
-        this.#questionForms.set(questionID, op.request.id);
-      }
-    }
     const previous = this.get(kind, op.request.id);
     const { phase } = inputTransition(previous, { type: "observe" });
     if (!phase) return;
-    // The typed inventory owns its presentation. A lagging question inventory
-    // cannot recreate the removed compatibility projection of that same input.
-    if (
-      op.op === "question.upsert" && previous?.form &&
-      previous.form.presentation !== "question"
-    ) return;
     const row: RequestLifetime = previous ??
       {
         id: op.request.id,
@@ -763,34 +758,10 @@ export class RequestLifetimes {
       row.sessionID = op.request.sessionID;
     }
     if (op.op === "form.upsert") {
-      const question = row.question;
       row.form = op.request;
       row.sessionID = op.request.owner.kind === "session"
         ? op.request.owner.sessionID
         : undefined;
-      if (op.request.presentation !== "question") row.question = undefined;
-      else if (row.sessionID) {
-        row.question = {
-          id: formQuestionID(op.request)!,
-          sessionID: row.sessionID,
-          questions: op.request.fields.map((field) => ({
-            header: field.title,
-            text: field.description ?? field.title ?? field.key,
-            options: field.type === "string" || field.type === "multiselect"
-              ? field.options?.map((option) => ({
-                label: option.label,
-                description: option.description,
-              })) ?? []
-              : [],
-            multiple: field.type === "multiselect",
-            custom: (field.type === "string" || field.type === "multiselect") &&
-              !!field.custom,
-          })),
-        };
-      }
-      if (question && row.question?.sessionID !== question.sessionID) {
-        this.#retireDisclosure("question", question);
-      }
     }
     if (row.sessionID && this.#deleted(row.sessionID)) {
       Object.assign(
@@ -886,13 +857,16 @@ export class RequestLifetimes {
     result?: unknown,
   ): void {
     if (state.phase !== "succeeded" && state.phase !== "failed") return;
-    const kind = state.method === "permission.reply"
+    const kind: RequestKind | undefined = state.method === "permission.reply"
       ? "permission"
       : state.method === "question.reply" || state.method === "question.reject"
       ? "question"
+      : state.method === "form.reply" || state.method === "form.cancel"
+      ? "form"
       : undefined;
     if (!kind) return;
     for (const row of this.#records.values()) {
+      if (this.#records.get(key(kind, row.id)) !== row) continue;
       const intent = row.replyIntent;
       if (
         intent?.key !== state.ref.key || intent.clientID !== state.ref.clientID
@@ -962,6 +936,8 @@ export class RequestLifetimes {
         "answer",
         () =>
           admit(() => rpc.call("form.reply", { requestID, answer }, options)),
+        undefined,
+        options?.intent,
       );
     }
     const { requestID, message } = reply;
@@ -971,6 +947,8 @@ export class RequestLifetimes {
       "decline",
       () =>
         admit(() => rpc.call("form.cancel", { requestID, message }, options)),
+      undefined,
+      options?.intent,
     );
   }
   #questionModels = new WeakMap<RequestLifetime, QuestionForm>();
@@ -1114,7 +1092,7 @@ export class RequestLifetimes {
           row.draft = undefined;
           this.#consumed.add(row);
           this.#retire(
-            row.kind === "permission" ? "permission" : "form",
+            row.permission ? "permission" : row.question ? "question" : "form",
             row.id,
             "retired",
             "session deleted",
@@ -1305,6 +1283,7 @@ export function isReplyResolvedAbsent(
 export function absentReplyText(row: RequestLifetime): string[] {
   if (typeof row.draft === "string") return row.draft ? [row.draft] : [];
   const form = row.draft as import("./forms.ts").FormState | undefined;
+  if (row.form && form) return formAnswerText(row.form, form);
   return Object.values(form?.drafts ?? {}).flatMap((draft) =>
     draft.choice?.own ? [draft.choice.own] : []
   );

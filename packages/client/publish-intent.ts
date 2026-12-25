@@ -260,9 +260,17 @@ export function durableChoices<T, S = T>(o: {
   ): Promise<void>;
   retire?(value: T, intent: ClientIntent): void | Promise<void>;
   failed(key: string | undefined, cause: unknown): void;
+  check?: Pick<RequestTracker, "stageStorage">;
+  identify?(value: T): { method: string; sessionID?: string };
 }) {
   const pending = new Map<string, IntentFlight<Choice<T>>>();
+  const retained = new Map<
+    string,
+    [string, IntentFlight<Choice<T>>, boolean?]
+  >();
   let scope: string | undefined;
+  let attachGeneration = 0;
+  let stopped = false;
   function record(choice: Choice<T>): SavedChoice<T | S> {
     const { value, intent, admission, steps } = choice;
     return {
@@ -278,13 +286,34 @@ export function durableChoices<T, S = T>(o: {
     // With no journal configured, no durable reference can prevent retirement.
     if (!key || storage === undefined) return true;
     if (storage === null) return false;
-    const bytes = pending.size
-      ? JSON.stringify([...pending].map(([key, pair]) => [
-        key,
-        record(pair.flight),
-        pair.queued && record(pair.queued),
-      ]))
-      : undefined;
+    const entries: [
+      string,
+      SavedChoice<T | S>,
+      SavedChoice<T | S> | undefined,
+      boolean?,
+    ][] = [
+      ...[...pending].map(([key, pair]) =>
+        [key, record(pair.flight), pair.queued && record(pair.queued)] as [
+          string,
+          SavedChoice<T | S>,
+          SavedChoice<T | S> | undefined,
+        ]
+      ),
+      ...[...retained.values()].map(([key, pair, parked]) =>
+        [
+          key,
+          record(pair.flight),
+          pair.queued && record(pair.queued),
+          ...(parked || pending.has(key) ? [true] : []),
+        ] as [
+          string,
+          SavedChoice<T | S>,
+          SavedChoice<T | S> | undefined,
+          boolean?,
+        ]
+      ),
+    ];
+    const bytes = entries.length ? JSON.stringify(entries) : undefined;
     return tryStorageOperation(() => {
       if (bytes === undefined) storage.removeItem(key);
       else storage.setItem(key, bytes);
@@ -321,7 +350,9 @@ export function durableChoices<T, S = T>(o: {
   function attach(clientID: string, principal?: string) {
     const next = o.storageKey(principal);
     if (next === scope) return;
+    const generation = ++attachGeneration;
     pending.clear();
+    retained.clear();
     scope = next;
     try {
       const bytes = tryStorageOperation(() => o.storage?.getItem(next));
@@ -329,17 +360,38 @@ export function durableChoices<T, S = T>(o: {
         string,
         SavedChoice<S>,
         SavedChoice<S> | null,
+        boolean?,
       ][];
-      for (const [key, flight, queued] of records) {
+      for (const [key, flight, queued, parked] of records) {
         try {
           if (typeof key !== "string") {
             throw new TypeError("Invalid setting key");
           }
-          pending.set(key, {
+          const pair: IntentFlight<Choice<T>> = {
             flight: restore(key, flight, clientID, principal),
             ...(queued &&
               { queued: restore(key, queued, clientID, principal) }),
-          });
+          };
+          const intentKey = pair.flight.intent.key;
+          retained.set(intentKey, [key, pair, parked === true]);
+          if (parked === true) continue;
+          stageStoredIntent(
+            o.check,
+            o.identify,
+            pair,
+            (result, keepParked) => {
+              if (stopped || attachGeneration !== generation) return;
+              if (keepParked || result && pending.has(key)) {
+                retained.set(intentKey, [key, pair, true]);
+              } else {
+                retained.delete(intentKey);
+                if (result) pending.set(key, result);
+              }
+              saveProgress(key);
+              o.publish();
+              pump();
+            },
+          );
         } catch (cause) {
           o.failed(key, cause);
         }
@@ -467,7 +519,10 @@ export function durableChoices<T, S = T>(o: {
       return (pair?.queued ?? pair?.flight)?.value;
     },
     stop() {
+      stopped = true;
+      attachGeneration++;
       pending.clear();
+      retained.clear();
     },
   };
 }

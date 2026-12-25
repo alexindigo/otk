@@ -126,10 +126,10 @@ Deno.test("V2 request events make canonical requests available before attention 
     (await f.pending.questions.listQuestions(root)).map((r) => r.id),
     ["frm_event"],
   );
-  assertEquals((await f.pending.forms.list()).map((r) => r.id), ["frm_event"]);
   assertEquals(
-    Reflect.get((await f.pending.forms.list())[0], "presentation"),
-    "question",
+    await f.pending.forms.list(),
+    [],
+    "Compatible question-form emits as question only, never duplicated in forms.list",
   );
   f.pending.replacePermissions(location, [{
     id: "per_two",
@@ -142,7 +142,11 @@ Deno.test("V2 request events make canonical requests available before attention 
     (await f.pending.permissions.listPermissions(root)).map((r) => r.id),
     ["per_two"],
   );
-  assertEquals((await f.pending.forms.list()).length, 1);
+  assertEquals(
+    (await f.pending.questions.listQuestions(root)).map((r) => r.id),
+    ["frm_event"],
+  );
+  assertEquals(await f.pending.forms.list(), []);
 });
 function fixture() {
   const calls: { path: string; body: unknown; headers: Headers }[] = [];
@@ -280,12 +284,18 @@ for (
     assertEquals(f.calls.length, 1);
     f.response(() => Promise.resolve(Response.json({ data: [] })));
     assertEquals(await f.pending.permissions.currentPermissions!(helper), []);
-    assertEquals(f.pending.settled("permission", request.id), true);
+    assertEquals(
+      f.pending.settled("permission", request.id),
+      false,
+      "Inventory absence removes without permanent tombstoning (B1)",
+    );
+    assertEquals(await f.pending.permissions.listPermissions(root), []);
     f.pending.replacePermissions(location, [request]);
     f.pending.acceptPermission(location, request);
+    f.response(() => Promise.resolve(new Response(null, { status: 204 })));
     await f.pending.permissions.replyPermission(reply, f.operation);
     assertEquals(await f.pending.permissions.listPermissions(root), []);
-    assertEquals(f.calls.length, 2);
+    assertEquals(f.calls.length, 3);
   });
 }
 Deno.test("V2 global-owner forms retain location and typed answers, failures retain pending drafts", async () => {
@@ -469,7 +479,7 @@ Deno.test("V2 question compatibility projects only question-tagged string/choice
     (await f.pending.questions.listQuestions(root)).map((q) => q.id),
     ["frm_question"],
   );
-  assertEquals((await f.pending.forms.list()).length, 2);
+  assertEquals((await f.pending.forms.list()).map((f) => f.id), ["frm_number"]);
   await f.pending.questions.answerQuestion("frm_question", [["Visible label"], [
     "custom",
     "second",

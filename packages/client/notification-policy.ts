@@ -26,7 +26,8 @@ export function presentedOnScreen(
   >,
 ): boolean {
   const ref = note.sessionRef,
-    request = note.kind === "permission" || note.kind === "question",
+    request = note.kind === "permission" || note.kind === "question" ||
+      note.kind === "form",
     open = request ? ctx.requests ?? ctx.open : ctx.open;
   if (!ref || !open || !ctx.focused || !ctx.visible) return false;
   if (ref.sidecar !== open.sidecar) return false;

@@ -27,12 +27,17 @@ import {
 import type { EntryChanges } from "./entry-observations.ts";
 import type { Note } from "./notifications.ts";
 type IndexFrame = Extract<ServerFrame, { t: "index.snapshot" | "index.patch" }>;
+type InputKind = "permission" | "question" | "form";
+const inputToken = (kind: Note["kind"], request: string) =>
+  `${kind}/${request}`;
 interface Facts {
   working: boolean;
   permissions: number;
   permissionIDs: readonly string[];
   questions: number;
   questionIDs: readonly string[];
+  forms: number;
+  formIDs: readonly string[];
   errorIdentity: string;
   error?: string;
   observations?: ErrorObservation[];
@@ -61,13 +66,22 @@ function diagnosticFacts(
 const facts = (entry?: IndexEntry): Facts | undefined => {
   if (!entry || entry.deleted || entry.archived) return;
   const { diagnostic, native } = decodeIndexObservation(entry);
+  const permissionIDs = native?.permissions?.keys ?? [];
+  const questionIDs = native?.questions?.keys ?? native?.inputs?.keys ?? [];
+  const formIDs = native?.forms?.keys ?? [];
   return {
     // Index-only changes can enrich diagnostics, but cannot prove work.
     working: false,
-    permissions: diagnostic.permissions,
-    permissionIDs: native?.permissions?.keys ?? [],
-    questions: diagnostic.questions,
-    questionIDs: native?.inputs?.keys ?? [],
+    permissions: native?.permissions
+      ? permissionIDs.length
+      : diagnostic.permissions,
+    permissionIDs,
+    questions: native?.questions || native?.inputs
+      ? questionIDs.length
+      : diagnostic.questions,
+    questionIDs,
+    forms: formIDs.length,
+    formIDs,
     ...diagnosticFacts(entry),
     directory: entry.directory,
     title: entry.title,
@@ -83,14 +97,24 @@ function publishedFacts(
 ): Facts | undefined {
   if (!entry || entry.deleted || entry.archived) return;
   const evidence = entity?.evidence;
+  const permissionIDs = evidence?.requests?.permissions.map(({ id }) => id) ??
+    [];
+  const questionIDs = evidence?.requests?.questions.map(({ id }) => id) ?? [];
+  const formIDs = evidence?.requests?.forms?.map(({ id }) => id) ?? [];
   return {
     title: entry.title,
     directory: entry.directory,
     working: evidence?.work === true,
-    permissions: evidence?.permissions ?? 0,
-    permissionIDs: evidence?.requests?.permissions.map(({ id }) => id) ?? [],
-    questions: evidence?.questions ?? 0,
-    questionIDs: evidence?.requests?.questions.map(({ id }) => id) ?? [],
+    permissions: evidence?.requests
+      ? permissionIDs.length
+      : (evidence?.permissions ?? 0),
+    permissionIDs,
+    questions: evidence?.requests
+      ? questionIDs.length
+      : (evidence?.questions ?? 0),
+    questionIDs,
+    forms: evidence?.requests ? formIDs.length : (evidence?.forms ?? 0),
+    formIDs,
     ...diagnosticFacts(entry),
     terminal: entity?.terminal,
     runID: entity?.runID,
@@ -117,17 +141,20 @@ export class NotificationTriggers {
   #held = new Map<string, {
     note: Note;
     requests: readonly string[];
-    presented?: { request: string; note: Note };
+    presented?: { kind: InputKind; request: string; note: Note };
   }>();
   #delivered = new Map<string, Set<string>>();
   #outcomes = new Map<string, Note>();
   #flush(): void {
     for (const [id, held] of this.#held) {
+      const kind = held.note.kind as InputKind;
       const delivered = this.#delivered.get(id) ?? new Set<string>();
       const eligible = held.requests;
-      const fresh = eligible.filter((request) => !delivered.has(request));
+      const fresh = eligible.filter((request) =>
+        !delivered.has(inputToken(kind, request))
+      );
       if (
-        !fresh.length && held.presented &&
+        !fresh.length && held.presented && held.presented.kind === kind &&
         eligible.includes(held.presented.request)
       ) continue;
       const requests = fresh.length ? fresh : eligible.slice(0, 1);
@@ -137,17 +164,21 @@ export class NotificationTriggers {
       }
       for (const request of requests) {
         const previous = held.presented?.note;
-        const note = { ...held.note, dismissalKey: `permission/${request}` };
-        const repeated = delivered.has(request);
-        delivered.add(request);
+        const dismissalKey = inputToken(kind, request);
+        const note = { ...held.note, dismissalKey };
+        const repeated = delivered.has(dismissalKey);
+        delivered.add(dismissalKey);
         this.#delivered.set(id, delivered);
-        held.presented = { request, note };
+        held.presented = { kind, request, note };
         this.emit(note, repeated ? previous ?? note : undefined);
       }
     }
   }
   #input(note: Note, requests: readonly string[]): void {
-    if (note.kind !== "permission" || !requests.length) {
+    if (
+      (note.kind !== "permission" && note.kind !== "question" &&
+        note.kind !== "form") || !requests.length
+    ) {
       this.#held.delete(note.id);
       this.emit(note);
       return;
@@ -371,6 +402,8 @@ export class NotificationTriggers {
         permissionIDs: [],
         questions: 0,
         questionIDs: [],
+        forms: 0,
+        formIDs: [],
         errorIdentity: "",
         title: "",
       };
@@ -442,7 +475,7 @@ export class NotificationTriggers {
     }
     if (
       !previous && !finished && !entry.permissions && !entry.questions &&
-      !entry.error
+      !entry.forms && !entry.error
     ) return;
     const priorOutcome = this.#outcomes.get(id);
     if (
@@ -549,7 +582,8 @@ export class NotificationTriggers {
       outcome !== "succeeded" &&
       !entry.working &&
       !entry.permissions &&
-      !entry.questions
+      !entry.questions &&
+      !entry.forms
     ) {
       // A terminal arriving after its facts must not replace those facts with
       // generic copy when its terminal outcome is still unknown.
@@ -581,13 +615,15 @@ export class NotificationTriggers {
   #resolveInput(
     id: string,
     entry: Facts,
-  ): "permission" | "question" | undefined {
+  ): InputKind | undefined {
     const pending = this.#kinds.get(id);
     const resolved = (pending === "permission" && !entry.permissions) ||
-      (pending === "question" && !entry.questions);
+      (pending === "question" && !entry.questions) ||
+      (pending === "form" && !entry.forms);
     if (!resolved) return undefined;
     if (entry.permissions) return "permission";
     if (entry.questions) return "question";
+    if (entry.forms) return "form";
     // Retire the old input before its root ID can acquire a completion owner.
     this.#kinds.delete(id);
     this.#retractInput(id);
@@ -599,40 +635,56 @@ export class NotificationTriggers {
     entry: Facts,
     old: Pick<
       Facts,
-      "permissions" | "permissionIDs" | "questions" | "questionIDs"
+      | "permissions"
+      | "permissionIDs"
+      | "questions"
+      | "questionIDs"
+      | "forms"
+      | "formIDs"
     >,
-    remaining?: "permission" | "question",
+    remaining?: InputKind,
   ): void {
     const newQuestion = entry.questionIDs.find((id) =>
       !old.questionIDs.includes(id)
     );
+    const newForm = entry.formIDs.find((id) => !old.formIDs.includes(id));
     const newPermission = entry.permissions > old.permissions ||
       entry.permissions > 0 &&
         entry.permissionIDs.some((id) => !old.permissionIDs.includes(id));
-    const kind: Note["kind"] | undefined =
+    const heldKind = this.#held.get(id)?.note.kind;
+    const kind: InputKind | undefined =
       entry.questions > 0 && (newQuestion || entry.questions > old.questions)
         ? "question"
-        : newPermission || this.#held.has(id) && entry.permissions > 0
+        : entry.forms > 0 && (newForm || entry.forms > old.forms)
+        ? "form"
+        : newPermission || heldKind === "permission" && entry.permissions > 0
         ? "permission"
+        : heldKind === "question" && entry.questions > 0
+        ? "question"
+        : heldKind === "form" && entry.forms > 0
+        ? "form"
         : remaining;
     if (kind) {
       // Ordinary completion and input attention historically replace one root
       // note. Do not retain a stale alias that could later retract its input.
       if (this.#outcomes.get(id)?.id === id) this.#outcomes.delete(id);
       this.#kinds.set(id, kind);
+      const requests = kind === "permission"
+        ? entry.permissionIDs
+        : kind === "question"
+        ? entry.questionIDs
+        : entry.formIDs;
+      const title = kind === "permission"
+        ? "Permission needed"
+        : kind === "question"
+        ? "Question needs input"
+        : "Form needs input";
       this.#input(
         {
           id,
           kind,
-          ...(kind === "question" && (newQuestion ?? entry.questionIDs[0])
-            ? {
-              dismissalKey: `question/${newQuestion ?? entry.questionIDs[0]}`,
-            }
-            : {}),
           sessionRef: { sidecar, session },
-          title: kind === "permission"
-            ? "Permission needed"
-            : "Question needs input",
+          title,
           body: sessionTitle(session, entry.title),
           actions: [{
             label: "Open",
@@ -641,7 +693,7 @@ export class NotificationTriggers {
             default: true,
           }],
         },
-        entry.permissionIDs,
+        requests,
       );
     }
   }

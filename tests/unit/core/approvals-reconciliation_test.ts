@@ -7,7 +7,9 @@ import type { Harness } from "@otk/harness";
 import type { PermissionRequest, ServerFrame } from "@otk/protocol";
 import { OperationFailure } from "@otk/protocol";
 import { PermissionFeature } from "../../../core/features/approvals.ts";
+import { bindReportedReads } from "../../../core/reports/reads.ts";
 import { IndexStore, RpcRegistry } from "../../../core/mod.ts";
+import { InstanceRegistry } from "../../../core/instances.ts";
 import { fixture } from "../../support/config.ts";
 import { waitFor } from "../../support/wait-for.ts";
 import { permissionEntry as entry } from "../../support/hosted-approvals.ts";
@@ -301,7 +303,10 @@ test("automatic refusal is attempted once per identity across changed details, a
   });
   try {
     store.setAuto("tstv1-root", true);
-    index.reset([entry("tstv1-root")]);
+    index.reset([{
+      ...entry("tstv1-root"),
+      activity: { permissions: { keys: ["ask"], fresh: true } },
+    }]);
     await waitFor(
       () => store.list(["tstv1-root"], undefined, 101)[0]?.outcome,
       (s) => s === "failed",
@@ -319,36 +324,161 @@ test("automatic refusal is attempted once per identity across changed details, a
       1,
       "unrelated updates do not rediscover the failed request",
     );
-    index.upsert(entry("tstv1-root"));
+    // An identical republish with no permission change does not trigger a scan.
+    index.upsert({
+      ...entry("tstv1-root"),
+      activity: { permissions: { keys: ["ask"], fresh: true } },
+    });
     await tick();
-    assertEquals(
-      lists,
-      2,
-      "a relevant inventory signal rediscovers it without another reply",
-    );
+    assertEquals(lists, 1);
+    assertEquals(attempts, 1);
+    // A freshness transition (false -> true) triggers rediscovery without another reply.
+    index.upsert({
+      ...entry("tstv1-root"),
+      activity: { permissions: { keys: ["ask"], fresh: false } },
+    });
+    await tick();
+    index.upsert({
+      ...entry("tstv1-root"),
+      activity: { permissions: { keys: ["ask"], fresh: true } },
+    });
+    await waitFor(() => lists, (n) => n >= 2);
     assertEquals(attempts, 1);
     request = {
       ...request,
       detail: { kind: "bash", command: "printf changed" },
     };
-    index.upsert(entry("tstv1-root"));
+    index.upsert({
+      ...entry("tstv1-root"),
+      activity: { permissions: { keys: ["ask"], fresh: true } },
+    });
     await tick();
     assertEquals(attempts, 1);
-    index.reset([entry("tstv1-root")]);
+    index.reset([{
+      ...entry("tstv1-root"),
+      activity: { permissions: { keys: ["ask"], fresh: true } },
+    }]);
     await tick();
     assertEquals(attempts, 1);
     present = false;
-    index.upsert(entry("tstv1-root"));
+    index.upsert({
+      ...entry("tstv1-root"),
+      activity: { permissions: { keys: ["ask"], fresh: true } },
+    });
     await tick();
     present = true;
-    index.reset([entry("tstv1-root")]);
+    index.reset([{
+      ...entry("tstv1-root"),
+      activity: { permissions: { keys: ["ask"], fresh: true } },
+    }]);
     feature.connection("reconnecting");
     feature.connection("connected");
     await tick();
     assertEquals(attempts, 1);
+    // Same-count identity swap triggers #scan and auto-approves the new key.
     request = { ...request, id: "new-identity" };
-    index.upsert(entry("tstv1-root"));
+    index.upsert({
+      ...entry("tstv1-root"),
+      activity: { permissions: { keys: ["new-identity"], fresh: true } },
+    });
     await waitFor(() => attempts, (n) => n === 2);
+  } finally {
+    feature.close();
+    db.close();
+  }
+});
+
+test("C4: #scan intersects reported permissions with fresh activity.permissions.keys and ignores stale keys", async () => {
+  const db = new OtkDb(await fixture(), [permissionMigrations], {
+    busyms: 5000,
+  });
+  const store = new PermissionStore(db), index = new IndexStore();
+  const makeRequest = (id: string): PermissionRequest => ({
+    id,
+    sessionID: "tstv1-root",
+    kind: "read",
+    title: "Read",
+    time: 1,
+    patterns: ["file.ts"],
+    alwaysPatterns: [],
+    options: standardPermissionOptions,
+    detail: { kind: "generic", summary: "file.ts" },
+  });
+  const replied: string[] = [];
+  const capability = {
+    listPermissions: () => Promise.resolve([]),
+    replyPermission: (reply: { requestID: string }) => {
+      replied.push(reply.requestID);
+      return Promise.resolve();
+    },
+  };
+  const core = {
+    kind: "test",
+    version: "1",
+    start: () => Promise.resolve(),
+    stop: () => Promise.resolve(),
+    subscriptions() {},
+    identities: () => Promise.resolve([]),
+    getSession: () => Promise.reject(new Error("unused")),
+    listChildren: () => Promise.resolve([]),
+    listSessions: () =>
+      Promise.resolve({ items: [], older: null, generation: "fixture" }),
+    listMessages: () => Promise.reject(new Error("unused")),
+    createSession: () => Promise.reject(new Error("unused")),
+  };
+  let reported: PermissionRequest[] = [
+    makeRequest("stale-perm"),
+    makeRequest("live-perm"),
+  ];
+  bindReportedReads(core, () =>
+    ({
+      requestViews: () =>
+        reported.map((request) => ({ op: "permission.upsert", request })),
+      requestsCovered: () => true,
+    }) as unknown as NonNullable<
+      Parameters<typeof bindReportedReads>[1] extends () => infer R ? R : never
+    >);
+  const instances = new InstanceRegistry(
+    { id: "host", kind: "test" },
+    { core, capabilities: { permissions: capability } } as unknown as Harness,
+    undefined,
+    true,
+  );
+  instances.default.connectionState = "connected";
+  const feature = new PermissionFeature(store, index, undefined, instances);
+  feature.instanceConnection("host", "connected");
+  try {
+    store.setAuto("tstv1-root", true);
+    // When fresh: false, neither stale-perm nor live-perm may be auto-approved.
+    index.reset([{
+      ...entry("tstv1-root"),
+      activityAuthority: "current",
+      activity: {
+        permissions: { keys: ["stale-perm", "live-perm"], fresh: false },
+      },
+    }]);
+    await tick();
+    assertEquals(replied, []);
+
+    // When fresh: true with only ["live-perm"], stale-perm is excluded.
+    index.upsert({
+      ...entry("tstv1-root"),
+      activityAuthority: "current",
+      activity: { permissions: { keys: ["live-perm"], fresh: true } },
+    });
+    await waitFor(() => replied.length, (n) => n === 1);
+    await tick();
+    assertEquals(replied, ["live-perm"]);
+
+    // Same-count replacement from ["live-perm"] to ["perm-b"] scans and approves perm-b.
+    reported = [makeRequest("perm-b")];
+    index.upsert({
+      ...entry("tstv1-root"),
+      activityAuthority: "current",
+      activity: { permissions: { keys: ["perm-b"], fresh: true } },
+    });
+    await waitFor(() => replied.length, (n) => n === 2);
+    assertEquals(replied, ["live-perm", "perm-b"]);
   } finally {
     feature.close();
     db.close();

@@ -144,3 +144,167 @@ test("attentionOf confirms native permissions, retypes only matching inputs, and
     db.close();
   }
 });
+
+test("C2: pre-hydration retainedTerminals and restoreUnseenProjects honor session_run_seen, and transcriptFinish derives from EntityStates", async () => {
+  const db = new OtkDb(await fixture(), [
+    projectsMigrations,
+    tasksMigrations,
+    seenMigrations,
+    finishesMigrations,
+    projectTemplatesMigrations,
+  ], { busyms: 5000 });
+  const index = new IndexStore();
+  const seen = new Seen(db), finishes = new Finishes(db), tasks = new Tasks(db);
+  const inbox = new InboxFeature(
+    {
+      projects: new Projects(db),
+      tasks,
+      seen,
+      finishes,
+      templates: new ProjectTemplates(db),
+    },
+    index,
+    "alice",
+    () => Promise.resolve([]),
+  );
+  try {
+    // Pre-hydration V2 run acknowledgement suppresses restoration and retainedTerminals.
+    finishes.observe("v2-seen", 200);
+    seen.acknowledge("alice", "v2-seen", 200, undefined, "run-1");
+    finishes.observe("v2-newer", 300);
+    seen.acknowledge("alice", "v2-newer", 200, undefined, "run-1");
+    assertEquals(inbox.retainedTerminals(["v2-seen", "v2-newer"]), [
+      "v2-newer",
+    ]);
+    await inbox.restoreUnseenProjects(
+      "inst",
+      [
+        { id: "v2-seen", directory: "/p-seen", projectID: "p-seen" },
+        { id: "v2-newer", directory: "/p-newer", projectID: "p-newer" },
+      ],
+      () => true,
+    );
+    assertEquals(inbox.summaries.values.get("/p-seen"), undefined);
+    assertEquals(inbox.summaries.values.get("/p-newer")?.status, "finished");
+
+    // transcriptFinish derives from EntityStates (respects archived, delivered, closed task, run-scoped seen).
+    const baseEntry: IndexEntry = {
+      id: "arch",
+      title: "Archived",
+      directory: "/p",
+      projectID: "p",
+      timeCreated: 1,
+      timeUpdated: 2,
+      status: "idle",
+      archived: true,
+      activityAuthority: "current",
+      activity: { terminal: 200, outcome: "succeeded" },
+      attention: {
+        permissions: 0,
+        questions: 0,
+        childPermissions: 0,
+        childQuestions: 0,
+      },
+      digest: { state: "digesting", revision: 0, turns: {} },
+    };
+    index.upsert(baseEntry);
+    finishes.observe("arch", 200);
+    assertEquals(inbox.transcriptFinish("arch", 0), undefined);
+
+    index.upsert({
+      ...baseEntry,
+      id: "delivered",
+      parentID: "root-d",
+      archived: false,
+      activity: {
+        terminal: 200,
+        outcome: "succeeded",
+        delivered: { parentID: "root-d", receipt: "r1", terminal: 200 },
+      },
+    });
+    finishes.observe("delivered", 200);
+    assertEquals(inbox.transcriptFinish("delivered", 0), undefined);
+
+    const closedTask = tasks.create("/p", "Closed", ["closed-s"]);
+    tasks.close(closedTask.id);
+    index.upsert({
+      ...baseEntry,
+      id: "closed-s",
+      archived: false,
+      activity: { terminal: 200, outcome: "succeeded" },
+    });
+    finishes.observe("closed-s", 200);
+    assertEquals(inbox.transcriptFinish("closed-s", 0), undefined);
+
+    index.upsert({
+      ...baseEntry,
+      id: "v2-live",
+      archived: false,
+      activity: { terminal: 200, runID: "run-live", outcome: "succeeded" },
+    });
+    finishes.observe("v2-live", 200);
+    assertEquals(inbox.transcriptFinish("v2-live", 199), 200);
+    assertEquals(inbox.transcriptFinish("v2-live", 200), undefined);
+    let markNotified = 0;
+    const stopMarks = inbox.observeTranscriptMarks(() => markNotified++);
+    try {
+      seen.acknowledge("alice", "v2-live", 200, undefined, "run-live");
+      assertEquals(inbox.transcriptFinish("v2-live", 0), undefined);
+      assertEquals(markNotified > 0, true);
+    } finally {
+      stopMarks();
+    }
+  } finally {
+    inbox.close();
+    db.close();
+  }
+});
+
+test("C2: marks held before hydration need no store read and survive a restart", async () => {
+  const db = new OtkDb(await fixture(), [
+    projectsMigrations,
+    tasksMigrations,
+    seenMigrations,
+    finishesMigrations,
+    projectTemplatesMigrations,
+  ], { busyms: 5000 });
+  const seen = new Seen(db), finishes = new Finishes(db);
+  const open = () =>
+    new InboxFeature(
+      {
+        projects: new Projects(db),
+        tasks: new Tasks(db),
+        seen,
+        finishes,
+        templates: new ProjectTemplates(db),
+      },
+      new IndexStore(),
+      "alice",
+      () => Promise.resolve([]),
+    );
+  let inbox = open();
+  const prepare = db.connection.prepare.bind(db.connection);
+  try {
+    finishes.observe("early", 200);
+    seen.acknowledge("alice", "early", 198);
+    assertEquals(inbox.transcriptFinish("early", 199), 200);
+    assertEquals(inbox.transcriptFinish("early", 200), undefined);
+    const reads: string[] = [];
+    db.connection.prepare = ((sql: string) => {
+      if (/^\s*SELECT/i.test(sql)) reads.push(sql);
+      return prepare(sql);
+    }) as typeof db.connection.prepare;
+    seen.acknowledge("alice", "early", 200, undefined, "run-1");
+    assertEquals(inbox.transcriptFinish("early", 199), undefined);
+    assertEquals(reads, []);
+    db.connection.prepare = prepare;
+    inbox.close();
+    inbox = open();
+    assertEquals(inbox.transcriptFinish("early", 199), undefined);
+    assertEquals(inbox.retainedTerminals(["early"]), []);
+  } finally {
+    db.connection.prepare = prepare;
+    inbox.close();
+    db.close();
+  }
+});

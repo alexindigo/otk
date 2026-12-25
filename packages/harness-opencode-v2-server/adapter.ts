@@ -114,7 +114,12 @@ import {
   withSessionActivity,
 } from "./recency.ts";
 import { commands } from "./commands.ts";
-import { pendingReport, type PendingRoute, V2Pending } from "./pending.ts";
+import {
+  locationKey,
+  pendingReport,
+  type PendingRoute,
+  V2Pending,
+} from "./pending.ts";
 import { V2Prompt } from "./prompt.ts";
 import { parkedShellResult, V2Shells } from "./shells.ts";
 import { createSessionTransfer, type SessionTransferDeps } from "./transfer.ts";
@@ -333,7 +338,17 @@ export class OpencodeV2ServerAdapter implements Adapter {
   #refresh?: EventRefresh;
   #metadataRefresh = new Map<string, MetadataRefresh>();
   #inventoryChanges?: Map<string, PendingRoute | undefined>;
+  #dirInventoryChanges = new Map<
+    string,
+    Map<string, PendingRoute | undefined>
+  >();
   #requestCoverage = new Set<string>();
+  #dirLocations = new Map<string, string[]>();
+  #sessionLocations = new Map<
+    string,
+    { directory: string; workspaceID?: string }
+  >();
+  #attemptedDirInventory = new Set<string>();
   /** Sessions whose request coverage verdict has been reported this epoch. */
   #coverageReported = new Set<string>();
   #executionRevision = 0;
@@ -436,9 +451,13 @@ export class OpencodeV2ServerAdapter implements Adapter {
           this.#refresh?.cancel();
           this.#metadataRefresh.clear();
           this.#inventoryChanges = undefined;
+          this.#dirInventoryChanges.clear();
           this.#activeRead = undefined;
           this.#activityCurrent = false;
           this.#requestCoverage.clear();
+          this.#dirLocations.clear();
+          this.#sessionLocations.clear();
+          this.#attemptedDirInventory.clear();
           this.#coverageReported.clear();
           this.#completion.clear();
           this.#completionReads.clear();
@@ -608,16 +627,40 @@ export class OpencodeV2ServerAdapter implements Adapter {
               request,
             }),
         ).catch((error) => this.diagnostic(error)),
-      (row, removed) =>
-        this.#inventoryChanges?.set(
-          `${row.kind}:${row.id}`,
-          removed ? undefined : row,
-        ),
+      (row, removed) => {
+        const key = `${row.kind}:${row.id}`;
+        const value = removed ? undefined : row;
+        this.#inventoryChanges?.set(key, value);
+        this.#dirInventoryChanges.get(locationKey(row))?.set(key, value);
+      },
       this.#reportPending.bind(this),
       readPendingClient,
       (value) => {
         const stream = this.#reportStream;
         if (stream) config.report.requestsAtLocation?.({ stream, ...value });
+      },
+      async (nativeID, signal) => {
+        const life = this.#refresh?.signal;
+        if (!life || life.aborted) return undefined;
+        const owned = signal ? AbortSignal.any([life, signal]) : life;
+        try {
+          const raw = await this.stream.readClient.read(
+            (api) =>
+              api.session.get({ sessionID: nativeID }, { signal: owned }),
+            owned,
+            "interactive",
+          );
+          if (owned.aborted || !this.#errors.accepts(ids.encode(raw.id))) {
+            return undefined;
+          }
+          this.#observeSessionLocation(ids.encode(raw.id), raw.location);
+          return raw.location;
+        } catch (error) {
+          if (error instanceof V2MissingSession || owned.aborted) {
+            return undefined;
+          }
+          throw error;
+        }
       },
     );
     this.prompts = new V2Prompt(
@@ -992,6 +1035,12 @@ export class OpencodeV2ServerAdapter implements Adapter {
     await this.transcript.stop();
     await this.prompts.stop();
     this.pending.clear();
+    this.#dirInventoryChanges.clear();
+    this.#requestCoverage.clear();
+    this.#dirLocations.clear();
+    this.#sessionLocations.clear();
+    this.#attemptedDirInventory.clear();
+    this.#coverageReported.clear();
     this.#running.clear();
     this.#shells.clear();
     this.#finished.clear();
@@ -1193,8 +1242,30 @@ export class OpencodeV2ServerAdapter implements Adapter {
     id: string,
     location: Parameters<V2Pending["locateOwner"]>[1],
   ): void {
+    this.#sessionLocations.set(id, location);
     this.#cache.observeDirectory(id, location.directory);
     this.pending.locateOwner(id, location);
+  }
+
+  #isLocationCovered(
+    location: { directory: string; workspaceID?: string },
+    inventory: "permission" | "form",
+    exact: boolean,
+  ): boolean {
+    if (exact) {
+      return this.#requestCoverage.has(
+        JSON.stringify([inventory, locationKey(location)]),
+      );
+    }
+    const keys = this.#dirLocations.get(location.directory);
+    if (!keys?.length) {
+      return this.#requestCoverage.has(
+        JSON.stringify([inventory, locationKey(location)]),
+      );
+    }
+    return keys.every((key) =>
+      this.#requestCoverage.has(JSON.stringify([inventory, key]))
+    );
   }
 
   #reportPending(id: string, op: Parameters<V2Pending["changed"]>[1]): void {
@@ -1210,8 +1281,10 @@ export class OpencodeV2ServerAdapter implements Adapter {
 
   #reportPendingCoverage(id: string): void {
     const stream = this.#reportStream;
-    const directory = this.#cache.directory(id);
+    const exact = this.#sessionLocations.get(id);
+    const directory = exact?.directory ?? this.#cache.directory(id);
     if (!stream || !directory) return;
+    const location = exact ?? { directory };
     this.#coverageReported.add(id);
     const views = this.pending.viewIDs(id);
     for (const kind of ["permission", "form", "question"] as const) {
@@ -1222,10 +1295,9 @@ export class OpencodeV2ServerAdapter implements Adapter {
         complete: {
           kind,
           ids: views[kind],
-          authority:
-            this.#requestCoverage.has(JSON.stringify([inventory, directory]))
-              ? "current"
-              : "unknown",
+          authority: this.#isLocationCovered(location, inventory, !!exact)
+            ? "current"
+            : "unknown",
         },
       });
     }
@@ -1303,8 +1375,22 @@ export class OpencodeV2ServerAdapter implements Adapter {
     this.#publishMetadata(entry);
     // A session admitted after bootstrap joins its location's known request
     // coverage; bootstrap batches report theirs once the inventory commits.
-    if (!this.#sessionBatch && !this.#coverageReported.has(entry.id)) {
-      this.#reportPendingCoverage(entry.id);
+    if (!this.#sessionBatch) {
+      const exact = this.#sessionLocations.get(entry.id);
+      const directory = exact?.directory ?? this.#cache.directory(entry.id);
+      const location = exact ?? (directory ? { directory } : undefined);
+      const covered = !location ||
+        (this.#isLocationCovered(location, "permission", !!exact) &&
+          this.#isLocationCovered(location, "form", !!exact));
+      if (!this.#coverageReported.has(entry.id) || !covered) {
+        this.#reportPendingCoverage(entry.id);
+      }
+      if (
+        location && !covered &&
+        (exact || !this.#dirLocations.has(location.directory))
+      ) {
+        this.#queueDirectoryInventory(location);
+      }
     }
     if (
       entry.parentID && terminal.terminal &&
@@ -1749,7 +1835,14 @@ export class OpencodeV2ServerAdapter implements Adapter {
       },
     };
   }
-  #pendingEvent(event: V2Event, sid: unknown, form: unknown): void {
+  #pendingEvent(
+    event: V2Event,
+    sid: unknown,
+    form: unknown,
+    client?: V2Client,
+    signal?: AbortSignal,
+    generation?: number,
+  ): void {
     const kind = event.type.startsWith("permission.") ? "permission" : "form";
     const created = event.type === "permission.asked" ||
       event.type === "form.created";
@@ -1766,11 +1859,16 @@ export class OpencodeV2ServerAdapter implements Adapter {
     if (settled) {
       this.pending.settle(kind, id, owner);
     } else if (owner && this.#acceptsPending(owner)) {
+      const encoded = owner !== "global" ? ids.encode(owner) : undefined;
+      const cached = encoded ? this.#sessionLocations.get(encoded) : undefined;
       const directory = event.location?.directory ??
-        (owner !== "global"
-          ? this.#cache.directory(ids.encode(owner))
-          : undefined);
-      const workspaceID = event.location?.workspaceID;
+        cached?.directory ??
+        (encoded ? this.#cache.directory(encoded) : undefined);
+      const workspaceID = typeof event.location?.workspaceID === "string"
+        ? event.location.workspaceID
+        : event.location?.directory === undefined
+        ? cached?.workspaceID
+        : undefined;
       const location = directory
         ? {
           directory,
@@ -1780,7 +1878,141 @@ export class OpencodeV2ServerAdapter implements Adapter {
       if (kind === "permission") {
         this.pending.acceptPermission(location, event.data);
       } else this.pending.acceptForm(location, form);
+      if (
+        !location && owner !== "global" && client && signal &&
+        generation !== undefined
+      ) {
+        this.#queueLocateOwner(owner, client, signal, generation);
+      }
     }
+  }
+  #queueLocateOwner(
+    nativeID: string,
+    client: V2Client,
+    signal: AbortSignal,
+    generation: number,
+  ): void {
+    const refresh = this.#refresh;
+    refresh?.request(`locate:${nativeID}`, async (current) => {
+      if (
+        !current() || signal.aborted || generation !== this.#generation ||
+        ![...this.pending.unlocatedOwners()].includes(nativeID)
+      ) return;
+      try {
+        const raw = await client.read(
+          (api) => api.session.get({ sessionID: nativeID }, { signal }),
+          signal,
+          "activity",
+        );
+        // A request that arrived during this read needs the same answer, so it
+        // does not supersede it; its own pass then finds nothing to locate.
+        if (
+          refresh.signal.aborted || signal.aborted ||
+          generation !== this.#generation ||
+          !this.#errors.accepts(ids.encode(raw.id))
+        ) return;
+        this.#observeSessionLocation(ids.encode(raw.id), raw.location);
+      } catch (error) {
+        if (!(error instanceof V2MissingSession) && !signal.aborted) {
+          this.diagnostic(error);
+        }
+      }
+    });
+  }
+  #queueDirectoryInventory(
+    location: { directory: string; workspaceID?: string },
+  ): void {
+    const key = locationKey(location);
+    const refresh = this.#refresh;
+    const signal = refresh?.signal;
+    const generation = this.#generation;
+    if (!refresh || !signal || signal.aborted) return;
+    if (this.#attemptedDirInventory.has(key)) return;
+    this.#attemptedDirInventory.add(key);
+    refresh.request(`inventory-dir:${key}`, async (current) => {
+      if (
+        !current() || signal.aborted || generation !== this.#generation ||
+        this.#inventoryChanges
+      ) return;
+      const client = this.stream.readClient;
+      const changes = new Map<string, PendingRoute | undefined>();
+      this.#dirInventoryChanges.set(key, changes);
+      const since = this.pending.arrivals;
+      const protectedFor = (kind: PendingRoute["kind"]) =>
+        new Set(
+          [...changes.values()].filter((row) => row?.kind === kind).map((row) =>
+            row!.id
+          ),
+        );
+      try {
+        const results = await Promise.all([
+          client.read(
+            (api) => api.permission.request.list({ location }, { signal }),
+            signal,
+            "activity",
+          ).then(
+            ({ data }) => ({
+              kind: "permission" as const,
+              ok: true as const,
+              data,
+            }),
+            (error) => {
+              signal.throwIfAborted();
+              this.diagnostic(error);
+              return { kind: "permission" as const, ok: false as const };
+            },
+          ),
+          client.read(
+            (api) => api.form.list({ location }, { signal }),
+            signal,
+            "activity",
+          ).then(
+            ({ data }) => ({ kind: "form" as const, ok: true as const, data }),
+            (error) => {
+              signal.throwIfAborted();
+              this.diagnostic(error);
+              return { kind: "form" as const, ok: false as const };
+            },
+          ),
+        ]);
+        if (
+          !current() || signal.aborted || generation !== this.#generation ||
+          this.#inventoryChanges
+        ) return;
+        for (const result of results) {
+          if (!result.ok) continue;
+          if (result.kind === "permission") {
+            this.pending.replacePermissions(
+              location,
+              result.data.filter((row) => this.#acceptsPending(row.sessionID)),
+              protectedFor("permission"),
+              since,
+            );
+          } else {
+            this.pending.replaceForms(
+              location,
+              result.data.filter((row) => this.#acceptsPending(row.sessionID)),
+              protectedFor("form"),
+              since,
+            );
+          }
+          this.#requestCoverage.add(JSON.stringify([result.kind, key]));
+        }
+        const existing = this.#dirLocations.get(location.directory) ?? [];
+        if (!existing.includes(key)) {
+          this.#dirLocations.set(location.directory, [...existing, key]);
+        }
+        for (const entry of this.#cache.entries()) {
+          if (entry.directory === location.directory) {
+            this.#reportPendingCoverage(entry.id);
+          }
+        }
+      } finally {
+        if (this.#dirInventoryChanges.get(key) === changes) {
+          this.#dirInventoryChanges.delete(key);
+        }
+      }
+    });
   }
   #acceptsPending(owner: string): boolean {
     return owner === "global" || this.#errors.accepts(ids.encode(owner));
@@ -1806,6 +2038,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
       string,
       PendingRoute | undefined
     >();
+    const since = this.pending.arrivals;
     const clearInventoryChanges = () => {
       if (this.#inventoryChanges === changes) {
         this.#inventoryChanges = undefined;
@@ -1837,9 +2070,18 @@ export class OpencodeV2ServerAdapter implements Adapter {
         signal,
         "activity",
       );
-      const directories = new Set(
-        locations.map((location) => location.directory),
-      );
+      const locationKeys = new Set(locations.map(locationKey));
+      const dirLocations = new Map<string, string[]>();
+      for (const loc of locations) {
+        const key = locationKey(loc);
+        const list = dirLocations.get(loc.directory) ?? [];
+        if (!list.includes(key)) {
+          list.push(key);
+          dirLocations.set(loc.directory, list);
+        }
+      }
+      const failedPermissions = new Set<string>();
+      const failedForms = new Set<string>();
       let projects: LocalProjectsResult | undefined;
       try {
         projects = await this.#readProjectScope(signal, undefined, "activity");
@@ -1859,7 +2101,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
         ...this.pending.unlocatedOwners(),
         ...[...this.pending.routes()]
           .filter((row) =>
-            row.sessionID !== "global" && directories.has(row.directory)
+            row.sessionID !== "global" && locationKeys.has(locationKey(row))
           )
           .map((row) => row.sessionID),
         ...this.#retainedSessions.filter(ids.is).map((id) => ids.decode(id)),
@@ -1894,7 +2136,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
               try {
                 const { data: rows } = await read();
                 signal.throwIfAborted();
-                coverage.add(JSON.stringify([kind, location.directory]));
+                coverage.add(JSON.stringify([kind, locationKey(location)]));
                 if (kind === "permission") {
                   const permissions = rows as Parameters<
                     V2Pending["replacePermissions"]
@@ -1906,6 +2148,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
                         this.#acceptsPending(row.sessionID)
                       ),
                       protectedRequests("permission"),
+                      since,
                     )
                   );
                 } else {
@@ -1919,6 +2162,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
                         this.#acceptsPending(row.sessionID)
                       ),
                       protectedRequests("form"),
+                      since,
                     )
                   );
                 }
@@ -1932,6 +2176,9 @@ export class OpencodeV2ServerAdapter implements Adapter {
               } catch (error) {
                 signal.throwIfAborted();
                 this.diagnostic(error);
+                (kind === "permission" ? failedPermissions : failedForms).add(
+                  locationKey(location),
+                );
                 errors.set(kind, {
                   code: `inventory.${kind}`,
                   message: kind === "permission"
@@ -1995,7 +2242,15 @@ export class OpencodeV2ServerAdapter implements Adapter {
           // An asynchronous inventory owns its captured absence, not newer live
           // requests. Explicit settlements retain the pending owner's tombstones.
           for (const row of changes.values()) {
-            if (row) directories.add(row.directory);
+            if (row) {
+              const key = locationKey(row);
+              locationKeys.add(key);
+              const list = dirLocations.get(row.directory) ?? [];
+              if (!list.includes(key)) {
+                list.push(key);
+                dirLocations.set(row.directory, list);
+              }
+            }
           }
           clearInventoryChanges();
           const changedOwners = new Set(
@@ -2004,13 +2259,16 @@ export class OpencodeV2ServerAdapter implements Adapter {
                 ids.encode(row.sessionID)
               ),
           );
-          this.pending.retainLocations(directories);
+          this.#attemptedDirInventory.clear();
+          this.pending.retainLocations(locationKeys);
+          for (const apply of inventories) apply();
           this.pending.uncertain(
             protectedRequests("form"),
             protectedRequests("permission"),
+            { permission: failedPermissions, form: failedForms },
           );
-          for (const apply of inventories) apply();
           this.phase?.("v2-pending-locations-committed");
+          this.#dirLocations = dirLocations;
           this.#requestCoverage = coverage;
           if (reconnect) await transcriptCommit?.();
           this.phase?.("v2-transcript-resync-committed");
@@ -2243,7 +2501,14 @@ export class OpencodeV2ServerAdapter implements Adapter {
       !this.#errors.accepts(ids.encode(event.data.sessionID))
     ) return;
     if (/^(permission\.|form\.)/.test(event.type)) {
-      this.#pendingEvent(event, pendingSession, pendingForm);
+      this.#pendingEvent(
+        event,
+        pendingSession,
+        pendingForm,
+        client,
+        signal,
+        generation,
+      );
     }
     const executionFailure = await this.transcript.executionFailure(
       event,
@@ -2532,6 +2797,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
       : undefined;
     signal.throwIfAborted();
     if (!live()) return;
+    this.#observeSessionLocation(ids.encode(raw.id), raw.location);
     this.#errors.register(ids.encode(sid));
     if (running) {
       const terminalEvent =

@@ -5,6 +5,7 @@ import type {
   PromptDeliveryCapability,
   WaitReason,
 } from "@otk/protocol";
+import { hasFreshPendingInputs } from "../../index/supervision.ts";
 
 /** Current facts about the target session, sampled when a fact arrives. */
 export interface SessionFacts {
@@ -91,8 +92,7 @@ export function blockerCleared(
 }
 
 function waitsForUser(row: IndexMetadata | undefined): boolean {
-  return !!row &&
-    (row.attention.permissions > 0 || row.attention.questions > 0);
+  return hasFreshPendingInputs(row);
 }
 
 function activityKnown(row: IndexMetadata | undefined): boolean {

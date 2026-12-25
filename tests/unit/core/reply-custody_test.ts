@@ -63,6 +63,37 @@ Deno.test("reply custody allowlists only the native route, exact source, and sub
       message: "exact reason",
     },
   );
+  assertEquals(
+    parseReplyCustody({
+      ...witness,
+      method: "form.reply",
+      answer: { choice: "A", tags: ["x"] },
+    }),
+    {
+      method: "form.reply",
+      instance: "secondary",
+      identity,
+      answer: { choice: "A", tags: ["x"] },
+    },
+  );
+  assertEquals(
+    parseReplyCustody({
+      ...witness,
+      method: "form.cancel",
+      message: "not now",
+      resend: true,
+    }),
+    {
+      method: "form.cancel",
+      instance: "secondary",
+      identity,
+      message: "not now",
+      resend: true,
+    },
+  );
+  assertThrows(() =>
+    parseReplyCustody({ ...witness, method: "form.reply", answer: "bad" })
+  );
   assertThrows(() => parseReplyCustody({ ...witness, answers: [[null]] }));
   assertThrows(() => parseReplyCustody({ ...witness, resend: false }));
   assertThrows(() =>

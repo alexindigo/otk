@@ -77,21 +77,30 @@ export function createAttentionProjection(o: {
         evidence = entity?.evidence;
       if (entity) published.set(id, entity);
       else published.delete(id);
+      const hasRequests = evidence?.requests !== undefined;
       const permissions = evidence?.requests?.permissions.map(({ id }) => id) ??
         [];
       const questions = evidence?.requests?.questions.map(({ id }) => id) ?? [];
+      const forms = evidence?.requests?.forms?.map(({ id }) => id) ?? [];
+      const inputs = forms.length
+        ? [...new Set([...questions, ...forms])]
+        : questions;
       const after = raw && o.entity
         ? {
           ...raw,
           attention: {
             ...decodeIndexObservation(raw).diagnostic,
             permissions: permissions.length,
-            questions: evidence?.questions ?? 0,
+            questions: hasRequests
+              ? questions.length
+              : (evidence?.questions ?? 0),
           },
           activity: {
             ...decodeIndexObservation(raw).native,
-            permissions: { keys: permissions, fresh: !!evidence },
-            inputs: { keys: questions, fresh: !!evidence },
+            permissions: { keys: permissions, fresh: hasRequests },
+            questions: { keys: questions, fresh: hasRequests },
+            forms: { keys: forms, fresh: hasRequests },
+            inputs: { keys: inputs, fresh: hasRequests },
           },
         }
         : raw;

@@ -2,7 +2,13 @@
 import { tooltip } from "./tooltip.ts";
 import "./Timeline.css" with { type: "text" };
 import { createEffect, createMemo, createSignal, Show } from "solid-js";
-import type { CollectionState, Selection, TimelinePrompt } from "@otk/client";
+import {
+  type CollectionState,
+  type Feedback,
+  olderPageVisible,
+  type Selection,
+  type TimelinePrompt,
+} from "@otk/client";
 import { useOperationReporter } from "../keyboard/context.tsx";
 import { contextTarget } from "./context-target.ts";
 import MessageFooter from "./MessageFooter.tsx";
@@ -67,6 +73,7 @@ export default function Timeline(props: {
   session?: Selection;
   prompts: TimelinePrompt[];
   state?: CollectionState;
+  error?: Feedback;
   exhausted: boolean;
   paging: boolean;
   directory?: string;
@@ -108,7 +115,18 @@ export default function Timeline(props: {
           />
         }
       >
-        <Show when={props.state === "loading" || !props.exhausted}>
+        <Show
+          when={props.error && !props.paging && props.prompts.length === 0}
+        >
+          <PaneState class="otk-muted otk-empty" feedback={props.error} />
+        </Show>
+        <Show
+          when={olderPageVisible({
+            state: props.state,
+            failed: !!props.error,
+            exhausted: props.exhausted,
+          })}
+        >
           <Show
             when={props.state !== "loading" && !props.paging}
             fallback={<ProgressStatus text="Loading prompts..." />}
@@ -125,7 +143,16 @@ export default function Timeline(props: {
             </button>
           </Show>
         </Show>
-        <Show when={props.state === "empty" && !props.paging}>
+        <Show
+          when={props.error && !props.paging && props.prompts.length > 0}
+        >
+          <PaneState
+            class="otk-muted"
+            placement="flow"
+            feedback={props.error}
+          />
+        </Show>
+        <Show when={!props.error && props.state === "empty" && !props.paging}>
           <PaneState class="otk-muted otk-empty" message="No prompts yet." />
         </Show>
         <VirtualList

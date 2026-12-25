@@ -4,6 +4,7 @@ import {
   createIndex,
   createServerResources,
   createState,
+  entityFresh,
   lamp,
   SidecarConnection,
   type SidecarState,
@@ -62,7 +63,8 @@ Deno.test("link loss stales every entity consumer, and reconnect waits for accep
     assertEquals(lamp(store, "project:/p"), "none");
     servers.update((s) => s.list[0].status = "connected");
     assertEquals(inbox.state.ready, false);
-    assertEquals(store.isStale, false);
+    assertEquals(store.isStale, true);
+    assertEquals(entityFresh(store, "project:/p"), true);
     assertEquals(lamp(store, "project:/p"), "working");
 
     resources.receive("local", {
@@ -130,20 +132,23 @@ Deno.test("link loss stales every entity consumer, and reconnect waits for accep
     assertEquals(store.get("session:s"), value);
     assertEquals(state(), "none");
     servers.update((s) => s.list[0].status = "connected");
-    assertEquals(store.isStale, false);
+    assertEquals(store.isStale, true);
+    assertEquals(entityFresh(store, "session:s"), true);
+    assertEquals(entityFresh(store, "project:/p"), false);
     assertEquals(state(), "working");
 
     servers.update((s) => s.list[0].status = "reconnecting");
     resources.receive("local", startup);
     servers.update((s) => s.list[0].status = "connected");
     assertEquals(store.isStale, true, "A rejected receipt cannot revive lamps");
+    assertEquals(entityFresh(store, "project:/p"), false);
 
     servers.update((s) => s.list[0].status = "reconnecting");
     resources.receive("local", { ...startup, entityRevision: 3 });
     servers.update((s) => s.list[0].status = "connected");
     assertEquals(
-      store.isStale,
-      false,
+      entityFresh(store, "project:/p"),
+      true,
       "Unchanged values can be fresh evidence",
     );
     assertEquals(lamp(store, "project:/p"), "working");
