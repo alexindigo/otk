@@ -139,6 +139,41 @@ Deno.test("catalog demand: kind refresh and invalidation do not bootstrap unused
   }
 });
 
+Deno.test("a fulfilled demand leaves every kind ready for its subscriber, also when it was invalidated meanwhile", async () => {
+  const kinds = ["models", "agents", "commands", "skills", "files"] as const;
+  let reads = 0;
+  const owner = new DirectoryCatalogs({
+    read<K extends keyof NativeCatalogReads>(
+      kind: K,
+    ): Promise<NativeCatalogReads[K]["result"]> {
+      // The first round's values are already out of date when they arrive.
+      if (++reads <= kinds.length) owner.invalidate("/project");
+      const value = kind === "catalog.files"
+        ? { physical: "/project", items: [] }
+        : [];
+      return Promise.resolve(
+        value as unknown as NativeCatalogReads[K]["result"],
+      );
+    },
+    release() {},
+  }, { pending: 128 });
+  const lease = owner.acquire("/project", true);
+  try {
+    for (const intent of ["warm", "consumer"] as const) {
+      await owner.demand("/project", { kinds: [...kinds], intent });
+      const { values } = lease.snapshot();
+      assertEquals(
+        kinds.map((kind) => values[kind]?.state),
+        kinds.map(() => "ready" as const),
+      );
+    }
+    assertEquals(reads > kinds.length, true);
+  } finally {
+    lease.release();
+    await owner.stop();
+  }
+});
+
 Deno.test("catalog demand: active passive subscriber receives V2 files transitions without separate retainFiles observer", async () => {
   let failFiles = false;
   let reads = 0;

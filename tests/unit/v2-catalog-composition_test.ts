@@ -287,3 +287,33 @@ test("hosted V2 marks models ready and replaces last-good only after native refr
     "Refreshed label",
   );
 });
+
+test("hosted V2 answers a demand with its value or published failure without a live watch", async function answersWithoutWatch() {
+  let fail = true;
+  const native = modelCatalog("Native label");
+  const { port, watch } = await fixture(() =>
+    fail
+      ? Promise.reject(new Error("Native catalog unavailable"))
+      : Promise.resolve(native)
+  );
+  const demand = { kinds: ["models"], intent: "consumer" } as const;
+  const failed = await port.answer!(directory, {
+    ...demand,
+    kinds: [...demand.kinds],
+  });
+  assertEquals(failed.values.models?.state, "unavailable");
+  assert(failed.values.models?.failure);
+  fail = false;
+  const answered = await port.answer!(directory, {
+    ...demand,
+    kinds: [...demand.kinds],
+  });
+  assertEquals(answered.values.models?.state, "ready");
+  assertEquals(answered.values.models?.value, native);
+  assertEquals(answered.generation, failed.generation);
+  assert(answered.revision > failed.revision);
+  // A watch that starts later shares the answer's generation and order.
+  const later = await port.watch(directory, () => {}, watch.signal);
+  assertEquals(later.generation, answered.generation);
+  assert(later.revision >= answered.revision);
+});

@@ -678,6 +678,12 @@ export function createClientRuntime(
     selection: () => session.state.selection,
     sync: (p, input, selected) => resources.syncTabs(p, input, selected),
   }));
+  // Last: everything above reads or borrows from these two. A UI binding may
+  // have stopped them already.
+  scope.add(() => {
+    session.stop();
+    resources.stop();
+  });
   const deletedRecoveries: ClientRuntime["deletedRecoveries"] = (target) => {
     const key = sessionKey(target.sidecarId, target.sessionID);
     return [

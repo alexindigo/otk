@@ -98,7 +98,7 @@ import {
   visitReceipt,
 } from "./inbox-receipts.ts";
 import { receiptTarget } from "./placed-target.ts";
-import { openInboxView } from "./inbox-view.ts";
+import { openInboxView, selectedSessionEntity } from "./inbox-view.ts";
 import { type InboxMaps, InboxPublisher } from "./inbox-publication.ts";
 import {
   prepareTaskHierarchy,
@@ -1641,10 +1641,19 @@ export class InboxFeature implements FrameSource {
     this.#identity();
     const directory = view && this.#directory(view);
     if (view && !leased) leased = new Set();
+    const selectedTask = (scope: ViewLease): readonly string[] => {
+      const task = scope.selected
+        ? this.states.taskOf(scope.selected)
+        : undefined;
+      return task ? [task] : [];
+    };
     const taskStates = new Set(
-      view ? this.#listedTasks(view) : [...this.#taskScopes.values()].flatMap((
-        read,
-      ) => [...this.#listedTasks(read())]),
+      view
+        ? [...this.#listedTasks(view), ...selectedTask(view)]
+        : [...this.#taskScopes.values()].flatMap((read) => {
+          const scope = read();
+          return [...this.#listedTasks(scope), ...selectedTask(scope)];
+        }),
     );
     return {
       ...this.#publication.shared(),
@@ -1688,10 +1697,7 @@ export class InboxFeature implements FrameSource {
                 [
                   key,
                   value.kind === "session" && value.id === view?.selected
-                    ? {
-                      ...value,
-                      composerLink: this.states.composerLink(value.id),
-                    }
+                    ? selectedSessionEntity(this.states, value)
                     : value,
                 ] as const,
               ];

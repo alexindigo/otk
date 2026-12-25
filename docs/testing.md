@@ -143,23 +143,14 @@ regenerate the snapshot to hide an unapproved break.
 
 ### Canonical visual check
 
-The pre-commit hook compares the staged UI with the baseline PNGs in `HEAD`. It
-uses Dark at 1280x800 (and keeps the original 600x800 coverage), one managed
-Chromium worker, the real web app and a deterministic external harness. The
-`ride` gate repeats the comparison for each selected commit against its first
-parent and compares the exact merge result against its baseline PNGs. These
-checks do not replace the native behavior witnesses or three-theme sweep.
-
-Run `scripts/install-hooks.sh --visual-image` to prepare the warm rootless
-Podman image. Re-run it when a pinned toolchain or lock changes. To check only
-the visual step against the current index, run
-`.githooks/pre-commit --visual-only`. The hook also follows the capture's local
-imports in the staged tree. It skips the browser only when neither those imports
-nor the existing visual, UI, client or theme paths changed. Commit a
-`coverage/<id>.json` declaration with the issue and expected paint of each new
-frame alongside its scene and first PNG. First captures have no prior pixels to
-diff; all previous PNGs must stay byte-for-byte unchanged. This does not replace
-a product commit's declaration.
+The `ride` gate compares selected commits against their first parent and
+compares the exact merge result against baseline PNGs in `tests/browser/visual/`
+using Dark at 1280x800 (and 600x800). Visual capture is not run in
+`.githooks/pre-commit`; run `deno task test:visual` explicitly in a test VM when
+changing visual baselines. Commit a `coverage/<id>.json` declaration with the
+issue and expected paint of each new frame alongside its scene and first PNG.
+First captures have no prior pixels to diff; all previous PNGs must stay
+byte-for-byte unchanged. This does not replace a product commit's declaration.
 
 For an intentional UI change, add one new
 `tests/browser/visual/intents/<id>.json` before capture. Example:

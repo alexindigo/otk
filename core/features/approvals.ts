@@ -211,7 +211,11 @@ function definitiveRejection(error: unknown): error is OperationFailure {
     (status === undefined || status < 500);
 }
 
-/** Server-owned approvals, independent of browser connections/subscriptions. */
+/** Stable signature used to suppress identical per-socket approvals frames. */
+export function approvalsPayloadSignature(approvals: ApprovalSnapshot): string {
+  return JSON.stringify(approvals);
+}
+
 /** Decide whether late-admitted index rows include entries not yet published in this socket's approvals snapshot. */
 export function hasUnpublishedApprovalEntries(
   current: ReadonlySet<string>,
@@ -306,6 +310,7 @@ export class PermissionFeature implements FrameSource {
     const listeners = new Set<(frame: ServerFrame) => void>();
     let publishedEntries = new Set<string>();
     let publishedSelected: string | undefined;
+    let lastSignature: string | undefined;
     const capture = (
       currentEntries: ReadonlySet<string>,
       selected?: string,
@@ -317,11 +322,15 @@ export class PermissionFeature implements FrameSource {
       if (!listeners.size) return;
       const currentView = view();
       const currentEntries = entries();
+      const scoped = this.#scoped(this.get(), currentView, currentEntries);
+      capture(currentEntries, currentView.selected);
+      const signature = approvalsPayloadSignature(scoped);
+      if (signature === lastSignature) return;
+      lastSignature = signature;
       const frame: ServerFrame = {
         t: "approvals",
-        approvals: this.#scoped(this.get(), currentView, currentEntries),
+        approvals: scoped,
       };
-      capture(currentEntries, currentView.selected);
       for (const listener of [...listeners]) listener(frame);
     };
     return {
@@ -329,9 +338,11 @@ export class PermissionFeature implements FrameSource {
         const currentView = view();
         const currentEntries = entries();
         capture(currentEntries, currentView.selected);
+        const scoped = this.#scoped(this.get(), currentView, currentEntries);
+        lastSignature = approvalsPayloadSignature(scoped);
         return {
           t: "approvals",
-          approvals: this.#scoped(this.get(), currentView, currentEntries),
+          approvals: scoped,
         };
       },
       entriesChanged: (rows) => {
@@ -365,13 +376,17 @@ export class PermissionFeature implements FrameSource {
             const currentView = view();
             const currentEntries = entries();
             capture(currentEntries, currentView.selected);
+            const scoped = this.#scoped(
+              frame.approvals,
+              currentView,
+              currentEntries,
+            );
+            const signature = approvalsPayloadSignature(scoped);
+            if (signature === lastSignature) return;
+            lastSignature = signature;
             listener({
               ...frame,
-              approvals: this.#scoped(
-                frame.approvals,
-                currentView,
-                currentEntries,
-              ),
+              approvals: scoped,
             });
           } else if (frame.t === "approval.activity") {
             const sessions = frame.sessions.filter((id) => entries().has(id));

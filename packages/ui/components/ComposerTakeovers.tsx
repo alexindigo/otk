@@ -4,6 +4,7 @@ import {
   attentionRequestKind,
   META_SEPARATOR,
   requestRefusal,
+  resolveSubagentsTaskKey,
   sessionComposerLink,
   taskHelpers,
 } from "@otk/client";
@@ -113,9 +114,12 @@ export default function ComposerTakeovers(
     session.entry(id)?.title ?? "Session unavailable";
   const trail = () => session.trail?.();
   const entities = () => session.entities?.();
+  const taskKey = createMemo(() =>
+    resolveSubagentsTaskKey(entities(), session.sessionID(), trail()?.task)
+  );
   const helpers = createMemo(() => {
-    const store = entities(), key = trail()?.task;
-    return store && taskHelpers(store, key);
+    const store = entities();
+    return store && taskHelpers(store, taskKey());
   });
   const link = () => sessionComposerLink(entities(), session.sessionID());
   const composerTakeovers = createMemo(() =>
@@ -220,7 +224,7 @@ export default function ComposerTakeovers(
                     )}
                   </Show>
                   <Subagents
-                    task={trail()?.task}
+                    task={taskKey()}
                     helpers={helpers()}
                     current={session.sessionID()}
                     entities={entities()}
