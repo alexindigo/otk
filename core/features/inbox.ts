@@ -35,6 +35,7 @@ import type {
   Checkouts,
   Finishes,
   PermissionStore,
+  PersistedDeliveryReceipt,
   ProgramStore,
   Projects,
   ProjectTemplates,
@@ -46,6 +47,7 @@ import { ProjectOrderStore, StorageFailure, storageProblem } from "@otk/store";
 import type { IndexStore } from "../index/store.ts";
 import { ProjectSummaries } from "../index/project-summaries.ts";
 import {
+  provenDeliveryReceipt,
   SessionSupervision,
   staleRetainedFinish,
 } from "../index/supervision.ts";
@@ -645,6 +647,7 @@ export class InboxFeature implements FrameSource {
   #seen = new Map<string, Map<string, number>>();
   #opened = new Map<string, Map<string, number | null>>();
   #finishes = new Map<string, number>();
+  #deliveries: Map<string, PersistedDeliveryReceipt>;
   #transcriptMarkListeners = new Set<() => void>();
   #recordFinish(id: string, time: number, reconciled = false): void {
     const previous = this.#finishes.get(id);
@@ -890,8 +893,11 @@ export class InboxFeature implements FrameSource {
       (ids, roots) => this.#taskProjection(ids, roots),
       stores.permissions,
     );
+    this.#deliveries = stores.finishes.deliveries();
     this.supervision = new SessionSupervision(
       (id) => index.projectInstance(id),
+      undefined,
+      (id) => this.#deliveries.get(id),
     );
     this.states = new EntityStates(
       this.supervision,
@@ -1093,9 +1099,7 @@ export class InboxFeature implements FrameSource {
     );
     this.#stops.push(
       index.batchPublications((apply) => this.states.publicationPacket(apply)),
-      index.batchStartupFinishes((entries) =>
-        this.#prepareCatalogFinishes(entries)
-      ),
+      index.batchStartupFinishes((entries) => this.#prepareFinishes(entries)),
       index.observeCatalogAdmission((entries) =>
         this.#admitCatalogFinishes(entries)
       ),
@@ -1780,22 +1784,43 @@ export class InboxFeature implements FrameSource {
     this.index.hierarchy.invalidate();
   }
   #admitCatalogFinishes(entries: readonly IndexMetadata[]): void {
-    const prepare = this.#prepareCatalogFinishes(entries);
+    const prepare = this.#prepareFinishes(entries);
     if (!prepare) return;
     try {
       this.stores.finishes.db.write(prepare);
     } catch (error) {
       if (!(error instanceof StorageFailure)) throw error;
-      // Leave tokens unchanged. The normal row observer reports the failure
-      // after installing the row, which storage recovery can then replay.
+      // Leave the committed projection unchanged. The row observer reports the
+      // failure after installing the row, which storage recovery can then replay.
     }
   }
-  #prepareCatalogFinishes(
+  #newDelivery(
+    entry: IndexMetadata,
+    previous: PersistedDeliveryReceipt | undefined,
+  ): PersistedDeliveryReceipt | undefined {
+    const terminal = entry.activity?.terminal;
+    if (entry.deleted || !terminal) return;
+    const receipt = provenDeliveryReceipt(entry, terminal, entry.activity);
+    if (!receipt) return;
+    if (!previous || receipt.terminal > previous.terminal) return receipt;
+    if (
+      receipt.terminal === previous.terminal &&
+      (receipt.parentID !== previous.parentID ||
+        (receipt.runID ?? "") !== (previous.runID ?? "") ||
+        receipt.receipt !== previous.receipt)
+    ) return receipt;
+  }
+  #prepareFinishes(
     entries: readonly IndexMetadata[],
   ): ((tx: StoreWrite) => void) | undefined {
     const finishes = new Map<string, number>();
     const reconciles = new Map<string, number>();
+    const deliveries = new Map<string, PersistedDeliveryReceipt>();
     for (const entry of entries) {
+      const previous = deliveries.get(entry.id) ??
+        this.#deliveries.get(entry.id);
+      const delivery = this.#newDelivery(entry, previous);
+      if (delivery) deliveries.set(entry.id, delivery);
       const terminal = this.#newFinish(entry);
       if (terminal !== undefined && terminal > (finishes.get(entry.id) ?? 0)) {
         finishes.set(entry.id, terminal);
@@ -1806,12 +1831,13 @@ export class InboxFeature implements FrameSource {
       const reconciled = staleRetainedFinish(
         entry,
         this.#finishes.get(entry.id),
+        previous,
       );
       if (reconciled !== undefined) {
         reconciles.set(entry.id, reconciled);
       }
     }
-    if (!finishes.size && !reconciles.size) return;
+    if (!finishes.size && !reconciles.size && !deliveries.size) return;
     const store = this.stores.finishes;
     return (tx) => {
       // Expose the committed packet before calling any per-key listener.
@@ -1822,7 +1848,14 @@ export class InboxFeature implements FrameSource {
         for (const [id, terminal] of reconciles) {
           this.#recordFinish(id, terminal, true);
         }
+        for (const id of deliveries.keys()) {
+          const receipt = store.delivery(id);
+          if (receipt) this.#deliveries.set(id, receipt);
+        }
       });
+      for (const [id, receipt] of deliveries) {
+        store.observeDelivery(id, receipt, tx);
+      }
       for (const [id, terminal] of finishes) store.observe(id, terminal, tx);
       for (const [id, terminal] of reconciles) {
         store.reconcile(id, terminal, tx);
@@ -1837,18 +1870,8 @@ export class InboxFeature implements FrameSource {
     const s = this.stores;
     this.summaries.restoredFinish(entry.id);
     this.#bindLegacyTerminal(entry, tx);
-    const terminal = this.#newFinish(entry);
-    if (terminal !== undefined) {
-      s.finishes.observe(entry.id, terminal, tx);
-    } else {
-      const reconciled = staleRetainedFinish(
-        entry,
-        this.#finishes.get(entry.id),
-      );
-      if (reconciled !== undefined) {
-        s.finishes.reconcile(entry.id, reconciled, tx);
-      }
-    }
+    const prepare = this.#prepareFinishes([entry]);
+    if (prepare) s.finishes.db.write(prepare, tx);
     const supervision = this.states.session(
       entry,
       this.#seenTerminal(entry.id, this.user),

@@ -11,8 +11,35 @@ export const finishesMigrations: FeatureMigrations = {
     version: 2,
     sql:
       "ALTER TABLE session_finishes ADD COLUMN terminal INTEGER NOT NULL DEFAULT 0;",
+  }, {
+    version: 3,
+    sql: `CREATE TABLE session_deliveries (
+      session TEXT PRIMARY KEY,
+      parent_id TEXT NOT NULL,
+      terminal INTEGER NOT NULL,
+      run_id TEXT NOT NULL DEFAULT '',
+      receipt TEXT NOT NULL
+    ) WITHOUT ROWID;`,
   }],
 };
+export interface PersistedDeliveryReceipt {
+  parentID: string;
+  terminal: number;
+  runID?: string;
+  receipt: string;
+}
+
+function deliveryReceipt(
+  row: Record<string, unknown>,
+): PersistedDeliveryReceipt {
+  return {
+    parentID: String(row.parent_id),
+    terminal: Number(row.terminal),
+    ...(row.run_id ? { runID: String(row.run_id) } : {}),
+    receipt: String(row.receipt),
+  };
+}
+
 export interface FinishChange {
   session: string;
   time: number;
@@ -93,6 +120,40 @@ export class Finishes extends MetadataChanges<FinishChange> {
       this.db.connection.prepare(
         "SELECT session,terminal FROM session_finishes WHERE terminal>0",
       ).all().map((row) => [String(row.session), Number(row.terminal)]),
+    );
+  }
+  /** Retain the latest proven child delivery independently of its container. */
+  observeDelivery(
+    session: string,
+    delivery: PersistedDeliveryReceipt,
+    tx?: StoreWrite,
+  ): void {
+    const { parentID, terminal, runID, receipt } = delivery;
+    if (!Number.isSafeInteger(terminal) || terminal <= 0 || !receipt.length) {
+      throw new TypeError("Invalid delivery receipt");
+    }
+    this.db.write(() => {
+      this.db.connection.prepare(
+        `INSERT INTO session_deliveries(session,parent_id,terminal,run_id,receipt)
+         VALUES(?,?,?,?,?)
+         ON CONFLICT(session) DO UPDATE SET parent_id=excluded.parent_id,
+           terminal=excluded.terminal, run_id=excluded.run_id, receipt=excluded.receipt
+         WHERE excluded.terminal >= session_deliveries.terminal`,
+      ).run(key(session), key(parentID), terminal, runID ?? "", receipt);
+    }, tx);
+  }
+  delivery(session: string): PersistedDeliveryReceipt | undefined {
+    const row = this.db.connection.prepare(
+      "SELECT parent_id,terminal,run_id,receipt FROM session_deliveries WHERE session=?",
+    ).get(key(session));
+    return row && deliveryReceipt(row);
+  }
+  deliveries(): Map<string, PersistedDeliveryReceipt> {
+    const rows = this.db.connection.prepare(
+      "SELECT session,parent_id,terminal,run_id,receipt FROM session_deliveries",
+    ).all();
+    return new Map(
+      rows.map((row) => [String(row.session), deliveryReceipt(row)]),
     );
   }
 }
