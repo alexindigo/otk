@@ -84,6 +84,18 @@ function primaryInstance(profile: Managed): InstanceRuntime | undefined {
   return profile.primary ?? profile.instance;
 }
 
+/** Order owners by adapter kind; kinds that are not listed stay last. */
+export function inAdapterOrder(
+  owners: readonly InstanceRuntime[],
+  kinds: readonly string[],
+): readonly InstanceRuntime[] {
+  function rank({ descriptor }: InstanceRuntime): number {
+    const index = kinds.indexOf(descriptor.adapterKind ?? descriptor.kind);
+    return index < 0 ? kinds.length : index;
+  }
+  return owners.toSorted((a, b) => rank(a) - rank(b));
+}
+
 function normalizePathValue(
   value: string,
   port?: ContainerPathsPort,
@@ -440,13 +452,22 @@ export class ProgramContainerRuntime {
     this.#publishProfile(profile);
   }
 
-  attachAdditional(id: string, owner: InstanceRuntime): void {
+  /** The first additional adapter serves a place-only container, so a live
+   * attach must leave the same order as a restart. */
+  attachAdditional(
+    id: string,
+    owner: InstanceRuntime,
+    order: readonly string[] = [],
+  ): void {
     const profile = this.#profiles.get(id);
     if (!profile || this.#profileForInstance(owner.descriptor.id)) {
       throw new Error(`Invalid additional adapter for container ${id}`);
     }
     owner.container = profile.instance.container;
-    profile.additional = [...profile.additional ?? [], owner];
+    profile.additional = inAdapterOrder(
+      [...profile.additional ?? [], owner],
+      order,
+    );
     this.#publishProfile(profile);
   }
 
