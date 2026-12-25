@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertRejects, assertThrows } from "@std/assert";
 import type { SessionFact } from "@otk/contract";
-import { messagePage, sessionFact, sessionPage } from "../history.ts";
+import {
+  compactionParts,
+  messagePage,
+  sessionFact,
+  sessionPage,
+} from "../history.ts";
 import { encodeID } from "../ids.ts";
 import { noFolder } from "../store.ts";
 
@@ -100,4 +105,15 @@ Deno.test("message pages run from the newest back to the first", () => {
   assertEquals(messagePage(45), { start: 25, end: 45, older: "25" });
   assertEquals(messagePage(45, "25"), { start: 5, end: 25, older: "5" });
   assertEquals(messagePage(45, "5"), { start: 0, end: 5 });
+});
+
+Deno.test("a transcript is also read as it stood at each compaction", () => {
+  const boundary = { type: "system", subtype: "compact_boundary" };
+  const a = { type: "user" }, b = { type: "assistant" };
+  assertEquals(compactionParts([a, b]), [[a, b]]);
+  assertEquals(compactionParts([a, boundary, b, boundary]), [
+    [a],
+    [a, boundary, b],
+    [a, boundary, b, boundary],
+  ]);
 });

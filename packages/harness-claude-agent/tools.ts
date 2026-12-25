@@ -173,8 +173,8 @@ export function openTool(
 export interface ToolResult {
   content: unknown;
   failed: boolean;
-  /** The call never ran because somebody refused it. */
-  denied: boolean;
+  /** Refused before it ran, or stopped while it did. */
+  ended?: "denied" | "stopped";
   at: number;
   child?: SessionID;
 }
@@ -201,8 +201,9 @@ function answers(call: ToolCallFact, output: string) {
 
 export function finishTool(
   call: ToolCallFact,
-  { content, failed, denied, at, child }: ToolResult,
+  { content, failed, ended, at, child }: ToolResult,
 ): ToolCallFact {
+  if (ended === "stopped") return interruptTool(call, at);
   const output = bounded(resultText(content), outputLimit);
   const exit = call.kind === "bash" && failed
     ? /^Exit code (\d+)/.exec(output.value)
@@ -212,7 +213,7 @@ export function finishTool(
     : output.value.split("\n", 1)[0] || "The tool failed.";
   return {
     ...call,
-    status: denied ? "denied" : failed ? "error" : "completed",
+    status: ended === "denied" ? "denied" : failed ? "error" : "completed",
     time: { ...call.time, end: at },
     output: output.value,
     ...(output.truncated && { outputTruncated: true }),
@@ -224,9 +225,10 @@ export function finishTool(
   };
 }
 
-/** The process ended before the tool gave a result. */
+/** The tool gave no result of its own. What Claude Code stores instead is an
+ * instruction to the model. */
 export function interruptTool(call: ToolCallFact, at: number): ToolCallFact {
-  const message = "Interrupted before it finished";
+  const message = "Stopped before it finished";
   return {
     ...call,
     status: "error",

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJsonRecord } from "@otk/json";
 import type {
   MessageFact,
   ModelFact,
@@ -15,6 +16,7 @@ import {
   interruptTool,
   isOpen,
   openTool,
+  toolFields,
 } from "./tools.ts";
 
 export const providerID = "anthropic";
@@ -44,6 +46,7 @@ type Block = { kind: StreamKind; part?: PartFact } | {
   kind: "tool";
   part: PartFact;
   json: string;
+  shown: number;
 } | { kind: "other" };
 
 interface Entry {
@@ -56,6 +59,12 @@ interface Entry {
   lastAt: number;
 }
 
+const localOutput =
+  /^<local-command-(?:stdout|stderr)>([\s\S]*)<\/local-command-(?:stdout|stderr)>$/;
+const localCommand =
+  /^\s*<command-name>([\s\S]*?)<\/command-name>[\s\S]*?(?:<command-args>([\s\S]*?)<\/command-args>|$)/;
+/** Refusals only: a call that was stopped while it ran is not one. */
+const refused = /^(?:user-rejected|permission-rule|automode-)/;
 const interruption = /^\[Request interrupted by user(?: for tool use)?\]$/;
 const partialInputLimit = 64 * 1024;
 
@@ -68,8 +77,10 @@ export function tokenFact(value: unknown): TokenFact | undefined {
   const usage = object(value);
   if (!usage) return;
   const output = count(usage.output_tokens) ?? null;
+  // Claude Code stores 0 where the model service did not mention thinking.
   const reasoning =
-    count(object(usage.output_tokens_details)?.thinking_tokens) ?? null;
+    count(object(usage.output_tokens_details)?.thinking_tokens) ??
+      (output === null ? null : 0);
   return {
     input: count(usage.input_tokens) ?? null,
     output: output === null ? null : Math.max(0, output - (reasoning ?? 0)),
@@ -91,7 +102,7 @@ export function userParts(id: string, content: unknown): PartFact[] {
   return contentBlocks(content).flatMap((block, index): PartFact[] => {
     const part = `${id}:input:${index}`;
     if (block.type === "text") {
-      const value = text(block.text);
+      const value = typedText(text(block.text) ?? "");
       return value
         ? [{ kind: "text", id: part, synthetic: false, text: value }]
         : [];
@@ -108,6 +119,12 @@ export function userParts(id: string, content: unknown): PartFact[] {
   });
 }
 
+/** A slash command is stored in Claude Code's own markup; show what was typed. */
+export function typedText(value: string): string {
+  const [, name, args] = localCommand.exec(value) ?? [];
+  return name === undefined ? value : `${name} ${args ?? ""}`.trim();
+}
+
 /** Only what a person wrote is a prompt. */
 function syntheticUser(frame: Frame): boolean {
   const kind = text(object(frame.origin)?.kind);
@@ -115,11 +132,21 @@ function syntheticUser(frame: Frame): boolean {
     kind !== undefined && kind !== "human";
 }
 
-function deniedCalls(frame: Frame): Set<string> {
-  return new Set(
-    objects(frame.tool_result_meta).flatMap((row) => {
-      const kind = text(row.non_execution_kind), id = text(row.id);
-      return id && kind && /den|reject/i.test(kind) ? [id] : [];
+type Ended = "denied" | "stopped";
+
+/** How a call ended without a result of its own. A call that was stopped while
+ * it ran carries the marks of a refusal too. */
+function endedCalls(frame: Frame): Map<string, Ended> {
+  return new Map(
+    objects(frame.tool_result_meta).flatMap((row): [string, Ended][] => {
+      const id = text(row.id);
+      if (!id) return [];
+      if (/^stopped/.test(text(row.call_ended) ?? "")) {
+        return [[id, "stopped"]];
+      }
+      return refused.test(text(row.non_execution_kind) ?? "")
+        ? [[id, "denied"]]
+        : [];
     }),
   );
 }
@@ -133,6 +160,8 @@ export class Conversation {
   readonly #seen = new Set<string>();
   #prompt?: string;
   #open?: Entry;
+  /** A compaction was the last thing seen; its summary comes next. */
+  #boundary = false;
   #changes: Changes = {};
 
   constructor(
@@ -151,6 +180,12 @@ export class Conversation {
     return this.#entries.slice(start, end).map(({ fact }) =>
       structuredClone(fact)
     );
+  }
+
+  get lastModel(): string | undefined {
+    return this.#entries.findLast(({ fact }) =>
+      fact.role === "assistant" && fact.model
+    )?.fact.model?.model;
   }
 
   get length(): number {
@@ -221,9 +256,9 @@ export class Conversation {
     const blocks = contentBlocks(content);
     const results = blocks.filter(({ type }) => type === "tool_result");
     if (results.length) {
-      const denied = deniedCalls(frame);
+      const ended = endedCalls(frame);
       for (const result of results) {
-        this.#result(result, frame.tool_use_result, denied, at);
+        this.#result(result, frame.tool_use_result, ended, at);
       }
       return;
     }
@@ -233,8 +268,15 @@ export class Conversation {
       return;
     }
     if (!uuid) return;
-    if (frame.isCompactSummary) {
-      this.#context(uuid, content, "compaction", at);
+    const summary = frame.isCompactSummary ||
+      this.#boundary && syntheticUser(frame);
+    this.#boundary = false;
+    const output = only === undefined ? undefined : localOutput.exec(only)?.[1];
+    if (text(object(frame.origin)?.kind) === "task-notification") {
+      // The task itself shows how it ended; live output has no such message.
+    } else if (summary) this.#context(uuid, content, "compaction", at);
+    else if (output !== undefined) {
+      this.#context(uuid, output.trim(), "synthetic", at);
     } else if (syntheticUser(frame)) {
       this.#context(uuid, content, "synthetic", at);
     } else this.#ask(uuid, content, at);
@@ -249,6 +291,7 @@ export class Conversation {
   #system(frame: Frame, at: number) {
     if (!frame.uuid || frame.subtype !== "compact_boundary") return;
     this.settle({ at });
+    this.#boundary = true;
     this.#add({
       id: frame.uuid,
       role: "context",
@@ -349,7 +392,7 @@ export class Conversation {
   #result(
     block: ObjectValue,
     detail: unknown,
-    denied: ReadonlySet<string>,
+    ended: ReadonlyMap<string, Ended>,
     at: number,
   ) {
     const callID = text(block.tool_use_id);
@@ -359,7 +402,7 @@ export class Conversation {
     known.part.call = finishTool(known.part.call, {
       content: block.content,
       failed: block.is_error === true,
-      denied: denied.has(callID),
+      ended: ended.get(callID),
       at,
       child: this.ports.child?.(callID) ??
         (agent ? this.ports.agent?.(agent) : undefined),
@@ -423,7 +466,12 @@ export class Conversation {
       };
       entry.fact.parts.push(part);
       this.#tools.set(callID, { entry, part });
-      entry.blocks.set(index, { kind: "tool", part, json: "" });
+      entry.blocks.set(index, {
+        kind: "tool",
+        part,
+        json: "",
+        shown: 0,
+      });
       this.#partChanged(entry, part);
     } else entry.blocks.set(index, { kind: "other" });
   }
@@ -459,6 +507,33 @@ export class Conversation {
       offset,
       text: added,
     });
+  }
+
+  /** Show how far the arguments of a call have come. The caller decides how
+   * often, because every step is a full value. */
+  refresh() {
+    const entry = this.#open;
+    for (const block of entry?.blocks.values() ?? []) {
+      if (block.kind !== "tool" || block.shown === block.json.length) continue;
+      block.shown = block.json.length;
+      const { call } = block.part;
+      if (!entry || call?.status !== "pending") continue;
+      block.part.call = {
+        ...call,
+        ...toolFields(
+          call.sourceName ?? "",
+          parseJsonRecord(block.json, { partial: true }),
+        ),
+      };
+      this.#partChanged(entry, block.part);
+    }
+  }
+
+  get streamingArguments(): boolean {
+    return [...this.#open?.blocks.values() ?? []].some((block) =>
+      block.kind === "tool" && block.shown !== block.json.length &&
+      block.part.call?.status === "pending"
+    );
   }
 
   /** Finish the open reply. Without an outcome, the next message proved it. */

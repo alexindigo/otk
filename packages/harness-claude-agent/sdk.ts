@@ -2,8 +2,11 @@
 import type { Options, SpawnOptions } from "@anthropic-ai/claude-agent-sdk";
 import { claudeFolder } from "./environment.ts";
 import { type ClaudeProcess, PlaceChild } from "./spawn.ts";
+import type { SessionFunctions } from "./store.ts";
 
-type Sdk = typeof import("@anthropic-ai/claude-agent-sdk");
+export type Sdk = typeof import("@anthropic-ai/claude-agent-sdk");
+/** What the adapter uses of the SDK. */
+export type SdkFunctions = SessionFunctions & Pick<Sdk, "query">;
 let loading: Promise<Sdk> | undefined;
 
 /** Load the SDK on first use, so a start without Claude never pays for it. */
@@ -42,3 +45,10 @@ export function launchOptions(
     },
   };
 }
+
+/** Behave like the `claude` command: its own system prompt and the user's
+ * settings. The permission mode comes from those settings, never from here. */
+export const cliBehavior = {
+  systemPrompt: { type: "preset", preset: "claude_code" },
+  settingSources: ["user", "project", "local"],
+} satisfies Options;

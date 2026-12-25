@@ -10,6 +10,7 @@ export type ModelRequest = {
   stream?: boolean;
   system?: unknown;
   tools?: { name: string }[];
+  output_config?: { effort?: string };
   messages: { role: string; content: string | Record<string, unknown>[] }[];
 };
 

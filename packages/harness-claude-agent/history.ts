@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { tryParseJson } from "@otk/json";
-import type { SDKSessionInfo } from "@anthropic-ai/claude-agent-sdk";
+import type {
+  SDKSessionInfo,
+  SessionMessage,
+} from "@anthropic-ai/claude-agent-sdk";
 import type {
   MessageFact,
   SessionFact,
@@ -102,6 +105,21 @@ export function messagePage(count: number, before?: string) {
   }
   const start = Math.max(0, end - pageSize);
   return { start, end, ...(start && { older: String(start) }) };
+}
+
+/** The SDK reads a transcript from its last compaction on. What came before is
+ * still in the file, so it is read as the file stood at each compaction. The
+ * parts overlap; a message counts where it comes first. */
+export function compactionParts<Entry extends { type: string }>(
+  entries: readonly Entry[],
+): (readonly Entry[])[] {
+  const cuts = entries.flatMap((entry, index) =>
+    entry.type === "system" &&
+      (entry as { subtype?: unknown }).subtype === "compact_boundary"
+      ? [index]
+      : []
+  );
+  return [...cuts.map((end) => entries.slice(0, end)), entries];
 }
 
 /** Reads of Claude Code's own history. Nothing here starts `claude`. */
@@ -210,20 +228,25 @@ export class ClaudeHistory {
       : agents.find((row) => row.agent === agent)?.subpath;
     if (agent !== undefined && !subpath) throw sessionAbsent();
     const entries = await this.store.load({ ...key, subpath }, signal);
-    const options = {
-      dir: noFolder,
-      sessionStore: {
-        append: refuse,
-        load: () => Promise.resolve(entries),
-        listSubkeys: () => Promise.resolve(subpath ? [subpath] : []),
-      },
-    };
-    const rows = agent === undefined
-      ? await this.sdk.getSessionMessages(session, {
-        ...options,
-        includeSystemMessages: true,
-      })
-      : await this.sdk.getSubagentMessages(session, agent, options);
+    const rows: SessionMessage[] = [];
+    for (const part of compactionParts(entries)) {
+      const options = {
+        dir: noFolder,
+        sessionStore: {
+          append: refuse,
+          load: () => Promise.resolve([...part]),
+          listSubkeys: () => Promise.resolve(subpath ? [subpath] : []),
+        },
+      };
+      rows.push(
+        ...agent === undefined
+          ? await this.sdk.getSessionMessages(session, {
+            ...options,
+            includeSystemMessages: true,
+          })
+          : await this.sdk.getSubagentMessages(session, agent, options),
+      );
+    }
     const calls = new Map(agents.flatMap((row) => {
       const call = text(row.meta?.toolUseId);
       return call ? [[call, encodeID(session, row.agent)] as const] : [];

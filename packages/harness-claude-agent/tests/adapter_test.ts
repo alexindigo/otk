@@ -3,6 +3,7 @@ import { assertEquals, assertRejects } from "@std/assert";
 import type { SessionStoreEntry } from "@anthropic-ai/claude-agent-sdk";
 import { ClaudeAdapter } from "../adapter.ts";
 import { encodeID } from "../ids.ts";
+import type { SdkFunctions } from "../sdk.ts";
 import type { SessionFunctions } from "../store.ts";
 import { call, environment, recordingContext } from "./fixture.ts";
 import { localPlace } from "./place.ts";
@@ -37,7 +38,7 @@ const functions = {
         subpath: `subagents/agent-${agent}`,
       }),
     ),
-} as SessionFunctions;
+} as SdkFunctions;
 
 function messages(entries: SessionStoreEntry[] | null) {
   return (entries ?? []).filter(({ type }) =>

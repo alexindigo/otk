@@ -210,10 +210,38 @@ Deno.test("only what a person wrote is a prompt", () => {
   assertEquals(messages.map(({ id, origin }) => [id, origin]), [
     ["u1", undefined],
     ["s1", "synthetic"],
-    ["s2", "synthetic"],
     ["s3", "compaction"],
     ["u2", undefined],
   ]);
+});
+
+Deno.test("a stored slash command shows what was typed and what it printed", () => {
+  const messages = storedConversation([
+    user(
+      "c",
+      "<command-name>/cost</command-name>\n  <command-message>cost</command-message>\n  <command-args>all</command-args>",
+    ),
+    user("o", "<local-command-stdout>$1</local-command-stdout>"),
+  ]).messages;
+  assertEquals(
+    messages.map(({ origin, parts }) => [origin, parts[0].text]),
+    [[undefined, "/cost all"], ["synthetic", "$1"]],
+  );
+});
+
+Deno.test("a call that was stopped while it ran is not a refused one", () => {
+  const conversation = storedConversation([
+    user("u", "go"),
+    reply("a", "m", call),
+    user("r", [{ ...result, is_error: true }], {
+      tool_result_meta: [{
+        id: "t1",
+        non_execution_kind: "user-rejected",
+        call_ended: "stopped_during_run",
+      }],
+    }),
+  ]);
+  assertEquals(conversation.tool("t1")?.status, "error");
 });
 
 Deno.test("a call without a result is interrupted unless its session runs", () => {
@@ -238,7 +266,7 @@ Deno.test("a refused call is denied and names the subagent it started", () => {
     user("u", "go"),
     reply("a", "m", call),
     user("r", [{ ...result, is_error: true }], {
-      tool_result_meta: [{ id: "t1", non_execution_kind: "user_rejected" }],
+      tool_result_meta: [{ id: "t1", non_execution_kind: "user-rejected" }],
     }),
   ], { child: () => "clav1-child" as never });
   assertEquals(conversation.tool("t1")?.status, "denied");
@@ -282,6 +310,8 @@ Deno.test("tokens keep thinking apart and unknown stays unknown", () => {
       cache: { read: null, write: null },
     },
   );
+  assertEquals(tokenFact({ output_tokens: 2 })?.reasoning, 0);
+  assertEquals(tokenFact({})?.reasoning, null);
   assertEquals(tokenFact(undefined), undefined);
 });
 

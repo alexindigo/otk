@@ -14,6 +14,14 @@ functions. Reading never starts `claude`. Lists read a bounded part of each
 file: a title set far from both ends of a large file is only seen once the file
 has grown while OTK was watching it.
 
+The first prompt of a session starts `claude`, and the process stays for the
+next prompt until the session is released, idle and without background work.
+Live output and stored history go through the same mapping and give the same
+message and part IDs. A prompt's ID in the transcript follows from OTK's own
+correlation, so an uncertain send is looked up there and never repeated. Model
+and effort come from the user's choice; everything else, the permission mode
+included, from Claude Code's own settings.
+
 This package is not registered in production yet.
 
 ## Tests
@@ -26,3 +34,5 @@ the real `claude` with a scripted model server, and need no login:
 - `tests/real-claude.ts`: the process bridge and the child's environment.
 - `tests/real-history.ts`: sessions of the plain CLI, and that a bounded list
   equals a full read.
+- `tests/real-live.ts`: turns, steer, stop, background work, models, and that
+  live and stored conversations are equal.

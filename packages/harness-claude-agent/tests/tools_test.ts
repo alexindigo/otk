@@ -70,7 +70,6 @@ Deno.test("a result settles its call with the outcome Claude Code gave", () => {
   const failed = finishTool(call, {
     content: "Exit code 7\nno",
     failed: true,
-    denied: false,
     at: 2,
   });
   assertEquals([failed.status, failed.exitCode, failed.error], [
@@ -81,10 +80,17 @@ Deno.test("a result settles its call with the outcome Claude Code gave", () => {
   const denied = finishTool(call, {
     content: "No",
     failed: true,
-    denied: true,
+    ended: "denied",
     at: 2,
   });
   assertEquals(denied.status, "denied");
+  const stopped = finishTool(call, {
+    content: "STOP and wait",
+    failed: true,
+    ended: "stopped",
+    at: 2,
+  });
+  assertEquals([stopped.status, stopped.output], ["error", ""]);
   assertEquals(interruptTool(call, 3).time, { start: 1, end: 3 });
 });
 
@@ -95,7 +101,6 @@ Deno.test("a question call keeps the answer it got", () => {
   const done = finishTool(call, {
     content: 'Your questions have been answered: "Which?"="A". Go on.',
     failed: false,
-    denied: false,
     at: 2,
   });
   assertEquals(done.questions?.[0].answer, ["A"]);

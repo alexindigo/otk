@@ -4,7 +4,10 @@ import { localPlace } from "./place.ts";
 
 /** A home of its own for the real `claude` on PATH, set up for the scripted
  * model server with a dummy key. */
-export async function realPlace(modelURL: string) {
+export async function realPlace(
+  modelURL: string,
+  settings: Record<string, unknown> = {},
+) {
   const home = await Deno.makeTempDir({ prefix: "claude-home-" });
   const project = `${home}/project`, temporary = `${home}/tmp`;
   for (const path of [`${home}/.claude`, project, temporary]) {
@@ -13,6 +16,7 @@ export async function realPlace(modelURL: string) {
   await Deno.writeTextFile(
     `${home}/.claude/settings.json`,
     JSON.stringify({
+      ...settings,
       env: {
         ANTHROPIC_BASE_URL: modelURL,
         ANTHROPIC_API_KEY: "dummy",
