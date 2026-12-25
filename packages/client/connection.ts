@@ -42,6 +42,11 @@ import { acceptHarnesses, instance, updateHarnesses } from "./harnesses.ts";
 import { ReloadRefused } from "./reload.ts";
 import { afterDelay } from "./clock.ts";
 import {
+  browserEnvironment,
+  type ClientEnvironment,
+  type EnvironmentTimer,
+} from "./environment.ts";
+import {
   autoUpgradeKey,
   type ContinuityMemory,
   graceElapsed,
@@ -183,6 +188,8 @@ export interface ConnectionOptions {
   api?: URL;
   socket?: (url: URL) => WebSocket;
   fetcher?: typeof fetch;
+  /** Clock, timers, page lifecycle and storage; the browser page by default. */
+  environment?: ClientEnvironment;
   requests?: Omit<
     RequestTrackerOptions,
     "send" | "server" | "available" | "renewWindow"
@@ -196,9 +203,12 @@ export type RecoveredConnection = {
   instance: string;
   replaced: boolean;
 };
-function requestStorage(server: string): RequestTrackerOptions["storage"] {
-  if (typeof globalThis.document === "undefined") return;
-  const storage = browserStorage("sessionStorage");
+export function requestStorage(
+  server: string,
+  environment: ClientEnvironment = browserEnvironment(),
+): RequestTrackerOptions["storage"] {
+  if (!environment.storage.inPage()) return;
+  const storage = browserStorage("sessionStorage", environment);
   if (!storage) return;
   const key = `otk.requests.v1:${server}`;
   return {
@@ -206,13 +216,18 @@ function requestStorage(server: string): RequestTrackerOptions["storage"] {
       const value = tryStorageOperation(
         () => storage.getItem(key),
         "sessionStorage",
+        environment,
       );
       // A broken payload-free resume index cannot authorize an operation.
       return value ? tryParseJson(value) : undefined;
     },
     save(value) {
       const bytes = JSON.stringify(value);
-      tryStorageOperation(() => storage.setItem(key, bytes), "sessionStorage");
+      tryStorageOperation(
+        () => storage.setItem(key, bytes),
+        "sessionStorage",
+        environment,
+      );
     },
   };
 }
@@ -280,14 +295,15 @@ export class SidecarConnection {
   readonly http: HttpRequests;
   #socket?: WebSocket;
   #controller?: AbortController;
-  #retry?: ReturnType<typeof setTimeout>;
-  #silence?: ReturnType<typeof setTimeout>;
+  readonly #environment: ClientEnvironment;
+  #retry?: EnvironmentTimer;
+  #silence?: EnvironmentTimer;
   #cancelAttachment?: () => void;
   #grace?: () => void;
   #cancelCheck?: () => void;
   #checking?: AbortController;
   #stopCheckEvents?: () => void;
-  #continuity: ServerContinuity = { kind: "away", since: Date.now() };
+  #continuity: ServerContinuity;
   #memory: ContinuityMemory;
   /** The automatic upgrade target this page already attempted. */
   #upgradeAttempt?: string;
@@ -493,6 +509,9 @@ export class SidecarConnection {
     readonly sink: ConnectionSink,
     readonly options: ConnectionOptions = {},
   ) {
+    const environment = this.#environment = options.environment ??
+      browserEnvironment();
+    this.#continuity = { kind: "away", since: environment.now() };
     this.base = options.api ?? apiBase(baseUrl);
     this.attention = new RequestLifetimes(
       undefined,
@@ -505,7 +524,8 @@ export class SidecarConnection {
     this.requests = new RequestTracker({
       ...options.requests,
       server: this.base.href,
-      storage: options.requests?.storage ?? requestStorage(this.base.href),
+      storage: options.requests?.storage ??
+        requestStorage(this.base.href, environment),
       kind: options.requests?.kind ??
         ((method) =>
           metadata.get(method)?.kind ??
@@ -601,7 +621,7 @@ export class SidecarConnection {
       if (!current()) return;
       this.#retire();
       this.#schedule();
-    });
+    }, this.#environment);
     this.sink.status(this.#attempt === 0 ? "connecting" : "reconnecting");
     try {
       const auth = authStatus(
@@ -638,13 +658,14 @@ export class SidecarConnection {
           : "ws:";
       const socket = this.#socket = this.options.socket?.(url) ??
         new WebSocket(url);
-      const document = globalThis.document;
+      const environment = this.#environment;
+      const hidden = () => environment.lifecycle.visibility() === "hidden";
       const watchSilence = () => {
-        clearTimeout(this.#silence);
+        environment.clearTimeout(this.#silence);
         const policy = this.#policy;
-        if (!policy || !this.#attachment || document?.hidden) return;
-        this.#silence = setTimeout(() => {
-          if (current() && !document?.hidden) {
+        if (!policy || !this.#attachment || hidden()) return;
+        this.#silence = environment.setTimeout(() => {
+          if (current() && !hidden()) {
             this.#retire();
             this.#schedule();
           }
@@ -652,7 +673,7 @@ export class SidecarConnection {
       };
       // A renderer clock expiring after suspension cannot prove wire silence.
       // On return give incoming frames a full opportunity to be delivered.
-      document?.addEventListener("visibilitychange", watchSilence, {
+      environment.lifecycle.onVisibilityChange(watchSilence, {
         signal: controller.signal,
       });
       socket.onopen = () => {
@@ -895,11 +916,11 @@ export class SidecarConnection {
   }
   #schedule(retryAfter = 0, feedback?: Feedback): void {
     if (this.#stopped) return;
-    this.#publish(lost(this.#continuity, Date.now()));
+    this.#publish(lost(this.#continuity, this.#environment.now()));
     this.#startGrace();
     const attempt = this.#attempt++;
     if (this.#policy) {
-      this.#retry = setTimeout(
+      this.#retry = this.#environment.setTimeout(
         () => void this.connect(),
         Math.max(
           retryAfter,
@@ -933,18 +954,20 @@ export class SidecarConnection {
         this.#grace = undefined;
         const next = graceElapsed(this.#continuity);
         if (next.kind !== "unreachable") return;
+        const { lifecycle } = this.#environment;
         const online = () => void this.#checkNow();
         const visible = () => {
-          if (globalThis.document?.visibilityState === "visible") online();
+          if (lifecycle.visibility() === "visible") online();
         };
-        globalThis.addEventListener("online", online);
-        globalThis.document?.addEventListener("visibilitychange", visible);
+        const stopOnline = lifecycle.onOnline(online);
+        const stopVisible = lifecycle.onVisibilityChange(visible);
         this.#stopCheckEvents = () => {
-          globalThis.removeEventListener("online", online);
-          globalThis.document?.removeEventListener("visibilitychange", visible);
+          stopOnline();
+          stopVisible();
         };
         this.#scheduleCheck(next, next.since);
       },
+      this.#environment,
     );
   }
   #scheduleCheck(state: ServerContinuity, since: number, attempts = 0): void {
@@ -952,14 +975,18 @@ export class SidecarConnection {
       10_000,
       1000 * 2 ** Math.min(attempts, 4),
     );
-    this.#cancelCheck = afterDelay(delay, () => void this.#checkNow());
+    this.#cancelCheck = afterDelay(
+      delay,
+      () => void this.#checkNow(),
+      this.#environment,
+    );
     this.#publish({
       ...state,
       outage: {
         since,
         check: {
           kind: "waiting",
-          nextCheckAt: Date.now() + delay,
+          nextCheckAt: this.#environment.now() + delay,
           waitMs: delay,
           attempts,
         },
@@ -1006,7 +1033,7 @@ export class SidecarConnection {
         attempt: this.#attempt,
       })
     ) return;
-    clearTimeout(this.#retry);
+    this.#environment.clearTimeout(this.#retry);
     this.#retry = undefined;
     this.#attempt = 0;
     void this.connect();
@@ -1045,8 +1072,8 @@ export class SidecarConnection {
     this.#cancelAttachment = undefined;
     this.#controller?.abort();
     this.#controller = undefined;
-    clearTimeout(this.#retry);
-    clearTimeout(this.#silence);
+    this.#environment.clearTimeout(this.#retry);
+    this.#environment.clearTimeout(this.#silence);
     this.#retry = undefined;
     this.#welcomed = false;
     this.attention.resetPermissionScopes();

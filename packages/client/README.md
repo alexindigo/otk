@@ -784,12 +784,31 @@ compose one `SidecarConnection` directly. Navigation accepts an injected
 history/location environment, so its accepted-route model is usable without
 browser globals.
 
+`createClientRuntime(environment, options)` is the shell's composition: index,
+server resources and sidecars, session, drafts, reload checkpoint, actions,
+rename, project rename, revert, input guard, branch history, shell navigation,
+storage and prompt reconciliation, legacy-send upgrade and transcript scopes. It
+takes a `ClientEnvironment` (the page's `browserEnvironment()` in the shell),
+`options.factory` (`createState`, or the UI's reactive store) and ports for what
+only a UI or page can supply: the disclosure owner's builder, presence, the
+render acknowledgement, page reload, checkpoint export, optionally
+history/location and network boundaries. `dispose()` releases its subscriptions
+and page-exit listener. Its module graph imports no UI framework
+(`tests/arch/runtime-graph_test.ts`). The runtime's decisions about what to
+re-observe (model catalog connection, rename observation, history neighbours,
+branch-history selection, transcript scopes, the view observation and project
+tabs) are `shell-reactions.ts` reactions: `createReactions()` watches every
+store built through the runtime's factory, re-reads each reaction once per
+microtask after a change (and on presence changes) and applies the ones whose
+shallow reading changed, in registration order.
+
 `ConnectionOptions.policy` injects application-owned initial request policy for
 first contact, including a failed very first session read. Checked session and
 welcome policy replace it with target-server authority. `createSidecars`
-forwards that common policy and after-render port to saved remotes, but not the
-local API base or request storage. Independent callers without initial policy
-retain the explicit-policy requirement; there is no library fallback table.
+forwards that common policy, after-render port, client environment and network
+boundaries to saved remotes, but not the local API base or request storage.
+Independent callers without initial policy retain the explicit-policy
+requirement; there is no library fallback table.
 
 `connect()` returns `ConnectionAttempt`: `checked` with this attempt's auth,
 `failed` with its original cause, or `superseded`. Last-good resources/auth

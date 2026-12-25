@@ -24,6 +24,24 @@ extras. Reports live under
 `~/TemporaryFiles/otk/plans/test-suite-rearchitecture/evidence/c16/`. Transport
 never imports product code or runs a host workload.
 
+## Fast lane
+
+`deno task test:fast` runs every test file that passes with no `prepare:test`,
+no native binary and no browser, plus everything under `tests/story/` (see
+`tests/story/README.md`). It runs in the test guest like every other tier.
+`scripts/tests/fast.ts` lists the root directories; `fast-exclusions.json` lists
+files under them that the lane cannot run, each with its reason. A new test file
+under a root joins the lane. The lane clears `OTK_TEST_*` and browser settings
+from its environment and runs files in parallel. Add `-- --list` to print the
+files. The other tiers are unchanged.
+
+Measured on one 4-vCPU Debian guest on 2026-12-23 (measurements, not gates):
+
+| # | Run                                   | Wall          | Tests                               |
+| - | ------------------------------------- | ------------- | ----------------------------------- |
+| 1 | Before: `test:unit`, then `test:arch` | 730 s + 211 s | 6063 + 749, after `prepare:test`    |
+| 2 | `test:fast`, three consecutive runs   | 231-256 s     | 1253 files, 6589, no `prepare:test` |
+
 ## Selection and lanes
 
 `test:commit --changed-paths FILE` takes repository-relative NUL-delimited
@@ -125,23 +143,14 @@ regenerate the snapshot to hide an unapproved break.
 
 ### Canonical visual check
 
-The pre-commit hook compares the staged UI with the baseline PNGs in `HEAD`. It
-uses Dark at 1280x800 (and keeps the original 600x800 coverage), one managed
-Chromium worker, the real web app and a deterministic external harness. The
-`ride` gate repeats the comparison for each selected commit against its first
-parent and compares the exact merge result against its baseline PNGs. These
-checks do not replace the native behavior witnesses or three-theme sweep.
-
-Run `scripts/install-hooks.sh --visual-image` to prepare the warm rootless
-Podman image. Re-run it when a pinned toolchain or lock changes. To check only
-the visual step against the current index, run
-`.githooks/pre-commit --visual-only`. The hook also follows the capture's local
-imports in the staged tree. It skips the browser only when neither those imports
-nor the existing visual, UI, client or theme paths changed. Commit a
-`coverage/<id>.json` declaration with the issue and expected paint of each new
-frame alongside its scene and first PNG. First captures have no prior pixels to
-diff; all previous PNGs must stay byte-for-byte unchanged. This does not replace
-a product commit's declaration.
+The `ride` gate compares selected commits against their first parent and
+compares the exact merge result against baseline PNGs in `tests/browser/visual/`
+using Dark at 1280x800 (and 600x800). Visual capture is not run in
+`.githooks/pre-commit`; run `deno task test:visual` explicitly in a test VM when
+changing visual baselines. Commit a `coverage/<id>.json` declaration with the
+issue and expected paint of each new frame alongside its scene and first PNG.
+First captures have no prior pixels to diff; all previous PNGs must stay
+byte-for-byte unchanged. This does not replace a product commit's declaration.
 
 For an intentional UI change, add one new
 `tests/browser/visual/intents/<id>.json` before capture. Example:

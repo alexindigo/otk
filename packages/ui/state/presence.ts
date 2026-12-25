@@ -26,10 +26,19 @@ export function createShellPresence(
   const [visible, setVisible] = createSignal(initial.visible);
   const [focused, setFocused] = createSignal(initial.focused);
   const [pulse, setPulse] = createSignal(0);
+  const listeners = new Set<() => void>();
+  let last = initial;
+  const notify = () => {
+    for (const listener of [...listeners]) listener();
+  };
   const observe = () => {
     const next = livePresence(doc);
     setVisible(next.visible);
     setFocused(next.focused);
+    const changed = next.visible !== last.visible ||
+      next.focused !== last.focused;
+    last = next;
+    if (changed) notify();
   };
   return {
     read: () => livePresence(doc),
@@ -38,10 +47,21 @@ export function createShellPresence(
       visible();
       pulse();
     },
+    /** Notified when focus or visibility changes, or an interaction finds
+     * unseen work: the same changes that wake `track()` readers. */
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
     observe,
     reconcile(hasUnseen: boolean) {
       observe();
-      if (hasUnseen) setPulse((count) => count + 1);
+      if (hasUnseen) {
+        setPulse((count) => count + 1);
+        notify();
+      }
     },
   };
 }

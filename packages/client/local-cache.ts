@@ -20,6 +20,7 @@ import {
   browserStorage,
   hasBrowserDatabase,
   openBrowserDatabase,
+  type StorageEnvironment,
   tryStorageOperation,
 } from "./browser-storage.ts";
 
@@ -313,7 +314,10 @@ export interface LocalCacheStorage {
 }
 export interface LocalCacheOptions {
   storage?: LocalCacheStorage;
-  principalStore?: Pick<Storage, "getItem" | "setItem">;
+  /** Omitted means the environment's local area; null means there is none. */
+  principalStore?: Pick<Storage, "getItem" | "setItem"> | null;
+  /** Where principal storage failures are reported; omitted means the page. */
+  environment?: StorageEnvironment;
   now?: () => number;
   maxTranscriptSessions?: number;
   maxTranscriptBytes?: number;
@@ -625,6 +629,7 @@ function createIndexedDbStorage(): LocalCacheStorage {
 export class LocalCache {
   readonly #storage: LocalCacheStorage;
   readonly #principals: Pick<Storage, "getItem" | "setItem"> | null;
+  readonly #environment: StorageEnvironment | undefined;
   readonly #now: () => number;
   readonly #maxSessions: number;
   readonly #maxBytes: number;
@@ -636,7 +641,10 @@ export class LocalCache {
 
   constructor(readonly serverOrigin: string, options: LocalCacheOptions = {}) {
     this.#storage = options.storage ?? createIndexedDbStorage();
-    this.#principals = options.principalStore ?? browserStorage("localStorage");
+    this.#environment = options.environment;
+    this.#principals = options.principalStore === undefined
+      ? browserStorage("localStorage", this.#environment)
+      : options.principalStore;
     this.#now = options.now ?? (() => Date.now());
     this.#maxSessions = options.maxTranscriptSessions ??
       MAX_CACHED_TRANSCRIPT_SESSIONS;
@@ -645,6 +653,7 @@ export class LocalCache {
       tryStorageOperation(
         () => this.#principals!.getItem(`${PRINCIPAL_PREFIX}${serverOrigin}`),
         "localStorage",
+        this.#environment,
       );
     this.#principal = saved || undefined;
   }
@@ -690,6 +699,7 @@ export class LocalCache {
             next,
           ),
         "localStorage",
+        this.#environment,
       );
     }
     return switched;
