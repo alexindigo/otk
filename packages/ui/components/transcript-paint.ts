@@ -25,6 +25,13 @@ export function transcriptPaintFailed(input: {
     input.settled && !input.intersects;
 }
 
+export function shouldAutoResyncPaintDrift(
+  key: string,
+  resyncedKey: string | undefined,
+): boolean {
+  return key !== resyncedKey;
+}
+
 /** Zero-area boxes and rows touching only the edge do not paint in the pane. */
 export function intersectsViewport(
   row: Pick<DOMRect, "left" | "right" | "top" | "bottom">,
@@ -37,18 +44,21 @@ export function intersectsViewport(
 
 /** A layout with no mounted window can never emit a virtual-list settlement.
  * Confirm an unchanged blank sample across a paint instead. Invalidations in
- * the view owner cancel this probe before it can diagnose a stale revision. */
+ * the view owner cancel this probe before it can diagnose a stale revision.
+ * An undefined sample is healthy; null means the viewport was unmeasurable. */
 export function observeTranscriptPaint(
-  sample: () => TranscriptPaintWitness | undefined,
+  sample: () => TranscriptPaintWitness | null | undefined,
   fail: (witness: TranscriptPaintWitness) => void,
   request = requestAnimationFrame,
   cancel = cancelAnimationFrame,
+  onHealthy?: () => void,
 ): () => void {
   let active = true;
   let previous: string | undefined;
   function inspect() {
     if (!active) return;
     const current = sample();
+    if (current === undefined) onHealthy?.();
     if (!current) return;
     const key = JSON.stringify(current);
     if (key === previous) {
