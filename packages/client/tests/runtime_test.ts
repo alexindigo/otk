@@ -13,6 +13,7 @@ import {
   hostFailure,
 } from "../../../tests/story/kit/fake-host.ts";
 import { drain, until } from "../../../tests/story/kit/waits.ts";
+import type { DesktopMessage, DesktopPort } from "../desktop-bridge.ts";
 import { createDisclosures } from "../disclosure.ts";
 import { presentedEntity } from "../entity-state.ts";
 import { projectHash } from "../project-navigation.ts";
@@ -46,6 +47,7 @@ function runtime(
   environment = manualEnvironment(),
   hostOptions: FakeHostOptions = {},
   history = manualHistory(),
+  desktop?: DesktopPort,
 ) {
   const host = new FakeHost({ now: environment.now, ...hostOptions });
   const reports: unknown[] = [];
@@ -61,6 +63,7 @@ function runtime(
     presence: () => ({ focused: true, visible: true }),
     reloadPage: () => void reloads.push(environment.now()),
     exportCheckpoint: () => {},
+    desktop,
     history,
     transport: host.boundaries(),
   });
@@ -173,6 +176,72 @@ Deno.test("a page's session owner reaches the runtime's resources before the ind
     );
     assertEquals(client.index.getMetadata("local", "s1"), undefined);
     assertEquals(client.resources.declares("local", "prompt", "s1"), true);
+  } finally {
+    client.resources.stop();
+    client.dispose();
+  }
+});
+
+Deno.test("the desktop app follows the server's Programs and the project on screen until the runtime is disposed", async () => {
+  const sent: DesktopMessage[] = [];
+  const take = async () => {
+    await drain();
+    return sent.splice(0);
+  };
+  const history = manualHistory();
+  const { runtime: client, host } = runtime(undefined, undefined, history, {
+    send: (message) => void sent.push(message),
+  });
+  const program = (id: string, name: string) => ({
+    id,
+    name,
+    named: true,
+    origin: "user" as const,
+  });
+  const programs = (revision: number, name: string) =>
+    host.push({
+      t: "programs",
+      revision,
+      auto: false,
+      programs: [program("acme", name)],
+      members: { "/acme": { program: "acme", by: "user" } },
+    });
+  try {
+    await client.reload.ready;
+    client.sidecars.start();
+    client.navigation.start();
+    await until(() => host.connected, "the server welcomed");
+    assertEquals(
+      (await take()).filter(({ type }) => type === "programs"),
+      [],
+      "an unloaded list is not an empty list",
+    );
+    host.push({
+      t: "projects.order",
+      revision: 1,
+      projects: [{ id: "/acme", directories: ["/acme"] }],
+    });
+    programs(1, "Acme");
+    assertEquals((await take()).filter(({ type }) => type === "programs"), [
+      { type: "programs", programs: [{ id: "acme", name: "Acme" }] },
+    ]);
+    history.history.pushState(
+      null,
+      "",
+      projectHash({ sidecarId: "local", directory: "/acme" }),
+    );
+    history.history.go(0);
+    assertEquals((await take()).at(-1), {
+      type: "currentProgram",
+      programId: "acme",
+    });
+    programs(2, "Acme Corp");
+    assertEquals(await take(), [
+      { type: "programs", programs: [{ id: "acme", name: "Acme Corp" }] },
+    ]);
+    client.dispose();
+    programs(3, "Too late");
+    assertEquals(await take(), []);
   } finally {
     client.resources.stop();
     client.dispose();

@@ -549,6 +549,34 @@ Deno.test("Issue 2.313: project order aliases (ordinal > 0) inherit their slot p
   }
 });
 
+Deno.test("a project's Program is unknown until both owners load, then its member or Other", () => {
+  const f = fixture();
+  const program = (directory: string) =>
+    f.resources.projectProgram({ sidecarId: "local", directory });
+  try {
+    publishOrder(f, "local", [["/p", "/p.alias"], "/free"], 1, false);
+    assertEquals(program("/p"), undefined);
+    f.receive("local", {
+      t: "programs",
+      revision: 1,
+      auto: true,
+      programs: [{
+        id: "first",
+        name: "First",
+        named: true,
+        origin: "user",
+      }],
+      members: { "/p": { program: "first", by: "user" } },
+    });
+    assertEquals(
+      ["/p", "/p.alias", "/free", "/unknown"].map(program),
+      ["first", "first", "none", "none"],
+    );
+  } finally {
+    f.resources.stop();
+  }
+});
+
 Deno.test("sidebar identities stay ordered through state/recency ticks, explicit moves reorder and arrivals append", () => {
   const f = fixture();
   const inbox = metadata();
