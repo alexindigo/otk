@@ -287,6 +287,18 @@ function emptyMetrics(): DrainLiveMetrics {
   };
 }
 
+/** Stable non-oscillating warning text across one or more late-activity sessions. */
+export function formatLateActivityWarning(
+  sessionIDs: ReadonlySet<string>,
+): string | undefined {
+  if (!sessionIDs.size) return undefined;
+  if (sessionIDs.size === 1) {
+    const [only] = sessionIDs;
+    return `Late activity observed on previous container for session ${only} after transfer`;
+  }
+  return `Late activity observed on previous container for ${sessionIDs.size} sessions after transfer`;
+}
+
 function drainRejection(code: string, reason: string): OperationFailure {
   return new OperationFailure("rejected", code, undefined, { reason });
 }
@@ -312,6 +324,7 @@ export class ContainerDrainCoordinator {
   readonly #retryAfter = new Map<string, number>();
   readonly #metrics = new Map<string, DrainLiveMetrics>();
   readonly #warnings = new Map<string, string>();
+  readonly #lateActivitySessions = new Map<string, Set<string>>();
   readonly #staleCatalogTargets = new Set<string>();
   readonly #backoffMs: readonly number[];
   readonly #maxAttempts: number;
@@ -391,10 +404,15 @@ export class ContainerDrainCoordinator {
         if (this.#closed) return;
         const drain = this.#latestDrainForSourceSlot(fromInstance);
         if (!drain) return;
-        this.#recordWarning(
-          drain.id,
-          `Late activity observed on previous container for session ${sessionID} after transfer`,
-        );
+        let sessions = this.#lateActivitySessions.get(drain.id);
+        if (!sessions) {
+          sessions = new Set<string>();
+          this.#lateActivitySessions.set(drain.id, sessions);
+        }
+        if (sessions.has(sessionID)) return;
+        sessions.add(sessionID);
+        const warning = formatLateActivityWarning(sessions);
+        if (warning) this.#recordWarning(drain.id, warning);
       }),
     );
   }
@@ -929,6 +947,7 @@ export class ContainerDrainCoordinator {
     }
     this.#drainAborts.delete(drainID);
     this.#retireInventoryAttempts.delete(drainID);
+    this.#lateActivitySessions.delete(drainID);
     this.#maybeStopPeriodicTimer();
   }
 

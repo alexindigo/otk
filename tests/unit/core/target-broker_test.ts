@@ -36,6 +36,8 @@ import {
   answerTargetBrokerRequest,
   constantTimeEqual,
   createBoundedByteStream,
+  formatBrokerError,
+  isExpectedLimitError,
   mapBoundedConcurrency,
   ndjsonStream,
   sanitizeStreamEvent,
@@ -2264,6 +2266,115 @@ test("TargetBroker enforces unified resolveForCaller, cross-scope fork isolation
   } finally {
     await leaseA.close();
     await broker.close();
+    feature.close();
+    db.close();
+  }
+});
+
+test("expected 429 pool/scope limit errors log a concise single line via console.warn without stack-trace spam", async () => {
+  const poolLimit = new TargetError(
+    "pool_limit",
+    "Pool already at maxInstances=1",
+    { status: 429 },
+  );
+  const scopeLimit = new TargetError(
+    "scope_limit",
+    "Scope already at maxInstances=2",
+    { status: 429 },
+  );
+  const apiErr = new TargetError("do_api_error", "DO 502", { status: 502 });
+  const unexpected = new Error("unexpected boom");
+
+  assertEquals(isExpectedLimitError(poolLimit), true);
+  assertEquals(isExpectedLimitError(scopeLimit), true);
+  assertEquals(isExpectedLimitError(apiErr), false);
+  assertEquals(isExpectedLimitError(unexpected), false);
+  assertEquals(isExpectedLimitError("pool_limit"), false);
+
+  assertEquals(
+    formatBrokerError("fork:do-pool", poolLimit),
+    "target-broker fork:do-pool: Pool already at maxInstances=1",
+  );
+  assertEquals(
+    formatBrokerError("fork:do-pool", "raw failure"),
+    "target-broker fork:do-pool: raw failure",
+  );
+
+  const dir = await fixture();
+  const db = new OtkDb(dir, [computeTargetsMigrations], { busyms: 5_000 });
+  const store = new ComputeTargetsStore(db);
+  const state = defaultFakeState({ failStatusWithTyped: poolLimit });
+  const feature = new TargetsFeature(store, [createFakeProvider(state)]);
+  const scope = { kind: "program", id: "prog-log" } as const;
+  const caller: TargetBrokerCaller = { leaseID: "lease-log", scope };
+  const activeJobs = new Map<string, ActiveTargetJob>();
+
+  store.upsert({
+    id: "box-1",
+    label: "Box 1",
+    provider: "fake-vm",
+    config: { workspace: "/home/tester/work" },
+    capabilities: { lifecycle: { start: true, stop: true } },
+  });
+  store.grant(scope, "box-1");
+
+  const origWarn = console.warn;
+  const origError = console.error;
+  const warnCalls: unknown[][] = [];
+  const errorCalls: unknown[][] = [];
+  console.warn = (...args: unknown[]) => {
+    warnCalls.push(args);
+  };
+  console.error = (...args: unknown[]) => {
+    errorCalls.push(args);
+  };
+  try {
+    // 1. pool_limit (429) -> concise single-line console.warn, no console.error.
+    const resp1 = await answerTargetBrokerRequest(
+      new Request("http://localhost/targets/box-1/status"),
+      caller,
+      feature,
+      activeJobs,
+    );
+    assertEquals(resp1.status, 429);
+    assertEquals(warnCalls, [
+      ["target-broker status:box-1: Pool already at maxInstances=1"],
+    ]);
+    assertEquals(errorCalls, []);
+
+    // 2. scope_limit (429) -> concise single-line console.warn, no console.error.
+    warnCalls.length = 0;
+    state.failStatusWithTyped = scopeLimit;
+    const resp2 = await answerTargetBrokerRequest(
+      new Request("http://localhost/targets/box-1/status"),
+      caller,
+      feature,
+      activeJobs,
+    );
+    assertEquals(resp2.status, 429);
+    assertEquals(warnCalls, [
+      ["target-broker status:box-1: Scope already at maxInstances=2"],
+    ]);
+    assertEquals(errorCalls, []);
+
+    // 3. Unexpected Error -> full console.error with Error object, no console.warn.
+    warnCalls.length = 0;
+    state.failStatusWithTyped = undefined;
+    state.failStatusWithRaw = "ssh transport exploded";
+    const resp3 = await answerTargetBrokerRequest(
+      new Request("http://localhost/targets/box-1/status"),
+      caller,
+      feature,
+      activeJobs,
+    );
+    assertEquals(resp3.status, 500);
+    assertEquals(warnCalls, []);
+    assertEquals(errorCalls.length, 1);
+    assertEquals(errorCalls[0][0], "target-broker status:box-1:");
+    assert(errorCalls[0][1] instanceof Error);
+  } finally {
+    console.warn = origWarn;
+    console.error = origError;
     feature.close();
     db.close();
   }

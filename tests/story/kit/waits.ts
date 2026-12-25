@@ -103,8 +103,12 @@ export function eventually<T>(
       if (settled) return;
       settled = true;
       clearTimeout(bound);
-      release();
-      finish();
+      try {
+        release();
+        finish();
+      } catch (cause) {
+        reject(cause);
+      }
     };
     const check = () => {
       if (settled) return;

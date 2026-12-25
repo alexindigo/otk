@@ -29,11 +29,25 @@ export interface InstancePublication {
   active(): boolean;
 }
 
+export interface ClaimOptions {
+  readonly inventory?: boolean;
+  readonly status?: SessionMetadata["status"];
+}
+
+export function shouldNotifyLateSourceActivity(
+  options?: ClaimOptions,
+): boolean {
+  return !(
+    options?.inventory === true &&
+    (options.status === undefined || options.status === "idle")
+  );
+}
+
 export interface SessionAdmission extends InstancePublication {
   owns(id: string): boolean;
   /** Test an address without taking ownership of an unobserved ID. */
-  allows(id: string): boolean;
-  claim(id: string, parentID?: string): boolean;
+  allows(id: string, options?: ClaimOptions): boolean;
+  claim(id: string, parentID?: string, options?: ClaimOptions): boolean;
   claimPacket?(
     rows: readonly SessionMetadata[],
     prepare: (
@@ -183,15 +197,23 @@ export class OwnershipMap {
     prepare: (
       rows: readonly SessionMetadata[],
     ) => ((tx: StoreWrite) => void) | undefined,
-    rejected: (id: string, owner: string) => false,
+    rejected: (
+      id: string,
+      owner: string,
+      notifyLateActivity?: boolean,
+    ) => false,
   ): readonly SessionMetadata[] {
     const missing = new Set<string>();
-    const candidates = rows.filter(({ id, parentID }) => {
+    const candidates = rows.filter(({ id, parentID, status }) => {
       const witness = this.#witness(id, parentID);
       const owners = witness.map((key) => this.get(key));
       const conflict = owners.findIndex((owner) => owner && owner !== instance);
       if (conflict !== -1) {
-        return rejected(witness[conflict], owners[conflict]!);
+        return rejected(
+          witness[conflict],
+          owners[conflict]!,
+          shouldNotifyLateSourceActivity({ inventory: true, status }),
+        );
       }
       witness.forEach((key, i) => {
         if (!owners[i]) missing.add(key);
@@ -206,13 +228,19 @@ export class OwnershipMap {
     const claimed = new Set<string>();
     const at = Date.now();
     const committed = this.store.db.write((tx) => {
-      const accepted = candidates.filter(({ id, parentID }) => {
+      const accepted = candidates.filter(({ id, parentID, status }) => {
         const absent = this.#witness(id, parentID).filter((key) =>
           missing.has(key) && !claimed.has(key)
         );
         if (!absent.length) return true;
         const conflict = this.store.claim(instance, absent, at, tx);
-        if (conflict) return rejected(conflict.id, conflict.owner);
+        if (conflict) {
+          return rejected(
+            conflict.id,
+            conflict.owner,
+            shouldNotifyLateSourceActivity({ inventory: true, status }),
+          );
+        }
         for (const key of absent) claimed.add(key);
         return true;
       });
@@ -225,10 +253,16 @@ export class OwnershipMap {
 
   scope(source: InstancePublication): SessionAdmission {
     const { instanceID } = source;
-    const rejected = (id: string, owner: string): false => {
+    const rejected = (
+      id: string,
+      owner: string,
+      notifyLateActivity = true,
+    ): false => {
       if (this.isQuietTransferred(instanceID, id)) {
-        for (const listener of this.#lateSourceActivity) {
-          listener(instanceID, id);
+        if (notifyLateActivity) {
+          for (const listener of this.#lateSourceActivity) {
+            listener(instanceID, id);
+          }
         }
         return false;
       }
@@ -257,26 +291,35 @@ export class OwnershipMap {
         for (const listener of this.#placed) listener(id);
       },
       owns: (id) => source.active() && this.get(id) === instanceID,
-      allows: (id) => {
+      allows: (id, options) => {
         if (!source.active()) return false;
         const owner = this.get(id);
         return owner === undefined || owner === instanceID ||
-          rejected(id, owner);
+          rejected(
+            id,
+            owner,
+            options === undefined
+              ? false
+              : shouldNotifyLateSourceActivity(options),
+          );
       },
-      claim: (id, parentID) => {
+      claim: (id, parentID, options) => {
         if (!source.active()) return false;
+        const notifyLateActivity = shouldNotifyLateSourceActivity(options);
         const ids = this.#witness(id, parentID);
         const missing: string[] = [];
         for (const key of ids) {
           const owner = this.get(key);
           if (owner === undefined) missing.push(key);
-          else if (owner !== instanceID) return rejected(key, owner);
+          else if (owner !== instanceID) {
+            return rejected(key, owner, notifyLateActivity);
+          }
         }
         if (missing.length) {
           const conflict = this.store.claim(instanceID, missing, Date.now());
           if (conflict) {
             this.#known.set(conflict.id, conflict.owner);
-            return rejected(conflict.id, conflict.owner);
+            return rejected(conflict.id, conflict.owner, notifyLateActivity);
           }
           this.#publishClaims(missing, instanceID);
         }
