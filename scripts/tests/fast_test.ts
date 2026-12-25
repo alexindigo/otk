@@ -8,6 +8,7 @@ import {
   laneEnv,
   laneFiles,
   laneOptions,
+  nativeUnitFiles,
   parseShard,
   roots,
   shardFiles,
@@ -50,6 +51,21 @@ Deno.test("fast lane exclusions name existing files under its roots", async () =
   assert(lane.length > 0);
   assert(!lane.some((path) => all.includes(path)));
   assert(lane.includes("scripts/tests/fast_test.ts"));
+});
+
+Deno.test("native unit files are the native exclusions within unit test roots", async () => {
+  const expected = excluded["spawns the native harness binary"].filter((path) =>
+    path.startsWith("tests/unit/") || /^packages\/[^/]+\/tests\//.test(path)
+  ).sort();
+  const files = nativeUnitFiles();
+  assert(files.length > 0);
+  assertEquals(files, expected);
+  assertEquals(files, [...files].sort());
+  for (const path of files) {
+    assert(!path.startsWith("tests/reuse/"), path);
+    assert(!path.startsWith("tests/support/"), path);
+    assert((await Deno.stat(join(repo, path))).isFile, path);
+  }
 });
 
 Deno.test("fast lane runs without test or browser settings", () => {

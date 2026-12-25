@@ -27,6 +27,13 @@ export const roots = [
 /** Test files under the roots that need something the lane does not have. */
 export const excluded: Readonly<Record<string, readonly string[]>> = exclusions;
 
+/** Native exclusions within `test:unit` roots; reuse runs in `test:reuse`. */
+export function nativeUnitFiles(): string[] {
+  return excluded["spawns the native harness binary"].filter((path) =>
+    path.startsWith("tests/unit/") || /^packages\/[^/]+\/tests\//.test(path)
+  ).sort();
+}
+
 /**
  * Permissions of the lane's `deno test`, the narrowest set that works. Read,
  * write, env, net and run are unscoped because lane tests need them so: they
@@ -179,6 +186,10 @@ export async function collectLane(repo: string): Promise<string[]> {
 }
 
 async function main(args: string[]): Promise<number> {
+  if (args.includes("--native-unit")) {
+    console.log(nativeUnitFiles().join("\n"));
+    return 0;
+  }
   const repo = fromFileUrl(new URL("../../", import.meta.url));
   const { shard, extra } = laneOptions(args);
   const lane = await collectLane(repo);
