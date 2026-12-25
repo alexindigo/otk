@@ -14,6 +14,7 @@ import {
   confirmCatalogValue,
   heldCatalogKinds,
   keepsCatalogValue,
+  openCatalogKinds,
 } from "../directory-catalogs.ts";
 
 Deno.test("heldCatalogKinds lists only complete values", () => {
@@ -135,6 +136,37 @@ Deno.test("catalogAnswerApplies lets a new generation in only when nothing chang
   // The answer names what the tab shows now, whenever that arrived.
   assertEquals(catalogAnswerApplies("g2", "g0", "g2"), true);
   assertEquals(catalogAnswerApplies("g2", undefined, "g2"), true);
+});
+
+Deno.test("openCatalogKinds lists the asked kinds that still wait", () => {
+  const catalog: DirectoryCatalog = {
+    directory: "/p",
+    generation: "g1",
+    revision: 4,
+    paths: { style: "posix", separator: "/" },
+    values: {
+      models: { state: "digesting", revision: 4 },
+      // An older value on show doesn't settle its replacement.
+      agents: { state: "digesting", revision: 4, value: [] },
+      commands: { state: "ready", revision: 2, value: [] },
+      skills: { state: "unavailable", revision: 3 },
+    },
+  };
+  assertEquals(
+    openCatalogKinds(catalog, [
+      "models",
+      "agents",
+      "commands",
+      "skills",
+      "files",
+    ]),
+    ["models", "agents"],
+  );
+  assertEquals(openCatalogKinds(catalog, ["agents"]), ["agents"]);
+  assertEquals(openCatalogKinds(undefined, ["models", "files"]), [
+    "models",
+    "files",
+  ]);
 });
 
 Deno.test("catalogAnswerAdvanced allows a repeat only while the server moves on", () => {

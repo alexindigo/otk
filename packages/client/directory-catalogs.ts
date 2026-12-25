@@ -160,6 +160,17 @@ export function catalogAnswerApplies(
   return answer === current || current === asked;
 }
 
+/** The kinds that still wait for a value or a failure in what this tab shows.
+ * One its catalog doesn't offer isn't waiting; without a catalog all are. */
+export function openCatalogKinds(
+  catalog: DirectoryCatalog | undefined,
+  kinds: readonly (keyof DirectoryCatalogKinds)[],
+): (keyof DirectoryCatalogKinds)[] {
+  return kinds.filter((kind) =>
+    !catalog || catalog.values[kind]?.state === "digesting"
+  );
+}
+
 /** Whether asking again can end differently: the server moved on in between. */
 export function catalogAnswerAdvanced(
   previous: { generation: string; revision: number } | undefined,
@@ -371,11 +382,10 @@ export function createDirectoryCatalogs(o: {
   ): (keyof DirectoryCatalogKinds)[] => {
     // Announced on the stream, but this tab has at most an older value.
     const lacking = new Set<keyof DirectoryCatalogKinds>();
-    const unsettled = () =>
-      kinds.filter((kind) =>
-        !r.current.catalog || lacking.has(kind) ||
-        r.current.catalog.values[kind]?.state === "digesting"
-      );
+    const unsettled = () => {
+      const open = new Set(openCatalogKinds(r.current.catalog, kinds));
+      return kinds.filter((kind) => lacking.has(kind) || open.has(kind));
+    };
     const previous = r.current.catalog;
     if (
       answer.directory !== r.directory || r.retired.has(answer.generation) ||
@@ -437,7 +447,8 @@ export function createDirectoryCatalogs(o: {
   /** Ask until each kind has a value or a failure. While the watch is active,
    * the first ask leaves values to the stream; kinds it didn't deliver are asked
    * for again with their value. An answer that a newer header overtook is asked
-   * for again too, but only while the server's revision advances. */
+   * for again too, but only while the server's revision advances. A request that
+   * a new generation retired is a first ask again for what is still open. */
   const ask = async (
     r: Resource,
     kinds: readonly (keyof DirectoryCatalogKinds)[],
@@ -464,13 +475,18 @@ export function createDirectoryCatalogs(o: {
         { ...(held ? { held } : {}), ...(streamed ? { streamed } : {}) },
       );
     } catch (cause) {
-      // Native replacement belongs to the kind stream, not to the request of
-      // the generation it retired. Follow the replacement's publication.
+      // This failure belongs to the generation the tab has left. Ask the
+      // replacement for what its stream hasn't delivered. Another repeat needs
+      // another replacement.
       if (
         r.alive && version === r.version && !signal.aborted &&
         generation !== undefined &&
         generation !== r.current.catalog?.generation
-      ) return;
+      ) {
+        const open = openCatalogKinds(r.current.catalog, kinds);
+        if (open.length) await ask(r, open, intent, signal);
+        return;
+      }
       throw cause;
     }
     if (!r.alive || version !== r.version || signal.aborted) return;

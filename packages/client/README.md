@@ -215,16 +215,18 @@ stream, so a normal load carries each once; a kind the stream didn't deliver is
 asked for again with its value. An answer that a newer header overtook is asked
 for again while the server's revision advances; so is one of another generation
 once the tab's own generation changed since the ask, because generations have no
-order. One that can't be used fails the kind. Retry behind a refused or silent
-watch starts another watch. File mentions request files, and resources only when
-supported. ServerResources has one injected `pageReady(project, release)` input;
-its current default releases models, agents, commands and skills at project
-acquisition. The selected session's native working folder wins over its
-displayed repository root; project-only routes use the project folder. Metadata
-moves rebind the same directory lease and release input. The input can move once
-decision 30 is settled without changing the owner. External compositions inject
-equivalent leases through the ordinary session/composer ports. Standalone
-`createModelCatalog` and load-port composers remain independently usable.
+order. A request rejected after that change is asked again for the kinds still
+open. An answer that can't be used fails the kind. Retry behind a refused or
+silent watch starts another watch. File mentions request files, and resources
+only when supported. ServerResources has one injected
+`pageReady(project, release)` input; its current default releases models,
+agents, commands and skills at project acquisition. The selected session's
+native working folder wins over its displayed repository root; project-only
+routes use the project folder. Metadata moves rebind the same directory lease
+and release input. The input can move once decision 30 is settled without
+changing the owner. External compositions inject equivalent leases through the
+ordinary session/composer ports. Standalone `createModelCatalog` and load-port
+composers remain independently usable.
 
 Session bootstrap/reconnect facts are scoped to the selected server. A borrowed
 directory model view keeps its own native invalidation lifetime; the selected

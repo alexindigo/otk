@@ -465,6 +465,71 @@ Deno.test("an old generation's answer asks nothing again when the stream settled
   }
 });
 
+/** g1 is asked for models, then the stream installs g2 without its value. */
+async function retiredAsk(later: (Reply | (() => Reply))[]) {
+  const request = Promise.withResolvers<CatalogDemandAnswer>();
+  const t = tab({ replies: [request.promise, ...later], receiptFirst: true });
+  await t.lease.ready();
+  const settled = t.view.settle().catch(() => {});
+  await flush();
+  t.owner.receive({
+    t: "catalog.snapshot",
+    catalog: header(1, digesting(1), "g2"),
+  });
+  return {
+    t,
+    settled,
+    reject: () => request.reject(new Error("Retired native generation")),
+  };
+}
+
+Deno.test("a request its generation's replacement retired is asked again when the new value is lost", async () => {
+  const { t, settled, reject } = await retiredAsk([value(1, "two", "g2")]);
+  try {
+    assertEquals(t.calls, [first]);
+    reject();
+    await flush();
+    assertEquals(t.calls, [first, first]);
+    assertEquals(t.view.state, { tag: "ready", value: models("two") });
+    await settled;
+  } finally {
+    t.close();
+  }
+});
+
+Deno.test("a retired request whose repeat is rejected too fails the kind, and Retry works", async () => {
+  const { t, settled, reject } = await retiredAsk([
+    () => Promise.reject(new Error("Native read rejected")),
+    value(1, "two", "g2"),
+  ]);
+  try {
+    reject();
+    await flush();
+    assertEquals(t.calls, [first, first]);
+    assertEquals(t.view.state.tag, "failed");
+    await settled;
+    await t.view.refresh();
+    assertEquals(t.calls, [first, first, first]);
+    assertEquals(t.view.state, { tag: "ready", value: models("two") });
+  } finally {
+    t.close();
+  }
+});
+
+Deno.test("a retired request asks nothing again when the stream delivered the new value", async () => {
+  const { t, settled, reject } = await retiredAsk([value(9, "unasked", "g2")]);
+  try {
+    t.owner.receive(chunk(1, "two", { generation: "g2" }));
+    reject();
+    await settled;
+    await flush();
+    assertEquals(t.calls, [first]);
+    assertEquals(t.view.state, { tag: "ready", value: models("two") });
+  } finally {
+    t.close();
+  }
+});
+
 Deno.test("an answer brings in a new generation while the tab still shows the one it asked with", async () => {
   const t = tab({
     replies: [value(1, "one", "g1")],
