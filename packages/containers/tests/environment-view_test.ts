@@ -242,6 +242,15 @@ Deno.test("a process outcome is the reported exit code, or unknown without one",
   assertEquals(processOutcome(), {});
 });
 
+Deno.test("a process outcome is unknown for the codes Podman uses for its own failures", function readPodmanFailure() {
+  for (const code of [125, 255]) {
+    assertEquals(processOutcome({ code, signal: null }), {});
+  }
+  for (const code of [1, 126, 127, 143, 254]) {
+    assertEquals(processOutcome({ code, signal: null }), { code });
+  }
+});
+
 Deno.test("wait reports the outcome of run and pipe handles to every waiter, before and after the exit", async function waitForOutcome() {
   for (const kind of ["run", "pipe"] as const) {
     const f = fixture();
