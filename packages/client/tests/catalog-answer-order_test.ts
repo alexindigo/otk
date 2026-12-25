@@ -9,6 +9,7 @@ import {
 import {
   answeredCatalogValue,
   catalogAnswerAdvanced,
+  catalogAnswerApplies,
   catalogWatchActive,
   confirmCatalogValue,
   heldCatalogKinds,
@@ -121,6 +122,19 @@ Deno.test("answeredCatalogValue settles a kind or says that it can't", () => {
     ),
     undefined,
   );
+});
+
+Deno.test("catalogAnswerApplies lets a new generation in only when nothing changed since the ask", () => {
+  // Asked with none or g0, and the tab still shows that: the answer may be new.
+  assertEquals(catalogAnswerApplies("g1", undefined, undefined), true);
+  assertEquals(catalogAnswerApplies("g1", "g0", "g0"), true);
+  // The stream installed another generation meanwhile.
+  assertEquals(catalogAnswerApplies("g1", undefined, "g2"), false);
+  assertEquals(catalogAnswerApplies("g1", "g0", "g2"), false);
+  assertEquals(catalogAnswerApplies("g0", "g0", "g2"), false);
+  // The answer names what the tab shows now, whenever that arrived.
+  assertEquals(catalogAnswerApplies("g2", "g0", "g2"), true);
+  assertEquals(catalogAnswerApplies("g2", undefined, "g2"), true);
 });
 
 Deno.test("catalogAnswerAdvanced allows a repeat only while the server moves on", () => {

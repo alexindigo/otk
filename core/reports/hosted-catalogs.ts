@@ -353,16 +353,18 @@ function watchCatalog(
   });
 }
 
-/** Whether a kind's read has published how it ended. */
-export function catalogReadPublished(
+/** Whether a kind's read has ended. A value kept while the kind is read again
+ * is not how that read ended. */
+export function catalogReadSettled(
   value: Legacy.CatalogValue<unknown> | undefined,
 ): boolean {
-  return value?.state === "unavailable" || value?.value !== undefined;
+  return value?.state === "ready" || value?.state === "unavailable";
 }
 
-/** Demand kinds and return the catalog their reads settled in. The borrowed
- * watch keeps the directory's values from the first read until they are
- * returned, whether or not a browser's own watch is alive. */
+/** Demand kinds and return the catalog their reads settled in. A kind that is
+ * being read again by then is demanded again, while the catalog moves on. The
+ * borrowed watch keeps the directory's values and reads from the first read
+ * until they are returned, whether or not a browser's own watch is alive. */
 async function answerCatalogDemand(
   ports: Required<
     Pick<Contract.DirectoryCatalogCapability, "watch" | "demand">
@@ -388,26 +390,40 @@ async function answerCatalogDemand(
     const before = await pull();
     // One kind's failure must not end the wait for the others.
     const offered = kinds.filter((kind) => before.values[kind]);
-    const reads = await Promise.allSettled(
-      offered.map((kind) =>
-        host.result(ports.demand({ workspace, kinds: [kind], intent }, call))
-      ),
-    );
-    const failed = reads.flatMap((read, at) =>
-      read.status === "rejected"
-        ? [{ kind: offered[at], cause: read.reason }]
-        : []
-    );
-    let catalog: Legacy.DirectoryCatalog;
-    try {
-      catalog = await pull();
-    } catch (error) {
-      throw failed.length ? failed[0].cause : error;
+    let open = offered;
+    let previous: number | undefined;
+    let catalog = before;
+    while (open.length) {
+      const reads = await Promise.allSettled(
+        open.map((kind) =>
+          host.result(ports.demand({ workspace, kinds: [kind], intent }, call))
+        ),
+      );
+      const failed = reads.flatMap((read, at) =>
+        read.status === "rejected"
+          ? [{ kind: open[at], cause: read.reason }]
+          : []
+      );
+      try {
+        catalog = await pull();
+      } catch (error) {
+        throw failed.length ? failed[0].cause : error;
+      }
+      open = offered.filter((kind) =>
+        !catalogReadSettled(catalog.values[kind])
+      );
+      const unsettled = failed.find(({ kind }) => open.includes(kind));
+      if (unsettled) throw unsettled.cause;
+      if (
+        open.length && previous !== undefined && catalog.revision <= previous
+      ) {
+        throw new HarnessError(
+          "native.unavailable",
+          `The catalog did not settle while reading ${open.join(", ")}.`,
+        );
+      }
+      previous = catalog.revision;
     }
-    const unpublished = failed.find(({ kind }) =>
-      !catalogReadPublished(catalog.values[kind])
-    );
-    if (unpublished) throw unpublished.cause;
     for (const watch of [...liveCatalogWatches(host)]) {
       if (watch.directory === directory) watch.offer(catalog);
     }

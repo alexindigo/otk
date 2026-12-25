@@ -213,16 +213,17 @@ under the stream's order rules, whichever arrives first, and doesn't wait for
 the watch receipt. While the watch is active the first ask leaves values to the
 stream, so a normal load carries each once; a kind the stream didn't deliver is
 asked for again with its value. An answer that a newer header overtook is asked
-for again while the server's revision advances; one that can't be used fails the
-kind. Retry behind a refused or silent watch starts another watch. File mentions
-request files, and resources only when supported. ServerResources has one
-injected `pageReady(project, release)` input; its current default releases
-models, agents, commands and skills at project acquisition. The selected
-session's native working folder wins over its displayed repository root;
-project-only routes use the project folder. Metadata moves rebind the same
-directory lease and release input. The input can move once decision 30 is
-settled without changing the owner. External compositions inject equivalent
-leases through the ordinary session/composer ports. Standalone
+for again while the server's revision advances; so is one of another generation
+once the tab's own generation changed since the ask, because generations have no
+order. One that can't be used fails the kind. Retry behind a refused or silent
+watch starts another watch. File mentions request files, and resources only when
+supported. ServerResources has one injected `pageReady(project, release)` input;
+its current default releases models, agents, commands and skills at project
+acquisition. The selected session's native working folder wins over its
+displayed repository root; project-only routes use the project folder. Metadata
+moves rebind the same directory lease and release input. The input can move once
+decision 30 is settled without changing the owner. External compositions inject
+equivalent leases through the ordinary session/composer ports. Standalone
 `createModelCatalog` and load-port composers remain independently usable.
 
 Session bootstrap/reconnect facts are scoped to the selected server. A borrowed

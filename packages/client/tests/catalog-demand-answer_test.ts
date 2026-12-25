@@ -76,7 +76,9 @@ const value = (revision: number, name: string, generation = "g1") =>
 const chunk = (
   revision: number,
   name: string,
-  part: Partial<Pick<CatalogChunk, "part" | "last" | "transfer">> = {},
+  part: Partial<
+    Pick<CatalogChunk, "part" | "last" | "transfer" | "generation">
+  > = {},
 ): CatalogChunk => ({
   t: "catalog.chunk",
   directory: "/p",
@@ -391,6 +393,88 @@ Deno.test("an older answer never replaces a newer stream value", async () => {
     reply.resolve(value(3, "older"));
     await settled;
     assertEquals(t.view.state, { tag: "ready", value: models("newer") });
+    assertEquals(t.calls.length, 1);
+  } finally {
+    t.close();
+  }
+});
+
+for (const before of [undefined, "g0"]) {
+  for (const outcome of ["value", "ready"] as const) {
+    Deno.test(`an old generation's ${outcome} answer never undoes what the stream installed since the ask, from ${before ?? "no catalog"}`, async () => {
+      const reply = Promise.withResolvers<CatalogDemandAnswer>();
+      const t = tab({
+        replies: [reply.promise, value(2, "two", "g2")],
+        watch: () =>
+          before
+            ? Promise.resolve(header(0, digesting(), before))
+            : new Promise(() => {}),
+      });
+      try {
+        if (before) await t.lease.ready();
+        const settled = t.view.settle();
+        await flush();
+        t.owner.receive({
+          t: "catalog.snapshot",
+          catalog: header(1, digesting(1), "g2"),
+        });
+        reply.resolve(
+          outcome === "value"
+            ? value(9, "retired", "g1")
+            : answer(9, { models: { state: "ready" } }, "g1"),
+        );
+        await settled;
+        assertEquals(t.lease.state.catalog?.generation, "g2");
+        assertEquals(t.view.state, { tag: "ready", value: models("two") });
+        assertEquals(t.calls, [
+          first,
+          { kinds: ["models"], intent: "consumer" },
+        ]);
+        // The stream still speaks for g2.
+        t.owner.receive({
+          t: "catalog.snapshot",
+          catalog: header(3, digesting(3), "g2"),
+        });
+        t.owner.receive(chunk(3, "three", { generation: "g2" }));
+        assertEquals(t.view.state, { tag: "ready", value: models("three") });
+      } finally {
+        t.close();
+      }
+    });
+  }
+}
+
+Deno.test("an old generation's answer asks nothing again when the stream settled the kind", async () => {
+  const reply = Promise.withResolvers<CatalogDemandAnswer>();
+  const t = tab({ replies: [reply.promise], receiptFirst: true });
+  try {
+    await t.lease.ready();
+    const settled = t.view.settle();
+    await flush();
+    t.owner.receive({
+      t: "catalog.snapshot",
+      catalog: header(1, digesting(1), "g2"),
+    });
+    t.owner.receive(chunk(1, "two", { generation: "g2" }));
+    reply.resolve(value(9, "retired", "g0"));
+    await settled;
+    assertEquals(t.view.state, { tag: "ready", value: models("two") });
+    assertEquals(t.calls, [first]);
+  } finally {
+    t.close();
+  }
+});
+
+Deno.test("an answer brings in a new generation while the tab still shows the one it asked with", async () => {
+  const t = tab({
+    replies: [value(1, "one", "g1")],
+    watch: () => Promise.resolve(header(0, digesting(), "g0")),
+  });
+  try {
+    await t.lease.ready();
+    await t.view.settle();
+    assertEquals(t.lease.state.catalog?.generation, "g1");
+    assertEquals(t.view.state, { tag: "ready", value: models("one") });
     assertEquals(t.calls.length, 1);
   } finally {
     t.close();

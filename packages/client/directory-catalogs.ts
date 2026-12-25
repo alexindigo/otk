@@ -149,6 +149,17 @@ export function answeredCatalogValue<K extends Kind>(
   return { state: "ready", revision, value: builder.finish() };
 }
 
+/** Whether an answer may speak for this tab. Generations have no order of their
+ * own, but the socket does: once the tab's generation has changed since it
+ * asked, another generation's answer can't be told from an older one. */
+export function catalogAnswerApplies(
+  answer: string,
+  asked: string | undefined,
+  current: string | undefined,
+): boolean {
+  return answer === current || current === asked;
+}
+
 /** Whether asking again can end differently: the server moved on in between. */
 export function catalogAnswerAdvanced(
   previous: { generation: string; revision: number } | undefined,
@@ -356,6 +367,7 @@ export function createDirectoryCatalogs(o: {
     r: Resource,
     kinds: readonly (keyof DirectoryCatalogKinds)[],
     answer: CatalogDemandAnswer,
+    asked: string | undefined,
   ): (keyof DirectoryCatalogKinds)[] => {
     // Announced on the stream, but this tab has at most an older value.
     const lacking = new Set<keyof DirectoryCatalogKinds>();
@@ -364,10 +376,11 @@ export function createDirectoryCatalogs(o: {
         !r.current.catalog || lacking.has(kind) ||
         r.current.catalog.values[kind]?.state === "digesting"
       );
-    if (
-      answer.directory !== r.directory || r.retired.has(answer.generation)
-    ) return unsettled();
     const previous = r.current.catalog;
+    if (
+      answer.directory !== r.directory || r.retired.has(answer.generation) ||
+      !catalogAnswerApplies(answer.generation, asked, previous?.generation)
+    ) return unsettled();
     const same = previous?.generation === answer.generation
       ? previous
       : undefined;
@@ -466,7 +479,7 @@ export function createDirectoryCatalogs(o: {
       return;
     }
     const { outcomes } = answer;
-    const open = installAnswer(r, kinds, answer);
+    const open = installAnswer(r, kinds, answer, generation);
     if (!open.length) return;
     // A result without its value isn't an attempt to deliver it.
     if (open.every((kind) => outcomes[kind as Kind]?.state === "ready")) {
