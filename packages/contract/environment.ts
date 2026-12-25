@@ -146,6 +146,23 @@ export interface ProcessStateResult {
 }
 
 /** Draft 9 B2. @implementedBy adapter */
+export interface ProcessWaitInput {
+  handle: Handle;
+}
+
+/** Draft 9 B2. Both absent: the process ended and its outcome is unknown.
+ * @implementedBy otk
+ */
+export interface ProcessWaitResult {
+  /** Exit code as the place reports it. A container reports death by signal
+   * as 128 plus the signal number.
+   */
+  code?: number;
+  /** Set only when the place can prove it. */
+  signal?: string;
+}
+
+/** Draft 9 B2. @implementedBy adapter */
 export interface SignalInput {
   handle: Handle;
   signal: string;
@@ -212,6 +229,10 @@ export interface Process {
   /** An adopted process may be observed, not signalled. */
   adopt(input: AdoptInput, call: Call): Promise<AdoptResult>;
   state(input: ProcessStateInput, call: Call): Promise<ProcessStateResult>;
+  /** Resolves once the process has ended. Aborting the call stops the waiting,
+   * never the process. Absent: the outcome cannot be observed.
+   */
+  wait?(input: ProcessWaitInput, call: Call): Promise<ProcessWaitResult>;
   signal(input: SignalInput, call: Call): Promise<SignalResult>;
   output(input: ProcessOutputInput, call: Call): Promise<ProcessOutputResult>;
   owned(input: OwnedInput, call: Call): Promise<OwnedResult>;
