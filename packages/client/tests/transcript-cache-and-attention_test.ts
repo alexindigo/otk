@@ -943,6 +943,57 @@ for (const reverted of [false, true]) {
   );
 }
 
+Deno.test("a reload drops a saved queue row that was delivered while away and keeps one still waiting", async () => {
+  const environment = manualEnvironment();
+  const f = fixture({
+    policy: fixtureMessagePolicy,
+    principal: "alice",
+    environment,
+  });
+  const queued = (id: string, created: number): UserMessage => ({
+    ...msg("a", id, created),
+    inbox: { delivery: "queue" },
+  });
+  try {
+    // The last visit saved both prompts as waiting. "delivered" then entered
+    // history, and more than a page of newer rows followed it.
+    await f.cache.saveTranscript("a", [
+      msg("a", "old", 1),
+      queued("delivered", 2),
+      queued("waiting", 3),
+    ]);
+    const target = { sidecarId: "server", sessionID: "a" };
+    f.owner.setDemand({
+      scope: { sidecarId: "server", directory: "/a" },
+      sessions: [target],
+      selected: target,
+    });
+    const a = f.owner.get(target)!;
+    assertEquals(a.state.messageIDs, ["old", "delivered", "waiting"]);
+    const history = [
+      msg("a", "old", 1),
+      msg("a", "delivered", 10),
+      ...Array.from({ length: 12 }, (_, i) => msg("a", `new${i}`, 20 + i)),
+      queued("waiting", 40),
+    ];
+    const page = fixturePage("a", history);
+    assertEquals(page.items.some(({ id }) => id === "delivered"), false);
+    replyRequest(f.connection.rpc, f.requests.shift()!, page);
+    await flush();
+    assertEquals(a.state.syncState, "live");
+    assertEquals(a.state.messagesByID["delivered"], undefined);
+    assertEquals(a.state.messageIDs.at(-1), "waiting");
+    assertEquals([...a.state.queuedIDs], ["waiting"]);
+    // The next reload must not paint it again.
+    assertEquals(
+      f.cache.transcript("a")?.items.some(({ id }) => id === "delivered"),
+      false,
+    );
+  } finally {
+    f.stop();
+  }
+});
+
 Deno.test("a server held window of 50 keeps older overlapping cached rows and prunes covered absences", async () => {
   const f = fixture({ policy: fixtureMessagePolicy, principal: "alice" });
   try {
