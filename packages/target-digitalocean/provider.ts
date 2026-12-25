@@ -1241,7 +1241,7 @@ export class DigitalOceanProvider implements TargetProvider {
         );
         const dropletId = validateDropletId(created.id, "created droplet ID");
         destroyMeta.dropletId = dropletId;
-        if (mounted) input.recordDestroyMeta?.(String(dropletId), destroyMeta);
+        input.recordDestroyMeta?.(String(dropletId), destroyMeta);
         return await this.#withReadyDroplet(token, {
           dropletId,
           networkType: poolCfg.networkType,
