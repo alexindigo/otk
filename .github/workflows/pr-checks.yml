@@ -285,8 +285,9 @@ jobs:
       - name: Compare committed pictures
         run: |
           head=$(git rev-parse HEAD)
+          sudo chown -R 0:0 "$RUNNER_TEMP/visual-out/work" "$RUNNER_TEMP/visual-out/home" "$RUNNER_TEMP/visual-out/tmp"
           docker run --rm --init --network=none --read-only --cap-drop=ALL \
-            --security-opt=no-new-privileges --user="$(id -u):$(id -g)" --shm-size=512m \
+            --security-opt=no-new-privileges --user=0:0 --shm-size=512m \
             --pids-limit=1024 --memory=8g --memory-swap=8g --cpus="$(nproc)" \
             --env HOME=/output/home --env TMPDIR=/output/tmp --env XDG_DATA_HOME=/output/home/data \
             --env SHELL=/bin/bash --env NO_COLOR=1 --env TERM=dumb \
@@ -298,7 +299,7 @@ jobs:
             --workdir=/output/work --entrypoint=/bin/bash \
             otk-visual-ci -euo pipefail -c '
               cp -R /staged/. .
-              cp -R /opt/visual/build .
+              cp -a /opt/visual/build .
               ln -s /opt/visual/browser/node_modules tests/browser/node_modules
               export OTK_VISUAL_INPUT=/inputs/input.json
               read -r OTK_VISUAL_INPUT_SHA256 _ < <(sha256sum "$OTK_VISUAL_INPUT")
