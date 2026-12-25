@@ -27,7 +27,7 @@ import { codexSessionID as ids, sessionCode } from "./ids.ts";
 import { CodexLink, linkUnavailable } from "./link.ts";
 import type { Defer } from "./live.ts";
 import { checkDependencies, codexArgv, handshake } from "./profile.ts";
-import { CodexError } from "./rpc.ts";
+import { Requests } from "./requests.ts";
 import {
   childSessions,
   namedSessions,
@@ -50,6 +50,7 @@ export class CodexAdapter implements Adapter {
   readonly #history: ThreadHistory;
   readonly #threads: Threads;
   readonly #conversation: Conversation;
+  readonly #requests: Requests;
   #run?: Run;
 
   constructor(
@@ -75,6 +76,12 @@ export class CodexAdapter implements Adapter {
       peer: () => this.#run?.link.peer,
       budget: () => this.#budget(),
       session: (id, signal) => this.#session(id, signal),
+    });
+    this.#requests = new Requests({
+      report: context.report,
+      stream: () => this.#run?.stream,
+      now: () => this.#now(),
+      tool: (thread, turn, item) => this.#threads.tool(thread, turn, item),
     });
   }
 
@@ -132,6 +139,14 @@ export class CodexAdapter implements Adapter {
       findSubmission: (input, call) => this.#conversation.find(input, call),
       checkSubmission: (input, call) => this.#conversation.check(input, call),
     },
+    permissions: {
+      list: ({ id }, call) => this.#requests.list("permission", id, call),
+      reply: (input, call) => this.#requests.reply(input, call),
+    },
+    questions: {
+      list: ({ id }, call) => this.#requests.list("question", id, call),
+      answer: (input, call) => this.#requests.answer(input, call),
+    },
     "prompt.delivery": {
       queue: "after-idle",
       steer: true,
@@ -155,9 +170,12 @@ export class CodexAdapter implements Adapter {
     const link = new CodexLink({
       pipe: (child) => this.#pipe(environment, child),
       handler: () => ({
-        notification: (method, params) =>
-          this.#threads.notification(link.peer, method, params),
-        request: () => Promise.reject(new CodexError(-32601)),
+        notification: (method, params) => {
+          this.#requests.notification(method, params);
+          this.#threads.notification(link.peer, method, params);
+        },
+        request: (id, method, params) =>
+          this.#requests.receive(id, method, params),
         dropped: (method) => {
           this.context.log({ text: `Ignored a malformed Codex ${method}.` });
         },
@@ -177,6 +195,7 @@ export class CodexAdapter implements Adapter {
         report.sessions({ stream, bootstrapped: true });
       },
       exited: () => {
+        this.#requests.clear();
         this.#threads.interrupted();
         report.status({ state: "connecting" });
       },
@@ -195,8 +214,9 @@ export class CodexAdapter implements Adapter {
 
   async stop(): Promise<StopResult> {
     const run = this.#run;
-    this.#run = undefined;
     if (!run) return {};
+    this.#requests.clear();
+    this.#run = undefined;
     run.life.abort();
     this.#threads.interrupted();
     this.#threads.close();

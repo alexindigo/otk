@@ -4,7 +4,12 @@
  * deno run -A packages/harness-codex/tests/live/run.ts <empty directory>
  */
 import { assert, assertEquals } from "@std/assert";
-import type { MessageFact, SessionID, TranscriptReport } from "@otk/contract";
+import type {
+  MessageFact,
+  RequestFact,
+  SessionID,
+  TranscriptReport,
+} from "@otk/contract";
 import { codexConfig, modelServer } from "./model-server.ts";
 import { realAdapter, realPlace } from "./place.ts";
 
@@ -14,7 +19,10 @@ const directory = `${root}/workspace`, codexHome = `${root}/codex`;
 await Deno.mkdir(directory, { recursive: true });
 await Deno.mkdir(codexHome);
 const model = modelServer();
-await Deno.writeTextFile(`${codexHome}/config.toml`, codexConfig(model.url));
+await Deno.writeTextFile(
+  `${codexHome}/config.toml`,
+  codexConfig(model.url, "features.default_mode_request_user_input = true"),
+);
 
 const call = { signal: AbortSignal.timeout(180_000) };
 const place = realPlace(codexHome);
@@ -226,6 +234,112 @@ await step(
   },
 );
 
+/** The tool call of the last reply, once its turn has ended. */
+async function decided(
+  text: string,
+  decide: (request: RequestFact) => Promise<unknown>,
+) {
+  const before = ended(id), seen = requests().length;
+  await send(id, text);
+  await f.until(() => requests().length > seen);
+  const request = requests().at(-1)!;
+  const kind = request.kind === "question" ? "questions" : "permissions";
+  assertEquals((await ports[kind]!.list!({ id }, call)).items, [request]);
+  await decide(request);
+  await f.until(() => ended(id) > before);
+  assertEquals((await ports[kind]!.list!({ id }, call)).items, []);
+  return { request, reply: (await history(id)).at(-1)! };
+}
+
+function requests(): RequestFact[] {
+  return f.observed.flatMap((event) =>
+    event.kind === "requests" ? event.value.upsert ?? [] : []
+  );
+}
+
+const choose = (optionId: string) => ({ id: requestID }: RequestFact) =>
+  ports.permissions!.reply!({ requestID, optionId }, call);
+
+async function exists(path: string): Promise<boolean> {
+  return await Deno.stat(path).then(() => true, () => false);
+}
+
+await step("approve: the command runs only after the answer", async () => {
+  const path = `${root}/approved`;
+  const { request, reply } = await decided(
+    `escalate touch ${path}`,
+    async (request) => {
+      assertEquals(await exists(path), false);
+      await choose("accept")(request);
+    },
+  );
+  console.log(`     offered: ${JSON.stringify(request.options)}`);
+  assertEquals(request.detail, {
+    kind: "bash",
+    command: request.patterns![0],
+    cwd: directory,
+  });
+  assertEquals([reply.parts[0].call?.status, await exists(path)], [
+    "completed",
+    true,
+  ]);
+});
+
+await step("deny: the command does not run", async () => {
+  const path = `${root}/denied`;
+  const { reply } = await decided(`escalate touch ${path}`, choose("cancel"));
+  assertEquals([reply.interrupted, await exists(path)], [true, false]);
+  await turn(id, "say after the denial");
+});
+
+await step("file change: approved and declined with its patch", async () => {
+  for (const [option, there] of [["accept", true], ["decline", false]]) {
+    const path = `${root}/patched-${option}`;
+    const { request } = await decided(`patch ${path}`, choose(String(option)));
+    const { detail } = request;
+    assertEquals(
+      detail?.kind === "edit" && detail.files.map((file) => file.path),
+      [path],
+    );
+    assertEquals(await exists(path), there);
+  }
+});
+
+await step("question: the answer reaches the model", async () => {
+  const { request } = await decided(
+    "ask Which color?",
+    ({ id: requestID }) =>
+      ports.questions!.answer!({ requestID, answers: [["Blue"]] }, call),
+  );
+  assertEquals(request.questions?.[0].options.map((row) => row.label), [
+    "Red",
+    "Blue",
+  ]);
+  const output = model.requests.at(-1)!.input.at(-1)!.output;
+  assert(JSON.stringify(output).includes("Blue"), JSON.stringify(output));
+});
+
+await step("stop: a stopped turn takes its approval with it", async () => {
+  const seen = requests().length, before = ended(id);
+  await send(id, `escalate touch ${root}/stopped`);
+  await f.until(() => requests().length > seen);
+  await prompt.abort!({ id }, call);
+  await f.until(() => ended(id) > before);
+  assertEquals((await ports.permissions!.list!({ id }, call)).items, []);
+});
+
+if (await exists("/etc/codex/requirements.toml")) {
+  await step("human-only: OTK cannot answer it by itself", async () => {
+    const { request, reply } = await decided("run uname -a", choose("accept"));
+    assertEquals(request.options?.map((option) => option.kind), [
+      "codex.accept-once",
+      "reject_once",
+      "reject_once",
+    ]);
+    assertEquals(reply.parts[0].call?.status, "completed");
+  });
+} else console.log("skip human-only: no managed requirements here");
+
 await step(
   "restart: the same history returns, cut work reads as interrupted",
   async () => {
@@ -238,10 +352,22 @@ await step(
         )
       )
     );
+    const asking = await ports["sessions.create"]!.create!({
+      workspace,
+      idempotencyKey: "two",
+    }, call);
+    const seen = requests().length;
+    await send(asking.session.id, `escalate touch ${root}/orphaned`);
+    await f.until(() => requests().length > seen);
     place.children.at(-1)!.kill("SIGKILL");
     await f.until(() => ended(id) > endedBefore);
     const after = await history(id);
     assertEquals(place.children.length, 2);
+    // The new child knows nothing of the old approval, so it is withdrawn.
+    assertEquals(
+      (await ports.permissions!.list!({ id: asking.session.id }, call)).items,
+      [],
+    );
     assertEquals(after.slice(0, before.length), before);
     const [question, reply] = after.slice(before.length);
     assertEquals([question.id, reply.replyTo, reply.interrupted], [
@@ -249,7 +375,9 @@ await step(
       cut,
       true,
     ]);
-    const [listed] = (await sessions.list({ workspace }, call)).items;
+    const listed = (await sessions.list({ workspace }, call)).items.find((
+      item,
+    ) => item.id === id)!;
     assertEquals([listed.id, listed.title, listed.activity?.state], [
       id,
       "say one two three",

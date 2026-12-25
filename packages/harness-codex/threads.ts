@@ -5,6 +5,7 @@ import type {
   SessionFailureFact,
   SessionID,
   StreamID,
+  ToolCallFact,
   TranscriptReport,
 } from "@otk/contract";
 import {
@@ -17,6 +18,7 @@ import {
 } from "./activity.ts";
 import type { ThreadHistory } from "./history.ts";
 import { codexSessionID as ids } from "./ids.ts";
+import { itemParts } from "./items.ts";
 import { type Defer, LiveTurn } from "./live.ts";
 import { turnMessages, type TurnView, turnView } from "./messages.ts";
 import type { CodexPeer } from "./rpc.ts";
@@ -84,6 +86,13 @@ export class Threads {
   followed(thread: string): TurnView[] {
     return [...this.records.get(thread)?.turns.values() ?? []]
       .filter((turn) => turn.following).map((turn) => turn.view);
+  }
+
+  /** The tool call of an item that is being followed. */
+  tool(thread: string, turn: string, item: string): ToolCallFact | undefined {
+    const live = this.records.get(thread)?.turns.get(turn);
+    const entry = live?.view.items.find(({ id }) => id === item);
+    return entry && itemParts(turn, entry, false)[0]?.call;
   }
 
   /** Take over fresh native values, keeping what only this instance knows. */

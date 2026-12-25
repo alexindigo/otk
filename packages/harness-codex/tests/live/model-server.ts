@@ -3,7 +3,8 @@
  *
  * `say <text>` streams the text, `think <text>` streams reasoning first,
  * `run <command>` calls the shell tool and reports its result, `patch <path>`
- * creates a file, `escalate <command>` asks to leave the sandbox, and `hold` streams until the test releases it. */
+ * creates a file, `escalate <command>` asks to leave the sandbox, `ask
+ * <question>` asks the user, and `hold` streams until the test releases it. */
 type Item = {
   type?: string;
   role?: string;
@@ -119,9 +120,13 @@ export function modelServer() {
             { summary_index: 0 },
           );
         }
-        if ((verb === "run" || verb === "escalate") && !answered) {
-          const call = shellCall(request, argument), { name } = call;
-          const input = verb === "run" ? call.arguments : {
+        if (["run", "escalate", "patch"].includes(verb) && !answered) {
+          // Codex takes a patch from the shell tool for models it does not know.
+          const command = verb === "patch"
+            ? `apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: ${argument}\n+one\n+two\n*** End Patch\nEOF`
+            : argument;
+          const call = shellCall(request, command), { name } = call;
+          const input = verb !== "escalate" ? call.arguments : {
             ...call.arguments,
             sandbox_permissions: "require_escalated",
             justification: "The test asked for it",
@@ -136,16 +141,26 @@ export function modelServer() {
               arguments: JSON.stringify(input),
             },
           });
-        } else if (verb === "patch" && !answered) {
+        } else if (verb === "ask" && !answered) {
           send("response.output_item.done", {
             output_index: 0,
             item: {
-              type: "custom_tool_call",
-              id: `ct-${response}`,
+              type: "function_call",
+              id: `fc-${response}`,
               call_id: `call-${response}`,
-              name: "apply_patch",
-              input:
-                `*** Begin Patch\n*** Add File: ${argument}\n+one\n+two\n*** End Patch`,
+              namespace: "message_user",
+              name: "request_user_input",
+              arguments: JSON.stringify({
+                questions: [{
+                  id: "choice",
+                  header: "Choice",
+                  question: argument,
+                  options: [
+                    { label: "Red", description: "Warm" },
+                    { label: "Blue", description: "Cold" },
+                  ],
+                }],
+              }),
             },
           });
         } else if (verb === "hold") await message("Holding on now", held);
