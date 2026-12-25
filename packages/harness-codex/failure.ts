@@ -22,6 +22,14 @@ export function sessionMissing(): AdapterFailure {
   );
 }
 
+/** Codex has one error code for every refusal; only its text tells them apart. */
+export function isThreadMissing(error: unknown): boolean {
+  return error instanceof CodexError &&
+    /^(?:thread not loaded|thread not found|no rollout found)/i.test(
+      error.detail,
+    );
+}
+
 /** `dispatched`: Codex may have acted on the request before it failed. */
 export function nativeFailure(
   error: unknown,
