@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 // Native picker behavior, shared row semantics and retained action focus.
 import type { ServerFrame } from "@otk/protocol";
+import type { Page } from "@playwright/test";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { wire } from "../../fixtures/wire.ts";
@@ -8,6 +9,24 @@ import { prompt } from "../../pages/composer.ts";
 import { settleComposerLayout } from "../../pages/notice-geometry.ts";
 
 test.use({ profile: "composer-pickers" });
+
+/** 2.388: lose every models value on the catalog stream, and nothing else. */
+async function loseModelChunks(page: Page) {
+  const lost: ServerFrame[] = [];
+  await page.routeWebSocket("**/ws", (socket) => {
+    const server = socket.connectToServer();
+    socket.onMessage((message) => server.send(message));
+    server.onMessage((message) => {
+      const frame = JSON.parse(message.toString()) as ServerFrame;
+      if (frame.t === "catalog.chunk" && frame.kind === "models") {
+        lost.push(frame);
+        return;
+      }
+      socket.send(message);
+    });
+  });
+  return lost;
+}
 
 test.describe("delayed stock native catalogs", () => {
   test.use({ profile: "delayed-native-read" });
@@ -244,6 +263,126 @@ test.describe("delayed stock native catalogs", () => {
       await control("release", true);
     }
   });
+
+  test(
+    "composer.model-picker-retries-a-failed-read-when-stream-values-are-lost",
+    {
+      tag: ["@composer", "@isolated"],
+    },
+    async ({ isolatedState: state, page }, info) => {
+      const session = await state.native<{ id: string }>("/session", "POST", {
+        title: "Failed read behind a lossy stream",
+      });
+      const control = (
+        action: "release" | "fail" | "succeed",
+        agents = false,
+      ) =>
+        state.controller.call("scenario", {
+          lease: state.lease.lease,
+          target: agents ? "delayed-native-agents" : "delayed-native-read",
+          action,
+        });
+      const picker = page.locator(".otk-model-picker:not([inert] *)");
+      const lost = await loseModelChunks(page);
+      try {
+        await control("release", true);
+        await page.goto(`${state.url}/#/local/${session.id}`);
+        await expect(prompt(page)).toBeVisible();
+        await picker.getByRole("button", { name: /^Model:/ }).click();
+        await expect(picker.getByRole("status")).toHaveText(
+          "Loading models...",
+        );
+        await control("fail");
+        await control("release");
+        const retry = picker.getByRole("button", { name: "Retry" });
+        await expect(retry).toBeVisible();
+        await info.attach("failed-read", {
+          body: await page.screenshot(),
+          contentType: "image/png",
+        });
+        await control("succeed");
+        await retry.click();
+        await expect(picker.getByRole("option").first()).toBeVisible();
+        await expect(retry).toHaveCount(0);
+        expect(lost.length).toBeGreaterThan(0);
+      } finally {
+        await control("succeed");
+        await control("release");
+        await control("release", true);
+      }
+    },
+  );
+});
+
+test("composer.model-picker-fills-when-the-stream-loses-its-models", {
+  tag: ["@composer", "@isolated"],
+}, async ({ isolatedState: state, page }, info) => {
+  const session = await state.native<{ id: string }>("/session", "POST", {
+    title: "Models lost on the catalog stream",
+  });
+  const lost = await loseModelChunks(page);
+  await page.goto(`${state.url}/#/local/${session.id}`);
+  await expect(prompt(page)).toBeVisible();
+  const picker = page.locator(".otk-model-picker:not([inert] *)");
+  await picker.getByRole("button", { name: /^Model:/ }).click();
+  // The list was sent and lost before the outcome is judged.
+  await expect.poll(() => lost.length).toBeGreaterThan(0);
+  await expect(picker.getByRole("option").first()).toBeVisible();
+  await expect(picker.getByText("Loading models...", { exact: true }))
+    .toHaveCount(0);
+  await info.attach("models-after-lost-stream", {
+    body: await page.screenshot(),
+    contentType: "image/png",
+  });
+});
+
+test("composer.first-load-carries-the-models-once", {
+  tag: ["@composer", "@isolated"],
+}, async ({ isolatedState: state, page }, info) => {
+  const session = await state.native<{ id: string }>("/session", "POST", {
+    title: "One copy of the model list",
+  });
+  const frames = await wire(page);
+  await page.goto(`${state.url}/#/local/${session.id}`);
+  await expect(prompt(page)).toBeVisible();
+  const demands = () =>
+    frames.sent.map(({ frame }) => frame).filter((frame) =>
+      frame.method === "catalogs.demand" &&
+      (frame.params?.kinds as string[]).includes("models")
+    );
+  const answers = () =>
+    frames.received.filter((frame) =>
+      frame.t === "request.result" &&
+      demands().some(({ ref }) => ref!.key === frame.ref?.key)
+    );
+  await expect.poll(() => answers().length).toBeGreaterThan(0);
+  const picker = page.locator(".otk-model-picker:not([inert] *)");
+  await picker.getByRole("button", { name: /^Model:/ }).click();
+  await expect(picker.getByRole("option").first()).toBeVisible();
+  const chunks = frames.received.filter((frame) =>
+    frame.t === "catalog.chunk" && frame.kind === "models"
+  );
+  const bytes = (value: unknown) => JSON.stringify(value).length;
+  const catalogFrames = frames.received.filter((frame) =>
+    frame.t.startsWith("catalog.")
+  );
+  await info.attach("catalog-bytes", {
+    body: JSON.stringify({
+      models: bytes(chunks),
+      stream: bytes(catalogFrames),
+      answers: bytes(answers()),
+      transfers: new Set(chunks.map((frame) => frame.transfer)).size,
+    }),
+    contentType: "application/json",
+  });
+  await info.attach("catalog-frames", {
+    body: JSON.stringify({ sent: frames.sent, received: frames.received }),
+    contentType: "application/json",
+  });
+  expect(demands()).toHaveLength(1);
+  expect(answers().map((frame) => JSON.stringify(frame.outcome))).toEqual([
+    expect.not.stringContaining('"items"'),
+  ]);
 });
 
 test("composer.picker-first-frame-with-held-catalog-refresh", {
@@ -424,10 +563,12 @@ test(
       ...route,
       kinds: ["project"], // WP9: the project chip reads its native facts.
       intent: "consumer",
+      streamed: true,
     }, {
       ...route,
       kinds: ["models", "agents", "commands", "skills"],
       intent: "warm",
+      streamed: true,
     }]));
     await prompt(page).fill("@pk2-demand");
     await expect(page.locator(".otk-autocomplete")).toContainText(
@@ -437,6 +578,7 @@ test(
       ...route,
       kinds: ["files"],
       intent: "consumer",
+      streamed: true,
     });
     expect(completeKinds()).toContain("files");
     const resources = frames.received.some((frame) =>
@@ -449,6 +591,7 @@ test(
         ...route,
         kinds: ["resources"],
         intent: "consumer",
+        streamed: true,
       });
     } else expect(completeKinds()).not.toContain("resources");
     expect(completeKinds()).not.toContain("resourceTemplates");

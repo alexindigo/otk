@@ -11,6 +11,9 @@
   another user signs in. A short folded newest turn keeps loading earlier turns
   until the transcript can scroll, and newer live turns no longer replace the
   cached ones above them.
+- **Model, agent and command lists always answer:** opening a picker now ends in
+  its choices or in a failure with Retry. A list lost on the way to the browser
+  no longer leaves "Loading models..." on screen until a reload.
 
 ## [0.1.0-beta.2] - 2026-12-21
 

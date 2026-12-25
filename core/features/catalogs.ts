@@ -5,7 +5,12 @@ import {
   type CatalogCodec,
   type CatalogCodecs,
   type CatalogDemand,
+  type CatalogDemandAnswer,
+  type CatalogDemandKnown,
+  type CatalogDemandOutcome,
+  type CatalogDemandOutcomes,
   type CatalogFilesRetainReceipt,
+  type CatalogHeldKinds,
   type CatalogPublication,
   type DirectoryCatalog,
   type DirectoryCatalogKinds,
@@ -102,6 +107,91 @@ export function decideCatalogPublication(
   }
   if (source === "listener") return "publish";
   return emittable ? "publish" : "receipt-only";
+}
+
+/** Decide how one demanded kind's settled read is answered. Only what the
+ * client says can leave the value out, never what the stream has sent. */
+export function catalogDemandOutcome<K extends Kind>(
+  catalog: DirectoryCatalog,
+  kind: K,
+  { held, streamed }: CatalogDemandKnown,
+  encode: (value: DirectoryCatalogKinds[K]) => CatalogChunkKinds[K][],
+): CatalogDemandOutcome<K> | undefined {
+  const value = catalog.values[kind];
+  if (!value) return undefined;
+  if (value.state === "unavailable" || value.value === undefined) {
+    return {
+      state: "failed",
+      ...(value.failure ? { failure: value.failure } : {}),
+    };
+  }
+  const own = held?.[kind];
+  if (
+    own?.generation === catalog.generation &&
+    own.revision === catalog.revision
+  ) return { state: "held" };
+  if (streamed) return { state: "ready" };
+  return { state: "value", items: encode(value.value) };
+}
+
+/** Answer a finished demand from the catalog its reads settled in. */
+export function catalogDemandAnswer(
+  catalog: DirectoryCatalog,
+  instance: string,
+  kinds: readonly (keyof DirectoryCatalogKinds)[],
+  known: CatalogDemandKnown,
+  codecs: CatalogCodecs,
+  rows: number,
+): CatalogDemandAnswer {
+  const outcomes: Record<string, unknown> = {};
+  const add = <K extends Kind>(kind: K) => {
+    const codec = codecs[kind] as CatalogCodec<K> | undefined;
+    if (!codec) throw new Error("Missing selected catalog codec");
+    const outcome = catalogDemandOutcome(
+      catalog,
+      kind,
+      known,
+      (value) => {
+        const items: CatalogChunkKinds[K][] = [];
+        for (const chunk of codec.chunks(value, rows)) {
+          for (const item of chunk) items.push(item);
+        }
+        return items;
+      },
+    );
+    if (outcome) outcomes[kind] = outcome;
+  };
+  for (const kind of kinds) add(kind as Kind);
+  return {
+    directory: catalog.directory,
+    instance,
+    generation: catalog.generation,
+    revision: catalog.revision,
+    paths: catalog.paths,
+    offered: Object.keys(catalog.values) as (keyof DirectoryCatalogKinds)[],
+    outcomes: outcomes as CatalogDemandOutcomes,
+  };
+}
+
+/** Read what a client says it holds; absent from older clients. */
+export function catalogHeldKinds(value: unknown): CatalogHeldKinds {
+  if (value === undefined) return {};
+  const entries = value && typeof value === "object" && !Array.isArray(value)
+    ? Object.entries(value as Record<string, Record<string, unknown> | null>)
+    : undefined;
+  if (
+    !entries ||
+    entries.some(([, held]) =>
+      typeof held?.generation !== "string" ||
+      !Number.isSafeInteger(held.revision)
+    )
+  ) throw new HarnessError("params", "Expected held catalog revisions");
+  return Object.fromEntries(
+    entries.map(([kind, held]) => [kind, {
+      generation: held!.generation as string,
+      revision: held!.revision as number,
+    }]),
+  ) as CatalogHeldKinds;
 }
 
 /** Feature-owned wire projection; acquisition remains the harness's directory owner. */
@@ -288,7 +378,9 @@ export function registerCatalogs(
     execution: readExecution((p: { directory: string }) => ({
       directory: p.directory,
     }), true),
-    params: (p): CatalogDemand & ReturnType<typeof location> => {
+    params: (
+      p,
+    ): CatalogDemand & CatalogDemandKnown & ReturnType<typeof location> => {
       const intent = text(p, "intent");
       if (intent !== "warm" && intent !== "consumer") {
         throw new HarnessError("params", "Expected catalog demand intent");
@@ -297,16 +389,27 @@ export function registerCatalogs(
         ...location(p),
         kinds: kinds(p.kinds),
         intent,
+        held: catalogHeldKinds(p.held),
+        streamed: p.streamed === true ? true as const : undefined,
       };
     },
     handler: async (ctx, p) => {
-      await capability(targetFor(ctx, p), "catalogs")
-        .demand(
-          p.directory,
-          { kinds: p.kinds, intent: p.intent },
-          ctx.execution?.signal,
-        );
-      return null;
+      const target = targetFor(ctx, p);
+      const port = capability(target, "catalogs");
+      const demand = { kinds: p.kinds, intent: p.intent };
+      const signal = ctx.execution?.signal;
+      if (!port.answer) {
+        await port.demand(p.directory, demand, signal);
+        return null;
+      }
+      return catalogDemandAnswer(
+        await port.answer(p.directory, demand, signal),
+        target.sessionAdmission?.instanceID ?? LEGACY_CATALOG_INSTANCE,
+        p.kinds,
+        p,
+        codecs,
+        rows,
+      );
     },
   });
   rpc.register("catalogs.refresh", {

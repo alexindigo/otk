@@ -148,6 +148,20 @@ function catalogResult(
   };
 }
 
+interface LiveCatalogWatch {
+  directory: string;
+  offer(value: Legacy.DirectoryCatalog): void;
+}
+/** Live directory watches of one native lifetime, which its revisions name. */
+const liveWatches = new WeakMap<HostedRevisions, Set<LiveCatalogWatch>>();
+
+function liveCatalogWatches(host: CatalogHost): Set<LiveCatalogWatch> {
+  const revisions = host.revisions();
+  let watches = liveWatches.get(revisions);
+  if (!watches) liveWatches.set(revisions, watches = new Set());
+  return watches;
+}
+
 const HOSTED_CATALOG_PULL_RETRY_DELAYS_MS = [50, 150, 300] as const;
 
 export type HostedCatalogPullRetryDecision = "retry" | "exhausted" | "aborted";
@@ -237,6 +251,22 @@ function watchCatalog(
     return catalogResult(directory, files, value, host);
   }
 
+  // An answer's newer pull goes to the stream first, so the stream never
+  // trails an answer that leaves its value out.
+  const live = files ? undefined : liveCatalogWatches(host);
+  const offered: LiveCatalogWatch = {
+    directory,
+    offer(value) {
+      if (owned.aborted || shown !== undefined && value.revision <= shown) {
+        return;
+      }
+      shown = value.revision;
+      last = value;
+      listener(value);
+    },
+  };
+  live?.add(offered);
+
   async function update() {
     clearRetry();
     pending = true;
@@ -304,20 +334,87 @@ function watchCatalog(
   });
   function release() {
     clearRetry();
+    live?.delete(offered);
     unobserve();
     owned.removeEventListener("abort", release);
   }
   owned.addEventListener("abort", release, { once: true });
   return pull().then(function initial(value) {
     pending = false;
-    shown = value.revision;
-    last = value;
+    if (shown === undefined || value.revision > shown) {
+      shown = value.revision;
+      last = value;
+    }
     if (dirty) void update();
     return value;
   }, function failed(error) {
     release();
     throw error;
   });
+}
+
+/** Whether a kind's read has published how it ended. */
+export function catalogReadPublished(
+  value: Legacy.CatalogValue<unknown> | undefined,
+): boolean {
+  return value?.state === "unavailable" || value?.value !== undefined;
+}
+
+/** Demand kinds and return the catalog their reads settled in. The borrowed
+ * watch keeps the directory's values from the first read until they are
+ * returned, whether or not a browser's own watch is alive. */
+async function answerCatalogDemand(
+  ports: Required<
+    Pick<Contract.DirectoryCatalogCapability, "watch" | "demand">
+  >,
+  directory: string,
+  { kinds, intent }: Legacy.CatalogDemand,
+  signal: AbortSignal | undefined,
+  host: CatalogHost,
+): Promise<Legacy.DirectoryCatalog> {
+  const borrowed = new AbortController();
+  const call = catalogCall(
+    host,
+    signal ? AbortSignal.any([borrowed.signal, signal]) : borrowed.signal,
+  );
+  const workspace = directoryWorkspace(directory);
+  // Re-reading with the same call signal joins that one watch.
+  async function pull() {
+    const value = await host.result(ports.watch({ workspace }, call));
+    call.signal.throwIfAborted();
+    return catalogResult(directory, undefined, value, host);
+  }
+  try {
+    const before = await pull();
+    // One kind's failure must not end the wait for the others.
+    const offered = kinds.filter((kind) => before.values[kind]);
+    const reads = await Promise.allSettled(
+      offered.map((kind) =>
+        host.result(ports.demand({ workspace, kinds: [kind], intent }, call))
+      ),
+    );
+    const failed = reads.flatMap((read, at) =>
+      read.status === "rejected"
+        ? [{ kind: offered[at], cause: read.reason }]
+        : []
+    );
+    let catalog: Legacy.DirectoryCatalog;
+    try {
+      catalog = await pull();
+    } catch (error) {
+      throw failed.length ? failed[0].cause : error;
+    }
+    const unpublished = failed.find(({ kind }) =>
+      !catalogReadPublished(catalog.values[kind])
+    );
+    if (unpublished) throw unpublished.cause;
+    for (const watch of [...liveCatalogWatches(host)]) {
+      if (watch.directory === directory) watch.offer(catalog);
+    }
+    return catalog;
+  } finally {
+    borrowed.abort();
+  }
 }
 
 function catalogCall(host: CatalogHost, signal?: AbortSignal): Contract.Call {
@@ -359,6 +456,15 @@ export function hostedCatalogs(
         }, call),
       );
       call.signal.throwIfAborted();
+    },
+    answer(directory, input, signal) {
+      return answerCatalogDemand(
+        { watch: watch.bind(ports), demand: demand.bind(ports) },
+        directory,
+        input,
+        signal,
+        host,
+      );
     },
     async refresh(directory, signal, kinds) {
       const call = catalogCall(host, signal);

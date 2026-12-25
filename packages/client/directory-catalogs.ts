@@ -5,8 +5,12 @@ import type {
   CatalogChunkKinds,
   CatalogCodec,
   CatalogCodecs,
+  CatalogDemandAnswer,
   CatalogDemandIntent,
+  CatalogDemandKnown,
+  CatalogDemandOutcome,
   CatalogFilesRetainReceipt,
+  CatalogHeldKinds,
   CatalogValue,
   DirectoryCatalog,
   DirectoryCatalogKinds,
@@ -53,6 +57,106 @@ function completeCatalogValue(
   return value?.revision === revision && value.state === "ready" &&
     value.value !== undefined;
 }
+/** What a demand can say this tab holds: complete values only, never a header
+ * or a partly received transfer. Undefined when it holds none of the kinds. */
+export function heldCatalogKinds(
+  catalog: DirectoryCatalog | undefined,
+  kinds: readonly (keyof DirectoryCatalogKinds)[],
+): CatalogHeldKinds | undefined {
+  const held: CatalogHeldKinds = {};
+  let any = false;
+  for (const kind of kinds) {
+    const value = catalog?.values[kind];
+    if (!value || !completeCatalogValue(value, value.revision)) continue;
+    held[kind] = {
+      generation: catalog!.generation,
+      revision: value.revision,
+    };
+    any = true;
+  }
+  return any ? held : undefined;
+}
+
+/** One generation's order rule, shared by headers and answers: an older
+ * revision never replaces a newer one, and a complete value outranks the
+ * header of its own revision. */
+export function keepsCatalogValue(
+  old: CatalogValue<unknown> | undefined,
+  next: CatalogValue<unknown> | undefined,
+): boolean {
+  return !!old && !!next &&
+    (old.revision > next.revision ||
+      next.value === undefined && next.state !== "unavailable" &&
+        completeCatalogValue(old, next.revision));
+}
+
+/** A header that leaves a complete value alone proves it current up to that
+ * header's catalog revision. */
+export function confirmCatalogValue(
+  kept: CatalogValue<unknown>,
+  revision: number,
+): CatalogValue<unknown> {
+  return completeCatalogValue(kept, kept.revision) && kept.revision < revision
+    ? { ...kept, revision }
+    : kept;
+}
+
+/** Whether the current watch can be expected to deliver what is demanded. */
+export function catalogWatchActive(watch: {
+  failed: boolean;
+  /** Its receipt is still on the way. */
+  pending: boolean;
+  /** The generation it last delivered. */
+  streamed: string | undefined;
+  /** The generation this tab shows. */
+  generation: string | undefined;
+}): boolean {
+  return !watch.failed &&
+    (watch.pending ||
+      watch.streamed !== undefined && watch.streamed === watch.generation);
+}
+
+/** What one outcome makes of a kind. Undefined when it cannot settle it: the
+ * outcome is missing, or this tab lacks the value it was told to keep or to
+ * have from its stream. */
+export function answeredCatalogValue<K extends Kind>(
+  outcome: CatalogDemandOutcome<K> | undefined,
+  revision: number,
+  held: CatalogValue<unknown> | undefined,
+  codec: CatalogCodec<K> | undefined,
+): CatalogValue<unknown> | undefined {
+  if (outcome?.state === "failed") {
+    return {
+      state: "unavailable",
+      revision,
+      ...(outcome.failure ? { failure: outcome.failure } : {}),
+    };
+  }
+  if (outcome?.state === "held") {
+    return held && completeCatalogValue(held, held.revision)
+      ? confirmCatalogValue(held, revision)
+      : undefined;
+  }
+  if (outcome?.state === "ready") {
+    return held && completeCatalogValue(held, held.revision) &&
+        held.revision >= revision
+      ? held
+      : undefined;
+  }
+  if (outcome?.state !== "value" || !codec) return undefined;
+  const builder = codec.create();
+  builder.append(outcome.items);
+  return { state: "ready", revision, value: builder.finish() };
+}
+
+/** Whether asking again can end differently: the server moved on in between. */
+export function catalogAnswerAdvanced(
+  previous: { generation: string; revision: number } | undefined,
+  next: { generation: string; revision: number },
+): boolean {
+  return !previous || previous.generation !== next.generation ||
+    next.revision > previous.revision;
+}
 interface DemandRecord {
   intent: CatalogDemandIntent;
   work?: Promise<void>;
@@ -79,6 +183,8 @@ interface Resource {
   files?: {
     refs: number;
     operation?: { result: Promise<unknown>; release(): void };
+    /** Its watch was refused; Retry starts another. */
+    rejected?: boolean;
     controller: AbortController;
   };
   work?: Promise<void>;
@@ -99,6 +205,10 @@ interface Resource {
     }
   >;
   retired: Set<string>;
+  /** Kinds a demand's answer settled during the current watch. */
+  answered: Set<keyof DirectoryCatalogKinds>;
+  /** The generation the current watch last delivered; unset until it speaks. */
+  streamed?: string;
 }
 /** Preserve an already-typed catalog RPC failure code; untyped read errors default to transient native.unavailable. */
 export function catalogReadFailure(cause: unknown): PublicFailure {
@@ -196,7 +306,8 @@ export function createDirectoryCatalogs(o: {
     kinds: (keyof DirectoryCatalogKinds)[],
     intent: CatalogDemandIntent,
     signal: AbortSignal,
-  ): Promise<void>;
+    known: CatalogDemandKnown,
+  ): Promise<CatalogDemandAnswer | null | void>;
   refresh(
     directory: string,
     kinds?: (keyof DirectoryCatalogKinds)[],
@@ -233,6 +344,145 @@ export function createDirectoryCatalogs(o: {
     r.refreshes.set(key, work);
     return work;
   };
+  const supersede = (r: Resource, generation: string) => {
+    r.retired.add(generation);
+    r.staging.clear();
+    r.answered.clear();
+    r.readFailures.clear();
+  };
+  /** Install a finished demand beside the stream's frames, under their order
+   * rules. Returns the kinds it left without a value or a failure. */
+  const installAnswer = (
+    r: Resource,
+    kinds: readonly (keyof DirectoryCatalogKinds)[],
+    answer: CatalogDemandAnswer,
+  ): (keyof DirectoryCatalogKinds)[] => {
+    // Announced on the stream, but this tab has at most an older value.
+    const lacking = new Set<keyof DirectoryCatalogKinds>();
+    const unsettled = () =>
+      kinds.filter((kind) =>
+        !r.current.catalog || lacking.has(kind) ||
+        r.current.catalog.values[kind]?.state === "digesting"
+      );
+    if (
+      answer.directory !== r.directory || r.retired.has(answer.generation)
+    ) return unsettled();
+    const previous = r.current.catalog;
+    const same = previous?.generation === answer.generation
+      ? previous
+      : undefined;
+    if (previous && !same) supersede(r, previous.generation);
+    const values: Record<string, CatalogValue<unknown>> = { ...same?.values };
+    for (const kind of answer.offered) {
+      const last = previous?.values[kind]?.value;
+      values[kind] ??= {
+        state: "digesting",
+        revision: 0,
+        ...(last === undefined ? {} : { value: last }),
+      };
+    }
+    for (const kind of kinds as Kind[]) {
+      const old = values[kind];
+      if (!old) {
+        r.demands.delete(kind); // This harness doesn't offer it.
+        continue;
+      }
+      let next: CatalogValue<unknown> | undefined;
+      try {
+        next = answeredCatalogValue(
+          answer.outcomes[kind] as CatalogDemandOutcome<Kind> | undefined,
+          answer.revision,
+          same ? old : undefined,
+          o.codecs[kind] as CatalogCodec<Kind> | undefined,
+        );
+      } catch (cause) {
+        o.diagnostic?.(cause);
+      }
+      if (
+        next && !keepsCatalogValue(old, next) &&
+        !completeCatalogValue(old, next.revision)
+      ) {
+        r.staging.delete(kind);
+        r.readFailures.delete(kind);
+        values[kind] = next.value === undefined && old.value !== undefined
+          ? { ...next, value: old.value }
+          : next;
+      }
+      if (next && values[kind].state === "ready") r.answered.add(kind);
+      if (!next && answer.outcomes[kind]?.state === "ready") lacking.add(kind);
+    }
+    r.current.catalog = {
+      directory: answer.directory,
+      generation: answer.generation,
+      revision: Math.max(same?.revision ?? 0, answer.revision),
+      paths: answer.paths,
+      values: values as DirectoryCatalog["values"],
+    };
+    r.notify();
+    return unsettled();
+  };
+  /** Ask until each kind has a value or a failure. While the watch is active,
+   * the first ask leaves values to the stream; kinds it didn't deliver are asked
+   * for again with their value. An answer that a newer header overtook is asked
+   * for again too, but only while the server's revision advances. */
+  const ask = async (
+    r: Resource,
+    kinds: readonly (keyof DirectoryCatalogKinds)[],
+    intent: CatalogDemandIntent,
+    signal: AbortSignal,
+    first = true,
+    last?: CatalogDemandAnswer,
+  ): Promise<void> => {
+    const version = r.version, generation = r.current.catalog?.generation;
+    const held = heldCatalogKinds(r.current.catalog, kinds);
+    const streamed = first && catalogWatchActive({
+      failed: r.current.watchFailure !== undefined,
+      pending: r.work !== undefined,
+      streamed: r.streamed,
+      generation,
+    });
+    let answer: CatalogDemandAnswer | null | void;
+    try {
+      answer = await o.demand(
+        r.directory,
+        [...kinds],
+        intent,
+        signal,
+        { ...(held ? { held } : {}), ...(streamed ? { streamed } : {}) },
+      );
+    } catch (cause) {
+      // Native replacement belongs to the kind stream, not to the request of
+      // the generation it retired. Follow the replacement's publication.
+      if (
+        r.alive && version === r.version && !signal.aborted &&
+        generation !== undefined &&
+        generation !== r.current.catalog?.generation
+      ) return;
+      throw cause;
+    }
+    if (!r.alive || version !== r.version || signal.aborted) return;
+    if (!answer) {
+      await r.work; // An older server answers only on the stream.
+      return;
+    }
+    const { outcomes } = answer;
+    const open = installAnswer(r, kinds, answer);
+    if (!open.length) return;
+    // A result without its value isn't an attempt to deliver it.
+    if (open.every((kind) => outcomes[kind as Kind]?.state === "ready")) {
+      if (streamed) return await ask(r, open, intent, signal, false);
+    } else if (catalogAnswerAdvanced(last, answer)) {
+      return await ask(r, open, intent, signal, false, answer);
+    }
+    const failure = readFailure(
+      new Error("The answer to a catalog demand could not be used"),
+    );
+    for (const kind of open) {
+      r.demands.delete(kind);
+      r.readFailures.set(kind, { failure, operation: "demand", intent });
+    }
+    r.notify();
+  };
   const demand = async (
     r: Resource,
     kinds: readonly (keyof DirectoryCatalogKinds)[],
@@ -240,7 +490,9 @@ export function createDirectoryCatalogs(o: {
     active?: () => boolean,
   ): Promise<void> => {
     const version = r.version;
-    await r.work;
+    // The answer names what the harness offers, so a client that knows its
+    // choices asks at once. A lost or refused watch receipt can't hold it up.
+    await (r.current.catalog || o.supportsChoice ? undefined : r.work);
     if (!r.alive || active && !active()) return;
     if (version !== r.version) return demand(r, kinds, intent, active);
     const files = kinds.length === 1 && kinds[0] === "files"
@@ -253,31 +505,41 @@ export function createDirectoryCatalogs(o: {
       } catch (cause) {
         if (!r.alive || active && !active()) return;
         if (version !== r.version) return demand(r, kinds, intent, active);
-        if (fileSignal?.aborted) return;
+        if (fileSignal?.aborted || r.readFailures.has("files")) return;
+        r.readFailures.set("files", {
+          failure: readFailure(cause),
+          operation: "demand",
+          intent,
+        });
+        r.notify();
         throw cause;
       }
       if (!r.alive || active && !active()) return;
       if (version !== r.version) return demand(r, kinds, intent, active);
       if (fileSignal?.aborted) return;
     }
-    const generation = r.current.catalog?.generation;
     const selected: (keyof DirectoryCatalogKinds)[] = [],
       joined: Promise<void>[] = [];
     const reservations = new Map<keyof DirectoryCatalogKinds, DemandRecord>();
     for (const kind of kinds) {
       const value = r.current.catalog?.values[kind];
-      if (!value) continue; // Only harness-advertised kinds can be requested.
+      // Only harness-advertised kinds can be requested.
+      if (!value && (r.current.catalog || !o.supportsChoice)) continue;
       if (r.readFailures.has(kind)) continue; // Only explicit Retry re-admits it.
       const previous = r.demands.get(kind);
-      if (shouldReuseCatalogDemand(previous, intent, value.state)) {
+      // Until this watch or an answer speaks, a kept value is the last watch's.
+      const state = value && (!r.work || r.answered.has(kind))
+        ? value.state
+        : "digesting";
+      if (shouldReuseCatalogDemand(previous, intent, state)) {
         // Warm-up can batch kinds, but a finished kind never waits for its peers.
-        if (previous!.work && value.state !== "ready") {
+        if (previous!.work && state !== "ready") {
           joined.push(previous!.work);
           reservations.set(kind, previous!);
         }
         continue;
       }
-      if (previous && !previous.work && value.state === "digesting") {
+      if (previous && !previous.work && value?.state === "digesting") {
         r.staging.delete(kind as Kind);
       }
       const reservation = { intent };
@@ -286,17 +548,7 @@ export function createDirectoryCatalogs(o: {
       selected.push(kind);
     }
     if (selected.length) {
-      let work: Promise<void>;
-      try {
-        work = o.demand(
-          r.directory,
-          selected,
-          intent,
-          fileSignal ?? r.controller.signal,
-        );
-      } catch (cause) {
-        work = Promise.reject(cause);
-      }
+      const work = ask(r, selected, intent, fileSignal ?? r.controller.signal);
       for (const kind of selected) reservations.get(kind)!.work = work;
       joined.push(work);
       void work.then(() => {}, () => {}).finally(() => {
@@ -312,9 +564,7 @@ export function createDirectoryCatalogs(o: {
       if (!r.alive || active && !active()) return;
       if (version !== r.version) return demand(r, kinds, intent, active);
       if (fileSignal?.aborted) return;
-      // Availability and native replacement belong to the kind stream, not a
-      // second RPC outcome. Follow its replacement or expose its published error.
-      if (generation !== r.current.catalog?.generation) return;
+      // A failure the kind has already published outranks this rejection.
       for (const [kind, reservation] of reservations) {
         const state = r.current.catalog?.values[kind]?.state;
         if (state === "unavailable" || r.demands.get(kind) !== reservation) {
@@ -337,6 +587,11 @@ export function createDirectoryCatalogs(o: {
       ) return;
       throw cause;
     }
+    // A renewed watch re-issued these kinds; its answer is the one to join.
+    if (
+      joined.length && r.alive && version !== r.version &&
+      (!active || active())
+    ) return demand(r, kinds, intent, active);
   };
   const install = (
     r: Resource,
@@ -349,13 +604,12 @@ export function createDirectoryCatalogs(o: {
       !r.alive || catalog.directory !== r.directory ||
       r.retired.has(catalog.generation)
     ) return;
+    r.streamed = catalog.generation;
     if (
       sameGeneration && previous && previous.revision > catalog.revision
     ) return;
     if (previous && previous.generation !== catalog.generation) {
-      r.retired.add(previous.generation);
-      r.staging.clear();
-      r.readFailures.clear();
+      supersede(r, previous.generation);
     }
     // Metadata-only updates retain the last complete value, never a partial list.
     const values = { ...catalog.values };
@@ -364,13 +618,9 @@ export function createDirectoryCatalogs(o: {
       // Both the watch receipt and the socket carry headers. Within a kind's
       // revision a completed transfer outranks its header, wherever it came
       // from. New revisions/generations still publish genuine refresh state.
-      if (
-        sameGeneration && old && current &&
-        (old.revision > current.revision ||
-          current.value === undefined && current.state !== "unavailable" &&
-            completeCatalogValue(old, current.revision))
-      ) {
-        (values as Record<string, CatalogValue<unknown>>)[kind] = old;
+      if (sameGeneration && old && keepsCatalogValue(old, current)) {
+        (values as Record<string, CatalogValue<unknown>>)[kind] =
+          confirmCatalogValue(old, catalog.revision);
         continue;
       }
       if (current?.state === "unavailable" || current?.value !== undefined) {
@@ -400,11 +650,14 @@ export function createDirectoryCatalogs(o: {
   const watchFiles = (r: Resource) => {
     if (!r.files) return;
     stopFiles(r);
-    r.files.controller = new AbortController();
-    r.files.operation = o.retainFiles?.(r.directory);
-    void r.files.operation?.result.catch(
-      () => {/* readiness owns the error */},
-    );
+    const files = r.files;
+    files.controller = new AbortController();
+    files.rejected = false;
+    const operation = files.operation = o.retainFiles?.(r.directory);
+    // Readiness owns the error.
+    void operation?.result.catch(() => {
+      if (files.operation === operation) files.rejected = true;
+    });
   };
   const watch = (r: Resource) => {
     const at = ++r.version;
@@ -415,6 +668,8 @@ export function createDirectoryCatalogs(o: {
     r.demands.clear();
     r.readFailures.clear();
     r.refreshes.clear();
+    r.answered.clear();
+    r.streamed = undefined;
     r.watch?.release();
     r.staging.clear();
     const operation = o.watch(r.directory);
@@ -578,6 +833,7 @@ export function createDirectoryCatalogs(o: {
           state,
           staging: new Map(),
           retired: new Set(),
+          answered: new Set(),
           controller: new AbortController(),
           demands: new Map(),
           readFailures: new Map(),
@@ -651,13 +907,24 @@ export function createDirectoryCatalogs(o: {
         const failed = kind === undefined
           ? undefined
           : resource.readFailures.get(kind);
-        if (resource.current.watchFailure) {
+        const catalog = resource.current.catalog;
+        const unavailable = kind !== undefined &&
+          catalog?.values[kind]?.state === "unavailable";
+        const silent = resource.streamed === undefined ||
+          resource.streamed !== catalog?.generation;
+        if (
+          resource.current.watchFailure ||
+          silent && (failed || unavailable && !resource.work)
+        ) {
           // Without a watch, refresh cannot publish a replacement to borrowers.
           watch(resource);
           resource.notify();
-        } else if (!resource.work) {
+        } else if (failed || !resource.work) {
           const at = resource.version;
           if (kind !== undefined) resource.readFailures.delete(kind);
+          if (kind === "files" && resource.files?.rejected) {
+            watchFiles(resource);
+          }
           try {
             if (kind !== undefined && failed?.operation === "demand") {
               await demand(
@@ -668,6 +935,11 @@ export function createDirectoryCatalogs(o: {
               );
             } else {
               await refresh(resource, kind === undefined ? undefined : [kind]);
+              // The refresh succeeded, but its publication hasn't arrived: ask.
+              if (
+                kind !== undefined &&
+                resource.current.catalog?.values[kind]?.state === "unavailable"
+              ) resource.demands.delete(kind);
             }
           } catch (cause) {
             if (kind === undefined) throw cause;
@@ -737,12 +1009,17 @@ export function createDirectoryCatalogs(o: {
             failure: PublicFailure;
           } | undefined;
           const state = (): CatalogState<DirectoryCatalogKinds[K]> => {
-            const { catalog, watchFailure } = lease.state;
+            const { catalog } = lease.state;
+            // An answer stands on its own; the lost watch only stops updates.
+            const watchFailure = resource.answered.has(kind)
+              ? undefined
+              : lease.state.watchFailure;
+            const rejected = resource.readFailures.get(kind)?.failure;
             const current = catalog?.values[kind];
             const supported = current !== undefined || (!catalog &&
               o.supportsChoice?.(kind));
             if (!supported) return { tag: "unsupported" };
-            if (!current && !watchFailure) {
+            if (!current && !watchFailure && !rejected) {
               return { tag: "first-loading" };
             }
             const value = current?.value === undefined
@@ -750,7 +1027,6 @@ export function createDirectoryCatalogs(o: {
               : project
               ? project(current.value)
               : current.value;
-            const rejected = resource.readFailures.get(kind)?.failure;
             if (watchFailure || rejected || current?.state === "unavailable") {
               let failure = watchFailure ?? rejected ?? current?.failure;
               if (!failure) {

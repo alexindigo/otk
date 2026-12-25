@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertRejects } from "@std/assert";
 import type * as Contract from "@otk/contract";
 import type * as Legacy from "@otk/protocol";
-import { hostedCatalogs } from "../../../core/reports/hosted-catalogs.ts";
+import {
+  catalogReadPublished,
+  hostedCatalogs,
+} from "../../../core/reports/hosted-catalogs.ts";
 import { HostedRevisions } from "../../../core/reports/hosted-reads.ts";
 
 function emptyModels(): Legacy.ModelCatalog {
@@ -177,4 +180,161 @@ Deno.test("hostedCatalogs propagates unavailable when pull retries are exhausted
     watchController.abort();
     hostController.abort();
   }
+});
+
+/** An adapter whose kinds change only when their own demand settles. */
+function answering(
+  demand: (
+    kind: string,
+    values: Contract.DirectoryCatalogValues,
+  ) => Promise<void>,
+) {
+  const values: Contract.DirectoryCatalogValues = {
+    commands: { state: "refreshing" },
+    skills: { state: "refreshing" },
+  };
+  const watched = new Set<AbortSignal>();
+  const demanded: string[] = [];
+  const life = new AbortController();
+  const revisions = new HostedRevisions();
+  const capability = hostedCatalogs(
+    {
+      watch(_input, { signal }) {
+        signal.throwIfAborted();
+        watched.add(signal);
+        return Promise.resolve({
+          paths: { style: "posix" },
+          values: structuredClone(values),
+        });
+      },
+      async demand({ kinds }) {
+        assertEquals(
+          [...watched].some((signal) => !signal.aborted),
+          true,
+          "the values are borrowed before the read starts",
+        );
+        for (const kind of kinds) {
+          demanded.push(kind);
+          await demand(kind, values);
+        }
+        return {};
+      },
+      refresh: () => Promise.resolve({}),
+    },
+    () => true,
+    {
+      signal: () => life.signal,
+      generation: () => "g",
+      revisions: () => revisions,
+      call: (signal) => ({ signal }),
+      result: (p) => p,
+      observe: () => () => {},
+      failed: () => {},
+      models: () => emptyModels(),
+    },
+  )!;
+  return {
+    answer: capability.answer!,
+    watch: capability.watch,
+    watched,
+    demanded,
+    life,
+  };
+}
+
+Deno.test("a hosted demand is answered from the catalog its reads settled in, without another watch", async () => {
+  const outage = {
+    code: "native.unavailable",
+    retry: "same-intent",
+    diagnosticID: "outage",
+  } as const;
+  const f = answering((kind, values) => {
+    if (kind === "commands") {
+      values.commands = { state: "unavailable", failure: outage };
+      return Promise.reject(new Error("Native read failed"));
+    }
+    values.skills = { state: "ready", value: [{ name: "review" }] };
+    return Promise.resolve();
+  });
+  const catalog = await f.answer("/p", {
+    kinds: ["commands", "skills", "files"],
+    intent: "consumer",
+  });
+  // One kind's published failure neither hides nor cuts short the other.
+  assertEquals(catalog.values.commands?.state, "unavailable");
+  assertEquals(catalog.values.commands?.failure, outage);
+  assertEquals(catalog.values.skills?.value, [{ name: "review" }]);
+  assertEquals(f.demanded, ["commands", "skills"], "files is not offered");
+  assertEquals(f.watched.size, 1);
+  assertEquals([...f.watched].every((signal) => signal.aborted), true);
+});
+
+Deno.test("a hosted demand rejects with its read's cause when no outcome was published", async () => {
+  const unpublished = answering(() =>
+    Promise.reject(new Error("Read attempt retired"))
+  );
+  await assertRejects(
+    () => unpublished.answer("/p", { kinds: ["commands"], intent: "warm" }),
+    Error,
+    "Read attempt retired",
+  );
+  assertEquals(
+    [...unpublished.watched].every((signal) => signal.aborted),
+    true,
+  );
+  // The instance ended with the read, so there is no catalog to answer from.
+  const ended = answering(() => {
+    ended.life.abort(new Error("Instance ended"));
+    return Promise.reject(new Error("Connection lost"));
+  });
+  await assertRejects(
+    () => ended.answer("/p", { kinds: ["commands"], intent: "warm" }),
+    Error,
+    "Connection lost",
+  );
+});
+
+Deno.test("catalogReadPublished is true for a value or a failure only", () => {
+  assertEquals(catalogReadPublished(undefined), false);
+  assertEquals(
+    catalogReadPublished({ state: "digesting", revision: 1 }),
+    false,
+  );
+  assertEquals(
+    catalogReadPublished({ state: "unavailable", revision: 1 }),
+    true,
+  );
+  assertEquals(
+    catalogReadPublished({ state: "ready", revision: 1, value: [] }),
+    true,
+  );
+});
+
+Deno.test("a live watch publishes the settled catalog before its demand is answered", async () => {
+  // This host never announces a change, so only the answer can publish it.
+  const f = answering((_kind, values) => {
+    values.skills = { state: "ready", value: [{ name: "review" }] };
+    return Promise.resolve();
+  });
+  const order: unknown[] = [];
+  const browser = new AbortController();
+  const listen = (directory: string) =>
+    f.watch(
+      directory,
+      ({ values, revision }) =>
+        order.push([directory, values.skills?.state, revision]),
+      browser.signal,
+    );
+  await listen("/p");
+  await listen("/other");
+  const demand = { kinds: ["skills" as const], intent: "consumer" as const };
+  const { revision } = await f.answer("/p", demand);
+  order.push("answered");
+  assertEquals(order, [["/p", "ready", revision], "answered"]);
+  // Nothing changed since, so nothing is published twice.
+  await f.answer("/p", demand);
+  assertEquals(order.length, 2);
+  browser.abort();
+  await f.answer("/p", demand);
+  assertEquals(order.length, 2);
 });
