@@ -831,6 +831,8 @@ for (const network of ["host", "pasta"] as const) {
               "--label",
               launchLabel,
               "--userns=keep-id",
+              "--pids-limit",
+              "16384",
               network === "pasta"
                 ? "--network=pasta:-a,10.0.2.15,-n,24,-g,10.0.2.2"
                 : "--network=host",
