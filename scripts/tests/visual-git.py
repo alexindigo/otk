@@ -19,13 +19,11 @@ PNGS = {f'dark-{width}/{scene}.png' for width in WIDTHS for scene in SCENES}
 CONTRACT = {CONFIG, 'scripts/tests/visual-web.ts', 'tests/support/visual-canon-scenario.ts'}
 CONTRACT.update({'scripts/tests/browser.ts', 'tests/support/visual-canon-content.ts',
                  'tests/support/visual-canon-review.png', 'tests/browser/fixtures/protocol.ts',
-                 'scripts/tests/visual-hook.sh',
                  'scripts/tests/visual-git.py', 'scripts/tests/visual-hook.Containerfile',
                  'scripts/install-hooks.sh', '.githooks/pre-commit'})
 ATTACHMENTS = ROOT + 'diffs/'
 COVERAGE = ROOT + 'coverage/'
 PRODUCT = ('packages/ui/', 'packages/client/')
-VISUAL_HOOK_PREFIXES = ('packages/ui/', 'web/', 'tests/browser/')
 INTENT = re.compile(ROOT + r'intents/[a-z0-9][a-z0-9-]*\.json\Z')
 SHA256 = re.compile(r'[0-9a-f]{64}\Z')
 
@@ -50,10 +48,6 @@ def product_path(path):
         return True
     return bool(path.startswith(('web/', 'packages/')) and
                 re.search(r'(?:^|/)(?:themes?(?:[./_-]|$)|theme[A-Z]|tokens\.css$)', path))
-
-
-def visual_hook_path(path):
-    return path.startswith(VISUAL_HOOK_PREFIXES) or path.endswith('.css') or path in CONTRACT
 
 
 def changed_paths(source, parent, commit):
@@ -362,37 +356,6 @@ def reported_regions(row):
     return actual <= expected and set(row.get('warnings', {})) == expected - actual
 
 
-def selftest_visual_hook_paths(work, write_tree, base):
-    root = pathlib.Path(work)
-    for path in (
-        'packages/ui/components/Prompt.tsx',
-        'web/index.html',
-        'tests/browser/behavior/sample.spec.ts',
-        'packages/client/tokens.css',
-        'scripts/tests/visual-git.py',
-    ):
-        candidate = write_tree({path: '// ui change\n'})
-        output = root / '.git' / ('run-' + path.replace('/', '_'))
-        hook(work, base, candidate, output)
-        assert (output / 'input.json').is_file(), f'Visual hook skipped capture for {path}'
-        manifest = checked_json((output / 'input.json').read_text())
-        assert manifest['mode'] == 'check' and manifest['scope'] == 'commit'
-        assert manifest['approved'] == manifest['proposed']
-        write_tree({path: None})
-    for path in (
-        'core/features/container-drain.ts',
-        'core/features/digest-progress.ts',
-        'packages/harness-antigravity-acp/history.ts',
-        'packages/client/local-cache.ts',
-        'README',
-    ):
-        candidate = write_tree({path: '// backend change\n'})
-        output = root / '.git' / ('skip-' + path.replace('/', '_'))
-        hook(work, base, candidate, output)
-        assert not output.exists(), f'Visual hook unexpectedly ran for {path}'
-        write_tree({path: None})
-
-
 def selftest_declared_geometry(work, write_tree, base, registry):
     key = 'composer-idle@600'
     wider, new = [[0, 0, 2, 1]], [[2, 0, 1, 1]]
@@ -475,7 +438,6 @@ def selftest():
         assert baseline['approved'] == baseline['proposed']
         for path in PNGS:
             assert (baseline_dir / 'approved' / path).read_text() == path
-        selftest_visual_hook_paths(work, write_tree, install)
         selftest_declared_geometry(work, write_tree, install, registry)
         edit = write_tree({'README': 'updated'})
         clean = selection(work, install, edit, {'README'})
@@ -497,18 +459,7 @@ def selftest():
         assert not reported_regions({'expected': ['toolbar'], 'actual': {}})
         assert not reported_regions({'expected': ['toolbar'], 'actual': {'sidebar': {}}, 'warnings': {'toolbar': 'stale'}})
         rejected(lambda: checked_json('{"changes": [], "changes": []}'))
-    print('visual selection selftest ok (old tree, bootstrap, docs, hook paths, singleton, deleted project, missing receipt)')
-
-
-def hook(source, base, candidate, directory):
-    changed = changed_paths(source, base, candidate)
-    if not any(map(visual_hook_path, changed)) and not touches(changed):
-        print('skip')
-        return
-    scope = 'commit' if SPEC in tree(source, base)[0] else None
-    selected = selection(source, base, candidate, changed, scope=scope)
-    stage_inputs(source, selected, directory)
-    print(selected['tracked'] + (' --per-commit' if scope else ' '))
+    print('visual selection selftest ok (old tree, bootstrap, docs, nightly baselines, singleton, deleted project, missing receipt)')
 
 
 if __name__ == '__main__':
@@ -520,7 +471,6 @@ if __name__ == '__main__':
                 _, source, ref, directory = sys.argv[1:]
                 stage_baselines(source, ref, pathlib.Path(directory))
             else:
-                source, base, candidate, directory = sys.argv[1:5]
-                hook(source, base, candidate, pathlib.Path(directory))
+                sys.exit('usage: visual-git.py [--baselines SOURCE REF DIRECTORY]')
         except (ValueError, TypeError, KeyError) as error:
-            sys.exit('visual-hook: ' + str(error))
+            sys.exit('visual-git: ' + str(error))

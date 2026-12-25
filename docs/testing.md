@@ -6,15 +6,15 @@ All builds, tests, browsers and experiments execute inside `otk-tests-a`
 never fall back to a physical host. `otk-vm` documents the strict pinned route.
 Node/Playwright are test tools only; shipped installs need neither.
 
-| # | Developer intent     | Ark transport                                                                                                        | Guest work                                                                   |
-| - | -------------------- | -------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
-| 1 | Normal commit check  | `python3 scripts/test-matrix.py --lane commit --base HEAD`                                                           | A normally; shared changes fan out to A/B/C; dirty source and smoke included |
-| 2 | One browser area     | `python3 scripts/test-vm.py otk-tests-a run -- deno task test:e2e --project=oc-1.18.34 --grep @composer --retries=0` | Fresh context/project; trusted native outcomes                               |
-| 3 | Provider integration | `python3 scripts/test-vm.py otk-tests-b run -- deno task test:integration`                                           | Deno file-parallel; matched 1.18.35                                          |
-| 4 | Theme/style change   | `python3 scripts/test-vm.py otk-tests-a run -- deno task test:themes --project=themes`                               | One state sweep                                                              |
-| 5 | Heavy data/heap      | `python3 scripts/test-vm.py otk-tests-c run -- deno task test:scale --project=scale-1.19.3`                          | Explicit isolated scale                                                      |
-| 6 | Milestone/release    | `python3 scripts/test-matrix.py --lane full --guests otk-tests-a,otk-tests-b,otk-tests-c`                            | Complete tiers/versions, scale and compiled upgrades; themes once            |
-| 7 | Trace investigation  | `python3 scripts/test-vm.py otk-tests-a run -- npm --prefix tests/browser exec -- playwright show-trace TRACE_PATH`  | Browser stays in guest; use actual retained path                             |
+| # | Developer intent       | Ark transport                                                                                                        | Guest work                                                        |
+| - | ---------------------- | -------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
+| 1 | Selected qualification | `python3 scripts/test-matrix.py --lane commit --base HEAD`                                                           | Optional focused run; A normally, shared changes fan out to A/B/C |
+| 2 | One browser area       | `python3 scripts/test-vm.py otk-tests-a run -- deno task test:e2e --project=oc-1.18.34 --grep @composer --retries=0` | Fresh context/project; trusted native outcomes                    |
+| 3 | Provider integration   | `python3 scripts/test-vm.py otk-tests-b run -- deno task test:integration`                                           | Deno file-parallel; matched 1.18.35                               |
+| 4 | Theme/style change     | `python3 scripts/test-vm.py otk-tests-a run -- deno task test:themes --project=themes`                               | One state sweep                                                   |
+| 5 | Heavy data/heap        | `python3 scripts/test-vm.py otk-tests-c run -- deno task test:scale --project=scale-1.19.3`                          | Explicit isolated scale                                           |
+| 6 | Milestone/release      | `python3 scripts/test-matrix.py --lane full --guests otk-tests-a,otk-tests-b,otk-tests-c`                            | Complete tiers/versions, scale and compiled upgrades; themes once |
+| 7 | Trace investigation    | `python3 scripts/test-vm.py otk-tests-a run -- npm --prefix tests/browser exec -- playwright show-trace TRACE_PATH`  | Browser stays in guest; use actual retained path                  |
 
 Transport runs on Ark only: receipt, domain UUID/MAC/storage, QGA IP, strict
 ED25519 pin, guest DMI/account and disk workspace must agree. Source delivery
@@ -81,23 +81,31 @@ acceptance:sharding` verifies the disjoint union
 against unsharded collection and executes both real smoke shards. Browser report
 rendering/merging belongs in A, never on Ark.
 
-## Per-commit check and PR checks
+## Commit, PR and nightly checks
 
-Each commit gets the selected check: base tiers once, then prepare, the selected
-integration files and the selected browser tests on 2.2.6 and 1.19.3, compared
-with a failing-ID baseline so only new failures block. `test:commit` takes
-`--workers=N` for the browser tier, `--tiers a,b` to keep only the named tiers
-and `--keep-going` to run every tier and fail at the end. PRs to `master` run
-the full house: every `test:full` tier on both versions, through
-`.github/workflows/pr-checks.yml`.
+The commit hook checks formatting and lint of staged Deno-supported files, plus
+state ownership across the staged browser sources. All three run offline in
+rootless Podman against a read-only archive of the index. It never runs
+screenshots or other browser tests, including for a UI change.
 
-The `ride` merge gate runs changed and directly covered specs, not whole area
-cohorts. Declare cross-layer browser dependencies in `browserOwners` in
-`tests/browser/areas.json`: each row connects production owner paths to exact
-consumer specs in one registered area. The per-commit selector adds that area;
-the merge gate adds only the listed specs. Changing those edges checks the
-affected specs, not the whole area. The architecture suite checks live paths and
-requires composer coverage for the catalog readers, connection and roster.
+Every PR, including a stacked PR, runs `.github/workflows/gate.yml`. Its single
+`gate` result requires formatting, lint, state lint, types, the web build, two
+fast-lane shards (architecture, unit and story tests), and the native unit/reuse
+lane on 2.5.1. Any failed, skipped or cancelled prerequisite fails `gate`. There
+are no retries. The same workflow runs on pushes to `master`.
+
+The full-house browser, integration, scale, theme and screenshot runs belong to
+the nightly workflow, `.github/workflows/pr-checks.yml`, or an on-demand
+dispatch on a branch. They report regressions but do not block commits or
+merges.
+
+The optional selected qualification tools remain available. `test:commit` takes
+`--workers=N`, `--tiers a,b` and `--keep-going`. Cross-layer browser
+dependencies in `browserOwners` in `tests/browser/areas.json` connect production
+owner paths to exact consumer specs in one registered area. The selected
+qualification selector adds that area; the optional `ride` tools select only the
+listed specs. The architecture suite checks live paths and requires composer
+coverage for the catalog readers, connection and roster.
 
 The architecture suite also checks statically named RPCs in test calls, request
 frames, and wire intercepts against server registrations. It catches removed
@@ -143,19 +151,17 @@ regenerate the snapshot to hide an unapproved break.
 
 ### Canonical visual check
 
-The pre-commit hook compares the staged UI with the baseline PNGs in `HEAD`. It
-uses Dark at 1280x800 (and keeps the original 600x800 coverage), one managed
-Chromium worker, the real web app and a deterministic external harness. The
-`ride` gate repeats the comparison for each selected commit against its first
-parent and compares the exact merge result against its baseline PNGs. These
-checks do not replace the native behavior witnesses or three-theme sweep.
+The nightly `visual` job compares the committed UI with its committed baseline
+PNGs. It uses Dark at 1280x800 and 600x800, one managed Chromium worker, the
+real web app and a deterministic external harness. It builds the pinned
+`scripts/tests/visual-hook.Containerfile` image, stages baselines through
+`scripts/tests/visual-git.py --baselines`, then runs `test:visual` offline.
+Before, after and difference images are uploaded as `visual-nightly` artifacts.
+Neither the commit hook nor the PR `gate` workflow runs this comparison.
 
-Run `scripts/install-hooks.sh --visual-image` to prepare the warm rootless
-Podman image. Re-run it when a pinned toolchain or lock changes. To check only
-the visual step against the current index, run
-`.githooks/pre-commit --visual-only`. The hook also follows the capture's local
-imports in the staged tree. It skips the browser only when neither those imports
-nor the existing visual, UI, client or theme paths changed. Commit a
+For an intended visual change, dispatch `.github/workflows/pr-checks.yml` on the
+branch and commit the regenerated pictures. Guest-side capture and intent tools
+remain available for preparing and reviewing those changes. Commit a
 `coverage/<id>.json` declaration with the issue and expected paint of each new
 frame alongside its scene and first PNG. First captures have no prior pixels to
 diff; all previous PNGs must stay byte-for-byte unchanged. This does not replace
@@ -198,21 +204,22 @@ and run
 `OTK_VISUAL_DRAFT_INTENT=tests/browser/visual/intents/<id>.json
 deno task test:visual --export-only`
 in the disk-backed guest tree. This writes proposed frames and diagnostics only
-under `.test-state/runs/`; it does not qualify a merge. A spill failure names
-the frame, region, diff path and changed-pixel bounds, and identifies nearby
-capture elements when available. Fix the UI or correct the declaration, then
-rerun. Copy the regenerated replacement files to `baselines/dark-<width>/` and
-each corresponding full diff to `diffs/<id>/<scene>@<width>.png`, beside the
-declarations and baselines under `tests/browser/visual/`. Include all three in
-that same product commit. The declared issue and expected paint are included in
-`visual.json` beside the actual diff paths. The exact pixels of the committed
-diff must match the generated diff. The exact check-only merge repeats the pixel
-comparison and exports `visual.json` and changed-frame evidence. Neither mode
-rewrites baselines. Declared geometry and capture-code changes can travel with
-the feature. No review hash or approval is needed; `ride-merge.py review` is an
-optional evidence preview only.
+under `.test-state/runs/`; it does not replace the nightly comparison. A spill
+failure names the frame, region, diff path and changed-pixel bounds, and
+identifies nearby capture elements when available. Fix the UI or correct the
+declaration, then rerun. Copy the regenerated replacement files to
+`baselines/dark-<width>/` and each corresponding full diff to
+`diffs/<id>/<scene>@<width>.png`, beside the declarations and baselines under
+`tests/browser/visual/`. Include all three in that same product commit. The
+declared issue and expected paint are included in `visual.json` beside the
+actual diff paths. The exact pixels of the committed diff must match the
+generated diff when using the commit-scoped capture tools. The nightly
+comparison checks the committed pictures exactly and exports `visual.json` and
+changed-frame evidence. Neither mode rewrites baselines. Declared geometry and
+capture-code changes can travel with the feature. No review hash or approval is
+needed; `ride-merge.py review` is an optional evidence preview only.
 
-### Install the state ownership hook
+### Install the staged checks hook
 
 On Ark or a Linux laptop, from a checkout that contains the hook, run
 `scripts/install-hooks.sh` once with Git 2.43+ and rootless Podman (no `sudo`).
@@ -225,13 +232,16 @@ its own `.githooks` and staged tree. Repeat setup on a different machine or when
 the image/lockfile has new dependencies. An older branch without the tracked
 hook still requires G0.
 
-On commit, the hook scans all production browser sources from a private archive
-of the index, not the working copy. It rejects archive omissions and
-substitutions. Podman mounts the archived source read-only and runs offline,
-without the host home directory, credentials or on-demand image pulls. Keep
-`TMPDIR` on disk (otherwise the hook uses the user's cache directory). Only this
-pre-commit workload may run locally; other tests remain in the project guest. G0
-runs the same scanner with or without a local hook.
+On commit, the hook scans all production browser sources for state ownership and
+checks staged non-deleted files with `deno fmt --check` and `deno lint`, from a
+private archive of the index, not the working copy. Deno applies the archived
+workspace's `fmt.exclude` and `lint.exclude`; unsupported file types and empty
+selections are skipped. The hook rejects archive omissions and substitutions.
+Podman mounts the archived source read-only and runs offline, without the host
+home directory, credentials or on-demand image pulls. Keep `TMPDIR` on disk
+(otherwise the hook uses the user's cache directory). Only this pre-commit
+workload may run locally; other tests remain in the project guest. G0 runs the
+same scanner with or without a local hook.
 
 During rollout, S1-S7 findings are informational. S8 (operation error sinks), S9
 (hand-rolled disclosures), S11 (editable placeholders) and S12 (split collection
@@ -269,12 +279,13 @@ Fixture/provider revisions invalidate matching snapshots. UI-only changes reuse
 native datasets and rebuild exact-tree assets. New tests belong in the Node
 browser island or the explicit Deno tier; the migration ledger audits ownership.
 
-## PR checks
+## Nightly full-house checks
 
-`Full-house PR checks` runs on PRs to `master`, pushes to `master`, and manual
-dispatch. It uses GitHub-hosted Ubuntu 24.04 guests, not self-hosted machines or
-cloud credentials. Fork PRs use the same read-only token and need no secrets.
-The workflow never uses `pull_request_target` or persists checkout credentials.
+`.github/workflows/pr-checks.yml` runs daily at 03:00 Pacific against `master`
+and by manual dispatch on any branch, not on PRs or pushes. It uses
+GitHub-hosted Ubuntu 24.04 guests, not self-hosted machines or cloud
+credentials. Test jobs use a read-only token and need no secrets. The workflow
+never uses `pull_request_target` or persists checkout credentials.
 
 | # | Job per native version                                                                                  | Slices   | Timeout      |
 | - | ------------------------------------------------------------------------------------------------------- | -------- | ------------ |
@@ -285,14 +296,14 @@ The workflow never uses `pull_request_target` or persists checkout credentials.
 | 5 | Prepare and browser-scale, when admitted by the migration ledger                                        | 2 shards | 120 min each |
 | 6 | Prepare and themes (2.2.6 only)                                                                         | 1        | 60 min       |
 
-There are 19 test jobs across opencode 1.19.3 and 2.2.6, followed by
-`full-house`. Each runs `deno task test:full` with explicit tiers/shards. The
-branch's `scripts/ci/provision.sh VERSION` installs the pinned Node, Deno,
-native binary, provider cache and Chromium, verifies native/denort hashes, and
-activates the user systemd bus. Deno, npm, browser, native and provider caches
-are keyed by their versions or source hashes. Temporary fixtures stay in
-`$RUNNER_TEMP/otk-tmp`, outside the Git checkout. The 2.2.6 integration job also
-provisions 1.19.3 for the native migration test.
+There are 19 matrix test jobs across opencode 1.19.3 and 2.2.6, plus `visual`,
+followed by `full-house`. Each matrix job runs `deno task test:full` with
+explicit tiers/shards. The branch's `scripts/ci/provision.sh VERSION` installs
+the pinned Node, Deno, native binary, provider cache and Chromium, verifies
+native/denort hashes, and activates the user systemd bus. Deno, npm, browser,
+native and provider caches are keyed by their versions or source hashes.
+Temporary fixtures stay in `$RUNNER_TEMP/otk-tmp`, outside the Git checkout. The
+2.2.6 integration job also provisions 1.19.3 for the native migration test.
 
 `full-house` proves every expected job, tier and browser shard ran exactly as
 planned, and every receipt names the same source tree. A missing receipt or
@@ -300,14 +311,15 @@ shard fails the check, as do test failures, flaky results and not-run tests.
 Every tier still runs after a failed tier. Full-matrix runs allow one retry; a
 passing retry does not turn a flaky result into a passing qualification.
 
-Read the `full-house` job summary for failing IDs and coverage errors. On PRs,
-it compares failures with the latest completed master push record and labels
-them "new in this PR" or "also failing on master". Both labels still fail the
-check. Until a master record exists, the summary says no baseline is available.
-The master record is `failing-ids-master`; each job's receipts, JUnit and logs
-are `receipts-JOB`. Failed jobs also retain traces, screenshots and video in
-`diagnostics-JOB`. Artifacts expire after 14 days.
+Read the `full-house` job summary for failing IDs and coverage errors. It
+compares failures with the previous nightly record, falling back once to the
+legacy master-push record. Without either, it reports no baseline. The
+`failing-ids-nightly` artifact stores the comparison record. Each job's
+receipts, JUnit and logs are `receipts-JOB`; failed jobs also retain traces,
+screenshots and video in `diagnostics-JOB`. Artifacts expire after 14 days.
 
-The workflow does not configure branch protection or required checks. Its first
-GitHub run happens only when the CI branch is published with user approval;
-local rehearsal is not a claim that GitHub Actions has run successfully.
+Scheduled runs update one "Nightly test status" issue with new failures,
+resolved failures, totals and commits since the prior run. That reporting job
+alone gets `issues: write`. Manual dispatches upload the report without changing
+the issue. The workflow does not configure branch protection or required checks;
+only `gate` decides whether a PR may merge.

@@ -6,8 +6,8 @@ adds or changes axioms.
 
 Project rules that also apply here:
 
-- Every commit's screenshots are compared with the committed baselines by the
-  pre-commit hook; an expected change may appear only in its declared regions
-  (decisions D99, D100).
+- Commit: staged formatting, lint and state lint in rootless Podman.
+- PR: the `gate` workflow decides merges.
+- Nightly: full-house browser, integration, scale, theme and screenshot runs.
 - The user's decisions (the D-numbers in plans and commits) live in the user's
   decision log. When an axiom and a decision seem to conflict, stop and ask.
