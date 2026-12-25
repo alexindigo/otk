@@ -5,6 +5,7 @@ import {
   containerEnvironmentView,
   type ContainerStart,
   launcherReady,
+  processOutcome,
   signalArgs,
 } from "../environment-view.ts";
 import { processLauncher, processSignaller } from "../process-launcher.ts";
@@ -86,8 +87,11 @@ function fixture(missing = 1) {
     withoutPython() {
       python = false;
     },
-    exit() {
-      output.resolve({ code: 0, success: true, signal: null });
+    exit(code = 0) {
+      output.resolve({ code, success: code === 0, signal: null });
+    },
+    loseStatus() {
+      output.reject(new Error("status unavailable"));
     },
     view,
     input,
@@ -156,6 +160,19 @@ Deno.test("container view has epoch/home and uses argv for lookups and stdin for
   f.exit();
 });
 
+Deno.test("run and pipe pass unset names to the launcher", async function passUnset() {
+  for (const kind of ["run", "pipe"] as const) {
+    const f = fixture();
+    const p = f.view().facets.process!;
+    await p[kind]!({ argv: ["cat"], unset: ["INHERITED"] }, call);
+    assertEquals(
+      String(f.input[0]).split("\n")[1],
+      '{"argv":["cat"],"env":{},"unset":["INHERITED"]}',
+    );
+    f.exit();
+  }
+});
+
 Deno.test("attached run handles expose output and are fenced by instance and epoch", async function handleOwnership() {
   const f = fixture();
   const p = f.view().facets.process!;
@@ -216,6 +233,80 @@ Deno.test("attached run handles expose output and are fenced by instance and epo
     state: "stale",
   });
   assertEquals(await p.state({ handle }, call), { state: "stale" });
+});
+
+Deno.test("a process outcome is the reported exit code, or unknown without one", function readOutcome() {
+  assertEquals(processOutcome({ code: 0, signal: null }), { code: 0 });
+  assertEquals(processOutcome({ code: 143, signal: null }), { code: 143 });
+  assertEquals(processOutcome({ code: 137, signal: "SIGKILL" }), {});
+  assertEquals(processOutcome(), {});
+});
+
+Deno.test("wait reports the outcome of run and pipe handles to every waiter, before and after the exit", async function waitForOutcome() {
+  for (const kind of ["run", "pipe"] as const) {
+    const f = fixture();
+    const p = f.view().facets.process!;
+    const { handle } = await p[kind]!({ argv: ["cat"] }, call);
+    const events: string[] = [];
+    const waiters = ["first", "second"].map(async function observe(name) {
+      const outcome = await p.wait!({ handle }, call);
+      events.push(name);
+      return outcome;
+    });
+    assertEquals(await p.state({ handle }, call), { state: "running" });
+    assertEquals(events, []);
+    f.exit(7);
+    assertEquals(await Promise.all(waiters), [{ code: 7 }, { code: 7 }]);
+    assertEquals(events, ["first", "second"]);
+    assertEquals(await p.state({ handle }, call), { state: "exited" });
+    assertEquals(await p.wait!({ handle }, call), { code: 7 });
+  }
+});
+
+Deno.test("wait reports an unknown outcome when the process status cannot be read", async function waitWithoutStatus() {
+  const f = fixture();
+  const p = f.view().facets.process!;
+  const { handle } = await p.run({ argv: ["cat"] }, call);
+  const waiting = p.wait!({ handle }, call);
+  f.loseStatus();
+  assertEquals(await waiting, {});
+  assertEquals(await p.wait!({ handle }, call), {});
+});
+
+Deno.test("aborting a wait stops only that waiter and leaves the process running", async function abortWait() {
+  const f = fixture();
+  const p = f.view().facets.process!;
+  const { handle } = await p.pipe!({ argv: ["cat"] }, call);
+  const controller = new AbortController();
+  const aborted = p.wait!({ handle }, { signal: controller.signal });
+  const waiting = p.wait!({ handle }, call);
+  const reason = new Error("stop waiting");
+  const before = f.runs.length;
+  controller.abort(reason);
+  assertEquals(await aborted.catch((error) => error), reason);
+  assertEquals(await p.state({ handle }, call), { state: "running" });
+  assertEquals(f.runs.length, before);
+  assertEquals(f.input.includes("closed"), false);
+  f.exit();
+  assertEquals(await waiting, { code: 0 });
+});
+
+Deno.test("wait refuses unowned and stale handles", async function fenceWait() {
+  const f = fixture();
+  const p = f.view().facets.process!;
+  const { handle } = await p.run({ argv: ["cat"] }, call);
+  function code(process: typeof p, handle: string) {
+    return process.wait!({ handle }, call).catch((failure) => failure.code);
+  }
+  assertEquals(await code(p, "unknown"), "not-owned");
+  assertEquals(
+    await code(f.view("other-instance").facets.process!, handle),
+    "not-owned",
+  );
+  f.markStarted();
+  assertEquals(await code(p, handle), "stale-epoch");
+  assertEquals(await code(f.view().facets.process!, handle), "stale-epoch");
+  f.exit();
 });
 
 Deno.test("process-group signal argv admits only the fixed signals and positive numeric groups", function signalCommand() {
