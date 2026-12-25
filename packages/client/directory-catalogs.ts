@@ -160,6 +160,16 @@ export function catalogAnswerApplies(
   return answer === current || current === asked;
 }
 
+/** Whether an answered kind stands without its watch. A ready value does: the
+ * lost watch only stops updates. One that is being read again doesn't, because
+ * its replacement would have come on that watch. */
+export function answerOutlivesWatch(
+  answered: boolean,
+  value: CatalogValue<unknown> | undefined,
+): boolean {
+  return answered && value?.state === "ready";
+}
+
 /** The kinds that still wait for a value or a failure in what this tab shows.
  * One its catalog doesn't offer isn't waiting; without a catalog all are. */
 export function openCatalogKinds(
@@ -1039,12 +1049,12 @@ export function createDirectoryCatalogs(o: {
           } | undefined;
           const state = (): CatalogState<DirectoryCatalogKinds[K]> => {
             const { catalog } = lease.state;
-            // An answer stands on its own; the lost watch only stops updates.
-            const watchFailure = resource.answered.has(kind)
-              ? undefined
-              : lease.state.watchFailure;
-            const rejected = resource.readFailures.get(kind)?.failure;
             const current = catalog?.values[kind];
+            const watchFailure =
+              answerOutlivesWatch(resource.answered.has(kind), current)
+                ? undefined
+                : lease.state.watchFailure;
+            const rejected = resource.readFailures.get(kind)?.failure;
             const supported = current !== undefined || (!catalog &&
               o.supportsChoice?.(kind));
             if (!supported) return { tag: "unsupported" };

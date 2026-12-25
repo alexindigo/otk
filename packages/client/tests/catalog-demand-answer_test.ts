@@ -231,6 +231,29 @@ Deno.test("state 3: a rejected watch doesn't hide the answer, and Refresh starts
   }
 });
 
+Deno.test("a watch lost while an answered list is being refreshed shows Retry, and Retry starts another watch", async () => {
+  const receipt = Promise.withResolvers<DirectoryCatalog>();
+  const t = tab({
+    replies: [value(1, "one"), value(3, "two")],
+    watch: (attempt) =>
+      attempt === 1 ? receipt.promise : Promise.resolve(header(2)),
+  });
+  try {
+    await t.view.settle();
+    t.owner.receive({ t: "catalog.snapshot", catalog: header(2) });
+    assertEquals(t.view.state, { tag: "refreshing", value: models("one") });
+    receipt.reject(new Error("Watch refused"));
+    await flush();
+    assertEquals(t.view.state.tag, "failed");
+    assertEquals(t.name(), "one");
+    await t.view.refresh();
+    assertEquals(t.counts(), { watches: 2, refreshes: 0 });
+    assertEquals(t.view.state, { tag: "ready", value: models("two") });
+  } finally {
+    t.close();
+  }
+});
+
 Deno.test("state 4: a dead watch's replacement generation arrives with the demand", async () => {
   const t = tab({
     replies: [value(1, "one"), value(4, "replacement", "g2")],

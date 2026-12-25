@@ -8,6 +8,7 @@ import {
 } from "@otk/protocol";
 import {
   answeredCatalogValue,
+  answerOutlivesWatch,
   catalogAnswerAdvanced,
   catalogAnswerApplies,
   catalogWatchActive,
@@ -136,6 +137,21 @@ Deno.test("catalogAnswerApplies lets a new generation in only when nothing chang
   // The answer names what the tab shows now, whenever that arrived.
   assertEquals(catalogAnswerApplies("g2", "g0", "g2"), true);
   assertEquals(catalogAnswerApplies("g2", undefined, "g2"), true);
+});
+
+Deno.test("answerOutlivesWatch holds only for an answered value that is still ready", () => {
+  const ready = { state: "ready", revision: 1, value: [] } as const;
+  assertEquals(answerOutlivesWatch(true, ready), true);
+  assertEquals(answerOutlivesWatch(false, ready), false);
+  assertEquals(
+    answerOutlivesWatch(true, { ...ready, state: "digesting" }),
+    false,
+  );
+  assertEquals(
+    answerOutlivesWatch(true, { ...ready, state: "unavailable" }),
+    false,
+  );
+  assertEquals(answerOutlivesWatch(true, undefined), false);
 });
 
 Deno.test("openCatalogKinds lists the asked kinds that still wait", () => {
