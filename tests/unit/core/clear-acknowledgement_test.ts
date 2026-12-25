@@ -174,12 +174,14 @@ const deliveredFailure = row(failure, {
   },
 });
 
-for (const scenario of [
-  "nested seen",
-  "helpers",
-  "subtree",
-  "Discovered seen",
-] as const) {
+for (
+  const scenario of [
+    "nested seen",
+    "helpers",
+    "subtree",
+    "Discovered seen",
+  ] as const
+) {
   test(`acknowledgement receipt clears ${scenario} before any bulk Inbox patch`, async () => {
     const discovered = scenario === "Discovered seen";
     const rows = discovered ? [row(nested, { activity: run(20) })] : [

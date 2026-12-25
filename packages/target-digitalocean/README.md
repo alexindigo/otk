@@ -32,10 +32,10 @@ Destroy and TTL cleanup also delete the disposable volume.
 
 Enable snapshot list, create, or delete on the pool to grant the corresponding
 operation on forks with a mounted volume. Use
-`otk-target snapshot <fork-id> create <name> --json` to get the published snapshot
-ID. Stop jobs using the mount before creating a snapshot. Snapshot deletion is
-limited to `otk-target`-tagged volume snapshots; destroying a fork leaves its
-snapshots available for reuse.
+`otk-target snapshot <fork-id> create <name> --json` to get the published
+snapshot ID. Stop jobs using the mount before creating a snapshot. Snapshot
+deletion is limited to `otk-target`-tagged volume snapshots; destroying a fork
+leaves its snapshots available for reuse.
 
 The fork request sets the volume size to at least the snapshot minimum.
 DigitalOcean documents that its create-volume API can ignore the size on a
