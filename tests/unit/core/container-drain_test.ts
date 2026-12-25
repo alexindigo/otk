@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
+import { runServingTurn } from "@otk/harness";
 import type {
   AvailableModelEntry,
   DiagnosticSink,
@@ -2654,6 +2655,118 @@ test("idle startup inventory and catalog sync do not false-warn on transferred s
       env.coordinator.summaryFor(targetID)?.warning,
       "Late activity observed on previous container for 3 sessions after transfer",
     );
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("startupPacket staging silences idle transferred rows and warns on non-idle session and parent conflicts", async () => {
+  const env = await createTestEnv({ backoffMs: [500], maxAttempts: 3 });
+  try {
+    const sourceID = await env.runtime.start({
+      mode: "container",
+      scope: env.scope,
+      template: "debian",
+    });
+    env.registerSession(sourceID, "sess-idle", {
+      model: { provider: "openai", model: "gpt-6.1-sol" },
+    });
+    env.registerSession(sourceID, "sess-busy", {
+      model: { provider: "openai", model: "gpt-6.1-sol" },
+    });
+    env.registerSession(sourceID, "sess-parent", {
+      model: { provider: "openai", model: "gpt-6.1-sol" },
+    });
+    env.registerSession(sourceID, "sess-pending", {
+      model: { provider: "openai", model: "gpt-6.1-sol" },
+    });
+    env.pendingPrompts.add("sess-pending");
+
+    const { drainID } = env.coordinator.startUpgrade(sourceID);
+    await env.coordinator.waitForIdle(drainID);
+
+    const drain = env.drainsStore.get(drainID)!;
+    assertEquals(drain.state, "active");
+    const targetID = drain.targetInstance!;
+    assertEquals(env.ownership.get("sess-idle"), targetID);
+    assertEquals(env.ownership.get("sess-busy"), targetID);
+    assertEquals(env.ownership.get("sess-parent"), targetID);
+
+    const sourceRuntime = env.instances.get(sourceID)!;
+    const sourceScope = env.ownership.scope(sourceRuntime.publication());
+    const sourceView = env.index.scoped(sourceScope);
+    const lateEvents: [string, string][] = [];
+    const stopLate = env.ownership.observeLateSourceActivity((inst, id) => {
+      lateEvents.push([inst, id]);
+    });
+    try {
+      const beforeDiag = env.diagnostics.length;
+
+      // allows() stays silent by default and for idle inventory, while notifying for non-idle options.
+      assertEquals(sourceScope.allows("sess-idle"), false);
+      assertEquals(
+        sourceScope.allows("sess-idle", { inventory: true, status: "idle" }),
+        false,
+      );
+      assertEquals(lateEvents, []);
+
+      // Idle transferred session and idle child of transferred parent stay silent in startupPacket.
+      await runServingTurn(() => ({
+        joined: sourceView.startupPacket(() => {
+          sourceView.upsertMetadata(
+            metadataRow("sess-idle", sourceID, "/work/app", { status: "idle" }),
+          );
+          sourceView.upsertMetadata(
+            metadataRow("child-idle", sourceID, "/work/app", {
+              parentID: "sess-parent",
+              status: "idle",
+            }),
+          );
+        }),
+      }));
+      assertEquals(lateEvents, []);
+      assertEquals(env.coordinator.summaryFor(sourceID)?.warning, undefined);
+      assertEquals(env.coordinator.summaryFor(targetID)?.warning, undefined);
+      assertEquals(env.index.getMetadata("child-idle"), undefined);
+      assertEquals(env.ownership.get("child-idle"), undefined);
+
+      // Non-idle transferred session and non-idle child of transferred parent warn via startupPacket.
+      await runServingTurn(() => ({
+        joined: sourceView.startupPacket(() => {
+          sourceView.upsertMetadata(
+            metadataRow("sess-busy", sourceID, "/work/app", { status: "busy" }),
+          );
+          sourceView.upsertMetadata(
+            metadataRow("child-retry", sourceID, "/work/app", {
+              parentID: "sess-parent",
+              status: "retry",
+            }),
+          );
+        }),
+      }));
+      assertEquals(lateEvents, [
+        [sourceID, "sess-busy"],
+        [sourceID, "sess-parent"],
+      ]);
+      assertEquals(
+        env.coordinator.summaryFor(targetID)?.warning,
+        "Late activity observed on previous container for 2 sessions after transfer",
+      );
+      assertEquals(env.index.getMetadata("child-retry"), undefined);
+      assertEquals(env.ownership.get("child-retry"), undefined);
+      assertEquals(
+        sourceScope.allows("sess-idle", { inventory: true, status: "busy" }),
+        false,
+      );
+      assertEquals(lateEvents.at(-1), [sourceID, "sess-idle"]);
+      assertEquals(
+        env.coordinator.summaryFor(targetID)?.warning,
+        "Late activity observed on previous container for 3 sessions after transfer",
+      );
+      assertEquals(env.diagnostics.length, beforeDiag);
+    } finally {
+      stopLate();
+    }
   } finally {
     await env.cleanup();
   }

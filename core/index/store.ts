@@ -94,7 +94,11 @@ export class IndexStore extends SessionIndex {
     };
     const upsert = (entry: SessionMetadata) => {
       if (startup) {
-        if (!allows(entry.id) || entry.parentID && !allows(entry.parentID)) {
+        const options = { inventory: true, status: entry.status };
+        if (
+          !allows(entry.id, options) ||
+          entry.parentID && !allows(entry.parentID, options)
+        ) {
           return;
         }
         const next = tag(entry);

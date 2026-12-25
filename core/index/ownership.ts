@@ -46,7 +46,7 @@ export function shouldNotifyLateSourceActivity(
 export interface SessionAdmission extends InstancePublication {
   owns(id: string): boolean;
   /** Test an address without taking ownership of an unobserved ID. */
-  allows(id: string): boolean;
+  allows(id: string, options?: ClaimOptions): boolean;
   claim(id: string, parentID?: string, options?: ClaimOptions): boolean;
   claimPacket?(
     rows: readonly SessionMetadata[],
@@ -291,11 +291,17 @@ export class OwnershipMap {
         for (const listener of this.#placed) listener(id);
       },
       owns: (id) => source.active() && this.get(id) === instanceID,
-      allows: (id) => {
+      allows: (id, options) => {
         if (!source.active()) return false;
         const owner = this.get(id);
         return owner === undefined || owner === instanceID ||
-          rejected(id, owner, false);
+          rejected(
+            id,
+            owner,
+            options === undefined
+              ? false
+              : shouldNotifyLateSourceActivity(options),
+          );
       },
       claim: (id, parentID, options) => {
         if (!source.active()) return false;
