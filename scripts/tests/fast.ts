@@ -10,6 +10,7 @@
  */
 import { fromFileUrl, join } from "@std/path";
 import exclusions from "./fast-exclusions.json" with { type: "json" };
+import weights from "./fast-weights.json" with { type: "json" };
 
 /** Directories whose test files form the lane. */
 export const roots = [
@@ -66,6 +67,74 @@ export function laneFiles(paths: Iterable<string>): string[] {
   ).sort();
 }
 
+function validateShard(index: number, count: number): void {
+  if (
+    !Number.isSafeInteger(index) || !Number.isSafeInteger(count) ||
+    index < 1 || index > count
+  ) {
+    throw new Error("Shard bounds must be integers with 1 <= index <= count");
+  }
+}
+
+/** Parses a one-based shard selection such as `1/2`. */
+export function parseShard(spec: string): { index: number; count: number } {
+  if (!/^[1-9]\d*\/[1-9]\d*$/.test(spec)) {
+    throw new Error(`Invalid shard "${spec}": expected i/n with 1 <= i <= n`);
+  }
+  const [index, count] = spec.split("/").map(Number);
+  validateShard(index, count);
+  return { index, count };
+}
+
+/** Balances measured file weights, using the median for unmeasured files. */
+export function shardFiles(
+  files: readonly string[],
+  weights: Readonly<Record<string, number>>,
+  index: number,
+  count: number,
+): string[] {
+  validateShard(index, count);
+  const known = Object.values(weights).sort((a, b) => a - b);
+  const middle = Math.floor(known.length / 2);
+  const median = known.length === 0
+    ? 1
+    : known.length % 2
+    ? known[middle]
+    : (known[middle - 1] + known[middle]) / 2;
+  const ordered = files.map((path) => ({
+    path,
+    weight: weights[path] ?? median,
+  })).sort((a, b) =>
+    b.weight - a.weight || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)
+  );
+  const shards = Array.from({ length: count }, () => ({
+    files: [] as string[],
+    weight: 0,
+  }));
+  for (const file of ordered) {
+    let lightest = shards[0];
+    for (const shard of shards) {
+      if (shard.weight < lightest.weight) lightest = shard;
+    }
+    lightest.files.push(file.path);
+    lightest.weight += file.weight;
+  }
+  return shards[index - 1].files.sort();
+}
+
+/** Consumes the task separator and lane option before forwarding test arguments. */
+export function laneOptions(args: readonly string[]): {
+  shard?: { index: number; count: number };
+  extra: string[];
+} {
+  const options = args[0] === "--" ? args.slice(1) : args;
+  const spec = options.find((arg) => arg.startsWith("--shard="));
+  return {
+    shard: spec === undefined ? undefined : parseShard(spec.slice(8)),
+    extra: options.filter((arg) => !arg.startsWith("--shard=")),
+  };
+}
+
 /** Builds the child environment from the caller's variables. */
 export function laneEnv(
   read: (name: string) => string | undefined,
@@ -111,14 +180,18 @@ export async function collectLane(repo: string): Promise<string[]> {
 
 async function main(args: string[]): Promise<number> {
   const repo = fromFileUrl(new URL("../../", import.meta.url));
-  const files = await collectLane(repo);
+  const { shard, extra } = laneOptions(args);
+  const lane = await collectLane(repo);
+  const files = shard
+    ? shardFiles(lane, weights, shard.index, shard.count)
+    : lane;
   if (args.includes("--list")) {
     console.log(files.join("\n"));
     return 0;
   }
   console.info(`Fast lane: ${files.length} test files`);
   const child = new Deno.Command(Deno.execPath(), {
-    args: laneArgs(files, args),
+    args: laneArgs(files, extra),
     cwd: repo,
     clearEnv: true,
     env: laneEnv((name) => Deno.env.get(name)),
