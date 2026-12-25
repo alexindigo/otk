@@ -17,6 +17,7 @@ import {
 import {
   assertPathStrictlyInsideDir,
   createLibvirtLocalProvider,
+  defaultRemoveLocalOverlayFile,
   ensureLocalUvmEvidence,
   formatOtkManagedMetadata,
   isPathStrictlyInsideDir,
@@ -25,6 +26,7 @@ import {
   parseUvmForkResult,
   runHypervisorCommandOverSsh,
   type SshProcess,
+  uvmForkArtifactPaths,
   validateLibvirtPoolConfig,
   validateLibvirtTargetConfig,
   validateStorageDir,
@@ -1259,13 +1261,36 @@ Deno.test("uvm-fork destroy invokes uvm-cleanup with virshEnv only after verifyi
       updatedAt: 1,
     };
 
+    const checkpoints: [string, Readonly<Record<string, unknown>>][] = [];
     const forked = await provider.pool.fork(pool, {
       instanceID: "f-uvm000000001",
       installID: "install-ark",
       ttlExpiresAt: Date.now() + 3_600_000,
+      recordDestroyMeta(ref, meta) {
+        if (checkpoints.length === 0) {
+          assert(!fake.commandCalls.some((c) => c.program === "uvm-fork"));
+        } else {
+          assert(fake.domains.get("otk-f-uvm000000001")?.metadata);
+        }
+        checkpoints.push([ref, meta]);
+      },
     });
     assertEquals(forked.config.host, "192.168.122.99");
     assertEquals(forked.destroyMeta.cloneStrategy, "uvm-fork");
+    assertEquals(checkpoints, [[
+      "pending:otk-f-uvm000000001",
+      {
+        provider: "libvirt-local",
+        uri: "qemu:///session",
+        domain: "otk-f-uvm000000001",
+        pendingClone: true,
+        overlayPaths: [],
+        storageDir,
+        installID: "install-ark",
+        instanceID: "f-uvm000000001",
+        cloneStrategy: "uvm-fork",
+      },
+    ], [forked.externalRef, forked.destroyMeta]]);
 
     // Ownership mismatch must refuse WITHOUT calling uvm-cleanup!
     const badMeta = { ...forked.destroyMeta, installID: "wrong-install" };
@@ -1296,6 +1321,420 @@ Deno.test("uvm-fork destroy invokes uvm-cleanup with virshEnv only after verifyi
     await Deno.remove(root, { recursive: true });
   }
 });
+
+function forkCleanupPool(
+  storageDir: string,
+  cloneStrategy: "uvm-fork" | "virt-clone",
+): TargetRecord {
+  return {
+    id: "cleanup-pool",
+    label: "Cleanup Pool",
+    provider: "libvirt-local",
+    mode: "pool",
+    config: {
+      uri: "qemu:///session",
+      baseDomain: "arch-base",
+      cloneStrategy,
+      storageDir,
+      maxInstances: 2,
+      maxTtlHours: 4,
+      sshUser: "tester",
+      workspace: "/home/tester/otk",
+    },
+    capabilities: {},
+    revision: 1,
+    createdAt: 1,
+    updatedAt: 1,
+  };
+}
+
+const CLEANUP_FORK = {
+  instanceID: "f-cleanup00001",
+  installID: "install-ark",
+  ttlExpiresAt: 3_600_000,
+};
+const CLEANUP_DOMAIN = `otk-${CLEANUP_FORK.instanceID}`;
+const UVM_CLEANUP_REFUSAL = {
+  code: 1,
+  stdout: "",
+  stderr: "uvm-cleanup refused the incomplete receipt",
+};
+
+Deno.test("uvmForkArtifactPaths only returns known files under the named fork directory", () => {
+  const storageDir = "/home/tester/vms/forks";
+  assertEquals(
+    uvmForkArtifactPaths(storageDir, CLEANUP_DOMAIN),
+    ["vda.qcow2", "vdb.qcow2", "VARS.fd", "domain.xml", "fork.json"]
+      .map((name) => join(storageDir, CLEANUP_DOMAIN, name)),
+  );
+  for (const domain of ["..", "../foreign", "otk-f-a/../../foreign", "/a"]) {
+    assertThrows(() => uvmForkArtifactPaths(storageDir, domain));
+  }
+  assertThrows(() => uvmForkArtifactPaths("/", CLEANUP_DOMAIN));
+});
+
+Deno.test("local overlay unlink preserves nonempty subdirectories and refuses a symlink outside storage", async () => {
+  const root = await makeStorageFixture("otk-unlink-");
+  try {
+    const storageDir = join(root, "forks");
+    const forkDir = join(storageDir, CLEANUP_DOMAIN);
+    const foreignDir = join(root, "foreign");
+    const foreignDisk = join(foreignDir, "vda.qcow2");
+    const overlay = join(forkDir, "vda.qcow2");
+    const extra = join(forkDir, "operator-note");
+    const alias = join(storageDir, "otk-f-foreign");
+    await Deno.mkdir(forkDir, { recursive: true });
+    await Deno.mkdir(foreignDir);
+    await Deno.symlink(foreignDir, alias);
+    await Deno.writeTextFile(foreignDisk, "preserve foreign disk");
+    await Deno.writeTextFile(overlay, "delete overlay");
+    await Deno.writeTextFile(extra, "preserve unknown file");
+
+    await assertRejects(
+      () => defaultRemoveLocalOverlayFile(storageDir, join(alias, "vda.qcow2")),
+      Error,
+      "resolves outside storageDir",
+    );
+    assertEquals(await Deno.readTextFile(foreignDisk), "preserve foreign disk");
+    await defaultRemoveLocalOverlayFile(storageDir, overlay);
+    await assertRejects(() => Deno.stat(overlay), Deno.errors.NotFound);
+    assertEquals(await Deno.readTextFile(extra), "preserve unknown file");
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test("fork rollback does not adopt a pre-existing guest or storage slot", async () => {
+  const storageDir = await makeStorageFixture("otk-clone-collision-");
+  try {
+    const fake = createStatefulFakeLibvirt([{
+      name: CLEANUP_DOMAIN,
+      uuid: "11111111-2222-3333-4444-555555555555",
+      running: true,
+      disks: [],
+    }], storageDir);
+    const provider = createLibvirtLocalProvider({
+      virsh: fake.handleVirsh,
+      commandRunner: fake.handleCommand,
+    });
+    const pool = forkCleanupPool(storageDir, "uvm-fork");
+    await assertRejects(
+      () => provider.pool.fork(pool, CLEANUP_FORK),
+      Error,
+      "domain already exists",
+    );
+    assert(fake.domains.get(CLEANUP_DOMAIN)?.running);
+    fake.domains.delete(CLEANUP_DOMAIN);
+
+    const forkDir = join(storageDir, CLEANUP_DOMAIN);
+    const receipt = join(forkDir, "fork.json");
+    await Deno.mkdir(forkDir);
+    await Deno.writeTextFile(receipt, "existing data");
+    await assertRejects(
+      () => provider.pool.fork(pool, CLEANUP_FORK),
+      Error,
+      "storage is not available",
+    );
+    assertEquals(await Deno.readTextFile(receipt), "existing data");
+    assertEquals(fake.commandCalls, []);
+  } finally {
+    await Deno.remove(storageDir, { recursive: true });
+  }
+});
+
+Deno.test("failed uvm-fork reclaims the partial guest, discovered disks, receipt, and host pin", async () => {
+  const root = await makeStorageFixture("otk-uvm-failed-");
+  try {
+    const storageDir = join(root, "forks");
+    const forkDir = join(storageDir, CLEANUP_DOMAIN);
+    const extraDisk = join(forkDir, "custom.qcow2");
+    const sharedDisk = join(root, "shared.qcow2");
+    await Deno.writeTextFile(sharedDisk, "keep");
+    const fake = createStatefulFakeLibvirt([], storageDir);
+    const unpinCalls: (readonly string[])[] = [];
+    const provider = createLibvirtLocalProvider({
+      virsh: fake.handleVirsh,
+      async commandRunner(program, args, options) {
+        if (program === "uvm-cleanup") return UVM_CLEANUP_REFUSAL;
+        if (program === "ssh-keygen") unpinCalls.push(args);
+        const result = await fake.handleCommand(program, args, options);
+        if (program !== "uvm-fork") return result;
+        await Deno.writeTextFile(join(forkDir, "domain.xml"), "<domain/>");
+        await Deno.writeTextFile(join(forkDir, "vdb.qcow2"), "second disk");
+        await Deno.writeTextFile(extraDisk, "discovered disk");
+        fake.domains.get(CLEANUP_DOMAIN)!.disks.push(
+          { target: "vdc", source: extraDisk },
+          { target: "vdd", source: sharedDisk },
+        );
+        return { code: 1, stdout: "", stderr: "preserved-failed-fork" };
+      },
+    });
+
+    await assertRejects(
+      () =>
+        provider.pool.fork(
+          forkCleanupPool(storageDir, "uvm-fork"),
+          CLEANUP_FORK,
+        ),
+      Error,
+      "preserved-failed-fork",
+    );
+    assertEquals(
+      fake.virshCalls.filter((args) => args.includes(CLEANUP_DOMAIN)).map(
+        (args) => args[2],
+      ).slice(-3),
+      ["domblklist", "destroy", "undefine"],
+    );
+    assert(!fake.domains.has(CLEANUP_DOMAIN));
+    await assertRejects(() => Deno.stat(forkDir), Deno.errors.NotFound);
+    assertEquals(await Deno.readTextFile(sharedDisk), "keep");
+    assertEquals(unpinCalls, [[
+      "-R",
+      CLEANUP_DOMAIN,
+      "-f",
+      join(Deno.env.get("HOME")!, ".ssh", "known_hosts"),
+    ]]);
+    assert((await Deno.stat(storageDir)).isDirectory);
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test("aborted virt-clone reclaims its planned overlay even without a defined guest", async () => {
+  const storageDir = await makeStorageFixture("otk-virt-clone-aborted-");
+  try {
+    const fake = createStatefulFakeLibvirt();
+    const abort = new AbortController();
+    const provider = createLibvirtLocalProvider({
+      virsh: fake.handleVirsh,
+      async commandRunner(program, args, options) {
+        if (program !== "virt-clone") {
+          return await fake.handleCommand(program, args, options);
+        }
+        await Deno.writeTextFile(args[args.indexOf("--file") + 1], "partial");
+        abort.abort();
+        options?.signal?.throwIfAborted();
+        throw new Error("expected the clone signal to be aborted");
+      },
+    });
+
+    await assertRejects(
+      () =>
+        provider.pool.fork(
+          forkCleanupPool(storageDir, "virt-clone"),
+          CLEANUP_FORK,
+          abort.signal,
+        ),
+      DOMException,
+      "aborted",
+    );
+    await assertRejects(
+      () => Deno.stat(join(storageDir, CLEANUP_FORK.instanceID)),
+      Deno.errors.NotFound,
+    );
+    assert((await Deno.stat(storageDir)).isDirectory);
+  } finally {
+    await Deno.remove(storageDir, { recursive: true });
+  }
+});
+
+for (const alreadyUndefined of [false, true]) {
+  Deno.test(`uvm-fork destroy removes fallback artifacts and pin (already undefined: ${alreadyUndefined})`, async () => {
+    const storageDir = await makeStorageFixture("otk-uvm-fallback-");
+    try {
+      const fake = createStatefulFakeLibvirt([], storageDir);
+      const forkDir = join(storageDir, CLEANUP_DOMAIN);
+      const fallbackCalls: { program: string; args: readonly string[] }[] = [];
+      const provider = createLibvirtLocalProvider({
+        virsh: fake.handleVirsh,
+        commandRunner(program, args, options) {
+          if (program === "uvm-cleanup" || program === "ssh-keygen") {
+            fallbackCalls.push({ program, args });
+          }
+          return program === "uvm-cleanup"
+            ? Promise.resolve(UVM_CLEANUP_REFUSAL)
+            : fake.handleCommand(program, args, options);
+        },
+      });
+      const forked = await provider.pool.fork(
+        forkCleanupPool(storageDir, "uvm-fork"),
+        CLEANUP_FORK,
+      );
+      await Deno.writeTextFile(join(forkDir, "domain.xml"), "<domain/>");
+      await Deno.writeTextFile(join(forkDir, "vdb.qcow2"), "second disk");
+      if (alreadyUndefined) fake.domains.delete(CLEANUP_DOMAIN);
+      fake.virshCalls.length = 0;
+
+      await provider.pool.destroy(forked.destroyMeta, forked.externalRef);
+
+      assert(!fake.domains.has(CLEANUP_DOMAIN));
+      await assertRejects(() => Deno.stat(forkDir), Deno.errors.NotFound);
+      assertEquals(
+        fake.virshCalls.map((args) => args[2]),
+        alreadyUndefined
+          ? ["domuuid"]
+          : ["domuuid", "metadata", "destroy", "undefine"],
+      );
+      assertEquals(
+        fallbackCalls.map(({ program }) => program),
+        alreadyUndefined ? ["ssh-keygen"] : ["uvm-cleanup", "ssh-keygen"],
+      );
+      assertEquals(fallbackCalls.at(-1)?.args, [
+        "-R",
+        CLEANUP_DOMAIN,
+        "-f",
+        join(Deno.env.get("HOME")!, ".ssh", "known_hosts"),
+      ]);
+      assert((await Deno.stat(storageDir)).isDirectory);
+    } finally {
+      await Deno.remove(storageDir, { recursive: true });
+    }
+  });
+}
+
+for (
+  const scenario of [
+    "running",
+    "copying",
+    "marked",
+    "outside disk",
+    "symlinked disk",
+    "foreign metadata",
+    "metadata unavailable",
+  ] as const
+) {
+  Deno.test(`pending uvm-fork checkpoint survives restart: ${scenario}`, async () => {
+    const root = await makeStorageFixture("otk-uvm-restart-");
+    try {
+      const storageDir = join(root, "forks");
+      const forkDir = join(storageDir, CLEANUP_DOMAIN);
+      const foreignDisk = join(root, "outside.qcow2");
+      await Deno.writeTextFile(foreignDisk, "keep");
+      const fake = createStatefulFakeLibvirt([], storageDir);
+      const initial = createLibvirtLocalProvider({
+        virsh(args) {
+          // The old process cannot run rollback after it has stopped.
+          if (args[2] === "destroy") {
+            return Promise.reject(new Error("process stopped"));
+          }
+          return fake.handleVirsh(args);
+        },
+        async commandRunner(program, args, options) {
+          if (program === "uvm-cleanup") return UVM_CLEANUP_REFUSAL;
+          const result = await fake.handleCommand(program, args, options);
+          if (program !== "uvm-fork") return result;
+          const domain = fake.domains.get(CLEANUP_DOMAIN)!;
+          await Deno.writeTextFile(join(forkDir, "domain.xml"), "<domain/>");
+          domain.disks.length = 1;
+          if (scenario === "copying") fake.domains.delete(CLEANUP_DOMAIN);
+          if (scenario === "outside disk") {
+            domain.disks.push({ target: "vdb", source: foreignDisk });
+          }
+          if (scenario === "symlinked disk") {
+            const linkedDisk = join(forkDir, "linked.qcow2");
+            await Deno.symlink(foreignDisk, linkedDisk);
+            domain.disks.push({ target: "vdb", source: linkedDisk });
+          }
+          if (scenario === "foreign metadata") {
+            domain.metadata = formatOtkManagedMetadata(
+              CLEANUP_FORK.instanceID,
+              "other-install",
+            );
+          }
+          if (scenario === "marked") {
+            domain.metadata = formatOtkManagedMetadata(
+              CLEANUP_FORK.instanceID,
+              CLEANUP_FORK.installID,
+            );
+            domain.disks.push({ target: "vdb", source: foreignDisk });
+          }
+          return { code: 1, stdout: "", stderr: "process stopped" };
+        },
+      });
+
+      const saved: { ref: string; meta: Readonly<Record<string, unknown>> }[] =
+        [];
+      await assertRejects(
+        () =>
+          initial.pool.fork(forkCleanupPool(storageDir, "uvm-fork"), {
+            ...CLEANUP_FORK,
+            recordDestroyMeta(ref, meta) {
+              // Round-trip the persisted record used by a fresh process.
+              saved.push(JSON.parse(JSON.stringify({ ref, meta })));
+            },
+          }),
+        Error,
+        "process stopped",
+      );
+      assertEquals(saved.length, 1);
+      const [{ ref, meta }] = saved;
+      assertEquals(ref, `pending:${CLEANUP_DOMAIN}`);
+
+      fake.virshCalls.length = 0;
+      fake.commandCalls.length = 0;
+      const restarted = createLibvirtLocalProvider({
+        virsh(args) {
+          if (scenario === "metadata unavailable" && args[2] === "metadata") {
+            return Promise.resolve({
+              code: 1,
+              stdout: "",
+              stderr: "virsh metadata query unavailable",
+            });
+          }
+          return fake.handleVirsh(args);
+        },
+        commandRunner: fake.handleCommand,
+      });
+      if (!["running", "copying", "marked"].includes(scenario)) {
+        const error = await assertRejects(
+          () => restarted.pool.destroy(meta, ref),
+          TargetError,
+        );
+        assertEquals([error.code, error.status], ["ownership_mismatch", 409]);
+        assert(fake.domains.get(CLEANUP_DOMAIN)?.running);
+        assert(!fake.virshCalls.some((args) => args[2] === "destroy"));
+        assertEquals(await Deno.readTextFile(join(forkDir, "fork.json")), "{}");
+        assertEquals(fake.commandCalls, []);
+      } else {
+        await assertRejects(
+          () => restarted.pool.destroy(meta, "pending:otk-another-fork"),
+          TargetError,
+        );
+        await assertRejects(
+          () =>
+            restarted.pool.destroy({ ...meta, instanceID: "wrong-fork" }, ref),
+          TargetError,
+        );
+        assertEquals(fake.virshCalls, []);
+
+        await restarted.pool.destroy(meta, ref);
+
+        assert(!fake.domains.has(CLEANUP_DOMAIN));
+        await assertRejects(() => Deno.stat(forkDir), Deno.errors.NotFound);
+        assertEquals(
+          fake.virshCalls.filter((args) =>
+            args[2] === "destroy" || args[2] === "undefine"
+          ).map((args) => args[2]),
+          scenario === "copying" ? [] : ["destroy", "undefine"],
+        );
+        assertEquals(
+          fake.commandCalls.map(({ program, args }) => [program, ...args]),
+          [[
+            "ssh-keygen",
+            "-R",
+            CLEANUP_DOMAIN,
+            "-f",
+            join(Deno.env.get("HOME")!, ".ssh", "known_hosts"),
+          ]],
+        );
+        assert((await Deno.stat(storageDir)).isDirectory);
+      }
+      assertEquals(await Deno.readTextFile(foreignDisk), "keep");
+    } finally {
+      await Deno.remove(root, { recursive: true });
+    }
+  });
+}
 
 Deno.test("ensureLocalUvmEvidence writes schema-1 ark-user-vms manifest with SHA-256 receipt", async () => {
   const root = await Deno.makeTempDir({ prefix: "otk-uvm-evid-test-" });

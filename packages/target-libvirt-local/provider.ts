@@ -58,6 +58,7 @@ import {
   defaultRemoveLocalOverlayFile,
   defaultVirshRunner,
   type HypervisorCommandRunner,
+  parseOtkManagedMetadata,
   virshCreateSnapshot,
   virshDeleteSnapshot,
   virshDestroyDomain,
@@ -93,9 +94,8 @@ export interface LibvirtProviderPorts extends LibvirtDiscoveryPorts {
   readonly ipDiscoveryDelayMs?: number;
 }
 
-interface LibvirtDestroyMeta {
+interface LibvirtDestroyFields {
   readonly uri: LibvirtUri;
-  readonly uuid: string;
   readonly domain: string;
   readonly overlayPaths: readonly string[];
   readonly storageDir: string;
@@ -105,6 +105,13 @@ interface LibvirtDestroyMeta {
   readonly hypervisor?: LibvirtHypervisorConfig;
 }
 
+type LibvirtDestroyMeta =
+  & LibvirtDestroyFields
+  & (
+    | { readonly pendingClone: true }
+    | { readonly pendingClone?: false; readonly uuid: string }
+  );
+
 interface UvmForkResult {
   readonly overlayPaths: readonly string[];
   readonly ip?: string;
@@ -112,6 +119,7 @@ interface UvmForkResult {
 }
 
 const SAFE_DISK_TARGET_PATTERN = /^[A-Za-z0-9._-]+$/;
+const UVM_FORK_RECEIPT = "fork.json";
 const DEFAULT_IP_DISCOVERY_ATTEMPTS = 15;
 const DEFAULT_IP_DISCOVERY_DELAY_MS = 500;
 
@@ -151,6 +159,52 @@ function pinIdentityKey(cfg: {
 
 function cloneDomainNameFor(instanceID: string): string {
   return validateLibvirtDomainName(`otk-${instanceID}`, "domain");
+}
+
+function pendingCloneRef(domain: string): string {
+  return `pending:${domain}`;
+}
+
+function requireReadableOtkMetadata(runner: VirshRunner): VirshRunner {
+  return async (args, options) => {
+    const result = await runner(args, options);
+    const readable = result.code === 0
+      ? parseOtkManagedMetadata(result.stdout) !== undefined
+      : /metadata not found|requested metadata element is not present/i.test(
+        result.stderr,
+      );
+    if (!readable) {
+      throw new TargetError(
+        "ownership_mismatch",
+        "Cannot establish whether the pending libvirt clone has OTK ownership metadata",
+        { status: 409 },
+      );
+    }
+    return result;
+  };
+}
+
+export function uvmForkArtifactPaths(
+  storageDir: string,
+  cloneDomain: string,
+): string[] {
+  const domain = validateLibvirtDomainName(cloneDomain);
+  return ["vda.qcow2", "vdb.qcow2", "VARS.fd", "domain.xml", UVM_FORK_RECEIPT]
+    .map((file) =>
+      assertPathStrictlyInsideDir(storageDir, join(storageDir, domain, file))
+    );
+}
+
+function storageDiskPaths(
+  storageDir: string,
+  blocks: Awaited<ReturnType<typeof virshDomblklist>>,
+): string[] {
+  return blocks
+    .filter((block) =>
+      block.device === "disk" &&
+      isPathStrictlyInsideDir(storageDir, block.source)
+    )
+    .map((block) => assertPathStrictlyInsideDir(storageDir, block.source));
 }
 
 export function parseUvmForkResult(stdout: string): UvmForkResult {
@@ -204,17 +258,6 @@ function parseDestroyMeta(
     throw new TargetError(
       "invalid_destroy_meta",
       "Invalid libvirt destroy metadata URI",
-      { status: 400 },
-    );
-  }
-  const uuidRaw = typeof raw.uuid === "string" ? raw.uuid : "";
-  let uuid: string;
-  try {
-    uuid = normalizeLibvirtUuid(uuidRaw);
-  } catch {
-    throw new TargetError(
-      "invalid_destroy_meta",
-      "Invalid libvirt destroy metadata UUID",
       { status: 400 },
     );
   }
@@ -272,9 +315,8 @@ function parseDestroyMeta(
       ? raw.cloneStrategy
       : undefined;
   const hypervisor = extractHypervisorConfig(raw);
-  return {
+  const common: LibvirtDestroyFields = {
     uri: uriRaw,
-    uuid,
     domain,
     overlayPaths,
     storageDir,
@@ -283,6 +325,26 @@ function parseDestroyMeta(
     ...(cloneStrategy ? { cloneStrategy } : {}),
     ...(hypervisor ? { hypervisor } : {}),
   };
+  if (raw.pendingClone === true) {
+    if (domain !== cloneDomainNameFor(instanceID)) {
+      throw new TargetError(
+        "invalid_destroy_meta",
+        "Pending libvirt clone domain does not match its OTK instance",
+        { status: 400 },
+      );
+    }
+    return { ...common, pendingClone: true };
+  }
+  const uuidRaw = typeof raw.uuid === "string" ? raw.uuid : "";
+  try {
+    return { ...common, uuid: normalizeLibvirtUuid(uuidRaw) };
+  } catch {
+    throw new TargetError(
+      "invalid_destroy_meta",
+      "Invalid libvirt destroy metadata UUID",
+      { status: 400 },
+    );
+  }
 }
 
 async function sha256Hex(data: Uint8Array): Promise<string> {
@@ -733,6 +795,7 @@ export class LibvirtLocalProvider implements TargetProvider {
     poolCfg: LibvirtPoolConfig,
     cloneDomain: string,
     instanceID: string,
+    onPlannedOverlays: (paths: readonly string[]) => void,
     signal?: AbortSignal,
   ): Promise<UvmForkResult> {
     const hv = extractHypervisorConfig(poolCfg);
@@ -792,6 +855,7 @@ export class LibvirtLocalProvider implements TargetProvider {
         );
       }
 
+      onPlannedOverlays(overlayPaths);
       const cloneArgs = [
         "--connect",
         poolCfg.uri,
@@ -838,19 +902,178 @@ export class LibvirtLocalProvider implements TargetProvider {
       cloneDomain,
       signal,
     );
-    for (const blk of cloneBlocks) {
-      if (
-        blk.device === "disk" &&
-        isPathStrictlyInsideDir(poolCfg.storageDir, blk.source)
-      ) {
-        tracked.add(normalize(blk.source).replace(/\/+$/, ""));
-      }
+    for (const path of storageDiskPaths(poolCfg.storageDir, cloneBlocks)) {
+      tracked.add(path);
     }
     return {
       overlayPaths: [...tracked],
       ...(parsed.ip ? { ip: parsed.ip } : {}),
       ...(parsed.uuid ? { uuid: parsed.uuid } : {}),
     };
+  }
+
+  async #assertCloneSlotAvailable(
+    poolCfg: LibvirtPoolConfig,
+    cloneDomain: string,
+    instanceID: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const hv = extractHypervisorConfig(poolCfg);
+    const lookup = await virshDomuuid(
+      this.#virshFor(hv),
+      poolCfg.uri,
+      cloneDomain,
+      signal,
+    );
+    if (!lookup.notFound) {
+      throw new Error(
+        `Cannot fork "${cloneDomain}": ${
+          lookup.uuid
+            ? "domain already exists"
+            : lookup.error ?? "could not verify domain absence"
+        }`,
+      );
+    }
+    const instanceDir = assertPathStrictlyInsideDir(
+      poolCfg.storageDir,
+      join(
+        poolCfg.storageDir,
+        poolCfg.cloneStrategy === "uvm-fork" ? cloneDomain : instanceID,
+      ),
+    );
+    if (!hv) {
+      try {
+        await Deno.lstat(instanceDir);
+      } catch (error) {
+        if (error instanceof Deno.errors.NotFound) return;
+        throw error;
+      }
+    } else {
+      const result = await this.#commandRunnerFor(hv)(
+        "/bin/sh",
+        ["-c", '[ ! -e "$1" ] && [ ! -L "$1" ]', "--", instanceDir],
+        { signal },
+      );
+      if (result.code === 0) return;
+    }
+    throw new Error(`Cannot fork "${cloneDomain}": storage is not available`);
+  }
+
+  async #unpinUvmKnownHost(
+    domain: string,
+    localEnv: Readonly<Record<string, string>> | undefined,
+    hypervisor?: LibvirtHypervisorConfig,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const runner = this.#commandRunnerFor(hypervisor);
+    if (hypervisor) {
+      await runner("/bin/sh", [
+        "-c",
+        '[ -n "${HOME:-}" ] || exit 0\nexec ssh-keygen -R "$1" -f "$HOME/.ssh/known_hosts"',
+        "--",
+        domain,
+      ], { signal }).catch(() => {});
+    } else if (localEnv?.HOME) {
+      await runner("ssh-keygen", [
+        "-R",
+        domain,
+        "-f",
+        join(localEnv.HOME, ".ssh", "known_hosts"),
+      ], { env: localEnv, signal }).catch(() => {});
+    }
+  }
+
+  async #removeForkFiles(
+    storageDir: string,
+    overlayPaths: readonly string[],
+    uvmDomain: string | undefined,
+    localEnv: Readonly<Record<string, string>> | undefined,
+    hypervisor?: LibvirtHypervisorConfig,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    try {
+      const paths = new Set(overlayPaths);
+      if (uvmDomain) {
+        // Retire the receipt before removing any of the files it claims exist.
+        const receipt = join(storageDir, uvmDomain, UVM_FORK_RECEIPT);
+        await this.#removeOverlayFile(storageDir, receipt, hypervisor, signal);
+        for (const path of uvmForkArtifactPaths(storageDir, uvmDomain)) {
+          paths.add(path);
+        }
+        paths.delete(receipt);
+      }
+      const errors: unknown[] = [];
+      for (const path of paths) {
+        try {
+          await this.#removeOverlayFile(storageDir, path, hypervisor, signal);
+        } catch (error) {
+          errors.push(error);
+        }
+      }
+      if (errors.length) throw errors[0];
+    } finally {
+      if (uvmDomain) {
+        await this.#unpinUvmKnownHost(uvmDomain, localEnv, hypervisor, signal);
+      }
+    }
+  }
+
+  async #pendingCloneDisks(
+    meta: LibvirtDestroyFields,
+    virsh: VirshRunner,
+    hasOtkOwner: boolean,
+    signal?: AbortSignal,
+  ): Promise<string[]> {
+    const disks = (await virshDomblklist(
+      virsh,
+      meta.uri,
+      meta.domain,
+      signal,
+    )).filter((block) => block.device === "disk");
+    const paths = storageDiskPaths(meta.storageDir, disks);
+    if (hasOtkOwner) return paths;
+
+    if (
+      !paths.length || paths.length !== disks.length ||
+      !await this.#allDisksResolveInside(meta, paths, signal).catch(() => false)
+    ) {
+      throw new TargetError(
+        "ownership_mismatch",
+        "Refusing to destroy an unmarked libvirt clone without verified disks inside OTK pool storage",
+        { status: 409 },
+      );
+    }
+    return paths;
+  }
+
+  async #allDisksResolveInside(
+    meta: LibvirtDestroyFields,
+    paths: readonly string[],
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    if (meta.hypervisor) {
+      const script = [
+        'root=$(cd -- "$1" && pwd -P) || exit 1',
+        "shift",
+        'for file in "$@"; do',
+        '  disk=$(realpath -e -- "$file") || exit 1',
+        '  case "$disk" in "$root"/*) ;; *) exit 1 ;; esac',
+        "done",
+      ].join("\n");
+      const res = await this.#commandRunnerFor(meta.hypervisor)(
+        "/bin/sh",
+        ["-c", script, "--", meta.storageDir, ...paths],
+        { signal },
+      );
+      return res.code === 0;
+    }
+    const root = await Deno.realPath(meta.storageDir);
+    for (const path of paths) {
+      if (!isPathStrictlyInsideDir(root, await Deno.realPath(path))) {
+        return false;
+      }
+    }
+    return true;
   }
 
   async #cleanupFailedFork(
@@ -860,23 +1083,32 @@ export class LibvirtLocalProvider implements TargetProvider {
   ): Promise<void> {
     const hv = extractHypervisorConfig(poolCfg);
     const virsh = this.#virshFor(hv);
+    const localEnv = hv ? undefined : virshEnv(poolCfg.uri);
+    let uvmDomain: string | undefined;
     if (poolCfg.cloneStrategy === "uvm-fork") {
+      uvmDomain = cloneDomain;
       const runner = this.#commandRunnerFor(hv);
-      const localEnv = hv ? undefined : virshEnv(poolCfg.uri);
       const res = await runner("uvm-cleanup", [cloneDomain], {
         env: localEnv,
       }).catch(() => ({ code: 1, stdout: "", stderr: "" }));
       if (res.code === 0) return;
     }
-    await virshDestroyDomain(virsh, poolCfg.uri, cloneDomain).catch(() => {});
-    await virshUndefineDomain(virsh, poolCfg.uri, cloneDomain).catch(() => {});
-    for (const filePath of overlayPaths) {
-      if (isPathStrictlyInsideDir(poolCfg.storageDir, filePath)) {
-        await this.#removeOverlayFile(poolCfg.storageDir, filePath, hv).catch(
-          () => {},
-        );
-      }
+    const blocks = await virshDomblklist(virsh, poolCfg.uri, cloneDomain)
+      .catch(() => []);
+    // Do not remove storage if libvirt could not retire the domain.
+    try {
+      await virshDestroyDomain(virsh, poolCfg.uri, cloneDomain);
+      await virshUndefineDomain(virsh, poolCfg.uri, cloneDomain);
+    } catch {
+      return;
     }
+    await this.#removeForkFiles(
+      poolCfg.storageDir,
+      [...overlayPaths, ...storageDiskPaths(poolCfg.storageDir, blocks)],
+      uvmDomain,
+      localEnv,
+      hv,
+    ).catch(() => {});
   }
 
   readonly pool: TargetPoolCapability = {
@@ -890,18 +1122,46 @@ export class LibvirtLocalProvider implements TargetProvider {
       const hv = extractHypervisorConfig(poolCfg);
       const virsh = this.#virshFor(hv);
       const cloneDomain = cloneDomainNameFor(input.instanceID);
+      const hypervisorFields = hv ? { ...hv } : {};
+      const destroyMetaFields = {
+        provider: this.kind,
+        uri: poolCfg.uri,
+        domain: cloneDomain,
+        storageDir: poolCfg.storageDir,
+        installID: input.installID,
+        instanceID: input.instanceID,
+        cloneStrategy: poolCfg.cloneStrategy,
+        ...hypervisorFields,
+      };
+      // Failed-fork cleanup may act before ownership metadata can be written.
+      // Do not adopt a pre-existing domain or storage on that path.
+      await this.#assertCloneSlotAvailable(
+        poolCfg,
+        cloneDomain,
+        input.instanceID,
+        signal,
+      );
       let overlayPaths: string[] = [];
-      let cloned = false;
+      let cloneAttempted = false;
 
       try {
+        signal?.throwIfAborted();
+        input.recordDestroyMeta?.(pendingCloneRef(cloneDomain), {
+          ...destroyMetaFields,
+          overlayPaths: [],
+          pendingClone: true,
+        });
+        cloneAttempted = true;
         const cloneResult = await this.#cloneDomain(
           poolCfg,
           cloneDomain,
           input.instanceID,
+          (paths) => {
+            overlayPaths = [...paths];
+          },
           signal,
         );
         overlayPaths = [...cloneResult.overlayPaths];
-        cloned = true;
 
         await virshSetOtkMetadata(
           virsh,
@@ -911,8 +1171,6 @@ export class LibvirtLocalProvider implements TargetProvider {
           input.installID,
           signal,
         );
-
-        await virshStartDomain(virsh, poolCfg.uri, cloneDomain, signal);
 
         const uuidLookup = await virshDomuuid(
           virsh,
@@ -927,6 +1185,14 @@ export class LibvirtLocalProvider implements TargetProvider {
           );
         }
         const uuid = uuidLookup.uuid;
+        const destroyMeta = {
+          ...destroyMetaFields,
+          uuid,
+          overlayPaths: [...overlayPaths],
+        };
+        input.recordDestroyMeta?.(uuid, destroyMeta);
+
+        await virshStartDomain(virsh, poolCfg.uri, cloneDomain, signal);
 
         let address: string | undefined = cloneResult.ip;
         if (!address) {
@@ -945,7 +1211,6 @@ export class LibvirtLocalProvider implements TargetProvider {
           }
         }
 
-        const hypervisorFields = hv ? { ...hv } : {};
         const forkConfig: LibvirtTargetConfig = {
           uri: poolCfg.uri,
           domain: cloneDomain,
@@ -959,26 +1224,13 @@ export class LibvirtLocalProvider implements TargetProvider {
         };
         this.#pinnedUuids.set(pinIdentityKey(forkConfig), uuid);
 
-        const destroyMeta: Record<string, unknown> = {
-          provider: this.kind,
-          uri: poolCfg.uri,
-          uuid,
-          domain: cloneDomain,
-          overlayPaths: [...overlayPaths],
-          storageDir: poolCfg.storageDir,
-          installID: input.installID,
-          instanceID: input.instanceID,
-          cloneStrategy: poolCfg.cloneStrategy,
-          ...hypervisorFields,
-        };
-
         return {
           externalRef: uuid,
           config: forkConfig,
           destroyMeta,
         };
       } catch (error) {
-        if (cloned) {
+        if (cloneAttempted) {
           await this.#cleanupFailedFork(poolCfg, cloneDomain, overlayPaths);
         }
         throw error;
@@ -991,7 +1243,15 @@ export class LibvirtLocalProvider implements TargetProvider {
       signal?: AbortSignal,
     ): Promise<void> => {
       const meta = parseDestroyMeta(destroyMeta);
-      if (externalRef) {
+      if (meta.pendingClone) {
+        if (externalRef !== pendingCloneRef(meta.domain)) {
+          throw new TargetError(
+            "destroy_mismatch",
+            "Refusing to destroy libvirt domain: pending reference does not match metadata domain",
+            { status: 409 },
+          );
+        }
+      } else if (externalRef) {
         let normalizedRef: string;
         try {
           normalizedRef = normalizeLibvirtUuid(externalRef);
@@ -1019,6 +1279,9 @@ export class LibvirtLocalProvider implements TargetProvider {
         signal,
       );
 
+      let cleanedViaUvm = false;
+      let overlayPaths = meta.overlayPaths;
+      const localEnv = meta.hypervisor ? undefined : virshEnv(meta.uri);
       if (!uuidLookup.notFound) {
         if (!uuidLookup.uuid) {
           throw new TargetError(
@@ -1030,7 +1293,7 @@ export class LibvirtLocalProvider implements TargetProvider {
             },
           );
         }
-        if (uuidLookup.uuid !== meta.uuid) {
+        if (!meta.pendingClone && uuidLookup.uuid !== meta.uuid) {
           throw new TargetError(
             "uuid_mismatch",
             "Refusing to destroy libvirt domain: live UUID does not match OTK record",
@@ -1044,15 +1307,16 @@ export class LibvirtLocalProvider implements TargetProvider {
         }
 
         const liveMeta = await virshGetOtkMetadata(
-          virsh,
+          meta.pendingClone ? requireReadableOtkMetadata(virsh) : virsh,
           meta.uri,
           meta.domain,
           signal,
         );
         if (
-          !liveMeta ||
-          liveMeta.instance !== meta.instanceID ||
-          liveMeta.install !== meta.installID
+          liveMeta
+            ? liveMeta.instance !== meta.instanceID ||
+              liveMeta.install !== meta.installID
+            : !meta.pendingClone
         ) {
           throw new TargetError(
             "ownership_mismatch",
@@ -1068,10 +1332,16 @@ export class LibvirtLocalProvider implements TargetProvider {
           );
         }
 
-        let cleanedViaUvm = false;
-        if (meta.cloneStrategy === "uvm-fork") {
+        if (meta.pendingClone) {
+          const discovered = await this.#pendingCloneDisks(
+            meta,
+            virsh,
+            liveMeta !== undefined,
+            signal,
+          );
+          overlayPaths = [...overlayPaths, ...discovered];
+        } else if (meta.cloneStrategy === "uvm-fork") {
           const runner = this.#commandRunnerFor(meta.hypervisor);
-          const localEnv = meta.hypervisor ? undefined : virshEnv(meta.uri);
           if (!meta.hypervisor && localEnv?.HOME && this.#stateDir) {
             await ensureLocalUvmEvidence({
               home: localEnv.HOME,
@@ -1089,28 +1359,22 @@ export class LibvirtLocalProvider implements TargetProvider {
           cleanedViaUvm = cleanupRes.code === 0;
         }
         if (!cleanedViaUvm) {
-          const st = await virshDomainState(
-            virsh,
-            meta.uri,
-            meta.domain,
-            signal,
-          );
-          if (st.state !== "stopped") {
-            await virshDestroyDomain(virsh, meta.uri, meta.domain, signal);
-          }
-          // NEVER pass --remove-all-storage: only explicitly tracked overlayPaths are removed below.
+          await virshDestroyDomain(virsh, meta.uri, meta.domain, signal);
+          // Never pass --remove-all-storage; remove only known fork files below.
           await virshUndefineDomain(virsh, meta.uri, meta.domain, signal);
         }
       }
 
-      for (const filePath of meta.overlayPaths) {
-        await this.#removeOverlayFile(
-          meta.storageDir,
-          filePath,
-          meta.hypervisor,
-          signal,
-        );
-      }
+      await this.#removeForkFiles(
+        meta.storageDir,
+        overlayPaths,
+        !cleanedViaUvm && meta.cloneStrategy === "uvm-fork"
+          ? meta.domain
+          : undefined,
+        localEnv,
+        meta.hypervisor,
+        signal,
+      );
 
       this.#pinnedUuids.delete(
         pinIdentityKey({
@@ -1162,12 +1426,7 @@ export class LibvirtLocalProvider implements TargetProvider {
           domain,
           signal,
         );
-        const overlayPaths = blocks
-          .filter((blk) =>
-            blk.device === "disk" &&
-            isPathStrictlyInsideDir(poolCfg.storageDir, blk.source)
-          )
-          .map((blk) => normalize(blk.source).replace(/\/+$/, ""));
+        const overlayPaths = storageDiskPaths(poolCfg.storageDir, blocks);
 
         // Deduplicate while preserving order.
         const uniqueOverlays = [...new Set(overlayPaths)];
