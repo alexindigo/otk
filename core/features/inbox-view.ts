@@ -142,6 +142,19 @@ export function projectTaskEntityChanges(
   return ops;
 }
 
+/** Decorate the socket's selected session with server-owned composer link and task key. */
+export function selectedSessionEntity(
+  states: Pick<EntityStates, "composerLink" | "taskOf">,
+  value: EntityState,
+): EntityState {
+  const task = states.taskOf(value.id);
+  return {
+    ...value,
+    composerLink: states.composerLink(value.id),
+    ...(task ? { taskKey: entityKey("task", task) } : {}),
+  };
+}
+
 /** Select active aggregate and task lamps from the same cut as the baseline. */
 export function selectStartupLampEntities(
   entities: Readonly<Record<string, EntityState>> | undefined,
@@ -194,7 +207,7 @@ export function openInboxView(
   ): EntityState | undefined {
     const value = o.states.get(entityKey("session", id));
     return value && id === selected
-      ? { ...value, composerLink: o.states.composerLink(id) }
+      ? selectedSessionEntity(o.states, value)
       : value;
   }
   o.taskScopes.set(id, view);
@@ -203,11 +216,17 @@ export function openInboxView(
   let deliveredTasks = new Map<string, TaskRecord>();
   let deliveredTaskStates = new Map<string, EntityState>();
   let deliveredListing = o.states.listingRevision;
+  let deliveredSelectedTask: string | undefined;
+  const selectedTaskOf = (scope: ViewLease): string | undefined =>
+    scope.selected ? o.states.taskOf(scope.selected) : undefined;
   const reconcileTaskStates = (): InboxOp[] => {
     if (!delivered) return [];
     const ops: InboxOp[] = [], next = new Map<string, EntityState>();
+    const scope = view();
+    const selectedTask = selectedTaskOf(scope);
     const keys = new Set<string>(o.publishedTaskKeys());
-    for (const id of o.listedTasks(view())) keys.add(entityKey("task", id));
+    for (const id of o.listedTasks(scope)) keys.add(entityKey("task", id));
+    if (selectedTask) keys.add(entityKey("task", selectedTask));
     for (const key of keys) {
       const value = o.states.get(key);
       if (!value || next.has(key)) continue;
@@ -221,6 +240,7 @@ export function openInboxView(
     }
     deliveredTaskStates = next;
     deliveredListing = o.states.listingRevision;
+    deliveredSelectedTask = selectedTask;
     return ops;
   };
   type Facts = {
@@ -343,6 +363,7 @@ export function openInboxView(
       ),
     );
     deliveredListing = o.states.listingRevision;
+    deliveredSelectedTask = selectedTaskOf(scope);
     deliveredLease.clear();
     for (const id of leased) deliveredLease.add(id);
     deliveredSelection = scope.selected;
@@ -397,13 +418,16 @@ export function openInboxView(
         !(op.op === "entity.remove" &&
           op.key.startsWith(entityKey("task", "")))
       );
+    const selectedTask = selectedTaskOf(scope);
     const listingChanged = deliveredListing !== o.states.listingRevision;
-    if (!listingChanged) {
+    const selectedTaskChanged = selectedTask !== deliveredSelectedTask;
+    if (!listingChanged && !selectedTaskChanged) {
       let listed: Set<string> | undefined;
       ops.push(
         ...projectTaskEntityChanges(changes, deliveredTaskStates, {
           isPublishedTask: o.isPublishedTask,
           isListedTask: (taskID) => {
+            if (taskID === selectedTask) return true;
             listed ??= new Set(o.listedTasks(scope));
             return listed.has(taskID);
           },
@@ -418,7 +442,7 @@ export function openInboxView(
     );
     if (
       scope.selected &&
-      (listingChanged ||
+      (listingChanged || selectedTaskChanged ||
         changes.some(({ value }) =>
           value.op === "entity.upsert" && value.value.kind === "task" ||
           value.op === "entity.remove" && value.key.startsWith("task:")
@@ -434,7 +458,7 @@ export function openInboxView(
           changes.some((change) => change.taskID !== undefined)
         ? reconcileTasks()
         : []),
-      ...(listingChanged ? reconcileTaskStates() : []),
+      ...(listingChanged || selectedTaskChanged ? reconcileTaskStates() : []),
     ]);
   };
   o.publications.add(publish);
@@ -457,8 +481,9 @@ export function openInboxView(
       // Publish queued live changes before reading known admission facts.
       o.flush();
       // Facts for newly leased rows are known state, not new events.
-      const leased = entries(), selected = view().selected;
-      if (selected !== deliveredSelection) {
+      const scope = view(), leased = entries(), selected = scope.selected;
+      const selectionChanged = selected !== deliveredSelection;
+      if (selectionChanged) {
         if (deliveredSelection) ids.add(deliveredSelection);
         if (selected) ids.add(selected);
         deliveredSelection = selected;
@@ -467,9 +492,15 @@ export function openInboxView(
         for (const id of deliveredLease) ids.add(id);
         for (const id of leased) ids.add(id);
       }
+      const selectedTaskChanged =
+        selectedTaskOf(scope) !== deliveredSelectedTask;
+      if (selected && selectedTaskChanged) ids.add(selected);
       emitOps(reconcileSessions(ids, leased), true);
-      if (whole || tasksOnly) {
-        emitOps([...reconcileTasks(), ...reconcileTaskStates()]);
+      if (whole || tasksOnly || selectionChanged || selectedTaskChanged) {
+        emitOps([
+          ...(whole || tasksOnly ? reconcileTasks() : []),
+          ...reconcileTaskStates(),
+        ]);
       }
     });
   };
@@ -588,6 +619,7 @@ export function openInboxView(
     close: () => {
       hydrator.abort();
       delivered = undefined;
+      deliveredSelectedTask = undefined;
       deliveredTasks.clear();
       deliveredTaskStates.clear();
       stop();

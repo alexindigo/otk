@@ -33,6 +33,13 @@ function combine(values: ProgressFacts[]): ProgressFacts {
   };
 }
 
+/** Stable signature used to suppress identical periodic digest.progress heartbeats. */
+export function progressFrameSignature(
+  values: readonly ProgressFacts[],
+): string {
+  return JSON.stringify(values);
+}
+
 /** One frame, one record per visible scope; a page parks only its own worker. */
 export function digestProgressSource(
   source: ProgressPort | {
@@ -69,6 +76,7 @@ export function digestProgressSource(
         };
       };
       let pending: string | undefined;
+      let lastEmitted: string | undefined;
       const scope = () => {
         const { selected, pageSettled } = view();
         return selected && !pageSettled ? owner(selected) : undefined;
@@ -80,7 +88,10 @@ export function digestProgressSource(
         }
       };
       return {
-        viewChanged: update,
+        viewChanged: () => {
+          lastEmitted = undefined;
+          update();
+        },
         entriesChanged: (rows) => {
           const selected = view().selected;
           if (
@@ -91,8 +102,19 @@ export function digestProgressSource(
         close: () => {
           for (const bridge of bridges.values()) bridge.release(lease);
         },
-        snapshot: frame,
+        snapshot: () => {
+          const next = frame();
+          lastEmitted = progressFrameSignature(next.values);
+          return next;
+        },
         listen: (listener) => {
+          const emitIfChanged = () => {
+            const next = frame();
+            const signature = progressFrameSignature(next.values);
+            if (signature === lastEmitted) return;
+            lastEmitted = signature;
+            listener(next);
+          };
           const subscriptions = new Map<ProgressPort, () => void>();
           function reconcile() {
             const current = new Set(bridges.values());
@@ -106,7 +128,7 @@ export function digestProgressSource(
               if (subscriptions.has(bridge)) continue;
               subscriptions.set(
                 bridge,
-                bridge.observeProgress(() => listener(frame())),
+                bridge.observeProgress(emitIfChanged),
               );
             }
           }
@@ -114,7 +136,7 @@ export function digestProgressSource(
           const stopUpdates = observeBridges?.(() => {
             reconcile();
             update();
-            listener(frame());
+            emitIfChanged();
           });
           return () => {
             stopUpdates?.();

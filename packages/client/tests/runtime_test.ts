@@ -466,6 +466,45 @@ Deno.test("the runtime delivers accepted frames to the session and a removal ret
   }
 });
 
+Deno.test("dispose alone releases the open session and its server's connection", async () => {
+  const { runtime: client, environment, host } = runtime();
+  host.on("session.messages", { reply: { result: fixturePage("s1") } })
+    .allowSubscriptions("s1");
+  await client.reload.ready;
+  client.sidecars.start();
+  await until(() => host.connected, "the server welcomed", {
+    advance: { environment, stepMs: 500, maxMs: 30_000 },
+  });
+  client.session.open({ sidecarId: "local", sessionID: "s1" });
+  await until(
+    () => client.session.state.continuity === "ready",
+    "the session page",
+  );
+  const sent = (t: string) => host.frames.filter(({ frame }) => frame.t === t);
+  assertEquals(host.openSubscriptions().map((sub) => sub.sessionID), ["s1"]);
+  assertEquals(sent("unsubscribe"), []);
+  const unscripted = host.violations.length;
+  try {
+    client.dispose();
+    await drain();
+    assertEquals(host.openSubscriptions(), []);
+    // The session let go itself; closing the socket would only drop it.
+    assertEquals(sent("unsubscribe").map(({ frame }) => frame), [
+      { t: "unsubscribe", sessionID: "s1" },
+    ]);
+    assertEquals(host.connections.map(({ state }) => state), ["closed"]);
+    environment.advance(60_000);
+    await drain();
+    assertEquals(host.connections.length, 1, "nothing connects again");
+    assertEquals(host.violations.length, unscripted, "nothing is sent late");
+  } finally {
+    // The shell's own stops stay safe beside it, in either order.
+    client.session.stop();
+    client.resources.stop();
+    client.dispose();
+  }
+});
+
 Deno.test("a runtime without local storage never reads the page's principal", () => {
   const page = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
   const read: string[] = [];

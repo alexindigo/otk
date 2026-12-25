@@ -74,7 +74,11 @@ import type {
   TranscriptRange,
 } from "./transcripts.ts";
 import { MESSAGE_ADMISSION_WATERMARK } from "./message-policy.ts";
-import { type CoverageGap, createAcquiredRange } from "./acquired-range.ts";
+import {
+  type CoverageGap,
+  createAcquiredRange,
+  listsQueue,
+} from "./acquired-range.ts";
 import {
   createTranscriptInteraction,
   type TranscriptInteraction,
@@ -1623,7 +1627,10 @@ export function createTranscript(
     uninterruptedLive = true;
     creation = false;
     setState((draft) => {
-      const { deleted } = acquired.head(page, held, { same });
+      const { deleted } = acquired.head(page, held, {
+        same,
+        queue: listsQueue(info),
+      });
       projection.reconcile(items, page);
       let content: ContentState = attach({
         ...contentMetadata(draft.content),
