@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert } from "@std/assert";
-import type { MessageFact, SessionID } from "@otk/contract";
+import type { MessageFact, RequestFact, SessionID } from "@otk/contract";
 import { ClaudeAdapter } from "../adapter.ts";
 import { call, environment, recordingContext, type Report } from "./fixture.ts";
 import {
@@ -27,13 +27,16 @@ export const bash = (command: string) =>
 /** The whole adapter over the real SDK and the real `claude`. The model says
  * what `script` tells for the prompt, or for the tool result. */
 export async function realAdapter(
-  script: (turn: { prompt: string; result?: string }) => Reply,
+  script: (
+    turn: { prompt: string; result?: string; request: ModelRequest },
+  ) => Reply,
   settings: Record<string, unknown> = {},
 ) {
   const model = modelServer((request: ModelRequest) => {
     const result = lastToolResult(request);
     return script({
       prompt: lastText(request),
+      request,
       ...(result && { result: JSON.stringify(result.content) }),
     });
   });
@@ -109,6 +112,21 @@ export async function realAdapter(
         parts: [{ kind: "text", text }],
         ...more,
       }, call()),
+    /** The asks that are open now, as reported. */
+    pending(id: SessionID) {
+      const open = new Map<string, RequestFact>();
+      for (const { session, upsert, remove } of recording.of("requests")) {
+        if (session !== id) continue;
+        for (const request of upsert ?? []) open.set(request.id, request);
+        for (const gone of remove ?? []) open.delete(gone);
+      }
+      return [...open.values()];
+    },
+    reply: (requestID: string, optionId: string, note?: string) =>
+      adapter.capabilities.permissions!.reply!(
+        { requestID, optionId, note },
+        call(),
+      ),
     ended: (id: SessionID) => activity(id)?.state !== "busy",
     /** Every message, oldest first, through the ordinary reads. */
     async history(id: SessionID) {

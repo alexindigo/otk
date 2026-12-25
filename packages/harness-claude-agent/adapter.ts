@@ -25,6 +25,7 @@ import { LiveSession, PromptQueue, systemTiming, type Timing } from "./live.ts";
 import { type Changes, Conversation } from "./messages.ts";
 import { listedModel, ModelCatalog, modelCatalog } from "./models.ts";
 import { chosen, promptContent, promptText } from "./prompt.ts";
+import { RequestQueue } from "./requests.ts";
 import {
   cliBehavior,
   launchOptions,
@@ -76,6 +77,7 @@ export class ClaudeAdapter implements Adapter {
   readonly #facts = new Map<SessionID, SessionFact>();
   readonly #failures = new Map<SessionID, Failure>();
   readonly #models: ModelCatalog;
+  readonly #requests: RequestQueue;
   #revision = 0;
   #life?: Life;
 
@@ -85,6 +87,10 @@ export class ClaudeAdapter implements Adapter {
     private readonly timing: Timing = systemTiming,
   ) {
     this.#models = new ModelCatalog(context, () => this.#readModels());
+    this.#requests = new RequestQueue((input) => {
+      const stream = this.#life?.stream;
+      if (stream) context.report.requests({ stream, ...input });
+    }, () => this.#now());
   }
 
   readonly sessions: Adapter["sessions"] = {
@@ -188,6 +194,16 @@ export class ClaudeAdapter implements Adapter {
           return { state: "unavailable" };
         }
       },
+    },
+    permissions: {
+      list: ({ id }) =>
+        Promise.resolve({ items: this.#requests.list(id, "permission") }),
+      reply: (input, call) => this.#requests.reply(input, call),
+    },
+    questions: {
+      list: ({ id }) =>
+        Promise.resolve({ items: this.#requests.list(id, "question") }),
+      answer: (input, call) => this.#requests.answer(input, call),
     },
     "prompt.delivery": {
       queue: "after-idle",
@@ -577,6 +593,7 @@ export class ClaudeAdapter implements Adapter {
             cwd: fact.workspace?.path,
             ...(isNew ? { sessionId: session } : { resume: session }),
             includePartialMessages: true,
+            canUseTool: this.#requests.asks(id),
             ...(model && { model }),
             ...(effort && { effort: effort as Options["effort"] }),
           },
@@ -642,6 +659,7 @@ export class ClaudeAdapter implements Adapter {
 
   #ended(id: SessionID, live: LiveSession) {
     if (this.#live.get(id) !== live) return;
+    this.#requests.retire(id);
     this.#live.delete(id);
     this.#publishSession(id);
     if (!this.#held.has(id)) this.#snapshotted.delete(id);

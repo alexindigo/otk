@@ -22,6 +22,10 @@ correlation, so an uncertain send is looked up there and never repeated. Model
 and effort come from the user's choice; everything else, the permission mode
 included, from Claude Code's own settings.
 
+Approvals and questions live only as long as the process that asked. An ask that
+needs a person, a session grant and a plan have option kinds of their own, so
+OTK never takes them automatically.
+
 This package is not registered in production yet.
 
 ## Tests
@@ -36,3 +40,4 @@ the real `claude` with a scripted model server, and need no login:
   equals a full read.
 - `tests/real-live.ts`: turns, steer, stop, background work, models, and that
   live and stored conversations are equal.
+- `tests/real-requests.ts`: approvals, session grants, questions and plans.
