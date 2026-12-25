@@ -30,6 +30,16 @@ export function isThreadMissing(error: unknown): boolean {
     );
 }
 
+export function isArchived(error: unknown): boolean {
+  return error instanceof CodexError && /\bis archived\b/.test(error.detail);
+}
+
+/** The turn to steer or interrupt had already ended. */
+export function isTurnOver(error: unknown): boolean {
+  return error instanceof CodexError &&
+    /^(?:no active turn|expected active turn)/i.test(error.detail);
+}
+
 /** `dispatched`: Codex may have acted on the request before it failed. */
 export function nativeFailure(
   error: unknown,

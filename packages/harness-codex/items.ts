@@ -21,6 +21,18 @@ export type ItemEntry = {
 };
 
 const outputLimit = 256 * 1024;
+/** Output of a running command is sent again on each update. */
+export const liveOutputLimit = 32 * 1024;
+
+export function commandOutput({ value, output = "" }: ItemEntry) {
+  const settled = text(value.aggregatedOutput);
+  if (settled !== undefined) return boundedOutput(settled);
+  if (output.length <= liveOutputLimit) return { output };
+  return {
+    output: boundedOutput(output, liveOutputLimit).output,
+    outputTruncated: true,
+  };
+}
 
 export function itemEntry(value: unknown): ItemEntry | undefined {
   const item = object(value), id = text(item?.id), type = text(item?.type);
@@ -127,7 +139,7 @@ function toolCall(
         command: shownCommand(text(value.command) ?? ""),
         cwd: text(value.cwd),
         exitCode: finite(value.exitCode),
-        ...boundedOutput(text(value.aggregatedOutput) ?? entry.output ?? ""),
+        ...commandOutput(entry),
       });
     case "fileChange":
       return call(entry, closed, {
@@ -233,8 +245,26 @@ export function compactionPart(
   };
 }
 
-/** Everything one item shows in a reply. `closed`: nothing more can arrive. */
+type Rendered = { value: ObjectValue; parts: PartFact[] };
+const rendered = new WeakMap<ItemEntry, Rendered>();
+
+/** Everything one item shows in a reply. `closed`: nothing more can arrive.
+ *
+ * A turn is mapped again on every change, so finished items are kept. */
 export function itemParts(
+  turn: string,
+  entry: ItemEntry,
+  closed: boolean,
+): PartFact[] {
+  if (entry.completedAt === undefined) return renderItem(turn, entry, closed);
+  const kept = rendered.get(entry);
+  if (kept?.value === entry.value) return kept.parts;
+  const parts = renderItem(turn, entry, closed);
+  rendered.set(entry, { value: entry.value, parts });
+  return parts;
+}
+
+function renderItem(
   turn: string,
   entry: ItemEntry,
   closed: boolean,

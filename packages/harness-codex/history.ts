@@ -22,8 +22,8 @@ type HistoryPorts = {
   ): Promise<unknown>;
   /** Our own thread, which has no history before its first prompt. */
   empty(thread: string): boolean;
-  /** The turn being followed live: native history lags behind it. */
-  live(thread: string): TurnView | undefined;
+  /** Turns followed live, oldest first: native history lags behind them. */
+  followed(thread: string): readonly TurnView[];
 };
 
 /** Thread history over RPC. Reading never loads or resumes a thread. */
@@ -70,9 +70,8 @@ export class ThreadHistory {
     signal: AbortSignal,
     limit = pageTurns,
   ): Promise<{ turns: TurnView[]; older?: string }> {
-    const live = this.ports.live(thread);
     if (this.ports.empty(thread)) {
-      return { turns: live && !cursor ? [live] : [] };
+      return { turns: cursor ? [] : [...this.ports.followed(thread)] };
     }
     const page = object(
       await this.ports.read("thread/turns/list", {
@@ -89,16 +88,17 @@ export class ThreadHistory {
         order.position(text(object(row)?.id) ?? "") === undefined
       )
     ) order = await this.refresh(thread, signal);
-    const followed = this.ports.live(thread) ?? live;
+    const followed = this.ports.followed(thread);
     const turns = rows.flatMap((row) => {
       const id = text(object(row)?.id);
       if (id === undefined) return [];
-      if (followed?.id === id) return [followed];
-      return turnView(row, order.position(id) ?? order.append(id)) ?? [];
+      return followed.find((turn) => turn.id === id) ??
+        turnView(row, order.position(id) ?? order.append(id)) ?? [];
     });
-    if (followed && !cursor && !turns.includes(followed)) {
-      turns.unshift(followed);
-    }
+    const running = followed.at(-1);
+    if (
+      running?.status === "inProgress" && !cursor && !turns.includes(running)
+    ) turns.unshift(running);
     return { turns: turns.reverse(), older: text(page?.nextCursor) };
   }
 

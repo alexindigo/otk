@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type {
   Adapter,
+  AdapterCapabilities,
   Call,
   Context,
   EnvironmentView,
@@ -8,6 +9,7 @@ import type {
   RetireResult,
   SessionFact,
   SessionID,
+  SessionsListInput,
   StartInput,
   StartResult,
   StopResult,
@@ -19,9 +21,11 @@ import {
   nativeFailure,
   sessionMissing,
 } from "./failure.ts";
+import { Conversation } from "./conversation.ts";
 import { ThreadHistory } from "./history.ts";
 import { codexSessionID as ids, sessionCode } from "./ids.ts";
 import { CodexLink, linkUnavailable } from "./link.ts";
+import type { Defer } from "./live.ts";
 import { checkDependencies, codexArgv, handshake } from "./profile.ts";
 import { CodexError } from "./rpc.ts";
 import {
@@ -30,9 +34,10 @@ import {
   sessionFact,
   sessionPage,
 } from "./sessions.ts";
+import { type ThreadRecord, Threads } from "./threads.ts";
 import { object, type ObjectValue } from "./values.ts";
 
-export type Budgets = { requestms?: number; launchms?: number };
+export type Timing = { requestms?: number; launchms?: number; defer?: Defer };
 
 /** One started instance: its place, its child and its report stream. */
 type Run = {
@@ -43,31 +48,59 @@ type Run = {
 
 export class CodexAdapter implements Adapter {
   readonly #history: ThreadHistory;
+  readonly #threads: Threads;
+  readonly #conversation: Conversation;
   #run?: Run;
 
   constructor(
     readonly context: Context,
-    private readonly budgets: Budgets = {},
+    private readonly timing: Timing = {},
   ) {
     this.#history = new ThreadHistory({
       read: (method, params, signal) => this.#read(method, params, signal),
-      empty: () => false,
-      live: () => undefined,
+      empty: (thread) => this.#threads.records.get(thread)?.fresh === true,
+      followed: (thread) => this.#threads.followed(thread),
+    });
+    this.#threads = new Threads({
+      report: context.report,
+      history: this.#history,
+      now: () => this.#now(),
+      stale: (record) => void this.#refresh(record),
+      defer: timing.defer,
+    });
+    this.#conversation = new Conversation({
+      threads: this.#threads,
+      history: this.#history,
+      ready: (signal) => this.#ready(signal),
+      peer: () => this.#run?.link.peer,
+      budget: () => this.#budget(),
+      session: (id, signal) => this.#session(id, signal),
     });
   }
 
   readonly sessions: Adapter["sessions"] = {
     identities: async ({ ids: keys }, { signal }) => ({
-      items: (await namedSessions(this.#reader(signal), keys)).map(
-        ({ id, workspace, parentID }) => ({ id, workspace, parentID }),
-      ),
+      items: [
+        ...this.#fresh({}).filter(({ id }) => keys.includes(id)),
+        ...await namedSessions(this.#reader(signal), keys),
+      ].map(({ id, workspace, parentID }) => ({ id, workspace, parentID })),
     }),
     get: async ({ id }, { signal }) => ({
-      session: await this.#session(id, signal),
+      session: this.#threads.adopt(await this.#session(id, signal)),
     }),
-    list: (input, { signal }) => sessionPage(this.#reader(signal), input),
+    list: async (input, { signal }) => {
+      const page = await sessionPage(this.#reader(signal), input);
+      return {
+        ...page,
+        items: [...this.#fresh(input), ...page.items].map((fact) =>
+          this.#threads.adopt(fact)
+        ),
+      };
+    },
     children: async ({ id }, { signal }) => ({
-      items: await childSessions(this.#reader(signal), id),
+      items: (await childSessions(this.#reader(signal), id)).map((fact) =>
+        this.#threads.adopt(fact)
+      ),
     }),
   };
 
@@ -76,6 +109,37 @@ export class CodexAdapter implements Adapter {
     get: async ({ id, messageID }, { signal }) => ({
       message: await this.#history.find(id, messageID, signal),
     }),
+  };
+
+  readonly capabilities: AdapterCapabilities = {
+    "sessions.create": {
+      idempotency: "none",
+      create: async (input, call) => ({
+        session: await this.#conversation.create(input, call),
+      }),
+    },
+    "sessions.live": {
+      hold: async ({ ids: keys }, { signal }) => {
+        for (const id of keys) await this.#conversation.hold(id, signal);
+        return {};
+      },
+      // Events of a loaded thread cost nothing extra to follow.
+      release: () => Promise.resolve({}),
+    },
+    prompt: {
+      send: (input, call) => this.#conversation.send(input, call),
+      abort: (input, call) => this.#conversation.abort(input, call),
+      findSubmission: (input, call) => this.#conversation.find(input, call),
+      checkSubmission: (input, call) => this.#conversation.check(input, call),
+    },
+    "prompt.delivery": {
+      queue: "after-idle",
+      steer: true,
+      recall: "before-handoff",
+      interruptScope: "session",
+      commandIdentity: false,
+      shellPrompt: false,
+    },
   };
 
   async start(
@@ -91,7 +155,8 @@ export class CodexAdapter implements Adapter {
     const link = new CodexLink({
       pipe: (child) => this.#pipe(environment, child),
       handler: () => ({
-        notification() {},
+        notification: (method, params) =>
+          this.#threads.notification(link.peer, method, params),
         request: () => Promise.reject(new CodexError(-32601)),
         dropped: (method) => {
           this.context.log({ text: `Ignored a malformed Codex ${method}.` });
@@ -111,9 +176,13 @@ export class CodexAdapter implements Adapter {
         report.projects({ stream, authority: "unknown" });
         report.sessions({ stream, bootstrapped: true });
       },
-      exited: () => report.status({ state: "connecting" }),
-    }, this.budgets.launchms);
+      exited: () => {
+        this.#threads.interrupted();
+        report.status({ state: "connecting" });
+      },
+    }, this.timing.launchms);
     this.#run = { life, link, stream };
+    this.#threads.open(stream);
     try {
       await link.ready(signal);
       return {};
@@ -129,6 +198,8 @@ export class CodexAdapter implements Adapter {
     this.#run = undefined;
     if (!run) return {};
     run.life.abort();
+    this.#threads.interrupted();
+    this.#threads.close();
     this.context.report.close({ stream: run.stream });
     await run.link.stop();
     return {};
@@ -152,24 +223,53 @@ export class CodexAdapter implements Adapter {
     return run;
   }
 
+  #now(): number {
+    const { signal } = this.#run?.life ?? new AbortController();
+    return this.context.clock?.now({}, { signal }).now ?? Date.now();
+  }
+
+  #budget(): AbortSignal {
+    const limit = AbortSignal.timeout(this.timing.requestms ?? 30_000);
+    return this.#run ? AbortSignal.any([this.#run.life.signal, limit]) : limit;
+  }
+
+  #ready(signal: AbortSignal) {
+    if (!this.#run) throw linkUnavailable();
+    return this.#run.link.ready(signal);
+  }
+
+  /** Threads no native list has yet. */
+  #fresh({ workspace, parentID, query, cursor }: SessionsListInput) {
+    if (parentID || query || cursor) return [];
+    return [...this.#threads.records.values()].filter(({ fresh, fact }) =>
+      fresh && (!workspace?.path || fact.workspace?.path === workspace.path)
+    ).map(({ fact }) => fact);
+  }
+
+  /** Native titles follow the first prompt and other clients' changes. */
+  async #refresh(record: ThreadRecord) {
+    try {
+      this.#threads.adopt(
+        await this.#session(record.fact.id, this.#budget()),
+      );
+      this.#threads.publish(record);
+    } catch {
+      // The next list or read brings the same values.
+    }
+  }
+
   /** A read, which is safe to repeat and never has a native effect. */
   async #read(
     method: string,
     params: ObjectValue,
     signal: AbortSignal,
   ): Promise<unknown> {
-    const run = this.#run;
-    if (!run) throw linkUnavailable();
     try {
-      const peer = await run.link.ready(signal);
+      const peer = await this.#ready(signal);
       return await peer.call(
         method,
         params,
-        AbortSignal.any([
-          signal,
-          run.life.signal,
-          AbortSignal.timeout(this.budgets.requestms ?? 30_000),
-        ]),
+        AbortSignal.any([signal, this.#budget()]),
       );
     } catch (error) {
       signal.throwIfAborted();

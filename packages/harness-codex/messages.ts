@@ -73,6 +73,8 @@ function endedAt(turn: TurnView, last: number): number | undefined {
 export function turnMessages(thread: string, turn: TurnView): MessageFact[] {
   const messages: MessageFact[] = [];
   const over = turn.status !== "inProgress";
+  // A command can go on in the background after its turn completed.
+  const cut = turn.status === "failed" || turn.status === "interrupted";
   let user: MessageFact | undefined, reply: MessageFact | undefined;
   let segment = 0, working = false;
   let clock = turn.startedAt ?? 0;
@@ -123,17 +125,16 @@ export function turnMessages(thread: string, turn: TurnView): MessageFact[] {
         role: "context",
         origin: "compaction",
         time: { created: at, completed: entry.completedAt },
-        parts: itemParts(turn.id, entry, over),
+        parts: itemParts(turn.id, entry, cut),
       });
     } else {
-      openReply(at).parts.push(...itemParts(turn.id, entry, over));
+      openReply(at).parts.push(...itemParts(turn.id, entry, cut));
       working ||= entry.type !== "agentMessage" &&
         entry.type !== "reasoning" && entry.completedAt === undefined;
     }
     clock = Math.max(clock, entry.completedAt ?? at);
   }
   const compaction = !user && messages.at(-1)?.role === "context";
-  const cut = turn.status === "failed" || turn.status === "interrupted";
   if (cut && !compaction) openReply(clock);
   if (reply) {
     if (turn.tokens) reply.tokens = turn.tokens;
