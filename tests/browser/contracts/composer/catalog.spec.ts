@@ -277,9 +277,7 @@ test.describe("input-referenced catalog", () => {
       title: "Referenced command readiness",
     });
     const frames = await wire(page);
-    frames.hold((frame) =>
-      frame.t === "catalog.chunk" && frame.kind === "commands"
-    );
+    frames.holdCatalog("commands");
     try {
       await openSession(state, page, session.id);
       await expect.poll(() => frames.held.length).toBeGreaterThan(0);

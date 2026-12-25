@@ -252,7 +252,7 @@ unknown values are nullable. Session entries continue unchanged until scoped
 publication is selected.
 
 The optional `catalogs` capability contributes `catalogs.watch {directory}`,
-`catalogs.demand {directory,kinds,intent}` and
+`catalogs.demand {directory,kinds,intent,held?,streamed?}` and
 `catalogs.refresh {directory,kinds?}`. A watch is passive; demand distinguishes
 warm-up from consumer intent, while refresh replaces selected or already
 demanded kinds. A watch is a connection-bound, explicitly releasable request
@@ -263,6 +263,20 @@ dispatch. Metadata snapshots expose preparing/ready/unavailable and last-good
 values. Contiguous `catalog.chunk` transfers stage one complete kind before
 publication; chunks never expose a partial usable list. Catalogs declare server
 path style and canonical file paths.
+
+A demand returns how each kind's read ended, so its caller never depends on a
+stream frame. `CatalogDemandAnswer` carries the catalog's instance, generation,
+revision, paths and offered kinds, and per demanded kind one outcome: `value`
+with the complete items for the kind's codec, `held` when the optional
+`held {kind: {generation, revision}}` parameter names the current value, `ready`
+without a value when `streamed: true` says that a watch delivers it, or `failed`
+with the published failure. Clients list only completely received values as
+held, and ask again without `streamed` for a `ready` value that their stream
+didn't deliver. The server decides from these parameters alone, never from what
+it has streamed. Answer revisions are ordered with snapshot and chunk revisions;
+the stream carries what changes afterwards. A server or harness port that
+answers only on the stream returns null. Like every read result, an answer is
+never stored with its request.
 
 An optional `catalog.chunk.state: "refreshing"` marks one complete last-good
 value restored from the server's per-instance, per-directory snapshot. Old
