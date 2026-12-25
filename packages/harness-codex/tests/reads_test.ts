@@ -74,6 +74,7 @@ Deno.test("reads never load a thread or start work", async () => {
   assertEquals(
     new Set(f.server.methods()),
     new Set([
+      "account/read",
       "initialize",
       "initialized",
       "thread/turns/list",

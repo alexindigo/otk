@@ -63,6 +63,24 @@ Deno.test("a send loads the thread once and starts a turn", async () => {
   await f.adapter.stop();
 });
 
+Deno.test("a thread that Codex unloaded is loaded again before a prompt", async () => {
+  const f = await started();
+  for (
+    const event of [
+      ["thread/status/changed", { status: { type: "notLoaded" } }],
+      ["thread/closed", {}],
+      ["thread/status/changed", { status: { type: "idle" } }],
+    ] as [string, ObjectValue][]
+  ) {
+    const turnID = `t${f.params("turn/start").length + 1}`;
+    await f.send(turnID);
+    await f.native(user(turnID, turnID), ends("completed", turnID), event);
+  }
+  await f.send("last");
+  assertEquals(f.params("thread/resume").length, 3);
+  await f.adapter.stop();
+});
+
 Deno.test("a running turn blocks a normal prompt and takes a steer", async () => {
   const f = await started();
   await f.send("m1");

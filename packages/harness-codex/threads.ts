@@ -130,7 +130,8 @@ export class Threads {
 
   remove(thread: string) {
     this.ports.history.forget(thread);
-    if (!this.records.delete(thread) || !this.#stream) return;
+    this.records.delete(thread);
+    if (!this.#stream) return;
     this.ports.report.sessions({
       stream: this.#stream,
       remove: [ids.encode(thread)],
@@ -160,6 +161,13 @@ export class Threads {
     });
   }
 
+  /** A new child would lose nothing: no work, and no thread without a prompt. */
+  get idle(): boolean {
+    return [...this.records.values()].every((record) =>
+      !record.running && !record.sending && !record.fresh
+    );
+  }
+
   /** The child is gone: what it was doing is over, and nothing can finish. */
   interrupted() {
     for (const record of [...this.records.values()]) {
@@ -187,6 +195,11 @@ export class Threads {
       return;
     }
     const thread = text(params.threadId);
+    // Deleting a thread deletes its child threads, known here or not.
+    if (method === "thread/deleted" && thread !== undefined) {
+      this.remove(thread);
+      return;
+    }
     const record = thread === undefined ? undefined : this.records.get(thread);
     if (!record) return;
     if (method.startsWith("item/")) this.#item(record, method, params);
@@ -244,11 +257,14 @@ export class Threads {
         fact.archived = method === "thread/archived";
         this.publish(record);
         break;
-      case "thread/deleted":
-        this.remove(record.thread);
-        break;
       case "thread/closed":
         record.loaded = undefined;
+        break;
+      case "thread/status/changed":
+        // A refused delete unloads its thread without closing it.
+        if (object(params.status)?.type === "notLoaded") {
+          record.loaded = undefined;
+        }
         break;
       case "thread/reverted":
         record.turns.clear();

@@ -8,6 +8,11 @@ Thread lists and history come from the app server; the adapter never reads
 Codex's own files. Sandbox and approval policy come from the user's Codex
 configuration and are never overridden. Approvals offer Codex's own decisions;
 one that only a person may give has its own option kind, so OTK never answers it
-automatically. Sign-in stays with Codex: run `codex login` in the container.
+automatically.
+
+Sign-in stays with Codex: run `codex login` in the container.
+
+A running child does not notice that login, so an idle, signed-out child is
+replaced when the user connects, starts a session or sends a prompt.
 
 This adapter is not registered in production yet.

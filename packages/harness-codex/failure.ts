@@ -34,6 +34,12 @@ export function isArchived(error: unknown): boolean {
   return error instanceof CodexError && /\bis archived\b/.test(error.detail);
 }
 
+/** Codex shares history between a thread and its forks. */
+export function isForked(error: unknown): boolean {
+  return error instanceof CodexError &&
+    /forked history still references/.test(error.detail);
+}
+
 /** The turn to steer or interrupt had already ended. */
 export function isTurnOver(error: unknown): boolean {
   return error instanceof CodexError &&

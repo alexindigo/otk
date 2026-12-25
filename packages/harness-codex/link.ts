@@ -48,6 +48,12 @@ export class CodexLink {
     return await joined(this.#launching, signal);
   }
 
+  /** End the running child on purpose and start a new one. */
+  async restart(signal: AbortSignal): Promise<void> {
+    await this.#peer?.close();
+    await this.ready(signal);
+  }
+
   async stop(): Promise<void> {
     const peer = this.#peer;
     this.#peer = undefined;

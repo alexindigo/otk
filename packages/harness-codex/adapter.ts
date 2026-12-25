@@ -15,6 +15,9 @@ import type {
   StopResult,
   StreamID,
 } from "@otk/contract";
+import { Account } from "./account.ts";
+import { Actions } from "./actions.ts";
+import { Catalogs } from "./catalogs.ts";
 import {
   AdapterFailure,
   isThreadMissing,
@@ -51,6 +54,15 @@ export class CodexAdapter implements Adapter {
   readonly #threads: Threads;
   readonly #conversation: Conversation;
   readonly #requests: Requests;
+  readonly #catalogs = new Catalogs((method, params, signal) =>
+    this.#read(method, params, signal)
+  );
+  readonly #account = new Account({
+    read: (method, params, signal) => this.#read(method, params, signal),
+    restart: async (signal) => {
+      if (this.#threads.idle) await this.#run?.link.restart(signal);
+    },
+  });
   #run?: Run;
 
   constructor(
@@ -72,7 +84,10 @@ export class CodexAdapter implements Adapter {
     this.#conversation = new Conversation({
       threads: this.#threads,
       history: this.#history,
-      ready: (signal) => this.#ready(signal),
+      ready: async (signal) => {
+        await this.#account.lookAgain(signal);
+        return await this.#ready(signal);
+      },
       peer: () => this.#run?.link.peer,
       budget: () => this.#budget(),
       session: (id, signal) => this.#session(id, signal),
@@ -83,6 +98,7 @@ export class CodexAdapter implements Adapter {
       now: () => this.#now(),
       tool: (thread, turn, item) => this.#threads.tool(thread, turn, item),
     });
+    this.capabilities = this.#capabilities();
   }
 
   readonly sessions: Adapter["sessions"] = {
@@ -118,44 +134,82 @@ export class CodexAdapter implements Adapter {
     }),
   };
 
-  readonly capabilities: AdapterCapabilities = {
-    "sessions.create": {
-      idempotency: "none",
-      create: async (input, call) => ({
-        session: await this.#conversation.create(input, call),
-      }),
-    },
-    "sessions.live": {
-      hold: async ({ ids: keys }, { signal }) => {
-        for (const id of keys) await this.#conversation.hold(id, signal);
-        return {};
+  readonly capabilities: AdapterCapabilities;
+
+  #capabilities(): AdapterCapabilities {
+    return {
+      "sessions.create": {
+        idempotency: "none",
+        create: async (input, call) => ({
+          session: await this.#conversation.create(input, call),
+        }),
       },
-      // Events of a loaded thread cost nothing extra to follow.
-      release: () => Promise.resolve({}),
-    },
-    prompt: {
-      send: (input, call) => this.#conversation.send(input, call),
-      abort: (input, call) => this.#conversation.abort(input, call),
-      findSubmission: (input, call) => this.#conversation.find(input, call),
-      checkSubmission: (input, call) => this.#conversation.check(input, call),
-    },
-    permissions: {
-      list: ({ id }, call) => this.#requests.list("permission", id, call),
-      reply: (input, call) => this.#requests.reply(input, call),
-    },
-    questions: {
-      list: ({ id }, call) => this.#requests.list("question", id, call),
-      answer: (input, call) => this.#requests.answer(input, call),
-    },
-    "prompt.delivery": {
-      queue: "after-idle",
-      steer: true,
-      recall: "before-handoff",
-      interruptScope: "session",
-      commandIdentity: false,
-      shellPrompt: false,
-    },
-  };
+      "sessions.live": {
+        hold: async ({ ids: keys }, { signal }) => {
+          for (const id of keys) await this.#conversation.hold(id, signal);
+          return {};
+        },
+        // Events of a loaded thread cost nothing extra to follow.
+        release: () => Promise.resolve({}),
+      },
+      prompt: {
+        send: (input, call) => this.#conversation.send(input, call),
+        abort: (input, call) => this.#conversation.abort(input, call),
+        findSubmission: (input, call) => this.#conversation.find(input, call),
+        checkSubmission: (input, call) => this.#conversation.check(input, call),
+      },
+      permissions: {
+        list: ({ id }, call) => this.#requests.list("permission", id, call),
+        reply: (input, call) => this.#requests.reply(input, call),
+      },
+      questions: {
+        list: ({ id }, call) => this.#requests.list("question", id, call),
+        answer: (input, call) => this.#requests.answer(input, call),
+      },
+      "prompt.delivery": {
+        queue: "after-idle",
+        steer: true,
+        recall: "before-handoff",
+        interruptScope: "session",
+        commandIdentity: false,
+        shellPrompt: false,
+      },
+      providers: this.#account.capability,
+      "catalogs.session": {
+        models: async ({ id }, { signal }) => {
+          const { selection } = await this.#session(id, signal);
+          const live = this.#threads.records.get(ids.decode(id));
+          return await this.#catalogs.session(
+            live?.fact.selection ?? selection ?? {},
+            signal,
+          );
+        },
+      },
+      "catalogs.directory": {
+        watch: ({ workspace }, { signal }) =>
+          this.#catalogs.watch(workspace.path, signal),
+        demand: () => Promise.resolve({}),
+        refresh: () => {
+          this.#accountChanged();
+          return Promise.resolve({});
+        },
+      },
+      "sessions.actions": new Actions({
+        threads: this.#threads,
+        history: this.#history,
+        conversation: this.#conversation,
+        ready: (signal) => this.#ready(signal),
+      }),
+    };
+  }
+
+  /** Who is signed in decides which models Codex offers. */
+  #accountChanged() {
+    this.#catalogs.forget();
+    this.context.report.status({
+      changed: ["providers", "catalogs.directory"],
+    });
+  }
 
   async start(
     { environment }: StartInput,
@@ -171,6 +225,7 @@ export class CodexAdapter implements Adapter {
       pipe: (child) => this.#pipe(environment, child),
       handler: () => ({
         notification: (method, params) => {
+          if (method === "account/updated") this.#accountChanged();
           this.#requests.notification(method, params);
           this.#threads.notification(link.peer, method, params);
         },
@@ -182,6 +237,9 @@ export class CodexAdapter implements Adapter {
       }),
       initialize: async (peer, launch) => {
         version = await handshake(peer, launch);
+        this.#account.observe(
+          await peer.call("account/read", {}, launch).catch(() => {}),
+        );
       },
       connected: () => {
         report.status({
@@ -195,6 +253,7 @@ export class CodexAdapter implements Adapter {
         report.sessions({ stream, bootstrapped: true });
       },
       exited: () => {
+        this.#catalogs.forget();
         this.#requests.clear();
         this.#threads.interrupted();
         report.status({ state: "connecting" });

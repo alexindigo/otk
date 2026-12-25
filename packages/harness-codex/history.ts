@@ -114,18 +114,31 @@ export class ThreadHistory {
     };
   }
 
-  /** Look back page by page for one message. */
+  /** Look back page by page for the turn that holds one message. */
+  async turnOf(
+    thread: string,
+    messageID: string,
+    signal: AbortSignal,
+  ): Promise<TurnView | undefined> {
+    let before: string | undefined;
+    do {
+      const page = await this.turns(thread, before, signal);
+      const found = page.turns.find((turn) =>
+        turnMessages(thread, turn).some(({ id }) => id === messageID)
+      );
+      if (found) return found;
+      before = page.older;
+    } while (before);
+  }
+
   async find(
     id: SessionID,
     messageID: string,
     signal: AbortSignal,
   ): Promise<MessageFact | undefined> {
-    let before: string | undefined;
-    do {
-      const page = await this.messages({ id, before }, signal);
-      const found = page.items.find((message) => message.id === messageID);
-      if (found) return found;
-      before = page.older;
-    } while (before);
+    const thread = ids.decode(id);
+    const turn = await this.turnOf(thread, messageID, signal);
+    return turn &&
+      turnMessages(thread, turn).find((message) => message.id === messageID);
   }
 }

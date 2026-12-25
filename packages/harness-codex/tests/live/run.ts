@@ -3,7 +3,7 @@
  *
  * deno run -A packages/harness-codex/tests/live/run.ts <empty directory>
  */
-import { assert, assertEquals } from "@std/assert";
+import { assert, assertEquals, assertRejects } from "@std/assert";
 import type {
   MessageFact,
   RequestFact,
@@ -340,6 +340,146 @@ if (await exists("/etc/codex/requirements.toml")) {
   });
 } else console.log("skip human-only: no managed requirements here");
 
+const actions = ports["sessions.actions"]!;
+
+function listed(archived: boolean): Promise<SessionID[]> {
+  return sessions.list({ workspace }, call).then(({ items }) =>
+    items.filter((item) => item.archived === archived).map((item) => item.id)
+  );
+}
+
+await step("rename: Codex keeps the new title", async () => {
+  await actions.rename!({ id, title: "Renamed here" }, call);
+  assertEquals(
+    (await sessions.get({ id }, call)).session.title,
+    "Renamed here",
+  );
+});
+
+let forked!: SessionID;
+await step("fork: the copy ends at the chosen turn", async () => {
+  const all = await history(id);
+  const end = all.findIndex((row) => row.replyTo === "msg_2");
+  const { session } = await actions.fork!({ id, through: all[end].id }, call);
+  forked = session.id;
+  const copy = await history(forked);
+  assertEquals(copy.map(bodies), all.slice(0, end + 1).map(bodies));
+  await turn(forked, "say only in the fork");
+  assertEquals((await history(forked)).length, copy.length + 2);
+  assertEquals(await history(id), all);
+  const inside = all.find((row) => row.role === "user")!.id;
+  await assertRejects(() => actions.fork!({ id, through: inside }, call));
+});
+
+await step("compact: shown as a turn, history stays readable", async () => {
+  const before = await history(id), endedBefore = ended(id);
+  await actions.compact!({ id, model: { model: "scripted-model" } }, call);
+  await f.until(() => ended(id) > endedBefore);
+  const after = await history(id);
+  assertEquals(after.slice(0, before.length), before);
+  const [boundary, ...more] = after.slice(before.length);
+  assertEquals([boundary.role, boundary.origin, more], [
+    "context",
+    "compaction",
+    [],
+  ]);
+  await turn(id, "say after compacting");
+});
+
+await step("archive: listed as archived, and back", async () => {
+  await actions.archive!({ id: forked, archived: true }, call);
+  assertEquals(await listed(true), [forked]);
+  await assertRejects(() => send(forked, "say no"), Error, "Unarchive");
+  await actions.archive!({ id: forked, archived: false }, call);
+  assertEquals(await listed(true), []);
+  await turn(forked, "say yes");
+});
+
+await step("delete: refused while a fork needs it, then gone", async () => {
+  await assertRejects(() => actions.remove!({ id }, call), Error, "fork first");
+  assert((await listed(false)).includes(id));
+  await actions.remove!({ id: forked }, call);
+  assertEquals((await listed(false)).includes(forked), false);
+  await assertRejects(() => messages.list({ id: forked }, call));
+});
+
+await step("models: the configured model leads Codex's own list", async () => {
+  const configured = { provider: "scripted", model: "scripted-model" };
+  const { items, defaults, defaultVariant } = await ports["catalogs.session"]!
+    .models!({ id }, call);
+  assertEquals([items[0].ref, defaults, defaultVariant], [
+    configured,
+    [{ model: configured }],
+    "medium",
+  ]);
+  assert(items.length > 1 && items[1].variants!.includes("high"));
+  const { values } = await ports["catalogs.directory"]!.watch!(
+    { workspace },
+    call,
+  );
+  assertEquals([values.models?.state, values.models?.value?.defaults], [
+    "ready",
+    [{ model: configured }],
+  ]);
+  const before = ended(id), correlation = "effort";
+  await prompt.send!({
+    id,
+    correlation,
+    parts: [{ kind: "text", text: "say harder" }],
+    selection: { variant: "high" },
+  }, call);
+  await f.until(() => ended(id) > before);
+  const { model: used, reasoning } = model.requests.at(-1)!;
+  assertEquals([used, reasoning?.effort], ["scripted-model", "high"]);
+});
+
+await step(
+  "account: signed out is shown, a later login is noticed",
+  async () => {
+    assertEquals((await ports.providers!.list!({}, call)).items, []);
+    const home = `${root}/signed-out`;
+    await Deno.mkdir(home);
+    const other = realAdapter();
+    await other.adapter.start({
+      environment: realPlace(home).environment,
+      settings: {},
+    }, call);
+    const { providers } = other.adapter.capabilities;
+    const read = async () => (await providers!.list!({}, call)).items[0];
+    const [out] = (await read()).methods;
+    assertEquals([out.source?.state, out.source?.reason], [
+      "signed-out",
+      "Run codex login in this container.",
+    ]);
+    const start = () =>
+      providers!.start!({
+        integrationID: "openai",
+        kind: "external",
+        methodID: "codex-login",
+      }, call);
+    await assertRejects(start, Error, "Run codex login");
+    assertEquals(other.states().at(-1), "connected");
+    // A made-up key: this proves the account view, not OpenAI access.
+    const login = new Deno.Command("codex", {
+      args: ["login", "--with-api-key"],
+      env: { CODEX_HOME: home },
+      stdin: "piped",
+      stdout: "null",
+      stderr: "null",
+    }).spawn();
+    await new Blob(["sk-made-up"]).stream().pipeTo(login.stdin);
+    assertEquals((await login.status).code, 0);
+    await start();
+    const { methods, connections } = await read();
+    assertEquals([methods[0].source?.state, connections[0].label], [
+      "signed-in",
+      "API key",
+    ]);
+    assert(!JSON.stringify(other.observed).includes("sk-made-up"));
+    await other.adapter.stop();
+  },
+);
+
 await step(
   "restart: the same history returns, cut work reads as interrupted",
   async () => {
@@ -380,7 +520,7 @@ await step(
     ) => item.id === id)!;
     assertEquals([listed.id, listed.title, listed.activity?.state], [
       id,
-      "say one two three",
+      "Renamed here",
       "idle",
     ]);
     await turn(id, "say back again");
