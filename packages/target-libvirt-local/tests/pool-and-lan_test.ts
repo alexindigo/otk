@@ -1736,6 +1736,176 @@ for (
   });
 }
 
+Deno.test("virt-clone checkpoints planned overlay paths before spawning virt-clone so restart cleans partial overlays", async () => {
+  const storageDir = await makeStorageFixture("otk-virt-clone-checkpoint-");
+  try {
+    const fake = createStatefulFakeLibvirt([{
+      name: "arch-base",
+      uuid: "11111111-2222-3333-4444-000000000001",
+      running: false,
+      disks: [
+        { target: "vda", source: "/var/lib/libvirt/images/arch-base.qcow2" },
+        { target: "vdb", source: "/var/lib/libvirt/images/arch-data.qcow2" },
+      ],
+    }]);
+    const expectedOverlays = [
+      join(storageDir, CLEANUP_FORK.instanceID, "vda.qcow2"),
+      join(storageDir, CLEANUP_FORK.instanceID, "vdb.qcow2"),
+    ];
+    const saved: { ref: string; meta: Readonly<Record<string, unknown>> }[] =
+      [];
+    let checkpointsBeforeSpawn:
+      | { ref: string; meta: Readonly<Record<string, unknown>> }[]
+      | undefined;
+
+    const initial = createLibvirtLocalProvider({
+      virsh: fake.handleVirsh,
+      async commandRunner(program, args, options) {
+        if (program !== "virt-clone") {
+          return await fake.handleCommand(program, args, options);
+        }
+        checkpointsBeforeSpawn = structuredClone(saved);
+        for (let i = 0; i < args.length; i++) {
+          if (args[i] === "--file" && args[i + 1]) {
+            await Deno.writeTextFile(args[i + 1], "partial-clone-bytes");
+          }
+        }
+        throw new Error("process stopped mid-virt-clone");
+      },
+      // Simulate process death so in-process rollback cannot delete partial overlays.
+      removeOverlayFile() {
+        return Promise.reject(new Error("process stopped"));
+      },
+    });
+
+    await assertRejects(
+      () =>
+        initial.pool.fork(forkCleanupPool(storageDir, "virt-clone"), {
+          ...CLEANUP_FORK,
+          recordDestroyMeta(ref, meta) {
+            saved.push(JSON.parse(JSON.stringify({ ref, meta })));
+          },
+        }),
+      Error,
+      "process stopped mid-virt-clone",
+    );
+
+    assert(checkpointsBeforeSpawn);
+    assertEquals(checkpointsBeforeSpawn.length, 2);
+    assertEquals(checkpointsBeforeSpawn[0].ref, `pending:${CLEANUP_DOMAIN}`);
+    assertEquals(checkpointsBeforeSpawn[0].meta.pendingClone, true);
+    assertEquals(checkpointsBeforeSpawn[0].meta.overlayPaths, []);
+    assertEquals(checkpointsBeforeSpawn[1].ref, `pending:${CLEANUP_DOMAIN}`);
+    assertEquals(checkpointsBeforeSpawn[1].meta.pendingClone, true);
+    assertEquals(
+      checkpointsBeforeSpawn[1].meta.overlayPaths,
+      expectedOverlays,
+    );
+    assert(!fake.domains.has(CLEANUP_DOMAIN));
+
+    for (const overlay of expectedOverlays) {
+      assertEquals(await Deno.readTextFile(overlay), "partial-clone-bytes");
+    }
+
+    const restarted = createLibvirtLocalProvider({
+      virsh: fake.handleVirsh,
+      commandRunner: fake.handleCommand,
+    });
+    const latest = saved.at(-1)!;
+    await restarted.pool.destroy(latest.meta, latest.ref);
+
+    await assertRejects(
+      () => Deno.stat(join(storageDir, CLEANUP_FORK.instanceID)),
+      Deno.errors.NotFound,
+    );
+    assert((await Deno.stat(storageDir)).isDirectory);
+  } finally {
+    await Deno.remove(storageDir, { recursive: true });
+  }
+});
+
+Deno.test("pending-clone destroy keeps domain definition until discovered disks are removed so retry cleans remaining disks", async () => {
+  const root = await makeStorageFixture("otk-pending-retry-");
+  try {
+    const storageDir = join(root, "forks");
+    const forkDir = join(storageDir, CLEANUP_DOMAIN);
+    const extraDisk = join(forkDir, "custom.qcow2");
+    const fake = createStatefulFakeLibvirt([], storageDir);
+    const initial = createLibvirtLocalProvider({
+      virsh(args) {
+        if (args[2] === "destroy") {
+          return Promise.reject(new Error("process stopped"));
+        }
+        return fake.handleVirsh(args);
+      },
+      async commandRunner(program, args, options) {
+        if (program === "uvm-cleanup") return UVM_CLEANUP_REFUSAL;
+        const result = await fake.handleCommand(program, args, options);
+        if (program !== "uvm-fork") return result;
+        await Deno.writeTextFile(extraDisk, "discovered extra disk");
+        const domain = fake.domains.get(CLEANUP_DOMAIN)!;
+        domain.disks.length = 1;
+        domain.disks.push({ target: "vdc", source: extraDisk });
+        return { code: 1, stdout: "", stderr: "process stopped" };
+      },
+    });
+
+    const saved: { ref: string; meta: Readonly<Record<string, unknown>> }[] =
+      [];
+    await assertRejects(
+      () =>
+        initial.pool.fork(forkCleanupPool(storageDir, "uvm-fork"), {
+          ...CLEANUP_FORK,
+          recordDestroyMeta(ref, meta) {
+            saved.push(JSON.parse(JSON.stringify({ ref, meta })));
+          },
+        }),
+      Error,
+      "process stopped",
+    );
+    assertEquals(saved.length, 1);
+    const [{ ref, meta }] = saved;
+
+    fake.virshCalls.length = 0;
+    let failExtraDisk = true;
+    const restarted = createLibvirtLocalProvider({
+      virsh: fake.handleVirsh,
+      commandRunner: fake.handleCommand,
+      async removeOverlayFile(dir, filePath) {
+        if (failExtraDisk && filePath === extraDisk) {
+          throw new Error("transient EBUSY removing extra disk");
+        }
+        await defaultRemoveLocalOverlayFile(dir, filePath);
+      },
+    });
+
+    await assertRejects(
+      () => restarted.pool.destroy(meta, ref),
+      Error,
+      "transient EBUSY removing extra disk",
+    );
+
+    // Domain was stopped so disks are quiescent, but NOT undefined yet.
+    const surviving = fake.domains.get(CLEANUP_DOMAIN);
+    assert(surviving !== undefined);
+    assertEquals(surviving.running, false);
+    assert(!fake.virshCalls.some((args) => args[2] === "undefine"));
+    assertEquals(await Deno.readTextFile(extraDisk), "discovered extra disk");
+
+    // Retry discovers and deletes the remaining extra disk, then undefines cleanly.
+    failExtraDisk = false;
+    await restarted.pool.destroy(meta, ref);
+
+    assert(!fake.domains.has(CLEANUP_DOMAIN));
+    await assertRejects(() => Deno.stat(extraDisk), Deno.errors.NotFound);
+    await assertRejects(() => Deno.stat(forkDir), Deno.errors.NotFound);
+    assert(fake.virshCalls.some((args) => args[2] === "undefine"));
+    assert((await Deno.stat(storageDir)).isDirectory);
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
 Deno.test("ensureLocalUvmEvidence writes schema-1 ark-user-vms manifest with SHA-256 receipt", async () => {
   const root = await Deno.makeTempDir({ prefix: "otk-uvm-evid-test-" });
   const home = join(root, "home");

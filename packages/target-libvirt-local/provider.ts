@@ -1146,11 +1146,13 @@ export class LibvirtLocalProvider implements TargetProvider {
 
       try {
         signal?.throwIfAborted();
-        input.recordDestroyMeta?.(pendingCloneRef(cloneDomain), {
+        const pendingExternalRef = pendingCloneRef(cloneDomain);
+        const pendingDestroyMeta = {
           ...destroyMetaFields,
-          overlayPaths: [],
+          overlayPaths: [] as string[],
           pendingClone: true,
-        });
+        };
+        input.recordDestroyMeta?.(pendingExternalRef, pendingDestroyMeta);
         cloneAttempted = true;
         const cloneResult = await this.#cloneDomain(
           poolCfg,
@@ -1158,6 +1160,10 @@ export class LibvirtLocalProvider implements TargetProvider {
           input.instanceID,
           (paths) => {
             overlayPaths = [...paths];
+            input.recordDestroyMeta?.(pendingExternalRef, {
+              ...pendingDestroyMeta,
+              overlayPaths: [...paths],
+            });
           },
           signal,
         );
@@ -1280,8 +1286,13 @@ export class LibvirtLocalProvider implements TargetProvider {
       );
 
       let cleanedViaUvm = false;
+      let filesRemoved = false;
       let overlayPaths = meta.overlayPaths;
       const localEnv = meta.hypervisor ? undefined : virshEnv(meta.uri);
+      const uvmFallbackDomain = () =>
+        !cleanedViaUvm && meta.cloneStrategy === "uvm-fork"
+          ? meta.domain
+          : undefined;
       if (!uuidLookup.notFound) {
         if (!uuidLookup.uuid) {
           throw new TargetError(
@@ -1340,41 +1351,65 @@ export class LibvirtLocalProvider implements TargetProvider {
             signal,
           );
           overlayPaths = [...overlayPaths, ...discovered];
-        } else if (meta.cloneStrategy === "uvm-fork") {
-          const runner = this.#commandRunnerFor(meta.hypervisor);
-          if (!meta.hypervisor && localEnv?.HOME && this.#stateDir) {
-            await ensureLocalUvmEvidence({
-              home: localEnv.HOME,
-              stateDir: this.#stateDir,
-              domain: meta.domain,
-              uuid: meta.uuid,
-              instanceID: meta.instanceID,
-              installID: meta.installID,
-            }).catch(() => {});
-          }
-          const cleanupRes = await runner("uvm-cleanup", [meta.domain], {
-            env: localEnv,
-            signal,
-          }).catch(() => ({ code: 1, stdout: "", stderr: "" }));
-          cleanedViaUvm = cleanupRes.code === 0;
-        }
-        if (!cleanedViaUvm) {
           await virshDestroyDomain(virsh, meta.uri, meta.domain, signal);
-          // Never pass --remove-all-storage; remove only known fork files below.
+          if (!liveMeta) {
+            await virshSetOtkMetadata(
+              virsh,
+              meta.uri,
+              meta.domain,
+              meta.instanceID,
+              meta.installID,
+              signal,
+            );
+          }
+          await this.#removeForkFiles(
+            meta.storageDir,
+            overlayPaths,
+            uvmFallbackDomain(),
+            localEnv,
+            meta.hypervisor,
+            signal,
+          );
+          filesRemoved = true;
+          // Never pass --remove-all-storage; known fork files were removed above.
           await virshUndefineDomain(virsh, meta.uri, meta.domain, signal);
+        } else {
+          if (meta.cloneStrategy === "uvm-fork") {
+            const runner = this.#commandRunnerFor(meta.hypervisor);
+            if (!meta.hypervisor && localEnv?.HOME && this.#stateDir) {
+              await ensureLocalUvmEvidence({
+                home: localEnv.HOME,
+                stateDir: this.#stateDir,
+                domain: meta.domain,
+                uuid: meta.uuid,
+                instanceID: meta.instanceID,
+                installID: meta.installID,
+              }).catch(() => {});
+            }
+            const cleanupRes = await runner("uvm-cleanup", [meta.domain], {
+              env: localEnv,
+              signal,
+            }).catch(() => ({ code: 1, stdout: "", stderr: "" }));
+            cleanedViaUvm = cleanupRes.code === 0;
+          }
+          if (!cleanedViaUvm) {
+            await virshDestroyDomain(virsh, meta.uri, meta.domain, signal);
+            // Never pass --remove-all-storage; remove only known fork files below.
+            await virshUndefineDomain(virsh, meta.uri, meta.domain, signal);
+          }
         }
       }
 
-      await this.#removeForkFiles(
-        meta.storageDir,
-        overlayPaths,
-        !cleanedViaUvm && meta.cloneStrategy === "uvm-fork"
-          ? meta.domain
-          : undefined,
-        localEnv,
-        meta.hypervisor,
-        signal,
-      );
+      if (!filesRemoved) {
+        await this.#removeForkFiles(
+          meta.storageDir,
+          overlayPaths,
+          uvmFallbackDomain(),
+          localEnv,
+          meta.hypervisor,
+          signal,
+        );
+      }
 
       this.#pinnedUuids.delete(
         pinIdentityKey({
