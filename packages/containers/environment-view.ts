@@ -7,8 +7,9 @@ import type {
   PipeInput,
   Process,
   ProcessInput,
+  ProcessWaitResult,
 } from "@otk/contract";
-import { ignoredFiles } from "@otk/harness";
+import { ignoredFiles, raceAbort } from "@otk/harness";
 import { isAbsolute, relative, resolve, SEPARATOR } from "@std/path";
 import { type PodmanRunner, runPodman, spawnPodman } from "./podman.ts";
 import {
@@ -165,6 +166,15 @@ function waitForExecExit(
   });
 }
 
+/** Podman passes on the exit code of the process. When Podman itself was
+ * killed, or its status could not be read, nothing is known about the process.
+ */
+export function processOutcome(
+  status?: Pick<Deno.CommandStatus, "code" | "signal">,
+): ProcessWaitResult {
+  return !status || status.signal ? {} : { code: status.code };
+}
+
 type FileBind = { path: string; local: string };
 
 /** Resolve only the mount visible at this place path, including nested binds. */
@@ -236,12 +246,16 @@ export function containerEnvironmentView({
   if (!start) throw stale();
   const { container, epoch } = start;
   const scope = `${instance}:`;
-  type Attached = {
-    send(name: string): Promise<void>;
+  type Observed = {
+    outcome: Promise<ProcessWaitResult>;
     output?: { stdout: Exec["stdout"]; stderr: Exec["stderr"] };
   };
+  type Attached = {
+    send(name: string): Promise<void>;
+    observed: Observed;
+  };
   const live = new Map<string, Attached>();
-  const finished = new Map<string, Attached["output"]>();
+  const finished = new Map<string, Observed>();
 
   function current(): boolean {
     const now = status();
@@ -316,13 +330,16 @@ export function containerEnvironmentView({
     let aborting: Promise<void> | undefined;
     let ended = false;
     let attached: Attached | undefined;
-    function exited() {
+    function exited(status?: Deno.CommandStatus) {
       ended = true;
       call.signal.removeEventListener("abort", abort);
       live.delete(handle);
-      if (current() && attached) finished.set(handle, attached.output);
+      if (current() && attached) finished.set(handle, attached.observed);
+      return processOutcome(status);
     }
-    const exit = child.status.then(exited, exited);
+    const exit = child.status.then(exited, function unreadable() {
+      return exited();
+    });
     function close(): Promise<void> {
       return closing ??= writer.close();
     }
@@ -356,9 +373,9 @@ export function containerEnvironmentView({
       const output = { stdout: child.stdout, stderr };
       attached = {
         send,
-        output: exposeOutput ? output : undefined,
+        observed: { outcome: exit, output: exposeOutput ? output : undefined },
       };
-      if (ended) finished.set(handle, attached.output);
+      if (ended) finished.set(handle, attached.observed);
       else live.set(handle, attached);
       const stdin = new WritableStream<Uint8Array>({
         write(bytes) {
@@ -394,11 +411,14 @@ export function containerEnvironmentView({
     return { handle: attached.handle };
   }
 
-  function checkHandle(handle: string): void {
+  /** The owned process behind a handle, running or ended. */
+  function checkHandle(handle: string): Observed {
     if (handle.startsWith(scope) && !handle.startsWith(`${scope}${epoch}:`)) {
       throw stale();
     }
-    if (!live.has(handle) && !finished.has(handle)) throw notOwned();
+    const observed = live.get(handle)?.observed ?? finished.get(handle);
+    if (!observed) throw notOwned();
+    return observed;
   }
 
   function state({ handle }: { handle: string }, call: Call) {
@@ -415,6 +435,11 @@ export function containerEnvironmentView({
     });
   }
 
+  async function wait({ handle }: { handle: string }, call: Call) {
+    active(call);
+    return await raceAbort(checkHandle(handle).outcome, call.signal);
+  }
+
   async function signal(
     { handle, signal }: { handle: string; signal: string },
     call: Call,
@@ -429,8 +454,7 @@ export function containerEnvironmentView({
   function output({ handle }: { handle: string }, call: Call) {
     return Promise.resolve().then(function readOutput() {
       active(call);
-      checkHandle(handle);
-      const streams = live.get(handle)?.output ?? finished.get(handle);
+      const streams = checkHandle(handle).output;
       if (!streams) {
         throw rejected("unsupported", "Use the streams returned by pipe");
       }
@@ -451,6 +475,7 @@ export function containerEnvironmentView({
     which,
     env,
     state,
+    wait,
     signal,
     output,
     owned,
