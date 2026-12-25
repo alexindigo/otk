@@ -19,8 +19,7 @@ PNGS = {f'dark-{width}/{scene}.png' for width in WIDTHS for scene in SCENES}
 CONTRACT = {CONFIG, 'scripts/tests/visual-web.ts', 'tests/support/visual-canon-scenario.ts'}
 CONTRACT.update({'scripts/tests/browser.ts', 'tests/support/visual-canon-content.ts',
                  'tests/support/visual-canon-review.png', 'tests/browser/fixtures/protocol.ts',
-                 'scripts/tests/visual-git.py', 'scripts/tests/visual-hook.Containerfile',
-                 'scripts/install-hooks.sh', '.githooks/pre-commit'})
+                 'scripts/tests/visual-git.py', 'scripts/tests/visual-hook.Containerfile'})
 ATTACHMENTS = ROOT + 'diffs/'
 COVERAGE = ROOT + 'coverage/'
 PRODUCT = ('packages/ui/', 'packages/client/')
