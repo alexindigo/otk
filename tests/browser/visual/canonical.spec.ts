@@ -182,6 +182,7 @@ async function captureCanonical(
     "task-strip": () => page.locator(".otk-task-strip"),
     sidebar: () => page.locator(".otk-project-inbox"),
     "inbox-brand": () => page.locator(".otk-inbox-identity"),
+    "project-list": () => page.locator(".otk-inbox-scroll"),
     "model-menu": () => picker(page).locator("[popover]:popover-open"),
     "sessions-panel": () => page.locator(".otk-right-panel"),
     "right-rail": () => page.locator(".otk-right-rail"),
@@ -231,7 +232,17 @@ async function captureCanonical(
         const measured: Region[] = mapping?.["compaction-token-count"]
           ? [...ids, "compaction-token-count"]
           : [...ids];
-        if (mapping?.["inbox-brand"]) measured.push("inbox-brand");
+        for (
+          const id of [
+            "inbox-brand",
+            "project-list",
+            "task-strip",
+            "task-crumbs",
+            "right-rail",
+          ] as const
+        ) {
+          if (mapping?.[id] && !measured.includes(id)) measured.push(id);
+        }
         if (mapping) {
           expect(
             Object.keys(mapping).filter(surfaceRegion)

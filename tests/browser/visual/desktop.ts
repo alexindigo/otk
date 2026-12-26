@@ -14,7 +14,7 @@ import {
   text as terminalText,
   viewport as terminalViewport,
 } from "../pages/terminal.ts";
-import { type Rect, withRegisteredTaskStrip } from "./regions.ts";
+import { type Rect, withRegisteredChrome } from "./regions.ts";
 import { registry, type visualRun } from "./artifacts.ts";
 import {
   hiddenRequest,
@@ -139,14 +139,13 @@ export async function desktopScene(
     for (const id of Object.keys(tokenReads) as (keyof typeof tokenReads)[]) {
       if (registered[id]) regions[id] = tokenReads[id]();
     }
-    if (registered["inbox-brand"]) {
-      regions["inbox-brand"] = page.locator(".otk-inbox-identity");
-    }
-    const measured = withRegisteredTaskStrip(
-      registered,
-      regions,
-      () => page.locator(".otk-task-strip"),
-    );
+    const measured = withRegisteredChrome(registered, regions, {
+      "inbox-brand": () => page.locator(".otk-inbox-identity"),
+      "project-list": () => page.locator(".otk-inbox-scroll"),
+      "task-strip": () => page.locator(".otk-task-strip"),
+      "task-crumbs": () => crumbs,
+      "right-rail": () => page.locator(".otk-right-rail"),
+    });
     await test.step("Capture and compare", async () => {
       const start = performance.now();
       const bounds: Record<string, Rect> = {};
