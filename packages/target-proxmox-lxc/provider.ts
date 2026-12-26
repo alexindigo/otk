@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
-  rejectUnsupportedForkOverrides,
   TargetError,
   type TargetExecEvent,
   type TargetExecInput,
@@ -43,6 +42,7 @@ import {
   publicProxmoxLxcConfig,
   validateCtid,
   validateNodeName,
+  validateProxmoxLxcForkOverrides,
   validateProxmoxLxcPoolConfig,
   validateProxmoxLxcStaticConfig,
   verifyMergedFeatures,
@@ -504,12 +504,15 @@ export class ProxmoxLxcProvider implements TargetProvider {
   }
 
   readonly pool: TargetPoolCapability = {
+    validateForkOverrides(_pool, overrides) {
+      validateProxmoxLxcForkOverrides(overrides);
+    },
     fork: async (
       pool: TargetRecord,
       input: TargetPoolForkInput,
       signal?: AbortSignal,
     ): Promise<TargetPoolForkResult> => {
-      rejectUnsupportedForkOverrides(pool.provider, input.overrides);
+      const forkOverrides = validateProxmoxLxcForkOverrides(input.overrides);
       const poolCfg: ProxmoxLxcPoolConfig = validateProxmoxLxcPoolConfig(
         pool.config,
       );
@@ -614,6 +617,12 @@ export class ProxmoxLxcProvider implements TargetProvider {
             description: expectedDescription,
             tags: expectedTags,
             ...(mergedNet0 ? { net0: mergedNet0 } : {}),
+            ...(forkOverrides.cores !== undefined
+              ? { cores: forkOverrides.cores }
+              : {}),
+            ...(forkOverrides.memory !== undefined
+              ? { memory: forkOverrides.memory }
+              : {}),
           },
           signal,
         );

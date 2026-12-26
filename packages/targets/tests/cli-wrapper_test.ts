@@ -134,6 +134,49 @@ assert mod.is_limit_error(404, "not_found") is False
 
 assert [mod.next_wait_backoff(i) for i in range(5)] == [5.0, 10.0, 15.0, 15.0, 15.0]
 assert [round(mod.next_wait_backoff(i, 0.01), 5) for i in range(4)] == [0.01, 0.02, 0.03, 0.03]
+
+# --cores and --memory serialize as integer overrides and document in FORK_USAGE.
+assert "[--cores N] [--memory MiB]" in mod.FORK_USAGE
+assert mod.parse_positive_int("--cores", "4") == 4
+assert type(mod.parse_positive_int("--cores", "4")) is int
+for bad_int in ("", "0", "-2", "1.5", "abc", "\\u00b2"):
+    expect_fail(lambda v=bad_int: mod.parse_positive_int("--cores", v))
+
+pools, body, wait_s, as_json = mod.parse_fork_args([
+    "p1", "unit-tests", "--cores", "2", "--memory", "2048",
+])
+assert pools == ["p1"]
+assert body == {"name": "unit-tests", "overrides": {"cores": 2, "memory": 2048}}
+assert type(body["overrides"]["cores"]) is int
+assert type(body["overrides"]["memory"]) is int
+assert wait_s is None
+assert as_json is False
+
+pools, body, wait_s, as_json = mod.parse_fork_args([
+    "p1", "--cores=4", "--memory=6144", "--json",
+])
+assert pools == ["p1"]
+assert body == {"overrides": {"cores": 4, "memory": 6144}}
+assert type(body["overrides"]["cores"]) is int
+assert type(body["overrides"]["memory"]) is int
+assert as_json is True
+
+for bad_override_args in (
+    ["p1", "--cores"],
+    ["p1", "--cores", "--memory", "2048"],
+    ["p1", "--cores", "0"],
+    ["p1", "--cores=0"],
+    ["p1", "--cores", "-2"],
+    ["p1", "--cores=-2"],
+    ["p1", "--cores", "2.5"],
+    ["p1", "--cores=abc"],
+    ["p1", "--memory"],
+    ["p1", "--memory=0"],
+    ["p1", "--memory=-512"],
+    ["p1", "--memory", "1024.5"],
+    ["p1", "--memory="],
+):
+    expect_fail(lambda a=bad_override_args: mod.parse_fork_args(a))
 `);
 });
 

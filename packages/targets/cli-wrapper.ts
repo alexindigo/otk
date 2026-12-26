@@ -554,6 +554,7 @@ LIMIT_ERROR_CODES = ("pool_limit", "scope_limit")
 FORK_USAGE = (
     "usage: otk-target fork <pool>[,<pool2>,...] [name] [--ttl-hours N] [--wait [SECONDS]] [--json]\\n"
     "                       [--image IMAGE] [--size SIZE] [--region REGION]\\n"
+    "                       [--cores N] [--memory MiB]\\n"
     "                       [--ssh-user USER] [--workspace PATH]\\n"
     "                       [--volume-snapshot SNAPSHOT] [--volume-size-gb GB] [--mount PATH]\\n"
     "                       [--override KEY=VALUE]..."
@@ -568,9 +569,24 @@ FORK_OVERRIDE_FLAGS = {
     "--volume-size-gb": "volumeSizeGb",
     "--mount": "mount",
 }
+FORK_INT_OVERRIDE_FLAGS = {
+    "--cores": "cores",
+    "--memory": "memory",
+}
 
 
-def parse_fork_override(flag: str, value: str) -> tuple[str, str]:
+def parse_positive_int(flag: str, raw: str) -> int:
+    if not raw or not raw.isascii() or not raw.isdigit():
+        fail(f"{flag} requires a positive integer")
+    value = int(raw)
+    if value <= 0:
+        fail(f"{flag} requires a positive integer")
+    return value
+
+
+def parse_fork_override(flag: str, value: str) -> tuple[str, object]:
+    if flag in FORK_INT_OVERRIDE_FLAGS:
+        return FORK_INT_OVERRIDE_FLAGS[flag], parse_positive_int(flag, value)
     if flag != "--override":
         return FORK_OVERRIDE_FLAGS[flag], value
     key, separator, override_value = value.partition("=")
@@ -636,7 +652,7 @@ def parse_fork_args(
     as_json = False
     ttl_hours: float | None = None
     wait_seconds: int | None = None
-    overrides: dict[str, str] = {}
+    overrides: dict[str, object] = {}
     pos: list[str] = []
     i = 0
     while i < len(args):
@@ -677,7 +693,11 @@ def parse_fork_args(
         elif arg.startswith("--wait="):
             wait_seconds = parse_wait_seconds(arg.split("=", 1)[1])
             i += 1
-        elif flag in FORK_OVERRIDE_FLAGS or flag == "--override":
+        elif (
+            flag in FORK_OVERRIDE_FLAGS
+            or flag in FORK_INT_OVERRIDE_FLAGS
+            or flag == "--override"
+        ):
             if not separator:
                 if i + 1 >= len(args) or args[i + 1].startswith("--"):
                     fail(f"{flag} requires a value")
