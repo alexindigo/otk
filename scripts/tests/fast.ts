@@ -11,6 +11,7 @@
 import { fromFileUrl, join } from "@std/path";
 import exclusions from "./fast-exclusions.json" with { type: "json" };
 import weights from "./fast-weights.json" with { type: "json" };
+import { observeUnitOutput } from "./unit.ts";
 
 /** Directories whose test files form the lane. */
 export const roots = [
@@ -185,6 +186,50 @@ export async function collectLane(repo: string): Promise<string[]> {
   return laneFiles(paths);
 }
 
+export type FastProcess = {
+  readonly status: Promise<{ readonly code: number }>;
+  readonly stdout: ReadableStream<Uint8Array>;
+  readonly stderr: ReadableStream<Uint8Array>;
+};
+
+/** Runs the selected lane files, failing on uncaught worker errors and skipping empty shards. */
+export async function runFastFiles(
+  files: readonly string[],
+  options: {
+    repo: string;
+    extra?: readonly string[];
+    env?: Record<string, string>;
+    stdout?: WritableStream<Uint8Array>;
+    stderr?: WritableStream<Uint8Array>;
+    spawn?: (args: string[]) => FastProcess;
+  },
+): Promise<number> {
+  console.info(`Fast lane: ${files.length} test files`);
+  if (!files.length) return 0;
+  const args = laneArgs(files, options.extra);
+  const child = options.spawn ? options.spawn(args) : new Deno.Command(
+    Deno.execPath(),
+    {
+      args,
+      cwd: options.repo,
+      clearEnv: true,
+      env: options.env ?? laneEnv((name) => Deno.env.get(name)),
+      stdout: "piped",
+      stderr: "piped",
+    },
+  ).spawn();
+  const [status, stdoutError, stderrError] = await Promise.all([
+    child.status,
+    observeUnitOutput(child.stdout, options.stdout ?? Deno.stdout.writable),
+    observeUnitOutput(child.stderr, options.stderr ?? Deno.stderr.writable),
+  ]);
+  if (stdoutError || stderrError) {
+    console.error("Fast lane failed: Deno reported an uncaught worker error.");
+    return status.code || 1;
+  }
+  return status.code;
+}
+
 async function main(args: string[]): Promise<number> {
   if (args.includes("--native-unit")) {
     console.log(nativeUnitFiles().join("\n"));
@@ -200,16 +245,7 @@ async function main(args: string[]): Promise<number> {
     console.log(files.join("\n"));
     return 0;
   }
-  console.info(`Fast lane: ${files.length} test files`);
-  const child = new Deno.Command(Deno.execPath(), {
-    args: laneArgs(files, extra),
-    cwd: repo,
-    clearEnv: true,
-    env: laneEnv((name) => Deno.env.get(name)),
-    stdout: "inherit",
-    stderr: "inherit",
-  }).spawn();
-  return (await child.status).code;
+  return await runFastFiles(files, { repo, extra });
 }
 
 if (import.meta.main) Deno.exit(await main(Deno.args));

@@ -11,6 +11,7 @@ import {
   nativeUnitFiles,
   parseShard,
   roots,
+  runFastFiles,
   shardFiles,
 } from "./fast.ts";
 import weights from "./fast-weights.json" with { type: "json" };
@@ -254,4 +255,56 @@ Deno.test("fast lane weights name existing lane files and finite seconds", async
     assert(typeof seconds === "number" && Number.isFinite(seconds), path);
     assert(seconds >= 0, path);
   }
+});
+
+function bytesStream(text: string): ReadableStream<Uint8Array> {
+  return new ReadableStream({
+    start(controller) {
+      if (text) controller.enqueue(new TextEncoder().encode(text));
+      controller.close();
+    },
+  });
+}
+
+function sinkStream(): WritableStream<Uint8Array> {
+  return new WritableStream({ write() {} });
+}
+
+Deno.test("fast lane skips spawning deno test for an empty shard", async () => {
+  let spawned = false;
+  const code = await runFastFiles([], {
+    repo,
+    spawn() {
+      spawned = true;
+      throw new Error("should not spawn on empty shard");
+    },
+  });
+  assertEquals(code, 0);
+  assertEquals(spawned, false);
+});
+
+Deno.test("fast lane fails when deno prints an uncaught worker error despite exit 0", async () => {
+  const clean = await runFastFiles(["a_test.ts"], {
+    repo,
+    stdout: sinkStream(),
+    stderr: sinkStream(),
+    spawn: () => ({
+      status: Promise.resolve({ code: 0 }),
+      stdout: bytesStream("ok | 1 passed | 0 failed\n"),
+      stderr: bytesStream(""),
+    }),
+  });
+  assertEquals(clean, 0);
+
+  const uncaught = await runFastFiles(["a_test.ts"], {
+    repo,
+    stdout: sinkStream(),
+    stderr: sinkStream(),
+    spawn: () => ({
+      status: Promise.resolve({ code: 0 }),
+      stdout: bytesStream("ok | 1 passed | 0 failed\n"),
+      stderr: bytesStream('error: Uncaught (in worker "x") Boom\n'),
+    }),
+  });
+  assertEquals(uncaught, 1);
 });

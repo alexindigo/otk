@@ -133,7 +133,12 @@ Deno.test("nightly CLI writes the report using current and previous artifacts", 
     );
     await Deno.writeTextFile(
       root + "/previous.json",
-      JSON.stringify({ schema: 1, commit: "old", ids: fixture().previous }),
+      JSON.stringify({
+        schema: 1,
+        commit: "old",
+        ids: fixture().previous,
+        errors: ["Missing job: browser-2.5.1-1of4"],
+      }),
     );
     await Deno.writeTextFile(
       root + "/commits.txt",
@@ -156,10 +161,16 @@ Deno.test("nightly CLI writes the report using current and previous artifacts", 
       root + "/issue.md",
     ];
     await runNightlyReport(args, fixture().date);
+    const withPreviousErrors = await Deno.readTextFile(root + "/issue.md");
+    assertStringIncludes(
+      withPreviousErrors,
+      "Previous failure baseline had 1 coverage or job error(s); comparisons may be incomplete.",
+    );
     assertEquals(
-      await Deno.readTextFile(root + "/issue.md"),
+      withPreviousErrors,
       formatNightlyIssue({
         ...fixture(),
+        previousErrors: ["Missing job: browser-2.5.1-1of4"],
         commits: ["a123 change", "b456 next"],
         errors: ["Failed job: visual"],
         runUrl: "https://example.test/run/1",

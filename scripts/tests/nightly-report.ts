@@ -4,6 +4,7 @@ export type NightlyReportInput = {
   commit: string;
   current: readonly string[];
   previous?: readonly string[];
+  previousErrors?: readonly string[];
   commits?: readonly string[];
   visual: string;
   runUrl?: string;
@@ -69,6 +70,13 @@ export function formatNightlyIssue(input: NightlyReportInput): string {
     `Already known / still failing: ${diff.stillFailing.length}. New failures: ${diff.newlyFailing.length}.`,
     ...(input.previous === undefined
       ? ["No previous failure baseline; current failures are treated as new."]
+      : []),
+    ...(input.previousErrors?.length
+      ? [
+        `Previous failure baseline had ${
+          new Set(input.previousErrors).size
+        } coverage or job error(s); comparisons may be incomplete.`,
+      ]
       : []),
     "",
     "## Commits since the previous nightly",
@@ -146,8 +154,8 @@ export async function runNightlyReport(
   const current = readFailureRecord(
     await Deno.readTextFile(flags.get("--current")!),
   );
-  const previous = flags.has("--previous")
-    ? readFailureRecord(await Deno.readTextFile(flags.get("--previous")!)).ids
+  const previousRecord = flags.has("--previous")
+    ? readFailureRecord(await Deno.readTextFile(flags.get("--previous")!))
     : undefined;
   const commits = flags.has("--commits")
     ? (await Deno.readTextFile(flags.get("--commits")!)).split(/\r?\n/)
@@ -159,7 +167,8 @@ export async function runNightlyReport(
       date,
       commit: flags.get("--commit")!,
       current: current.ids,
-      previous,
+      previous: previousRecord?.ids,
+      previousErrors: previousRecord?.errors,
       commits,
       visual: flags.get("--visual")!,
       runUrl: flags.get("--run-url"),
