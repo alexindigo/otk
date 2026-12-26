@@ -78,6 +78,6 @@ test("startup publication commits all first claims in one transaction and republ
     await packet();
     assertEquals(transactions, 1);
   } finally {
-    db.close();
+    await db.close();
   }
 });

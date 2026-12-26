@@ -69,7 +69,7 @@ Deno.test("reader transport resolves, resumes, reads, cancels and joins a real i
         value: true,
       });
     } finally {
-      persisted.close();
+      await persisted.close();
     }
   } finally {
     connection.terminate();

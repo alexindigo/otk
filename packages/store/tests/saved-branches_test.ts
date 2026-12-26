@@ -3,7 +3,7 @@ import { assertEquals, assertExists, assertThrows } from "@std/assert";
 import * as store from "../mod.ts";
 
 for (const first of ["outbox", "browser"] as const) {
-  Deno.test(`exact revert has one saved copy when ${first} publishes first`, () => {
+  Deno.test(`exact revert has one saved copy when ${first} publishes first`, async () => {
     const path = Deno.makeTempDirSync({ prefix: "exact-saved-branch-" });
     const db = new store.OtkDb(path, [store.savedBranchesMigrations], {
       busyms: 0,
@@ -97,13 +97,13 @@ for (const first of ["outbox", "browser"] as const) {
       saved.append(scope, "restaged", 0, "session", 0, payload, true);
       assertEquals(saved.finishCapture(scope, "restaged", 1, 0).id, "restaged");
     } finally {
-      db.close();
+      await db.close();
       Deno.removeSync(path, { recursive: true });
     }
   });
 }
 
-Deno.test("current otk.db upgrades without modifying pre-archive user state", () => {
+Deno.test("current otk.db upgrades without modifying pre-archive user state", async () => {
   const path = Deno.makeTempDirSync({ prefix: "saved-branches-" });
   const opts = { busyms: 0 };
   const old = [
@@ -141,7 +141,7 @@ Deno.test("current otk.db upgrades without modifying pre-archive user state", ()
         undefined,
       );
     } finally {
-      db.close();
+      await db.close();
     }
     assertExists(migration, "Missing saved-branch feature migration");
     for (let open = 0; open < 2; open++) {
@@ -160,7 +160,7 @@ Deno.test("current otk.db upgrades without modifying pre-archive user state", ()
           1,
         );
       } finally {
-        next.close();
+        await next.close();
       }
     }
   } finally {
@@ -168,7 +168,7 @@ Deno.test("current otk.db upgrades without modifying pre-archive user state", ()
   }
 });
 
-Deno.test("saved branches hide provisional bytes and retire exact scoped identities before reclamation", () => {
+Deno.test("saved branches hide provisional bytes and retire exact scoped identities before reclamation", async () => {
   const path = Deno.makeTempDirSync({ prefix: "saved-branch-" });
   const scope = { principal: "alice", profile: "first" };
   const foreign = { ...scope, profile: "second" };
@@ -209,7 +209,7 @@ Deno.test("saved branches hide provisional bytes and retire exact scoped identit
     assertEquals(observed, 0);
     saved.finalize(scope, id, 1);
     assertEquals(observed, 1);
-    db.close();
+    await db.close();
     db = new store.OtkDb(path, [store.savedBranchesMigrations], { busyms: 0 });
     saved = new store.SavedBranches(db);
     assertEquals(saved.list(scope, session, 5).map((row) => row.id), [id]);
@@ -237,7 +237,7 @@ Deno.test("saved branches hide provisional bytes and retire exact scoped identit
       })
     );
   } finally {
-    db.close();
+    await db.close();
     Deno.removeSync(path, { recursive: true });
   }
 });
@@ -267,7 +267,7 @@ Deno.test("saved branch storage reopens 50 MiB of distinct bounded chunks", asyn
       saved.append(scope, id, 0, "message", i * size, body, i === count - 1);
     }
     assertEquals(saved.finalize(scope, id, 1).bytes, 50 * 1024 * 1024);
-    await db.closeAsync();
+    await db.close();
     db = open();
     saved = new store.SavedBranches(db);
     for (const i of [0, 7, 256, count - 1]) {
@@ -282,7 +282,7 @@ Deno.test("saved branch storage reopens 50 MiB of distinct bounded chunks", asyn
       assertEquals(chunk.last, i === count - 1);
     }
   } finally {
-    await db.closeAsync();
+    await db.close();
     Deno.removeSync(path, { recursive: true });
   }
 });

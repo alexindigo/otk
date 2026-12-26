@@ -8,7 +8,7 @@ import {
   OtkDb,
 } from "../mod.ts";
 
-Deno.test("directory rejects pre-delete generations after authoritative resurrection", () => {
+Deno.test("directory rejects pre-delete generations after authoritative resurrection", async () => {
   const path = Deno.makeTempDirSync();
   const db = new OtkDb(path, [heldTranscriptsMigrations], { busyms: 1000 });
   try {
@@ -35,12 +35,12 @@ Deno.test("directory rejects pre-delete generations after authoritative resurrec
     );
     assertEquals(held.read(key), [{ id: "new", body: "{}" }]);
   } finally {
-    db.close();
+    await db.close();
     Deno.removeSync(path, { recursive: true });
   }
 });
 
-Deno.test("the durable window keeps the newest records and older active rows in source order", () => {
+Deno.test("the durable window keeps the newest records and older active rows in source order", async () => {
   const path = Deno.makeTempDirSync();
   const options = { busyms: 1000 };
   const key = { instanceID: "host", sessionID: "same-session" };
@@ -70,7 +70,7 @@ Deno.test("the durable window keeps the newest records and older active rows in 
         { id: "latest 2", body: entry("latest 2").body },
       ]);
     } finally {
-      db.close();
+      await db.close();
     }
     const reopened = new OtkDb(path, [heldTranscriptsMigrations], options);
     try {
@@ -98,14 +98,14 @@ Deno.test("the durable window keeps the newest records and older active rows in 
         "latest 1",
       ]);
     } finally {
-      reopened.close();
+      await reopened.close();
     }
   } finally {
     Deno.removeSync(path, { recursive: true });
   }
 });
 
-Deno.test("purging fences a captured held read or write across reopen", () => {
+Deno.test("purging fences a captured held read or write across reopen", async () => {
   const path = Deno.makeTempDirSync();
   const open = () =>
     new OtkDb(path, [heldTranscriptsMigrations], { busyms: 100 });
@@ -121,7 +121,7 @@ Deno.test("purging fences a captured held read or write across reopen", () => {
       held.purge(key);
       assertEquals(held.read(key), []);
     } finally {
-      db.close();
+      await db.close();
     }
     const db2 = open();
     try {
@@ -131,14 +131,14 @@ Deno.test("purging fences a captured held read or write across reopen", () => {
       held.replace(key, rows, 50, 0);
       assertEquals(held.read(key), []);
     } finally {
-      db2.close();
+      await db2.close();
     }
   } finally {
     Deno.removeSync(path, { recursive: true });
   }
 });
 
-Deno.test("HeldTranscripts enforces cross-session LRU cap and drains legacy untracked rows", () => {
+Deno.test("HeldTranscripts enforces cross-session LRU cap and drains legacy untracked rows", async () => {
   const path = Deno.makeTempDirSync();
   const db = new OtkDb(path, [heldTranscriptsMigrations], { busyms: 1000 });
   const msg = (id: string) => [{
@@ -170,7 +170,7 @@ Deno.test("HeldTranscripts enforces cross-session LRU cap and drains legacy untr
     assertEquals(evictExcessHeldSessions(db.connection, 2, 4), 1);
     assertEquals(held.read({ instanceID: "host", sessionID: "legacy" }), []);
   } finally {
-    db.close();
+    await db.close();
     Deno.removeSync(path, { recursive: true });
   }
 });

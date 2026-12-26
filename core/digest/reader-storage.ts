@@ -23,7 +23,7 @@ export function openInstanceStorage(
 /** Open the shared adapter/reader record area, never the serving index. */
 export function openReaderStorage(dataDir: string, writes?: StorageWrites): {
   storage: Storage;
-  close(): void;
+  close(): Promise<void>;
 } {
   const db = new OtkDb(dataDir, [pluginStorageMigrations], { busyms: 0 });
   const records = new PluginStore(db).scope("reader");
@@ -99,7 +99,7 @@ export function openReaderStorage(dataDir: string, writes?: StorageWrites): {
       },
     },
     close() {
-      db.close();
+      return db.close();
     },
   };
 }

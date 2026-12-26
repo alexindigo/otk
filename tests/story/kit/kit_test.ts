@@ -11,7 +11,7 @@ import {
 import { manualHistory } from "../../support/manual-history.ts";
 import { fixture as stateDirectory } from "../../support/config.ts";
 import { test } from "../../support/resources.ts";
-import { composer } from "./composer.ts";
+import { boundComposer, composer, composerClock } from "./composer.ts";
 import { conversation, REVERT_CAPABILITIES } from "./conversation.ts";
 import {
   FakeHost,
@@ -1143,5 +1143,71 @@ Deno.test("a conversation reverts, saves and settles copies as the server does",
       await outcome(rpc.call("savedBranches.delete", copy("first")), "Delete");
       assertEquals(talk.copies(), []);
     }),
+  ]);
+});
+
+Deno.test("boundComposer drives createComposerAction on a manual clock and observes workspace.setRunning", async () => {
+  const environment = manualEnvironment({ now: 1_000 });
+  const host = new FakeHost({ now: environment.now });
+  const target = { sidecarId: "local", sessionID: "tstv1-bound" };
+  const server = workspace(host, {
+    directory: "/project",
+    sessions: [{ id: target.sessionID }],
+    tasks: { task: [target.sessionID] },
+    opened: [target.sessionID],
+  });
+  host.on("session.outbox.enqueue", {
+    reply: (call) => ({
+      result: {
+        messageID: (call.params as { messageID: string }).messageID,
+        state: { phase: "admitted" },
+      },
+    }),
+  });
+  const page = clientPage({ environment, host, history: manualHistory() });
+  const box = boundComposer(() => page, target, {
+    clock: composerClock(environment),
+  });
+  await story("boundComposer and setRunning", {
+    host,
+    cleanup: [() => page.close()],
+  }, [
+    step(
+      "connect, open, toggle running, and send via manual Enter delay",
+      async () => {
+        await page.start();
+        await until(() => host.connected === 1, "welcomed socket");
+        server.baseline();
+        assert(page.client.navigation.requestOpen(target));
+        await until(
+          () =>
+            page.client.session.state.selection?.sessionID ===
+              target.sessionID &&
+            page.client.session.state.continuity === "ready" &&
+            !page.client.session.state.loading,
+          "session ready",
+        );
+        server.setRunning(target.sessionID, true);
+        server.publish();
+        await until(
+          () => box.action.state.mode === "stop",
+          "running Stop mode",
+        );
+        server.setRunning(target.sessionID, false);
+        server.publish();
+        await until(() => box.action.state.mode === "send", "idle Send mode");
+        const id = box.write("hello via boundComposer");
+        assert(id.length > 0);
+        const work = box.send("enter");
+        environment.advance(250);
+        await outcome(work, "enter send");
+        await until(
+          () => host.callsTo("session.outbox.enqueue").length === 1,
+          "enqueued",
+        );
+        assertEquals(box.text(), "");
+        assertEquals(box.write(""), "");
+      },
+    ),
   ]);
 });

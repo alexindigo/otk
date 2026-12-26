@@ -71,7 +71,7 @@ test("typed form RPC preserves numbers/false/arrays, rejects coercions and keeps
       value: { answer } as unknown as { completed: true },
     })
   );
-  db.close();
+  await db.close();
 });
 test("location form attention is scalar, survives no session membership, and retires without fabricated sessions", async () => {
   let requests = [request], notify = () => {}, closed = false;

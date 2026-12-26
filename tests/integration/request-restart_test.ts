@@ -87,7 +87,7 @@ test("independent processes contend on admission and execution CAS with exactly 
     }
     assertEquals(requests.get(input)?.seq, 2);
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -99,14 +99,14 @@ test("real process death before and after COMMIT preserves the effect/receipt bo
   const input = record(new Requests(db).window(0, 100).id);
   const inputPath = join(path, "input.json");
   await Deno.writeTextFile(inputPath, JSON.stringify(input));
-  db.close();
+  await db.close();
   assertEquals((await run(path, inputPath, "before-commit")).code, 77);
   db = new OtkDb(path, [requestsMigrations, tasksMigrations], { busyms: 5000 });
   try {
     assertEquals(new Tasks(db).list(), []);
     assertEquals(new Requests(db).get(input)?.state, "queued");
   } finally {
-    db.close();
+    await db.close();
   }
   assertEquals((await run(path, inputPath, "after-commit")).code, 78);
   db = new OtkDb(path, [requestsMigrations, tasksMigrations], { busyms: 5000 });
@@ -119,6 +119,6 @@ test("real process death before and after COMMIT preserves the effect/receipt bo
       tasks.list()[0],
     );
   } finally {
-    db.close();
+    await db.close();
   }
 });

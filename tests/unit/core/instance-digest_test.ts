@@ -56,7 +56,7 @@ function entry(id: string, title: string): SessionMetadata {
   };
 }
 
-function seed(
+async function seed(
   path: string,
   rows: { row: SessionMetadata; calls: number; deleted?: true }[],
 ) {
@@ -91,7 +91,7 @@ function seed(
       });
     }
   } finally {
-    db.close();
+    await db.close();
   }
 }
 
@@ -139,9 +139,9 @@ test("legacy digest files reopen through owner lanes; a same-codec worker crash 
   };
   const hostRow = entry(hostKey, "Legacy host digest"),
     otherRow = entry(otherKey, "Legacy Other digest");
-  seed(host.digestStatePath, [{ row: hostRow, calls: 3 }]);
+  await seed(host.digestStatePath, [{ row: hostRow, calls: 3 }]);
   // A duplicate already persisted in a private cache cannot replace the owner.
-  seed(other.digestStatePath, [
+  await seed(other.digestStatePath, [
     { row: otherRow, calls: 5 },
     { row: entry(hostKey, "Rogue digest"), calls: 99, deleted: true },
   ]);
@@ -173,7 +173,25 @@ test("legacy digest files reopen through owner lanes; a same-codec worker crash 
       diagnostic,
       { section() {}, admission: (id) => admissions.push(id) },
     );
-  const failWorker = digestWorkerFault();
+  const workerStarts = new Map<string, { id: number; instance?: string }>();
+  const readyInstances: string[] = [];
+  const failWorker = digestWorkerFault({
+    sent: function observeWorkerStart(command) {
+      if (command.t === "start") {
+        workerStarts.set(command.run, {
+          id: command.id,
+          instance: command.instance,
+        });
+      }
+    },
+    received: function observeWorkerReady(reply) {
+      const start = workerStarts.get(reply.run);
+      if (
+        reply.t === "accepted" && start && reply.id === start.id &&
+        start.instance
+      ) readyInstances.push(start.instance);
+    },
+  });
   const primary = build(host), secondary = build(other);
   const backend = (digest: InstanceDigest) =>
     harness(async (ids, signal) => {
@@ -273,10 +291,13 @@ test("legacy digest files reopen through owner lanes; a same-codec worker crash 
     const peer = structuredClone(index.get(otherKey));
     const peerWorker = secondary.bridge.start();
     failWorker(host.id);
+    // Admission precedes SQLite open. A crashed owner may need another attempt;
+    // the matching accepted start frame establishes the replacement's readiness.
     await waitFor(
-      () => admissions.filter((id) => id === "host").length,
+      () => readyInstances.filter((id) => id === "host").length,
       (count) => count === 2,
     );
+    assert(admissions.filter((id) => id === "host").length >= 2);
     await primary.bridge.hydrate([hostKey], signal, true);
     assertEquals(turns(hostKey), 3);
     assertEquals(index.get(otherKey), peer);

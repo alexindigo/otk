@@ -141,6 +141,6 @@ test("attentionOf confirms native permissions, retypes only matching inputs, and
   } finally {
     owner.close();
     inbox.close();
-    db.close();
+    await db.close();
   }
 });

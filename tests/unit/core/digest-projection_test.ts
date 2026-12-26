@@ -97,7 +97,7 @@ test("hydrated inbox observers perform zero SELECTs, preserve every finish edge 
     assertEquals(stores.projects.find("alice", "/p")?.inactive, false);
   } finally {
     feature.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -238,6 +238,6 @@ test("catalog finish admission commits once before synchronous row observers", a
     stopFinishes();
     stopRows();
     feature.close();
-    db.close();
+    await db.close();
   }
 });

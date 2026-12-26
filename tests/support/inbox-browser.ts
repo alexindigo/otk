@@ -31,7 +31,7 @@ export async function seedInboxBrowserFixture(
   try {
     await initialize(store, entries);
   } finally {
-    store.close();
+    await store.close();
   }
 }
 

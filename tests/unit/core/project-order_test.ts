@@ -76,7 +76,7 @@ test("prepared rank evidence yields and does not require pairwise path witnesses
       order.close();
     }
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -106,7 +106,7 @@ test("only the current original remote anchor can inherit a departing slot", asy
     assertNotEquals(store.alias("u", "/a"), original);
   } finally {
     order.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -143,7 +143,7 @@ test("after a restart, a persisted departing anchor yields rank to the surviving
       assertEquals(store.root("u", original), "/z");
     } finally {
       order.close();
-      db.close();
+      await db.close();
     }
   }
   {
@@ -163,7 +163,7 @@ test("after a restart, a persisted departing anchor yields rank to the surviving
         "order commit has not run yet",
       );
     } finally {
-      db.close();
+      await db.close();
     }
   }
   {
@@ -185,7 +185,7 @@ test("after a restart, a persisted departing anchor yields rank to the surviving
       assertNotEquals(store.alias("u", "/z"), original);
     } finally {
       order.close();
-      db.close();
+      await db.close();
     }
   }
 });
@@ -268,7 +268,7 @@ test("D84 upgrade preserves rank and alias order, then reroots and splits direct
     );
   } finally {
     order.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -366,7 +366,7 @@ test("project order preserves proven checkout continuity without conflating clon
     cold.close();
     order.close();
   } finally {
-    db.close();
+    await db.close();
     await Deno.remove(path, { recursive: true });
   }
 });
@@ -398,7 +398,7 @@ test("a current but unproven checkout absence does not donate a persisted slot",
       order.admit("u", ["/unrelated"]);
     } finally {
       order.close();
-      db.close();
+      await db.close();
     }
   }
   const db = open();
@@ -420,7 +420,7 @@ test("a current but unproven checkout absence does not donate a persisted slot",
     ]);
   } finally {
     order.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -441,7 +441,7 @@ test("transferring the root retains an owned root for surviving persisted aliase
     db.write((tx) => store.split("u", "/target", target, tx));
     assertEquals(store.root("u", target), "/old");
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -462,7 +462,7 @@ test("project order upgrade repairs a stranded root without moving its saved slo
       "UPDATE project_order_aliases SET id=?,ordinal=1 WHERE user='u' AND directory='/gone'",
     ).run(target);
   } finally {
-    db.close();
+    await db.close();
   }
   const upgraded = new OtkDb(path, [projectsMigrations], { busyms: 0 });
   try {
@@ -476,7 +476,7 @@ test("project order upgrade repairs a stranded root without moving its saved slo
       },
     ]);
   } finally {
-    upgraded.close();
+    await upgraded.close();
   }
 });
 
@@ -544,6 +544,6 @@ test("rank replay and both policy merges commit together in one transaction", as
   } finally {
     order.close();
     programs.close();
-    db.close();
+    await db.close();
   }
 });

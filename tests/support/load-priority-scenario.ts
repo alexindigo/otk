@@ -9,7 +9,7 @@ import { nativeBinary, nativeVersion } from "./native.ts";
 import { resources } from "./resources.ts";
 import type { ControlRequest, TestLease } from "./fixture-control.ts";
 
-function seedTheme(settings: ReturnType<typeof cfg>): void {
+async function seedTheme(settings: ReturnType<typeof cfg>): Promise<void> {
   const store = new OtkDb(
     settings.state.path,
     [prefsMigrations],
@@ -18,7 +18,7 @@ function seedTheme(settings: ReturnType<typeof cfg>): void {
   try {
     new Prefs(store, prefsOptions).set("theme", "otk-dark");
   } finally {
-    store.close();
+    await store.close();
   }
 }
 

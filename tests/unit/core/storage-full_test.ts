@@ -88,7 +88,7 @@ test("storage failures reach request consumers with an actionable non-success ou
     );
     assertEquals(plugin.get("lost"), undefined);
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -213,7 +213,7 @@ test("reloadable reads and windows stay volatile while mutation admission remain
     stop();
     source.close();
     await coordinator.stop();
-    db.close();
+    await db.close();
   }
 });
 
@@ -324,7 +324,7 @@ test("a failed local completion stays unacknowledged until recovery commits effe
     blockCommit = false;
     source.close();
     await coordinator.stop();
-    db.close();
+    await db.close();
   }
 });
 
@@ -378,7 +378,7 @@ test("the existing failure owner retains one replaceable storage notice and expo
     assertEquals(deliveries.size, 0);
     hub.stop();
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -469,7 +469,7 @@ test("storage recovery never redispatches an uncertain native mutation", async (
     blockCommit = false;
     source.close();
     await coordinator.stop();
-    db.close();
+    await db.close();
   }
 });
 
@@ -555,6 +555,6 @@ test("retained read identities from an older durable coordinator replay without 
   } finally {
     await coordinator.stop();
     db.connection.exec = exec;
-    db.close();
+    await db.close();
   }
 });

@@ -43,6 +43,8 @@ export interface Workspace {
   /** Replace a task's root sessions. */
   assign(taskID: string, sessions: readonly string[]): void;
   setOpened(sessionID: string, opened: boolean): void;
+  /** Mark a session as running a native reply, or idle; publish() sends it. */
+  setRunning(sessionID: string, running: boolean): void;
   /** What the server publishes after every welcome. */
   baseline(): void;
   /** Publish everything that changed since the last publication. */
@@ -75,6 +77,7 @@ export function workspace(host: FakeHost, o: WorkspaceOptions): Workspace {
   const rows = new Map<string, IndexEntry>();
   const tasks = new Map<string, TaskRecord>();
   const opened = new Map<string, number>();
+  const running = new Set<string>();
   let opens = 0, revision = 0, indexRevision = 1;
   /** Writes so far: receipts and publications carry them, so the page can
    * tell which of the two is newer. */
@@ -115,6 +118,14 @@ export function workspace(host: FakeHost, o: WorkspaceOptions): Workspace {
     if (!open) opened.delete(id);
     else if (!opened.has(id)) opened.set(id, ++opens);
   };
+  const setRunning = (id: string, active: boolean) => {
+    const row = rows.get(id);
+    if (!row) throw new Error(`the workspace has no session ${id}`);
+    entityRevision++;
+    if (active) running.add(id);
+    else running.delete(id);
+    rows.set(id, { ...row, status: active ? "busy" : "idle" });
+  };
   o.sessions.forEach(add);
   Object.entries(o.tasks).forEach(([id, sessions], order) =>
     tasks.set(id, { id, name: id, order, directory, sessions: [...sessions] })
@@ -138,9 +149,25 @@ export function workspace(host: FakeHost, o: WorkspaceOptions): Workspace {
   const entity = (id: string): EntityState => ({
     kind: "session",
     id,
-    state: "none",
+    state: running.has(id) ? "working" : "none",
     previous: "none",
-    counts: { blocked: 0, working: 0, finished: 0, unseen: 0 },
+    counts: {
+      blocked: 0,
+      working: running.has(id) ? 1 : 0,
+      finished: 0,
+      unseen: 0,
+    },
+    ...(running.has(id)
+      ? {
+        evidence: {
+          work: true,
+          nativeRun: true,
+          permissions: 0,
+          questions: 0,
+          descendants: { blocked: 0, working: 0, finished: 0, unseen: 0 },
+        },
+      }
+      : {}),
     ...(opened.has(id) ? { opened: true, openedAt: opened.get(id) } : {}),
   });
   const entities = () =>
@@ -187,6 +214,7 @@ export function workspace(host: FakeHost, o: WorkspaceOptions): Workspace {
       saveTask({ ...task(taskID), sessions: [...sessions] });
     },
     setOpened,
+    setRunning,
     baseline() {
       host.push({
         t: "index.snapshot",

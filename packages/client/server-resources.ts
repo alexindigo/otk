@@ -3,6 +3,7 @@ import { parseJson } from "@otk/json";
 import {
   type ContainerTerminalStatus,
   instanceLabel,
+  OTHER_PROGRAM_ID,
   resolveHydrationSettings,
   SESSION_LIST_SIZE,
   shouldApplyFormsPendingRevision,
@@ -320,6 +321,9 @@ export interface ServerResources {
     >,
     directory?: string,
   ): ExecutionIndicator | undefined;
+  /** Effective Program of a project or checkout: OTHER_PROGRAM_ID for Other,
+   * undefined while the server's Programs or projects are not loaded. */
+  projectProgram(project: ProjectSelection): string | undefined;
   projectExecutionTarget(
     project: ProjectSelection,
   ): import("@otk/protocol").ExecutionState | undefined;
@@ -350,6 +354,7 @@ export interface ServerResources {
     Pick<
       ReturnType<typeof createPrograms>,
       | "ready"
+      | "hasData"
       | "auto"
       | "programs"
       | "settled"
@@ -2348,6 +2353,14 @@ export function createServerResources(o: {
     adapterSettings,
     pendingAdapter,
     setAdapterSetting: setAdapter,
+    projectProgram({ sidecarId, directory }) {
+      const order = projectOrder(sidecarId);
+      const replica = programs(sidecarId);
+      if (!order.hasData || !(replica.hasData ?? replica.ready)) return;
+      const slot = order.slot(directory) ??
+        order.slot(projectOwner(sidecarId).resolve(directory));
+      return slot && replica.member(slot.id)?.id || OTHER_PROGRAM_ID;
+    },
     projectExecutionTarget({ sidecarId, directory }) {
       const id = projectOrder(sidecarId).slot(directory)?.id;
       const replica = programs(sidecarId);

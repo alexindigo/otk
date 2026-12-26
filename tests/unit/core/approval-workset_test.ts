@@ -71,7 +71,7 @@ test("auto-approve unrelated title and digest updates perform zero scans or poli
     });
   } finally {
     feature.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -166,6 +166,6 @@ test("pending journal keys hydrate in one batch and uncertain starts are never r
     );
   } finally {
     feature.close();
-    db.close();
+    await db.close();
   }
 });

@@ -12,7 +12,7 @@ test("frecency stores canonical project paths, increments and survives reopen", 
   store.bump("/project", "./README.md");
   assertEquals(store.list("/project")[0].score, 2);
   assertEquals(store.list("/project")[0].path, "/project/README.md");
-  db.close();
+  await db.close();
   const next = new OtkDb(root, migrations, { busyms: 5000 });
   try {
     assertEquals(
@@ -21,7 +21,7 @@ test("frecency stores canonical project paths, increments and survives reopen", 
     );
     assertEquals(new Frecency(next, frecencyOptions).list("/other"), []);
   } finally {
-    next.close();
+    await next.close();
   }
 });
 
@@ -45,7 +45,7 @@ test("frecency persists at most 1000 canonical entries across projects", async (
       ),
     );
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -65,6 +65,6 @@ test("frecency rejects oversized keys before persisting them", async () => {
       0,
     );
   } finally {
-    db.close();
+    await db.close();
   }
 });
