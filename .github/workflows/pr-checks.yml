@@ -1,11 +1,8 @@
-name: Full-house PR checks
+name: Nightly full-house checks
 
 on:
-  pull_request:
-    branches: [master]
-    types: [opened, synchronize, reopened, ready_for_review]
-  push:
-    branches: [master]
+  schedule:
+    - cron: "0 11 * * *" # 03:00 PST, on the default branch (master).
   workflow_dispatch:
 
 permissions:
@@ -13,8 +10,8 @@ permissions:
   actions: read
 
 concurrency:
-  group: pr-checks-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   checks:
@@ -268,54 +265,213 @@ jobs:
           include-hidden-files: true
           path: .test-state/runs/
 
-  full-house:
-    name: full-house
+  visual:
+    name: visual
     runs-on: ubuntu-24.04
-    needs: checks
-    if: always()
-    timeout-minutes: 10
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - name: Stage committed baselines and source
+        run: |
+          mkdir -p "$RUNNER_TEMP/visual-out/"{work,home,tmp} "$RUNNER_TEMP/visual-src"
+          touch "$RUNNER_TEMP/visual-out/visual.log"
+          tracked=$(python3 scripts/tests/visual-git.py --baselines . HEAD "$RUNNER_TEMP/visual-input")
+          printf 'TRACKED=%s\n' "$tracked" >> "$GITHUB_ENV"
+          git archive --format=tar HEAD | tar -xf - -C "$RUNNER_TEMP/visual-src"
+      - name: Build canonical visual image
+        run: docker build -f scripts/tests/visual-hook.Containerfile -t otk-visual-ci "$RUNNER_TEMP/visual-src" >>"$RUNNER_TEMP/visual-out/visual.log" 2>&1
+      - name: Compare committed pictures
+        run: |
+          head=$(git rev-parse HEAD)
+          sudo chown -R 0:0 "$RUNNER_TEMP/visual-out/work" "$RUNNER_TEMP/visual-out/home" "$RUNNER_TEMP/visual-out/tmp"
+          docker run --rm --init --network=none --read-only --cap-drop=ALL \
+            --security-opt=no-new-privileges --user=0:0 --shm-size=512m \
+            --tmpfs /tmp:rw,nosuid,nodev --tmpfs /var/tmp:rw,nosuid,nodev --tmpfs /run:rw,nosuid,nodev \
+            --pids-limit=1024 --memory=8g --memory-swap=8g --cpus="$(nproc)" \
+            --env HOME=/output/home --env TMPDIR=/output/tmp --env XDG_DATA_HOME=/output/home/data \
+            --env SHELL=/bin/bash --env NO_COLOR=1 --env TERM=dumb \
+            --env OTK_TEST_OPENCODE=/usr/local/bin/opencode --env OTK_TEST_VERSION=2.2.6 \
+            --env OTK_TEST_GUEST=gha-visual --env OTK_VISUAL_HOOK=1 \
+            --volume "$RUNNER_TEMP/visual-src:/staged:ro" \
+            --volume "$RUNNER_TEMP/visual-input:/inputs:ro" \
+            --volume "$RUNNER_TEMP/visual-out:/output:rw" \
+            --workdir=/output/work --entrypoint=/bin/bash \
+            otk-visual-ci -euo pipefail -c '
+              cp -R /staged/. .
+              cp -a /opt/visual/build .
+              ln -s /opt/visual/browser/node_modules tests/browser/node_modules
+              export OTK_VISUAL_INPUT=/inputs/input.json
+              read -r OTK_VISUAL_INPUT_SHA256 _ < <(sha256sum "$OTK_VISUAL_INPUT")
+              export OTK_VISUAL_INPUT_SHA256
+              export OTK_TEST_BASE=$1 OTK_VISUAL_CANDIDATE=$2 OTK_VISUAL_TRACKED=$3
+              deno task build:web
+              export OTK_TEST_TRACKED_SOURCE=$OTK_VISUAL_TRACKED
+              deno task test:visual --record-web
+              exec deno task test:visual
+            ' visual-nightly "$head" "$head" "$TRACKED" >>"$RUNNER_TEMP/visual-out/visual.log" 2>&1
+      - name: Collect visual evidence
+        if: always()
+        run: |
+          if [[ -d "$RUNNER_TEMP/visual-out/work/.test-state/runs" ]]; then
+            sudo mv "$RUNNER_TEMP/visual-out/work/.test-state/runs" "$RUNNER_TEMP/visual-out/runs"
+          fi
+          if [[ -d "$RUNNER_TEMP/visual-out" ]]; then
+            sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/visual-out"
+          fi
+      - name: Upload visual evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: visual-nightly
+          retention-days: 14
+          include-hidden-files: true
+          path: |
+            ${{ runner.temp }}/visual-out/runs/
+            ${{ runner.temp }}/visual-out/visual.log
+
+  full-house:
+    name: full-house
+    runs-on: ubuntu-24.04
+    needs: [checks, visual]
+    if: always()
+    timeout-minutes: 10
+    env:
+      TZ: America/Los_Angeles
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
       - run: |
-          mkdir -p "$RUNNER_TEMP/otk-tmp" receipts master-record
+          mkdir -p "$RUNNER_TEMP/otk-tmp" receipts previous-record
           printf 'TMPDIR=%s\n' "$RUNNER_TEMP/otk-tmp" >> "$GITHUB_ENV"
       - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
         with:
           deno-version: 2.9.6
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: always()
         with:
           pattern: receipts-*
           path: receipts
-      - name: Read latest master failure record
-        if: github.event_name == 'pull_request'
+      - name: Read previous nightly failure record
+        if: always()
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if run_id=$(gh run list --workflow pr-checks.yml --branch master --event push --status completed --limit 1 --json databaseId --jq '.[0].databaseId // empty') && [[ -n $run_id ]]; then
-            if ! gh run download "$run_id" --name failing-ids-master --dir master-record; then
-              echo 'Latest master failure record unavailable; no comparison baseline.' >> "$GITHUB_STEP_SUMMARY"
+          for event in schedule push; do
+            artifact=failing-ids-nightly
+            if [[ $event == push ]]; then artifact=failing-ids-master; fi
+            if run=$(gh run list --workflow pr-checks.yml --branch master --event "$event" --status completed --limit 1 --json databaseId,headSha --jq '.[0] // empty') && [[ -n $run ]]; then
+              directory="previous-record/$event"
+              if gh run download "$(jq -r .databaseId <<< "$run")" --name "$artifact" --dir "$directory" && [[ -f "$directory/failing-ids.json" ]]; then
+                cp "$directory/failing-ids.json" previous-record/failing-ids.json
+                previous=$(jq -r .headSha <<< "$run")
+                if [[ -f "$directory/failing-ids-nightly.json" ]]; then
+                  previous=$(jq -r --arg fallback "$previous" '.commit // $fallback' "$directory/failing-ids-nightly.json")
+                fi
+                printf '%s\n' "$previous" > previous-record/commit
+                break
+              fi
             fi
-          else
-            echo 'No completed master failure record yet.' >> "$GITHUB_STEP_SUMMARY"
+          done
+          if [[ ! -f previous-record/failing-ids.json ]]; then
+            echo 'No previous failure artifact available; reporting without a baseline.' >> "$GITHUB_STEP_SUMMARY"
           fi
       - name: Prove full-house coverage
+        id: coverage
         if: always()
         run: |
           args=(--receipts receipts)
-          if [[ -f master-record/failing-ids.json ]]; then args+=(--master master-record/failing-ids.json); fi
-          deno run -A scripts/tests/ci-complete.ts "${args[@]}"
-      - name: Record master failing IDs
-        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/master'
+          if [[ -f previous-record/failing-ids.json ]]; then args+=(--master previous-record/failing-ids.json); fi
+          status=0
+          GITHUB_STEP_SUMMARY= deno run -A scripts/tests/ci-complete.ts "${args[@]}" || status=$?
+          printf 'exit=%s\n' "$status" >> "$GITHUB_OUTPUT"
+          if [[ ! -f failing-ids.json ]]; then
+            jq -n --arg error "Coverage aggregator exited $status without a failure record." \
+              '{schema: 1, ids: [], errors: [$error]}' > failing-ids.json
+          fi
+      - name: Record nightly failing IDs
+        if: always()
+        env:
+          COMMIT: ${{ github.sha }}
+          MATRIX_RESULT: ${{ needs.checks.result }}
+          VISUAL_RESULT: ${{ needs.visual.result }}
+        run: |
+          # Keep the original file compatible with ci-complete.ts --master.
+          jq --arg commit "$COMMIT" --arg matrix "$MATRIX_RESULT" --arg visual "$VISUAL_RESULT" \
+            '. + {commit: $commit} | .errors +=
+              (if $matrix != "success" then ["Checks job result: " + $matrix] else [] end) +
+              (if $visual != "success" then ["Visual job result: " + $visual] else [] end)' \
+            failing-ids.json > failing-ids-nightly.json
+      - name: Upload nightly failure baseline
+        if: always() && github.event_name == 'schedule'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: failing-ids-master
-          path: failing-ids.json
+          name: failing-ids-nightly
+          path: |
+            failing-ids.json
+            failing-ids-nightly.json
           retention-days: 14
           if-no-files-found: error
-      - name: Require all matrix jobs to succeed
+      - name: Collect commits since the baseline
+        if: always()
+        run: |
+          if [[ -s previous-record/commit ]]; then
+            previous=$(cat previous-record/commit)
+            if [[ $previous =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$previous^{commit}" 2>/dev/null; then
+              git log --oneline "$previous..HEAD" > nightly-commits.txt
+            fi
+          fi
+      - name: Write nightly issue text and summary
+        if: always()
+        env:
+          COMMIT: ${{ github.sha }}
+          VISUAL_RESULT: ${{ needs.visual.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          args=(--current failing-ids-nightly.json --commit "$COMMIT" --visual "$VISUAL_RESULT" --run-url "$RUN_URL" --output nightly-issue.md)
+          if [[ -f previous-record/failing-ids.json ]]; then args+=(--previous previous-record/failing-ids.json); fi
+          if [[ -f nightly-commits.txt ]]; then args+=(--commits nightly-commits.txt); fi
+          deno run --allow-read --allow-write scripts/tests/nightly-report.ts "${args[@]}"
+          cat nightly-issue.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload nightly report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: nightly-report
+          path: nightly-issue.md
+          retention-days: 14
+          if-no-files-found: error
+      - name: Require every check and complete coverage
         if: always()
         env:
           MATRIX_RESULT: ${{ needs.checks.result }}
-        run: test "$MATRIX_RESULT" = success
+          VISUAL_RESULT: ${{ needs.visual.result }}
+          COVERAGE_EXIT: ${{ steps.coverage.outputs.exit }}
+        run: |
+          [[ "$MATRIX_RESULT" == success && "$VISUAL_RESULT" == success && "$COVERAGE_EXIT" == 0 ]]
+
+  update-issue:
+    needs: [full-house]
+    if: ${{ always() && github.event_name == 'schedule' && github.ref == 'refs/heads/master' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: nightly-report
+      - name: Update the nightly status issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          issue=$(gh issue list --state open --search '"Nightly test status" in:title' --limit 100 --json number,title --jq '[.[] | select(.title == "Nightly test status")][0].number // empty')
+          if [[ -n $issue ]]; then
+            gh issue edit "$issue" --body-file nightly-issue.md
+          else
+            gh issue create --title "Nightly test status" --body-file nightly-issue.md
+          fi

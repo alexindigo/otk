@@ -19,7 +19,7 @@ PNGS = {f'dark-{width}/{scene}.png' for width in WIDTHS for scene in SCENES}
 CONTRACT = {CONFIG, 'scripts/tests/visual-web.ts', 'tests/support/visual-canon-scenario.ts'}
 CONTRACT.update({'scripts/tests/browser.ts', 'tests/support/visual-canon-content.ts',
                  'tests/support/visual-canon-review.png', 'tests/browser/fixtures/protocol.ts',
-                 'scripts/tests/visual-git.py'})
+                 'scripts/tests/visual-git.py', 'scripts/tests/visual-hook.Containerfile'})
 ATTACHMENTS = ROOT + 'diffs/'
 COVERAGE = ROOT + 'coverage/'
 PRODUCT = ('packages/ui/', 'packages/client/')
@@ -313,6 +313,15 @@ def stage_inputs(source, selected, directory):
     (directory / 'input.json').write_text(json.dumps(selected))
 
 
+def stage_baselines(source, ref, directory):
+    ref = subprocess.check_output(
+        ['git', '-C', source, 'rev-parse', '--verify', ref + '^{commit}'],
+        text=True).strip()
+    selected = selection(source, ref, ref, [], scope=None)
+    stage_inputs(source, selected, directory)
+    print(selected['tracked'])
+
+
 def receipt_errors(receipt, selected):
     if (receipt.get('schema') != 1 or receipt.get('stage') != selected['stage'] or
             any(receipt.get(k) != selected[k] for k in ('base', 'candidate', 'tracked', 'mode')) or
@@ -413,6 +422,21 @@ def selftest():
         bootstrap = selection(work, docs, install, set(setup))
         assert bootstrap['mode'] == 'bootstrap' and len(bootstrap['proposed']) == 16
         assert require_singleton(bootstrap, setup, 2)
+        commit = subprocess.check_output(
+            [*git, '-c', 'user.name=Visual Test', '-c', 'user.email=visual@example.test',
+             'commit-tree', install, '-m', 'baseline'], text=True).strip()
+        subprocess.run([*git, 'update-ref', 'HEAD', commit], check=True)
+        baseline_dir = root / '.git' / 'nightly-input'
+        staged = subprocess.check_output(
+            [sys.executable, __file__, '--baselines', work, 'HEAD', str(baseline_dir)],
+            text=True).strip()
+        baseline = checked_json((baseline_dir / 'input.json').read_text())
+        assert baseline['mode'] == 'check' and baseline['expected'] == []
+        assert baseline['scope'] is None and staged == baseline['tracked']
+        assert baseline['base'] == commit and baseline['candidate'] == commit
+        assert baseline['approved'] == baseline['proposed']
+        for path in PNGS:
+            assert (baseline_dir / 'approved' / path).read_text() == path
         selftest_declared_geometry(work, write_tree, install, registry)
         edit = write_tree({'README': 'updated'})
         clean = selection(work, install, edit, {'README'})
@@ -434,8 +458,18 @@ def selftest():
         assert not reported_regions({'expected': ['toolbar'], 'actual': {}})
         assert not reported_regions({'expected': ['toolbar'], 'actual': {'sidebar': {}}, 'warnings': {'toolbar': 'stale'}})
         rejected(lambda: checked_json('{"changes": [], "changes": []}'))
-    print('visual selection selftest ok (old tree, bootstrap, docs, singleton, deleted project, missing receipt)')
+    print('visual selection selftest ok (old tree, bootstrap, docs, nightly baselines, singleton, deleted project, missing receipt)')
 
 
 if __name__ == '__main__':
-    selftest()
+    if len(sys.argv) == 1:
+        selftest()
+    else:
+        try:
+            if sys.argv[1] == '--baselines':
+                _, source, ref, directory = sys.argv[1:]
+                stage_baselines(source, ref, pathlib.Path(directory))
+            else:
+                sys.exit('usage: visual-git.py [--baselines SOURCE REF DIRECTORY]')
+        except (ValueError, TypeError, KeyError) as error:
+            sys.exit('visual-git: ' + str(error))

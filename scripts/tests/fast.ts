@@ -10,6 +10,8 @@
  */
 import { fromFileUrl, join } from "@std/path";
 import exclusions from "./fast-exclusions.json" with { type: "json" };
+import weights from "./fast-weights.json" with { type: "json" };
+import { observeUnitOutput } from "./unit.ts";
 
 /** Directories whose test files form the lane. */
 export const roots = [
@@ -25,6 +27,13 @@ export const roots = [
 
 /** Test files under the roots that need something the lane does not have. */
 export const excluded: Readonly<Record<string, readonly string[]>> = exclusions;
+
+/** Native exclusions within `test:unit` roots; reuse runs in `test:reuse`. */
+export function nativeUnitFiles(): string[] {
+  return excluded["spawns the native harness binary"].filter((path) =>
+    path.startsWith("tests/unit/") || /^packages\/[^/]+\/tests\//.test(path)
+  ).sort();
+}
 
 /**
  * Permissions of the lane's `deno test`, the narrowest set that works. Read,
@@ -64,6 +73,74 @@ export function laneFiles(paths: Iterable<string>): string[] {
     !path.split("/").includes("node_modules") &&
     roots.some((root) => path.startsWith(`${root}/`))
   ).sort();
+}
+
+function validateShard(index: number, count: number): void {
+  if (
+    !Number.isSafeInteger(index) || !Number.isSafeInteger(count) ||
+    index < 1 || index > count
+  ) {
+    throw new Error("Shard bounds must be integers with 1 <= index <= count");
+  }
+}
+
+/** Parses a one-based shard selection such as `1/2`. */
+export function parseShard(spec: string): { index: number; count: number } {
+  if (!/^[1-9]\d*\/[1-9]\d*$/.test(spec)) {
+    throw new Error(`Invalid shard "${spec}": expected i/n with 1 <= i <= n`);
+  }
+  const [index, count] = spec.split("/").map(Number);
+  validateShard(index, count);
+  return { index, count };
+}
+
+/** Balances measured file weights, using the median for unmeasured files. */
+export function shardFiles(
+  files: readonly string[],
+  weights: Readonly<Record<string, number>>,
+  index: number,
+  count: number,
+): string[] {
+  validateShard(index, count);
+  const known = Object.values(weights).sort((a, b) => a - b);
+  const middle = Math.floor(known.length / 2);
+  const median = known.length === 0
+    ? 1
+    : known.length % 2
+    ? known[middle]
+    : (known[middle - 1] + known[middle]) / 2;
+  const ordered = files.map((path) => ({
+    path,
+    weight: weights[path] ?? median,
+  })).sort((a, b) =>
+    b.weight - a.weight || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)
+  );
+  const shards = Array.from({ length: count }, () => ({
+    files: [] as string[],
+    weight: 0,
+  }));
+  for (const file of ordered) {
+    let lightest = shards[0];
+    for (const shard of shards) {
+      if (shard.weight < lightest.weight) lightest = shard;
+    }
+    lightest.files.push(file.path);
+    lightest.weight += file.weight;
+  }
+  return shards[index - 1].files.sort();
+}
+
+/** Consumes the task separator and lane option before forwarding test arguments. */
+export function laneOptions(args: readonly string[]): {
+  shard?: { index: number; count: number };
+  extra: string[];
+} {
+  const options = args[0] === "--" ? args.slice(1) : args;
+  const spec = options.find((arg) => arg.startsWith("--shard="));
+  return {
+    shard: spec === undefined ? undefined : parseShard(spec.slice(8)),
+    extra: options.filter((arg) => !arg.startsWith("--shard=")),
+  };
 }
 
 /** Builds the child environment from the caller's variables. */
@@ -109,23 +186,66 @@ export async function collectLane(repo: string): Promise<string[]> {
   return laneFiles(paths);
 }
 
+export type FastProcess = {
+  readonly status: Promise<{ readonly code: number }>;
+  readonly stdout: ReadableStream<Uint8Array>;
+  readonly stderr: ReadableStream<Uint8Array>;
+};
+
+/** Runs the selected lane files, failing on uncaught worker errors and skipping empty shards. */
+export async function runFastFiles(
+  files: readonly string[],
+  options: {
+    repo: string;
+    extra?: readonly string[];
+    env?: Record<string, string>;
+    stdout?: WritableStream<Uint8Array>;
+    stderr?: WritableStream<Uint8Array>;
+    spawn?: (args: string[]) => FastProcess;
+  },
+): Promise<number> {
+  console.info(`Fast lane: ${files.length} test files`);
+  if (!files.length) return 0;
+  const args = laneArgs(files, options.extra);
+  const child = options.spawn ? options.spawn(args) : new Deno.Command(
+    Deno.execPath(),
+    {
+      args,
+      cwd: options.repo,
+      clearEnv: true,
+      env: options.env ?? laneEnv((name) => Deno.env.get(name)),
+      stdout: "piped",
+      stderr: "piped",
+    },
+  ).spawn();
+  const [status, stdoutError, stderrError] = await Promise.all([
+    child.status,
+    observeUnitOutput(child.stdout, options.stdout ?? Deno.stdout.writable),
+    observeUnitOutput(child.stderr, options.stderr ?? Deno.stderr.writable),
+  ]);
+  if (stdoutError || stderrError) {
+    console.error("Fast lane failed: Deno reported an uncaught worker error.");
+    return status.code || 1;
+  }
+  return status.code;
+}
+
 async function main(args: string[]): Promise<number> {
+  if (args.includes("--native-unit")) {
+    console.log(nativeUnitFiles().join("\n"));
+    return 0;
+  }
   const repo = fromFileUrl(new URL("../../", import.meta.url));
-  const files = await collectLane(repo);
+  const { shard, extra } = laneOptions(args);
+  const lane = await collectLane(repo);
+  const files = shard
+    ? shardFiles(lane, weights, shard.index, shard.count)
+    : lane;
   if (args.includes("--list")) {
     console.log(files.join("\n"));
     return 0;
   }
-  console.info(`Fast lane: ${files.length} test files`);
-  const child = new Deno.Command(Deno.execPath(), {
-    args: laneArgs(files, args),
-    cwd: repo,
-    clearEnv: true,
-    env: laneEnv((name) => Deno.env.get(name)),
-    stdout: "inherit",
-    stderr: "inherit",
-  }).spawn();
-  return (await child.status).code;
+  return await runFastFiles(files, { repo, extra });
 }
 
 if (import.meta.main) Deno.exit(await main(Deno.args));

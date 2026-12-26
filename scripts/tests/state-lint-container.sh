@@ -132,3 +132,47 @@ state_run() {
     --volume "$state_cache:/deno-cache:$cache_mode,nocopy" --workdir=/src --entrypoint=deno \
     "$state_image" "$@"
 }
+
+state_file_url() {
+  local path=$1 url=file:///src/ char hex i LC_ALL=C
+  for ((i=0; i<${#path}; i++)); do
+    char=${path:i:1}
+    case "$char" in
+      [a-zA-Z0-9/._~-]) url+=$char ;;
+      *) printf -v hex '%%%02X' "'$char"; url+=$hex ;;
+    esac
+  done
+  printf '%s\n' "$url"
+}
+
+state_check_files() {
+  local check=$1 path
+  local -a batch=() args=(--permit-no-files)
+  if [[ $check == fmt ]]; then args+=(--check); fi
+  while IFS= read -r -d '' path; do
+    case "${path,,}" in
+      *.ts|*.tsx|*.mts|*.cts|*.js|*.jsx|*.mjs|*.cjs) ;;
+      *.json|*.jsonc|*.md|*.markdown|*.css|*.scss|*.sass|*.less|*.html|*.htm|*.yaml|*.yml|*.ipynb)
+        [[ $check == fmt ]] || continue ;;
+      *) continue ;;
+    esac
+    # File URLs bypass Deno's glob expansion, including literal * and [ names.
+    # Encoding preserves URL delimiters/control bytes; arrays and bounded batches
+    # preserve NUL-delimited names without exceeding ARG_MAX.
+    batch+=("$(state_file_url "$path")")
+    if ((${#batch[@]} == 100)); then
+      state_run none "$check" "${args[@]}" "${batch[@]}" || return
+      batch=()
+    fi
+  done < "$stage/changed"
+  # Deno applies the staged workspace's fmt/lint excludes. An excluded-only
+  # batch is allowed, but an empty batch must never select the whole repository.
+  if ((${#batch[@]})); then
+    state_run none "$check" "${args[@]}" "${batch[@]}" || return
+  fi
+}
+
+state_check_staged() {
+  git diff --cached --name-only --diff-filter=ACMR -z > "$stage/changed" || return
+  state_check_files fmt && state_check_files lint
+}
