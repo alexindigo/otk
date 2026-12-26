@@ -505,6 +505,12 @@ export function createPctProxmoxManager(pct: PctRunner): ProxmoxManager {
       if (update.net0 !== undefined) {
         args.push("--net0", update.net0);
       }
+      if (update.cores !== undefined) {
+        args.push("--cores", String(update.cores));
+      }
+      if (update.memory !== undefined) {
+        args.push("--memory", String(update.memory));
+      }
       if (args.length === 2) return;
       const res = await pct(args, { signal });
       if (res.code !== 0) {

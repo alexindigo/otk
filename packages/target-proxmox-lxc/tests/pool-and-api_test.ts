@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals, assertRejects } from "@std/assert";
+import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
 import { createHash } from "node:crypto";
 import * as https from "node:https";
 import { join } from "@std/path";
@@ -21,6 +21,8 @@ interface FakeContainer {
   description?: string;
   tags?: string;
   net0?: string;
+  cores?: number;
+  memory?: number;
   ipv4?: string;
   snapshots: Array<{ name: string; createdAt: number }>;
 }
@@ -203,6 +205,10 @@ function createStatefulFakePct(
           ct.tags = value;
         } else if (flag === "--net0") {
           ct.net0 = value;
+        } else if (flag === "--cores") {
+          ct.cores = Number(value);
+        } else if (flag === "--memory") {
+          ct.memory = Number(value);
         }
       }
       return Promise.resolve({ code: 0, stdout: "", stderr: "" });
@@ -467,10 +473,10 @@ Deno.test("pool (SSH pct): merges nesting=1 preserving existing features, overwr
         overrides: { workspace: "/other" },
       }),
     TargetError,
-    "Pool provider proxmox-lxc does not support fork overrides: workspace",
+    "Unsupported Proxmox LXC fork override: workspace",
   );
   assertEquals([overridesError.code, overridesError.status], [
-    "invalid_request",
+    "invalid_override",
     400,
   ]);
   assertEquals(state.commands, []);
@@ -589,6 +595,80 @@ Deno.test("pool (SSH pct): decodes Proxmox VE 9 percent-encoded description duri
 
   await provider.pool.destroy(fork.destroyMeta, fork.externalRef);
   assertEquals(state.containers.has(9000), false);
+});
+
+Deno.test("pool (SSH pct): validateForkOverrides and pct set apply --cores and --memory before start", async () => {
+  const { runner, state } = createStatefulFakePct([
+    {
+      ctid: 900,
+      hostname: "debian13-template",
+      status: "stopped",
+      unprivileged: 1,
+      features: "keyctl=1",
+      snapshots: [],
+    },
+  ]);
+
+  const provider = createProxmoxLxcProvider({ pct: runner });
+  const pool = sshPoolTarget();
+
+  assert(typeof provider.pool.validateForkOverrides === "function");
+  provider.pool.validateForkOverrides(pool, undefined);
+  provider.pool.validateForkOverrides(pool, {});
+  provider.pool.validateForkOverrides(pool, { cores: 2, memory: 2048 });
+
+  const badOverride = assertThrows(
+    () => provider.pool.validateForkOverrides!(pool, { memory: 128 }),
+    TargetError,
+  );
+  assertEquals([badOverride.code, badOverride.status], [
+    "invalid_override",
+    400,
+  ]);
+  const unknownOverride = assertThrows(
+    () => provider.pool.validateForkOverrides!(pool, { region: "sfo3" }),
+    TargetError,
+    "Unsupported Proxmox LXC fork override: region",
+  );
+  assertEquals([unknownOverride.code, unknownOverride.status], [
+    "invalid_override",
+    400,
+  ]);
+  assertEquals(state.commands, []);
+
+  // Fork with explicit cores + memory passes --cores and --memory in pct set BEFORE pct start.
+  const sized = await provider.pool.fork(pool, {
+    instanceID: "f-sized001",
+    installID: "install-alpha",
+    ttlExpiresAt: Date.now() + 3600_000,
+    overrides: { cores: 2, memory: 2048 },
+  });
+  assertEquals(sized.externalRef, "agora/9000");
+  const setIdx = state.commands.findIndex((c) =>
+    c[0] === "set" && c[1] === "9000"
+  );
+  const startIdx = state.commands.findIndex((c) =>
+    c[0] === "start" && c[1] === "9000"
+  );
+  assert(setIdx >= 0 && startIdx > setIdx, "Expected pct set before pct start");
+  const setArgs = state.commands[setIdx];
+  assertEquals(setArgs[setArgs.indexOf("--cores") + 1], "2");
+  assertEquals(setArgs[setArgs.indexOf("--memory") + 1], "2048");
+  assertEquals(state.containers.get(9000)?.cores, 2);
+  assertEquals(state.containers.get(9000)?.memory, 2048);
+
+  // Fork without overrides omits --cores and --memory from pct set.
+  const unsized = await provider.pool.fork(pool, {
+    instanceID: "f-default1",
+    installID: "install-alpha",
+    ttlExpiresAt: Date.now() + 3600_000,
+  });
+  assertEquals(unsized.externalRef, "agora/9001");
+  const defaultSetArgs = state.commands.find((c) =>
+    c[0] === "set" && c[1] === "9001"
+  )!;
+  assertEquals(defaultSetArgs.includes("--cores"), false);
+  assertEquals(defaultSetArgs.includes("--memory"), false);
 });
 
 Deno.test("pool (SSH pct): triple-verified destroy refuses any mismatch and succeeds idempotently when verified or absent", async () => {
@@ -973,6 +1053,8 @@ Deno.test("PVE HTTPS API: secret resolution, UPID task polling, pool fork/collis
         if (form.has("description")) ct.description = form.get("description")!;
         if (form.has("tags")) ct.tags = form.get("tags")!;
         if (form.has("net0")) ct.net0 = form.get("net0")!;
+        if (form.has("cores")) ct.cores = Number(form.get("cores"));
+        if (form.has("memory")) ct.memory = Number(form.get("memory"));
         return Promise.resolve(jsonResp(200, { data: null }));
       }
     }
@@ -1157,10 +1239,26 @@ Deno.test("PVE HTTPS API: secret resolution, UPID task polling, pool fork/collis
   assertEquals(privErr.code, "privileged_template_rejected");
 
   // 2. Unprivileged template forks, retries past UPID collision on 9100 -> 9101, merges nesting=1, discovers IP!
+  const apiOverrideErr = await assertRejects(
+    () =>
+      provider.pool.fork(apiPool(900), {
+        instanceID: "f-api000bad",
+        installID: "inst-api",
+        ttlExpiresAt: Date.now() + 3600_000,
+        overrides: { cores: 64 },
+      }),
+    TargetError,
+  );
+  assertEquals([apiOverrideErr.code, apiOverrideErr.status], [
+    "invalid_override",
+    400,
+  ]);
+
   const fork = await provider.pool.fork(apiPool(900), {
     instanceID: "f-api00002",
     installID: "inst-api",
     ttlExpiresAt: Date.now() + 3600_000,
+    overrides: { cores: 4, memory: 6144 },
   });
   assertEquals(fork.externalRef, "agora/9101");
   assertEquals(fork.config.ctid, 9101);
@@ -1171,6 +1269,8 @@ Deno.test("PVE HTTPS API: secret resolution, UPID task polling, pool fork/collis
   assertEquals(ct.features, "keyctl=1,fuse=1,nesting=1");
   assertEquals(ct.description, "otk-managed=f-api00002");
   assertEquals(ct.tags, "otk;otk-install-inst-api");
+  assertEquals(ct.cores, 4);
+  assertEquals(ct.memory, 6144);
 
   // 3. Snapshots via API + task polling.
   const forkTarget: TargetRecord = {

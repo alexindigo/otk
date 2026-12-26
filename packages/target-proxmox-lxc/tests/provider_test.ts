@@ -25,6 +25,7 @@ import {
   PROXMOX_LXC_DESCRIPTOR,
   publicProxmoxLxcConfig,
   validateProxmoxApiUrl,
+  validateProxmoxLxcForkOverrides,
   validateProxmoxLxcPoolConfig,
   validateProxmoxLxcStaticConfig,
   verifyMergedFeatures,
@@ -750,4 +751,82 @@ Deno.test("guestTransport 'ssh' with SSH management keeps management and guest S
   assert(sshArgs.includes("2222"));
   assert(!sshArgs.includes("otk-lxc"));
   assert(!sshArgs.includes("/home/user/.ssh/agora_ed25519"));
+});
+
+Deno.test("validateProxmoxLxcForkOverrides: validates integer cores/memory bounds and rejects unknown or malformed overrides", () => {
+  assertEquals(validateProxmoxLxcForkOverrides(undefined), {});
+  assertEquals(validateProxmoxLxcForkOverrides({}), {});
+  assertEquals(validateProxmoxLxcForkOverrides({ cores: 1 }), { cores: 1 });
+  assertEquals(validateProxmoxLxcForkOverrides({ cores: 32 }), { cores: 32 });
+  assertEquals(validateProxmoxLxcForkOverrides({ memory: 256 }), {
+    memory: 256,
+  });
+  assertEquals(validateProxmoxLxcForkOverrides({ memory: 65536 }), {
+    memory: 65536,
+  });
+  assertEquals(
+    validateProxmoxLxcForkOverrides({ cores: 2, memory: 2048 }),
+    { cores: 2, memory: 2048 },
+  );
+  assertEquals(
+    validateProxmoxLxcForkOverrides({ cores: "4", memory: "6144" }),
+    { cores: 4, memory: 6144 },
+  );
+
+  for (
+    const bad of [
+      { cores: 0 },
+      { cores: -1 },
+      { cores: 33 },
+      { cores: 2.5 },
+      { cores: Number.NaN },
+      { cores: Number.POSITIVE_INFINITY },
+      { cores: null },
+      { cores: "" },
+      { cores: "0" },
+      { cores: "2.5" },
+      { cores: "abc" },
+      { cores: true },
+      { memory: 0 },
+      { memory: 255 },
+      { memory: 65537 },
+      { memory: -512 },
+      { memory: 1024.5 },
+      { memory: null },
+      { memory: "" },
+      { memory: "2G" },
+      { memory: false },
+    ]
+  ) {
+    const err = assertThrows(
+      () => validateProxmoxLxcForkOverrides(bad),
+      TargetError,
+    );
+    assertEquals([err.code, err.status], ["invalid_override", 400]);
+  }
+
+  const unknownSingle = assertThrows(
+    () => validateProxmoxLxcForkOverrides({ workspace: "/other" }),
+    TargetError,
+    "Unsupported Proxmox LXC fork override: workspace",
+  );
+  assertEquals([unknownSingle.code, unknownSingle.status], [
+    "invalid_override",
+    400,
+  ]);
+
+  const unknownMulti = assertThrows(
+    () =>
+      validateProxmoxLxcForkOverrides({
+        size: "c-8",
+        cores: 2,
+        image: "debian",
+      }),
+    TargetError,
+    "Unsupported Proxmox LXC fork overrides: image, size",
+  );
+  assertEquals([unknownMulti.code, unknownMulti.status], [
+    "invalid_override",
+    400,
+  ]);
 });
