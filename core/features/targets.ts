@@ -209,6 +209,12 @@ export interface TargetPoolLimits {
   readonly maxTtlHours: number;
 }
 
+export interface TargetPoolCapacity {
+  readonly active: number;
+  readonly max: number;
+  readonly available: number;
+}
+
 function positiveInt(value: unknown, fallback: number): number {
   if (typeof value === "number" && Number.isInteger(value) && value >= 1) {
     return value;
@@ -1035,6 +1041,17 @@ export class TargetsFeature implements FrameSource {
     return this.store.list()
       .map((row) => this.#record(row))
       .filter((target) => target.mode === "pool");
+  }
+
+  /** Live pool capacity matching `reserveForkIntent`'s `pool_limit` predicate 1:1. */
+  poolCapacity(pool: TargetRecord): TargetPoolCapacity {
+    const max = poolLimitsOf(pool).maxInstances;
+    const active = this.store.countForksForPool(pool.id);
+    return {
+      active,
+      max,
+      available: Math.max(0, max - active),
+    };
   }
 
   /** Fork an ephemeral instance from a granted pool with durable pre-create intent and post-fork grant verification. */

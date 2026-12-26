@@ -742,8 +742,10 @@ export async function answerTargetBrokerRequest(
           return {
             id: target.id,
             label: target.label,
+            provider: target.provider,
             mode,
             state: "pool",
+            capacity: feature.poolCapacity(target),
             workspace,
             capabilities: target.capabilities,
           };
@@ -757,6 +759,7 @@ export async function answerTargetBrokerRequest(
         return {
           id: target.id,
           label: target.label,
+          provider: target.provider,
           mode,
           state,
           workspace,

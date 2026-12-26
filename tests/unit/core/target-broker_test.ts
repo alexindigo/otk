@@ -2379,3 +2379,239 @@ test("expected 429 pool/scope limit errors log a concise single line via console
     await db.close();
   }
 });
+
+test("GET /targets exposes pool capacity + provider, and otk-target list/fork support multi-pool 429 fallback, non-429 fast-fail, and --wait retry", async () => {
+  const db = new OtkDb(await fixture(), [computeTargetsMigrations], {
+    busyms: 5000,
+  });
+  const root = await fixture();
+  const home = join(root, "home");
+  await Deno.mkdir(home, { recursive: true });
+
+  const poolMock = createFakePoolProvider();
+  const store = new ComputeTargetsStore(db);
+  const feature = new TargetsFeature(store, [poolMock.provider]);
+  let onLimitHit: (() => void) | undefined;
+  const broker = new TargetBroker(feature, {
+    onError: (_context, error) => {
+      if (isExpectedLimitError(error)) {
+        onLimitHit?.();
+      }
+    },
+  });
+  const scope = { kind: "program", id: "prog-sched" } as const;
+
+  store.upsert({
+    id: "static-box",
+    label: "Static Box",
+    provider: "fake-pool-vm",
+    mode: "static",
+    config: { workspace: "/home/tester/static" },
+    capabilities: {},
+  });
+  store.upsert({
+    id: "pool-primary",
+    label: "Primary Pool",
+    provider: "fake-pool-vm",
+    mode: "pool",
+    config: {
+      workspace: "/home/tester/primary",
+      maxInstances: 1,
+      maxInstancesPerScope: 1,
+    },
+    capabilities: {},
+  });
+  store.upsert({
+    id: "pool-fallback",
+    label: "Fallback Pool",
+    provider: "fake-pool-vm",
+    mode: "pool",
+    config: {
+      workspace: "/home/tester/fallback",
+      maxInstances: 2,
+      maxInstancesPerScope: 1,
+    },
+    capabilities: {},
+  });
+  store.grant(scope, "static-box");
+  store.grant(scope, "pool-primary");
+  store.grant(scope, "pool-fallback");
+
+  const installed = await installTargets(home);
+  const lease = await broker.open({ scope, directory: installed });
+  const homeEnv = { HOME: home };
+
+  try {
+    // 1. Help documents comma-separated pools and --wait [SECONDS].
+    const help = await runCliWithEnv(installed.cliPath, homeEnv, [
+      "fork",
+      "--help",
+    ]);
+    assertEquals(help.code, 0, help.stderr);
+    assert(help.stdout.includes("<pool>[,<pool2>,...]"));
+    assert(help.stdout.includes("--wait [SECONDS]"));
+
+    // 2. Initial list: JSON includes provider + capacity; tabular shows pool (active/max).
+    const initialJsonOut = await runCliWithEnv(installed.cliPath, homeEnv, [
+      "list",
+      "--json",
+    ]);
+    assertEquals(initialJsonOut.code, 0, initialJsonOut.stderr);
+    const initialJson = JSON.parse(initialJsonOut.stdout) as {
+      targets: Array<{
+        id: string;
+        provider?: string;
+        mode: string;
+        capacity?: { active: number; max: number; available: number };
+      }>;
+    };
+    const staticEntry = initialJson.targets.find((t) => t.id === "static-box");
+    assertEquals(staticEntry?.provider, "fake-pool-vm");
+    assertEquals(staticEntry?.capacity, undefined);
+
+    const primaryEntry = initialJson.targets.find((t) =>
+      t.id === "pool-primary"
+    );
+    assertEquals(primaryEntry?.provider, "fake-pool-vm");
+    assertEquals(primaryEntry?.capacity, { active: 0, max: 1, available: 1 });
+
+    const fallbackEntry = initialJson.targets.find((t) =>
+      t.id === "pool-fallback"
+    );
+    assertEquals(fallbackEntry?.provider, "fake-pool-vm");
+    assertEquals(fallbackEntry?.capacity, { active: 0, max: 2, available: 2 });
+
+    const initialTable = await runCliWithEnv(installed.cliPath, homeEnv, [
+      "list",
+    ]);
+    assertEquals(initialTable.code, 0, initialTable.stderr);
+    assert(
+      initialTable.stdout.includes("pool-primary\tPrimary Pool\tpool (0/1)"),
+    );
+    assert(
+      initialTable.stdout.includes("pool-fallback\tFallback Pool\tpool (0/2)"),
+    );
+
+    // 3. Fill pool-primary (1/1) via comma-separated fork list.
+    const firstFork = await runCliWithEnv(installed.cliPath, homeEnv, [
+      "fork",
+      "pool-primary,pool-fallback",
+      "job-1",
+      "--json",
+    ]);
+    assertEquals(firstFork.code, 0, firstFork.stderr);
+    const fork1 = JSON.parse(firstFork.stdout) as {
+      id: string;
+      poolID: string;
+    };
+    assertEquals(fork1.poolID, "pool-primary");
+
+    // 4. Second fork spills over to pool-fallback on 429 pool_limit.
+    const secondFork = await runCliWithEnv(installed.cliPath, homeEnv, [
+      "fork",
+      "pool-primary,pool-fallback",
+      "job-2",
+      "--json",
+    ]);
+    assertEquals(secondFork.code, 0, secondFork.stderr);
+    const fork2 = JSON.parse(secondFork.stdout) as {
+      id: string;
+      poolID: string;
+    };
+    assertEquals(fork2.poolID, "pool-fallback");
+
+    // Verify updated capacity in both tabular and JSON list output.
+    const busyTable = await runCliWithEnv(installed.cliPath, homeEnv, ["list"]);
+    assertEquals(busyTable.code, 0, busyTable.stderr);
+    assert(busyTable.stdout.includes("pool-primary\tPrimary Pool\tpool (1/1)"));
+    assert(
+      busyTable.stdout.includes("pool-fallback\tFallback Pool\tpool (1/2)"),
+    );
+
+    const busyJsonOut = await runCliWithEnv(installed.cliPath, homeEnv, [
+      "list",
+      "--json",
+    ]);
+    assertEquals(busyJsonOut.code, 0, busyJsonOut.stderr);
+    const busyJson = JSON.parse(busyJsonOut.stdout) as {
+      targets: Array<{
+        id: string;
+        capacity?: { active: number; max: number; available: number };
+      }>;
+    };
+    assertEquals(
+      busyJson.targets.find((t) => t.id === "pool-primary")?.capacity,
+      { active: 1, max: 1, available: 0 },
+    );
+    assertEquals(
+      busyJson.targets.find((t) => t.id === "pool-fallback")?.capacity,
+      { active: 1, max: 2, available: 1 },
+    );
+
+    // 5. All pools at limit (pool_limit on primary, scope_limit on fallback) without --wait exits 1.
+    const exhausted = await runCliWithEnv(installed.cliPath, homeEnv, [
+      "fork",
+      "pool-primary,pool-fallback",
+      "job-3",
+    ]);
+    assertEquals(exhausted.code, 1);
+    assert(exhausted.stderr.includes("HTTP 429"));
+    assert(exhausted.stderr.includes("Scope instance limit"));
+
+    // 6. --wait retries until a fork is destroyed and then succeeds on the freed pool.
+    const firstLimitSeen = Promise.withResolvers<void>();
+    let limitHits = 0;
+    onLimitHit = () => {
+      limitHits++;
+      if (limitHits >= 2) {
+        firstLimitSeen.resolve();
+      }
+    };
+    const waitingPromise = runCliWithEnv(
+      installed.cliPath,
+      { ...homeEnv, OTK_TARGETS_WAIT_INTERVAL: "0.01" },
+      [
+        "fork",
+        "pool-primary,pool-fallback",
+        "waited-job",
+        "--wait",
+        "30",
+        "--json",
+      ],
+    );
+    await firstLimitSeen.promise;
+    onLimitHit = undefined;
+    await feature.destroyFork(fork1.id);
+
+    const waitedOut = await waitingPromise;
+    assertEquals(waitedOut.code, 0, waitedOut.stderr);
+    const fork3 = JSON.parse(waitedOut.stdout) as {
+      id: string;
+      poolID: string;
+      label: string;
+    };
+    assertEquals(fork3.poolID, "pool-primary");
+    assertEquals(fork3.label, "waited-job");
+
+    // 7. Non-429 error (404 missing pool) fails fast without falling through to a free pool.
+    await feature.destroyFork(fork2.id);
+    const liveBeforeFastFail = poolMock.live.size;
+    const fastFail = await runCliWithEnv(installed.cliPath, homeEnv, [
+      "fork",
+      "missing-pool,pool-fallback",
+      "should-not-create",
+    ]);
+    assertEquals(fastFail.code, 1);
+    assert(fastFail.stderr.includes("HTTP 404"));
+    assertEquals(poolMock.live.size, liveBeforeFastFail);
+
+    // Clean up remaining fork.
+    await feature.destroyFork(fork3.id);
+    assertEquals(poolMock.live.size, 0);
+  } finally {
+    await lease.close();
+    await broker.close();
+    feature.close();
+    await db.close();
+  }
+});

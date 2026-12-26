@@ -34,12 +34,14 @@ import base64
 import hashlib
 import http.client
 import json
+import math
 import os
 import signal
 import socket
 import sys
 import tarfile
 import tempfile
+import time
 import urllib.parse
 
 
@@ -139,20 +141,29 @@ def open_conn(timeout: float | None = None) -> tuple[UnixHTTPConnection, str | N
     return UnixHTTPConnection(path, timeout=timeout), token
 
 
-def read_error(resp: http.client.HTTPResponse) -> str:
+def read_error_details(resp: http.client.HTTPResponse) -> tuple[str, str | None]:
     raw = resp.read().decode("utf-8", errors="replace").strip()
     if raw:
         try:
             parsed = json.loads(raw)
             if isinstance(parsed, dict) and isinstance(parsed.get("error"), str):
-                return parsed["error"]
+                raw_code = parsed.get("code")
+                code = raw_code if isinstance(raw_code, str) else None
+                return parsed["error"], code
         except json.JSONDecodeError:
             pass
-        return raw
-    return f"HTTP {resp.status} {resp.reason}"
+        return raw, None
+    return f"HTTP {resp.status} {resp.reason}", None
 
 
-def request_json(method: str, path: str, body=None):
+def read_error(resp: http.client.HTTPResponse) -> str:
+    message, _ = read_error_details(resp)
+    return message
+
+
+def request_json_raw(
+    method: str, path: str, body=None
+) -> tuple[int, dict, str | None, str | None]:
     conn, token = open_conn()
     try:
         extra: dict[str, str] = {}
@@ -164,13 +175,22 @@ def request_json(method: str, path: str, body=None):
         conn.request(method, path, body=payload, headers=auth_headers(token, extra))
         resp = conn.getresponse()
         if resp.status < 200 or resp.status >= 300:
-            fail(f"{read_error(resp)} (HTTP {resp.status})")
+            err_msg, err_code = read_error_details(resp)
+            return resp.status, {}, err_msg, err_code
         raw = resp.read().decode("utf-8")
-        return json.loads(raw) if raw.strip() else {}
+        return resp.status, (json.loads(raw) if raw.strip() else {}), None, None
     except (OSError, http.client.HTTPException) as exc:
         fail(f"broker connection failed: {exc}")
+        raise
     finally:
         conn.close()
+
+
+def request_json(method: str, path: str, body=None):
+    status, data, err_msg, _ = request_json_raw(method, path, body)
+    if status < 200 or status >= 300:
+        fail(f"{err_msg or f'HTTP {status}'} (HTTP {status})")
+    return data
 
 
 def cancel_job(job_id: str) -> None:
@@ -200,6 +220,21 @@ def cancel_job(job_id: str) -> None:
             pass
 
 
+def format_list_state(item: dict) -> str:
+    state = str(item.get("state", "unknown"))
+    if item.get("mode") == "pool":
+        cap = item.get("capacity")
+        if (
+            isinstance(cap, dict)
+            and isinstance(cap.get("active"), int)
+            and not isinstance(cap.get("active"), bool)
+            and isinstance(cap.get("max"), int)
+            and not isinstance(cap.get("max"), bool)
+        ):
+            return f"pool ({cap['active']}/{cap['max']})"
+    return state
+
+
 def cmd_list(args: list[str]) -> None:
     as_json = "--json" in args
     data = request_json("GET", "/targets")
@@ -211,7 +246,8 @@ def cmd_list(args: list[str]) -> None:
         print("No compute targets granted.")
         return
     for item in targets:
-        print(f"{item['id']}\\t{item['label']}\\t{item.get('state', 'unknown')}\\t{item.get('workspace', '')}")
+        state_text = format_list_state(item)
+        print(f"{item['id']}\\t{item['label']}\\t{state_text}\\t{item.get('workspace', '')}")
 
 
 def cmd_status(args: list[str]) -> None:
@@ -512,8 +548,11 @@ def cmd_snapshot(args: list[str]) -> None:
         fail(f"unknown snapshot subcommand: {action}")
 
 
+DEFAULT_WAIT_SECONDS = 600
+WAIT_BACKOFF_SECONDS = (5.0, 10.0, 15.0)
+LIMIT_ERROR_CODES = ("pool_limit", "scope_limit")
 FORK_USAGE = (
-    "usage: otk-target fork <pool-id> [name] [--ttl-hours N] [--json]\\n"
+    "usage: otk-target fork <pool>[,<pool2>,...] [name] [--ttl-hours N] [--wait [SECONDS]] [--json]\\n"
     "                       [--image IMAGE] [--size SIZE] [--region REGION]\\n"
     "                       [--ssh-user USER] [--workspace PATH]\\n"
     "                       [--volume-snapshot SNAPSHOT] [--volume-size-gb GB] [--mount PATH]\\n"
@@ -540,13 +579,63 @@ def parse_fork_override(flag: str, value: str) -> tuple[str, str]:
     return key, override_value
 
 
-def cmd_fork(args: list[str]) -> None:
-    if "-h" in args or "--help" in args:
-        print(FORK_USAGE)
-        print("Value flags accept --flag VALUE or --flag=VALUE.")
-        return
+def parse_pool_list(raw: str) -> list[str]:
+    pools = [part.strip() for part in raw.split(",") if part.strip()]
+    if not pools:
+        fail("at least one pool ID is required")
+    return pools
+
+
+def looks_numeric(token: str) -> bool:
+    if not token:
+        return False
+    try:
+        float(token)
+        return True
+    except ValueError:
+        return False
+
+
+def parse_wait_seconds(raw: str) -> int:
+    if not raw or not raw.isascii() or not raw.isdigit():
+        fail("--wait requires a positive integer number of seconds")
+    value = int(raw)
+    if value <= 0:
+        fail("--wait requires a positive integer number of seconds")
+    return value
+
+
+def resolve_wait_base_interval() -> float | None:
+    raw = os.environ.get("OTK_TARGETS_WAIT_INTERVAL")
+    if raw is None or not raw.strip():
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        fail("OTK_TARGETS_WAIT_INTERVAL must be a positive number")
+        raise
+    if not math.isfinite(value) or value <= 0:
+        fail("OTK_TARGETS_WAIT_INTERVAL must be a positive number")
+    return value
+
+
+def is_limit_error(status: int, code: str | None) -> bool:
+    return status == 429 and code in LIMIT_ERROR_CODES
+
+
+def next_wait_backoff(attempt: int, base_interval: float | None = None) -> float:
+    if base_interval is not None:
+        return base_interval * min(attempt + 1, 3)
+    idx = min(max(attempt, 0), len(WAIT_BACKOFF_SECONDS) - 1)
+    return WAIT_BACKOFF_SECONDS[idx]
+
+
+def parse_fork_args(
+    args: list[str],
+) -> tuple[list[str], dict[str, object], int | None, bool]:
     as_json = False
     ttl_hours: float | None = None
+    wait_seconds: int | None = None
     overrides: dict[str, str] = {}
     pos: list[str] = []
     i = 0
@@ -575,6 +664,19 @@ def cmd_fork(args: list[str]) -> None:
             if ttl_hours <= 0:
                 fail("--ttl-hours requires a positive number")
             i += 1
+        elif arg == "--wait":
+            if i + 1 < len(args) and (
+                looks_numeric(args[i + 1])
+                or (len(pos) >= 2 and not args[i + 1].startswith("-"))
+            ):
+                wait_seconds = parse_wait_seconds(args[i + 1])
+                i += 2
+            else:
+                wait_seconds = DEFAULT_WAIT_SECONDS
+                i += 1
+        elif arg.startswith("--wait="):
+            wait_seconds = parse_wait_seconds(arg.split("=", 1)[1])
+            i += 1
         elif flag in FORK_OVERRIDE_FLAGS or flag == "--override":
             if not separator:
                 if i + 1 >= len(args) or args[i + 1].startswith("--"):
@@ -591,7 +693,7 @@ def cmd_fork(args: list[str]) -> None:
             i += 1
     if len(pos) < 1 or len(pos) > 2:
         fail(FORK_USAGE)
-    pool_id = pos[0]
+    pools = parse_pool_list(pos[0])
     body: dict[str, object] = {}
     if len(pos) == 2:
         body["name"] = pos[1]
@@ -599,13 +701,68 @@ def cmd_fork(args: list[str]) -> None:
         body["ttlHours"] = ttl_hours
     if overrides:
         body["overrides"] = overrides
-    pid = urllib.parse.quote(pool_id, safe="")
-    data = request_json("POST", f"/targets/{pid}/fork", body)
+    return pools, body, wait_seconds, as_json
+
+
+def fork_with_fallback(
+    pools: list[str],
+    body: dict[str, object],
+    wait_seconds: int | None = None,
+    request_fn=request_json_raw,
+    clock_fn=time.monotonic,
+    sleep_fn=time.sleep,
+    base_interval: float | None = None,
+) -> tuple[str, dict]:
+    deadline = (clock_fn() + wait_seconds) if wait_seconds is not None else None
+    attempt = 0
+    while True:
+        last_limit_status: int | None = None
+        last_limit_error: str | None = None
+        for pool_id in pools:
+            pid = urllib.parse.quote(pool_id, safe="")
+            status, data, err_msg, err_code = request_fn(
+                "POST", f"/targets/{pid}/fork", body
+            )
+            if 200 <= status < 300:
+                return pool_id, data
+            if is_limit_error(status, err_code):
+                last_limit_status = status
+                last_limit_error = err_msg or f"HTTP {status}"
+                continue
+            fail(f"{err_msg or f'HTTP {status}'} (HTTP {status})")
+        if deadline is None:
+            fail(f"{last_limit_error} (HTTP {last_limit_status})")
+        remaining = deadline - clock_fn()
+        if remaining <= 0:
+            fail(f"{last_limit_error} (HTTP {last_limit_status})")
+        sleep_duration = min(next_wait_backoff(attempt, base_interval), remaining)
+        if sleep_duration > 0:
+            sleep_fn(sleep_duration)
+        attempt += 1
+
+
+def cmd_fork(args: list[str]) -> None:
+    if "-h" in args or "--help" in args:
+        print(FORK_USAGE)
+        print("Comma-separated pools are tried in order on HTTP 429 capacity limits.")
+        print(
+            f"Use --wait [SECONDS] (default {DEFAULT_WAIT_SECONDS}) to retry with bounded backoff."
+        )
+        print("Value flags accept --flag VALUE or --flag=VALUE.")
+        return
+    pools, body, wait_seconds, as_json = parse_fork_args(args)
+    base_interval = resolve_wait_base_interval()
+    chosen_pool, data = fork_with_fallback(
+        pools,
+        body,
+        wait_seconds=wait_seconds,
+        base_interval=base_interval,
+    )
     if as_json:
         print(json.dumps(data, indent=2))
         return
     print(
-        f"{data.get('id', '')}\\tpool={data.get('poolID', pool_id)}\\texpires_at={data.get('ttlExpiresAt', '')}\\tworkspace={data.get('workspace', '')}"
+        f"{data.get('id', '')}\\tpool={data.get('poolID', chosen_pool)}\\texpires_at={data.get('ttlExpiresAt', '')}\\tworkspace={data.get('workspace', '')}"
     )
 
 
