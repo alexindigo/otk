@@ -108,7 +108,7 @@ test("selected directory catalog operations stay on the selected session owner",
       "host:release",
     ]);
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -166,7 +166,7 @@ test("native retained identities are partitioned at startup and refreshed for th
   } finally {
     await instances.default.stop();
     await runtime.stop();
-    db.close();
+    await db.close();
   }
 });
 test("a settled catalog lease releases after result receipt without closing its socket", async () => {
@@ -257,7 +257,7 @@ test("a settled catalog lease releases after result receipt without closing its 
     assertEquals(released, 1);
   } finally {
     await coordinator.stop();
-    db.close();
+    await db.close();
   }
 });
 test("2.214: a lease scoped to an instance publishes that instance beside unavailable siblings", async () => {
@@ -335,7 +335,7 @@ test("2.214: a lease scoped to an instance publishes that instance beside unavai
     );
   } finally {
     controller.abort();
-    db.close();
+    await db.close();
   }
 });
 
@@ -484,7 +484,7 @@ test("initial ready models and agents catalog from port.watch publishes chunks w
     client.stop();
     socket.abort();
     await coordinator.stop();
-    db.close();
+    await db.close();
   }
 });
 
@@ -647,7 +647,7 @@ test("older initial port.watch return does not clobber or duplicate a newer list
     client.stop();
     socket.abort();
     await coordinator.stop();
-    db.close();
+    await db.close();
   }
 });
 
@@ -790,6 +790,6 @@ test("files-only catalogs.watch returns an explicit retain acknowledgement witho
     assertEquals(frames, []);
   } finally {
     controller.abort();
-    db.close();
+    await db.close();
   }
 });

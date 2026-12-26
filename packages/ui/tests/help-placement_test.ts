@@ -10,15 +10,22 @@ const viewport = { left: 0, right: 100, top: 0, bottom: 100 };
 const blocked = { left: 10, right: 20, top: 30, bottom: 40 };
 const clear = { left: 20, right: 40, top: 30, bottom: 40 };
 
+function measurement(face: typeof clear) {
+  return { panel: face, face };
+}
+
 Deno.test("help accepts a clear side and rejects fully blocked placements", () => {
   assertEquals(
     chooseHelpSide(viewport, [blocked], (side) => {
-      if (side === "above") return { ...blocked, top: -1 };
-      return side === "after" ? clear : blocked;
+      if (side === "above") return measurement({ ...blocked, top: -1 });
+      return measurement(side === "after" ? clear : blocked);
     }),
     "after",
   );
-  assertEquals(chooseHelpSide(viewport, [blocked], () => blocked), undefined);
+  assertEquals(
+    chooseHelpSide(viewport, [blocked], () => measurement(blocked)),
+    undefined,
+  );
 });
 
 Deno.test("help prefers viable inline sides before trying block sides", () => {
@@ -31,24 +38,40 @@ Deno.test("help prefers viable inline sides before trying block sides", () => {
   const beforeFits = { ...faces, before: clear };
   const bothFit = { ...beforeFits, after: clear };
   assertEquals(
-    chooseHelpSide(viewport, [blocked], (side) => bothFit[side]),
+    chooseHelpSide(viewport, [blocked], (side) => measurement(bothFit[side])),
     "after",
   );
   assertEquals(
-    chooseHelpSide(viewport, [blocked], (side) => beforeFits[side]),
+    chooseHelpSide(
+      viewport,
+      [blocked],
+      (side) => measurement(beforeFits[side]),
+    ),
     "before",
   );
   assertEquals(
-    chooseHelpSide(viewport, [blocked], (side) => faces[side]),
+    chooseHelpSide(viewport, [blocked], (side) => measurement(faces[side])),
     "above",
   );
   assertEquals(
     chooseHelpSide(
       viewport,
       [blocked, faces.above, faces.below],
-      (side) => faces[side],
+      (side) => measurement(faces[side]),
     ),
     undefined,
+  );
+});
+
+Deno.test("help skips an inline strip narrower than its readable face", () => {
+  assertEquals(
+    chooseHelpSide(viewport, [blocked], (side) => {
+      const face = { ...clear, top: 45, bottom: 55 };
+      return side === "after" || side === "before"
+        ? { panel: { ...face, right: 25 }, face }
+        : measurement(face);
+    }),
+    "above",
   );
 });
 
@@ -69,10 +92,11 @@ Deno.test("help binds the chosen side and ignores unpainted controls", () => {
   const panel = {
     dataset: { helpSide: "" },
     contains: () => false,
-  };
-  const face = {
     getBoundingClientRect: () =>
       panel.dataset.helpSide === "below" ? clear : blocked,
+  };
+  const face = {
+    getBoundingClientRect: panel.getBoundingClientRect,
   };
   assertEquals(
     placeHelp(
@@ -139,10 +163,6 @@ Deno.test("help insets viewport bounds by --popover-gutter so edge-hugging inlin
     getBoundingClientRect: () => rightAnchor,
     contains: () => false,
   };
-  const panel = {
-    dataset: { helpSide: "" },
-    contains: () => false,
-  };
   const faces = {
     // Fits within raw [0, 100], but encroaches into the 8px right gutter (> 92).
     after: { left: 90, right: 98, top: 30, bottom: 40 },
@@ -151,6 +171,17 @@ Deno.test("help insets viewport bounds by --popover-gutter so edge-hugging inlin
     above: { left: 20, right: 80, top: 10, bottom: 20 },
     below: { left: 20, right: 80, top: 50, bottom: 60 },
   };
+  const panel = {
+    dataset: { helpSide: "" },
+    contains: () => false,
+    getBoundingClientRect: () => {
+      const side = panel.dataset.helpSide as keyof typeof faces;
+      return side === "before" && clipsLeft
+        ? { ...faces.before, left: -4 }
+        : faces[side];
+    },
+  };
+  let clipsLeft = false;
   const face = {
     getBoundingClientRect: () =>
       faces[panel.dataset.helpSide as keyof typeof faces],
@@ -165,8 +196,8 @@ Deno.test("help insets viewport bounds by --popover-gutter so edge-hugging inlin
   );
   assertEquals(panel.dataset.helpSide, "before");
 
-  // Mirror on the left edge: "before" encroaching past left gutter (< 8) falls through to "above".
-  faces.before = { left: 4, right: 60, top: 30, bottom: 40 };
+  // The card fits, but a clipped wrapper disqualifies the whole placement.
+  clipsLeft = true;
   panel.dataset.helpSide = "";
   assertEquals(
     placeHelp(

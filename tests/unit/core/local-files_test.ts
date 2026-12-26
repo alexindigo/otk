@@ -114,9 +114,10 @@ Deno.test("local file facts check roots, symlinks, credentials and regular files
       status: "file",
       resolved: join(home, "a.txt"),
       size: 5,
-      preview: "text",
+      preview: "none",
     });
     assert(facts[1].status === "file");
+    assertEquals(facts[1].preview, "text");
     assertEquals(facts[2], {
       ...facts[1],
       path: paths[2],
@@ -126,6 +127,7 @@ Deno.test("local file facts check roots, symlinks, credentials and regular files
       ...facts[1],
       path: paths[4],
       resolved: join(root, "into.txt"),
+      preview: "none",
     });
     assertEquals(facts[5], {
       path: ".",
@@ -224,6 +226,31 @@ const testPng = (width = 320, height = 200, size = 33) => {
   view.setUint32(20, height);
   return png;
 };
+
+Deno.test("file facts keep actions for images outside either preview boundary", () =>
+  tree(async ({ files, home, work }) => {
+    const png = testPng();
+    const inside = join(work, "inside.png");
+    const outside = join(home, "outside.png");
+    const inbound = join(home, "inbound.png");
+    const outbound = join(work, "outbound.png");
+    await Deno.writeFile(inside, png);
+    await Deno.writeFile(outside, png);
+    await Deno.symlink(inside, inbound);
+    await Deno.symlink(outside, outbound);
+
+    const paths = [inside, outside, inbound, outbound];
+    assertEquals(
+      await files.stat(work, paths),
+      paths.map((path) => ({
+        path,
+        status: "file",
+        resolved: path,
+        size: png.length,
+        preview: path === inside ? "image" : "none",
+      })),
+    );
+  }));
 
 Deno.test({
   name: "regular paths do not substitute for an unavailable descriptor proof",

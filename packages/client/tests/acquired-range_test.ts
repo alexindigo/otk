@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals, assertThrows } from "@std/assert";
+import { assertEquals, assertStrictEquals, assertThrows } from "@std/assert";
 import type { Message, MessagePage } from "@otk/protocol";
 import { createAcquiredRange } from "../acquired-range.ts";
+import { createTranscriptProjection } from "../transcript-projection.ts";
 
 const messages = (...positions: number[]): Message[] =>
   positions.map((n) => ({
@@ -17,6 +18,224 @@ const page = (
 ) => ({ items: messages(...positions), older } satisfies Partial<MessagePage>);
 const same = { same: true };
 const changed = { same: false };
+
+// Every read places the queue after the history it was read with.
+const queued = (n: number, created = n): Message => ({
+  ...messages(n)[0],
+  role: "user",
+  time: { created },
+  inbox: { delivery: "queue" },
+});
+
+Deno.test("a disjoint head retires every queue row it no longer lists", () => {
+  const coverage = createAcquiredRange();
+  const held = [...messages(1, 2), queued(3), queued(4)];
+  coverage.head({ items: held, older: null }, [], changed);
+  // Both prompts are older than this page, so its rows alone prove nothing
+  // about them. Its queue does: m3 left it, m4 still waits.
+  const next = {
+    items: [...page("b20", 20, 21).items, queued(4, 22)],
+    older: "b20",
+  };
+  assertEquals(coverage.head(next, held, changed).deleted, ["m3"]);
+  assertEquals(coverage.known("m3"), false);
+  assertEquals(coverage.known("m4"), true);
+  // Committed history outside the page stays held behind the gap.
+  assertEquals(coverage.known("m1"), true);
+  assertEquals(coverage.gaps().map(({ older }) => older), ["m2"]);
+});
+
+Deno.test("a queue row never joins histories it was not part of", () => {
+  for (const source of ["head", "preview", "live"] as const) {
+    for (const delivered of [false, true]) {
+      const coverage = createAcquiredRange();
+      const held = [...messages(1, 2), queued(3)];
+      if (source === "head") {
+        coverage.head({ items: held, older: null }, [], changed);
+      } else if (source === "preview") coverage.preview(held, []);
+      else {
+        coverage.head({ items: messages(1, 2), older: null }, [], changed);
+        coverage.observe(held[2], true);
+      }
+      // The same prompt is on both sides, waiting or since delivered, but
+      // the rows between m2 and m20 were never read.
+      const prompt = delivered
+        ? { ...messages(3)[0], time: { created: 21 } }
+        : queued(3, 21);
+      const next = { items: [...messages(20), prompt], older: "b20" };
+      assertEquals(coverage.head(next, held, changed), {
+        joined: false,
+        deleted: [],
+      });
+      assertEquals(coverage.gaps().map(({ newer, older }) => [older, newer]), [
+        ["m2", "m20"],
+      ]);
+    }
+  }
+});
+
+Deno.test("a preview does not retire queue rows it cannot vouch for", () => {
+  const coverage = createAcquiredRange();
+  const held = [...messages(1), queued(2)];
+  coverage.head({ items: held, older: null }, [], changed);
+  assertEquals(coverage.preview(messages(20, 21), held).deleted, []);
+});
+
+Deno.test("a gap keeps its key after pruning the row that named it", () => {
+  const coverage = createAcquiredRange();
+  coverage.preview(messages(1, 2), []);
+  coverage.head(page("b9", 9, 10), messages(1, 2), changed);
+  assertEquals(coverage.gaps(), [{ key: "gap:m2", newer: "m9", older: "m2" }]);
+  coverage.remove("m2");
+  assertEquals(coverage.gaps(), [{ key: "gap:m2", newer: "m9", older: "m1" }]);
+});
+
+Deno.test("joining an older range retires its gap key", () => {
+  const coverage = createAcquiredRange();
+  coverage.preview(messages(1, 2), []);
+  coverage.head(page("b9", 9, 10), messages(1, 2), changed);
+  assertEquals(coverage.gaps()[0].key, "gap:m2");
+  coverage.extend("range:m10", "b9", "b2", messages(2, 3));
+  assertEquals(coverage.gaps(), []);
+  coverage.head(page("b20", 20), messages(1, 2, 3, 9, 10), same);
+  assertEquals(coverage.gaps(), [{
+    key: "gap:m10",
+    newer: "m20",
+    older: "m10",
+  }]);
+});
+
+Deno.test("a reused message ID cannot collide with a live range's gap key", () => {
+  const coverage = createAcquiredRange();
+  coverage.preview(messages(1, 2), []);
+  coverage.head(page("b9", 9, 10), messages(1, 2), changed);
+  assertEquals(coverage.gaps()[0].key, "gap:m2");
+  coverage.remove("m2");
+  const reused = { ...messages(2)[0], time: { created: 12 } };
+  coverage.head({ items: [reused], older: "b12" }, messages(1, 9, 10), changed);
+  coverage.head(page("b20", 20), [...messages(1, 9, 10), reused], changed);
+  assertEquals(coverage.gaps().map(({ key }) => key), [
+    "gap:m2:1",
+    "gap:m10",
+    "gap:m2",
+  ]);
+});
+
+Deno.test("trim keeps the gap key on the piece that keeps the range key", () => {
+  const coverage = createAcquiredRange();
+  coverage.preview(messages(1, 2, 3, 4, 5), []);
+  coverage.head(page("b9", 9, 10), messages(1, 2, 3, 4, 5), changed);
+  assertEquals(coverage.gaps()[0].key, "gap:m5");
+  coverage.trim(
+    messages(1, 2, 3, 4, 5, 9, 10).map(({ id }) => id),
+    new Set(["m2", "m5"]),
+  );
+  assertEquals(coverage.ranges().map(({ key }) => key), [
+    "range:m10",
+    "range:m5",
+    "range:m1",
+  ]);
+  assertEquals(coverage.gaps(), [
+    { key: "gap:m5", newer: "m9", older: "m4" },
+    { key: "gap:m1", newer: "m3", older: "m1" },
+  ]);
+});
+
+Deno.test("a cached preview joins an overlapping head, removing only covered absences", () => {
+  const coverage = createAcquiredRange();
+  const held = messages(1, 2, 3, 4);
+  const projection = createTranscriptProjection();
+  projection.reset(held);
+  assertEquals(coverage.preview(held, []), { deleted: [] });
+  assertEquals(coverage.current("m2"), false);
+  assertEquals(coverage.frontier, undefined);
+  assertEquals(coverage.leasePage(), undefined);
+
+  const fresh = page("b2", 2, 4, 5);
+  const updated = {
+    ...fresh.items[1],
+    parts: [{
+      id: "updated",
+      kind: "text" as const,
+      synthetic: false,
+      blocks: [],
+    }],
+  };
+  fresh.items[1] = updated;
+  assertEquals(coverage.head(fresh, held, changed), {
+    joined: true,
+    deleted: ["m3"],
+  });
+  projection.reconcile(fresh.items);
+  projection.apply({ op: "message.remove", messageID: "m3" });
+  assertEquals(projection.state.messageIDs, ["m1", "m2", "m4", "m5"]);
+  assertStrictEquals(projection.state.messagesByID["m2"], held[1]);
+  assertEquals(projection.state.messagesByID["m4"], updated);
+  assertEquals(coverage.known("m1"), true);
+  assertEquals(coverage.current("m1"), false);
+  assertEquals(coverage.known("m3"), false);
+  assertEquals(coverage.current("m2"), true);
+  assertEquals(coverage.gaps(), []);
+});
+
+Deno.test("an exhausted head removes every absent cached row", () => {
+  const coverage = createAcquiredRange();
+  const held = messages(1, 2, 3, 4);
+  coverage.preview(held, []);
+  assertEquals(coverage.head(page(null, 4), held, changed), {
+    joined: true,
+    deleted: ["m1", "m2", "m3"],
+  });
+  assertEquals(coverage.ranges(), [
+    { key: "range:m4", first: "m4", last: "m4", next: null },
+  ]);
+  assertEquals(coverage.next, null);
+});
+
+Deno.test("a disjoint head preserves cached identities behind a gap until overlap", () => {
+  const coverage = createAcquiredRange();
+  const held = messages(1, 2, 3, 4);
+  coverage.preview(held, []);
+  assertEquals(coverage.head(page("b90", 90, 91), held, changed), {
+    joined: false,
+    deleted: [],
+  });
+  assertEquals(coverage.gaps(), [{ key: "gap:m4", newer: "m90", older: "m4" }]);
+  assertEquals(coverage.known("m1"), true);
+  assertEquals(coverage.current("m1"), false);
+  assertEquals(coverage.extend("range:m91", "b90", "b4", messages(4, 5)), {
+    joined: true,
+    deleted: [],
+  });
+  assertEquals(coverage.gaps(), []);
+  assertEquals(coverage.current("m4"), true);
+  assertEquals(coverage.current("m1"), false);
+  assertEquals(coverage.next, "b4");
+});
+
+Deno.test("clockless previews join overlapping ranges without certifying them and prune their span", () => {
+  const coverage = createAcquiredRange();
+  coverage.preview(messages(1, 2, 3, 4), []);
+  assertEquals(coverage.preview(messages(3, 5), messages(1, 2, 3, 4)), {
+    deleted: ["m4"],
+  });
+  assertEquals(coverage.ranges(), [
+    { key: "range:m5", first: "m1", last: "m5", next: undefined },
+  ]);
+  coverage.preview(messages(9, 10), messages(1, 2, 3, 5));
+  assertEquals(coverage.gaps(), [{ key: "gap:m5", newer: "m9", older: "m5" }]);
+  for (const id of ["m1", "m3", "m5", "m9"]) {
+    assertEquals(coverage.current(id), false);
+  }
+  assertEquals(coverage.known("m4"), false);
+  const held = messages(1, 2, 3, 5, 9, 10);
+  assertEquals(coverage.preview([], held), {
+    deleted: held.map(({ id }) => id),
+  });
+  assertEquals(coverage.ranges(), []);
+  assertEquals(coverage.gaps(), []);
+  assertEquals(coverage.next, undefined);
+});
 
 Deno.test("a rowless acquired head still owns its opaque continuation", () => {
   const coverage = createAcquiredRange();

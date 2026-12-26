@@ -192,10 +192,16 @@
 }
 .otk-popover-panel.otk-popover-tooltip:is([data-help-side="after"], [data-help-side="before"]) {
   align-self: start;
-  min-width: calc-size(max-content, min(size, 14rem,
-    var(--popover-bound-width)));
-  max-width: min(22rem, var(--popover-bound-width),
+  --popover-help-preferred-width: min(14rem, var(--popover-bound-width));
+  --popover-help-width: min(var(--popover-bound-width),
     calc(100% - 2 * var(--popover-gutter)));
+  min-width: calc-size(max-content, min(size,
+    var(--popover-help-preferred-width),
+    var(--popover-help-width)));
+  max-width: min(22rem, var(--popover-help-width));
+  /* A strip can fit the wrapper without having enough room for readable help. */
+  --surface-min-width: calc-size(max-content, min(size,
+    var(--popover-help-preferred-width)));
 }
 .otk-popover-panel.otk-popover-row {
   --popover-block-start: auto;

@@ -215,7 +215,7 @@ test("selected digest bootstrap prepares attention and publishes metadata within
     try {
       await adapter.core.stop();
     } finally {
-      records.close();
+      await records.close();
     }
   }
 });

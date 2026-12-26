@@ -42,7 +42,7 @@ test("V2 startup reads only same-service scalar facts and forgets deleted rows",
     await write.forget(key, signal);
     assertEquals(await read.read(key, signal), undefined);
   } finally {
-    reader.close();
-    writer.close();
+    await reader.close();
+    await writer.close();
   }
 });

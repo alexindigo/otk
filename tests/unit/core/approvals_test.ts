@@ -20,8 +20,12 @@ import {
   type PermissionRequest,
   type PermissionsCapability,
   type RequestEvent,
+  type ViewLease,
 } from "@otk/protocol";
-import { PermissionFeature } from "../../../core/features/approvals.ts";
+import {
+  approvalsPayloadSignature,
+  PermissionFeature,
+} from "../../../core/features/approvals.ts";
 import {
   IndexStore,
   RequestCoordinator,
@@ -208,7 +212,7 @@ test("permission preview reads the placed native project without borrowing Host 
     assertEquals(reads, ["host-project", "container-project"]);
   } finally {
     approvals.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -240,7 +244,7 @@ test("approval attention distinguishes inherited auto policy waiting from a huma
     assertEquals(approvals.attention(helper), "human");
   } finally {
     approvals.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -270,7 +274,7 @@ test("permissions v3 upgrades project choices to host alone without rewriting ac
       db.connection.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all()
     );
   const before = read(legacy);
-  legacy.close();
+  await legacy.close();
   const db = new OtkDb(root, [permissionMigrations], { busyms: 5000 });
   try {
     assertEquals(read(db), before);
@@ -283,7 +287,7 @@ test("permissions v3 upgrades project choices to host alone without rewriting ac
       ],
     );
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -303,7 +307,7 @@ test("permission activity v5 preserves previous rows, family links, and the ID s
   const previous = legacy.connection.prepare(
     "SELECT * FROM permission_activity",
   ).all();
-  legacy.close();
+  await legacy.close();
   const db = new OtkDb(root, [permissionMigrations], { busyms: 5000 });
   try {
     assertEquals(
@@ -317,7 +321,7 @@ test("permission activity v5 preserves previous rows, family links, and the ID s
     ).run();
     assertEquals(Number(inserted.lastInsertRowid), 91);
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -368,7 +372,7 @@ test("an unknown approval kind is dispatched manually and journaled by exact opt
     assertEquals(page.entries[0].request, offered);
   } finally {
     feature.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -508,7 +512,7 @@ test("equal native projects and permission IDs keep D90 precedence and independe
   } finally {
     hostPending.resolve([]);
     feature.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -536,7 +540,7 @@ test("approval v2 state upgrades without converting missing choices to explicit 
   legacy.connection.exec(
     "INSERT INTO permission_activity_family VALUES('tstv1-root',1)",
   );
-  legacy.close();
+  await legacy.close();
   const db = new OtkDb(root, [permissionMigrations], { busyms: 5000 });
   const store = new PermissionStore(db);
   const index = new IndexStore();
@@ -623,7 +627,7 @@ test("approval v2 state upgrades without converting missing choices to explicit 
     );
   } finally {
     feature.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -735,7 +739,7 @@ test("permission owner returns terminal rejection for replies it did not dispatc
     ack.resolve();
     feature.close();
     await coordinator.stop();
-    db.close();
+    await db.close();
   }
 });
 
@@ -797,7 +801,7 @@ test("server-owned auto-approve can be turned off and its activity read while th
     );
   } finally {
     feature.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -827,7 +831,7 @@ test("stored root approval choice can be disabled without rehydrating the sessio
     assertEquals(store.policies().session, new Map([[sessionID, false]]));
   } finally {
     feature.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -937,7 +941,7 @@ test("server session auto-approve rechecks off after held lists, isolates ancest
     const rows = store.list(["tstv1-child"], undefined, 101);
     assertEquals([rows[0].source, rows[0].owner], ["auto", "tstv1-root"]);
     feature.close();
-    db.close();
+    await db.close();
     closed = true;
     const reopened = new OtkDb(root, [permissionMigrations], { busyms: 5000 });
     try {
@@ -991,11 +995,11 @@ test("server session auto-approve rechecks off after held lists, isolates ancest
         restoredFeature.close();
       }
     } finally {
-      reopened.close();
+      await reopened.close();
     }
   } finally {
     feature.close();
-    if (!closed) db.close();
+    if (!closed) await db.close();
   }
 });
 
@@ -1053,7 +1057,7 @@ test("automatic Allow once is kind-agnostic for bash, edit and optional-metadata
     );
   } finally {
     feature.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -1197,6 +1201,50 @@ test("permission activity journals manual outcomes, errors and shutdown uncertai
     );
   } finally {
     feature.close();
-    db.close();
+    await db.close();
+  }
+});
+
+test("2.375: PermissionFeature.open suppresses identical approvals snapshots on unrelated index entry changes", async () => {
+  const db = new OtkDb(await fixture(), [permissionMigrations], {
+    busyms: 5000,
+  });
+  const store = new PermissionStore(db);
+  const index = new IndexStore();
+  const feature = new PermissionFeature(store, index, undefined);
+  try {
+    const entries = new Set<string>(["tstv1-a"]);
+    const view: ViewLease = {
+      directory: "/proj",
+      selected: "tstv1-a",
+      epoch: 1,
+      crumbs: [],
+      rows: [],
+    };
+    const socket = feature.open(
+      () => view,
+      "sock-1",
+      () => entries,
+    );
+    const frames: unknown[] = [];
+    const unlisten = socket.listen((frame) => frames.push(frame));
+    const snap = await socket.snapshot?.();
+    assert(snap?.t === "approvals");
+    assertEquals(
+      approvalsPayloadSignature(snap.approvals),
+      approvalsPayloadSignature(structuredClone(snap.approvals)),
+    );
+
+    // Adding unrelated sessions without approval policies must emit zero duplicate frames.
+    entries.add("tstv1-b");
+    socket.entriesChanged!(["tstv1-b"]);
+    entries.add("tstv1-c");
+    socket.entriesChanged!(["tstv1-c"]);
+    assertEquals(frames.length, 0);
+
+    unlisten();
+  } finally {
+    feature.close();
+    await db.close();
   }
 });

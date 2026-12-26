@@ -3,6 +3,7 @@ import { parseJson } from "@otk/json";
 import {
   type ContainerTerminalStatus,
   instanceLabel,
+  OTHER_PROGRAM_ID,
   resolveHydrationSettings,
   SESSION_LIST_SIZE,
   shouldApplyFormsPendingRevision,
@@ -76,6 +77,11 @@ import {
   createProjectProjection,
   type ProjectProjectionRow,
 } from "./project-projection.ts";
+import {
+  projectReleased,
+  removedProjects,
+  retainedProjectDirectories,
+} from "./project-retention.ts";
 import { route, type Selection } from "./session.ts";
 import { instance } from "./harnesses.ts";
 import {
@@ -164,6 +170,7 @@ export interface FrameObserver {
   frame?(id: string, frame: ServerFrame, accepted: boolean): void;
   removed?(id: string): void;
   cache?(id: string, kind: "hydrated" | "cleared"): void;
+  projects?(id: string): void;
 }
 type ServerProjectRow = ProjectProjectionRow & {
   sidecarId: string;
@@ -273,6 +280,7 @@ export interface ServerResources {
     directory: string,
     repoID?: string,
   ): string;
+  projectReleased?(target: { sidecarId: string; sessionID: string }): boolean;
   sidecars: ClientSidecars;
   inbox(id: string): InboxModel;
   localCache?(id: string): LocalCache;
@@ -313,6 +321,9 @@ export interface ServerResources {
     >,
     directory?: string,
   ): ExecutionIndicator | undefined;
+  /** Effective Program of a project or checkout: OTHER_PROGRAM_ID for Other,
+   * undefined while the server's Programs or projects are not loaded. */
+  projectProgram(project: ProjectSelection): string | undefined;
   projectExecutionTarget(
     project: ProjectSelection,
   ): import("@otk/protocol").ExecutionState | undefined;
@@ -343,6 +354,7 @@ export interface ServerResources {
     Pick<
       ReturnType<typeof createPrograms>,
       | "ready"
+      | "hasData"
       | "auto"
       | "programs"
       | "settled"
@@ -1035,6 +1047,7 @@ export function createServerResources(o: {
     return owner;
   };
   const updateHistoryPending = (id: string, frame: ServerFrame) => {
+    const previous = isHistoryPending(id);
     if (
       frame.t === "welcome" ||
       frame.t === "harness" && frame.roster !== undefined
@@ -1058,6 +1071,7 @@ export function createServerResources(o: {
       localCache(id).setHistoryPending(active);
       hydrators.get(id)?.setHistoryPending(active);
     }
+    if (previous && !isHistoryPending(id)) scheduleProjectRetention(id, "all");
   };
   const persistRoster = (id: string) => {
     const model = inboxes.get(id);
@@ -1275,6 +1289,83 @@ export function createServerResources(o: {
     ReturnType<typeof createProjectProjection>
   >();
   const projectReleases = new Map<string, (() => void)[]>();
+  const projectRetention = new Map<string, {
+    released: Set<string>;
+    directories: Set<string>;
+    pending: Set<string>;
+    baseline: boolean;
+    membership: boolean;
+    scheduled: boolean;
+  }>();
+  function scheduleProjectRetention(
+    id: string,
+    directories: Iterable<string> | "all",
+    membership = false,
+  ) {
+    const state = projectRetention.get(id);
+    if (!state || stopped) return;
+    if (directories === "all") state.baseline = true;
+    else for (const directory of directories) state.pending.add(directory);
+    state.membership ||= membership;
+    if (state.scheduled) return;
+    state.scheduled = true;
+    queueMicrotask(function settleProjectRetention() {
+      state.scheduled = false;
+      if (stopped || projectRetention.get(id) !== state) return;
+      const model = inbox(id);
+      if (
+        !model.state.ready || model.entities.isStale || isHistoryPending(id)
+      ) {
+        state.baseline = true;
+        return;
+      }
+      const owner = projectOwner(id);
+      const current = state.baseline || state.membership
+        ? new Set(
+          [...retainedProjectDirectories(model.state.inbox)].map((directory) =>
+            owner.resolve(directory)
+          ),
+        )
+        : state.directories;
+      const removed = current === state.directories
+        ? []
+        : removedProjects(state.directories, current);
+      const dirty = state.baseline
+        ? new Set([...owner.directories(), ...current, ...state.pending])
+        : new Set([
+          ...state.pending,
+          ...removed,
+          ...(
+            current === state.directories
+              ? []
+              : removedProjects(current, state.directories)
+          ),
+        ]);
+      let changed = false;
+      for (const directory of dirty) {
+        const resolved = owner.resolve(directory);
+        const released =
+          !current.has(resolved) && state.released.has(resolved) ||
+          projectReleased(owner.row(resolved, Date.now()));
+        if (state.released.has(resolved) === released) continue;
+        if (released) state.released.add(resolved);
+        else state.released.delete(resolved);
+        changed = true;
+      }
+      for (const directory of removed) {
+        if (!state.released.has(directory)) {
+          state.released.add(directory);
+          changed = true;
+        }
+      }
+      state.directories = current;
+      state.pending.clear();
+      state.baseline = state.membership = false;
+      if (changed) {
+        for (const observer of observers) observer.projects?.(id);
+      }
+    });
+  }
   const names = new Map<string, number>();
   const projectLabels = new Map<string, Map<string, string>>();
   const nameClock = factory({ keys: {} as Record<string, number> });
@@ -1727,6 +1818,14 @@ export function createServerResources(o: {
       entry: (sessionID) => o.index.getMetadata(id, sessionID),
     });
     projectOwners.set(id, owner);
+    projectRetention.set(id, {
+      released: new Set(),
+      directories: new Set(),
+      pending: new Set(),
+      baseline: true,
+      membership: true,
+      scheduled: false,
+    });
     owner.inbox(inbox(id).state.inbox);
     owner.update(o.index.ids(id));
     projectReleases.set(id, [
@@ -1738,8 +1837,23 @@ export function createServerResources(o: {
         if (changes.baseline || changes.entities) {
           owner!.entities(changes.baseline ? "all" : changes.entities!);
         }
+        const prefix = entityKey("project", "");
+        scheduleProjectRetention(
+          id,
+          changes.baseline ? "all" : [
+            ...changes.projects,
+            ...(changes.entities ?? []).filter((key) => key.startsWith(prefix))
+              .map((key) => key.slice(prefix.length)),
+          ],
+          changes.baseline || changes.projects.length > 0 || changes.tasks ||
+            changes.discovery,
+        );
+      }),
+      inbox(id).entities.observeChanges(function retentionFreshness(keys) {
+        if (keys === "all") scheduleProjectRetention(id, "all");
       }),
     ]);
+    scheduleProjectRetention(id, "all");
     return owner;
   };
   const entries = (): MergedEntry[] =>
@@ -2104,6 +2218,7 @@ export function createServerResources(o: {
     }
     if (frame.t === "approvals" || frame.t === "harness") projection(id);
     replica.receive(frame);
+    if (frame.t === "inbox.snapshot") projectOwner(id);
     if (principalSwitched) {
       inbox(id).clearSeed?.();
       notifyCache(id, "cleared");
@@ -2226,9 +2341,26 @@ export function createServerResources(o: {
       : undefined;
   }
   const api: ServerResources = {
+    projectReleased({ sidecarId, sessionID }) {
+      const session = o.index.getMetadata(sidecarId, sessionID);
+      if (!session) return false;
+      const directory = projectOwner(sidecarId).resolve(
+        session.directory,
+        session.projectID,
+      );
+      return projectRetention.get(sidecarId)?.released.has(directory) ?? false;
+    },
     adapterSettings,
     pendingAdapter,
     setAdapterSetting: setAdapter,
+    projectProgram({ sidecarId, directory }) {
+      const order = projectOrder(sidecarId);
+      const replica = programs(sidecarId);
+      if (!order.hasData || !(replica.hasData ?? replica.ready)) return;
+      const slot = order.slot(directory) ??
+        order.slot(projectOwner(sidecarId).resolve(directory));
+      return slot && replica.member(slot.id)?.id || OTHER_PROGRAM_ID;
+    },
     projectExecutionTarget({ sidecarId, directory }) {
       const id = projectOrder(sidecarId).slot(directory)?.id;
       const replica = programs(sidecarId);
@@ -3019,6 +3151,7 @@ export function createServerResources(o: {
       }
       projectLabels.delete(id);
       projectOwners.delete(id);
+      projectRetention.delete(id);
       for (const [key, cache] of tabInputs) {
         if (cache.server === id) tabInputs.delete(key);
       }
@@ -3213,6 +3346,7 @@ export function createServerResources(o: {
       }
       projectReleases.clear();
       projectOwners.clear();
+      projectRetention.clear();
       tabInputs.clear();
       catalogs.releaseVisible();
       for (const owner of fileFactOwners.values()) owner.stop();

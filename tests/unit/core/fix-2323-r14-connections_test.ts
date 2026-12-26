@@ -363,7 +363,7 @@ test("2.323 R14: same-directory view skips duplicate inbox.snapshot while sendin
     connections.close();
     await requests.coordinator.stop();
     inboxFeature.close();
-    db.close();
+    await db.close();
   }
 });
 

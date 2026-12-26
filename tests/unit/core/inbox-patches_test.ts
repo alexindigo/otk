@@ -21,8 +21,12 @@ import {
   createInbox,
   createIndex,
   createTabs,
+  resolveSubagentsTaskKey,
   Rpc,
+  sessionComposerLink,
+  sessionTaskKey,
   sessionTree,
+  taskHelpers,
 } from "@otk/client";
 import { entityKey, type EntityState } from "@otk/protocol";
 import type { TerminalChange } from "../../../core/terminals/tracking.ts";
@@ -111,7 +115,7 @@ Deno.test("projects.add reports failed order admission and publishes the saved p
   } finally {
     stop();
     inbox.close();
-    db.close();
+    await db.close();
     await Deno.remove(path, { recursive: true });
   }
 });
@@ -256,7 +260,7 @@ Deno.test("terminal dependency facts reach the scoped entity owner without chang
     await feature.stopDependencies();
     projection.close?.();
     feature.close();
-    db.close();
+    await db.close();
     await Deno.remove(path, { recursive: true });
   }
 });
@@ -379,7 +383,7 @@ Deno.test("family metadata leases include cross-checkout failures and inputs, bu
     );
   } finally {
     feature.close();
-    db.close();
+    await db.close();
     await Deno.remove(path, { recursive: true });
   }
 });
@@ -451,7 +455,7 @@ Deno.test("inbox admission reconciliation flushes queued live finishes before re
     stop();
     projection.close?.();
     feature.close();
-    db.close();
+    await db.close();
     await Deno.remove(path, { recursive: true });
   }
 });
@@ -505,7 +509,7 @@ Deno.test("inbox maintains committed keys without baseline SQL or unrelated payl
     assertEquals(selects, []);
   } finally {
     inbox.close();
-    db.close();
+    await db.close();
     await Deno.remove(path, { recursive: true });
   }
 });
@@ -560,7 +564,7 @@ Deno.test("bounded inbox baseline completes while committed marks keep changing"
     clearTimeout(deadline);
     controller.abort();
     inbox.close();
-    db.close();
+    await db.close();
     await Deno.remove(path, { recursive: true });
   }
 });
@@ -776,8 +780,227 @@ for (const changedID of ["tstv1-child", "tstv1-bridge"]) {
       rpc.close();
       projection.close?.();
       feature.close();
-      db.close();
+      await db.close();
       await Deno.remove(path, { recursive: true });
     }
   });
 }
+
+Deno.test("selected session publishes server taskKey and owning task entity across checkouts on snapshot and live patches", async () => {
+  const path = await Deno.makeTempDir();
+  const db = new OtkDb(path, [
+    projectsMigrations,
+    tasksMigrations,
+    seenMigrations,
+    finishesMigrations,
+    projectTemplatesMigrations,
+  ], { busyms: 5000 });
+  const stores = {
+    projects: new Projects(db),
+    tasks: new Tasks(db),
+    seen: new Seen(db),
+    finishes: new Finishes(db),
+    templates: new ProjectTemplates(db),
+  };
+  const index = new IndexStore();
+  const row = (
+    id: string,
+    directory: string,
+    extra: Partial<IndexMetadata> = {},
+  ): IndexMetadata => ({
+    id,
+    directory,
+    title: id,
+    projectID: directory,
+    timeCreated: 1,
+    timeUpdated: 1,
+    archived: false,
+    status: "idle",
+    attention: {
+      permissions: 0,
+      questions: 0,
+      childPermissions: 0,
+      childQuestions: 0,
+    },
+    ...extra,
+  });
+  const mainDir = "/main", worktreeDir = "/worktree", otherMainDir = "/other";
+  const anchorA = row("tstv1-anchor-a", mainDir);
+  const anchorB = row("tstv1-anchor-b", otherMainDir);
+  const root = row("tstv1-root", worktreeDir);
+  const other = row("tstv1-other", worktreeDir);
+  const helperA = row("tstv1-helper-a", mainDir, {
+    parentID: root.id,
+    status: "busy",
+    activity: { work: { fresh: true, keys: ["run-a"] } },
+  });
+  const helperB = row("tstv1-helper-b", otherMainDir, {
+    parentID: anchorB.id,
+    status: "busy",
+    activity: { work: { fresh: true, keys: ["run-b"] } },
+  });
+  const otherHelper = row("tstv1-other-helper", mainDir, {
+    parentID: other.id,
+    status: "busy",
+    activity: { work: { fresh: true, keys: ["run-o"] } },
+  });
+  for (
+    const entry of [
+      anchorA,
+      anchorB,
+      root,
+      other,
+      helperA,
+      helperB,
+      otherHelper,
+    ]
+  ) {
+    index.upsertMetadata(entry);
+  }
+  const taskA = stores.tasks.create(mainDir, "Main task A", [
+    anchorA.id,
+    root.id,
+  ]);
+  const taskB = stores.tasks.create(otherMainDir, "Other main task B", [
+    anchorB.id,
+  ]);
+  const taskC = stores.tasks.create(mainDir, "Other session task C", [
+    other.id,
+  ]);
+  const feature = new InboxFeature(
+    stores,
+    index,
+    "local",
+    () => Promise.resolve([]),
+  );
+  let view: ViewLease = {
+    epoch: 1,
+    directory: worktreeDir,
+    selected: root.id,
+    rows: [root.id, other.id],
+    crumbs: [],
+  };
+  const rpc = new Rpc(() => {}), consumer = createInbox(rpc);
+  const lease = new IndexView(
+    index,
+    () => view,
+    (scope) => feature.keys(scope),
+    (frame, rows) => {
+      if (frame.t !== "index.snapshot" && frame.t !== "index.patch") return;
+      projection.entriesChanged?.(rows);
+      lease.applied(view.epoch, frame.rev);
+    },
+    (entry, scope) => feature.project(entry, scope),
+  );
+  const projection = feature.open(
+    () => view,
+    "connection",
+    () => lease.ids(),
+  );
+  const stop = projection.listen((frame) => {
+    lease.refresh();
+    consumer.receive(frame);
+  });
+  const stopIndex = index.listen((frame) => lease.refresh(frame));
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+  const taskAKey = entityKey("task", `task/${taskA.id}`);
+  const taskBKey = entityKey("task", `task/${taskB.id}`);
+  const taskCKey = entityKey("task", `task/${taskC.id}`);
+  try {
+    lease.snapshot();
+    consumer.receive(await projection.snapshot!());
+    // Snapshot: selected session in /worktree gets taskKey for /main's taskA
+    // and the owning task entity with its running helper roster.
+    assertEquals(sessionComposerLink(consumer.entities, root.id), "running");
+    assertEquals(sessionTaskKey(consumer.entities, root.id), taskAKey);
+    assertEquals(
+      resolveSubagentsTaskKey(
+        consumer.entities,
+        root.id,
+        entityKey("task", `session/${root.id}`),
+      ),
+      taskAKey,
+    );
+    assertEquals(taskHelpers(consumer.entities, taskAKey)?.counts.running, 1);
+    assertEquals(taskHelpers(consumer.entities, taskAKey)?.ids, [helperA.id]);
+    assertEquals(
+      consumer.entities.get(entityKey("session", other.id))?.composerLink,
+      undefined,
+    );
+    assertEquals(
+      consumer.entities.get(entityKey("session", other.id))?.taskKey,
+      undefined,
+    );
+
+    // Live patch: helperA finishes and is explicitly opened + seen, so taskA
+    // becomes idle (state: "none", no longer globally published) yet stays
+    // delivered because it owns the selected session.
+    stores.seen.setOpened("local", helperA.id, true);
+    index.upsertMetadata({
+      ...helperA,
+      status: "idle",
+      activity: {
+        work: { fresh: true, keys: [] },
+        terminal: 500,
+        outcome: "succeeded",
+        terminalOrigin: "live",
+      },
+    });
+    stores.seen.acknowledgeMany("local", [{
+      session: helperA.id,
+      terminal: 500,
+    }]);
+    await tick();
+    assertEquals(consumer.entities.get(taskAKey)?.state, "none");
+    assertEquals(taskHelpers(consumer.entities, taskAKey)?.counts.opened, 1);
+    assertEquals(taskHelpers(consumer.entities, taskAKey)?.ids, [helperA.id]);
+    assertEquals(sessionComposerLink(consumer.entities, root.id), "idle");
+    assertEquals(sessionTaskKey(consumer.entities, root.id), taskAKey);
+
+    // Live patch: moving root from taskA to taskB updates taskKey, composerLink,
+    // and delivers taskB's entity with helperB live.
+    db.write((tx) => {
+      stores.tasks.removeSession(taskA.id, root.id, tx);
+      stores.tasks.addSession(taskB.id, root.id, tx);
+    });
+    await tick();
+    assertEquals(sessionTaskKey(consumer.entities, root.id), taskBKey);
+    assertEquals(sessionComposerLink(consumer.entities, root.id), "running");
+    assertEquals(taskHelpers(consumer.entities, taskBKey)?.counts.running, 1);
+    assertEquals(
+      taskHelpers(consumer.entities, taskBKey)?.ids.includes(helperB.id),
+      true,
+    );
+
+    // Same-directory selection switch: root loses taskKey/composerLink,
+    // other gains taskCKey and taskC entity is delivered.
+    view = { ...view, epoch: view.epoch + 1, selected: other.id };
+    projection.viewChanged?.();
+    lease.refresh();
+    await tick();
+    assertEquals(
+      consumer.entities.get(entityKey("session", root.id))?.taskKey,
+      undefined,
+    );
+    assertEquals(
+      consumer.entities.get(entityKey("session", root.id))?.composerLink,
+      undefined,
+    );
+    assertEquals(sessionTaskKey(consumer.entities, other.id), taskCKey);
+    assertEquals(sessionComposerLink(consumer.entities, other.id), "running");
+    assertEquals(taskHelpers(consumer.entities, taskCKey)?.counts.running, 1);
+    assertEquals(taskHelpers(consumer.entities, taskCKey)?.ids, [
+      otherHelper.id,
+    ]);
+  } finally {
+    stopIndex();
+    stop();
+    lease.close();
+    consumer.stop();
+    rpc.close();
+    projection.close?.();
+    feature.close();
+    await db.close();
+    await Deno.remove(path, { recursive: true });
+  }
+});

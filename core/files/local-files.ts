@@ -134,11 +134,29 @@ const longestRoot = (path: string, roots: readonly string[]) =>
         : longest,
     undefined,
   );
+function isWithinPreviewRoots(
+  lexical: string,
+  real: string,
+  lexicalRoots: readonly string[],
+  canonicalRoots: readonly string[],
+): boolean {
+  return longestRoot(lexical, lexicalRoots) !== undefined &&
+    longestRoot(real, canonicalRoots) !== undefined;
+}
 const hidden = (path: string, root: string) =>
   relative(root, path).split("/").some((segment) => segment.startsWith("."));
 const realPath = (path: string) => Deno.realPath(path).catch(() => undefined);
+async function resolveRoots(roots: readonly string[]): Promise<string[]> {
+  return (await Promise.all(roots.map(realPath))).filter((root) =>
+    root !== undefined
+  );
+}
 type Scope = { roots: readonly string[]; deny: readonly string[] };
 type Target = { lexical: string; real: string; info: Deno.FileInfo };
+type PreviewRoots = {
+  lexical: readonly string[];
+  canonical: Promise<string[]>;
+};
 const permitted = (path: string, scope: Scope) =>
   !CONTROL.test(path) &&
   !CREDENTIALS.test(path) && !scope.deny.some((root) => inside(path, root));
@@ -350,6 +368,8 @@ export class LocalFiles {
     signal?.throwIfAborted();
     // Share the root lookup without letting it sit outside the path deadline.
     const scope = this.factScope(directory);
+    const lexical = this.options.roots.roots(directory);
+    const previewRoots = { lexical, canonical: resolveRoots(lexical) };
     const facts: FileFact[] = [];
     for (const path of paths) {
       signal?.throwIfAborted();
@@ -357,7 +377,7 @@ export class LocalFiles {
         await withinFactDeadline(
           path,
           signal,
-          (active) => this.fact(directory, path, scope, active),
+          (active) => this.fact(directory, path, scope, previewRoots, active),
         ),
       );
     }
@@ -368,6 +388,7 @@ export class LocalFiles {
     directory: string,
     path: string,
     roots: Promise<Scope>,
+    previewRoots: PreviewRoots,
     signal: AbortSignal,
   ): Promise<FileFact> {
     try {
@@ -382,6 +403,24 @@ export class LocalFiles {
           status: "directory",
           resolved,
           size: 0,
+          preview: "none",
+        };
+      }
+      const canonicalRoots = await previewRoots.canonical;
+      signal.throwIfAborted();
+      if (
+        !isWithinPreviewRoots(
+          resolved,
+          real,
+          previewRoots.lexical,
+          canonicalRoots,
+        )
+      ) {
+        return {
+          path,
+          status: "file",
+          resolved,
+          size: info.size,
           preview: "none",
         };
       }
@@ -436,9 +475,7 @@ export class LocalFiles {
     signal?.throwIfAborted();
     const real = await realPath(lexical);
     if (!real) return "missing";
-    const canonicalRoots = (await Promise.all(roots.map(realPath))).filter((
-      value,
-    ) => value !== undefined);
+    const canonicalRoots = await resolveRoots(roots);
     const root = longestRoot(real, canonicalRoots);
     if (!root) return "outside";
     const deny = [

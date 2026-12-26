@@ -90,14 +90,56 @@ test("messages.d122-offscreen-native-revert-does-not-seed-retired-rows", {
     capture.sent.filter(({ frame }) => frame.method === "sessions.seen").length;
   expect(seen).toBeGreaterThan(0);
   await openSession(state, page, other.id);
-  const policy = capture.received.find((frame) => frame.t === "welcome")!
-    .messages as MessagePolicy;
-  await page.clock.fastForward(policy.coolms + 1);
+  // Reload on the other session while genuine background work keeps the target
+  // supervised. The new document must acquire it without ever opening it, then
+  // cool it after another client sees its finish. This also makes broken
+  // cooling observable, rather than passing with no subscription to release.
+  const backgroundAnswer = "The never-opened background lifetime finished.";
+  const background = await state.queue([backgroundAnswer], "held");
+  await state.native(`/session/${target.id}/prompt_async`, "POST", {
+    parts: [{
+      type: "text",
+      text: "Warm the next document without opening me",
+    }],
+  });
+  await expect.poll(async () =>
+    JSON.stringify((await state.observe<{ requests: unknown[] }>()).requests)
+      .includes("Warm the next document without opening me")
+  ).toBe(true);
+  const afterReload = capture.sent.length;
+  await page.reload();
+  await expect(transcript).toHaveAttribute("aria-busy", "false");
   await expect.poll(() =>
-    capture.sent.some(({ frame }) =>
-      frame.t === "unsubscribe" && frame.sessionID === target.id
+    capture.sent.slice(afterReload).some(({ frame }) =>
+      frame.t === "subscribe" && frame.sessionID === target.id
     )
   ).toBe(true);
+  await state.release(background.gate);
+  await settledNativeReply(state, target.id, backgroundAnswer);
+  await expect.poll(async () => {
+    const { inbox } = await state.product("inbox.get", {});
+    return Object.values(inbox.entities ?? {}).find((entity) =>
+      entity.kind === "session" && entity.id === target.id
+    )?.state;
+  }).toBe("finished");
+  const { inbox } = await state.product("inbox.get", {});
+  const finished = Object.values(inbox.entities ?? {}).find((entity) =>
+    entity.kind === "session" && entity.id === target.id
+  )!;
+  await state.product("sessions.seen", {
+    sessionID: target.id,
+    terminal: finished.terminal!,
+    ...(finished.runID ? { runID: finished.runID } : {}),
+  });
+  const policy = capture.received.find((frame) => frame.t === "welcome")!
+    .messages as MessagePolicy;
+  await page.clock.fastForward(policy.coolms + policy.preloadms + 1);
+  await expect.poll(() =>
+    capture.sent.slice(afterReload).filter(({ frame }) =>
+      (frame.t === "subscribe" || frame.t === "unsubscribe") &&
+      frame.sessionID === target.id
+    ).at(-1)?.frame.t ?? "unsubscribe"
+  ).toBe("unsubscribe");
   const since = capture.received.length;
   if (target.id.startsWith("opcv1-")) {
     await state.native(`/session/${target.id}/message/${answerID}`, "DELETE");
@@ -135,4 +177,51 @@ test("messages.d122-offscreen-native-revert-does-not-seed-retired-rows", {
   } finally {
     await command("release");
   }
+});
+
+test("messages.d122-opened-offscreen-native-revert-removes-retired-rows-live", {
+  tag: ["@messages", "@isolated"],
+}, async ({ isolatedState: state, page }) => {
+  const target = await state.product("session.create", {
+    directory: state.directory,
+    title: "Opened offscreen native revert",
+  });
+  const other = await state.product("session.create", {
+    directory: state.directory,
+    title: "Away during native revert",
+  });
+  const capture = await wire(page);
+  await openSession(state, page, target.id);
+  const promptText = "Retire this opened prompt while offscreen";
+  const answer = "Retire this opened offscreen reply.";
+  await state.queue([answer]);
+  await prompt(page, promptText);
+  const transcript = page.getByRole("region", {
+    name: "Transcript",
+    exact: true,
+  });
+  await expect(transcript.getByText(answer, { exact: true })).toBeVisible();
+  await settledNativeReply(state, target.id, answer);
+  const rows = await state.native<{ info: { id: string; role: string } }[]>(
+    `/session/${target.id}/message`,
+  );
+  const promptID = rows.filter(({ info }) =>
+    info.role === "user"
+  ).at(-1)!.info.id;
+  await openSession(state, page, other.id);
+  const since = capture.received.length;
+  await state.native(`/session/${target.id}/revert`, "POST", {
+    messageID: promptID,
+  });
+  await expect.poll(() =>
+    capture.received.slice(since).some((frame) =>
+      frame.t === "content" && frame.sessionID === target.id &&
+      (frame.event as { op?: string } | undefined)?.op === "session.revert"
+    )
+  ).toBe(true);
+  await openSession(state, page, target.id);
+  await expect(transcript.getByText(promptText, { exact: true })).toHaveCount(
+    0,
+  );
+  await expect(transcript.getByText(answer, { exact: true })).toHaveCount(0);
 });

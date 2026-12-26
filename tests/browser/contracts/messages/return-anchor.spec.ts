@@ -31,9 +31,21 @@ test("messages.latest-supersedes-an-older-return-anchor-acquisition", {
   await expect(pane.getByText("Return prompt 0", { exact: true })).toHaveCount(
     0,
   );
-  // Wait the fixture's real configured cooling interval, not a fabricated
-  // transcript reset. Returning must acquire the newest page again.
-  await page.waitForTimeout(values.coolms * 4);
+  // A real project release unloads the opened body while retaining its anchor.
+  // Returning must acquire the newest page again.
+  const target = await state.product("session.get", {
+    sessionID: values.target,
+  });
+  const unsubscribed = () =>
+    frames.sent.filter(({ frame }) =>
+      frame.t === "unsubscribe" && frame.sessionID === values.target
+    ).length;
+  const releases = unsubscribed();
+  await state.product("projects.inactive", {
+    directory: target.directory,
+    inactive: true,
+  });
+  await expect.poll(unsubscribed).toBeGreaterThan(releases);
   frames.hold((frame, request) => {
     const load = frame.load as LoadCoverage | undefined;
     return (request?.method === "session.messages" &&

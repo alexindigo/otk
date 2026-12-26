@@ -96,7 +96,7 @@ test("bumpTaskVersion and every mutating Tasks method advance per-directory vers
     );
     assertEquals(tasks.taskVersion("/a"), 11);
   } finally {
-    db.close();
+    await db.close();
   }
 
   // Reopen the database and confirm versions survived and continue monotonically.
@@ -124,6 +124,6 @@ test("bumpTaskVersion and every mutating Tasks method advance per-directory vers
     assertEquals(tasks.remove(otherID)?.id, otherID);
     assertEquals(tasks.taskVersion("/b"), 5);
   } finally {
-    db.close();
+    await db.close();
   }
 });

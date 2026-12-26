@@ -579,7 +579,12 @@ The plain `shell/session-ports.ts` binding captures a selection once and
 delegates session operations to the client SessionActions owner. Its ordinary
 capabilities follow declared metadata through reconnects; history requires an
 advertised capability on at least one connected server. All resource reads
-remain live.
+remain live. Its permission and question memos only remember the previous value;
+the client's `request-docks.ts` decides the next one.
+
+`shell/draft-ports.ts` keeps one set of ports from an unsent draft to its live
+session. Its memos hold values only: the client's `draft-place.ts` decides the
+place, slot and offers, and `createDraftCatalogs` owns the borrowed catalogs.
 
 Features can provide triggers and autocomplete sources, key handling,
 paste/drop, submission transforms, completion hooks, chips, actions and
@@ -654,7 +659,8 @@ reveal.
 
 Features may contribute `settings()` content to the existing footer and one
 `selection(draft)` projection. `PromptContext.nextSelection()` reads that shared
-projection (or the client fallback for smaller compositions). Prompt captures
+projection (or the client fallback for smaller compositions). The client's
+`submitComposerDraft` runs the send with the features Prompt gives it. It takes
 `{agent, model, variant}` from the mode-aware client projection after
 input-referenced readiness and pre-submit hooks, then passes it to every
 `submit(draft, parts, selection)` hook, and to the third argument of
@@ -1110,9 +1116,12 @@ scope owner.
 
 `Shell({ theme, api, policy? })` binds `createShellState({api, policy?})` and
 composes the reusable three-region shell with selected UI registrations. The
-thin Solid binding constructs client resource, session-action, input-guard and
-shell-navigation owners, injects browser confirmation/presence and installs
-split view/tab effects. Shell registers commands, observes frames and renders
+thin Solid binding builds `browserEnvironment()` and calls `createClientRuntime`
+with `solidState` for the client owners. It injects browser confirmation,
+presence and its changes, after-paint acknowledgement, page reload and
+checkpoint download, and keeps UI-only bindings (text size, Work, list scopes,
+preferences). Its view, tab, history, rename and model-catalog decisions are
+client runtime reactions. Shell registers commands, observes frames and renders
 chrome through those ports. `ProjectInbox` renders the shared client projection
 in its column and 48px rail; it does not recompute roll-ups, unread or ageing.
 Tracked rows precede the persisted, initially expanded Discovered disclosure and
@@ -1203,15 +1212,15 @@ size cannot leave a different layer on its own copied boundary.
 
 Interaction durations stay with their component owners. StatusLight supplies its
 250ms blink duration to both the pulse timer and CSS animation through one
-custom property; Prompt's 5-second interrupt window owns its deadline and
-disarming timer. The shared `hoverIntent` owner reads the theme's opening and
-closing tokens once per lifetime and owns timers and focus across a trigger and
-retained portalled regions. Popover consumes it for every preview: pointer
-motion restarts `--hover-open-delay` (500ms); leaving cancels pending opening.
-Trigger and portalled panel share `--hover-close-delay` (150ms), so surface
-travel and re-entry retain the preview. Keyboard focus and explicit opening
-bypass the hover delay. Reduced motion does not change either interaction
-deadline.
+custom property. The client's `createInterruptConfirmation` owns the 5-second
+interrupt window; Prompt shows its armed state. The shared `hoverIntent` owner
+reads the theme's opening and closing tokens once per lifetime and owns timers
+and focus across a trigger and retained portalled regions. Popover consumes it
+for every preview: pointer motion restarts `--hover-open-delay` (500ms); leaving
+cancels pending opening. Trigger and portalled panel share `--hover-close-delay`
+(150ms), so surface travel and re-entry retain the preview. Keyboard focus and
+explicit opening bypass the hover delay. Reduced motion does not change either
+interaction deadline.
 
 `TreeNode` owns the Explorer-style lane grid for both flat and nested rows.
 Callers inject artwork, label, trigger, feedback and body content; only Tree

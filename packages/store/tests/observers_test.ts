@@ -76,7 +76,7 @@ test("committed metadata writes survive observer failure and notify independent 
     assertEquals(delivered, 12, "rejected mutations never notify");
   } finally {
     console.error = previous;
-    db.close();
+    await db.close();
   }
 });
 
@@ -109,7 +109,7 @@ test("preference observers receive detached payloads without changing saved or r
     assertEquals(values.length, 1);
   } finally {
     console.error = previous;
-    db.close();
+    await db.close();
   }
 });
 
@@ -143,7 +143,7 @@ test("store observer diagnostics preserve committed outcomes when the injected r
     assertEquals(aggregate.errors, [failure, reportFailure]);
   } finally {
     console.error = previous;
-    db.close();
+    await db.close();
   }
 });
 
@@ -193,7 +193,7 @@ test("permission changes publish final keys once per committed write scope and n
     assertEquals(changes, []);
     assertEquals(store.enabled(), []);
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -245,6 +245,6 @@ test("permission journal returns committed intent identity despite observer fail
     assert(logged.every((args) => args.includes(failure)));
   } finally {
     console.error = previous;
-    db.close();
+    await db.close();
   }
 });

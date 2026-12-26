@@ -135,7 +135,10 @@ export function startInstance(
   const admission = ownership.scope(instance.publication());
   const view = index.scoped(admission);
   const { active, allows, claim, instanceID } = admission;
-  const allowRelated = (event: import("@otk/protocol").ContentOp) => {
+  const allowRelated = (
+    event: import("@otk/protocol").ContentOp,
+    sessionID?: string,
+  ) => {
     const related = event.op === "task.progress"
       ? event.childSessionID
       : event.op === "permission.upsert" || event.op === "question.upsert"
@@ -145,7 +148,7 @@ export function startInstance(
       : event.op === "permission.remove" || event.op === "question.remove"
       ? event.sessionID
       : undefined;
-    return !related || allows(related);
+    return !related || related === sessionID || allows(related);
   };
   if (held) {
     instance.transcript?.bindRetention((id, input, existing) => {
@@ -329,7 +332,7 @@ export function startInstance(
     indexRemove: (id) => view.remove(id),
     content: (id, event, clock) => {
       if (!active()) return;
-      if (allowRelated(event) && claim(id)) {
+      if (allowRelated(event, id) && claim(id)) {
         // Standalone producers can supply full native records directly. Even
         // there, neither a numbered suffix nor its projected part is a body.
         retainStandalone(id, event);
@@ -416,7 +419,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       // Retire the adapters first so a bootstrap waiting on native I/O can return.
       await Promise.allSettled(starts.values());
       if (server) await attempt(() => server!.shutdown());
-      await attempt(() => store.closeAsync());
+      await attempt(() => store.close());
       if (errors.length) {
         throw new AggregateError(errors, "Service cleanup failed");
       }

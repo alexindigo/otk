@@ -558,7 +558,7 @@ async function nativeAttention(profile: Profile) {
                 }
               }
             } finally {
-              db.close();
+              await db.close();
             }
           } else throw new Error("Unknown native attention action");
           return null;

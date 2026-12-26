@@ -15,6 +15,13 @@ export class ManualClock {
   readonly clear = (id: unknown) => {
     if (typeof id === "number") this.#timers.delete(id);
   };
+  /** A repeating timer; cleared with `clear` like a one-shot. */
+  readonly repeat = (run: () => void, interval: number) => {
+    const every = Math.max(1, interval);
+    const id = this.set(run, every);
+    this.#timers.get(id)!.interval = every;
+    return id;
+  };
 
   /** Scope ambient timers to a synchronous unit test that has no clock input. */
   install(): Disposable {
@@ -22,11 +29,9 @@ export class ManualClock {
     globalThis.setTimeout =
       ((run: () => void, delay = 0) =>
         this.set(run, delay)) as typeof setTimeout;
-    globalThis.setInterval = ((run: () => void, interval = 0) => {
-      const id = this.set(run, Math.max(1, interval));
-      this.#timers.get(id)!.interval = Math.max(1, interval);
-      return id;
-    }) as typeof setInterval;
+    globalThis.setInterval =
+      ((run: () => void, interval = 0) =>
+        this.repeat(run, interval)) as typeof setInterval;
     globalThis.clearTimeout = globalThis.clearInterval = this.clear;
     return { [Symbol.dispose]: () => Object.assign(globalThis, saved) };
   }

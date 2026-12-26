@@ -24,7 +24,7 @@ test("2.323 R14: migration 005 backfills task_versions for pre-004 populated pro
       0,
     );
   } finally {
-    pre004.close();
+    await pre004.close();
   }
 
   const db = new OtkDb(root, [tasksMigrations], { busyms: 5000 });
@@ -64,6 +64,6 @@ test("2.323 R14: migration 005 backfills task_versions for pre-004 populated pro
     assert((repaired.get("/cold-a") ?? 0) >= 1);
     assert((repaired.get("/cold-b") ?? 0) >= 1);
   } finally {
-    db.close();
+    await db.close();
   }
 });

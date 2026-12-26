@@ -38,14 +38,14 @@ async function verifyUnmigratedStartup() {
     oldID = fixture.sourceID.slice(0, -fixture.nativeID.length) + row.id;
   }
   const app = await SidecarTest.start(native, { harness: { db: copy } }, {
-    beforeStart: function seedReference(state) {
+    beforeStart: async function seedReference(state) {
       const store = openApplicationStore(state, { busyms: 0 });
       try {
         store.connection.prepare(
           "INSERT INTO session_seen(user,session,time) VALUES('local',?,1)",
         ).run(oldID);
       } finally {
-        store.close();
+        await store.close();
       }
     },
   });

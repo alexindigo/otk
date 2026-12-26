@@ -9,6 +9,7 @@ test(
   "messages.warm-cold-selected-demand-drafts",
   { tag: ["@messages"] },
   async ({ isolatedState: state, page }, info) => {
+    test.setTimeout(180_000);
     // The retention owner is createTranscripts' browser Date/setTimeout clock.
     // Install before navigation; native/provider deadlines remain on real time.
     const epoch = new Date("2000-01-01T00:00:00Z");
@@ -28,7 +29,7 @@ test(
       await expect.poll(async () => {
         await page.clock.runFor(32);
         return done;
-      }).toBe(true);
+      }, { timeout: 120_000 }).toBe(true);
       await task;
       if (failure) throw failure;
       return result!;
@@ -202,15 +203,36 @@ test(
     });
     capture.release();
     await open(b.id);
-    await page.clock.fastForward(policy.coolms + 1);
-    await expect.poll(() =>
-      capture.sent.some(({ frame }) =>
+    const subscriptions = () =>
+      capture.sent.filter(({ frame }) =>
         frame.t === "unsubscribe" && frame.sessionID === a.id
-      )
-    ).toBe(true);
+      ).length;
+    const openedReleases = subscriptions();
+    const openedReads = pages(a.id).length;
+    await page.clock.fastForward(policy.coolms + 1);
+    expect(subscriptions(), "an opened session stays subscribed past coolms")
+      .toBe(openedReleases);
     await expect(page.locator(".otk-message-flow")).not.toContainText(
       "Alpha prompt",
     );
+    await open(a.id);
+    await paint(borrowed);
+    await expectPrompt(promptBox(page), "Unsent temperature draft");
+    expect(pages(a.id).length, "opened rows survive without a new read").toBe(
+      openedReads,
+    );
+    await open(b.id);
+    // In the new document A was never opened, so its idle preload still cools.
+    const coldPage = capture.sent.length;
+    await tick(() => page.reload());
+    await paint("Beta prompt 24");
+    await page.clock.fastForward(policy.coolms + policy.preloadms + 1);
+    expect(
+      capture.sent.slice(coldPage).filter(({ frame }) =>
+        (frame.t === "subscribe" || frame.t === "unsubscribe") &&
+        frame.sessionID === a.id
+      ).at(-1)?.frame.t ?? "unsubscribe",
+    ).toBe("unsubscribe");
     const before = pages(a.id).length;
     await state.native(`/session/${a.id}/prompt_async`, "POST", {
       parts: [{ type: "text", text: "Wake the cold project" }],
@@ -250,6 +272,14 @@ test(
     expect(initialReads()).toBe(initialBeforeClick);
     // D82 does not cool a live session or start a new body lifetime on finish.
     await open(b.id);
+    // Reconstruct on B while A works: A is now a never-opened supervised body.
+    const supervisedReads = pages(a.id).length;
+    await tick(() => page.reload());
+    await paint("Beta prompt 24");
+    await tick(() =>
+      expect.poll(() => settled(a.id, supervisedReads).length)
+        .toBeGreaterThanOrEqual(2)
+    );
     await page.clock.fastForward(policy.coolms + 1);
     const expiredSubscriptions =
       capture.sent.filter(({ frame }) =>
@@ -269,8 +299,21 @@ test(
         frame.t === "unsubscribe" && frame.sessionID === a.id
       ).length
     ).toBe(expiredSubscriptions);
+    // Another client sees the finish. Without selection in this document, the
+    // ordinary background body must unsubscribe after its retention expires.
+    const { inbox } = await state.product("inbox.get", {});
+    const finished = Object.values(inbox.entities ?? {}).find((entity) =>
+      entity.kind === "session" && entity.id === a.id
+    )!;
+    await state.product("sessions.seen", {
+      sessionID: a.id,
+      terminal: finished.terminal!,
+      ...(finished.runID ? { runID: finished.runID } : {}),
+    });
+    await page.clock.fastForward(policy.coolms + policy.preloadms + 1);
+    await expect.poll(subscriptions).toBeGreaterThan(expiredSubscriptions);
     await open(a.id);
-    expect(initialReads()).toBe(finishedInitial);
+    expect(initialReads()).toBeGreaterThan(finishedInitial);
     // Both retention deadlines are now observed. Resume normal animation frames
     // so the retained measured viewport can show its final tail.
     await page.clock.resume();

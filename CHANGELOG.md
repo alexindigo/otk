@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+#### Fix
+
+- **Delivered prompts leave the queue:** a prompt that started while its session
+  was off screen no longer stays at the bottom as "Waiting in opencode's queue",
+  with its old reply below newer ones, or comes back after a page reload. It
+  also no longer hides the "Earlier messages not loaded" marker above it.
+- **Opened history stays in the tab:** a session you opened keeps every loaded
+  turn for the page lifetime instead of shrinking to its newest 20 rows after a
+  switch or cooling. Its history is released when the session is deleted, its
+  project becomes inactive, archived or removed, its server is removed, or
+  another user signs in. A short folded newest turn keeps loading earlier turns
+  until the transcript can scroll, and newer live turns no longer replace the
+  cached ones above them.
+- **Model, agent and command lists always answer:** opening a picker now ends in
+  its choices or in a failure with Retry. A list lost on the way to the browser
+  no longer leaves "Loading models..." on screen until a reload.
+
 ## [0.1.0-beta.2] - 2026-12-21
 
 **Highlights.** OTK 0.1.0-beta.2 moves to wire protocol 33, adds OpenCode V2

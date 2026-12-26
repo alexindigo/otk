@@ -7,14 +7,16 @@ import {
   lamp,
   liveWork as entityLiveWork,
   loadHistory,
-  oldestPermission,
+  nextPermissionDock,
+  nextQuestionSurface,
+  type PermissionDockState,
   permissionVisible,
+  requestDockFacts,
   type Selection,
   type ServerResources,
   type SessionActions,
   sessionFactMetadata,
   sessionShells,
-  surfaceRequest,
   terminalBoxFor,
 } from "@otk/client";
 import {
@@ -60,62 +62,32 @@ export function sessionPorts(o: {
     return connection.attention.permissions(target.sessionID, entry, true);
   }, (listener) => connection.attention.subscribe(listener));
   const transport = () => resources.connected(target.sidecarId);
-  const ready = ({ sessionID }: { sessionID: string }) =>
-    resources.linked(target.sidecarId, sessionID);
   const visiblePermission = (request: PermissionRequest) =>
     permissionVisible(entities(), request.sessionID, request.id);
-  const emptyDock = {};
-  const permissionDock = createMemo((previous?: {
-    request?: PermissionRequest;
-    held?: PermissionRequest;
-  }): { request?: PermissionRequest; held?: PermissionRequest } => {
-    const request = oldestPermission(
-      surfaceRequest(
+  const permissionDock = createMemo((previous?: PermissionDockState) =>
+    nextPermissionDock(
+      previous,
+      requestDockFacts(
+        resources,
+        target,
+        connection.attention,
         permissions(),
-        previous?.request,
-        transport(),
-        ready,
-        visiblePermission,
-        ({ id }) => connection.attention.draft("permission", id) !== undefined,
       ),
-      target.sessionID,
-      entry,
-    );
-    if (request) return previous?.request === request ? previous : { request };
-    const held = previous?.request ?? previous?.held;
-    if (
-      !held || !resources.linked(target.sidecarId, held.sessionID) ||
-      connection.attention.get("permission", held.id)?.dismissed
-    ) {
-      return emptyDock;
-    }
-    const evidence = entities().get(entityKey("session", held.sessionID))
-      ?.evidence;
-    // The native tombstone can precede the inbox phase. Never keep controls
-    // actionable during that gap, but do not collapse their layout either.
-    if (
-      evidence?.permissionSlotHeld ||
-      evidence?.requests?.permissions.some(({ id }) => id === held.id)
-    ) {
-      return previous?.held === held ? previous : { held };
-    }
-    return emptyDock;
-  });
+    )
+  );
   const pendingQuestions = bindRequestResponse(() => {
     void session.state.content;
     return connection.attention.questions(target.sessionID, entry, true);
   }, (listener) => connection.attention.subscribe(listener));
-  const questions = createMemo((previous: QuestionRequest[] = []) =>
-    surfaceRequest(
-      pendingQuestions(),
-      previous[0],
-      transport(),
-      ready,
-      (request) =>
-        connection.attention.get("question", request.id)?.form?.fresh === false
-          ? undefined
-          : true,
-      ({ id }) => connection.attention.draft("question", id) !== undefined,
+  const questions = createMemo((previous?: QuestionRequest[]) =>
+    nextQuestionSurface(
+      previous,
+      requestDockFacts(
+        resources,
+        target,
+        connection.attention,
+        pendingQuestions(),
+      ),
     )
   );
   const liveWork = createLiveWork({

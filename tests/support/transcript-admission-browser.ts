@@ -81,7 +81,7 @@ await withResources("browser transcript admission", async () => {
   try {
     seedScaleSeen(state, native.db, nativeKind, native.manifest.sessions);
   } finally {
-    state.close();
+    await state.close();
   }
   const app = await start(config);
   resources().defer("candidate", () => app.stop());

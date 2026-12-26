@@ -10,6 +10,7 @@ import type { SidecarConnection } from "./connection.ts";
 import type { IndexChanges } from "./index.ts";
 import type { DirectoryCatalogLease } from "./directory-catalogs.ts";
 import type { FrecencyCatalogLease } from "./frecency-catalogs.ts";
+import type { ClientEnvironment } from "./environment.ts";
 import {
   type CatalogBinding,
   createCatalogBinding,
@@ -168,6 +169,10 @@ export function createSession(
     server: string,
   ) => import("./local-cache.ts").LocalCache | undefined,
   onSessionOwner?: (target: BodyTarget, owner: string) => void,
+  projectReleased?: Parameters<typeof createTranscripts>[0]["projectReleased"],
+  retainEntry?: Parameters<typeof createTranscripts>[0]["retainEntry"],
+  /** Timers and clock for every transcript; the browser page by default. */
+  environment?: ClientEnvironment,
 ): ClientSession {
   const store = factory<SessionState>({
     content: emptyContent(),
@@ -195,6 +200,9 @@ export function createSession(
     reportOperation,
     localCache,
     onSessionOwner,
+    projectReleased,
+    retainEntry,
+    environment,
   });
   let selected: Selection | undefined, resource: TranscriptOwner | undefined;
   let release: (() => void) | undefined,

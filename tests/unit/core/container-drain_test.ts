@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
+import { runServingTurn } from "@otk/harness";
 import type {
   AvailableModelEntry,
   DiagnosticSink,
@@ -43,13 +44,17 @@ import {
   drainBackoffMs,
   drainFailureTransition,
   findRootSessionID,
+  formatLateActivityWarning,
   formatModelSelection,
   sanitizeDrainReason,
   witnessMatches,
 } from "../../../core/features/container-drain.ts";
 import { ProgramContainerRuntime } from "../../../core/features/program-container-runtime.ts";
 import { ProjectPrograms } from "../../../core/features/programs.ts";
-import { OwnershipMap } from "../../../core/index/ownership.ts";
+import {
+  OwnershipMap,
+  shouldNotifyLateSourceActivity,
+} from "../../../core/index/ownership.ts";
 import { IndexStore } from "../../../core/index/store.ts";
 import { InstanceRegistry } from "../../../core/instances.ts";
 import { MigratingSessions } from "../../../core/requests/migrating.ts";
@@ -232,6 +237,7 @@ async function createTestEnv(options: {
   mounts?: readonly string[];
   backoffMs?: readonly number[];
   maxAttempts?: number;
+  now?: () => number;
   withSecondarySlot?: boolean;
   startContainerHook?: (id: string) => Promise<void>;
   promoteProfileHook?: (id: string) => Promise<void>;
@@ -419,6 +425,7 @@ async function createTestEnv(options: {
         backoffMs: options.backoffMs ?? [5, 10, 15],
         maxAttempts: options.maxAttempts ?? 3,
         periodicIntervalMs: 0,
+        now: options.now,
       },
     } satisfies ContainerDrainDeps,
   );
@@ -519,7 +526,7 @@ async function createTestEnv(options: {
     registerSession,
     async cleanup() {
       await coordinator.close();
-      db.close();
+      await db.close();
     },
   };
 }
@@ -756,7 +763,7 @@ test("store query helpers: activeForScope, latestForInstance, quiet sets, unsett
     const sec = slots.instanceFor("prof-1", "secondary");
     assertEquals(slots.slotsFor("prof-1").get("secondary"), sec);
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -990,54 +997,81 @@ test("addendum 1(c): running subagent makes parent wait on source until subagent
   }
 });
 
-test("unknown target catalog holds tree without setting missingModels (no red light)", async () => {
-  const env = await createTestEnv();
+test("unknown target catalog backs off and stops at max attempts without reporting missing models", async () => {
+  let now = 0;
+  const delay = 60_000;
+  const env = await createTestEnv({
+    backoffMs: [delay, delay * 2],
+    maxAttempts: 3,
+    now: () => now,
+    startContainerHook: (id) => {
+      if (id.startsWith("gen2-")) {
+        env.transfers.get(id)!.models = new Error("catalog unreachable");
+      }
+      return Promise.resolve();
+    },
+  });
   try {
     const sourceID = await env.runtime.start({
       mode: "container",
       scope: env.scope,
       template: "debian",
     });
-    env.registerSession(sourceID, "sess-unknown", {
+    env.registerSession(sourceID, "root", {
+      childIDs: ["child"],
       model: { provider: "openai", model: "gpt-6.1-sol" },
     });
-
+    env.registerSession(sourceID, "child", { parentID: "root" });
     const { drainID } = env.coordinator.startUpgrade(sourceID);
-    await env.coordinator.waitForIdle(drainID);
-    // Re-test with an explicit startDrain where target catalog throws.
-    assertEquals(env.drainsStore.get(drainID)!.state, "completed");
+    const runPass = async () => {
+      env.coordinator.schedulePass(drainID);
+      await env.coordinator.waitForIdle(drainID);
+    };
+    const reason = "Could not read available models on target container";
+    const assertAttempts = (attempts: number, state: string) => {
+      assertEquals(
+        env.drainsStore.sessionStates(drainID).map((row) => [
+          row.sessionID,
+          row.attempts,
+          row.state,
+          row.reason,
+        ]),
+        [["child", attempts, state, reason], ["root", attempts, state, reason]],
+      );
+    };
 
-    const gen2 = env.drainsStore.get(drainID)!.targetInstance!;
-    // Create a second upgrade where target catalog throws immediately on start.
-    const env2 = await createTestEnv({
-      startContainerHook: (id) => {
-        if (id.startsWith("gen2-")) {
-          env2.transfers.get(id)!.models = new Error("catalog unreachable");
-        }
-        return Promise.resolve();
-      },
-    });
-    try {
-      const s2 = await env2.runtime.start({
-        mode: "container",
-        scope: env2.scope,
-        template: "debian",
-      });
-      env2.registerSession(s2, "sess-cat", {
-        model: { provider: "openai", model: "gpt-6.1-sol" },
-      });
-      const up2 = env2.coordinator.startUpgrade(s2);
-      await env2.coordinator.waitForIdle(up2.drainID);
-      assertEquals(env2.drainsStore.get(up2.drainID)!.state, "active");
-      assertEquals(env2.ownership.get("sess-cat"), s2);
-      const summary = env2.coordinator.summaryFor(s2)!;
-      assertEquals(summary.missingModels, undefined);
-      assertEquals(summary.blocked, 0);
-      assertEquals(summary.remaining, 1);
-    } finally {
-      await env2.cleanup();
-    }
-    assert(gen2);
+    await env.coordinator.waitForIdle(drainID);
+    assertAttempts(1, "blocked");
+    assertEquals(env.coordinator.summaryFor(sourceID)?.blocked, 0);
+    await runPass();
+    assertAttempts(1, "blocked");
+    now += delay;
+    await runPass();
+    assertAttempts(2, "blocked");
+    now += delay;
+    await runPass();
+    assertAttempts(2, "blocked");
+    now += delay;
+    await runPass();
+    assertAttempts(3, "failed");
+
+    const targetID = env.drainsStore.get(drainID)!.targetInstance!;
+    env.transfers.get(targetID)!.models = [{
+      provider: "openai",
+      model: "gpt-6.1-sol",
+      variants: ["low", "high"],
+    }];
+    now += delay * 2;
+    await runPass();
+    assertAttempts(3, "failed");
+    assertEquals(env.drainsStore.get(drainID)!.state, "active");
+    assertEquals(env.ownership.get("root"), sourceID);
+    assertEquals(env.coordinator.summaryFor(sourceID)?.blocked, 2);
+    assertEquals(env.coordinator.summaryFor(sourceID)?.blockedReason, reason);
+    assertEquals(
+      env.coordinator.summaryFor(sourceID)?.missingModels,
+      undefined,
+    );
   } finally {
     await env.cleanup();
   }
@@ -1502,6 +1536,75 @@ test("two-arm boot recovery: roll forward promoted target, fail staged/null targ
     assertEquals(env2.coordinator.summaryFor(sourceID)?.state, "failed");
   } finally {
     await env2.cleanup();
+  }
+});
+
+test("boot recovery resets failed active-drain rows before retrying transfer", async () => {
+  const env = await createTestEnv();
+  try {
+    const sourceID = await env.runtime.start({
+      mode: "container",
+      scope: env.scope,
+      template: "debian",
+    });
+    const targetID = await env.runtime.createStagedUpgradeProfile(sourceID);
+    await env.runtime.start(targetID);
+    await env.runtime.promoteStagedProfile(targetID);
+    env.registerSession(sourceID, "retry");
+
+    const drain = env.drainsStore.createStarting({
+      sourceInstance: sourceID,
+      targetInstance: targetID,
+      scopeKind: "program",
+      scopeID: "work",
+    });
+    env.drainsStore.activate(drain.id);
+    env.drainsStore.setSessionState(drain.id, "retry", "failed", {
+      attempts: 3,
+      reason: "previously exhausted",
+    });
+    const transferred = env.drainsStore.setSessionState(
+      drain.id,
+      "already-moved",
+      "transferred",
+    );
+    const cancelled = env.drainsStore.createStarting({
+      sourceInstance: "old-source",
+      scopeKind: "program",
+      scopeID: "old",
+    });
+    const cancelledFailure = env.drainsStore.setSessionState(
+      cancelled.id,
+      "cancelled-failure",
+      "failed",
+      { attempts: 3 },
+    );
+    env.drainsStore.cancel(cancelled.id);
+
+    const source = env.transfers.get(sourceID)!;
+    const observed: [string, number, string | null][] = [];
+    source.quiescenceHandler = ({ sessionID }) => {
+      const row = env.drainsStore.sessionStates(drain.id).find((record) =>
+        record.sessionID === sessionID
+      )!;
+      observed.push([row.state, row.attempts, row.reason]);
+      return Promise.resolve(
+        structuredClone(source.quiescence.get(sessionID)!),
+      );
+    };
+
+    await env.coordinator.resume();
+    await env.coordinator.waitForIdle(drain.id);
+
+    assertEquals(observed[0], ["pending", 0, null]);
+    assertEquals(env.ownership.get("retry"), targetID);
+    assertEquals(env.drainsStore.get(drain.id)?.state, "completed");
+    assertEquals(env.drainsStore.sessionStates(drain.id)[0], transferred);
+    assertEquals(env.drainsStore.sessionStates(cancelled.id), [
+      cancelledFailure,
+    ]);
+  } finally {
+    await env.cleanup();
   }
 });
 
@@ -2370,5 +2473,301 @@ test("2.370: discovery quiescence read failure backs off and stops retrying at m
     assertEquals(calls, 3);
   } finally {
     await terminalEnv.cleanup();
+  }
+});
+
+test("2.374: formatLateActivityWarning and repeated late-activity events do not oscillate warnings", async () => {
+  assertEquals(formatLateActivityWarning(new Set()), undefined);
+  assertEquals(
+    formatLateActivityWarning(new Set(["s1"])),
+    "Late activity observed on previous container for session s1 after transfer",
+  );
+  assertEquals(
+    formatLateActivityWarning(new Set(["s1", "s2"])),
+    "Late activity observed on previous container for 2 sessions after transfer",
+  );
+
+  const env = await createTestEnv({ backoffMs: [500], maxAttempts: 3 });
+  try {
+    const sourceID = await env.runtime.start({
+      mode: "container",
+      scope: env.scope,
+      template: "debian",
+    });
+    env.registerSession(sourceID, "sess-a", {
+      model: { provider: "openai", model: "gpt-6.1-sol" },
+    });
+    env.registerSession(sourceID, "sess-b", {
+      model: { provider: "openai", model: "gpt-6.1-sol" },
+    });
+    env.registerSession(sourceID, "sess-pending", {
+      model: { provider: "openai", model: "gpt-6.1-sol" },
+    });
+    env.pendingPrompts.add("sess-pending");
+
+    const { drainID } = env.coordinator.startUpgrade(sourceID);
+    await env.coordinator.waitForIdle(drainID);
+
+    const drain = env.drainsStore.get(drainID)!;
+    assertEquals(drain.state, "active");
+    const targetID = drain.targetInstance!;
+    assertEquals(env.ownership.get("sess-a"), targetID);
+    assertEquals(env.ownership.get("sess-b"), targetID);
+
+    let notifications = 0;
+    const stop = env.coordinator.listen(() => notifications++);
+    try {
+      // Trigger late activity on source for already-transferred sess-a and sess-b repeatedly.
+      const sourceRuntime = env.instances.get(sourceID)!;
+      const sourceScope = env.ownership.scope(sourceRuntime.publication());
+      sourceScope.claim("sess-a");
+      sourceScope.claim("sess-b");
+      assertEquals(notifications, 2);
+
+      // Re-firing late activity for the same sessions must emit 0 additional notifications.
+      sourceScope.claim("sess-a");
+      sourceScope.claim("sess-b");
+      sourceScope.claim("sess-a");
+      sourceScope.claim("sess-b");
+      assertEquals(notifications, 2);
+      assertEquals(
+        env.coordinator.summaryFor(targetID)?.warning,
+        "Late activity observed on previous container for 2 sessions after transfer",
+      );
+    } finally {
+      stop();
+    }
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("idle startup inventory and catalog sync do not false-warn on transferred sessions while non-idle and live activity still warn", async () => {
+  assertEquals(shouldNotifyLateSourceActivity(), true);
+  assertEquals(shouldNotifyLateSourceActivity({}), true);
+  assertEquals(shouldNotifyLateSourceActivity({ inventory: false }), true);
+  assertEquals(shouldNotifyLateSourceActivity({ inventory: true }), false);
+  assertEquals(
+    shouldNotifyLateSourceActivity({ inventory: true, status: "idle" }),
+    false,
+  );
+  assertEquals(
+    shouldNotifyLateSourceActivity({ inventory: true, status: "busy" }),
+    true,
+  );
+  assertEquals(
+    shouldNotifyLateSourceActivity({ inventory: true, status: "retry" }),
+    true,
+  );
+
+  const env = await createTestEnv({ backoffMs: [500], maxAttempts: 3 });
+  try {
+    const sourceID = await env.runtime.start({
+      mode: "container",
+      scope: env.scope,
+      template: "debian",
+    });
+    env.registerSession(sourceID, "sess-idle-a", {
+      model: { provider: "openai", model: "gpt-6.1-sol" },
+    });
+    env.registerSession(sourceID, "sess-idle-b", {
+      model: { provider: "openai", model: "gpt-6.1-sol" },
+    });
+    env.registerSession(sourceID, "sess-busy", {
+      model: { provider: "openai", model: "gpt-6.1-sol" },
+    });
+    env.registerSession(sourceID, "sess-pending", {
+      model: { provider: "openai", model: "gpt-6.1-sol" },
+    });
+    env.pendingPrompts.add("sess-pending");
+
+    const { drainID } = env.coordinator.startUpgrade(sourceID);
+    await env.coordinator.waitForIdle(drainID);
+
+    const drain = env.drainsStore.get(drainID)!;
+    assertEquals(drain.state, "active");
+    const targetID = drain.targetInstance!;
+    assertEquals(env.ownership.get("sess-idle-a"), targetID);
+    assertEquals(env.ownership.get("sess-idle-b"), targetID);
+    assertEquals(env.ownership.get("sess-busy"), targetID);
+
+    const sourceRuntime = env.instances.get(sourceID)!;
+    const sourceScope = env.ownership.scope(sourceRuntime.publication());
+    const sourceView = env.index.scoped(sourceScope);
+
+    // Static read check, idle catalog/resetMetadata sync, idle claimPacket, and inventory claim stay silent.
+    assertEquals(sourceScope.allows("sess-idle-a"), false);
+    assertEquals(
+      sourceScope.claim("sess-idle-a", undefined, { inventory: true }),
+      false,
+    );
+    assertEquals(
+      sourceScope.claim("sess-idle-a", undefined, {
+        inventory: true,
+        status: "idle",
+      }),
+      false,
+    );
+    sourceView.resetMetadata([
+      metadataRow("sess-idle-a", sourceID, "/work/app", { status: "idle" }),
+      metadataRow("sess-idle-b", sourceID, "/work/app", { status: "idle" }),
+    ]);
+    sourceView.upsertCatalog([
+      metadataRow("sess-idle-a", sourceID, "/work/app", { status: "idle" }),
+      metadataRow("sess-idle-b", sourceID, "/work/app", { status: "idle" }),
+    ]);
+    assertEquals(
+      sourceScope.claimPacket!(
+        [
+          metadataRow("sess-idle-a", sourceID, "/work/app", { status: "idle" }),
+          metadataRow("sess-idle-b", sourceID, "/work/app", { status: "idle" }),
+        ],
+        () => undefined,
+      ),
+      [],
+    );
+    assertEquals(env.coordinator.summaryFor(sourceID)?.warning, undefined);
+    assertEquals(env.coordinator.summaryFor(targetID)?.warning, undefined);
+
+    // Non-idle startup packet, non-idle catalog sync, and live claim still warn.
+    assertEquals(
+      sourceScope.claimPacket!(
+        [metadataRow("sess-busy", sourceID, "/work/app", { status: "busy" })],
+        () => undefined,
+      ),
+      [],
+    );
+    assertEquals(
+      env.coordinator.summaryFor(targetID)?.warning,
+      "Late activity observed on previous container for session sess-busy after transfer",
+    );
+
+    sourceView.upsertCatalog([
+      metadataRow("sess-idle-a", sourceID, "/work/app", { status: "busy" }),
+    ]);
+    assertEquals(
+      env.coordinator.summaryFor(targetID)?.warning,
+      "Late activity observed on previous container for 2 sessions after transfer",
+    );
+
+    assertEquals(sourceScope.claim("sess-idle-b"), false);
+    assertEquals(
+      env.coordinator.summaryFor(targetID)?.warning,
+      "Late activity observed on previous container for 3 sessions after transfer",
+    );
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("startupPacket staging silences idle transferred rows and warns on non-idle session and parent conflicts", async () => {
+  const env = await createTestEnv({ backoffMs: [500], maxAttempts: 3 });
+  try {
+    const sourceID = await env.runtime.start({
+      mode: "container",
+      scope: env.scope,
+      template: "debian",
+    });
+    env.registerSession(sourceID, "sess-idle", {
+      model: { provider: "openai", model: "gpt-6.1-sol" },
+    });
+    env.registerSession(sourceID, "sess-busy", {
+      model: { provider: "openai", model: "gpt-6.1-sol" },
+    });
+    env.registerSession(sourceID, "sess-parent", {
+      model: { provider: "openai", model: "gpt-6.1-sol" },
+    });
+    env.registerSession(sourceID, "sess-pending", {
+      model: { provider: "openai", model: "gpt-6.1-sol" },
+    });
+    env.pendingPrompts.add("sess-pending");
+
+    const { drainID } = env.coordinator.startUpgrade(sourceID);
+    await env.coordinator.waitForIdle(drainID);
+
+    const drain = env.drainsStore.get(drainID)!;
+    assertEquals(drain.state, "active");
+    const targetID = drain.targetInstance!;
+    assertEquals(env.ownership.get("sess-idle"), targetID);
+    assertEquals(env.ownership.get("sess-busy"), targetID);
+    assertEquals(env.ownership.get("sess-parent"), targetID);
+
+    const sourceRuntime = env.instances.get(sourceID)!;
+    const sourceScope = env.ownership.scope(sourceRuntime.publication());
+    const sourceView = env.index.scoped(sourceScope);
+    const lateEvents: [string, string][] = [];
+    const stopLate = env.ownership.observeLateSourceActivity((inst, id) => {
+      lateEvents.push([inst, id]);
+    });
+    try {
+      const beforeDiag = env.diagnostics.length;
+
+      // allows() stays silent by default and for idle inventory, while notifying for non-idle options.
+      assertEquals(sourceScope.allows("sess-idle"), false);
+      assertEquals(
+        sourceScope.allows("sess-idle", { inventory: true, status: "idle" }),
+        false,
+      );
+      assertEquals(lateEvents, []);
+
+      // Idle transferred session and idle child of transferred parent stay silent in startupPacket.
+      await runServingTurn(() => ({
+        joined: sourceView.startupPacket(() => {
+          sourceView.upsertMetadata(
+            metadataRow("sess-idle", sourceID, "/work/app", { status: "idle" }),
+          );
+          sourceView.upsertMetadata(
+            metadataRow("child-idle", sourceID, "/work/app", {
+              parentID: "sess-parent",
+              status: "idle",
+            }),
+          );
+        }),
+      }));
+      assertEquals(lateEvents, []);
+      assertEquals(env.coordinator.summaryFor(sourceID)?.warning, undefined);
+      assertEquals(env.coordinator.summaryFor(targetID)?.warning, undefined);
+      assertEquals(env.index.getMetadata("child-idle"), undefined);
+      assertEquals(env.ownership.get("child-idle"), undefined);
+
+      // Non-idle transferred session and non-idle child of transferred parent warn via startupPacket.
+      await runServingTurn(() => ({
+        joined: sourceView.startupPacket(() => {
+          sourceView.upsertMetadata(
+            metadataRow("sess-busy", sourceID, "/work/app", { status: "busy" }),
+          );
+          sourceView.upsertMetadata(
+            metadataRow("child-retry", sourceID, "/work/app", {
+              parentID: "sess-parent",
+              status: "retry",
+            }),
+          );
+        }),
+      }));
+      assertEquals(lateEvents, [
+        [sourceID, "sess-busy"],
+        [sourceID, "sess-parent"],
+      ]);
+      assertEquals(
+        env.coordinator.summaryFor(targetID)?.warning,
+        "Late activity observed on previous container for 2 sessions after transfer",
+      );
+      assertEquals(env.index.getMetadata("child-retry"), undefined);
+      assertEquals(env.ownership.get("child-retry"), undefined);
+      assertEquals(
+        sourceScope.allows("sess-idle", { inventory: true, status: "busy" }),
+        false,
+      );
+      assertEquals(lateEvents.at(-1), [sourceID, "sess-idle"]);
+      assertEquals(
+        env.coordinator.summaryFor(targetID)?.warning,
+        "Late activity observed on previous container for 3 sessions after transfer",
+      );
+      assertEquals(env.diagnostics.length, beforeDiag);
+    } finally {
+      stopLate();
+    }
+  } finally {
+    await env.cleanup();
   }
 });

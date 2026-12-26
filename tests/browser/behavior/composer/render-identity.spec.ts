@@ -322,7 +322,7 @@ test("composer.ledger-events-preserve-other-rendered-records", {
       advanced: now,
     })),
   });
-  await expect(page.locator(".otk-shell-progress")).toContainText(
+  await expect(page.locator(".otk-shell-progress")).not.toContainText(
     "Indexing sessions",
   );
   // Close the native publication window before draining its notifications.
@@ -1085,7 +1085,7 @@ async function eventMatrix(
       started: now - 1500,
       advanced: now + i,
     })),
-  }), [".otk-shell-progress"]);
+  }));
   add("ping", () => ({ t: "ping" }));
 
   const content = captured("content").filter((frame) => frame.sessionID === id)

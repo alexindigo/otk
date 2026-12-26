@@ -208,15 +208,25 @@ results. A durable server snapshot can supply a refreshing value on the first
 watch. Watching alone performs no native acquisition. `warm(kinds)` releases
 low-priority, revocable reads without an idle delay; `ready(kind)`
 promotes/joins that kind on consumer intent. A kind view refreshes only itself.
-File mentions request files, and resources only when supported. ServerResources
-has one injected `pageReady(project, release)` input; its current default
-releases models, agents, commands and skills at project acquisition. The
-selected session's native working folder wins over its displayed repository
-root; project-only routes use the project folder. Metadata moves rebind the same
-directory lease and release input. The input can move once decision 30 is
-settled without changing the owner. External compositions inject equivalent
-leases through the ordinary session/composer ports. Standalone
-`createModelCatalog` and load-port composers remain independently usable.
+A finished demand leaves each kind ready or failed: its answer is installed
+under the stream's order rules, whichever arrives first, and doesn't wait for
+the watch receipt. While the watch is active the first ask leaves values to the
+stream, so a normal load carries each once; a kind the stream didn't deliver is
+asked for again with its value. An answer that a newer header overtook is asked
+for again while the server's revision advances; so is one of another generation
+once the tab's own generation changed since the ask, because generations have no
+order. A request rejected after that change is asked again for the kinds still
+open. An answer that can't be used fails the kind. Retry behind a refused or
+silent watch starts another watch. File mentions request files, and resources
+only when supported. ServerResources has one injected
+`pageReady(project, release)` input; its current default releases models,
+agents, commands and skills at project acquisition. The selected session's
+native working folder wins over its displayed repository root; project-only
+routes use the project folder. Metadata moves rebind the same directory lease
+and release input. The input can move once decision 30 is settled without
+changing the owner. External compositions inject equivalent leases through the
+ordinary session/composer ports. Standalone `createModelCatalog` and load-port
+composers remain independently usable.
 
 Session bootstrap/reconnect facts are scoped to the selected server. A borrowed
 directory model view keeps its own native invalidation lifetime; the selected
@@ -274,6 +284,15 @@ Send; after preparation the owner rechecks the same projection. Explicit local
 commands do not acquire a native Send reservation. Refusals leave the draft
 untouched and publish the live reason; custody begins only at dispatch.
 `createPrimaryAction` is the generic primary owner for request docks.
+
+`submitComposerDraft(ports, draft, activation, delivery)` is the Send that
+follows activation. It captures the draft before serializing it, offers it to
+the features in order and uses the default send only when none handled it. Every
+feature's `submitted` then runs, and each failure goes to `fail`. A failed send
+rejects before any `submitted`. The view passes `serialize` and its features.
+`createInterruptConfirmation({interrupt, armed, environment?})` owns the
+5-second window in which a second press interrupts. It uses the environment's
+clock and timers; `reset` closes the window and `dispose` is final.
 
 `createFormIntent({capture, presenter, diagnostic?})` owns a form's captured
 values, synchronous pending reservation, joined submission promise and safe
@@ -612,14 +631,21 @@ retaining another collection.
 Same-authority newest-page reconciliation retains acquired messages preceding
 its covered suffix. Covered absences, explicit removals, a complete source page
 and changed epoch or transcript version still retire their authoritative scope.
-Replacement pages and recovery parts preserve last-good unfinished text when
-native source coverage is shorter or empty. The existing stream stamp carries
-optional UTF-16 `sourceLength`, so Markdown presentation changes do not
-masquerade as source regression. Incoming epoch/replacement fences still apply;
-explicit removals and terminal snapshots remain authoritative. Retained event
-source stays refreshing across a transport gap; unaligned deltas cannot
-overwrite a newer replacement-only HTTP checkpoint. Terminal recovery reconciles
-the complete native source, including bytes missed during the outage.
+Clockless browser and held previews join through the same acquired-range owner:
+their identities can witness overlap, but never certify current page coverage. A
+held window keeps older cached rows and prunes only covered absences; an empty
+held window clears the cached preview. A disjoint newest page retains the older
+range behind a gap. Its key stays stable while the older range survives pruning.
+On-screen acquisition bridges that gap up to `bridgepages`, leaving the existing
+marker when the ranges remain disjoint. Replacement pages and recovery parts
+preserve last-good unfinished text when native source coverage is shorter or
+empty. The existing stream stamp carries optional UTF-16 `sourceLength`, so
+Markdown presentation changes do not masquerade as source regression. Incoming
+epoch/replacement fences still apply; explicit removals and terminal snapshots
+remain authoritative. Retained event source stays refreshing across a transport
+gap; unaligned deltas cannot overwrite a newer replacement-only HTTP checkpoint.
+Terminal recovery reconciles the complete native source, including bytes missed
+during the outage.
 
 `MessagePage.version` and `transcript.state.version` identify the producer
 generation/session-boundary revision, separately from demand-epoch sequencing.
@@ -651,24 +677,54 @@ Helper updates preserve parent source/native completion clocks and unrelated
 reply identities; removal, cooling and replacement release the source-free link
 index. No helper RPC, child transcript cache or timer belongs to the view.
 
-`createTranscripts({connection, entry, entities?, factory?, clock?})` owns one
-canonical `createTranscript` per `sessionKey(server, session)`. `setDemand`
-replaces active scope/screen demand, `interact` refreshes that scope's clock,
-and `preload` gives an attention scope its temporary lease. Resources wait for
-an explicit/welcomed policy. One shared queue bounds page reads per server and
-prioritizes selection, attention and recently interacted scopes. Atomic body
-pushes can paint before scalar metadata, but the shared admission slot belongs
-to the full page request until coverage completes or it retires. Warm hydration
-cannot turn early painting into unbounded unfinished metadata. Hydration
-publishes newest10 before acquiring next10. `viewport({first,last})` uses native
-message identities to refill at `MESSAGE_ADMISSION_WATERMARK` (20), with a
-ten-message reserve; `ensure(id)` follows the same cursor chain and `pin(ids)`
-retains interaction identities. Screen and warm consumers borrow the same
-bodies, not a snapshot cache. Visited pages survive while warm; a background
-live tail stays bounded. Warm owners also reduce live permission/question
-changes, so returning to a session cannot restore an already answered approval
-target. Cooling aborts reads and releases subscriptions, replay and message
-maps.
+`createTranscripts({connection, entry, entities?, factory?, clock?, projectReleased?, retainEntry?})`
+owns one canonical `createTranscript` per `sessionKey(server, session)`.
+`setDemand` replaces active scope/screen demand, `interact` refreshes that
+scope's clock, and `preload` gives an attention scope its temporary lease.
+Resources wait for an explicit/welcomed policy. One shared queue bounds page
+reads per server and prioritizes selection, attention, recently interacted
+scopes, supervised sessions, then idle opened history. Preview-only selection
+paints cached rows without admitting a read or taking an opened-entry lease. A
+never-opened preview goes cold and clears its body when left; a previously
+opened session keeps its body and lease while previewed. Atomic body pushes can
+paint before scalar metadata, but the shared admission slot belongs to the full
+page request until coverage completes or it retires. Warm hydration cannot turn
+early painting into unbounded unfinished metadata. Hydration publishes newest10
+before acquiring next10. `viewport({first,last})` uses native message identities
+to refill at `MESSAGE_ADMISSION_WATERMARK` (20), with a ten-message reserve.
+On-screen geometry keeps filling short folded history toward two screens,
+including when a live tail needs its unknown cursor repaired. A fresh
+post-prepend sample survives read settlement; each sample can continue one
+bounded gap bridge silently until the ranges join or the viewport fills.
+Exhaustion or a page failure stops automatic filling; the existing Retry remains
+available. `ensure(id)` follows the same cursor chain and `pin(ids)` retains
+interaction identities. Screen and warm consumers borrow the same bodies, not a
+snapshot cache. A session opened on screen keeps all loaded history and its
+subscription for the page lifetime, across scope changes and `coolms`. Each
+opened record borrows exactly one index-entry reference through `retainEntry`,
+so off-screen project and deletion facts remain available through the existing
+view lease. Dropping that record releases its reference; late metadata uses
+ordinary structural index reconciliation. Deletion, a Directory refusal or
+project release ends that retention when the session is no longer selected.
+Removing a server drops its opened targets; a different signed-in user releases
+every body on that server, including selection, without saving the previous
+user's history to the new cache. Opened selected and preview targets renew their
+entry leases; selection reacquires from nothing or the new user's own cache.
+Reconnecting as the same user retains the bodies. Never-opened background live
+tails keep their existing trimming, parking, reserve and timed cooling. Warm
+owners also reduce live permission/question changes, so returning to a session
+cannot restore an already answered approval target. Cooling aborts reads and
+releases subscriptions, replay and message maps.
+
+ServerResources releases off-screen bodies when the shared project row moves to
+Inactive or Archived, or the project disappears from a complete inbox. The
+placement owner, not the inactive policy flag, decides whether work is live.
+Release decisions wait for fresh entities and completed history discovery, then
+recompute; ordinary updates inspect only changed project keys.
+`FrameObserver.projects` forwards the change to `transcripts.projectsChanged`.
+Unknown sessions are not released and selection stays resident until left. Body
+release preserves tabs, drafts, local pending/unsent entries and the source-free
+reading anchor. Reactivated projects acquire bodies normally on demand.
 
 `latest(signal?)` joins that same owner's initial/reconnect newest-page and
 live-tail authority. A current live tail resolves without another read; a
@@ -726,10 +782,10 @@ session; crumbs and quiet task members remain metadata-only. In addition, the
 transcript collection borrows the canonical entity verdict for working, blocked
 and finished-unseen sessions, including outside the current project and on other
 sidecars. Those sessions and selection retain their own native tail
-independently of timed scope warmth. Stale evidence keeps last-good content, but
-cannot admit new residency or prove fresh attention. Visibility/Settings
-releases screen demand. Metadata, drafts and seen/finish state are independent
-of body cooling.
+independently of timed scope warmth, as do previously opened sessions. Stale
+evidence keeps last-good content, but cannot admit new residency or prove fresh
+attention. Visibility/Settings releases screen demand. Metadata, drafts and
+seen/finish state are independent of body cooling.
 
 `rpc.call(method, params, signal?)` derives its input and result types from
 `@otk/protocol`'s declaration-mergeable `RpcMethods` interface. Callers do not
@@ -747,12 +803,35 @@ compose one `SidecarConnection` directly. Navigation accepts an injected
 history/location environment, so its accepted-route model is usable without
 browser globals.
 
+`createClientRuntime(environment, options)` is the shell's composition: index,
+server resources and sidecars, session, drafts, reload checkpoint, actions,
+rename, project rename, revert, input guard, branch history, shell navigation,
+storage and prompt reconciliation, legacy-send upgrade and transcript scopes. It
+takes a `ClientEnvironment` (the page's `browserEnvironment()` in the shell),
+`options.factory` (`createState`, or the UI's reactive store) and ports for what
+only a UI or page can supply: the disclosure owner's builder, presence, the
+render acknowledgement, page reload, checkpoint export, optionally the desktop
+app around the page, history/location and network boundaries. `dispose()`
+releases its subscriptions and page-exit listener, then stops the session and
+the server resources. Its module graph imports no UI framework
+(`tests/arch/runtime-graph_test.ts`). The runtime's decisions about what to
+re-observe (model catalog connection, rename observation, history neighbours,
+branch-history selection, transcript scopes, the committed session pane, the
+view observation and project tabs) are `shell-reactions.ts` reactions, and
+publishing to the desktop app (`desktop-bridge.ts`) is another:
+`createReactions()` watches every store built through the runtime's factory,
+re-reads each reaction once per microtask after a change (and on presence
+changes) and applies the ones whose shallow reading changed, in registration
+order. The runtime also delivers every accepted server frame to the session, and
+drops a removed server from it (`session-frames.ts`).
+
 `ConnectionOptions.policy` injects application-owned initial request policy for
 first contact, including a failed very first session read. Checked session and
 welcome policy replace it with target-server authority. `createSidecars`
-forwards that common policy and after-render port to saved remotes, but not the
-local API base or request storage. Independent callers without initial policy
-retain the explicit-policy requirement; there is no library fallback table.
+forwards that common policy, after-render port, client environment and network
+boundaries to saved remotes, but not the local API base or request storage.
+Independent callers without initial policy retain the explicit-policy
+requirement; there is no library fallback table.
 
 `connect()` returns `ConnectionAttempt`: `checked` with this attempt's auth,
 `failed` with its original cause, or `superseded`. Last-good resources/auth
@@ -868,6 +947,14 @@ submission. `choose*`, serialized `cycleAgent`, `cycleVariant`, serialized
 returns refs, keys, favourite flags and subtitles (only favourite/recent
 groups). Dispose ends catalog publication and deferred draft intents. Captured
 successful normal sends can still record recency after view replacement.
+
+`draft-place.ts` decides where an unsent session would run
+(`resolveDraftPlaceInstances`), which slot and instance its composer uses, what
+that instance accepts and the model source of each slot.
+`createDraftCatalogs(resources)` owns the catalog leases borrowed for that
+place. `update(facts)` can be repeated: the same project and instances keep
+their leases and only move the selection, a change releases them before new ones
+open, and a live session releases them. `dispose` is final.
 
 `createModelCatalog({connection, load, factory?})` owns one session/directory's
 model metadata: one in-flight request, invocation-current
@@ -1811,6 +1898,13 @@ session deletion or server retirement removes them. The UI binding forwards
 accepted question/form removals; permission settlement remains independent.
 Retained inputs bypass concurrent permission grace but never create blocked
 activity when upstream supervision has already cleared it.
+
+`nextPermissionDock(previous, facts)` and `nextQuestionSurface(previous, facts)`
+decide which request a session's composer dock shows; `requestDockFacts` reads
+their facts from the server resources. A permission answered elsewhere stays
+`held`, without controls, until its evidence is gone. Dismissing it or losing
+its server clears it. The dock returns its previous object while nothing
+changed; the question list is a new array of the same request objects.
 
 `createApprovals(rpc, lookup, factory?)` is a per-sidecar authoritative policy
 and activity resource. Welcome invalidates older operations; `approvals` frames
