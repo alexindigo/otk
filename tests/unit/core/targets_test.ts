@@ -1167,3 +1167,154 @@ test("Target pools enforce reserved f- namespace, ON DELETE RESTRICT, mode lock,
     await db.close();
   }
 });
+
+test("TargetsFeature.poolCapacity matches reserveForkIntent pool_limit across all active fork states", async () => {
+  const now = 1_000_000;
+  const db = new OtkDb(await fixture(), [computeTargetsMigrations], {
+    busyms: 5000,
+  });
+  const store = new ComputeTargetsStore(db, () => now);
+  const { provider } = createStatefulPoolProvider("fake-pool");
+  const feature = new TargetsFeature(store, [provider]);
+
+  try {
+    const scope = { kind: "program", id: "prog-cap" } as const;
+    store.upsert({
+      id: "cap-pool",
+      label: "Cap Pool",
+      provider: "fake-pool",
+      mode: "pool",
+      config: { workspace: "/home/tester/work", maxInstances: 3 },
+      capabilities: {},
+    });
+    store.upsert({
+      id: "default-pool",
+      label: "Default Pool",
+      provider: "fake-pool",
+      mode: "pool",
+      config: { workspace: "/home/tester/work" },
+      capabilities: {},
+    });
+    store.grant(scope, "cap-pool");
+
+    const pool = feature.getTarget("cap-pool")!;
+    const defaultPool = feature.getTarget("default-pool")!;
+    assertEquals(feature.poolCapacity(pool), {
+      active: 0,
+      max: 3,
+      available: 3,
+    });
+    assertEquals(feature.poolCapacity(defaultPool), {
+      active: 0,
+      max: 4,
+      available: 4,
+    });
+
+    // 1. creating -> counts as active.
+    const r1 = store.reserveForkIntent({
+      id: "f-000000000001",
+      poolID: "cap-pool",
+      provider: "fake-pool",
+      ownerScope: scope,
+      label: "Creating Fork",
+      ttlExpiresAt: now + 3_600_000,
+      maxPoolInstances: 3,
+      maxScopeInstances: 3,
+    });
+    assertEquals(r1.ok, true);
+    assertEquals(feature.poolCapacity(pool), {
+      active: 1,
+      max: 3,
+      available: 2,
+    });
+
+    // 2. ready -> still counts as active.
+    store.markForkReady(
+      "f-000000000001",
+      "manual-ext-1",
+      { workspace: "/home/tester/forks/f-000000000001" },
+      { provider: "fake-pool" },
+    );
+    assertEquals(feature.poolCapacity(pool), {
+      active: 1,
+      max: 3,
+      available: 2,
+    });
+
+    // 3. failed -> still counts toward pool_limit until deleted.
+    const r2 = store.reserveForkIntent({
+      id: "f-000000000002",
+      poolID: "cap-pool",
+      provider: "fake-pool",
+      ownerScope: scope,
+      label: "Failed Fork",
+      ttlExpiresAt: now + 3_600_000,
+      maxPoolInstances: 3,
+      maxScopeInstances: 3,
+    });
+    assertEquals(r2.ok, true);
+    store.markForkFailed("f-000000000002");
+    assertEquals(feature.poolCapacity(pool), {
+      active: 2,
+      max: 3,
+      available: 1,
+    });
+
+    // 4. destroying -> still counts toward pool_limit until deleted.
+    const r3 = store.reserveForkIntent({
+      id: "f-000000000003",
+      poolID: "cap-pool",
+      provider: "fake-pool",
+      ownerScope: scope,
+      label: "Destroying Fork",
+      ttlExpiresAt: now + 3_600_000,
+      maxPoolInstances: 3,
+      maxScopeInstances: 3,
+    });
+    assertEquals(r3.ok, true);
+    store.compareAndSetDestroying("f-000000000003");
+    assertEquals(feature.poolCapacity(pool), {
+      active: 3,
+      max: 3,
+      available: 0,
+    });
+
+    // available === 0 matches 429 pool_limit 1:1.
+    const limitErr = await assertRejects(
+      () => feature.forkFromPool(scope, "cap-pool"),
+      Error,
+      "Pool instance limit (3) reached",
+    );
+    assertEquals((limitErr as { status?: number }).status, 429);
+    assertEquals((limitErr as { code?: string }).code, "pool_limit");
+
+    // Lowering maxInstances below active clamps available to 0 (never negative).
+    assertEquals(
+      feature.poolCapacity({
+        ...pool,
+        config: { ...pool.config, maxInstances: 1 },
+      }),
+      { active: 3, max: 1, available: 0 },
+    );
+
+    // Deleting a destroyed row frees a slot and lets forkFromPool succeed again.
+    store.deleteForkRecord("f-000000000003");
+    assertEquals(feature.poolCapacity(pool), {
+      active: 2,
+      max: 3,
+      available: 1,
+    });
+    const forked = await feature.forkFromPool(scope, "cap-pool", {
+      name: "Recovered Slot",
+    });
+    assertEquals(forked.fork.state, "ready");
+    assertEquals(feature.poolCapacity(pool), {
+      active: 3,
+      max: 3,
+      available: 0,
+    });
+  } finally {
+    feature.close();
+    await db.close();
+  }
+});
