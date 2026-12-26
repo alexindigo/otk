@@ -229,6 +229,17 @@ export class Seen extends MetadataChanges<SeenChange> {
       ).get(key(user), key(session), key(runID))?.terminal ?? 0,
     );
   }
+  /** Highest per-run acknowledged terminal per (user, session), loaded once at
+   * startup so pre-hydration checks stay in-memory without baseline SQL. */
+  latestRunTerminals(): { user: string; session: string; time: number }[] {
+    return this.db.connection.prepare(
+      "SELECT user,session,MAX(terminal) AS terminal FROM session_run_seen GROUP BY user,session",
+    ).all().map((row) => ({
+      user: String(row.user),
+      session: String(row.session),
+      time: Number(row.terminal),
+    }));
+  }
   tokens(): SeenChange[] {
     return this.db.connection.prepare(
       "SELECT user,session,terminal,opened,opened_at FROM session_seen",

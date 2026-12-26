@@ -194,6 +194,33 @@ export function identityMetadataStub(
   };
 }
 
+/** Archived or deleted sessions cannot remain explicitly open in a task strip. */
+export function shouldRetireOpenedMark(
+  entry: Pick<IndexMetadata, "archived" | "deleted">,
+  opened: boolean,
+): boolean {
+  return opened && (entry.archived === true || Boolean(entry.deleted));
+}
+
+/** Current non-active unseen finishes in a project are acknowledged when the
+ * user marks that project inactive, so only live work or a newer finish can
+ * bring it back to Active. */
+export function projectDeactivationAcknowledgements(
+  entries: readonly {
+    session: string;
+    active: boolean;
+    unseen: boolean;
+    terminal: number;
+    runID?: string;
+  }[],
+): { session: string; terminal: number; runID?: string }[] {
+  return entries.flatMap(({ session, active, unseen, terminal, runID }) =>
+    !active && unseen && Number.isSafeInteger(terminal) && terminal > 0
+      ? [{ session, terminal, ...(runID ? { runID } : {}) }]
+      : []
+  );
+}
+
 /** Only active, unarchived, non-closed-task, undelivered root sessions may
  * restore a yellow project finish before their full metadata is hydrated. */
 export function restorableUnseenIdentity(
@@ -426,6 +453,12 @@ export class InboxFeature implements FrameSource {
       },
     );
   }
+  /** Retire pre-hydration restored finishes for sessions native proved absent. */
+  retireAbsentRestoredFinishes(ids: readonly string[]): void {
+    const absent = ids.filter((id) => !this.index.getMetadata(id));
+    if (!absent.length) return;
+    this.summaries.restoreFinishes(absent.map((id) => [id, undefined]));
+  }
   #inClosedTask(id: string, parentID?: string): boolean {
     const owner = this.stores.tasks.owner(id) ??
       (parentID ? this.stores.tasks.owner(parentID) : undefined);
@@ -475,7 +508,13 @@ export class InboxFeature implements FrameSource {
   }
   #seenTerminal(id: string, user: string): number {
     const entry = this.index.getMetadata(id);
-    const runID = entry && this.supervision.terminalRun(entry);
+    if (!entry) {
+      return Math.max(
+        this.#seen.get(user)?.get(id) ?? 0,
+        this.#runSeen.get(user)?.get(id) ?? 0,
+      );
+    }
+    const runID = this.supervision.terminalRun(entry);
     return this.#seenForRun(id, user, runID);
   }
   #seenForRun(id: string, user: string, runID?: string): number {
@@ -643,6 +682,7 @@ export class InboxFeature implements FrameSource {
   #scanVersion = 0;
   #policies: ReturnType<Projects["policies"]> = [];
   #seen = new Map<string, Map<string, number>>();
+  #runSeen = new Map<string, Map<string, number>>();
   #opened = new Map<string, Map<string, number | null>>();
   #finishes = new Map<string, number>();
   #transcriptMarkListeners = new Set<() => void>();
@@ -994,6 +1034,13 @@ export class InboxFeature implements FrameSource {
       this.#seen.set(user, marks);
       if (opened) this.#recordOpened(user, session, true, openedAt);
     }
+    for (
+      const { user, session, time } of stores.seen.latestRunTerminals()
+    ) {
+      const marks = this.#runSeen.get(user) ?? new Map<string, number>();
+      marks.set(session, time);
+      this.#runSeen.set(user, marks);
+    }
     this.summaries = new ProjectSummaries(
       (id) => ({
         seen: this.#seenTerminal(id, this.user),
@@ -1221,6 +1268,11 @@ export class InboxFeature implements FrameSource {
         this.#identity();
         const marks = this.#seen.get(user) ?? new Map<string, number>();
         if (!runID) marks.set(session, time);
+        else {
+          const runMarks = this.#runSeen.get(user) ?? new Map<string, number>();
+          runMarks.set(session, Math.max(runMarks.get(session) ?? 0, time));
+          this.#runSeen.set(user, runMarks);
+        }
         this.#seen.set(user, marks);
         if (opened !== undefined) {
           this.#recordOpened(user, session, opened, openedAt);
@@ -1833,9 +1885,22 @@ export class InboxFeature implements FrameSource {
     entry: IndexMetadata,
     previous?: IndexMetadata,
     tx?: StoreWrite,
+    acknowledged?: { user: string; sessions: ReadonlySet<string> },
   ): void {
     const s = this.stores;
     this.summaries.restoredFinish(entry.id);
+    if (entry.archived || entry.deleted) {
+      for (const user of new Set([...this.#opened.keys(), this.user])) {
+        if (
+          shouldRetireOpenedMark(
+            entry,
+            this.#opened.get(user)?.has(entry.id) === true,
+          )
+        ) {
+          s.seen.setOpened(user, entry.id, false, tx);
+        }
+      }
+    }
     this.#bindLegacyTerminal(entry, tx);
     const terminal = this.#newFinish(entry);
     if (terminal !== undefined) {
@@ -1889,7 +1954,7 @@ export class InboxFeature implements FrameSource {
       if (tx) s.projects.db.afterCommit(tx, promote);
       else promote();
     }
-    this.#savedReactivation(entry, active, tx);
+    this.#savedReactivation(entry, active, tx, acknowledged);
   }
   #reactivateSettled(): void {
     for (const id of [...this.#pendingReactivation]) {
@@ -1909,11 +1974,14 @@ export class InboxFeature implements FrameSource {
     entry: IndexMetadata,
     active: boolean,
     tx?: StoreWrite,
+    acknowledged?: { user: string; sessions: ReadonlySet<string> },
   ): void {
     const targets = this.#reactivationTargets(
       entry,
       active,
       tx ? this.stores.projects.policies() : this.#policies,
+      undefined,
+      acknowledged,
     );
     for (const { user, directory } of targets) {
       this.stores.projects.reactivate(user, directory, tx);
@@ -1924,6 +1992,7 @@ export class InboxFeature implements FrameSource {
     active: boolean,
     policies: readonly { user: string; directory: string; inactive: boolean }[],
     terminal?: number,
+    acknowledged?: { user: string; sessions: ReadonlySet<string> },
   ): { user: string; directory: string }[] {
     // Joined writes have not published their policy changes yet. Revalidate
     // against that transaction's current rows, using the same activity owner.
@@ -1934,18 +2003,21 @@ export class InboxFeature implements FrameSource {
     const targets: { user: string; directory: string }[] = [];
     this.#pendingReactivation.delete(entry.id);
     for (const project of policies) {
+      const acknowledgedInTx = acknowledged?.user === project.user &&
+        acknowledged.sessions.has(entry.id);
       if (
         !entry.deleted &&
         (project.directory === leaf || project.directory === context ||
           project.directory === entry.directory) &&
         project.inactive &&
         (active ||
-          (terminal === undefined
-            ? this.#unseen(entry.id, project.user)
-            : this.supervision.observeNative(
-              entry,
-              this.#seenForRun(entry.id, project.user, entry.activity?.runID),
-            ).unseen === true))
+          (!acknowledgedInTx &&
+            (terminal === undefined
+              ? this.#unseen(entry.id, project.user)
+              : this.supervision.observeNative(
+                entry,
+                this.#seenForRun(entry.id, project.user, entry.activity?.runID),
+              ).unseen === true)))
       ) {
         const action = savedProjectReactivation(
           this.#evidence?.state(leaf) ?? "known",
@@ -2267,21 +2339,61 @@ export class InboxFeature implements FrameSource {
       },
       handler: (ctx, p) =>
         localWrite(ctx, (tx) => {
-          if (!s.projects.find(user(), p.directory)) {
+          const principal = user();
+          if (!s.projects.find(principal, p.directory)) {
             s.projects.discover(p.directory, tx);
-            s.projects.materialize(user(), tx);
+            s.projects.materialize(principal, tx);
           }
-          s.projects.inactive(user(), p.directory, p.inactive, tx);
-          for (const entry of this.index.values()) {
+          const matchesCheckout = (checkout: string) =>
+            checkout === p.directory ||
+            this.summaries.context(checkout) === p.directory;
+          const members = [...this.index.values()].filter((entry) => {
             const leaf = this.summaries.sessionLeaf(entry);
-            if (
-              entry.directory === p.directory || leaf === p.directory ||
-              this.summaries.context(leaf) === p.directory
-            ) {
-              this.#observe(entry, undefined, tx);
+            return entry.directory === p.directory || matchesCheckout(leaf);
+          });
+          let acknowledged:
+            | { user: string; sessions: ReadonlySet<string> }
+            | undefined;
+          if (p.inactive) {
+            const acks = projectDeactivationAcknowledgements(
+              members.map((entry) => {
+                const verdict = this.supervision.session(
+                  entry,
+                  this.#seenTerminal(entry.id, principal),
+                  this.#finishes.get(entry.id),
+                );
+                return {
+                  session: entry.id,
+                  active: verdict.nativeActive,
+                  unseen: !entry.deleted && !entry.archived &&
+                    verdict.unseen === true,
+                  terminal: verdict.terminal,
+                  runID: verdict.runID,
+                };
+              }),
+            );
+            const restoredAcks = this.states
+              .restoredFinishesMatching(matchesCheckout)
+              .flatMap((session) => {
+                const terminal = this.#finishes.get(session) ?? 0;
+                return Number.isSafeInteger(terminal) && terminal > 0
+                  ? [{ session, terminal }]
+                  : [];
+              });
+            const allAcks = [...acks, ...restoredAcks];
+            if (allAcks.length) {
+              s.seen.acknowledgeMany(principal, allAcks, tx);
+              acknowledged = {
+                user: principal,
+                sessions: new Set(allAcks.map(({ session }) => session)),
+              };
             }
           }
-          return s.projects.get(user(), p.directory);
+          s.projects.inactive(principal, p.directory, p.inactive, tx);
+          for (const entry of members) {
+            this.#observe(entry, undefined, tx, acknowledged);
+          }
+          return s.projects.get(principal, p.directory);
         }, projectReceipt),
     });
     rpc.register("projects.visit", {

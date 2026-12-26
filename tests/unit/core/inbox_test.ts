@@ -18,8 +18,18 @@ import {
   tasksMigrations,
 } from "@otk/store";
 import type { Harness } from "@otk/harness";
-import type { IndexEntry, ServerFrame } from "@otk/protocol";
-import { InboxFeature } from "../../../core/features/inbox.ts";
+import {
+  entityKey,
+  type IndexEntry,
+  type ServerFrame,
+  taskEntityID,
+} from "@otk/protocol";
+import { absentAfterHydration } from "../../../core/digest/runtime.ts";
+import {
+  InboxFeature,
+  projectDeactivationAcknowledgements,
+  shouldRetireOpenedMark,
+} from "../../../core/features/inbox.ts";
 import { IndexStore } from "../../../core/index/store.ts";
 import { RpcRegistry } from "../../../core/ws/registry.ts";
 import { fixture } from "../../support/config.ts";
@@ -503,6 +513,248 @@ test("first saved project has committed rank before Inbox patch and baseline pub
     assertEquals(patchRanks, [rank]);
   } finally {
     stop();
+    feature.close();
+    await db.close();
+  }
+});
+
+test("restored finishes respect per-run seen marks and retire when native hydration proves absence", async () => {
+  assertEquals(
+    absentAfterHydration(["present", "gone"], (id) => id === "present"),
+    ["gone"],
+  );
+  const db = new OtkDb(await fixture(), [
+    projectsMigrations,
+    tasksMigrations,
+    seenMigrations,
+    finishesMigrations,
+    projectTemplatesMigrations,
+  ], { busyms: 5000 });
+  const stores = {
+    projects: new Projects(db),
+    tasks: new Tasks(db),
+    seen: new Seen(db),
+    finishes: new Finishes(db),
+    templates: new ProjectTemplates(db),
+  };
+  const task = stores.tasks.create("/repo", "Main", ["s-run-seen", "s-gone"]);
+  stores.finishes.observe("s-run-seen", 500);
+  stores.seen.acknowledge("local", "s-run-seen", 500, undefined, "run-1");
+  stores.finishes.observe("s-gone", 600);
+
+  const index = new IndexStore();
+  const feature = new InboxFeature(
+    stores,
+    index,
+    "local",
+    () => Promise.resolve([]),
+  );
+  try {
+    index.hierarchy.entry({ id: "s-run-seen", directory: "/repo" });
+    index.hierarchy.entry({ id: "s-gone", directory: "/repo" });
+    await feature.restoreUnseenProjects(
+      "host",
+      [
+        { id: "s-run-seen", directory: "/repo", projectID: "p" },
+        { id: "s-gone", directory: "/repo", projectID: "p" },
+      ],
+      () => true,
+    );
+    const taskKey = entityKey("task", taskEntityID("task", task.id));
+    // s-run-seen was already acknowledged via session_run_seen; only s-gone restores.
+    assertEquals(feature.states.get(taskKey)?.state, "finished");
+    assertEquals(feature.states.get(taskKey)?.counts.unseen, 1);
+
+    // Once native hydration confirms s-gone no longer exists, the ghost yellow retires.
+    feature.retireAbsentRestoredFinishes(["s-gone"]);
+    assertEquals(feature.states.get(taskKey), undefined);
+    assertEquals(
+      feature.states.get(entityKey("project", "/repo"))?.state,
+      "none",
+    );
+  } finally {
+    feature.close();
+    await db.close();
+  }
+});
+
+test("archiving an opened session retires its opened tab mark", async () => {
+  assertEquals(
+    shouldRetireOpenedMark({ archived: false }, true),
+    false,
+  );
+  assertEquals(
+    shouldRetireOpenedMark({ archived: true }, false),
+    false,
+  );
+  assertEquals(
+    shouldRetireOpenedMark({ archived: true }, true),
+    true,
+  );
+  assertEquals(
+    shouldRetireOpenedMark(
+      { archived: false, deleted: { at: 1, how: "otk" } },
+      true,
+    ),
+    true,
+  );
+  const db = new OtkDb(await fixture(), [
+    projectsMigrations,
+    tasksMigrations,
+    seenMigrations,
+    finishesMigrations,
+    projectTemplatesMigrations,
+  ], { busyms: 5000 });
+  const stores = {
+    projects: new Projects(db),
+    tasks: new Tasks(db),
+    seen: new Seen(db),
+    finishes: new Finishes(db),
+    templates: new ProjectTemplates(db),
+  };
+  const index = new IndexStore();
+  const base: IndexEntry = {
+    digest: { state: "digesting", revision: 0, turns: {} },
+    id: "s-open",
+    directory: "/repo",
+    projectID: "p",
+    title: "Open",
+    timeCreated: 1,
+    timeUpdated: 2,
+    archived: false,
+    status: "idle",
+    attention: {
+      permissions: 0,
+      questions: 0,
+      childPermissions: 0,
+      childQuestions: 0,
+    },
+  };
+  stores.seen.setOpened("local", "s-open", true);
+  index.reset([base]);
+  const feature = new InboxFeature(
+    stores,
+    index,
+    "local",
+    () => Promise.resolve([]),
+  );
+  try {
+    assertEquals(feature.sessionIsOpen("s-open"), true);
+    index.upsert({ ...base, archived: true, timeUpdated: 3 });
+    assertEquals(feature.sessionIsOpen("s-open"), false);
+    assertEquals(stores.seen.openedAmong("local", ["s-open"]), []);
+    assertEquals(
+      feature.states.get(entityKey("session", "s-open"))?.opened,
+      undefined,
+    );
+  } finally {
+    feature.close();
+    await db.close();
+  }
+});
+
+test("marking a project inactive acknowledges old unseen finishes so it stays inactive until new activity arrives", async () => {
+  assertEquals(
+    projectDeactivationAcknowledgements([
+      { session: "active", active: true, unseen: true, terminal: 100 },
+      { session: "seen", active: false, unseen: false, terminal: 200 },
+      {
+        session: "root",
+        active: false,
+        unseen: true,
+        terminal: 300,
+      },
+      {
+        session: "helper",
+        active: false,
+        unseen: true,
+        terminal: 400,
+        runID: "run-h",
+      },
+    ]),
+    [
+      { session: "root", terminal: 300 },
+      { session: "helper", terminal: 400, runID: "run-h" },
+    ],
+  );
+  const db = new OtkDb(await fixture(), [
+    projectsMigrations,
+    tasksMigrations,
+    seenMigrations,
+    finishesMigrations,
+    projectTemplatesMigrations,
+  ], { busyms: 5000 });
+  const stores = {
+    projects: new Projects(db),
+    tasks: new Tasks(db),
+    seen: new Seen(db),
+    finishes: new Finishes(db),
+    templates: new ProjectTemplates(db),
+  };
+  const index = new IndexStore();
+  const root: IndexEntry = {
+    digest: { state: "digesting", revision: 0, turns: {} },
+    id: "root",
+    directory: "/iput",
+    projectID: "p",
+    title: "Root",
+    timeCreated: 1,
+    timeUpdated: 300,
+    archived: false,
+    status: "idle",
+    activity: { terminal: 300, outcome: "succeeded" },
+    attention: {
+      permissions: 0,
+      questions: 0,
+      childPermissions: 0,
+      childQuestions: 0,
+    },
+  };
+  const helper: IndexEntry = {
+    ...root,
+    id: "helper",
+    parentID: "root",
+    title: "Failed helper",
+    timeUpdated: 400,
+    activity: { terminal: 400, outcome: "failed", runID: "run-h" },
+  };
+  stores.finishes.observe("restored-old", 250);
+  index.reset([root, helper]);
+  const feature = new InboxFeature(
+    stores,
+    index,
+    "local",
+    () => Promise.resolve([]),
+  );
+  try {
+    await feature.restoreUnseenProjects(
+      "host",
+      [{ id: "restored-old", directory: "/iput", projectID: "p" }],
+      () => true,
+    );
+    const rpc = new RpcRegistry({} as Harness, db);
+    feature.register(rpc);
+    await rpc.dispatch("projects.inactive", {
+      directory: "/iput",
+      inactive: true,
+    });
+    assertEquals(stores.projects.get("local", "/iput").inactive, true);
+    assertEquals(
+      feature.states.get(entityKey("project", "/iput"))?.state,
+      "none",
+    );
+    // A newer finish after deactivation still reactivates the project.
+    index.upsert({
+      ...root,
+      timeUpdated: 500,
+      activity: { terminal: 500, outcome: "succeeded" },
+    });
+    assertEquals(stores.projects.get("local", "/iput").inactive, false);
+    assertEquals(
+      feature.states.get(entityKey("project", "/iput"))?.state,
+      "finished",
+    );
+  } finally {
     feature.close();
     await db.close();
   }

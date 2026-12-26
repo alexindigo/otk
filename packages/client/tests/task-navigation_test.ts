@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
-import { createTaskNavigation } from "../task-navigation.ts";
+import {
+  createTaskNavigation,
+  requiredTaskRootIDs,
+} from "../task-navigation.ts";
 import { entityKey, type TaskRecord } from "@otk/protocol";
 import { createEntityStateStore, presentedEntity } from "../entity-state.ts";
 import type { TrailCrumb } from "../task-breadcrumbs.ts";
@@ -197,4 +200,66 @@ Deno.test("task navigation publishes ordered root verdicts even when a helper is
   assertEquals(navigation.current().members, []);
   assertEquals(navigation.current().selected, undefined);
   replica.stop();
+});
+
+Deno.test("closed task roots with unseen or active lamps remain visible in the strip", () => {
+  const project = { sidecarId: "local", directory: "/project" };
+  const task: TaskRecord = {
+    id: "main",
+    directory: project.directory,
+    name: "Main",
+    order: 0,
+    sessions: ["open-idle", "closed-unseen", "closed-idle"],
+  };
+  const replica = createEntityStateStore({
+    read: () => ({
+      [entityKey("session", "open-idle")]: presentedEntity(
+        "session",
+        "open-idle",
+        "none",
+      ),
+      [entityKey("session", "closed-unseen")]: presentedEntity(
+        "session",
+        "closed-unseen",
+        "finished",
+        true,
+      ),
+      [entityKey("session", "closed-idle")]: presentedEntity(
+        "session",
+        "closed-idle",
+        "none",
+      ),
+    }),
+  });
+  try {
+    assertEquals(
+      requiredTaskRootIDs(task.sessions, replica, new Set(["open-idle"])),
+      ["closed-unseen"],
+    );
+    const navigation = createTaskNavigation(() => task, undefined, {
+      entry: (_project, id) => ({ title: id }),
+      entities: () => replica,
+      opened: () => new Map([["open-idle", {}]]),
+    });
+    navigation.accept({
+      ...project,
+      kind: "task",
+      taskID: task.id,
+      member: "open-idle",
+    });
+    const current = navigation.current([trailCrumb("open-idle")]);
+    assertEquals(
+      current.members.map(({ id, lamp, required }) => [
+        id,
+        lamp.state,
+        required,
+      ]),
+      [
+        ["open-idle", "none", false],
+        ["closed-unseen", "finished", true],
+      ],
+    );
+  } finally {
+    replica.stop();
+  }
 });

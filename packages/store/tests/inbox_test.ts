@@ -214,3 +214,21 @@ test("explicit project additions stay private while automatic discovery material
     await db.close();
   }
 });
+
+test("Seen.latestRunTerminals aggregates highest per-run acknowledgements", async () => {
+  const db = new OtkDb(await fixture(), [seenMigrations], { busyms: 5000 });
+  const seen = new Seen(db, () => 100);
+  try {
+    assertEquals(seen.latestRunTerminals(), []);
+    seen.acknowledge("alice", "s1", 300, undefined, "run-1");
+    seen.acknowledge("alice", "s1", 450, undefined, "run-2");
+    seen.acknowledge("alice", "s1", 200);
+    seen.acknowledge("bob", "s1", 150, undefined, "run-1");
+    assertEquals(seen.latestRunTerminals(), [
+      { user: "alice", session: "s1", time: 450 },
+      { user: "bob", session: "s1", time: 150 },
+    ]);
+  } finally {
+    await db.close();
+  }
+});
