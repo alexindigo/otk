@@ -43,8 +43,8 @@ test("explicit write scopes reject foreign, expired, async and accidental nested
     assertThrows(() => db.write(() => Promise.resolve("async")));
     assertEquals(new Tasks(db).list().map((t) => t.name), ["kept"]);
   } finally {
-    db.close();
-    other.close();
+    await db.close();
+    await other.close();
   }
 });
 
@@ -181,6 +181,6 @@ test("every local metadata writer joins one rollback and publishes only detached
     );
     assertEquals(events.length, failures.length);
   } finally {
-    db.close();
+    await db.close();
   }
 });

@@ -59,7 +59,7 @@ test("container drain pending migration preserves stored sessions and resets onl
     store.setSessionState("active", "transferred", "transferred", { witness });
     before = store.sessionStates("active");
   } finally {
-    previous.close();
+    await previous.close();
   }
 
   const upgraded = new OtkDb(dir, [containerDrainsMigrations], {
@@ -84,7 +84,7 @@ test("container drain pending migration preserves stored sessions and resets onl
       ),
     );
   } finally {
-    upgraded.close();
+    await upgraded.close();
   }
 });
 
@@ -202,7 +202,7 @@ test("container drains lifecycle supports nullable starting target, activation, 
     });
     store.activate(live.id);
   } finally {
-    db.close();
+    await db.close();
   }
 
   const reopened = new OtkDb(dir, [containerDrainsMigrations], {
@@ -214,7 +214,7 @@ test("container drains lifecycle supports nullable starting target, activation, 
     assertEquals(store.listIncomplete().map((d) => d.id), ["drain-reopen"]);
     assertEquals(store.activeForInstance("inst-gen4")?.id, "drain-reopen");
   } finally {
-    reopened.close();
+    await reopened.close();
   }
 });
 
@@ -282,7 +282,7 @@ test("partial unique indexes enforce one live drain per source and per non-null 
     assertEquals(restarted.state, "starting");
     assertEquals(restarted.targetInstance, "dst-shared");
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -384,7 +384,7 @@ test("container drain session states persist witnesses, attempts, reasons and ba
     });
     assertEquals(store.sessionStates(drain.id), []);
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -441,7 +441,7 @@ test("SessionOwners listByInstance and strict CAS transfer roll back atomically 
       source: "prog-1",
     });
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -511,7 +511,7 @@ test("SessionDirectory bumpGeneration handles absent/present rows, updates missi
     assertEquals(directory.current(kAbsent, 0), false);
     assertEquals(directory.current(kAbsent, 1), true);
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -595,7 +595,7 @@ test("HeldTranscripts deleteSessions purges only targeted source rows without ma
     );
     assertEquals(held.read({ instanceID: "inst-a", sessionID: "ses-1" }), []);
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -652,7 +652,7 @@ test("PermissionStore copyInstanceProjects copies policies, fires MetadataChange
       },
     ]);
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -747,7 +747,7 @@ test("atomic handoff transaction commits or rolls back owners, directory, held t
       ],
     );
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -768,7 +768,7 @@ test("listPendingImportSessions retains uncleaned imports of cancelled drains ac
     drains.setSessionState(drain.id, "ses-unremoved", "imported");
     drains.cancel(drain.id);
   } finally {
-    db.close();
+    await db.close();
   }
 
   const reopened = new OtkDb(dir, [containerDrainsMigrations], {
@@ -796,6 +796,6 @@ test("listPendingImportSessions retains uncleaned imports of cancelled drains ac
     assertEquals(drains.listPendingImportSessions(), []);
     assertEquals(drains.listPendingImportCleanups(), []);
   } finally {
-    reopened.close();
+    await reopened.close();
   }
 });

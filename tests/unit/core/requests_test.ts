@@ -131,7 +131,7 @@ test("the request coordinator stores an opaque contract checkpoint independently
     );
   } finally {
     await coordinator.stop();
-    db.close();
+    await db.close();
   }
 });
 
@@ -222,7 +222,7 @@ test("coordinator acknowledges before work, deduplicates and atomically replays 
     assertEquals(events.at(-1)?.t, "request.rejected");
   } finally {
     await coordinator.stop();
-    db.close();
+    await db.close();
   }
 });
 
@@ -353,7 +353,7 @@ for (const heldKind of ["effect", "read"] as const) {
     } finally {
       held.resolve();
       await coordinator.stop();
-      db.close();
+      await db.close();
     }
   });
 }
@@ -539,7 +539,7 @@ for (const heldClass of ["native", "prepared-local"] as const) {
     } finally {
       held.resolve();
       await coordinator.stop();
-      db.close();
+      await db.close();
     }
   });
 }
@@ -699,7 +699,7 @@ for (const ending of ["resume", "stop"] as const) {
       ready.resolve();
       release.resolve();
       await coordinator.stop();
-      db.close();
+      await db.close();
     }
   });
 }
@@ -734,7 +734,7 @@ test("strictly local registration rejects native identity preparation before inv
     );
     assertEquals(lookups, 0);
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -847,6 +847,6 @@ test("received session mutations publish operation attention until they settle; 
   } finally {
     stop();
     await coordinator.stop();
-    db.close();
+    await db.close();
   }
 });

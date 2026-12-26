@@ -74,7 +74,7 @@ test("existing state upgrades to programs; atomic moves publish before rows and 
     id,
     directories,
   }));
-  old.close();
+  await old.close();
   let app = await coreBackendFixture(root);
   let a = await consumer(app.url, root), b = await consumer(app.url, root);
   const last = (frames: ServerFrame[]): ProgramsFrame =>

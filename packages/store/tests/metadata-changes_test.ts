@@ -80,6 +80,6 @@ test("metadata deltas carry final committed keys and clocks, isolate observers a
     assertEquals(sql.every((s) => s.startsWith("SELECT")), true);
     assertEquals(projects.get("bob", "/p").inactive, false);
   } finally {
-    db.close();
+    await db.close();
   }
 });

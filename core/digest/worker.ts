@@ -1337,18 +1337,51 @@ async function start(
   } catch (error) {
     clearInterval(storageTimer);
     stopStorage?.();
-    await scheduler?.stop();
-    if (contractReader) {
-      await contractReader.close({ signal: new AbortController().signal });
-    } else sink?.close();
-    readerStorage?.close();
-    readerStorage = undefined;
-    providerDb?.close();
-    providerDb = undefined;
-    db?.close();
-    db = undefined;
-    sink = undefined;
+    const cleanup = await Promise.allSettled([
+      Promise.resolve().then(function stopScheduler() {
+        return scheduler?.stop();
+      }),
+      Promise.resolve().then(function closeReader() {
+        return contractReader
+          ? contractReader.close({ signal: new AbortController().signal })
+          : sink?.close();
+      }),
+    ]);
+    const errors = [
+      error,
+      ...cleanup.flatMap((result) =>
+        result.status === "rejected" ? [result.reason] : []
+      ),
+    ];
+    try {
+      await closeDatabases();
+    } catch (failure) {
+      errors.push(failure);
+    } finally {
+      sink = undefined;
+    }
+    if (errors.length > 1) {
+      throw new AggregateError(errors, "Digest startup and cleanup failed", {
+        cause: error,
+      });
+    }
     throw error;
+  }
+}
+/** All independent database owners release before shutdown can be acknowledged. */
+async function closeDatabases(): Promise<void> {
+  const owners = [readerStorage, providerDb, db];
+  readerStorage = undefined;
+  providerDb = undefined;
+  db = undefined;
+  const results = await Promise.allSettled(
+    owners.map((owner) => owner?.close()),
+  );
+  const errors = results.flatMap((result) =>
+    result.status === "rejected" ? [result.reason] : []
+  );
+  if (errors.length) {
+    throw new AggregateError(errors, "Digest database cleanup failed");
   }
 }
 async function stop(message: ToWorker): Promise<void> {
@@ -1367,12 +1400,7 @@ async function stop(message: ToWorker): Promise<void> {
   await requests?.stop();
   await batches?.close();
   await loop;
-  readerStorage?.close();
-  readerStorage = undefined;
-  providerDb?.close();
-  providerDb = undefined;
-  db?.close();
-  db = undefined;
+  await closeDatabases();
   post({ t: "stopped", run: message.run, id: message.id });
   globalThis.close();
 }

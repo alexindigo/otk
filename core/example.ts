@@ -21,7 +21,7 @@ import {
 } from "./mod.ts";
 
 /** Alternate application composition using a supplied backend and assets. */
-export function serveBackend(
+export async function serveBackend(
   backend: Harness,
   cfg: ServiceConfig,
   staticRoot: string,
@@ -38,7 +38,7 @@ export function serveBackend(
     registerSessions(rpc, backend);
     registerPrompt(rpc, backend); // No prompt RPCs when this capability is absent.
     registerPrefs(rpc, backend, prefs);
-    return startCore({
+    return await startCore({
       cfg,
       instances: InstanceRegistry.standalone(backend),
       store,
@@ -47,7 +47,7 @@ export function serveBackend(
       staticRoot,
     });
   } catch (error) {
-    store.close();
+    await store.close();
     throw error;
   }
 }

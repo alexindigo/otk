@@ -101,7 +101,7 @@ test("V1 retained request outcomes and retry actions survive a restart beside an
         "incompatible JSON from another harness",
       );
     }
-    db.close();
+    await db.close();
     db = testPluginRecords(root);
     const reopenedStorage = legacyRecordStorage(db.store.scope("opencode-v1"));
     const reopened = new V1RecordRetention(() => reopenedStorage);
@@ -130,7 +130,7 @@ test("V1 retained request outcomes and retry actions survive a restart beside an
       "incompatible JSON from another harness",
     );
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -169,7 +169,7 @@ test("V1 contract storage reopens retained request bodies and preserves native h
     }, own);
     await records.drain();
   } finally {
-    initial.close();
+    await initial.close();
   }
   const reopened = openReaderStorage(root);
   try {
@@ -188,7 +188,7 @@ test("V1 contract storage reopens retained request bodies and preserves native h
       { value: { title: "Separate metadata" } },
     );
   } finally {
-    reopened.close();
-    legacy.close();
+    await reopened.close();
+    await legacy.close();
   }
 });

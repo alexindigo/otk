@@ -8,7 +8,7 @@ export function testPluginRecords(root: string) {
   return {
     store: new PluginStore(db),
     close() {
-      db.close();
+      return db.close();
     },
   };
 }

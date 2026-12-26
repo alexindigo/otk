@@ -79,7 +79,7 @@ test("WP9 core gates native project edits and rejects foreign targets and unsupp
     assertEquals(effects, 2);
     assertEquals(current.values.name, "");
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -183,7 +183,7 @@ test("superseded native project edit closes as unconfirmed without reading or di
     });
   } finally {
     await requests.stop();
-    db.close();
+    await db.close();
   }
 });
 
@@ -239,7 +239,7 @@ test("project edit yields execution while awaiting native validation", async () 
     try {
       await pending;
     } finally {
-      db.close();
+      await db.close();
     }
   }
   assertEquals(writes, 1);

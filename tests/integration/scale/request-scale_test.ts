@@ -170,7 +170,7 @@ test("one background slot and bounded reconnect batches settle every read in ord
     tracker.stop();
     await coordinator.stop();
     probe.stop();
-    db.close();
+    await db.close();
   }
 });
 
@@ -294,6 +294,6 @@ test("distinct valid inputs queue without an aggregate refusal and oversized con
   } finally {
     for (const permit of permits) permit.held.resolve();
     await coordinator.stop();
-    db.close();
+    await db.close();
   }
 });

@@ -526,7 +526,7 @@ async function createTestEnv(options: {
     registerSession,
     async cleanup() {
       await coordinator.close();
-      db.close();
+      await db.close();
     },
   };
 }
@@ -763,7 +763,7 @@ test("store query helpers: activeForScope, latestForInstance, quiet sets, unsett
     const sec = slots.instanceFor("prof-1", "secondary");
     assertEquals(slots.slotsFor("prof-1").get("secondary"), sec);
   } finally {
-    db.close();
+    await db.close();
   }
 });
 

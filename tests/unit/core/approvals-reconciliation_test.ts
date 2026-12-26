@@ -71,7 +71,7 @@ test("proven undispatched retries back off, survive snapshots and stop after thr
     assertEquals(times.length, 3);
   } finally {
     feature.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -134,7 +134,7 @@ test("startup pending permission waits for native readiness and is answered exac
     );
   } finally {
     feature.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -209,7 +209,7 @@ test("unavailable auto replies retry only after connection readiness; real refus
     assertEquals(failure.retry, "new-intent");
   } finally {
     feature.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -262,7 +262,7 @@ test("uncertain automatic delivery is never retried after reconnect", async () =
     );
   } finally {
     feature.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -351,7 +351,7 @@ test("automatic refusal is attempted once per identity across changed details, a
     await waitFor(() => attempts, (n) => n === 2);
   } finally {
     feature.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -436,12 +436,12 @@ test("server rejects helper policy and removes deleted session policy durably wi
     );
   } finally {
     feature.close();
-    db.close();
+    await db.close();
   }
   const reopened = new OtkDb(path, [permissionMigrations], { busyms: 5000 });
   try {
     assertEquals(new PermissionStore(reopened).enabled(), []);
   } finally {
-    reopened.close();
+    await reopened.close();
   }
 });

@@ -104,7 +104,7 @@ test("HTTP service uses shared coordinator, receipt-scoped event delivery and no
     );
   } finally {
     await adapter.stop();
-    db.close();
+    await db.close();
   }
 });
 
@@ -159,6 +159,6 @@ test("bootstrap admission remains available after its initial discovery window",
     await adapter.coordinator.idle();
   } finally {
     await adapter.stop();
-    db.close();
+    await db.close();
   }
 });

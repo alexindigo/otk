@@ -427,7 +427,7 @@ test("TargetsFeature RPCs handle live upsert, provider-change rejection, addHook
     );
   } finally {
     feature.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -493,7 +493,7 @@ test("targets.discover filters preset IDs and exposes only provider public confi
     );
   } finally {
     feature.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -551,7 +551,7 @@ test("create-only upsert rejects a competing creation during provider validation
   } finally {
     validated.resolve();
     feature.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -610,7 +610,7 @@ test("targets.list and snapshot() never consume pending grant revocation diffs o
   } finally {
     unlisten();
     feature.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -712,7 +712,7 @@ test("targets.upsert request recovery replays the exact upserted target rather t
   } finally {
     await coordinator.stop();
     feature.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -836,7 +836,7 @@ test("TargetsFeature publishes provider descriptors, enforces allowlist publicCo
     });
   } finally {
     feature.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -1164,6 +1164,6 @@ test("Target pools enforce reserved f- namespace, ON DELETE RESTRICT, mode lock,
   } finally {
     await reaper.stop();
     feature.close();
-    db.close();
+    await db.close();
   }
 });

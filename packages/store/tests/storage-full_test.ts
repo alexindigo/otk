@@ -20,9 +20,9 @@ test("same-path connections recover only their own failures and close only their
     connections.add(db);
     return db;
   };
-  const close = (db: OtkDb) => {
+  const close = async (db: OtkDb) => {
     connections.delete(db);
-    db.close();
+    await db.close();
   };
   const first = open(), second = open(), unrelated = open();
   try {
@@ -34,7 +34,7 @@ test("same-path connections recover only their own failures and close only their
     };
     exhaust(first);
     exhaust(second);
-    close(unrelated);
+    await close(unrelated);
     assertEquals(availability.status(), {
       degraded: true,
       problem: "full",
@@ -43,12 +43,12 @@ test("same-path connections recover only their own failures and close only their
     first.connection.exec("PRAGMA max_page_count=1073741823");
     first.probe();
     assertEquals(availability.status().degraded, true);
-    close(first);
+    await close(first);
     second.connection.exec("PRAGMA max_page_count=1073741823");
     availability.probe();
     assertEquals(availability.status(), { degraded: false, gap: 1 });
   } finally {
-    for (const db of connections) close(db);
+    for (const db of connections) await close(db);
   }
 });
 
@@ -93,7 +93,7 @@ test("SQLITE_FULL preserves the primary cause after automatic rollback and publi
     plugin.set("recovered", "after");
     assertEquals(plugin.get("recovered"), "after");
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -161,8 +161,8 @@ test("storage availability clears only after every affected connection commits a
     );
   } finally {
     stop();
-    metadata.close();
-    digest.close();
+    await metadata.close();
+    await digest.close();
   }
 });
 
