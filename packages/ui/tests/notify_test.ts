@@ -41,6 +41,159 @@ import {
   markDataURL,
 } from "../features/notify/badge.ts";
 
+function badgeFixture(fetch: typeof globalThis.fetch) {
+  const attributes = new Map([
+    ["href", "/original.png"],
+    ["title", "Original"],
+  ]);
+  const icon = {
+    get href() {
+      return attributes.get("href") ?? "";
+    },
+    set href(value: string) {
+      attributes.set("href", value);
+    },
+    get title() {
+      return attributes.get("title") ?? "";
+    },
+    set title(value: string) {
+      attributes.set("title", value);
+    },
+    getAttribute: (key: string) => attributes.get(key) ?? null,
+    setAttribute: (key: string, value: string) => attributes.set(key, value),
+    removeAttribute: (key: string) => attributes.delete(key),
+  };
+  let disconnected = false;
+  const globals = {
+    document: {
+      querySelector: () => icon,
+      documentElement: {},
+    },
+    getComputedStyle: () => ({ getPropertyValue: () => "" }),
+    MutationObserver: class {
+      observe() {}
+      disconnect() {
+        disconnected = true;
+      }
+    },
+    fetch,
+  };
+  const saved = Object.keys(globals).map((key) =>
+    [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const
+  );
+  for (const [key, value] of Object.entries(globals)) {
+    Object.defineProperty(globalThis, key, { configurable: true, value });
+  }
+  return {
+    icon,
+    svg: () =>
+      decodeURIComponent(icon.href.slice("data:image/svg+xml,".length)),
+    disconnected: () => disconnected,
+    [Symbol.dispose]() {
+      for (const [key, descriptor] of saved) {
+        if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+        else Reflect.deleteProperty(globalThis, key);
+      }
+    },
+  };
+}
+
+Deno.test("favicon mark arrival paints the latest count, not the count at fetch", async () => {
+  const response = Promise.withResolvers<Response>();
+  const body = Promise.withResolvers<ArrayBuffer>();
+  const reading = Promise.withResolvers<void>();
+  using fixture = badgeFixture(() => response.promise);
+  const badge = attentionBadge(new URL("https://example.test/mark.png"));
+  try {
+    badge.update(1);
+    badge.update(7);
+    assertStringIncludes(fixture.svg(), ">7</text>");
+    assertEquals(fixture.svg().includes("<image"), false);
+    response.resolve({
+      ok: true,
+      arrayBuffer() {
+        reading.resolve();
+        return body.promise;
+      },
+    } as Response);
+    await reading.promise;
+    badge.update(9);
+    body.resolve(new Uint8Array([0, 1, 2]).buffer);
+    await body.promise;
+    assertStringIncludes(
+      fixture.svg(),
+      '<image href="data:image/png;base64,AAEC"',
+    );
+    assertStringIncludes(fixture.svg(), ">9</text>");
+    assertEquals(fixture.icon.title, "9 sessions need attention");
+  } finally {
+    badge.stop();
+  }
+});
+
+Deno.test("favicon teardown fences a mark body that resolves after stop", async () => {
+  const body = Promise.withResolvers<ArrayBuffer>();
+  const reading = Promise.withResolvers<void>();
+  let signal: AbortSignal | null | undefined;
+  using fixture = badgeFixture((_input, init) => {
+    signal = init?.signal;
+    return Promise.resolve({
+      ok: true,
+      arrayBuffer() {
+        reading.resolve();
+        return body.promise;
+      },
+    } as Response);
+  });
+  const badge = attentionBadge(new URL("https://example.test/mark.png"));
+  try {
+    badge.update(3);
+    await reading.promise;
+    badge.stop();
+    assertEquals(signal?.aborted, true);
+    assertEquals(fixture.disconnected(), true);
+    body.resolve(new Uint8Array([1, 2, 3]).buffer);
+    await body.promise;
+    assertEquals(fixture.icon.href, "/original.png");
+    assertEquals(fixture.icon.title, "Original");
+  } finally {
+    badge.stop();
+  }
+});
+
+for (const failure of ["rejected", "non-OK"] as const) {
+  Deno.test(`favicon ${failure} mark response keeps the latest count`, async () => {
+    const response = Promise.withResolvers<Response>();
+    let reads = 0;
+    using fixture = badgeFixture(() => response.promise);
+    const badge = attentionBadge(new URL("https://example.test/mark.png"));
+    try {
+      badge.update(4);
+      if (failure === "rejected") {
+        response.reject(new Error("Mark unavailable"));
+      } else {
+        response.resolve({
+          ok: false,
+          arrayBuffer() {
+            reads++;
+            return Promise.resolve(new ArrayBuffer(0));
+          },
+        } as Response);
+      }
+      await response.promise.catch(() => {});
+      await Promise.resolve();
+      assertStringIncludes(fixture.svg(), ">4</text>");
+      assertEquals(fixture.svg().includes("<image"), false);
+      assertEquals(fixture.icon.title, "4 sessions need attention");
+      assertEquals(reads, 0);
+      badge.update(6);
+      assertStringIncludes(fixture.svg(), ">6</text>");
+    } finally {
+      badge.stop();
+    }
+  });
+}
+
 Deno.test("a badge without an injected mark paints the count without fetching", () => {
   let fetches = 0;
   const icon = { href: "", title: "", remove() {} };
