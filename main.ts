@@ -110,6 +110,7 @@ import type { TargetBroker } from "./core/features/target-broker.ts";
 import { resolveTargetSecret } from "./core/features/target-secrets.ts";
 import {
   installSigning,
+  renderContainerSshShim,
   renderGitSigningWrapper,
   signingProcessOwner,
   signingWrapperVersion,
@@ -494,6 +495,7 @@ async function compose(
       },
       signing: {
         wrapper: renderGitSigningWrapper("container"),
+        sshWrapper: renderContainerSshShim(),
         wrapperVersion: signingWrapperVersion,
         async open({ home, ...placement }) {
           return signing.open({

@@ -30,6 +30,7 @@ import {
   dockerPaths,
   observedContainerExit,
 } from "../instance.ts";
+import { launchSshProgram } from "../signing.ts";
 import { launchTargetsProgram } from "../targets.ts";
 import type { PodmanRunner } from "../podman.ts";
 import { launchFingerprint, loadSnapshot, saveSnapshot } from "../snapshot.ts";
@@ -380,6 +381,113 @@ Deno.test("docker mounts /usr/local/bin/otk-target on launch and attaches target
       await second.stop();
     }
     assertEquals(leases, ["open", "close", "open", "close"]);
+  }));
+
+Deno.test("docker mounts /usr/local/bin/ssh on launch and reattaches cleanly to containers with or without sshWrapper", () =>
+  withFixture(async ({ config, paths }) => {
+    const { runner, calls } = fakeContainer(config);
+    const signal = new AbortController().signal;
+    const wrapper = "#!/bin/sh\nexit 0\n";
+    const sshWrapper = "#!/bin/sh\n# OTK-managed container SSH broker shim\n";
+    const leases: string[] = [];
+    const open = ({ home }: { home: string }) => {
+      assertEquals(home, paths.home);
+      leases.push("open");
+      return Promise.resolve({
+        close() {
+          leases.push("close");
+          return Promise.resolve();
+        },
+      });
+    };
+    const basePorts = {
+      releases,
+      runner,
+      choosePort: () => 41416,
+      fetcher: () => Promise.resolve(info()),
+    };
+
+    // Launch with sshWrapper -> bind-mounts paths.control/otk-ssh to /usr/local/bin/ssh:ro.
+    const first = new DockerInstance(config, {
+      ...basePorts,
+      signing: { wrapper, sshWrapper, open },
+    });
+    try {
+      await first.start(signal);
+      assert(first.running);
+      const runCall = calls.find(([verb]) => verb === "run");
+      const hostSshPath = join(paths.control, "otk-ssh");
+      assertEquals(Deno.readTextFileSync(hostSshPath), sshWrapper);
+      assert(
+        runCall?.includes(`${hostSshPath}:${launchSshProgram}:ro`),
+      );
+      assertEquals(leases, ["open"]);
+    } finally {
+      await first.stop();
+    }
+    assertEquals(leases, ["open", "close"]);
+
+    // Reattach with sshWrapper succeeds cleanly without relaunch.
+    const second = new DockerInstance(config, {
+      ...basePorts,
+      signing: { wrapper, sshWrapper, open },
+    });
+    try {
+      await second.start(signal, false, true);
+      assert(second.running);
+      assertEquals(leases, ["open", "close", "open"]);
+      assertEquals(calls.filter(([verb]) => verb === "run").length, 1);
+    } finally {
+      await second.stop();
+    }
+    assertEquals(leases, ["open", "close", "open", "close"]);
+  }));
+
+Deno.test("docker reattaches cleanly to an existing running container launched before sshWrapper existed", () =>
+  withFixture(async ({ config, paths }) => {
+    const { runner, calls } = fakeContainer(config);
+    const signal = new AbortController().signal;
+    const wrapper = "#!/bin/sh\nexit 0\n";
+    const sshWrapper = "#!/bin/sh\n# OTK-managed container SSH broker shim\n";
+    const open = () => Promise.resolve({ close: () => Promise.resolve() });
+    const basePorts = {
+      releases,
+      runner,
+      choosePort: () => 41417,
+      fetcher: () => Promise.resolve(info()),
+    };
+
+    // Initial launch WITHOUT sshWrapper (existing pre-upgrade container).
+    const before = new DockerInstance(config, {
+      ...basePorts,
+      signing: { wrapper, wrapperVersion: 2, open },
+    });
+    try {
+      await before.start(signal);
+      assert(before.running);
+      const runCall = calls.find(([verb]) => verb === "run");
+      assertEquals(
+        runCall?.includes(
+          `${join(paths.control, "otk-ssh")}:${launchSshProgram}:ro`,
+        ),
+        false,
+      );
+    } finally {
+      await before.stop();
+    }
+
+    // Reattach AFTER upgrade with sshWrapper present -> no recovery failure, no relaunch.
+    const after = new DockerInstance(config, {
+      ...basePorts,
+      signing: { wrapper, sshWrapper, wrapperVersion: 2, open },
+    });
+    try {
+      await after.start(signal, false, true);
+      assert(after.running);
+      assertEquals(calls.filter(([verb]) => verb === "run").length, 1);
+    } finally {
+      await after.stop();
+    }
   }));
 
 Deno.test("legacy Other reattaches to its original single-port launch without Podman relaunch", () =>

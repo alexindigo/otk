@@ -47,6 +47,15 @@ function absoluteCheckoutPath(path: string): boolean {
   return isAbsolute(path) && path.length <= 4096 && !path.includes("\0");
 }
 
+function normalizedAbsolutePath(path: string): boolean {
+  if (!absoluteCheckoutPath(path)) return false;
+  if (path.includes("//")) return false;
+  if (path.length > 1 && path.endsWith("/")) return false;
+  return !path.split("/").some((segment) =>
+    segment === "." || segment === ".."
+  );
+}
+
 function withinMount(mount: string, path: string): boolean {
   const rest = relative(mount, path);
   return !isAbsolute(rest) && rest !== ".." && !rest.startsWith("../");
@@ -625,6 +634,32 @@ async function resolveSshAuthTarget(
   return { target, ref };
 }
 
+/** Resolve a container's mounted checkout project, or undefined for directories outside mounts. */
+export async function resolveSshAuthProject(
+  rawCwd: string,
+  mounts: readonly string[] | undefined,
+  policy: Pick<BrokerPolicy, "project">,
+  ports: SigningBrokerPorts,
+): Promise<string | undefined> {
+  if (!normalizedAbsolutePath(rawCwd)) {
+    throw new Error("Invalid signing directory path");
+  }
+  if (mounts && !mounts.some((mount) => withinMount(mount, rawCwd))) {
+    return undefined;
+  }
+  const cwd = await admitSigningDirectory(rawCwd, mounts, ports);
+  const observed = await (ports.observedCheckout ?? observeGitCheckout)(cwd);
+  if (!observed) return undefined;
+  const [root, common] = await admitSigningPaths(
+    [observed.root, observed.common],
+    mounts,
+    (path) => ports.realPath(path),
+    "checkout",
+    "git",
+  );
+  return policy.project({ root, common });
+}
+
 async function answerSshAuth(
   params: URLSearchParams,
   profile: SigningProfile,
@@ -638,25 +673,15 @@ async function answerSshAuth(
   if (rawPort !== null && port === undefined) {
     throw new Error("Invalid SSH port");
   }
-  const cwd = await admitSigningDirectory(
-    params.get("cwd") ?? "",
+  const rawCwd = params.get("cwd") ?? "";
+  const project = await resolveSshAuthProject(
+    rawCwd,
     profile.mounts,
+    policy,
     ports,
   );
-  const observed = await (ports.observedCheckout ?? observeGitCheckout)(cwd);
-  let project: string | undefined;
-  if (observed) {
-    const [root, common] = await admitSigningPaths(
-      [observed.root, observed.common],
-      profile.mounts,
-      (path) => ports.realPath(path),
-      "checkout",
-      "git",
-    );
-    project = policy.project({ root, common });
-  }
   const desired = resolveBrokerSigningPolicy(project, profile.scope, policy);
-  if (!desired) throw new Error(`no OTK signing key selected for ${cwd}`);
+  if (!desired) throw new Error(`no OTK signing key selected for ${rawCwd}`);
   const { target, ref } = await resolveSshAuthTarget(
     destination,
     desired,
