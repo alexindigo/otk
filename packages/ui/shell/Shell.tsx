@@ -293,6 +293,7 @@ export default function Shell(
     toggles,
     textSize,
     interact,
+    desktop,
   } = createShellState({
     api: props.api,
     parts,
@@ -2595,6 +2596,7 @@ export default function Shell(
             <ContextMenu
               root={root()!}
               control={(openFor) => openFileMenu = openFor}
+              openLink={desktop?.open}
             />
           </div>
         </ShellProvider>

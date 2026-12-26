@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { createMemo, createSignal, onCleanup } from "solid-js";
 import { downloadCheckpoint } from "../download.ts";
+import { newTabLinkHandler } from "../features/link-target.ts";
 import {
   createShellPresence,
   livePresence,
@@ -21,6 +22,8 @@ import {
   type createSessionActions,
   createTextSize,
   type CurrentClient,
+  type DesktopBridge,
+  desktopPort,
   type Disclosures,
   type DraftRecovery,
   type Drafts,
@@ -83,6 +86,8 @@ export interface ShellState {
   revert: SessionRevert;
   guard: InputGuard;
   navigation: ShellNavigation;
+  /** Present only inside the desktop app. */
+  desktop?: DesktopBridge;
   interact(): void;
 }
 /** Builds the client runtime on the browser page and binds it: text size,
@@ -208,6 +213,7 @@ export function createShellState(
     afterRender: paint.afterPaint,
     reloadPage: () => globalThis.location.reload(),
     exportCheckpoint: downloadCheckpoint,
+    desktop: desktopPort(),
   });
   onCleanup(runtime.dispose);
   const {
@@ -225,6 +231,7 @@ export function createShellState(
     revert,
     guard,
     navigation,
+    desktop,
     transcriptScopes,
   } = runtime;
   const { sidecars, entry } = resources;
@@ -415,6 +422,11 @@ export function createShellState(
     globalThis.removeEventListener("focus", presence.observe);
     globalThis.removeEventListener("blur", presence.observe);
   });
+  if (desktop) {
+    const openNewTab = newTabLinkHandler(desktop.open);
+    globalThis.addEventListener("click", openNewTab);
+    onCleanup(() => globalThis.removeEventListener("click", openNewTab));
+  }
   return {
     reload,
     textSize,
@@ -444,5 +456,6 @@ export function createShellState(
     revert,
     guard,
     navigation,
+    desktop,
   };
 }
