@@ -160,7 +160,7 @@ test("capability recovery reopens the original owner and settles Restore without
     );
   } finally {
     await app.coordinator.stop();
-    db.close();
+    await db.close();
   }
 });
 
@@ -209,6 +209,6 @@ test("capability effects prove a cold owner before the fence and do not dispatch
     assertEquals(calls, 0);
   } finally {
     await instances.default.stop();
-    db.close();
+    await db.close();
   }
 });

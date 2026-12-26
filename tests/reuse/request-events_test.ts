@@ -98,6 +98,6 @@ test("independent typed client and external registration observe one captured lo
   } finally {
     tracker.stop();
     await coordinator.stop();
-    db.close();
+    await db.close();
   }
 });

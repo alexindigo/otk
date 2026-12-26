@@ -37,7 +37,7 @@ Deno.test("global frecency pruning publishes removals in their original director
     );
   } finally {
     stop();
-    db.close();
+    await db.close();
     await Deno.remove(root, { recursive: true });
   }
 });

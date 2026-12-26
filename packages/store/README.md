@@ -54,7 +54,7 @@ try {
   files.bump("/project", "README.md");
   console.log(files.list("/project"));
 } finally {
-  db.close();
+  await db.close();
 }
 ```
 
@@ -137,6 +137,13 @@ primary cause. A genuinely failed rollback retains both causes. Nested
 transactions reject at BEGIN without retiring the caller's transaction.
 Migrations and metadata features share this primitive; notifications run only
 after commit.
+
+`SqliteDb`, `OtkDb` and `DigestDb` expose one `close(): Promise<void>`. Always
+await it before reopening the file or removing its directory. Closing refuses
+new work immediately, joins the checkpoint worker's connection release, then
+closes the writer and its storage registration. Concurrent/repeated calls return
+the same promise. A failed worker is terminated instead of being asked to drain;
+a healthy worker drains without a deadline.
 
 All owned SQLite connections classify storage failures at execution, preparation
 and iterator stepping, retaining database/operation identity and the native

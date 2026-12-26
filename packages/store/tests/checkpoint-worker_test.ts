@@ -366,9 +366,9 @@ test("OtkDb enables background checkpointing by default while DigestDb requires 
       ) > 0,
     );
   } finally {
-    await otk.closeAsync();
-    digest.close();
-    otkOptOut.close();
+    await otk.close();
+    await digest.close();
+    await otkOptOut.close();
   }
 });
 
@@ -407,7 +407,7 @@ test("checkpoint worker runs PASSIVE checkpointing once WAL exceeds 1000 frames"
       1100,
     );
   } finally {
-    await db.closeAsync();
+    await db.close();
   }
 });
 
@@ -463,7 +463,7 @@ test("checkpoint worker defers TRUNCATE until genuine idle and truncates on drai
     assertEquals(walFileSize(root), 0);
     assertEquals(db.checkpointer!.isClosed, true);
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -532,11 +532,11 @@ test("concurrent reader pins WAL safely while writer commits succeed and idle re
       }
       reader.close();
     }
-    await db.closeAsync();
+    await db.close();
   }
 });
 
-test("synchronous close terminates active checkpoint worker cleanly without leaking ops or resources", async () => {
+test("close joins active checkpoint worker cleanly without leaking ops or resources", async () => {
   const root = await fixture();
   const db = new OtkDb(root, [], { busyms: 5000 });
   db.connection.exec("CREATE TABLE quick(id INTEGER PRIMARY KEY, v TEXT)");
@@ -546,8 +546,8 @@ test("synchronous close terminates active checkpoint worker cleanly without leak
       insert.run(`row-${i}`);
     });
   }
-  // Synchronous close without awaiting drainCheckpoints() must leave zero dangling workers/timers.
-  db.close();
+  // Closing joins drainCheckpoints() and leaves zero dangling workers/timers.
+  await db.close();
   assertEquals(db.checkpointer!.isClosed, true);
 
   const reopened = new OtkDb(root, [], { busyms: 5000 });
@@ -559,7 +559,7 @@ test("synchronous close terminates active checkpoint worker cleanly without leak
     // Drain when worker was never lazily spawned (no writes on reopened) is also clean.
     assertEquals(await reopened.drainCheckpoints(), undefined);
   } finally {
-    await reopened.closeAsync();
+    await reopened.close();
   }
 });
 
@@ -576,7 +576,7 @@ test("drainCheckpoints called immediately after first commit finishes cleanly ev
     assertEquals(drained.walBytes, 0);
     assertEquals(await db.drainCheckpoints(), drained);
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -774,6 +774,76 @@ test("WalCheckpointController forwards error events, error messages and unexpect
   assertEquals(exitErrors.length, 1);
 });
 
+test("WalCheckpointController joins a healthy drain without forced termination", async function testHealthyDrain() {
+  const worker = new StubCheckpointWorker();
+  const controller = new WalCheckpointController(
+    "/state/unused.db",
+    undefined,
+    undefined,
+    undefined,
+    () => worker as unknown as Worker,
+  );
+  const ready = controller.ready();
+  worker.emitMessage({
+    type: "ready",
+    sqliteVersion: "3.51.0",
+    supportsNoop: true,
+    pageSize: 4096,
+  });
+  await ready;
+  const drained = controller.drain();
+  const request = worker.posted.at(-1)!;
+  assert(request.type === "drain");
+  worker.emitMessage({
+    type: "drained",
+    sequence: request.sequence,
+    log: 0,
+    checkpointed: 0,
+    walBytes: 0,
+    stats: createCheckpointStats(),
+  });
+  await drained;
+  assertEquals(controller.isClosed, true);
+  assertEquals(worker.terminated, false);
+});
+
+for (const failure of ["error", "message", "exit"] as const) {
+  test(`WalCheckpointController releases an in-flight drain after worker ${failure}`, async function testFailedDrain() {
+    const worker = new StubCheckpointWorker();
+    const controller = new WalCheckpointController(
+      "/state/unused.db",
+      undefined,
+      undefined,
+      undefined,
+      () => worker as unknown as Worker,
+    );
+    const ready = controller.ready();
+    worker.emitMessage({
+      type: "ready",
+      sqliteVersion: "3.51.0",
+      supportsNoop: true,
+      pageSize: 4096,
+    });
+    await ready;
+    const drained = controller.drain();
+    const rejected = assertRejects(() => drained, Error);
+    switch (failure) {
+      case "exit":
+        worker.emitUnexpectedClose();
+        break;
+      case "error":
+        worker.emitError("worker crashed during drain");
+        break;
+      case "message":
+        worker.emitMessage({ type: "error", message: "fatal drain failure" });
+        break;
+    }
+    await rejected;
+    assertEquals(controller.isClosed, true);
+    assertEquals(worker.terminated, true);
+  });
+}
+
 test("OtkDb restores PRAGMA wal_autocheckpoint=1000 and notifies observerError when real checkpoint worker fails", async () => {
   const root = await fixture();
   const availability = new StorageAvailability();
@@ -804,6 +874,6 @@ test("OtkDb restores PRAGMA wal_autocheckpoint=1000 and notifies observerError w
     );
     assertEquals(observed.length, 1);
   } finally {
-    db.close();
+    await db.close();
   }
 });

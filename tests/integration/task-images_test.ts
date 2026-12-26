@@ -100,7 +100,7 @@ test("task image RPC selects each session owner, preserves input order and repor
       await assertRejects(() => rpc.dispatch("images.list", invalid));
     }
   } finally {
-    db.close();
+    await db.close();
   }
 });
 

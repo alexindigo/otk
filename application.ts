@@ -136,7 +136,10 @@ export {
 export type { OtkDb, PlaceEpochsStore };
 
 /** Read startup policy before selecting a backend; release before serving opens storage. */
-export function readProgramContainer(cfg: ServiceConfig, program: string) {
+export async function readProgramContainer(
+  cfg: ServiceConfig,
+  program: string,
+) {
   const store = openApplicationStore(cfg.state.path, {
     ...cfg.storage,
     backgroundCheckpoint: false,
@@ -144,15 +147,15 @@ export function readProgramContainer(cfg: ServiceConfig, program: string) {
   try {
     return new ProgramStore(store).container(program);
   } finally {
-    store.close();
+    await store.close();
   }
 }
 
 /** Read committed container path materialization witnesses before serving opens storage. */
-export function readStartupPathMaterializations(
+export async function readStartupPathMaterializations(
   cfg: ServiceConfig,
   instances: readonly string[],
-): ReadonlySet<string> {
+): Promise<ReadonlySet<string>> {
   const store = openApplicationStore(cfg.state.path, {
     ...cfg.storage,
     backgroundCheckpoint: false,
@@ -163,7 +166,7 @@ export function readStartupPathMaterializations(
       instances.filter((instance) => paths.isMaterialized(instance)),
     );
   } finally {
-    store.close();
+    await store.close();
   }
 }
 
@@ -228,7 +231,7 @@ export async function startApplication(
       ...cfg.storage,
       diagnostic: (message) => diagnostic("info", message),
     });
-    closePreparedStorage = () => store.closeAsync();
+    closePreparedStorage = () => store.close();
     if (!options.store) options.phase?.("otk-store-open-migrated");
     options.bindPlaceEpochs?.(new PlaceEpochsStore(store));
     const profileInstancesStore = new ProfileInstancesStore(store);

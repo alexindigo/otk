@@ -30,7 +30,7 @@ test("task visibility upgrade retains old identifiers, anchors, order and empty 
         .run(id, member, position);
     }
   } finally {
-    legacy.close();
+    await legacy.close();
   }
   const db = new OtkDb(root, [tasksMigrations], { busyms: 5000 });
   try {
@@ -60,7 +60,7 @@ test("task visibility upgrade retains old identifiers, anchors, order and empty 
     assertEquals(tasks.reopen(id, 1, "root"), resumed);
     assertEquals(tasks.list(), [resumed, empty]);
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -96,7 +96,7 @@ test("task reads use two set statements, retain empty groups and scope membershi
     assertEquals(tasks.owner("one"), first.id);
     assertEquals(tasks.owners(["one", "missing"]), { one: first.id });
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -137,6 +137,6 @@ test("task narrow grouping edits coalesce final detached records and rollback wi
     assertEquals(tasks.get(first.id).sessions, ["b"]);
     assertThrows(() => tasks.addSession(second.id, "b"));
   } finally {
-    db.close();
+    await db.close();
   }
 });

@@ -115,7 +115,7 @@ Deno.test("projects.add reports failed order admission and publishes the saved p
   } finally {
     stop();
     inbox.close();
-    db.close();
+    await db.close();
     await Deno.remove(path, { recursive: true });
   }
 });
@@ -260,7 +260,7 @@ Deno.test("terminal dependency facts reach the scoped entity owner without chang
     await feature.stopDependencies();
     projection.close?.();
     feature.close();
-    db.close();
+    await db.close();
     await Deno.remove(path, { recursive: true });
   }
 });
@@ -383,7 +383,7 @@ Deno.test("family metadata leases include cross-checkout failures and inputs, bu
     );
   } finally {
     feature.close();
-    db.close();
+    await db.close();
     await Deno.remove(path, { recursive: true });
   }
 });
@@ -455,7 +455,7 @@ Deno.test("inbox admission reconciliation flushes queued live finishes before re
     stop();
     projection.close?.();
     feature.close();
-    db.close();
+    await db.close();
     await Deno.remove(path, { recursive: true });
   }
 });
@@ -509,7 +509,7 @@ Deno.test("inbox maintains committed keys without baseline SQL or unrelated payl
     assertEquals(selects, []);
   } finally {
     inbox.close();
-    db.close();
+    await db.close();
     await Deno.remove(path, { recursive: true });
   }
 });
@@ -564,7 +564,7 @@ Deno.test("bounded inbox baseline completes while committed marks keep changing"
     clearTimeout(deadline);
     controller.abort();
     inbox.close();
-    db.close();
+    await db.close();
     await Deno.remove(path, { recursive: true });
   }
 });
@@ -780,7 +780,7 @@ for (const changedID of ["tstv1-child", "tstv1-bridge"]) {
       rpc.close();
       projection.close?.();
       feature.close();
-      db.close();
+      await db.close();
       await Deno.remove(path, { recursive: true });
     }
   });
@@ -1000,7 +1000,7 @@ Deno.test("selected session publishes server taskKey and owning task entity acro
     rpc.close();
     projection.close?.();
     feature.close();
-    db.close();
+    await db.close();
     await Deno.remove(path, { recursive: true });
   }
 });

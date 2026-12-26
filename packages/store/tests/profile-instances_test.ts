@@ -27,7 +27,7 @@ Deno.test("each profile slot keeps its own opaque instance ID across reload", as
         true,
       );
     } finally {
-      db.close();
+      await db.close();
     }
     const reopened = new OtkDb(
       directory,
@@ -40,7 +40,7 @@ Deno.test("each profile slot keeps its own opaque instance ID across reload", as
         first,
       );
     } finally {
-      reopened.close();
+      await reopened.close();
     }
   } finally {
     await Deno.remove(directory, { recursive: true });

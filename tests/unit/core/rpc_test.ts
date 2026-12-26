@@ -145,7 +145,7 @@ test("feature-owned RPC augmentation reaches direct and invocation-time selected
     });
   } finally {
     connection.rpc.close();
-    db.close();
+    await db.close();
   }
 });
 export function stub(
@@ -251,7 +251,7 @@ test("registry accepts external handlers with shared context, rejects duplicates
       "method",
     );
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -317,7 +317,7 @@ test("each optional registration contributes only its present capability and cor
       assertEquals(registered.methods(), methods[index]);
     }
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -583,6 +583,6 @@ test("feature validators retain limits, optional strings, model/attachment, ques
       }],
     ]);
   } finally {
-    db.close();
+    await db.close();
   }
 });

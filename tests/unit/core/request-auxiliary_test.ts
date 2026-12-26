@@ -104,7 +104,7 @@ test("auto-approve commits its receipt before automatic work, and activity is a 
   } finally {
     await coordinator.stop();
     feature.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -177,7 +177,7 @@ test("digest request leases release their connection and are never reapplied dur
     assert(result?.t === "request.result" && result.outcome.ok);
   } finally {
     await coordinator.stop();
-    db.close();
+    await db.close();
   }
 });
 
@@ -253,6 +253,6 @@ test("unconfirmed permission replies survive feature replacement without automat
     assertEquals(store.list([request.sessionID], undefined, 101).length, 1);
   } finally {
     feature.close();
-    db.close();
+    await db.close();
   }
 });

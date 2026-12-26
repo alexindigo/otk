@@ -637,7 +637,7 @@ test("TargetBroker returns uniform 404 for missing/ungranted targets, redacts ra
   } finally {
     await broker.close();
     feature.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -1026,7 +1026,7 @@ test("TargetBroker tracks all operations as jobs, enforces per-lease cap, lease-
     removeHook();
     await broker.close();
     feature.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -1184,7 +1184,7 @@ test("GET /targets uses bounded concurrency, per-probe timeout returning unknown
     assertEquals(statusCalls, callsAfterFirst + 1);
   } finally {
     feature.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -1495,7 +1495,7 @@ test("real Python otk-target CLI round-trips via broker.json + Bearer auth, v1 c
     await lease.close();
     await broker.close();
     feature.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -1745,7 +1745,7 @@ test("TargetBroker rejects unsupported fork overrides without consuming a one-sl
     ]);
   } finally {
     feature.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -1854,7 +1854,7 @@ test("a failed fork retains its allocated volume for exact-ID cleanup", async ()
     assertEquals(store.getFork(failed.id), undefined);
   } finally {
     feature.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -2267,7 +2267,7 @@ test("TargetBroker enforces unified resolveForCaller, cross-scope fork isolation
     await leaseA.close();
     await broker.close();
     feature.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -2376,6 +2376,6 @@ test("expected 429 pool/scope limit errors log a concise single line via console
     console.warn = origWarn;
     console.error = origError;
     feature.close();
-    db.close();
+    await db.close();
   }
 });

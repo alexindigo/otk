@@ -39,7 +39,7 @@ test("plugin storage survives restart and adversarial identical names never coll
     }]);
     a.delete("same-name");
     assertEquals(b.get("same-name"), "different schema and record");
-    db.close();
+    await db.close();
     db = new OtkDb(root, [pluginStorageMigrations], { busyms: 1000 });
     const reopened = new PluginStore(db);
     assertEquals(reopened.scope("opencode-v1").get("prefix/2"), "two");
@@ -49,7 +49,7 @@ test("plugin storage survives restart and adversarial identical names never coll
     );
     assertEquals(reopened.scope("opencode-v1").get("same-name"), undefined);
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -78,7 +78,7 @@ test("plugin prefix ranges stay inside valid Unicode scalar boundaries", async (
       assertEquals(scope.scan({ prefix, after: keys[1], limit: 10 }), []);
     }
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -188,6 +188,6 @@ test("plugin scans seek an indexed namespace and prefix range with bounded conti
     }
   } finally {
     db.connection.prepare = prepare;
-    db.close();
+    await db.close();
   }
 });

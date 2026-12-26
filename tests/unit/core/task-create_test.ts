@@ -215,7 +215,7 @@ test("tasks.createSession reuses marker-correlated sessions idempotently and for
     );
     assertEquals(createCalls, 1);
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -337,6 +337,6 @@ test("tasks.createSession commits each permission choice and recovers without re
     assertEquals(creates, 4);
   } finally {
     stop();
-    db.close();
+    await db.close();
   }
 });
