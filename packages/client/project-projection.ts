@@ -465,6 +465,7 @@ export function createProjectProjection(o: {
         dependencies,
         liveWork: entity?.liveWork,
         inactive: !!record?.inactive,
+        added: !!record?.added,
         hasSessions,
       });
       const timer = sidebarTimer(status, entity?.runStartedAt, now, record);

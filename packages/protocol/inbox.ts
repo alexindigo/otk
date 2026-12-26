@@ -20,8 +20,16 @@ export const inboxRequestMetadata: Readonly<Record<string, RequestMetadata>> = {
   },
   "inbox.get": { kind: "read", pending: "Loading projects" },
   "projects.list": { kind: "read", pending: "Loading projects" },
-  "projects.add": { kind: "mutation", pending: "Adding project" },
-  "projects.inactive": { kind: "mutation", pending: "Saving project" },
+  "projects.add": {
+    kind: "mutation",
+    pending: "Adding project",
+    presentation: "bookkeeping",
+  },
+  "projects.inactive": {
+    kind: "mutation",
+    pending: "Saving project",
+    presentation: "bookkeeping",
+  },
   "projects.move": {
     kind: "mutation",
     pending: "Saving project order",

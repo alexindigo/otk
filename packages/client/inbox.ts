@@ -467,6 +467,7 @@ export function inboxProjects(
         dependencies: entity?.dependencies,
         liveWork: entity?.liveWork,
         inactive: row.inactive,
+        added: row.added,
         hasSessions: indexed.has(row.directory) || hasSessions(
           row.directory,
           entries.filter((entry) => entry.directory === row.directory),
