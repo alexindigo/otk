@@ -1,7 +1,7 @@
 # Third-party terminal notices
 
-These notices cover the terminal adapter, renderer, font and bundled daemon.
-OTK's own licence is in `LICENSE`.
+These notices cover the terminal adapter, renderer, font, bundled daemon and the
+Claude Agent SDK. OTK's own licence is in `LICENSE`.
 
 ## T3 Code
 
@@ -124,4 +124,14 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+```
+
+## Claude Agent SDK
+
+Source: <https://github.com/anthropics/claude-agent-sdk-typescript>. npm package
+`@anthropic-ai/claude-agent-sdk` **0.3.357**, used unmodified by
+`packages/harness-claude-agent`. It is not open source.
+
+```text
+© Anthropic PBC. All rights reserved. Use is subject to the Legal Agreements outlined here: https://code.claude.com/docs/en/legal-and-compliance.
 ```
