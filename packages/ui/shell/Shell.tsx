@@ -1376,6 +1376,9 @@ export default function Shell(
                                     <ProjectLocation
                                       directory={owner.directory}
                                       sidecarId={owner.sidecarId}
+                                      entities={resources.entities(
+                                        owner.sidecarId,
+                                      )}
                                       catalog={resources.declares(
                                           owner.sidecarId,
                                           "catalogs",

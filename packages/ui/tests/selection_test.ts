@@ -85,10 +85,131 @@ Deno.test("selection has one shared pointer/underline owner for selected, curren
   );
   assertMatch(
     css,
-    /\[data-otk-selection\]\.is-selected\s*\{[^}]*background: var\(--otk-selected\);[^}]*box-shadow: var\(--otk-unsettled-outline, var\(--otk-selected-shadow\)\);/,
+    /\[data-otk-selection\]\.is-selected\s*\{[^}]*background: var\(--selection-fill, var\(--otk-selected\)\);[^}]*box-shadow: var\(--otk-unsettled-outline, var\(--selection-shadow,\s*var\(--otk-selected-shadow\)\)\);/,
   );
   assert(
     !/\[data-otk-reduced-colors\][^{]*\[data-otk-selection/.test(css),
     "Non-colour indicators cannot disappear in reduced colours",
   );
+});
+
+Deno.test("navigation paint opts in without inheriting into nested selection controls", async () => {
+  const css = await Deno.readTextFile(new URL("../theme.css", import.meta.url));
+  for (
+    const name of [
+      "--selection-fill",
+      "--selection-shadow",
+      "--selection-underline-color",
+    ]
+  ) {
+    assertMatch(
+      css,
+      new RegExp(
+        `@property ${name} \\{[^}]*syntax: "\\*";[^}]*inherits: false;`,
+      ),
+    );
+  }
+  assertMatch(
+    css,
+    /\.otk-navigation\s*\{[^}]*--selection-fill: transparent;[^}]*--selection-shadow: inset 0 0 0 1.5px var\(--otk-accent\);/,
+  );
+  assertMatch(
+    css,
+    /\[data-otk-selection=vertical\]\.otk-selection-item::before\s*\{[^}]*--selection-underline-color: inherit;/,
+  );
+  assertMatch(
+    css,
+    /\[data-otk-selection=horizontal\]\.otk-selection-item::after\s*\{[^}]*--selection-underline-color: inherit;/,
+  );
+  assertMatch(
+    css,
+    /\.otk-navigation\.is-current\s*\{[^}]*box-shadow: var\(--selection-shadow\);/,
+  );
+  const tabs = await Deno.readTextFile(
+    new URL("../components/Tabs.css", import.meta.url),
+  );
+  assertMatch(
+    tabs,
+    /\.otk-tabs-steps :where\(\[role=tab\]\)\s*\{[^}]*--selection-underline-color: var\(--takeover-signal, var\(--otk-fg\)\);/,
+  );
+});
+
+Deno.test("project row navigation borrows a row-wide Tree frame and omits the artwork track", async () => {
+  const component = async (name: string, extension: string) =>
+    await Deno.readTextFile(
+      new URL(`../components/${name}.${extension}`, import.meta.url),
+    );
+  const tree = await component("Tree", "css");
+  assertMatch(
+    tree,
+    /\.otk-tree-row\.has-row-surface:not\(\.is-compact\) > \.otk-tree-frame\s*\{[^}]*grid-column-start: junction-start;/,
+  );
+  assertMatch(
+    tree,
+    /\.otk-tree-row\.has-row-surface\.is-compact > \.otk-tree-frame\s*\{[^}]*grid-column: compact;/,
+  );
+  assertMatch(
+    tree,
+    /\.otk-tree-heading-stem\s*\{[^}]*align-self: stretch;/,
+  );
+  const row = await component("SidebarRow", "tsx");
+  assert(row.includes("<Show when={props.artwork !== false}>"));
+  assert(row.includes('props.frame.navigation ? " otk-navigation" : ""'));
+  assertMatch(
+    await component("SidebarRow", "css"),
+    /\.otk-sidebar-row\.has-no-artwork > \.otk-sidebar-row-grid\s*\{[^}]*--sidebar-art-track: 0px;/,
+  );
+  const inbox = await component("ProjectInbox", "tsx");
+  assert(inbox.includes('surface="row"'));
+  assert(inbox.includes("navigation: true"));
+  assert(inbox.includes("artwork={false}"));
+  assert(!inbox.includes("selected={selected()}"));
+});
+
+Deno.test("program headings retain production type and compact row roles", async () => {
+  const css = await Deno.readTextFile(
+    new URL("../components/SectionLabel.css", import.meta.url),
+  );
+  assertMatch(css, /grid-template-rows: minmax\(var\(--row-compact\), auto\);/);
+  assertMatch(css, /font: 600 var\(--text-meta\)/);
+  assertMatch(css, /letter-spacing: 0?\.08em;/);
+  assert(!css.includes("padding-inline-start: var(--selection-mark)"));
+});
+
+Deno.test("header project leading content is injected and its lamp borrows the row's store", async () => {
+  const chip = await Deno.readTextFile(
+    new URL("../components/ProjectChip.tsx", import.meta.url),
+  );
+  assert(chip.includes("leading?: Element"));
+  assert(chip.includes("leading={props.leading}"));
+  assert(chip.includes("<Show when={props.project?.icon}>"));
+  assert(!chip.includes("const avatar ="));
+  const binding = await Deno.readTextFile(
+    new URL("../features/project-chip.tsx", import.meta.url),
+  );
+  assert(binding.includes("<ProjectLamp"));
+  assert(binding.includes("entities={props.entities}"));
+  assert(!binding.includes("dependencies?: number"));
+  const shell = await Deno.readTextFile(
+    new URL("../shell/Shell.tsx", import.meta.url),
+  );
+  assertMatch(
+    shell,
+    /entities=\{resources.entities\(\s*owner.sidecarId,?\s*\)\}/,
+  );
+  assert(!shell.includes("resources.projectRow("));
+  const lamp = await Deno.readTextFile(
+    new URL("../components/ProjectLamp.tsx", import.meta.url),
+  );
+  assert(lamp.includes('entityKey("project", props.directory)'));
+  assert(lamp.includes("state={lamp(props.entities, key())}"));
+  assert(lamp.includes("running={lampRunning(props.entities, key())}"));
+  assert(lamp.includes("props.entities && !props.entities.isStale"));
+  assert(lamp.includes("props.entities.get(key())?.dependencies"));
+  for (const component of ["ProjectTabs", "ProjectInbox"]) {
+    const source = await Deno.readTextFile(
+      new URL(`../components/${component}.tsx`, import.meta.url),
+    );
+    assert(source.includes("<ProjectLamp"));
+  }
 });

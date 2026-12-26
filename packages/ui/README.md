@@ -73,22 +73,25 @@ Projects, Sessions and their section headers pass lamps, labels and feedback to
 is both the lane width and the depth step. The client derives lane states from
 the row path even when other rows are unmounted. A row surface borrows both grid
 axes, so hover, focus and selection still include the lamp without owning a
-track. The selection mark remains outside that surface. `SidebarRow` owns the
-artwork slot, shrinkable single-line title and ranked whole metadata. Missing
-artwork retains its slot; availability and visit facts yield independently. The
-real-app geometry contract uses the removed/sidebar/ catalog profiles at
-200/298px and 100/125% text in all three themes. It measures painted SVGs and
-lamp bodies, full section names and at least 6ch of project names, in addition
-to the same shared contract on the style scene. The composer destination port
-returns task/session facts separately; the view borrows ChevronIcon and
-ChromeMeta, yielding the task name before the destination session. Per-kind
-offsets, absolute row positioning and replacement row tracks are rejected.
-Conventions are executable owner contracts, not a one-time grep sweep: Clock
-owns instants, the client duration formatter owns elapsed text, icon slots take
-components, FailurePresenter owns targets and outcome tone, and shared controls
-own their geometry. Include reject and accept fixtures so a gate catches the
-problem class without banning legitimate numeric formatting or intrinsic layout.
-Style scenes build failures through the same production presenters as the app.
+track. Sessions retain the external selection mark. Project navigation instead
+borrows Tree's row-wide surface, including the disclosure, with no mark track.
+`SidebarRow` owns the artwork slot, shrinkable single-line title and ranked
+whole metadata. Missing artwork retains its slot unless the caller selects
+`artwork={false}`, as project rows do; availability and visit facts yield
+independently. The real-app geometry contract uses the removed/sidebar/ catalog
+profiles at 200/298px and 100/125% text in all three themes. It measures painted
+SVGs and lamp bodies, full section names and at least 6ch of project names, in
+addition to the same shared contract on the style scene. The composer
+destination port returns task/session facts separately; the view borrows
+ChevronIcon and ChromeMeta, yielding the task name before the destination
+session. Per-kind offsets, absolute row positioning and replacement row tracks
+are rejected. Conventions are executable owner contracts, not a one-time grep
+sweep: Clock owns instants, the client duration formatter owns elapsed text,
+icon slots take components, FailurePresenter owns targets and outcome tone, and
+shared controls own their geometry. Include reject and accept fixtures so a gate
+catches the problem class without banning legitimate numeric formatting or
+intrinsic layout. Style scenes build failures through the same production
+presenters as the app.
 
 Settings owns a two-row page frame: the header stays in flow at its top and one
 `ScrollRegion` fills the remaining row. Its padded content is inside that
@@ -921,11 +924,13 @@ bubble, while the viewport suspends tail following for that explicit navigation.
 No panel reads another component's DOM or maintains a second transcript store.
 
 Projects, Sessions, and Timeline use `SidebarRow` for the row track, highlight,
-and inner gutters. `TreeNode` owns the selection pointer and indentation;
-Projects and Sessions both supply flat tree paths. Consumers inject content and
-callbacks. Timeline's meta slot borrows the same persistent MessageFooter as the
-transcript, with no clock/action hover swap. Action hit targets do not move, and
-the label has no independent inset hover highlight.
+and inner gutters. `TreeNode` owns indentation and optional external selection
+marks. Projects select its row surface and box-origin branches; Sessions retain
+the default content surface and lamp-origin paths. Both supply flat tree paths.
+Consumers inject content and callbacks. Timeline's meta slot borrows the same
+persistent MessageFooter as the transcript, with no clock/action hover swap.
+Action hit targets do not move, and the label has no independent inset hover
+highlight.
 
 ListRow's `--list-row-height` is also its editing control track. Primary
 leading, input and trailing slots share that track while validation prose wraps
@@ -1158,20 +1163,21 @@ fills the context bar against the reporting model's catalog context window;
 unknown windows show tokens without an invented denominator or bar. The inbox
 has 32px rows, hover-revealed menus, Search and a compact settings/keys/server
 footer; Sessions has 30px rows and CSS child guides. Chrome uses the shared
-selection pointer/underline, and shortcuts remain in tooltips, Keys and the
-palette. `registerTaskDialogs` contributes its name editor to the dialog host.
-Tabs have no per-tab menu; their owner-scoped commands and package-internal task
-handlers retain pin, naming, moving, adding and closing actions independently of
-presentation. Project rows own selection around their flowing open button and
-trailing cell. That cell reserves visit time and menu trigger in the same grid
-cell, revealing the trigger on hover or focus without shifting content or
-positioning it over the row. `session.preview` and `session.pin` are guarded
-command ports for the Sessions panel; preview replacement cannot remove required
-activity tabs. `ProjectSessions` consumes the framework-free client hierarchy
-and injected open/pin/create actions. The shell's existing navigation guard
-protects draft/attention input, including same-event slash navigation and
-browser history. Project-only URLs support empty projects. Opening or acting
-resets visits; a loaded viewed session records seen.
+navigation outline for projects, tasks, the current crumb and panel controls.
+Other collections retain their selection pointer/underline. Shortcuts remain in
+tooltips, Keys and the palette. `registerTaskDialogs` contributes its name
+editor to the dialog host. Tabs have no per-tab menu; their owner-scoped
+commands and package-internal task handlers retain pin, naming, moving, adding
+and closing actions independently of presentation. Project rows own selection
+around their flowing open button and trailing cell. That cell reserves visit
+time and menu trigger in the same grid cell, revealing the trigger on hover or
+focus without shifting content or positioning it over the row. `session.preview`
+and `session.pin` are guarded command ports for the Sessions panel; preview
+replacement cannot remove required activity tabs. `ProjectSessions` consumes the
+framework-free client hierarchy and injected open/pin/create actions. The
+shell's existing navigation guard protects draft/attention input, including
+same-event slash navigation and browser history. Project-only URLs support empty
+projects. Opening or acting resets visits; a loaded viewed session records seen.
 
 `createIndex`, `createSession`, `createSidecars` and `solidState` bind the
 framework-free client models to Solid stores. Connection options, including the
@@ -1233,6 +1239,13 @@ branches reverse tracks, not text direction. Feedback extends the lanes below
 the first line without moving its junction. Disclosure choices and callbacks
 stay in the existing interaction owner. Factories borrow ContentSlot so record
 updates retain mounted content.
+
+Project paths use `origin="box"`: the final guide lane holds the incoming
+tee/elbow, the row junction carries only the open box's outgoing stem, and a
+leaf connector ends at the hypothetical box's right edge. Program headings
+compose Tree's exported `TreeStem`; their visible ordered projects supply the
+base path shared by worktrees and archive rows. Other Tree consumers keep the
+default lamp-origin geometry and compact rail tracks.
 
 `Disclosure` binds transcript and failure folds to the client disclosure owner
 by kind and identity (2.114). `BoundDisclosure` borrows the same binding when a
@@ -1310,14 +1323,19 @@ fence markers. WorkLog imports its own paint; view headers/empty states and
 change counts use explicitly imported shared styles. Journal-entry styling stops
 at the entry boundary, preserving PermissionSummary's file and scope lists.
 
-`ProjectChip` renders native project avatar/name and a Menu-backed location
-card. Its data-only inputs contain optional native repository, branch, change
-and machine facts; absent facts and unavailable settings actions stay absent.
-Path/branch submenus use the shared clipboard owner. The shell injects the
-catalog binding through `ProjectTabs.projectChip`; standalone tabs retain the
-same neutral initial/path chip without a backend. Project identity is demanded
-at mount. Repository state is first demanded on menu open, explicitly refreshed
-on later opens, and renewed through the same native invalidation owner.
+`ProjectChip` renders an injected leading element/name and a Menu-backed
+location card. Its data-only inputs contain optional native repository, branch,
+change and machine facts; absent facts and unavailable settings actions stay
+absent. Path/branch submenus use the shared clipboard owner. The shell injects
+the catalog binding through `ProjectTabs.projectChip`; standalone tabs retain
+the same project lamp/path chip from their model's entity store. ProjectLamp
+renders the row, header and fallback's canonical state, running ring and
+dependency description from one project entity. Shell supplies only its entity
+store; stale dependency evidence is omitted. The trigger never uses an initial;
+the menu heading shows a native icon only when supplied. Project identity is
+demanded at mount. Repository state is first demanded on menu open, explicitly
+refreshed on later opens, and renewed through the same native invalidation
+owner.
 
 Every project-menu row shares one icon/value/accessory layout, including nested
 branch/path triggers. Edit project opens registered project-settings content
@@ -1367,11 +1385,11 @@ separate lines. The code/small text floor remains independently owned by
 `--text-minimum` (12px). `.otk-pill`, `.otk-icon-button` and `.otk-send-button`
 provide action pills, 28px icons and 32px circular Send. Radii use shared role
 tokens: controls/rows 8px, inline code 5px, cards 10px, bubbles 18px and
-composer 20px. Accent is reserved for primary actions and focus. Source
-selection and code geometry retain their existing contracts. Transcript,
-composer and takeovers share `--lane-width: 736px` (the prototype's 46rem at its
-default 16px root), centred within 24px gutters independently of the 13px
-interface root. User bubbles occupy at most 80% of that lane.
+composer 20px. Accent identifies primary actions, focus and navigation
+selection. Source selection and code geometry retain their existing contracts.
+Transcript, composer and takeovers share `--lane-width: 736px` (the prototype's
+46rem at its default 16px root), centred within 24px gutters independently of
+the 13px interface root. User bubbles occupy at most 80% of that lane.
 
 Lists opt into `data-otk-selection="vertical"` or `"horizontal"` and spread
 `selection({ selected, kind, class? })` onto each item. This binding alone owns
@@ -1388,18 +1406,22 @@ Horizontal items reserve a 2px bottom grid track with an always-present
 Neither decoration uses positioning; selection never changes box size. Hover
 alone only fills; reduced colours retains both indicators.
 
-Project rows borrow Tree's permanent external mark instead of a second row
-pseudo-element. Its 3x14px box stays at the heading's outer edge in column and
-rail, outside the row highlight; only the selected node paints it. Unselected
-marks retain the same geometry. The row's selection binding still owns ARIA.
+Workspace navigation opts into `.otk-navigation`: selected projects, tasks and
+panel controls consume the shared selection rule's transparent fill and 1.5px
+inset accent shadow. Current crumbs use the same role with `location()`. Project
+frames include the disclosure but exclude ancestor guides and children. The role
+suppresses pointer/underline paint without changing geometry or focus. Its paint
+inputs do not inherit into nested selections; each marker borrows its own
+control's underline color explicitly. Sessions and unrelated pickers retain
+their existing external marks or shared pointer/underline treatment.
 
 Binary buttons use the same state-binding module's `toggle({on, class?})`, which
 owns `is-on` and `aria-pressed` together. Shared theme paint supplies the
 on-state accent, without selection classes, orientation, pointer or underline.
 Checkbox shares CheckboxMarkIcon with multi-select ChoiceFrame over a native
 input, keeping the same checked/focus semantics in settings and typed forms;
-disclosures retain expanded semantics. Panel tabs and question choices remain
-collection selections with their marks.
+disclosures retain expanded semantics. Panel tabs retain collection selection
+semantics with navigation paint; question choices keep their marks.
 
 Package units live in `tests/`; real browser/app tests remain at repository
 level. Builds/tests run inside the project's assigned VM. License: LGPL-3.0-only

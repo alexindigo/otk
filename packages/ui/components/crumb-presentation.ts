@@ -53,7 +53,8 @@ export function crumbPresentation(
     title: item.pendingTitle ?? item.title,
     separator: !menu && item.childOfPrevious,
     place: location({
-      class: "otk-session-crumb otk-task-member-control",
+      class: "otk-session-crumb otk-task-member-control" +
+        (menu ? "" : " otk-navigation"),
       current: item.current && !menu,
     }),
     attributes: {

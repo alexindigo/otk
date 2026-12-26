@@ -31,6 +31,7 @@ type Frame = (
 
 function TreeLanes(props: {
   states: TreeLaneStates;
+  origin?: "lamp" | "box";
   trigger: boolean;
   branch?: "open" | "closed";
   gap?: boolean;
@@ -72,6 +73,14 @@ function TreeLanes(props: {
           {(state) => (
             <span class={`otk-tree-lane is-${state}`} data-lane-segment="">
               <span class="otk-tree-through-paint" data-lane-paint="" />
+              <Show when={props.origin === "box"}>
+                <span class="otk-tree-junction-line">
+                  <span class="otk-tree-upper" data-lane-paint="" />
+                  <span class="otk-tree-lower" data-lane-paint="" />
+                  <span class="otk-tree-connector" />
+                </span>
+                <span class="otk-tree-lane-extension" data-lane-paint="" />
+              </Show>
             </span>
           )}
         </For>
@@ -101,7 +110,7 @@ function TreeLanes(props: {
         <span class="otk-tree-lane-extension" data-lane-paint="" />
         <span class="otk-tree-through-paint" data-lane-paint="" />
       </span>
-      <Show when={props.branch === "open"}>
+      <Show when={props.branch === "open" && props.origin !== "box"}>
         <span
           class="otk-tree-branch-turn"
           aria-hidden="true"
@@ -118,6 +127,15 @@ function TreeLanes(props: {
             : <div class="otk-tree-frame">{slots()}</div>}
       />
     </>
+  );
+}
+
+/** A program heading borrows the same box axis and lower-half stem. */
+export function TreeStem(): Element {
+  return (
+    <span class="otk-tree-lanes otk-tree-heading-stem" aria-hidden="true">
+      <span class="otk-tree-stem-paint" data-lane-paint="" />
+    </span>
   );
 }
 
@@ -156,6 +174,8 @@ export function TreeNode(props: {
   outgoing?: boolean;
   compact?: boolean;
   selected?: boolean;
+  surface?: "content" | "row";
+  origin?: "lamp" | "box";
   heading?:
     & import("@solidjs/web").ComponentProps<"div">
     & Partial<Record<`data-${string}`, string>>;
@@ -209,10 +229,12 @@ export function TreeNode(props: {
       art: !!props.node || spanning(),
       // Open fold branches start at the box. A static body or a closed
       // group's independent breakouts still start at the artwork lane.
-      stem: props.path === undefined
+      stem: props.origin === "box"
+        ? branch() === "open"
+        : props.path === undefined
         ? branch() !== "open" && visible()
         : props.branch === "open",
-    })
+    }, props.origin)
   );
   const selection = () => (
     <Show when={props.selected !== undefined}>
@@ -290,6 +312,9 @@ export function TreeNode(props: {
           "has-span-trigger": spanning(),
           "has-full-trigger": props.trigger?.variant === "full",
           "has-feedback-gutter": props.feedbackGutter,
+          "has-row-surface": props.surface === "row",
+          "is-box-origin": props.origin === "box",
+          "is-connected": connected(),
         }]}
         data-tree-depth={path().length}
       >
@@ -297,6 +322,7 @@ export function TreeNode(props: {
         {trigger()}
         <TreeLanes
           states={lanes()}
+          origin={props.origin}
           branch={branch()}
           trigger={hasBox()}
           node={props.node}
@@ -335,6 +361,7 @@ export function TreeNode(props: {
         >
           <TreeLanes
             states={{ ...lanes(), node: "empty" }}
+            origin={props.origin}
             trigger={false}
             gap
           />

@@ -52,6 +52,7 @@ import {
   type TaskActions,
 } from "@otk/client";
 import StatusLight from "./StatusLight.tsx";
+import ProjectLamp from "./ProjectLamp.tsx";
 import { MAX_SESSION_TITLE } from "@otk/protocol";
 import EdgeTriangle from "./EdgeTriangle.tsx";
 import ScrollRegion from "./ScrollRegion.tsx";
@@ -139,7 +140,7 @@ function Tab(props: {
           role="tab"
           disabled={disabled()}
           {...selection({
-            class: "otk-tab-open",
+            class: "otk-tab-open otk-navigation",
             kind: "selected",
             selected: props.selected,
           })}
@@ -608,6 +609,12 @@ export default function ProjectTabs(props: {
           <ProjectChip
             directory={props.project.directory}
             name={folderName(props.project.directory)}
+            leading={
+              <ProjectLamp
+                entities={props.model.entities()}
+                directory={props.project.directory}
+              />
+            }
           />
         )}
         <Show

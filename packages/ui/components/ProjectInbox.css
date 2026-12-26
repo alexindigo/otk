@@ -185,14 +185,17 @@
 
 .otk-program-groups {
   display: grid;
-  gap: var(--space-4);
+  gap: var(--space-1);
   padding-block-start: var(--space-2);
 }
 .otk-program-group {
   position: relative;
   display: grid;
-  gap: var(--space-1);
+  gap: 0;
   min-inline-size: 0;
+}
+.otk-project-inbox:not([data-collapsed=true]) .otk-program-group + .otk-program-group {
+  border-block-start: 1px solid var(--otk-border);
 }
 .otk-project-drop.is-program-drop {
   position: absolute;
@@ -201,6 +204,9 @@
 }
 .otk-project-inbox[data-collapsed=true] .otk-program-groups {
   gap: var(--space-3);
+}
+.otk-project-inbox[data-collapsed=true] .otk-program-group {
+  gap: var(--space-1);
 }
 .otk-program-menu-trigger,
 .otk-icon-button.otk-program-add-project {
