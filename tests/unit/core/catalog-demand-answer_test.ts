@@ -198,7 +198,7 @@ async function served(
     },
     async close() {
       await coordinator.stop();
-      db.close();
+      await db.close();
     },
   };
 }

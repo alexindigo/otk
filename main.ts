@@ -266,7 +266,7 @@ export async function start(
     phase?.("otk-store-open-migrated");
     return await compose(cfg, store, diagnostics, signal, diagnostic, phase);
   } catch (error) {
-    if (store.connection.isOpen) await store.closeAsync();
+    if (store.connection.isOpen) await store.close();
     throw error;
   }
 }
@@ -1079,7 +1079,10 @@ async function compose(
         const legacy = await recordedDockerConfig(OTHER_CONTAINER_PROGRAM, env);
         if (legacy) recorded.push(legacyDockerProfile(legacy));
         else {
-          const setting = readProgramContainer(cfg, OTHER_CONTAINER_PROGRAM);
+          const setting = await readProgramContainer(
+            cfg,
+            OTHER_CONTAINER_PROGRAM,
+          );
           const choice = templates.find(({ name }) =>
             name === (setting?.template ?? SHIPPED_TEMPLATE.name)
           );

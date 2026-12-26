@@ -950,9 +950,9 @@ harness and native entries. It alone opens `digest.db` and the digest's
 read-only native connection. `DigestBridge` owns the lazy module Worker,
 run/connection fences, bounded publication credits, ordered revision parts,
 coalesced detached catalog/detail reads and an idempotent joined stop. The
-bridge has no SQLite connection. Worker crashes retire that lifetime, mark known
-identities unready through the injected port and reconcile through one retry
-lifetime.
+bridge owns only its adapter record area, not the derived index. Worker crashes
+retire that lifetime, mark known identities unready through the injected port
+and reconcile through one retry lifetime.
 
 `IndexStore.observeRemoval` publishes explicit eviction from the authoritative
 owner before its wire frame is queued. Approval-policy retirement uses that port
@@ -963,8 +963,13 @@ Cancelling the last read caller sends `{t:'cancel',request}` under its `run`.
 `DigestRequests` aborts that worker-owned read and releases the scheduler slot;
 unknown/finished cancellation is ignored. Releasing one of several coalesced
 callers does not cancel the other callers. Clean shutdown joins requests and the
-scheduler, closes native/derived connections and acknowledges `stopped`; forced
-termination is reserved for failure.
+scheduler, awaits parallel closes of reader records and provider/derived
+databases, then acknowledges `stopped`. Store close promises join their
+checkpoint workers before releasing the writer, so a stopped bridge can be
+replaced without overlapping file teardown. The bridge also awaits its adapter
+record area close. Forced termination is reserved for failure; a crashed
+worker's reopen retains the existing `digest.retryms` retry lifetime for real
+lock contention.
 
 Waiting is not work: credit, native I/O admission/body settlement and lock
 readiness release the executing turn. Ready continuations re-enter the same

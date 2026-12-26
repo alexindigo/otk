@@ -148,7 +148,7 @@ test("4615 tasks retain ordered memberships while seen and task changes publish 
     });
   } finally {
     inbox.close();
-    db.close();
+    await db.close();
   }
 });
 

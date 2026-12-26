@@ -98,6 +98,6 @@ test("message page registration preserves opaque cursors and per-call cancellati
       controller.signal,
     ]]);
   } finally {
-    store.close();
+    await store.close();
   }
 });

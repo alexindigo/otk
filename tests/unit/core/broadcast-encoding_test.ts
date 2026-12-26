@@ -99,6 +99,6 @@ test("shared broadcasts and subscribed content encode once for sixteen consumers
   } finally {
     connections.close();
     await requests.coordinator.stop();
-    db.close();
+    await db.close();
   }
 });

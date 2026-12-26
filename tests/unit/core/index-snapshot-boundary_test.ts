@@ -98,7 +98,7 @@ async function connectionFixture(
     async close() {
       connections.close();
       await requests.coordinator.stop();
-      db.close();
+      await db.close();
     },
   };
 }

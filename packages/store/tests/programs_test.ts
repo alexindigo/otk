@@ -19,9 +19,9 @@ Deno.test("programs migration preserves current policy and lets profiles copy pe
       mode: "container",
       template: "personal",
     });
-    previous.close();
+    await previous.close();
     const db = new OtkDb(dir, [programsMigrations], options);
-    using _closed = { [Symbol.dispose]: () => db.close() };
+    await using _closed = { [Symbol.asyncDispose]: () => db.close() };
     const store = new ProgramStore(db);
     assertEquals(store.policies.execution(scope), {
       mode: "container",
@@ -83,7 +83,7 @@ test("D129 migration preserves program IDs and makes legacy Other derive", async
     store.dismiss("u", dismissed);
     store.setAuto("u", true);
     const list = store.list("u");
-    db.close();
+    await db.close();
     db = open();
     const upgraded = new ProgramStore(db);
     assertEquals(upgraded.members("u"), new Map([["a", manual], ["b", owner]]));
@@ -96,7 +96,7 @@ test("D129 migration preserves program IDs and makes legacy Other derive", async
       ).run("u", "c", null)
     );
   } finally {
-    db.close();
+    await db.close();
     await Deno.remove(dir, { recursive: true });
   }
 });
@@ -123,7 +123,7 @@ test("programs v2 upgrades enabled, disabled and Other settings without changing
     insert.run("other", 1, "legacy-other");
     insert.run(program, 1, "work");
     insert.run(off, 0, "last-selected");
-    db.close();
+    await db.close();
     db = open();
     assertEquals(
       db.connection.prepare(
@@ -151,7 +151,7 @@ test("programs v2 upgrades enabled, disabled and Other settings without changing
       ],
     );
     assertEquals(new ProgramStore(db).list("u").map(({ id }) => id), [program]);
-    db.close();
+    await db.close();
     db = open();
     assertEquals(
       db.connection.prepare("SELECT count(*) AS n FROM execution_policy").get()
@@ -159,7 +159,7 @@ test("programs v2 upgrades enabled, disabled and Other settings without changing
       3,
     );
   } finally {
-    db.close();
+    await db.close();
     await Deno.remove(dir, { recursive: true });
   }
 });
@@ -202,7 +202,7 @@ test("programs persist dense ranks, choices and dismissed owners by user", async
       [c, 0, false],
       [b, 1, true],
     ]);
-    db.close();
+    await db.close();
     db = open();
     const reopened = new ProgramStore(db);
     assertEquals(reopened.list("u"), saved);
@@ -211,7 +211,7 @@ test("programs persist dense ranks, choices and dismissed owners by user", async
     assertEquals(reopened.auto("other"), false);
     assertEquals(reopened.list("other"), []);
   } finally {
-    db.close();
+    await db.close();
     await Deno.remove(dir, { recursive: true });
   }
 });
@@ -247,7 +247,7 @@ test("program store composes notifications and rolls back the whole write", asyn
     store.setAuto("u", true);
     assertEquals(changes, ["u"]);
   } finally {
-    db.close();
+    await db.close();
     await Deno.remove(dir, { recursive: true });
   }
 });

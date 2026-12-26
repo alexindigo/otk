@@ -78,7 +78,7 @@ test("An Inbox view publishes summary suffixes only after its baseline", async (
   } finally {
     view.close?.();
     feature.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -168,7 +168,7 @@ test("Programs counts explicit Host roots by canonical project across inventory 
     assertEquals(state().explicitHostSessions, 0);
   } finally {
     feature.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -282,7 +282,7 @@ test("core records real status edges at the single index owner and clears persis
     assertEquals(stores.finishes.tokens().s, 600);
   } finally {
     feature.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -367,7 +367,7 @@ test("metadata eviction preserves membership in every task, including out-of-win
     stop();
   } finally {
     feature.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -443,7 +443,7 @@ test("project rank commits before a reset row enters the aggregate index", async
   } finally {
     stop();
     feature.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -504,6 +504,6 @@ test("first saved project has committed rank before Inbox patch and baseline pub
   } finally {
     stop();
     feature.close();
-    db.close();
+    await db.close();
   }
 });

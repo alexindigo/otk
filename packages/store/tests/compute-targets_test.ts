@@ -24,7 +24,7 @@ Deno.test("compute-targets migration upgrades an existing DB, persists across re
   }
   try {
     let db = open(false);
-    db.close();
+    await db.close();
 
     db = open(true);
     const store = new ComputeTargetsStore(db, () => ++tick);
@@ -87,7 +87,7 @@ Deno.test("compute-targets migration upgrades an existing DB, persists across re
     assertEquals(store.revoke(projectScope, "vm-a"), false);
     assertEquals(store.isGranted(projectScope, "vm-a"), false);
 
-    db.close();
+    await db.close();
     db = open(true);
     try {
       const reopened = new ComputeTargetsStore(db, () => ++tick);
@@ -114,7 +114,7 @@ Deno.test("compute-targets migration upgrades an existing DB, persists across re
       assertEquals(reopened.grants(), []);
       assertEquals(reopened.isGranted(programScope, "vm-a"), false);
     } finally {
-      db.close();
+      await db.close();
     }
   } finally {
     await Deno.remove(dir, { recursive: true });
@@ -169,7 +169,7 @@ Deno.test("ProgramStore remove and dismiss revoke all compute target grants for 
     assertEquals(targets.grantsForScope(keptScope), ["vm-a"]);
     assertEquals(targets.grantsForScope(otherScope), ["vm-b"]);
   } finally {
-    db.close();
+    await db.close();
     await Deno.remove(dir, { recursive: true });
   }
 });
@@ -212,7 +212,7 @@ Deno.test("compute-targets 001->002 upgrade preserves Slice 1 rows, migrates __o
       `INSERT INTO target_scope_grants(scope_kind, scope_id, target_id, granted_at)
        VALUES('program', 'prog-1', 'static-1', 150)`,
     ).run();
-    db.close();
+    await db.close();
 
     // Reopen with v2 migration applied.
     db = new OtkDb(dir, [computeTargetsMigrations], { busyms: 5000 });
@@ -359,11 +359,11 @@ Deno.test("compute-targets 001->002 upgrade preserves Slice 1 rows, migrates __o
       assertEquals(store.remove("pool-legacy"), true);
 
       // Reopen preserves installation ID.
-      db.close();
+      await db.close();
       db = new OtkDb(dir, [computeTargetsMigrations], { busyms: 5000 });
       assertEquals(new ComputeTargetsStore(db).installation(), installID);
     } finally {
-      db.close();
+      await db.close();
     }
   } finally {
     await Deno.remove(dir, { recursive: true });

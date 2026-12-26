@@ -47,14 +47,14 @@ test("an existing host owner enables only its adapter on the first unlocked star
     native,
     { adapters: { override: false } },
     {
-      beforeStart(statePath) {
+      async beforeStart(statePath) {
         const db = new OtkDb(statePath, [sessionOwnersMigrations], {
           busyms: 5000,
         });
         try {
           new SessionOwners(db).claim("host", [session.id], 1);
         } finally {
-          db.close();
+          await db.close();
         }
       },
     },
@@ -63,7 +63,7 @@ test("an existing host owner enables only its adapter on the first unlocked star
     (await (await fetch(`${app.url}/api/health`)).json()).harness.kind,
     native.kind,
   );
-  function turnOffAfterUpgrade() {
+  async function turnOffAfterUpgrade() {
     const db = new OtkDb(app.statePath, [adapterSettingsMigrations], {
       busyms: 5000,
     });
@@ -78,7 +78,7 @@ test("an existing host owner enables only its adapter on the first unlocked star
       );
       settings.set(kind, false, 2);
     } finally {
-      db.close();
+      await db.close();
     }
     return Promise.resolve();
   }

@@ -6,24 +6,27 @@ import {
   catalogSnapshotsMigrations,
 } from "../features/catalog-snapshots.ts";
 
-Deno.test("catalog snapshot upgrade preserves existing rows and scopes last-good values", () => {
+Deno.test("catalog snapshot upgrade preserves existing rows and scopes last-good values", async () => {
   const path = Deno.makeTempDirSync();
   const options = { busyms: 1000 };
   const open = (...migrations: ConstructorParameters<typeof OtkDb>[1]) => {
     const db = new OtkDb(path, migrations, options);
-    return { db, [Symbol.dispose]: () => db.close() };
+    return { db, [Symbol.asyncDispose]: () => db.close() };
   };
   try {
     let rows;
     {
-      using old = open(sessionOwnersMigrations);
+      await using old = open(sessionOwnersMigrations);
       old.db.connection.exec(
         "INSERT INTO session_owners (session_id, instance_id, first_seen) VALUES ('session', 'host', 123)",
       );
       rows = old.db.connection.prepare("SELECT * FROM session_owners").all();
     }
     {
-      using owner = open(sessionOwnersMigrations, catalogSnapshotsMigrations);
+      await using owner = open(
+        sessionOwnersMigrations,
+        catalogSnapshotsMigrations,
+      );
       const db = owner.db;
       assertEquals(
         db.connection.prepare("SELECT * FROM session_owners").all(),
@@ -36,7 +39,7 @@ Deno.test("catalog snapshot upgrade preserves existing rows and scopes last-good
       store.save("host", "/other", "models", "other directory");
       store.save("host", "/p", "models", "last complete");
     }
-    using owner = open(catalogSnapshotsMigrations);
+    await using owner = open(catalogSnapshotsMigrations);
     const db = owner.db;
     const store = new CatalogSnapshots(db);
     assertEquals(store.read("host", "/p", "models"), "last complete");
@@ -52,7 +55,7 @@ Deno.test("catalog snapshot upgrade preserves existing rows and scopes last-good
   }
 });
 
-Deno.test("session owner placement upgrade preserves old claims and records provenance once", () => {
+Deno.test("session owner placement upgrade preserves old claims and records provenance once", async () => {
   const path = Deno.makeTempDirSync();
   const options = { busyms: 1000 };
   const before = {
@@ -64,7 +67,7 @@ Deno.test("session owner placement upgrade preserves old claims and records prov
     try {
       new SessionOwners(old).claim("host", ["existing"], 123);
     } finally {
-      old.close();
+      await old.close();
     }
     const upgraded = new OtkDb(path, [sessionOwnersMigrations], options);
     try {
@@ -86,7 +89,7 @@ Deno.test("session owner placement upgrade preserves old claims and records prov
         source: "Built-in default",
       });
     } finally {
-      upgraded.close();
+      await upgraded.close();
     }
     const reopened = new OtkDb(path, [sessionOwnersMigrations], options);
     try {
@@ -97,14 +100,14 @@ Deno.test("session owner placement upgrade preserves old claims and records prov
       });
       assertEquals(owners.placement("existing"), undefined);
     } finally {
-      reopened.close();
+      await reopened.close();
     }
   } finally {
     Deno.removeSync(path, { recursive: true });
   }
 });
 
-Deno.test("model display label searches only registered snapshots by exact IDs", () => {
+Deno.test("model display label searches only registered snapshots by exact IDs", async () => {
   const path = Deno.makeTempDirSync();
   const db = new OtkDb(path, [catalogSnapshotsMigrations], { busyms: 1000 });
   try {
@@ -177,7 +180,7 @@ Deno.test("model display label searches only registered snapshots by exact IDs",
     );
     assertEquals(lookup(), "Directory label");
   } finally {
-    db.close();
+    await db.close();
     Deno.removeSync(path, { recursive: true });
   }
 });

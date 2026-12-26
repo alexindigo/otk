@@ -71,7 +71,7 @@ export async function migrateState(
     try {
       return migrate(store);
     } finally {
-      store.close();
+      await store.close();
     }
   } finally {
     if (temporary) await Deno.remove(temporary, { recursive: true });

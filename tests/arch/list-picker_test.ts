@@ -149,12 +149,16 @@ Deno.test("ListPicker uses shared owners and prompt selection flows through one 
   const prompt = await Deno.readTextFile(
     new URL("packages/ui/components/Prompt.tsx", root),
   );
-  assert(
-    prompt.includes("feature.submit?.(draft, parts, selection, draftSend)"),
+  assert(prompt.includes("send: (...sent) => props.onSubmit(...sent)"));
+  const submit = await Deno.readTextFile(
+    new URL("packages/client/composer-submit.ts", root),
   );
   assert(
-    /props\.onSubmit\(\s*parts,\s*draft\.mode,\s*selection,\s*draftSend,/.test(
-      prompt,
+    submit.includes("feature.submit?.(draft, parts, selection, draftSend)"),
+  );
+  assert(
+    /ports\.send\(\s*parts,\s*draft\.mode,\s*selection,\s*draftSend,/.test(
+      submit,
     ),
   );
   const composer = await Deno.readTextFile(

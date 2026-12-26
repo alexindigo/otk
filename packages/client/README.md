@@ -285,6 +285,15 @@ commands do not acquire a native Send reservation. Refusals leave the draft
 untouched and publish the live reason; custody begins only at dispatch.
 `createPrimaryAction` is the generic primary owner for request docks.
 
+`submitComposerDraft(ports, draft, activation, delivery)` is the Send that
+follows activation. It captures the draft before serializing it, offers it to
+the features in order and uses the default send only when none handled it. Every
+feature's `submitted` then runs, and each failure goes to `fail`. A failed send
+rejects before any `submitted`. The view passes `serialize` and its features.
+`createInterruptConfirmation({interrupt, armed, environment?})` owns the
+5-second window in which a second press interrupts. It uses the environment's
+clock and timers; `reset` closes the window and `dispose` is final.
+
 `createFormIntent({capture, presenter, diagnostic?})` owns a form's captured
 values, synchronous pending reservation, joined submission promise and safe
 feedback. `capture` is injected so native form APIs stay at the UI boundary.
@@ -801,18 +810,20 @@ storage and prompt reconciliation, legacy-send upgrade and transcript scopes. It
 takes a `ClientEnvironment` (the page's `browserEnvironment()` in the shell),
 `options.factory` (`createState`, or the UI's reactive store) and ports for what
 only a UI or page can supply: the disclosure owner's builder, presence, the
-render acknowledgement, page reload, checkpoint export, optionally
-history/location and network boundaries. `dispose()` releases its subscriptions
-and page-exit listener, then stops the session and the server resources. Its
-module graph imports no UI framework (`tests/arch/runtime-graph_test.ts`). The
-runtime's decisions about what to re-observe (model catalog connection, rename
-observation, history neighbours, branch-history selection, transcript scopes,
-the committed session pane, the view observation and project tabs) are
-`shell-reactions.ts` reactions: `createReactions()` watches every store built
-through the runtime's factory, re-reads each reaction once per microtask after a
-change (and on presence changes) and applies the ones whose shallow reading
-changed, in registration order. The runtime also delivers every accepted server
-frame to the session, and drops a removed server from it (`session-frames.ts`).
+render acknowledgement, page reload, checkpoint export, optionally the desktop
+app around the page, history/location and network boundaries. `dispose()`
+releases its subscriptions and page-exit listener, then stops the session and
+the server resources. Its module graph imports no UI framework
+(`tests/arch/runtime-graph_test.ts`). The runtime's decisions about what to
+re-observe (model catalog connection, rename observation, history neighbours,
+branch-history selection, transcript scopes, the committed session pane, the
+view observation and project tabs) are `shell-reactions.ts` reactions, and
+publishing to the desktop app (`desktop-bridge.ts`) is another:
+`createReactions()` watches every store built through the runtime's factory,
+re-reads each reaction once per microtask after a change (and on presence
+changes) and applies the ones whose shallow reading changed, in registration
+order. The runtime also delivers every accepted server frame to the session, and
+drops a removed server from it (`session-frames.ts`).
 
 `ConnectionOptions.policy` injects application-owned initial request policy for
 first contact, including a failed very first session read. Checked session and
