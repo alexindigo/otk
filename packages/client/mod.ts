@@ -211,6 +211,8 @@ export * from "./prompt-selection.ts";
 export * from "./composer-selection.ts";
 export * from "./prompt-completion.ts";
 export * from "./primary-action.ts";
+export * from "./composer-submit.ts";
+export * from "./interrupt-confirmation.ts";
 export * from "./model-catalog.ts";
 export * from "./model-groups.ts";
 export * from "./model-preferences.ts";

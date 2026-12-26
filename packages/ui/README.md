@@ -659,7 +659,8 @@ reveal.
 
 Features may contribute `settings()` content to the existing footer and one
 `selection(draft)` projection. `PromptContext.nextSelection()` reads that shared
-projection (or the client fallback for smaller compositions). Prompt captures
+projection (or the client fallback for smaller compositions). The client's
+`submitComposerDraft` runs the send with the features Prompt gives it. It takes
 `{agent, model, variant}` from the mode-aware client projection after
 input-referenced readiness and pre-submit hooks, then passes it to every
 `submit(draft, parts, selection)` hook, and to the third argument of
@@ -1206,15 +1207,15 @@ size cannot leave a different layer on its own copied boundary.
 
 Interaction durations stay with their component owners. StatusLight supplies its
 250ms blink duration to both the pulse timer and CSS animation through one
-custom property; Prompt's 5-second interrupt window owns its deadline and
-disarming timer. The shared `hoverIntent` owner reads the theme's opening and
-closing tokens once per lifetime and owns timers and focus across a trigger and
-retained portalled regions. Popover consumes it for every preview: pointer
-motion restarts `--hover-open-delay` (500ms); leaving cancels pending opening.
-Trigger and portalled panel share `--hover-close-delay` (150ms), so surface
-travel and re-entry retain the preview. Keyboard focus and explicit opening
-bypass the hover delay. Reduced motion does not change either interaction
-deadline.
+custom property. The client's `createInterruptConfirmation` owns the 5-second
+interrupt window; Prompt shows its armed state. The shared `hoverIntent` owner
+reads the theme's opening and closing tokens once per lifetime and owns timers
+and focus across a trigger and retained portalled regions. Popover consumes it
+for every preview: pointer motion restarts `--hover-open-delay` (500ms); leaving
+cancels pending opening. Trigger and portalled panel share `--hover-close-delay`
+(150ms), so surface travel and re-entry retain the preview. Keyboard focus and
+explicit opening bypass the hover delay. Reduced motion does not change either
+interaction deadline.
 
 `TreeNode` owns the Explorer-style lane grid for both flat and nested rows.
 Callers inject artwork, label, trigger, feedback and body content; only Tree

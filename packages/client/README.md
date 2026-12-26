@@ -285,6 +285,15 @@ commands do not acquire a native Send reservation. Refusals leave the draft
 untouched and publish the live reason; custody begins only at dispatch.
 `createPrimaryAction` is the generic primary owner for request docks.
 
+`submitComposerDraft(ports, draft, activation, delivery)` is the Send that
+follows activation. It captures the draft before serializing it, offers it to
+the features in order and uses the default send only when none handled it. Every
+feature's `submitted` then runs, and each failure goes to `fail`. A failed send
+rejects before any `submitted`. The view passes `serialize` and its features.
+`createInterruptConfirmation({interrupt, armed, environment?})` owns the
+5-second window in which a second press interrupts. It uses the environment's
+clock and timers; `reset` closes the window and `dispose` is final.
+
 `createFormIntent({capture, presenter, diagnostic?})` owns a form's captured
 values, synchronous pending reservation, joined submission promise and safe
 feedback. `capture` is injected so native form APIs stay at the UI boundary.
