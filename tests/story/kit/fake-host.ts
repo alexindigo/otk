@@ -253,10 +253,12 @@ export class FakeHost {
     this.#instance++;
   }
 
-  /** The server is gone: its socket drops and nothing answers. */
+  /** The server is gone: its sockets drop and nothing answers. */
   stopServer(): void {
-    if (this.#current() !== undefined) this.disconnect();
     this.#down = true;
+    for (const connection of [...this.connections]) {
+      if (connection.state !== "closed") this.#lose(connection.id);
+    }
   }
   /** A new server process answers, with another build after an upgrade. */
   startServer(build = this.#build): void {
@@ -422,9 +424,14 @@ export class FakeHost {
     this.#sockets.set(id, socket);
     const gate = this.#connectGate;
     this.#connectGate = undefined;
+    const down = this.#down;
     // The client attaches its handlers right after construction.
     const open = () => {
       if (this.connections[id - 1].state !== "connecting") return;
+      if (down || this.#down) {
+        this.#lose(id);
+        return;
+      }
       this.connections[id - 1].state = "open";
       socket.readyState = OPEN;
       socket.onopen?.(new Event("open"));

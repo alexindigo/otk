@@ -227,10 +227,12 @@ export async function coreWorkspace(
         }),
         () => sessions.close(),
       ];
-      sessions.snapshot();
-      track(snapshot());
       return {
         socket,
+        start() {
+          sessions.snapshot();
+          track(snapshot());
+        },
         receive(frame: ClientFrame) {
           if (frame.t === "index.applied") {
             sessions.applied(frame.epoch, frame.rev);
@@ -259,6 +261,7 @@ export async function coreWorkspace(
       if (frame.t === "hello") {
         connection?.close();
         connection = connect(socket, frame.view);
+        connection.start();
       } else if (connection?.socket === socket) connection.receive(frame);
     });
     return {

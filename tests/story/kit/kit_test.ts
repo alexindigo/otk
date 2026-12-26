@@ -1,8 +1,18 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 /** Self-tests of the story kit, including one proof that the fake host
  * speaks to the real `@otk/client` connection. */
-import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
-import { type ConnectionState, SidecarConnection } from "@otk/client";
+import {
+  assert,
+  assertEquals,
+  AssertionError,
+  assertRejects,
+  assertThrows,
+} from "@std/assert";
+import {
+  type ConnectionState,
+  RequestFailure,
+  SidecarConnection,
+} from "@otk/client";
 import { PROTOCOL_VERSION, type ServerFrame } from "@otk/protocol";
 import {
   type ManualEnvironment,
@@ -1103,9 +1113,17 @@ Deno.test("a conversation reverts, saves and settles copies as the server does",
       sessionID: "s",
       drafts: 0,
     });
-  const refused = async (work: Promise<unknown>) => {
-    await assertRejects(() => outcome(work, "the refusal"), Error);
+  const refused = async (work: Promise<unknown>, code = "stale") => {
+    const failure = await assertRejects(
+      () => outcome(work, "the refusal"),
+      RequestFailure,
+    );
+    assertEquals(failure.failure.code, code);
   };
+  await assertRejects(
+    () => refused(new Promise(() => {})),
+    AssertionError,
+  );
 
   await story("a conversation", {
     host,
@@ -1209,5 +1227,111 @@ Deno.test("boundComposer drives createComposerAction on a manual clock and obser
         assertEquals(box.write(""), "");
       },
     ),
+  ]);
+});
+
+test("a core workspace accepts the first index.applied and sends later index patches", async () => {
+  const environment = manualEnvironment({ now: 1_000 });
+  const host = new FakeHost({ now: environment.now });
+  const project = { sidecarId: "local", directory: "/project" };
+  const core = await coreWorkspace(host, {
+    root: await stateDirectory(),
+    directory: project.directory,
+    sessions: [{ id: "tstv1-a" }],
+    tasks: { A: ["tstv1-a"] },
+  });
+  const app = client(host, environment);
+  app.connection.view({ directory: project.directory, crumbs: [], rows: [] });
+  const patches = () =>
+    app.frames.filter((
+      frame,
+    ): frame is Extract<ServerFrame, { t: "index.patch" }> =>
+      frame.t === "index.patch"
+    );
+  await story("initial index acknowledgement", {
+    host,
+    cleanup: [() => core.stop(), () => app.connection.stop()],
+  }, [
+    step("connect and acknowledge the first index snapshot", async () => {
+      await connect(host, app);
+      await core.idle();
+      assert(
+        app.frames.some(({ t }) => t === "index.snapshot"),
+        "initial index snapshot arrives",
+      );
+      assertEquals(host.accepted.index, { epoch: 1, rev: 0 });
+    }),
+    step("a later metadata change arrives as an index patch", async () => {
+      core.native("tstv1-a", { work: { fresh: true, keys: ["run-1"] } });
+      await core.idle();
+      assert(
+        patches().length > 0,
+        "later index.patch arrives without a view change",
+      );
+      const last = patches().at(-1)!;
+      assertEquals(host.accepted.index, { epoch: 1, rev: last.rev });
+    }),
+  ]);
+});
+
+Deno.test("stopping a server closes connecting sockets and opens none while down", async () => {
+  const { environment, host, app } = fixture();
+  const held = host.holdNextConnection();
+  await story("stopServer with a connecting socket", {
+    host,
+    cleanup: [() => app.connection.stop()],
+  }, [
+    step(
+      "stopServer closes a socket waiting on holdNextConnection",
+      async () => {
+        void app.connection.connect();
+        await until(() => held.started, "the connecting socket");
+        assertEquals(host.connections[0].state, "connecting");
+        host.stopServer();
+        assertEquals(host.connections[0].state, "closed");
+        assertEquals(host.connected, undefined);
+        await until(
+          () => app.statuses.at(-1) === "reconnecting",
+          "the client to notice the stopped server",
+          { observe: () => app.statuses },
+        );
+        held.release();
+        await drain();
+        assertEquals(host.connections[0].state, "closed");
+        assertEquals(host.connected, undefined);
+      },
+    ),
+    step("no socket opens while the server is down", async () => {
+      const whileDown = host.socket(host.api);
+      const events: string[] = [];
+      whileDown.onopen = () => events.push("open");
+      whileDown.onclose = () => events.push("close");
+      await drain();
+      assertEquals(events, ["close"]);
+      assertEquals(host.connections[1].state, "closed");
+      assertEquals(host.connected, undefined);
+
+      const heldDown = host.holdNextConnection();
+      const gated = host.socket(host.api);
+      const gatedEvents: string[] = [];
+      gated.onopen = () => gatedEvents.push("open");
+      gated.onclose = () => gatedEvents.push("close");
+      heldDown.release();
+      await drain();
+      assertEquals(gatedEvents, ["close"]);
+      assertEquals(host.connections[2].state, "closed");
+    }),
+    step("connections work again after startServer", async () => {
+      host.startServer();
+      await until(() => host.connected !== undefined, "the restarted server", {
+        advance: { environment, stepMs: 500, maxMs: 60_000 },
+        observe: () => ({
+          statuses: app.statuses,
+          connections: host.connections,
+        }),
+        abort: () => host.violation(),
+      });
+      assertEquals(app.statuses.at(-1), "connected");
+    }),
   ]);
 });

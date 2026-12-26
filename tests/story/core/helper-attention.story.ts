@@ -10,8 +10,9 @@
  *   received leaves nothing to see, and a restart does not bring it back.
  * - attention.helper-rerun-keeps-delivery-bound-to-run: the first receipt
  *   does not cover the second run; an unseen finish outranks a running
- *   sibling on every surface; Clear shows before its receipt; an old Clear
- *   does not cover a later run.
+ *   sibling on every surface; Clear's server update shows before its late
+ *   receipt (proves the server update arrives ahead of the receipt, not an
+ *   instant click); an old Clear does not cover a later run.
  * - attention.delivered-native-helpers-stay-clear-after-sidecar-restart: a
  *   delivered result is still nothing to see after a restart. */
 import { assertEquals } from "@std/assert";
@@ -62,10 +63,12 @@ test("a helper reports, runs again, is cleared and finishes once more", async ()
     tasks: { Main: [main] },
   });
   const task = core.taskID("Main");
+  const clearAnswer = new Gate("core to answer Clear");
   const clearReceipt = new Gate("the Clear's receipt");
   host.on("sessions.acknowledge", {
-    // Core has cleared the helpers; only the receipt is late.
+    // Core clears the helpers before the receipt returns; the receipt is late.
     reply: async (call) => {
+      await clearAnswer.wait();
       const reply = await core.answer(call);
       await clearReceipt.wait();
       return reply;
@@ -148,11 +151,17 @@ test("a helper reports, runs again, is cleared and finishes once more", async ()
       core.native(helper, { ...finished(40, "run-2"), ...delivered });
       await tells("finished | finished | 1 finished, 1 running | 1");
     }),
-    step("Clear shows before its receipt", async () => {
+    step("Clear's server update shows before its late receipt", async () => {
       clearing = page.client.resources.inbox(project.sidecarId).acknowledge({
         scope: "helpers",
         task: taskEntityID("task", task),
       });
+      await until(() => clearAnswer.started, "the Clear at the host", {
+        observe,
+        abort: () => host.violation(),
+      });
+      // todo(clear-waits-for-the-server): the view does not change until core answers.
+      clearAnswer.release();
       await core.settled(
         () => clearReceipt.started,
         "core to clear the helpers",
