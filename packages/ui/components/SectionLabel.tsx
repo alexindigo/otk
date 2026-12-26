@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import "./SectionLabel.css" with { type: "text" };
-import "./Tree.css" with { type: "text" };
+import { TreeStem } from "./Tree.tsx";
 import { type Element, Show } from "solid-js";
 import type { ProjectStatus } from "@otk/protocol";
 import { nativeAttributes } from "./native-attributes.ts";
@@ -58,6 +58,11 @@ export default function SectionLabel(props: {
       data-rollup={props.id && !open() ? props.status : undefined}
       hidden={props.compact && !props.hasContent}
     >
+      <Show
+        when={open() && props.hasContent && !props.compact && !props.editor}
+      >
+        <TreeStem />
+      </Show>
       <Show
         when={props.editor}
         fallback={

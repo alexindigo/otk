@@ -161,6 +161,15 @@
   align-items: stretch;
   min-inline-size: 0;
 }
+.otk-tree-row.has-row-surface:not(.is-compact) > .otk-tree-frame {
+  grid-column-start: junction-start;
+}
+.otk-tree-row.has-row-surface.is-compact > .otk-tree-frame {
+  grid-column: compact;
+}
+.otk-tree-row.has-row-surface > .otk-tree-trigger-slot {
+  z-index: 1;
+}
 .otk-tree-node-lane {
   grid-column: node;
   grid-row: line-start / feedback-end;
@@ -381,4 +390,72 @@
 }
 .otk-tree-row.is-compact > .otk-tree-branch-turn {
   display: none;
+}
+
+/* Box-origin paths put the incoming junction in the final guide lane. The
+   row's own junction track reserves the same box on branches and leaves. */
+.otk-tree-row.is-box-origin:not(.is-compact) > .otk-tree-junction {
+  --tree-junction-size: var(--tree-box-size);
+}
+.otk-tree-row.is-box-origin:not(.is-compact) > .otk-tree-lanes {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: var(--tree-indent);
+  grid-template-rows: subgrid;
+}
+.otk-tree-row.is-box-origin .otk-tree-lane {
+  grid-row: line-start / feedback-end;
+  grid-template-columns: 1fr 0px 1fr;
+  grid-template-rows: subgrid;
+}
+.otk-tree-row.is-box-origin .otk-tree-lane > .otk-tree-through-paint {
+  grid-column: 2;
+  grid-row: line-start / feedback-end;
+}
+.otk-tree-row.is-box-origin .otk-tree-lane > .otk-tree-junction-line {
+  grid-template-rows: 1fr 0px 1fr;
+}
+.otk-tree-row.is-box-origin .otk-tree-lane > .otk-tree-lane-extension {
+  grid-column: 2;
+  grid-row: extension-start / feedback-end;
+  justify-self: center;
+}
+.otk-tree-row.is-box-origin .otk-tree-lane:is(.is-tee, .is-elbow) .otk-tree-upper,
+.otk-tree-row.is-box-origin .otk-tree-lane.is-tee .otk-tree-lower,
+.otk-tree-row.is-box-origin .otk-tree-lane.is-tee > .otk-tree-lane-extension,
+.otk-tree-row.is-box-origin > .otk-tree-junction.is-stem .otk-tree-lower,
+.otk-tree-heading-stem > .otk-tree-stem-paint {
+  inline-size: 1px;
+  background-image: repeating-linear-gradient(to bottom, var(--otk-fg-3) 0 1px,
+    transparent 1px 2px);
+  background-size: 1px 2px;
+}
+.otk-tree-row.is-box-origin .otk-tree-lane:not(.is-tee, .is-elbow) .otk-tree-connector {
+  visibility: hidden;
+}
+.otk-tree-row.is-box-origin > .otk-tree-junction .otk-tree-connector {
+  grid-column: 1;
+  visibility: visible;
+}
+.otk-tree-row.is-box-origin > .otk-tree-junction:not(.has-trigger) .otk-tree-connector {
+  grid-column: 1 / 3;
+}
+.otk-tree-row.is-box-origin:not(.is-connected) > .otk-tree-junction .otk-tree-connector {
+  visibility: hidden;
+}
+.otk-tree-row.is-box-origin > .otk-tree-junction:not(.is-stem) .otk-tree-lower {
+  border: 0;
+  background: none;
+}
+.otk-tree-heading-stem {
+  grid-area: 1 / 1;
+  justify-self: start;
+  align-self: stretch;
+  display: grid;
+  inline-size: var(--tree-indent);
+  grid-template-rows: 1fr var(--tree-box-size) 1fr;
+  justify-items: center;
+}
+.otk-tree-heading-stem > .otk-tree-stem-paint {
+  grid-row: 3;
 }

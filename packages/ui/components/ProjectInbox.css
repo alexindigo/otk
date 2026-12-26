@@ -12,6 +12,7 @@
   font-size: var(--text-ui);
   font-weight: 600;
   color: var(--fg);
+  flex: none;
 }
 .otk-inbox-commands {
   padding: 0 var(--space-2) var(--chrome-inset);
@@ -99,8 +100,20 @@
 .otk-inbox-identity {
   display: flex;
   align-items: center;
-  gap: var(--space-2);
   flex: 1;
+}
+.otk-inbox-history-gap {
+  /* Free space fills this gap first; pressure empties it before the next gap. */
+  flex: 1 0 0;
+  min-inline-size: 0;
+  max-inline-size: var(--space-2);
+}
+.otk-inbox-mark-gap {
+  flex: 0 1 var(--space-2);
+  min-inline-size: 0;
+}
+.otk-inbox-mark {
+  flex: none;
 }
 .otk-project-inbox[data-collapsed=true] .otk-inbox-leading {
   --history-axis: column;
@@ -172,14 +185,17 @@
 
 .otk-program-groups {
   display: grid;
-  gap: var(--space-4);
+  gap: var(--space-1);
   padding-block-start: var(--space-2);
 }
 .otk-program-group {
   position: relative;
   display: grid;
-  gap: var(--space-1);
+  gap: 0;
   min-inline-size: 0;
+}
+.otk-project-inbox:not([data-collapsed=true]) .otk-program-group + .otk-program-group {
+  border-block-start: 1px solid var(--otk-border);
 }
 .otk-project-drop.is-program-drop {
   position: absolute;
@@ -188,6 +204,9 @@
 }
 .otk-project-inbox[data-collapsed=true] .otk-program-groups {
   gap: var(--space-3);
+}
+.otk-project-inbox[data-collapsed=true] .otk-program-group {
+  gap: var(--space-1);
 }
 .otk-program-menu-trigger,
 .otk-icon-button.otk-program-add-project {

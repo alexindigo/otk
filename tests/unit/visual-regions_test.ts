@@ -11,20 +11,25 @@ import {
   spillSignal,
   staleRegions,
   validateRegions,
-  withRegisteredTaskStrip,
+  withRegisteredChrome,
 } from "../browser/visual/regions.ts";
 
-Deno.test("a desktop frame borrows the task-strip locator only when registered and missing", () => {
+Deno.test("a frame borrows a chrome locator only when registered and missing", () => {
   const strip = { "task-strip": [[0, 0, 1, 1]] } as const;
   const locators = { sidebar: "sidebar locator" };
   const explicit = { ...locators, "task-strip": "explicit locator" };
-  const unexpected = () => {
-    throw new Error("unneeded task-strip locator");
+  const unexpected = {
+    "task-strip": () => {
+      throw new Error("unneeded task-strip locator");
+    },
   };
-  assertEquals(withRegisteredTaskStrip({}, locators, unexpected), locators);
-  assertEquals(withRegisteredTaskStrip(strip, explicit, unexpected), explicit);
+  assertEquals(withRegisteredChrome({}, locators, unexpected), locators);
+  assertEquals(withRegisteredChrome(strip, explicit, unexpected), explicit);
   assertEquals(
-    withRegisteredTaskStrip(strip, locators, () => "shared locator"),
+    withRegisteredChrome(strip, locators, {
+      "task-strip": () => "shared locator",
+      "right-rail": () => "unregistered locator",
+    }),
     {
       ...locators,
       "task-strip": "shared locator",
@@ -242,7 +247,7 @@ Deno.test("canonical collapsed right-rail changes are attributed without admitti
     };
     const data = before.data.slice();
     const points = new Set([
-      `${width - 30},206`,
+      ...(contains(rail, width - 30, 206) ? [`${width - 30},206`] : []),
       ...rail.flatMap((
         [x, y, w, h],
       ) => [`${x},${y}`, `${x + w - 1},${y + h - 1}`]),

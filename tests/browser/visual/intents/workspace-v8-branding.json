@@ -1,0 +1,400 @@
+{
+  "issue": "Workspace visual refresh v8: OTK logo addendum",
+  "frames": {
+    "composer-idle@1280": {
+      "sidebar": {
+        "expect": "The supplied OTK mark precedes the wordmark, which shifts right by the mark and existing gap; all controls stay fixed."
+      }
+    },
+    "composer-steer@1280": {
+      "sidebar": {
+        "expect": "The supplied OTK mark precedes the wordmark, which shifts right by the mark and existing gap; all controls stay fixed."
+      }
+    },
+    "model-picker@1280": {
+      "sidebar": {
+        "expect": "The supplied OTK mark precedes the wordmark, which shifts right by the mark and existing gap; all controls stay fixed."
+      }
+    },
+    "task-crumbs@1280": {
+      "sidebar": {
+        "expect": "The supplied OTK mark precedes the wordmark, which shifts right by the mark and existing gap; all controls stay fixed."
+      }
+    },
+    "sidebar@1280": {
+      "sidebar": {
+        "expect": "The supplied OTK mark precedes the wordmark, which shifts right by the mark and existing gap; all controls stay fixed."
+      }
+    },
+    "toast-update@1280": {
+      "sidebar": {
+        "expect": "The supplied OTK mark precedes the wordmark, which shifts right by the mark and existing gap; all controls stay fixed."
+      }
+    },
+    "question-dock@1280": {
+      "inbox-brand": {
+        "rects": [[112, 12, 56, 28]],
+        "expect": "The supplied OTK mark precedes the wordmark, which shifts right by the mark and existing gap; all controls stay fixed."
+      }
+    },
+    "settings-rows@1280": {
+      "sidebar": {
+        "expect": "The supplied OTK mark precedes the wordmark, which shifts right by the mark and existing gap; all controls stay fixed."
+      }
+    },
+    "task-crumbs@600": {
+      "sidebar": {
+        "expect": "The supplied 16px OTK mark fits before the wordmark as only the identity gaps yield; all header controls retain their original positions."
+      }
+    },
+    "composer-model@1280": {
+      "inbox-brand": {
+        "rects": [[112, 12, 56, 28]],
+        "expect": "The supplied OTK mark precedes the wordmark, which shifts right by the mark and existing gap; all controls stay fixed."
+      }
+    },
+    "composer-agent@1280": {
+      "inbox-brand": {
+        "rects": [[112, 12, 56, 28]],
+        "expect": "The supplied OTK mark precedes the wordmark, which shifts right by the mark and existing gap; all controls stay fixed."
+      }
+    },
+    "composer-variant@1280": {
+      "inbox-brand": {
+        "rects": [[112, 12, 56, 28]],
+        "expect": "The supplied OTK mark precedes the wordmark, which shifts right by the mark and existing gap; all controls stay fixed."
+      }
+    },
+    "composer-draft@1280": {
+      "inbox-brand": {
+        "rects": [[112, 12, 56, 28]],
+        "expect": "The supplied OTK mark precedes the wordmark, which shifts right by the mark and existing gap; all controls stay fixed."
+      }
+    },
+    "transcript-reply@1280": {
+      "sidebar": {
+        "expect": "The supplied OTK mark precedes the wordmark, which shifts right by the mark and existing gap; all controls stay fixed."
+      }
+    },
+    "terminal-dock@1280": {
+      "inbox-brand": {
+        "rects": [[112, 12, 56, 28]],
+        "expect": "The supplied OTK mark precedes the wordmark, which shifts right by the mark and existing gap; all controls stay fixed."
+      }
+    },
+    "panel-sessions@1280": {
+      "inbox-brand": {
+        "rects": [[112, 12, 56, 28]],
+        "expect": "The supplied OTK mark precedes the wordmark, which shifts right by the mark and existing gap; all controls stay fixed."
+      }
+    },
+    "panel-timeline@1280": {
+      "inbox-brand": {
+        "rects": [[112, 12, 56, 28]],
+        "expect": "The supplied OTK mark precedes the wordmark, which shifts right by the mark and existing gap; all controls stay fixed."
+      }
+    },
+    "panel-work-collapsed@1280": {
+      "inbox-brand": {
+        "rects": [[112, 12, 56, 28]],
+        "expect": "The supplied OTK mark precedes the wordmark, which shifts right by the mark and existing gap; all controls stay fixed."
+      }
+    },
+    "panel-work-expanded@1280": {
+      "inbox-brand": {
+        "rects": [[112, 12, 56, 28]],
+        "expect": "The supplied OTK mark precedes the wordmark, which shifts right by the mark and existing gap; all controls stay fixed."
+      }
+    },
+    "panel-images-yours@1280": {
+      "inbox-brand": {
+        "rects": [[112, 12, 56, 28]],
+        "expect": "The supplied OTK mark precedes the wordmark, which shifts right by the mark and existing gap; all controls stay fixed."
+      }
+    },
+    "panel-images-agent@1280": {
+      "inbox-brand": {
+        "rects": [[112, 12, 56, 28]],
+        "expect": "The supplied OTK mark precedes the wordmark, which shifts right by the mark and existing gap; all controls stay fixed."
+      }
+    },
+    "image-dialog@1280": {
+      "inbox-brand": {
+        "rects": [[112, 12, 56, 28]],
+        "expect": "The supplied OTK mark precedes the wordmark beneath the modal backdrop; only that mark and the shifted wordmark change."
+      }
+    },
+    "display-dialog@1280": {
+      "inbox-brand": {
+        "rects": [[112, 12, 56, 28]],
+        "expect": "The supplied OTK mark precedes the wordmark beneath the modal backdrop; only that mark and the shifted wordmark change."
+      }
+    },
+    "permission-dock@1280": {
+      "inbox-brand": {
+        "rects": [[112, 12, 56, 28]],
+        "expect": "The supplied OTK mark precedes the wordmark, which shifts right by the mark and existing gap; all controls stay fixed."
+      }
+    },
+    "panel-activity@1280": {
+      "inbox-brand": {
+        "rects": [[112, 12, 56, 28]],
+        "expect": "The supplied OTK mark precedes the wordmark, which shifts right by the mark and existing gap; all controls stay fixed."
+      }
+    },
+    "transcript-running@1280": {
+      "inbox-brand": {
+        "rects": [[112, 12, 56, 28]],
+        "expect": "The supplied OTK mark precedes the wordmark, which shifts right by the mark and existing gap; all controls stay fixed."
+      }
+    },
+    "transcript-error@1280": {
+      "inbox-brand": {
+        "rects": [[112, 12, 56, 28]],
+        "expect": "The supplied OTK mark precedes the wordmark, which shifts right by the mark and existing gap; all controls stay fixed."
+      }
+    },
+    "settings-programs@1280": {
+      "inbox-brand": {
+        "rects": [[112, 12, 56, 28]],
+        "expect": "The supplied OTK mark precedes the wordmark, which shifts right by the mark and existing gap; all controls stay fixed."
+      }
+    },
+    "form-dock@1280": {
+      "inbox-brand": {
+        "rects": [[112, 12, 56, 28]],
+        "expect": "The supplied OTK mark precedes the wordmark, which shifts right by the mark and existing gap; all controls stay fixed."
+      }
+    },
+    "task-crumbs-opened@1280": {
+      "inbox-brand": {
+        "rects": [[112, 12, 56, 28]],
+        "expect": "The supplied OTK mark precedes the wordmark, which shifts right by the mark and existing gap; all controls stay fixed."
+      }
+    },
+    "question-hidden@1280": {
+      "sidebar": {
+        "expect": "The supplied OTK mark precedes the wordmark, which shifts right by the mark and existing gap; all controls stay fixed."
+      }
+    },
+    "permission-hidden@1280": {
+      "sidebar": {
+        "expect": "The supplied OTK mark precedes the wordmark, which shifts right by the mark and existing gap; all controls stay fixed."
+      }
+    },
+    "question-composer-answer@1280": {
+      "inbox-brand": {
+        "rects": [[112, 12, 56, 28]],
+        "expect": "The supplied OTK mark precedes the wordmark, which shifts right by the mark and existing gap; all controls stay fixed."
+      }
+    },
+    "question-answered@1280": {
+      "inbox-brand": {
+        "rects": [[112, 12, 56, 28]],
+        "expect": "The supplied OTK mark precedes the wordmark, which shifts right by the mark and existing gap; all controls stay fixed."
+      }
+    },
+    "recovered-retry@1280": {
+      "inbox-brand": {
+        "rects": [[112, 12, 56, 28]],
+        "expect": "The supplied OTK mark precedes the wordmark, which shifts right by the mark and existing gap; all controls stay fixed."
+      }
+    },
+    "run-failed@1280": {
+      "inbox-brand": {
+        "rects": [[112, 12, 56, 28]],
+        "expect": "The supplied OTK mark precedes the wordmark, which shifts right by the mark and existing gap; all controls stay fixed."
+      }
+    },
+    "question-answered-native@1280": {
+      "inbox-brand": {
+        "rects": [[112, 12, 56, 28]],
+        "expect": "The supplied OTK mark precedes the wordmark, which shifts right by the mark and existing gap; all controls stay fixed."
+      }
+    },
+    "completion-mention@1280": {
+      "inbox-brand": {
+        "rects": [[112, 12, 56, 28]],
+        "expect": "The supplied OTK mark precedes the wordmark, which shifts right by the mark and existing gap; all controls stay fixed."
+      }
+    },
+    "completion-slash@1280": {
+      "inbox-brand": {
+        "rects": [[112, 12, 56, 28]],
+        "expect": "The supplied OTK mark precedes the wordmark, which shifts right by the mark and existing gap; all controls stay fixed."
+      }
+    },
+    "composer-shield-held@1280": {
+      "sidebar": {
+        "expect": "The supplied OTK mark precedes the wordmark, which shifts right by the mark and existing gap; all controls stay fixed."
+      }
+    },
+    "composer-stop-held@1280": {
+      "inbox-brand": {
+        "rects": [[112, 12, 56, 28]],
+        "expect": "The supplied OTK mark precedes the wordmark, which shifts right by the mark and existing gap; all controls stay fixed."
+      }
+    },
+    "settings-program-auto-held@1280": {
+      "inbox-brand": {
+        "rects": [[112, 12, 56, 28]],
+        "expect": "The supplied OTK mark precedes the wordmark, which shifts right by the mark and existing gap; all controls stay fixed."
+      }
+    },
+    "settings-templates-held@1280": {
+      "inbox-brand": {
+        "rects": [[112, 12, 56, 28]],
+        "expect": "The supplied OTK mark precedes the wordmark, which shifts right by the mark and existing gap; all controls stay fixed."
+      }
+    },
+    "settings-program-execution-held@1280": {
+      "inbox-brand": {
+        "rects": [[112, 12, 56, 28]],
+        "expect": "The supplied OTK mark precedes the wordmark, which shifts right by the mark and existing gap; all controls stay fixed."
+      }
+    },
+    "settings-template-changes@1280": {
+      "inbox-brand": {
+        "rects": [[112, 12, 56, 28]],
+        "expect": "The supplied OTK mark precedes the wordmark, which shifts right by the mark and existing gap; all controls stay fixed."
+      }
+    },
+    "project-inactive-held@1280": {
+      "sidebar": {
+        "expect": "The supplied OTK mark precedes the wordmark, which shifts right by the mark and existing gap; all controls stay fixed."
+      }
+    },
+    "project-inactive-held@600": {
+      "sidebar": {
+        "expect": "The supplied 16px OTK mark fits before the wordmark as only the identity gaps yield; all header controls retain their original positions."
+      }
+    },
+    "discovered-working@1280": {
+      "inbox-brand": {
+        "rects": [[112, 12, 56, 28]],
+        "expect": "The supplied OTK mark precedes the wordmark, which shifts right by the mark and existing gap; all controls stay fixed."
+      }
+    },
+    "transcript-compaction@1280": {
+      "inbox-brand": {
+        "rects": [[112, 12, 56, 28]],
+        "expect": "The supplied OTK mark precedes the wordmark, which shifts right by the mark and existing gap; all controls stay fixed."
+      }
+    },
+    "sidebar-worktrees@1280": {
+      "sidebar": {
+        "expect": "The supplied OTK mark precedes the wordmark, which shifts right by the mark and existing gap; all controls stay fixed."
+      }
+    },
+    "sidebar-worktrees@600": {
+      "sidebar": {
+        "expect": "The supplied 16px OTK mark fits before the wordmark as only the identity gaps yield; all header controls retain their original positions."
+      }
+    },
+    "sidebar-run-clock@1280": {
+      "sidebar": {
+        "expect": "The supplied OTK mark precedes the wordmark, which shifts right by the mark and existing gap; all controls stay fixed."
+      }
+    },
+    "sidebar-run-clock@600": {
+      "sidebar": {
+        "expect": "The supplied 16px OTK mark fits before the wordmark as only the identity gaps yield; all header controls retain their original positions."
+      }
+    },
+    "cta-delete-program@1280": {
+      "inbox-brand": {
+        "rects": [[112, 12, 56, 28]],
+        "expect": "The supplied OTK mark precedes the wordmark beneath the modal backdrop; only that mark and the shifted wordmark change."
+      }
+    },
+    "cta-retry-execution@1280": {
+      "sidebar": {
+        "expect": "The supplied OTK mark precedes the wordmark, which shifts right by the mark and existing gap; all controls stay fixed."
+      }
+    },
+    "cta-terminal-run@1280": {
+      "inbox-brand": {
+        "rects": [[112, 12, 56, 28]],
+        "expect": "The supplied OTK mark precedes the wordmark, which shifts right by the mark and existing gap; all controls stay fixed."
+      }
+    },
+    "cta-connect-provider@1280": {
+      "inbox-brand": {
+        "rects": [[112, 12, 56, 28]],
+        "expect": "The supplied OTK mark precedes the wordmark beneath the modal backdrop; only that mark and the shifted wordmark change."
+      }
+    },
+    "cta-start-sign-in@1280": {
+      "inbox-brand": {
+        "rects": [[112, 12, 56, 28]],
+        "expect": "The supplied OTK mark precedes the wordmark beneath the modal backdrop; only that mark and the shifted wordmark change."
+      }
+    },
+    "cta-complete-sign-in@1280": {
+      "inbox-brand": {
+        "rects": [[112, 12, 56, 28]],
+        "expect": "The supplied OTK mark precedes the wordmark beneath the modal backdrop; only that mark and the shifted wordmark change."
+      }
+    },
+    "cta-rename-account@1280": {
+      "inbox-brand": {
+        "rects": [[112, 12, 56, 28]],
+        "expect": "The supplied OTK mark precedes the wordmark beneath the modal backdrop; only that mark and the shifted wordmark change."
+      }
+    },
+    "cta-activate-account@1280": {
+      "inbox-brand": {
+        "rects": [[112, 12, 56, 28]],
+        "expect": "The supplied OTK mark precedes the wordmark, which shifts right by the mark and existing gap; all controls stay fixed."
+      }
+    },
+    "cta-remove-account@1280": {
+      "inbox-brand": {
+        "rects": [[112, 12, 56, 28]],
+        "expect": "The supplied OTK mark precedes the wordmark beneath the modal backdrop; only that mark and the shifted wordmark change."
+      }
+    },
+    "cta-add-project@1280": {
+      "inbox-brand": {
+        "rects": [[112, 12, 56, 28]],
+        "expect": "The supplied OTK mark precedes the wordmark beneath the modal backdrop; only that mark and the shifted wordmark change."
+      }
+    },
+    "cta-save-task@1280": {
+      "inbox-brand": {
+        "rects": [[112, 12, 56, 28]],
+        "expect": "The supplied OTK mark precedes the wordmark beneath the modal backdrop; only that mark and the shifted wordmark change."
+      }
+    },
+    "cta-add-server@1280": {
+      "inbox-brand": {
+        "rects": [[112, 12, 56, 28]],
+        "expect": "The supplied OTK mark precedes the wordmark, which shifts right by the mark and existing gap; all controls stay fixed."
+      }
+    },
+    "cta-save-theme@1280": {
+      "inbox-brand": {
+        "rects": [[112, 12, 56, 28]],
+        "expect": "The supplied OTK mark precedes the wordmark beneath the modal backdrop; only that mark and the shifted wordmark change."
+      }
+    },
+    "cta-setup@1280": {
+      "inbox-brand": {
+        "rects": [[76, 12, 56, 28]],
+        "expect": "The supplied OTK mark precedes the wordmark in the setup header; all controls stay fixed."
+      }
+    },
+    "cta-login@1280": {
+      "inbox-brand": {
+        "rects": [[76, 12, 56, 28]],
+        "expect": "The supplied OTK mark precedes the wordmark in the login header; all controls stay fixed."
+      }
+    },
+    "cta-confirm-close@1280": {
+      "inbox-brand": {
+        "rects": [[112, 12, 56, 28]],
+        "expect": "The supplied OTK mark precedes the wordmark beneath the modal backdrop; only that mark and the shifted wordmark change."
+      }
+    }
+  }
+}

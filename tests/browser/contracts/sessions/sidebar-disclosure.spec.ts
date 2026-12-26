@@ -6,6 +6,30 @@ import { wire } from "../../fixtures/wire.ts";
 import { activity } from "../../pages/sessions.ts";
 import { disclosureArrows } from "../disclosure-contract.ts";
 
+/** The outgoing paint of a list header that has no program above it. */
+function standaloneStem(button: Element) {
+  const heading = button.closest(".otk-tree-heading")!;
+  const lower = heading.querySelector(
+    ":scope > .otk-tree-junction .otk-tree-lower",
+  )!;
+  const style = getComputedStyle(lower);
+  const box = button.querySelector(".otk-disclosure-icon svg")!
+    .getBoundingClientRect();
+  const stem = lower.getBoundingClientRect();
+  return {
+    turns: heading.querySelectorAll(".otk-tree-branch-turn").length,
+    painted: style.backgroundImage !== "none" ||
+      parseFloat(style.borderInlineStartWidth) > 0,
+    axisDelta: Math.abs(
+      box.x + box.width / 2 - stem.x - stem.width / 2,
+    ),
+    topDelta: Math.abs(stem.top - box.bottom),
+    bottomDelta: Math.abs(
+      stem.bottom - heading.getBoundingClientRect().bottom,
+    ),
+  };
+}
+
 test.describe("sidebar disclosure intent", () => {
   test.use({ profile: "contract-sessions-worktrees" });
   test("projects.disclosure-mouse-immediate-held-save-keyboard-and-reload", {
@@ -269,10 +293,26 @@ test.describe("sidebar row-level presentation", () => {
     const parent = page.locator(
       `.otk-project-row[data-project=${JSON.stringify(entries[0].directory)}]`,
     );
-    await expect(parent.locator(".otk-project-avatar")).toHaveCount(1);
+    await expect(parent.locator(".otk-project-avatar")).toHaveCount(0);
+    await expect(parent.locator(".otk-sidebar-icon")).toHaveCount(0);
     await expect(parent.locator(".otk-sidebar-title-text")).toHaveText(
       "Fixture project",
     );
+    const archiveGuide = await page.locator(".otk-archived-toggle")
+      .evaluate((button) => {
+        const heading = button.closest(".otk-tree-heading")!;
+        const tree = heading.closest(".otk-project-tree")!;
+        const parentBox = tree.querySelector(
+          ".otk-tree-heading > .otk-tree-trigger-slot svg",
+        )!.getBoundingClientRect();
+        const guide = heading.querySelector(
+          ":scope > .otk-tree-lanes > .otk-tree-lane:last-child",
+        )!.getBoundingClientRect();
+        return Math.abs(
+          parentBox.x + parentBox.width / 2 - guide.x - guide.width / 2,
+        );
+      });
+    expect(archiveGuide).toBeLessThanOrEqual(1);
     for (const name of ["feature-one", "feature-two", "archived-tree"]) {
       await expect(
         page.locator(
@@ -450,6 +490,26 @@ test.describe("discovered disclosure", () => {
     await expect.poll(async () =>
       (await state.product("prefs.get", {})).shellLayout.discoveredCollapsed
     ).toBe(true);
+  });
+
+  test("projects.standalone-headers-hang-their-stem-from-the-box", {
+    tag: ["@sessions", "@contracts"],
+  }, async ({ isolatedState: state, page }) => {
+    await page.goto(state.url);
+    for (const name of ["discovered", "inactive"]) {
+      const toggle = page.locator(`.otk-${name}-toggle`);
+      for (const open of [false, true]) {
+        await toggle.press(open ? "ArrowRight" : "ArrowLeft");
+        await expect(toggle).toHaveAttribute("aria-expanded", String(open));
+        const stem = await toggle.evaluate(standaloneStem);
+        expect(stem.turns).toBe(0);
+        expect(stem.painted, `${name} open=${open}`).toBe(open);
+        if (!open) continue;
+        expect(stem.axisDelta).toBeLessThanOrEqual(1);
+        expect(stem.topDelta).toBeLessThanOrEqual(1);
+        expect(stem.bottomDelta).toBeLessThanOrEqual(1);
+      }
+    }
   });
 
   test("projects.discovered-immediate-intent-and-shared-count-meta", {

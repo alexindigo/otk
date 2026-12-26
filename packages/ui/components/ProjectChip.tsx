@@ -77,6 +77,7 @@ interface ProjectDetailEntry {
 export default function ProjectChip(props: {
   directory: string;
   name: string;
+  leading?: Element;
   project?: CatalogProject;
   repository?: CatalogRepository;
   onOpen?(): void;
@@ -114,13 +115,6 @@ export default function ProjectChip(props: {
       });
     },
   };
-  const avatar = () => (
-    <ProjectAvatar
-      name={name()}
-      icon={props.project?.icon}
-      color={props.project?.color}
-    />
-  );
   const submenu = (entry: ProjectDetailEntry) => (
     <MenuItem
       kind="submenu"
@@ -149,7 +143,7 @@ export default function ProjectChip(props: {
         class="otk-project-chip-menu"
         triggerClass="otk-project-chip-trigger"
         trigger={
-          <PickerTrigger kind="menu" leading={avatar()} label={name()} />
+          <PickerTrigger kind="menu" leading={props.leading} label={name()} />
         }
         control={(control) => menu = control}
         dismissOnAction={false}
@@ -168,7 +162,13 @@ export default function ProjectChip(props: {
       >
         <div class="otk-project-chip-menu-content">
           <h2 class="otk-project-chip-menu-heading" title={name()}>
-            {avatar()}
+            <Show when={props.project?.icon}>
+              <ProjectAvatar
+                name=""
+                icon={props.project?.icon}
+                color={props.project?.color}
+              />
+            </Show>
             <span class="otk-control-label">{name()}</span>
           </h2>
           <Show when={props.project?.repository}>

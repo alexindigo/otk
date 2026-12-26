@@ -374,6 +374,26 @@ small {
   border-radius: 50%;
 }
 /* Selection state belongs to the binding; decoration belongs to item flow. */
+@property --selection-fill {
+  syntax: "*";
+  inherits: false;
+}
+@property --selection-shadow {
+  syntax: "*";
+  inherits: false;
+}
+@property --selection-underline-color {
+  syntax: "*";
+  inherits: false;
+}
+.otk-navigation {
+  --selection-fill: transparent;
+  --selection-shadow: inset 0 0 0 1.5px var(--otk-accent);
+  --selection-underline-color: transparent;
+}
+.otk-navigation.is-current {
+  box-shadow: var(--selection-shadow);
+}
 [data-otk-selection] {
   border-radius: var(--radius-row);
 }
@@ -382,9 +402,10 @@ small {
   background: var(--otk-hover);
 }
 [data-otk-selection].is-selected {
-  background: var(--otk-selected);
+  background: var(--selection-fill, var(--otk-selected));
   color: var(--otk-fg);
-  box-shadow: var(--otk-unsettled-outline, var(--otk-selected-shadow));
+  box-shadow: var(--otk-unsettled-outline, var(--selection-shadow,
+    var(--otk-selected-shadow)));
 }
 :root [data-otk-selection=vertical].otk-selection-item:not([data-otk-selection-mark=external]) {
   display: grid;
@@ -395,6 +416,7 @@ small {
   padding-inline-start: 0;
 }
 :root [data-otk-selection=vertical].otk-selection-item::before {
+  --selection-underline-color: inherit;
   content: "";
   width: calc(3 * var(--otk-unit));
   height: calc(14 * var(--otk-unit));
@@ -422,6 +444,7 @@ small {
   padding: 0;
 }
 :root [data-otk-selection=horizontal].otk-selection-item::after {
+  --selection-underline-color: inherit;
   content: "";
   grid-area: 2 / 1;
   height: 2px;

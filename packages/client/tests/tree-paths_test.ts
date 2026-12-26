@@ -46,3 +46,58 @@ Deno.test("tree lanes follow the sidebar session family in preorder", () => {
     ],
   );
 });
+
+Deno.test("box-origin lanes hang the incoming tee or elbow from the parent box", () => {
+  const row = { connected: true, art: true, stem: false };
+  assertEquals(laneStates([], row, "box"), {
+    ancestors: [],
+    junction: "none",
+    node: "art",
+  });
+  assertEquals(laneStates([true], row, "box"), {
+    ancestors: ["tee"],
+    junction: "none",
+    node: "art",
+  });
+  assertEquals(laneStates([false], { ...row, art: false }, "box"), {
+    ancestors: ["elbow"],
+    junction: "none",
+    node: "empty",
+  });
+  assertEquals(laneStates([true, false, true], { ...row, stem: true }, "box"), {
+    ancestors: ["through", "blank", "tee"],
+    junction: "stem",
+    node: "art",
+  });
+  assertEquals(laneStates([false, true, false], row, "box"), {
+    ancestors: ["blank", "through", "elbow"],
+    junction: "none",
+    node: "art",
+  });
+  for (const path of [[], [true], [false], [true, false, true]]) {
+    for (const stem of [false, true]) {
+      assertEquals(
+        laneStates(path, { ...row, stem }),
+        laneStates(path, { ...row, stem }, "lamp"),
+      );
+    }
+  }
+});
+
+Deno.test("a program base path extends every visible project, worktree and archive row", () => {
+  const depths = [0, 1, 2, 1];
+  assertEquals(treePaths(depths, (depth) => depth, [true]), [
+    [true],
+    [true, true],
+    [true, true, false],
+    [true, false],
+  ]);
+  assertEquals(treePaths(depths, (depth) => depth, [false]), [
+    [false],
+    [false, true],
+    [false, true, false],
+    [false, false],
+  ]);
+  // The flag is computed from the same visible order rendered by Branches.
+  assertEquals(treePaths(["last", "first"], () => 1), [[true], [false]]);
+});
