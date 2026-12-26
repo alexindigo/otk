@@ -95,6 +95,6 @@ test("template source rescans on startup and edits, rejects retired results and 
     assertEquals(feature.get().discovered, []);
   } finally {
     feature.close();
-    db.close();
+    await db.close();
   }
 });

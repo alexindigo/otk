@@ -16,7 +16,7 @@ const keep = { release: false }, release = { release: true };
 const admitted: LedgerState = { phase: "admitted" };
 const handing: LedgerState = { phase: "handed", evidence: "in-flight" };
 
-Deno.test("ledger keeps complete input outside SQLite and removes only unowned files", () => {
+Deno.test("ledger keeps complete input outside SQLite and removes only unowned files", async () => {
   const path = Deno.makeTempDirSync();
   const files = join(path, "prompt-outbox");
   const db = new OtkDb(path, [promptLedgerMigrations], { busyms: 1000 });
@@ -105,12 +105,12 @@ Deno.test("ledger keeps complete input outside SQLite and removes only unowned f
       assertEquals(raw.includes(btoa("exact image bytes")), false);
     }
   } finally {
-    db.close();
+    await db.close();
     Deno.removeSync(path, { recursive: true });
   }
 });
 
-Deno.test("by-ID records prove removal and only the recalled tombstone can re-admit that message", () => {
+Deno.test("by-ID records prove removal and only the recalled tombstone can re-admit that message", async () => {
   const path = Deno.makeTempDirSync();
   const db = new OtkDb(path, [promptLedgerMigrations], { busyms: 1000 });
   const ledger = new PromptLedgerStore<LedgerState>(db);
@@ -146,12 +146,12 @@ Deno.test("by-ID records prove removal and only the recalled tombstone can re-ad
     assertEquals(ledger.admit(edited), recalled);
     assertEquals(ledger.get("s", "a")?.fingerprint, "second");
   } finally {
-    db.close();
+    await db.close();
     Deno.removeSync(path, { recursive: true });
   }
 });
 
-Deno.test("a Send again intent is linked to the intent it repeats", () => {
+Deno.test("a Send again intent is linked to the intent it repeats", async () => {
   const path = Deno.makeTempDirSync();
   const db = new OtkDb(path, [promptLedgerMigrations], { busyms: 1000 });
   const ledger = new PromptLedgerStore<LedgerState>(db);
@@ -176,19 +176,19 @@ Deno.test("a Send again intent is linked to the intent it repeats", () => {
     assertEquals(ledger.get("s", "again")?.linkedTo, "first");
     assertEquals(ledger.successor("other", "first"), undefined);
   } finally {
-    db.close();
+    await db.close();
     Deno.removeSync(path, { recursive: true });
   }
 });
 
-Deno.test("ledger upgrade preserves existing claims and pending input across process replacement", () => {
+Deno.test("ledger upgrade preserves existing claims and pending input across process replacement", async () => {
   const path = Deno.makeTempDirSync();
   const open = (upgrade: boolean) => {
     const db = new OtkDb(path, [
       sessionOwnersMigrations,
       ...(upgrade ? [promptLedgerMigrations] : []),
     ], { busyms: 1000 });
-    return { db, [Symbol.dispose]: () => db.close() };
+    return { db, [Symbol.asyncDispose]: () => db.close() };
   };
   const input = (messageID: string) => ({
     sessionID: "s",
@@ -204,11 +204,11 @@ Deno.test("ledger upgrade preserves existing claims and pending input across pro
   };
   try {
     {
-      using old = open(false);
+      await using old = open(false);
       new SessionOwners(old.db).claim("host", ["s"], 77);
     }
     {
-      using owner = open(true);
+      await using owner = open(true);
       const ledger = new PromptLedgerStore<LedgerState>(owner.db);
       assertEquals(new SessionOwners(owner.db).get("s"), "host");
       assertEquals(ledger.live("s"), []);
@@ -246,7 +246,7 @@ Deno.test("ledger upgrade preserves existing claims and pending input across pro
       );
     }
     {
-      using owner = open(true);
+      await using owner = open(true);
       const ledger = new PromptLedgerStore<LedgerState>(owner.db);
       ledger.recoverInterrupted();
       assertEquals(
@@ -276,7 +276,7 @@ Deno.test("ledger upgrade preserves existing claims and pending input across pro
   }
 });
 
-Deno.test("ledger upgrade maps every outbox state to its recorded evidence and keeps consent bound to its boundary", () => {
+Deno.test("ledger upgrade maps every outbox state to its recorded evidence and keeps consent bound to its boundary", async () => {
   const path = Deno.makeTempDirSync();
   const schema = promptLedgerMigrations;
   const scope = { principal: "local", profile: "digest", boundaryID: "old" };
@@ -286,7 +286,7 @@ Deno.test("ledger upgrade maps every outbox state to its recorded evidence and k
         ? { ...schema, migrations: schema.migrations.slice(0, versions) }
         : schema,
     ], { busyms: 1000 });
-    return { db, [Symbol.dispose]: () => db.close() };
+    return { db, [Symbol.asyncDispose]: () => db.close() };
   }
   const old = [
     ["queued", "q", null],
@@ -299,7 +299,7 @@ Deno.test("ledger upgrade maps every outbox state to its recorded evidence and k
   ] as const;
   try {
     {
-      using v1 = open(1);
+      await using v1 = open(1);
       v1.db.connection.prepare(`INSERT INTO prompt_outbox
         (session_id,message_id,intent,created_at,payload,fingerprint,state)
         VALUES('s','v1','queue',1,?,'one','queued')`).run(
@@ -307,7 +307,7 @@ Deno.test("ledger upgrade maps every outbox state to its recorded evidence and k
       );
     }
     {
-      using v2 = open(2);
+      await using v2 = open(2);
       for (const [state, id, reason] of old) {
         const terminal = state === "forwarded" || state === "recalled";
         v2.db.connection.prepare(`INSERT INTO prompt_outbox
@@ -324,7 +324,7 @@ Deno.test("ledger upgrade maps every outbox state to its recorded evidence and k
       }
     }
     {
-      using current = open();
+      await using current = open();
       const ledger = new PromptLedgerStore<LedgerState>(current.db);
       assertEquals(
         ledger.live("s").map((row) => [row.messageID, row.state]),
@@ -389,7 +389,7 @@ Deno.test("ledger upgrade maps every outbox state to its recorded evidence and k
   }
 });
 
-Deno.test("a record keeps its kind; records written before migration 004 are prompts", () => {
+Deno.test("a record keeps its kind; records written before migration 004 are prompts", async () => {
   const path = Deno.makeTempDirSync();
   const schema = promptLedgerMigrations;
   const open = (versions?: number) =>
@@ -413,7 +413,7 @@ Deno.test("a record keeps its kind; records written before migration 004 are pro
       `INSERT INTO prompt_ledger(session_id,message_id,intent,created_at,fingerprint,payload,phase,state)
        VALUES('s','old','queue',1,'old','old','admitted','{"phase":"admitted"}')`,
     ).run();
-    before.close();
+    await before.close();
     const db = open();
     const ledger = new PromptLedgerStore<LedgerState>(db);
     ledger.admit({ ...input("cmd"), kind: "command" });
@@ -423,7 +423,7 @@ Deno.test("a record keeps its kind; records written before migration 004 are pro
       ["cmd", "command"],
       ["sh", "shell"],
     ]);
-    db.close();
+    await db.close();
   } finally {
     Deno.removeSync(path, { recursive: true });
   }

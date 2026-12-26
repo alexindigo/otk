@@ -147,7 +147,7 @@ test("tool sign-out is fenced to the selected provider dialog and keeps command 
   } finally {
     await dev.stop();
     await instances.default.stop();
-    db.close();
+    await db.close();
   }
 });
 
@@ -339,6 +339,6 @@ test("provider settings use confirmed methods and the actual instance catalog", 
   } finally {
     await dev.stop();
     await instances.default.stop();
-    db.close();
+    await db.close();
   }
 });

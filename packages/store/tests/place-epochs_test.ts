@@ -14,7 +14,7 @@ Deno.test("place epochs record only distinct start markers and survive reopening
       assertEquals(epochs.record("one", "id@start"), 1);
       assertEquals(epochs.record("two", "id@start"), 1);
     } finally {
-      db.close();
+      await db.close();
     }
     const reopened = new OtkDb(directory, [placeEpochsMigrations], options);
     try {
@@ -25,7 +25,7 @@ Deno.test("place epochs record only distinct start markers and survive reopening
       assertEquals(epochs.record("one", "replacement@later"), 3);
       assertEquals(epochs.get("two"), 1);
     } finally {
-      reopened.close();
+      await reopened.close();
     }
   } finally {
     await Deno.remove(directory, { recursive: true });

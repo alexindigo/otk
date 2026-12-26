@@ -686,7 +686,7 @@ export async function themeScenario() {
                   if (error) store.finish(record, { outcome: "failed", error });
                 }
               } finally {
-                db.close();
+                await db.close();
               }
             } else throw new Error("Unknown automatic theme state");
             return null;

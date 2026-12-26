@@ -113,7 +113,7 @@ test("leaf activity restores only its own policy and repo context, including lat
     assertEquals(stores.projects.get("alice", "/work/two").inactive, true);
   } finally {
     owner?.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -188,6 +188,6 @@ test("recorded-root admission reactivates the resolved leaf and context without 
     assertEquals(index.getMetadata(active.id)?.directory, "/tree/sub");
   } finally {
     owner.close();
-    db.close();
+    await db.close();
   }
 });

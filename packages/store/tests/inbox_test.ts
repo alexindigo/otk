@@ -30,7 +30,7 @@ test("inbox features create independent fresh schemas and upgrade the previous s
     if (upgrade) {
       const previous = new OtkDb(path, migrations, { busyms: 5000 });
       new Prefs(previous, prefsOptions).set("timestamps", true);
-      previous.close();
+      await previous.close();
     }
     let db = new OtkDb(path, [...migrations, ...inboxMigrations], {
       busyms: 5000,
@@ -49,7 +49,7 @@ test("inbox features create independent fresh schemas and upgrade the previous s
       ).get()?.n,
       7,
     );
-    db.close();
+    await db.close();
     db = new OtkDb(path, [...inboxMigrations, ...migrations], { busyms: 5000 });
     try {
       assertEquals(new Prefs(db, prefsOptions).get().timestamps, upgrade);
@@ -65,7 +65,7 @@ test("inbox features create independent fresh schemas and upgrade the previous s
       assertEquals(new Finishes(db).list(), { one: 150 });
       assertEquals(new ProjectTemplates(db).list(), ["~/Projects/{project}"]);
     } finally {
-      db.close();
+      await db.close();
     }
   }
 });
@@ -97,7 +97,7 @@ test("project visits and inactive clocks are user-scoped, pause while inactive a
     assertEquals(projects.list("alice").length, 1);
     assertEquals(projects.get("bob", "/a").inactive, false);
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -135,7 +135,7 @@ test("tasks retain ordered sessions through reorder and close, and reject duplic
     assertEquals(new Finishes(db).list(), { two: 12 });
     assertEquals(tasks.get(other.id).sessions, []);
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -167,7 +167,7 @@ test("seen and finish clocks persist monotone timestamps and notify only after v
     assertThrows(() => seen.mark("alice", "\0"));
     assertEquals(changes, 1);
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -185,7 +185,7 @@ test("composite preference defaults are detached on every read", async () => {
     assertEquals(prefs.get().thresholds, [2, 8, 24]);
     assertEquals(defaults.thresholds, [2, 8, 24]);
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -211,6 +211,6 @@ test("explicit project additions stay private while automatic discovery material
     ]);
     assertEquals(projects.get("bob", "/shared").added, false);
   } finally {
-    db.close();
+    await db.close();
   }
 });

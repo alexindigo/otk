@@ -68,6 +68,6 @@ test("frecency RPC uses authoritative session directory instead of a client-clai
     );
   } finally {
     await adapter.core.stop();
-    db.close();
+    await db.close();
   }
 });

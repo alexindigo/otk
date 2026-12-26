@@ -121,7 +121,7 @@ test("request origin reaches execution and retained failure, survives restart an
     }
   } finally {
     await coordinator.stop();
-    db.close();
+    await db.close();
   }
 });
 
@@ -245,7 +245,7 @@ for (const expired of [false, true]) {
       assertEquals(cleaned, 1, "A released lifetime is retired exactly once");
     } finally {
       await coordinator.stop();
-      db.close();
+      await db.close();
     }
   });
 }

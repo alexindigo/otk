@@ -148,7 +148,7 @@ test("a storage-parked local write keeps its target order, not the executing tur
     );
   } finally {
     await requests.stop();
-    f.db.close();
+    await f.db.close();
   }
 });
 
@@ -192,7 +192,7 @@ test("durable target order survives restart when the newer input is resupplied f
   } finally {
     await original.stop();
     await restarted?.stop();
-    f.db.close();
+    await f.db.close();
   }
 });
 
@@ -227,7 +227,7 @@ test("a failed receipt refresh keeps its own retry and does not skip the rest of
     });
   } finally {
     await requests.stop();
-    f.db.close();
+    await f.db.close();
   }
 });
 

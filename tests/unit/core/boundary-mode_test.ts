@@ -140,6 +140,6 @@ test("a boundary ID cannot certify file mode; lost Restore reconciles only throu
     assertEquals((await pending).state, "complete");
     assertEquals([clears, waits], [0, 1]);
   } finally {
-    db.close();
+    await db.close();
   }
 });

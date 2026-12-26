@@ -157,9 +157,9 @@ function open(
         policy: cfg().requests,
       }),
     state: (id: string) => feature.states.get(entityKey("session", id)),
-    close() {
+    async close() {
       feature.close();
-      db.close();
+      await db.close();
     },
   };
 }
@@ -321,7 +321,7 @@ for (
       await coordinator.stop();
       source.close?.();
       replica.stop();
-      f.close();
+      await f.close();
     }
   });
 }
@@ -356,7 +356,7 @@ test("approval policy changes reproject only sessions with pending asks", async 
     app.clock.runNext();
     assertEquals(app.state(waiting)?.cause, "permission");
   } finally {
-    app.close();
+    await app.close();
   }
 });
 
@@ -389,7 +389,7 @@ test("session and bulk acknowledgements retain their captured user over a held v
         [{ user: "alice", session: root, time: 20 }],
       );
     } finally {
-      f.close();
+      await f.close();
     }
   }
 });
@@ -406,7 +406,7 @@ test("restart retains an idle explicitly opened helper for keyed hydration", asy
     assertEquals(typeof recorded, "number");
     assertEquals(first.state(success)?.openedAt, recorded);
   } finally {
-    first.close();
+    await first.close();
   }
   const restarted = open(path, []);
   try {
@@ -415,7 +415,7 @@ test("restart retains an idle explicitly opened helper for keyed hydration", asy
     restarted.index.reset([row(root), row(success, { parentID: root })]);
     assertEquals(restarted.state(success)?.openedAt, recorded);
   } finally {
-    restarted.close();
+    await restarted.close();
   }
 });
 
@@ -429,7 +429,7 @@ test("persisted finish remains visible without demanding startup hydration", asy
   try {
     first.seen.setOpened("alice", nested, true);
   } finally {
-    first.close();
+    await first.close();
   }
   const restarted = open(path, []);
   try {
@@ -449,7 +449,7 @@ test("persisted finish remains visible without demanding startup hydration", asy
     );
     assertEquals(restarted.state(success)?.counts.unseen, 1);
   } finally {
-    restarted.close();
+    await restarted.close();
   }
 });
 
@@ -468,7 +468,7 @@ for (const pin of ["1.19.3", "2.2.6"]) {
     try {
       first.seen.setOpened("alice", opened.id, true);
     } finally {
-      first.close();
+      await first.close();
     }
 
     const f = open(path, []);
@@ -729,7 +729,7 @@ for (const pin of ["1.19.3", "2.2.6"]) {
       consumer.close?.();
       await instance.stop();
       await server.shutdown();
-      f.close();
+      await f.close();
     }
   });
 }
@@ -753,7 +753,7 @@ test("Clear learns ownership of a legacy indexed helper from native identity", a
     assertEquals(f.owners.get(success), "host");
     assertEquals(f.owners.get(root), "host");
   } finally {
-    f.close();
+    await f.close();
   }
 });
 
@@ -818,7 +818,7 @@ test("Clear retires acknowledged inbox entities from a mandatory-only lease", as
   } finally {
     off();
     source.close?.();
-    f.close();
+    await f.close();
   }
 });
 
@@ -837,7 +837,7 @@ test("pre-run-key acknowledgements survive the upgrade without covering a succes
       ('bob','${failure}',0,19,0), ('bob','${success}',0,20,0);`,
     );
   } finally {
-    legacy.close();
+    await legacy.close();
   }
   const historical = {
     ...run(20),
@@ -916,7 +916,7 @@ test("pre-run-key acknowledgements survive the upgrade without covering a succes
     });
     assertEquals(f.state(failure)?.counts.unseen, 1);
   } finally {
-    f.close();
+    await f.close();
   }
   const noProof = { ...historical, legacyAcknowledgement: undefined };
   const restarted = open(directory, [
@@ -928,7 +928,7 @@ test("pre-run-key acknowledgements survive the upgrade without covering a succes
     assertEquals(restarted.state(failure)?.counts.unseen, 0);
     assertEquals(restarted.state(success)?.evidence?.helper, "opened");
   } finally {
-    restarted.close();
+    await restarted.close();
   }
 });
 
@@ -988,7 +988,7 @@ test("scalar native history proves the exact run, not an equal-clock winner", as
           [0, 0],
         );
       } finally {
-        restored.close();
+        await restored.close();
       }
       writer.exec(`
         INSERT INTO message VALUES('v1-tie','ses_v1',20,'{"role":"assistant","error":{"name":"APIError"}}');
@@ -1028,7 +1028,7 @@ test("scalar native history proves the exact run, not an equal-clock winner", as
         f.index.upsert(live);
         assertEquals(f.state(live.id)?.counts.unseen, 1);
       } finally {
-        f.close();
+        await f.close();
       }
     } finally {
       nativeV2?.close();
@@ -1063,7 +1063,7 @@ test("legacy Seen binding joins its write and does not emit a Seen event", async
     assertEquals(calls, []);
     stop();
   } finally {
-    f.close();
+    await f.close();
   }
 });
 
@@ -1102,7 +1102,7 @@ test("a newer explicit Open survives older Clear and a newer run remains unseen"
     assertEquals(f.state(success)?.counts.unseen, 1);
     assertEquals(f.state(success)?.opened, true);
   } finally {
-    f.close();
+    await f.close();
   }
 });
 
@@ -1142,7 +1142,7 @@ test("D72 helpers acknowledge the published roster once and a newer run returns 
     assertEquals(await f.rpc.dispatch("sessions.acknowledge", params), {
       sessions: [],
     });
-    f.close();
+    await f.close();
     f = open(directory, rows);
     assertEquals(f.helpers()?.ids, [waiting, working]);
     assertEquals<unknown>(f.helpers()?.counts, {
@@ -1169,7 +1169,7 @@ test("D72 helpers acknowledge the published roster once and a newer run returns 
     assertEquals(f.helpers()?.ids, [waiting, working]);
     assertEquals(f.seen.tokens().find((e) => e.session === success)?.time, 23);
   } finally {
-    f.close();
+    await f.close();
   }
 });
 
@@ -1218,7 +1218,7 @@ for (const method of ["sessions.seen", "sessions.acknowledge"] as const) {
       assertEquals(f.seen.runTerminal("alice", success, "run-b"), 0);
       assertEquals(f.seen.runTerminal("bob", success, runID), 0);
     } finally {
-      f.close();
+      await f.close();
     }
   });
 }
@@ -1256,7 +1256,7 @@ test("D91 Clear acknowledges terminals without closing explicitly opened helpers
     assertEquals(f.helpers()?.ids, [failure]);
     assertEquals(f.helpers()?.counts.opened, 1);
   } finally {
-    f.close();
+    await f.close();
   }
 });
 
@@ -1292,7 +1292,7 @@ test("subtree acknowledgement covers its own run and all checkouts without settl
     assertEquals(f.state(nested)?.state, "blocked");
     assertEquals(f.state("tstv1-other-root")?.counts.unseen, 1);
   } finally {
-    f.close();
+    await f.close();
   }
 });
 
@@ -1324,7 +1324,7 @@ test("closing a task clears explicit opens for all its members without acknowled
     for (const id of members) assertEquals(f.state(id)?.opened, undefined, id);
     assertEquals(f.state(other)?.opened, true);
     assertEquals(f.state(second)?.counts.unseen, 1);
-    f.close();
+    await f.close();
     f = open(directory, rows);
     assertEquals(
       f.seen.tokens().filter((record) => record.opened).map(
@@ -1339,6 +1339,6 @@ test("closing a task clears explicit opens for all its members without acknowled
       10,
     );
   } finally {
-    f.close();
+    await f.close();
   }
 });

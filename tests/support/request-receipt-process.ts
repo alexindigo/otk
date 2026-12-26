@@ -47,4 +47,4 @@ if (mode === "admit") {
   // Simulate loss of the whole process after COMMIT, before delivery.
   Deno.exit(78);
 }
-db.close();
+await db.close();

@@ -119,7 +119,7 @@ test("feature contribution owns default, validation, display metadata and execut
   } finally {
     stop();
     release();
-    db.close();
+    await db.close();
   }
   const reopened = new OtkDb(root, [prefsMigrations], { busyms: 5000 });
   try {
@@ -128,7 +128,7 @@ test("feature contribution owns default, validation, display metadata and execut
       "compact",
     );
   } finally {
-    reopened.close();
+    await reopened.close();
   }
   assertEquals(
     createPreferences().validate("extension.density", "compact"),

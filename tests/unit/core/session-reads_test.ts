@@ -279,7 +279,7 @@ test("native readiness supersedes a retained first-page preview even while histo
     assert(owner.initialInventoryPending);
   } finally {
     await owner.stop();
-    db.close();
+    await db.close();
   }
 });
 
@@ -368,7 +368,7 @@ test("native absence settles with history pending; a partial lookup stays unconf
     assertEquals((await old).code, "session.unconfirmed");
     assertEquals(directory.verdict(key(oldKey)).state, "live");
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -955,7 +955,7 @@ test("multi-instance session listing isolates per-source provider-auth and unava
     await extra.stop();
     await solo.default.stop();
   } finally {
-    db.close();
+    await db.close();
   }
 });
 

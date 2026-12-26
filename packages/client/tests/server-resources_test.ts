@@ -1334,6 +1334,7 @@ Deno.test("catalog page-ready input gates only current-folder warm-up, including
       directory: "/p",
       kinds: ["models", "agents", "commands", "skills"],
       intent: "warm",
+      streamed: true,
     }]]);
     // A same-folder session visit borrows the resource without another release point.
     f.resources.scope({ sidecarId: "local", directory: "/p" }, ["session"]);
@@ -1351,6 +1352,7 @@ Deno.test("catalog page-ready input gates only current-folder warm-up, including
       directory: "/other",
       kinds: ["models", "agents", "commands", "skills"],
       intent: "warm",
+      streamed: true,
     });
     // Navigation may display the repository while the selected composer uses a
     // nested native folder. The same release input follows that actual folder.
@@ -1371,6 +1373,7 @@ Deno.test("catalog page-ready input gates only current-folder warm-up, including
       directory: "/other/src",
       kinds: ["models", "agents", "commands", "skills"],
       intent: "warm",
+      streamed: true,
     });
     f.receive("local", {
       t: "index.patch",
@@ -1385,6 +1388,7 @@ Deno.test("catalog page-ready input gates only current-folder warm-up, including
       directory: "/other/moved",
       kinds: ["models", "agents", "commands", "skills"],
       intent: "warm",
+      streamed: true,
     });
   } finally {
     f.resources.stop();

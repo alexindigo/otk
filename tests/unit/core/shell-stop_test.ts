@@ -145,7 +145,7 @@ for (const dropped of [false, true]) {
         async close() {
           inbox.close();
           await coordinator.stop();
-          db.close();
+          await db.close();
         },
       };
     }
@@ -313,7 +313,7 @@ for (const complete of [true, false]) {
       assertEquals(result.outcome.result, { state: "already-ended" });
     } finally {
       await coordinator.stop();
-      db.close();
+      await db.close();
     }
   });
 }
@@ -476,7 +476,7 @@ for (
       }
     } finally {
       await coordinator.stop();
-      db.close();
+      await db.close();
     }
   });
 }

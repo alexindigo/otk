@@ -419,7 +419,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       // Retire the adapters first so a bootstrap waiting on native I/O can return.
       await Promise.allSettled(starts.values());
       if (server) await attempt(() => server!.shutdown());
-      await attempt(() => store.closeAsync());
+      await attempt(() => store.close());
       if (errors.length) {
         throw new AggregateError(errors, "Service cleanup failed");
       }
