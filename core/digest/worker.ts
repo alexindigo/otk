@@ -1400,8 +1400,18 @@ async function stop(message: ToWorker): Promise<void> {
   await requests?.stop();
   await batches?.close();
   await loop;
-  await closeDatabases();
-  post({ t: "stopped", run: message.run, id: message.id });
+  let closeError: unknown;
+  try {
+    await closeDatabases();
+  } catch (error) {
+    closeError = error;
+  }
+  post({
+    t: "stopped",
+    run: message.run,
+    id: message.id,
+    ...(closeError !== undefined ? { error: errorMessage(closeError) } : {}),
+  });
   globalThis.close();
 }
 function handle(message: ToWorker): void {

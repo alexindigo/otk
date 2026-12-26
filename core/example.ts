@@ -32,12 +32,14 @@ export async function serveBackend(
     requestsMigrations,
     sessionOwnersMigrations,
   ], { ...cfg.storage, diagnostic: (message) => diagnostic("info", message) });
+  let handedOff = false;
   try {
     const prefs = new Prefs(store, prefsOptions),
       rpc = new RpcRegistry(backend, store);
     registerSessions(rpc, backend);
     registerPrompt(rpc, backend); // No prompt RPCs when this capability is absent.
     registerPrefs(rpc, backend, prefs);
+    handedOff = true;
     return await startCore({
       cfg,
       instances: InstanceRegistry.standalone(backend),
@@ -47,7 +49,7 @@ export async function serveBackend(
       staticRoot,
     });
   } catch (error) {
-    await store.close();
+    if (!handedOff) await store.close();
     throw error;
   }
 }

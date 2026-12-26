@@ -332,8 +332,13 @@ export class DigestBridge implements DigestPort {
     const gate = Promise.withResolvers<void>();
     const id = this.#post({ t: "stop" });
     this.#pending.set(id, {
-      receive(message) {
-        if (message.t === "stopped") gate.resolve();
+      receive: (message) => {
+        if (message.t === "stopped") {
+          if (message.error) {
+            this.options.diagnostic?.(new Error(message.error));
+          }
+          gate.resolve();
+        }
       },
       reject: gate.reject,
     });
@@ -1647,6 +1652,9 @@ export class DigestBridge implements DigestPort {
       receive: (message) => {
         if (message.t === "stopped") {
           this.#pending.delete(id);
+          if (message.error) {
+            this.options.diagnostic?.(new Error(message.error));
+          }
           gate.resolve();
         }
       },
