@@ -29,6 +29,7 @@ interface FakePctState {
   containers: Map<number, FakeContainer>;
   raceCollisionCtids: Set<number>;
   dropFeaturesOnSet: boolean;
+  percentEncodeDescription: boolean;
   commands: string[][];
   ipDiscoveryCalls: number;
 }
@@ -42,6 +43,7 @@ function createStatefulFakePct(
     ),
     raceCollisionCtids: new Set(),
     dropFeaturesOnSet: false,
+    percentEncodeDescription: false,
     commands: [],
     ipDiscoveryCalls: 0,
   };
@@ -52,7 +54,10 @@ function createStatefulFakePct(
       `hostname: ${ct.hostname}`,
     ];
     if (ct.description !== undefined) {
-      lines.push(`description: ${ct.description}`);
+      const rendered = state.percentEncodeDescription
+        ? `${ct.description.replaceAll("%", "%25").replaceAll("\n", "%0A")}%0A`
+        : ct.description;
+      lines.push(`description: ${rendered}`);
     }
     if (ct.features !== undefined) {
       lines.push(`features: ${ct.features}`);
@@ -498,18 +503,92 @@ Deno.test("pool (SSH pct): merges nesting=1 preserving existing features, overwr
 
   // Verify read-back check catches feature clobbering and cleans up the failed clone.
   state.dropFeaturesOnSet = true;
+  let failedCheckpoints = 0;
   const errVerify = await assertRejects(
     () =>
       provider.pool.fork(sshPoolTarget(), {
         instanceID: "f-badfeat1",
         installID: "install-alpha",
         ttlExpiresAt: Date.now() + 3600_000,
+        recordDestroyMeta() {
+          failedCheckpoints++;
+        },
       }),
     TargetError,
   );
   assertEquals(errVerify.code, "clone_verification_failed");
+  assertEquals(failedCheckpoints, 0);
   // Clone 9003 must have been cleaned up on failure.
   assertEquals(state.containers.has(9003), false);
+});
+
+Deno.test("pool (SSH pct): decodes Proxmox VE 9 percent-encoded description during fork/listManaged/destroy and checkpoints destroyMeta before start", async () => {
+  const { runner, state } = createStatefulFakePct([
+    {
+      ctid: 900,
+      hostname: "debian13-template",
+      status: "stopped",
+      unprivileged: 1,
+      features: "keyctl=1",
+      description: "Template description",
+      tags: "template",
+      snapshots: [],
+    },
+  ]);
+  state.percentEncodeDescription = true;
+
+  const timeline: string[] = [];
+  const checkpoints: Array<{
+    readonly externalRef: string;
+    readonly destroyMeta: Readonly<Record<string, unknown>>;
+  }> = [];
+
+  const trackedRunner: PctRunner = (args, options) => {
+    timeline.push(`pct:${args[0]}`);
+    return runner(args, options);
+  };
+
+  const provider = createProxmoxLxcProvider({ pct: trackedRunner });
+  const fork = await provider.pool.fork(sshPoolTarget(), {
+    instanceID: "f-pve90001",
+    installID: "install-agora",
+    ttlExpiresAt: Date.now() + 3600_000,
+    recordDestroyMeta(externalRef, destroyMeta) {
+      timeline.push("recordDestroyMeta");
+      checkpoints.push({ externalRef, destroyMeta: { ...destroyMeta } });
+    },
+  });
+
+  assertEquals(fork.externalRef, "agora/9000");
+  assertEquals(fork.config.ctid, 9000);
+  assertEquals(checkpoints.length, 1);
+  assertEquals(checkpoints[0].externalRef, fork.externalRef);
+  assertEquals(checkpoints[0].destroyMeta, fork.destroyMeta);
+
+  const checkpointIdx = timeline.indexOf("recordDestroyMeta");
+  const startIdx = timeline.indexOf("pct:start");
+  const lastConfigIdx = timeline.lastIndexOf("pct:config");
+  assert(
+    checkpointIdx > lastConfigIdx,
+    `Expected recordDestroyMeta after post-clone config read-back: ${
+      timeline.join(", ")
+    }`,
+  );
+  assert(
+    startIdx > checkpointIdx,
+    `Expected recordDestroyMeta before pct start: ${timeline.join(", ")}`,
+  );
+
+  const managed = await provider.pool.listManaged!(
+    sshPoolTarget(),
+    "install-agora",
+  );
+  assertEquals(managed.length, 1);
+  assertEquals(managed[0].instanceID, "f-pve90001");
+  assertEquals(managed[0].externalRef, "agora/9000");
+
+  await provider.pool.destroy(fork.destroyMeta, fork.externalRef);
+  assertEquals(state.containers.has(9000), false);
 });
 
 Deno.test("pool (SSH pct): triple-verified destroy refuses any mismatch and succeeds idempotently when verified or absent", async () => {
