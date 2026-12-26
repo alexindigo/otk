@@ -214,21 +214,26 @@ try_broker_ssh() {
   remaining=$#
   port=
   login_user=
+  saw_end_opts=0
   while [ "$remaining" -gt 0 ]; do
     case "$1" in
       -p)
         [ "$remaining" -gt 1 ] && valid_port "$2" || return 1
-        port=$2; shift 2; remaining=$((remaining - 2)) ;;
+        if [ -z "$port" ]; then port=$2; fi
+        shift 2; remaining=$((remaining - 2)) ;;
       -p?*)
-        port=\${1#-p}
-        valid_port "$port" || return 1
+        port_arg=\${1#-p}
+        valid_port "$port_arg" || return 1
+        if [ -z "$port" ]; then port=$port_arg; fi
         shift; remaining=$((remaining - 1)) ;;
       -l)
         [ "$remaining" -gt 1 ] && valid_user "$2" || return 1
-        login_user=$2; shift 2; remaining=$((remaining - 2)) ;;
+        if [ -z "$login_user" ]; then login_user=$2; fi
+        shift 2; remaining=$((remaining - 2)) ;;
       -l?*)
-        login_user=\${1#-l}
-        valid_user "$login_user" || return 1
+        user_arg=\${1#-l}
+        valid_user "$user_arg" || return 1
+        if [ -z "$login_user" ]; then login_user=$user_arg; fi
         shift; remaining=$((remaining - 1)) ;;
       -o)
         [ "$remaining" -gt 1 ] && valid_option "$2" || return 1
@@ -237,11 +242,11 @@ try_broker_ssh() {
         opt=\${1#-o}
         valid_option "$opt" || return 1
         set -- "$@" -o "$opt"; shift; remaining=$((remaining - 1)) ;;
-      --) shift; remaining=$((remaining - 1)); break ;;
+      --) saw_end_opts=1; shift; remaining=$((remaining - 1)); break ;;
       -*)
         flags=\${1#-}
         case "$flags" in
-          ''|*[!46qvTtxaAkKn]*) return 1 ;;
+          ''|*[!46qvTtxakKn]*) return 1 ;;
         esac
         set -- "$@" "$1"; shift; remaining=$((remaining - 1)) ;;
       *) break ;;
@@ -249,15 +254,26 @@ try_broker_ssh() {
   done
   [ "$remaining" -gt 0 ] && [ -n "$1" ] || return 1
   destination=$1
+  shift
+  remaining=$((remaining - 1))
+  if [ "$saw_end_opts" -eq 0 ] && [ "$remaining" -gt 0 ]; then
+    case "$1" in
+      -*) return 1 ;;
+    esac
+  fi
+  case "$destination" in
+    *://*) return 1 ;;
+  esac
   if [ -n "$login_user" ]; then
     case "$destination" in
-      *@*) ;;
+      *@*)
+        host_part=\${destination##*@}
+        [ -n "$host_part" ] || return 1
+        destination="$login_user@$host_part" ;;
       *) destination="$login_user@$destination" ;;
     esac
   fi
   request_auth "$destination" "$port" || return 1
-  shift
-  remaining=$((remaining - 1))
 
   # Reassemble as options, resolved destination, then the original remote command.
   set -- "$@" -- "$user@$hostname"

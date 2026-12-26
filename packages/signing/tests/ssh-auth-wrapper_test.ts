@@ -300,6 +300,21 @@ exit 17
         ["--"],
         [],
         ["-i", "/key", "host", "", "arg with spaces"],
+        // Agent forwarding (-A / -qA) falls back verbatim.
+        ["-A", "aur@aur.archlinux.org"],
+        ["-qA", "aur@aur.archlinux.org", "help"],
+        // Post-destination options without -- fall back verbatim instead of becoming a remote command.
+        ["aur@aur.archlinux.org", "-p", "2222"],
+        ["aur@aur.archlinux.org", "-T", "help"],
+        ["aur@aur.archlinux.org", "--", "-p", "2222"],
+        // Repeated -p / -l still validate later values and fall back on invalid input.
+        ["-p", "2200", "-p", "notaport", "aur@aur.archlinux.org"],
+        ["-p2200", "-p0", "aur@aur.archlinux.org"],
+        ["-l", "first", "-l", "-bad", "aur.archlinux.org"],
+        ["-lfirst", "-l", "", "aur.archlinux.org"],
+        // ssh:// URI destinations fall back verbatim without rewriting.
+        ["-l", "aur", "ssh://other@aur.archlinux.org"],
+        ["-l", "aur", "other@"],
       ]
     ) {
       const result = await run(passthroughArgs);
@@ -388,11 +403,126 @@ exit 17
       "-i",
     ]);
 
+    // 6. OpenSSH ssh.c semantics: -a stays brokered, -- permits dash-prefixed remote commands,
+    // first -p / -l wins, and -l overrides user@host.
+    const disableAgentForward = await run([
+      "-qa",
+      "aur@aur.archlinux.org",
+      "help",
+    ]);
+    assertEquals(disableAgentForward.code, 23);
+    assertEquals((await capturedArgs()).slice(-4), [
+      "-qa",
+      "--",
+      "aur@aur.archlinux.org",
+      "help",
+    ]);
+
+    const afterEndOpts = await run([
+      "--",
+      "aur@aur.archlinux.org",
+      "-p",
+      "2222",
+    ]);
+    assertEquals(afterEndOpts.code, 23);
+    assertEquals((await capturedArgs()).slice(-4), [
+      "--",
+      "aur@aur.archlinux.org",
+      "-p",
+      "2222",
+    ]);
+
+    const cmdWithFlag = await run([
+      "aur@aur.archlinux.org",
+      "cmd",
+      "-p",
+      "2222",
+    ]);
+    assertEquals(cmdWithFlag.code, 23);
+    assertEquals((await capturedArgs()).slice(-5), [
+      "--",
+      "aur@aur.archlinux.org",
+      "cmd",
+      "-p",
+      "2222",
+    ]);
+
+    const repeatedPort = await run([
+      "-p",
+      "2200",
+      "-p",
+      "2222",
+      "aur@aur.archlinux.org",
+    ]);
+    assertEquals(repeatedPort.code, 23);
+    const repeatedPortArgs = await capturedArgs();
+    assertEquals(
+      repeatedPortArgs.slice(
+        repeatedPortArgs.indexOf("-p"),
+        repeatedPortArgs.indexOf("-p") + 2,
+      ),
+      ["-p", "2200"],
+    );
+
+    const repeatedPortAttached = await run([
+      "-p2200",
+      "-p2222",
+      "aur@aur.archlinux.org",
+    ]);
+    assertEquals(repeatedPortAttached.code, 23);
+
+    const repeatedLogin = await run([
+      "-l",
+      "first",
+      "-l",
+      "second",
+      "aur.archlinux.org",
+    ]);
+    assertEquals(repeatedLogin.code, 23);
+
+    const repeatedLoginAttached = await run([
+      "-lfirst",
+      "-lsecond",
+      "aur.archlinux.org",
+    ]);
+    assertEquals(repeatedLoginAttached.code, 23);
+
+    const loginPrecedence = await run([
+      "-l",
+      "aur",
+      "other@aur.archlinux.org",
+      "list-repos",
+    ]);
+    assertEquals(loginPrecedence.code, 23);
+    assertEquals((await capturedArgs()).slice(-3), [
+      "--",
+      "aur@aur.archlinux.org",
+      "list-repos",
+    ]);
+
+    const repeatedLoginPrecedence = await run([
+      "-l",
+      "first",
+      "-l",
+      "second",
+      "other@aur.archlinux.org",
+    ]);
+    assertEquals(repeatedLoginPrecedence.code, 23);
+
     assertEquals(requests, [
       { host: "unmanaged.example", port: null },
       { host: "aur@aur.archlinux.org", port: null },
       { host: "aur@aur.archlinux.org", port: null },
       { host: "aur-atmosphera", port: "02200" },
+      { host: "aur@aur.archlinux.org", port: null },
+      { host: "aur@aur.archlinux.org", port: null },
+      { host: "aur@aur.archlinux.org", port: null },
+      { host: "aur@aur.archlinux.org", port: "2200" },
+      { host: "aur@aur.archlinux.org", port: "2200" },
+      { host: "first@aur.archlinux.org", port: null },
+      { host: "first@aur.archlinux.org", port: null },
+      { host: "aur@aur.archlinux.org", port: null },
+      { host: "first@aur.archlinux.org", port: null },
     ]);
   } finally {
     abort.abort();
