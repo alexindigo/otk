@@ -135,7 +135,10 @@ export function createDesktopBridge(
       const programId = projectDesktopProgram(
         resources,
         linkProject(resources, owner) ?? project(),
-      ) ?? DESKTOP_OTHER;
+      );
+      // Not loaded yet: the browser's own route opens it under the app's
+      // current Program, which is a better guess than Other.
+      if (!programId) return false;
       port.send({ type: "openUrl", url, programId });
       return true;
     },

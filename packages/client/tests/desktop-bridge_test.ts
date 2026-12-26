@@ -175,3 +175,16 @@ Deno.test("a link opens under its owner's Program, else the current one", () => 
   assertEquals(bridge.open("mailto:a@example.test"), false);
   assertEquals(take(), []);
 });
+
+Deno.test("a link stays with the browser while its Program is not loaded", () => {
+  const { bridge, state, take } = fixture();
+  state.ready = false;
+  assertEquals(bridge.open("https://example.test/"), false);
+  assertEquals(take(), []);
+  state.ready = true;
+  state.project = undefined;
+  assertEquals(bridge.open("https://example.test/"), true);
+  assertEquals(take(), [
+    { type: "openUrl", url: "https://example.test/", programId: "other" },
+  ]);
+});
