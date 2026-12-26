@@ -1359,6 +1359,15 @@ export class EntityStates {
     return changed;
   }
 
+  /** Session IDs currently holding a pre-hydration restored finish in matching checkouts. */
+  restoredFinishesMatching(matches: (checkout: string) => boolean): string[] {
+    const ids: string[] = [];
+    for (const [id, value] of this.#restoredFinishes) {
+      if (matches(value.checkout)) ids.push(id);
+    }
+    return ids;
+  }
+
   #applyRestoredFinish(
     id: string,
     checkout: string | undefined,

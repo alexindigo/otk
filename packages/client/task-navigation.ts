@@ -268,6 +268,21 @@ export interface TaskNavigation {
   draftTabs?(project: ProjectSelection): readonly PendingTaskMember[];
   creation(project?: ProjectSelection): CreateSessionIntent | undefined;
 }
+/** Every task root whose published entity requires visibility must appear in
+ * the strip even if its tab was closed, so a coloured task lamp always has a
+ * reachable tab that can acknowledge it. */
+export function requiredTaskRootIDs(
+  sessions: readonly string[],
+  entities: Pick<EntityStateStore, "get"> | undefined,
+  excluded: ReadonlySet<string>,
+): string[] {
+  if (!entities) return [];
+  return sessions.filter((id) =>
+    !excluded.has(id) &&
+    entityRequiresVisibility(entities.get(entityKey("session", id)))
+  );
+}
+
 export function createTaskNavigation(
   tasks: (project: ProjectSelection, id: string) => TaskRecord | undefined,
   factory: StateFactory = createState,
@@ -376,10 +391,20 @@ export function createTaskNavigation(
       : activePath;
     const pathSlot = path[0]?.id;
     const onPath = new Set(path.map(({ id }) => id));
+    const shown = new Set(onPath);
     for (const [id, mark] of opened) {
       if (onPath.has(id)) continue;
       const owner = rooted.has(id) ? id : entry(id)?.hierarchy?.rootID;
-      if (owner) rooted.get(owner)?.push({ id, ...mark });
+      if (owner) {
+        rooted.get(owner)?.push({ id, ...mark });
+        shown.add(id);
+      }
+    }
+    if (!stale && task) {
+      for (const id of requiredTaskRootIDs(task.sessions, entities, shown)) {
+        rooted.get(id)?.push({ id });
+        shown.add(id);
+      }
     }
     const member = (id: string): TaskMember => {
       // Retain last-known attention for fitting across a disconnected gap;
