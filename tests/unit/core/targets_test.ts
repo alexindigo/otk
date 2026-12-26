@@ -26,6 +26,8 @@ import {
   generateForkID,
   intersectProviderCapabilities,
   parseTargetSummaryReceipt,
+  preserveExistingSecretFields,
+  stripSecretConfigFields,
   TARGET_SECURITY_FIELDS,
   TargetsFeature,
   validateForkID,
@@ -33,6 +35,7 @@ import {
   validateTargetID,
   validateTargetScope,
 } from "../../../core/features/targets.ts";
+import { createDigitalOceanProvider } from "@otk/target-digitalocean";
 import { test } from "../../support/resources.ts";
 import { cfg, fixture } from "./support.ts";
 
@@ -1163,6 +1166,163 @@ test("Target pools enforce reserved f- namespace, ON DELETE RESTRICT, mode lock,
     assertEquals(feature.getTarget("dev-pool"), undefined);
   } finally {
     await reaper.stop();
+    feature.close();
+    db.close();
+  }
+});
+
+test("TargetsFeature preserves secret fields on edit, supports DigitalOcean maxInstances 8 -> 16, and never leaks secrets on wire", async () => {
+  const db = new OtkDb(await fixture(), [computeTargetsMigrations], {
+    busyms: 5000,
+  });
+  const store = new ComputeTargetsStore(db);
+  const doProvider = createDigitalOceanProvider();
+
+  // Direct unit checks of preserveExistingSecretFields and stripSecretConfigFields.
+  assertEquals(
+    preserveExistingSecretFields(
+      { maxInstances: 16 },
+      { apiTokenRef: "env:DIGITALOCEAN_ACCESS_TOKEN", maxInstances: 8 },
+      doProvider.descriptor,
+    ),
+    { maxInstances: 16, apiTokenRef: "env:DIGITALOCEAN_ACCESS_TOKEN" },
+  );
+  assertEquals(
+    preserveExistingSecretFields(
+      { apiTokenRef: "  ", maxInstances: 16 },
+      { apiTokenRef: "env:DIGITALOCEAN_ACCESS_TOKEN", maxInstances: 8 },
+      doProvider.descriptor,
+    ),
+    { maxInstances: 16, apiTokenRef: "env:DIGITALOCEAN_ACCESS_TOKEN" },
+  );
+  assertEquals(
+    preserveExistingSecretFields(
+      { apiTokenRef: "file:do-prod", maxInstances: 16 },
+      { apiTokenRef: "env:DIGITALOCEAN_ACCESS_TOKEN", maxInstances: 8 },
+      doProvider.descriptor,
+    ),
+    { maxInstances: 16, apiTokenRef: "file:do-prod" },
+  );
+  assertEquals(
+    stripSecretConfigFields(
+      {
+        apiTokenRef: "env:DIGITALOCEAN_ACCESS_TOKEN",
+        maxInstances: 16,
+      },
+      doProvider.descriptor,
+    ),
+    { maxInstances: 16 },
+  );
+
+  const feature = new TargetsFeature(store, [doProvider]);
+  const rpc = new RpcRegistry({ core: {}, capabilities: {} } as Harness, db);
+  feature.register(rpc);
+  try {
+    // Wire descriptor exposes secret: true on apiTokenRef.
+    const listedInitial = await rpc.dispatch("targets.list", {}) as {
+      providers?: {
+        kind: string;
+        fields: { key: string; secret?: boolean; required?: boolean }[];
+      }[];
+    };
+    const doDesc = listedInitial.providers?.find((p) =>
+      p.kind === "digitalocean"
+    );
+    const tokenField = doDesc?.fields.find((f) => f.key === "apiTokenRef");
+    assertEquals(tokenField?.secret, true);
+    assertEquals(tokenField?.required, true);
+
+    // 1. Create DigitalOcean pool with maxInstances: 8 and apiTokenRef.
+    const created = await rpc.dispatch("targets.upsert", {
+      id: "do-pool",
+      label: "DigitalOcean Pool",
+      provider: "digitalocean",
+      mode: "pool",
+      config: {
+        apiTokenRef: "env:DIGITALOCEAN_ACCESS_TOKEN",
+        networkType: "public",
+        image: "ubuntu-24-04-x64",
+        size: "s-8vcpu-16gb",
+        region: "sfo3",
+        sshKeyIds: "12345678",
+        sshUser: "tester",
+        workspace: "/home/tester/work",
+        sshKeyPath: "/home/user/.ssh/do_ed25519",
+        maxInstances: 8,
+        maxTtlHours: 4,
+      },
+      capabilities: { lifecycle: { start: true, stop: true } },
+    }) as {
+      revision: number;
+      target: { id: string; config: Record<string, unknown> };
+    };
+    assertEquals(created.target.config.maxInstances, 8);
+    assertEquals("apiTokenRef" in created.target.config, false);
+
+    // 2. Edit pool omitting apiTokenRef (as the browser does after redaction) and bump maxInstances 8 -> 16.
+    const edited = await rpc.dispatch("targets.upsert", {
+      id: "do-pool",
+      label: "DigitalOcean Pool",
+      provider: "digitalocean",
+      mode: "pool",
+      config: {
+        networkType: "public",
+        image: "ubuntu-24-04-x64",
+        size: "s-8vcpu-16gb",
+        region: "sfo3",
+        sshKeyIds: "12345678",
+        sshUser: "tester",
+        workspace: "/home/tester/work",
+        sshKeyPath: "/home/user/.ssh/do_ed25519",
+        maxInstances: 16,
+        maxTtlHours: 4,
+      },
+      capabilities: { lifecycle: { start: true, stop: true } },
+    }) as {
+      revision: number;
+      target: { id: string; config: Record<string, unknown> };
+    };
+    assertEquals(edited.target.config.maxInstances, 16);
+    assertEquals("apiTokenRef" in edited.target.config, false);
+
+    // Stored record preserved apiTokenRef and updated maxInstances.
+    const storedAfterBump = feature.getTarget("do-pool");
+    assertEquals(storedAfterBump?.config.maxInstances, 16);
+    assertEquals(
+      storedAfterBump?.config.apiTokenRef,
+      "env:DIGITALOCEAN_ACCESS_TOKEN",
+    );
+
+    // 3. Explicit secret rotation replaces apiTokenRef while staying redacted on wire.
+    const rotated = await rpc.dispatch("targets.upsert", {
+      id: "do-pool",
+      label: "DigitalOcean Pool",
+      provider: "digitalocean",
+      mode: "pool",
+      config: {
+        apiTokenRef: "file:do-prod",
+        networkType: "public",
+        image: "ubuntu-24-04-x64",
+        size: "s-8vcpu-16gb",
+        region: "sfo3",
+        sshKeyIds: "12345678",
+        sshUser: "tester",
+        workspace: "/home/tester/work",
+        sshKeyPath: "/home/user/.ssh/do_ed25519",
+        maxInstances: 16,
+        maxTtlHours: 4,
+      },
+      capabilities: { lifecycle: { start: true, stop: true } },
+    }) as {
+      revision: number;
+      target: { id: string; config: Record<string, unknown> };
+    };
+    assertEquals("apiTokenRef" in rotated.target.config, false);
+    assertEquals(
+      feature.getTarget("do-pool")?.config.apiTokenRef,
+      "file:do-prod",
+    );
+  } finally {
     feature.close();
     db.close();
   }

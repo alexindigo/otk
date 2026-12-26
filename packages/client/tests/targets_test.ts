@@ -12,6 +12,8 @@ import {
   buildUpsertInput,
   createTargets,
   draftFromTarget,
+  effectiveTargetFieldDrafts,
+  effectiveTargetFields,
   emptyTargetDraft,
   targetScopeChoices,
 } from "../targets.ts";
@@ -629,6 +631,208 @@ Deno.test("createTargets evaluates mode-conditional when clauses for static vs p
     baseDomain: "arch-base",
     workspace: "/home/tester/work",
   });
+
+  owner.stop();
+});
+
+Deno.test("editing a digitalocean pool with redacted apiTokenRef bumps maxInstances without requiring secret re-entry", async () => {
+  const digitalOceanDescriptor: TargetProviderDescriptor = {
+    kind: "digitalocean",
+    label: "DigitalOcean VPS",
+    modes: ["static", "pool"],
+    fields: [
+      {
+        key: "apiTokenRef",
+        title: "DigitalOcean API token secret ref",
+        type: "string",
+        required: true,
+        secret: true,
+        placeholder: "env:DIGITALOCEAN_ACCESS_TOKEN",
+      },
+      {
+        key: "image",
+        title: "Image slug or snapshot ID",
+        type: "string",
+        required: true,
+        when: [{ key: "mode", op: "eq", value: "pool" }],
+      },
+      {
+        key: "region",
+        title: "Region",
+        type: "string",
+        required: true,
+        when: [{ key: "mode", op: "eq", value: "pool" }],
+      },
+      {
+        key: "sshKeyIds",
+        title: "DO SSH key IDs / fingerprints",
+        type: "string",
+        required: true,
+        when: [{ key: "mode", op: "eq", value: "pool" }],
+      },
+      {
+        key: "workspace",
+        title: "Guest workspace",
+        type: "string",
+        required: true,
+      },
+      {
+        key: "maxInstances",
+        title: "Max concurrent droplets",
+        type: "integer",
+        minimum: 1,
+        maximum: 32,
+        default: 4,
+        when: [{ key: "mode", op: "eq", value: "pool" }],
+      },
+      {
+        key: "maxTtlHours",
+        title: "Max droplet TTL (hours)",
+        type: "number",
+        minimum: 0.25,
+        maximum: 168,
+        default: 4,
+        when: [{ key: "mode", op: "eq", value: "pool" }],
+      },
+    ],
+    supportedCapabilities: {
+      lifecycle: { start: true, stop: true },
+      snapshots: { list: true, create: true, revert: false, delete: true },
+    },
+  };
+
+  // Unit-test the pure helpers directly.
+  const createFields = effectiveTargetFields(digitalOceanDescriptor, false);
+  const editFields = effectiveTargetFields(digitalOceanDescriptor, true);
+  assertEquals(
+    createFields.find((f) => f.key === "apiTokenRef")?.type === "string" &&
+      (createFields.find((f) => f.key === "apiTokenRef") as {
+        required?: boolean;
+      }).required,
+    true,
+  );
+  const editSecretField = editFields.find((f) => f.key === "apiTokenRef");
+  assertEquals(
+    editSecretField?.type === "string" && editSecretField.required,
+    false,
+  );
+  assertEquals(
+    editSecretField?.type === "string" && editSecretField.placeholder,
+    "Leave blank to keep existing value",
+  );
+  const normalizedDrafts = effectiveTargetFieldDrafts(
+    editFields,
+    { apiTokenRef: { value: "   ", touched: true }, region: { value: "sfo3" } },
+    true,
+  );
+  assertEquals(normalizedDrafts.apiTokenRef?.value, undefined);
+  assertEquals(normalizedDrafts.region?.value, "sfo3");
+
+  const upserts: TargetUpsertInput[] = [];
+  let wireTargets: ComputeTargetSummary[] = [{
+    id: "do-pool",
+    label: "DigitalOcean Pool",
+    provider: "digitalocean",
+    mode: "pool",
+    // Wire publicConfig redacts apiTokenRef!
+    config: {
+      image: "ubuntu-24-04-x64",
+      region: "sfo3",
+      sshKeyIds: "12345678",
+      workspace: "/home/tester/work",
+      maxInstances: 8,
+      maxTtlHours: 4,
+    },
+    capabilities: { lifecycle: { start: true, stop: true } },
+    revision: 1,
+    createdAt: 100,
+    updatedAt: 100,
+  }];
+
+  const owner = createTargets({
+    connected: () => true,
+    scopes: () => [],
+    upsert(input) {
+      upserts.push(input);
+      const { apiTokenRef: _redacted, ...publicCfg } = input.config;
+      wireTargets = [
+        ...wireTargets.filter((t) => t.id !== input.id),
+        {
+          id: input.id,
+          label: input.label,
+          provider: input.provider,
+          mode: input.mode ?? "static",
+          config: publicCfg,
+          capabilities: input.capabilities ?? {},
+          revision: 1 + upserts.length,
+          createdAt: 100,
+          updatedAt: 100 + upserts.length,
+        },
+      ];
+      owner.receive({
+        t: "targets",
+        revision: 1 + upserts.length,
+        providers: [digitalOceanDescriptor],
+        targets: wireTargets,
+        grants: [],
+      });
+      return Promise.resolve({ revision: 1 + upserts.length });
+    },
+  });
+
+  owner.receive({
+    t: "targets",
+    revision: 1,
+    providers: [digitalOceanDescriptor],
+    targets: wireTargets,
+    grants: [],
+  });
+
+  // 1. Creating a brand-new DigitalOcean pool STILL requires apiTokenRef.
+  owner.editDraft({ id: "do-new", label: "New DO Pool", mode: "pool" });
+  owner.setFieldText("image", "ubuntu-24-04-x64");
+  owner.setFieldText("region", "nyc1");
+  owner.setFieldText("sshKeyIds", "99999");
+  owner.setFieldText("workspace", "/home/tester/work");
+  assertEquals(await owner.save(), false);
+  assertEquals(Boolean(owner.settings?.fieldIssues.apiTokenRef), true);
+  assertEquals(upserts.length, 0);
+
+  // 2. Editing existing pool populates pool fields (maxInstances/maxTtlHours) and saves 8 -> 16 with blank apiTokenRef.
+  owner.startEdit("do-pool");
+  assertEquals(owner.settings?.draft.editingID, "do-pool");
+  assertEquals(owner.settings?.draft.mode, "pool");
+  assertEquals(owner.settings?.fieldValues.maxInstances, 8);
+  assertEquals(owner.settings?.fieldValues.maxTtlHours, 4);
+  assertEquals(owner.settings?.fieldValues.apiTokenRef, undefined);
+  assertEquals(owner.settings?.fieldIssues, {});
+
+  owner.setFieldText("maxInstances", "16");
+  assertEquals(await owner.save(), true);
+  assertEquals(upserts.length, 1);
+  assertEquals(upserts[0].id, "do-pool");
+  assertEquals(upserts[0].mode, "pool");
+  assertEquals(upserts[0].config.maxInstances, 16);
+  assertEquals(upserts[0].config.maxTtlHours, 4);
+  assertEquals("apiTokenRef" in upserts[0].config, false);
+
+  // 3. Typing whitespace then clearing apiTokenRef on edit still preserves existing secret,
+  //    while clearing a non-secret required field (region) still blocks save.
+  owner.startEdit("do-pool");
+  assertEquals(owner.settings?.fieldValues.maxInstances, 16);
+  owner.setFieldText("apiTokenRef", "   ");
+  owner.setFieldText("region", "");
+  assertEquals(await owner.save(), false);
+  assertEquals(Boolean(owner.settings?.fieldIssues.region), true);
+  assertEquals(owner.settings?.fieldIssues.apiTokenRef, undefined);
+
+  // 4. Restoring region and providing an explicit replacement apiTokenRef sends the new secret ref.
+  owner.setFieldText("region", "sfo3");
+  owner.setFieldText("apiTokenRef", "file:do-prod");
+  assertEquals(await owner.save(), true);
+  assertEquals(upserts.length, 2);
+  assertEquals(upserts[1].config.apiTokenRef, "file:do-prod");
+  assertEquals(upserts[1].config.maxInstances, 16);
 
   owner.stop();
 });

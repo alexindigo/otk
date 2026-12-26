@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { For, Show } from "solid-js";
+import { For, onCleanup, Show } from "solid-js";
 import {
   type ActionControl,
   remaining,
@@ -14,7 +14,12 @@ import Form, { FormInput, FormSelect } from "../components/Form.tsx";
 import FormField from "../components/FormField.tsx";
 import { SettingsToggle } from "../components/PreferenceControls.tsx";
 import TimeText from "../components/TimeText.tsx";
+import { afterFocusLayout } from "../keyboard/focus.ts";
 import { sidebarTime } from "../state/sidebar-time.ts";
+import {
+  revealTargetEditor,
+  revealTargetIssue,
+} from "./target-settings-reveal.ts";
 
 export default function TargetSettings(props: {
   settings: TargetSettingsView | undefined;
@@ -32,12 +37,14 @@ export default function TargetSettings(props: {
   editAction(id: string): ActionControl;
   cancelEditAction: ActionControl;
   customizeAction: ActionControl;
-  onSave(): Promise<void>;
+  onSave(): Promise<boolean>;
   removeAction(id: string): ActionControl;
   destroyForkAction(id: string): ActionControl;
   onGrant(scope: TargetScope, targetID: string, granted: boolean): void;
 }) {
   const now = sidebarTime(30_000);
+  let editorSection: HTMLElement | undefined;
+  const fieldElements = new Map<string, HTMLElement>();
   return (
     <section class="otk-project-settings" aria-label="Targets">
       <header>
@@ -65,6 +72,9 @@ export default function TargetSettings(props: {
                   <article
                     class="otk-sidecar-card"
                     data-target-row={target().id}
+                    data-editing={settings().draft.editingID === target().id
+                      ? "true"
+                      : undefined}
                     aria-label={target().label}
                   >
                     <div class="otk-control-row">
@@ -78,6 +88,10 @@ export default function TargetSettings(props: {
                         action={props.editAction(target().id)}
                         tooltip={`Edit ${target().label} configuration.`}
                         busy={!settings().connected || target().removing}
+                        onShown={() =>
+                          afterFocusLayout(() =>
+                            revealTargetEditor(editorSection)
+                          )}
                       >
                         Edit
                       </ActionButton>
@@ -174,6 +188,9 @@ export default function TargetSettings(props: {
               </section>
             </Show>
             <section
+              ref={(element) => {
+                editorSection = element;
+              }}
               class="otk-sidecar-card"
               aria-label={settings().draft.editingID
                 ? "Edit target"
@@ -215,7 +232,13 @@ export default function TargetSettings(props: {
                     !settings().activeProvider ||
                     (!settings().showFields && !settings().selectedPresetID)}
                   onSubmit={async () => {
-                    await props.onSave();
+                    const saved = await props.onSave();
+                    if (!saved) {
+                      const issues = Object.keys(settings().fieldIssues);
+                      afterFocusLayout(() =>
+                        revealTargetIssue(fieldElements, issues)
+                      );
+                    }
                   }}
                 >
                   <label>
@@ -309,7 +332,18 @@ export default function TargetSettings(props: {
                     </Show>
                     <For each={settings().fields} keyed={(field) => field.key}>
                       {(field) => (
-                        <div>
+                        <div
+                          data-target-field={field().key}
+                          ref={(element) => {
+                            const key = field().key;
+                            fieldElements.set(key, element);
+                            onCleanup(() => {
+                              if (fieldElements.get(key) === element) {
+                                fieldElements.delete(key);
+                              }
+                            });
+                          }}
+                        >
                           <span
                             class="otk-control-label"
                             title={field().title || field().key}
