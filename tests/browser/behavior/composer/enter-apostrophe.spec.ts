@@ -7,7 +7,7 @@ import { seed } from "../../pages/attention.ts";
 import { prompt, reply } from "../../pages/composer.ts";
 import { send } from "../../pages/primary-action.ts";
 
-for (const scenario of ["before", "blur"] as const) {
+for (const scenario of ["before", "after", "blur"] as const) {
   test(`composer.enter-apostrophe-${scenario}`, {
     tag: ["@composer", "@isolated"],
   }, async ({ isolatedState: state, page }) => {
@@ -33,12 +33,16 @@ for (const scenario of ["before", "blur"] as const) {
       await page.clock.runFor(500);
     }
     await input.press("Enter");
+    if (scenario === "after") {
+      await page.clock.runFor(100);
+      await page.keyboard.insertText("'");
+    }
     if (scenario === "blur") {
       await input.blur();
       await input.focus();
     }
     await page.clock.runFor(250);
-    const apostrophe = scenario === "before";
+    const apostrophe = scenario === "before" || scenario === "after";
     await expectPrompt(input, draft + (apostrophe ? "'" : ""));
     expect(submissions()).toHaveLength(0);
     // Let the previous-apostrophe window expire, then send this same draft.
