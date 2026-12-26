@@ -269,7 +269,7 @@ export async function coreWorkspace(
         connection?.close();
         await coordinator.stop();
         inbox.close();
-        db.close();
+        await db.close();
       },
     };
   };
