@@ -259,6 +259,29 @@ Deno.test("closed task roots with unseen or active lamps remain visible in the s
         ["closed-unseen", "finished", true],
       ],
     );
+    // Keep required roots visible across brief reconnects while suppressing live lamps.
+    replica.stale(true);
+    const disconnected = navigation.current([trailCrumb("open-idle")]);
+    assertEquals(
+      disconnected.members.map(({ id, lamp }) => [id, lamp.state]),
+      [
+        ["open-idle", "none"],
+        ["closed-unseen", "none"],
+      ],
+    );
+    replica.stale(false);
+    const reconnected = navigation.current([trailCrumb("open-idle")]);
+    assertEquals(
+      reconnected.members.map(({ id, lamp, required }) => [
+        id,
+        lamp.state,
+        required,
+      ]),
+      [
+        ["open-idle", "none", false],
+        ["closed-unseen", "finished", true],
+      ],
+    );
   } finally {
     replica.stop();
   }

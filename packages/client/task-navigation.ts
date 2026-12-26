@@ -400,7 +400,7 @@ export function createTaskNavigation(
         shown.add(id);
       }
     }
-    if (!stale && task) {
+    if (task) {
       for (const id of requiredTaskRootIDs(task.sessions, entities, shown)) {
         rooted.get(id)?.push({ id });
         shown.add(id);
