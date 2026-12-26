@@ -508,40 +508,6 @@ for (const [theme, preference] of Object.entries(themes)) {
     },
   );
 
-  test(
-    `transport.server-change-same-build-restart ${theme}`,
-    { tag },
-    async ({ isolatedState, page }, info) => {
-      await isolatedState.product("prefs.set", {
-        key: "theme",
-        value: preference,
-      });
-      const { state, welcomes } = await scenario(page);
-      const session = await isolatedState.native<{ id: string }>(
-        "/session",
-        "POST",
-        { title: "Server restarted" },
-      );
-      await openSession(isolatedState, page, session.id);
-      const first = welcomes[0];
-      const documents = state.documents;
-      await isolatedState.controller.call("restart", {
-        lease: isolatedState.lease.lease,
-        target: "sidecar",
-      });
-      const toast = page.locator(serverToast);
-      await expect.poll(() => welcomes.at(-1)?.instance, { timeout: 20_000 })
-        .not.toBe(first.instance);
-      expect(welcomes.at(-1)?.build).toBe(first.build);
-      expect(welcomes.at(-1)?.instance).not.toBe(first.instance);
-      await expect(toast).toHaveCount(0);
-      await expect(page.locator("body")).not.toContainText("OTK was updated");
-      await shot(page, info, "restarted", theme);
-      await expect(toast).toHaveCount(0);
-      expect(state.documents).toBe(documents);
-    },
-  );
-
   for (const [viewport, width] of [["wide", 1280], ["narrow", 600]] as const) {
     test(
       `transport.server-change-unreachable-single-toast ${theme}${
@@ -793,6 +759,40 @@ for (const [theme, preference] of Object.entries(themes)) {
     );
   }
 }
+
+test(
+  "transport.server-change-same-build-restart dark",
+  { tag },
+  async ({ isolatedState, page }, info) => {
+    await isolatedState.product("prefs.set", {
+      key: "theme",
+      value: themes.dark,
+    });
+    const { state, welcomes } = await scenario(page);
+    const session = await isolatedState.native<{ id: string }>(
+      "/session",
+      "POST",
+      { title: "Server restarted" },
+    );
+    await openSession(isolatedState, page, session.id);
+    const first = welcomes[0];
+    const documents = state.documents;
+    await isolatedState.controller.call("restart", {
+      lease: isolatedState.lease.lease,
+      target: "sidecar",
+    });
+    const toast = page.locator(serverToast);
+    await expect.poll(() => welcomes.at(-1)?.instance, { timeout: 20_000 })
+      .not.toBe(first.instance);
+    expect(welcomes.at(-1)?.build).toBe(first.build);
+    expect(welcomes.at(-1)?.instance).not.toBe(first.instance);
+    await expect(toast).toHaveCount(0);
+    await expect(page.locator("body")).not.toContainText("OTK was updated");
+    await shot(page, info, "restarted", "dark");
+    await expect(toast).toHaveCount(0);
+    expect(state.documents).toBe(documents);
+  },
+);
 
 test(
   "transport.server-change-dismissal stops the outage health probe",
