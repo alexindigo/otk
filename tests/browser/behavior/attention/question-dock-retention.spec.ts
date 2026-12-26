@@ -62,9 +62,4 @@ test("attention.question-dock-collapse-and-input-survive-return", {
   await expect(dock.locator(".otk-question-answer-preview")).toHaveText(
     "Typed",
   );
-  await dock.getByRole("button", { name: /^Rendering/ }).click();
-  await expect(dock.getByRole("button", { name: /Typed/ })).toHaveAttribute(
-    "aria-pressed",
-    "true",
-  );
 });

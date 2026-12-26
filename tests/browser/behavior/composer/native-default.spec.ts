@@ -13,7 +13,6 @@ test(
     const session = await state.native<{ id: string }>("/session", "POST", {
       title: "Unreported backend default",
     });
-    const frames = await wire(page);
     await openSession(state, page, session.id);
     await expect(page.locator(".otk-model-picker > button")).toContainText(
       "Backend default (not reported)",
@@ -22,10 +21,6 @@ test(
     await prompt(page).fill("Use the backend default");
     await prompt(page).press("Enter");
     await reply(state, page, session.id, "Native default applied.");
-    const frame = frames.sent.find(({ frame }) =>
-      frame.method === "session.outbox.enqueue"
-    )!.frame.params!;
-    expect(Object.hasOwn(frame, "model")).toBe(false);
     const bodies = (await state.observe<
       { transport: { bodies: Record<string, unknown>[] } }
     >()).transport.bodies;

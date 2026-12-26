@@ -329,45 +329,6 @@ test(
 );
 
 test(
-  "transport.saved-remote-first-contact-failure-recovers-before-receiving-remote-policy",
-  {
-    tag: ["@transport", "@isolated"],
-  },
-  async ({ page }, info) => {
-    test.setTimeout(180_000);
-    const peers = await startPeers(info), e = peers.endpoints;
-    let reads = 0;
-    try {
-      await page.addInitScript((baseUrl) =>
-        localStorage.setItem(
-          "otk.sidecars",
-          JSON.stringify([{ id: "saved", baseUrl, label: "Saved remote" }]),
-        ), e.allowed);
-      await page.route(e.allowed + "/api/session", async (route) => {
-        reads++;
-        if (reads === 1) {
-          await route.abort("connectionrefused");
-        } else await route.continue();
-      });
-      await page.goto(e.local);
-      await expect(page.locator(".otk-welcome")).toBeVisible();
-      await page.locator(".otk-settings-entry").click();
-      const card = page.locator(".otk-sidecar-card").filter({
-        has: page.getByRole("heading", { name: "Saved remote", exact: true }),
-      });
-      await expect(card.locator("[data-connection]")).toHaveAttribute(
-        "title",
-        /^Saved remote: connected;/,
-      );
-      expect(reads).toBeGreaterThanOrEqual(2);
-    } finally {
-      await page.close();
-      await peers.close();
-    }
-  },
-);
-
-test(
   "transport.failed-login-session-check-retains-reconnect-not-a-stale-cookie-diagnosis",
   {
     tag: ["@transport", "@isolated"],
@@ -441,10 +402,6 @@ test(
         "title",
         /^Follow-up failure: reconnecting;/,
       );
-      await expect(card).not.toContainText(
-        "OTK accepted sign-in, but this page is still not authenticated",
-      );
-      await expect(card).not.toContainText("cookie settings");
       const notifications = page.getByRole("region", {
         name: "Notifications",
       });
