@@ -641,6 +641,17 @@ export class ProxmoxLxcProvider implements TargetProvider {
           );
         }
 
+        const externalRef = formatExternalRef(poolCfg.node, clonedCtid);
+        const destroyMeta: Record<string, unknown> = {
+          provider: this.kind,
+          node: poolCfg.node,
+          ctid: clonedCtid,
+          instanceID: input.instanceID,
+          installID: input.installID,
+          ...mgmt,
+        };
+        input.recordDestroyMeta?.(externalRef, destroyMeta);
+
         // 5. Start container.
         await manager.startContainer(clonedCtid, signal);
 
@@ -675,17 +686,8 @@ export class ProxmoxLxcProvider implements TargetProvider {
             : {}),
         };
 
-        const destroyMeta: Record<string, unknown> = {
-          provider: this.kind,
-          node: poolCfg.node,
-          ctid: clonedCtid,
-          instanceID: input.instanceID,
-          installID: input.installID,
-          ...mgmt,
-        };
-
         return {
-          externalRef: formatExternalRef(poolCfg.node, clonedCtid),
+          externalRef,
           config: forkConfig,
           destroyMeta,
         };

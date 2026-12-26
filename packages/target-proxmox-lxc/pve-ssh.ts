@@ -369,7 +369,7 @@ export function parsePctConfigOutput(
   }
 
   const description = raw.description !== undefined
-    ? raw.description
+    ? decodePctCommentLine(raw.description)
     : commentLines.length > 0
     ? commentLines.join("\n")
     : undefined;

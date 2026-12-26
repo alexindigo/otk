@@ -369,6 +369,54 @@ Deno.test("helpers: feature merging, pct parsers, net0 merging, and OTK ownershi
   );
 });
 
+Deno.test("parsePctConfigOutput: decodes Proxmox VE 9 percent-encoded description lines and falls back on malformed escapes", () => {
+  const singleLine = parsePctConfigOutput(
+    9001,
+    [
+      "arch: amd64",
+      "description: otk-managed=f-abc123%0A",
+      "features: nesting=1",
+      "tags: otk;otk-install-inst-1",
+      "unprivileged: 1",
+    ].join("\n"),
+  );
+  assertEquals(singleLine.description, "otk-managed=f-abc123\n");
+  assertEquals(parseOtkDescription(singleLine.description), "f-abc123");
+
+  const multiLine = parsePctConfigOutput(
+    9002,
+    [
+      "arch: amd64",
+      "description: line1%0Aotk-managed=f-abc123%0A",
+      "unprivileged: 1",
+    ].join("\n"),
+  );
+  assertEquals(multiLine.description, "line1\notk-managed=f-abc123\n");
+  assertEquals(parseOtkDescription(multiLine.description), "f-abc123");
+
+  const encodedEquals = parsePctConfigOutput(
+    9003,
+    [
+      "arch: amd64",
+      "description: otk-managed%3Df-abc123%0A",
+      "unprivileged: 1",
+    ].join("\n"),
+  );
+  assertEquals(encodedEquals.description, "otk-managed=f-abc123\n");
+  assertEquals(parseOtkDescription(encodedEquals.description), "f-abc123");
+
+  const malformed = parsePctConfigOutput(
+    9004,
+    [
+      "arch: amd64",
+      "description: bad%ZZescape",
+      "unprivileged: 1",
+    ].join("\n"),
+  );
+  assertEquals(malformed.description, "bad%ZZescape");
+  assertEquals(parseOtkDescription(malformed.description), undefined);
+});
+
 Deno.test("pct-exec: binary-safe exec distinguishes real exit 255 from transport error, enforces TMPDIR, and cancels cleanly", async () => {
   const capturedCalls: Array<
     { args: readonly string[]; env: Readonly<Record<string, string>> }
