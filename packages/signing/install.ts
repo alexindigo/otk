@@ -5,6 +5,8 @@ import {
   signingWrapperMarker,
 } from "./git-wrapper.ts";
 import {
+  containerSshShimMarker,
+  renderContainerSshShim,
   renderGitSshAuthWrapper,
   sshAuthWrapperMarker,
 } from "./ssh-auth-wrapper.ts";
@@ -203,6 +205,18 @@ export async function installSigning(
     );
   } catch (error) {
     handleBinError(error);
+  }
+  if (target === "container") {
+    try {
+      await installSigningWrapper(
+        join(bin, "otk-ssh"),
+        uid,
+        renderContainerSshShim(),
+        containerSshShimMarker,
+      );
+    } catch (error) {
+      handleBinError(error);
+    }
   }
   return directory;
 }

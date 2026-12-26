@@ -48,3 +48,4 @@ export type { PodmanRunner } from "./podman.ts";
 export { runPodman } from "./podman.ts";
 export { containerEnvironmentView } from "./environment-view.ts";
 export { type DockerTargets, launchTargetsProgram } from "./targets.ts";
+export { type DockerSigning, launchSshProgram } from "./signing.ts";
