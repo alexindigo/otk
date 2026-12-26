@@ -38,9 +38,9 @@ test("store startup sends effective settings once through the injected diagnosti
         JSON.stringify(module)
       }; import { OtkDb, DigestDb } from ${
         JSON.stringify(store)
-      }; const log = diagnosticsLog("info"); const options = {busyms: 0, diagnostic: message => log("info", message)}; new OtkDb(${
+      }; const log = diagnosticsLog("info"); const options = {busyms: 0, diagnostic: message => log("info", message)}; await new OtkDb(${
         JSON.stringify(root)
-      }, [], options).close(); new DigestDb(${
+      }, [], options).close(); await new DigestDb(${
         JSON.stringify(root)
       }, [], options).close();`,
     ],

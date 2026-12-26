@@ -19,7 +19,7 @@ Deno.test("signing migration upgrades, retains installation identity and commits
   try {
     let db = open(false);
     const named = new ProgramStore(db).create("u", "existing");
-    db.close();
+    await db.close();
     db = open(true);
     const signing = new SigningStore(db);
     const id = signing.installation();
@@ -71,7 +71,7 @@ Deno.test("signing migration upgrades, retains installation identity and commits
     assertEquals(signing.policy(project), reference);
     assertEquals(signing.policy(program), undefined);
     assertEquals(signing.policy(auto), undefined);
-    db.close();
+    await db.close();
     db = open(true);
     try {
       const reopened = new SigningStore(db);
@@ -80,7 +80,7 @@ Deno.test("signing migration upgrades, retains installation identity and commits
       reopened.setPolicy(project, undefined);
       assertEquals(reopened.policy(project), undefined);
     } finally {
-      db.close();
+      await db.close();
     }
   } finally {
     await Deno.remove(dir, { recursive: true });
@@ -96,7 +96,7 @@ Deno.test("peer migration retains installation, enrollment and last seen across 
   }], { busyms: 5000 });
   try {
     const id = new SigningStore(db).installation();
-    db.close();
+    await db.close();
     db = new OtkDb(dir, [signingMigrations], { busyms: 5000 });
     const store = new SigningStore(db, () => 50);
     assertEquals(store.installation(), id);
@@ -114,7 +114,7 @@ Deno.test("peer migration retains installation, enrollment and last seen across 
     assertEquals(store.seePeer("wrong", "Wrong", address), false);
     assertEquals(store.seePeer("incoming", "Incoming", undefined), true);
     assertEquals(store.seePeer("holder", "Holder again", undefined), true);
-    db.close();
+    await db.close();
     db = new OtkDb(dir, [signingMigrations], { busyms: 5000 });
     const reopened = new SigningStore(db);
     assertEquals(reopened.acceptsPeers(), true);
@@ -126,7 +126,7 @@ Deno.test("peer migration retains installation, enrollment and last seen across 
     assertEquals(reopened.peers().map(({ id }) => id), ["incoming"]);
     assertEquals(reopened.seePeer("holder", "Removed", address), false);
   } finally {
-    db.close();
+    await db.close();
     await Deno.remove(dir, { recursive: true });
   }
 });
@@ -149,7 +149,7 @@ Deno.test("SSH host migration upgrades version 3 and persists transactional alia
   const edited = { ...host, hostname: "new.example", port: 2222 };
   try {
     const id = new SigningStore(db).installation();
-    db.close();
+    await db.close();
     db = new OtkDb(dir, [signingMigrations], options);
     const store = new SigningStore(db);
     assertEquals(store.installation(), id);
@@ -173,7 +173,7 @@ Deno.test("SSH host migration upgrades version 3 and persists transactional alia
     assertEquals(publications, [[other, host]]);
     store.upsertSshHost(edited);
     assertEquals(store.sshHost(host.alias), edited);
-    db.close();
+    await db.close();
     db = new OtkDb(dir, [signingMigrations], options);
     const reopened = new SigningStore(db);
     assertEquals(reopened.sshHosts(), [other, edited]);
@@ -184,7 +184,7 @@ Deno.test("SSH host migration upgrades version 3 and persists transactional alia
     reopened.removeSshHost(host.alias);
     assertEquals(removals, []);
   } finally {
-    db.close();
+    await db.close();
     await Deno.remove(dir, { recursive: true });
   }
 });

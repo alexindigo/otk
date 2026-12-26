@@ -354,6 +354,12 @@ export {
   templateLabel,
 } from "./programs.ts";
 export {
+  type DesktopBridge,
+  type DesktopPort,
+  desktopPort,
+  type LinkOwner,
+} from "./desktop-bridge.ts";
+export {
   createExecutionEditor,
   type ExecutionEditor,
 } from "./execution-editor.ts";

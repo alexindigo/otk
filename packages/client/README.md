@@ -810,18 +810,20 @@ storage and prompt reconciliation, legacy-send upgrade and transcript scopes. It
 takes a `ClientEnvironment` (the page's `browserEnvironment()` in the shell),
 `options.factory` (`createState`, or the UI's reactive store) and ports for what
 only a UI or page can supply: the disclosure owner's builder, presence, the
-render acknowledgement, page reload, checkpoint export, optionally
-history/location and network boundaries. `dispose()` releases its subscriptions
-and page-exit listener, then stops the session and the server resources. Its
-module graph imports no UI framework (`tests/arch/runtime-graph_test.ts`). The
-runtime's decisions about what to re-observe (model catalog connection, rename
-observation, history neighbours, branch-history selection, transcript scopes,
-the committed session pane, the view observation and project tabs) are
-`shell-reactions.ts` reactions: `createReactions()` watches every store built
-through the runtime's factory, re-reads each reaction once per microtask after a
-change (and on presence changes) and applies the ones whose shallow reading
-changed, in registration order. The runtime also delivers every accepted server
-frame to the session, and drops a removed server from it (`session-frames.ts`).
+render acknowledgement, page reload, checkpoint export, optionally the desktop
+app around the page, history/location and network boundaries. `dispose()`
+releases its subscriptions and page-exit listener, then stops the session and
+the server resources. Its module graph imports no UI framework
+(`tests/arch/runtime-graph_test.ts`). The runtime's decisions about what to
+re-observe (model catalog connection, rename observation, history neighbours,
+branch-history selection, transcript scopes, the committed session pane, the
+view observation and project tabs) are `shell-reactions.ts` reactions, and
+publishing to the desktop app (`desktop-bridge.ts`) is another:
+`createReactions()` watches every store built through the runtime's factory,
+re-reads each reaction once per microtask after a change (and on presence
+changes) and applies the ones whose shallow reading changed, in registration
+order. The runtime also delivers every accepted server frame to the session, and
+drops a removed server from it (`session-frames.ts`).
 
 `ConnectionOptions.policy` injects application-owned initial request policy for
 first contact, including a failed very first session read. Checked session and

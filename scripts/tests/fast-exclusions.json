@@ -80,9 +80,5 @@
   ],
   "races on lock release under the parallel lane (failed 1 of 7 runs; runs in test:unit)": [
     "tests/unit/core/state-lock_test.ts"
-  ],
-  "reopens a database right after closing it and can find it locked under the parallel lane (runs in test:unit)": [
-    "tests/unit/core/provider-area_test.ts",
-    "tests/unit/core/reader-storage_test.ts"
   ]
 }

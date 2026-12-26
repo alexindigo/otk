@@ -50,7 +50,7 @@ test("genuine beta.1 schema upgrades preserve every user record and restart idem
       1,
     );
     const after = snapshot(db);
-    db.close();
+    await db.close();
     db = new OtkDb(root, beta2Migrations, { busyms: 5000 });
     createSessionReferenceUpgrade(opencodeV1SessionID.legacy)(db);
     assertEquals(snapshot(db), after);
@@ -62,7 +62,7 @@ test("genuine beta.1 schema upgrades preserve every user record and restart idem
       restartIdentical: true,
     });
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -97,7 +97,7 @@ for (
         snapshot(db),
         withoutLegacyPositions(schemaUpgradedManifest(before)),
       );
-      db.close();
+      await db.close();
       db = new OtkDb(root, beta2Migrations, { busyms: 5000 });
       createSessionReferenceUpgrade(opencodeV1SessionID.legacy)(db);
       assertEquals(
@@ -105,7 +105,7 @@ for (
         withoutLegacyPositions(upgradedManifest(before)),
       );
     } finally {
-      db.close();
+      await db.close();
     }
   });
 }
@@ -144,7 +144,7 @@ for (const feature of ["tasks", "session-reference-upgrade", "requests"]) {
             feature === "tasks" ? before : schemaUpgradedManifest(before),
           ),
         );
-        db.close();
+        await db.close();
         db = new OtkDb(root, beta2Migrations, { busyms: 5000 });
         createSessionReferenceUpgrade(opencodeV1SessionID.legacy)(db);
         assertEquals(
@@ -152,7 +152,7 @@ for (const feature of ["tasks", "session-reference-upgrade", "requests"]) {
           withoutLegacyPositions(upgradedManifest(before)),
         );
       } finally {
-        db.close();
+        await db.close();
       }
     });
   }

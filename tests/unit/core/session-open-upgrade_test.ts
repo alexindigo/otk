@@ -38,7 +38,7 @@ test("D103 upgrades existing anchors once without changing other open marks", as
     seen.acknowledge(user, roots[2], 73);
     seen.acknowledge(user, unseenHelper, 37);
   } finally {
-    before.close();
+    await before.close();
   }
 
   const restart = async () => {
@@ -49,7 +49,7 @@ test("D103 upgrades existing anchors once without changing other open marks", as
     );
     await app.stop();
   };
-  const inspect = (close?: string) => {
+  const inspect = async (close?: string) => {
     const db = new OtkDb(
       config.state.path,
       [tasksMigrations, seenMigrations],
@@ -66,12 +66,12 @@ test("D103 upgrades existing anchors once without changing other open marks", as
         "SELECT * FROM session_seen ORDER BY user,session",
       ).all();
     } finally {
-      db.close();
+      await db.close();
     }
   };
 
   await restart();
-  const first = inspect();
+  const first = await inspect();
   const row = (id: string) => first.find((row) => row.session === id);
   assertEquals(roots.map((id) => row(id)?.opened), [1, 1, 1]);
   assertEquals(roots.map((id) => row(id)?.opened_at), [null, null, null]);
@@ -82,10 +82,10 @@ test("D103 upgrades existing anchors once without changing other open marks", as
   assertEquals(row(unseenHelper)?.opened, 0);
   assertEquals(row(unseenHelper)?.terminal, 37);
   await restart();
-  assertEquals(inspect(), first);
+  assertEquals(await inspect(), first);
 
-  const closed = inspect(roots[0]);
+  const closed = await inspect(roots[0]);
   assertEquals(closed.find((row) => row.session === roots[0])?.opened, 0);
   await restart();
-  assertEquals(inspect(), closed);
+  assertEquals(await inspect(), closed);
 });

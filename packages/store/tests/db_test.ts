@@ -120,12 +120,12 @@ test("original version 1 and 2 databases preserve schema, timestamps and data", 
         "prefs",
       ]);
     } finally {
-      db.close();
+      await db.close();
     }
     const reopened = new OtkDb(root, migrations, { busyms: 5000 });
     assertEquals(versions(reopened.connection), shippedVersions);
     assertEquals(new Prefs(reopened, prefsOptions).get().thinking, "show");
-    reopened.close();
+    await reopened.close();
   }
 });
 
@@ -138,7 +138,7 @@ test("feature upgrade lists reject gaps, duplicates and reordering before mutati
     123,
   );
   const before = schema(db.connection);
-  db.close();
+  await db.close();
   for (
     const invalid of [
       [migrations[0], migrations[0]],
@@ -180,7 +180,7 @@ test("feature upgrade lists reject gaps, duplicates and reordering before mutati
       updated: 123,
     }]);
   } finally {
-    untouched.close();
+    await untouched.close();
   }
 });
 
@@ -240,7 +240,7 @@ test("a failed feature rolls back all pending SQL and versions, releases connect
       ["first", "second"],
     );
   } finally {
-    retried.close();
+    await retried.close();
   }
 });
 
@@ -258,7 +258,7 @@ test("public database accepts independent features and never reads or replays ap
     schema(db.connection).map((row) => (row as { name: string }).name),
     ["custom"],
   );
-  db.close();
+  await db.close();
   const reopened = new OtkDb(root, [{
     feature: "custom",
     migrations: [{
@@ -272,7 +272,7 @@ test("public database accepts independent features and never reads or replays ap
       "standalone",
     );
   } finally {
-    reopened.close();
+    await reopened.close();
   }
 });
 
@@ -288,7 +288,7 @@ test("fresh features start at v1, compose in any order and upgrade without editi
     schema(first.connection).map((row) => (row as { name: string }).name),
     ["frecency"],
   );
-  first.close();
+  await first.close();
   const notes: FeatureMigrations = {
     feature: "notes",
     migrations: [
@@ -307,7 +307,7 @@ test("fresh features start at v1, compose in any order and upgrade without editi
     feature: "notes",
     version: 1,
   }, shippedVersions[1]]);
-  second.close();
+  await second.close();
   const upgraded: FeatureMigrations = {
     ...notes,
     migrations: [
@@ -331,7 +331,7 @@ test("fresh features start at v1, compose in any order and upgrade without editi
     { feature: "notes", version: 2 },
     shippedVersions[1],
   ]);
-  third.close();
+  await third.close();
   const reordered = new OtkDb(root, [
     prefsMigrations,
     upgraded,
@@ -342,7 +342,7 @@ test("fresh features start at v1, compose in any order and upgrade without editi
     new Frecency(reordered, frecencyOptions).list("/project")[0].score,
     1,
   );
-  reordered.close();
+  await reordered.close();
 });
 
 test("unknown or noncontiguous applied versions reject every selected feature before pending SQL", async () => {
@@ -358,7 +358,7 @@ test("unknown or noncontiguous applied versions reject every selected feature be
       invalid === 0 ? 2 : invalid,
     );
     const before = versions(db.connection);
-    db.close();
+    await db.close();
     assertThrows(
       () =>
         new OtkDb(root, [
@@ -426,12 +426,12 @@ test("legacy mapping records all old features even for a smaller composition and
   const mapped = new OtkDb(root, [prefsMigrations], { busyms: 5000 });
   assertEquals(versions(mapped.connection), shippedVersions);
   mapped.connection.exec("PRAGMA user_version=999");
-  mapped.close();
+  await mapped.close();
   const reopened = new OtkDb(root, [frecencyMigrations], { busyms: 5000 });
   assertEquals(versions(reopened.connection), shippedVersions);
   assertEquals(
     reopened.connection.prepare("PRAGMA user_version").get()!.user_version,
     999,
   );
-  reopened.close();
+  await reopened.close();
 });

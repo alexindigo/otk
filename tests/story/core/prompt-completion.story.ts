@@ -161,7 +161,7 @@ async function startCore(
       for (const release of releases) release();
       ledger.close();
       await coordinator.stop();
-      db.close();
+      await db.close();
     },
   };
 }

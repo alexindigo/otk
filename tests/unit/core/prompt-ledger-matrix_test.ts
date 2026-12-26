@@ -286,10 +286,10 @@ async function compose(kind: PortKind, world: World) {
     failures,
     store: new PromptLedgerStore<LedgerState>(db),
     start: () => ledger.start(lane, "local"),
-    [Symbol.dispose]() {
+    async [Symbol.asyncDispose]() {
       stop();
       ledger.close();
-      db.close();
+      await db.close();
     },
   };
 }
@@ -557,7 +557,7 @@ for (const kind of kinds) {
         dispatched: [],
         attempts: 0,
       };
-      using app = await compose(kind, world);
+      await using app = await compose(kind, world);
       const sessionID = kind.sessionID;
       let current = row(
         sessionID,

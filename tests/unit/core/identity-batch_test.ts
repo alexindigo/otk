@@ -43,7 +43,7 @@ test("RPC identity validation batches once, rejects missing and never hydrates s
       rpc.context.sessionDirectories(["tstv1-a", "tstv1-missing"])
     );
   } finally {
-    db.close();
+    await db.close();
   }
 });
 

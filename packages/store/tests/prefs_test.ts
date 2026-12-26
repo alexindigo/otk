@@ -27,17 +27,17 @@ test("otk.db migrates transactionally, uses WAL and preserves prefs on reopen", 
   assertThrows(() => prefs.set("timestamps", 1));
   stop();
   assertEquals(changes.length, 2);
-  db.close();
+  await db.close();
   const reopened = new OtkDb(root, migrations, { busyms: 5000 });
   assertEquals(new Prefs(reopened, prefsOptions).get(), {
     ...defaults,
     thinking: "show",
     timestamps: true,
   });
-  reopened.close();
+  await reopened.close();
   const future = new DatabaseSync(join(root, "otk.db"));
   future.exec("INSERT INTO otk_migrations VALUES('prefs',2)");
-  future.close();
+  await future.close();
   assertThrows(
     () => new OtkDb(root, migrations, { busyms: 5000 }),
     Error,
@@ -48,7 +48,7 @@ test("otk.db migrates transactionally, uses WAL and preserves prefs on reopen", 
     untouched.prepare("SELECT COUNT(*) AS n FROM prefs").get()!.n,
     2,
   );
-  untouched.close();
+  await untouched.close();
 });
 
 test("prefs use injected schema for reads, writes and notifications without mutating defaults", async () => {
@@ -88,7 +88,7 @@ test("prefs use injected schema for reads, writes and notifications without muta
     );
     assertThrows(() => prefs.get(), SyntaxError);
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -104,6 +104,6 @@ test("readLayoutContinuity round-trips persisted layout continuity via writeLayo
     db.write((tx) => prefs.writeLayoutContinuity(continuity, tx));
     assertEquals(prefs.readLayoutContinuity(), continuity);
   } finally {
-    db.close();
+    await db.close();
   }
 });

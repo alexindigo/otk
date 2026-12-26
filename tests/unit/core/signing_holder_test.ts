@@ -418,7 +418,7 @@ Deno.test("signing RPCs publish revisioned policy, holder rejects unsafe or with
   } finally {
     feature.close();
     programs.close();
-    db.close();
+    await db.close();
     await Deno.remove(dir, { recursive: true });
   }
 });

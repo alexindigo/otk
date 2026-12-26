@@ -48,7 +48,7 @@ test("terminal acknowledgements are per-user, monotone, transactional and indepe
     assertEquals(seen.runTerminal("alice", "s", "run-b"), 0);
     assertEquals(seen.runTerminal("bob", "s", "run-a"), 0);
     assertThrows(() => seen.acknowledge("alice", "s", -1));
-    db.close();
+    await db.close();
     db = new OtkDb(path, [seenMigrations, finishesMigrations], {
       busyms: 5000,
     });
@@ -70,7 +70,7 @@ test("terminal acknowledgements are per-user, monotone, transactional and indepe
       time: 100,
     }]);
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -107,7 +107,7 @@ test("run acknowledgements persist and publish a monotone terminal", async () =>
       ],
     );
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -124,7 +124,7 @@ test("v1 seen/finish upgrades preserve observation clocks without inventing ackn
   old.connection.exec(
     "INSERT INTO session_seen VALUES('alice','s',999); INSERT INTO session_finishes VALUES('s',1000)",
   );
-  old.close();
+  await old.close();
   const db = new OtkDb(path, [seenMigrations, finishesMigrations], {
     busyms: 5000,
   });
@@ -134,7 +134,7 @@ test("v1 seen/finish upgrades preserve observation clocks without inventing ackn
     assertEquals(new Seen(db).tokens().map((row) => row.time), [0]);
     assertEquals(new Finishes(db).tokens(), {});
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -147,7 +147,7 @@ test("seen v5 upgrade retains untimed Open marks and persists distinct Open cloc
   old.connection.exec(
     "INSERT INTO session_seen(user,session,time,opened,open_generation) VALUES('alice','legacy',37,1,1)",
   );
-  old.close();
+  await old.close();
 
   const openDb = () => new OtkDb(path, [seenMigrations], { busyms: 5000 });
   let now = 100;
@@ -162,7 +162,7 @@ test("seen v5 upgrade retains untimed Open marks and persists distinct Open cloc
     }]);
     seen.setOpened("alice", "new", true);
     seen.acknowledge("alice", "new", 900);
-    db.close();
+    await db.close();
 
     db = openDb();
     seen = new Seen(db, () => now);
@@ -185,6 +185,6 @@ test("seen v5 upgrade retains untimed Open marks and persists distinct Open cloc
     const reopened = { ...firstOpen, openedAt: 200 };
     assertEquals(current(), reopened);
   } finally {
-    db.close();
+    await db.close();
   }
 });

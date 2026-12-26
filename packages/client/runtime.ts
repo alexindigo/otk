@@ -21,6 +21,11 @@ import type { ClientEnvironment } from "./environment.ts";
 import type { ConnectionOptions } from "./connection.ts";
 import { createCurrentClient, type CurrentClient } from "./current.ts";
 import {
+  createDesktopBridge,
+  type DesktopBridge,
+  type DesktopPort,
+} from "./desktop-bridge.ts";
+import {
   type Disclosures,
   permissionActivityDisclosureScope,
 } from "./disclosure.ts";
@@ -122,6 +127,8 @@ export interface ClientRuntimeOptions {
   reloadPage(): void;
   /** Hand an unreadable tab checkpoint to the user as a file. */
   exportCheckpoint(filename: string, raw: string): void;
+  /** The desktop app around this page; omitted in an ordinary browser. */
+  desktop?: DesktopPort;
   /** Page history and location; omitted means the browser page's own. */
   history?: NavigationEnvironment;
   /** Network boundaries; omitted means the page's own WebSocket and fetch. */
@@ -151,6 +158,8 @@ export interface ClientRuntime {
   readonly revert: SessionRevert;
   readonly guard: InputGuard;
   readonly navigation: ShellNavigation;
+  /** Present only inside the desktop app. */
+  readonly desktop?: DesktopBridge;
   readonly transcriptScopes: TranscriptScopes;
   deletedRecoveries(target: Selection): readonly DraftRecovery[];
   /** Release every subscription and listener the runtime holds. */
@@ -678,6 +687,14 @@ export function createClientRuntime(
     selection: () => session.state.selection,
     sync: (p, input, selected) => resources.syncTabs(p, input, selected),
   }));
+  const desktop = o.desktop && createDesktopBridge({
+    port: o.desktop,
+    resources,
+    project: () => navigation.state.project,
+  });
+  if (desktop) {
+    reactions.add({ read: desktop.snapshot, apply: desktop.publish });
+  }
   // Last: everything above reads or borrows from these two. A UI binding may
   // have stopped them already.
   scope.add(() => {
@@ -725,6 +742,7 @@ export function createClientRuntime(
     revert,
     guard,
     navigation,
+    desktop,
     transcriptScopes,
     deletedRecoveries,
     dispose: scope.dispose,
