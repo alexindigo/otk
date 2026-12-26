@@ -194,6 +194,15 @@ export function identityMetadataStub(
   };
 }
 
+/** An old unseen finish from before a project was marked inactive never
+ * reactivates it on later hydration or restart; only newer finishes do. */
+export function finishReactivatesInactiveProject(
+  terminal: number,
+  inactiveAt: number | undefined,
+): boolean {
+  return inactiveAt === undefined || terminal > inactiveAt;
+}
+
 /** Archived or deleted sessions are never projected as open in a task strip. */
 export function visibleOpenedAt(
   entry: Pick<IndexMetadata, "archived" | "deleted"> | undefined,
@@ -1209,11 +1218,16 @@ export class InboxFeature implements FrameSource {
             policy.user === change.user &&
             policy.directory === project.directory
           );
-          if (known) known.inactive = project.inactive;
-          else {this.#policies.push({
+          if (known) {
+            known.inactive = project.inactive;
+            known.inactiveAt = project.inactiveAt;
+          } else {this.#policies.push({
               user: change.user,
               directory: project.directory,
               inactive: project.inactive,
+              ...(project.inactiveAt === undefined
+                ? {}
+                : { inactiveAt: project.inactiveAt }),
             });}
           if (change.user === this.#user) {
             if (this.#installSavedProject(project)) continue;
@@ -1984,7 +1998,12 @@ export class InboxFeature implements FrameSource {
   #reactivationTargets(
     entry: IndexMetadata,
     active: boolean,
-    policies: readonly { user: string; directory: string; inactive: boolean }[],
+    policies: readonly {
+      user: string;
+      directory: string;
+      inactive: boolean;
+      inactiveAt?: number;
+    }[],
     terminal?: number,
     acknowledged?: { user: string; sessions: ReadonlySet<string> },
   ): { user: string; directory: string }[] {
@@ -1996,6 +2015,11 @@ export class InboxFeature implements FrameSource {
     // already lifts the group's presentation via the shared entity rollup.
     const targets: { user: string; directory: string }[] = [];
     this.#pendingReactivation.delete(entry.id);
+    const effectiveTerminal = Math.max(
+      terminal ?? 0,
+      this.#finishes.get(entry.id) ?? 0,
+      entry.activity?.terminal ?? 0,
+    );
     for (const project of policies) {
       const acknowledgedInTx = acknowledged?.user === project.user &&
         acknowledged.sessions.has(entry.id);
@@ -2006,6 +2030,10 @@ export class InboxFeature implements FrameSource {
         project.inactive &&
         (active ||
           (!acknowledgedInTx &&
+            finishReactivatesInactiveProject(
+              effectiveTerminal,
+              project.inactiveAt,
+            ) &&
             (terminal === undefined
               ? this.#unseen(entry.id, project.user)
               : this.supervision.observeNative(
@@ -2348,6 +2376,17 @@ export class InboxFeature implements FrameSource {
           let acknowledged:
             | { user: string; sessions: ReadonlySet<string> }
             | undefined;
+          const childCheckouts = new Set<string>();
+          for (const dir of this.summaries.values.keys()) {
+            if (dir !== p.directory && matchesCheckout(dir)) {
+              childCheckouts.add(dir);
+            }
+          }
+          for (const dir of this.#projects.keys()) {
+            if (dir !== p.directory && matchesCheckout(dir)) {
+              childCheckouts.add(dir);
+            }
+          }
           if (p.inactive) {
             const acks = projectDeactivationAcknowledgements(
               members.map((entry) => {
@@ -2366,21 +2405,36 @@ export class InboxFeature implements FrameSource {
                 };
               }),
             );
-            const restoredAcks = this.states
-              .restoredFinishesMatching(matchesCheckout)
-              .flatMap((session) => {
-                const terminal = this.#finishes.get(session) ?? 0;
-                return Number.isSafeInteger(terminal) && terminal > 0
-                  ? [{ session, terminal }]
-                  : [];
-              });
-            const allAcks = [...acks, ...restoredAcks];
+            const seenIDs = new Set(acks.map(({ session }) => session));
+            const extraIDs = new Set(
+              this.states.restoredFinishesMatching(matchesCheckout),
+            );
+            for (const task of this.#tasks.values()) {
+              if (matchesCheckout(this.summaries.leaf(task.directory))) {
+                for (const id of task.sessions) extraIDs.add(id);
+              }
+            }
+            const extraAcks = [...extraIDs].flatMap((session) => {
+              if (seenIDs.has(session)) return [];
+              const terminal = this.#finishes.get(session) ?? 0;
+              return Number.isSafeInteger(terminal) && terminal > 0
+                ? [{ session, terminal }]
+                : [];
+            });
+            const allAcks = [...acks, ...extraAcks];
             if (allAcks.length) {
               s.seen.acknowledgeMany(principal, allAcks, tx);
               acknowledged = {
                 user: principal,
                 sessions: new Set(allAcks.map(({ session }) => session)),
               };
+            }
+            for (const dir of childCheckouts) {
+              if (!s.projects.find(principal, dir)) {
+                s.projects.discover(dir, tx);
+                s.projects.materialize(principal, tx);
+              }
+              s.projects.inactive(principal, dir, true, tx);
             }
           }
           s.projects.inactive(principal, p.directory, p.inactive, tx);

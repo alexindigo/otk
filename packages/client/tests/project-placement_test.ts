@@ -87,4 +87,24 @@ Deno.test("branch placement preserves the manual mark and only live children lif
     inactive: false,
     inactivePolicy: true,
   });
+  const groupedInactiveChild = placeProjectRow({
+    ...quiet,
+    inactive: true,
+    lifecycle: {
+      archived: false,
+      topology: {
+        repoID: "repo",
+        canonicalRoot: "/repo",
+        leafDirectory: "/repo-wt",
+        parentDirectory: "/repo",
+        group: "github.com/org/repo",
+      },
+    },
+  });
+  assertEquals(groupedInactiveChild.section, "live");
+  assertEquals(groupedInactiveChild.inactivePolicy, true);
+  assertEquals(
+    projectBranchPlacement(parent, [archived, groupedInactiveChild]),
+    undefined,
+  );
 });

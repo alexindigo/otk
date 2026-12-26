@@ -26,6 +26,7 @@ import {
 } from "@otk/protocol";
 import { absentAfterHydration } from "../../../core/digest/runtime.ts";
 import {
+  finishReactivatesInactiveProject,
   InboxFeature,
   projectDeactivationAcknowledgements,
   visibleOpenedAt,
@@ -741,16 +742,88 @@ test("marking a project inactive acknowledges old unseen finishes so it stays in
       "none",
     );
     // A newer finish after deactivation still reactivates the project.
+    const future = (stores.projects.get("local", "/iput").inactiveAt ?? 0) +
+      1000;
     index.upsert({
       ...root,
-      timeUpdated: 500,
-      activity: { terminal: 500, outcome: "succeeded" },
+      timeUpdated: future,
+      activity: { terminal: future, outcome: "succeeded" },
     });
     assertEquals(stores.projects.get("local", "/iput").inactive, false);
     assertEquals(
       feature.states.get(entityKey("project", "/iput"))?.state,
       "finished",
     );
+  } finally {
+    feature.close();
+    await db.close();
+  }
+});
+
+test("an inactive project stays inactive when an older unhydrated finish loads after restart", async () => {
+  assertEquals(finishReactivatesInactiveProject(100, undefined), true);
+  assertEquals(finishReactivatesInactiveProject(100, 100), false);
+  assertEquals(finishReactivatesInactiveProject(99, 100), false);
+  assertEquals(finishReactivatesInactiveProject(101, 100), true);
+
+  const now = 1000;
+  const db = new OtkDb(await fixture(), [
+    projectsMigrations,
+    tasksMigrations,
+    seenMigrations,
+    finishesMigrations,
+    projectTemplatesMigrations,
+  ], { busyms: 5000 });
+  const stores = {
+    projects: new Projects(db, () => now),
+    tasks: new Tasks(db),
+    seen: new Seen(db, () => now),
+    finishes: new Finishes(db),
+    templates: new ProjectTemplates(db),
+  };
+  const index = new IndexStore();
+  let feature = new InboxFeature(
+    stores,
+    index,
+    "local",
+    () => Promise.resolve([]),
+  );
+  try {
+    const rpc = new RpcRegistry({} as Harness, db);
+    feature.register(rpc);
+    await rpc.dispatch("projects.inactive", {
+      directory: "/alfiya",
+      inactive: true,
+    });
+    assertEquals(stores.projects.get("local", "/alfiya").inactive, true);
+
+    // Simulate restart where an older unhydrated session (finished before inactiveAt=1000) loads.
+    feature.close();
+    const restartedIndex = new IndexStore();
+    feature = new InboxFeature(
+      stores,
+      restartedIndex,
+      "local",
+      () => Promise.resolve([]),
+    );
+    restartedIndex.upsert({
+      id: "old-alfiya-session",
+      directory: "/alfiya",
+      projectID: "p",
+      title: "Old",
+      timeCreated: 500,
+      timeUpdated: 800,
+      archived: false,
+      status: "idle",
+      activity: { terminal: 800, outcome: "succeeded" },
+      attention: {
+        permissions: 0,
+        questions: 0,
+        childPermissions: 0,
+        childQuestions: 0,
+      },
+    });
+    assertEquals(stores.projects.get("local", "/alfiya").inactive, true);
   } finally {
     feature.close();
     await db.close();

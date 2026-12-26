@@ -160,13 +160,19 @@ export class Projects extends MetadataChanges<ProjectChange> {
     return this.db.connection.prepare("SELECT DISTINCT user FROM projects")
       .all().map((r) => String(r.user));
   }
-  policies(): { user: string; directory: string; inactive: boolean }[] {
+  policies(): {
+    user: string;
+    directory: string;
+    inactive: boolean;
+    inactiveAt?: number;
+  }[] {
     return this.db.connection.prepare(
-      "SELECT user,directory,inactive FROM projects",
+      "SELECT user,directory,inactive,inactive_at FROM projects",
     ).all().map((r) => ({
       user: String(r.user),
       directory: String(r.directory),
       inactive: !!r.inactive,
+      ...(r.inactive_at === null ? {} : { inactiveAt: Number(r.inactive_at) }),
     }));
   }
   /** Activity path needs no baseline SELECT; return the committed changed fact. */
