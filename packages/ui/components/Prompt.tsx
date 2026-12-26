@@ -40,11 +40,12 @@ import {
   type ComposerSource,
   createComposerAction,
   createDraftEdits,
+  createInterruptConfirmation,
   draftCaret,
   type DraftEdit,
   type DraftSelection,
   operationNotice,
-  submittedChoices,
+  submitComposerDraft,
 } from "@otk/client";
 import { contextTarget } from "./context-target.ts";
 import { bindPrimaryAction } from "../state/primary-action.ts";
@@ -64,7 +65,6 @@ import {
   observeComposerVisibility,
 } from "./prompt/focus-visibility.ts";
 
-const INTERRUPT_WINDOW_MS = 5000;
 const JOIN_LABEL = "Join the conversation";
 const joinAction = {
   label: JOIN_LABEL,
@@ -97,7 +97,6 @@ export default function Composer(
   // replacement session, and must still finish updating its retained draft.
   const write = props.onChange;
   const edits = createDraftEdits(write);
-  let deadline = 0, timer: ReturnType<typeof setTimeout> | undefined;
   const ports = useCommandPorts();
   const keyboard = ports.keyboard ??
     createKeyboard(ports.commands, (error) => ctx.fail(error));
@@ -275,41 +274,6 @@ export default function Composer(
     chips: draft.chips,
     ...props.activity(),
   });
-  const performSend = async (
-    draft: PromptProps["value"],
-    activation: string,
-    delivery: "queue" | "steer",
-  ) => {
-    const capture = props.captureSend?.(draft);
-    const draftSend = capture && { ...capture, activation };
-    const parts = serialize(draft);
-    // One projection for every outlet: the captured choices and which of
-    // them the person changed (addendum 4).
-    const selection = submittedChoices(ctx.nextSelection(draft));
-    let handled = false;
-    for (const feature of features) {
-      if (await feature.submit?.(draft, parts, selection, draftSend)) {
-        handled = true;
-        break;
-      }
-    }
-    if (!handled) {
-      await props.onSubmit(
-        parts,
-        draft.mode,
-        selection,
-        draftSend,
-        delivery,
-      );
-    }
-    for (const feature of features) {
-      try {
-        await feature.submitted?.(draft, selection, handled);
-      } catch (cause) {
-        ctx.fail(cause);
-      }
-    }
-  };
   const primary = createComposerAction({
     facts,
     progress: () => props.submitProgress?.(),
@@ -322,7 +286,20 @@ export default function Composer(
       }
     },
     prepare: ctx.ready,
-    send: performSend,
+    send: (draft, activation, delivery) =>
+      submitComposerDraft(
+        {
+          features,
+          capture: (value) => props.captureSend?.(value),
+          serialize,
+          selection: ctx.nextSelection,
+          send: (...sent) => props.onSubmit(...sent),
+          fail: ctx.fail,
+        },
+        draft,
+        activation,
+        delivery,
+      ),
     stop: props.onStop,
     refuse: (reason, _source, recheckAs, admitted) => {
       if (admitted) {
@@ -341,6 +318,10 @@ export default function Composer(
   });
   const activate = (source: ComposerSource) =>
     primary.activate(source).catch(ctx.fail);
+  const interruption = createInterruptConfirmation({
+    interrupt: () => activate("interrupt"),
+    armed: setArmed,
+  });
   // Draft custody can publish without replacing the text. Only a replacement
   // invalidates Enter here; native edit intents already go through input().
   createEffect(() => props.value.input, (input, previous) => {
@@ -412,30 +393,14 @@ export default function Composer(
     enabled: () => primary.verdict("interrupt").available,
     run: async (_context, args?: { confirm?: boolean }) => {
       if (!args?.confirm) return await activate("interrupt");
-      if (Date.now() < deadline) {
-        deadline = 0;
-        clearTimeout(timer);
-        setArmed(false);
-        await activate("interrupt");
-      } else {
-        deadline = Date.now() + INTERRUPT_WINDOW_MS;
-        setArmed(true);
-        timer = setTimeout(() => {
-          deadline = 0;
-          setArmed(false);
-        }, INTERRUPT_WINDOW_MS);
-      }
+      await interruption.press();
     },
   });
   ownedCommand(ports, {
     id: "session.escape.reset",
     title: "Reset interrupt sequence",
     category: "Session",
-    run: () => {
-      deadline = 0;
-      clearTimeout(timer);
-      setArmed(false);
-    },
+    run: interruption.reset,
   });
   onSettled(() => {
     const window = text?.root()?.ownerDocument.defaultView;
@@ -477,7 +442,7 @@ export default function Composer(
       primary.cancelEnter();
       window?.removeEventListener("blur", primary.cancelEnter);
       for (const release of releases) release();
-      clearTimeout(timer);
+      interruption.dispose();
     };
   });
   function allowDrop(event: Event) {

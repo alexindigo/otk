@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 /** One OTK page without a browser: the real client runtime on a manual
- * environment and the scripted host, bound the way the Solid shell binds it.
- * Reload it by closing it and opening another one on the same environment and
- * history, which hold what a browser tab keeps. */
+ * environment and the scripted host, started and stopped the way the Solid
+ * shell does. Reload it by closing it and opening another one on the same
+ * environment and history, which hold what a browser tab keeps. */
 import {
   type ClientRuntime,
   createClientRuntime,
@@ -46,18 +46,6 @@ export function clientPage(o: ClientPageOptions): ClientPage {
     transport: o.host.boundaries(),
   });
   const { navigation, resources, session } = client;
-  // The shell component owns these two bindings, not the runtime.
-  const observePane = () => navigation.observePane(navigation.pane().session);
-  const releases = [
-    resources.observe({
-      frame: (id, frame, accepted) => {
-        if (accepted) session.receive(id, frame);
-      },
-      removed: session.removeServer,
-    }),
-    navigation.subscribe(observePane),
-    session.subscribe(observePane),
-  ];
   let closed = false;
   return {
     client,
@@ -76,7 +64,6 @@ export function clientPage(o: ClientPageOptions): ClientPage {
       client.revert.dispose();
       session.stop();
       resources.stop();
-      for (const release of releases) release();
       client.dispose();
     },
   };

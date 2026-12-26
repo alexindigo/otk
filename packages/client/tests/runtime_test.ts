@@ -239,9 +239,16 @@ Deno.test("the desktop app follows the server's Programs and the project on scre
     assertEquals(await take(), [
       { type: "programs", programs: [{ id: "acme", name: "Acme Corp" }] },
     ]);
-    client.dispose();
+    // Received, but not yet published: disposal also closes the socket, so
+    // nothing can arrive after it.
     programs(3, "Too late");
+    assertEquals(
+      client.resources.programs("local").programs.map(({ name }) => name),
+      ["Too late"],
+    );
+    client.dispose();
     assertEquals(await take(), []);
+    assertEquals(host.connected, undefined);
   } finally {
     client.resources.stop();
     client.dispose();
@@ -480,6 +487,100 @@ Deno.test("a runtime with two servers connects through test boundaries and dispo
   }
 });
 
+Deno.test("the runtime delivers accepted frames to the session and a removal retires its server", async () => {
+  const { runtime: client, environment, host } = runtime();
+  host.on("session.messages", { reply: { result: fixturePage("s1") } })
+    .allowSubscriptions("s1");
+  const frames: string[] = [];
+  const { receive, removeServer } = client.session;
+  client.session.receive = (id, frame) => {
+    if (!frame.t.startsWith("request.")) frames.push(`${id} ${frame.t}`);
+    receive(id, frame);
+  };
+  const removed: string[] = [];
+  client.session.removeServer = (id) => {
+    removed.push(id);
+    removeServer(id);
+  };
+  try {
+    await client.reload.ready;
+    client.sidecars.start();
+    await until(() => host.connected, "the server welcomed", {
+      advance: { environment, stepMs: 500, maxMs: 30_000 },
+    });
+    client.session.open({ sidecarId: "local", sessionID: "s1" });
+    await until(
+      () => client.session.state.continuity === "ready",
+      "the session page",
+    );
+    assertEquals(frames, ["local welcome"]);
+    // A patch without its baseline is refused by the index.
+    client.resources.receive("local", {
+      t: "index.patch",
+      rev: 7,
+      ops: [],
+    });
+    assertEquals(frames, ["local welcome"], "a refused frame stops there");
+    client.resources.receive("local", {
+      t: "index.snapshot",
+      rev: 1,
+      entries: [],
+    });
+    assertEquals(frames, ["local welcome", "local index.snapshot"]);
+
+    client.resources.remove("local");
+    assertEquals(removed, ["local"]);
+    assertEquals(client.session.state.selection, undefined);
+    assertEquals(
+      client.session.transcripts.get({ sidecarId: "local", sessionID: "s1" }),
+      undefined,
+    );
+  } finally {
+    client.session.stop();
+    client.resources.stop();
+    client.dispose();
+  }
+});
+
+Deno.test("dispose alone releases the open session and its server's connection", async () => {
+  const { runtime: client, environment, host } = runtime();
+  host.on("session.messages", { reply: { result: fixturePage("s1") } })
+    .allowSubscriptions("s1");
+  await client.reload.ready;
+  client.sidecars.start();
+  await until(() => host.connected, "the server welcomed", {
+    advance: { environment, stepMs: 500, maxMs: 30_000 },
+  });
+  client.session.open({ sidecarId: "local", sessionID: "s1" });
+  await until(
+    () => client.session.state.continuity === "ready",
+    "the session page",
+  );
+  const sent = (t: string) => host.frames.filter(({ frame }) => frame.t === t);
+  assertEquals(host.openSubscriptions().map((sub) => sub.sessionID), ["s1"]);
+  assertEquals(sent("unsubscribe"), []);
+  const unscripted = host.violations.length;
+  try {
+    client.dispose();
+    await drain();
+    assertEquals(host.openSubscriptions(), []);
+    // The session let go itself; closing the socket would only drop it.
+    assertEquals(sent("unsubscribe").map(({ frame }) => frame), [
+      { t: "unsubscribe", sessionID: "s1" },
+    ]);
+    assertEquals(host.connections.map(({ state }) => state), ["closed"]);
+    environment.advance(60_000);
+    await drain();
+    assertEquals(host.connections.length, 1, "nothing connects again");
+    assertEquals(host.violations.length, unscripted, "nothing is sent late");
+  } finally {
+    // The shell's own stops stay safe beside it, in either order.
+    client.session.stop();
+    client.resources.stop();
+    client.dispose();
+  }
+});
+
 Deno.test("a runtime without local storage never reads the page's principal", () => {
   const page = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
   const read: string[] = [];
@@ -569,4 +670,67 @@ Deno.test("transcript read progress runs on the runtime's environment", async ()
     client.resources.stop();
     client.dispose();
   }
+});
+
+/** Record the session panes the runtime commits to navigation. */
+function observedPanes(client: ReturnType<typeof runtime>["runtime"]) {
+  const panes: (string | undefined)[] = [];
+  const { observePane } = client.navigation;
+  client.navigation.observePane = (selection) => {
+    panes.push(selection?.sessionID);
+    observePane(selection);
+  };
+  return panes;
+}
+
+Deno.test("Settings covers the session pane until it closes", async () => {
+  const { runtime: client } = runtime();
+  const panes = observedPanes(client);
+  await client.reload.ready;
+  client.session.open({ sidecarId: "local", sessionID: "s1" });
+  await drain();
+  assertEquals(panes.at(-1), "s1");
+  client.navigation.showSettings();
+  await drain();
+  assertEquals(panes.at(-1), undefined);
+  client.navigation.closeSettings();
+  await drain();
+  assertEquals(panes.at(-1), "s1");
+  client.dispose();
+  const count = panes.length;
+  client.navigation.showSettings();
+  await drain();
+  assertEquals(panes.length, count, "a disposed runtime observes nothing");
+  client.session.stop();
+  client.resources.stop();
+});
+
+Deno.test("sign-in covers the session pane", async () => {
+  const { runtime: client, host } = runtime();
+  host.on("session", {
+    reply: () => ({
+      result: {
+        ...host.sessionStatus() as Record<string, unknown>,
+        authenticated: false,
+        authType: "password",
+      },
+    }),
+  });
+  const panes = observedPanes(client);
+  await client.reload.ready;
+  client.session.open({ sidecarId: "local", sessionID: "s1" });
+  await drain();
+  assertEquals(panes.at(-1), "s1");
+  client.sidecars.start();
+  await until(
+    () => client.sidecars.state.list[0].status === "login required",
+    "the server to ask for sign-in",
+    { observe: () => client.sidecars.state.list[0].status },
+  );
+  await drain();
+  assertEquals(client.session.state.selection?.sessionID, "s1");
+  assertEquals(panes.at(-1), undefined);
+  client.session.stop();
+  client.resources.stop();
+  client.dispose();
 });
