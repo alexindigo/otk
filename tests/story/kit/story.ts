@@ -13,6 +13,8 @@ export interface StoryStep {
 export interface StoryOptions {
   /** The scripted host; its violations fail the step that produced them. */
   host?: FakeHost;
+  /** Further servers of the story; their violations fail it too. */
+  others?: readonly FakeHost[];
   /** Extra revisions to report (for example a client owner's own). */
   revisions?: () => unknown;
   /** Disposal, run in reverse order after the story, pass or fail. */
@@ -64,12 +66,13 @@ export async function story(
   options: StoryOptions,
   steps: readonly (StoryStep | false | null | undefined)[],
 ): Promise<void> {
+  const hosts = [options.host ?? [], options.others ?? []].flat();
   const completed: string[] = [];
   let failure: StoryFailure | undefined;
   for (const current of steps) {
     if (!current) continue;
     try {
-      await runStep(current, options.host);
+      await runStep(current, hosts);
     } catch (cause) {
       failure = new StoryFailure(
         name,
@@ -91,14 +94,21 @@ export async function story(
 
 /** Run one step until it ends or the host records a violation: the host never
  * answers an unscripted call, so a step awaiting one would not end by itself. */
-async function runStep(current: StoryStep, host?: FakeHost): Promise<void> {
-  if (!host) return await current.run();
+async function runStep(
+  current: StoryStep,
+  hosts: readonly FakeHost[],
+): Promise<void> {
   const refuse = (violation: string): never => {
     throw new Error(`host violation: ${violation}`);
   };
-  await Promise.race([current.run(), host.violated.then(refuse)]);
-  const violation = host.violation();
-  if (violation) refuse(violation);
+  await Promise.race([
+    current.run(),
+    ...hosts.map((host) => host.violated.then(refuse)),
+  ]);
+  for (const host of hosts) {
+    const violation = host.violation();
+    if (violation) refuse(violation);
+  }
 }
 
 /** Run every disposal, last first, and return what they threw. */
@@ -118,15 +128,17 @@ async function cleanUp(
 
 function report(options: StoryOptions, completed: string[]): StoryReport {
   const host = options.host?.describe();
+  const others = (options.others ?? []).map((other) => other.describe());
+  const all = [host ?? [], others].flat();
   return {
     completed: [...completed],
     revisions: {
       ...(host ? { host: host.accepted } : {}),
       ...(options.revisions ? { client: observed(options.revisions) } : {}),
     },
-    pending: host?.pending ?? [],
-    subscriptions: host?.subscriptions ?? [],
-    violations: host?.violations ?? [],
+    pending: all.flatMap(({ pending }) => pending),
+    subscriptions: all.flatMap(({ subscriptions }) => subscriptions),
+    violations: all.flatMap(({ violations }) => violations),
   };
 }
 

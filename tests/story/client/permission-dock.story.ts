@@ -26,6 +26,7 @@ import { clientPage } from "../kit/client-page.ts";
 import { FakeHost } from "../kit/fake-host.ts";
 import { step, story } from "../kit/story.ts";
 import { DEFAULT_TURNS, until } from "../kit/waits.ts";
+import { viewEpoch } from "../kit/workspace.ts";
 
 const directory = "/project";
 const target: Selection = { sidecarId: "local", sessionID: "tstv1-ask" };
@@ -69,11 +70,6 @@ const ask = (id: string, time: number): PermissionRequest => ({
   detail: { kind: "generic", summary: id },
 });
 const first = ask("first", 1), second = ask("second", 2);
-
-/** The last view the client announced: it refuses baselines of older ones. */
-const viewEpoch = (host: FakeHost): number | undefined =>
-  host.frames.flatMap(({ frame }) => frame.t === "view" ? [frame.epoch] : [])
-    .at(-1);
 
 /** What the server knows: the native requests, and the evidence it published,
  * which trails them. */

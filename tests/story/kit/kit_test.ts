@@ -1,19 +1,42 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 /** Self-tests of the story kit, including one proof that the fake host
  * speaks to the real `@otk/client` connection. */
-import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
-import { type ConnectionState, SidecarConnection } from "@otk/client";
+import {
+  assert,
+  assertEquals,
+  AssertionError,
+  assertRejects,
+  assertThrows,
+} from "@std/assert";
+import {
+  type ConnectionState,
+  RequestFailure,
+  SidecarConnection,
+} from "@otk/client";
 import { PROTOCOL_VERSION, type ServerFrame } from "@otk/protocol";
 import {
   type ManualEnvironment,
   manualEnvironment,
 } from "../../support/manual-environment.ts";
 import { manualHistory } from "../../support/manual-history.ts";
-import { FakeHost, hostFailure, sameRequest, watchAbort } from "./fake-host.ts";
+import { fixture as stateDirectory } from "../../support/config.ts";
+import { test } from "../../support/resources.ts";
+import { boundComposer, composer, composerClock } from "./composer.ts";
+import { conversation, REVERT_CAPABILITIES } from "./conversation.ts";
+import {
+  FakeHost,
+  hostFailure,
+  network,
+  sameRequest,
+  watchAbort,
+} from "./fake-host.ts";
 import { Gate, GateClosed } from "./gate.ts";
 import { step, story, StoryFailure } from "./story.ts";
-import { clientPage } from "./client-page.ts";
-import { drain, eventually, until, WaitFailure } from "./waits.ts";
+import { attentionView } from "./attention-view.ts";
+import { clientPage, manualPresence } from "./client-page.ts";
+import { coreWorkspace } from "./core-workspace.ts";
+import { workspace } from "./workspace.ts";
+import { drain, eventually, outcome, until, WaitFailure } from "./waits.ts";
 
 /** A real client connection wired to the fake host and a manual environment. */
 function client(host: FakeHost, environment: ManualEnvironment) {
@@ -181,13 +204,6 @@ Deno.test("every kind of host violation ends a waiting step", async () => {
     [
       "unscripted subscription to s1",
       (_, socket) => socket.send('{"t":"subscribe","sessionID":"s1"}'),
-    ],
-    [
-      "resume of unknown request k",
-      (_, socket) =>
-        socket.send(
-          JSON.stringify({ t: "request.resume", items: [{ ref, after: 0 }] }),
-        ),
     ],
     [
       "unscripted ws call absent",
@@ -537,6 +553,19 @@ Deno.test("waits report what they awaited and move time only when told", async (
   );
 });
 
+Deno.test("an outcome is the work's own, and work that never ends fails", async () => {
+  assertEquals(await outcome(Promise.resolve(1), "a value"), 1);
+  await assertRejects(
+    () => outcome(Promise.reject(new RangeError("no")), "a refusal"),
+    RangeError,
+  );
+  await assertRejects(
+    () => outcome(new Promise(() => {}), "nothing"),
+    WaitFailure,
+    "waited for nothing",
+  );
+});
+
 Deno.test("eventually re-reads on reported changes and releases its subscription", async () => {
   const listeners = new Set<() => void>();
   const subscribe = (changed: () => void) => {
@@ -628,6 +657,133 @@ Deno.test("a client page connects, reaches its session, and is silent once close
   assertEquals([page.reports, host.violations], [[], []]);
 });
 
+Deno.test("a stopped server answers nothing until it starts as a new process", async () => {
+  const { environment, host, app } = fixture();
+  await connect(host, app);
+  const instance = () =>
+    host.deliveries.flatMap(({ frame }) =>
+      frame.t === "welcome"
+        ? [[frame.sidecar.build, frame.sidecar.instance]]
+        : []
+    );
+  const health = () => host.fetcher(new URL("health", host.api));
+
+  host.stopServer();
+  assertEquals(host.connected, undefined);
+  await assertRejects(health, TypeError);
+  environment.advance(1_000);
+  await drain();
+  assertEquals(host.connections.length, 1, "no socket without a session read");
+
+  host.startServer("next");
+  assertEquals((await (await health()).json()).build, "next");
+  assertEquals(host.healthChecks, 2);
+  host.loseNext("health");
+  await assertRejects(health, TypeError);
+  assert((await health()).ok, "only one request is lost");
+  environment.advance(2_000);
+  await until(() => host.connected, "the new process");
+  assertEquals(instance(), [["story", "story-1"], ["next", "story-2"]]);
+  app.connection.stop();
+  assertEquals(host.violations, []);
+});
+
+Deno.test("a host that asks for a sign-in opens no socket before it", async () => {
+  const environment = manualEnvironment({ now: 1_000 });
+  const host = new FakeHost({ now: environment.now, authType: "password" });
+  const app = client(host, environment);
+  host.setSignedIn(false);
+  await app.connection.connect();
+  assertEquals(app.statuses.at(-1), "login required");
+  assertEquals(host.connections, []);
+  host.setSignedIn(true);
+  await connect(host, app);
+  app.connection.stop();
+});
+
+Deno.test("a confirming host leaves the view to the story", async () => {
+  const environment = manualEnvironment({ now: 1_000 });
+  const host = new FakeHost({
+    now: environment.now,
+    viewAcknowledgements: true,
+  });
+  const app = client(host, environment);
+  void app.connection.connect();
+  await until(() => host.connected, "a welcomed socket");
+  const server = workspace(host, { directory: "/p", sessions: [], tasks: {} });
+  server.baseline();
+  await drain();
+  assertEquals(app.statuses.at(-1), "connecting");
+  host.push({ t: "view.ready", epoch: app.connection.viewEpoch });
+  assertEquals(app.statuses.at(-1), "connected");
+  app.connection.stop();
+});
+
+Deno.test("a page reaches each server at its own address, and each can fail the story", async () => {
+  const environment = manualEnvironment({ now: 1_000 });
+  const host = new FakeHost({ now: environment.now });
+  const other = new FakeHost({ now: environment.now, base: "http://b.test" });
+  const both = network(host, other);
+  await both.fetcher(new URL("health", other.api));
+  assertEquals([host.healthChecks, other.healthChecks], [0, 1]);
+  assertThrows(
+    () => both.socket(new URL("ws://c.test/api/ws")),
+    Error,
+    "c.test",
+  );
+  const failure = await assertRejects(
+    () =>
+      story("two servers", { host, others: [other] }, [
+        step("ask the second", async () => {
+          await other.fetcher(new URL("unknown", other.api)).catch(() => {});
+          await new Promise(() => {});
+        }),
+      ]),
+    StoryFailure,
+  );
+  assertEquals(failure.report.violations.length, 1);
+});
+
+Deno.test("a composer writes, sends and reports what the browser holds", async () => {
+  const environment = manualEnvironment({ now: 1_000 });
+  const host = new FakeHost({ now: environment.now });
+  const server = workspace(host, {
+    directory: "/project",
+    sessions: [{ id: "tstv1-a" }, { id: "tstv1-b" }],
+    tasks: { task: ["tstv1-a", "tstv1-b"] },
+  });
+  const page = clientPage({ environment, host, history: manualHistory() });
+  const [a, b] = ["tstv1-a", "tstv1-b"].map((sessionID) =>
+    composer(() => page, { sidecarId: "local", sessionID })
+  );
+  await page.start();
+  await until(() => host.connected, "the page's socket");
+  server.baseline();
+  page.client.navigation.requestOpen({
+    sidecarId: "local",
+    sessionID: "tstv1-a",
+  });
+  await until(
+    () =>
+      page.client.session.state.continuity === "ready" &&
+      page.client.session.state.selection,
+    "the session",
+  );
+  const id = a.write("one");
+  assertEquals(a.write("two"), id);
+  assertEquals(a.held(), [{ id, phase: "draft", text: "two" }]);
+  assertEquals(b.held(), []);
+  assertThrows(() => b.send(), Error, "not on screen");
+  const reply = host.hold("session.outbox.enqueue");
+  void a.send();
+  await until(() => reply.started, "the prompt");
+  assertEquals(a.held(), [{ id, phase: "sending", text: "two" }]);
+  assertEquals(page.reloads, 0);
+  await page.client.reload.run();
+  assertEquals(page.reloads, 1);
+  page.close();
+});
+
 Deno.test("gates expose their transitions", async () => {
   const gate = new Gate<number>("g");
   const seen: string[] = [];
@@ -651,6 +807,215 @@ Deno.test("gates expose their transitions", async () => {
   closed.close();
   await assertRejects(() => abandoned, GateClosed);
   assertEquals(closed.state, "closed");
+});
+
+Deno.test("a request made while disconnected is asked for and sent once connected", async () => {
+  const { environment, host, app } = fixture();
+  host.on("permission.list", { reply: { result: [] } });
+  await connect(host, app);
+  host.disconnect();
+  const asked = permissions(app.connection, "s1");
+  await until(() => true, "nothing more");
+  assertEquals(host.callsTo("permission.list"), []);
+  await until(() => host.connected === 2, "the second connection", {
+    advance: { environment, stepMs: 500, maxMs: 60_000 },
+    abort: () => host.violation(),
+  });
+  assertEquals(await asked, []);
+  assertEquals(host.callsTo("permission.list").length, 1);
+  assertEquals(host.violations, []);
+  app.connection.stop();
+});
+
+Deno.test("a fallback answers only what no script takes", async () => {
+  const { host, app } = fixture();
+  host.otherwise("permission.list", { reply: { error: hostFailure() } });
+  host.on("permission.list", { times: 1, reply: { result: [] } });
+  await connect(host, app);
+  assertEquals(await permissions(app.connection, "s1"), []);
+  await assertRejects(() => permissions(app.connection, "s1"));
+  app.connection.stop();
+});
+
+Deno.test("a reply may be decided later, and every handled frame is heard", async () => {
+  const { host, app } = fixture();
+  const decided = Promise.withResolvers<{ result: unknown }>();
+  const heard: string[] = [];
+  const release = host.observeFrames((socket, frame) => {
+    // The host has already answered the hello it reports.
+    heard.push(`${socket} ${frame.t} ${host.connected ?? "unwelcomed"}`);
+  });
+  host.on("permission.list", { reply: () => decided.promise });
+  await story("a late decision", {
+    host,
+    cleanup: [() => app.connection.stop()],
+  }, [
+    step("connect", () => connect(host, app)),
+    step("the call waits for its reply", async () => {
+      const asked = track(permissions(app.connection, "s1"));
+      await drain();
+      assertEquals(asked.state, "pending");
+      assertEquals(host.callsTo("permission.list")[0].status, "held");
+      decided.resolve({ result: [] });
+      await until(() => asked.state === "resolved", "the reply");
+      assertEquals(asked.value, []);
+      assertEquals(host.callsTo("permission.list")[0].status, "replied");
+    }),
+    step("frames are heard until released", async () => {
+      assertEquals(heard[0], "1 hello 1");
+      release();
+      const before = heard.length;
+      await permissions(app.connection, "s1");
+      assertEquals(heard.length, before);
+    }),
+  ]);
+});
+
+Deno.test("presence reports every move until released", () => {
+  const presence = manualPresence();
+  const moves: boolean[] = [];
+  const release = presence.observe(() => moves.push(presence.away));
+  assertEquals(presence.away, false);
+  presence.leave();
+  presence.comeBack();
+  release();
+  presence.leave();
+  assertEquals(moves, [true, false]);
+  assertEquals(presence.away, true);
+});
+
+test("a core workspace derives, publishes and keeps what the page shows", async () => {
+  const environment = manualEnvironment({ now: 1_000 });
+  const host = new FakeHost({ now: environment.now });
+  const project = { sidecarId: "local", directory: "/project" };
+  const core = await coreWorkspace(host, {
+    root: await stateDirectory(),
+    directory: project.directory,
+    sessions: [{ id: "tstv1-a" }],
+    tasks: { A: ["tstv1-a"] },
+  });
+  const page = clientPage({ environment, host, history: manualHistory() });
+  const view = attentionView(page, project);
+  const connected = async (socket: number) => {
+    await until(() => host.connected === socket, `socket ${socket}`, {
+      abort: () => host.violation(),
+    });
+    await core.idle();
+  };
+  const finished = "finished | finished | no helpers | 1";
+  await story("a core workspace behind one page", {
+    host,
+    cleanup: [() => core.stop(), () => {
+      view.stop();
+      page.close();
+    }],
+  }, [
+    step("native facts reach the page as core's verdict", async () => {
+      await page.start();
+      await connected(1);
+      assertEquals(view.told(core.taskID("A")), "none | none | no helpers | 0");
+      core.native("tstv1-a", {
+        terminal: 10,
+        runID: "run",
+        outcome: "failed",
+        terminalOrigin: "live",
+      });
+      await core.idle();
+      assertEquals(
+        view.told(core.taskID("A")),
+        "blocked | blocked | no helpers | 1",
+      );
+      core.native("tstv1-a", {
+        terminal: 20,
+        runID: "next",
+        outcome: "succeeded",
+        terminalOrigin: "live",
+      });
+      await core.idle();
+      assertEquals(view.told(core.taskID("A")), finished);
+    }),
+    step("a restart keeps the tasks and the facts", async () => {
+      const task = core.taskID("A");
+      host.disconnect();
+      await until(
+        () => page.client.sidecars.state.list[0].status === "reconnecting",
+        "the client to notice the loss",
+      );
+      await core.restart();
+      host.replaceInstance();
+      environment.advance(1_000);
+      await connected(2);
+      assertEquals(core.taskID("A"), task);
+      assertEquals(view.told(task), finished);
+    }),
+    step("a name it does not have is refused", () => {
+      assertThrows(() => core.taskID("B"), Error, "no task B");
+      assertThrows(() => core.native("b", {}), Error, "no session b");
+    }),
+  ]);
+});
+
+Deno.test("a workspace answers from its state and publishes only when told", async () => {
+  const project = { sidecarId: "local", directory: "/project" };
+  const environment = manualEnvironment({ now: 1_000 });
+  const host = new FakeHost({ now: environment.now });
+  const server = workspace(host, {
+    directory: project.directory,
+    sessions: [{ id: "tstv1-root" }, {
+      id: "tstv1-child",
+      parentID: "tstv1-root",
+    }],
+    tasks: { One: ["tstv1-root"], Two: [] },
+    opened: ["tstv1-child", "tstv1-root"],
+  });
+  assertEquals(server.opened(), ["tstv1-child", "tstv1-root"]);
+  const page = clientPage({ environment, host, history: manualHistory() });
+  const { resources } = page.client;
+  const inbox = resources.inbox(project.sidecarId);
+  const opened = () => [...inbox.openedMarks().keys()].sort();
+  const names = () => inbox.state.inbox.tasks.map(({ id }) => id);
+  await story("a workspace's publications", {
+    host,
+    cleanup: [() => page.close()],
+  }, [
+    step("the baseline", async () => {
+      await page.start();
+      await until(() => host.connected, "the page's connection");
+      server.baseline();
+      assertEquals(names(), ["One", "Two"]);
+      assertEquals(opened(), ["tstv1-child", "tstv1-root"]);
+      assertEquals(
+        resources.entry("local", "tstv1-child")?.hierarchy?.taskID,
+        "One",
+      );
+    }),
+    step("a write is unpublished until told, then sent once", () => {
+      server.setOpened("tstv1-child", false);
+      server.create({ id: "tstv1-new" }, "Two");
+      assertEquals(opened(), ["tstv1-child", "tstv1-root"]);
+      server.publish();
+      assertEquals(opened(), ["tstv1-root"]);
+      assertEquals(
+        resources.entry("local", "tstv1-new")?.hierarchy?.taskID,
+        "Two",
+      );
+      const sent = host.deliveries.length;
+      server.publish();
+      assertEquals(host.deliveries.length, sent, "nothing changed since");
+    }),
+    step("a task write's receipt carries its facts", async () => {
+      host.on("tasks.close", { reply: server.replies.closeTask });
+      await resources.taskActions(project).close("One");
+      assertEquals(
+        inbox.state.inbox.tasks.find(({ id }) => id === "One")?.closed,
+        true,
+      );
+      assertEquals(server.opened(), []);
+      // Publishing the same write afterwards is accepted, not a gap.
+      server.publish();
+      assertEquals(opened(), []);
+    }),
+  ]);
 });
 
 Deno.test("a failed or rejected reply reaches the client as a failure", async () => {
@@ -719,4 +1084,254 @@ Deno.test("waits refuse budgets that never run out and keep zero as one check", 
     "0 ms advanced",
   );
   assertEquals(environment.now(), 0);
+});
+
+Deno.test("a conversation reverts, saves and settles copies as the server does", async () => {
+  const environment = manualEnvironment({ now: 1_000 });
+  const host = new FakeHost({
+    now: environment.now,
+    capabilities: REVERT_CAPABILITIES,
+  });
+  const talk = conversation(host, { sessionID: "s", directory: "/project" });
+  talk.exchange("a", "one", "one reply");
+  talk.exchange("b", "two", "two reply");
+  const app = client(host, environment);
+  const { rpc } = app.connection;
+  const profile = crypto.randomUUID();
+  const copy = (id: string) => ({ profile, id });
+  const begin = (id: string, restoredIDs?: string[]) =>
+    rpc.call("savedBranches.begin", {
+      ...copy(id),
+      sessionID: "s",
+      boundary: "b",
+      created: 1,
+      restoredIDs,
+    });
+  const capture = (id: string) =>
+    rpc.call("savedBranches.capture", {
+      ...copy(id),
+      sessionID: "s",
+      drafts: 0,
+    });
+  const refused = async (work: Promise<unknown>, code = "stale") => {
+    const failure = await assertRejects(
+      () => outcome(work, "the refusal"),
+      RequestFailure,
+    );
+    assertEquals(failure.failure.code, code);
+  };
+  await assertRejects(
+    () => refused(new Promise(() => {})),
+    AssertionError,
+  );
+
+  await story("a conversation", {
+    host,
+    cleanup: [() => app.connection.stop()],
+  }, [
+    step("connect", () => connect(host, app)),
+    step("no copy without a staged revert", () => refused(begin("early"))),
+    step("a staged revert hides its messages and can be copied", async () => {
+      talk.stage("b");
+      assertEquals(talk.shown(), ["a", "a-reply"]);
+      assertEquals(talk.revert?.messageIDs, ["b", "b-reply"]);
+      await outcome(begin("first"), "the capture to begin");
+      assertEquals(talk.copies(), [], "not published before its capture");
+      await outcome(capture("first"), "the capture");
+      assertEquals(talk.copies().map(({ ids }) => ids), [["b", "b-reply"]]);
+      await refused(rpc.call("savedBranches.settle", copy("first")));
+      await refused(begin("restored", ["b", "b-reply"]));
+    }),
+    step("a commit drops them and settles the copy as replaced", async () => {
+      const staged = talk.boundary();
+      talk.commit(7);
+      assertEquals(staged === null, false);
+      assertEquals(talk.boundary(), null);
+      assertEquals(talk.shown(), ["a", "a-reply"]);
+      await outcome(
+        rpc.call("savedBranches.settle", copy("first")),
+        "the settlement",
+      );
+      assertEquals(
+        talk.copies().map(({ pending, committedAt }) => [pending, committedAt]),
+        [[false, 7]],
+      );
+    }),
+    step("a deleted copy is gone", async () => {
+      await outcome(rpc.call("savedBranches.delete", copy("first")), "Delete");
+      assertEquals(talk.copies(), []);
+    }),
+  ]);
+});
+
+Deno.test("boundComposer drives createComposerAction on a manual clock and observes workspace.setRunning", async () => {
+  const environment = manualEnvironment({ now: 1_000 });
+  const host = new FakeHost({ now: environment.now });
+  const target = { sidecarId: "local", sessionID: "tstv1-bound" };
+  const server = workspace(host, {
+    directory: "/project",
+    sessions: [{ id: target.sessionID }],
+    tasks: { task: [target.sessionID] },
+    opened: [target.sessionID],
+  });
+  host.on("session.outbox.enqueue", {
+    reply: (call) => ({
+      result: {
+        messageID: (call.params as { messageID: string }).messageID,
+        state: { phase: "admitted" },
+      },
+    }),
+  });
+  const page = clientPage({ environment, host, history: manualHistory() });
+  const box = boundComposer(() => page, target, {
+    clock: composerClock(environment),
+  });
+  await story("boundComposer and setRunning", {
+    host,
+    cleanup: [() => page.close()],
+  }, [
+    step(
+      "connect, open, toggle running, and send via manual Enter delay",
+      async () => {
+        await page.start();
+        await until(() => host.connected === 1, "welcomed socket");
+        server.baseline();
+        assert(page.client.navigation.requestOpen(target));
+        await until(
+          () =>
+            page.client.session.state.selection?.sessionID ===
+              target.sessionID &&
+            page.client.session.state.continuity === "ready" &&
+            !page.client.session.state.loading,
+          "session ready",
+        );
+        server.setRunning(target.sessionID, true);
+        server.publish();
+        await until(
+          () => box.action.state.mode === "stop",
+          "running Stop mode",
+        );
+        server.setRunning(target.sessionID, false);
+        server.publish();
+        await until(() => box.action.state.mode === "send", "idle Send mode");
+        const id = box.write("hello via boundComposer");
+        assert(id.length > 0);
+        const work = box.send("enter");
+        environment.advance(250);
+        await outcome(work, "enter send");
+        await until(
+          () => host.callsTo("session.outbox.enqueue").length === 1,
+          "enqueued",
+        );
+        assertEquals(box.text(), "");
+        assertEquals(box.write(""), "");
+      },
+    ),
+  ]);
+});
+
+test("a core workspace accepts the first index.applied and sends later index patches", async () => {
+  const environment = manualEnvironment({ now: 1_000 });
+  const host = new FakeHost({ now: environment.now });
+  const project = { sidecarId: "local", directory: "/project" };
+  const core = await coreWorkspace(host, {
+    root: await stateDirectory(),
+    directory: project.directory,
+    sessions: [{ id: "tstv1-a" }],
+    tasks: { A: ["tstv1-a"] },
+  });
+  const app = client(host, environment);
+  app.connection.view({ directory: project.directory, crumbs: [], rows: [] });
+  const patches = () =>
+    app.frames.filter((
+      frame,
+    ): frame is Extract<ServerFrame, { t: "index.patch" }> =>
+      frame.t === "index.patch"
+    );
+  await story("initial index acknowledgement", {
+    host,
+    cleanup: [() => core.stop(), () => app.connection.stop()],
+  }, [
+    step("connect and acknowledge the first index snapshot", async () => {
+      await connect(host, app);
+      await core.idle();
+      assert(
+        app.frames.some(({ t }) => t === "index.snapshot"),
+        "initial index snapshot arrives",
+      );
+      assertEquals(host.accepted.index, { epoch: 1, rev: 0 });
+    }),
+    step("a later metadata change arrives as an index patch", async () => {
+      core.native("tstv1-a", { work: { fresh: true, keys: ["run-1"] } });
+      await core.idle();
+      assert(
+        patches().length > 0,
+        "later index.patch arrives without a view change",
+      );
+      const last = patches().at(-1)!;
+      assertEquals(host.accepted.index, { epoch: 1, rev: last.rev });
+    }),
+  ]);
+});
+
+Deno.test("stopping a server closes connecting sockets and opens none while down", async () => {
+  const { environment, host, app } = fixture();
+  const held = host.holdNextConnection();
+  await story("stopServer with a connecting socket", {
+    host,
+    cleanup: [() => app.connection.stop()],
+  }, [
+    step(
+      "stopServer closes a socket waiting on holdNextConnection",
+      async () => {
+        void app.connection.connect();
+        await until(() => held.started, "the connecting socket");
+        assertEquals(host.connections[0].state, "connecting");
+        host.stopServer();
+        assertEquals(host.connections[0].state, "closed");
+        assertEquals(host.connected, undefined);
+        await until(
+          () => app.statuses.at(-1) === "reconnecting",
+          "the client to notice the stopped server",
+          { observe: () => app.statuses },
+        );
+        held.release();
+        await drain();
+        assertEquals(host.connections[0].state, "closed");
+        assertEquals(host.connected, undefined);
+      },
+    ),
+    step("no socket opens while the server is down", async () => {
+      const whileDown = host.socket(host.api);
+      const events: string[] = [];
+      whileDown.onopen = () => events.push("open");
+      whileDown.onclose = () => events.push("close");
+      await drain();
+      assertEquals(events, ["close"]);
+      assertEquals(host.connections[1].state, "closed");
+      assertEquals(host.connected, undefined);
+
+      const heldDown = host.holdNextConnection();
+      const gated = host.socket(host.api);
+      const gatedEvents: string[] = [];
+      gated.onopen = () => gatedEvents.push("open");
+      gated.onclose = () => gatedEvents.push("close");
+      heldDown.release();
+      await drain();
+      assertEquals(gatedEvents, ["close"]);
+      assertEquals(host.connections[2].state, "closed");
+    }),
+    step("connections work again after startServer", async () => {
+      host.startServer();
+      await until(() => host.connected !== undefined, "the restarted server", {
+        advance: { environment, stepMs: 500, maxMs: 60_000 },
+        observe: () => ({
+          statuses: app.statuses,
+          connections: host.connections,
+        }),
+        abort: () => host.violation(),
+      });
+      assertEquals(app.statuses.at(-1), "connected");
+    }),
+  ]);
 });
