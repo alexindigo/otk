@@ -28,7 +28,7 @@ import { absentAfterHydration } from "../../../core/digest/runtime.ts";
 import {
   InboxFeature,
   projectDeactivationAcknowledgements,
-  shouldRetireOpenedMark,
+  visibleOpenedAt,
 } from "../../../core/features/inbox.ts";
 import { IndexStore } from "../../../core/index/store.ts";
 import { RpcRegistry } from "../../../core/ws/registry.ts";
@@ -578,26 +578,14 @@ test("restored finishes respect per-run seen marks and retire when native hydrat
   }
 });
 
-test("archiving an opened session retires its opened tab mark", async () => {
+test("archiving an opened session hides its opened tab mark without mutating persistence", async () => {
+  assertEquals(visibleOpenedAt({ archived: false }, 10), 10);
+  assertEquals(visibleOpenedAt({ archived: true }, 10), undefined);
   assertEquals(
-    shouldRetireOpenedMark({ archived: false }, true),
-    false,
+    visibleOpenedAt({ archived: false, deleted: { at: 1, how: "otk" } }, 10),
+    undefined,
   );
-  assertEquals(
-    shouldRetireOpenedMark({ archived: true }, false),
-    false,
-  );
-  assertEquals(
-    shouldRetireOpenedMark({ archived: true }, true),
-    true,
-  );
-  assertEquals(
-    shouldRetireOpenedMark(
-      { archived: false, deleted: { at: 1, how: "otk" } },
-      true,
-    ),
-    true,
-  );
+  assertEquals(visibleOpenedAt(undefined, null), null);
   const db = new OtkDb(await fixture(), [
     projectsMigrations,
     tasksMigrations,
@@ -640,12 +628,21 @@ test("archiving an opened session retires its opened tab mark", async () => {
   );
   try {
     assertEquals(feature.sessionIsOpen("s-open"), true);
+    assertEquals(
+      feature.states.get(entityKey("session", "s-open"))?.opened,
+      true,
+    );
     index.upsert({ ...base, archived: true, timeUpdated: 3 });
     assertEquals(feature.sessionIsOpen("s-open"), false);
-    assertEquals(stores.seen.openedAmong("local", ["s-open"]), []);
     assertEquals(
       feature.states.get(entityKey("session", "s-open"))?.opened,
       undefined,
+    );
+    index.upsert({ ...base, archived: false, timeUpdated: 4 });
+    assertEquals(feature.sessionIsOpen("s-open"), true);
+    assertEquals(
+      feature.states.get(entityKey("session", "s-open"))?.opened,
+      true,
     );
   } finally {
     feature.close();

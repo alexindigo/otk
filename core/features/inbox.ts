@@ -194,12 +194,12 @@ export function identityMetadataStub(
   };
 }
 
-/** Archived or deleted sessions cannot remain explicitly open in a task strip. */
-export function shouldRetireOpenedMark(
-  entry: Pick<IndexMetadata, "archived" | "deleted">,
-  opened: boolean,
-): boolean {
-  return opened && (entry.archived === true || Boolean(entry.deleted));
+/** Archived or deleted sessions are never projected as open in a task strip. */
+export function visibleOpenedAt(
+  entry: Pick<IndexMetadata, "archived" | "deleted"> | undefined,
+  openedAt: number | null | undefined,
+): number | null | undefined {
+  return entry?.archived || entry?.deleted ? undefined : openedAt;
 }
 
 /** Current non-active unseen finishes in a project are acknowledged when the
@@ -789,7 +789,9 @@ export class InboxFeature implements FrameSource {
   /** Project-name defaults only admit open sessions in available tasks. */
   sessionIsOpen(id: string): boolean {
     const task = this.index.hierarchy.node(id)?.taskID;
-    return !!this.#opened.get(this.user)?.has(id) &&
+    const entry = this.index.getMetadata(id);
+    return !entry?.archived && !entry?.deleted &&
+      !!this.#opened.get(this.user)?.has(id) &&
       (!task || !this.#tasks.get(task)?.closed);
   }
   /** Keyed metadata from the retained open projection, not worktree history. */
@@ -797,7 +799,7 @@ export class InboxFeature implements FrameSource {
     for (const id of this.#opened.get(this.user)?.keys() ?? []) {
       if (!this.index.hierarchy.node(id)?.taskID) continue;
       const entry = this.index.getMetadata(id);
-      if (entry) yield entry;
+      if (entry && !entry.archived && !entry.deleted) yield entry;
     }
   }
   /** The last committed Inbox finish still unseen by this principal. */
@@ -944,7 +946,11 @@ export class InboxFeature implements FrameSource {
         this.#observe(entry);
         this.summaries.mark(id);
       },
-      (id) => this.#opened.get(this.user)?.get(id),
+      (id) =>
+        visibleOpenedAt(
+          this.index.getMetadata(id),
+          this.#opened.get(this.user)?.get(id),
+        ),
       (id) => this.index.hierarchy.node(id)?.membership,
       (id) => this.index.hierarchy.directory(id),
       (id) => !!this.#tasks.get(id)?.closed,
@@ -1889,18 +1895,6 @@ export class InboxFeature implements FrameSource {
   ): void {
     const s = this.stores;
     this.summaries.restoredFinish(entry.id);
-    if (entry.archived || entry.deleted) {
-      for (const user of new Set([...this.#opened.keys(), this.user])) {
-        if (
-          shouldRetireOpenedMark(
-            entry,
-            this.#opened.get(user)?.has(entry.id) === true,
-          )
-        ) {
-          s.seen.setOpened(user, entry.id, false, tx);
-        }
-      }
-    }
     this.#bindLegacyTerminal(entry, tx);
     const terminal = this.#newFinish(entry);
     if (terminal !== undefined) {
