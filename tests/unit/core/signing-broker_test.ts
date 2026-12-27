@@ -13,6 +13,7 @@ import {
   resolveBrokerSigningPolicy,
   resolveHostPublicKeyFingerprint,
   resolveHostSshTarget,
+  resolveSshAuthProject,
   signingProject,
 } from "../../../core/features/signing-broker.ts";
 
@@ -344,9 +345,10 @@ Deno.test("SSH auth uses the admitted checkout policy or, for new projects, the 
     await auth("/work/registered/subdir", "aur-atmosphera"),
     `error\nSSH auth key ${refB.fingerprint} for aur-atmosphera is not allowed by project registered\n`,
   );
-  for (const cwd of ["/outside", "/work/symlink", "/work/escaped"]) {
+  for (const cwd of ["/work/symlink", "/work/escaped"]) {
     assertEquals((await auth(cwd, "aur-atmosphera")).includes("outside"), true);
   }
+  assertEquals(await auth("/outside", "aur-atmosphera"), reply(b));
   assertEquals(await auth("/work/discovered", "aur-atmosphera"), reply(b));
   assertEquals(
     await auth("/work", "port-specific", profile.mounts, "2201"),
@@ -360,7 +362,172 @@ Deno.test("SSH auth uses the admitted checkout policy or, for new projects, the 
     { ref: refA, data: a, flags: 0, purpose: "ssh-userauth" },
     { ref: refB, data: b, flags: 0, purpose: "ssh-userauth" },
     { ref: refB, data: b, flags: 0, purpose: "ssh-userauth" },
+    { ref: refB, data: b, flags: 0, purpose: "ssh-userauth" },
   ]);
+});
+
+Deno.test("resolveSshAuthProject and answerSshAuth use container scope policy outside mounts without weakening mount checks", async () => {
+  const scopeKey = ed25519KeyBlob(71);
+  const otherProjectKey = ed25519KeyBlob(72);
+  const scopeRef = {
+    holderID: "local",
+    fingerprint: await fingerprint(scopeKey),
+  };
+  const otherRef = {
+    holderID: "local",
+    fingerprint: await fingerprint(otherProjectKey),
+  };
+  const scope = { kind: "program", id: "work-container" } as const;
+  const realPathCalls: string[] = [];
+  const checkoutCalls: string[] = [];
+  const ports = {
+    hostSshDir: "/host/.ssh",
+    realPath(path: string) {
+      realPathCalls.push(path);
+      if (path === "/work/symlink") return Promise.resolve("/outside");
+      if (path.startsWith("/home/user")) {
+        return Promise.reject(new Deno.errors.NotFound());
+      }
+      return Promise.resolve(path);
+    },
+    observedCommon: () => Promise.resolve(undefined),
+    observedCheckout(cwd: string) {
+      checkoutCalls.push(cwd);
+      if (cwd === "/work/escaped") {
+        return Promise.resolve({ root: cwd, common: "/outside/.git" });
+      }
+      return Promise.resolve({ root: "/work/repo", common: "/work/repo/.git" });
+    },
+    sshConfig(args: string[]) {
+      const host = args.at(-1);
+      const file = host === "other-project-host" ? "other.pub" : "scope.pub";
+      return Promise.resolve(
+        `hostname aur.archlinux.org\nuser aur\nport 22\nidentityfile /host/.ssh/${file}\n`,
+      );
+    },
+    stat: () => Promise.resolve({ isFile: true, size: 90 }),
+    readFile(path: string) {
+      const key = path.endsWith("/scope.pub")
+        ? scopeKey
+        : path.endsWith("/other.pub")
+        ? otherProjectKey
+        : undefined;
+      return key
+        ? Promise.resolve(
+          new TextEncoder().encode(`ssh-ed25519 ${encodeBase64(key)}\n`),
+        )
+        : Promise.reject(new Deno.errors.NotFound());
+    },
+  };
+  const policy = {
+    localHolderID: "local",
+    project: ({ root }: { root: string }) =>
+      root === "/work/repo" ? "other-project" : undefined,
+    desired: (project: string) =>
+      project === "other-project"
+        ? {
+          source: { kind: "project" as const, id: "other-project" },
+          key: otherRef,
+        }
+        : undefined,
+    desiredScope: (actual: typeof scope) => {
+      assertEquals(actual, scope);
+      return { source: scope, key: scopeRef };
+    },
+    pin: ({ fingerprint }: typeof scopeRef) =>
+      fingerprint === scopeRef.fingerprint ? scopeKey : otherProjectKey,
+    sign: () => Promise.resolve(Uint8Array.of(99)),
+  };
+
+  // Outside mounts (/home/user and container-local subdirs): returns undefined without touching host FS.
+  assertEquals(
+    await resolveSshAuthProject("/home/user", ["/work"], policy, ports),
+    undefined,
+  );
+  assertEquals(
+    await resolveSshAuthProject(
+      "/home/user/container-only",
+      ["/work"],
+      policy,
+      ports,
+    ),
+    undefined,
+  );
+  assertEquals(realPathCalls, []);
+  assertEquals(checkoutCalls, []);
+
+  // Unnormalized or invalid paths are rejected.
+  for (
+    const bad of [
+      "",
+      "relative/dir",
+      "/work/../outside",
+      "/work/./sub",
+      "/work//sub",
+      "/home/user/",
+      "/home/user\0x",
+    ]
+  ) {
+    await assertRejects(
+      () => resolveSshAuthProject(bad, ["/work"], policy, ports),
+      Error,
+      "Invalid signing directory path",
+    );
+  }
+
+  // Mount symlink escapes and git common-dir escapes are still rejected.
+  await assertRejects(
+    () => resolveSshAuthProject("/work/symlink", ["/work"], policy, ports),
+    Error,
+    "outside",
+  );
+  await assertRejects(
+    () => resolveSshAuthProject("/work/escaped", ["/work"], policy, ports),
+    Error,
+    "outside",
+  );
+
+  // Inside a mounted repo, the repo's project policy still wins.
+  assertEquals(
+    await resolveSshAuthProject("/work/repo", ["/work"], policy, ports),
+    "other-project",
+  );
+
+  const profile = {
+    directory: { path: "/broker", async validate() {} },
+    mounts: ["/work"],
+    scope,
+  };
+  const ask = async (
+    cwd: string,
+    host: string,
+    overrideScope: typeof scope | null = scope,
+  ) =>
+    await (await answerSigningRequest(
+      new Request(
+        `http://otk-signing/ssh-auth?${new URLSearchParams({ cwd, host })}`,
+      ),
+      { ...profile, scope: overrideScope ?? undefined },
+      policy,
+      () => Promise.resolve("a-1234567890"),
+      ports,
+    )).text();
+
+  // From /home/user, container scope policy is enforced strictly; other project's key is denied.
+  assertEquals(
+    await ask("/home/user", "aur@aur.archlinux.org"),
+    `auth\na-1234567890\naur.archlinux.org\naur\n22\nssh-ed25519 ${
+      encodeBase64(scopeKey)
+    }\n`,
+  );
+  assertEquals(
+    await ask("/home/user", "other-project-host"),
+    `error\nSSH auth key ${otherRef.fingerprint} for other-project-host is not allowed by program work-container\n`,
+  );
+  assertEquals(
+    await ask("/home/user", "aur@aur.archlinux.org", null),
+    "error\nno OTK signing key selected for /home/user\n",
+  );
 });
 
 Deno.test("stored SSH aliases take precedence and enforce user, port and key holder", async function () {

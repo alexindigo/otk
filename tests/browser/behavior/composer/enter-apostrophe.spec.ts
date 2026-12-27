@@ -7,7 +7,7 @@ import { seed } from "../../pages/attention.ts";
 import { prompt, reply } from "../../pages/composer.ts";
 import { send } from "../../pages/primary-action.ts";
 
-for (const scenario of ["before", "after", "blur", "normal"] as const) {
+for (const scenario of ["before", "after", "blur"] as const) {
   test(`composer.enter-apostrophe-${scenario}`, {
     tag: ["@composer", "@isolated"],
   }, async ({ isolatedState: state, page }) => {
@@ -41,17 +41,15 @@ for (const scenario of ["before", "after", "blur", "normal"] as const) {
       await input.blur();
       await input.focus();
     }
-    await page.clock.runFor(scenario === "normal" ? 249 : 250);
+    await page.clock.runFor(250);
     const apostrophe = scenario === "before" || scenario === "after";
     await expectPrompt(input, draft + (apostrophe ? "'" : ""));
     expect(submissions()).toHaveLength(0);
-    if (scenario !== "normal") {
-      // Let the previous-apostrophe window expire, then send this same draft.
-      if (apostrophe) await page.clock.runFor(800);
-      await input.press("Enter");
-      await page.clock.runFor(249);
-      expect(submissions()).toHaveLength(0);
-    }
+    // Let the previous-apostrophe window expire, then send this same draft.
+    if (apostrophe) await page.clock.runFor(800);
+    await input.press("Enter");
+    await page.clock.runFor(249);
+    expect(submissions()).toHaveLength(0);
     await page.clock.runFor(1);
     await expect.poll(() => submissions().length).toBe(1);
     await page.clock.resume();

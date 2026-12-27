@@ -80,11 +80,21 @@ test("visual.text-size-live-geometry-and-reload", {
     expect(checkboxLine).toBeCloseTo(20 * size / 100, 1);
     expect(checkbox!.width).toBeCloseTo(checkboxLine, 1);
     expect(checkbox!.height).toBeCloseTo(checkboxLine, 1);
-    const avatar =
-      (await page.locator(".otk-project-chip .otk-project-avatar").first()
-        .boundingBox())!;
-    expect(avatar.width).toBeCloseTo(18 * size / 100, 1);
-    expect(avatar.height).toBeCloseTo(18 * size / 100, 1);
+    const lamp = page.locator(".otk-project-chip-trigger .otk-status-light")
+      .first();
+    const lampBox = (await lamp.boundingBox())!;
+    const lampToken = await lamp.evaluate((el) => {
+      const probe = document.createElement("span");
+      probe.style.cssText =
+        "position:absolute;inline-size:var(--status-light-size)";
+      el.append(probe);
+      const width = probe.getBoundingClientRect().width;
+      probe.remove();
+      return width;
+    });
+    expect(lampToken).toBeCloseTo(10 * size / 100, 1);
+    expect(lampBox.width).toBeCloseTo(lampToken, 1);
+    expect(lampBox.height).toBeCloseTo(lampToken, 1);
     const heading =
       (await settings.locator(".otk-view-header h1").boundingBox())!;
     const appearance =

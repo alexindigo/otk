@@ -18,6 +18,7 @@ export function projectPlacement(input: {
   dependencies?: number;
   liveWork?: true;
   inactive: boolean;
+  added?: boolean;
   hasSessions: boolean;
 }): ProjectPlacement {
   const live = input.liveWork || input.status === "working" ||
@@ -33,7 +34,8 @@ export function projectPlacement(input: {
     ? "archived"
     : input.inactive && !groupedChild && input.status === "none"
     ? "inactive"
-    : input.hasSessions || input.status !== "none"
+    : input.hasSessions || (input.added && !input.inactive) ||
+        input.status !== "none"
     ? "live"
     : "discovered";
   return {

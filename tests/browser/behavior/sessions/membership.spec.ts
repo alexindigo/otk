@@ -53,9 +53,6 @@ test("sessions.create-in-task-retains-concurrent-authoritative-membership", {
   await expect(page.locator(`[data-crumb="${created}"]`)).toBeVisible();
   await expect(page.locator("[data-session=tstv1-kept]")).toBeVisible();
   await expect(page.locator("[data-session=tstv1-added]")).toBeVisible();
-  await expect(page.locator("[data-crumb=tstv1-kept]")).toHaveCount(0);
-  await expect(page.locator("[data-crumb=tstv1-added]")).toHaveCount(0);
-  await expect(page.locator("[data-crumb=tstv1-otk]")).toHaveCount(0);
   await expect(page.locator("[data-crumb]")).toHaveCount(1);
   expect(
     (await state.product("tasks.list", { directory: state.directory }))[0]

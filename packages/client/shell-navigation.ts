@@ -61,7 +61,7 @@ import {
   type Selection,
 } from "./session.ts";
 import { createState, type StateFactory } from "./state.ts";
-import { LOCAL_SIDECAR } from "./sidecars.ts";
+import { LOCAL_SIDECAR, type SidecarState } from "./sidecars.ts";
 import { browserEnvironment, type ClientEnvironment } from "./environment.ts";
 import {
   buildDraftCreateParams,
@@ -428,6 +428,22 @@ export function readyRowPause(environment: ClientEnvironment): Promise<void> {
   return new Promise((resolve) =>
     environment.setTimeout(resolve, READY_ROW_PAUSE_MS)
   );
+}
+
+/** The conversation the shell shows: the pane's session or waiting creation,
+ * none while Settings, first-run setup or sign-in covers it. */
+export function conversationPane(o: {
+  settings: boolean;
+  /** The local server's connection. */
+  status: SidecarState["status"] | undefined;
+  pane(): ReturnType<ShellNavigation["pane"]>;
+}): Pick<ReturnType<ShellNavigation["pane"]>, "session" | "waiting"> {
+  if (
+    o.settings || o.status === "setup required" ||
+    o.status === "login required"
+  ) return {};
+  const { session, waiting } = o.pane();
+  return { session, waiting };
 }
 
 /** One owner for accepted routes, creation intents and viewed-session bookkeeping. */

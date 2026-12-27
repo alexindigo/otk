@@ -37,167 +37,193 @@ export function readableLabel(el: Element) {
 /** Observe the actual paint-bearing SVG, lamp body and selection backgrounds,
  * not the button boxes (which hid the load-order defect on the style scene). */
 export async function sidebarGeometry(page: Page, compact = false) {
-  const rows = await page.locator(".otk-project-inbox").evaluate((root) => {
-    const box = (el: Element) => {
-      const r = el.getBoundingClientRect();
-      return {
-        x: r.x,
-        right: r.right,
-        y: r.y,
-        bottom: r.bottom,
-        w: r.width,
-        h: r.height,
-      };
-    };
-    const visible = (el: Element) => {
-      if (
-        el.getBoundingClientRect().width <= 0 ||
-        el.getBoundingClientRect().height <= 0
-      ) return false;
-      for (let p: Element | null = el; p && p !== root; p = p.parentElement) {
-        const s = getComputedStyle(p);
-        if (
-          s.visibility === "hidden" || s.display === "none" ||
-          Number(s.opacity) === 0
-        ) return false;
-      }
-      return true;
-    };
-    return Array.from(root.querySelectorAll(".otk-tree-heading")).filter(
-      visible,
-    )
-      .filter((heading) =>
-        heading.querySelector(
-          ":scope > .otk-section-header, :scope > .otk-tree-frame > .otk-tree-label .otk-sidebar-row",
-        )
-      )
-      .map((heading) => {
-        const section = heading.querySelector(":scope > .otk-section-header");
-        const frame = heading.querySelector(":scope > .otk-tree-frame")!;
-        const row = section ?? frame.querySelector(".otk-sidebar-row")!;
-        const name = row.querySelector(
-          ".otk-sidebar-title-text, .otk-disclosure-label .otk-control-label",
-        );
-        const textLabel = row.querySelector(
-          ".otk-sidebar-label, .otk-disclosure-label",
-        );
-        const label = textLabel ?? row;
-        const style = getComputedStyle(label);
-        const textStyle = getComputedStyle(name ?? label);
-        const probe = document.createElement("span");
-        Object.assign(probe.style, {
-          position: "fixed",
-          visibility: "hidden",
-          display: "block",
-          inlineSize: "6ch",
-          fontFamily: textStyle.fontFamily,
-          fontSize: textStyle.fontSize,
-          fontWeight: textStyle.fontWeight,
-        });
-        document.body.append(probe);
-        const sixCharacters = probe.getBoundingClientRect().width;
-        probe.remove();
-        const range = document.createRange();
-        range.selectNodeContents(name ?? label);
-        const fullText = range.getBoundingClientRect().width;
-        const required = section ? fullText : Math.min(sixCharacters, fullText);
-        const lamp = heading.querySelector(".otk-lamp-body");
-        const svg = heading.querySelector(
-          ":scope > .otk-tree-trigger-slot .otk-disclosure-icon svg, :scope > .otk-section-header .otk-disclosure-icon svg",
-        );
-        const meta = row.querySelector(".otk-sidebar-meta");
-        const icon = row.querySelector(
-          ".otk-sidebar-icon, .otk-disclosure-lead",
-        );
-        const selection =
-          heading.querySelector(".otk-sidebar-selection.is-selected") ??
-            (heading.matches(".otk-sidebar-selection.is-selected")
-              ? heading
-              : null);
-        const painted = [
-          svg,
-          lamp,
-          row.querySelector(".otk-project-avatar"),
-          textLabel,
-          row.querySelector(".otk-project-visit"),
-        ]
-          .filter((e): e is Element => !!e && visible(e)).map((e) => ({
-            kind: e.tagName === "svg" ? "disclosure" : e.className,
-            ...box(e),
-          }));
-        let highlight = null;
-        if (selection) {
-          highlight = box(selection);
-          const mark = heading.querySelector(".otk-tree-selection-mark");
-          if (mark) painted.push({ kind: "selection", ...box(mark) });
-          const hs = getComputedStyle(heading),
-            ss = getComputedStyle(selection);
-          const paint = hs.backgroundImage !== "none"
-            ? { el: heading, s: hs }
-            : { el: selection, s: ss };
-          const r = box(paint.el),
-            [w, h] = paint.s.backgroundSize.split(" ").map(parseFloat);
-          const inset = parseFloat(paint.s.backgroundPositionX) || 0;
-          if (!mark && Number.isFinite(w) && Number.isFinite(h)) {
-            painted.push({
-              kind: "selection",
-              x: r.x + inset,
-              right: r.x + inset + w,
-              y: r.y + (r.h - h) / 2,
-              bottom: r.y + (r.h + h) / 2,
-              w,
-              h,
-            });
-          }
-        }
-        const availability = row.querySelector(".otk-project-availability");
-        const availabilityClip = availability?.closest(
-          ".otk-sidebar-meta, .otk-sidebar-label",
-        );
+  const { rail, rows } = await page.locator(".otk-project-inbox").evaluate(
+    (root) => {
+      const box = (el: Element) => {
+        const r = el.getBoundingClientRect();
         return {
-          text: row.textContent,
-          heading: box(heading),
-          depth: Number(
-            heading.closest("[data-tree-node]")?.getAttribute("data-depth") ??
-              0,
-          ),
-          painted,
-          label: box(label),
-          lampSlot: box(frame.querySelector(".otk-tree-node-lane")!),
-          iconSlot: icon ? box(icon) : null,
-          section: !!section,
-          labelText: box(name ?? label),
-          required,
-          whiteSpace: style.whiteSpace,
-          highlight,
-          availability: availability && visible(availability)
-            ? {
-              left: box(availability).x,
-              right: box(availability).right,
-              clipLeft: box(availabilityClip!).x,
-              clipRight: box(availabilityClip!).right,
-            }
-            : null,
-          meta: meta ? box(meta) : null,
-          hasMeta: !!row.querySelector(
-            ".otk-sidebar-meta .otk-meta-item, .otk-sidebar-control",
-          ),
-          facts: Array.from(
-            row.querySelectorAll(".otk-meta-item"),
-          )
-            .filter(visible).map((item) => {
-              const clip = item.parentElement!;
-              return {
-                text: item.textContent,
-                clipping: item.scrollWidth > item.clientWidth + .5 ||
-                  box(item).x < box(clip).x - .5 ||
-                  box(item).right > box(clip).right + .5,
-              };
-            }),
-          lamp: lamp && visible(lamp) ? box(lamp) : null,
+          x: r.x,
+          right: r.right,
+          y: r.y,
+          bottom: r.bottom,
+          w: r.width,
+          h: r.height,
         };
-      });
-  });
+      };
+      const visible = (el: Element) => {
+        if (
+          el.getBoundingClientRect().width <= 0 ||
+          el.getBoundingClientRect().height <= 0
+        ) return false;
+        for (let p: Element | null = el; p && p !== root; p = p.parentElement) {
+          const s = getComputedStyle(p);
+          if (
+            s.visibility === "hidden" || s.display === "none" ||
+            Number(s.opacity) === 0
+          ) return false;
+        }
+        return true;
+      };
+      return {
+        rail: box(root),
+        rows: Array.from(root.querySelectorAll(".otk-tree-heading")).filter(
+          visible,
+        )
+          .filter((heading) =>
+            heading.querySelector(
+              ":scope > .otk-section-header, :scope > .otk-tree-frame > .otk-tree-label .otk-sidebar-row",
+            )
+          )
+          .map((heading) => {
+            const section = heading.querySelector(
+              ":scope > .otk-section-header",
+            );
+            const frame = heading.querySelector(":scope > .otk-tree-frame")!;
+            const row = section ?? frame.querySelector(".otk-sidebar-row")!;
+            const name = row.querySelector(
+              ".otk-sidebar-title-text, .otk-disclosure-label .otk-control-label",
+            );
+            const textLabel = row.querySelector(
+              ".otk-sidebar-label, .otk-disclosure-label",
+            );
+            const label = textLabel ?? row;
+            const style = getComputedStyle(label);
+            const textStyle = getComputedStyle(name ?? label);
+            const probe = document.createElement("span");
+            Object.assign(probe.style, {
+              position: "fixed",
+              visibility: "hidden",
+              display: "block",
+              inlineSize: "6ch",
+              fontFamily: textStyle.fontFamily,
+              fontSize: textStyle.fontSize,
+              fontWeight: textStyle.fontWeight,
+            });
+            document.body.append(probe);
+            const sixCharacters = probe.getBoundingClientRect().width;
+            probe.remove();
+            const range = document.createRange();
+            range.selectNodeContents(name ?? label);
+            const fullText = range.getBoundingClientRect().width;
+            const required = section
+              ? fullText
+              : Math.min(sixCharacters, fullText);
+            const lamp = heading.querySelector(".otk-lamp-body");
+            const svg = heading.querySelector(
+              ":scope > .otk-tree-trigger-slot .otk-disclosure-icon svg, :scope > .otk-section-header .otk-disclosure-icon svg",
+            );
+            const meta = row.querySelector(".otk-sidebar-meta");
+            const icon = row.querySelector(
+              ".otk-sidebar-icon, .otk-disclosure-lead",
+            );
+            const selection =
+              heading.querySelector(".otk-sidebar-selection.is-selected") ??
+                (heading.matches(".otk-sidebar-selection.is-selected")
+                  ? heading
+                  : null);
+            const painted = [
+              svg,
+              lamp,
+              row.querySelector(".otk-project-avatar"),
+              textLabel,
+              row.querySelector(".otk-project-visit"),
+            ]
+              .filter((e): e is Element => !!e && visible(e)).map((e) => ({
+                kind: e.tagName === "svg" ? "disclosure" : e.className,
+                ...box(e),
+              }));
+            let highlight = null;
+            if (selection) {
+              highlight = box(selection);
+              const mark = heading.querySelector(".otk-tree-selection-mark");
+              if (mark) painted.push({ kind: "selection", ...box(mark) });
+              const hs = getComputedStyle(heading),
+                ss = getComputedStyle(selection);
+              const paint = hs.backgroundImage !== "none"
+                ? { el: heading, s: hs }
+                : { el: selection, s: ss };
+              const r = box(paint.el),
+                [w, h] = paint.s.backgroundSize.split(" ").map(parseFloat);
+              const inset = parseFloat(paint.s.backgroundPositionX) || 0;
+              if (!mark && Number.isFinite(w) && Number.isFinite(h)) {
+                painted.push({
+                  kind: "selection",
+                  x: r.x + inset,
+                  right: r.x + inset + w,
+                  y: r.y + (r.h - h) / 2,
+                  bottom: r.y + (r.h + h) / 2,
+                  w,
+                  h,
+                });
+              }
+            }
+            const availability = row.querySelector(".otk-project-availability");
+            const content = row.querySelector(".otk-sidebar-row-grid");
+            const availabilityClip = availability?.closest(
+              ".otk-sidebar-meta, .otk-sidebar-label",
+            );
+            return {
+              text: row.textContent,
+              heading: box(heading),
+              frame: box(frame),
+              hasRowSurface: heading.classList.contains("has-row-surface"),
+              depth: Number(
+                heading.closest("[data-tree-node]")?.getAttribute(
+                  "data-depth",
+                ) ??
+                  0,
+              ),
+              painted,
+              label: box(label),
+              lampSlot: box(frame.querySelector(".otk-tree-node-lane")!),
+              iconSlot: icon ? box(icon) : null,
+              section: !!section,
+              labelText: box(name ?? label),
+              required,
+              whiteSpace: style.whiteSpace,
+              highlight,
+              navigation: selection?.classList.contains("otk-navigation") ??
+                false,
+              selectionShadow: selection
+                ? getComputedStyle(selection).boxShadow
+                : "",
+              selectionFill: selection
+                ? getComputedStyle(selection).backgroundColor
+                : "",
+              contentStart: content
+                ? box(content).x +
+                  parseFloat(getComputedStyle(content).paddingInlineStart)
+                : undefined,
+              availability: availability && visible(availability)
+                ? {
+                  left: box(availability).x,
+                  right: box(availability).right,
+                  clipLeft: box(availabilityClip!).x,
+                  clipRight: box(availabilityClip!).right,
+                }
+                : null,
+              meta: meta ? box(meta) : null,
+              hasMeta: !!row.querySelector(
+                ".otk-sidebar-meta .otk-meta-item, .otk-sidebar-control",
+              ),
+              facts: Array.from(
+                row.querySelectorAll(".otk-meta-item"),
+              )
+                .filter(visible).map((item) => {
+                  const clip = item.parentElement!;
+                  return {
+                    text: item.textContent,
+                    clipping: item.scrollWidth > item.clientWidth + .5 ||
+                      box(item).x < box(clip).x - .5 ||
+                      box(item).right > box(clip).right + .5,
+                  };
+                }),
+              lamp: lamp && visible(lamp) ? box(lamp) : null,
+            };
+          }),
+      };
+    },
+  );
   // A single Playwright step per snapshot keeps trace recording bounded
   // while still checking every row, pair, and tolerance in every state.
   const violations: { contract: string; actual: unknown }[] = [];
@@ -216,8 +242,8 @@ export async function sidebarGeometry(page: Page, compact = false) {
       { row: row.text, y: row.heading.y, bottom },
     );
     bottom = row.heading.bottom;
-    if (!compact && !row.section && row.iconSlot) {
-      const current = [row.lampSlot.x, row.iconSlot.x],
+    if (!compact && !row.section) {
+      const current = [row.lampSlot.x, row.iconSlot?.x ?? row.label.x],
         previous = edges.get(row.depth);
       if (previous) {
         current.forEach((edge, i) =>
@@ -238,11 +264,19 @@ export async function sidebarGeometry(page: Page, compact = false) {
           { row: row.text, x: row.label.x, labelEdge },
         );
       }
-      check(
-        Math.abs(row.label.x - row.iconSlot.right) <= .5,
-        "label starts after the artwork track",
-        { row: row.text, x: row.label.x, artworkRight: row.iconSlot.right },
-      );
+      if (row.iconSlot) {
+        check(
+          Math.abs(row.label.x - row.iconSlot.right) <= .5,
+          "label starts after the artwork track",
+          { row: row.text, x: row.label.x, artworkRight: row.iconSlot.right },
+        );
+      } else {
+        check(
+          Math.abs(row.label.x - row.contentStart!) <= .5,
+          "an artwork-free label starts at its content track",
+          { row: row.text, x: row.label.x, contentStart: row.contentStart },
+        );
+      }
     }
     if (!compact) {
       check(
@@ -308,11 +342,21 @@ export async function sidebarGeometry(page: Page, compact = false) {
     }
     const mark = row.painted.find((p) => p.kind === "selection");
     if (row.highlight) {
-      check(
-        !!mark,
-        "every selected row kind paints its mark, in column and rail",
-        row.text,
-      );
+      if (row.navigation) {
+        check(
+          !mark && row.selectionShadow.includes("1.5px") &&
+            row.selectionShadow.includes("inset") &&
+            row.selectionFill === "rgba(0, 0, 0, 0)",
+          "selected navigation paints an inset outline without a mark or fill",
+          row,
+        );
+      } else {
+        check(
+          !!mark,
+          "every selected non-navigation row paints its mark, in column and rail",
+          row.text,
+        );
+      }
     }
     const disclosure = row.painted.find((p) => p.kind === "disclosure");
     if (!compact && disclosure) {
@@ -326,11 +370,20 @@ export async function sidebarGeometry(page: Page, compact = false) {
       } else disclosures.set(row.depth, disclosure.x);
     }
     if (disclosure && row.highlight) {
-      check(
-        disclosure.right <= row.highlight.x - .5,
-        "painted disclosure stays outside the selection highlight",
-        { disclosure, highlight: row.highlight },
-      );
+      if (row.navigation) {
+        check(
+          disclosure.x >= row.highlight.x - .5 &&
+            disclosure.right <= row.highlight.right + .5,
+          "painted project disclosure stays inside its selection outline",
+          { disclosure, highlight: row.highlight },
+        );
+      } else {
+        check(
+          disclosure.right <= row.highlight.x - .5,
+          "painted disclosure stays outside the selection highlight",
+          { disclosure, highlight: row.highlight },
+        );
+      }
     }
     if (mark && row.highlight) {
       check(
@@ -350,6 +403,30 @@ export async function sidebarGeometry(page: Page, compact = false) {
       "every compact lamp shares its axis, including Archived",
       lamps,
     );
+    for (const row of rows) {
+      if (row.section || !row.hasRowSurface || !row.lamp) continue;
+      const frameCenterX = row.frame.x + row.frame.w / 2;
+      const frameCenterY = row.frame.y + row.frame.h / 2;
+      const lampCenterX = row.lamp.x + row.lamp.w / 2;
+      const lampCenterY = row.lamp.y + row.lamp.h / 2;
+      check(
+        Math.abs(frameCenterX - lampCenterX) <= 1 &&
+          Math.abs(frameCenterY - lampCenterY) <= 1,
+        "compact row frame and lamp share one center",
+        { row: row.text, frame: row.frame, lamp: row.lamp },
+      );
+      check(
+        row.lamp.x >= row.frame.x && row.lamp.right <= row.frame.right &&
+          row.lamp.y >= row.frame.y && row.lamp.bottom <= row.frame.bottom,
+        "compact lamp lies fully inside its row frame",
+        { row: row.text, frame: row.frame, lamp: row.lamp },
+      );
+      check(
+        row.frame.x >= rail.x && row.frame.right <= rail.right,
+        "compact row frame stays inside the rail",
+        { row: row.text, frame: row.frame, rail },
+      );
+    }
   }
   expect.soft(violations, "sidebar row geometry").toEqual([]);
   return rows;

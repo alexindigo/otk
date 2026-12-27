@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
-import { legacySigningEnvironment } from "../signing.ts";
+import { launchSshProgram, legacySigningEnvironment } from "../signing.ts";
+
+Deno.test("launchSshProgram targets /usr/local/bin/ssh", () => {
+  assertEquals(launchSshProgram, "/usr/local/bin/ssh");
+});
 
 Deno.test("legacy launch signing restores the original Git environment on Start", () => {
   const env = [

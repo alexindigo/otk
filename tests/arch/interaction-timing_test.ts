@@ -81,7 +81,7 @@ Deno.test("lamp animation and pulse lifetime consume the same component duration
 });
 
 Deno.test("interrupt admission deadline and disarming timer share one owner policy", async () => {
-  const source = await component("components/Prompt.tsx");
+  const source = await component("../client/interrupt-confirmation.ts");
   const disarm = timers(source, 5000);
   assertEquals(disarm.length, 1);
   const deadline = source.all.filter((node): node is t.BinaryExpression =>

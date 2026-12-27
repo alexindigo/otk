@@ -40,6 +40,7 @@ import {
 import {
   type DockerSigning,
   launchSigningProgram,
+  launchSshProgram,
   legacySigningEnvironment,
 } from "./signing.ts";
 import { type DockerTargets, launchTargetsProgram } from "./targets.ts";
@@ -1064,6 +1065,15 @@ export class DockerInstance {
           0o700,
         );
         mount(wrapper, launchSigningProgram, "ro");
+        if (this.#ports.signing.sshWrapper) {
+          const sshWrapper = join(paths.control, "otk-ssh");
+          await writePrivate(
+            sshWrapper,
+            this.#ports.signing.sshWrapper,
+            0o700,
+          );
+          mount(sshWrapper, launchSshProgram, "ro");
+        }
       }
       if (this.#ports.targets) {
         const wrapper = join(paths.control, "otk-target");

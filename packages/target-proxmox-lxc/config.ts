@@ -3,6 +3,7 @@ import { isAbsolute } from "@std/path";
 import {
   TargetError,
   type TargetProviderDescriptor,
+  validateTargetForkOverrides,
 } from "@otk/target-contract";
 import {
   validateSshHost,
@@ -19,6 +20,10 @@ export const PROXMOX_MIN_CTID = 100;
 export const PROXMOX_MAX_CTID = 999_999_999;
 export const DEFAULT_POOL_CTID_MIN = 9000;
 export const DEFAULT_POOL_CTID_MAX = 9999;
+export const PROXMOX_MIN_CORES = 1;
+export const PROXMOX_MAX_CORES = 32;
+export const PROXMOX_MIN_MEMORY_MIB = 256;
+export const PROXMOX_MAX_MEMORY_MIB = 65_536;
 
 /** Allowlist of fields safe to return in `publicConfig` (NEVER includes `apiTokenRef` or secrets). */
 export const PROXMOX_LXC_PUBLIC_CONFIG_KEYS = [
@@ -381,6 +386,91 @@ export interface ProxmoxLxcPoolConfig extends ProxmoxBaseConfig {
   readonly cloneMode: ProxmoxCloneMode;
   readonly maxInstances: number;
   readonly maxTtlHours: number;
+}
+
+export interface ProxmoxLxcForkOverrides {
+  readonly cores?: number;
+  readonly memory?: number;
+}
+
+const PROXMOX_FORK_OVERRIDE_KEYS = new Set(["cores", "memory"]);
+
+function parseForkIntOverride(
+  value: unknown,
+  field: "cores" | "memory",
+  min: number,
+  max: number,
+): number | undefined {
+  if (value === undefined) return undefined;
+  let num: unknown;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      throw new TargetError(
+        "invalid_override",
+        `${field} must be an integer between ${min} and ${max}`,
+        { status: 400 },
+      );
+    }
+    num = Number(trimmed);
+  } else if (typeof value === "number") {
+    num = value;
+  } else {
+    throw new TargetError(
+      "invalid_override",
+      `${field} must be an integer between ${min} and ${max}`,
+      { status: 400 },
+    );
+  }
+  if (
+    typeof num !== "number" ||
+    !Number.isSafeInteger(num) ||
+    num < min ||
+    num > max
+  ) {
+    throw new TargetError(
+      "invalid_override",
+      `${field} must be an integer between ${min} and ${max}`,
+      { status: 400 },
+    );
+  }
+  return num;
+}
+
+/** Validate per-fork resource overrides (`cores` 1..32, `memory` 256..65536 MiB) for Proxmox LXC pools. */
+export function validateProxmoxLxcForkOverrides(
+  raw?: Readonly<Record<string, unknown>>,
+): ProxmoxLxcForkOverrides {
+  const requested = validateTargetForkOverrides(raw);
+  if (!requested) return {};
+  const keys = Object.keys(requested);
+  if (keys.length === 0) return {};
+  const unknown = keys.filter((key) => !PROXMOX_FORK_OVERRIDE_KEYS.has(key));
+  if (unknown.length > 0) {
+    throw new TargetError(
+      "invalid_override",
+      `Unsupported Proxmox LXC fork override${
+        unknown.length === 1 ? "" : "s"
+      }: ${unknown.sort().join(", ")}`,
+      { status: 400 },
+    );
+  }
+  const cores = parseForkIntOverride(
+    requested.cores,
+    "cores",
+    PROXMOX_MIN_CORES,
+    PROXMOX_MAX_CORES,
+  );
+  const memory = parseForkIntOverride(
+    requested.memory,
+    "memory",
+    PROXMOX_MIN_MEMORY_MIB,
+    PROXMOX_MAX_MEMORY_MIB,
+  );
+  return {
+    ...(cores !== undefined ? { cores } : {}),
+    ...(memory !== undefined ? { memory } : {}),
+  };
 }
 
 const NODE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9-]{0,62}$/;

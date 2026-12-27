@@ -11,6 +11,7 @@ import type { PopoverControl } from "./surface/Popover.tsx";
 import FeedbackStatus from "./FeedbackStatus.tsx";
 import { CopyIcon, SettingsIcon } from "./ChromeIcons.tsx";
 import Icon from "./Icon.tsx";
+import { projectAvatarFace } from "./project-avatar.ts";
 import "./ProjectChip.css" with { type: "text" };
 
 export function ProjectAvatar(
@@ -19,27 +20,41 @@ export function ProjectAvatar(
     icon?: string;
     color?: string;
     size?: "control" | "compact";
+    fallback?: "initial" | "none";
   },
 ): Element {
   const [failed, setFailed] = createSignal<string>();
-  const initial = () =>
-    new Intl.Segmenter(undefined, { granularity: "grapheme" })
-      .segment(props.name.trim())[Symbol.iterator]().next().value?.segment
-      .toLocaleUpperCase() ?? "";
+  const face = () =>
+    projectAvatarFace({
+      name: props.name,
+      src: props.icon,
+      failed: failed(),
+      fallback: props.fallback,
+    });
+  const initial = () => {
+    const current = face();
+    return current.kind === "initial" ? current.text : "";
+  };
   return (
-    <span
-      class={["otk-project-avatar", {
-        "has-color": !!props.color,
-        "is-control-size": props.size === "control",
-        "is-compact-size": props.size === "compact",
-      }]}
-      style={{ "--project-color": props.color }}
-      aria-hidden="true"
-    >
-      <Show when={props.icon && props.icon !== failed()} fallback={initial()}>
-        <img src={props.icon} alt="" onError={() => setFailed(props.icon)} />
-      </Show>
-    </span>
+    <Show when={face().kind !== "none"}>
+      <span
+        class={["otk-project-avatar", {
+          "has-color": !!props.color,
+          "is-control-size": props.size === "control",
+          "is-compact-size": props.size === "compact",
+        }]}
+        style={{ "--project-color": props.color }}
+        aria-hidden="true"
+      >
+        <Show when={face().kind === "image"} fallback={initial()}>
+          <img
+            src={props.icon}
+            alt=""
+            onError={() => setFailed(props.icon)}
+          />
+        </Show>
+      </span>
+    </Show>
   );
 }
 const FolderIcon = () => (
@@ -77,6 +92,7 @@ interface ProjectDetailEntry {
 export default function ProjectChip(props: {
   directory: string;
   name: string;
+  leading?: Element;
   project?: CatalogProject;
   repository?: CatalogRepository;
   onOpen?(): void;
@@ -114,13 +130,6 @@ export default function ProjectChip(props: {
       });
     },
   };
-  const avatar = () => (
-    <ProjectAvatar
-      name={name()}
-      icon={props.project?.icon}
-      color={props.project?.color}
-    />
-  );
   const submenu = (entry: ProjectDetailEntry) => (
     <MenuItem
       kind="submenu"
@@ -149,7 +158,22 @@ export default function ProjectChip(props: {
         class="otk-project-chip-menu"
         triggerClass="otk-project-chip-trigger"
         trigger={
-          <PickerTrigger kind="menu" leading={avatar()} label={name()} />
+          <PickerTrigger
+            kind="menu"
+            leading={
+              <>
+                {props.leading}
+                <ProjectAvatar
+                  name={name()}
+                  icon={props.project?.icon}
+                  color={props.project?.color}
+                  size="compact"
+                  fallback="none"
+                />
+              </>
+            }
+            label={name()}
+          />
         }
         control={(control) => menu = control}
         dismissOnAction={false}
@@ -168,7 +192,12 @@ export default function ProjectChip(props: {
       >
         <div class="otk-project-chip-menu-content">
           <h2 class="otk-project-chip-menu-heading" title={name()}>
-            {avatar()}
+            <ProjectAvatar
+              name={name()}
+              icon={props.project?.icon}
+              color={props.project?.color}
+              fallback="none"
+            />
             <span class="otk-control-label">{name()}</span>
           </h2>
           <Show when={props.project?.repository}>

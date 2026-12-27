@@ -688,6 +688,8 @@ export function createApiProxmoxManager(
       }
       if (update.tags !== undefined) params.tags = update.tags;
       if (update.net0 !== undefined) params.net0 = update.net0;
+      if (update.cores !== undefined) params.cores = String(update.cores);
+      if (update.memory !== undefined) params.memory = String(update.memory);
       if (Object.keys(params).length === 0) return;
 
       const res = await request(

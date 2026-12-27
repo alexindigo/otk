@@ -7,6 +7,7 @@ import {
   historyNeighbors,
   historyNeighborsReaction,
   modelCatalogReaction,
+  paneObservationReaction,
   renameObservationReaction,
   selectedRun,
   shellView,
@@ -85,6 +86,28 @@ Deno.test("an open rename re-observes its session's title and deletion", () => {
   entry = { title: "two", deleted: true };
   pass();
   assertEquals(observed, 4);
+});
+
+Deno.test("the pane is observed when its session is replaced or leaves", () => {
+  let session: Selection | undefined;
+  const observed: (Selection | undefined)[] = [];
+  const pass = drive(paneObservationReaction({
+    session: () => session,
+    observe: (value) => void observed.push(value),
+  }));
+  assertEquals(observed, [undefined], "the first pass observes no session");
+  session = a;
+  pass();
+  pass();
+  assertEquals(observed, [undefined, a], "an unchanged pane is not repeated");
+  session = { ...a };
+  pass();
+  assertEquals(observed.length, 3, "a replaced selection is observed");
+  assertStrictEquals(observed[2], session);
+  session = undefined;
+  pass();
+  assertEquals(observed.length, 4);
+  assertEquals(observed[3], undefined);
 });
 
 Deno.test("history neighbours are the routable back and forward sessions", () => {

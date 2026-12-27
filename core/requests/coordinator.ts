@@ -464,6 +464,7 @@ export class RequestCoordinator {
     const value: OperationAttention | undefined =
       metadata?.kind === "mutation" &&
         metadata.presentation !== "bookkeeping" &&
+        metadata.suppressLamp !== true &&
         !terminal(record) && record.error_code === null &&
         this.#entries.get(identity(record)) === entry
         ? record.state === "waiting" &&

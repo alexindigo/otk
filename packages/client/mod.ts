@@ -211,6 +211,8 @@ export * from "./prompt-selection.ts";
 export * from "./composer-selection.ts";
 export * from "./prompt-completion.ts";
 export * from "./primary-action.ts";
+export * from "./composer-submit.ts";
+export * from "./interrupt-confirmation.ts";
 export * from "./model-catalog.ts";
 export * from "./model-groups.ts";
 export * from "./model-preferences.ts";
@@ -266,6 +268,8 @@ export * from "./session-title.ts";
 export * from "./input-guard.ts";
 export * from "./shell-navigation.ts";
 export * from "./task-navigation.ts";
+export * from "./draft-place.ts";
+export * from "./draft-catalogs.ts";
 export {
   belongsToSession,
   isAttentionOp,
@@ -309,6 +313,7 @@ export {
 } from "./session-tree.ts";
 export * from "./forms.ts";
 export * from "./request-lifetime.ts";
+export * from "./request-docks.ts";
 export {
   type ProjectBranch,
   projectBranchPresentation,

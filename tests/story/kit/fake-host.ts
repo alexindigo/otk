@@ -16,6 +16,7 @@ import {
   type RequestEvent,
   type RequestRef,
   type ServerFrame,
+  type TaskProjectionReceipt,
   type TranscriptPosition,
 } from "@otk/protocol";
 import { fixtureMessagePolicy } from "../../support/message-pages.ts";
@@ -32,7 +33,8 @@ export type CallStatus =
   | "aborted"
   | "unscripted";
 export type HostReply =
-  | { result: unknown }
+  /** Task writes also carry the task facts their receipt proves. */
+  | { result: unknown; taskProjection?: TaskProjectionReceipt }
   | { error: PublicFailure }
   | { rejected: PublicFailure };
 
@@ -81,8 +83,8 @@ export interface HostConnection {
 export interface CallScript {
   /** Only calls whose params satisfy this match the script. */
   match?(params: unknown): boolean;
-  /** The reply; a function sees the call. */
-  reply?: HostReply | ((call: HostCall) => HostReply);
+  /** The reply; a function sees the call, and may answer it later. */
+  reply?: HostReply | ((call: HostCall) => HostReply | Promise<HostReply>);
   /** Hold the result until the gate is released (its value, when given,
    * replaces `reply`), failed (an error result) or closed (never answered). */
   hold?: Gate<HostReply | void>;
@@ -100,6 +102,13 @@ export interface FakeHostOptions {
   principal?: string;
   /** The harness instances it announces; one connected instance by default. */
   roster?: HarnessRoster;
+  /** The OTK build it serves; `startServer` can replace it. */
+  build?: string;
+  /** Whether it asks for a sign-in; it does not by default. */
+  authType?: "none" | "password";
+  /** Announce that it confirms every view, as the real server does. The story
+   * then pushes `view.ready` itself, to decide when a view is confirmed. */
+  viewAcknowledgements?: true;
 }
 
 /** Client frames that are transport housekeeping, not requests. */
@@ -162,7 +171,10 @@ export class FakeHost {
     inboxCredit?: number;
   } = {};
   readonly window: { id: string; expiresAt: number };
+  /** Health checks the client made, answered or not. */
+  healthChecks = 0;
 
+  #frameListeners = new Set<(socket: number, frame: ClientFrame) => void>();
   #violations: string[] = [];
   #violated = Promise.withResolvers<string>();
   #order = 0;
@@ -172,6 +184,10 @@ export class FakeHost {
   #sockets = new Map<number, FakeSocket>();
   #connectGate?: Gate;
   #instance = 1;
+  #build: string;
+  #down = false;
+  #signedIn = true;
+  #lost: string[] = [];
   #results = new Map<number, Promise<HostReply | undefined>>();
   readonly #now: () => number;
   readonly #options: FakeHostOptions;
@@ -181,6 +197,7 @@ export class FakeHost {
     this.base = options.base ?? "http://story.test";
     this.api = new URL(this.base + "/api/");
     this.#now = options.now ?? Date.now;
+    this.#build = options.build ?? "story";
     this.window = {
       id: crypto.randomUUID(),
       expiresAt: this.#now() + 86_400_000,
@@ -208,6 +225,12 @@ export class FakeHost {
     this.#scripts.push({ ...script, method, used: 0 });
     return this;
   }
+  /** Answer the calls to `method` that no `on` or `hold` script takes, so a
+   * scripted server can stand behind the exceptions a story makes. */
+  otherwise(method: string, script: CallScript): this {
+    this.#builtins.push({ ...script, method, used: 0 });
+    return this;
+  }
   /** Hold `method`'s results behind a new gate and return it. */
   hold(method: string, script: Omit<CallScript, "hold"> = {}): Gate<
     HostReply | void
@@ -228,6 +251,37 @@ export class FakeHost {
   /** The next welcome names a new server instance (a server restart). */
   replaceInstance(): void {
     this.#instance++;
+  }
+
+  /** The server is gone: its sockets drop and nothing answers. */
+  stopServer(): void {
+    this.#down = true;
+    for (const connection of [...this.connections]) {
+      if (connection.state !== "closed") this.#lose(connection.id);
+    }
+  }
+  /** A new server process answers, with another build after an upgrade. */
+  startServer(build = this.#build): void {
+    this.#down = false;
+    this.#build = build;
+    this.replaceInstance();
+  }
+  /** The browser's sign-in is accepted, or no longer accepted. */
+  setSignedIn(signedIn: boolean): void {
+    this.#signedIn = signedIn;
+  }
+  /** The next HTTP request to `path` gets no answer. */
+  loseNext(path: string): void {
+    this.#lost.push(path);
+  }
+
+  /** Hear every client frame once the host has handled it, so a real server
+   * owner can stand behind the host. */
+  observeFrames(
+    listener: (socket: number, frame: ClientFrame) => void,
+  ): () => void {
+    this.#frameListeners.add(listener);
+    return () => this.#frameListeners.delete(listener);
   }
 
   // ---- driving ---------------------------------------------------------
@@ -310,9 +364,9 @@ export class FakeHost {
 
   sessionStatus(): unknown {
     return {
-      authenticated: true,
+      authenticated: this.#signedIn,
       setupRequired: false,
-      authType: "none",
+      authType: this.#options.authType ?? "none",
       principal: this.#options.principal ?? "story",
       requests: this.#requests(),
     };
@@ -323,11 +377,14 @@ export class FakeHost {
       t: "welcome",
       protocol: PROTOCOL_VERSION,
       transcriptResume: true,
+      ...(this.#options.viewAcknowledgements
+        ? { viewAcknowledgements: true }
+        : {}),
       messages: fixtureMessagePolicy,
       requests: this.#requests(),
       sidecar: {
         version: "story",
-        build: "story",
+        build: this.#build,
         instance: `story-${this.#instance}`,
         harness: { kind: "story", version: "1", url: "", capabilities },
       },
@@ -367,9 +424,14 @@ export class FakeHost {
     this.#sockets.set(id, socket);
     const gate = this.#connectGate;
     this.#connectGate = undefined;
+    const down = this.#down;
     // The client attaches its handlers right after construction.
     const open = () => {
       if (this.connections[id - 1].state !== "connecting") return;
+      if (down || this.#down) {
+        this.#lose(id);
+        return;
+      }
       this.connections[id - 1].state = "open";
       socket.readyState = OPEN;
       socket.onopen?.(new Event("open"));
@@ -392,6 +454,11 @@ export class FakeHost {
       this.#violate(`socket ${id}: ${frame.t} sent on a closed socket`);
       return;
     }
+    this.#handle(id, frame);
+    for (const listener of [...this.#frameListeners]) listener(id, frame);
+  }
+
+  #handle(id: number, frame: ClientFrame): void {
     switch (frame.t) {
       case "hello":
         this.connections[id - 1].hello = frame;
@@ -517,12 +584,15 @@ export class FakeHost {
       return call;
     }
     script.used++;
-    const decide = (value?: HostReply | void): HostReply =>
+    const decide = (
+      value?: HostReply | void,
+    ): HostReply | Promise<HostReply> =>
       value ??
         (typeof script.reply === "function"
           ? script.reply(call)
           : script.reply ?? { result: null });
-    const immediate = script.hold ? undefined : decide();
+    const decided = script.hold ? script.hold.wait().then(decide) : decide();
+    const immediate = decided instanceof Promise ? undefined : decided;
     // A rejection replaces admission; everything else is admitted first.
     if (transport === "ws" && !(immediate && "rejected" in immediate)) {
       this.#send(socket!, this.#accepted(ref), call.order);
@@ -535,8 +605,8 @@ export class FakeHost {
       return call;
     }
     call.status = "held";
-    const result = script.hold!.wait().then(
-      (value) => decide(value),
+    const result = Promise.resolve(decided).then(
+      (reply) => reply,
       (cause) =>
         cause instanceof Error && cause.name === "GateClosed"
           ? undefined
@@ -576,7 +646,7 @@ export class FakeHost {
       seq: 2,
       outcome: "error" in reply
         ? { ok: false, error: reply.error }
-        : { ok: true, result: reply.result },
+        : { ok: true, ...reply },
     };
   }
 
@@ -595,11 +665,20 @@ export class FakeHost {
     const call = this.calls.find((item) =>
       item.transport === "ws" && sameRequest(item.ref, ref)
     );
+    const id = this.#current()!;
     if (!call) {
-      this.#violate(`resume of unknown request ${ref.key}`);
+      // Made while disconnected: the server asks for the request itself.
+      this.#send(id, {
+        t: "request.rejected",
+        ref,
+        error: {
+          code: "request.input-required",
+          retry: "same-intent",
+          diagnosticID: "story-input-required",
+        },
+      });
       return;
     }
-    const id = this.#current()!;
     if (after < 1) this.#send(id, this.#accepted(ref), call.order);
     if (call.reply) this.#deliver(call, call.deliveries > 0);
   }
@@ -615,6 +694,18 @@ export class FakeHost {
     const body = typeof init?.body === "string"
       ? JSON.parse(init.body)
       : undefined;
+    const lost = this.#lost.indexOf(path);
+    if (lost >= 0) this.#lost.splice(lost, 1);
+    if (path === "health") this.healthChecks++;
+    if (this.#down || lost >= 0) throw new TypeError("Failed to fetch");
+    // Health carries no request identity and needs no sign-in.
+    if (path === "health") {
+      return Response.json({
+        ok: true,
+        build: this.#build,
+        protocol: PROTOCOL_VERSION,
+      });
+    }
     if (path === "request-events") return await this.#events(body, init);
     const header = headers.get("X-OTK-Request");
     const ref: RequestRef | undefined = body?.ref ??
@@ -666,6 +757,24 @@ export class FakeHost {
       principal: this.#options.principal ?? "story",
     };
   }
+}
+
+/** The network a page sees when it uses several servers: each address reaches
+ * its own host. */
+export function network(
+  ...hosts: FakeHost[]
+): ReturnType<FakeHost["boundaries"]> {
+  const at = (url: URL): FakeHost => {
+    const host = hosts.find(({ api }) => api.host === url.host);
+    if (!host) throw new Error(`no server at ${url.host}`);
+    return host;
+  };
+  return {
+    socket: (url) => at(url).socket(url),
+    fetcher: (input, init) =>
+      at(new URL(input instanceof Request ? input.url : input))
+        .fetcher(input, init),
+  };
 }
 
 type RequestName = Pick<RequestRef, "clientID" | "key">;

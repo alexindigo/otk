@@ -9,6 +9,7 @@ async function geometry(nodes: Locator) {
   const facts = await nodes.evaluateAll((nodes) =>
     nodes.map((node) => {
       const row = node.querySelector(":scope > .otk-tree-heading")!;
+      const boxOrigin = row.classList.contains("is-box-origin");
       const rail = row.querySelector(":scope > .otk-tree-junction")!;
       const box = row.querySelector(
         ":scope > .otk-tree-trigger-slot .otk-tree-toggle .otk-disclosure-icon svg, :scope > button.otk-tree-trigger .otk-disclosure-icon svg",
@@ -17,6 +18,12 @@ async function geometry(nodes: Locator) {
       const upper = rail.querySelector(".otk-tree-upper")!;
       const lower = rail.querySelector(".otk-tree-lower")!;
       const r = rail.getBoundingClientRect(), b = box?.getBoundingClientRect();
+      const boxProbe = document.createElement("span");
+      boxProbe.style.cssText =
+        "position:absolute;inline-size:var(--tree-box-size)";
+      rail.append(boxProbe);
+      const boxToken = boxProbe.getBoundingClientRect().width;
+      boxProbe.remove();
       const heading = rail.querySelector(
         ".otk-tree-junction-line",
       )!
@@ -32,8 +39,21 @@ async function geometry(nodes: Locator) {
       const continuation = node.querySelector(
         ":scope > .is-gap > .otk-tree-junction > .otk-tree-through-paint",
       );
-      const incoming = rail.matches(".is-tee, .is-elbow") ? rail : null;
+      const incoming = boxOrigin
+        ? row.querySelector(
+          ":scope > .otk-tree-lanes > .otk-tree-lane:is(.is-tee, .is-elbow)",
+        )
+        : rail.matches(".is-tee, .is-elbow")
+        ? rail
+        : null;
       const incomingBox = incoming?.getBoundingClientRect();
+      const incomingConnector = boxOrigin
+        ? incoming?.querySelector(".otk-tree-connector")
+          ?.getBoundingClientRect()
+        : undefined;
+      const incomingUpper = boxOrigin
+        ? incoming?.querySelector(".otk-tree-upper")?.getBoundingClientRect()
+        : undefined;
       const parent = node.parentElement?.closest(".otk-tree-node");
       const parentRail = parent?.querySelector(
         ":scope > .otk-tree-heading .otk-tree-node-lane",
@@ -41,14 +61,18 @@ async function geometry(nodes: Locator) {
       const parentJunction = parent?.querySelector(
         ":scope > .otk-tree-heading > .otk-tree-junction",
       )?.getBoundingClientRect();
-      const parentStem = parent?.querySelector(
-        ":scope > .otk-tree-heading .otk-tree-node-lane.is-stem",
-      )?.getBoundingClientRect();
+      const parentStem = boxOrigin
+        ? parent?.querySelector(
+          ":scope > .otk-tree-heading > .otk-tree-junction.is-stem .otk-tree-lower",
+        )?.getBoundingClientRect()
+        : parent?.querySelector(
+          ":scope > .otk-tree-heading .otk-tree-node-lane.is-stem",
+        )?.getBoundingClientRect();
       const turn = parent?.querySelector(
         ":scope > .otk-tree-heading > .otk-tree-branch-turn",
       )?.getBoundingClientRect();
       const parentBox = parent?.querySelector(
-        ":scope > .otk-tree-heading > .otk-tree-trigger .otk-disclosure-icon svg",
+        ":scope > .otk-tree-heading > .otk-tree-trigger .otk-disclosure-icon svg, :scope > .otk-tree-heading > .otk-tree-trigger-slot .otk-tree-toggle .otk-disclosure-icon svg",
       )?.getBoundingClientRect();
       const origin = parent?.querySelector(
         ":scope > .otk-tree-heading > .otk-tree-junction .otk-tree-lower",
@@ -64,14 +88,23 @@ async function geometry(nodes: Locator) {
       );
       const contentEdge = row.querySelector(":scope > .otk-tree-frame")!
         .getBoundingClientRect();
+      const dotSource = incoming?.querySelector(".otk-tree-upper") ??
+        (boxOrigin && !rail.matches(".is-stem") ? null : lower);
       return {
+        boxOrigin,
         connected: node.classList.contains("is-connected"),
-        last: rail.matches(".is-elbow"),
+        last: incoming
+          ? incoming.matches(".is-elbow")
+          : rail.matches(".is-elbow"),
         outgoing: node.classList.contains("is-outgoing"),
         box: b ? [b.x + b.width / 2, b.y + b.height / 2] : undefined,
+        boxLeft: b?.left,
         boxTop: b?.top,
         boxBottom: b?.bottom,
         boxSize: b ? [b.width, b.height] : undefined,
+        boxToken,
+        stem: rail.matches(".is-stem"),
+        rowBottom: row.getBoundingClientRect().bottom,
         stroke: svg
           ? getComputedStyle(svg.querySelector("rect")!).stroke
           : undefined,
@@ -97,26 +130,34 @@ async function geometry(nodes: Locator) {
         contentCenter: content.y + content.height / 2,
         rowCenter: heading.y + heading.height / 2,
         connector: [c.x, c.right, c.y],
+        incomingConnector: incomingConnector
+          ? [incomingConnector.x, incomingConnector.right, incomingConnector.y]
+          : undefined,
         labelEdge: node.classList.contains("is-outgoing")
           ? contentEdge.right
           : contentEdge.left,
         parentBottom: firstChild === node ? parentHeading?.bottom : undefined,
-        upper: u.bottom,
+        upper: boxOrigin ? incomingUpper?.bottom : u.bottom,
         lowerStart: lower.getBoundingClientRect().top,
+        lowerEnd: lower.getBoundingClientRect().bottom,
         lower: style.backgroundImage,
         incoming: incomingBox
           ? [incomingBox.x + incomingBox.width / 2, incomingBox.y]
           : undefined,
-        parentAxis: parentRail
+        parentAxis: boxOrigin
+          ? parentJunction
+            ? parentJunction.x + parentJunction.width / 2
+            : undefined
+          : parentRail
           ? parentRail.x + parentRail.width / 2
           : undefined,
         incomingLower: incoming
           ? getComputedStyle(incoming.querySelector(".otk-tree-lower")!)
             .backgroundImage
           : undefined,
-        dots:
-          getComputedStyle(incoming?.querySelector(".otk-tree-upper") ?? lower)
-            .backgroundSize,
+        dots: dotSource
+          ? getComputedStyle(dotSource).backgroundSize
+          : undefined,
         horizontalDots: getComputedStyle(connector).backgroundSize,
         tail: continuation
           ? getComputedStyle(continuation).backgroundImage
@@ -138,25 +179,48 @@ async function geometry(nodes: Locator) {
       expect(fact.stroke).toBe(fact.boxColor);
       if (fact.lower !== "none") expect(fact.lower).toContain(fact.boxColor!);
     }
-    expect(fact.dots).toBe("1px 2px");
+    if (fact.dots !== undefined) expect(fact.dots).toBe("1px 2px");
     expect(fact.horizontalDots).toBe("2px 1px");
     expect(fact.indent / fact.iconSize).toBeGreaterThan(1);
     expect(fact.indent / fact.iconSize).toBeLessThanOrEqual(1.5);
     if (fact.iconSlot) {
       expect(fact.indent / fact.iconSlot).toBeLessThanOrEqual(1.5);
     }
-    expect((fact.connector[1] - fact.connector[0]) / fact.indent)
-      .toBeLessThanOrEqual(.6);
+    if (!fact.boxOrigin) {
+      expect((fact.connector[1] - fact.connector[0]) / fact.indent)
+        .toBeLessThanOrEqual(.6);
+    }
+    if (fact.boxOrigin && fact.stem) {
+      expect(fact.lower).not.toBe("none");
+      expect(Math.abs(fact.lowerStart - fact.boxBottom!)).toBeLessThanOrEqual(
+        1,
+      );
+      expect(Math.abs(fact.lowerEnd - fact.rowBottom)).toBeLessThanOrEqual(1);
+    }
     if (!fact.connected) continue;
     expect(Math.abs(fact.connector[2] - fact.junction[1])).toBeLessThanOrEqual(
       1,
     );
-    // UI convention: guides meet the junction's edges, never run underneath
-    // artwork and rely on a background mask to hide the overlap.
-    expect(Math.abs(fact.upper - (fact.boxTop ?? fact.junction[1])))
-      .toBeLessThanOrEqual(1);
-    expect(Math.abs(fact.lowerStart - (fact.boxBottom ?? fact.junction[1])))
-      .toBeLessThanOrEqual(1);
+    if (fact.boxOrigin) {
+      expect(Math.abs(fact.upper! - fact.junction[1])).toBeLessThanOrEqual(1);
+      expect(fact.incomingConnector).toBeDefined();
+      expect(Math.abs(fact.incomingConnector![1] - fact.connector[0]))
+        .toBeLessThanOrEqual(1);
+      expect(Math.abs(fact.incomingConnector![2] - fact.connector[2]))
+        .toBeLessThanOrEqual(1);
+      const expectedEnd = fact.boxLeft ??
+        fact.junction[0] + fact.boxToken / 2;
+      expect(Math.abs(fact.connector[1] - expectedEnd)).toBeLessThanOrEqual(1);
+    } else {
+      // UI convention: guides meet the junction's edges, never run underneath
+      // artwork and rely on a background mask to hide the overlap.
+      expect(Math.abs(fact.upper! - (fact.boxTop ?? fact.junction[1])))
+        .toBeLessThanOrEqual(1);
+      expect(Math.abs(fact.lowerStart - (fact.boxBottom ?? fact.junction[1])))
+        .toBeLessThanOrEqual(1);
+      expect(Math.abs(fact.connector[fact.outgoing ? 0 : 1] - fact.labelEdge))
+        .toBeLessThanOrEqual(1);
+    }
     expect(fact.incomingLower === "none").toBe(fact.last);
     if (fact.parentAxis !== undefined) {
       expect(Math.abs(fact.levelStep! - fact.indent)).toBeLessThanOrEqual(1);
@@ -185,8 +249,6 @@ async function geometry(nodes: Locator) {
           .toBeLessThanOrEqual(1);
       }
     }
-    expect(Math.abs(fact.connector[fact.outgoing ? 0 : 1] - fact.labelEdge))
-      .toBeLessThanOrEqual(1);
     if (fact.last) expect(fact.tail).toBe("none");
   }
   return facts;
@@ -329,21 +391,39 @@ test.describe("project tree", () => {
       .toHaveCount(0);
     const tip = await row(root + "/worktrees/feature-two").evaluate(
       (element) => {
-        const connector = element.closest(".otk-tree-node")!.querySelector(
-          ":scope > .otk-tree-heading .otk-tree-connector",
+        const heading = element.closest(".otk-tree-node")!.querySelector(
+          ":scope > .otk-tree-heading",
+        )!;
+        const laneConnector = heading.querySelector(
+          ":scope > .otk-tree-lanes > .otk-tree-lane:last-child .otk-tree-connector",
         )!
           .getBoundingClientRect();
+        const junction = heading.querySelector(":scope > .otk-tree-junction")!;
+        const connector = junction.querySelector(".otk-tree-connector")!
+          .getBoundingClientRect();
+        const probe = document.createElement("span");
+        probe.style.cssText =
+          "position:absolute;inline-size:var(--tree-box-size)";
+        junction.append(probe);
+        const boxSize = probe.getBoundingClientRect().width;
+        probe.remove();
+        const junctionBox = junction.getBoundingClientRect();
         const marker = element.querySelector(".otk-tree-node-line")!
           .getBoundingClientRect();
         return {
+          laneEnd: laneConnector.right,
+          junctionStart: connector.left,
           end: connector.right,
-          iconSlot: marker.left,
+          boxRight: junctionBox.left + junctionBox.width / 2 + boxSize / 2,
           lineY: connector.y,
+          laneY: laneConnector.y,
           iconY: marker.y + marker.height / 2,
         };
       },
     );
-    expect(Math.abs(tip.end - tip.iconSlot)).toBeLessThanOrEqual(1);
+    expect(Math.abs(tip.laneEnd - tip.junctionStart)).toBeLessThanOrEqual(1);
+    expect(Math.abs(tip.laneY - tip.lineY)).toBeLessThanOrEqual(1);
+    expect(Math.abs(tip.end - tip.boxRight)).toBeLessThanOrEqual(1);
     expect(Math.abs(tip.lineY - tip.iconY)).toBeLessThanOrEqual(1);
     const other = JSON.stringify(["other", "/other-project"]);
     await state.product("layout.project", {

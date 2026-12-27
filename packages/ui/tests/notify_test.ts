@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertMatch, assertStringIncludes } from "@std/assert";
 import {
   activeFailureSignature,
   CommandHub,
@@ -35,6 +35,250 @@ import {
 } from "../shell/notifications.ts";
 import { ManualClock } from "../../../tests/support/manual-clock.ts";
 import { registerToastChannel } from "../features/notify/toast.ts";
+import {
+  attentionBadge,
+  faviconSVG,
+  markDataURL,
+} from "../features/notify/badge.ts";
+
+function badgeFixture(fetch: typeof globalThis.fetch) {
+  const attributes = new Map([
+    ["href", "/original.png"],
+    ["title", "Original"],
+  ]);
+  const icon = {
+    get href() {
+      return attributes.get("href") ?? "";
+    },
+    set href(value: string) {
+      attributes.set("href", value);
+    },
+    get title() {
+      return attributes.get("title") ?? "";
+    },
+    set title(value: string) {
+      attributes.set("title", value);
+    },
+    getAttribute: (key: string) => attributes.get(key) ?? null,
+    setAttribute: (key: string, value: string) => attributes.set(key, value),
+    removeAttribute: (key: string) => attributes.delete(key),
+  };
+  let disconnected = false;
+  const globals = {
+    document: {
+      querySelector: () => icon,
+      documentElement: {},
+    },
+    getComputedStyle: () => ({ getPropertyValue: () => "" }),
+    MutationObserver: class {
+      observe() {}
+      disconnect() {
+        disconnected = true;
+      }
+    },
+    fetch,
+  };
+  const saved = Object.keys(globals).map((key) =>
+    [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const
+  );
+  for (const [key, value] of Object.entries(globals)) {
+    Object.defineProperty(globalThis, key, { configurable: true, value });
+  }
+  return {
+    icon,
+    svg: () =>
+      decodeURIComponent(icon.href.slice("data:image/svg+xml,".length)),
+    disconnected: () => disconnected,
+    [Symbol.dispose]() {
+      for (const [key, descriptor] of saved) {
+        if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+        else Reflect.deleteProperty(globalThis, key);
+      }
+    },
+  };
+}
+
+Deno.test("favicon mark arrival paints the latest count, not the count at fetch", async () => {
+  const response = Promise.withResolvers<Response>();
+  const body = Promise.withResolvers<ArrayBuffer>();
+  const reading = Promise.withResolvers<void>();
+  using fixture = badgeFixture(() => response.promise);
+  const badge = attentionBadge(new URL("https://example.test/mark.png"));
+  try {
+    badge.update(1);
+    badge.update(7);
+    assertStringIncludes(fixture.svg(), ">7</text>");
+    assertEquals(fixture.svg().includes("<image"), false);
+    response.resolve({
+      ok: true,
+      arrayBuffer() {
+        reading.resolve();
+        return body.promise;
+      },
+    } as Response);
+    await reading.promise;
+    badge.update(9);
+    body.resolve(new Uint8Array([0, 1, 2]).buffer);
+    await body.promise;
+    assertStringIncludes(
+      fixture.svg(),
+      '<image href="data:image/png;base64,AAEC"',
+    );
+    assertStringIncludes(fixture.svg(), ">9</text>");
+    assertEquals(fixture.icon.title, "9 sessions need attention");
+  } finally {
+    badge.stop();
+  }
+});
+
+Deno.test("favicon teardown fences a mark body that resolves after stop", async () => {
+  const body = Promise.withResolvers<ArrayBuffer>();
+  const reading = Promise.withResolvers<void>();
+  let signal: AbortSignal | null | undefined;
+  using fixture = badgeFixture((_input, init) => {
+    signal = init?.signal;
+    return Promise.resolve({
+      ok: true,
+      arrayBuffer() {
+        reading.resolve();
+        return body.promise;
+      },
+    } as Response);
+  });
+  const badge = attentionBadge(new URL("https://example.test/mark.png"));
+  try {
+    badge.update(3);
+    await reading.promise;
+    badge.stop();
+    assertEquals(signal?.aborted, true);
+    assertEquals(fixture.disconnected(), true);
+    body.resolve(new Uint8Array([1, 2, 3]).buffer);
+    await body.promise;
+    assertEquals(fixture.icon.href, "/original.png");
+    assertEquals(fixture.icon.title, "Original");
+  } finally {
+    badge.stop();
+  }
+});
+
+for (const failure of ["rejected", "non-OK"] as const) {
+  Deno.test(`favicon ${failure} mark response keeps the latest count`, async () => {
+    const response = Promise.withResolvers<Response>();
+    let reads = 0;
+    using fixture = badgeFixture(() => response.promise);
+    const badge = attentionBadge(new URL("https://example.test/mark.png"));
+    try {
+      badge.update(4);
+      if (failure === "rejected") {
+        response.reject(new Error("Mark unavailable"));
+      } else {
+        response.resolve({
+          ok: false,
+          arrayBuffer() {
+            reads++;
+            return Promise.resolve(new ArrayBuffer(0));
+          },
+        } as Response);
+      }
+      await response.promise.catch(() => {});
+      await Promise.resolve();
+      assertStringIncludes(fixture.svg(), ">4</text>");
+      assertEquals(fixture.svg().includes("<image"), false);
+      assertEquals(fixture.icon.title, "4 sessions need attention");
+      assertEquals(reads, 0);
+      badge.update(6);
+      assertStringIncludes(fixture.svg(), ">6</text>");
+    } finally {
+      badge.stop();
+    }
+  });
+}
+
+Deno.test("a badge without an injected mark paints the count without fetching", () => {
+  let fetches = 0;
+  const icon = { href: "", title: "", remove() {} };
+  const globals = {
+    document: {
+      querySelector: () => null,
+      createElement: () => icon,
+      head: { append() {} },
+      documentElement: {},
+    },
+    getComputedStyle: () => ({ getPropertyValue: () => "" }),
+    MutationObserver: class {
+      observe() {}
+      disconnect() {}
+    },
+    fetch: () => {
+      fetches++;
+      throw new Error("An absent mark must not start a fetch");
+    },
+  };
+  const saved = Object.keys(globals).map((key) =>
+    [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const
+  );
+  for (const [key, value] of Object.entries(globals)) {
+    Object.defineProperty(globalThis, key, { configurable: true, value });
+  }
+  let badge: ReturnType<typeof attentionBadge> | undefined;
+  try {
+    badge = attentionBadge();
+    badge.update(2);
+    assertEquals(fetches, 0);
+    assertEquals(icon.title, "2 sessions need attention");
+    const svg = decodeURIComponent(
+      icon.href.slice("data:image/svg+xml,".length),
+    );
+    assertStringIncludes(svg, ">2</text>");
+    assertEquals(svg.includes("<image"), false);
+  } finally {
+    badge?.stop();
+    for (const [key, descriptor] of saved) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  }
+});
+
+Deno.test("favicon mark data URL preserves the exact PNG bytes", () => {
+  assertEquals(
+    markDataURL(new Uint8Array([0, 1, 2, 253, 254, 255])),
+    "data:image/png;base64,AAEC/f7/",
+  );
+  assertEquals(markDataURL(new Uint8Array()), "data:image/png;base64,");
+});
+
+Deno.test("favicon SVG preserves the transparent mark and paints the count last", () => {
+  const input = { font: '"Quoted" & <unsafe>', attention: "#f00", bg: "#123" };
+  const mark = markDataURL(new Uint8Array([0, 1, 2]));
+  const empty = faviconSVG({ ...input, count: 0 });
+  assertEquals(
+    empty,
+    '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32"></svg>',
+  );
+  const quiet = faviconSVG({ ...input, mark, count: 0 });
+  assertStringIncludes(
+    quiet,
+    `<image href="${mark}" width="32" height="32" preserveAspectRatio="xMidYMid meet"/>`,
+  );
+  assertEquals(/<circle|<text|<rect/.test(quiet), false);
+  for (const [count, text] of [[1, "1"], [120, "99+"]] as const) {
+    for (const source of [undefined, mark]) {
+      const svg = faviconSVG({ ...input, mark: source, count });
+      assertEquals(svg.includes("<image"), !!source);
+      assertStringIncludes(svg, '<circle cx="23" cy="9" r="9" fill="#f00"/>');
+      assertStringIncludes(
+        svg,
+        'font-family="&quot;Quoted&quot; &amp; &lt;unsafe&gt;"',
+      );
+      assertMatch(
+        svg,
+        new RegExp(`>${text.replace("+", "\\+")}</text></svg>$`),
+      );
+      assertEquals(svg.includes("<rect"), false);
+    }
+  }
+});
 
 Deno.test("a pending question alert survives when the keyed question resolves before enrichment", async () => {
   const clock = new ManualClock();

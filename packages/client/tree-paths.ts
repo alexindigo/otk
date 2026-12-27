@@ -3,15 +3,19 @@
 export function treePaths<T>(
   rows: readonly T[],
   depth: (row: T) => number,
+  base: readonly boolean[] = [],
 ): boolean[][] {
   const result: boolean[][] = new Array(rows.length);
   const following: number[] = [];
   for (let index = rows.length - 1; index >= 0; index--) {
     const value = depth(rows[index]);
-    result[index] = Array.from(
-      { length: value },
-      (_, level) => following[level + 1] === level + 1,
-    );
+    result[index] = [
+      ...base,
+      ...Array.from(
+        { length: value },
+        (_, level) => following[level + 1] === level + 1,
+      ),
+    ];
     for (let level = value; level < following.length; level++) {
       following[level] = value;
     }
@@ -20,8 +24,8 @@ export function treePaths<T>(
   return result;
 }
 
-export type AncestorLane = "blank" | "through";
-export type JunctionLane = "none" | "tee" | "elbow";
+export type AncestorLane = "blank" | "through" | "tee" | "elbow";
+export type JunctionLane = "none" | "tee" | "elbow" | "stem";
 export type NodeLane = "empty" | "art" | "stem";
 
 export interface TreeLaneStates {
@@ -35,7 +39,21 @@ export interface TreeLaneStates {
 export function laneStates(
   path: readonly boolean[],
   row: { connected: boolean; art: boolean; stem: boolean },
+  origin: "lamp" | "box" = "lamp",
 ): TreeLaneStates {
+  if (origin === "box") {
+    return {
+      ancestors: path.map((next, lane) =>
+        lane === path.length - 1
+          ? next ? "tee" : "elbow"
+          : next
+          ? "through"
+          : "blank"
+      ),
+      junction: row.stem ? "stem" : "none",
+      node: row.art ? "art" : "empty",
+    };
+  }
   return {
     ancestors: path.map((_, lane) =>
       lane > 0 && path[lane - 1] ? "through" : "blank"

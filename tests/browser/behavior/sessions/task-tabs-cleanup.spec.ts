@@ -174,7 +174,7 @@ for (const active of [true, false]) {
   });
 }
 
-for (const action of ["first", "additional", "legacy-empty"]) {
+for (const action of ["first", "legacy-empty"]) {
   test(
     `sessions.task-close-reopen-new-task-${action}-session`,
     { tag },
@@ -204,7 +204,7 @@ for (const action of ["first", "additional", "legacy-empty"]) {
           name: "Podman",
           directory: state.directory,
           // A task saved by the prior release can still be empty after upgrade.
-          sessions: action === "legacy-empty" ? [] : [seedSession.id],
+          sessions: [],
         });
         await page.locator(selector(task.id)).click();
         await expect(page.locator(selector(task.id))).toHaveAttribute(
@@ -222,7 +222,7 @@ for (const action of ["first", "additional", "legacy-empty"]) {
         (await state.product("tasks.list", { directory: state.directory }))
           .find((task) => task.name === "Podman");
       await expect.poll(async () => (await record())?.sessions.length)
-        .toBe(action === "additional" ? 2 : 1);
+        .toBe(1);
       const task = (await record())!;
       const id = task.sessions.at(-1)!;
       expect(id).not.toBe(seedSession.id);

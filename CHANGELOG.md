@@ -11,6 +11,10 @@
   when native lookup confirms a session is gone, archiving a session closes its
   open tab mark, and marking a project inactive acknowledges older non-active
   unseen finishes so only live work or new finishes reactivate it.
+- **Newly added projects stay in Active without a false green lamp:** adding a
+  project no longer flashes a green working lamp before any session exists, and
+  an explicitly added project with zero sessions stays in the Active list
+  instead of dropping into Discovered.
 - **Delivered prompts leave the queue:** a prompt that started while its session
   was off screen no longer stays at the bottom as "Waiting in opencode's queue",
   with its old reply below newer ones, or comes back after a page reload. It
