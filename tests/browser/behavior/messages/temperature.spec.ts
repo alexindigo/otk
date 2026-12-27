@@ -234,6 +234,13 @@ test(
       ).at(-1)?.frame.t ?? "unsubscribe",
     ).toBe("unsubscribe");
     const before = pages(a.id).length;
+    const warmed = capture.received.length;
+    // This document can continue from its saved copy of A, without any page.
+    const resumed = (since: number) =>
+      capture.received.slice(since).some((frame) =>
+        frame.t === "transcript.resume" && frame.sessionID === a.id &&
+        !!frame.delta
+      );
     await state.native(`/session/${a.id}/prompt_async`, "POST", {
       parts: [{ type: "text", text: "Wake the cold project" }],
     });
@@ -245,8 +252,8 @@ test(
       pages(a.id).filter(({ frame }) => !frame.params?.before).length;
     // D82 warms working sessions even when neither scope nor project is open.
     await tick(() =>
-      expect.poll(() => settled(a.id, before).length)
-        .toBeGreaterThanOrEqual(2)
+      expect.poll(() => resumed(warmed) || settled(a.id, before).length >= 2)
+        .toBe(true)
     );
     const initialBeforeClick = initialReads();
     expect(page.url().endsWith(a.id)).toBe(false);
@@ -274,11 +281,13 @@ test(
     await open(b.id);
     // Reconstruct on B while A works: A is now a never-opened supervised body.
     const supervisedReads = pages(a.id).length;
+    const supervised = capture.received.length;
     await tick(() => page.reload());
     await paint("Beta prompt 24");
     await tick(() =>
-      expect.poll(() => settled(a.id, supervisedReads).length)
-        .toBeGreaterThanOrEqual(2)
+      expect.poll(() =>
+        resumed(supervised) || settled(a.id, supervisedReads).length >= 2
+      ).toBe(true)
     );
     await page.clock.fastForward(policy.coolms + 1);
     const expiredSubscriptions =

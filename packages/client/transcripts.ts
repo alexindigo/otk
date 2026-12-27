@@ -69,6 +69,9 @@ export interface TranscriptDemand {
   selected?: BodyTarget;
   /** An explicit cache-only preview without live RPC. */
   previewSelected?: BodyTarget;
+  /** The session a route is opening. Its messages load at foreground priority
+   * while navigation still works out where the session belongs. */
+  incoming?: BodyTarget;
 }
 export interface TranscriptRange {
   first: string;
@@ -105,6 +108,8 @@ export interface TranscriptsOwner {
   ): Promise<import("@otk/protocol").MessagePage>;
   receive(sidecar: string, frame: ServerFrame, accepted: boolean): void;
   clearCachedPreviews?(sidecar: string): void;
+  /** Save every changed transcript before the page goes away. */
+  flushCache(): void;
   attachServer(sidecar: string): void;
   projectsChanged(sidecar: string): void;
   removeServer(sidecar: string): void;
@@ -123,8 +128,9 @@ export function canStartIdlePrefetch(input: {
   return !input.foregroundBusy && input.hasPolicy && input.hasBehindCandidate;
 }
 
-/** The selected session can enter even when the shared pool is full.
- * Attention sessions still warm one at a time. */
+/** Admission policy for queued transcript body reads. The selected session
+ * never waits for a slot, and nothing else starts while it synchronizes.
+ * Attention sessions warm one at a time and leave it a slot in reserve. */
 export function canAdmitTranscriptJob(input: {
   limit: number | undefined;
   active: number;
@@ -132,10 +138,15 @@ export function canAdmitTranscriptJob(input: {
   isSelected: boolean;
   isAttentionOnly: boolean;
   reserveForSelected: boolean;
+  /** The selected session is still synchronizing. */
+  foregroundBusy: boolean;
 }): boolean {
-  if (input.limit === undefined) return false;
+  // Its own lane: no slot, policy or other read stands in front of it.
   if (input.isSelected) return true;
-  if (input.active >= input.limit) return false;
+  if (
+    input.limit === undefined || input.foregroundBusy ||
+    input.active >= input.limit
+  ) return false;
   if (input.isAttentionOnly) {
     if (input.activeAttention >= 1) return false;
     if (
@@ -235,11 +246,17 @@ export function createTranscripts(o: {
   const queue: Job[] = [],
     active = new Map<string, number>(),
     activeAttention = new Map<string, number>(),
-    activeSelected = new Map<string, number>();
+    activeSelected = new Map<string, number>(),
+    activeByTarget = new Map<string, number>();
   const queued = new Map<string, number>(),
     priorities = new Map<string, number>(),
     prefetchTimers = new Map<string, unknown>();
   let demand: TranscriptDemand = { sessions: [] },
+    selectedID: string | undefined,
+    incomingID: string | undefined,
+    // The session the user is waiting for: the one opening, else the one shown.
+    foreground: BodyTarget | undefined,
+    foregroundID: string | undefined,
     timer: unknown,
     stopped = false,
     serial = 0;
@@ -266,8 +283,32 @@ export function createTranscripts(o: {
     if (count) queued.set(server, count);
     else queued.delete(server);
   };
-  const foregroundBusy = (server: string): boolean => {
-    if ((active.get(server) ?? 0) > 0 || (queued.get(server) ?? 0) > 0) {
+  /** The foreground session has a read queued or running, or awaits the
+   * server's answer to its saved position. */
+  const foregroundLaneBusy = (server: string): boolean => {
+    const target = foreground, id = foregroundID;
+    if (target?.sidecarId !== server || id === undefined) return false;
+    return activeByTarget.has(id) || queue.some((job) => job.id === id) ||
+      (o.connection(server).resumingTranscript?.(target.sessionID) ?? false);
+  };
+  const foregrounds = new Set<string>();
+  const publishForeground = () => {
+    const servers = new Set(foregrounds);
+    if (foreground) servers.add(foreground.sidecarId);
+    for (const server of servers) {
+      const busy = foregroundLaneBusy(server);
+      if (busy) foregrounds.add(server);
+      else foregrounds.delete(server);
+      o.connection(server).foreground?.(busy);
+    }
+  };
+  /** Idle prefetch of behind background sessions waits until the server's
+   * read queue is quiet and the selected session is neither loading nor working. */
+  const idlePrefetchBusy = (server: string): boolean => {
+    if (
+      foregroundLaneBusy(server) || (active.get(server) ?? 0) > 0 ||
+      (queued.get(server) ?? 0) > 0
+    ) {
       return true;
     }
     if (demand.selected?.sidecarId === server) {
@@ -326,7 +367,7 @@ export function createTranscripts(o: {
     }
     if (
       !canStartIdlePrefetch({
-        foregroundBusy: foregroundBusy(server),
+        foregroundBusy: idlePrefetchBusy(server),
         hasPolicy: policy(server) !== undefined,
         hasBehindCandidate: true,
       })
@@ -338,7 +379,7 @@ export function createTranscripts(o: {
     if (prefetchTimers.has(server)) return;
     const handle = clock.set(() => {
       if (prefetchTimers.get(server) === handle) prefetchTimers.delete(server);
-      if (stopped || foregroundBusy(server)) return;
+      if (stopped || idlePrefetchBusy(server)) return;
       const next = findBehindPrefetchTarget(server);
       if (!next) return;
       void next.owner.prefetchHead?.().finally(() => {
@@ -349,15 +390,24 @@ export function createTranscripts(o: {
   };
   const pump = () => {
     if (stopped || applying) return;
-    const selectedID = demand.selected && key(demand.selected);
+    admit();
+    publishForeground();
+  };
+  const admit = () => {
+    const selectedQueued = queue.some((job) => job.id === foregroundID);
+    const busy = new Map(
+      [...queued.keys()].map((server) => [server, foregroundLaneBusy(server)]),
+    );
     // Avoid sorting a blocked warm queue unless the selected lane can run.
     if (
       ![...queued.keys()].some((server) => {
+        if (selectedQueued && foreground?.sidecarId === server) {
+          return true;
+        }
         const limit = policy(server)?.concurrency;
-        return limit !== undefined && (active.get(server) ?? 0) < limit;
-      }) &&
-      !(demand.selected && policy(demand.selected.sidecarId) &&
-        queue.some((job) => job.id === selectedID))
+        return limit !== undefined && !busy.get(server) &&
+          (active.get(server) ?? 0) < limit;
+      })
     ) return;
     queue.sort((a, b) => rank(a.id) - rank(b.id) || a.order - b.order);
     for (let i = 0; i < queue.length;) {
@@ -365,7 +415,8 @@ export function createTranscripts(o: {
         server = job.target.sidecarId,
         limit = policy(server)?.concurrency,
         activeCount = active.get(server) ?? 0;
-      const isSelected = selectedID !== undefined && job.id === selectedID;
+      const isSelected = foregroundID !== undefined &&
+        job.id === foregroundID;
       const serverAttention = !isSelected
         ? attentionSet.get(server)
         : undefined;
@@ -373,10 +424,11 @@ export function createTranscripts(o: {
         !scopeWarm.has(job.id) &&
         serverAttention.has(job.target.sessionID) &&
         !(supervision.get(server)?.retained.has(job.target.sessionID) ?? false);
-      const reserveForSelected = demand.selected?.sidecarId === server &&
+      const reserveForSelected = foreground?.sidecarId === server &&
         (activeSelected.get(server) ?? 0) === 0;
       if (
         !canAdmitTranscriptJob({
+          foregroundBusy: busy.get(server) ?? false,
           limit,
           active: activeCount,
           activeAttention: activeAttention.get(server) ?? 0,
@@ -396,6 +448,7 @@ export function createTranscripts(o: {
         continue;
       }
       active.set(server, (active.get(server) ?? 0) + 1);
+      activeByTarget.set(job.id, (activeByTarget.get(job.id) ?? 0) + 1);
       if (isSelected) {
         activeSelected.set(server, (activeSelected.get(server) ?? 0) + 1);
       }
@@ -404,6 +457,9 @@ export function createTranscripts(o: {
       }
       void job.run().then(job.resolve, job.reject).finally(() => {
         active.set(server, (active.get(server) ?? 1) - 1);
+        const left = activeByTarget.get(job.id)! - 1;
+        if (left) activeByTarget.set(job.id, left);
+        else activeByTarget.delete(job.id);
         if (isSelected) {
           activeSelected.set(server, (activeSelected.get(server) ?? 1) - 1);
         }
@@ -438,6 +494,8 @@ export function createTranscripts(o: {
           if (at >= 0) {
             queue.splice(at, 1);
             dequeue(target.sidecarId);
+            // A cancelled foreground read no longer holds the others back.
+            queueMicrotask(pump);
           }
           signal.removeEventListener("abort", job.abort);
           reject(signal.reason);
@@ -448,6 +506,14 @@ export function createTranscripts(o: {
       queued.set(target.sidecarId, (queued.get(target.sidecarId) ?? 0) + 1);
       cancelIdlePrefetch(target.sidecarId);
       pump();
+    });
+  /** Reading ahead of navigation is a guess. If the session turns out not to
+   * exist, navigation says so; the early read stays silent. */
+  const reporter = (target: BodyTarget): typeof o.reportOperation =>
+    o.reportOperation && ((report) => {
+      const id = key(target);
+      if (id === incomingID && id !== selectedID) return;
+      return o.reportOperation!(report);
     });
   const resource = (target: BodyTarget) => {
     let value = resources.get(key(target));
@@ -464,7 +530,7 @@ export function createTranscripts(o: {
           o.entities?.(target.sidecarId),
           o.disclosures,
           o.retireScope,
-          o.reportOperation,
+          reporter(target),
           verdicts,
           o.localCache?.(target.sidecarId),
           o.onSessionOwner,
@@ -535,7 +601,7 @@ export function createTranscripts(o: {
   const applyTemperature = (target: BodyTarget) => {
     const server = target.sidecarId, sessionID = target.sessionID;
     const id = sessionKey(server, sessionID);
-    const selected = !!demand.selected && id === key(demand.selected);
+    const selected = id === selectedID;
     const previewSelected = !selected && !!demand.previewSelected &&
       id === key(demand.previewSelected);
     const deleted = !!o.entry(server, sessionID)?.deleted;
@@ -553,7 +619,8 @@ export function createTranscripts(o: {
     if (
       releaseOpened(target, {
         id,
-        selected: selected || previewSelected,
+        // A session being opened is wanted, like the one on screen.
+        selected: selected || previewSelected || id === incomingID,
         deleted,
         refused,
       }) || deleted || !selected && !previewSelected && refused
@@ -564,7 +631,7 @@ export function createTranscripts(o: {
     if (
       settings && !previewSelected &&
       (selected || retained || attention || scopeWarm.has(id) ||
-        opened.has(id))
+        opened.has(id) || id === incomingID)
     ) {
       resource(target).temperature(selected ? "screen" : "warm", !!retained);
     } else if (previewSelected || (selected && !settings)) {
@@ -574,7 +641,7 @@ export function createTranscripts(o: {
         if (cache.principal) principals.set(server, cache.principal);
         const hit = cache.transcript(sessionID);
         if (hit?.items.length) {
-          resource(target).seedCachedPreview?.(hit.items, true);
+          resource(target).seedCachedPreview?.(hit, true);
         } else {
           const owner = resource(target);
           const expectedPrincipal = cache.principal;
@@ -588,7 +655,7 @@ export function createTranscripts(o: {
                 (demand.previewSelected && key(demand.previewSelected) === id)
               )
             ) return;
-            owner.seedCachedPreview?.(loaded.items, true);
+            owner.seedCachedPreview?.(loaded, true);
           });
         }
       }
@@ -745,7 +812,6 @@ export function createTranscripts(o: {
         }
       }
     }
-    const selectedID = demand.selected && key(demand.selected);
     scopeWarm = new Map(warm);
     for (const [id, { target }] of opened) {
       warm.set(id, target);
@@ -772,6 +838,10 @@ export function createTranscripts(o: {
     if (demand.selected && selectedID) {
       warm.set(selectedID, demand.selected);
       priorities.set(selectedID, -Infinity);
+    }
+    if (demand.incoming && incomingID) {
+      warm.set(incomingID, demand.incoming);
+      priorities.set(incomingID, -Infinity);
     }
     const previewID = demand.previewSelected && key(demand.previewSelected);
     if (demand.previewSelected && previewID && !warm.has(previewID)) {
@@ -821,6 +891,10 @@ export function createTranscripts(o: {
       if (stopped) return;
       const previous = demand;
       demand = value;
+      selectedID = value.selected && key(value.selected);
+      incomingID = value.incoming && key(value.incoming);
+      foreground = value.incoming ?? value.selected;
+      foregroundID = incomingID ?? selectedID;
       if (value.selected) retainOpened(value.selected);
       if (value.scope) {
         const id = scopeKey(value.scope), existing = scopes.get(id);
@@ -837,8 +911,10 @@ export function createTranscripts(o: {
       reconcile();
       const touched = new Set<string>();
       if (value.selected) touched.add(value.selected.sidecarId);
+      if (value.incoming) touched.add(value.incoming.sidecarId);
       if (value.scope) touched.add(value.scope.sidecarId);
       if (previous.selected) touched.add(previous.selected.sidecarId);
+      if (previous.incoming) touched.add(previous.incoming.sidecarId);
       if (previous.scope) touched.add(previous.scope.sidecarId);
       for (const server of touched) scheduleIdlePrefetch(server, true);
     },
@@ -956,11 +1032,18 @@ export function createTranscripts(o: {
         frame.t === "welcome" || frame.t === "inbox.snapshot" ||
         (indexed && (!changes || changes.structural))
       ) reconcile();
-      if (frame.t === "welcome") scheduleIdlePrefetch(server);
+      else if (frame.t === "transcript.resume") pump();
+      if (frame.t === "welcome" || frame.t === "transcript.resume") {
+        scheduleIdlePrefetch(server);
+      }
     },
     clearCachedPreviews,
+    flushCache() {
+      for (const { owner } of resources.values()) owner.flushCache?.();
+    },
     removeServer(server) {
       cancelIdlePrefetch(server);
+      foregrounds.delete(server);
       for (const [id, { target }] of opened) {
         if (target.sidecarId === server) dropOpened(id);
       }
@@ -985,8 +1068,13 @@ export function createTranscripts(o: {
       policies.delete(server);
       if (
         demand.scope?.sidecarId === server ||
-        demand.selected?.sidecarId === server
-      ) demand = { sessions: [] };
+        demand.selected?.sidecarId === server ||
+        demand.incoming?.sidecarId === server
+      ) {
+        demand = { sessions: [] };
+        selectedID = incomingID = foregroundID = undefined;
+        foreground = undefined;
+      }
       reconcile();
     },
     stop() {
@@ -1012,6 +1100,7 @@ export function createTranscripts(o: {
       policies.clear();
       priorities.clear();
       queued.clear();
+      foregrounds.clear();
     },
   };
 }

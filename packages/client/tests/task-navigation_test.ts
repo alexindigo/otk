@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
+import { createTabs } from "../tabs.ts";
 import {
   createTaskNavigation,
   requiredTaskRootIDs,
@@ -284,5 +285,66 @@ Deno.test("closed task roots with unseen or active lamps remain visible in the s
     );
   } finally {
     replica.stop();
+  }
+});
+
+Deno.test("a crumb without metadata uses the session's own title, and its ID only as the last resort", () => {
+  const project = { sidecarId: "local", directory: "/project" };
+  const task: TaskRecord = {
+    id: "t",
+    directory: project.directory,
+    name: "Task",
+    order: 0,
+    sessions: ["indexed", "known", "unknown"],
+  };
+  const replica = createEntityStateStore({ read: () => undefined });
+  try {
+    const navigation = createTaskNavigation(() => task, undefined, {
+      entry: (_, id) => id === "indexed" ? { title: "Indexed" } : undefined,
+      title: (_, id) => id === "unknown" ? undefined : "Own title",
+      entities: () => replica,
+      opened: () => new Map(task.sessions.map((id) => [id, {}])),
+    });
+    navigation.accept({
+      ...project,
+      kind: "task",
+      taskID: task.id,
+      member: "known",
+    });
+    assertEquals(
+      navigation.current([trailCrumb("known")]).crumbs
+        .map(({ key, title }) => [key, title]),
+      [["indexed", "Indexed"], ["known", "Own title"], ["unknown", "unknown"]],
+    );
+  } finally {
+    replica.stop();
+  }
+});
+
+Deno.test("project tabs name an unindexed session from its own record", () => {
+  const tabs = createTabs(
+    () => Promise.reject(new Error("No promotion")),
+    undefined,
+    {
+      input: () => ({
+        directory: "/project",
+        entries: [],
+        inbox: {
+          projects: [],
+          tasks: [],
+          seen: {},
+          finishes: {},
+          pathTemplates: [],
+        },
+      }),
+      session: () => Promise.reject(new Error("No read")),
+      title: (id) => id === "known" ? "Own title" : undefined,
+    },
+  );
+  try {
+    assertEquals(tabs.sessionTitle("known"), "Own title");
+    assertEquals(tabs.sessionTitle("unknown"), "unknown");
+  } finally {
+    tabs.stop();
   }
 });

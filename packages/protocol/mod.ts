@@ -57,6 +57,7 @@ export * from "./view.ts";
 export * from "./session-id.ts";
 export * from "./version.ts";
 export * from "./transcript.ts";
+export * from "./message-bodies.ts";
 export { reduceMessage } from "./reduce-message.ts";
 export { retainStreamMessage } from "./stream-last-good.ts";
 export * from "./requests.ts";

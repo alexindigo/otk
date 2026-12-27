@@ -54,6 +54,14 @@ export interface SidecarState extends SidecarSpec {
   connectionVersion?: number;
   defaults?: PublicDefaults;
 }
+/** The connection a server is on. While it attaches, `connectionVersion` still
+ * names the one before; what is read meanwhile belongs to the new one. */
+export function connectionGeneration(
+  server: Pick<SidecarState, "status" | "attaching" | "connectionVersion">,
+): number {
+  return (server.connectionVersion ?? 0) +
+    (server.attaching && server.status !== "connected" ? 1 : 0);
+}
 export const LOCAL_SIDECAR = "local";
 export function readSidecars(
   storage: Pick<Storage, "getItem"> | null,

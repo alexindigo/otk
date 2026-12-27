@@ -68,6 +68,9 @@ export interface IndexChanges {
   ids: readonly string[];
   structural: boolean;
   metadata: readonly string[];
+  /** Sessions the server reported as gone. One that only left this page's view
+   * is not among them. */
+  deleted?: readonly string[];
 }
 export interface ClientIndex {
   state: IndexState;
@@ -407,6 +410,7 @@ export function createIndex(factory: StateFactory = createState): ClientIndex {
       if (frame.epoch !== undefined) epochs.set(sidecarId, frame.epoch);
       structural = false;
       const changed = new Set<string>();
+      const deleted: string[] = [];
       if (frame.t === "index.snapshot") {
         const preserve = !newBaseline.delete(sidecarId);
         const incoming = new Set(frame.entries.map((e) => e.id));
@@ -495,6 +499,7 @@ export function createIndex(factory: StateFactory = createState): ClientIndex {
             else delete next.deleted;
             if (!put(key, next)) continue;
           } else if (op.op === "remove" || op.op === "evict") {
+            if (op.op === "remove") deleted.push(op.id);
             if (!put(key)) continue;
           } else {
             const unhandled: never = op;
@@ -512,6 +517,7 @@ export function createIndex(factory: StateFactory = createState): ClientIndex {
         metadata: [...metadataChanged].map((key) =>
           key.slice(sidecarId.length + 1)
         ),
+        ...(deleted.length ? { deleted } : {}),
       });
       publish(changed);
       return true;

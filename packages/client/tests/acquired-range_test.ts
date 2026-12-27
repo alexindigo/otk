@@ -625,3 +625,56 @@ Deno.test("warm parking and cursor retirement stay local to the evicted range", 
   coverage.evict(["m8", "m9"], new Set(["m9"]));
   assertEquals(coverage.ranges().map((range) => range.next), [undefined, "b3"]);
 });
+
+Deno.test("window names the deepest page boundary inside the row limit", () => {
+  const coverage = createAcquiredRange();
+  assertEquals(coverage.window(10), undefined);
+  coverage.head(page("b7", 8, 9), [], changed);
+  coverage.extend("range:m9", "b7", "b5", messages(6, 7));
+  coverage.extend("range:m9", "b5", null, messages(4, 5));
+  // Everything fits, so the end of history is known.
+  assertEquals(coverage.window(10), { first: "m4", older: null });
+  // Five rows reach into the oldest page but not to its boundary.
+  assertEquals(coverage.window(5), { first: "m6", older: "b5" });
+  assertEquals(coverage.window(2), { first: "m8", older: "b7" });
+});
+
+Deno.test("window counts live rows and reports an unknown cursor when they hide every boundary", () => {
+  const coverage = createAcquiredRange();
+  coverage.head(page("b7", 8, 9), [], changed);
+  for (const message of messages(10, 11, 12)) coverage.observe(message, true);
+  assertEquals(coverage.window(5), { first: "m8", older: "b7" });
+  assertEquals(coverage.window(3), { first: "m10", older: undefined });
+});
+
+Deno.test("a session watched from its empty start keeps the known end of history", () => {
+  const coverage = createAcquiredRange();
+  coverage.head(page(null), [], changed);
+  for (const message of messages(1, 2, 3)) coverage.observe(message, true);
+  assertEquals(coverage.window(5), { first: "m1", older: null });
+  // Rows beyond the limit exist, so the start is no longer inside the window.
+  assertEquals(coverage.window(2), { first: "m2", older: undefined });
+});
+
+Deno.test("window excludes rows kept from an earlier, unproven page", () => {
+  const coverage = createAcquiredRange();
+  coverage.head(page("b5", 6, 7), [], changed);
+  // A changed source overlaps m7 but no longer proves m6.
+  coverage.head(page("b6", 7, 8), messages(6, 7), changed);
+  assertEquals(coverage.known("m6"), true);
+  assertEquals(coverage.current("m6"), false);
+  assertEquals(coverage.window(10), { first: "m7", older: "b6" });
+  // A removed oldest row leaves the page boundary valid.
+  coverage.remove("m7");
+  assertEquals(coverage.window(10), { first: "m8", older: "b6" });
+});
+
+Deno.test("a saved window with an unknown cursor installs without inventing a boundary", () => {
+  const coverage = createAcquiredRange();
+  coverage.head({ items: messages(8, 9), older: undefined }, [], changed);
+  assertEquals(coverage.next, undefined);
+  assertEquals(coverage.frontier, undefined);
+  assertEquals(coverage.current("m8"), true);
+  assertEquals(coverage.leasePage(), undefined);
+  assertEquals(coverage.window(10), { first: "m8", older: undefined });
+});

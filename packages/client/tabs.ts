@@ -129,6 +129,8 @@ export interface TabSources {
   session(sessionID: string): Promise<TabSession>;
   /** Production tabs only borrow the accepted location. */
   navigation?(): TaskLocation | undefined;
+  /** Names a session the project's metadata does not hold yet. */
+  title?(sessionID: string): string | undefined;
   opened?(): ReadonlyMap<string, OpenedMark>;
   taskNavigation?(path: TrailModel["path"]): TaskNavigationView | undefined;
 }
@@ -567,7 +569,7 @@ export function createTabs(
     taskNavigation,
     sessionTitle(id) {
       void store.state.revision;
-      return sessionTitle(id, lookup(id)?.title);
+      return sessionTitle(id, lookup(id)?.title ?? sources?.title?.(id));
     },
     tabEntityKey: (tab) =>
       tab.kind === "task" ? groupKey(tab.id, "task") : undefined,
@@ -588,7 +590,10 @@ export function createTabs(
         const working = entityWorking(value);
         return {
           id,
-          title: sessionTitle(id, byID.get(id)?.title),
+          title: sessionTitle(
+            id,
+            byID.get(id)?.title ?? sources?.title?.(id),
+          ),
           lamp: working
             ? { state: value?.state ?? "none", working: true }
             : { state: value?.state ?? "none" },
@@ -638,7 +643,10 @@ export function createTabs(
         return published.taskTitle;
       }
       if (!owner) return undefined;
-      return sessionTitle(owner.id, byID.get(owner.id)?.title);
+      return sessionTitle(
+        owner.id,
+        byID.get(owner.id)?.title ?? sources?.title?.(owner.id),
+      );
     },
     belongsToTab(tabID, sessionID) {
       void store.state.revision;

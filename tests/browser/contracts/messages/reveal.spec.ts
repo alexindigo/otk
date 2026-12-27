@@ -34,6 +34,10 @@ test("messages.reveal-joins-delayed-browser-publication", {
     frame.t === "load.chunk" ||
     frame.t === "request.result" && request?.method === "session.messages"
   );
+  // A reload would continue from browser storage; a fresh window has none.
+  await page.addInitScript(() => {
+    indexedDB.deleteDatabase("otk.cache.v1");
+  });
   await page.reload();
   await expect.poll(() => capture.held.length).toBeGreaterThan(0);
   let settled = false;

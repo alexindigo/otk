@@ -702,18 +702,19 @@ export default function ProjectTabs(props: {
             </For>
           </ScrollRegion>
         </Show>
+        {/* The open session names itself; only New task needs the task list. */}
+        <Show when={separateTitle()}>
+          {(title) => (
+            <span
+              class="otk-open-session-title"
+              aria-label="Open session"
+              data-open-session={props.model.state.sessionID}
+            >
+              <span class="otk-control-label">{title()}</span>
+            </span>
+          )}
+        </Show>
         <Show when={props.ready}>
-          <Show when={separateTitle()}>
-            {(title) => (
-              <span
-                class="otk-open-session-title"
-                aria-label="Open session"
-                data-open-session={props.model.state.sessionID}
-              >
-                <span class="otk-control-label">{title()}</span>
-              </span>
-            )}
-          </Show>
           <button
             type="button"
             class="otk-icon-button otk-task-new"

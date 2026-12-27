@@ -262,6 +262,7 @@ test("single harness application RPC methods and welcome wire", async () => {
       protocol: PROTOCOL_VERSION,
       viewAcknowledgements: true,
       transcriptReadOutcomes: true,
+      transcriptBodyDigests: true,
       messages: settings.messages,
       hydrationSettings: settings.hydration,
       attachments: { ...settings.attachments, uploadbytes: MAX_UPLOAD_BYTES },

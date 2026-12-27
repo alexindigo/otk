@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { BrowserContext } from "@playwright/test";
-import type { ClientFrame, IntentIdentity, Message } from "@otk/protocol";
+import type {
+  ClientFrame,
+  ContentOp,
+  IntentIdentity,
+  Message,
+} from "@otk/protocol";
 
 const observed = new WeakSet<BrowserContext>();
 /** Observe delivered public source, not native completion or an index lamp. */
@@ -13,6 +18,47 @@ export async function observeTranscript(context: BrowserContext) {
       transcriptPublication: Map<string, Message>;
     };
     globals.transcriptPublication = new Map();
+    // A resumed page is not sent again what an earlier load received. Observe
+    // the application's own read of it; live source always wins.
+    const read = IDBObjectStore.prototype.get;
+    IDBObjectStore.prototype.get = function (query) {
+      const request = read.call(this, query);
+      if (this.name === "transcripts") {
+        request.addEventListener("success", () => {
+          const stored = request.result as { items?: Message[] } | undefined;
+          for (const message of stored?.items ?? []) {
+            if (!globals.transcriptPublication.has(message.id)) {
+              globals.transcriptPublication.set(message.id, message);
+            }
+          }
+        });
+      }
+      return request;
+    };
+    const publish = (messages: Message[]) => {
+      for (const message of messages) {
+        if (typeof message.id === "string" && Array.isArray(message.parts)) {
+          const previous = globals.transcriptPublication.get(message.id);
+          globals.transcriptPublication.set(message.id, {
+            ...message,
+            // Public message upserts can be header-only; parts have their
+            // own events and are not withdrawn by an empty header array.
+            parts: message.parts.length ? message.parts : previous?.parts ?? [],
+          });
+        }
+      }
+    };
+    const change = (event: ContentOp) => {
+      if (event.op === "message.upsert") publish([event.message]);
+      if (event.op !== "part.upsert") return;
+      const message = globals.transcriptPublication.get(event.messageID);
+      if (message) {
+        message.parts = message.parts.filter((part) =>
+          part.id !== event.part.id
+        );
+        message.parts.push(event.part);
+      }
+    };
     // Chunks name the admitted intent, not a transport attempt. A result can
     // settle that intent via a replacement socket at the same endpoint.
     const streamed = new Set<string>();
@@ -52,37 +98,11 @@ export async function observeTranscript(context: BrowserContext) {
               !(frame.error.code === "request.input-required" &&
                 frame.error.retry === "same-intent")
             ) streamed.delete(identity(endpoint.href, frame.ref));
-          } else if (
-            frame.t === "content" && frame.event.op === "message.upsert"
-          ) {
-            messages = [frame.event.message];
+          } else if (frame.t === "content") change(frame.event);
+          else if (frame.t === "transcript.resume") {
+            for (const { event } of frame.delta?.events ?? []) change(event);
           }
-          for (const message of messages) {
-            if (
-              typeof message.id === "string" && Array.isArray(message.parts)
-            ) {
-              const previous = globals.transcriptPublication.get(message.id);
-              globals.transcriptPublication.set(message.id, {
-                ...message,
-                // Public message upserts can be header-only; parts have their
-                // own events and are not withdrawn by an empty header array.
-                parts: message.parts.length
-                  ? message.parts
-                  : previous?.parts ?? [],
-              });
-            }
-          }
-          if (frame.t === "content" && frame.event.op === "part.upsert") {
-            const message = globals.transcriptPublication.get(
-              frame.event.messageID,
-            );
-            if (message) {
-              message.parts = message.parts.filter((part) =>
-                part.id !== frame.event.part.id
-              );
-              message.parts.push(frame.event.part);
-            }
-          }
+          publish(messages);
         });
       }
 

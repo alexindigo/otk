@@ -2110,7 +2110,7 @@ Deno.test("selection alone opens a standalone transcript without supervision or 
   }
 });
 
-Deno.test("transcripts wait for policy, admit selected first and share a four-read server ceiling across 251 sessions", async () => {
+Deno.test("transcripts wait for policy, synchronize the selected session alone, then share a four-read server ceiling across 251 sessions", async () => {
   const f = fixture();
   try {
     const sessions = Array.from({ length: 251 }, (_, i) => target(`s${i}`));
@@ -2121,7 +2121,7 @@ Deno.test("transcripts wait for policy, admit selected first and share a four-re
       { t: "welcome", messages: policy } as never,
       true,
     );
-    assertEquals(f.requests.length, 4);
+    assertEquals(f.requests.length, 1);
     assertEquals(
       (f.requests[0].params as { sessionID: string }).sessionID,
       "s250",
@@ -2132,9 +2132,12 @@ Deno.test("transcripts wait for policy, admit selected first and share a four-re
     assertEquals(f.owner.get(sessions[250]), resource);
     await f.reply();
     assertEquals(resource?.state.messageIDs.length, 10);
-    assertEquals(f.requests.length, 4);
-    // Already-admitted native reads cannot be preempted; the next free slot belongs to selected reserve.
-    await f.reply();
+    const background = () =>
+      f.requests.filter((r) =>
+        (r.params as { sessionID: string }).sessionID !== "s250"
+      ).length;
+    assert(background() <= 4);
+    // The selected reserve never waits for a background read to finish.
     assert(
       f.requests.some((r) =>
         (r.params as { before?: string }).before === "fixture:70"
@@ -2148,6 +2151,7 @@ Deno.test("transcripts wait for policy, admit selected first and share a four-re
     );
     assertEquals(resource?.state.messageIDs.length, 20);
     assertEquals(f.requests.length, 4);
+    assertEquals(background(), 4);
   } finally {
     f.stop();
   }

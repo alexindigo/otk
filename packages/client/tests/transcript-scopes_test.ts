@@ -4,6 +4,7 @@ import {
   type BodyTarget,
   type ClientSession,
   createTranscriptScopes,
+  incomingDemand,
   type ScopeRef,
   type TranscriptDemand,
 } from "../mod.ts";
@@ -97,10 +98,32 @@ Deno.test("an accepted route replaces view demand without taking over the commit
       selected,
       selected,
     ]);
+    // Its messages still start loading at once.
+    assertEquals(demands.map((demand) => demand.incoming), [
+      undefined,
+      pendingSelection,
+      undefined,
+    ]);
   } finally {
     owner.stop();
     f.resources.stop();
   }
+});
+
+Deno.test("incoming demand names only a route that is not on screen yet", () => {
+  const a = { sidecarId: "local", sessionID: "a" };
+  const b = { sidecarId: "local", sessionID: "b", rootID: "root" };
+  assertEquals(incomingDemand(true, a, b), {
+    incoming: { sidecarId: "local", sessionID: "b" },
+  });
+  assertEquals(incomingDemand(true, undefined, a), { incoming: a });
+  assertEquals(incomingDemand(true, a, { ...a, rootID: "root" }), {});
+  assertEquals(incomingDemand(true, a, undefined), {});
+  assertEquals(incomingDemand(false, undefined, a), {});
+  assertEquals(
+    incomingDemand(true, a, { ...b, metadataOnly: true as const }),
+    {},
+  );
 });
 
 Deno.test("ordinary digest metadata does not rebuild active body demand or scan the full catalog", () => {

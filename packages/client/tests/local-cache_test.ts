@@ -7,14 +7,20 @@ import {
 } from "../../../tests/support/manual-environment.ts";
 import { onBrowserStorageUnavailable } from "../browser-storage.ts";
 import {
+  buildCachedTranscript,
   createMemoryCacheStorage,
   estimateTranscriptBytes,
+  fitTranscriptBodies,
+  joinTranscriptUse,
   LocalCache,
   MAX_CACHED_TRANSCRIPT_ITEMS,
   mergeUpsertOnlyProject,
   mergeUpsertOnlyRoster,
+  readCachedTranscript,
   selectCachedProjectPreview,
   selectTranscriptEvictions,
+  selectWarmTranscripts,
+  TRANSCRIPT_SNAPSHOT_SCHEMA,
 } from "../local-cache.ts";
 
 function fakePrincipalStore() {
@@ -423,72 +429,277 @@ Deno.test("transcript eviction retains the newest entry over budget unless cachi
   assertEquals(selectTranscriptEvictions(entries, 0, 100), ["old", "new"]);
 });
 
-Deno.test("preload restores the newest transcripts synchronously within the active namespace", async () => {
+Deno.test("loading a transcript reads only that session, once, within the active namespace", async () => {
   const origin = "http://example.test";
   const storage = createMemoryCacheStorage();
   const principalStore = fakePrincipalStore();
-  let now = 0;
-  const options = { storage, principalStore, now: () => ++now };
-  const writer = new LocalCache(origin, options);
-  const otherServer = new LocalCache("http://other.test", options);
+  const writer = new LocalCache(origin, { storage, principalStore });
+  const otherServer = new LocalCache("http://other.test", {
+    storage,
+    principalStore,
+  });
   otherServer.setPrincipal("alice");
   await otherServer.saveTranscript("foreign-server", [msg("foreign-server")]);
   writer.setPrincipal("bob");
   await writer.saveTranscript("foreign-principal", [msg("foreign-principal")]);
   writer.setPrincipal("alice");
-  for (const id of ["old", "newer", "newest"]) {
-    await writer.saveTranscript(id, [msg(id)]);
-  }
+  for (const id of ["a", "b"]) await writer.saveTranscript(id, [msg(id)]);
 
+  const reads: string[] = [];
   const reloaded = new LocalCache(origin, {
-    ...options,
-    maxTranscriptSessions: 2,
+    principalStore,
+    storage: {
+      ...storage,
+      get<T>(store: "sidebar" | "transcripts", key: readonly string[]) {
+        reads.push(`${store}:${key.at(-1)}`);
+        return storage.get<T>(store, key);
+      },
+    },
   });
-  assertEquals(reloaded.transcript("newer"), undefined);
-  assertEquals(await reloaded.preloadTranscripts(), 2);
-  assertEquals(reloaded.transcript("newer")?.items, [msg("newer")]);
-  assertEquals(reloaded.transcript("newest")?.items, [msg("newest")]);
-  assertEquals(reloaded.transcript("old"), undefined);
-  assertEquals(reloaded.transcript("foreign-principal"), undefined);
-  assertEquals(reloaded.transcript("foreign-server"), undefined);
-  assertEquals(await reloaded.preloadTranscripts(), 0);
+  const [first, joined] = await Promise.all([
+    reloaded.loadTranscript("a"),
+    reloaded.loadTranscript("a"),
+  ]);
+  assertEquals(first?.items, [msg("a")]);
+  assertEquals(joined, first);
+  assertEquals(reloaded.transcript("a")?.items, [msg("a")]);
+  assertEquals(reads, ["transcripts:a"]);
+  assertEquals(reloaded.transcript("b"), undefined);
+  assertEquals(await reloaded.loadTranscript("foreign-principal"), undefined);
+  assertEquals(await reloaded.loadTranscript("foreign-server"), undefined);
 });
 
-Deno.test("a preload cannot replace live saves or restore a previous principal's transcripts", async () => {
+Deno.test("a slow stored read cannot replace a live save, undo a deletion or cross principals", async () => {
   const storage = createMemoryCacheStorage();
   const origin = "http://example.test";
   const principalStore = fakePrincipalStore();
   const writer = new LocalCache(origin, { storage, principalStore });
   writer.setPrincipal("alice");
-  await writer.saveTranscript("shared", [msg("before")]);
-  await writer.saveTranscript("other", [msg("other")]);
-  let release = Promise.withResolvers<void>();
+  for (const id of ["shared", "deleted", "private"]) {
+    await writer.saveTranscript(id, [msg("before")]);
+  }
+  const release = Promise.withResolvers<void>();
   const cache = new LocalCache(origin, {
     principalStore,
     storage: {
       ...storage,
-      async listTranscripts(server, principal) {
-        const entries = await storage.listTranscripts!(server, principal);
+      async get<T>(store: "sidebar" | "transcripts", key: readonly string[]) {
+        const value = await storage.get<T>(store, key);
         await release.promise;
-        return entries;
+        return value;
       },
     },
   });
-  const preloading = cache.preloadTranscripts();
+  const shared = cache.loadTranscript("shared");
+  const deleted = cache.loadTranscript("deleted");
   await cache.saveTranscript("shared", [msg("live")]);
+  await cache.deleteTranscript("deleted");
   release.resolve();
-  assertEquals(await preloading, 1);
+  assertEquals((await shared)?.items, [msg("live")]);
   assertEquals(cache.transcript("shared")?.items, [msg("live")]);
-  assertEquals(cache.transcript("other")?.items, [msg("other")]);
+  assertEquals(await deleted, undefined);
+  assertEquals(cache.transcript("deleted"), undefined);
 
-  release = Promise.withResolvers<void>();
-  const stale = cache.preloadTranscripts();
+  const stale = cache.loadTranscript("private");
   cache.setPrincipal("bob");
   cache.setPrincipal("alice");
-  release.resolve();
-  assertEquals(await stale, 0);
-  assertEquals(cache.transcript("shared"), undefined);
-  assertEquals(cache.transcript("other"), undefined);
+  assertEquals(await stale, undefined);
+  assertEquals(cache.transcript("private"), undefined);
+});
+
+Deno.test("warming loads recent transcripts one at a time and stops while the active session is busy", async () => {
+  const storage = createMemoryCacheStorage();
+  const principalStore = fakePrincipalStore();
+  let now = 0;
+  const writer = new LocalCache("http://example.test", {
+    storage,
+    principalStore,
+    now: () => ++now,
+  });
+  writer.setPrincipal("alice");
+  for (const id of ["oldest", "older", "newer", "newest"]) {
+    await writer.saveTranscript(id, [msg(id)]);
+  }
+  const reads: string[] = [];
+  let running = 0, idle = true;
+  const cache = new LocalCache("http://example.test", {
+    principalStore,
+    storage: {
+      ...storage,
+      async get<T>(store: "sidebar" | "transcripts", key: readonly string[]) {
+        assertEquals(++running, 1);
+        reads.push(key.at(-1)!);
+        const value = await storage.get<T>(store, key);
+        running--;
+        if (reads.length === 1) idle = false;
+        return value;
+      },
+    },
+  });
+  const limits = { sessions: 3, bytes: 1_000_000 };
+  await cache.warmTranscripts(() => idle, limits);
+  assertEquals(reads, ["newest"]);
+  await cache.warmTranscripts(() => idle, limits);
+  assertEquals(reads, ["newest"]);
+  idle = true;
+  await cache.warmTranscripts(() => idle, limits);
+  assertEquals(reads, ["newest", "newer", "older"]);
+  assertEquals(cache.transcript("newer")?.items, [msg("newer")]);
+  assertEquals(cache.transcript("oldest"), undefined);
+});
+
+Deno.test("selectWarmTranscripts keeps the newest entries inside both limits", () => {
+  const entries = [
+    { key: "old", bytes: 10, viewedAt: 1 },
+    { key: "huge", bytes: 500, viewedAt: 3 },
+    { key: "new", bytes: 10, viewedAt: 4 },
+    { key: "mid", bytes: 10, viewedAt: 2 },
+  ];
+  assertEquals(selectWarmTranscripts(entries, { sessions: 2, bytes: 100 }), [
+    "new",
+    "mid",
+  ]);
+  assertEquals(selectWarmTranscripts(entries, { sessions: 9, bytes: 15 }), [
+    "new",
+  ]);
+});
+
+Deno.test("joinTranscriptUse treats entries without a recorded size as oldest", () => {
+  assertEquals(
+    joinTranscriptUse(["a", "b"], [
+      { key: "b", bytes: 7, viewedAt: 9 },
+      { key: "gone", bytes: 7, viewedAt: 9 },
+    ]),
+    [{ key: "a", bytes: 0, viewedAt: 0 }, { key: "b", bytes: 7, viewedAt: 9 }],
+  );
+});
+
+const position = {
+  clock: { epoch: "e1", seq: 4 },
+  version: { generation: 0, revision: 1 },
+};
+const info = {
+  id: "s",
+  directory: "/p",
+  projectID: "p",
+  title: "Saved title",
+  archived: false,
+  time: { created: 1, updated: 2 },
+};
+const facts = {
+  info,
+  latestPrompt: { id: "m1", agent: "build" },
+  questionTurns: [{ turnID: "m1", firstID: "m1", lastID: "m2", calls: ["q"] }],
+  digests: { m1: "d1", m2: "d2", gone: "d3" },
+  resume: {
+    position,
+    first: "m1",
+    older: "before:m1",
+    boundaries: [{ turnID: "m1", complete: true }],
+  },
+};
+
+Deno.test("a saved transcript keeps its facts, digests and position across a reload", async () => {
+  const storage = createMemoryCacheStorage();
+  const principalStore = fakePrincipalStore();
+  const options = { storage, principalStore, now: () => 77 };
+  const cache = new LocalCache("http://example.test", options);
+  cache.setPrincipal("alice");
+  await cache.saveTranscript("s", [msg("m1"), msg("m2")], facts);
+  const reloaded = await new LocalCache("http://example.test", options)
+    .loadTranscript("s");
+  assertEquals(reloaded?.schema, TRANSCRIPT_SNAPSHOT_SCHEMA);
+  assertEquals(reloaded?.savedAt, 77);
+  assertEquals(reloaded?.items, [msg("m1"), msg("m2")]);
+  assertEquals(reloaded?.info, info);
+  assertEquals(reloaded?.latestPrompt, facts.latestPrompt);
+  assertEquals(reloaded?.questionTurns, facts.questionTurns);
+  // Only bodies that are still here can be named to the server.
+  assertEquals(reloaded?.digests, { m1: "d1", m2: "d2" });
+  assertEquals(reloaded?.resume, facts.resume);
+});
+
+Deno.test("fitTranscriptBodies shortens the largest body first and leaves the rest whole", () => {
+  const tool = (id: string, size: number) =>
+    ({
+      ...msg(id),
+      parts: [{
+        kind: "tool",
+        id: `${id}-t`,
+        call: {
+          tool: "external",
+          callID: id,
+          name: "t",
+          status: "completed",
+          output: "x".repeat(size),
+        },
+      }],
+    }) as unknown as Message;
+  const items = [tool("small", 6_000), tool("big", 60_000)];
+  assertEquals(fitTranscriptBodies(items, 100_000).compacted, new Set());
+  const fitted = fitTranscriptBodies(items, 20_000);
+  assertEquals(fitted.compacted, new Set(["big"]));
+  assertEquals(fitted.items[0], items[0]);
+  assertEquals(fitted.bytes, estimateTranscriptBytes(fitted.items));
+  assert(fitted.bytes < 20_000);
+
+  // A shortened body can never be continued from or named as exact.
+  const entry = buildCachedTranscript(
+    "s",
+    [tool("m1", 3 * 1024 * 1024), msg("m2")],
+    facts,
+    1,
+  );
+  assertEquals(entry.resume, undefined);
+  assertEquals(entry.digests, { m2: "d2" });
+  assertEquals(entry.info, info);
+});
+
+Deno.test("a window cut below its proven start cannot be continued from", () => {
+  const items = Array.from({ length: 60 }, (_, i) => msg(`m${i}`));
+  const entry = buildCachedTranscript("s", items, facts, 1);
+  assertEquals(entry.items[0].id, "m10");
+  assertEquals(entry.resume, undefined);
+});
+
+Deno.test("readCachedTranscript paints older entries, and rejects damaged ones", () => {
+  const items = [msg("m1"), msg("m2")];
+  const current = buildCachedTranscript("s", items, facts, 5);
+  // Written by an earlier build: no schema, no evidence to continue from.
+  assertEquals(
+    readCachedTranscript({ sessionID: "s", items, bytes: 9, viewedAt: 3 }, "s"),
+    { sessionID: "s", items, bytes: 9, viewedAt: 3 },
+  );
+  // Written by a later build: its extra meaning is unknown here.
+  assertEquals(
+    readCachedTranscript({ ...current, schema: 3 }, "s")?.resume,
+    undefined,
+  );
+  assertEquals(
+    readCachedTranscript({ ...current, schema: 3 }, "s")?.items,
+    items,
+  );
+  for (
+    const damaged of [
+      undefined,
+      "text",
+      { ...current, sessionID: "other" },
+      { ...current, items: undefined },
+      { ...current, items: [{ id: "m1" }] },
+    ]
+  ) assertEquals(readCachedTranscript(damaged, "s"), undefined);
+  for (
+    const resume of [
+      { ...facts.resume, first: "missing" },
+      { ...facts.resume, older: 4 },
+      { ...facts.resume, boundaries: undefined },
+      { ...facts.resume, position: { ...position, clock: { epoch: "" } } },
+    ]
+  ) {
+    const read = readCachedTranscript({ ...current, resume }, "s");
+    assertEquals(read?.resume, undefined);
+    assertEquals(read?.items, items);
+  }
 });
 
 Deno.test("LocalCache falls back gracefully to no-op when indexedDB is unavailable", async () => {

@@ -86,9 +86,11 @@ test("transport.initial-native-permission", {
     } else await page.reload();
     await expect(page.locator(".otk-app")).toBeVisible();
     await expect.poll(() => frames.held.length).toBeGreaterThan(0);
-    await expect(
-      send(page).or(page.locator(".otk-permission-dock")),
-    ).toHaveCount(0);
+    // A reload shows the saved session, whose Send waits for the server.
+    // The permission itself is never claimed before the server reports it.
+    const dock = page.locator(".otk-permission-dock");
+    await expect(phase === "direct" ? send(page).or(dock) : dock)
+      .toHaveCount(0);
     frames.release();
     const work = await openLatestWork(page);
     await expect(work).toContainText(

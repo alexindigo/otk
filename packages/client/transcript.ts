@@ -13,9 +13,11 @@ import {
   type LoadCoverage,
   MESSAGE_PAGE_SIZE,
   MESSAGE_WINDOW_SIZE,
+  type MessageBodyDigest,
   type MessageCursor,
   type MessagePage,
   type MessagePolicy,
+  restoreKnownBodies,
   supersededTranscript,
   type TranscriptDelta,
   transcriptInvalidationOwner,
@@ -75,6 +77,7 @@ import type {
 } from "./transcripts.ts";
 import { MESSAGE_ADMISSION_WATERMARK } from "./message-policy.ts";
 import {
+  type AcquiredWindow,
   type CoverageGap,
   createAcquiredRange,
   listsQueue,
@@ -91,12 +94,23 @@ import {
   type TranscriptProjection,
   type TranscriptReply,
 } from "./transcript-projection.ts";
-import type { LocalCache } from "./local-cache.ts";
+import type {
+  CachedTranscript,
+  CachedTranscriptFacts,
+  LocalCache,
+} from "./local-cache.ts";
 import {
   browserEnvironment,
   type ClientEnvironment,
   type EnvironmentTimer,
 } from "./environment.ts";
+import {
+  advanceContiguousClock,
+  continuesFrom,
+  createBodyWitness,
+  savedBaselinePage,
+  transcriptFacts,
+} from "./transcript-snapshot.ts";
 
 function promptAfter(
   previous: LatestPrompt | undefined,
@@ -124,6 +138,11 @@ export interface TranscriptGapState extends CoverageGap {
   failure?: FailureValue;
   retry?(): Promise<void>;
 }
+
+/** A saved transcript as shown before the server has confirmed it. */
+export type TranscriptPreview =
+  & Pick<CachedTranscript, "items">
+  & CachedTranscriptFacts;
 
 export type TranscriptPresence = "unknown" | "empty" | "messages";
 export type TranscriptSyncState = "idle" | "cached" | "live";
@@ -464,8 +483,10 @@ export interface TranscriptOwner {
     listener: (part: ToolPart) => void,
   ): () => void;
   temperature(value: Temperature, retained?: boolean): void;
-  seedCachedPreview?(items: readonly Message[], asScreen?: boolean): void;
+  seedCachedPreview?(preview: TranscriptPreview, asScreen?: boolean): void;
   clearCachedPreview?(): void;
+  /** Save now if anything changed since the last save. */
+  flushCache?(): void;
   selected(value: boolean): void;
   viewport(value: TranscriptRange | undefined): void;
   prefetchOlder?(edge: TranscriptEdge | undefined): void;
@@ -705,8 +726,38 @@ export function createTranscript(
     painted?: boolean;
     prompt?: string;
     complete?: MessagePage & { load: LoadCoverage };
+    /** Bodies this read told the server it need not send. */
+    offered?: ReadonlyMap<string, Message>;
     deliver?(page: MessagePage & { load: LoadCoverage }): void;
   } | undefined;
+  const bodies = createBodyWitness();
+  /** Put offered bodies back where the server left them out. */
+  const restoreBodies = <
+    T extends { items: Message[]; bodies?: MessageBodyDigest[] },
+  >(value: T, offered: ReadonlyMap<string, Message> = new Map()):
+    | T
+    | undefined => {
+    const items = restoreKnownBodies(
+      value.items,
+      value.bodies,
+      (id, digest) => bodies.held(offered, id, digest),
+    );
+    return items && { ...value, items };
+  };
+  /** Digests describe wire bodies: note them before live changes apply. */
+  const noteBodies = (
+    wire: readonly Message[],
+    list: Iterable<MessageBodyDigest> = [],
+  ) => {
+    const digests = new Map(list);
+    for (const message of digests.size ? wire : []) {
+      bodies.note(
+        projection.state.messagesByID[message.id],
+        message,
+        digests.get(message.id),
+      );
+    }
+  };
   let boundarySettlement:
     | {
       signal: AbortSignal;
@@ -824,6 +875,13 @@ export function createTranscript(
           before,
           revision: -1,
           prompt: state.latestPrompt?.id,
+          offered: sidecar.transcriptBodyDigests
+            ? bodies.offer(
+              projection.state.messageIDs.filter(projection.materialized)
+                .map((id) => projection.state.messagesByID[id]),
+              MESSAGE_WINDOW_SIZE,
+            )
+            : undefined,
           deliver: (value) => early.resolve({ kind: "current", value }),
         };
         boundaryRead = request;
@@ -832,7 +890,8 @@ export function createTranscript(
           before,
           ...(sidecar.transcriptReadOutcomes ? { readOutcome: true } : {}),
           ...(retryRecovery ? { retryRecovery: true } : {}),
-        }, { intent, signal: requestSignal }).then((page) => {
+          ...(request.offered ? { known: bodies.list(request.offered) } : {}),
+        }, { intent, signal: requestSignal }).then((reply) => {
           if (requestSignal.aborted || boundaryRead !== request) {
             early.resolve({
               kind: "failed",
@@ -841,9 +900,17 @@ export function createTranscript(
             });
             return;
           }
-          if (isTranscriptSuperseded(page)) {
-            return page;
-          } else if (!request.streamed) {
+          if (isTranscriptSuperseded(reply)) return reply;
+          const page = restoreBodies(reply, request.offered);
+          if (!page) {
+            // Forget the digests, so the next read asks for every body.
+            bodies.clear();
+            throw new DOMException(
+              "The message page named a body this page no longer holds",
+              "NetworkError",
+            );
+          }
+          if (!request.streamed) {
             early.resolve({ kind: "current", value: page });
           } else {
             request.complete = page;
@@ -1241,35 +1308,67 @@ export function createTranscript(
   let retryAttempt = 0;
   let pendingRecovery: (() => void) | undefined;
   let hasBaseline = false;
+  // A painted snapshot whose position the server has not confirmed yet.
+  let saved: CachedTranscript | undefined;
+  // Cooling ended this page's subscription, and the server's log with it.
+  let released = false;
   let cacheSaveTimer: EnvironmentTimer | undefined;
+  // What was shown changed since the last save.
+  let unsaved = false;
   const persistCachedWindow = () => {
+    cancelCacheSave();
     if (
       !cache || cache.principal !== cachePrincipal || !hasBaseline ||
-      view === "deleted" ||
+      view === "deleted" || !unsaved ||
       entry(target.sidecarId, target.sessionID)?.deleted
     ) return;
-    const snapshot = newestCommittedWindow(projection, MESSAGE_WINDOW_SIZE);
-    if (snapshot.length) void cache.saveTranscript(target.sessionID, snapshot);
+    const items = newestCommittedWindow(projection, MESSAGE_WINDOW_SIZE);
+    if (!items.length) return;
+    unsaved = false;
+    void cache.saveTranscript(
+      target.sessionID,
+      items,
+      transcriptFacts({
+        items,
+        info: state.info,
+        content: state.content,
+        questionTurns: state.questionTurns,
+        latestPrompt: state.latestPrompt,
+        position: resumePosition(),
+        window: acquired.window(MESSAGE_WINDOW_SIZE),
+        boundary: projection.boundary,
+        digest: bodies.digest,
+      }),
+    );
   };
-  const cancelCacheSave = () => {
+  function cancelCacheSave(): void {
     environment.clearTimeout(cacheSaveTimer);
     cacheSaveTimer = undefined;
-  };
-  const scheduleCacheSave = (message: Message) => {
-    if (
-      !cache?.principal || !hasBaseline || view === "deleted" ||
-      !projection.materialized(message.id) ||
-      !projection.committed(message.id) ||
-      !(message.role === "user" && !message.inbox ||
-        isAssistantTerminal(message))
+  }
+  const scheduleCacheSave = (event: ContentOp) => {
+    if (!cache?.principal || !hasBaseline || view === "deleted") return;
+    if (event.op === "message.upsert") {
+      const { message } = event;
+      if (
+        !projection.materialized(message.id) ||
+        !projection.committed(message.id) ||
+        !(message.role === "user" && !message.inbox ||
+          isAssistantTerminal(message))
+      ) return;
+    } else if (
+      event.op !== "message.remove" && event.op !== "session.selection" &&
+      event.op !== "session.revert"
     ) return;
-    const principal = cache.principal;
+    saveSoon();
+  };
+  function saveSoon(): void {
+    const principal = cache?.principal;
     cancelCacheSave();
     cacheSaveTimer = environment.setTimeout(() => {
       cacheSaveTimer = undefined;
-      if (cache.principal === principal) persistCachedWindow();
+      if (cache?.principal === principal) persistCachedWindow();
     }, 500);
-  };
+  }
   // A raw head restores the boundary; replay can restore content, not proof.
   let uninterruptedLive = false;
   // A create receipt proves emptiness until the first authoritative page.
@@ -1610,11 +1709,9 @@ export function createTranscript(
     schedule();
   };
   const accept = (frame: ClockedContent): boolean => {
-    if (!clock || frame.clock.epoch !== clock.epoch) return false;
-    if (frame.clock.seq <= clock.seq) return true;
-    if (frame.clock.seq !== clock.seq + 1) return false;
-    clock = frame.clock;
-    return true;
+    const next = advanceContiguousClock(clock, frame.clock);
+    if (next) clock = next;
+    return next !== undefined;
   };
   const refreshAttention = (
     cause: "refresh" | "bootstrap" = "refresh",
@@ -1719,6 +1816,7 @@ export function createTranscript(
   };
   type NewestCause =
     | "open"
+    | "resume"
     | "recovery"
     | "invalidated"
     | "resync"
@@ -1730,7 +1828,7 @@ export function createTranscript(
     | "catchup"
     | "prefetch";
   const reconcileNewest = (
-    page: MessagePage,
+    page: Omit<MessagePage, "older"> & Pick<AcquiredWindow, "older">,
     replay: readonly ClockedContent[],
     cause: NewestCause,
     clearLoad = false,
@@ -1777,7 +1875,10 @@ export function createTranscript(
     bufferBytes = 0;
     fetching = false;
     hasBaseline = true;
-    uninterruptedLive = true;
+    saved = undefined;
+    unsaved = true;
+    // A saved window restores content; only a fresh head proves live overlap.
+    uninterruptedLive = cause !== "resume";
     creation = false;
     setState((draft) => {
       const { deleted } = acquired.head(page, held, {
@@ -1785,6 +1886,7 @@ export function createTranscript(
         queue: listsQueue(info),
       });
       projection.reconcile(items, page);
+      noteBodies(items, page.bodies);
       let content: ContentState = attach({
         ...contentMetadata(draft.content),
         revert: info.revert || null,
@@ -1820,18 +1922,20 @@ export function createTranscript(
       publishGaps(draft);
       draft.info = info;
       draft.clock = nextClock;
-      const reconciledHead = reconcileServerHead({
-        serverHead,
-        headAtStart,
-        nextClock,
-        priorEpoch,
-        priorOwner,
-        nextOwner: info.owner,
-        hasMessage,
-      });
-      serverHead = reconciledHead.serverHead;
-      draft.serverHead = serverHead;
-      draft.behind = reconciledHead.behind;
+      if (cause !== "resume") {
+        const reconciledHead = reconcileServerHead({
+          serverHead,
+          headAtStart,
+          nextClock,
+          priorEpoch,
+          priorOwner,
+          nextOwner: info.owner,
+          hasMessage,
+        });
+        serverHead = reconciledHead.serverHead;
+        draft.serverHead = serverHead;
+        draft.behind = reconciledHead.behind;
+      }
       draft.loadingNewer = false;
       draft.version = authority;
       draft.latestPrompt = latestPrompt;
@@ -1841,11 +1945,13 @@ export function createTranscript(
       draft.syncState = "live";
       if (clearLoad) draft.load = undefined;
     });
-    persistCachedWindow();
+    // A resumed window is saved once its missed changes have applied.
+    if (cause !== "resume") persistCachedWindow();
     reportSessionMetadata(info);
     // If a newer content.head arrived mid-flight while on screen, schedule one
     // follow-up catch-up read once this settled read finishes finalizing.
     if (
+      cause !== "resume" &&
       shouldFollowUpCatchup({
         behind: state.behind,
         temperature: state.temperature,
@@ -1908,6 +2014,9 @@ export function createTranscript(
       });
       return;
     }
+    // This read replaces an unanswered resume; a late answer is ignored.
+    saved = undefined;
+    resuming = false;
     const recovering = missing;
     const target = selected, id = generation, request = ++load;
     const progressGeneration = `${id}:${request}`;
@@ -2066,10 +2175,13 @@ export function createTranscript(
       failNewest(error, "Loading messages");
     }
   };
-  const resumePosition = (): TranscriptPosition | undefined =>
-    hasBaseline && !fetching && !missing && lastClock && authority
+  function resumePosition(): TranscriptPosition | undefined {
+    if (fetching || missing) return;
+    if (!hasBaseline) return saved?.resume?.position;
+    return lastClock && authority
       ? { clock: lastClock, version: authority }
       : undefined;
+  }
   const resumeMiss = () => {
     sources.invalidate();
     void reacquireNewest("resume-miss");
@@ -2114,23 +2226,39 @@ export function createTranscript(
         event.message,
         (id) => projection.state.messagesByID[id],
       );
-      scheduleCacheSave(event.message);
     }
+    unsaved = true;
+    scheduleCacheSave(event);
   };
   const resume = (delta: TranscriptDelta | undefined): boolean => {
-    const here = resumePosition();
-    if (!here || !delta) return false;
-    let seq = here.clock.seq;
-    const epoch = here.clock.epoch;
-    if (
-      delta.from.clock.epoch !== epoch || delta.from.clock.seq !== seq ||
-      compareTranscriptVersion(delta.from.version, here.version) !== 0 ||
-      delta.clock.epoch !== epoch ||
-      delta.events.some(({ clock, event }) =>
-        clock.epoch !== epoch || clock.seq !== ++seq ||
-        isAttentionOp(event) || event.op === "stream.reconcile"
-      ) || seq !== delta.clock.seq
-    ) return false;
+    if (!continuesFrom(resumePosition(), delta)) return false;
+    const headAtStart = serverHead;
+    const priorEpoch = lastClock?.epoch ?? clock?.epoch ?? replacedEpoch;
+    const priorOwner = state.info?.owner;
+    const restored = !hasBaseline;
+    if (restored) {
+      const page = saved && savedBaselinePage(saved);
+      if (!page) return false;
+      reconcileNewest(page, [], "resume");
+    }
+    clock = lastClock = delta.clock;
+    replacedEpoch = undefined;
+    const applyReconciledHead = (draft: TranscriptState) => {
+      draft.clock = delta.clock;
+      const reconciledHead = reconcileServerHead({
+        serverHead,
+        headAtStart,
+        nextClock: delta.clock,
+        priorEpoch,
+        priorOwner,
+        nextOwner: state.info?.owner,
+        hasMessage,
+      });
+      serverHead = reconciledHead.serverHead;
+      draft.serverHead = serverHead;
+      draft.behind = reconciledHead.behind;
+      draft.loadingNewer = false;
+    };
     if (delta.events.length) {
       setState((draft) => {
         for (const frame of delta.events) {
@@ -2141,40 +2269,50 @@ export function createTranscript(
           applyLive(draft, event, false);
         }
         publishGaps(draft);
-        draft.clock = delta.clock;
-        const stillBehind = isTranscriptBehind(
-          delta.clock,
-          serverHead,
-          hasMessage,
-        );
-        if (!stillBehind) serverHead = undefined;
-        draft.serverHead = serverHead;
-        draft.behind = stillBehind;
+        applyReconciledHead(draft);
       });
       if (
         delta.events.some(({ event }) =>
           event.op === "message.upsert" || event.op === "message.remove"
         )
       ) trim();
-    } else if (serverHead) {
-      const stillBehind = isTranscriptBehind(
-        delta.clock,
-        serverHead,
-        hasMessage,
-      );
-      if (!stillBehind) {
-        serverHead = undefined;
-        setState((draft) => {
-          draft.serverHead = undefined;
-          draft.behind = false;
-        });
-      }
+    } else {
+      setState(applyReconciledHead);
     }
-    clock = lastClock = delta.clock;
+    if (restored) {
+      persistCachedWindow();
+      queueMicrotask(reserve);
+    }
+    if (
+      state.behind && state.temperature === "screen" && !fetching && !missing
+    ) {
+      const request = load;
+      queueMicrotask(() => {
+        if (
+          request === load && state.behind && state.temperature === "screen" &&
+          !fetching && !missing && !resuming
+        ) {
+          void reacquireNewest("catchup");
+        }
+      });
+    }
     refreshAttention();
     connection(target.sidecarId).firstPage?.(target.sessionID)();
     return true;
   };
+  /** Session facts paint with their messages, and clear with them. */
+  function paintFacts(
+    draft: TranscriptState,
+    preview: TranscriptPreview | undefined,
+  ): void {
+    draft.info = preview?.info;
+    draft.questionTurns = preview?.questionTurns;
+    draft.latestPrompt = preview?.latestPrompt;
+  }
+  function paintBodies(preview: TranscriptPreview): void {
+    noteBodies(preview.items, Object.entries(preview.digests ?? {}));
+    projection.boundaries(preview.resume?.boundaries ?? []);
+  }
   const open = (
     selection?: Selection,
     force = false,
@@ -2216,33 +2354,46 @@ export function createTranscript(
     fetching = false;
     hasBaseline = false;
     uninterruptedLive = false;
-    const cachedItems = selection && !deleted?.deleted &&
+    const entryOf = selection && !deleted?.deleted &&
         verdicts?.refused(selection) === undefined
-      ? (cache?.transcript(selection.sessionID)?.items ??
-        (!force && state.syncState === "cached" && state.messageIDs.length
-          ? newestCommittedWindow(projection, MESSAGE_WINDOW_SIZE)
-          : undefined))
+      ? cache?.transcript(selection.sessionID)
       : undefined;
-    const paintCached = !!cachedItems?.length;
+    const preview: TranscriptPreview | undefined = entryOf ??
+      (selection && !deleted?.deleted && !force &&
+          verdicts?.refused(selection) === undefined &&
+          state.syncState === "cached"
+        ? {
+          items: newestCommittedWindow(projection, MESSAGE_WINDOW_SIZE),
+          info: state.info,
+          questionTurns: state.questionTurns,
+          latestPrompt: state.latestPrompt,
+        }
+        : undefined);
+    const paintCached = !!preview?.items.length;
+    saved = paintCached && !released && entryOf && savedBaselinePage(entryOf)
+      ? entryOf
+      : undefined;
+    released = !selection;
     setState((draft) => {
       draft.selection = selection;
       draft.catalogReady = true;
       draft.view = nextView;
       draft.deleted = deleted?.deleted ? deleted : undefined;
       if (!selection || force || deleted?.deleted) creation = false;
-      draft.info = undefined;
       draft.load = undefined;
       draft.clock = undefined;
       draft.serverHead = undefined;
       draft.behind = false;
       draft.loadingNewer = false;
       draft.version = undefined;
-      draft.questionTurns = undefined;
-      draft.latestPrompt = undefined;
+      paintFacts(draft, paintCached ? preview : undefined);
       // Window lifetime changes do not turn projected local sends into native
       // input. Replace only the native window; pending entries survive it.
-      projection.reset(paintCached ? cachedItems! : []);
-      if (paintCached) acquired.preview(cachedItems!, []);
+      projection.reset(paintCached ? preview!.items : []);
+      if (paintCached) {
+        acquired.preview(preview!.items, []);
+        paintBodies(preview!);
+      }
       publishGaps(draft);
       draft.content = attach(emptyContent());
       draft.loading = !!selection && !paintCached;
@@ -2281,7 +2432,7 @@ export function createTranscript(
             state.syncState === "idle" && view !== "deleted" &&
             loaded?.items.length
           ) {
-            owner.seedCachedPreview?.(loaded.items);
+            owner.seedCachedPreview?.(loaded);
           }
         });
       }
@@ -2291,7 +2442,14 @@ export function createTranscript(
         resumePosition,
       );
       subscribed = true;
-      void reacquireNewest("open");
+      // The server answers a sent position first. Only a miss reads messages.
+      resuming = !!saved &&
+        (connection(selection.sidecarId).resumingTranscript?.(
+          selection.sessionID,
+        ) ?? false);
+      // Paging after a hit needs the signal a newest read would have made.
+      if (resuming) controller = new AbortController();
+      else void reacquireNewest("open");
     }
   };
   const paintPreview = (items: readonly Message[]) => {
@@ -2333,6 +2491,7 @@ export function createTranscript(
     if (!held.items.length && state.syncState !== "cached") return;
     setState((draft) => {
       draft.content = paintPreview(held.items);
+      noteBodies(held.items, held.bodies);
       publishGaps(draft);
       const painted = held.items.length > 0;
       draft.syncState = painted ? "cached" : "idle";
@@ -2596,14 +2755,16 @@ export function createTranscript(
         toolListeners.delete(observer);
       };
     },
-    seedCachedPreview(items, asScreen = false) {
+    seedCachedPreview(preview, asScreen = false) {
       if (asScreen) opened = true;
       if (
         hasBaseline || view === "deleted" || state.syncState !== "idle" ||
-        !items.length
+        !preview.items.length
       ) return;
       setState((draft) => {
-        draft.content = paintPreview(items);
+        draft.content = paintPreview(preview.items);
+        paintBodies(preview);
+        paintFacts(draft, preview);
         publishGaps(draft);
         draft.syncState = "cached";
         draft.loading = false;
@@ -2613,14 +2774,17 @@ export function createTranscript(
     },
     clearCachedPreview() {
       if (hasBaseline || state.syncState !== "cached") return;
+      saved = undefined;
       setState((draft) => {
         draft.content = paintPreview([]);
+        paintFacts(draft, undefined);
         publishGaps(draft);
         draft.syncState = "idle";
         draft.loading = !!selected;
         draft.continuity = selected ? "loading" : "ready";
       });
     },
+    flushCache: persistCachedWindow,
     temperature(value, retained = false) {
       if (value === "screen") opened = true;
       else if (value === "cold") opened = false;
@@ -2631,7 +2795,10 @@ export function createTranscript(
           open(target);
           return;
         }
-        if (value === "screen" && state.behind && !fetching && !missing) {
+        if (
+          value === "screen" && state.behind && !fetching && !missing &&
+          !resuming
+        ) {
           void reacquireNewest("catchup");
         }
         if (retentionChanged && value !== "cold") {
@@ -2663,7 +2830,7 @@ export function createTranscript(
       else {
         if (value === "screen") {
           refreshAttention();
-          if (state.behind && !fetching && !missing) {
+          if (state.behind && !fetching && !missing && !resuming) {
             void reacquireNewest("catchup");
           }
         } else {
@@ -2845,7 +3012,7 @@ export function createTranscript(
     prefetchHead() {
       if (
         !selected || state.temperature !== "warm" || !state.behind ||
-        fetching || missing
+        fetching || missing || resuming
       ) return Promise.resolve();
       return reacquireNewest("prefetch");
     },
@@ -2924,8 +3091,11 @@ export function createTranscript(
             frame.load.boundary.limit !== MESSAGE_PAGE_SIZE ||
             frame.load.revision <= pending.revision
           ) return;
+          const page = restoreBodies(frame.data.page, pending.offered);
+          // The final result repeats the page, or asks for a fresh read.
+          if (!page) return;
           pending.streamed = true;
-          pending.deliver?.({ ...frame.data.page, load: frame.load });
+          pending.deliver?.({ ...page, load: frame.load });
           return;
         }
         if (!coverage(frame.load)) return;
@@ -2937,7 +3107,9 @@ export function createTranscript(
           frame.load.revision === 0
         ) {
           if (!hasBaseline) pending.replayStart = buffer.length;
-          if (frame.data.held) seedHeld(frame.data.held, pending);
+          const held = frame.data.held &&
+            restoreBodies(frame.data.held, pending.offered);
+          if (held) seedHeld(held, pending);
         }
         // Body pages are atomic. Progress cannot install partial source or retire
         // a content clock; only the coordinated page result can do that.
@@ -3030,12 +3202,10 @@ export function createTranscript(
         return;
       }
       if (frame.t === "transcript.resume") {
-        if (frame.sessionID !== target.sessionID) return;
+        if (frame.sessionID !== target.sessionID || !resuming) return;
         resuming = false;
         try {
           if (resume(frame.delta)) {
-            // An empty suffix still settles waiting Latest commands.
-            if (!frame.delta!.events.length) setState(() => {});
             return;
           }
         } catch (cause) {
@@ -3069,7 +3239,8 @@ export function createTranscript(
           });
         }
         if (
-          behind && state.temperature === "screen" && !fetching && !missing
+          behind && state.temperature === "screen" && !fetching && !missing &&
+          !resuming
         ) {
           void reacquireNewest("catchup");
         }
@@ -3287,7 +3458,7 @@ export function createTranscript(
       return paginate(state.gaps[0]?.key, key);
     },
     stop(): void {
-      cancelCacheSave();
+      persistCachedWindow();
       stopEntities?.();
       releaseRequests();
       snapshotLifetime.abort();
@@ -3486,10 +3657,17 @@ export function createTranscript(
           // reported after this publication belongs to the prepended page.
           readingEdge = undefined;
           published = true;
+          unsaved = true;
+          if (cache?.principal) saveSoon();
           setState((draft) => {
             projection.reconcile(
               messages,
               page.catchup.length ? undefined : page,
+            );
+            // A body changed by catchup is no longer the one the digest names.
+            noteBodies(
+              page.items.filter((item) => messages.includes(item)),
+              page.bodies,
             );
             let content = draft.content;
             for (const { id: messageID } of page.items) {

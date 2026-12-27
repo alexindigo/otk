@@ -94,3 +94,27 @@ Deno.test("warm index publications retain unchanged record references", () => {
     structural: false,
   });
 });
+
+Deno.test("only a removal is reported as a deletion, not leaving the view", () => {
+  const index = createIndex();
+  index.receive("s", {
+    t: "index.snapshot",
+    rev: 0,
+    entries: [shellEntry("a"), shellEntry("b")],
+  });
+  assertEquals(index.changes("s")?.deleted, undefined);
+  index.receive("s", {
+    t: "index.patch",
+    rev: 2,
+    from: 0,
+    ops: [{ op: "evict", id: "a" }, { op: "remove", id: "b" }],
+  });
+  assertEquals(index.changes("s")?.ids, ["a", "b"]);
+  assertEquals(index.changes("s")?.deleted, ["b"]);
+  index.receive("s", {
+    t: "index.patch",
+    rev: 3,
+    ops: [{ op: "upsert", entry: shellEntry("b") }],
+  });
+  assertEquals(index.changes("s")?.deleted, undefined);
+});

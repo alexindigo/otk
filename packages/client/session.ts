@@ -221,6 +221,18 @@ export function createSession(
     catalogKey = undefined;
   };
   let external: TranscriptDemand | undefined, version = 0, stopped = false;
+  /** The session's own record names its folder and owner until the index does. */
+  const place = (data: IndexEntry | undefined) => {
+    const info = resource?.state.info;
+    return data ?? (info?.id === selected?.sessionID ? info : undefined);
+  };
+  let boundPlace: string | undefined;
+  /** Messages can deliver the folder after the session was bound without it. */
+  const observe = () => {
+    sync();
+    const data = selected && entry(selected.sidecarId, selected.sessionID);
+    if (sessionCatalogLeaseKey(place(data)) !== boundPlace) bind();
+  };
   const sync = () => {
     const data = selected && entry(selected.sidecarId, selected.sessionID);
     const deleted = data?.deleted;
@@ -312,21 +324,24 @@ export function createSession(
       release?.();
       resource?.selected(false);
       resource = next;
-      release = resource?.subscribe(sync);
+      release = resource?.subscribe(observe);
     }
     resource?.selected(ready);
+    // Demand above can have painted a saved transcript with its own facts.
+    const home = place(data);
+    boundPlace = sessionCatalogLeaseKey(home);
     let folderChanged = false;
-    if (ready && data?.directory) {
-      const desiredKey = sessionCatalogBindingKey(!!catalogs, data);
+    if (ready && home?.directory) {
+      const desiredKey = sessionCatalogBindingKey(!!catalogs, home);
       if (desiredKey !== catalogKey) {
         if (catalog) {
           releaseCatalog();
-          catalog = catalogs?.(selection, data.directory);
-          catalogKey = sessionCatalogBindingKey(!!catalog, data);
+          catalog = catalogs?.(selection, home.directory);
+          catalogKey = sessionCatalogBindingKey(!!catalog, home);
           folderChanged = true;
         } else {
-          const nextCatalog = catalogs?.(selection, data.directory);
-          const nextKey = sessionCatalogBindingKey(!!nextCatalog, data);
+          const nextCatalog = catalogs?.(selection, home.directory);
+          const nextKey = sessionCatalogBindingKey(!!nextCatalog, home);
           if (nextKey !== catalogKey) {
             catalog = nextCatalog;
             catalogKey = nextKey;

@@ -2,8 +2,12 @@
 import { parseJson } from "@otk/json";
 import {
   type CapabilityName,
+  type ContentSession,
   type FileDiff,
+  type LatestPrompt,
   type Message,
+  type MessageCursor,
+  type MessagePage,
   type Part,
   type ProgramsFrame,
   type ProjectLocation,
@@ -11,10 +15,13 @@ import {
   type ProjectRecord,
   projectSessionHierarchy,
   type ProjectSummary,
+  type ReplyBoundary,
   type SessionStructure,
   type TaskDestination,
   type TaskRecord,
   type ToolCall,
+  type TranscriptPosition,
+  transcriptPosition,
 } from "@otk/protocol";
 import {
   browserStorage,
@@ -23,15 +30,24 @@ import {
   type StorageEnvironment,
   tryStorageOperation,
 } from "./browser-storage.ts";
+import { isSessionRecord, type SessionRecord } from "./session-facts.ts";
 
 export const LOCAL_CACHE_DB = "otk.cache.v1";
 export const MAX_CACHED_TRANSCRIPT_ITEMS = 50;
 export const MAX_CACHED_TRANSCRIPT_SESSIONS = 128;
-export const MAX_CACHED_TRANSCRIPT_BYTES = 64 * 1024 * 1024;
+export const MAX_CACHED_TRANSCRIPT_BYTES = 128 * 1024 * 1024;
+/** One session's bodies stay whole up to this size; the largest shrink first. */
+export const MAX_CACHED_SNAPSHOT_BYTES = 2 * 1024 * 1024;
+export const TRANSCRIPT_SNAPSHOT_SCHEMA = 2;
+const MAX_WARM_TRANSCRIPTS = { sessions: 32, bytes: 16 * 1024 * 1024 };
 const MAX_CACHED_TOOL_TEXT_BYTES = 4096;
 const MAX_CACHED_TOOL_BLOB_BYTES = 8192;
 const PRINCIPAL_PREFIX = "otk.cache.principal.v1:";
 type StoreName = "sidebar" | "transcripts";
+/** One small record per session, outside every transcript limit. */
+const SESSION = "session";
+/** Size and age of each transcript, readable without its messages. */
+const TRANSCRIPT_USE = "transcript-use";
 
 export interface CachedServerCapabilities {
   capabilities: readonly CapabilityName[];
@@ -287,11 +303,32 @@ export function mergeCachedProjectSessions(
     : [...keptOther, ...fresh];
 }
 
-export interface CachedTranscript {
+/** What a saved transcript proves, so a reload can continue instead of rereading. */
+export interface CachedTranscriptResume {
+  position: TranscriptPosition;
+  /** Oldest message proven at this position. Older ones only paint. */
+  first: string;
+  /** Cursor below `first`. Absent when unknown, null at the start of history. */
+  older?: MessageCursor | null;
+  boundaries: ReplyBoundary[];
+}
+/** Session facts shown around the messages, and the evidence to continue. */
+export interface CachedTranscriptFacts {
+  info?: ContentSession;
+  questionTurns?: MessagePage["questionTurns"];
+  latestPrompt?: LatestPrompt;
+  /** Digest of each body held exactly as the server sent it. */
+  digests?: Record<string, string>;
+  resume?: CachedTranscriptResume;
+}
+export interface CachedTranscript extends CachedTranscriptFacts {
+  /** Absent on entries from earlier builds: those paint but never resume. */
+  schema?: typeof TRANSCRIPT_SNAPSHOT_SCHEMA;
   sessionID: string;
   items: Message[];
   bytes: number;
   viewedAt: number;
+  savedAt?: number;
 }
 export interface TranscriptLruEntry {
   key: string;
@@ -301,15 +338,18 @@ export interface TranscriptLruEntry {
 export interface LocalCacheStorage {
   get<T>(store: StoreName, key: readonly string[]): Promise<T | undefined>;
   put(store: StoreName, key: readonly string[], value: unknown): Promise<void>;
+  /** All or none. False when the browser refused, for example for space. */
+  putSessions?(
+    serverOrigin: string,
+    principal: string,
+    records: readonly SessionRecord[],
+  ): Promise<boolean>;
+  listSessions?(serverOrigin: string, principal: string): Promise<unknown[]>;
   del(store: StoreName, key: readonly string[]): Promise<void>;
   listTranscriptMeta(
     serverOrigin: string,
     principal: string,
   ): Promise<TranscriptLruEntry[]>;
-  listTranscripts?(
-    serverOrigin: string,
-    principal: string,
-  ): Promise<CachedTranscript[]>;
   close?(): void;
 }
 export interface LocalCacheOptions {
@@ -321,6 +361,8 @@ export interface LocalCacheOptions {
   now?: () => number;
   maxTranscriptSessions?: number;
   maxTranscriptBytes?: number;
+  /** A stored transcript became available. Its session facts are usable now. */
+  onTranscript?(entry: CachedTranscript): void;
 }
 
 export function estimateTranscriptBytes(items: readonly Message[]): number {
@@ -487,8 +529,161 @@ export function compactTranscriptForCache(
   return toPlainCacheValue(preview);
 }
 
+/** Keep bodies whole while they fit, then shorten the largest first. The
+ * returned messages are detached from the live ones. */
+export function fitTranscriptBodies(
+  items: readonly Message[],
+  maxBytes = MAX_CACHED_SNAPSHOT_BYTES,
+): { items: Message[]; bytes: number; compacted: Set<string> } {
+  const bodies = items.map((message) => JSON.stringify(message));
+  const compacted = new Set<string>();
+  let total = bodies.reduce((sum, body) => sum + body.length, 0);
+  const largest = bodies.map((_, index) => index)
+    .sort((a, b) => bodies[b].length - bodies[a].length);
+  for (const index of largest) {
+    if (total <= maxBytes) break;
+    const [preview] = compactTranscriptForCache([items[index]]);
+    total -= bodies[index].length;
+    bodies[index] = JSON.stringify(preview);
+    total += bodies[index].length;
+    compacted.add(items[index].id);
+  }
+  const text = `[${bodies.join(",")}]`;
+  return {
+    items: parseJson<Message[]>(text),
+    bytes: new TextEncoder().encode(text).byteLength,
+    compacted,
+  };
+}
+
+/** Build the stored entry. A shortened body cannot pass for the real one, so
+ * it loses its digest and the entry loses its resume position. */
+export function buildCachedTranscript(
+  sessionID: string,
+  messages: readonly Message[],
+  facts: CachedTranscriptFacts,
+  now: number,
+): CachedTranscript {
+  const { items, bytes, compacted } = fitTranscriptBodies(
+    messages.slice(-MAX_CACHED_TRANSCRIPT_ITEMS),
+  );
+  const kept = new Set(items.map(({ id }) => id));
+  const { digests, resume, ...shown } = facts;
+  const exact = Object.entries(digests ?? {}).filter(([id]) =>
+    kept.has(id) && !compacted.has(id)
+  );
+  const saved = toPlainCacheValue<CachedTranscriptFacts>({
+    ...shown,
+    ...(exact.length ? { digests: Object.fromEntries(exact) } : {}),
+    ...(resume && !compacted.size && kept.has(resume.first) ? { resume } : {}),
+  });
+  return {
+    ...saved,
+    schema: TRANSCRIPT_SNAPSHOT_SCHEMA,
+    sessionID,
+    items,
+    bytes: Object.keys(saved).length
+      ? bytes + new TextEncoder().encode(JSON.stringify(saved)).byteLength
+      : bytes,
+    viewedAt: now,
+    savedAt: now,
+  };
+}
+
+function isCachedMessage(value: unknown): value is Message {
+  if (!value || typeof value !== "object") return false;
+  const { id, role, time, parts } = value as Partial<Message>;
+  return typeof id === "string" && typeof role === "string" && !!time &&
+    Array.isArray(parts);
+}
+
+function readCachedResume(
+  value: unknown,
+  items: readonly Message[],
+): CachedTranscriptResume | undefined {
+  if (!value || typeof value !== "object") return;
+  const { position: raw, first, older, boundaries } = value as Partial<
+    CachedTranscriptResume
+  >;
+  const position = transcriptPosition(raw);
+  if (
+    !position || !items.some(({ id }) => id === first) ||
+    older !== undefined && older !== null && typeof older !== "string" ||
+    !Array.isArray(boundaries)
+  ) return;
+  return {
+    position,
+    first: first!,
+    ...(older === undefined ? {} : { older }),
+    boundaries,
+  };
+}
+
+/** Accept a stored entry of any version. Unknown versions only paint. */
+export function readCachedTranscript(
+  value: unknown,
+  sessionID: string,
+): CachedTranscript | undefined {
+  if (!value || typeof value !== "object") return;
+  const entry = value as Partial<CachedTranscript>;
+  if (
+    entry.sessionID !== sessionID || !Array.isArray(entry.items) ||
+    !entry.items.every(isCachedMessage)
+  ) return;
+  const { items, bytes, viewedAt } = entry;
+  const painted: CachedTranscript = {
+    sessionID,
+    items,
+    bytes: Number.isFinite(bytes) ? bytes! : estimateTranscriptBytes(items),
+    viewedAt: Number.isFinite(viewedAt) ? viewedAt! : 0,
+  };
+  if (entry.schema !== TRANSCRIPT_SNAPSHOT_SCHEMA) return painted;
+  const resume = readCachedResume(entry.resume, items);
+  return {
+    ...painted,
+    schema: entry.schema,
+    savedAt: entry.savedAt,
+    ...(entry.info?.id === sessionID ? { info: entry.info } : {}),
+    ...(Array.isArray(entry.questionTurns)
+      ? { questionTurns: entry.questionTurns }
+      : {}),
+    ...(typeof entry.latestPrompt?.id === "string"
+      ? { latestPrompt: entry.latestPrompt }
+      : {}),
+    ...(entry.digests ? { digests: entry.digests } : {}),
+    ...(resume ? { resume } : {}),
+  };
+}
+
 function transcriptMeta(entry: CachedTranscript): TranscriptLruEntry {
   return { key: entry.sessionID, bytes: entry.bytes, viewedAt: entry.viewedAt };
+}
+
+/** Entries written before sizes were recorded separately count as oldest. */
+export function joinTranscriptUse(
+  sessionIDs: readonly string[],
+  uses: readonly TranscriptLruEntry[],
+): TranscriptLruEntry[] {
+  const known = new Map(uses.map((use) => [use.key, use]));
+  return sessionIDs.map((key) =>
+    known.get(key) ?? { key, bytes: 0, viewedAt: 0 }
+  );
+}
+
+/** Newest saved transcripts that fit a memory budget, newest first. */
+export function selectWarmTranscripts(
+  entries: readonly TranscriptLruEntry[],
+  limits = MAX_WARM_TRANSCRIPTS,
+): string[] {
+  const chosen: string[] = [];
+  let bytes = 0;
+  for (const entry of [...entries].sort((a, b) => b.viewedAt - a.viewedAt)) {
+    if (chosen.length >= limits.sessions) break;
+    if (bytes + entry.bytes > limits.bytes) continue;
+    bytes += entry.bytes;
+    chosen.push(entry.key);
+  }
+  return chosen;
 }
 
 const noopStorage: LocalCacheStorage = {
@@ -503,20 +698,6 @@ export function createMemoryCacheStorage(): LocalCacheStorage {
     sidebar: new Map(),
     transcripts: new Map(),
   };
-  function list<V>(
-    origin: string,
-    principal: string,
-    select: (entry: CachedTranscript) => V,
-  ): Promise<V[]> {
-    const out: V[] = [];
-    for (const [raw, value] of stores.transcripts) {
-      const [server, user] = parseJson(raw) as string[];
-      if (server === origin && user === principal) {
-        out.push(select(value as CachedTranscript));
-      }
-    }
-    return Promise.resolve(out);
-  }
   return {
     get: <T>(s: StoreName, k: readonly string[]) =>
       Promise.resolve(
@@ -530,10 +711,33 @@ export function createMemoryCacheStorage(): LocalCacheStorage {
       stores[s].delete(JSON.stringify(k));
       return Promise.resolve();
     },
+    putSessions: (origin, principal, records) => {
+      for (const record of records) {
+        stores.sidebar.set(
+          JSON.stringify([origin, principal, SESSION, record.id]),
+          toPlainCacheValue(record),
+        );
+      }
+      return Promise.resolve(true);
+    },
+    listSessions: (origin, principal) =>
+      Promise.resolve(
+        [...stores.sidebar].flatMap(([raw, value]) => {
+          const [server, user, kind] = parseJson<string[]>(raw);
+          return server === origin && user === principal && kind === SESSION
+            ? [structuredClone(value)]
+            : [];
+        }),
+      ),
     listTranscriptMeta: (origin, principal) =>
-      list(origin, principal, transcriptMeta),
-    listTranscripts: (origin, principal) =>
-      list(origin, principal, (entry) => structuredClone(entry)),
+      Promise.resolve(
+        [...stores.transcripts].flatMap(([raw, value]) => {
+          const [server, user] = parseJson<string[]>(raw);
+          return server === origin && user === principal
+            ? [transcriptMeta(value as CachedTranscript)]
+            : [];
+        }),
+      ),
   };
 }
 
@@ -561,64 +765,96 @@ function createIndexedDbStorage(): LocalCacheStorage {
       throw error;
     });
   const tx = async <T>(
-    name: StoreName,
+    names: StoreName | StoreName[],
     mode: IDBTransactionMode,
-    work: (store: IDBObjectStore, set: (v: T) => void) => void,
+    work: (transaction: IDBTransaction, set: (v: T) => void) => void,
     fallback: T,
   ): Promise<T> => {
     try {
       const db = await open();
       return await new Promise<T>((resolve, reject) => {
-        const t = db.transaction(name, mode);
+        const t = db.transaction(names, mode);
         let value = fallback;
         t.oncomplete = () => resolve(value);
         t.onabort = () => reject(t.error ?? new Error("Local cache aborted"));
-        work(t.objectStore(name), (v) => value = v);
+        work(t, (v) => value = v);
       });
     } catch {
       return fallback;
     }
   };
-  function list<V>(
-    origin: string,
-    principal: string,
-    select: (entry: CachedTranscript) => V,
-  ): Promise<V[]> {
-    return tx<V[]>("transcripts", "readonly", (st, set) => {
-      const out: V[] = [];
-      const range = IDBKeyRange.bound(
-        [origin, principal, ""],
-        [origin, principal, "\uffff"],
-      );
-      const request = st.openCursor(range);
-      request.onsuccess = () => {
-        const cursor = request.result;
-        if (!cursor) return set(out);
-        out.push(select(cursor.value as CachedTranscript));
-        cursor.continue();
-      };
-    }, []);
-  }
+  const useKey = ([origin, principal, sessionID]: readonly string[]) => [
+    origin,
+    principal,
+    TRANSCRIPT_USE,
+    sessionID,
+  ];
+  const within = (prefix: string[]) =>
+    IDBKeyRange.bound([...prefix, ""], [...prefix, "\uffff"]);
   return {
     get: <T>(s: StoreName, k: readonly string[]) =>
-      tx<T | undefined>(s, "readonly", (st, set) => {
-        const r = st.get([...k]);
+      tx<T | undefined>(s, "readonly", (t, set) => {
+        const r = t.objectStore(s).get([...k]);
         r.onsuccess = () => set(r.result as T | undefined);
       }, undefined),
     put: (s, k, v) => {
-      const plain = toPlainCacheValue(v);
-      return tx<void>(s, "readwrite", (st) => {
-        st.put(plain, [...k]);
+      if (s === "sidebar") {
+        const plain = toPlainCacheValue(v);
+        return tx<void>(s, "readwrite", (t) => {
+          t.objectStore(s).put(plain, [...k]);
+        }, undefined);
+      }
+      return tx<void>([s, "sidebar"], "readwrite", (t) => {
+        t.objectStore(s).put(v, [...k]);
+        t.objectStore("sidebar").put(
+          transcriptMeta(v as CachedTranscript),
+          useKey(k),
+        );
       }, undefined);
     },
     del: (s, k) =>
-      tx<void>(s, "readwrite", (st) => {
-        st.delete([...k]);
+      tx<void>(s === "sidebar" ? s : [s, "sidebar"], "readwrite", (t) => {
+        t.objectStore(s).delete([...k]);
+        if (s === "transcripts") t.objectStore("sidebar").delete(useKey(k));
       }, undefined),
+    putSessions: (origin, principal, records) => {
+      const plain = toPlainCacheValue([...records]);
+      return tx<boolean>("sidebar", "readwrite", (t, set) => {
+        const store = t.objectStore("sidebar");
+        for (const record of plain) {
+          store.put(record, [origin, principal, SESSION, record.id]);
+        }
+        set(true);
+      }, false);
+    },
+    listSessions: (origin, principal) =>
+      tx<unknown[]>("sidebar", "readonly", (t, set) => {
+        const records = t.objectStore("sidebar").getAll(
+          within([origin, principal, SESSION]),
+        );
+        records.onsuccess = () => set(records.result);
+      }, []),
+    // Neither read touches a message body.
     listTranscriptMeta: (origin, principal) =>
-      list(origin, principal, transcriptMeta),
-    listTranscripts: (origin, principal) =>
-      list(origin, principal, (entry) => entry),
+      tx<TranscriptLruEntry[]>(
+        ["transcripts", "sidebar"],
+        "readonly",
+        (t, set) => {
+          const keys = t.objectStore("transcripts").getAllKeys(
+            within([origin, principal]),
+          );
+          const uses = t.objectStore("sidebar").getAll(
+            within([origin, principal, TRANSCRIPT_USE]),
+          );
+          // Requests of one transaction finish in the order they were made.
+          uses.onsuccess = () =>
+            set(joinTranscriptUse(
+              keys.result.map((key) => (key as string[])[2]),
+              uses.result as TranscriptLruEntry[],
+            ));
+        },
+        [],
+      ),
     close: () => {
       void opening?.then((db) => db.close()).catch(() => {});
       opening = undefined;
@@ -633,11 +869,13 @@ export class LocalCache {
   readonly #now: () => number;
   readonly #maxSessions: number;
   readonly #maxBytes: number;
+  readonly #onTranscript: LocalCacheOptions["onTranscript"];
   #principal: string | undefined;
   #historyPending = false;
   #roster: CachedRoster | undefined;
   #projects = new Map<string, CachedProject>();
   #transcripts = new Map<string, CachedTranscript>();
+  #reads = new Map<string, Promise<CachedTranscript | undefined>>();
 
   constructor(readonly serverOrigin: string, options: LocalCacheOptions = {}) {
     this.#storage = options.storage ?? createIndexedDbStorage();
@@ -646,6 +884,7 @@ export class LocalCache {
       ? browserStorage("localStorage", this.#environment)
       : options.principalStore;
     this.#now = options.now ?? (() => Date.now());
+    this.#onTranscript = options.onTranscript;
     this.#maxSessions = options.maxTranscriptSessions ??
       MAX_CACHED_TRANSCRIPT_SESSIONS;
     this.#maxBytes = options.maxTranscriptBytes ?? MAX_CACHED_TRANSCRIPT_BYTES;
@@ -689,6 +928,7 @@ export class LocalCache {
       this.#roster = undefined;
       this.#projects.clear();
       this.#transcripts = new Map();
+      this.#reads = new Map();
     }
     this.#principal = next;
     if (this.#principals) {
@@ -780,80 +1020,145 @@ export class LocalCache {
     ]);
   }
 
+  #sessionKey(principal: string, sessionID: string): string[] {
+    return [this.serverOrigin, principal, SESSION, sessionID];
+  }
+
+  async loadSession(sessionID: string): Promise<SessionRecord | undefined> {
+    const principal = this.#principal;
+    if (!principal) return undefined;
+    const value = await this.#storage.get<unknown>(
+      "sidebar",
+      this.#sessionKey(principal, sessionID),
+    );
+    return this.#principal === principal && isSessionRecord(value) &&
+        value.id === sessionID
+      ? value
+      : undefined;
+  }
+
+  /** Every session this browser has seen. Bodies are never read for it. */
+  async loadSessions(): Promise<SessionRecord[]> {
+    const principal = this.#principal;
+    if (!principal || !this.#storage.listSessions) return [];
+    const values = await this.#storage.listSessions(
+      this.serverOrigin,
+      principal,
+    );
+    return this.#principal === principal ? values.filter(isSessionRecord) : [];
+  }
+
+  /** Session records have no limit and are never evicted. When the browser is
+   * out of space, saved messages make room for them. */
+  async saveSessions(records: readonly SessionRecord[]): Promise<void> {
+    const principal = this.#principal;
+    if (!principal || !records.length || !this.#storage.putSessions) return;
+    const { serverOrigin } = this;
+    if (await this.#storage.putSessions(serverOrigin, principal, records)) {
+      return;
+    }
+    await this.#releaseTranscripts(principal);
+    await this.#storage.putSessions(serverOrigin, principal, records);
+  }
+
+  /** Only for a session its server removed. */
+  async deleteSession(sessionID: string): Promise<void> {
+    const principal = this.#principal;
+    if (!principal) return;
+    await this.#storage.del("sidebar", this.#sessionKey(principal, sessionID));
+  }
+
+  /** Give up the older half of the stored messages. */
+  async #releaseTranscripts(principal: string): Promise<void> {
+    const entries = await this.#storage.listTranscriptMeta(
+      this.serverOrigin,
+      principal,
+    );
+    const kept = Math.floor(entries.length / 2);
+    for (const sessionID of selectTranscriptEvictions(entries, kept)) {
+      await this.#storage.del("transcripts", [
+        this.serverOrigin,
+        principal,
+        sessionID,
+      ]);
+    }
+  }
+
+  /** Join a running read. A live save, a deletion or a principal change made
+   * meanwhile wins over the stored copy. */
   async loadTranscript(
     sessionID: string,
   ): Promise<CachedTranscript | undefined> {
     if (!this.#principal) return undefined;
-    const transcripts = this.#transcripts;
+    const transcripts = this.#transcripts, reads = this.#reads;
     const hit = transcripts.get(sessionID);
     if (hit) return hit;
-    const value = await this.#storage.get<CachedTranscript>("transcripts", [
-      this.serverOrigin,
-      this.#principal,
-      sessionID,
-    ]);
-    if (transcripts !== this.#transcripts) return undefined;
-    const current = transcripts.get(sessionID);
-    if (current) return current;
-    if (value) transcripts.set(sessionID, value);
-    return value;
+    let reading = reads.get(sessionID);
+    if (!reading) {
+      reading = this.#storage.get<unknown>("transcripts", [
+        this.serverOrigin,
+        this.#principal,
+        sessionID,
+      ]).then((raw) => {
+        if (reads !== this.#reads) return undefined;
+        const current = transcripts.get(sessionID);
+        if (current) return current;
+        if (reads.get(sessionID) !== reading) return undefined;
+        const value = readCachedTranscript(raw, sessionID);
+        if (value) {
+          transcripts.set(sessionID, value);
+          this.#trimTranscripts();
+          this.#onTranscript?.(value);
+        }
+        return value;
+      }).finally(() => {
+        if (reads.get(sessionID) === reading) reads.delete(sessionID);
+      });
+      reads.set(sessionID, reading);
+    }
+    return await reading;
   }
 
-  async preloadTranscripts(): Promise<number> {
-    if (!this.#principal || !this.#storage.listTranscripts) return 0;
+  /** Bring recent transcripts into memory one at a time, so switching to one
+   * paints at once. Stops when `idle` turns false; call again to continue. */
+  async warmTranscripts(
+    idle: () => boolean,
+    limits = MAX_WARM_TRANSCRIPTS,
+  ): Promise<void> {
+    if (!this.#principal || !idle()) return;
     const transcripts = this.#transcripts;
-    const entries = await this.#storage.listTranscripts(
+    const entries = await this.#storage.listTranscriptMeta(
       this.serverOrigin,
       this.#principal,
     );
-    if (transcripts !== this.#transcripts) return 0;
-    const additions = entries.filter(({ sessionID }) =>
-      !transcripts.has(sessionID)
-    );
-    const evicted = new Set(selectTranscriptEvictions(
-      [...transcripts.values(), ...additions].map(transcriptMeta),
-      this.#maxSessions,
-      this.#maxBytes,
-    ));
-    for (const id of evicted) transcripts.delete(id);
-    let loaded = 0;
-    for (const entry of additions) {
-      if (evicted.has(entry.sessionID)) continue;
-      transcripts.set(entry.sessionID, entry);
-      loaded++;
+    for (const sessionID of selectWarmTranscripts(entries, limits)) {
+      if (transcripts !== this.#transcripts || !idle()) return;
+      await this.loadTranscript(sessionID);
     }
-    return loaded;
+  }
+
+  #trimTranscripts(): void {
+    if (this.#historyPending) return;
+    for (
+      const victim of selectTranscriptEvictions(
+        [...this.#transcripts.values()].map(transcriptMeta),
+        this.#maxSessions,
+        this.#maxBytes,
+      )
+    ) this.#transcripts.delete(victim);
   }
 
   async saveTranscript(
     sessionID: string,
     items: readonly Message[],
+    facts: CachedTranscriptFacts = {},
   ): Promise<void> {
     const principal = this.#principal;
     if (!principal) return;
     const transcripts = this.#transcripts;
-    const bounded = compactTranscriptForCache(
-      items.slice(-MAX_CACHED_TRANSCRIPT_ITEMS),
-    );
-    const entry: CachedTranscript = {
-      sessionID,
-      items: bounded,
-      bytes: estimateTranscriptBytes(bounded),
-      viewedAt: this.#now(),
-    };
+    const entry = buildCachedTranscript(sessionID, items, facts, this.#now());
     transcripts.set(sessionID, entry);
-    if (!this.#historyPending) {
-      const memMeta = [...transcripts.values()].map(transcriptMeta);
-      for (
-        const victim of selectTranscriptEvictions(
-          memMeta,
-          this.#maxSessions,
-          this.#maxBytes,
-        )
-      ) {
-        transcripts.delete(victim);
-      }
-    }
+    this.#trimTranscripts();
     await this.#storage.put(
       "transcripts",
       [this.serverOrigin, principal, sessionID],
@@ -883,6 +1188,7 @@ export class LocalCache {
 
   async deleteTranscript(sessionID: string): Promise<void> {
     this.#transcripts.delete(sessionID);
+    this.#reads.delete(sessionID);
     if (!this.#principal || this.#historyPending) return;
     await this.#storage.del("transcripts", [
       this.serverOrigin,

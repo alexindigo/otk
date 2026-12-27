@@ -2,7 +2,7 @@
 import type { ServerResources } from "./server-resources.ts";
 import type { ClientSession, Selection } from "./session.ts";
 import type { ProjectSelection } from "./project-navigation.ts";
-import type { ScopeRef } from "./transcripts.ts";
+import type { ScopeRef, TranscriptDemand } from "./transcripts.ts";
 
 export interface TranscriptScopes {
   update(
@@ -15,6 +15,20 @@ export interface TranscriptScopes {
   ): void;
   interact(): void;
   stop(): void;
+}
+/** A route being opened, unless it is already the session on screen. */
+export function incomingDemand(
+  screen: boolean,
+  selected: Selection | undefined,
+  pending: Selection | undefined,
+): Pick<TranscriptDemand, "incoming"> {
+  if (
+    !screen || !pending || pending.metadataOnly ||
+    pending.sidecarId === selected?.sidecarId &&
+      pending.sessionID === selected.sessionID
+  ) return {};
+  const { sidecarId, sessionID } = pending;
+  return { incoming: { sidecarId, sessionID } };
 }
 /** Shared family metadata owns orientation; only selected/visible demand admits bodies. */
 export function createTranscriptScopes(
@@ -76,6 +90,7 @@ export function createTranscriptScopes(
       scope: active,
       sessions: target ? [target] : [],
       selected: screen ? selected : undefined,
+      ...incomingDemand(screen, selected, pendingSelection),
     });
   };
   const release = resources.observe({

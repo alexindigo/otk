@@ -73,6 +73,7 @@ export interface MetadataHydratorOptions {
   rpc: HydrationRpc;
   settings?: HydrationSettings;
   historyPending?: boolean;
+  foregroundBusy?: boolean;
   onProjectTasks?(directory: string, tasks: readonly TaskRecord[]): void;
   onTaskSessions?(
     directory: string,
@@ -127,7 +128,8 @@ export function isProjectSessionsFresh(
       cached.lastActivity === summary.lastActivity &&
       cached.sessionCount === summary.sessionCount &&
       cached.scopesKey === projectScopesKey(summary) &&
-      cached.recentLimit === settings.recentSessionsPerProject,
+      // Opening a project caches a longer list than hydration asks for.
+      cached.recentLimit >= settings.recentSessionsPerProject,
   );
 }
 
@@ -329,6 +331,7 @@ export class MetadataHydrator {
   #inFlight: { key: string; promise: Promise<void> } | undefined;
   #controller = new AbortController();
   #stopped = false;
+  #foregroundBusy = false;
   #loadedProjects = new Set<string>();
 
   constructor(options: MetadataHydratorOptions) {
@@ -336,6 +339,7 @@ export class MetadataHydrator {
     this.#rpc = options.rpc;
     this.#settings = options.settings ?? DEFAULT_HYDRATION_SETTINGS;
     this.#historyPending = options.historyPending ?? false;
+    this.#foregroundBusy = options.foregroundBusy ?? false;
     this.#callbacks = {
       onProjectTasks: options.onProjectTasks,
       onTaskSessions: options.onTaskSessions,
@@ -349,6 +353,13 @@ export class MetadataHydrator {
 
   setSettings(settings: HydrationSettings): void {
     this.#settings = settings;
+    this.#schedule();
+  }
+
+  /** Start nothing while the selected session is synchronizing. */
+  setForegroundBusy(busy: boolean): void {
+    if (this.#foregroundBusy === busy) return;
+    this.#foregroundBusy = busy;
     this.#schedule();
   }
 
@@ -448,7 +459,7 @@ export class MetadataHydrator {
   }
 
   #schedule(): void {
-    if (this.#stopped || this.#inFlight) return;
+    if (this.#stopped || this.#foregroundBusy || this.#inFlight) return;
     const step = this.#nextStep();
     if (!step) return;
     const key = hydrationStepKey(step);

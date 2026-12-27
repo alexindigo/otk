@@ -20,6 +20,8 @@ export interface ClientLifecycle {
     options?: { signal?: AbortSignal },
   ): () => void;
   onOnline(listener: () => void): () => void;
+  /** The page is hidden or navigated away (`pagehide`). */
+  onPageHide?(listener: () => void): () => void;
   /** The page is about to unload (`beforeunload`). */
   onPageExit(listener: (event: Event) => void): () => void;
 }
@@ -55,6 +57,7 @@ const pageLifecycle: ClientLifecycle = {
       options?.signal,
     ),
   onOnline: (listener) => onGlobal(globalThis, "online", listener),
+  onPageHide: (listener) => onGlobal(globalThis, "pagehide", listener),
   onPageExit: (listener) => onGlobal(globalThis, "beforeunload", listener),
 };
 
