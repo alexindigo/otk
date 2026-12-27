@@ -14,6 +14,21 @@ export interface TranscriptActivity {
   };
 }
 
+export interface TailNewerLoadingInput {
+  behind: boolean;
+  loadingNewer: boolean;
+  messageCount: number;
+  liveStreaming: boolean;
+}
+
+/** Show the tail catch-up indicator below a populated transcript whenever
+ * the server has newer messages or a catch-up read is in flight, unless a
+ * live streaming reply already owns the tail progress indicator. */
+export function showTailNewerLoading(input: TailNewerLoadingInput): boolean {
+  return input.messageCount > 0 && !input.liveStreaming &&
+    (input.behind || input.loadingNewer);
+}
+
 /** ARIA busy reflects only foreground initial or earlier-page reads, never
  * background load coverage or terminal missing-continuity failures. */
 export function transcriptAriaBusy(input: TranscriptActivity): boolean {

@@ -1262,6 +1262,20 @@ async function eventMatrix(
     };
   });
 
+  add(
+    "content.head",
+    (i) => ({
+      t: "content.head",
+      sessionID: helper,
+      clock: { epoch: "witness", seq: i + 1 },
+      updatedAt: now + i,
+    }),
+    undefined,
+    undefined,
+    undefined,
+    true,
+  );
+
   const expected = {
     "session.outbox": true,
     "index.patch": true,
@@ -1276,6 +1290,7 @@ async function eventMatrix(
     "inbox.settlement": true,
     "digest.progress": true,
     "content": true,
+    "content.head": true,
     "welcome": true,
     "view.ready": true,
     "load.chunk": true,

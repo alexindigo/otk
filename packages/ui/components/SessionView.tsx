@@ -137,7 +137,12 @@ import {
   stagedRevertRevealKey,
 } from "./transcript-rows.ts";
 import { transcriptOpeningReady } from "./transcript-opening.ts";
-import { transcriptAriaBusy } from "./transcript-status.ts";
+import {
+  showTailNewerLoading,
+  transcriptAriaBusy,
+} from "./transcript-status.ts";
+import ProgressStatus from "./ProgressStatus.tsx";
+export { showTailNewerLoading } from "./transcript-status.ts";
 import {
   createTranscriptPaintReporter,
   intersectsViewport,
@@ -1753,6 +1758,25 @@ export default function SessionView(props: {
                                     />
                                   );
                                 }}
+                              </Show>
+                              <Show
+                                when={!paintFailure() &&
+                                  showTailNewerLoading({
+                                    behind: !!props.transcript?.state.behind,
+                                    loadingNewer: !!props.transcript?.state
+                                      .loadingNewer,
+                                    messageCount: count(),
+                                    liveStreaming:
+                                      progressRecord() !== undefined,
+                                  })}
+                              >
+                                <div
+                                  class="otk-transcript-tail-loading"
+                                  role="status"
+                                  aria-live="polite"
+                                >
+                                  <ProgressStatus text="Loading newer messages..." />
+                                </div>
                               </Show>
                               <Show when={inlineTakeovers().length}>
                                 <div ref={(element) => inlineTail = element}>

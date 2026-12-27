@@ -14,6 +14,7 @@ import type {
   CapabilityName,
   ClientFrame,
   ClientRequestPolicy,
+  ContentHeadFrame,
   HarnessRoster,
   HydrationSettings,
   MessagePolicy,
@@ -374,6 +375,25 @@ export class SidecarConnection {
   #messages?: MessagePolicy;
   #hydrationSettings: HydrationSettings = DEFAULT_HYDRATION_SETTINGS;
   transcriptReadOutcomes = false;
+  contentHead = false;
+  #headListeners = new Map<string, Set<(frame: ContentHeadFrame) => void>>();
+  onHead(
+    sessionID: string,
+    listener: (frame: ContentHeadFrame) => void,
+  ): () => void {
+    let listeners = this.#headListeners.get(sessionID);
+    if (!listeners) {
+      listeners = new Set();
+      this.#headListeners.set(sessionID, listeners);
+    }
+    listeners.add(listener);
+    return () => {
+      listeners?.delete(listener);
+      if (listeners && listeners.size === 0) {
+        this.#headListeners.delete(sessionID);
+      }
+    };
+  }
   #attachments?: import("@otk/protocol").AttachmentPolicy;
   #auth?: AuthStatus;
   #view: ViewLease = { epoch: 0, crumbs: [], rows: [] };
@@ -691,6 +711,7 @@ export class SidecarConnection {
               transcriptResume: true,
               socketHeartbeat: true,
               inboxFlow: true,
+              contentHead: true,
             }),
           );
         }
@@ -774,6 +795,7 @@ export class SidecarConnection {
               ? DEFAULT_HYDRATION_SETTINGS
               : hydrationSettingsFrom(frame.hydrationSettings);
             this.transcriptReadOutcomes = frame.transcriptReadOutcomes === true;
+            this.contentHead = frame.contentHead === true;
             this.#attachments = frame.attachments;
             this.#policy = clientRequestPolicyFrom(frame.requests.policy);
           } catch {
@@ -826,6 +848,12 @@ export class SidecarConnection {
           return;
         }
         if (!this.#welcomed) return;
+        if (frame.t === "content.head") {
+          const listeners = this.#headListeners.get(frame.sessionID);
+          if (listeners) {
+            for (const listener of [...listeners]) listener(frame);
+          }
+        }
         if (frame.t === "transcript.resume") {
           if (!attachment.resuming?.delete(frame.sessionID)) return;
         }
@@ -1157,6 +1185,7 @@ export class SidecarConnection {
     this.#retire();
     this.#subscriptions.clear();
     this.#recoveredListeners.clear();
+    this.#headListeners.clear();
     this.requests.stop();
     void this.http.stop();
   }
