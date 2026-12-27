@@ -653,7 +653,7 @@ test(
     try {
       const second = await other.newPage();
       await second.goto(state.url);
-      await expect(program(second, id)).toBeVisible();
+      await expect(program(second, id)).toHaveCount(0);
       await from.getByRole("button", { name: /^Project menu for / }).click();
       await page.getByRole("menuitem", { name: "Move to program..." }).click();
       const search = page.getByPlaceholder("Find a program");
@@ -695,12 +695,15 @@ test(
   "sessions.programs-new-rename-delete",
   tags,
   async ({ page, isolatedState: state }) => {
-    const [row] = await openSidebar(page, state);
+    const [row, secondRow] = await openSidebar(page, state);
     const { id } = await state.product("programs.create", {
       name: "Atmosphera",
       projects: [row.id],
     });
-    await state.product("programs.create", { name: "Workbench" });
+    await state.product("programs.create", {
+      name: "Workbench",
+      projects: [secondRow.id],
+    });
     const labels = page.locator(".otk-section-name");
     const create = async () => {
       await page.locator(".otk-inbox-scroll").click({
@@ -785,14 +788,14 @@ test("sessions.programs-drag", tags, async ({ page, isolatedState: state }) => {
       } else browser.send(message);
     });
   });
-  const [a, b, c] = await openSidebar(page, state);
+  const [a, b, c, d] = await openSidebar(page, state);
   const { id: studio } = await state.product("programs.create", {
     name: "Studio",
     projects: [a.id],
   });
   const { id: lab } = await state.product("programs.create", {
     name: "Lab",
-    projects: [b.id, c.id],
+    projects: [b.id, c.id, d.id],
   });
   const places = () =>
     programs(page).evaluateAll((elements) =>
@@ -802,7 +805,7 @@ test("sessions.programs-drag", tags, async ({ page, isolatedState: state }) => {
     members(page, id).evaluateAll((elements) =>
       elements.map((e) => e.getAttribute("data-project"))
     );
-  const [ap, bp, cp] = [a, b, c].map((row) => row.directories[0]);
+  const [ap, bp, cp, dp] = [a, b, c, d].map((row) => row.directories[0]);
   const button = (id: string) =>
     program(page, id).locator(".otk-section-toggle");
   const point = async (loc: Locator, edge = false) => {
@@ -818,14 +821,14 @@ test("sessions.programs-drag", tags, async ({ page, isolatedState: state }) => {
     await page.mouse.down();
     await page.mouse.move(to.x, to.y, { steps: 8 });
   };
-  await expect.poll(() => paths(lab)).toEqual([bp, cp]);
+  await expect.poll(() => paths(lab)).toEqual([bp, cp, dp]);
   await drag(project(page, cp), button(studio));
   await expect(program(page, studio)).toHaveClass(/is-drop-target/);
   expect(await paths(studio)).toEqual([ap]);
   await page.keyboard.press("Escape");
   await page.mouse.up();
   await expect(program(page, studio)).not.toHaveClass(/is-drop-target/);
-  expect(await paths(lab)).toEqual([bp, cp]);
+  expect(await paths(lab)).toEqual([bp, cp, dp]);
   await drag(project(page, cp), button(studio));
   await page.mouse.up();
   try {
@@ -843,10 +846,10 @@ test("sessions.programs-drag", tags, async ({ page, isolatedState: state }) => {
   await drag(button(lab), button(studio), true);
   await expect(page.locator(".otk-project-drop")).toHaveCount(1);
   await page.mouse.up();
-  await expect.poll(places).toEqual([lab, studio, "none"]);
+  await expect.poll(places).toEqual([lab, studio]);
   await button(studio).focus();
   await button(studio).press("Alt+ArrowUp");
-  await expect.poll(places).toEqual([studio, lab, "none"]);
+  await expect.poll(places).toEqual([studio, lab]);
   await project(page, ap).locator(".otk-project-open").press("Alt+ArrowDown");
   await expect.poll(() => paths(studio)).toEqual([bp, ap, cp]);
 
@@ -890,7 +893,7 @@ test("sessions.programs-drag", tags, async ({ page, isolatedState: state }) => {
       type: "touchEnd",
       touchPoints: [],
     });
-    await expect.poll(() => paths(lab)).toEqual([cp]);
+    await expect.poll(() => paths(lab)).toEqual([dp, cp]);
   } finally {
     await touch.detach();
   }

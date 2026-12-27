@@ -51,7 +51,7 @@ test("sessions.settings-auto-programs", { tag: ["@sessions"] }, async (
   const manualLabel = program(manual.id);
   await page.goto(state.url);
   await expect.poll(listed).toEqual(["Manual"]);
-  await expect(manualLabel).toBeVisible();
+  await expect(manualLabel).toHaveCount(0);
   await page.locator(".otk-settings-entry").click();
   const settings = page.getByRole("region", { name: "Settings", exact: true });
   const label = "Auto group programs by owner";
@@ -77,7 +77,7 @@ test("sessions.settings-auto-programs", { tag: ["@sessions"] }, async (
   const autoLabel = program(auto.id);
   await expect(autoLabel).toBeVisible();
   await expect(autoLabel).toContainText("fixture-org");
-  await expect(manualLabel).toBeVisible();
+  await expect(manualLabel).toHaveCount(0);
   expect(auto).toMatchObject({ origin: "auto", owner: "fixture-org" });
   expect(Object.values(frame()!.members)).toContainEqual({
     program: auto.id,
@@ -122,7 +122,7 @@ test("sessions.settings-auto-programs", { tag: ["@sessions"] }, async (
   await expect(toggle).not.toBeChecked();
   await expect.poll(listed).toEqual(["Manual"]);
   await expect(autoLabel).toHaveCount(0);
-  await expect(manualLabel).toBeVisible();
+  await expect(manualLabel).toHaveCount(0);
   expect(Object.values(frame()!.members)).not.toContainEqual({
     program: auto.id,
     by: "auto",
@@ -156,12 +156,24 @@ test("sessions.program-header-add-project-creates-and-assigns-folder", {
   await state.product("projects.templates", {
     templates: [`${parent}/{project}`],
   });
-  const program = await state.product("programs.create", { name: "Release" });
   await state.product("layout.patch", { leftCollapsed: false });
 
   const stream = await wire(page);
   await page.goto(state.url);
-  const header = page.locator(`[data-program=${JSON.stringify(program.id)}]`);
+  await page.locator(".otk-inbox-scroll").click({
+    button: "right",
+    position: { x: 45, y: 420 },
+  });
+  await page.getByRole("menuitem", { name: "New program" }).click();
+  const programEditor = page.getByRole("textbox", { name: "New program" });
+  await programEditor.fill("Release");
+  await programEditor.press("Enter");
+  const header = page.locator(".otk-section-label").filter({
+    hasText: "Release",
+  });
+  await expect(header).toBeVisible();
+  await expect(header).not.toHaveAttribute("data-program", /^pending:/);
+  const programID = (await header.getAttribute("data-program"))!;
   const plus = header.getByRole("button", { name: "Add project to Release" });
   const more = header.getByRole("button", { name: "Program menu for Release" });
   await header.hover();
@@ -207,5 +219,5 @@ test("sessions.program-header-add-project-creates-and-assigns-folder", {
       directories.includes(directory)
     );
     return saved && frame?.members[saved.id];
-  }).toEqual({ program: program.id, by: "user" });
+  }).toEqual({ program: programID, by: "user" });
 });

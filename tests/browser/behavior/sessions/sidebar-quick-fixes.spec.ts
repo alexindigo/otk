@@ -1,26 +1,46 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Page } from "@playwright/test";
-import type { ProjectOrderFrame, ServerFrame } from "@otk/protocol";
+import type {
+  ProgramsFrame,
+  ProjectOrderFrame,
+  ServerFrame,
+} from "@otk/protocol";
 import { transformFixtureInbox } from "../../../support/inbox-bulk.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
+import type { TestState } from "../../fixtures/test-state.ts";
+import { wire } from "../../fixtures/wire.ts";
 import { setTextSize } from "../../pages/text-size.ts";
 
 test.use({ profile: "contract-sessions-inbox" });
 const tags = { tag: ["@sessions", "@contracts", "@isolated"] };
 
+const program = (page: Page, id: string) =>
+  page.locator(`[data-program=${JSON.stringify(id)}]`);
 const project = (page: Page, directory: string) =>
   page.locator(`.otk-project-row[data-project=${JSON.stringify(directory)}]`);
 
 function listen(page: Page) {
   let order: ProjectOrderFrame | undefined;
+  let programs: ProgramsFrame | undefined;
   page.on("websocket", (socket) => {
     socket.on("framereceived", ({ payload }) => {
       const frame = JSON.parse(String(payload)) as ServerFrame;
       if (frame.t === "projects.order") order = frame;
+      if (frame.t === "programs") programs = frame;
     });
   });
-  return () => order?.projects ?? [];
+  return Object.assign(() => order?.projects ?? [], {
+    programs: () => programs?.programs ?? [],
+  });
+}
+
+async function openSidebar(page: Page, state: TestState) {
+  const order = listen(page);
+  await state.product("layout.patch", { leftCollapsed: false });
+  await page.goto(state.url);
+  await expect.poll(() => order().length).toBeGreaterThanOrEqual(3);
+  return order();
 }
 
 test("sessions.sidebar-a2-no-jump-on-reload", tags, async ({
@@ -274,4 +294,245 @@ test("sessions.sidebar-a2-no-jump-on-reload", tags, async ({
     }
   }
 });
+
+test("sessions.sidebar-a1-empty-programs-hidden", tags, async ({
+  page,
+  isolatedState: state,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  const rows = await openSidebar(page, state);
+  const [a, b, ...rest] = rows;
+
+  const { id: filled } = await state.product("programs.create", {
+    name: "Filled",
+    projects: [a.id, ...rest.map((r) => r.id)],
+  });
+  const { id: empty } = await state.product("programs.create", {
+    name: "Empty",
+  });
+  const { id: inactiveOnly } = await state.product("programs.create", {
+    name: "InactiveOnly",
+    projects: [b.id],
+  });
+  await state.product("projects.inactive", {
+    directory: b.directories[0],
+    inactive: true,
+  });
+
+  const labels = page.locator(".otk-section-name");
+  // Empty, InactiveOnly, and empty Other are all hidden; only Filled is shown.
+  await expect(labels).toHaveText(["Filled"]);
+  await expect(program(page, empty)).toHaveCount(0);
+  await expect(program(page, inactiveOnly)).toHaveCount(0);
+  await expect(program(page, "none")).toHaveCount(0);
+
+  // Move to program picker still lists every program, including hidden empty ones.
+  await project(page, a.directories[0])
+    .getByRole("button", { name: /^Project menu for / })
+    .click();
+  await page.getByRole("menuitem", { name: "Move to program..." }).click();
+  await expect(page.getByRole("option", { name: /Empty/ })).toBeVisible();
+  await expect(page.getByRole("option", { name: /InactiveOnly/ }))
+    .toBeVisible();
+  await page.keyboard.press("Escape");
+
+  // A program created in this tab stays visible until it gets a project or reload.
+  await page.locator(".otk-inbox-scroll").click({
+    button: "right",
+    position: { x: 45, y: 420 },
+  });
+  await page.getByRole("menuitem", { name: "New program" }).click();
+  const editor = page.getByRole("textbox", { name: "New program" });
+  await editor.fill("FreshTab");
+  await editor.press("Enter");
+  await expect(labels).toHaveText(["Filled", "FreshTab"]);
+  const freshLabel = page.locator(".otk-section-label").filter({
+    hasText: "FreshTab",
+  });
+  await freshLabel.hover();
+  await expect(
+    freshLabel.getByRole("button", { name: "Add project to FreshTab" }),
+  ).toBeVisible();
+
+  // Reload hides FreshTab since it still has no projects.
+  await page.reload();
+  await expect(labels).toHaveText(["Filled"]);
+
+  // Assigning a project to the hidden Empty program brings it back in order.
+  await state.product("programs.assign", { project: a.id, program: empty });
+  await expect(labels).toHaveText(["Filled", "Empty"]);
+  // Moving it back hides Empty again.
+  await state.product("programs.assign", { project: a.id, program: filled });
+  await expect(labels).toHaveText(["Filled"]);
+
+  // Marking all remaining active projects inactive leaves no empty program headers.
+  for (const row of [a, ...rest]) {
+    await state.product("projects.inactive", {
+      directory: row.directories[0],
+      inactive: true,
+    });
+  }
+  await expect(page.locator(".otk-program-group")).toHaveCount(0);
+});
+
+test("sessions.sidebar-a1-keyboard-reorder-skips-hidden", tags, async ({
+  page,
+  isolatedState: state,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  const listener = listen(page);
+  await state.product("layout.patch", { leftCollapsed: false });
+  await page.goto(state.url);
+  await expect.poll(() => listener().length).toBeGreaterThanOrEqual(3);
+  const [a, b, ...rest] = listener();
+
+  const { id: first } = await state.product("programs.create", {
+    name: "First",
+    projects: [a.id],
+  });
+  const { id: hidden } = await state.product("programs.create", {
+    name: "HiddenMiddle",
+  });
+  const { id: second } = await state.product("programs.create", {
+    name: "Second",
+    projects: [b.id, ...rest.map((r) => r.id)],
+  });
+
+  const labels = page.locator(".otk-section-name");
+  await expect(labels).toHaveText(["First", "Second"]);
+
+  // One Alt+ArrowDown press swaps First and Second over HiddenMiddle.
+  const firstButton = program(page, first).locator(".otk-section-toggle");
+  await firstButton.focus();
+  await firstButton.press("Alt+ArrowDown");
+  await expect(labels).toHaveText(["Second", "First"]);
+  await expect.poll(() => {
+    const ids = listener.programs().map((p) => p.id);
+    return ids.length === 3 && ids.includes(hidden) &&
+      ids.indexOf(second) < ids.indexOf(first);
+  }).toBe(true);
+
+  // Move down on the last visible program is disabled.
+  await program(page, first)
+    .getByRole("button", { name: "Program menu for First" })
+    .click();
+  await expect(page.getByRole("menuitem", { name: "Move down" }))
+    .toBeDisabled();
+  await page.keyboard.press("Escape");
+
+  // One Alt+ArrowUp press swaps them back.
+  await firstButton.focus();
+  await firstButton.press("Alt+ArrowUp");
+  await expect(labels).toHaveText(["First", "Second"]);
+  await expect.poll(() => {
+    const ids = listener.programs().map((p) => p.id);
+    return ids.length === 3 && ids.includes(hidden) &&
+      ids.indexOf(first) < ids.indexOf(second);
+  }).toBe(true);
+});
+
+for (const order of ["reply-first", "broadcast-first"] as const) {
+  test(
+    `sessions.sidebar-a1-new-program-survives-${order}`,
+    tags,
+    async ({ page, isolatedState: state }) => {
+      await page.setViewportSize({ width: 1440, height: 1000 });
+      const stream = await wire(page);
+      const [a] = await openSidebar(page, state);
+      await state.product("programs.create", {
+        name: "Existing",
+        projects: [a.id],
+      });
+      await expect(page.locator(".otk-section-name")).toHaveText([
+        "Existing",
+        "Other",
+      ]);
+
+      const name = `Fresh-${order}`;
+      await page.locator(".otk-inbox-scroll").click({
+        button: "right",
+        position: { x: 45, y: 420 },
+      });
+      await page.getByRole("menuitem", { name: "New program" }).click();
+      const editor = page.getByRole("textbox", { name: "New program" });
+      await editor.fill(name);
+
+      if (order === "reply-first") {
+        stream.hold((frame) => frame.t === "programs");
+      } else {
+        stream.hold((frame, request) =>
+          frame.t === "request.result" && request?.method === "programs.create"
+        );
+      }
+
+      // Watch every DOM mutation and animation frame from Enter through settlement.
+      await page.evaluate((targetName: string) => {
+        const counts: number[] = [];
+        let started = false;
+        const sample = () => {
+          const count = Array.from(
+            document.querySelectorAll(".otk-section-name"),
+          ).filter((el) => el.textContent?.trim() === targetName).length;
+          if (!started && count > 0) started = true;
+          if (started) counts.push(count);
+        };
+        const observer = new MutationObserver(sample);
+        observer.observe(document.body, {
+          childList: true,
+          subtree: true,
+          characterData: true,
+        });
+        let active = true;
+        const tick = () => {
+          sample();
+          if (active) requestAnimationFrame(tick);
+        };
+        requestAnimationFrame(tick);
+        Object.assign(window, {
+          __stopFreshWatch: () => {
+            active = false;
+            observer.disconnect();
+            sample();
+            return counts;
+          },
+        });
+      }, name);
+
+      await editor.press("Enter");
+      await expect(
+        page.locator(".otk-section-label").filter({ hasText: name }),
+      ).toBeVisible();
+      await expect.poll(() => stream.held.length).toBeGreaterThan(0);
+      await page.evaluate(
+        () =>
+          new Promise<void>((resolve) =>
+            requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+          ),
+      );
+      stream.release();
+      const createdHeading = page.locator(".otk-section-label").filter({
+        hasText: name,
+      });
+      await expect(createdHeading).toBeVisible();
+      await expect(createdHeading).not.toHaveAttribute(
+        "data-program",
+        /^pending:/,
+      );
+      await page.evaluate(
+        () =>
+          new Promise<void>((resolve) =>
+            requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+          ),
+      );
+
+      const counts = await page.evaluate(() =>
+        (window as unknown as { __stopFreshWatch: () => number[] })
+          .__stopFreshWatch()
+      );
+      expect(counts.length).toBeGreaterThan(0);
+      expect(Math.min(...counts), `heading vanished during ${order}`).toBe(1);
+      expect(Math.max(...counts), `heading duplicated during ${order}`).toBe(1);
+    },
+  );
+}
 

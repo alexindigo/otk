@@ -1270,7 +1270,9 @@ preference broadcasts own the saved snapshot. `createShellLayout` remembers the
 last accepted chrome widths and collapsed flags per server in browser storage so
 reloads paint at the saved sidebar width from the first frame while the server's
 `prefs` frame remains authoritative and layout boot/resizing stays gated on it.
-Current task membership resolves
+`visibleProgramSections`, `visibleProgramNeighbor`, and `createPrograms`'s
+tab-local created-empty tracking keep empty programs hidden in the sidebar
+while preserving the full program list for pickers, settings and commands. Current task membership resolves
 the restored session's tab, including helper ancestry. Missing, foreign or
 closed locations use the same resolver's newest-root fallback.
 

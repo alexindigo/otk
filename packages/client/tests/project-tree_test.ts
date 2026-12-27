@@ -2,10 +2,13 @@
 import { assertEquals } from "@std/assert";
 import { projectGroup } from "../project-placement.ts";
 import {
+  type ProgramSectionEntry,
   projectRepositoryKey,
   projectSections,
   projectTree,
   projectTreeKey,
+  visibleProgramNeighbor,
+  visibleProgramSections,
 } from "../project-tree.ts";
 import type { ProjectProjectionRow } from "../project-projection.ts";
 import { treePaths } from "../tree-paths.ts";
@@ -109,4 +112,73 @@ Deno.test("virtual tree paths stop at the last sibling, retaining ancestor conti
     [false],
     [],
   ]);
+});
+
+Deno.test("visibleProgramSections hides empty programs including Other while keeping created, pending and renaming ones", () => {
+  const node = { key: "k1", project: row("/a"), children: [] };
+  const section = (
+    id: string,
+    name: string,
+    hasProject: boolean,
+  ): ProgramSectionEntry<ReturnType<typeof row>> => ({
+    key: JSON.stringify(["local", id]),
+    sidecarId: "local",
+    id,
+    name,
+    nodes: hasProject ? [node] : [],
+  });
+  const alpha = section("p1", "Alpha", true);
+  const empty = section("p2", "Empty", false);
+  const fresh = section("p3", "Fresh", false);
+  const renaming = section("p4", "RenameMe", false);
+  const pending = section("pending:1", "Optimistic", false);
+  const otherEmpty = section("none", "Other", false);
+  const otherFilled = section("none", "Other", true);
+
+  assertEquals(
+    visibleProgramSections([alpha, empty, otherEmpty]).map((s) => s.id),
+    ["p1"],
+  );
+  assertEquals(
+    visibleProgramSections([empty, otherEmpty]).map((s) => s.id),
+    [],
+  );
+  assertEquals(
+    visibleProgramSections(
+      [alpha, empty, fresh, renaming, pending, otherFilled],
+      {
+        created: (item) => item.key === fresh.key,
+        renaming: renaming.key,
+      },
+    ).map((s) => s.id),
+    ["p1", "p3", "p4", "pending:1", "none"],
+  );
+
+  // Keyboard neighbor steps over hidden programs and ignores Other.
+  const beta = section("p5", "Beta", true);
+  const shown = visibleProgramSections([alpha, empty, beta, otherFilled]);
+  assertEquals(
+    visibleProgramNeighbor(
+      shown,
+      { sidecarId: "local", id: "p1", delta: 1 },
+      "none",
+    )?.id,
+    "p5",
+  );
+  assertEquals(
+    visibleProgramNeighbor(
+      shown,
+      { sidecarId: "local", id: "p5", delta: -1 },
+      "none",
+    )?.id,
+    "p1",
+  );
+  assertEquals(
+    visibleProgramNeighbor(
+      shown,
+      { sidecarId: "local", id: "p5", delta: 1 },
+      "none",
+    ),
+    undefined,
+  );
 });

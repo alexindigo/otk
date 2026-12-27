@@ -146,6 +146,8 @@ export interface ProgramsReplica {
   readonly auto: boolean;
   readonly containerSettings: ProgramsFrame["containerSettings"];
   readonly programs: readonly Readonly<ProgramsFrame["programs"][number]>[];
+  createdProgram?(id: string): boolean;
+  retireCreatedProgram?(id: string): void;
   unsettledProgram?(id: string): boolean;
   unsettledProject?(id: string): boolean;
   mutate<M extends ProgramCollectionMethod>(
@@ -303,6 +305,7 @@ export function createPrograms(
   let seeded = false;
   let members = new Map<string, ProjectProgram>();
   const pending = new Map<string, IntentFlight<Pending>>();
+  const createdEmpty = new Set<string>();
   const pathEditors = new Map<string, ProgramPathsEditor>();
   function pathTemplate(name: string): ProgramTemplate | undefined {
     return owner.containerSettings?.templates.find((template) =>
@@ -409,10 +412,37 @@ export function createPrograms(
         admittedIntent(flight, remember),
       );
       if (pending.get(key) !== pair) return;
+      const createdID = method === "programs.create" &&
+          !(params as RpcParams<"programs.create">).projects?.length
+        ? (result as RpcResult<"programs.create">).id
+        : undefined;
+      if (method === "programs.delete") {
+        createdEmpty.delete((params as RpcParams<"programs.delete">).id);
+      }
       const { projection } = result;
       if (projection?.order) io.order(projection.order);
-      if (projection?.programs) owner.receive(projection.programs);
-      else await owner.settled(result.revision);
+      if (projection?.programs) {
+        if (createdID) createdEmpty.add(createdID);
+        // Retire the pending create and apply the server projection in one
+        // reactive tick so the new heading never drops or duplicates.
+        const advanced = advanceIntent(pending, key, pair, (_k, v) => v);
+        if (advanced) {
+          try {
+            remember();
+          } catch (cause) {
+            reportSaved(cause);
+          }
+        }
+        const beforeRev = clock.state.revision;
+        owner.receive(projection.programs);
+        if (advanced) {
+          if (clock.state.revision === beforeRev) changed();
+          pump();
+        }
+      } else {
+        await owner.settled(result.revision);
+        if (createdID) createdEmpty.add(createdID);
+      }
       flight.done?.resolve(result);
     } catch (cause) {
       if (flight.done) flight.done.reject(cause);
@@ -488,6 +518,13 @@ export function createPrograms(
       void clock.state.revision;
       void clock.state.edits;
       return projectProgramChoices(frame?.programs ?? [], latest());
+    },
+    createdProgram(id) {
+      void clock.state.edits;
+      return createdEmpty.has(id);
+    },
+    retireCreatedProgram(id) {
+      if (createdEmpty.delete(id)) changed();
     },
     unsettledProgram(id) {
       void clock.state.edits;

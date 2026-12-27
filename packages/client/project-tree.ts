@@ -80,6 +80,47 @@ export function projectSections<T extends InboxProject & { sidecarId: string }>(
   };
 }
 
+export interface ProgramSectionEntry<T> {
+  key: string;
+  sidecarId: string;
+  id: string;
+  name: string;
+  nodes: ProjectBranch<T>[];
+}
+
+/** Keep only program sections with visible active projects, pending/newly
+ * created in this tab, or currently being renamed. Empty sections (including
+ * Other) stay hidden without mutating server state. */
+export function visibleProgramSections<T>(
+  sections: readonly ProgramSectionEntry<T>[],
+  keep: {
+    readonly created?: (section: ProgramSectionEntry<T>) => boolean;
+    readonly renaming?: string;
+  } = {},
+): ProgramSectionEntry<T>[] {
+  return sections.filter((section) =>
+    section.nodes.length > 0 ||
+    section.id.startsWith("pending:") ||
+    !!keep.created?.(section) ||
+    keep.renaming === section.key
+  );
+}
+
+/** Step to the adjacent visible program on the same server, skipping hidden ones. */
+export function visibleProgramNeighbor<
+  T extends Pick<ProgramSectionEntry<unknown>, "sidecarId" | "id">,
+>(
+  visible: readonly T[],
+  target: { sidecarId: string; id: string; delta: -1 | 1 },
+  otherId: string,
+): T | undefined {
+  const peers = visible.filter((p) =>
+    p.sidecarId === target.sidecarId && p.id !== otherId
+  );
+  const index = peers.findIndex((p) => p.id === target.id);
+  return index === -1 ? undefined : peers[index + target.delta];
+}
+
 export function projectRepository(project: InboxProject): string {
   return project.topology?.canonicalRoot ?? project.directory;
 }
