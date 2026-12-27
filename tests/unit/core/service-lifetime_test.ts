@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { fixturePage } from "../../support/message-pages.ts";
+import {
+  fixtureMessagePolicy,
+  fixturePage,
+} from "../../support/message-pages.ts";
 import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
 import type { Harness } from "@otk/harness";
 import {
@@ -10,12 +13,14 @@ import {
   sessionOwnersMigrations,
 } from "@otk/store";
 import {
+  Connections,
   IndexStore,
   InstanceRegistry,
   prefsOptions,
   RpcRegistry,
   startCore,
 } from "../../../core/mod.ts";
+import { requestServices } from "../../support/core-request-services.ts";
 import { test } from "../../support/resources.ts";
 import { bounded } from "../../support/resources.ts";
 import { StoppedError } from "@otk/protocol";
@@ -512,9 +517,17 @@ test("2.392: stopHttpServer aborts open streaming responses and startCore.stop a
   });
 
   try {
-    const stopping = service.stop();
+    let stopSettled = false;
+    const stopping = service.stop().finally(() => {
+      stopSettled = true;
+    });
     await asyncSourceStarted.promise;
-    // Backend stop must not have completed before async source close finishes.
+    // Hold the async source close gate open across multiple ticks so a
+    // non-awaited synchronous connections.close() would advance into backend.stop.
+    for (let i = 0; i < 3; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    assertEquals(stopSettled, false);
     assertEquals(order, ["source.close:start"]);
     releaseAsyncSource.resolve();
     await bounded("service.stop with async source", stopping);
@@ -524,6 +537,7 @@ test("2.392: stopHttpServer aborts open streaming responses and startCore.stop a
       "backend.stop",
     ]);
   } finally {
+    releaseAsyncSource.resolve();
     if (store.connection.isOpen) await store.close();
   }
 
@@ -534,4 +548,115 @@ test("2.392: stopHttpServer aborts open streaming responses and startCore.stop a
     "stopHttpServer on bind()",
     stopHttpServer(listener.server, boundAbort),
   );
+});
+
+test("2.392: Connections.closeAsync awaits async per-connection lease close and reports rejections", async () => {
+  const dir = await fixture();
+  const db = new OtkDb(dir, [prefsMigrations, requestsMigrations], {
+    busyms: 5000,
+  });
+  const backend = harness();
+  const rpc = new RpcRegistry(backend, db);
+  const requests = await requestServices(rpc, db);
+
+  const openLeaseStarted = Promise.withResolvers<void>();
+  const releaseOpenLease = Promise.withResolvers<void>();
+  const detachedLeaseStarted = Promise.withResolvers<void>();
+  const releaseDetachedLease = Promise.withResolvers<void>();
+  const events: string[] = [];
+  let leaseCount = 0;
+
+  const connections = new Connections(
+    backend,
+    new IndexStore(),
+    "test",
+    new Prefs(db, prefsOptions),
+    rpc,
+    fixtureMessagePolicy,
+    { ...requests, server: { build: "test", instance: "test" } },
+    [{
+      listen: () => () => {},
+      open() {
+        const index = ++leaseCount;
+        return {
+          listen: () => () => {},
+          async close() {
+            if (index === 1) {
+              events.push("detached:start");
+              detachedLeaseStarted.resolve();
+              await releaseDetachedLease.promise;
+              events.push("detached:reject");
+              throw new Error("detached-lease-failed");
+            }
+            events.push("open:start");
+            openLeaseStarted.resolve();
+            await releaseOpenLease.promise;
+            events.push("open:done");
+          },
+        };
+      },
+    }],
+  );
+
+  const makeSocket = () => ({
+    readyState: WebSocket.OPEN,
+    bufferedAmount: 0,
+    close() {},
+    send() {},
+    onmessage: null,
+    onclose: null as (() => void) | null,
+  });
+
+  try {
+    // Socket 1 disconnects before shutdown while its async lease close is still pending.
+    const socket1 = makeSocket();
+    connections.accept(socket1 as unknown as globalThis.WebSocket);
+    socket1.onclose!();
+    await detachedLeaseStarted.promise;
+
+    // Socket 2 remains open until Connections.closeAsync() triggers dispose().
+    const socket2 = makeSocket();
+    connections.accept(socket2 as unknown as globalThis.WebSocket);
+
+    let closeSettled = false;
+    const closing = connections.closeAsync().finally(() => {
+      closeSettled = true;
+    });
+    await openLeaseStarted.promise;
+
+    // Hold both lease close gates across ticks; closeAsync() must stay pending.
+    for (let i = 0; i < 3; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    assertEquals(closeSettled, false);
+    assertEquals(events, ["detached:start", "open:start"]);
+
+    // Release the open-socket lease first; closeAsync() must still wait for the detached lease.
+    releaseOpenLease.resolve();
+    for (let i = 0; i < 3; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    assertEquals(closeSettled, false);
+    assertEquals(events, ["detached:start", "open:start", "open:done"]);
+
+    // Release the detached lease (which rejects); closeAsync() must surface it in AggregateError.
+    releaseDetachedLease.resolve();
+    const err = await assertRejects(() => closing, AggregateError);
+    assertEquals(events, [
+      "detached:start",
+      "open:start",
+      "open:done",
+      "detached:reject",
+    ]);
+    assert(
+      err.errors.some((cause) =>
+        cause instanceof Error && cause.message === "detached-lease-failed"
+      ),
+    );
+  } finally {
+    releaseOpenLease.resolve();
+    releaseDetachedLease.resolve();
+    await requests.coordinator.stop();
+    await db.close();
+  }
 });

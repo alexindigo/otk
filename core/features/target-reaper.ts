@@ -53,6 +53,13 @@ export function groupPoolsByScanScope(
   return groups;
 }
 
+/** Snapshot IDs of forks already in `creating` state before async startup recovery begins. */
+export function snapshotCreatingForkIds(
+  forks: readonly { readonly id: string }[],
+): ReadonlySet<string> {
+  return new Set(forks.map((row) => row.id));
+}
+
 /** Default periodic sweep interval for expired/failed/orphaned forks (60 seconds). */
 export const DEFAULT_REAPER_INTERVAL_MS = 60_000;
 /** Default grace period before a `creating` fork is treated as stuck on periodic ticks (10 minutes). */
@@ -102,7 +109,11 @@ export class TargetReaper {
 
   /** Run one reconciliation & TTL-reaping pass (single-flight). */
   reconcile(
-    options: { readonly startup?: boolean; readonly signal?: AbortSignal } = {},
+    options: {
+      readonly startup?: boolean;
+      readonly startupCreatingIds?: ReadonlySet<string>;
+      readonly signal?: AbortSignal;
+    } = {},
   ): Promise<TargetReaperReport> {
     if (this.#inFlight) return this.#inFlight;
     const run = this.#reconcileOnce(options);
@@ -115,13 +126,25 @@ export class TargetReaper {
   }
 
   async #reconcileOnce(
-    options: { readonly startup?: boolean; readonly signal?: AbortSignal },
+    options: {
+      readonly startup?: boolean;
+      readonly startupCreatingIds?: ReadonlySet<string>;
+      readonly signal?: AbortSignal;
+    },
   ): Promise<TargetReaperReport> {
     const signal = options.signal
       ? AbortSignal.any([this.#shutdown.signal, options.signal])
       : this.#shutdown.signal;
     const now = this.#clock();
     const installID = this.feature.store.installation();
+    // Snapshot pre-boot `creating` fork IDs synchronously before any async cleanup
+    // so live forks admitted after startup are never treated as crashed pre-boot intents.
+    const startupCreatingIds = options.startup
+      ? (options.startupCreatingIds ??
+        snapshotCreatingForkIds(
+          this.feature.store.listForks({ state: "creating" }),
+        ))
+      : undefined;
 
     let destroyingRecovered = 0;
     let expiredDestroyed = 0;
@@ -172,8 +195,12 @@ export class TargetReaper {
     }
 
     // 4. Identify stuck `creating` intent rows and reconcile provider-managed orphans.
+    // On startup, restrict crash recovery strictly to the pre-boot `creating` snapshot
+    // so live forks admitted concurrently with startup reconciliation are spared.
     const stuckRows = options.startup
-      ? this.feature.store.listForks({ state: "creating" })
+      ? this.feature.store.listForks({ state: "creating" }).filter((row) =>
+        startupCreatingIds!.has(row.id)
+      )
       : this.feature.store.listStuckCreating(now - this.#stuckCreatingGraceMs);
     const stuckMap = new Map(stuckRows.map((row) => [row.id, row]));
     if (!options.startup) {
@@ -266,13 +293,27 @@ export class TargetReaper {
   }
 
   /** Start the periodic reaper timer and optionally run the startup
-   *  reconciliation pass asynchronously without blocking HTTP port binding. */
-  start(options: { readonly startupReconcile?: boolean } = {}): void {
+   *  reconciliation pass asynchronously without blocking HTTP port binding.
+   *  When `startupReconcile` is enabled, pre-boot `creating` fork IDs are
+   *  snapshotted synchronously before returning so newly admitted forks are
+   *  never classified as crashed pre-boot intents. */
+  start(
+    options: {
+      readonly startupReconcile?: boolean;
+      readonly startupCreatingIds?: ReadonlySet<string>;
+    } = {},
+  ): void {
     if (this.#stopped) return;
     if (options.startupReconcile) {
-      void this.reconcile({ startup: true }).catch((error) => {
-        if (!this.#stopped) this.#onError("startup", error);
-      });
+      const startupCreatingIds = options.startupCreatingIds ??
+        snapshotCreatingForkIds(
+          this.feature.store.listForks({ state: "creating" }),
+        );
+      void this.reconcile({ startup: true, startupCreatingIds }).catch(
+        (error) => {
+          if (!this.#stopped) this.#onError("startup", error);
+        },
+      );
     }
     if (this.#timer !== undefined || this.#intervalMs <= 0) {
       return;

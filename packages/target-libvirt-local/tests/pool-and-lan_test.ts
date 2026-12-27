@@ -2057,6 +2057,46 @@ Deno.test("2.392: isOtkCloneDomainName, libvirtPoolScanScopeKey, mapWithConcurre
     libvirtPoolScanScopeKey(poolA) !== libvirtPoolScanScopeKey(poolRemote),
   );
 
+  // Remote pools with different hypervisorKnownHosts must NOT share a scan scope key,
+  // while pools with identical (or normalized-equivalent) known-hosts files still coalesce.
+  const poolRemoteKhA: TargetRecord = {
+    ...poolRemote,
+    id: "pool-remote-kh-a",
+    config: {
+      ...poolRemote.config,
+      hypervisorKnownHosts: "/home/user/.ssh/known_hosts_a",
+    },
+  };
+  const poolRemoteKhANorm: TargetRecord = {
+    ...poolRemote,
+    id: "pool-remote-kh-a-norm",
+    config: {
+      ...poolRemote.config,
+      baseDomain: "base-b",
+      hypervisorKnownHosts: "/home/user/.ssh//known_hosts_a",
+    },
+  };
+  const poolRemoteKhB: TargetRecord = {
+    ...poolRemote,
+    id: "pool-remote-kh-b",
+    config: {
+      ...poolRemote.config,
+      hypervisorKnownHosts: "/home/user/.ssh/known_hosts_b",
+    },
+  };
+  assertEquals(
+    libvirtPoolScanScopeKey(poolRemoteKhA),
+    libvirtPoolScanScopeKey(poolRemoteKhANorm),
+  );
+  assert(
+    libvirtPoolScanScopeKey(poolRemoteKhA) !==
+      libvirtPoolScanScopeKey(poolRemoteKhB),
+  );
+  assert(
+    libvirtPoolScanScopeKey(poolRemoteKhA) !==
+      libvirtPoolScanScopeKey(poolRemote),
+  );
+
   // mapWithConcurrency bounds active work and preserves input ordering.
   let active = 0;
   let peak = 0;
@@ -2145,4 +2185,53 @@ Deno.test("2.392: isOtkCloneDomainName, libvirtPoolScanScopeKey, mapWithConcurre
   );
   assertEquals(metadataProbed.includes("otk-f-111111111111"), true);
   assertEquals(metadataProbed.includes("otk-f-222222222222"), true);
+});
+
+Deno.test("2.392: mapWithConcurrency joins active workers before propagating error and stops claiming new items", async () => {
+  const startedItems: number[] = [];
+  const item2Started = Promise.withResolvers<void>();
+  const releaseItem2 = Promise.withResolvers<void>();
+  let item2Settled = false;
+  let mapRejected = false;
+  let mapError: unknown;
+  const failingMap = mapWithConcurrency(
+    [1, 2, 3],
+    2,
+    async (item) => {
+      startedItems.push(item);
+      if (item === 1) {
+        await item2Started.promise;
+        throw new Error("worker-1-failed");
+      }
+      if (item === 2) {
+        item2Started.resolve();
+        await releaseItem2.promise;
+        item2Settled = true;
+        return item * 10;
+      }
+      return item * 10;
+    },
+  ).then(
+    () => {},
+    (error) => {
+      mapRejected = true;
+      mapError = error;
+    },
+  );
+  try {
+    await item2Started.promise;
+    for (let i = 0; i < 3; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    assertEquals(mapRejected, false);
+    assertEquals(item2Settled, false);
+    releaseItem2.resolve();
+    await failingMap;
+    assertEquals(mapRejected, true);
+    assert(mapError instanceof Error && mapError.message === "worker-1-failed");
+    assertEquals(item2Settled, true);
+    assertEquals(startedItems, [1, 2]);
+  } finally {
+    releaseItem2.resolve();
+  }
 });

@@ -176,8 +176,9 @@ export function libvirtPoolScanScopeKey(pool: TargetRecord): string {
     hv?.hypervisorHost ?? "",
     hv?.hypervisorPort ?? 22,
     hv?.hypervisorSshUser ?? "",
-    hv?.hypervisorSshKeyPath ?? "",
-    poolCfg.storageDir,
+    hv?.hypervisorSshKeyPath ? normalize(hv.hypervisorSshKeyPath) : "",
+    hv?.hypervisorKnownHosts ? normalize(hv.hypervisorKnownHosts) : "",
+    normalize(poolCfg.storageDir),
     poolCfg.cloneStrategy,
   ]);
 }
@@ -195,17 +196,28 @@ export async function mapWithConcurrency<T, R>(
   const concurrency = Math.max(1, Math.min(limit, items.length));
   const results = new Array<R>(items.length);
   let nextIndex = 0;
+  let failed = false;
+  let firstError: unknown;
 
   async function worker(): Promise<void> {
     while (true) {
-      if (signal?.aborted) return;
+      if (failed || signal?.aborted) return;
       const index = nextIndex++;
       if (index >= items.length) return;
-      results[index] = await fn(items[index]);
+      try {
+        results[index] = await fn(items[index]);
+      } catch (error) {
+        if (!failed) {
+          failed = true;
+          firstError = error;
+        }
+        return;
+      }
     }
   }
 
-  await Promise.all(Array.from({ length: concurrency }, () => worker()));
+  await Promise.allSettled(Array.from({ length: concurrency }, () => worker()));
+  if (failed) throw firstError;
   return results;
 }
 

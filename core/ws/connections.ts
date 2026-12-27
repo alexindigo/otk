@@ -156,6 +156,8 @@ export class Connections {
   #handovers = new Map<string, ReturnType<typeof setTimeout>>();
   harnessState: HarnessState = "connecting";
   #stops: (() => void)[] = [];
+  #pendingLeaseCloses = new Set<Promise<void>>();
+  #leaseCloseErrors: unknown[] = [];
   #closed = false;
   constructor(
     private readonly initialBackend: Harness,
@@ -713,7 +715,7 @@ export class Connections {
       }));
       if (source.close) {
         releases.add(() => {
-          void source.close!();
+          this.#trackLeaseClose(source.close!());
         });
       }
     }
@@ -1177,14 +1179,43 @@ export class Connections {
       throw new AggregateError(errors, "Connection cleanup failed");
     }
   }
-  /** Close connections and await async feature-source cleanups (brokers, reapers, peers). */
+  #trackLeaseClose(result: unknown): void {
+    if (
+      !result || typeof (result as PromiseLike<unknown>).then !== "function"
+    ) return;
+    const tracked: Promise<void> = Promise.resolve(result).then(
+      () => {},
+      (error) => {
+        if (this.#closed) {
+          this.#leaseCloseErrors.push(error);
+        } else {
+          publicFailure(
+            error,
+            (id, cause) =>
+              this.requests.diagnostic?.("ws.lease.close", id, cause),
+          );
+        }
+      },
+    ).finally(() => {
+      this.#pendingLeaseCloses.delete(tracked);
+    });
+    this.#pendingLeaseCloses.add(tracked);
+  }
+  /** Close connections and await async feature-source and lease cleanups (brokers, reapers, peers). */
   async closeAsync(): Promise<void> {
     const { errors, pending } = this.#closeSyncParts();
-    if (pending.length) {
-      const settled = await Promise.allSettled(pending);
+    const initial = [...pending, ...this.#pendingLeaseCloses];
+    if (initial.length) {
+      const settled = await Promise.allSettled(initial);
       for (const result of settled) {
         if (result.status === "rejected") errors.push(result.reason);
       }
+    }
+    while (this.#pendingLeaseCloses.size > 0) {
+      await Promise.allSettled([...this.#pendingLeaseCloses]);
+    }
+    if (this.#leaseCloseErrors.length) {
+      errors.push(...this.#leaseCloseErrors.splice(0));
     }
     if (errors.length) {
       throw new AggregateError(errors, "Connection cleanup failed");

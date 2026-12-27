@@ -22,6 +22,7 @@ import type {
 import { RequestCoordinator, RpcRegistry } from "../../../core/mod.ts";
 import {
   groupPoolsByScanScope,
+  snapshotCreatingForkIds,
   TargetReaper,
 } from "../../../core/features/target-reaper.ts";
 import {
@@ -1624,6 +1625,155 @@ test("2.392: TargetReaper deduplicates shared listManaged scopes across pools, p
     assertEquals(listCalls, 1);
     await blockingReaper.stop();
   } finally {
+    await reaper.stop();
+    feature.close();
+    await db.close();
+  }
+});
+
+test("2.392: startup reconciliation recovers pre-boot creating forks without destroying live forks created mid-pass", async () => {
+  const dir = await fixture();
+  const db = new OtkDb(dir, [
+    computeTargetsMigrations,
+    requestsMigrations,
+    programsMigrations,
+  ], { busyms: 5000 });
+  const store = new ComputeTargetsStore(db);
+  const now = 6_000_000;
+  const destroyed: string[] = [];
+  const step1DestroyStarted = Promise.withResolvers<void>();
+  const releaseStep1Destroy = Promise.withResolvers<void>();
+  const reconcileDone = Promise.withResolvers<void>();
+
+  const base = fakeProvider("startup-race-pool", {
+    start: true,
+    stop: true,
+    modes: ["pool"],
+    publicKeys: ["workspace"],
+  });
+  const provider: TargetProvider = {
+    ...base,
+    pool: {
+      fork(_pool, input) {
+        return Promise.resolve({
+          externalRef: `ext-${input.instanceID}`,
+          config: { host: "127.0.0.1" },
+          destroyMeta: { provider: "startup-race-pool", id: input.instanceID },
+        });
+      },
+      async destroy(_meta, externalRef) {
+        destroyed.push(externalRef);
+        if (externalRef === "ext-old-destroying") {
+          step1DestroyStarted.resolve();
+          await releaseStep1Destroy.promise;
+        }
+      },
+      listManaged() {
+        return Promise.resolve([
+          {
+            instanceID: "f-preboot00001",
+            externalRef: "ext-preboot-creating",
+            destroyMeta: {
+              provider: "startup-race-pool",
+              id: "f-preboot00001",
+            },
+          },
+          {
+            instanceID: "f-livenew00001",
+            externalRef: "ext-live-new",
+            destroyMeta: {
+              provider: "startup-race-pool",
+              id: "f-livenew00001",
+            },
+          },
+        ]);
+      },
+    },
+  };
+
+  const feature = new TargetsFeature(store, [provider]);
+  const rpc = new RpcRegistry({ core: {}, capabilities: {} } as Harness, db);
+  feature.register(rpc);
+  const reaper = new TargetReaper(feature, {
+    clock: () => now,
+    intervalMs: 0,
+    onError: () => {},
+  });
+
+  try {
+    await rpc.dispatch("targets.upsert", {
+      id: "pool-race",
+      label: "Race Pool",
+      provider: "startup-race-pool",
+      mode: "pool",
+      config: { workspace: "/work" },
+      capabilities: { lifecycle: { start: true, stop: true } },
+    });
+
+    // Pre-boot row left in `destroying` so step 1 awaits provider destroy.
+    store.reserveForkIntent({
+      id: "f-olddest00001",
+      poolID: "pool-race",
+      provider: "startup-race-pool",
+      ownerScope: { kind: "program", id: "prog-a" },
+      label: "Old Destroying",
+      ttlExpiresAt: now + 3_600_000,
+      maxPoolInstances: 4,
+      maxScopeInstances: 4,
+    });
+    store.markForkReady(
+      "f-olddest00001",
+      "ext-old-destroying",
+      { host: "127.0.0.1" },
+      { provider: "startup-race-pool", id: "f-olddest00001" },
+    );
+    store.compareAndSetDestroying("f-olddest00001");
+
+    // Pre-boot row left in `creating` from a prior crash: must be recovered.
+    store.reserveForkIntent({
+      id: "f-preboot00001",
+      poolID: "pool-race",
+      provider: "startup-race-pool",
+      ownerScope: { kind: "program", id: "prog-a" },
+      label: "Pre-boot Creating",
+      ttlExpiresAt: now + 3_600_000,
+      maxPoolInstances: 4,
+      maxScopeInstances: 4,
+    });
+    assertEquals(
+      [...snapshotCreatingForkIds(store.listForks({ state: "creating" }))],
+      ["f-preboot00001"],
+    );
+
+    // Start async startup reconciliation (as application.ts does before exposing the broker).
+    reaper.start({ startupReconcile: true });
+    await step1DestroyStarted.promise;
+
+    // A new live fork is admitted while startup reconciliation is mid-cleanup.
+    store.reserveForkIntent({
+      id: "f-livenew00001",
+      poolID: "pool-race",
+      provider: "startup-race-pool",
+      ownerScope: { kind: "program", id: "prog-a" },
+      label: "Live New Creating",
+      ttlExpiresAt: now + 3_600_000,
+      maxPoolInstances: 4,
+      maxScopeInstances: 4,
+    });
+
+    // Release step 1 and wait for the in-flight startup reconcile to finish.
+    releaseStep1Destroy.resolve();
+    const report = await reaper.reconcile();
+    reconcileDone.resolve();
+
+    assertEquals(report.destroyingRecovered, 1);
+    assertEquals(report.stuckDestroyed, 1);
+    assertEquals(destroyed, ["ext-old-destroying", "ext-preboot-creating"]);
+    assertEquals(store.getFork("f-preboot00001"), undefined);
+    assertEquals(store.getFork("f-livenew00001")?.state, "creating");
+  } finally {
+    releaseStep1Destroy.resolve();
+    await reconcileDone.promise.catch(() => {});
     await reaper.stop();
     feature.close();
     await db.close();
