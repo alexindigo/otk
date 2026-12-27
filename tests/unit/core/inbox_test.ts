@@ -853,3 +853,91 @@ test("an inactive project stays inactive when an older unhydrated finish loads a
     await db.close();
   }
 });
+
+test("projects.inactive keeps active task sessions unacknowledged and preserves runID on hydrated task sessions", async () => {
+  const db = new OtkDb(await fixture(), [
+    projectsMigrations,
+    tasksMigrations,
+    seenMigrations,
+    finishesMigrations,
+    projectTemplatesMigrations,
+  ], { busyms: 5000 });
+  const stores = {
+    projects: new Projects(db, () => 1000),
+    tasks: new Tasks(db),
+    seen: new Seen(db, () => 1000),
+    finishes: new Finishes(db),
+    templates: new ProjectTemplates(db),
+  };
+  const index = new IndexStore();
+  stores.finishes.observe("s-active", 100);
+  stores.finishes.observe("s-idle-run", 200);
+  stores.finishes.observe("s-unhydrated", 300);
+  stores.tasks.create("/repo", "Task", [
+    "s-active",
+    "s-idle-run",
+    "s-unhydrated",
+  ]);
+  const feature = new InboxFeature(
+    stores,
+    index,
+    "local",
+    () => Promise.resolve([]),
+  );
+  try {
+    index.upsert({
+      id: "s-active",
+      directory: "/repo",
+      projectID: "p",
+      title: "Active",
+      timeCreated: 1,
+      timeUpdated: 100,
+      archived: false,
+      status: "busy",
+      activity: { work: { keys: ["run-1"], fresh: true } },
+      attention: {
+        permissions: 0,
+        questions: 0,
+        childPermissions: 0,
+        childQuestions: 0,
+      },
+    });
+    index.upsert({
+      id: "s-idle-run",
+      directory: "/other-dir",
+      projectID: "p",
+      title: "Idle run",
+      timeCreated: 1,
+      timeUpdated: 200,
+      archived: false,
+      status: "idle",
+      activity: { terminal: 200, outcome: "succeeded", runID: "run-200" },
+      attention: {
+        permissions: 0,
+        questions: 0,
+        childPermissions: 0,
+        childQuestions: 0,
+      },
+    });
+    const rpc = new RpcRegistry({} as Harness, db);
+    feature.register(rpc);
+    await rpc.dispatch("projects.inactive", {
+      directory: "/repo",
+      inactive: true,
+    });
+    const seenMap = new Map(
+      stores.seen.tokens().filter((r) => r.user === "local").map((
+        r,
+      ) => [r.session, r.time]),
+    );
+    assertEquals(seenMap.get("s-active") ?? 0, 0);
+    assertEquals(
+      stores.seen.runTerminal("local", "s-idle-run", "run-200"),
+      200,
+    );
+    assertEquals(seenMap.get("s-unhydrated"), 300);
+  } finally {
+    feature.close();
+    await db.close();
+  }
+});

@@ -2383,24 +2383,30 @@ export class InboxFeature implements FrameSource {
             }
           }
           if (p.inactive) {
-            const acks = projectDeactivationAcknowledgements(
-              members.map((entry) => {
-                const verdict = this.supervision.session(
-                  entry,
-                  this.#seenTerminal(entry.id, principal),
-                  this.#finishes.get(entry.id),
-                );
-                return {
-                  session: entry.id,
-                  active: verdict.nativeActive,
-                  unseen: !entry.deleted && !entry.archived &&
-                    verdict.unseen === true,
-                  terminal: verdict.terminal,
-                  runID: verdict.runID,
-                };
-              }),
-            );
-            const seenIDs = new Set(acks.map(({ session }) => session));
+            const evaluated = new Set<string>();
+            const candidates: Array<
+              Parameters<typeof projectDeactivationAcknowledgements>[0][number]
+            > = [];
+            const considerEntry = (
+              entry: NonNullable<ReturnType<IndexStore["getMetadata"]>>,
+            ) => {
+              if (evaluated.has(entry.id)) return;
+              evaluated.add(entry.id);
+              const verdict = this.supervision.session(
+                entry,
+                this.#seenTerminal(entry.id, principal),
+                this.#finishes.get(entry.id),
+              );
+              candidates.push({
+                session: entry.id,
+                active: verdict.nativeActive,
+                unseen: !entry.deleted && !entry.archived &&
+                  verdict.unseen === true,
+                terminal: verdict.terminal,
+                runID: verdict.runID,
+              });
+            };
+            for (const entry of members) considerEntry(entry);
             const extraIDs = new Set(
               this.states.restoredFinishesMatching(matchesCheckout),
             );
@@ -2409,14 +2415,23 @@ export class InboxFeature implements FrameSource {
                 for (const id of task.sessions) extraIDs.add(id);
               }
             }
-            const extraAcks = [...extraIDs].flatMap((session) => {
-              if (seenIDs.has(session)) return [];
+            const unhydratedAcks: { session: string; terminal: number }[] = [];
+            for (const session of extraIDs) {
+              if (evaluated.has(session)) continue;
+              const entry = this.index.getMetadata(session);
+              if (entry) {
+                considerEntry(entry);
+                continue;
+              }
               const terminal = this.#finishes.get(session) ?? 0;
-              return Number.isSafeInteger(terminal) && terminal > 0
-                ? [{ session, terminal }]
-                : [];
-            });
-            const allAcks = [...acks, ...extraAcks];
+              if (Number.isSafeInteger(terminal) && terminal > 0) {
+                unhydratedAcks.push({ session, terminal });
+              }
+            }
+            const allAcks = [
+              ...projectDeactivationAcknowledgements(candidates),
+              ...unhydratedAcks,
+            ];
             if (allAcks.length) {
               s.seen.acknowledgeMany(principal, allAcks, tx);
               acknowledged = {
