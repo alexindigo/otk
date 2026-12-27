@@ -30,6 +30,7 @@ import {
   appliedSessionSelection,
   type PromptChoices,
 } from "./prompt-selection.ts";
+import { listsQueue } from "./acquired-range.ts";
 
 export interface PromptLedgerPorts {
   recall(messageID: string): Promise<unknown>;
@@ -136,6 +137,33 @@ export function confirmedSelections(
   return pending.slice(0, retired).map(([messageID]) => messageID);
 }
 
+export interface RetiredSendCheck {
+  /** Final ledger state reported by `settled`, if any. */
+  final?: LedgerState;
+  /** Latest transcript newest-page revision (`headRevision ?? 0`). */
+  headRevision: number;
+  /** `headRevision` when this row was last seen in the outbox (or retired). */
+  sinceHeadRevision: number;
+  /** Whether the transcript's newest page listed the native queue. */
+  queueListed: boolean;
+}
+
+/** Decide whether a prompt retired from the ledger can no longer wait for a
+ * live native message handoff and must cancel its uncommitted pending row. */
+export function shouldCancelRetiredSend(input: RetiredSendCheck): boolean {
+  const { final, headRevision, sinceHeadRevision, queueListed } = input;
+  if (
+    final?.phase === "withdrawn" ||
+    final?.phase === "settled" && final.result === "failed"
+  ) return true;
+  if (headRevision <= sinceHeadRevision) return false;
+  if (
+    final?.phase === "started" ||
+    final?.phase === "settled" && final.result === "ok"
+  ) return true;
+  return queueListed;
+}
+
 export function createPromptLedgerView(input: {
   target: Selection;
   transcript(): TranscriptOwner | undefined;
@@ -148,6 +176,11 @@ export function createPromptLedgerView(input: {
   factory?: StateFactory;
 }): PromptLedgerView {
   const rows = new Map<string, OutboxItem>();
+  const rowHead = new Map<string, number>();
+  const retiredAwaitingNative = new Map<
+    string,
+    { final?: LedgerState; sinceHeadRevision: number }
+  >();
   const locals = new Set<string>();
   // A receipt transfers custody, but its state is from the write. A later
   // frame can already have removed that row while this tab is still sending.
@@ -276,7 +309,39 @@ export function createPromptLedgerView(input: {
     ) show(id, entry(id, item.parts, item.createdAt));
     return !same;
   }
+  function transcriptHeadRevision(): number {
+    return transcript?.state.headRevision ?? 0;
+  }
+  function queueListed(): boolean {
+    const info = transcript?.state.info;
+    return !info || listsQueue(info);
+  }
+  function retireOrphanedSends(): void {
+    if (!retiredAwaitingNative.size) return;
+    const headRevision = transcriptHeadRevision();
+    const listed = queueListed();
+    for (const [id, retired] of [...retiredAwaitingNative]) {
+      if (rows.has(id) || transcript?.projection.committed(id)) {
+        retiredAwaitingNative.delete(id);
+        continue;
+      }
+      if (locals.has(id)) continue;
+      if (
+        shouldCancelRetiredSend({
+          final: retired.final,
+          headRevision,
+          sinceHeadRevision: retired.sinceHeadRevision,
+          queueListed: listed,
+        })
+      ) {
+        retiredAwaitingNative.delete(id);
+        awaitingModel.delete(id);
+        transcript?.cancelSend?.(id);
+      }
+    }
+  }
   function observe(): void {
+    retireOrphanedSends();
     confirmSelection();
     for (const id of awaitingModel) {
       const message = transcript?.projection.state.messagesByID[id];
@@ -369,6 +434,7 @@ export function createPromptLedgerView(input: {
   function local(record: LocalPromptRecord, intent?: ClientIntent): void {
     bind();
     const id = record.messageID;
+    retiredAwaitingNative.delete(id);
     // A Send this tab starts now (it carries its request) moves the view.
     if (intent && !mine.has(id)) {
       binding.update((value) => value.follow++);
@@ -424,7 +490,11 @@ export function createPromptLedgerView(input: {
     }
     const id = item.messageID;
     // An RPC result only fills in a row until the live projection speaks.
-    if (!rows.has(id) && !retiredBeforeReceipt.has(id)) updateRow(item);
+    if (!rows.has(id) && !retiredBeforeReceipt.has(id)) {
+      retiredAwaitingNative.delete(id);
+      rowHead.set(id, transcriptHeadRevision());
+      updateRow(item);
+    }
     changed([id]);
   }
   return {
@@ -449,6 +519,7 @@ export function createPromptLedgerView(input: {
       bind();
       const ids = new Set(items.map((item) => item.messageID));
       const touched: string[] = [];
+      const currentHead = transcriptHeadRevision();
       for (const row of settled ?? []) {
         rememberRetirement(row.messageID, row.state);
         settleSelection(row.messageID, row.state);
@@ -456,17 +527,27 @@ export function createPromptLedgerView(input: {
       for (const id of [...rows.keys()]) {
         if (ids.has(id)) continue;
         const final = settled?.find((row) => row.messageID === id)?.state;
+        const sinceHeadRevision = final === undefined
+          ? (rowHead.get(id) ?? currentHead)
+          : currentHead;
         rememberRetirement(id, final ?? rows.get(id)?.state);
         rows.delete(id);
+        rowHead.delete(id);
         touched.push(id);
-        // Recalled input moved back to the composer; it is no longer a bubble.
-        if (final?.phase === "withdrawn") {
+        if (
+          final?.phase === "withdrawn" ||
+          final?.phase === "settled" && final.result === "failed"
+        ) {
           awaitingModel.delete(id);
-          if (!locals.has(id)) transcript?.cancelSend?.(id);
+        }
+        if (!transcript?.projection.committed(id)) {
+          retiredAwaitingNative.set(id, { final, sinceHeadRevision });
         }
       }
       let tracked = false;
       for (const item of items) {
+        retiredAwaitingNative.delete(item.messageID);
+        rowHead.set(item.messageID, currentHead);
         if (updateRow(item)) touched.push(item.messageID);
         settleSelection(item.messageID, item.state);
         if (trackSelection(item.messageID, item.selection, item.state)) {
@@ -482,11 +563,13 @@ export function createPromptLedgerView(input: {
     acknowledged(messageID) {
       // The pending row stays: the ledger's record or native history owns it.
       forgetLocal(messageID);
+      observe();
       changed([messageID]);
     },
     local,
     clearLocal(messageID) {
       forgetLocal(messageID);
+      retiredAwaitingNative.delete(messageID);
       if (
         !rows.has(messageID) && !transcript?.projection.committed(messageID)
       ) {
@@ -565,6 +648,8 @@ export function createPromptLedgerView(input: {
       stopped = true;
       release?.();
       release = undefined;
+      rowHead.clear();
+      retiredAwaitingNative.clear();
       void stopped;
     },
   };

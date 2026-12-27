@@ -405,6 +405,8 @@ export interface TranscriptState {
   appendRevision?: number;
   temperature: Temperature;
   revision: number;
+  /** Counts authoritative newest-page / resume reconciliations for this transcript. */
+  headRevision?: number;
   messageIDs: string[];
   messagesByID: Record<string, Message>;
   replyIDs: string[];
@@ -1106,6 +1108,7 @@ export function createTranscript(
     presence: "unknown",
     temperature: "cold",
     revision: 0,
+    headRevision: 0,
     messageIDs: [],
     messagesByID: {},
     replyIDs: [],
@@ -1943,6 +1946,9 @@ export function createTranscript(
       draft.loading = false;
       draft.continuity = "ready";
       draft.syncState = "live";
+      if (cause !== "resume") {
+        draft.headRevision = (draft.headRevision ?? 0) + 1;
+      }
       if (clearLoad) draft.load = undefined;
     });
     // A resumed window is saved once its missed changes have applied.
@@ -2258,6 +2264,7 @@ export function createTranscript(
       draft.serverHead = serverHead;
       draft.behind = reconciledHead.behind;
       draft.loadingNewer = false;
+      draft.headRevision = (draft.headRevision ?? 0) + 1;
     };
     if (delta.events.length) {
       setState((draft) => {
