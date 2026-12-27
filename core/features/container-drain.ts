@@ -305,6 +305,53 @@ function emptyMetrics(): DrainLiveMetrics {
   };
 }
 
+/** Locate a matching same-kind secondary slot on the target container profile. */
+export function findMatchingSecondarySlot<
+  T extends {
+    readonly descriptor: { readonly id: string; readonly kind: string };
+  },
+>(
+  sourceSlot: T,
+  targetProfileID: string,
+  targetSlots: readonly T[],
+): T | undefined {
+  return targetSlots.find((candidate) =>
+    candidate.descriptor.id !== targetProfileID &&
+    candidate.descriptor.kind === sourceSlot.descriptor.kind
+  );
+}
+
+/** Decide whether a cancelled drain's empty target should be demoted so source becomes current again. */
+export function canReconcileCancelledEmptyTarget(input: {
+  drainState: ContainerDrainRecord["state"];
+  sourceKnown: boolean;
+  targetKnown: boolean;
+  sourceStaged: boolean;
+  targetStaged: boolean;
+  targetIsCurrent: boolean;
+  sourceIsPreviousCurrent: boolean;
+  isLatestDrainForTarget: boolean;
+  hasLiveDrain: boolean;
+  targetLiveSessions: number;
+  targetHasActiveEffect: boolean;
+  targetOpenPtys: number;
+  hasPendingImports: boolean;
+}): boolean {
+  return input.drainState === "cancelled" &&
+    input.sourceKnown &&
+    input.targetKnown &&
+    !input.sourceStaged &&
+    !input.targetStaged &&
+    input.targetIsCurrent &&
+    input.sourceIsPreviousCurrent &&
+    input.isLatestDrainForTarget &&
+    !input.hasLiveDrain &&
+    input.targetLiveSessions === 0 &&
+    !input.targetHasActiveEffect &&
+    input.targetOpenPtys === 0 &&
+    !input.hasPendingImports;
+}
+
 /** Stable non-oscillating warning text across one or more late-activity sessions. */
 export function formatLateActivityWarning(
   sessionIDs: ReadonlySet<string>,
@@ -432,6 +479,21 @@ export class ContainerDrainCoordinator {
         const warning = formatLateActivityWarning(sessions);
         if (warning) this.#recordWarning(drain.id, warning);
       }),
+    );
+
+    this.#globalStops.push(
+      deps.ownership.observeForeignPublication(
+        (fromInstance, ownerInstance) => {
+          if (this.#closed) return;
+          const drain = this.#activeDrainForSourceSlot(ownerInstance);
+          if (!drain?.targetInstance) return;
+          const onTarget = drain.targetInstance === fromInstance ||
+            this.deps.runtime.profileInstances(drain.targetInstance).some(
+              (slot) => slot.descriptor.id === fromInstance,
+            );
+          if (onTarget) this.schedulePass(drain.id);
+        },
+      ),
     );
   }
 
@@ -775,6 +837,12 @@ export class ContainerDrainCoordinator {
           true,
         );
       }
+      if (wasStarting && this.deps.runtime.isStaged(targetID)) {
+        this.deps.runtime.refreshPlacement();
+      } else {
+        const refreshed = this.deps.store.get(drain.id);
+        if (refreshed) await this.#reconcileCancelledEmptyTarget(refreshed);
+      }
     }
     this.#notify();
     return true;
@@ -794,7 +862,21 @@ export class ContainerDrainCoordinator {
       list.push(sessionID);
     }
     for (const [sourceInstance, ids] of transferredBySource) {
-      this.deps.ownership.markQuietTransferred(sourceInstance, ids);
+      const slotIDs = new Set<string>([sourceInstance]);
+      for (const slot of this.deps.runtime.profileInstances(sourceInstance)) {
+        slotIDs.add(slot.descriptor.id);
+      }
+      if (this.deps.profileInstances) {
+        for (
+          const slotID of this.deps.profileInstances.slotsFor(sourceInstance)
+            .values()
+        ) {
+          slotIDs.add(slotID);
+        }
+      }
+      for (const slotID of slotIDs) {
+        this.deps.ownership.markQuietTransferred(slotID, ids);
+      }
     }
 
     const pendingByTarget = new Map<string, string[]>();
@@ -883,6 +965,13 @@ export class ContainerDrainCoordinator {
         ids,
         true,
       );
+    }
+
+    // 5. Reconcile cancelled drains whose unused target has 0 live sessions so
+    // the active source is restored (existingSessionsOnly = false) and the empty
+    // target container is demoted and stopped.
+    for (const cancelled of this.deps.store.listCancelled()) {
+      await this.#reconcileCancelledEmptyTarget(cancelled);
     }
 
     this.#notify();
@@ -1012,12 +1101,25 @@ export class ContainerDrainCoordinator {
       for (const stop of existing) stop();
     }
     const stops: (() => void)[] = [];
-    const targetRuntime = this.deps.instances.get(targetID);
-    const sourceRuntime = this.deps.instances.get(sourceID);
-    if (targetRuntime) {
-      stops.push(targetRuntime.onServingChange((serving) => {
+    const watched = new Set<InstanceRuntime>();
+    const watchServing = (slot: InstanceRuntime | undefined) => {
+      if (!slot || watched.has(slot)) return;
+      watched.add(slot);
+      stops.push(slot.onServingChange((serving) => {
         if (serving && !this.#closed) this.schedulePass(drainID);
       }));
+    };
+    const targetRuntime = this.deps.instances.get(targetID);
+    const sourceRuntime = this.deps.instances.get(sourceID);
+    watchServing(targetRuntime);
+    watchServing(sourceRuntime);
+    for (const slot of this.deps.runtime.profileInstances(targetID)) {
+      watchServing(slot);
+    }
+    for (const slot of this.deps.runtime.profileInstances(sourceID)) {
+      watchServing(slot);
+    }
+    if (targetRuntime) {
       const providers = targetRuntime.harness.capabilities.providers;
       if (providers?.observe) {
         stops.push(providers.observe(() => {
@@ -1028,12 +1130,88 @@ export class ContainerDrainCoordinator {
         }));
       }
     }
-    if (sourceRuntime) {
-      stops.push(sourceRuntime.onServingChange((serving) => {
-        if (serving && !this.#closed) this.schedulePass(drainID);
-      }));
-    }
     this.#drainWatchers.set(drainID, stops);
+  }
+
+  async #reconcileCancelledEmptyTarget(
+    drain: ContainerDrainRecord,
+  ): Promise<boolean> {
+    if (this.#closed || drain.state !== "cancelled" || !drain.targetInstance) {
+      return false;
+    }
+    const sourceID = drain.sourceInstance;
+    const targetID = drain.targetInstance;
+    const sourceKnown = this.deps.runtime.knows(sourceID);
+    const targetKnown = this.deps.runtime.knows(targetID);
+    const sourceScope = sourceKnown
+      ? this.deps.runtime.profileScope(sourceID)
+      : undefined;
+    const targetScope = targetKnown
+      ? this.deps.runtime.profileScope(targetID)
+      : undefined;
+    const sameScope = sourceScope !== undefined && targetScope !== undefined &&
+      sourceScope.kind === targetScope.kind &&
+      sourceScope.id === targetScope.id;
+    const targetSlotIDs = new Set<string>([targetID]);
+    const targetSlots = this.deps.runtime.profileInstances(targetID);
+    for (const slot of targetSlots) targetSlotIDs.add(slot.descriptor.id);
+    if (this.deps.profileInstances) {
+      for (
+        const slotID of this.deps.profileInstances.slotsFor(targetID).values()
+      ) {
+        targetSlotIDs.add(slotID);
+      }
+    }
+    let targetLiveSessions = 0;
+    for (const slotID of targetSlotIDs) {
+      targetLiveSessions += this.#liveOwnedSessions(slotID).length;
+    }
+    const targetHasActiveEffect = targetSlots.some((slot) =>
+      slot.hasActiveEffect()
+    );
+    const targetOpenPtys = this.#openContainerPtysForProfile(targetID).length;
+    const hasPendingImports = this.deps.store.sessionStates(drain.id).some(
+      (row) => row.state === "imported",
+    );
+    const latest = this.deps.store.latestForInstance(targetID);
+    const hasLiveDrain =
+      (sourceScope ? this.hasLiveDrainForScope(sourceScope) : false) ||
+      this.hasLiveDrainForInstance(sourceID) ||
+      this.hasLiveDrainForInstance(targetID);
+
+    const shouldReconcile = sameScope && canReconcileCancelledEmptyTarget({
+      drainState: drain.state,
+      sourceKnown,
+      targetKnown,
+      sourceStaged: this.deps.runtime.isStaged(sourceID),
+      targetStaged: this.deps.runtime.isStaged(targetID),
+      targetIsCurrent: this.deps.runtime.isCurrent(targetID),
+      sourceIsPreviousCurrent:
+        this.deps.runtime.previousCurrentForScope(sourceScope, targetID) ===
+          sourceID,
+      isLatestDrainForTarget: latest?.id === drain.id,
+      hasLiveDrain,
+      targetLiveSessions,
+      targetHasActiveEffect,
+      targetOpenPtys,
+      hasPendingImports,
+    });
+    if (!shouldReconcile) return false;
+
+    try {
+      await this.deps.runtime.demoteProfile(targetID);
+    } catch (cause) {
+      if (!this.#closed && !isCancellation(cause)) {
+        this.deps.diagnostic(
+          "warn",
+          `demote cancelled empty target (${targetID})`,
+          cause,
+        );
+      }
+      return false;
+    }
+    await this.#stopStagedIfNeeded(targetID);
+    return true;
   }
 
   async #stopStagedIfNeeded(id: string): Promise<void> {
@@ -1442,7 +1620,16 @@ export class ContainerDrainCoordinator {
       if (this.#closed) return;
     }
 
-    if (!remaining.length || !deferIfUnavailable) return;
+    if (!remaining.length) {
+      if (!this.#closed) {
+        const drain = this.deps.store.get(drainID);
+        if (drain?.state === "cancelled") {
+          void this.#reconcileCancelledEmptyTarget(drain);
+        }
+      }
+      return;
+    }
+    if (!deferIfUnavailable) return;
     let deferred = this.#deferredCleanup.get(targetID);
     if (!deferred) this.#deferredCleanup.set(targetID, deferred = new Map());
     for (const id of remaining) {
@@ -2253,6 +2440,264 @@ export class ContainerDrainCoordinator {
       }
     }
 
+    // 3bis. Shared-state secondary slot ownership transfer (e.g. antigravity-acp):
+    // when a secondary slot lacks sessionTransfer but a matching same-kind connected
+    // target secondary slot already observes the idle session, hand off ownership cleanly.
+    const secondaryAccounted = new Set<string>();
+    const targetSlots = this.deps.runtime.profileInstances(targetID);
+    for (const sourceSlot of effectiveSourceSlots) {
+      signal.throwIfAborted();
+      if (this.deps.store.get(drainID)?.state !== "active") return;
+      const sourceSlotID = sourceSlot.descriptor.id;
+      if (sourceSlotID === sourceID) continue;
+      if (sourceSlot.harness.capabilities.sessionTransfer) continue;
+      const slotLive = this.#liveOwnedSessions(sourceSlotID);
+      if (!slotLive.length) continue;
+
+      const targetSlot = findMatchingSecondarySlot(
+        sourceSlot,
+        targetID,
+        targetSlots,
+      );
+      if (!targetSlot || !targetSlot.serving) continue;
+      const targetSlotID = targetSlot.descriptor.id;
+
+      let observedRows: readonly {
+        id: string;
+        directory: string;
+        parentID?: string;
+      }[];
+      try {
+        observedRows = await targetSlot.harness.core.identities(
+          slotLive,
+          signal,
+          "background",
+        );
+      } catch (cause) {
+        if (signal.aborted || isCancellation(cause)) throw cause;
+        this.deps.diagnostic(
+          "warn",
+          `secondary slot identity lookup failed (${targetSlotID})`,
+          cause,
+        );
+        continue;
+      }
+      signal.throwIfAborted();
+      if (!observedRows.length) continue;
+
+      const observedByID = new Map(
+        observedRows.map((row) => [row.id, row] as const),
+      );
+      const secondaryChildren = new Map<string, string[]>();
+      const addChild = (parent: string | undefined, child: string) => {
+        if (!parent || parent === child) return;
+        let list = secondaryChildren.get(parent);
+        if (!list) secondaryChildren.set(parent, list = []);
+        if (!list.includes(child)) list.push(child);
+      };
+      const secondaryParentOf = (id: string) =>
+        observedByID.get(id)?.parentID ??
+          this.deps.index.getMetadata(id)?.parentID;
+      for (const id of slotLive) {
+        addChild(secondaryParentOf(id), id);
+      }
+      const secondaryRoots = new Map<string, Set<string>>();
+      for (const id of slotLive) {
+        const rootID = findRootSessionID(id, secondaryParentOf);
+        let group = secondaryRoots.get(rootID);
+        if (!group) secondaryRoots.set(rootID, group = new Set());
+        group.add(id);
+      }
+
+      for (const [rootID, knownGroup] of secondaryRoots) {
+        signal.throwIfAborted();
+        if (this.deps.store.get(drainID)?.state !== "active") return;
+
+        for (const desc of this.deps.index.descendants(rootID)) {
+          addChild(secondaryParentOf(desc), desc);
+        }
+        const treeIDs = buildSessionTree(rootID, secondaryChildren);
+        if (!treeIDs.every((id) => observedByID.has(id))) {
+          continue;
+        }
+        if (
+          treeIDs.some((id) => this.deps.ownership.get(id) !== sourceSlotID)
+        ) {
+          for (const id of knownGroup) secondaryAccounted.add(id);
+          blockedSessions += knownGroup.size;
+          addReason("Session tree spans multiple container instances");
+          continue;
+        }
+
+        const releaseFence = this.deps.migrating.begin(treeIDs);
+        try {
+          let treeBusy = false;
+          let treeBlockedReason: string | undefined;
+          for (const id of treeIDs) {
+            const dir = observedByID.get(id)?.directory ??
+              this.deps.index.getMetadata(id)?.directory ?? "";
+            const otk = this.#otkQuiescence(sourceSlot, sourceID, id, dir);
+            if (otk.state === "busy") {
+              treeBusy = true;
+            } else if (otk.state === "blocked") {
+              treeBlockedReason ??= otk.reason;
+            }
+          }
+          if (treeBusy) {
+            for (const id of treeIDs) secondaryAccounted.add(id);
+            busySessions += treeIDs.length;
+            continue;
+          }
+          if (treeBlockedReason) {
+            for (const id of treeIDs) secondaryAccounted.add(id);
+            this.deps.store.setSessionStates(drainID, treeIDs, "blocked", {
+              reason: treeBlockedReason,
+            });
+            blockedSessions += treeIDs.length;
+            addReason(treeBlockedReason);
+            continue;
+          }
+
+          let mountBlockedReason: string | undefined;
+          for (const id of treeIDs) {
+            const dir = observedByID.get(id)?.directory ??
+              this.deps.index.getMetadata(id)?.directory ?? "";
+            if (
+              dir !== "" &&
+              !this.deps.runtime.directoryInTargetMounts(
+                targetID,
+                dir,
+                sourceID,
+              )
+            ) {
+              mountBlockedReason =
+                `Directory ${dir} is not mounted in the new container`;
+              break;
+            }
+          }
+          if (mountBlockedReason) {
+            for (const id of treeIDs) secondaryAccounted.add(id);
+            this.deps.store.setSessionStates(drainID, treeIDs, "blocked", {
+              reason: mountBlockedReason,
+            });
+            blockedSessions += treeIDs.length;
+            addReason(mountBlockedReason);
+            continue;
+          }
+
+          const outcome = await this.#withSessionLock(treeIDs, () => {
+            if (
+              signal.aborted ||
+              this.deps.store.get(drainID)?.state !== "active"
+            ) {
+              return Promise.resolve("return" as const);
+            }
+            let otkBusy = false;
+            let otkBlockedReason: string | undefined;
+            for (const id of treeIDs) {
+              if (this.deps.ownership.get(id) !== sourceSlotID) {
+                return Promise.resolve("continue" as const);
+              }
+              const dir = observedByID.get(id)?.directory ??
+                this.deps.index.getMetadata(id)?.directory ?? "";
+              const otk = this.#otkQuiescence(sourceSlot, sourceID, id, dir);
+              if (otk.state === "busy") {
+                otkBusy = true;
+                break;
+              }
+              if (otk.state === "blocked") {
+                otkBlockedReason ??= otk.reason;
+              }
+            }
+            if (otkBusy) {
+              for (const id of treeIDs) secondaryAccounted.add(id);
+              busySessions += treeIDs.length;
+              return Promise.resolve("continue" as const);
+            }
+            if (otkBlockedReason) {
+              for (const id of treeIDs) secondaryAccounted.add(id);
+              this.deps.store.setSessionStates(drainID, treeIDs, "blocked", {
+                reason: otkBlockedReason,
+              });
+              blockedSessions += treeIDs.length;
+              addReason(otkBlockedReason);
+              return Promise.resolve("continue" as const);
+            }
+
+            let committed = false;
+            try {
+              this.deps.ownership.transfer(
+                treeIDs,
+                sourceSlotID,
+                targetSlotID,
+                (tx) => {
+                  this.deps.directory.bumpGeneration(treeIDs, sourceSlotID, tx);
+                  this.deps.heldTranscripts.deleteSessions(
+                    treeIDs,
+                    sourceSlotID,
+                    tx,
+                  );
+                  this.deps.store.setSessionStates(
+                    drainID,
+                    treeIDs,
+                    "transferred",
+                    {},
+                    tx,
+                  );
+                  this.deps.store.db.afterCommit(tx, () => {
+                    committed = true;
+                  });
+                },
+              );
+            } catch (cause) {
+              const moved = committed ||
+                treeIDs.some((id) =>
+                  this.deps.ownership.store.get(id) === targetSlotID
+                );
+              if (!moved) {
+                this.deps.diagnostic(
+                  "warn",
+                  `secondary slot ownership transfer failed (${drainID})`,
+                  cause,
+                );
+                return Promise.resolve("continue" as const);
+              }
+              this.deps.diagnostic(
+                "warn",
+                `post-commit ownership observer failed (${drainID})`,
+                cause,
+              );
+            }
+            return Promise.resolve("committed" as const);
+          });
+
+          if (outcome === "return") return;
+          if (outcome === "continue") continue;
+
+          const hydrate = this.deps.hydrateTarget
+            ? this.deps.hydrateTarget(
+              targetSlotID,
+              treeIDs,
+              this.#stop.signal,
+            )
+            : targetSlot.harness.core.hydrate?.(treeIDs, this.#stop.signal);
+          if (hydrate) {
+            void hydrate.catch((cause) => {
+              if (!this.#closed && !isCancellation(cause)) {
+                this.deps.diagnostic(
+                  "warn",
+                  `post-transfer hydrate (${targetSlotID})`,
+                  cause,
+                );
+              }
+            });
+          }
+        } finally {
+          releaseFence();
+        }
+      }
+    }
+
     // 4. Multi-slot retirement check across EVERY slot of the source profile.
     if (this.deps.store.get(drainID)?.state !== "active" || signal.aborted) {
       return;
@@ -2266,7 +2711,9 @@ export class ContainerDrainCoordinator {
       const slotLive = this.#liveOwnedSessions(slot.descriptor.id);
       totalRemaining += slotLive.length;
       if (slot.descriptor.id !== sourceID) {
-        secondaryRemainingAfter += slotLive.length;
+        for (const id of slotLive) {
+          if (!secondaryAccounted.has(id)) secondaryRemainingAfter++;
+        }
       }
       if (slot.hasActiveEffect()) slotHasActiveEffect = true;
       for (const id of slotLive) {

@@ -635,3 +635,99 @@ test("directoryInTargetMounts uses running container activeMounts instead of pen
     await db.close();
   }
 });
+
+test("demoteProfile marks target staged durably and restores prior generation existingSessionsOnly to false", async () => {
+  const registry = new InstanceRegistry({ id: "host", kind: "stub" }, stub());
+  const scope: ExecutionScope = { kind: "program", id: "work" };
+  const selected = { mode: "container", scope, template: "debian" } as const;
+  const demoted: string[] = [];
+  const runtime = new ProgramContainerRuntime(
+    "debian",
+    [templateFixture("debian", ["/work"], "Debian")],
+    undefined,
+    () => Promise.reject(new Error("unused")),
+  );
+  const published: string[] = [];
+  runtime.bind({
+    attach: idle,
+    publish(instance) {
+      published.push(
+        `${instance.descriptor.id}:${instance.container?.existingSessionsOnly}`,
+      );
+    },
+  });
+  const gen1 = registry.add({ id: "p-gen1", kind: "stub" }, stub());
+  const gen1Extra = registry.add({ id: "p-gen1-extra", kind: "fake" }, stub());
+  const gen2 = registry.add({ id: "p-gen2", kind: "stub" }, stub());
+  runtime.add({
+    instance: gen1,
+    additional: [gen1Extra],
+    lifecycle: { startContainer: idle, stopContainer: idle },
+    scope,
+    template: "debian",
+    generation: 1,
+  });
+  runtime.add({
+    instance: gen2,
+    lifecycle: { startContainer: idle, stopContainer: idle },
+    scope,
+    template: "debian",
+    generation: 2,
+    staged: false,
+    demoteProfile: () => {
+      demoted.push("p-gen2");
+      return Promise.resolve();
+    },
+  });
+  runtime.policy(() => selected);
+
+  assertEquals(runtime.isCurrent("p-gen2"), true);
+  assertEquals(runtime.previousCurrentForScope(scope, "p-gen2"), "p-gen1");
+  assertEquals(gen1.container?.existingSessionsOnly, true);
+  assertEquals(gen1Extra.container?.existingSessionsOnly, true);
+
+  await runtime.demoteProfile("p-gen2");
+  assertEquals(demoted, ["p-gen2"]);
+  assertEquals(runtime.isStaged("p-gen2"), true);
+  assertEquals(runtime.isCurrent("p-gen1"), true);
+  assertEquals(runtime.instanceFor(selected), "p-gen1");
+  assertEquals(gen1.container?.existingSessionsOnly, false);
+  assertEquals(gen1Extra.container?.existingSessionsOnly, false);
+  assert(published.includes("p-gen1:false"));
+  assert(published.includes("p-gen1-extra:false"));
+});
+
+test("demoteProfile keeps profile non-staged if durable persistence fails", async () => {
+  const registry = new InstanceRegistry({ id: "host", kind: "stub" }, stub());
+  const scope: ExecutionScope = { kind: "program", id: "work" };
+  const runtime = new ProgramContainerRuntime("debian", [], undefined, () => {
+    return Promise.reject(new Error("unused"));
+  });
+  const source = registry.add({ id: "p-src", kind: "stub" }, stub());
+  const target = registry.add({ id: "p-dst", kind: "stub" }, stub());
+  runtime.add({
+    instance: source,
+    lifecycle: { startContainer: idle, stopContainer: idle },
+    scope,
+    template: "debian",
+    generation: 1,
+  });
+  runtime.add({
+    instance: target,
+    lifecycle: { startContainer: idle, stopContainer: idle },
+    scope,
+    template: "debian",
+    generation: 2,
+    staged: false,
+    demoteProfile: () => Promise.reject(new Error("disk full")),
+  });
+
+  await assertRejects(
+    () => runtime.demoteProfile("p-dst"),
+    Error,
+    "disk full",
+  );
+  assertEquals(runtime.isStaged("p-dst"), false);
+  assertEquals(runtime.isCurrent("p-dst"), true);
+  assertEquals(runtime.isCurrent("p-src"), false);
+});

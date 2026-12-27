@@ -5,6 +5,7 @@ import { stringify } from "@std/toml";
 import { createHash } from "node:crypto";
 import {
   createDockerProfile,
+  demoteDockerProfile,
   dockerConfig,
   dockerConfigForProfile,
   dockerDigestPath,
@@ -313,10 +314,25 @@ Deno.test("staged docker profiles persist across reload and promoteDockerProfile
     const byKeyAfter = new Map(discoveredAfter.map((p) => [p.key, p]));
     assertEquals(byKeyAfter.get(staged.key)?.staged, false);
 
+    const demoted = await demoteDockerProfile(promoted);
+    assertEquals(demoted.staged, true);
+    assertEquals((await Deno.stat(recordPath)).mode! & 0o777, 0o600);
+    assertEquals(JSON.parse(await Deno.readTextFile(recordPath)).staged, true);
+    assertEquals(await loadDockerProfile(staged.key, state, env), demoted);
+
     await assertRejects(
       () =>
         promoteDockerProfile({
           ...staged,
+          install: "f".repeat(64),
+        }),
+      Error,
+      "for this installation",
+    );
+    await assertRejects(
+      () =>
+        demoteDockerProfile({
+          ...promoted,
           install: "f".repeat(64),
         }),
       Error,

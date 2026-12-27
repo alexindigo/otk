@@ -389,6 +389,14 @@ export class ContainerDrainsStore {
     ).all().map((row) => decodeDrain(row)!);
   }
 
+  listCancelled(): ContainerDrainRecord[] {
+    return this.db.connection.prepare(
+      `SELECT ${drainColumns} FROM container_drains
+       WHERE state = 'cancelled' AND target_instance IS NOT NULL
+       ORDER BY updated DESC, created DESC, id DESC`,
+    ).all().map((row) => decodeDrain(row)!);
+  }
+
   setSessionState(
     drainID: string,
     sessionID: string,
