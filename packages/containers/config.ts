@@ -315,9 +315,10 @@ async function readDockerProfile(
   };
 }
 
-/** Atomically clear the staged flag on a verified private profile record. */
-export async function promoteDockerProfile(
+/** Atomically update the staged flag on a verified private profile record. */
+async function setDockerProfileStaged(
   profile: DockerProfile,
+  staged: boolean,
 ): Promise<DockerProfile> {
   if (!profileKey.test(profile.key)) {
     throw new Error("Invalid container profile key");
@@ -347,8 +348,22 @@ export async function promoteDockerProfile(
       "Cannot verify the private container profile for this installation",
     );
   }
-  await writePrivate(file, JSON.stringify({ ...saved, staged: false }));
-  return { ...profile, staged: false };
+  await writePrivate(file, JSON.stringify({ ...saved, staged }));
+  return { ...profile, staged };
+}
+
+/** Atomically clear the staged flag on a verified private profile record. */
+export function promoteDockerProfile(
+  profile: DockerProfile,
+): Promise<DockerProfile> {
+  return setDockerProfileStaged(profile, false);
+}
+
+/** Atomically mark a verified private profile record staged again (e.g. empty cancelled upgrade target). */
+export function demoteDockerProfile(
+  profile: DockerProfile,
+): Promise<DockerProfile> {
+  return setDockerProfileStaged(profile, true);
 }
 
 /** Only this installation's private records can contribute runtime descriptors. */
