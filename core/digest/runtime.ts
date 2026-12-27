@@ -66,6 +66,10 @@ export class InstanceDigest {
             (!deliveries?.[id]?.existingOnly || !!index.getMetadata(id))
           )
           : entries;
+        // Retire the disproved receipts first, so the rows published next
+        // already carry the resulting verdict.
+        const withdrawn = withdrawnDeliveries(entries, deliveries);
+        if (withdrawn.length) index.withdrawDeliveries(withdrawn);
         index.upsertCatalog(admitted, (entry, current) => {
           if (terminalInventory) {
             return mergeTerminalInventory(
@@ -145,6 +149,20 @@ export class InstanceDigest {
       observeDigest: (listener) =>
         this.#index?.observeDigest(listener) ?? (() => {}),
     };
+}
+
+/** Only a named withdrawal counts; a missing patch retains the receipt. */
+function withdrawnDeliveries(
+  entries: readonly SessionMetadata[],
+  deliveries: ReaderDeliveries | undefined,
+): string[] {
+  return [
+    ...new Set(
+      entries.flatMap(({ id }) =>
+        deliveries?.[id]?.receipt === null ? [id] : []
+      ),
+    ),
+  ];
 }
 
 /** Historical rows enrich the canonical row before observers can grant a receipt. */

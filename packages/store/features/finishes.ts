@@ -142,6 +142,14 @@ export class Finishes extends MetadataChanges<FinishChange> {
       ).run(key(session), key(parentID), terminal, runID ?? "", receipt);
     }, tx);
   }
+  /** Forget a delivery that native evidence has disproved. */
+  withdrawDelivery(session: string, tx?: StoreWrite): void {
+    this.db.write(() => {
+      this.db.connection.prepare(
+        "DELETE FROM session_deliveries WHERE session=?",
+      ).run(key(session));
+    }, tx);
+  }
   delivery(session: string): PersistedDeliveryReceipt | undefined {
     const row = this.db.connection.prepare(
       "SELECT parent_id,terminal,run_id,receipt FROM session_deliveries WHERE session=?",

@@ -37,6 +37,10 @@ import {
   Tasks,
   tasksMigrations,
 } from "@otk/store";
+import type { SessionFact, SessionID } from "@otk/contract";
+import { readerDeliveryPatch } from "../../../core/digest/provider-reader.ts";
+import { InstanceDigest } from "../../../core/digest/runtime.ts";
+import { sessionFactToMetadata } from "../../../core/reports/bridge.ts";
 import { InboxFeature } from "../../../core/features/inbox.ts";
 import { IndexStore } from "../../../core/index/store.ts";
 import { OwnershipMap } from "../../../core/index/ownership.ts";
@@ -222,6 +226,114 @@ test("a delivered helper failure stays quiet across an Inbox restart and owner c
     assertEquals(after.state(failure)?.state, "blocked");
   } finally {
     after.close();
+  }
+});
+
+test("a withdrawn delivery needs attention again, an omitted one does not", async () => {
+  const directory = await fixture();
+  const parentID = root as SessionID, id = failure as SessionID;
+  const receipt = {
+    parentID,
+    terminal: 22,
+    runID: "run-a",
+    receipt: "parent-result",
+  };
+  const fact: SessionFact = {
+    id,
+    parentID,
+    workspace: { kind: "directory", path: "/p" },
+    title: failure,
+    created: 1,
+    updated: 20,
+    activity: {
+      session: id,
+      state: "ended",
+      terminal: {
+        terminal: 22,
+        runID: "run-a",
+        outcome: "failed",
+        origin: "historical",
+      },
+    },
+  };
+  function connect(target: ReturnType<typeof open>, instanceID: string) {
+    const digest = new InstanceDigest(
+      { id: instanceID, digestStatePath: "unused" },
+      { provider: "test", managedReader: true, policy: cfg().digest },
+      () => {},
+    );
+    digest.bindIndex(target.index.scoped(
+      new OwnershipMap(target.owners, () => {}).scope({
+        instanceID,
+        generation: 1,
+        active: () => true,
+      }),
+    ));
+    return (facts: SessionFact[]) => {
+      const rows = facts.map(sessionFactToMetadata);
+      for (const entry of rows) delete entry.activity?.delivered;
+      digest.bridge.options.metadata!(rows, true, readerDeliveryPatch(facts));
+    };
+  }
+  const withdrawal: SessionFact = {
+    id,
+    activity: { session: id, state: "idle", withdrawn: ["delivered"] },
+  };
+
+  const before = open(directory, [row(root)]);
+  try {
+    const publish = connect(before, "host");
+    publish([{ ...fact, activity: { ...fact.activity!, delivered: receipt } }]);
+    assertEquals(before.state(failure)?.counts.unseen, 0);
+    publish([fact]);
+    assertEquals(before.state(failure)?.counts.unseen, 0);
+    connect(before, "other")([withdrawal]);
+    assertEquals(before.state(failure)?.counts.unseen, 0);
+  } finally {
+    before.close();
+  }
+
+  const child = row(failure, {
+    parentID: root,
+    activity: {
+      terminal: 22,
+      runID: "run-a",
+      outcome: "failed",
+      terminalOrigin: "historical",
+    },
+  });
+  const replaced = open(directory, [row(root), child]);
+  try {
+    assertEquals(replaced.state(failure)?.counts.unseen, 0);
+    connect(replaced, "host")([withdrawal]);
+    assertEquals(replaced.state(failure)?.counts.unseen, 1);
+    assertEquals(replaced.state(failure)?.state, "blocked");
+  } finally {
+    replaced.close();
+  }
+
+  const restarted = open(directory, [row(root), child]);
+  try {
+    assertEquals(restarted.state(failure)?.counts.unseen, 1);
+    const publish = connect(restarted, "host");
+    publish([
+      withdrawal,
+      { ...fact, activity: { ...fact.activity!, delivered: receipt } },
+    ]);
+    assertEquals(restarted.state(failure)?.counts.unseen, 0);
+  } finally {
+    restarted.close();
+  }
+
+  const coldWithdrawn = open(directory, [row(root)]);
+  try {
+    const publish = connect(coldWithdrawn, "host");
+    publish([withdrawal]);
+    publish([fact]);
+    assertEquals(coldWithdrawn.state(failure)?.counts.unseen, 1);
+    assertEquals(coldWithdrawn.state(failure)?.state, "blocked");
+  } finally {
+    coldWithdrawn.close();
   }
 });
 

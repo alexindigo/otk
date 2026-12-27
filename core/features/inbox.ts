@@ -648,6 +648,8 @@ export class InboxFeature implements FrameSource {
   #opened = new Map<string, Map<string, number | null>>();
   #finishes = new Map<string, number>();
   #deliveries: Map<string, PersistedDeliveryReceipt>;
+  /** Disproved receipts whose stored row still has to be deleted. */
+  #withdrawnDeliveries = new Set<string>();
   #transcriptMarkListeners = new Set<() => void>();
   #recordFinish(id: string, time: number, reconciled = false): void {
     const previous = this.#finishes.get(id);
@@ -1103,6 +1105,7 @@ export class InboxFeature implements FrameSource {
       index.observeCatalogAdmission((entries) =>
         this.#admitCatalogFinishes(entries)
       ),
+      index.observeDeliveryWithdrawal((ids) => this.#withdrawDeliveries(ids)),
       index.observeDirectories((directories) =>
         this.projectOrder.admit(this.user, directories)
       ),
@@ -1788,6 +1791,13 @@ export class InboxFeature implements FrameSource {
       // failure after installing the row, which storage recovery can then replay.
     }
   }
+  #withdrawDeliveries(ids: readonly string[]): void {
+    for (const id of ids) {
+      if (this.#deliveries.delete(id)) this.#withdrawnDeliveries.add(id);
+    }
+    // A failed deletion stays pending and joins the next finish write.
+    this.#admitCatalogFinishes([]);
+  }
   #newDelivery(
     entry: IndexMetadata,
     previous: PersistedDeliveryReceipt | undefined,
@@ -1831,7 +1841,11 @@ export class InboxFeature implements FrameSource {
         reconciles.set(entry.id, reconciled);
       }
     }
-    if (!finishes.size && !reconciles.size && !deliveries.size) return;
+    const withdrawn = [...this.#withdrawnDeliveries];
+    if (
+      !finishes.size && !reconciles.size && !deliveries.size &&
+      !withdrawn.length
+    ) return;
     const store = this.stores.finishes;
     return (tx) => {
       // Expose the committed packet before calling any per-key listener.
@@ -1842,11 +1856,13 @@ export class InboxFeature implements FrameSource {
         for (const [id, terminal] of reconciles) {
           this.#recordFinish(id, terminal, true);
         }
+        for (const id of withdrawn) this.#withdrawnDeliveries.delete(id);
         for (const id of deliveries.keys()) {
           const receipt = store.delivery(id);
           if (receipt) this.#deliveries.set(id, receipt);
         }
       });
+      for (const id of withdrawn) store.withdrawDelivery(id, tx);
       for (const [id, receipt] of deliveries) {
         store.observeDelivery(id, receipt, tx);
       }

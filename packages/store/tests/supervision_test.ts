@@ -190,6 +190,13 @@ test("finishes v3 upgrades and retains the newest delivery receipt across reopen
     assertEquals(restored.tokens(), { helper: 100 });
     assertEquals(restored.delivery("helper"), latest);
     assertEquals(restored.deliveries(), new Map([["helper", latest]]));
+    restored.withdrawDelivery("other");
+    assertEquals(restored.delivery("helper"), latest);
+    restored.withdrawDelivery("helper");
+    assertEquals(restored.deliveries(), new Map());
+    assertEquals(restored.tokens(), { helper: 100 });
+    restored.observeDelivery("helper", first);
+    assertEquals(restored.delivery("helper"), first);
   } finally {
     db.close();
   }

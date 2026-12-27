@@ -188,6 +188,10 @@ export class IndexStore extends SessionIndex {
       upsertMetadata: upsert,
       upsertCatalog: catalog,
       resetMetadata: (entries) => catalog(entries),
+      withdrawDeliveries: (ids) => {
+        const owned = ids.filter((id) => allows(id) && owns(id));
+        if (owned.length) this.withdrawDeliveries(owned);
+      },
       remove: (id) => {
         if (claim(id)) this.remove(id);
       },
@@ -361,6 +365,17 @@ export class IndexStore extends SessionIndex {
   ): () => void {
     this.#catalogAdmission.add(listener);
     return () => this.#catalogAdmission.delete(listener);
+  }
+  #deliveryWithdrawals = new Set<(ids: readonly string[]) => void>();
+  observeDeliveryWithdrawal(
+    listener: (ids: readonly string[]) => void,
+  ): () => void {
+    this.#deliveryWithdrawals.add(listener);
+    return () => this.#deliveryWithdrawals.delete(listener);
+  }
+  override withdrawDeliveries(ids: readonly string[]): void {
+    if (!ids.length) return;
+    for (const listen of this.#deliveryWithdrawals) listen(ids);
   }
   protected override admitCatalog(entries: readonly IndexEntry[]): void {
     for (const listen of this.#catalogAdmission) listen(entries);
