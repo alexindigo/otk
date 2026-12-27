@@ -40,7 +40,22 @@ test("sessions.compact-trail-keeps-complete-crumb-frames", {
     "scroll",
   );
   await expect(current).toHaveCSS("border-block-end-width", "0px");
-  await expect(current).toHaveCSS("box-shadow", "none");
+  const accentOutline = await current.evaluate((el) => {
+    const probe = document.createElement("span");
+    probe.style.boxShadow = "inset 0 0 0 1.5px var(--otk-accent)";
+    el.append(probe);
+    const shadow = getComputedStyle(probe).boxShadow;
+    probe.remove();
+    return shadow;
+  });
+  expect(accentOutline).not.toBe("none");
+  await expect(current).toHaveCSS("box-shadow", accentOutline);
+  for (
+    const other of await lane.locator('[data-crumb]:not([aria-current="page"])')
+      .all()
+  ) {
+    await expect(other).toHaveCSS("box-shadow", "none");
+  }
   await expect(current.locator(".otk-trail-title")).toHaveCSS(
     "text-decoration-line",
     "none",

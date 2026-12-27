@@ -58,6 +58,48 @@ test("visual.selection-marks-real-boxes-state-and-reduced-colours", {
       if (item.ariaCurrent !== null) expect(item.ariaCurrent).toBe("page");
     }
   };
+  const observeNavigation = async (selector: string, minimum: number) => {
+    const items = await page.locator(`${selector}:visible`).evaluateAll((
+      nodes,
+    ) =>
+      nodes.map((node) => {
+        const selected = node.matches(".is-selected, .is-current");
+        const style = getComputedStyle(node);
+        const before = node.getBoundingClientRect();
+        const state = node.classList.contains("is-current")
+          ? "is-current"
+          : "is-selected";
+        node.classList.toggle(state);
+        const after = node.getBoundingClientRect();
+        node.classList.toggle(state);
+        return {
+          selected,
+          navigation: node.classList.contains("otk-navigation"),
+          fill: style.backgroundColor,
+          shadow: style.boxShadow,
+          accent: style.getPropertyValue("--otk-accent").trim(),
+          beforePaint: getComputedStyle(node, "::before").backgroundColor,
+          afterPaint: getComputedStyle(node, "::after").backgroundColor,
+          shift: Math.max(
+            Math.abs(before.width - after.width),
+            Math.abs(before.height - after.height),
+          ),
+        };
+      })
+    );
+    expect(items.length, selector).toBeGreaterThanOrEqual(minimum);
+    for (const item of items) {
+      expect(item.navigation).toBe(true);
+      expect(item.shift).toBe(0);
+      expect(item.beforePaint).toBe("rgba(0, 0, 0, 0)");
+      expect(item.afterPaint).toBe("rgba(0, 0, 0, 0)");
+      if (item.selected) {
+        expect(item.fill).toBe("rgba(0, 0, 0, 0)");
+        expect(item.shadow).toContain("inset");
+        expect(item.shadow).toContain("1.5px");
+      }
+    }
+  };
   try {
     for (const reduced of [false, true]) {
       await state.product("prefs.set", {
@@ -69,7 +111,12 @@ test("visual.selection-marks-real-boxes-state-and-reduced-colours", {
           el.hasAttribute("data-otk-reduced-colors")
         )
       ).toBe(reduced);
-      await observe(".otk-project-inbox [data-otk-selection]", 4);
+      await observeNavigation(".otk-project-inbox [data-project]", 4);
+      await expect(
+        page.locator(
+          ".otk-tree-heading:has(> .otk-project-row) > .otk-tree-selection",
+        ),
+      ).toHaveCount(0);
       await observe(".otk-project-sessions [data-otk-selection]", 10);
       const tabs = taskTabList(page);
       await expect(tabs.getByRole("tab", { selected: true })).toHaveAttribute(
@@ -80,7 +127,10 @@ test("visual.selection-marks-real-boxes-state-and-reduced-colours", {
         await expect(tabs.getByRole("tab", { name: other.name }))
           .toHaveAttribute("aria-selected", "false");
       }
-      await observe(".otk-task-list [role=tab][data-otk-selection]", 3);
+      await observeNavigation(
+        ".otk-task-list [role=tab][data-otk-selection]",
+        3,
+      );
       const trail = page.getByRole("navigation", { name: "Task sessions" });
       await expect(trail.locator("[data-crumb]")).toHaveCount(12);
       await expect(trail.locator('[aria-current="page"]')).toHaveAttribute(
@@ -88,7 +138,8 @@ test("visual.selection-marks-real-boxes-state-and-reduced-colours", {
         "tstv1-otk",
       );
       await expect(trail.locator("[data-otk-selection]")).toHaveCount(0);
-      await observe(".otk-panel-icons [data-otk-selection]", 1);
+      await observeNavigation('.otk-session-crumb[aria-current="page"]', 1);
+      await observeNavigation(".otk-panel-icons [data-otk-selection]", 1);
       await page.locator(".otk-subagents > button").click();
       await expect(page.locator(":popover-open:not(.otk-popover-tooltip)"))
         .toBeVisible();

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { tooltip } from "./tooltip.ts";
+import { otkMark, otkMarkSrcset } from "./brand.ts";
 import { projectRowPaint } from "./project-row-paint.ts";
 import {
   collectionState,
@@ -69,6 +70,7 @@ import {
   type ShellLayout,
 } from "@otk/protocol";
 import StatusLight from "./StatusLight.tsx";
+import ProjectLamp from "./ProjectLamp.tsx";
 import ConnectionBadge from "./ConnectionBadge.tsx";
 import { createResize } from "./resize.ts";
 import { createRowReorder, type RowDrop } from "./row-reorder.ts";
@@ -900,7 +902,11 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
         archived: boolean;
       }
     );
-  function groupRows(root?: ProjectBranch<ProjectRow>, repo?: ProjectRow) {
+  function groupRows(
+    root?: ProjectBranch<ProjectRow>,
+    repo?: ProjectRow,
+    base: readonly boolean[] = [],
+  ) {
     const rows: BranchRow[] = [];
     const appendArchive = (repo: ProjectRow, depth: number) => {
       const intent = disclosure.bind("archive", {
@@ -958,7 +964,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
     };
     if (root) appendProject(root, 0, repo);
     else if (repo) appendArchive(repo, 0);
-    const paths = treePaths(rows, (row) => row.depth);
+    const paths = treePaths(rows, (row) => row.depth, base);
     return rows.map((row, index) => ({ ...row, path: paths[index] }));
   }
   function ProjectGroup(
@@ -966,9 +972,12 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
       root?: ProjectBranch<ProjectRow>;
       archive?: ProjectRow;
       section?: Exclude<ReorderScope, "Programs">;
+      path?: readonly boolean[];
     },
   ) {
-    const rows = createMemo(() => groupRows(group.root, group.archive));
+    const rows = createMemo(() =>
+      groupRows(group.root, group.archive, group.path)
+    );
     return (
       <div
         role="group"
@@ -1037,6 +1046,11 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
       section.group?.nodes ??
         (section.name === "Inactive" ? shownInactive() : roots(section.name));
     const scope = () => section.group ? scopeFor(section.group) : section.name;
+    const paths = createMemo(() => {
+      const ordered = nodes();
+      const paths = treePaths(ordered, () => 1);
+      return new Map(ordered.map((node, index) => [node.key, paths[index]]));
+    });
     return (
       <div
         data-project-section={section.name}
@@ -1053,6 +1067,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
               </Show>
               <ProjectGroup
                 root={node()}
+                path={section.group ? paths().get(node().key) : undefined}
                 section={scope()}
                 archive={section.name === "Active" &&
                     projectLists().archiveParents.get(
@@ -1250,6 +1265,8 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
     return (
       <SectionHeader
         sidebar
+        surface="row"
+        origin="box"
         path={section.path}
         hasChildren={!!projects().length}
         class="otk-project-archive otk-archive-tree"
@@ -1366,6 +1383,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
         layout={({ trigger, open: expanded, frame, titleKeys }) => (
           <TreeNode
             path={row.item.path}
+            origin="box"
             class={row.item.archived ? "otk-project-archive" : undefined}
             heading={movable()
               ? {
@@ -1382,7 +1400,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
               }
               : undefined}
             compact={collapsed()}
-            selected={selected()}
+            surface="row"
             ref={frame}
             branch={row.item.hasChildren
               ? expanded() ? "open" : "closed"
@@ -1411,6 +1429,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
                     project().depth ? " is-subproject" : ""
                   }`,
                   selected: selected(),
+                  navigation: true,
                   unsettled: projectRowPaint(
                     requestedInactive(),
                     project().unsettled,
@@ -1449,15 +1468,15 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
                     ? open(project())
                     : openAttention(project()))}
               >
-                <StatusLight
-                  state={status()}
-                  running={lampRunning(entities(), key())}
-                  dependencies={project().dependencies}
+                <ProjectLamp
+                  entities={entities()}
+                  directory={project().directory}
                 />
               </SidebarLampAction>
             )}
             header={() => (
               <SidebarRow
+                artwork={false}
                 tooltip={project().worktreeTitle
                   ? `${project().worktreeTitle!.tooltip}\n${
                     hints.tooltip(open.commandId)
@@ -1478,14 +1497,6 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
                   onClick: () => void open(project()),
                   onKeyDown: titleKeys,
                 }}
-                avatar={project().artwork === "avatar" &&
-                    (project().summary?.presentation?.name ||
-                      project().summary?.presentation?.color)
-                  ? {
-                    name: name(),
-                    color: project().summary?.presentation?.color,
-                  }
-                  : undefined}
                 title={{
                   text: project().worktreeTitle?.text ?? name(),
                   pending: renaming()
@@ -1597,7 +1608,22 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
         <div class="otk-inbox-brand">
           {props.collapseToggle}
           <div class="otk-inbox-identity">
-            <Show when={!collapsed()}>{props.history}</Show>
+            <Show when={!collapsed()}>
+              {props.history}
+              <Show when={props.history}>
+                <span class="otk-inbox-history-gap" aria-hidden="true" />
+              </Show>
+            </Show>
+            <img
+              class="otk-inbox-mark otk-chrome-icon"
+              src={otkMark[16].href}
+              srcset={otkMarkSrcset()}
+              alt=""
+              aria-hidden="true"
+              draggable={false}
+              decoding="async"
+            />
+            <span class="otk-inbox-mark-gap" aria-hidden="true" />
             <strong>OTK</strong>
           </div>
           <button
@@ -1733,6 +1759,8 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
       <Show when={projectLists().discoveredCount}>
         <SectionHeader
           sidebar
+          surface="row"
+          origin="box"
           path={[]}
           class="otk-discovered-section"
           headerClass="otk-discovered-toggle"
@@ -1758,6 +1786,8 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
       <Show when={projectLists().inactiveCount}>
         <SectionHeader
           sidebar
+          surface="row"
+          origin="box"
           path={[]}
           class="otk-inactive-section"
           headerClass="otk-inactive-toggle"

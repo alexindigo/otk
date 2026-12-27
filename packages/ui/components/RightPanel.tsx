@@ -75,7 +75,7 @@ export default function RightPanel(props: {
               type="button"
               disabled={!props.ready}
               {...selection({
-                class: "otk-icon-button" +
+                class: "otk-icon-button otk-navigation" +
                   (input.rail ? " otk-panel-rail-button" : ""),
                 kind: "selected",
                 selected: active()?.id === view().id,

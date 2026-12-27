@@ -1566,6 +1566,13 @@ keyed `layout.project` intent to the serving layout owner. `treePaths` supplies
 virtual session-row continuation flags from the complete projected preorder,
 never mounted DOM neighbours.
 
+`treePaths(rows, depth, base?)` can extend a program's visible-order path
+through its flattened project/worktree/archive rows.
+`laneStates(path, row, origin?)` defaults to the unchanged lamp-origin
+representation. Box origin puts incoming tees/elbows in the last guide lane and
+reserves the row's junction for an open box's outgoing stem; artwork never
+becomes a second branch origin.
+
 `createTabs(inbox.promote, factory?)` projects published task records and
 `SessionHierarchy` membership. `publishedTaskGroups` groups these verdicts
 without looking through parent links or deciding membership from a local

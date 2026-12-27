@@ -118,7 +118,7 @@ test.describe("sidebar", () => {
 
 test.describe("worktrees", () => {
   test.use({ profile: "contract-sessions-worktrees" });
-  test("sessions.tree-worktree-elbow-follows-the-project-lamp", {
+  test("sessions.tree-worktree-elbow-follows-the-project-box", {
     tag: ["@sessions", "@isolated"],
   }, async ({ isolatedState: state, page }) => {
     await openSession(state, page, "tstv1-otk");
@@ -134,19 +134,21 @@ test.describe("worktrees", () => {
       "xpath=ancestor::div[contains(@class,'otk-tree-heading')][1]",
     );
     const elbow = heading.locator(
-      ".otk-tree-junction:is(.is-tee, .is-elbow) .otk-tree-connector",
+      ".otk-tree-lane:is(.is-tee, .is-elbow) .otk-tree-connector",
     );
     await expect(elbow).toBeVisible();
-    const [lamp, junction] = await Promise.all([
-      parent.locator(".otk-status-light").boundingBox(),
-      heading.locator(".otk-tree-junction .otk-tree-upper").boundingBox(),
+    const [box, junction] = await Promise.all([
+      parent.locator(
+        "xpath=ancestor::div[contains(@class,'otk-tree-heading')][1]",
+      ).locator(".otk-tree-trigger-slot svg").boundingBox(),
+      heading.locator(".otk-tree-lane .otk-tree-upper").last().boundingBox(),
     ]);
-    expect(lamp).not.toBeNull();
+    expect(box).not.toBeNull();
     expect(junction).not.toBeNull();
     expect(
-      Math.abs(lamp!.x + lamp!.width / 2 - (junction!.x + junction!.width / 2)),
+      Math.abs(box!.x + box!.width / 2 - (junction!.x + junction!.width / 2)),
     )
       .toBeLessThanOrEqual(.5);
-    expect(junction!.y).toBeGreaterThan(lamp!.y + lamp!.height);
+    expect(junction!.y).toBeGreaterThan(box!.y + box!.height);
   });
 });

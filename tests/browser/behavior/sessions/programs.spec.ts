@@ -11,7 +11,7 @@ import { rewriteFixtureInbox } from "../../../support/inbox-bulk.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import type { TestState } from "../../fixtures/test-state.ts";
-import { wire } from "../../fixtures/wire.ts";
+import { openSession, wire } from "../../fixtures/wire.ts";
 import {
   controlledRegion,
   disclosureArrows,
@@ -48,6 +48,347 @@ const members = (page: Page, id: string) =>
   program(page, id).locator("..").locator(
     ".otk-project-row[data-group=active]:not(.is-subproject)",
   );
+
+test.describe("workspace v8 navigation", () => {
+  test.use({ profile: "contract-sessions-worktrees" });
+  for (const [width, height] of [[2000, 1196], [1440, 1000]]) {
+    test(`sessions.v8-navigation-${width}`, tags, async ({
+      page,
+      isolatedState: state,
+    }, info) => {
+      await page.setViewportSize({ width, height });
+      await state.product("prefs.set", { key: "animationsOff", value: true });
+      await state.product("layout.patch", {
+        leftCollapsed: false,
+        rightCollapsed: true,
+      });
+      const order = listen(page);
+      await openSession(state, page, "tstv1-otk");
+      await expect.poll(() => order().length).toBeGreaterThanOrEqual(3);
+      const primary = order().find((row) =>
+        row.directories.includes(state.directory)
+      )!;
+      const peer = order().find((row) => row.id !== primary.id)!;
+      await state.product("projects.visit", {
+        directory: peer.directories[0],
+        active: true,
+      });
+      const created = await state.product("programs.create", {
+        name: "Navigation program",
+        projects: [primary.id, peer.id],
+      });
+      await state.product("tasks.create", {
+        directory: state.directory,
+        name: "Navigation witness",
+        sessions: ["tstv1-otk"],
+      });
+      await openSession(state, page, "tstv1-otk");
+      await state.product("layout.patch", { rightCollapsed: true });
+      await expect(
+        page.locator(".otk-panel-rail-icons [role=tab].is-selected"),
+      ).toBeVisible();
+      const heading = program(page, created.id);
+      const group = heading.locator("..");
+      const root = project(page, state.directory);
+      const tree = root.locator("xpath=ancestor::section[@data-tree-node][1]");
+      const toggle = tree.locator(
+        ":scope > .otk-tree-heading > .otk-tree-trigger-slot button",
+      );
+      const children = tree.locator("..").locator(
+        ".otk-project-row.is-subproject",
+      );
+      await expect(toggle).toBeVisible();
+      await expect(heading).toBeVisible();
+      await page.evaluate(() => document.fonts.ready);
+      const measurements = [];
+      for (const collapsed of [false, true]) {
+        await toggle.press(collapsed ? "ArrowLeft" : "ArrowRight");
+        await expect(toggle).toHaveAttribute(
+          "aria-expanded",
+          String(!collapsed),
+        );
+        if (collapsed) await expect(children).toHaveCount(0);
+        else await expect(children.first()).toBeVisible();
+        const rows = await group.locator(
+          ".otk-tree-heading:has(> .otk-project-row)",
+        ).evaluateAll((rows) =>
+          rows.map((row) => {
+            const rect = (element: Element) => {
+              const box = element.getBoundingClientRect();
+              return {
+                left: box.left,
+                right: box.right,
+                top: box.top,
+                bottom: box.bottom,
+                cx: box.x + box.width / 2,
+                cy: box.y + box.height / 2,
+                width: box.width,
+                height: box.height,
+              };
+            };
+            const junction = row.querySelector(":scope > .otk-tree-junction")!;
+            const guides = Array.from(row.querySelectorAll(
+              ":scope > .otk-tree-lanes > .otk-tree-lane",
+            ));
+            const last = guides.at(-1)!;
+            const frame = row.querySelector(".otk-project-row")!;
+            const box = row.querySelector(".otk-tree-trigger-slot svg");
+            const leafBox = row.querySelector(".otk-tree-trigger-slot");
+            const style = getComputedStyle(frame);
+            return {
+              depth: Number(row.getAttribute("data-tree-depth")),
+              box: box ? rect(box) : undefined,
+              leafControl: !!leafBox,
+              junction: rect(junction),
+              guide: rect(last),
+              guideState: last.className,
+              guideConnector: rect(last.querySelector(".otk-tree-connector")!),
+              connector: rect(junction.querySelector(".otk-tree-connector")!),
+              frame: rect(frame),
+              heading: rect(row),
+              lamps: frame.querySelectorAll(".otk-status-light").length,
+              lampGap: rect(frame.querySelector(".otk-status-light")!).left -
+                rect(junction).right,
+              artwork: frame.querySelectorAll(".otk-sidebar-icon").length,
+              marks: row.querySelectorAll(".otk-tree-selection").length,
+              selected: frame.classList.contains("is-selected"),
+              fill: style.backgroundColor,
+              shadow: style.boxShadow,
+            };
+          })
+        );
+        const close = (actual: number, expected: number) =>
+          expect(
+            Math.abs(actual - expected),
+            JSON.stringify({ actual, expected }),
+          )
+            .toBeLessThanOrEqual(1);
+        const boxSize = rows.find((row) => row.box)?.box?.width ??
+          (await toggle.locator("svg").boundingBox())!.width;
+        const section = await heading.locator(".otk-disclosure-icon svg")
+          .boundingBox();
+        const stem = await heading.locator(".otk-tree-heading-stem > span")
+          .boundingBox();
+        const headingBox = (await heading.boundingBox())!;
+        await info.attach(
+          `navigation-raw-${collapsed ? "collapsed" : "expanded"}`,
+          {
+            body: JSON.stringify({
+              width,
+              height,
+              collapsed,
+              rows,
+              section,
+              stem,
+            }),
+            contentType: "application/json",
+          },
+        );
+        expect(rows.length).toBeGreaterThanOrEqual(2);
+        expect(section).not.toBeNull();
+        expect(stem).not.toBeNull();
+        close(stem!.x + stem!.width / 2, section!.x + section!.width / 2);
+        close(stem!.y, section!.y + section!.height);
+        close(stem!.y + stem!.height, headingBox.y + headingBox.height);
+        close(rows[0].guide.top, headingBox.y + headingBox.height);
+        const parentAxes: Record<number, number> = {
+          0: section!.x + section!.width / 2,
+        };
+        for (const row of rows) {
+          expect(row.lamps).toBe(1);
+          expect(row.artwork).toBe(0);
+          expect(row.marks).toBe(0);
+          close(row.lampGap, 4);
+          close(row.guide.cx, parentAxes[row.depth - 1]);
+          parentAxes[row.depth] = row.junction.cx;
+          close(row.frame.left, row.junction.left);
+          close(row.frame.right, row.heading.right);
+          close(row.frame.height, row.heading.height);
+          close(row.guideConnector.left, row.guide.cx);
+          close(row.guideConnector.right, row.connector.left);
+          close(row.guideConnector.cy, row.connector.cy);
+          close(
+            row.connector.right,
+            row.box?.left ?? row.junction.cx + boxSize / 2,
+          );
+          if (!row.box) expect(row.leafControl).toBe(false);
+          if (row.depth === 1) {
+            close(row.guide.cx, section!.x + section!.width / 2);
+          }
+          if (row.selected) {
+            expect(row.fill).toBe("rgba(0, 0, 0, 0)");
+            expect(row.shadow).toContain("1.5px");
+          }
+        }
+        expect(rows.filter((row) => row.depth === 1).at(-1)!.guideState)
+          .toContain("is-elbow");
+        const chip = page.locator(".otk-project-chip-trigger");
+        await expect(chip.locator(".otk-project-avatar")).toHaveCount(0);
+        await expect(chip.locator(".otk-status-light")).toHaveCount(1);
+        await expect(chip.locator(".otk-status-light")).toHaveAttribute(
+          "data-state",
+          (await root.locator(".otk-status-light").getAttribute("data-state"))!,
+        );
+        const [headerLamp, rowLamp] = await Promise.all([
+          chip.locator(".otk-status-light").boundingBox(),
+          root.locator(".otk-status-light").boundingBox(),
+        ]);
+        close(headerLamp!.width, rowLamp!.width);
+        close(headerLamp!.height, rowLamp!.height);
+        for (
+          const selector of [
+            ".otk-project-row.is-selected",
+            ".otk-task-list [role=tab].is-selected",
+            ".otk-session-crumb.is-current:visible",
+            ".otk-panel-rail-icons [role=tab].is-selected",
+          ]
+        ) {
+          const selected = page.locator(selector);
+          await expect(selected).toHaveCount(1);
+          await expect(selected).toHaveClass(/otk-navigation/);
+          await expect(selected).toHaveCSS(
+            "background-color",
+            "rgba(0, 0, 0, 0)",
+          );
+          const shadow = await selected.evaluate((el) =>
+            getComputedStyle(el).boxShadow
+          );
+          expect(shadow).toContain("inset");
+          expect(shadow).toContain("1.5px");
+        }
+        const beforeHover = (await root.boundingBox())!;
+        await root.hover();
+        const hoverBounds = (await root.boundingBox())!;
+        close(hoverBounds.width, beforeHover.width);
+        close(hoverBounds.height, beforeHover.height);
+        const hoverShadow = await root.evaluate((el) =>
+          getComputedStyle(el).boxShadow
+        );
+        expect(hoverShadow).toContain("1.5px");
+        await page.mouse.move(0, 0);
+        measurements.push({
+          width,
+          height,
+          collapsed,
+          rows,
+          section,
+          stem,
+          headerLamp,
+          rowLamp,
+          hoverShadow,
+          hoverBounds,
+        });
+        await page.screenshot({
+          path: info.outputPath(
+            `v8-navigation-${width}-${
+              collapsed ? "collapsed" : "expanded"
+            }-dark.png`,
+          ),
+          animations: "disabled",
+        });
+      }
+      await root.getByRole("button", { name: /^Project menu for / }).click();
+      await page.getByRole("menuitem", { name: "Move to program..." }).click();
+      const choice = page.getByRole("option", {
+        name: /Navigation program/,
+        selected: true,
+      });
+      await expect(choice).toBeVisible();
+      await expect(choice).not.toHaveClass(/otk-navigation/);
+      await expect(choice).toHaveCSS(
+        "background-color",
+        "rgba(0, 0, 0, 0)",
+      );
+      const choicePaint = await choice.evaluate((el) => ({
+        shadow: getComputedStyle(el).boxShadow,
+        pointer: getComputedStyle(el, "::before").backgroundColor,
+        pointerWidth: getComputedStyle(el, "::before").width,
+        pointerHeight: getComputedStyle(el, "::before").height,
+      }));
+      expect(choicePaint.shadow).toBe("none");
+      expect(choicePaint.pointer).not.toBe("rgba(0, 0, 0, 0)");
+      expect(choicePaint.pointerWidth).toBe("3px");
+      expect(choicePaint.pointerHeight).toBe("14px");
+      await page.keyboard.press("Escape");
+      const title = root.locator(".otk-project-open");
+      await title.focus();
+      await page.keyboard.press("ArrowRight");
+      await expect(root).toHaveCSS("outline-width", "2px");
+      if (width === 1440) {
+        await state.product("prefs.set", { key: "theme", value: "otk-light" });
+        await expect(page.locator("html")).toHaveAttribute(
+          "data-otk-theme",
+          "otk-light",
+        );
+        await page.screenshot({
+          path: info.outputPath("v8-navigation-1440-expanded-linen.png"),
+          animations: "disabled",
+        });
+      }
+      await state.product("layout.patch", { leftCollapsed: true });
+      const inbox = page.locator(".otk-project-inbox");
+      await expect(inbox).toHaveAttribute("data-collapsed", "true");
+      const compactRows = await group.locator(
+        ".otk-tree-heading:has(> .otk-project-row)",
+      ).evaluateAll((rows) => {
+        const rect = (element: Element) => {
+          const box = element.getBoundingClientRect();
+          return {
+            left: box.left,
+            right: box.right,
+            top: box.top,
+            bottom: box.bottom,
+            cx: box.x + box.width / 2,
+            cy: box.y + box.height / 2,
+            width: box.width,
+            height: box.height,
+          };
+        };
+        const rail = rect(document.querySelector(".otk-project-inbox")!);
+        return rows.map((row) => {
+          const frame = row.querySelector(".otk-project-row")!;
+          const lamp = frame.querySelector(".otk-lamp-body")!;
+          const style = getComputedStyle(frame);
+          return {
+            rail,
+            frame: rect(frame),
+            lamp: rect(lamp),
+            selected: frame.classList.contains("is-selected"),
+            fill: style.backgroundColor,
+            shadow: style.boxShadow,
+          };
+        });
+      });
+      expect(compactRows.length).toBeGreaterThanOrEqual(2);
+      expect(compactRows.filter((row) => row.selected)).toHaveLength(1);
+      for (const row of compactRows) {
+        expect(
+          Math.abs(row.frame.cx - row.lamp.cx),
+          JSON.stringify({ frame: row.frame, lamp: row.lamp }),
+        ).toBeLessThanOrEqual(1);
+        expect(
+          Math.abs(row.frame.cy - row.lamp.cy),
+          JSON.stringify({ frame: row.frame, lamp: row.lamp }),
+        ).toBeLessThanOrEqual(1);
+        expect(row.lamp.left).toBeGreaterThanOrEqual(row.frame.left);
+        expect(row.lamp.right).toBeLessThanOrEqual(row.frame.right);
+        expect(row.lamp.top).toBeGreaterThanOrEqual(row.frame.top);
+        expect(row.lamp.bottom).toBeLessThanOrEqual(row.frame.bottom);
+        expect(row.frame.left).toBeGreaterThanOrEqual(row.rail.left);
+        expect(row.frame.right).toBeLessThanOrEqual(row.rail.right);
+        if (row.selected) {
+          expect(row.fill).toBe("rgba(0, 0, 0, 0)");
+          expect(row.shadow).toContain("inset");
+          expect(row.shadow).toContain("1.5px");
+        }
+      }
+      await info.attach("navigation-geometry", {
+        body: JSON.stringify({ measurements, compactRows }, null, 2),
+        contentType: "application/json",
+      });
+    });
+  }
+});
 
 test.describe("D129 project program choice", () => {
   test.use({ profile: "contract-sessions-program-owners" });
@@ -265,7 +606,7 @@ test("sessions.programs-labels-and-collapsed-lamp", tags, async ({
     const owner = document.getElementById(
       el.querySelector(".otk-section-toggle")!.getAttribute("aria-controls")!,
     )!;
-    const lane = owner.querySelector(".otk-tree-junction")!
+    const lane = owner.querySelector(".otk-tree-lanes > .otk-tree-lane")!
       .getBoundingClientRect();
     return {
       axis: Math.abs((icon.left + icon.right - lane.left - lane.right) / 2),

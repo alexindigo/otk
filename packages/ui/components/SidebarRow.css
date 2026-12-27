@@ -133,6 +133,9 @@
 .otk-sidebar-row.is-flat .otk-sidebar-icon {
   display: none;
 }
+.otk-sidebar-row.has-no-artwork > .otk-sidebar-row-grid {
+  --sidebar-art-track: 0px;
+}
 .otk-sidebar-tree {
   --tree-height: var(--row-project);
 }

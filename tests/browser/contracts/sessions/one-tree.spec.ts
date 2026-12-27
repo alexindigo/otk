@@ -58,6 +58,7 @@ async function geometry(locator: Locator) {
       lamp: lamp &&
         { cx: lamp.x + lamp.width / 2, width: lamp.width, height: lamp.height },
       labelInset: label.x - own.x,
+      artwork: rect(".otk-sidebar-icon")?.width ?? 0,
     };
   });
 }
@@ -113,7 +114,9 @@ test.describe("left and right tracks", () => {
       within(rc.own.cx, rh.lamp!.cx);
       within(lc.own.x - lp.own.x, lp.indent);
       within(rc.own.x - rh.own.x, rh.indent);
-      within(rc.labelInset, lc.labelInset);
+      within(lp.artwork, 0);
+      within(lc.artwork, 0);
+      within(rc.labelInset - lc.labelInset, rc.artwork);
       const inactive = left.locator(".otk-inactive-toggle");
       await expect(inactive).toBeVisible();
       const lh = await geometry(node(inactive));

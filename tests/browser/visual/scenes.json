@@ -87,6 +87,7 @@
   ],
   "frames": {
     "composer-idle@1280": {
+      "task-strip": [[248, 0, 984, 52]],
       "composer-toolbar": [
         [
           372,
@@ -155,6 +156,7 @@
       ]
     },
     "composer-steer@1280": {
+      "task-strip": [[248, 0, 984, 52]],
       "composer-toolbar": [
         [
           380,
@@ -223,6 +225,7 @@
       ]
     },
     "model-picker@1280": {
+      "task-strip": [[248, 0, 984, 52]],
       "model-menu": [
         [
           477,
@@ -387,6 +390,7 @@
       ]
     },
     "toast-update@1280": {
+      "task-strip": [[248, 0, 984, 52]],
       "task-crumbs": [
         [
           248,
@@ -519,6 +523,9 @@
       ]
     },
     "question-dock@1280": {
+      "task-strip": [[248, 0, 984, 52]],
+      "project-list": [[0, 94, 248, 124]],
+      "inbox-brand": [[112, 12, 56, 28]],
       "transcript": [
         [372, 238, 736, 222],
         [372, 460, 630, 32],
@@ -619,6 +626,7 @@
       ]
     },
     "composer-idle@600": {
+      "task-strip": [[48, 0, 504, 52]],
       "composer-toolbar": [
         [
           72,
@@ -687,6 +695,7 @@
       ]
     },
     "composer-steer@600": {
+      "task-strip": [[48, 0, 504, 52]],
       "composer-toolbar": [
         [
           80,
@@ -755,6 +764,7 @@
       ]
     },
     "model-picker@600": {
+      "task-strip": [[48, 0, 504, 52]],
       "model-menu": [
         [
           177,
@@ -959,6 +969,7 @@
       ]
     },
     "toast-update@600": {
+      "task-strip": [[48, 0, 504, 52]],
       "task-crumbs": [
         [
           48,
@@ -1091,6 +1102,8 @@
       ]
     },
     "question-dock@600": {
+      "task-strip": [[48, 0, 504, 52]],
+      "project-list": [[0, 158, 48, 32]],
       "transcript": [
         [72, 238, 456, 222],
         [72, 460, 350, 32],
@@ -1191,6 +1204,9 @@
       ]
     },
     "composer-model@1280": {
+      "right-rail": [[1232, 0, 48, 800]],
+      "project-list": [[0, 112, 248, 242]],
+      "inbox-brand": [[112, 12, 56, 28]],
       "task-strip": [
         [
           248,
@@ -1327,6 +1343,9 @@
       ]
     },
     "composer-agent@1280": {
+      "right-rail": [[1232, 0, 48, 800]],
+      "project-list": [[0, 112, 248, 242]],
+      "inbox-brand": [[112, 12, 56, 28]],
       "task-strip": [
         [
           248,
@@ -1463,6 +1482,9 @@
       ]
     },
     "composer-variant@1280": {
+      "right-rail": [[1232, 0, 48, 800]],
+      "project-list": [[0, 112, 248, 242]],
+      "inbox-brand": [[112, 12, 56, 28]],
       "task-strip": [
         [
           248,
@@ -1599,6 +1621,9 @@
       ]
     },
     "composer-draft@1280": {
+      "right-rail": [[1232, 0, 48, 800]],
+      "project-list": [[0, 112, 248, 242]],
+      "inbox-brand": [[112, 12, 56, 28]],
       "task-strip": [
         [
           248,
@@ -1717,6 +1742,7 @@
       ]
     },
     "transcript-reply@1280": {
+      "right-rail": [[1232, 0, 48, 800]],
       "task-strip": [
         [
           248,
@@ -1845,6 +1871,9 @@
       ]
     },
     "terminal-dock@1280": {
+      "right-rail": [[1232, 0, 48, 800]],
+      "project-list": [[0, 112, 248, 242]],
+      "inbox-brand": [[112, 12, 56, 28]],
       "task-strip": [
         [
           248,
@@ -1971,6 +2000,8 @@
       ]
     },
     "panel-sessions@1280": {
+      "project-list": [[0, 112, 248, 242]],
+      "inbox-brand": [[112, 12, 56, 28]],
       "task-strip": [
         [
           248,
@@ -2063,6 +2094,8 @@
       ]
     },
     "panel-timeline@1280": {
+      "project-list": [[0, 112, 248, 242]],
+      "inbox-brand": [[112, 12, 56, 28]],
       "task-strip": [
         [
           248,
@@ -2155,6 +2188,8 @@
       ]
     },
     "panel-work-collapsed@1280": {
+      "project-list": [[0, 112, 248, 242]],
+      "inbox-brand": [[112, 12, 56, 28]],
       "task-strip": [
         [
           248,
@@ -2247,6 +2282,8 @@
       ]
     },
     "panel-work-expanded@1280": {
+      "project-list": [[0, 112, 248, 242]],
+      "inbox-brand": [[112, 12, 56, 28]],
       "task-strip": [
         [
           248,
@@ -2339,6 +2376,8 @@
       ]
     },
     "panel-images-yours@1280": {
+      "project-list": [[0, 112, 248, 242]],
+      "inbox-brand": [[112, 12, 56, 28]],
       "task-strip": [
         [
           248,
@@ -2431,6 +2470,8 @@
       ]
     },
     "panel-images-agent@1280": {
+      "project-list": [[0, 112, 248, 242]],
+      "inbox-brand": [[112, 12, 56, 28]],
       "task-strip": [
         [
           248,
@@ -2523,6 +2564,8 @@
       ]
     },
     "image-dialog@1280": {
+      "project-list": [[0, 112, 248, 242]],
+      "inbox-brand": [[112, 12, 56, 28]],
       "task-strip": [
         [
           248,
@@ -2577,6 +2620,11 @@
       ]
     },
     "display-dialog@1280": {
+      "right-rail": [[1232, 0, 48, 800]],
+      "task-crumbs": [[248, 52, 65, 35]],
+      "task-strip": [[248, 0, 65, 52], [967, 0, 265, 52]],
+      "project-list": [[0, 94, 248, 124]],
+      "inbox-brand": [[112, 12, 56, 28]],
       "display-dialog": [
         [
           313,
@@ -2613,6 +2661,9 @@
       ]
     },
     "permission-dock@1280": {
+      "right-rail": [[1232, 0, 48, 800]],
+      "project-list": [[0, 112, 248, 242]],
+      "inbox-brand": [[112, 12, 56, 28]],
       "task-strip": [
         [
           248,
@@ -2723,6 +2774,8 @@
       ]
     },
     "panel-activity@1280": {
+      "project-list": [[0, 112, 248, 242]],
+      "inbox-brand": [[112, 12, 56, 28]],
       "task-strip": [
         [
           248,
@@ -2815,6 +2868,9 @@
       ]
     },
     "transcript-running@1280": {
+      "right-rail": [[1232, 0, 48, 800]],
+      "project-list": [[0, 112, 248, 242]],
+      "inbox-brand": [[112, 12, 56, 28]],
       "task-strip": [
         [
           248,
@@ -2941,6 +2997,9 @@
       ]
     },
     "transcript-error@1280": {
+      "right-rail": [[1232, 0, 48, 800]],
+      "project-list": [[0, 112, 248, 242]],
+      "inbox-brand": [[112, 12, 56, 28]],
       "task-strip": [
         [
           248,
@@ -3061,6 +3120,9 @@
       ]
     },
     "settings-programs@1280": {
+      "right-rail": [[1232, 0, 48, 800]],
+      "project-list": [[0, 112, 248, 242]],
+      "inbox-brand": [[112, 12, 56, 28]],
       "settings-body": [
         [
           248,
@@ -3107,6 +3169,9 @@
       ]
     },
     "form-dock@1280": {
+      "right-rail": [[1232, 0, 48, 800]],
+      "project-list": [[0, 112, 248, 242]],
+      "inbox-brand": [[112, 12, 56, 28]],
       "task-strip": [
         [
           248,
@@ -3219,6 +3284,10 @@
       ]
     },
     "task-crumbs-opened@1280": {
+      "right-rail": [[1232, 0, 48, 800]],
+      "task-strip": [[248, 0, 984, 52]],
+      "project-list": [[0, 94, 248, 124]],
+      "inbox-brand": [[112, 12, 56, 28]],
       "task-crumbs": [
         [
           248,
@@ -3263,6 +3332,9 @@
       ]
     },
     "task-crumbs-opened@600": {
+      "right-rail": [[552, 0, 48, 800]],
+      "task-strip": [[48, 0, 504, 52]],
+      "project-list": [[0, 158, 48, 32]],
       "task-crumbs": [
         [
           48,
@@ -3307,6 +3379,7 @@
       ]
     },
     "question-hidden@1280": {
+      "task-strip": [[248, 0, 984, 52]],
       "collapsed-takeover": [
         [
           360,
@@ -3383,6 +3456,7 @@
       ]
     },
     "question-hidden@600": {
+      "task-strip": [[48, 0, 504, 52]],
       "collapsed-takeover": [
         [
           60,
@@ -3717,6 +3791,11 @@
       ]
     },
     "question-composer-answer@1280": {
+      "right-rail": [[1232, 0, 48, 800]],
+      "task-crumbs": [[248, 52, 984, 35]],
+      "task-strip": [[248, 0, 984, 52]],
+      "project-list": [[0, 94, 248, 124]],
+      "inbox-brand": [[112, 12, 56, 28]],
       "transcript": [
         [372, 238, 736, 222],
         [372, 460, 630, 32],
@@ -3759,6 +3838,10 @@
       ]
     },
     "question-composer-answer@600": {
+      "right-rail": [[552, 0, 48, 800]],
+      "task-crumbs": [[48, 52, 504, 35]],
+      "task-strip": [[48, 0, 504, 52]],
+      "project-list": [[0, 158, 48, 32]],
       "transcript": [
         [72, 238, 456, 222],
         [72, 460, 350, 32],
@@ -3801,6 +3884,11 @@
       ]
     },
     "question-answered@1280": {
+      "right-rail": [[1232, 0, 48, 800]],
+      "task-crumbs": [[248, 52, 984, 35]],
+      "task-strip": [[248, 0, 984, 52]],
+      "project-list": [[0, 94, 248, 124]],
+      "inbox-brand": [[112, 12, 56, 28]],
       "transcript": [
         [
           248,
@@ -3819,6 +3907,10 @@
       ]
     },
     "question-answered@600": {
+      "right-rail": [[552, 0, 48, 800]],
+      "task-crumbs": [[48, 52, 504, 35]],
+      "task-strip": [[48, 0, 504, 52]],
+      "project-list": [[0, 158, 48, 32]],
       "transcript": [
         [
           48,
@@ -3837,6 +3929,11 @@
       ]
     },
     "recovered-retry@1280": {
+      "right-rail": [[1232, 0, 48, 800]],
+      "task-crumbs": [[248, 52, 984, 35]],
+      "task-strip": [[248, 0, 984, 52]],
+      "project-list": [[0, 94, 248, 124]],
+      "inbox-brand": [[112, 12, 56, 28]],
       "reply-footer": [
         [
           372,
@@ -3869,6 +3966,10 @@
       ]
     },
     "recovered-retry@600": {
+      "right-rail": [[552, 0, 48, 800]],
+      "task-crumbs": [[48, 52, 504, 35]],
+      "task-strip": [[48, 0, 504, 52]],
+      "project-list": [[0, 158, 48, 32]],
       "reply-footer": [
         [
           72,
@@ -3901,6 +4002,11 @@
       ]
     },
     "run-failed@1280": {
+      "right-rail": [[1232, 0, 48, 800]],
+      "task-crumbs": [[248, 52, 984, 35]],
+      "task-strip": [[248, 0, 984, 52]],
+      "project-list": [[0, 94, 248, 124]],
+      "inbox-brand": [[112, 12, 56, 28]],
       "reply-footer": [
         [
           372,
@@ -3925,6 +4031,10 @@
       ]
     },
     "run-failed@600": {
+      "right-rail": [[552, 0, 48, 800]],
+      "task-crumbs": [[48, 52, 504, 35]],
+      "task-strip": [[48, 0, 504, 52]],
+      "project-list": [[0, 158, 48, 32]],
       "reply-footer": [
         [
           72,
@@ -3949,6 +4059,11 @@
       ]
     },
     "question-answered-native@1280": {
+      "right-rail": [[1232, 0, 48, 800]],
+      "task-crumbs": [[248, 52, 984, 35]],
+      "task-strip": [[248, 0, 984, 52]],
+      "project-list": [[0, 94, 248, 124]],
+      "inbox-brand": [[112, 12, 56, 28]],
       "transcript": [
         [
           248,
@@ -3967,6 +4082,10 @@
       ]
     },
     "question-answered-native@600": {
+      "right-rail": [[552, 0, 48, 800]],
+      "task-crumbs": [[48, 52, 504, 35]],
+      "task-strip": [[48, 0, 504, 52]],
+      "project-list": [[0, 158, 48, 32]],
       "transcript": [
         [
           48,
@@ -3985,6 +4104,11 @@
       ]
     },
     "completion-mention@1280": {
+      "right-rail": [[1232, 0, 48, 800]],
+      "task-crumbs": [[248, 52, 984, 35]],
+      "task-strip": [[248, 0, 984, 52]],
+      "project-list": [[0, 94, 248, 124]],
+      "inbox-brand": [[112, 12, 56, 28]],
       "completion-menu": [
         [
           389,
@@ -4003,6 +4127,10 @@
       ]
     },
     "completion-mention@600": {
+      "right-rail": [[552, 0, 48, 800]],
+      "task-crumbs": [[48, 52, 504, 35]],
+      "task-strip": [[48, 0, 504, 52]],
+      "project-list": [[0, 158, 48, 32]],
       "completion-menu": [
         [
           89,
@@ -4021,6 +4149,11 @@
       ]
     },
     "completion-slash@1280": {
+      "right-rail": [[1232, 0, 48, 800]],
+      "task-crumbs": [[248, 52, 984, 35]],
+      "task-strip": [[248, 0, 984, 52]],
+      "project-list": [[0, 94, 248, 124]],
+      "inbox-brand": [[112, 12, 56, 28]],
       "completion-menu": [
         [
           389,
@@ -4039,6 +4172,10 @@
       ]
     },
     "completion-slash@600": {
+      "right-rail": [[552, 0, 48, 800]],
+      "task-crumbs": [[48, 52, 504, 35]],
+      "task-strip": [[48, 0, 504, 52]],
+      "project-list": [[0, 158, 48, 32]],
       "completion-menu": [
         [
           89,
@@ -4057,6 +4194,7 @@
       ]
     },
     "composer-shield-held@1280": {
+      "task-strip": [[248, 0, 984, 52]],
       "composer-toolbar": [
         [
           372,
@@ -4125,6 +4263,7 @@
       ]
     },
     "composer-shield-held@600": {
+      "task-strip": [[48, 0, 504, 52]],
       "composer-toolbar": [
         [
           72,
@@ -4193,6 +4332,11 @@
       ]
     },
     "composer-stop-held@1280": {
+      "right-rail": [[1232, 0, 48, 800]],
+      "task-crumbs": [[248, 52, 984, 35]],
+      "task-strip": [[248, 0, 984, 52]],
+      "project-list": [[0, 94, 248, 124]],
+      "inbox-brand": [[112, 12, 56, 28]],
       "composer-toolbar": [
         [
           372,
@@ -4229,6 +4373,10 @@
       ]
     },
     "composer-stop-held@600": {
+      "right-rail": [[552, 0, 48, 800]],
+      "task-crumbs": [[48, 52, 504, 35]],
+      "task-strip": [[48, 0, 504, 52]],
+      "project-list": [[0, 158, 48, 32]],
       "composer-toolbar": [
         [
           72,
@@ -4265,6 +4413,9 @@
       ]
     },
     "settings-program-auto-held@1280": {
+      "right-rail": [[1232, 0, 48, 800]],
+      "project-list": [[0, 94, 248, 124]],
+      "inbox-brand": [[112, 12, 56, 28]],
       "project-settings": [
         [
           272,
@@ -4297,6 +4448,8 @@
       ]
     },
     "settings-program-auto-held@600": {
+      "right-rail": [[552, 0, 48, 800]],
+      "project-list": [[0, 158, 48, 32]],
       "project-settings": [
         [
           72,
@@ -4329,6 +4482,9 @@
       ]
     },
     "settings-templates-held@1280": {
+      "right-rail": [[1232, 0, 48, 800]],
+      "project-list": [[0, 94, 248, 124]],
+      "inbox-brand": [[112, 12, 56, 28]],
       "project-settings": [
         [
           272,
@@ -4347,6 +4503,8 @@
       ]
     },
     "settings-templates-held@600": {
+      "right-rail": [[552, 0, 48, 800]],
+      "project-list": [[0, 158, 48, 32]],
       "project-settings": [
         [
           72,
@@ -4365,6 +4523,9 @@
       ]
     },
     "settings-program-execution-held@1280": {
+      "right-rail": [[1232, 0, 48, 800]],
+      "project-list": [[0, 112, 248, 242]],
+      "inbox-brand": [[112, 12, 56, 28]],
       "program-execution": [
         [
           273,
@@ -4397,6 +4558,8 @@
       ]
     },
     "settings-program-execution-held@600": {
+      "right-rail": [[552, 0, 48, 800]],
+      "project-list": [[0, 198, 48, 32]],
       "program-execution": [
         [
           73,
@@ -4423,6 +4586,9 @@
       ]
     },
     "settings-template-changes@1280": {
+      "right-rail": [[1232, 0, 48, 800]],
+      "project-list": [[0, 112, 248, 242]],
+      "inbox-brand": [[112, 12, 56, 28]],
       "program-execution": [
         [
           273,
@@ -4439,6 +4605,8 @@
       ]
     },
     "settings-template-changes@600": {
+      "right-rail": [[552, 0, 48, 800]],
+      "project-list": [[0, 198, 48, 32]],
       "program-execution": [
         [
           73,
@@ -4455,6 +4623,12 @@
       ]
     },
     "settings-project-execution-held@1280": {
+      "right-rail": [
+        [1232, 0, 48, 16],
+        [1264, 16, 16, 768],
+        [1232, 784, 48, 16]
+      ],
+      "project-list": [[0, 112, 16, 203]],
       "task-strip": [
         [
           248,
@@ -4499,6 +4673,8 @@
       ]
     },
     "settings-project-execution-held@600": {
+      "right-rail": [[552, 0, 48, 16], [584, 16, 16, 768], [552, 784, 48, 16]],
+      "project-list": [[0, 198, 16, 32]],
       "task-strip": [
         [
           48,
@@ -4543,6 +4719,9 @@
       ]
     },
     "project-inactive-held@1280": {
+      "right-rail": [[1232, 0, 48, 800]],
+      "task-crumbs": [[248, 52, 984, 35]],
+      "task-strip": [[248, 0, 984, 52]],
       "sidebar": [
         [
           0,
@@ -4561,6 +4740,9 @@
       ]
     },
     "project-inactive-held@600": {
+      "right-rail": [[552, 0, 48, 800]],
+      "task-crumbs": [[248, 52, 304, 35]],
+      "task-strip": [[248, 0, 304, 52]],
       "sidebar": [
         [
           0,
@@ -4579,6 +4761,14 @@
       ]
     },
     "discovered-working@1280": {
+      "right-rail": [[1232, 0, 48, 800]],
+      "task-crumbs": [
+        [248, 52, 984, 9],
+        [248, 73, 984, 14],
+        [248, 61, 823, 12]
+      ],
+      "project-list": [[0, 112, 248, 242]],
+      "inbox-brand": [[112, 12, 56, 28]],
       "task-strip": [
         [
           248,
@@ -4637,6 +4827,9 @@
       ]
     },
     "discovered-working@600": {
+      "right-rail": [[552, 0, 48, 800]],
+      "task-crumbs": [[48, 52, 504, 9], [48, 73, 504, 14], [48, 61, 343, 12]],
+      "project-list": [[0, 198, 48, 32]],
       "task-strip": [
         [
           48,
@@ -4669,6 +4862,11 @@
       ]
     },
     "transcript-compaction@1280": {
+      "right-rail": [[1232, 0, 48, 800]],
+      "task-crumbs": [[248, 52, 984, 35]],
+      "task-strip": [[248, 0, 984, 52]],
+      "project-list": [[0, 94, 248, 124]],
+      "inbox-brand": [[112, 12, 56, 28]],
       "transcript": [
         [
           248,
@@ -4713,6 +4911,10 @@
       ]
     },
     "transcript-compaction@600": {
+      "right-rail": [[552, 0, 48, 800]],
+      "task-crumbs": [[48, 52, 504, 35]],
+      "task-strip": [[48, 0, 504, 52]],
+      "project-list": [[0, 158, 48, 32]],
       "transcript": [
         [
           48,
@@ -4757,6 +4959,9 @@
       ]
     },
     "sidebar-worktrees@1280": {
+      "right-rail": [[1232, 0, 48, 800]],
+      "task-crumbs": [[248, 52, 984, 35]],
+      "task-strip": [[248, 0, 984, 52]],
       "sidebar": [
         [
           0,
@@ -4775,6 +4980,9 @@
       ]
     },
     "sidebar-worktrees@600": {
+      "right-rail": [[552, 0, 48, 800]],
+      "task-crumbs": [[200, 52, 352, 35]],
+      "task-strip": [[200, 0, 352, 52]],
       "sidebar": [
         [
           0,
@@ -4793,6 +5001,9 @@
       ]
     },
     "sidebar-run-clock@1280": {
+      "right-rail": [[1232, 0, 48, 800]],
+      "task-crumbs": [[248, 52, 984, 35]],
+      "task-strip": [[248, 0, 984, 52]],
       "sidebar": [
         [
           0,
@@ -4803,6 +5014,9 @@
       ]
     },
     "sidebar-run-clock@600": {
+      "right-rail": [[552, 0, 48, 800]],
+      "task-crumbs": [[200, 52, 352, 35]],
+      "task-strip": [[200, 0, 352, 52]],
       "sidebar": [
         [
           0,
@@ -4813,6 +5027,11 @@
       ]
     },
     "cta-delete-program@1280": {
+      "right-rail": [[1232, 0, 48, 800]],
+      "task-crumbs": [[248, 52, 984, 35]],
+      "task-strip": [[248, 0, 984, 52]],
+      "project-list": [[0, 112, 248, 194]],
+      "inbox-brand": [[112, 12, 56, 28]],
       "primary-cta": [
         [
           806,
@@ -4831,6 +5050,8 @@
       ]
     },
     "cta-retry-execution@1280": {
+      "right-rail": [[1232, 0, 48, 800]],
+      "task-strip": [[248, 0, 984, 48]],
       "sidebar": [
         [
           0,
@@ -4909,6 +5130,11 @@
       ]
     },
     "cta-terminal-run@1280": {
+      "right-rail": [[1232, 0, 48, 800]],
+      "task-crumbs": [[248, 52, 984, 35]],
+      "task-strip": [[248, 0, 984, 52]],
+      "project-list": [[0, 94, 248, 124]],
+      "inbox-brand": [[112, 12, 56, 28]],
       "primary-cta": [
         [
           942,
@@ -4953,6 +5179,9 @@
       ]
     },
     "cta-connect-provider@1280": {
+      "right-rail": [[1232, 0, 48, 800]],
+      "project-list": [[0, 94, 248, 124]],
+      "inbox-brand": [[112, 12, 56, 28]],
       "scrollbar-thumb": [
         [
           1224,
@@ -5005,6 +5234,9 @@
       ]
     },
     "cta-start-sign-in@1280": {
+      "right-rail": [[1232, 0, 48, 800]],
+      "project-list": [[0, 94, 248, 124]],
+      "inbox-brand": [[112, 12, 56, 28]],
       "scrollbar-thumb": [
         [
           1224,
@@ -5057,6 +5289,9 @@
       ]
     },
     "cta-complete-sign-in@1280": {
+      "right-rail": [[1232, 0, 48, 800]],
+      "project-list": [[0, 94, 248, 124]],
+      "inbox-brand": [[112, 12, 56, 28]],
       "scrollbar-thumb": [
         [
           1224,
@@ -5109,6 +5344,9 @@
       ]
     },
     "cta-rename-account@1280": {
+      "right-rail": [[1232, 0, 48, 800]],
+      "project-list": [[0, 94, 248, 124]],
+      "inbox-brand": [[112, 12, 56, 28]],
       "scrollbar-thumb": [
         [
           1224,
@@ -5135,6 +5373,9 @@
       ]
     },
     "cta-activate-account@1280": {
+      "right-rail": [[1232, 0, 48, 800]],
+      "project-list": [[0, 94, 248, 124]],
+      "inbox-brand": [[112, 12, 56, 28]],
       "scrollbar-thumb": [
         [
           1224,
@@ -5153,6 +5394,9 @@
       ]
     },
     "cta-remove-account@1280": {
+      "right-rail": [[1232, 0, 48, 800]],
+      "project-list": [[0, 94, 248, 124]],
+      "inbox-brand": [[112, 12, 56, 28]],
       "scrollbar-thumb": [
         [
           1224,
@@ -5179,6 +5423,11 @@
       ]
     },
     "cta-add-project@1280": {
+      "right-rail": [[1232, 0, 48, 800]],
+      "task-crumbs": [[248, 52, 984, 35]],
+      "task-strip": [[248, 0, 984, 52]],
+      "project-list": [[0, 94, 248, 124]],
+      "inbox-brand": [[112, 12, 56, 28]],
       "add-project-dialog": [
         [
           408,
@@ -5247,6 +5496,11 @@
       ]
     },
     "cta-save-task@1280": {
+      "right-rail": [[1232, 0, 48, 800]],
+      "task-crumbs": [[248, 52, 984, 35]],
+      "task-strip": [[248, 0, 984, 52]],
+      "project-list": [[0, 94, 248, 124]],
+      "inbox-brand": [[112, 12, 56, 28]],
       "primary-cta": [
         [
           758,
@@ -5265,6 +5519,9 @@
       ]
     },
     "cta-add-server@1280": {
+      "right-rail": [[1232, 0, 48, 800]],
+      "project-list": [[0, 94, 248, 124]],
+      "inbox-brand": [[112, 12, 56, 28]],
       "scrollbar-thumb": [
         [
           1224,
@@ -5303,6 +5560,14 @@
       ]
     },
     "cta-save-project@1280": {
+      "right-rail": [
+        [1232, 0, 48, 506],
+        [1232, 506, 15, 118],
+        [1251, 506, 29, 118],
+        [1232, 624, 48, 176]
+      ],
+      "task-strip": [[248, 0, 984, 52]],
+      "project-list": [[0, 94, 248, 32]],
       "scrollbar-thumb": [
         [
           1247,
@@ -5329,6 +5594,9 @@
       ]
     },
     "cta-save-execution@1280": {
+      "right-rail": [[1232, 0, 48, 800]],
+      "task-strip": [[248, 0, 984, 52]],
+      "project-list": [[0, 112, 248, 203]],
       "primary-cta": [
         [
           268,
@@ -5355,6 +5623,11 @@
       ]
     },
     "cta-save-theme@1280": {
+      "right-rail": [[1232, 0, 48, 800]],
+      "task-crumbs": [[248, 52, 984, 35]],
+      "task-strip": [[248, 0, 984, 52]],
+      "project-list": [[0, 94, 248, 124]],
+      "inbox-brand": [[112, 12, 56, 28]],
       "primary-cta": [
         [
           814,
@@ -5373,6 +5646,11 @@
       ]
     },
     "cta-confirm-close@1280": {
+      "right-rail": [[1232, 0, 48, 800]],
+      "task-crumbs": [[248, 52, 984, 35]],
+      "task-strip": [[248, 0, 984, 52]],
+      "project-list": [[0, 94, 248, 124]],
+      "inbox-brand": [[112, 12, 56, 28]],
       "primary-cta": [
         [
           843,
@@ -5391,6 +5669,7 @@
       ]
     },
     "cta-setup@1280": {
+      "inbox-brand": [[76, 12, 56, 28]],
       "primary-cta": [
         [
           860,
@@ -5401,6 +5680,7 @@
       ]
     },
     "cta-login@1280": {
+      "inbox-brand": [[76, 12, 56, 28]],
       "primary-cta": [
         [
           892,
