@@ -31,6 +31,7 @@ import { BoundDisclosure, useDisclosure } from "./Disclosure.tsx";
 import {
   type ContentIdentity,
   ContentIdentityProvider,
+  failedToolDetailOwners,
   transcriptDisclosureIdentity,
   useToolDetail,
   useToolDetailOwners,
@@ -284,8 +285,9 @@ export function TurnPathChipStop(props: {
     detailStates().some((state) =>
       state.state === "idle" || state.state === "loading"
     );
-  const failedOwners = () =>
-    collapsedOwners().filter((owner) => owner.state.state === "failed");
+  const failedOwners = createMemo(() =>
+    failedToolDetailOwners(collapsedOwners(), detailStates())
+  );
   const resolvedToolDetails = createMemo((): readonly TurnPathToolDetail[] => {
     const base = props.stop.toolDetails ?? [];
     if (!props.stop.collapsedParts?.length || !readDetail) return base;
