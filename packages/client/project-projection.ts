@@ -3,6 +3,7 @@ import {
   entityKey,
   type InboxSnapshot,
   type ProjectRecord,
+  type ProjectStatus,
   type ProjectSummary,
   type TaskRecord,
 } from "@otk/protocol";
@@ -64,6 +65,7 @@ export function createProjectProjection(o: {
     summary?: ProjectSummary;
     discovered: boolean;
     ids?: string;
+    lastTimer?: { status: ProjectStatus; since: number };
     row?: ProjectProjectionRow;
     metadata?: MergedMetadata[];
     structure?: MergedMetadata[];
@@ -449,8 +451,14 @@ export function createProjectProjection(o: {
       // Decision 62: the project entity is the row's state; absent or stale
       // state is grey (D6).
       const store = o.entities?.(), key = entityKey("project", directory);
+      const stale = !!store?.isStale;
       const status = store ? entityState(store, key) : "none";
-      const entity = store && !store.isStale ? store.get(key) : undefined;
+      const entity = store && !stale ? store.get(key) : undefined;
+      if (!stale) {
+        p.lastTimer = entity?.stateSince === undefined
+          ? undefined
+          : { status, since: entity.stateSince };
+      }
       const dependencies = entity?.dependencies;
       const unread = store ? emphasis(store, key) : false;
       const record = p.record;
@@ -468,9 +476,13 @@ export function createProjectProjection(o: {
         added: !!record?.added,
         hasSessions,
       });
-      const timer = sidebarTimer(status, entity?.runStartedAt, now, record);
+      // Addendum B1 #2: while disconnected (stale), keep the last known timer.
+      const timer = p.lastTimer
+        ? sidebarTimer(p.lastTimer.status, p.lastTimer.since, now, "project")
+        : undefined;
       if (
         !p.row || p.row.timer?.kind !== timer?.kind ||
+        p.row.timer?.title !== timer?.title ||
         p.row.timer?.time.iso !== timer?.time.iso ||
         p.row.timer?.time.spoken !== timer?.time.spoken ||
         p.row.status !== status ||

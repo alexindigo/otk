@@ -257,7 +257,11 @@ export * from "./inbox.ts";
 export * from "./local-cache.ts";
 export * from "./metadata-hydrator.ts";
 export { createLiveClock, observeLiveSeconds, observeTime } from "./clock.ts";
-export { sidebarTimer, type SidebarTiming } from "./sidebar-timer.ts";
+export {
+  projectStatusTimer,
+  sidebarTimer,
+  type SidebarTiming,
+} from "./sidebar-timer.ts";
 export * from "./tabs.ts";
 export {
   publishedTaskGroups,
