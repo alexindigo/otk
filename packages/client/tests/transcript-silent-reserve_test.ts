@@ -99,7 +99,7 @@ async function admitGap(f: ReturnType<typeof fixture>) {
     { length: 95 },
     (_, i) => msg(`m${String(i).padStart(2, "0")}`, i),
   );
-  f.transcript.seedCachedPreview?.(all.slice(0, 2), true);
+  f.transcript.seedCachedPreview?.({ items: all.slice(0, 2) }, true);
   for (let index = 0; index <= fixtureMessagePolicy.bridgepages; index++) {
     const request = f.requests[index];
     assert(request, "initial newest read and bounded automatic bridge");

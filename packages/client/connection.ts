@@ -68,6 +68,7 @@ interface SocketAttachment {
   baseline: boolean;
   acknowledgedEpoch?: number;
   confirmsViews?: true;
+  resumesTranscripts?: boolean;
   resuming?: Set<string>;
   recovered: boolean;
   welcome?: {
@@ -394,6 +395,23 @@ export class SidecarConnection {
       }
     };
   }
+  /** This server leaves out message bodies the reader names. */
+  transcriptBodyDigests = false;
+  #foreground = false;
+  #foregroundListeners = new Set<(busy: boolean) => void>();
+  /** The selected session is synchronizing; background reads wait for it. */
+  get foregroundBusy(): boolean {
+    return this.#foreground;
+  }
+  foreground(busy: boolean): void {
+    if (this.#foreground === busy) return;
+    this.#foreground = busy;
+    for (const listener of this.#foregroundListeners) listener(busy);
+  }
+  onForeground(listener: (busy: boolean) => void): () => void {
+    this.#foregroundListeners.add(listener);
+    return () => this.#foregroundListeners.delete(listener);
+  }
   #attachments?: import("@otk/protocol").AttachmentPolicy;
   #auth?: AuthStatus;
   #view: ViewLease = { epoch: 0, crumbs: [], rows: [] };
@@ -621,9 +639,21 @@ export class SidecarConnection {
   ): void {
     if (enabled) this.#subscriptions.set(sessionID, position);
     else this.#subscriptions.delete(sessionID);
-    if (this.#welcomed) {
-      this.send({ t: enabled ? "subscribe" : "unsubscribe", sessionID });
+    if (!this.#welcomed) return;
+    if (enabled) this.#sendSubscribe(sessionID, position);
+    else this.send({ t: "unsubscribe", sessionID });
+  }
+  /** A first open and a reconnect continue from a held position alike. */
+  #sendSubscribe(
+    sessionID: string,
+    position: () => TranscriptPosition | undefined,
+  ): void {
+    const attachment = this.#attachment;
+    const from = attachment?.resumesTranscripts ? position() : undefined;
+    if (attachment && from) {
+      (attachment.resuming ??= new Set()).add(sessionID);
     }
+    this.send({ t: "subscribe", sessionID, from });
   }
   resumingTranscript(sessionID: string): boolean {
     return this.#attachment?.resuming?.has(sessionID) ?? false;
@@ -796,6 +826,8 @@ export class SidecarConnection {
               : hydrationSettingsFrom(frame.hydrationSettings);
             this.transcriptReadOutcomes = frame.transcriptReadOutcomes === true;
             this.contentHead = frame.contentHead === true;
+            this.transcriptBodyDigests = frame.transcriptBodyDigests === true;
+            attachment.resumesTranscripts = frame.transcriptResume === true;
             this.#attachments = frame.attachments;
             this.#policy = clientRequestPolicyFrom(frame.requests.policy);
           } catch {
@@ -825,11 +857,7 @@ export class SidecarConnection {
           this.http.policy(this.#policy);
           this.#reconcileView();
           for (const [id, position] of this.#subscriptions) {
-            const from = frame.transcriptResume === true
-              ? position()
-              : undefined;
-            if (from) (attachment.resuming ??= new Set()).add(id);
-            this.send({ t: "subscribe", sessionID: id, from });
+            this.#sendSubscribe(id, position);
           }
           this.requests.connect(
             frame.requests.window,
@@ -1186,6 +1214,7 @@ export class SidecarConnection {
     this.#subscriptions.clear();
     this.#recoveredListeners.clear();
     this.#headListeners.clear();
+    this.#foregroundListeners.clear();
     this.requests.stop();
     void this.http.stop();
   }

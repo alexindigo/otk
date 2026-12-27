@@ -136,6 +136,8 @@ type ServerMessage =
     viewAcknowledgements?: true;
     transcriptResume?: true;
     transcriptReadOutcomes?: true;
+    /** Page reads accept `known` and answer with body digests. */
+    transcriptBodyDigests?: true;
     inboxFlow?: true;
     contentHead?: true;
     messages: MessagePolicy;

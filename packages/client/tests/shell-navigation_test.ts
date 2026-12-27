@@ -15,6 +15,7 @@ import {
   type RpcMethod,
   type RpcParams,
   type RpcResult,
+  type ServerFrame,
   type TaskDestination,
 } from "@otk/protocol";
 import { fixtureRequests } from "../../../tests/support/request-wire.ts";
@@ -2191,7 +2192,10 @@ for (const sameSession of [true, false]) {
     const f = fixture("");
     const row = shellEntry("tstv1-selected");
     const shown = { sidecarId: "local", sessionID: row.id };
-    const target = sameSession ? shown : { ...shown, sessionID: "tstv1-other" };
+    // One this page has never seen, so nothing can show it before admission.
+    const target = sameSession
+      ? shown
+      : { ...shown, sessionID: "tstv1-unknown" };
     const task = shellTask("crumb-task", [row.id]);
     const held = Promise.withResolvers<TaskDestination>();
     try {
@@ -4501,6 +4505,143 @@ Deno.test("2.320 previewRemembered and cachedProjectPreview switch-back clear de
     await settled();
     assertEquals(f.session.state.selection?.sessionID, rowA.id);
     assertEquals(f.navigation.destinationLoad(), undefined);
+  } finally {
+    f.stop();
+  }
+});
+
+for (const outcome of ["task", "absent"] as const) {
+  Deno.test(`an unindexed session shows as soon as its own record arrives: ${outcome}`, async () => {
+    const f = fixture();
+    await settled();
+    const row = shellEntry("tstv1-unindexed", "/p");
+    const task = shellTask("main", [row.id]);
+    const target = { sidecarId: "local", sessionID: row.id };
+    const held = Promise.withResolvers<TaskDestination | null>();
+    const rpc = f.resources.sidecars.connection("local").rpc;
+    const call = rpc.call.bind(rpc);
+    rpc.call = (method, params, options) =>
+      method === "tasks.destination"
+        ? held.promise as never
+        : call(method, params, options);
+    const deliver = (title: string) =>
+      f.resources.receive("local", {
+        t: "load.chunk",
+        data: {
+          kind: "session-metadata",
+          session: {
+            id: row.id,
+            directory: row.directory,
+            projectID: "p",
+            title,
+            archived: false,
+            time: { created: 1, updated: 1 },
+          },
+        },
+      } as unknown as ServerFrame);
+    try {
+      const opened = f.navigation.viewSession(target);
+      assertEquals(f.navigation.pane().session, undefined);
+      assertEquals(f.navigation.state.destinationLoad?.title, row.id);
+      deliver("Its own title");
+      assertEquals(f.navigation.pane().session?.sessionID, row.id);
+      assertEquals(f.navigation.state.destinationLoad, undefined);
+      // Its folder is known. Its task is not, so none is claimed.
+      assertEquals(f.navigation.taskNavigation.follow(), {
+        sidecarId: "local",
+        directory: row.directory,
+        kind: "project",
+        member: row.id,
+      });
+      // Later records do not publish the same place again.
+      f.calls.length = 0;
+      deliver("Renamed");
+      assertEquals(f.calls.filter(([kind]) => kind === "open"), []);
+      if (outcome === "task") {
+        held.resolve({
+          directory: row.directory,
+          hierarchy: projectSessionHierarchy([row], [task]).get(row.id)!,
+          task,
+        });
+        assertEquals(await opened, true);
+        assertEquals(f.navigation.pane().session?.sessionID, row.id);
+        assertEquals(f.navigation.taskNavigation.follow()?.kind, "task");
+      } else {
+        held.reject(new Error("Unknown session"));
+        assertEquals(await opened, false);
+        assertEquals(f.navigation.pane().session, undefined);
+        assertEquals(f.navigation.destinationLoad(), {
+          title: "Renamed",
+          phase: "unavailable",
+        });
+      }
+    } finally {
+      held.resolve(null);
+      f.stop();
+    }
+  });
+}
+
+Deno.test("a cached project refines a session placed by its own record", async () => {
+  const f = fixture();
+  await settled();
+  const row = shellEntry("tstv1-unindexed", "/p");
+  const task = shellTask("main", [row.id]);
+  const target = { sidecarId: "local", sessionID: row.id };
+  const rpc = f.resources.sidecars.connection("local").rpc;
+  const call = rpc.call.bind(rpc);
+  rpc.call = (method, params, options) =>
+    method === "tasks.destination"
+      ? new Promise(() => {}) as never
+      : call(method, params, options);
+  const deliver = (title: string) =>
+    f.resources.receive("local", {
+      t: "load.chunk",
+      data: {
+        kind: "session-metadata",
+        session: { id: row.id, directory: row.directory, title },
+      },
+    } as unknown as ServerFrame);
+  try {
+    void f.navigation.viewSession(target);
+    deliver("One");
+    assertEquals(f.navigation.taskNavigation.follow()?.kind, "project");
+    f.resources.cachedSessionPreview = (selection) => ({
+      selection,
+      destination: {
+        directory: row.directory,
+        hierarchy: projectSessionHierarchy([row], [task]).get(row.id)!,
+        task,
+      },
+    });
+    deliver("Two");
+    assertEquals(f.navigation.taskNavigation.follow()?.kind, "task");
+    assertEquals(f.navigation.pane().session?.sessionID, row.id);
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("a session known to be deleted is placed without reading it", async () => {
+  const f = fixture();
+  await settled();
+  const row = shellEntry("tstv1-gone", "/p");
+  const rpc = f.resources.sidecars.connection("local").rpc;
+  const call = rpc.call.bind(rpc);
+  rpc.call = (method, params, options) =>
+    method === "tasks.destination"
+      ? new Promise(() => {}) as never
+      : call(method, params, options);
+  try {
+    f.entries("local", [{ ...row, deleted: { at: 3, how: "provider" } }]);
+    // A later view of the server no longer includes it.
+    f.entries("local", []);
+    void f.navigation.viewSession({ sidecarId: "local", sessionID: row.id });
+    assertEquals(f.navigation.pane().session, {
+      sidecarId: "local",
+      sessionID: row.id,
+      metadataOnly: true,
+    });
   } finally {
     f.stop();
   }

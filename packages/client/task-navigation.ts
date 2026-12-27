@@ -295,6 +295,8 @@ export function createTaskNavigation(
         hierarchy?: Pick<SessionHierarchyNode, "rootID">;
       }
       | undefined;
+    /** Names a session that has no metadata entry yet. */
+    title?(project: ProjectSelection, id: string): string | undefined;
     entities(project: ProjectSelection): EntityStateStore;
     opened?(project: ProjectSelection): ReadonlyMap<string, OpenedMark>;
   },
@@ -414,7 +416,10 @@ export function createTaskNavigation(
       const working = !stale && entityWorking(entity);
       return {
         id,
-        title: sessionTitle(id, entry(id)?.title),
+        title: sessionTitle(
+          id,
+          entry(id)?.title ?? sources?.title?.(location, id),
+        ),
         lamp: working ? { state, working: true } : { state },
         dependencies: stale ? undefined : entity?.dependencies,
         required: entityRequiresVisibility(entity),

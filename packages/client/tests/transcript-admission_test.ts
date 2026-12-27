@@ -289,7 +289,8 @@ Deno.test("scope admission indexes target priority once instead of rescanning me
       sessions,
       selected: sessions.at(-1),
     });
-    assertEquals(admitted, 4);
+    // The selected session synchronizes alone.
+    assertEquals(admitted, 1);
     assert(
       reads <= sessions.length * 16,
       `251-member admission reread identity ${reads} times`,

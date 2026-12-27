@@ -441,9 +441,11 @@ test("messages.live-history-reload-cache-paint-guard", {
     .toBeGreaterThanOrEqual(0);
   expect(cached.length - first, "newest folded turn has 25+ raw protocol rows")
     .toBeGreaterThanOrEqual(25);
-  capture.hold((_frame, request) =>
+  // The server confirms the saved copy, or answers with a page.
+  capture.hold((frame, request) =>
+    frame.t === "transcript.resume" && frame.sessionID === session.id ||
     request?.method === "session.messages" &&
-    request.params?.sessionID === session.id
+      request.params?.sessionID === session.id
   );
   try {
     await page.reload();

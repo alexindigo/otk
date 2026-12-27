@@ -35,6 +35,12 @@ interface Range {
   observed: Set<string>;
 }
 
+/** The newest proven rows and the cursor just below them. */
+export interface AcquiredWindow {
+  first: string;
+  older: Frontier;
+}
+
 export interface CoverageGap {
   key: string;
   newer: string;
@@ -60,7 +66,7 @@ function* acquired(range: Range) {
 function install(
   range: Range,
   before: MessageCursor | undefined,
-  older: MessageCursor | null,
+  older: Frontier,
   messages: readonly Message[],
   groups = [messages.map((m) => m.id)],
 ) {
@@ -97,7 +103,7 @@ function joins(
   same: boolean,
 ) {
   return page.some(({ id }) => range.overlapIDs.has(id)) ||
-    (same && older !== null && range.links.has(older));
+    (same && older != null && range.links.has(older));
 }
 
 function absorb(
@@ -354,13 +360,19 @@ export function createAcquiredRange() {
       replaceHead(head, items, deleted, false, older);
       return { deleted };
     },
+    /** A page always knows its `older` boundary. A saved window may not; its
+     * unknown frontier is repaired like one lost to trimming. */
     head(
-      page: Pick<MessagePage, "items" | "older">,
+      page: Pick<MessagePage, "items"> & { older: Frontier },
       held: readonly Message[],
       { same, queue = true }: { same: boolean; queue?: boolean },
     ) {
       const head = newest(page.items);
       install(head, undefined, page.older, page.items);
+      // Without a cursor no page link proves these rows; their source does.
+      if (page.older === undefined) {
+        for (const id of head.ids.keys()) head.observed.add(id);
+      }
       const deleted = [
         ...new Set([
           ...absent(held, page.items, page.older),
@@ -429,6 +441,38 @@ export function createAcquiredRange() {
           for (const id of range.ids.keys()) retained.add(id);
         }
       }
+    },
+    /** The cursor is undefined when no acquired page boundary fits the limit. */
+    window(limit: number): AcquiredWindow | undefined {
+      const head = ranges[0];
+      if (!head) return;
+      const rows = [...head.ids.values()].sort((a, b) => compare(b, a));
+      const proven = new Set(head.observed);
+      const links = [...acquired(head)];
+      for (const [, link] of links) {
+        for (const group of link.groups) for (const id of group) proven.add(id);
+      }
+      const gap = rows.findIndex(({ id }) => !proven.has(id));
+      const size = Math.min(limit, gap < 0 ? rows.length : gap);
+      const reach = rows.slice(0, size),
+        last = reach.at(-1),
+        beyond = rows[size];
+      if (!last) return;
+      for (let i = links.length - 1; i >= 0; i--) {
+        const { lower } = links[i][1];
+        // An empty page ends below every row that arrived after it.
+        if (beyond && (!lower || compare(beyond, lower) >= 0)) continue;
+        const first = lower
+          ? reach.findLast((row) => compare(row, lower) >= 0)
+          : last;
+        if (first) {
+          return {
+            first: first.id,
+            older: i + 1 < links.length ? links[i + 1][0] : head.next,
+          };
+        }
+      }
+      return { first: last.id, older: undefined };
     },
     ranges: bounds,
     gaps(): readonly CoverageGap[] {

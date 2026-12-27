@@ -726,6 +726,51 @@ Unknown sessions are not released and selection stays resident until left. Body
 release preserves tabs, drafts, local pending/unsent entries and the source-free
 reading anchor. Reactivated projects acquire bodies normally on demand.
 
+The selected session never waits for a slot in that queue, and no other body
+read starts while it has a read queued or running or awaits `transcript.resume`.
+The queue reports this through `SidecarConnection.foreground(busy)`; the
+metadata hydrator and the cache warm-up follow `onForeground`.
+
+### Browser cache and reload
+
+`LocalCache` keeps one snapshot per session in IndexedDB: the newest messages,
+the session facts shown with them, and a `resume` position. It is written when a
+page is accepted, shortly after a turn settles, on cooling, and by
+`TranscriptsOwner.flushCache()` when the page goes away. A page load reads the
+session in its URL, then its record, the roster and the active project. Other
+transcripts load on demand, or one at a time once the selected session is
+synchronized.
+
+A reload continues like a reconnect. `open()` paints the snapshot with its facts
+and sends the position on `subscribe`. A matching `transcript.resume` installs
+the snapshot as the baseline and applies only the missed changes, with no
+message read. Any other answer reads the ordinary newest page. The position
+comes from the accepted clock, which steps only to the next sequence number, so
+it never passes a missed change. `resume.first` marks the oldest row proven at
+that position; older rows only paint.
+
+The selected session needs no index. Its read starts with the connection, or
+with the route while navigation still resolves its place (`demand.incoming`).
+`createSessionFacts` holds one small `SessionRecord` per session: title, owner,
+folder, parent, project and times. It learns from message pages, the index and
+session lists, and from the same records saved in IndexedDB. Indexed metadata
+comes first; the record answers for any session the index does not hold. That
+gives a page load its titles, and through the owner its capabilities,
+`linked()`, catalogs and Send. Navigation shows an unindexed session in its
+record's folder without claiming a task; `tasks.destination` or a cached project
+settles that later. Records live outside every transcript limit and are
+forgotten only when the server removes the session; a deletion marks them, so a
+page load does not read that session. When the browser runs out of space, saved
+messages make room for them.
+
+When the welcome offers `transcriptBodyDigests`, page reads send `known`: the
+digest of each body held exactly as delivered. The server names every body of
+its reply in `bodies` and leaves out the known ones. A body edited since has no
+digest. Bodies stay whole up to a size limit per session; beyond it the largest
+are shortened, which also removes their digest and the resume position.
+Snapshots from other cache versions paint but never resume. A late stored read
+cannot replace live state, a newer save, or a deletion.
+
 `latest(signal?)` joins that same owner's initial/reconnect newest-page and
 live-tail authority. A current live tail resolves without another read; a
 missing baseline uses existing recovery. It never exhausts an older cursor.

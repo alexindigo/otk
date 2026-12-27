@@ -53,7 +53,7 @@ test.describe("core capabilities", () => {
     expect(
       frames.sent.filter(({ frame }) => frame.method === "session.messages")
         .map(({ frame }) => frame.params),
-    ).toEqual([{ sessionID: "tstv1-core", readOutcome: true }]);
+    ).toEqual([{ sessionID: "tstv1-core", readOutcome: true, known: [] }]);
     const allowed = [
       "session.get",
       "session.messages",
@@ -74,9 +74,11 @@ test.describe("core capabilities", () => {
     tag: ["@transport", "@contracts", "@isolated"],
   }, async ({ isolatedState: state, page }) => {
     const frames = await wire(page);
+    // The session's own messages would already make it usable.
     frames.hold((frame, request) =>
       frame.t === "index.snapshot" || frame.t === "index.patch" ||
-      frame.t === "request.result" && request?.method === "session.get"
+      (frame.t === "request.result" || frame.t === "load.chunk") &&
+        ["session.get", "session.messages"].includes(String(request?.method))
     );
     await page.addInitScript(
       (url) =>
@@ -175,9 +177,10 @@ test.describe("initial capabilities", () => {
       } else await page.reload();
       await expect(page.locator(".otk-app")).toBeVisible();
       await expect.poll(() => frames.held.length).toBeGreaterThan(0);
-      await expect(
-        send(page).or(page.locator(".otk-permission-dock")),
-      ).toHaveCount(0);
+      // A reload shows the saved session, whose Send waits for the server.
+      const dock = page.locator(".otk-permission-dock");
+      await expect(phase === "direct" ? send(page).or(dock) : dock)
+        .toHaveCount(0);
       frames.release();
       frames.hold((frame, request) =>
         frame.t === "request.result" && request?.method === "question.list"

@@ -8,7 +8,10 @@ import {
   type LoadCoverage,
   MAX_MESSAGE_CURSOR_LENGTH,
   MAX_SESSION_LIST_SIZE,
+  type Message,
   MESSAGE_PAGE_SIZE,
+  MESSAGE_WINDOW_SIZE,
+  messageBodyDigests,
   type MessagePage,
   SESSION_LIST_SIZE,
   type SessionListInput,
@@ -39,6 +42,7 @@ import type { HeldTranscriptWindow } from "./held-transcripts.ts";
 import { rawHeldPage } from "../held-transcript-input.ts";
 import { sessionMissing } from "../index/session-reads.ts";
 import type { HelperStartLabels } from "./helper-start-labels.ts";
+import { deliverBodies } from "./message-bodies.ts";
 
 declare module "@otk/protocol" {
   interface RequestReceipts {
@@ -373,7 +377,7 @@ export function register(
       if (
         Object.keys(p).some((key) =>
           key !== "sessionID" && key !== "before" && key !== "retryRecovery" &&
-          key !== "readOutcome"
+          key !== "readOutcome" && key !== "known"
         )
       ) throw new HarnessError("params", "Unknown message page parameter");
       if (
@@ -392,11 +396,18 @@ export function register(
         before !== undefined &&
         (!before.length || before.length > MAX_MESSAGE_CURSOR_LENGTH)
       ) throw new HarnessError("params", "Invalid message cursor length");
+      const known = p.known === undefined
+        ? undefined
+        : messageBodyDigests(p.known, MESSAGE_WINDOW_SIZE);
+      if (p.known !== undefined && !known) {
+        throw new HarnessError("params", "Invalid held message list");
+      }
       return {
         sessionID: sessionID(p)!,
         before,
         retryRecovery: p.retryRecovery as boolean | undefined,
         readOutcome: p.readOutcome as true | undefined,
+        known,
       };
     },
     cancelled: (p, request) =>
@@ -440,6 +451,9 @@ export function register(
             );
           }
         };
+        // Digests cover the labelled form, which is what the reader keeps.
+        const deliver = <T extends { items: Message[] }>(value: T): T =>
+          deliverBodies(value, p.known);
         const items = key && newest ? held?.messages(key) : undefined;
         const preview = items &&
           (target?.transcript
@@ -454,13 +468,13 @@ export function register(
             page: null,
             ...(preview?.length && generation !== undefined
               ? {
-                held: {
+                held: deliver({
                   generation,
                   items: helperStartLabels?.messages({
                     instance: instanceID,
                     directory: ctx.sessionMetadata?.(p.sessionID)?.directory,
                   }, preview) ?? preview,
-                },
+                }),
               }
               : {}),
           },
@@ -490,7 +504,7 @@ export function register(
                 },
                 data: {
                   kind: "message-page",
-                  page: helperStartLabels?.page(page) ?? page,
+                  page: deliver(helperStartLabels?.page(page) ?? page),
                 },
               });
             }
@@ -516,7 +530,7 @@ export function register(
         }
         if (!published) retainNewest(page);
         return {
-          ...(helperStartLabels?.page(page) ?? page),
+          ...deliver(helperStartLabels?.page(page) ?? page),
           load: {
             ...load,
             generation:

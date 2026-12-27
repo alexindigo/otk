@@ -268,7 +268,7 @@ export function createClientRuntime(
           ...(o.transport?.fetcher ? { fetcher: o.transport.fetcher } : {}),
         },
         sessionTitle: (sidecarId, sessionID) =>
-          index.get(sidecarId, sessionID)?.title,
+          resources.sessionTitle?.(sidecarId, sessionID),
       }, factory),
   });
   const { sidecars, entry } = resources;
@@ -434,6 +434,17 @@ export function createClientRuntime(
       (event as BeforeUnloadEvent).returnValue = "";
     }
   }));
+  // A phone can discard a hidden page without ever sending pagehide.
+  scope.add(
+    environment.lifecycle.onPageHide?.(() => {
+      session.transcripts.flushCache();
+    }),
+  );
+  scope.add(environment.lifecycle.onVisibilityChange(() => {
+    if (environment.lifecycle.visibility() === "hidden") {
+      session.transcripts.flushCache();
+    }
+  }));
   const current = createCurrentClient(
     () => session.state.selection,
     (id) => sidecars.connection(id),
@@ -478,7 +489,7 @@ export function createClientRuntime(
     pendingWrites: actions.pendingWrites,
     reportOperation: o.reportOperation,
     title: (target) =>
-      resources.entry(target.sidecarId, target.sessionID)?.title,
+      resources.sessionTitle?.(target.sidecarId, target.sessionID),
     deleted: (target) =>
       !!resources.entry(target.sidecarId, target.sessionID)?.deleted,
     factory,

@@ -6,6 +6,7 @@ import type {
   ModelRef,
 } from "./content.ts";
 import type { Derived, TurnTiming, UsageSummary } from "./digest.ts";
+import type { MessageBodyDigest } from "./message-bodies.ts";
 
 export const MESSAGE_PAGE_SIZE = 10;
 /** D82: one screenful of newest messages, independent of the native page size. */
@@ -202,6 +203,9 @@ export interface MessagePage {
   from: ContentClock;
   session: ContentSession;
   items: Message[];
+  /** Every body of this page in order, when the reader sent `known`. Bodies it
+   * already holds are named here and absent from `items`. */
+  bodies?: MessageBodyDigest[];
   older: MessageCursor | null;
   prompt?: LatestPrompt;
   catchup: ClockedContent[];
@@ -225,10 +229,15 @@ export interface MessagePageInput {
   readOutcome?: true;
   /** Explicit user retry, never implied by paging or baseline acquisition. */
   retryRecovery?: boolean;
+  /** Bodies the reader holds exactly as delivered. An empty list asks for
+   * digests only. Send it when the welcome offers `transcriptBodyDigests`. */
+  known?: MessageBodyDigest[];
 }
 export interface HeldMessageWindow {
   generation: number;
   items: Message[];
+  /** As in MessagePage. */
+  bodies?: MessageBodyDigest[];
 }
 export interface MessageSnapshotScope {
   messageIDs: string[];

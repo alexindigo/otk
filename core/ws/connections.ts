@@ -997,6 +997,7 @@ export class Connections {
             protocol: PROTOCOL_VERSION,
             viewAcknowledgements: true,
             transcriptReadOutcomes: true,
+            transcriptBodyDigests: true,
             ...(inbox.credited ? { inboxFlow: true } : {}),
             ...(c.transcriptResume ? { transcriptResume: true } : {}),
             ...(c.contentHead ? { contentHead: true } : {}),

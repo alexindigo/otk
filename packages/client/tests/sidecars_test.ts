@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
-import { createSidecars, onBrowserStorageUnavailable } from "@otk/client";
+import {
+  connectionGeneration,
+  createSidecars,
+  onBrowserStorageUnavailable,
+} from "@otk/client";
 import { manualEnvironment } from "../../../tests/support/manual-environment.ts";
 
 Deno.test("sidecars retain the local server when browser storage's property getter throws", () => {
@@ -53,4 +57,15 @@ Deno.test("a failed save of the server list is reported to the servers' environm
   } finally {
     sidecars.stop();
   }
+});
+
+Deno.test("a connection keeps one generation from its welcome until it is settled", () => {
+  const before = { status: "connecting" as const, connectionVersion: 1 };
+  assertEquals(connectionGeneration({ status: "connecting" }), 0);
+  assertEquals(connectionGeneration(before), 1);
+  assertEquals(connectionGeneration({ ...before, attaching: true }), 2);
+  assertEquals(
+    connectionGeneration({ status: "connected", connectionVersion: 2 }),
+    2,
+  );
 });

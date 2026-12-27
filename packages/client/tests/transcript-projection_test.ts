@@ -844,7 +844,7 @@ Deno.test("prepareSource skips speculative copy-source prefetch while transcript
     (read) => read(),
   );
   try {
-    owner.seedCachedPreview?.([reply], true);
+    owner.seedCachedPreview?.({ items: [reply] }, true);
     owner.temperature("screen");
     const boundary = {
       turnID: "turn-cached",

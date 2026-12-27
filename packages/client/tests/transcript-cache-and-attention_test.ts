@@ -711,7 +711,7 @@ Deno.test("the terminal-reply cache save waits out its debounce on the environme
   }
 });
 
-Deno.test("live terminal replies persist before navigation and reopen from preloaded cache on frame 0", async () => {
+Deno.test("live terminal replies persist before navigation and reopen from the loaded cache on frame 0", async () => {
   const f = fixture({ policy: fixtureMessagePolicy, principal: "alice" });
   const target = { sidecarId: "server", sessionID: "a" };
   const demand = {
@@ -774,7 +774,7 @@ Deno.test("live terminal replies persist before navigation and reopen from prelo
       storage: f.storage,
       principalStore: { getItem: () => "alice", setItem() {} },
     });
-    assertEquals(await reloadedCache.preloadTranscripts(), 1);
+    assert(await reloadedCache.loadTranscript("a"));
     const reloaded = fixture({ cache: reloadedCache });
     try {
       reloaded.owner.setDemand(demand);
@@ -800,13 +800,13 @@ for (const temperature of ["screen", "warm"] as const) {
     const saved = fixture({ principal: "alice" });
     const target = { sidecarId: "server", sessionID: "a" };
     const cached = msg("a", "cached", 1);
-    const preloaded = Promise.withResolvers<void>();
+    const stored = Promise.withResolvers<void>();
     const reloadedCache = new LocalCache(saved.cache.serverOrigin, {
       storage: {
         ...saved.storage,
-        async listTranscripts(origin, principal) {
-          await preloaded.promise;
-          return await saved.storage.listTranscripts!(origin, principal);
+        async get<T>(store: "sidebar" | "transcripts", key: readonly string[]) {
+          await stored.promise;
+          return await saved.storage.get<T>(store, key);
         },
       },
       principalStore: { getItem: () => "alice", setItem() {} },
@@ -814,23 +814,24 @@ for (const temperature of ["screen", "warm"] as const) {
     const f = fixture({ cache: reloadedCache, policy: fixtureMessagePolicy });
     try {
       await saved.cache.saveTranscript(target.sessionID, [cached]);
-      const preload = reloadedCache.preloadTranscripts();
       assertEquals(reloadedCache.transcript(target.sessionID), undefined);
 
       const owner = f.owner.restoreTarget(target);
       owner.temperature(temperature);
       assertEquals(owner.state.loading, true);
       assertEquals(owner.state.messageIDs, []);
+      // The server read does not wait for browser storage.
       await flush();
       assertEquals(f.requests.length, 1);
+      assertEquals(owner.state.loading, true);
+      stored.resolve();
+      await flush();
       assertEquals(owner.state.temperature, temperature);
       assertEquals(owner.state.loading, false);
       assertEquals(owner.state.continuity, "ready");
       assertEquals(owner.state.syncState, "cached");
       assertEquals(owner.state.messagesByID[cached.id], cached);
 
-      preloaded.resolve();
-      await preload;
       const live = msg("a", "live", 2);
       replyRequest(
         f.connection.rpc,
@@ -842,7 +843,7 @@ for (const temperature of ["screen", "warm"] as const) {
       assertEquals(owner.state.temperature, temperature);
       assertEquals(owner.state.messageIDs, [live.id]);
     } finally {
-      preloaded.resolve();
+      stored.resolve();
       f.stop();
       saved.stop();
     }
@@ -1121,7 +1122,7 @@ Deno.test("warm retainedWindow trim remains untouched while warm", async () => {
   }
 });
 
-Deno.test("canAdmitTranscriptJob admits selected even at capacity and limits attention warming", () => {
+Deno.test("canAdmitTranscriptJob never holds the selected session back and starts nothing else while it synchronizes", () => {
   assertEquals(
     canAdmitTranscriptJob({
       limit: 4,
@@ -1130,6 +1131,7 @@ Deno.test("canAdmitTranscriptJob admits selected even at capacity and limits att
       isSelected: true,
       isAttentionOnly: false,
       reserveForSelected: true,
+      foregroundBusy: false,
     }),
     true,
   );
@@ -1142,6 +1144,7 @@ Deno.test("canAdmitTranscriptJob admits selected even at capacity and limits att
       isSelected: false,
       isAttentionOnly: true,
       reserveForSelected: false,
+      foregroundBusy: false,
     }),
     true,
   );
@@ -1154,6 +1157,51 @@ Deno.test("canAdmitTranscriptJob admits selected even at capacity and limits att
       isSelected: false,
       isAttentionOnly: true,
       reserveForSelected: false,
+      foregroundBusy: false,
+    }),
+    false,
+  );
+  const background = {
+    limit: 4,
+    active: 1,
+    activeAttention: 0,
+    isAttentionOnly: false,
+    reserveForSelected: false,
+  };
+  // Nothing starts beside a synchronizing selected session.
+  assertEquals(
+    canAdmitTranscriptJob({
+      ...background,
+      isSelected: false,
+      foregroundBusy: true,
+    }),
+    false,
+  );
+  // Background reads that already fill every slot do not delay it.
+  assertEquals(
+    canAdmitTranscriptJob({
+      ...background,
+      active: 4,
+      isSelected: true,
+      foregroundBusy: true,
+    }),
+    true,
+  );
+  assertEquals(
+    canAdmitTranscriptJob({
+      ...background,
+      limit: undefined,
+      isSelected: true,
+      foregroundBusy: true,
+    }),
+    true,
+  );
+  assertEquals(
+    canAdmitTranscriptJob({
+      ...background,
+      active: 4,
+      isSelected: false,
+      foregroundBusy: false,
     }),
     false,
   );
@@ -1166,12 +1214,13 @@ Deno.test("canAdmitTranscriptJob admits selected even at capacity and limits att
       isSelected: false,
       isAttentionOnly: true,
       reserveForSelected: true,
+      foregroundBusy: false,
     }),
     false,
   );
 });
 
-Deno.test("inbox.snapshot.attention warms attention sessions one at a time in slot 2 and cools when resolved", async () => {
+Deno.test("inbox.snapshot.attention warms sessions one at a time after the selected session, and cools them when resolved", async () => {
   const policy: MessagePolicy = {
     ...fixtureMessagePolicy,
     concurrency: 4,
@@ -1207,10 +1256,21 @@ Deno.test("inbox.snapshot.attention warms attention sessions one at a time in sl
       true,
     );
 
-    // Selected owns slot 1; only att1 is admitted into slot 2 (one attention at a time).
+    // Attention waits for the selected session to synchronize.
     assertEquals(
       f.requests.map((r) => (r.params as { sessionID: string }).sessionID),
-      ["sel", "att1"],
+      ["sel"],
+    );
+    replyRequest(
+      f.connection.rpc,
+      f.requests.shift()!,
+      fixturePage("sel", [msg("sel", "m1", 1)]),
+    );
+    await flush();
+    // Then only one attention session is read at a time.
+    assertEquals(
+      f.requests.map((r) => (r.params as { sessionID: string }).sessionID),
+      ["att1"],
     );
     assertEquals(
       f.owner.get({ sidecarId: "server", sessionID: "att1" })?.state
@@ -1224,7 +1284,7 @@ Deno.test("inbox.snapshot.attention warms attention sessions one at a time in sl
     );
 
     // Completing att1's read admits att2 next.
-    const att1Req = f.requests.splice(1, 1)[0];
+    const att1Req = f.requests.shift()!;
     replyRequest(
       f.connection.rpc,
       att1Req,
@@ -1233,7 +1293,7 @@ Deno.test("inbox.snapshot.attention warms attention sessions one at a time in sl
     await flush();
     assertEquals(
       f.requests.map((r) => (r.params as { sessionID: string }).sessionID),
-      ["sel", "att2"],
+      ["att2"],
     );
 
     // Resolving attention removes att1/att2/att3 from warm -> cools them to cold.

@@ -124,6 +124,11 @@ export async function openSession(
   } else {
     const sessions = page.getByRole("tab", { name: "Sessions", exact: true });
     await expect(sessions).toHaveAttribute("aria-selected", "true");
+    // Messages are ready before the session list. Without this wait a listed
+    // session looks absent, and the project click below adds a history entry.
+    if (page.url().includes("#/local/")) {
+      await expect(page.locator("[data-session]").first()).toBeAttached();
+    }
     if (!await page.locator(`[data-session="${id}"]`).count()) {
       const session = await state.product("session.get", { sessionID: id });
       await page.locator(

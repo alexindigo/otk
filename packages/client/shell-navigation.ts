@@ -61,7 +61,11 @@ import {
   type Selection,
 } from "./session.ts";
 import { createState, type StateFactory } from "./state.ts";
-import { LOCAL_SIDECAR, type SidecarState } from "./sidecars.ts";
+import {
+  connectionGeneration,
+  LOCAL_SIDECAR,
+  type SidecarState,
+} from "./sidecars.ts";
 import { browserEnvironment, type ClientEnvironment } from "./environment.ts";
 import {
   buildDraftCreateParams,
@@ -446,6 +450,10 @@ export function conversationPane(o: {
   return { session, waiting };
 }
 
+/** Where to show a session. Its hierarchy is absent while its task is unknown. */
+type SessionPlace =
+  & Omit<TaskDestination, "hierarchy">
+  & Partial<Pick<TaskDestination, "hierarchy">>;
 /** One owner for accepted routes, creation intents and viewed-session bookkeeping. */
 export function createShellNavigation(o: {
   resources: ServerResources;
@@ -543,6 +551,8 @@ export function createShellNavigation(o: {
     open?: SessionOpen;
     destination?: TaskDestination;
     previewed?: true;
+    /** Shown from the session's own record; its task is still unknown. */
+    placed?: true;
     completion: PromiseWithResolvers<boolean>;
   } | undefined;
   let preConnectProjectPreview: {
@@ -616,6 +626,7 @@ export function createShellNavigation(o: {
     o.factory,
     {
       entry: (p, id) => resources.entry(p.sidecarId, id),
+      title: (p, id) => resources.sessionTitle?.(p.sidecarId, id),
       entities: (p) => resources.entities(p.sidecarId),
       opened: (p) => resources.inbox(p.sidecarId).openedMarks(),
     },
@@ -764,10 +775,16 @@ export function createShellNavigation(o: {
     removed(id) {
       indexBaselines.delete(id);
     },
+    sessions(id, sessionIDs) {
+      if (
+        pendingRoute?.target.sidecarId === id &&
+        sessionIDs.includes(pendingRoute.target.sessionID)
+      ) previewCachedSessionRoute(pendingRoute);
+    },
     cache(id, kind) {
       if (kind === "cleared") {
         if (pendingRoute?.previewed && pendingRoute.target.sidecarId === id) {
-          pendingRoute.previewed = undefined;
+          pendingRoute.previewed = pendingRoute.placed = undefined;
           openSelection();
           taskNavigation.accept();
           project();
@@ -810,12 +827,8 @@ export function createShellNavigation(o: {
         const server = resources.server(id);
         if (server?.status === "connected" || server?.attaching) {
           // View-acknowledging transports publish a baseline before reporting
-          // connected, which is when sidecars advances connectionVersion.
-          indexBaselines.set(
-            id,
-            (server.connectionVersion ?? 0) +
-              (server.status === "connected" ? 0 : 1),
-          );
+          // connected.
+          indexBaselines.set(id, connectionGeneration(server));
         }
       }
       if (id === LOCAL_SIDECAR && frame.t === "prefs") {
@@ -947,14 +960,48 @@ export function createShellNavigation(o: {
     attempt: NonNullable<typeof pendingRoute>,
   ): boolean {
     if (
-      attempt.cause === "history" || attempt.destination || attempt.previewed ||
+      attempt.cause === "history" || attempt.destination ||
       attempt.at !== revision || store.state.settings ||
-      sameSessionIdentity(currentSelection(), attempt.target)
+      !attempt.placed && (attempt.previewed ||
+          sameSessionIdentity(currentSelection(), attempt.target))
     ) return false;
     const cached = resources.cachedSessionPreview?.(attempt.target);
-    if (!cached) return false;
+    if (!cached) return placeSessionRoute(attempt);
+    delete attempt.placed;
     attempt.previewed = true;
-    publishSession(attempt.target, cached.destination, false);
+    publishSession(
+      attempt.target,
+      previewPlace(attempt.target, cached.destination),
+      false,
+    );
+    return true;
+  }
+  /** Saved places do not know about deletions; the session's record does. */
+  function previewPlace(
+    { sidecarId, sessionID }: Selection,
+    place: SessionPlace,
+  ): SessionPlace {
+    return resources.sessionRecord?.(sidecarId, sessionID)?.deleted
+      ? { ...place, deleted: true }
+      : place;
+  }
+  /** Until an index or a cached project places the session, its own record
+   * says which folder it belongs to. That is enough to show and use it. */
+  function placeSessionRoute(
+    attempt: NonNullable<typeof pendingRoute>,
+  ): boolean {
+    const { sidecarId, sessionID } = attempt.target;
+    if (attempt.placed || resources.metadataEntry(sidecarId, sessionID)) {
+      return false;
+    }
+    const record = resources.sessionRecord?.(sidecarId, sessionID);
+    if (!record) return false;
+    attempt.placed = attempt.previewed = true;
+    publishSession(
+      attempt.target,
+      previewPlace(attempt.target, { directory: record.directory }),
+      false,
+    );
     return true;
   }
   function previewCachedProjectRoute(
@@ -974,7 +1021,11 @@ export function createShellNavigation(o: {
       selection: previewSelection,
     };
     store.update((draft) => draft.pendingSelection = previewSelection);
-    publishSession(previewSelection, cached.destination, false);
+    publishSession(
+      previewSelection,
+      previewPlace(previewSelection, cached.destination),
+      false,
+    );
     return true;
   }
   function admitSessionRoute(
@@ -1030,7 +1081,11 @@ export function createShellNavigation(o: {
       }
     } else if (!alreadyShown && !previewCachedSessionRoute(attempt)) {
       if (previous) openSelection();
-      loadDestination(entry?.title ?? target.sessionID);
+      loadDestination(
+        entry?.title ??
+          resources.sessionTitle?.(target.sidecarId, target.sessionID) ??
+          target.sessionID,
+      );
     }
     resolveSessionRoute(attempt);
     return attempt.completion.promise;
@@ -1314,7 +1369,7 @@ export function createShellNavigation(o: {
   }
   function sessionDestination(
     target: Selection,
-    destination?: TaskDestination | null,
+    destination?: SessionPlace | null,
   ) {
     const id = target.sidecarId;
     const indexed = resources.metadataEntry(id, target.sessionID);
@@ -1361,7 +1416,7 @@ export function createShellNavigation(o: {
   }
   function publishSession(
     target: Selection,
-    destination: TaskDestination | null | undefined,
+    destination: SessionPlace | null | undefined,
     verified: boolean,
   ): void {
     const { sidecarId, sessionID } = target;
@@ -1491,7 +1546,7 @@ export function createShellNavigation(o: {
       }
       failDestination(
         resources.metadataEntry(id, target.sessionID)?.title ??
-          target.sessionID,
+          resources.sessionTitle?.(id, target.sessionID) ?? target.sessionID,
       );
       attempt.completion.resolve(false);
       settleOpen(attempt.open, false);
@@ -1798,7 +1853,11 @@ export function createShellNavigation(o: {
         const previewSelection = actions.family(cached.selection);
         attempt.previewed = previewSelection;
         store.update((draft) => draft.pendingSelection = previewSelection);
-        publishSession(previewSelection, cached.destination, false);
+        publishSession(
+          previewSelection,
+          previewPlace(previewSelection, cached.destination),
+          false,
+        );
         previewed = true;
       }
     }

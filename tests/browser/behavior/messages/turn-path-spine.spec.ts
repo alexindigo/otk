@@ -150,7 +150,11 @@ for (const fail of [false, true]) {
       if (page) {
         capture.fault({
           ...frame,
-          data: { ...(frame.data as object), page: { ...page, items } },
+          // The server's digests name only its own bodies.
+          data: {
+            ...(frame.data as object),
+            page: { ...page, items, bodies: undefined },
+          },
         });
       } else deliver();
     }
@@ -1705,6 +1709,7 @@ test(
         page: {
           ...initChunk.data.page,
           items: initItems,
+          bodies: undefined,
         },
       },
     });
@@ -1723,7 +1728,7 @@ test(
         if (result && Array.isArray(result.items)) {
           socket.fault({
             ...item.frame,
-            result: { ...result, items: initItems },
+            result: { ...result, items: initItems, bodies: undefined },
           });
           continue;
         }

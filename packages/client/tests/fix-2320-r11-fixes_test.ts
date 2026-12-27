@@ -44,8 +44,10 @@ function fakePrincipalStore(initial?: Record<string, string>) {
 
 function countingStorage(inner: LocalCacheStorage) {
   const projectReads: string[] = [];
+  const reads: string[] = [];
   const storage: LocalCacheStorage = {
     get<T>(store: "sidebar" | "transcripts", key: readonly string[]) {
+      reads.push([store, ...key.slice(2)].join(":"));
       if (store === "sidebar" && key[2] === "project" && key[3]) {
         projectReads.push(key[3]);
       }
@@ -57,7 +59,7 @@ function countingStorage(inner: LocalCacheStorage) {
       inner.listTranscriptMeta(origin, principal),
     close: () => inner.close?.(),
   };
-  return { storage, projectReads };
+  return { storage, projectReads, reads };
 }
 
 function summary(directory: string, lastActivity: number): ProjectSummary {
@@ -353,6 +355,68 @@ Deno.test("2.320 R11 boot hydration reads only the active project from LocalCach
     assertEquals(byProject.navigation.destinationLoad(), undefined);
   } finally {
     byProject.stop();
+  }
+});
+
+Deno.test("a page load reads the session in its URL first and no other transcript", async () => {
+  const storage = createMemoryCacheStorage();
+  const principalStore = fakePrincipalStore();
+  const primer = new LocalCache("http://127.0.0.1:1502", {
+    storage,
+    principalStore,
+  });
+  primer.setPrincipal("alice");
+  await primer.saveRoster({
+    projects: ["/target", "/other"].map((directory) => ({
+      directory,
+      added: true,
+      inactive: false,
+      lastVisit: 1,
+    })),
+    summaries: {
+      "/target": summary("/target", 1),
+      "/other": summary("/other", 2),
+    },
+    projectLocations: [{
+      sidecarId: "local",
+      directory: "/target",
+      sessionID: "tstv1-target",
+    }],
+  });
+  for (let i = 0; i < 20; i++) {
+    await primer.saveTranscript(`tstv1-other${i}`, [
+      cachedMsg(`m${i}`, "Other", `tstv1-other${i}`),
+    ]);
+  }
+  await primer.saveTranscript("tstv1-target", [
+    cachedMsg("m-target", "Target", "tstv1-target"),
+  ]);
+
+  const hash = "#/local/tstv1-target";
+  const location = Object.getOwnPropertyDescriptor(globalThis, "location");
+  Object.defineProperty(globalThis, "location", {
+    configurable: true,
+    value: { hash },
+  });
+  const counter = countingStorage(storage);
+  const page = mountColdBootFixture({
+    storage: counter.storage,
+    principalStore,
+    initialHash: hash,
+  });
+  try {
+    page.navigation.start();
+    await flush();
+    assertEquals(counter.reads, [
+      "transcripts:tstv1-target",
+      "sidebar:session:tstv1-target",
+      "sidebar:roster:main",
+      "sidebar:project:/target",
+    ]);
+  } finally {
+    page.stop();
+    if (location) Object.defineProperty(globalThis, "location", location);
+    else Reflect.deleteProperty(globalThis, "location");
   }
 });
 

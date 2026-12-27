@@ -91,6 +91,7 @@ import {
 } from "./project-navigation.ts";
 import {
   type ClientSidecars,
+  connectionGeneration,
   LOCAL_SIDECAR,
   type SidecarState,
 } from "./sidecars.ts";
@@ -117,6 +118,15 @@ import {
 import { createProjectNameWrites } from "./project-name-writes.ts";
 import type { SessionListRow } from "./session-tree.ts";
 import { createServerSessionRows } from "./server-session-rows.ts";
+import {
+  createSessionFacts,
+  deliveredSession,
+  indexedSession,
+  listedSession,
+  type SessionRecord,
+  sessionRecord,
+  type SessionSource,
+} from "./session-facts.ts";
 import {
   type DisclosureLayoutField,
   disclosureLayoutField,
@@ -171,6 +181,8 @@ export interface FrameObserver {
   removed?(id: string): void;
   cache?(id: string, kind: "hydrated" | "cleared"): void;
   projects?(id: string): void;
+  /** Session records changed: read from storage or delivered by the server. */
+  sessions?(id: string, sessionIDs: readonly string[]): void;
 }
 type ServerProjectRow = ProjectProjectionRow & {
   sidecarId: string;
@@ -417,6 +429,13 @@ export interface ServerResources {
     sidecarId: string,
     sessionID: string,
   ): MergedMetadata | undefined;
+  /** The indexed title, else the one the session's own record carries. */
+  sessionTitle?(sidecarId: string, sessionID: string): string | undefined;
+  /** What the session says about itself, whether or not an index holds it. */
+  sessionRecord?(
+    sidecarId: string,
+    sessionID: string,
+  ): SessionRecord | undefined;
   sessionRows(project: ProjectSelection, query?: string): SessionListRow[];
   projectContents(project: ProjectSelection): CollectionState;
   sessionCollection(project: ProjectSelection, query?: string): {
@@ -557,6 +576,15 @@ export function resolveCatalogTarget(input: {
   if (input.hasRoster) return input.rosteredTarget;
   if (!input.welcomed && !input.hasCapabilities) return undefined;
   return "";
+}
+
+/** The session a page load shows, known from its URL before any other data. */
+export function bootTranscript(
+  sidecarId: string,
+  hash: string | undefined,
+): string | undefined {
+  const selected = hash ? route(hash) : undefined;
+  return selected?.sidecarId === sidecarId ? selected.sessionID : undefined;
 }
 
 export function selectEagerCacheDirectories(input: {
@@ -825,6 +853,35 @@ export function createServerResources(o: {
     }
     if (changed) bumpCapabilities();
   };
+  const sessionFacts = createSessionFacts(factory);
+  /** A session's own record makes it usable before any index names it. What
+   * a server says is also kept for the next page load. */
+  const learnSessions = (
+    id: string,
+    records: readonly SessionRecord[],
+    source: SessionSource,
+  ) => {
+    if (stopped || !records.length) return;
+    const changed = sessionFacts.learn(id, records, source);
+    rememberSessionOwners(
+      id,
+      records.flatMap((record) => {
+        const owner = sessionFacts.get(id, record.id)?.owner;
+        return owner ? [[record.id, owner] as const] : [];
+      }),
+    );
+    if (source === "live" && changed.length) {
+      void localCaches.get(id)?.saveSessions(changed);
+    }
+    if (!changed.length) return;
+    const ids = changed.map(({ id }) => id);
+    for (const observer of observers) observer.sessions?.(id, ids);
+  };
+  const loadSessions = async (id: string, cache: LocalCache) => {
+    const expected = cache.principal;
+    const records = await cache.loadSessions();
+    if (cache.principal === expected) learnSessions(id, records, "saved");
+  };
   const notifyCache = (id: string, kind: "hydrated" | "cleared") => {
     for (const observer of observers) observer.cache?.(id, kind);
   };
@@ -944,13 +1001,30 @@ export function createServerResources(o: {
     if (!cache) {
       cache = new LocalCache(
         sidecars.connection(id).base.origin,
-        o.localCacheOptions?.(id),
+        {
+          ...o.localCacheOptions?.(id),
+          onTranscript: ({ info }) => {
+            if (info) learnSessions(id, [sessionRecord(info)], "transcript");
+          },
+        },
       );
       localCaches.set(id, cache);
+      followForeground(id);
       if (cache.principal) {
         const expected = cache.principal;
-        void cache.preloadTranscripts();
+        // The session in the URL is read first; the sidebar follows.
+        const active = bootTranscript(id, globalThis.location?.hash);
+        if (active) {
+          void cache.loadTranscript(active);
+          // Its messages may be long gone; its name and owner are not.
+          void cache.loadSession(active).then((record) => {
+            if (record && cache!.principal === expected) {
+              learnSessions(id, [record], "saved");
+            }
+          });
+        }
         void cache.loadRoster().then((roster) => {
+          if (!stopped) void loadSessions(id, cache!);
           if (stopped || !roster || cache!.principal !== expected) return;
           if (roster.serverCapabilities && !welcomedServers.has(id)) {
             cachedCapabilities.set(id, roster.serverCapabilities);
@@ -998,6 +1072,24 @@ export function createServerResources(o: {
     }
     return cache;
   };
+  const foregroundReleases = new Map<string, () => void>();
+  /** Background work follows the selected session, in this order. */
+  const warmTranscripts = (id: string) => {
+    const conn = sidecars.connection(id);
+    void localCaches.get(id)?.warmTranscripts(() =>
+      !stopped && !conn.foregroundBusy
+    );
+  };
+  const followForeground = (id: string) => {
+    if (foregroundReleases.has(id)) return;
+    foregroundReleases.set(
+      id,
+      sidecars.connection(id).onForeground?.((busy) => {
+        hydrators.get(id)?.setForegroundBusy(busy);
+        if (!busy) warmTranscripts(id);
+      }) ?? (() => {}),
+    );
+  };
   const isHistoryPending = (id: string): boolean =>
     (historyPendingByServer.get(id)?.size ?? 0) > 0;
   const hydrator = (id: string): MetadataHydrator => {
@@ -1008,6 +1100,7 @@ export function createServerResources(o: {
         cache: localCache(id),
         settings: conn.hydrationSettings,
         historyPending: isHistoryPending(id),
+        foregroundBusy: conn.foregroundBusy,
         rpc: {
           taskSessions: (taskID, signal) =>
             conn.rpc.call("tasks.sessionsList", { taskID }, {
@@ -1030,12 +1123,14 @@ export function createServerResources(o: {
         onProjectTasks: (directory, tasks) =>
           inbox(id).mergeProjectTasks?.(directory, tasks),
         onTaskSessions: (_directory, _taskID, sessions) => {
+          learnSessions(id, sessions.map(listedSession), "live");
           const top = sessions[0]?.id;
           if (top && !localCache(id).transcript(top)) {
             void localCache(id).loadTranscript(top);
           }
         },
         onProjectSessions: (_directory, sessions) => {
+          learnSessions(id, sessions.map(listedSession), "live");
           const top = sessions[0]?.id;
           if (top && !localCache(id).transcript(top)) {
             void localCache(id).loadTranscript(top);
@@ -1125,6 +1220,8 @@ export function createServerResources(o: {
         : undefined,
       historyPending: isHistoryPending(id),
     });
+    // A page without a selected session has no foreground read to wait for.
+    if (snapshot) warmTranscripts(id);
   };
   const missingOrder = new Map<string, Set<string>>();
   function projectOrder(id: string) {
@@ -1424,6 +1521,7 @@ export function createServerResources(o: {
               const cache = localCaches.get(id);
               const expected = cache?.principal;
               if (stopped || !cache || !expected) return;
+              learnSessions(id, items.map(listedSession), "live");
               const targetDir = projectOwner(id).resolve(directory);
               const summary = inbox(id).state.inbox.summaries?.[targetDir];
               void cache.loadProject(targetDir).then((loaded) => {
@@ -1666,8 +1764,10 @@ export function createServerResources(o: {
       rosteredTarget: roster ? harnessFor(id, sessionID)?.id : undefined,
     });
   };
+  /** A session needs its transport and its own agent service. Whether the
+   * view's index has arrived says nothing about either. */
   const linked = (id: string, sessionID?: string): boolean =>
-    connected(id) &&
+    (sessionID ? attached(id) : connected(id)) &&
     (server(id)?.roster
         ? harnessFor(id, sessionID)?.status
         : server(id)?.harness) === "connected";
@@ -2060,6 +2160,7 @@ export function createServerResources(o: {
           navigation: route,
           taskNavigation: (path) => route() && taskNavigation?.current(path),
         }),
+        title: (sessionID) => api.sessionTitle?.(p.sidecarId, sessionID),
         session: (sessionID) =>
           sidecars.connection(p.sidecarId).rpc.call("session.get", {
             sessionID,
@@ -2162,6 +2263,9 @@ export function createServerResources(o: {
     }
     if (frame.t === "content") requests(id).receive(frame.event);
     let accepted = true;
+    // Before the transcript owner sees it, so Send never lags the messages.
+    const delivered = deliveredSession(frame);
+    if (delivered) learnSessions(id, [delivered], "live");
     const replica = inbox(id);
     const taskProjection = frame.t === "request.result" && frame.outcome.ok
       ? frame.outcome.taskProjection
@@ -2175,6 +2279,11 @@ export function createServerResources(o: {
       accepted = o.index.receive(id, frame);
       if (!accepted) sidecars.connection(id).send({ t: "resnapshot" });
     }
+    if (indexFrame && accepted) {
+      for (const sessionID of o.index.changes(id)?.deleted ?? []) {
+        forgetSession(id, sessionID);
+      }
+    }
     if (indexFrame && accepted || taskFamiliesPainted) {
       projectIndex(id, frame.t === "index.snapshot");
     }
@@ -2183,14 +2292,11 @@ export function createServerResources(o: {
       welcomedServers.add(id);
       bumpCapabilities();
       const cache = localCache(id);
-      const previousPrincipal = cache.principal;
       principalSwitched = cache.setPrincipal(frame.requests.principal);
-      if (cache.principal !== previousPrincipal) {
-        void cache.preloadTranscripts();
-      }
       if (principalSwitched) {
         cachedCapabilities.delete(id);
         knownSessionOwners.delete(id);
+        sessionFacts.clear(id);
         hydratedCacheProjects.delete(id);
         requestedCacheDirectories.delete(id);
         requestedCacheSessions.delete(id);
@@ -2198,6 +2304,7 @@ export function createServerResources(o: {
         programs(id).clearSeed?.();
         listOwners.get(id)?.clearSeed?.();
         hydrators.get(id)?.reset();
+        void loadSessions(id, cache);
       }
       updateHistoryPending(id, frame);
       hydrators.get(id)?.setSettings(
@@ -2261,6 +2368,20 @@ export function createServerResources(o: {
     for (const observer of observers) observer.frame?.(id, frame, accepted);
     return accepted;
   };
+  function forgetSession(id: string, sessionID: string) {
+    sessionFacts.forget(id, sessionID);
+    void localCaches.get(id)?.deleteSession(sessionID);
+  }
+  /** Leaving the index's view forgets nothing, and a tombstone is recorded.
+   * Only a session its server removed is forgotten. */
+  function learnIndexed(id: string, sessionIDs: readonly string[]) {
+    const records: SessionRecord[] = [];
+    for (const sessionID of sessionIDs) {
+      const row = o.index.get(id, sessionID);
+      if (row) records.push(indexedSession(row));
+    }
+    learnSessions(id, records, "live");
+  }
   function projectIndex(id: string, baseline: boolean) {
     const changes = o.index.changes(id)!;
     if (!baseline && !changes.ids.length && !changes.structural) return;
@@ -2280,6 +2401,10 @@ export function createServerResources(o: {
         }),
       );
     }
+    learnIndexed(
+      id,
+      baseline ? [...o.index.partition(id)].map(({ id }) => id) : changes.ids,
+    );
     requests(id).retireSessions((session) =>
       !!o.index.get(id, session)?.deleted
     );
@@ -2944,7 +3069,10 @@ export function createServerResources(o: {
           target.capabilities.includes(capability)
         ) ?? s.capabilities.includes(capability)
       ),
-    connectionKey: (id) => server(id)?.connectionVersion,
+    connectionKey: (id) => {
+      const value = server(id);
+      return value && connectionGeneration(value);
+    },
     projectEntries: (p) =>
       projectOwner(p.sidecarId).input(p.directory).entries.flatMap((entry) => {
         const row = o.index.get(p.sidecarId, entry.id);
@@ -2958,6 +3086,10 @@ export function createServerResources(o: {
     entities: (server) => inbox(server).entities,
     projectMetadata: (p) => tabInput(p).entries as readonly MergedMetadata[],
     metadataEntry: (id, sessionID) => projectOwner(id).entry(sessionID),
+    sessionTitle: (id, sessionID) =>
+      projectOwner(id).entry(sessionID)?.title ??
+        sessionFacts.get(id, sessionID)?.title,
+    sessionRecord: (id, sessionID) => sessionFacts.get(id, sessionID),
     projectContents: (p) => {
       const { state } = sessionCollection(p);
       const resolved = projectOwner(p.sidecarId).resolve(p.directory);
@@ -3122,10 +3254,13 @@ export function createServerResources(o: {
       cachedCapabilities.delete(id);
       knownSessionOwners.delete(id);
       hydratedCacheProjects.delete(id);
+      sessionFacts.clear(id);
       requestedCacheDirectories.delete(id);
       requestedCacheSessions.delete(id);
       hydrators.get(id)?.stop();
       hydrators.delete(id);
+      foregroundReleases.get(id)?.();
+      foregroundReleases.delete(id);
       localCaches.get(id)?.close();
       localCaches.delete(id);
       historyPendingByServer.delete(id);
@@ -3313,6 +3448,8 @@ export function createServerResources(o: {
     stop() {
       for (const owner of hydrators.values()) owner.stop();
       hydrators.clear();
+      for (const release of foregroundReleases.values()) release();
+      foregroundReleases.clear();
       for (const cache of localCaches.values()) cache.close();
       localCaches.clear();
       hydratedCacheProjects.clear();

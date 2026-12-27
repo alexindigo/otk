@@ -104,6 +104,7 @@
       "background-viewers_test.ts",
       "view-lease_test.ts",
       "view-epoch_test.ts",
+      "reload-resume_test.ts",
       "version-skew_test.ts",
       "beta2-upgrade_test.ts",
       "bootstrap-cost_test.ts",
@@ -405,6 +406,16 @@
         "tests/browser/behavior/sessions/actions.spec.ts",
         "tests/browser/behavior/sessions/task-tabs-cleanup.spec.ts"
       ]
+    },
+    {
+      "area": "transport",
+      "owners": [
+        "core/features/message-bodies.ts",
+        "packages/client/local-cache.ts",
+        "packages/client/transcript-snapshot.ts",
+        "packages/protocol/message-bodies.ts"
+      ],
+      "specs": ["tests/browser/behavior/transport/reload-cache.spec.ts"]
     },
     {
       "area": "transport",

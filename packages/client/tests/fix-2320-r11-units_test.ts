@@ -7,7 +7,10 @@ import {
   createProjectDirectoryIndex,
   projectDirectory,
 } from "../inbox.ts";
-import { selectEagerCacheDirectories } from "../server-resources.ts";
+import {
+  bootTranscript,
+  selectEagerCacheDirectories,
+} from "../server-resources.ts";
 import { sameSelection } from "../shell-navigation.ts";
 
 function summary(
@@ -244,6 +247,18 @@ Deno.test("2.320 R11 selectEagerCacheDirectories picks only the active route tar
     }),
     ["/c"],
   );
+});
+
+Deno.test("bootTranscript names the session in the URL for its own server only", () => {
+  assertEquals(bootTranscript("local", "#/local/tstv1-a"), "tstv1-a");
+  assertEquals(
+    bootTranscript("local", "#/local/tstv1-root/tstv1-child"),
+    "tstv1-child",
+  );
+  assertEquals(bootTranscript("remote", "#/local/tstv1-a"), undefined);
+  assertEquals(bootTranscript("local", "#project/local/%2Fa"), undefined);
+  assertEquals(bootTranscript("local", ""), undefined);
+  assertEquals(bootTranscript("local", undefined), undefined);
 });
 
 Deno.test("2.320 R11 shouldDeferUnreachableGrace and sameSelection enforce exact contracts", () => {

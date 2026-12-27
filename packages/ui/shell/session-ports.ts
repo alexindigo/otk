@@ -176,7 +176,7 @@ export function sessionPorts(o: {
     mountDraftImageComposer: o.mountDraftImageComposer,
     composerTarget: () => {
       const title =
-        resources.entry(target.sidecarId, target.sessionID)?.title ??
+        resources.sessionTitle?.(target.sidecarId, target.sessionID) ??
           (session.state.info?.id === target.sessionID
             ? session.state.info.title
             : target.sessionID);
@@ -188,15 +188,17 @@ export function sessionPorts(o: {
     },
     failureTarget: () => ({
       ...target,
-      label: resources.entry(target.sidecarId, target.sessionID)?.title,
+      label: resources.sessionTitle?.(target.sidecarId, target.sessionID),
     }),
     failureExecutionName: () => {
-      const entry = resources.entry(target.sidecarId, target.sessionID);
-      if (!entry?.owner) return;
-      return resources.programs(target.sidecarId).profile(entry.owner)
+      const owner =
+        resources.entry(target.sidecarId, target.sessionID)?.owner ??
+          session.state.info?.owner;
+      if (!owner) return;
+      return resources.programs(target.sidecarId).profile(owner)
         ?.templateLabel ??
-        (entry.owner === "host"
-          ? instanceLabel({ id: entry.owner, kind: "host" })
+        (owner === "host"
+          ? instanceLabel({ id: owner, kind: "host" })
           : undefined);
     },
     directory: () => actions.directory(target),

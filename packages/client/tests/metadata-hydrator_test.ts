@@ -162,6 +162,16 @@ Deno.test("freshness predicates cover all 9 Review Section 4 mutation edge cases
     false,
   );
 
+  // A longer list, cached when the user opened the project, covers the need.
+  assertEquals(
+    isProjectSessionsFresh(
+      { ...baseCached, recentLimit: 20 },
+      baseSummary,
+      defaultSettings,
+    ),
+    true,
+  );
+
   // 9. JS null coercion guard: null lastActivity or sessionCount is NEVER fresh (0 <= n bug).
   assertEquals(
     isProjectSessionsFresh(
@@ -264,6 +274,67 @@ Deno.test("MetadataHydrator issues 0 RPCs when reload/restart shows unchanged ta
   await hydrator.drain();
   assertEquals(calls, []);
   hydrator.stop();
+});
+
+Deno.test("hydration waits for the active session, then reads only projects whose watermarks moved", async () => {
+  const storage = createMemoryCacheStorage();
+  const principalStore = fakePrincipalStore();
+  const options = { storage, principalStore, now: () => 1 };
+  const before = new LocalCache("http://localhost:1502", options);
+  before.setPrincipal("alice");
+  for (const directory of ["/same", "/opened", "/moved"]) {
+    await before.saveProject(cachedProject(directory, {
+      recentLimit: directory === "/opened" ? 20 : 10,
+    }));
+  }
+  // A page load: nothing is in memory yet.
+  const calls: string[] = [];
+  const hydrator = new MetadataHydrator({
+    cache: new LocalCache("http://localhost:1502", options),
+    settings: defaultSettings,
+    foregroundBusy: true,
+    rpc: {
+      taskSessions: () => Promise.reject(new Error("unexpected")),
+      projectSessions: (directory) => {
+        calls.push(`sessions:${directory}`);
+        return Promise.resolve(listPage([]));
+      },
+      projectTasks: (directory) => {
+        calls.push(`tasks:${directory}`);
+        return Promise.resolve([]);
+      },
+    },
+  });
+  try {
+    hydrator.sync({
+      summaries: {
+        "/same": summary("/same"),
+        "/opened": summary("/opened"),
+        "/moved": summary("/moved", { lastActivity: 2000, sessionCount: 6 }),
+      },
+      tasks: [],
+    });
+    assertEquals(hydrator.inFlightKey, undefined);
+    await hydrator.drain();
+    assertEquals(calls, []);
+
+    hydrator.setForegroundBusy(false);
+    await hydrator.drain();
+    assertEquals(calls, ["sessions:/moved"]);
+
+    // Selecting another session pauses the next step, not the plan.
+    hydrator.setForegroundBusy(true);
+    hydrator.sync({
+      summaries: { "/same": summary("/same", { taskVersion: 2 }) },
+    });
+    await hydrator.drain();
+    assertEquals(calls, ["sessions:/moved"]);
+    hydrator.setForegroundBusy(false);
+    await hydrator.drain();
+    assertEquals(calls, ["sessions:/moved", "tasks:/same"]);
+  } finally {
+    hydrator.stop();
+  }
 });
 
 Deno.test("MetadataHydrator enforces single-concurrency D148 order, reprioritizes on project switch without duplication, and pages tasks", async () => {
