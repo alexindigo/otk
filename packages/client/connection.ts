@@ -63,6 +63,38 @@ import {
   welcomed,
 } from "./server-continuity.ts";
 
+/** True when the runtime can inflate binary gzip WebSocket frames natively. */
+export function supportsGzipFrames(): boolean {
+  return typeof DecompressionStream === "function";
+}
+
+/** Decode an incoming WebSocket message (plain UTF-8 string or gzipped binary frame). */
+export function decodeWireFrame(data: unknown): string | Promise<string> {
+  if (typeof data === "string") return data;
+  if (data instanceof ArrayBuffer) {
+    return new Response(
+      new Blob([data]).stream().pipeThrough(
+        new DecompressionStream("gzip"),
+      ),
+    ).text();
+  }
+  if (ArrayBuffer.isView(data)) {
+    const copy = new Uint8Array(data.byteLength);
+    copy.set(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+    return new Response(
+      new Blob([copy]).stream().pipeThrough(
+        new DecompressionStream("gzip"),
+      ),
+    ).text();
+  }
+  if (data instanceof Blob) {
+    return new Response(
+      data.stream().pipeThrough(new DecompressionStream("gzip")),
+    ).text();
+  }
+  throw new TypeError("Unsupported WebSocket frame payload");
+}
+
 interface SocketAttachment {
   sentEpoch: number;
   baseline: boolean;
@@ -708,6 +740,9 @@ export class SidecarConnection {
           : "ws:";
       const socket = this.#socket = this.options.socket?.(url) ??
         new WebSocket(url);
+      if ("binaryType" in socket) {
+        (socket as { binaryType: string }).binaryType = "arraybuffer";
+      }
       const environment = this.#environment;
       const hidden = () => environment.lifecycle.visibility() === "hidden";
       const watchSilence = () => {
@@ -742,12 +777,13 @@ export class SidecarConnection {
               socketHeartbeat: true,
               inboxFlow: true,
               contentHead: true,
+              ...(supportsGzipFrames() ? { compress: "gzip" as const } : {}),
             }),
           );
         }
       };
       const inboxDelivery = new InboxReceiver();
-      socket.onmessage = ({ data }) => {
+      const handleRaw = (data: string) => {
         const attachment = this.#attachment;
         if (!current() || socket !== this.#socket || !attachment) return;
         let delivery: ReturnType<InboxReceiver["receive"]>;
@@ -783,6 +819,34 @@ export class SidecarConnection {
         ) {
           this.send({ t: "inbox.applied", credit: delivery.credit });
         }
+      };
+      let decodeChain: Promise<void> | undefined;
+      socket.onmessage = ({ data }) => {
+        if (!current() || socket !== this.#socket || !this.#attachment) return;
+        if (typeof data === "string" && !decodeChain) {
+          handleRaw(data);
+          return;
+        }
+        const previous = decodeChain
+          ? decodeChain.catch(() => {})
+          : Promise.resolve();
+        const next = previous.then(async () => {
+          if (!current() || socket !== this.#socket || !this.#attachment) {
+            return;
+          }
+          let raw: string;
+          try {
+            raw = await decodeWireFrame(data);
+          } catch {
+            this.#retire();
+            this.#schedule();
+            return;
+          }
+          handleRaw(raw);
+        }).finally(() => {
+          if (decodeChain === next) decodeChain = undefined;
+        });
+        decodeChain = next;
       };
       const receive = (frame: ServerFrame, attachment: SocketAttachment) => {
         if (
