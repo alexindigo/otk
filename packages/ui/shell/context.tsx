@@ -50,6 +50,7 @@ export interface ShellPorts {
         | "state"
         | "interaction"
         | "nativeSource"
+        | "toolDetail"
         | "projection"
         | "prepareSource"
         | "residentSource"

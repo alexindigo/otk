@@ -51,6 +51,11 @@ export const coreRequestMetadata: Readonly<Record<string, RequestMetadata>> = {
     pending: "Loading messages",
     presentation: "feature-owned",
   },
+  "session.part": {
+    kind: "read",
+    pending: "Loading details",
+    presentation: "feature-owned",
+  },
   "sessions.acknowledgeMissing": {
     kind: "mutation",
     pending: "Dismissing notice",
@@ -438,6 +443,16 @@ export interface RpcMethods
       & {
         load: import("./session-list.ts").LoadCoverage;
       };
+  };
+  "session.part": {
+    params: {
+      sessionID: string;
+      messageID: string;
+      partID: string;
+    };
+    result: {
+      part: import("./content.ts").Part;
+    };
   };
   "session.create": {
     params: {
