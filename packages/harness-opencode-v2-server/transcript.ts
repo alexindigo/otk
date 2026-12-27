@@ -145,6 +145,22 @@ interface CursorPrefetch {
   promise: Promise<PrefetchPage | undefined>;
 }
 
+/** Compute monotonic live sourceOrder when a native event lacks a durable
+ * sequence so live messages never sort before an acquired SQL baseline and get
+ * dropped by the client's acquired-range fence. */
+export function nextLiveSourceOrder(
+  baseline: Pick<Baseline, "source" | "order"> | undefined,
+  sequence: number | undefined,
+  nextRevision: () => number,
+): number {
+  if (baseline?.source?.startsWith("api")) return (baseline.order ?? 0) + 1;
+  if (sequence !== undefined) return sequence;
+  const revision = nextRevision();
+  return baseline?.order !== undefined
+    ? Math.max(Math.floor(baseline.order) + 1, revision)
+    : revision;
+}
+
 function replaceBaselineSession(baseline: Baseline, raw: NativeSession): void {
   baseline.raw = raw;
   baseline.presentation = undefined;
@@ -3974,9 +3990,7 @@ export class Transcript {
       const existing = baseline?.contexts.get(messageID);
       if (existing && !admitted) return existing;
       const context = {
-        order: baseline?.source?.startsWith("api")
-          ? (baseline.order ?? 0) + 1
-          : sequence ?? ++this.#revisions,
+        order: nextLiveSourceOrder(baseline, sequence, () => ++this.#revisions),
         replyTo: baseline?.turnAnchor ?? baseline?.prompt?.id,
       };
       this.#context(baseline, messageID, context);
@@ -4237,9 +4251,11 @@ export class Transcript {
             id,
             messageID,
             existing?.context ?? baseline?.contexts.get(messageID) ?? {
-              order: baseline?.source?.startsWith("api")
-                ? (baseline.order ?? 0) + 1
-                : sequence ?? ++this.#revisions,
+              order: nextLiveSourceOrder(
+                baseline,
+                sequence,
+                () => ++this.#revisions,
+              ),
             },
             text(d.parentID) ??
               text(
