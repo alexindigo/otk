@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { Page } from "@playwright/test";
+import { mkdir } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import type { Locator, Page } from "@playwright/test";
 import type {
   ProgramsFrame,
   ProjectOrderFrame,
@@ -536,3 +538,351 @@ for (const order of ["reply-first", "broadcast-first"] as const) {
   );
 }
 
+test("sessions.sidebar-a4-program-heading-typography", tags, async ({
+  page,
+  isolatedState: state,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  const [a] = await openSidebar(page, state);
+  const { id } = await state.product("programs.create", {
+    name: "Studio",
+    projects: [a.id],
+  });
+  const label = program(page, id);
+  const toggle = label.locator(".otk-section-toggle");
+  const name = label.locator(".otk-section-name");
+  const projectTitle = project(page, a.directories[0]).locator(
+    ".otk-sidebar-title-text",
+  );
+
+  for (
+    const [textScale, wantLabel, wantHeight, wantProject] of [
+      ["100", 11, 30, 13],
+      ["150", 16.5, 45, 19.5],
+    ] as const
+  ) {
+    await setTextSize(state, page, textScale);
+    await page.evaluate(() => document.fonts.ready);
+    const metrics = await toggle.evaluate((el) => {
+      const style = getComputedStyle(el);
+      const nameStyle = getComputedStyle(
+        el.querySelector(".otk-section-name")!,
+      );
+      const labelBox = el.closest(".otk-section-label")!
+        .getBoundingClientRect();
+      return {
+        fontSize: parseFloat(style.fontSize),
+        fontWeight: Number(style.fontWeight),
+        textTransform: nameStyle.textTransform,
+        height: Math.round(labelBox.height * 100) / 100,
+      };
+    });
+    const projectSize = await projectTitle.evaluate((el) =>
+      parseFloat(getComputedStyle(el).fontSize)
+    );
+    expect(metrics.fontSize).toBeCloseTo(wantLabel, 1);
+    expect(metrics.fontWeight).toBe(400);
+    expect(metrics.textTransform).toBe("uppercase");
+    expect(metrics.height).toBeGreaterThanOrEqual(wantHeight - 0.5);
+    expect(projectSize).toBeCloseTo(wantProject, 1);
+    await expect(name).toBeVisible();
+  }
+});
+
+for (const [width, height] of [[1440, 1000], [2000, 1196]] as const) {
+  test(`sessions.sidebar-a5-sticky-headings-${width}`, tags, async ({
+    page,
+    isolatedState: state,
+  }) => {
+    await page.setViewportSize({ width, height });
+    await state.product("prefs.set", { key: "animationsOff", value: true });
+
+    // Create enough projects across two programs to overflow Beta past the top at 2000x1196 as well.
+    const parent = join(dirname(state.directory), `sticky-${width}`);
+    await mkdir(parent, { recursive: true });
+    const extraDirs: string[] = [];
+    for (let i = 1; i <= 54; i++) {
+      const dir = join(parent, `proj-${String(i).padStart(2, "0")}`);
+      await mkdir(dir, { recursive: true });
+      extraDirs.push(dir);
+      await state.product("projects.add", { directory: dir });
+    }
+
+    const order = await openSidebar(page, state);
+    const byDir = new Map(order.map((p) => [p.directories[0], p.id]));
+    const firstBatch = extraDirs.slice(0, 18).map((d) => byDir.get(d)!);
+    const secondBatch = extraDirs.slice(18).map((d) => byDir.get(d)!);
+    const { id: alpha } = await state.product("programs.create", {
+      name: "Alpha",
+      projects: firstBatch,
+    });
+    const { id: beta } = await state.product("programs.create", {
+      name: "Beta",
+      projects: secondBatch,
+    });
+
+    const scroller = page.locator(".otk-inbox-scroll");
+    const alphaHeading = program(page, alpha);
+    const betaHeading = program(page, beta);
+    await expect(alphaHeading).toBeVisible();
+    await expect(betaHeading).toBeVisible();
+
+    for (const textScale of ["100", "150"] as const) {
+      await setTextSize(state, page, textScale);
+      await scroller.evaluate((el) => {
+        el.scrollTop = 0;
+      });
+      // Scroll partway through Alpha so Alpha's heading sticks at the scroller top.
+      await scroller.evaluate((el) => {
+        el.scrollTop = 220;
+      });
+      await page.evaluate(
+        () =>
+          new Promise<void>((resolve) =>
+            requestAnimationFrame(() => resolve())
+          ),
+      );
+
+      const stuck = await page.evaluate(
+        ({ alphaId }) => {
+          const scroll = document.querySelector(".otk-inbox-scroll")!;
+          const rail = document.querySelector(".otk-sidebar-rail")!;
+          const heading = document.querySelector(
+            `[data-program=${JSON.stringify(alphaId)}]`,
+          )!;
+          const sBox = scroll.getBoundingClientRect();
+          const hBox = heading.getBoundingClientRect();
+          const hit = document.elementFromPoint(
+            Math.round(hBox.left + hBox.width / 2),
+            Math.round(hBox.top + hBox.height / 2),
+          );
+          const headingBg = getComputedStyle(heading).backgroundColor;
+          const railBg = getComputedStyle(rail).backgroundColor;
+          return {
+            scrollTop: scroll.scrollTop,
+            scrollerTop: Math.round(sBox.top * 100) / 100,
+            headingTop: Math.round(hBox.top * 100) / 100,
+            headingBottom: Math.round(hBox.bottom * 100) / 100,
+            position: getComputedStyle(heading).position,
+            hitInsideHeading: !!hit && heading.contains(hit),
+            opaqueBg: headingBg === railBg && headingBg !== "rgba(0, 0, 0, 0)",
+          };
+        },
+        { alphaId: alpha },
+      );
+
+      expect(stuck.position).toBe("sticky");
+      expect(Math.abs(stuck.headingTop - stuck.scrollerTop))
+        .toBeLessThanOrEqual(
+          1.5,
+        );
+      expect(stuck.hitInsideHeading).toBe(true);
+      expect(stuck.opaqueBg).toBe(true);
+
+      // Keyboard focus on a row scrolled above or behind the sticky heading must not hide under it.
+      const firstRowButton = project(page, extraDirs[0]).locator(
+        ".otk-project-open",
+      );
+      await page.evaluate(() =>
+        (document.activeElement as HTMLElement | null)?.blur()
+      );
+      await firstRowButton.focus();
+      await page.evaluate(
+        () =>
+          new Promise<void>((resolve) =>
+            requestAnimationFrame(() => resolve())
+          ),
+      );
+      const focusCheck = await page.evaluate(
+        ({ alphaId, dir }) => {
+          const heading = document.querySelector(
+            `[data-program=${JSON.stringify(alphaId)}]`,
+          )!;
+          const row = document.querySelector(
+            `.otk-project-row[data-project=${JSON.stringify(dir)}]`,
+          )!;
+          return {
+            headingBottom: heading.getBoundingClientRect().bottom,
+            rowTop: row.getBoundingClientRect().top,
+          };
+        },
+        { alphaId: alpha, dir: extraDirs[0] },
+      );
+      expect(focusCheck.rowTop).toBeGreaterThanOrEqual(
+        focusCheck.headingBottom - 1.5,
+      );
+
+      // Also test focusing a row directly tucked behind the sticky heading.
+      await scroller.evaluate((el) => {
+        el.scrollTop = 16;
+      });
+      await page.evaluate(() =>
+        (document.activeElement as HTMLElement | null)?.blur()
+      );
+      await firstRowButton.focus();
+      await page.evaluate(
+        () =>
+          new Promise<void>((resolve) =>
+            requestAnimationFrame(() => resolve())
+          ),
+      );
+      const partialFocusCheck = await page.evaluate(
+        ({ alphaId, dir }) => {
+          const heading = document.querySelector(
+            `[data-program=${JSON.stringify(alphaId)}]`,
+          )!;
+          const row = document.querySelector(
+            `.otk-project-row[data-project=${JSON.stringify(dir)}]`,
+          )!;
+          return {
+            headingBottom: heading.getBoundingClientRect().bottom,
+            rowTop: row.getBoundingClientRect().top,
+          };
+        },
+        { alphaId: alpha, dir: extraDirs[0] },
+      );
+      expect(partialFocusCheck.rowTop).toBeGreaterThanOrEqual(
+        partialFocusCheck.headingBottom - 1.5,
+      );
+
+      // Scroll down into Beta so Alpha gives way and Beta sticks at the top.
+      await scroller.evaluate(
+        (el, betaId) => {
+          const betaEl = document.querySelector(
+            `[data-program=${JSON.stringify(betaId)}]`,
+          ) as HTMLElement;
+          const offset = betaEl.getBoundingClientRect().top -
+            el.getBoundingClientRect().top + el.scrollTop;
+          el.scrollTop = offset + 120;
+        },
+        beta,
+      );
+      await page.evaluate(
+        () =>
+          new Promise<void>((resolve) =>
+            requestAnimationFrame(() => resolve())
+          ),
+      );
+      const handedOff = await page.evaluate(
+        ({ alphaId, betaId }) => {
+          const scroll = document.querySelector(".otk-inbox-scroll")!;
+          const a = document.querySelector(
+            `[data-program=${JSON.stringify(alphaId)}]`,
+          )!.getBoundingClientRect();
+          const b = document.querySelector(
+            `[data-program=${JSON.stringify(betaId)}]`,
+          )!.getBoundingClientRect();
+          const s = scroll.getBoundingClientRect();
+          return {
+            alphaBottom: Math.round(a.bottom * 100) / 100,
+            betaTop: Math.round(b.top * 100) / 100,
+            scrollerTop: Math.round(s.top * 100) / 100,
+          };
+        },
+        { alphaId: alpha, betaId: beta },
+      );
+      expect(
+        Math.abs(handedOff.betaTop - handedOff.scrollerTop),
+      ).toBeLessThanOrEqual(1.5);
+      expect(handedOff.alphaBottom).toBeLessThanOrEqual(
+        handedOff.betaTop + 1.5,
+      );
+    }
+
+    // Drag a project onto a stuck program heading at 100% scale.
+    await setTextSize(state, page, "100");
+    await scroller.evaluate((el) => {
+      el.scrollTop = 180;
+    });
+    const dragPoint = async (loc: Locator) => {
+      const box = (await loc.boundingBox())!;
+      return {
+        x: Math.round(box.x + box.width / 2),
+        y: Math.round(box.y + box.height / 2),
+      };
+    };
+    const sourceRow = project(page, extraDirs[18]);
+    await sourceRow.scrollIntoViewIfNeeded();
+    const from = await dragPoint(sourceRow);
+    const to = await dragPoint(alphaHeading.locator(".otk-section-toggle"));
+    await page.mouse.move(from.x, from.y);
+    await page.mouse.down();
+    await page.mouse.move(to.x, to.y, { steps: 8 });
+    await expect(alphaHeading).toHaveClass(/is-drop-target/);
+    await page.mouse.up();
+    await expect(
+      alphaHeading.locator("..").locator(project(page, extraDirs[18])),
+    ).toBeVisible();
+
+    // Compact rail stays non-sticky.
+    await state.product("layout.patch", { leftCollapsed: true });
+    await expect(alphaHeading).toHaveClass(/is-compact/);
+    await expect(alphaHeading).toHaveCSS("position", "static");
+
+    const shotDir = process.env.OTK_CAPTURE_SIDEBAR_DIR;
+    if (shotDir && width === 1440) {
+      await state.product("layout.patch", { leftCollapsed: false });
+      await expect(alphaHeading).not.toHaveClass(/is-compact/);
+      await page.mouse.move(1, 1);
+      for (const dir of extraDirs.slice(0, 6)) {
+        await state.product("projects.visit", { directory: dir, active: true });
+      }
+      await state.product("prefs.set", { key: "theme", value: "otk-dark" });
+      await expect(page.locator("html")).toHaveAttribute(
+        "data-otk-theme",
+        "otk-dark",
+      );
+      await setTextSize(state, page, "100");
+      await page.evaluate(() => document.fonts.ready);
+      await scroller.evaluate((el) => {
+        el.scrollTop = 0;
+      });
+      await page.evaluate(() =>
+        new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
+      );
+      await page.screenshot({
+        path: join(shotDir, "sidebar-rest.png"),
+        animations: "disabled",
+      });
+      await scroller.evaluate((el) => {
+        el.scrollTop = 220;
+      });
+      await page.evaluate(() =>
+        new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
+      );
+      await page.screenshot({
+        path: join(shotDir, "sidebar-sticky-scrolled.png"),
+        animations: "disabled",
+      });
+      await setTextSize(state, page, "150");
+      await page.evaluate(() => document.fonts.ready);
+      await scroller.evaluate((el) => {
+        el.scrollTop = 220;
+      });
+      await page.evaluate(() =>
+        new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
+      );
+      await page.screenshot({
+        path: join(shotDir, "sidebar-text-150.png"),
+        animations: "disabled",
+      });
+      await setTextSize(state, page, "100");
+      await state.product("prefs.set", { key: "theme", value: "otk-light" });
+      await expect(page.locator("html")).toHaveAttribute(
+        "data-otk-theme",
+        "otk-light",
+      );
+      await page.evaluate(() => document.fonts.ready);
+      await scroller.evaluate((el) => {
+        el.scrollTop = 220;
+      });
+      await page.evaluate(() =>
+        new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
+      );
+      await page.screenshot({
+        path: join(shotDir, "sidebar-linen.png"),
+        animations: "disabled",
+      });
+    }
+  });
+}

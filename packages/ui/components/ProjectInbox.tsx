@@ -1184,6 +1184,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
           binding={intent}
           hasContent={section.value.nodes.length > 0}
           compact={collapsed()}
+          sticky={!collapsed()}
           controls={id}
           status={state()}
           light={() => <StatusLight state={state()} running={running()} />}

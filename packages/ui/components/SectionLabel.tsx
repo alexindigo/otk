@@ -19,6 +19,7 @@ export default function SectionLabel(props: {
   binding?: DisclosureState;
   hasContent?: boolean;
   compact: boolean;
+  sticky?: boolean;
   controls?: string;
   status: ProjectStatus;
   light?(): Element;
@@ -46,6 +47,7 @@ export default function SectionLabel(props: {
       {...native.attributes}
       class={["otk-section-label", paint()?.class, {
         "is-compact": props.compact,
+        "is-sticky": props.sticky && !props.compact,
         "is-lifted": props.lift,
         "otk-surface-lifted": props.lift,
         "is-drop-target": props.dropTarget,

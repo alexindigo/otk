@@ -171,7 +171,7 @@ Deno.test("program headings retain production type and compact row roles", async
     new URL("../components/SectionLabel.css", import.meta.url),
   );
   assertMatch(css, /grid-template-rows: minmax\(var\(--row-compact\), auto\);/);
-  assertMatch(css, /font: 600 var\(--text-meta\)/);
+  assertMatch(css, /font: 400 var\(--text-label\)/);
   assertMatch(css, /letter-spacing: 0?\.08em;/);
   assert(!css.includes("padding-inline-start: var(--selection-mark)"));
 });
