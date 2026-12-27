@@ -517,19 +517,14 @@ export class InboxFeature implements FrameSource {
   }
   #seenTerminal(id: string, user: string): number {
     const entry = this.index.getMetadata(id);
-    if (!entry) {
-      return Math.max(
-        this.#seen.get(user)?.get(id) ?? 0,
-        this.#runSeen.get(user)?.get(id) ?? 0,
-      );
-    }
-    const runID = this.supervision.terminalRun(entry);
+    const runID = entry && this.supervision.terminalRun(entry);
     return this.#seenForRun(id, user, runID);
   }
   #seenForRun(id: string, user: string, runID?: string): number {
-    return runID
-      ? this.stores.seen.runTerminal(user, id, runID)
-      : this.#seen.get(user)?.get(id) ?? 0;
+    return runID ? this.stores.seen.runTerminal(user, id, runID) : Math.max(
+      this.#seen.get(user)?.get(id) ?? 0,
+      this.#runSeen.get(user)?.get(id) ?? 0,
+    );
   }
   #directory(view: ViewLease): string | undefined {
     return view.directory ??

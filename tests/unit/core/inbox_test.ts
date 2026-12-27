@@ -573,6 +573,30 @@ test("restored finishes respect per-run seen marks and retire when native hydrat
       feature.states.get(entityKey("project", "/repo"))?.state,
       "none",
     );
+
+    // Post-hydration, a session without a runID still honors its session_run_seen mark.
+    index.upsert({
+      id: "s-run-seen",
+      directory: "/repo",
+      projectID: "p",
+      title: "Run seen",
+      timeCreated: 1,
+      timeUpdated: 500,
+      archived: false,
+      status: "idle",
+      activity: { terminal: 500, outcome: "succeeded" },
+      attention: {
+        permissions: 0,
+        questions: 0,
+        childPermissions: 0,
+        childQuestions: 0,
+      },
+    });
+    assertEquals(
+      feature.states.get(entityKey("session", "s-run-seen"))?.state,
+      "none",
+    );
+    assertEquals(feature.states.get(taskKey)?.state, "none");
   } finally {
     feature.close();
     await db.close();
