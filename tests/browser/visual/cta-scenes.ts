@@ -144,9 +144,6 @@ export async function openCtaScene(
     const failExecution = scene === "cta-retry-execution"
       ? await prepareFailedExecution(page, state)
       : undefined;
-    if (scene === "cta-delete-program") {
-      await state.product("programs.create", { name: "Review program" });
-    }
     if (scene === "cta-terminal-run") {
       await state.controller.call("scenario", {
         lease: state.lease.lease,
@@ -162,12 +159,21 @@ export async function openCtaScene(
     }
     await openParent(scene === "cta-confirm-close");
     switch (scene) {
-      case "cta-delete-program":
+      case "cta-delete-program": {
+        await page.locator(".otk-inbox-scroll").click({
+          button: "right",
+          position: { x: 45, y: 420 },
+        });
+        await page.getByRole("menuitem", { name: "New program" }).click();
+        const field = page.getByRole("textbox", { name: "New program" });
+        await field.fill("Review program");
+        await field.press("Enter");
         await page.getByRole("button", {
           name: "Program menu for Review program",
         }).click();
         await page.getByRole("menuitem", { name: "Delete program..." }).click();
         break;
+      }
       case "cta-retry-execution":
         await failExecution!();
         break;
