@@ -2,6 +2,7 @@
 import { assertEquals } from "@std/assert";
 import type { LoadCoverage } from "@otk/protocol";
 import {
+  showTailNewerLoading,
   transcriptAriaBusy,
   transcriptStatus,
 } from "../components/transcript-status.ts";
@@ -135,4 +136,93 @@ Deno.test("painted rows surface only explicit paging or post-paint history progr
   };
   assertEquals(transcriptAriaBusy(postPaintHistory), false);
   assertEquals(transcriptStatus(postPaintHistory), "Loading history");
+});
+
+Deno.test("showTailNewerLoading renders only on populated non-streaming transcripts that are behind or catching up", () => {
+  assertEquals(
+    showTailNewerLoading({
+      behind: true,
+      loadingNewer: false,
+      messageCount: 5,
+      liveStreaming: false,
+    }),
+    true,
+  );
+  assertEquals(
+    showTailNewerLoading({
+      behind: false,
+      loadingNewer: true,
+      messageCount: 5,
+      liveStreaming: false,
+    }),
+    true,
+  );
+  assertEquals(
+    showTailNewerLoading({
+      behind: true,
+      loadingNewer: true,
+      messageCount: 5,
+      liveStreaming: false,
+    }),
+    true,
+  );
+  assertEquals(
+    showTailNewerLoading({
+      behind: false,
+      loadingNewer: false,
+      messageCount: 5,
+      liveStreaming: false,
+    }),
+    false,
+  );
+  assertEquals(
+    showTailNewerLoading({
+      behind: true,
+      loadingNewer: true,
+      messageCount: 0,
+      liveStreaming: false,
+    }),
+    false,
+  );
+  assertEquals(
+    showTailNewerLoading({
+      behind: true,
+      loadingNewer: true,
+      messageCount: 5,
+      liveStreaming: true,
+    }),
+    false,
+  );
+  // Failed catch-up (pageError set, loadingNewer cleared) hides the loading
+  // indicator instead of spinning forever; starting a retry shows it again.
+  assertEquals(
+    showTailNewerLoading({
+      behind: true,
+      loadingNewer: false,
+      hasError: true,
+      messageCount: 5,
+      liveStreaming: false,
+    }),
+    false,
+  );
+  assertEquals(
+    showTailNewerLoading({
+      behind: true,
+      loadingNewer: true,
+      hasError: true,
+      messageCount: 5,
+      liveStreaming: false,
+    }),
+    true,
+  );
+  assertEquals(
+    showTailNewerLoading({
+      behind: true,
+      loadingNewer: false,
+      hasError: false,
+      messageCount: 5,
+      liveStreaming: false,
+    }),
+    true,
+  );
 });

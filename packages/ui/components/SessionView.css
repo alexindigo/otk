@@ -63,6 +63,12 @@
 .otk-message-flow .otk-transcript-delivery {
   margin-block-end: var(--message-gap);
 }
+.otk-transcript-tail-loading {
+  display: flex;
+  align-items: center;
+  padding-block: var(--space-3);
+  margin-block-end: var(--message-gap);
+}
 
 /* The transcript and notifications layer share one row above the dock. */
 .otk-transcript-stage {

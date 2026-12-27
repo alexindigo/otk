@@ -135,9 +135,15 @@ export { projectGroup } from "./inbox.ts";
 export {
   applyAuthoritativeHeldPreview,
   createTranscript,
+  isClockNewer,
+  isServerHeadNewer,
+  isTranscriptBehind,
   newestCommittedWindow,
+  reconcileServerHead,
+  shouldFollowUpCatchup,
   shouldJoinNewestRead,
   type TranscriptOwner,
+  type TranscriptServerHead,
   type TranscriptState,
   type TranscriptSyncState,
 } from "./transcript.ts";

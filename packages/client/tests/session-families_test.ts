@@ -608,3 +608,175 @@ Deno.test("createTaskNavigation current() without a path does not rewrite rememb
     replica.stop();
   }
 });
+
+Deno.test("closed unseen task root shows alone without a surface, deduplicates with an active helper, keeps sibling order, and leaves once seen", () => {
+  const project = { sidecarId: "local", directory: "/project" };
+  const task: TaskRecord = {
+    id: "main",
+    directory: project.directory,
+    name: "Main",
+    order: 0,
+    sessions: ["open-root", "closed-root"],
+  };
+  const taskKey = entityKey("task", taskEntityID("task", task.id));
+  const entities: Record<string, EntityState> = {
+    [taskKey]: {
+      ...presentedEntity("task", taskEntityID("task", task.id), "working"),
+      helpers: {
+        counts: { running: 2, needsYou: 0, finished: 0 },
+        ids: ["h1", "h2"],
+      },
+    },
+    [entityKey("session", "open-root")]: sessionEntity("open-root", "none"),
+    [entityKey("session", "h1")]: sessionEntity("h1", "working"),
+    [entityKey("session", "h2")]: sessionEntity("h2", "working"),
+    [entityKey("session", "closed-root")]: sessionEntity(
+      "closed-root",
+      "finished",
+    ),
+  };
+  const opened = new Map<string, { openedAt?: number }>([
+    ["open-root", { openedAt: 1 }],
+  ]);
+  const entries: Record<
+    string,
+    {
+      title: string;
+      parentID?: string;
+      timeCreated?: number;
+      hierarchy?: { rootID: string };
+    }
+  > = {
+    "open-root": { title: "Open root", timeCreated: 1 },
+    h1: {
+      title: "H1",
+      parentID: "open-root",
+      timeCreated: 10,
+      hierarchy: { rootID: "open-root" },
+    },
+    h2: {
+      title: "H2",
+      parentID: "open-root",
+      timeCreated: 20,
+      hierarchy: { rootID: "open-root" },
+    },
+    "closed-root": { title: "Closed root", timeCreated: 30 },
+    "closed-helper": {
+      title: "Closed helper",
+      parentID: "closed-root",
+      timeCreated: 40,
+      hierarchy: { rootID: "closed-root" },
+    },
+  };
+  const replica = createEntityStateStore({ read: () => entities });
+  try {
+    const nav = createTaskNavigation(() => task, undefined, {
+      entry: (_, id) => entries[id],
+      entities: () => replica,
+      opened: () => opened,
+    });
+    nav.accept({
+      ...project,
+      kind: "task",
+      taskID: task.id,
+      member: "open-root",
+    });
+
+    // Establish sibling order on open-root before closed-root appears.
+    entities[entityKey("session", "closed-root")] = sessionEntity(
+      "closed-root",
+      "none",
+    );
+    replica.observe([entityKey("session", "closed-root")], "live");
+    opened.set("h2", { openedAt: 50 });
+    assertEquals(
+      nav.current([trailCrumb("open-root")]).crumbs.map((c) => c.key),
+      ["open-root", "h2", "h1"],
+    );
+
+    // Closed unseen root with no helpers appears alone (1 item in its family,
+    // so OverflowRow paints no shared surface) and does not move open-root's siblings.
+    entities[entityKey("session", "closed-root")] = sessionEntity(
+      "closed-root",
+      "finished",
+    );
+    replica.observe([entityKey("session", "closed-root")], "live");
+    const solo = nav.current([trailCrumb("open-root")]);
+    assertEquals(
+      solo.crumbs.map((c) => [c.key, c.family, c.link, c.required]),
+      [
+        ["open-root", "open-root", undefined, true],
+        ["h2", "open-root", "child", true],
+        ["h1", "open-root", "peer", true],
+        ["closed-root", "closed-root", undefined, true],
+      ],
+    );
+    // Compatibility members keeps closed-root and excludes automatic helper h1.
+    assertEquals(
+      solo.members.map((m) => m.id),
+      ["open-root", "h2", "closed-root"],
+    );
+
+    // With an active helper on closed-root, the family appears once with one root.
+    entities[entityKey("session", "closed-helper")] = sessionEntity(
+      "closed-helper",
+      "working",
+    );
+    entities[taskKey] = {
+      ...presentedEntity("task", taskEntityID("task", task.id), "working"),
+      helpers: {
+        counts: { running: 3, needsYou: 0, finished: 0 },
+        ids: ["h1", "h2", "closed-helper"],
+      },
+    };
+    replica.observe([taskKey, entityKey("session", "closed-helper")], "live");
+    const withHelper = nav.current([trailCrumb("open-root")]);
+    assertEquals(
+      withHelper.crumbs.map((c) => [c.key, c.family, c.link, c.required]),
+      [
+        ["open-root", "open-root", undefined, true],
+        ["h2", "open-root", "child", true],
+        ["h1", "open-root", "peer", true],
+        ["closed-root", "closed-root", undefined, true],
+        ["closed-helper", "closed-root", "child", true],
+      ],
+    );
+    assertEquals(
+      withHelper.members.map((m) => m.id),
+      ["open-root", "h2", "closed-root"],
+    );
+
+    // Once closed-root is seen and its helper leaves, closed-root leaves the row.
+    entities[entityKey("session", "closed-root")] = sessionEntity(
+      "closed-root",
+      "none",
+    );
+    entities[entityKey("session", "closed-helper")] = sessionEntity(
+      "closed-helper",
+      "none",
+    );
+    entities[taskKey] = {
+      ...presentedEntity("task", taskEntityID("task", task.id), "working"),
+      helpers: {
+        counts: { running: 2, needsYou: 0, finished: 0 },
+        ids: ["h1", "h2"],
+      },
+    };
+    replica.observe(
+      [
+        taskKey,
+        entityKey("session", "closed-root"),
+        entityKey("session", "closed-helper"),
+      ],
+      "live",
+    );
+    const afterSeen = nav.current([trailCrumb("open-root")]);
+    assertEquals(
+      afterSeen.crumbs.map((c) => c.key),
+      ["open-root", "h2", "h1"],
+    );
+    assertEquals(afterSeen.members.map((m) => m.id), ["open-root", "h2"]);
+  } finally {
+    replica.stop();
+  }
+});

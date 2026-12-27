@@ -264,6 +264,21 @@ export interface TaskNavigation {
   draftTabs?(project: ProjectSelection): readonly PendingTaskMember[];
   creation(project?: ProjectSelection): CreateSessionIntent | undefined;
 }
+/** Every task root whose published entity requires visibility must appear in
+ * the strip even if its tab was closed, so a coloured task lamp always has a
+ * reachable tab that can acknowledge it. */
+export function requiredTaskRootIDs(
+  sessions: readonly string[],
+  entities: Pick<EntityStateStore, "get"> | undefined,
+  excluded: ReadonlySet<string>,
+): string[] {
+  if (!entities) return [];
+  return sessions.filter((id) =>
+    !excluded.has(id) &&
+    entityRequiresVisibility(entities.get(entityKey("session", id)))
+  );
+}
+
 export function createTaskNavigation(
   tasks: (project: ProjectSelection, id: string) => TaskRecord | undefined,
   factory: StateFactory = createState,
@@ -380,6 +395,14 @@ export function createTaskNavigation(
     const activeRoot = routeID && task
       ? familyAnchor(routeID, anchors, entry)
       : undefined;
+    const requiredTaskRoots = task
+      ? requiredTaskRootIDs(
+        task.sessions,
+        entities,
+        new Set([...pathByID.keys(), ...opened.keys()]),
+      )
+      : [];
+    const requiredTaskRootSet = new Set(requiredTaskRoots);
     const member = (id: string): TaskMember => {
       // Retain last-known attention for fitting across a disconnected gap;
       // do not paint a live lamp while the replica is stale.
@@ -443,6 +466,7 @@ export function createTaskNavigation(
           roots: task.sessions,
           activePath: path.map(({ id }) => id),
           opened,
+          requiredRoots: requiredTaskRoots,
           requiredHelpers,
           entry,
           activeRoot,
@@ -488,7 +512,8 @@ export function createTaskNavigation(
       ? sessions.flatMap((row): TaskMember[] => {
         if (
           !("sessionID" in row) ||
-          (!opened.has(row.sessionID) && row.sessionID !== pathSlot) ||
+          (!opened.has(row.sessionID) && row.sessionID !== pathSlot &&
+            !requiredTaskRootSet.has(row.sessionID)) ||
           (row.activePath && row.sessionID !== pathSlot)
         ) {
           return [];

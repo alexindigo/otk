@@ -10,6 +10,7 @@ import {
   shouldApplyFormsPendingRevision,
 } from "@otk/protocol";
 import type { SidecarConnection } from "./connection.ts";
+import { entityWorking, sessionRunning } from "./entity-state.ts";
 import { sessionKey } from "./index.ts";
 import type { IndexChanges } from "./index.ts";
 import { createTranscript, type TranscriptOwner } from "./transcript.ts";
@@ -110,6 +111,18 @@ export interface TranscriptsOwner {
   stop(): void;
 }
 
+/** Default quiet debounce before prefetching a behind background transcript. */
+export const DEFAULT_IDLE_PREFETCH_MS = 1500;
+
+/** Pure admission check for low-priority idle prefetch of behind background sessions. */
+export function canStartIdlePrefetch(input: {
+  foregroundBusy: boolean;
+  hasPolicy: boolean;
+  hasBehindCandidate: boolean;
+}): boolean {
+  return !input.foregroundBusy && input.hasPolicy && input.hasBehindCandidate;
+}
+
 /** The selected session can enter even when the shared pool is full.
  * Attention sessions still warm one at a time. */
 export function canAdmitTranscriptJob(input: {
@@ -183,9 +196,12 @@ export function createTranscripts(o: {
   onSessionOwner?(target: BodyTarget, owner: string): void;
   projectReleased?(target: BodyTarget): boolean;
   retainEntry?(target: BodyTarget): () => void;
+  /** Quiet debounce before background prefetch starts; injectable for deterministic tests. */
+  idlePrefetchMs?: number;
 }): TranscriptsOwner {
   const environment = o.environment ?? browserEnvironment();
   const clock = o.clock ?? transcriptClock(environment);
+  const idlePrefetchMs = o.idlePrefetchMs ?? DEFAULT_IDLE_PREFETCH_MS;
   const resources = new Map<
     string,
     { target: BodyTarget; owner: TranscriptOwner }
@@ -221,7 +237,8 @@ export function createTranscripts(o: {
     activeAttention = new Map<string, number>(),
     activeSelected = new Map<string, number>();
   const queued = new Map<string, number>(),
-    priorities = new Map<string, number>();
+    priorities = new Map<string, number>(),
+    prefetchTimers = new Map<string, unknown>();
   let demand: TranscriptDemand = { sessions: [] },
     timer: unknown,
     stopped = false,
@@ -248,6 +265,87 @@ export function createTranscripts(o: {
     const count = queued.get(server)! - 1;
     if (count) queued.set(server, count);
     else queued.delete(server);
+  };
+  const foregroundBusy = (server: string): boolean => {
+    if ((active.get(server) ?? 0) > 0 || (queued.get(server) ?? 0) > 0) {
+      return true;
+    }
+    if (demand.selected?.sidecarId === server) {
+      const selectedOwner = resources.get(key(demand.selected))?.owner;
+      if (
+        selectedOwner &&
+        (selectedOwner.state.loading || selectedOwner.state.paging ||
+          selectedOwner.state.loadingNewer)
+      ) return true;
+      const serverEntities = o.entities?.(server);
+      if (serverEntities) {
+        const selectedKey = entityKey("session", demand.selected.sessionID);
+        if (
+          entityWorking(serverEntities.get(selectedKey)) ||
+          sessionRunning(serverEntities, selectedKey)
+        ) return true;
+      }
+    }
+    return false;
+  };
+  const findBehindPrefetchTarget = (
+    server: string,
+  ): { target: BodyTarget; owner: TranscriptOwner } | undefined => {
+    let best: { target: BodyTarget; owner: TranscriptOwner } | undefined;
+    let bestRank = Infinity;
+    for (const [id, value] of resources) {
+      if (value.target.sidecarId !== server) continue;
+      const st = value.owner.state;
+      if (
+        st.temperature !== "warm" || !st.behind || st.loadingNewer ||
+        st.loading || st.pageError !== undefined ||
+        verdicts.refused(value.target) !== undefined ||
+        o.entry(server, value.target.sessionID)?.deleted
+      ) continue;
+      const r = rank(id);
+      if (!best || r < bestRank) {
+        best = value;
+        bestRank = r;
+      }
+    }
+    return best;
+  };
+  const cancelIdlePrefetch = (server: string) => {
+    const existing = prefetchTimers.get(server);
+    if (existing !== undefined) {
+      clock.clear(existing);
+      prefetchTimers.delete(server);
+    }
+  };
+  const scheduleIdlePrefetch = (server: string, reset = false) => {
+    if (stopped) return;
+    const candidate = findBehindPrefetchTarget(server);
+    if (!candidate) {
+      cancelIdlePrefetch(server);
+      return;
+    }
+    if (
+      !canStartIdlePrefetch({
+        foregroundBusy: foregroundBusy(server),
+        hasPolicy: policy(server) !== undefined,
+        hasBehindCandidate: true,
+      })
+    ) {
+      cancelIdlePrefetch(server);
+      return;
+    }
+    if (reset) cancelIdlePrefetch(server);
+    if (prefetchTimers.has(server)) return;
+    const handle = clock.set(() => {
+      if (prefetchTimers.get(server) === handle) prefetchTimers.delete(server);
+      if (stopped || foregroundBusy(server)) return;
+      const next = findBehindPrefetchTarget(server);
+      if (!next) return;
+      void next.owner.prefetchHead?.().finally(() => {
+        if (!stopped) scheduleIdlePrefetch(server);
+      });
+    }, idlePrefetchMs);
+    prefetchTimers.set(server, handle);
   };
   const pump = () => {
     if (stopped || applying) return;
@@ -313,6 +411,7 @@ export function createTranscripts(o: {
           activeAttention.set(server, (activeAttention.get(server) ?? 1) - 1);
         }
         pump();
+        scheduleIdlePrefetch(server);
       });
     }
   };
@@ -347,6 +446,7 @@ export function createTranscripts(o: {
       signal.addEventListener("abort", job.abort, { once: true });
       queue.push(job);
       queued.set(target.sidecarId, (queued.get(target.sidecarId) ?? 0) + 1);
+      cancelIdlePrefetch(target.sidecarId);
       pump();
     });
   const resource = (target: BodyTarget) => {
@@ -590,6 +690,7 @@ export function createTranscripts(o: {
           applying = false;
         }
         if (changed.length) pump();
+        scheduleIdlePrefetch(server);
       });
     };
     const releaseChanges = entities.observeChanges(update);
@@ -734,6 +835,12 @@ export function createTranscripts(o: {
         });
       }
       reconcile();
+      const touched = new Set<string>();
+      if (value.selected) touched.add(value.selected.sidecarId);
+      if (value.scope) touched.add(value.scope.sidecarId);
+      if (previous.selected) touched.add(previous.selected.sidecarId);
+      if (previous.scope) touched.add(previous.scope.sidecarId);
+      for (const server of touched) scheduleIdlePrefetch(server, true);
     },
     interact(ref) {
       if (stopped) return;
@@ -742,6 +849,7 @@ export function createTranscripts(o: {
         scope.interaction = clock.now();
         reconcile();
       }
+      scheduleIdlePrefetch(ref.sidecarId, true);
     },
     preload(target, ref, sessions) {
       if (stopped || o.entry(target.sidecarId, target.sessionID)?.deleted) {
@@ -822,6 +930,7 @@ export function createTranscripts(o: {
       }
       if (
         frame.t === "transcript.resume" ||
+        frame.t === "content.head" ||
         (frame.t === "transcript.invalidated" &&
           frame.sessionID !== undefined) ||
         (frame.t === "content" && !isAttentionOp(frame.event))
@@ -830,6 +939,7 @@ export function createTranscripts(o: {
           server,
           frame,
         );
+        if (frame.t === "content.head") scheduleIdlePrefetch(server);
       } else {for (
           const value of indexed
             ? resources.values()
@@ -846,9 +956,11 @@ export function createTranscripts(o: {
         frame.t === "welcome" || frame.t === "inbox.snapshot" ||
         (indexed && (!changes || changes.structural))
       ) reconcile();
+      if (frame.t === "welcome") scheduleIdlePrefetch(server);
     },
     clearCachedPreviews,
     removeServer(server) {
+      cancelIdlePrefetch(server);
       for (const [id, { target }] of opened) {
         if (target.sidecarId === server) dropOpened(id);
       }
@@ -891,6 +1003,8 @@ export function createTranscripts(o: {
       scopeWarm.clear();
       for (const id of opened.keys()) dropOpened(id);
       if (timer !== undefined) clock.clear(timer);
+      for (const handle of prefetchTimers.values()) clock.clear(handle);
+      prefetchTimers.clear();
       for (const value of resources.values()) value.owner.stop();
       resources.clear();
       createdReceipts.clear();

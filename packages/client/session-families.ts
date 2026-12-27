@@ -187,6 +187,7 @@ export function orderTaskFamilies(input: {
   roots: readonly string[];
   activePath: readonly string[];
   opened: ReadonlyMap<string, OpenedMark>;
+  requiredRoots?: readonly string[];
   requiredHelpers: readonly string[];
   entry: (id: string) => SessionFamilyEntry | undefined;
   activeRoot?: string;
@@ -215,6 +216,12 @@ export function orderTaskFamilies(input: {
   for (const id of input.opened.keys()) {
     const owner = familyAnchor(id, anchors, input.entry);
     if (owner) addTo(owner, id);
+  }
+  for (const id of input.requiredRoots ?? []) {
+    if (anchors.has(id)) {
+      requiredRoots.add(id);
+      addTo(id, id);
+    }
   }
   for (const id of input.requiredHelpers) {
     const owner = familyAnchor(id, anchors, input.entry);

@@ -245,6 +245,139 @@ export function mergeQuestionTurns(
   return turns.length ? turns : undefined;
 }
 
+export interface TranscriptServerHead {
+  clock?: ContentClock;
+  messageID?: string;
+  updatedAt?: number;
+}
+
+/** Whether `candidate` is strictly newer than `baseline` (or starts a new epoch). */
+export function isClockNewer(
+  candidate: ContentClock,
+  baseline: ContentClock,
+): boolean {
+  return candidate.epoch !== baseline.epoch || candidate.seq > baseline.seq;
+}
+
+/** Whether a received `content.head` watermark advances past the previously recorded head. */
+export function isServerHeadNewer(
+  next: TranscriptServerHead,
+  previous: TranscriptServerHead | undefined,
+): boolean {
+  if (!previous) return true;
+  if (next.clock && previous.clock) {
+    if (next.clock.epoch !== previous.clock.epoch) return true;
+    if (next.clock.seq !== previous.clock.seq) {
+      return next.clock.seq > previous.clock.seq;
+    }
+    if (next.messageID && next.messageID !== previous.messageID) return true;
+    if (
+      next.updatedAt !== undefined &&
+      (previous.updatedAt === undefined || next.updatedAt > previous.updatedAt)
+    ) return true;
+    return false;
+  }
+  if (next.clock && !previous.clock) return true;
+  if (!next.clock && previous.clock) {
+    return (next.updatedAt !== undefined && previous.updatedAt !== undefined &&
+      next.updatedAt > previous.updatedAt) ||
+      (!!next.messageID && next.messageID !== previous.messageID);
+  }
+  if (next.updatedAt !== undefined && previous.updatedAt !== undefined) {
+    return next.updatedAt > previous.updatedAt ||
+      (next.updatedAt === previous.updatedAt && !!next.messageID &&
+        next.messageID !== previous.messageID);
+  }
+  if (next.messageID && next.messageID !== previous.messageID) return true;
+  return next.updatedAt !== undefined && previous.updatedAt === undefined;
+}
+
+/** Single watermark owner deciding whether a transcript's local projection
+ * lags behind the server's latest `content.head` metadata. */
+export function isTranscriptBehind(
+  localClock: ContentClock | undefined,
+  serverHead: TranscriptServerHead | undefined,
+  hasMessage: (messageID: string) => boolean = () => false,
+): boolean {
+  if (!serverHead) return false;
+  if (serverHead.clock) {
+    if (!localClock) return true;
+    return isClockNewer(serverHead.clock, localClock);
+  }
+  if (serverHead.messageID) {
+    return !hasMessage(serverHead.messageID);
+  }
+  return true;
+}
+
+export interface ReconcileServerHeadInput {
+  serverHead: TranscriptServerHead | undefined;
+  headAtStart: TranscriptServerHead | undefined;
+  nextClock: ContentClock;
+  priorEpoch?: string;
+  priorOwner?: string;
+  nextOwner?: string;
+  hasMessage?: (messageID: string) => boolean;
+}
+
+/** Reconcile pending serverHead against an accepted authoritative page.
+ * Retires heads belonging to a replaced stream epoch or replaced owner while
+ * preserving newer heads that arrived after the read began. */
+export function reconcileServerHead(
+  input: ReconcileServerHeadInput,
+): { serverHead: TranscriptServerHead | undefined; behind: boolean } {
+  let head = input.serverHead;
+  if (head) {
+    const unchanged = head === input.headAtStart;
+    if (unchanged && !head.clock) {
+      head = undefined;
+    } else if (head.clock && head.clock.epoch !== input.nextClock.epoch) {
+      const epochReplaced = (input.priorEpoch !== undefined &&
+        head.clock.epoch === input.priorEpoch) ||
+        (input.priorOwner !== undefined &&
+          input.nextOwner !== undefined &&
+          input.priorOwner !== input.nextOwner &&
+          unchanged) ||
+        (input.priorEpoch === undefined && unchanged);
+      if (epochReplaced) {
+        head = undefined;
+      }
+    }
+  }
+  const behind = isTranscriptBehind(
+    input.nextClock,
+    head,
+    input.hasMessage,
+  );
+  return {
+    serverHead: behind ? head : undefined,
+    behind,
+  };
+}
+
+export interface FollowUpCatchupInput {
+  behind: boolean;
+  temperature: Temperature;
+  fetching: boolean;
+  missing: boolean;
+  cause: string;
+  serverHead: TranscriptServerHead | undefined;
+  headAtStart: TranscriptServerHead | undefined;
+}
+
+/** Whether a settled newest-page read should immediately trigger one follow-up
+ * catch-up read because a newer head arrived mid-flight while on screen. */
+export function shouldFollowUpCatchup(input: FollowUpCatchupInput): boolean {
+  return input.behind &&
+    input.temperature === "screen" &&
+    !input.fetching &&
+    !input.missing &&
+    input.cause !== "head-repair" &&
+    input.serverHead !== undefined &&
+    input.serverHead !== input.headAtStart &&
+    isServerHeadNewer(input.serverHead, input.headAtStart);
+}
+
 export interface TranscriptState {
   questionTurns?: MessagePage["questionTurns"];
   presence: TranscriptPresence;
@@ -274,6 +407,9 @@ export interface TranscriptState {
   selection?: Selection;
   info?: ContentSession;
   clock?: ContentClock;
+  serverHead?: TranscriptServerHead;
+  behind: boolean;
+  loadingNewer: boolean;
   version?: TranscriptVersion;
   latestPrompt?: LatestPrompt;
   content: ContentState;
@@ -339,6 +475,7 @@ export interface TranscriptOwner {
   /** Coalesced read-only recovery of missing correlated send identities. */
   reconcile(messageIDs: readonly string[]): Promise<void>;
   pin(keys: readonly string[]): () => void;
+  prefetchHead?(): Promise<void>;
   refetch(): Promise<void>;
   receive(sidecarId: string, frame: ServerFrame): void;
   older(): Promise<void>;
@@ -915,6 +1052,8 @@ export function createTranscript(
     recovering: [],
     content: emptyContent(),
     loading: false,
+    behind: false,
+    loadingNewer: false,
     paging: false,
     exhausted: false,
     continuity: "ready",
@@ -1043,6 +1182,9 @@ export function createTranscript(
   let clock: ContentClock | undefined;
   // Keep the last accepted clock even when live admission drops its clock.
   let lastClock: ContentClock | undefined;
+  let serverHead: TranscriptServerHead | undefined;
+  let replacedEpoch: string | undefined;
+  const hasMessage = (id: string) => !!projection.state.messagesByID[id];
   // Earlier reads can overlap live changes, including removals of bodies yet
   // to be acquired. Keep only bounded clocked identity evidence, not bodies.
   const mutations = new Map<
@@ -1238,6 +1380,7 @@ export function createTranscript(
     if (resolution.kind === "clear-loading-retained") {
       setState((draft) => {
         draft.loading = false;
+        draft.loadingNewer = false;
         draft.continuity = "ready";
       });
       return;
@@ -1246,6 +1389,7 @@ export function createTranscript(
       missing = true;
       setState((draft) => {
         draft.loading = false;
+        draft.loadingNewer = false;
         draft.continuity = "missing";
         draft.load = undefined;
       });
@@ -1430,6 +1574,7 @@ export function createTranscript(
     if (transient) schedule();
     setState((draft) => {
       draft.loading = transient && !hasBaseline && !draft.messageIDs.length;
+      draft.loadingNewer = false;
       draft.paging = false;
       draft.continuity = "missing";
       draft.load = undefined;
@@ -1456,6 +1601,7 @@ export function createTranscript(
     retireAttention();
     setState((draft) => {
       draft.loading = false;
+      draft.loadingNewer = false;
       draft.paging = false;
       draft.continuity = "missing";
       draft.load = undefined;
@@ -1580,12 +1726,15 @@ export function createTranscript(
     | "latest"
     | "send"
     | "retry"
-    | "head-repair";
+    | "head-repair"
+    | "catchup"
+    | "prefetch";
   const reconcileNewest = (
     page: MessagePage,
     replay: readonly ClockedContent[],
     cause: NewestCause,
     clearLoad = false,
+    headAtStart?: TranscriptServerHead,
   ) => {
     const { items, session: info } = page;
     const live = [...buffer, ...page.catchup].flatMap(({ clock, event }) =>
@@ -1609,7 +1758,11 @@ export function createTranscript(
     const recovering = state.recovering.filter((value) =>
       !pageIDs.has(value.messageID)
     );
-    clock = lastClock = replay.at(-1)?.clock ?? page.clock;
+    const priorEpoch = lastClock?.epoch ?? clock?.epoch ?? replacedEpoch;
+    const priorOwner = state.info?.owner;
+    const nextClock = replay.at(-1)?.clock ?? page.clock;
+    clock = lastClock = nextClock;
+    replacedEpoch = undefined;
     if (clock.epoch !== mutationEpoch) resetMutations(clock.epoch);
     for (const frame of [...page.catchup, ...replay]) noteMutation(frame);
     authority = page.version;
@@ -1666,7 +1819,20 @@ export function createTranscript(
       draft.insertion = insertion(draft.revision + 1) ?? draft.insertion;
       publishGaps(draft);
       draft.info = info;
-      draft.clock = clock;
+      draft.clock = nextClock;
+      const reconciledHead = reconcileServerHead({
+        serverHead,
+        headAtStart,
+        nextClock,
+        priorEpoch,
+        priorOwner,
+        nextOwner: info.owner,
+        hasMessage,
+      });
+      serverHead = reconciledHead.serverHead;
+      draft.serverHead = serverHead;
+      draft.behind = reconciledHead.behind;
+      draft.loadingNewer = false;
       draft.version = authority;
       draft.latestPrompt = latestPrompt;
       draft.content = content;
@@ -1677,9 +1843,39 @@ export function createTranscript(
     });
     persistCachedWindow();
     reportSessionMetadata(info);
-    // Head repair's caller will run the batch. Otherwise only an on-screen
-    // transcript bridges automatically, after newest waiters can settle.
+    // If a newer content.head arrived mid-flight while on screen, schedule one
+    // follow-up catch-up read once this settled read finishes finalizing.
     if (
+      shouldFollowUpCatchup({
+        behind: state.behind,
+        temperature: state.temperature,
+        fetching,
+        missing,
+        cause,
+        serverHead,
+        headAtStart,
+      })
+    ) {
+      const request = load;
+      queueMicrotask(() => {
+        if (
+          request === load &&
+          shouldFollowUpCatchup({
+            behind: state.behind,
+            temperature: state.temperature,
+            fetching,
+            missing,
+            cause,
+            serverHead,
+            headAtStart,
+          })
+        ) {
+          void reacquireNewest("catchup");
+        }
+      });
+    } else if (
+      // Head repair's caller will run the batch. Otherwise only an on-screen
+      // transcript bridges automatically, after newest waiters can settle.
       cause !== "head-repair" && state.gaps.length &&
       state.temperature === "screen"
     ) {
@@ -1730,12 +1926,19 @@ export function createTranscript(
     };
     const hasCachedPreview = !hasBaseline && state.syncState === "cached" &&
       state.messageIDs.length > 0;
+    const headAtStart = serverHead;
+    const keepPaintedCatchup = (cause === "catchup" || cause === "prefetch") &&
+      hasBaseline && state.messageIDs.length > 0;
     fetching = true;
     buffer = [];
     bufferBytes = 0;
     missing = false;
     setState((draft) => {
-      draft.loading = !(hasCachedPreview && !recovering);
+      draft.loading = keepPaintedCatchup
+        ? false
+        : !(hasCachedPreview && !recovering);
+      draft.loadingNewer = keepPaintedCatchup ||
+        ((cause === "catchup" || cause === "retry") && draft.behind);
       draft.paging = false;
       draft.continuity = recovering
         ? "missing"
@@ -1840,7 +2043,7 @@ export function createTranscript(
       // If bodies painted early, subsequent metadata retirement compares with
       // the body that actually painted, not the earlier admission baseline.
       painted = { ...witness, clock: nextClock };
-      reconcileNewest(page, replay, cause, clearLoad);
+      reconcileNewest(page, replay, cause, clearLoad, headAtStart);
       queueMicrotask(reserve);
       deliveryDiagnostics.record({
         ...target,
@@ -1939,12 +2142,33 @@ export function createTranscript(
         }
         publishGaps(draft);
         draft.clock = delta.clock;
+        const stillBehind = isTranscriptBehind(
+          delta.clock,
+          serverHead,
+          hasMessage,
+        );
+        if (!stillBehind) serverHead = undefined;
+        draft.serverHead = serverHead;
+        draft.behind = stillBehind;
       });
       if (
         delta.events.some(({ event }) =>
           event.op === "message.upsert" || event.op === "message.remove"
         )
       ) trim();
+    } else if (serverHead) {
+      const stillBehind = isTranscriptBehind(
+        delta.clock,
+        serverHead,
+        hasMessage,
+      );
+      if (!stillBehind) {
+        serverHead = undefined;
+        setState((draft) => {
+          draft.serverHead = undefined;
+          draft.behind = false;
+        });
+      }
     }
     clock = lastClock = delta.clock;
     refreshAttention();
@@ -1976,6 +2200,8 @@ export function createTranscript(
     buffer = [];
     bufferBytes = 0;
     clock = lastClock = undefined;
+    serverHead = undefined;
+    replacedEpoch = undefined;
     resetMutations();
     resuming = false;
     authority = undefined;
@@ -2007,6 +2233,9 @@ export function createTranscript(
       draft.info = undefined;
       draft.load = undefined;
       draft.clock = undefined;
+      draft.serverHead = undefined;
+      draft.behind = false;
+      draft.loadingNewer = false;
       draft.version = undefined;
       draft.questionTurns = undefined;
       draft.latestPrompt = undefined;
@@ -2402,6 +2631,9 @@ export function createTranscript(
           open(target);
           return;
         }
+        if (value === "screen" && state.behind && !fetching && !missing) {
+          void reacquireNewest("catchup");
+        }
         if (retentionChanged && value !== "cold") {
           trim();
           reserve();
@@ -2429,8 +2661,12 @@ export function createTranscript(
         toolListeners.clear();
       } else if (previous === "cold") open(target);
       else {
-        if (value === "screen") refreshAttention();
-        else {
+        if (value === "screen") {
+          refreshAttention();
+          if (state.behind && !fetching && !missing) {
+            void reacquireNewest("catchup");
+          }
+        } else {
           retireReadNotice();
           retireAttention();
         }
@@ -2606,6 +2842,13 @@ export function createTranscript(
         if (release()) trim();
       };
     },
+    prefetchHead() {
+      if (
+        !selected || state.temperature !== "warm" || !state.behind ||
+        fetching || missing
+      ) return Promise.resolve();
+      return reacquireNewest("prefetch");
+    },
     refetch: () => reacquireNewest("retry", true),
     latestPrompt: () => state.latestPrompt,
     usesMetadata: (ids) =>
@@ -2734,15 +2977,22 @@ export function createTranscript(
           (observedWitness?.owner.instanceID !== key.instanceID ||
             state.info?.owner !== key.instanceID);
         if (ownerChanged) {
+          replacedEpoch = lastClock?.epoch ?? clock?.epoch ??
+            serverHead?.clock?.epoch ?? replacedEpoch;
           authority = undefined;
           observedWitness = { owner: key, version: frame.version };
           scheduledWake = undefined;
           ownerMismatchRetried = false;
           clock = lastClock = undefined;
+          serverHead = undefined;
           resetMutations();
           uninterruptedLive = false;
           sources.invalidate();
           missing = true;
+          setState((draft) => {
+            draft.serverHead = undefined;
+            draft.behind = false;
+          });
           void reacquireNewest("invalidated");
           return;
         }
@@ -2792,6 +3042,37 @@ export function createTranscript(
           console.error("Transcript resume diagnostic", target, cause);
         }
         resumeMiss();
+        return;
+      }
+      if (frame.t === "content.head") {
+        if (frame.sessionID !== selected.sessionID) return;
+        const nextHead: TranscriptServerHead = {
+          ...(frame.clock ? { clock: frame.clock } : {}),
+          ...(frame.messageID ? { messageID: frame.messageID } : {}),
+          ...(frame.updatedAt !== undefined
+            ? { updatedAt: frame.updatedAt }
+            : {}),
+        };
+        if (isServerHeadNewer(nextHead, serverHead)) {
+          serverHead = !nextHead.clock && serverHead?.clock
+            ? { ...serverHead, ...nextHead, clock: serverHead.clock }
+            : nextHead;
+        }
+        const behind = isTranscriptBehind(clock, serverHead, hasMessage);
+        if (!behind) serverHead = undefined;
+        if (
+          state.behind !== behind || state.serverHead !== serverHead
+        ) {
+          setState((draft) => {
+            draft.serverHead = serverHead;
+            draft.behind = behind;
+          });
+        }
+        if (
+          behind && state.temperature === "screen" && !fetching && !missing
+        ) {
+          void reacquireNewest("catchup");
+        }
         return;
       }
       if (frame.t !== "content") return;
@@ -2918,6 +3199,16 @@ export function createTranscript(
           setState((draft) => {
             applyLive(draft, frame.event, uninterruptedLive);
             draft.clock = clock;
+            if (serverHead) {
+              const stillBehind = isTranscriptBehind(
+                clock,
+                serverHead,
+                hasMessage,
+              );
+              if (!stillBehind) serverHead = undefined;
+              draft.serverHead = serverHead;
+              draft.behind = stillBehind;
+            }
             draft.insertion = insertion(draft.revision + 1) ?? draft.insertion;
             if (frame.event.op === "message.remove" && draft.gaps.length) {
               publishGaps(draft);

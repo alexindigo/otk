@@ -48,15 +48,17 @@ export function placeProjectRow(
   );
 }
 
-/** Live children need their parent for context. Archived children already
- * have their own disclosure and cannot lift a quiet parent into Active. */
+/** Live children need their parent for context. Archived or inactive children
+ * cannot lift a quiet inactive parent back into Active. */
 export function projectBranchPlacement(
   parent: Partial<RowPlacement>,
   children: readonly Partial<RowPlacement>[],
 ): RowPlacement | undefined {
   if (
     parent.section !== "inactive" ||
-    !children.some((child) => child.section === "live")
+    !children.some((child) =>
+      child.section === "live" && !(child.inactivePolicy ?? child.inactive)
+    )
   ) return;
   return rowPlacement(
     { section: "live", annotation: parent.annotation },

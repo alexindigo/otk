@@ -4,6 +4,13 @@
 
 #### Fix
 
+- **Task lamps match clickable tabs, archived tabs close, and inactive projects
+  stay inactive:** closed task roots with an unseen finish or active work now
+  appear in the task strip so any coloured task lamp can be cleared,
+  pre-hydration restored finishes respect per-run acknowledgements and retire
+  when native lookup confirms a session is gone, archiving a session closes its
+  open tab mark, and marking a project inactive acknowledges older non-active
+  unseen finishes so only live work or new finishes reactivate it.
 - **Newly added projects stay in Active without a false green lamp:** adding a
   project no longer flashes a green working lamp before any session exists, and
   an explicitly added project with zero sessions stays in the Active list

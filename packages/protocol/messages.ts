@@ -97,6 +97,7 @@ export type ClientFrame =
     transcriptResume?: true;
     socketHeartbeat?: true;
     inboxFlow?: true;
+    contentHead?: true;
     attentionWatermark?: number;
   }
   | ({ t: "view" } & import("./view.ts").ViewLease)
@@ -136,6 +137,7 @@ type ServerMessage =
     transcriptResume?: true;
     transcriptReadOutcomes?: true;
     inboxFlow?: true;
+    contentHead?: true;
     messages: MessagePolicy;
     hydrationSettings?: import("./settings.ts").HydrationSettings;
     attachments?: AttachmentPolicy & { uploadbytes: number };
@@ -248,6 +250,7 @@ type ServerMessage =
     epoch?: number;
   }
   | { t: "content"; sessionID: string; event: ContentOp; clock?: ContentClock }
+  | ContentHeadFrame
   | { t: "bootstrap.complete" }
   | ({ t: "transcript.invalidated" } & TranscriptInvalidation)
   | {
@@ -258,6 +261,14 @@ type ServerMessage =
     protocol?: number;
     build?: string;
   };
+
+export interface ContentHeadFrame {
+  t: "content.head";
+  sessionID: string;
+  clock?: ContentClock;
+  messageID?: string;
+  updatedAt?: number;
+}
 
 export interface OpenedEcho {
   sessionID: string;
