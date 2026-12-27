@@ -23,6 +23,7 @@ Deno.test("groupOverflowItems groups consecutive items with the same key and kee
     { key: "r2", family: "r2" },
     { key: "wait", family: undefined },
     { key: "h3", family: "r1" },
+    { key: "h4", family: "r1" },
   ];
   assertEquals(
     groupOverflowItems(items, (item) => item.family).map((g) => [
@@ -33,7 +34,7 @@ Deno.test("groupOverflowItems groups consecutive items with the same key and kee
       ["r1", ["r1", "h1", "h2"]],
       ["r2", ["r2"]],
       ["wait", ["wait"]],
-      ["r1#1", ["h3"]],
+      ["r1#1", ["h3", "h4"]],
     ],
   );
   assertEquals(groupOverflowItems([], () => undefined), []);

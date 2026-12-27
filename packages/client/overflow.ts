@@ -76,16 +76,18 @@ export function groupOverflowItems<T extends { key: string }>(
 ): OverflowGroup<T>[] {
   const groups: OverflowGroup<T>[] = [];
   const counts = new Map<string, number>();
+  let currentRaw: string | undefined;
   for (const item of items) {
     const raw = group(item) ?? item.key;
     const last = groups.at(-1);
-    if (last && last.key === raw) {
+    if (last && currentRaw === raw) {
       (last.items as T[]).push(item);
     } else {
       const seen = counts.get(raw) ?? 0;
       counts.set(raw, seen + 1);
       const key = seen === 0 ? raw : `${raw}#${seen}`;
       groups.push({ key, items: [item] });
+      currentRaw = raw;
     }
   }
   return groups;
