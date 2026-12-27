@@ -1243,3 +1243,46 @@ Deno.test("2.393: insertOrderedKey keeps sourceOrder monotonic across a sourceOr
   assertEquals(projection.state.messageIDs, ["p0", "p1", "u", "p2", "p3"]);
   assertEquals(projection.state.replyIDs, ["p0", "p1", "send_u", "p2", "p3"]);
 });
+
+Deno.test("2.389: reconcile updates an inbox prompt promoted to committed history even with a matching revision", () => {
+  const projection = createTranscriptProjection();
+  const queued: Message = {
+    id: "msg_queued",
+    sessionID: "tstv1-s",
+    role: "user",
+    time: { created: 10 },
+    inbox: { delivery: "queue" },
+    parts: [{ id: "p1", kind: "text", synthetic: false, blocks: [] }],
+  };
+  const newer: Message = {
+    id: "msg_newer",
+    sessionID: "tstv1-s",
+    role: "user",
+    time: { created: 20 },
+    parts: [{ id: "p2", kind: "text", synthetic: false, blocks: [] }],
+  };
+  const source = {
+    clock: { epoch: "e1", seq: 1 },
+    revisions: { msg_queued: 1, msg_newer: 1 },
+  };
+  projection.reconcile([newer, queued], source);
+  assertEquals(projection.state.messageIDs, ["msg_newer", "msg_queued"]);
+  assertEquals([...projection.state.queuedIDs], ["msg_queued"]);
+
+  const promoted: Message = {
+    id: "msg_queued",
+    sessionID: "tstv1-s",
+    role: "user",
+    time: { created: 10 },
+    parts: [{ id: "p1", kind: "text", synthetic: false, blocks: [] }],
+  };
+  projection.reconcile([promoted, newer], source);
+  assertEquals(projection.state.messageIDs, ["msg_queued", "msg_newer"]);
+  assertEquals([...projection.state.queuedIDs], []);
+  assertEquals(
+    projection.state.messagesByID["msg_queued"].role === "user"
+      ? projection.state.messagesByID["msg_queued"].inbox
+      : undefined,
+    undefined,
+  );
+});

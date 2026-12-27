@@ -602,7 +602,8 @@ export function createTranscriptProjection(): TranscriptProjection {
       previous?.time.created === next?.time.created &&
       previous?.sourceOrder === next?.sourceOrder &&
       (previous?.role !== "user" || next?.role !== "user" ||
-        previous.origin === next.origin) &&
+        previous.origin === next.origin &&
+          !!previous.inbox === !!next.inbox) &&
       oldTurn === newTurn &&
       oldUnfinished === newUnfinished
     ) return;
@@ -1434,8 +1435,9 @@ export function createTranscriptProjection(): TranscriptProjection {
         const { id } = message;
         const previous = read(id), known = witnesses.get(id);
         const epoch = source?.clock.epoch, revision = source?.revisions?.[id];
-        const equal = previous && (known && known.epoch === epoch &&
-            known.revision === revision || sameMessage(previous, message));
+        const equal = previous && inboxRank(previous) === inboxRank(message) &&
+          (known && known.epoch === epoch &&
+              known.revision === revision || sameMessage(previous, message));
         const next = equal ? previous : retainStreamMessage(previous, message);
         const body = !equal && previous ? retainParts(previous, next) : next;
         if (parked.has(id)) merge(body);
