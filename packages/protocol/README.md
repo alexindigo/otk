@@ -33,8 +33,10 @@ renders the supplied labels; automatic approval selects by semantic kind.
 
 `PROTOCOL_VERSION` changes only for incompatible wire changes. New optional
 fields and ignorable additive messages do not require a bump while existing
-consumers retain their contract. The optional entity map and ignored entity
-operations in 4b785f13 did not require its 20-to-21 bump; 21 remains unchanged.
+consumers retain their contract. `EntityState.stateSince` is an additive
+optional wall-clock ms timestamp published on `project` entities; older clients
+ignore it. The optional entity map and ignored entity operations in 4b785f13 did
+not require its 20-to-21 bump; 21 remains unchanged.
 
 An incompatible hello receives
 `{t:"error",code:"protocol",reason:"client-outdated",protocol,build}` before a

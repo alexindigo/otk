@@ -37,6 +37,11 @@ import {
   TaskHelperRoster,
 } from "./task-helpers.ts";
 import type { TerminalTracking } from "../terminals/tracking.ts";
+import {
+  decideProjectStateSince,
+  type ProjectStateTracker,
+  type StoredProjectState,
+} from "./project-state-since.ts";
 
 export const PERMISSION_GRACE_MS = 2000;
 
@@ -52,6 +57,7 @@ export function sessionTerminals(
 
 interface EntityClock {
   now(): number;
+  wallNow?(): number;
   set(run: () => void, delay: number): unknown;
   clear(timer: unknown): void;
 }
@@ -80,6 +86,7 @@ export function permissionSlot(
 }
 const systemClock: EntityClock = {
   now: () => performance.now(),
+  wallNow: () => Date.now(),
   set: (run, delay) => setTimeout(run, delay),
   clear: (timer) => clearTimeout(timer as number),
 };
@@ -158,6 +165,7 @@ interface Tally {
   graced: number;
   requests: Map<string, number>;
   runStarts: Map<number, number>;
+  finishTimes: Map<number, number>;
 }
 /** One session's share of its aggregates. */
 interface Contribution {
@@ -166,6 +174,7 @@ interface Contribution {
   graced: number;
   requests: readonly string[];
   runStartedAt?: number;
+  finishedAt?: number;
 }
 export type CheckoutFinishBucket = "direct" | "unlisted" | "suppressed";
 
@@ -197,6 +206,7 @@ export function checkoutContribution(
   }
   return {
     ...contribution,
+    finishedAt: undefined,
     counts: {
       ...contribution.counts,
       finished: 0,
@@ -237,6 +247,7 @@ function tally(): Tally {
     graced: 0,
     requests: new Map(),
     runStarts: new Map(),
+    finishTimes: new Map(),
   };
 }
 function add(target: Tally, value: Contribution | Tally, sign: 1 | -1): void {
@@ -264,6 +275,16 @@ function add(target: Tally, value: Contribution | Tally, sign: 1 | -1): void {
     if (next) target.runStarts.set(at, next);
     else target.runStarts.delete(at);
   }
+  const finishes = "finishTimes" in value
+    ? value.finishTimes
+    : value.finishedAt === undefined
+    ? []
+    : [[value.finishedAt, 1] as const];
+  for (const [at, count] of finishes) {
+    const next = (target.finishTimes.get(at) ?? 0) + sign * count;
+    if (next) target.finishTimes.set(at, next);
+    else target.finishTimes.delete(at);
+  }
 }
 
 /** Decision 62: the one per-user state of every entity, updated from signals.
@@ -285,12 +306,18 @@ export class EntityStates {
   #own = new Map<string, EntityCounts>();
   #restoredFinishes = new Map<
     string,
-    { checkout: string; bucket: "direct" | "unlisted"; task?: string }
+    {
+      checkout: string;
+      bucket: "direct" | "unlisted";
+      task?: string;
+      finishedAt?: number;
+    }
   >();
   #unlistedCheckoutFinishes = new Map<
     string,
-    { finished: number; unseen: number }
+    { finished: number; unseen: number; finishTimes: Map<number, number> }
   >();
+  #projectTrackers = new Map<string, ProjectStateTracker>();
   #ancestorActivity = new AncestorActivity(
     (id) => this.family.ancestors(id),
     (id) => this.#own.get(id),
@@ -360,7 +387,34 @@ export class EntityStates {
       family.getMetadata(id)?.directory,
     readonly taskClosed: (id: string) => boolean = () => false,
     readonly hasOpenTasks: (checkout: string) => boolean = () => false,
+    readonly projectStateOptions?: {
+      facts?(directory: string, leaves: readonly string[]): {
+        knownFinish?: () => number | undefined;
+        lastActivity?: () => number | undefined;
+        stale?: boolean;
+        settling?: boolean;
+      };
+      persist?(directory: string, state: ProjectStatus, since: number): void;
+    },
   ) {}
+  /** Seed persisted per-user project state-since rows (pending until startup settles). */
+  loadProjectStates(rows: ReadonlyMap<string, StoredProjectState>): void {
+    this.#projectTrackers.clear();
+    for (const [directory, stored] of rows) {
+      this.#projectTrackers.set(directory, { stored, pending: true });
+    }
+  }
+  /** Re-evaluate pending/unsettled projects once startup facts and grace windows finish. */
+  reconcilePendingProjects(): void {
+    const upserts: EntityState[] = [];
+    for (const directory of this.#leaves.keys()) {
+      const tracker = this.#projectTrackers.get(directory);
+      if (tracker?.pending || (tracker && !tracker.stored)) {
+        this.#project(directory, upserts);
+      }
+    }
+    if (upserts.length) this.publish(upserts, []);
+  }
   get(key: string): EntityState | undefined {
     return this.#states.get(key);
   }
@@ -442,6 +496,7 @@ export class EntityStates {
     this.#own.clear();
     this.#restoredFinishes.clear();
     this.#unlistedCheckoutFinishes.clear();
+    this.#projectTrackers.clear();
     this.#ancestorActivity.clear();
     this.#sessionWork.clear();
     this.#graced.clear();
@@ -921,6 +976,7 @@ export class EntityStates {
       graced: this.#graced.has(id) ? 1 : 0,
       requests: this.#graced.get(id) ?? [],
       runStartedAt: session?.runStartedAt,
+      finishedAt: counts?.finished ? session?.terminal : undefined,
     };
   }
   #discoveredScope(root: string): string | undefined {
@@ -1389,9 +1445,13 @@ export class EntityStates {
     if (this.#set(value)) upserts.push(value);
   }
   /** Place durable unseen activity without constructing or admitting a row. */
-  restoredFinish(id: string, checkout?: string): readonly string[] {
+  restoredFinish(
+    id: string,
+    checkout?: string,
+    finishedAt?: number,
+  ): readonly string[] {
     const tasks = new Set<string>();
-    const changed = this.#applyRestoredFinish(id, checkout, tasks);
+    const changed = this.#applyRestoredFinish(id, checkout, tasks, finishedAt);
     if (tasks.size) {
       const upserts: EntityState[] = [], removals: string[] = [];
       this.#refreshTasks(tasks, upserts, removals);
@@ -1413,6 +1473,7 @@ export class EntityStates {
     id: string,
     checkout: string | undefined,
     tasks: Set<string>,
+    finishedAt?: number,
   ): readonly string[] {
     let bucket: "direct" | "unlisted" = "unlisted";
     let task: string | undefined;
@@ -1430,40 +1491,53 @@ export class EntityStates {
       }
     }
     const previous = this.#restoredFinishes.get(id);
+    const nextFinishedAt = checkout !== undefined
+      ? finishedAt ?? previous?.finishedAt
+      : undefined;
     if (
       previous?.checkout === checkout &&
       (checkout === undefined ||
-        (previous?.bucket === bucket && previous?.task === task))
+        (previous?.bucket === bucket && previous?.task === task &&
+          previous?.finishedAt === nextFinishedAt))
     ) {
       return [];
     }
-    const contribution: Contribution = {
-      counts: own("finished", true),
-      dependencies: 0,
-      graced: 0,
-      requests: [],
-    };
     if (previous !== undefined) {
+      const prevContribution: Contribution = {
+        counts: own("finished", true),
+        dependencies: 0,
+        graced: 0,
+        requests: [],
+        finishedAt: previous.finishedAt,
+      };
       this.#addCheckoutContribution(
         previous.checkout,
-        contribution,
+        prevContribution,
         previous.bucket,
         -1,
       );
       if (previous.task) {
-        this.#adjustMembership(previous.task, id, contribution, -1, tasks);
+        this.#adjustMembership(previous.task, id, prevContribution, -1, tasks);
         this.#list(previous.checkout, previous.task, -1);
       }
     }
     if (checkout !== undefined) {
+      const nextContribution: Contribution = {
+        counts: own("finished", true),
+        dependencies: 0,
+        graced: 0,
+        requests: [],
+        finishedAt: nextFinishedAt,
+      };
       this.#restoredFinishes.set(id, {
         checkout,
         bucket,
         ...(task ? { task } : {}),
+        ...(nextFinishedAt === undefined ? {} : { finishedAt: nextFinishedAt }),
       });
-      this.#addCheckoutContribution(checkout, contribution, bucket, 1);
+      this.#addCheckoutContribution(checkout, nextContribution, bucket, 1);
       if (task) {
-        this.#adjustMembership(task, id, contribution, 1, tasks);
+        this.#adjustMembership(task, id, nextContribution, 1, tasks);
         this.#list(checkout, task, 1);
       }
     } else this.#restoredFinishes.delete(id);
@@ -1489,13 +1563,19 @@ export class EntityStates {
     checkout: string,
     finished: number,
     unseen: number,
+    finishedAt: number | undefined,
     sign: 1 | -1,
   ): void {
     if (!finished && !unseen) return;
     const current = this.#unlistedCheckoutFinishes.get(checkout) ??
-      { finished: 0, unseen: 0 };
+      { finished: 0, unseen: 0, finishTimes: new Map<number, number>() };
     current.finished += sign * finished;
     current.unseen += sign * unseen;
+    if (finishedAt !== undefined && finished > 0) {
+      const next = (current.finishTimes.get(finishedAt) ?? 0) + sign;
+      if (next) current.finishTimes.set(finishedAt, next);
+      else current.finishTimes.delete(finishedAt);
+    }
     if (current.finished || current.unseen) {
       this.#unlistedCheckoutFinishes.set(checkout, current);
     } else this.#unlistedCheckoutFinishes.delete(checkout);
@@ -1517,6 +1597,7 @@ export class EntityStates {
         checkout,
         value.counts.finished,
         value.counts.unseen,
+        value.finishedAt,
         sign,
       );
     }
@@ -1535,6 +1616,10 @@ export class EntityStates {
     if (base) add(combined, base, 1);
     combined.counts.finished += unlisted.finished;
     combined.counts.unseen += unlisted.unseen;
+    for (const [at, count] of unlisted.finishTimes) {
+      const next = (combined.finishTimes.get(at) ?? 0) + count;
+      if (next) combined.finishTimes.set(at, next);
+    }
     return combined;
   }
 
@@ -1543,7 +1628,8 @@ export class EntityStates {
     add(total, value, sign);
     if (
       total.counts.blocked || total.counts.working || total.counts.finished ||
-      total.counts.unseen || total.dependencies || total.runStarts.size
+      total.counts.unseen || total.dependencies || total.runStarts.size ||
+      total.finishTimes.size
     ) this.#checkoutTallies.set(checkout, total);
     else this.#checkoutTallies.delete(checkout);
   }
@@ -1651,6 +1737,17 @@ export class EntityStates {
       }, 1);
     }
   }
+  #hasPendingPermissionGrace(leaves: readonly string[]): boolean {
+    for (const [id, lifetime] of this.#permissions) {
+      if (!lifetime.wake) continue;
+      const checkout = this.#checkoutOf.get(id);
+      if (!checkout || !leaves.includes(checkout)) continue;
+      for (const at of lifetime.due.values()) {
+        if (at > lifetime.through) return true;
+      }
+    }
+    return false;
+  }
   #project(directory: string, upserts: EntityState[]): void {
     const leaves = this.#leaves.get(directory) ?? [directory];
     const { members, forms, operation, dependencies } = this.#locations(leaves);
@@ -1663,6 +1760,35 @@ export class EntityStates {
       operation,
       dependencies,
     );
+    let latestFinish = -Infinity;
+    for (const at of members.finishTimes.keys()) {
+      latestFinish = Math.max(latestFinish, at);
+    }
+    const facts = this.projectStateOptions?.facts?.(directory, leaves);
+    const decision = decideProjectStateSince({
+      state: value.state,
+      tracker: this.#projectTrackers.get(directory),
+      events: {
+        runStartedAt: value.runStartedAt,
+        latestFinish: Number.isFinite(latestFinish) ? latestFinish : undefined,
+        knownFinish: facts?.knownFinish,
+        lastActivity: facts?.lastActivity,
+      },
+      stale: !!facts?.stale,
+      settling: !!facts?.settling || this.#hasPendingPermissionGrace(leaves),
+      now: this.clock.wallNow?.() ?? Date.now(),
+    });
+    this.#projectTrackers.set(directory, decision.tracker);
+    if (decision.persist) {
+      this.projectStateOptions?.persist?.(
+        directory,
+        decision.persist.state,
+        decision.persist.since,
+      );
+    }
+    if (decision.stateSince !== undefined) {
+      value.stateSince = decision.stateSince;
+    }
     if (this.#set(value)) upserts.push(value);
     const program = this.#programOf.get(directory);
     if (program) this.#program(program, upserts);

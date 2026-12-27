@@ -86,6 +86,12 @@ export interface FrameSource {
   connection?(state: HarnessState): void;
   /** Native lifecycle of one instance, for owner-scoped source leases. */
   instanceConnection?(instance: string, state: HarnessState): void;
+  /** Native async history bootstrap started for this instance. */
+  historyStarted?(instance: string): void;
+  /** Native initial inventory / bootstrap finished for this instance. */
+  bootstrapComplete?(instance: string): void;
+  /** Durable unseen-finish restoration finished for this instance. */
+  unseenRestored?(instance: string): void;
   /** Keyed native startup demand. A durable finish alone is not demand. */
   retained?(): readonly string[];
   /** Native content of a session this instance streams, as facts. */

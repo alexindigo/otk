@@ -207,6 +207,9 @@ export function startInstance(
       if (!current() || signal.aborted) return;
       if (!deferred.length) {
         unseenRestored = current();
+        if (unseenRestored) {
+          for (const source of sources) source.unseenRestored?.(instanceID);
+        }
         return;
       }
       // Continue hydrating remaining historical rows after Send-ready without
@@ -224,7 +227,10 @@ export function startInstance(
           if (!chunk.length) continue;
           await applyBatch(chunk, "background");
         }
-        if (current() && !signal.aborted) unseenRestored = true;
+        if (current() && !signal.aborted) {
+          unseenRestored = true;
+          for (const source of sources) source.unseenRestored?.(instanceID);
+        }
       })().catch(() => {});
     })();
   }
@@ -297,10 +303,16 @@ export function startInstance(
         const current = () =>
           active() && edge === connectionEdge &&
           instance.connectionState === "connected";
+        const restore = restoreUnseen(current);
         void publishAfterJoin(
-          restoreUnseen(current),
+          restore,
           current,
-          () => publishConnection(state),
+          () => {
+            if (!restore) {
+              for (const source of sources) source.unseenRestored?.(instanceID);
+            }
+            publishConnection(state);
+          },
         );
       }
       wakeWhenReady();
@@ -355,7 +367,10 @@ export function startInstance(
       }
     },
     historyStarted: () => {
-      if (active()) instance.historyStarted();
+      if (active()) {
+        instance.historyStarted();
+        for (const source of sources) source.historyStarted?.(instanceID);
+      }
     },
     bootstrapComplete: () => {
       if (!active()) return;
@@ -367,6 +382,7 @@ export function startInstance(
         if (index.defaultInstance === instanceID) phase?.("history-complete");
       }
       connections.broadcast({ t: "bootstrap.complete" });
+      for (const source of sources) source.bootstrapComplete?.(instanceID);
     },
     invalidate: (value) => {
       if (active()) connections.transcriptInvalidated(admission, value);

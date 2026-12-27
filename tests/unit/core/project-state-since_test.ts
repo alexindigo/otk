@@ -1,0 +1,1462 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import { assert, assertEquals } from "@std/assert";
+import {
+  Finishes,
+  finishesMigrations,
+  OtkDb,
+  Projects,
+  projectsMigrations,
+  projectStatusMigrations,
+  ProjectStatusStore,
+  ProjectTemplates,
+  projectTemplatesMigrations,
+  Seen,
+  seenMigrations,
+  SessionOwners,
+  sessionOwnersMigrations,
+  StorageFailure,
+  Tasks,
+  tasksMigrations,
+} from "@otk/store";
+import { OwnershipMap } from "../../../core/index/ownership.ts";
+import {
+  entityKey,
+  INBOX_PACKET_BYTES,
+  type IndexMetadata,
+} from "@otk/protocol";
+import {
+  clampProjectStateTime,
+  decideProjectStateSince,
+  firstStartNoneTime,
+  parseStoredProjectStates,
+  pendingEventTime,
+  projectEventTime,
+  settledNoneTime,
+  staleRealEventTime,
+} from "../../../core/index/project-state-since.ts";
+import {
+  entityPublishesInSnapshot,
+  InboxFeature,
+} from "../../../core/features/inbox.ts";
+import { IndexStore } from "../../../core/index/store.ts";
+import { fixture } from "../../support/config.ts";
+import { ManualClock } from "../../support/manual-clock.ts";
+import { test } from "../../support/resources.ts";
+
+function session(
+  id: string,
+  directory: string,
+  patch: Partial<IndexMetadata> = {},
+): IndexMetadata {
+  return {
+    id,
+    directory,
+    projectID: "p",
+    title: id,
+    timeCreated: 100,
+    timeUpdated: 100,
+    archived: false,
+    status: "idle",
+    attention: {
+      permissions: 0,
+      questions: 0,
+      childPermissions: 0,
+      childQuestions: 0,
+    },
+    ...patch,
+  };
+}
+
+function makeClock(startWall: number) {
+  let wall = startWall;
+  const manual = new ManualClock();
+  return {
+    clock: {
+      now: () => manual.now(),
+      wallNow: () => wall,
+      set: (run: () => void, delay: number) => manual.set(run, delay),
+      clear: (timer: unknown) => manual.clear(timer),
+    },
+    setWall(next: number) {
+      wall = next;
+    },
+    advance(ms: number) {
+      wall += ms;
+      manual.advanceTo(manual.now() + ms);
+    },
+  };
+}
+
+Deno.test("project-state-since pure helpers enforce clamping, event times, first-start and settled-none fallbacks", () => {
+  assertEquals(clampProjectStateTime(undefined, 1000), undefined);
+  assertEquals(clampProjectStateTime(0, 1000), undefined);
+  assertEquals(clampProjectStateTime(-10, 1000), undefined);
+  assertEquals(clampProjectStateTime(500, 1000), 500);
+  assertEquals(clampProjectStateTime(2500, 1000), 1000);
+
+  assertEquals(
+    projectEventTime("working", { runStartedAt: 400 }, 1000),
+    400,
+  );
+  assertEquals(
+    projectEventTime("working", { runStartedAt: 5000 }, 1000),
+    1000,
+  );
+  assertEquals(projectEventTime("working", {}, 1000), 1000);
+  assertEquals(
+    projectEventTime("finished", { latestFinish: 800 }, 1000),
+    800,
+  );
+  assertEquals(projectEventTime("blocked", {}, 1000), 1000);
+  assertEquals(projectEventTime("dependencies", {}, 1000), 1000);
+  assertEquals(projectEventTime("none", {}, 1000), 1000);
+
+  assertEquals(
+    pendingEventTime("working", { runStartedAt: 400 }, 1000),
+    400,
+  );
+  assertEquals(pendingEventTime("working", {}, 1000), undefined);
+  assertEquals(
+    pendingEventTime("finished", { latestFinish: 700 }, 1000),
+    700,
+  );
+  assertEquals(pendingEventTime("blocked", {}, 1000), undefined);
+  assertEquals(pendingEventTime("none", {}, 1000), undefined);
+
+  assertEquals(
+    firstStartNoneTime({ knownFinish: 700, lastActivity: 900 }, 1000),
+    700,
+  );
+  assertEquals(firstStartNoneTime({ lastActivity: 900 }, 1000), 900);
+  assertEquals(firstStartNoneTime({}, 1000), undefined);
+
+  assertEquals(
+    parseStoredProjectStates(
+      new Map([
+        ["/ok", { state: "working", since: 500 }],
+        ["/bad-state", { state: "bogus", since: 500 }],
+        ["/bad-time", { state: "none", since: 0 }],
+      ]),
+    ),
+    new Map([["/ok", { state: "working", since: 500 }]]),
+  );
+
+  assertEquals(
+    settledNoneTime(500, { knownFinish: 800, lastActivity: 900 }, 1000),
+    800,
+  );
+  assertEquals(
+    settledNoneTime(500, { knownFinish: 400, lastActivity: 900 }, 1000),
+    900,
+  );
+  assertEquals(
+    settledNoneTime(500, { knownFinish: 400, lastActivity: 450 }, 1000),
+    500,
+  );
+  assertEquals(settledNoneTime(500, {}, 1000), 500);
+
+  assertEquals(
+    staleRealEventTime("working", "none", 1000, { runStartedAt: 2000 }, 3000),
+    2000,
+  );
+  assertEquals(
+    staleRealEventTime(
+      "working",
+      "blocked",
+      2000,
+      { runStartedAt: 1000 },
+      3000,
+    ),
+    undefined,
+  );
+  assertEquals(
+    staleRealEventTime(
+      "finished",
+      "working",
+      1000,
+      { latestFinish: 2500 },
+      3000,
+    ),
+    2500,
+  );
+  assertEquals(
+    staleRealEventTime("blocked", "working", 1000, {}, 3000),
+    3000,
+  );
+  assertEquals(
+    staleRealEventTime("blocked", "blocked", 1000, {}, 3000),
+    undefined,
+  );
+
+  // Stale authority preserves stored row and knownSince with no write.
+  const staleRes = decideProjectStateSince({
+    state: "none",
+    tracker: {
+      stored: { state: "blocked", since: 500 },
+      pending: false,
+      knownState: "blocked",
+      knownSince: 500,
+    },
+    events: {},
+    stale: true,
+    settling: false,
+    now: 2000,
+  });
+  assertEquals(staleRes.persist, undefined);
+  assertEquals(staleRes.stateSince, 500);
+  assertEquals(staleRes.tracker.pending, true);
+  assertEquals(staleRes.tracker.stored, { state: "blocked", since: 500 });
+});
+
+function createInboxEnv(
+  dir: string,
+  user: string | (() => string),
+  clock: ReturnType<typeof makeClock>["clock"],
+  options?: { observerError?: (error: unknown) => void },
+) {
+  const db = new OtkDb(dir, [
+    projectsMigrations,
+    projectStatusMigrations,
+    tasksMigrations,
+    seenMigrations,
+    finishesMigrations,
+    projectTemplatesMigrations,
+    sessionOwnersMigrations,
+  ], {
+    busyms: 5000,
+    backgroundCheckpoint: false,
+    observerError: options?.observerError,
+  });
+  const statusStore = new ProjectStatusStore(db);
+  let writes = 0;
+  const origSet = statusStore.set.bind(statusStore);
+  statusStore.set = (u, d, s, t, tx) => {
+    writes++;
+    return origSet(u, d, s, t, tx);
+  };
+  const stores = {
+    projects: new Projects(db, () => clock.wallNow!()),
+    projectStatus: statusStore,
+    tasks: new Tasks(db),
+    seen: new Seen(db, () => clock.wallNow!()),
+    finishes: new Finishes(db),
+    templates: new ProjectTemplates(db),
+  };
+  const index = new IndexStore();
+  const sessionOwners = new SessionOwners(db);
+  const ownership = new OwnershipMap(sessionOwners, () => {});
+  index.bindProjectOwners(ownership, "host");
+  return {
+    db,
+    stores,
+    index,
+    ownership: {
+      claim: (id: string, owner: string) => sessionOwners.claim(owner, [id], 1),
+    },
+    statusStore,
+    writes: () => writes,
+    resetWrites: () => {
+      writes = 0;
+    },
+    open() {
+      return new InboxFeature(
+        stores,
+        index,
+        user,
+        () => Promise.resolve([]),
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        clock,
+      );
+    },
+  };
+}
+
+test("live transitions record event times, ignore same-state count/subproject/extra-finish changes, and survive restart with zero writes", async () => {
+  const dir = await fixture();
+  const timer = makeClock(10_000);
+  const env1 = createInboxEnv(dir, "local", timer.clock);
+  env1.stores.projects.add("local", "/p-work");
+  env1.stores.projects.add("local", "/p-block");
+  env1.stores.projects.add("local", "/p-fin");
+  env1.stores.projects.add("local", "/p-dep");
+  env1.stores.projects.add("local", "/p-none");
+  const f1 = env1.open();
+  try {
+    // 1. Working uses runStartedAt (clamped <= now).
+    env1.index.upsert(
+      session("s-work-1", "/p-work", {
+        status: "busy",
+        activity: {
+          work: {
+            keys: ["run-1"],
+            fresh: true,
+            items: [{
+              id: "run-1",
+              kind: "execution",
+              label: "Run",
+              title: "r1",
+              startedAt: 8_000,
+            }],
+          },
+        },
+      }),
+    );
+    assertEquals(
+      f1.states.get(entityKey("project", "/p-work"))?.stateSince,
+      8_000,
+    );
+    // Second run starting later while already working does not touch stateSince.
+    timer.setWall(12_000);
+    env1.index.upsert(
+      session("s-work-2", "/p-work", {
+        status: "busy",
+        activity: {
+          work: {
+            keys: ["run-2"],
+            fresh: true,
+            items: [{
+              id: "run-2",
+              kind: "execution",
+              label: "Run",
+              title: "r2",
+              startedAt: 11_000,
+            }],
+          },
+        },
+      }),
+    );
+    assertEquals(
+      f1.states.get(entityKey("project", "/p-work"))?.stateSince,
+      8_000,
+    );
+
+    // 2. Blocked uses now when first seen.
+    timer.setWall(15_000);
+    env1.index.upsert(
+      session("s-block", "/p-block", {
+        status: "busy",
+        activity: {
+          work: { keys: ["run-b"], fresh: true },
+          inputs: { keys: ["q-1"], fresh: true },
+        },
+      }),
+    );
+    assertEquals(
+      f1.states.get(entityKey("project", "/p-block"))?.stateSince,
+      15_000,
+    );
+
+    // 3. Finished uses latest finish; a second finish while already finished does not move it.
+    timer.setWall(20_000);
+    env1.index.upsert(
+      session("s-fin-1", "/p-fin", {
+        status: "idle",
+        activity: { terminal: 18_000, outcome: "succeeded" },
+      }),
+    );
+    assertEquals(
+      f1.states.get(entityKey("project", "/p-fin"))?.stateSince,
+      18_000,
+    );
+    timer.setWall(22_000);
+    env1.index.upsert(
+      session("s-fin-2", "/p-fin", {
+        status: "idle",
+        activity: { terminal: 21_000, outcome: "succeeded" },
+      }),
+    );
+    assertEquals(
+      f1.states.get(entityKey("project", "/p-fin"))?.stateSince,
+      18_000,
+    );
+
+    // 4. Dependencies uses transition time.
+    timer.setWall(25_000);
+    f1.summaries.terminalDependencies(new Map([["/p-dep", 1]]));
+    assertEquals(
+      f1.states.get(entityKey("project", "/p-dep"))?.state,
+      "dependencies",
+    );
+    assertEquals(
+      f1.states.get(entityKey("project", "/p-dep"))?.stateSince,
+      25_000,
+    );
+
+    // 5. Transition finished -> none records now.
+    timer.setWall(30_000);
+    env1.index.upsert(
+      session("s-none", "/p-none", {
+        status: "idle",
+        activity: { terminal: 28_000, outcome: "succeeded" },
+      }),
+    );
+    assertEquals(
+      f1.states.get(entityKey("project", "/p-none"))?.stateSince,
+      28_000,
+    );
+    timer.setWall(35_000);
+    env1.stores.seen.acknowledge("local", "s-none", 28_000);
+    assertEquals(
+      f1.states.get(entityKey("project", "/p-none"))?.state,
+      "none",
+    );
+    assertEquals(
+      f1.states.get(entityKey("project", "/p-none"))?.stateSince,
+      35_000,
+    );
+  } finally {
+    f1.close();
+    await env1.db.close();
+  }
+
+  // Restart at t = 100_000: nothing changed -> all 5 keep stored times with ZERO writes!
+  timer.setWall(100_000);
+  const env2 = createInboxEnv(dir, "local", timer.clock);
+  const f2 = env2.open();
+  try {
+    env2.resetWrites();
+    f2.instanceConnection(env2.index.defaultInstance, "connecting");
+    f2.summaries.terminalDependencies(new Map([["/p-dep", 1]]));
+
+    // Before facts arrive: non-none projects keep stored row pending, no made-up time.
+    assertEquals(
+      f2.states.get(entityKey("project", "/p-work"))?.stateSince,
+      undefined,
+    );
+    assertEquals(
+      f2.states.get(entityKey("project", "/p-block"))?.stateSince,
+      undefined,
+    );
+    assertEquals(
+      f2.states.get(entityKey("project", "/p-fin"))?.stateSince,
+      undefined,
+    );
+    assertEquals(
+      f2.states.get(entityKey("project", "/p-dep"))?.stateSince,
+      25_000,
+    );
+    assertEquals(
+      f2.states.get(entityKey("project", "/p-none"))?.stateSince,
+      35_000,
+    );
+
+    // Replay same active states on restart.
+    env2.index.upsert(
+      session("s-work-1", "/p-work", {
+        status: "busy",
+        activity: {
+          work: {
+            keys: ["run-1"],
+            fresh: true,
+            items: [{
+              id: "run-1",
+              kind: "execution",
+              label: "Run",
+              title: "r1",
+              startedAt: 8_000,
+            }],
+          },
+        },
+      }),
+    );
+    // Blocked arrives first as working (question coverage not yet complete), then blocked.
+    env2.index.upsert(
+      session("s-block", "/p-block", {
+        status: "busy",
+        activity: {
+          work: {
+            keys: ["run-b"],
+            fresh: true,
+            items: [{
+              id: "run-b",
+              kind: "execution",
+              label: "Run",
+              title: "rb",
+              startedAt: 14_000,
+            }],
+          },
+        },
+      }),
+    );
+    // While settling & showing working, shows run's own start without overwriting stored blocked.
+    assertEquals(
+      f2.states.get(entityKey("project", "/p-block"))?.stateSince,
+      14_000,
+    );
+    assertEquals(env2.writes(), 0);
+
+    // Question coverage completes -> blocked restores stored 15_000.
+    env2.index.upsert(
+      session("s-block", "/p-block", {
+        status: "busy",
+        activity: {
+          work: { keys: ["run-b"], fresh: true },
+          inputs: { keys: ["q-1"], fresh: true },
+        },
+      }),
+    );
+    await f2.restoreUnseenProjects(
+      env2.index.defaultInstance,
+      [{ id: "s-fin-1", directory: "/p-fin", projectID: "p" }],
+      () => true,
+    );
+    f2.unseenRestored(env2.index.defaultInstance);
+    f2.bootstrapComplete(env2.index.defaultInstance);
+
+    assertEquals(
+      f2.states.get(entityKey("project", "/p-work"))?.stateSince,
+      8_000,
+    );
+    assertEquals(
+      f2.states.get(entityKey("project", "/p-block"))?.stateSince,
+      15_000,
+    );
+    assertEquals(
+      f2.states.get(entityKey("project", "/p-fin"))?.stateSince,
+      18_000,
+    );
+    assertEquals(
+      f2.states.get(entityKey("project", "/p-dep"))?.stateSince,
+      25_000,
+    );
+    assertEquals(
+      f2.states.get(entityKey("project", "/p-none"))?.stateSince,
+      35_000,
+    );
+    assertEquals(env2.writes(), 0);
+  } finally {
+    f2.close();
+    await env2.db.close();
+  }
+});
+
+test("restart preserves blocked across 2s permission grace and finished across intermediate working", async () => {
+  const dir = await fixture();
+  const timer = makeClock(50_000);
+  const env = createInboxEnv(dir, "local", timer.clock);
+  env.stores.projects.add("local", "/p-perm");
+  env.stores.projects.add("local", "/p-mix");
+  env.statusStore.set("local", "/p-perm", "blocked", 10_000);
+  env.statusStore.set("local", "/p-mix", "finished", 20_000);
+  env.stores.finishes.observe("s-fin", 22_000);
+  env.resetWrites();
+
+  const feature = env.open();
+  try {
+    feature.instanceConnection(env.index.defaultInstance, "connecting");
+    // Permission-blocked session arrives busy with permission in 2s grace window.
+    env.index.upsert(
+      session("s-perm", "/p-perm", {
+        status: "busy",
+        activity: {
+          work: {
+            keys: ["run-p"],
+            fresh: true,
+            items: [{
+              id: "run-p",
+              kind: "execution",
+              label: "Run",
+              title: "rp",
+              startedAt: 9_000,
+            }],
+          },
+          permissions: { keys: ["perm-1"], fresh: true },
+        },
+      }),
+    );
+    // Mixed project has a busy session arriving before restoreUnseen restores s-fin.
+    env.index.upsert(
+      session("s-busy", "/p-mix", {
+        status: "busy",
+        activity: {
+          work: {
+            keys: ["run-m"],
+            fresh: true,
+            items: [{
+              id: "run-m",
+              kind: "execution",
+              label: "Run",
+              title: "rm",
+              startedAt: 40_000,
+            }],
+          },
+        },
+      }),
+    );
+    assertEquals(
+      feature.states.get(entityKey("project", "/p-perm"))?.state,
+      "working",
+    );
+    assertEquals(
+      feature.states.get(entityKey("project", "/p-mix"))?.state,
+      "working",
+    );
+    assertEquals(env.writes(), 0);
+
+    // Unseen finish arrives -> /p-mix returns to finished with stored 20_000.
+    await feature.restoreUnseenProjects(
+      env.index.defaultInstance,
+      [{ id: "s-fin", directory: "/p-mix", projectID: "p" }],
+      () => true,
+    );
+    feature.unseenRestored(env.index.defaultInstance);
+    feature.bootstrapComplete(env.index.defaultInstance);
+
+    // Even after bootstrapComplete, /p-perm is STILL in its 2s permission grace -> no write!
+    assertEquals(
+      feature.states.get(entityKey("project", "/p-mix"))?.stateSince,
+      20_000,
+    );
+    assertEquals(env.writes(), 0);
+
+    // Advance past 2000ms permission grace -> /p-perm becomes blocked with stored 10_000, 0 writes!
+    timer.advance(2_100);
+    assertEquals(
+      feature.states.get(entityKey("project", "/p-perm"))?.state,
+      "blocked",
+    );
+    assertEquals(
+      feature.states.get(entityKey("project", "/p-perm"))?.stateSince,
+      10_000,
+    );
+    assertEquals(env.writes(), 0);
+  } finally {
+    feature.close();
+    await env.db.close();
+  }
+});
+
+test("project that went quiet while server was down settles to none and a new run days later uses the new start", async () => {
+  const dir = await fixture();
+  const day1 = 1_000_000;
+  const day2 = 2_000_000;
+  const day5 = 5_000_000;
+  const timer = makeClock(day2);
+  const env = createInboxEnv(dir, "local", timer.clock);
+  env.stores.projects.add("local", "/p-no-ev");
+  env.stores.projects.add("local", "/p-act");
+  env.statusStore.set("local", "/p-no-ev", "working", day1);
+  env.statusStore.set("local", "/p-act", "working", day1);
+  env.resetWrites();
+
+  const feature = env.open();
+  try {
+    feature.instanceConnection(env.index.defaultInstance, "connecting");
+    env.index.projectSeeds([{
+      directory: "/p-no-ev",
+      hasSessions: true,
+      sessionCount: 1,
+      lastActivity: day1 - 100,
+      authority: "current",
+    }, {
+      directory: "/p-act",
+      hasSessions: true,
+      sessionCount: 1,
+      lastActivity: day1 + 50_000,
+      authority: "current",
+    }], env.index.defaultInstance);
+    feature.unseenRestored(env.index.defaultInstance);
+    feature.bootstrapComplete(env.index.defaultInstance);
+
+    // /p-no-ev has no evidence after day1 -> keeps stored day1 (NOT day2/now!), stored as none.
+    assertEquals(
+      feature.states.get(entityKey("project", "/p-no-ev"))?.state,
+      "none",
+    );
+    assertEquals(
+      feature.states.get(entityKey("project", "/p-no-ev"))?.stateSince,
+      day1,
+    );
+    assertEquals(env.statusStore.list("local").get("/p-no-ev"), {
+      state: "none",
+      since: day1,
+    });
+    // /p-act has lastActivity after day1 -> uses lastActivity.
+    assertEquals(
+      feature.states.get(entityKey("project", "/p-act"))?.stateSince,
+      day1 + 50_000,
+    );
+    assertEquals(env.statusStore.list("local").get("/p-act"), {
+      state: "none",
+      since: day1 + 50_000,
+    });
+
+    // Days later, a brand-new working run starts -> uses the new run's start, NEVER day1!
+    timer.setWall(day5);
+    env.index.upsert(
+      session("s-new", "/p-no-ev", {
+        status: "busy",
+        activity: {
+          work: {
+            keys: ["run-new"],
+            fresh: true,
+            items: [{
+              id: "run-new",
+              kind: "execution",
+              label: "Run",
+              title: "new",
+              startedAt: day5 - 5_000,
+            }],
+          },
+        },
+      }),
+    );
+    assertEquals(
+      feature.states.get(entityKey("project", "/p-no-ev"))?.stateSince,
+      day5 - 5_000,
+    );
+  } finally {
+    feature.close();
+    await env.db.close();
+  }
+});
+
+test("native disconnect and reconnect does not overwrite blocked time or write on stale authority", async () => {
+  const dir = await fixture();
+  const timer = makeClock(20_000);
+  const env = createInboxEnv(dir, "local", timer.clock);
+  env.stores.projects.add("local", "/p");
+  const feature = env.open();
+  try {
+    env.index.upsert(
+      session("s1", "/p", {
+        status: "busy",
+        activity: {
+          work: { keys: ["r1"], fresh: true },
+          inputs: { keys: ["q1"], fresh: true },
+        },
+      }),
+    );
+    assertEquals(
+      feature.states.get(entityKey("project", "/p"))?.stateSince,
+      20_000,
+    );
+    env.resetWrites();
+
+    // Native disconnects -> authority goes stale -> lamp drops to none, no write, keeps time.
+    timer.setWall(50_000);
+    feature.instanceConnection(env.index.defaultInstance, "reconnecting");
+    env.index.projectAuthority("stale", env.index.defaultInstance);
+    assertEquals(feature.states.get(entityKey("project", "/p"))?.state, "none");
+    assertEquals(
+      feature.states.get(entityKey("project", "/p"))?.stateSince,
+      20_000,
+    );
+    assertEquals(env.writes(), 0);
+    assertEquals(env.statusStore.list("local").get("/p"), {
+      state: "blocked",
+      since: 20_000,
+    });
+
+    // Reconnect -> authority returns current -> working -> blocked -> restores 20_000, 0 writes.
+    timer.setWall(60_000);
+    env.index.projectAuthority("current", env.index.defaultInstance);
+    feature.unseenRestored(env.index.defaultInstance);
+    feature.bootstrapComplete(env.index.defaultInstance);
+    assertEquals(
+      feature.states.get(entityKey("project", "/p"))?.state,
+      "blocked",
+    );
+    assertEquals(
+      feature.states.get(entityKey("project", "/p"))?.stateSince,
+      20_000,
+    );
+    assertEquals(env.writes(), 0);
+  } finally {
+    feature.close();
+    await env.db.close();
+  }
+});
+
+test("first start with no stored rows backfills none from finish then lastActivity, and leaves empty projects without time", async () => {
+  const dir = await fixture();
+  const timer = makeClock(90_000);
+  const env = createInboxEnv(dir, "local", timer.clock);
+  env.stores.projects.add("local", "/p-fin-seen");
+  env.stores.projects.add("local", "/p-seed");
+  env.stores.projects.add("local", "/p-empty");
+  env.stores.finishes.observe("s-seen", 70_000);
+  env.stores.seen.acknowledge("local", "s-seen", 70_000);
+  env.stores.tasks.create("/p-fin-seen", "T", ["s-seen"]);
+  env.resetWrites();
+
+  const feature = env.open();
+  try {
+    // /p-fin-seen knows its task's seen finish -> 70_000 (not lastVisit 90_000).
+    assertEquals(
+      feature.states.get(entityKey("project", "/p-fin-seen"))?.stateSince,
+      70_000,
+    );
+    // /p-seed has no seeds yet -> undefined until seeds arrive.
+    assertEquals(
+      feature.states.get(entityKey("project", "/p-seed"))?.stateSince,
+      undefined,
+    );
+    // /p-empty has no sessions -> undefined (never visit time, never now).
+    assertEquals(
+      feature.states.get(entityKey("project", "/p-empty"))?.stateSince,
+      undefined,
+    );
+
+    env.index.projectSeeds([
+      {
+        directory: "/p-seed",
+        hasSessions: true,
+        sessionCount: 3,
+        lastActivity: 55_000,
+        authority: "current",
+      },
+      {
+        directory: "/p-empty",
+        hasSessions: false,
+        sessionCount: 0,
+        lastActivity: null,
+        authority: "current",
+      },
+    ], env.index.defaultInstance);
+    assertEquals(
+      feature.states.get(entityKey("project", "/p-seed"))?.stateSince,
+      55_000,
+    );
+    assertEquals(
+      feature.states.get(entityKey("project", "/p-empty"))?.stateSince,
+      undefined,
+    );
+    assertEquals(env.writes(), 0);
+  } finally {
+    feature.close();
+    await env.db.close();
+  }
+});
+
+test("two users with different seen marks keep independent persisted stateSince values", async () => {
+  const dir = await fixture();
+  let activeUser = "alice";
+  const timer = makeClock(50_000);
+  const env = createInboxEnv(dir, () => activeUser, timer.clock);
+  env.stores.projects.add("alice", "/shared");
+  env.stores.projects.add("bob", "/shared");
+  env.stores.finishes.observe("s1", 40_000);
+  const feature = env.open();
+  try {
+    env.index.upsert(
+      session("s1", "/shared", {
+        status: "idle",
+        activity: { terminal: 40_000, outcome: "succeeded" },
+      }),
+    );
+    // Alice has not seen s1 -> finished since 40_000.
+    assertEquals(
+      feature.states.get(entityKey("project", "/shared"))?.state,
+      "finished",
+    );
+    assertEquals(
+      feature.states.get(entityKey("project", "/shared"))?.stateSince,
+      40_000,
+    );
+
+    // Switch to bob: bob sees s1 at t = 60_000 -> bob becomes none since 60_000.
+    timer.setWall(60_000);
+    activeUser = "bob";
+    feature.get();
+    env.stores.seen.acknowledge("bob", "s1", 40_000);
+    assertEquals(
+      feature.states.get(entityKey("project", "/shared"))?.state,
+      "none",
+    );
+    assertEquals(
+      feature.states.get(entityKey("project", "/shared"))?.stateSince,
+      60_000,
+    );
+
+    // Switch back to alice -> still finished since 40_000!
+    timer.setWall(80_000);
+    activeUser = "alice";
+    feature.get();
+    assertEquals(
+      feature.states.get(entityKey("project", "/shared"))?.state,
+      "finished",
+    );
+    assertEquals(
+      feature.states.get(entityKey("project", "/shared"))?.stateSince,
+      40_000,
+    );
+    assertEquals(env.statusStore.list("alice").get("/shared"), {
+      state: "finished",
+      since: 40_000,
+    });
+    assertEquals(env.statusStore.list("bob").get("/shared"), {
+      state: "none",
+      since: 60_000,
+    });
+  } finally {
+    feature.close();
+    await env.db.close();
+  }
+});
+
+test("entityPublishesInSnapshot publishes quiet projects with stateSince and stays bounded at scale", async () => {
+  assertEquals(
+    entityPublishesInSnapshot({
+      kind: "project",
+      id: "/quiet",
+      state: "none",
+      previous: "none",
+      counts: { blocked: 0, working: 0, finished: 0, unseen: 0 },
+    }, () => false),
+    false,
+  );
+  assertEquals(
+    entityPublishesInSnapshot({
+      kind: "project",
+      id: "/quiet",
+      state: "none",
+      previous: "none",
+      counts: { blocked: 0, working: 0, finished: 0, unseen: 0 },
+      stateSince: 1_700_000_000_000,
+    }, () => false),
+    true,
+  );
+
+  // Measure leased snapshot size overhead for 100 quiet projects.
+  const dir = await fixture();
+  const timer = makeClock(1_700_000_000_000);
+  const env = createInboxEnv(dir, "local", timer.clock);
+  for (let i = 0; i < 100; i++) {
+    env.stores.projects.add("local", `/home/user/Projects/quiet-proj-${i}`);
+    env.statusStore.set(
+      "local",
+      `/home/user/Projects/quiet-proj-${i}`,
+      "none",
+      1_699_990_000_000 + i * 1000,
+    );
+  }
+  const feature = env.open();
+  try {
+    const snap = feature.get(
+      { epoch: 1, crumbs: [], rows: [] },
+      new Set(),
+    );
+    const entities = snap.entities ?? {};
+    const projectEntities = Object.entries(entities).filter(([, v]) =>
+      v.kind === "project"
+    );
+    assertEquals(projectEntities.length, 100);
+    const entitiesBytes = new TextEncoder().encode(
+      JSON.stringify(entities),
+    ).length;
+    // ~200 bytes/project -> ~20 KB for 100 quiet projects, well under 64 KiB packet budget.
+    assert(
+      entitiesBytes < INBOX_PACKET_BYTES,
+      `100 quiet project entities took ${entitiesBytes} bytes (budget ${INBOX_PACKET_BYTES})`,
+    );
+  } finally {
+    feature.close();
+    await env.db.close();
+  }
+});
+
+test("B2 #1: a broken or reconnecting second adapter never holds up projects on the healthy default adapter", async () => {
+  const dir = await fixture();
+  const timer = makeClock(50_000);
+  const env = createInboxEnv(dir, "local", timer.clock);
+  env.stores.projects.add("local", "/p-host");
+  env.stores.projects.add("local", "/p-empty");
+  env.stores.projects.add("local", "/p-other");
+  env.statusStore.set("local", "/p-host", "working", 10_000);
+  env.statusStore.set("local", "/p-other", "blocked", 20_000);
+  env.resetWrites();
+
+  const feature = env.open();
+  try {
+    // Both adapters start connecting; "other" stays stuck / broken from the start.
+    feature.instanceConnection("host", "connecting");
+    feature.instanceConnection("other", "connecting");
+    env.index.projectSeeds([{
+      directory: "/p-host",
+      hasSessions: true,
+      sessionCount: 1,
+      lastActivity: 12_000,
+      authority: "current",
+    }], "host");
+    env.index.projectSeeds([{
+      directory: "/p-other",
+      hasSessions: true,
+      sessionCount: 1,
+      lastActivity: 20_000,
+      authority: "unknown",
+    }], "other");
+
+    // "host" finishes startup while "other" never settles.
+    feature.unseenRestored("host");
+    feature.bootstrapComplete("host");
+
+    // /p-host only uses "host" -> settles to none (lastActivity 12_000 > 10_000) and writes once!
+    assertEquals(
+      feature.states.get(entityKey("project", "/p-host"))?.stateSince,
+      12_000,
+    );
+    assertEquals(env.statusStore.list("local").get("/p-host"), {
+      state: "none",
+      since: 12_000,
+    });
+    assertEquals(env.writes(), 1);
+
+    // A new live run on /p-empty (default instance, no seeds yet) is NOT held up by "other"!
+    timer.setWall(60_000);
+    env.ownership.claim("s-empty", "host");
+    env.index.upsert(
+      session("s-empty", "/p-empty", {
+        status: "busy",
+        activity: {
+          work: {
+            keys: ["r-e"],
+            fresh: true,
+            items: [{
+              id: "r-e",
+              kind: "execution",
+              label: "Run",
+              title: "re",
+              startedAt: 58_000,
+            }],
+          },
+        },
+      }),
+    );
+    assertEquals(
+      feature.states.get(entityKey("project", "/p-empty"))?.stateSince,
+      58_000,
+    );
+    assertEquals(env.statusStore.list("local").get("/p-empty"), {
+      state: "working",
+      since: 58_000,
+    });
+    assertEquals(env.writes(), 2);
+
+    // /p-other (owned by "other") was still pending until "other" becomes unavailable.
+    assertEquals(
+      feature.states.get(entityKey("project", "/p-other"))?.stateSince,
+      undefined,
+    );
+    feature.instanceConnection("other", "unavailable");
+    // Now "other" is unavailable (not settling, counts as stale) -> /p-other keeps stored time 20_000 with 0 extra writes!
+    assertEquals(
+      feature.states.get(entityKey("project", "/p-other"))?.stateSince,
+      20_000,
+    );
+    assertEquals(env.writes(), 2);
+  } finally {
+    feature.close();
+    await env.db.close();
+  }
+});
+
+test("B2 #2a: a stale second adapter never freezes live work, blockers, or finishes on the healthy adapter", async () => {
+  const dir = await fixture();
+  const day1 = 1_000_000;
+  const day4 = 4_000_000;
+  const timer = makeClock(day1);
+  const env = createInboxEnv(dir, "local", timer.clock);
+  env.stores.projects.add("local", "/shared");
+  env.statusStore.set("local", "/shared", "none", day1);
+  env.resetWrites();
+
+  const feature = env.open();
+  try {
+    feature.instanceConnection("host", "connecting");
+    feature.instanceConnection("other", "connecting");
+    env.index.projectSeeds([{
+      directory: "/shared",
+      hasSessions: true,
+      sessionCount: 1,
+      lastActivity: day1,
+      authority: "current",
+    }], "host");
+    env.index.projectSeeds([{
+      directory: "/shared",
+      hasSessions: true,
+      sessionCount: 1,
+      lastActivity: day1,
+      authority: "current",
+    }], "other");
+    feature.unseenRestored("host");
+    feature.bootstrapComplete("host");
+    feature.unseenRestored("other");
+    feature.bootstrapComplete("other");
+    assertEquals(env.writes(), 0);
+
+    // Second adapter drops offline (stale).
+    feature.instanceConnection("other", "reconnecting");
+    env.index.projectAuthority("stale", "other");
+    assertEquals(
+      feature.states.get(entityKey("project", "/shared"))?.stateSince,
+      day1,
+    );
+    assertEquals(env.writes(), 0);
+
+    // Day 4: healthy "host" starts a new run -> must record working at day4 - 5000 (NOT day1!).
+    timer.setWall(day4);
+    env.ownership.claim("s-host", "host");
+    env.index.upsert(
+      session("s-host", "/shared", {
+        status: "busy",
+        activity: {
+          work: {
+            keys: ["run-4"],
+            fresh: true,
+            items: [{
+              id: "run-4",
+              kind: "execution",
+              label: "Run",
+              title: "r4",
+              startedAt: day4 - 5_000,
+            }],
+          },
+        },
+      }),
+    );
+    assertEquals(
+      feature.states.get(entityKey("project", "/shared"))?.state,
+      "working",
+    );
+    assertEquals(
+      feature.states.get(entityKey("project", "/shared"))?.stateSince,
+      day4 - 5_000,
+    );
+    assertEquals(env.writes(), 1);
+
+    // Healthy "host" becomes blocked -> must record blocked at day4 + 10_000!
+    timer.setWall(day4 + 10_000);
+    env.index.upsert(
+      session("s-host", "/shared", {
+        status: "busy",
+        activity: {
+          work: { keys: ["run-4"], fresh: true },
+          inputs: { keys: ["q-4"], fresh: true },
+        },
+      }),
+    );
+    assertEquals(
+      feature.states.get(entityKey("project", "/shared"))?.state,
+      "blocked",
+    );
+    assertEquals(
+      feature.states.get(entityKey("project", "/shared"))?.stateSince,
+      day4 + 10_000,
+    );
+    assertEquals(env.writes(), 2);
+
+    // Healthy "host" finishes -> must record finished at day4 + 20_000!
+    timer.setWall(day4 + 25_000);
+    env.index.upsert(
+      session("s-host", "/shared", {
+        status: "idle",
+        activity: { terminal: day4 + 20_000, outcome: "succeeded" },
+      }),
+    );
+    assertEquals(
+      feature.states.get(entityKey("project", "/shared"))?.state,
+      "finished",
+    );
+    assertEquals(
+      feature.states.get(entityKey("project", "/shared"))?.stateSince,
+      day4 + 20_000,
+    );
+    assertEquals(env.writes(), 3);
+  } finally {
+    feature.close();
+    await env.db.close();
+  }
+});
+
+test("B2 #2b: both adapters dropping and one returning keeps stored time for unchanged state and never pairs mismatched times", async () => {
+  const dir = await fixture();
+  const timer = makeClock(30_000);
+  const env = createInboxEnv(dir, "local", timer.clock);
+  env.stores.projects.add("local", "/dual");
+  const feature = env.open();
+  try {
+    env.ownership.claim("s-host", "host");
+    env.ownership.claim("s-other", "other");
+    // Host has a working session from 10_000; other becomes blocked at 30_000.
+    env.index.upsert(
+      session("s-host", "/dual", {
+        status: "busy",
+        activity: {
+          work: {
+            keys: ["r-h"],
+            fresh: true,
+            items: [{
+              id: "r-h",
+              kind: "execution",
+              label: "Run",
+              title: "rh",
+              startedAt: 10_000,
+            }],
+          },
+        },
+      }),
+    );
+    env.index.upsert(
+      session("s-other", "/dual", {
+        status: "busy",
+        activity: {
+          work: { keys: ["r-o"], fresh: true },
+          inputs: { keys: ["q-o"], fresh: true },
+        },
+      }),
+    );
+    assertEquals(
+      feature.states.get(entityKey("project", "/dual"))?.state,
+      "blocked",
+    );
+    assertEquals(
+      feature.states.get(entityKey("project", "/dual"))?.stateSince,
+      30_000,
+    );
+    env.resetWrites();
+
+    // Both drop offline -> lamp goes none, keeps known 30_000, 0 writes.
+    timer.setWall(40_000);
+    feature.instanceConnection("host", "reconnecting");
+    feature.instanceConnection("other", "reconnecting");
+    env.index.projectAuthority("stale", "host");
+    env.index.projectAuthority("stale", "other");
+    assertEquals(
+      feature.states.get(entityKey("project", "/dual"))?.state,
+      "none",
+    );
+    assertEquals(
+      feature.states.get(entityKey("project", "/dual"))?.stateSince,
+      30_000,
+    );
+    assertEquals(env.writes(), 0);
+
+    // Host comes back with its older working run (10_000 < 30_000) while other stays stale.
+    // Must NOT write, and must show working's own event time 10_000 (NOT blocked's 30_000!).
+    timer.setWall(50_000);
+    env.index.projectAuthority("current", "host");
+    feature.unseenRestored("host");
+    feature.bootstrapComplete("host");
+    assertEquals(
+      feature.states.get(entityKey("project", "/dual"))?.state,
+      "working",
+    );
+    assertEquals(
+      feature.states.get(entityKey("project", "/dual"))?.stateSince,
+      10_000,
+    );
+    assertEquals(env.writes(), 0);
+    assertEquals(env.statusStore.list("local").get("/dual"), {
+      state: "blocked",
+      since: 30_000,
+    });
+  } finally {
+    feature.close();
+    await env.db.close();
+  }
+});
+
+test("B2 #3: with 2,000 sessions in a project, normal updates never scan knownFinish or lastActivity", async () => {
+  const dir = await fixture();
+  const timer = makeClock(100_000);
+  const env = createInboxEnv(dir, "local", timer.clock);
+  env.stores.projects.add("local", "/big");
+  const feature = env.open();
+  try {
+    env.index.publicationPacket(() => {
+      for (let i = 0; i < 2000; i++) {
+        env.index.upsert(
+          session(`s-${i}`, "/big", {
+            status: "idle",
+            timeUpdated: 50_000 + i,
+          }),
+        );
+      }
+    });
+    // Start a run so /big is settled in working state.
+    env.index.upsert(
+      session("s-0", "/big", {
+        status: "busy",
+        activity: {
+          work: {
+            keys: ["r-0"],
+            fresh: true,
+            items: [{
+              id: "r-0",
+              kind: "execution",
+              label: "Run",
+              title: "r0",
+              startedAt: 99_000,
+            }],
+          },
+        },
+      }),
+    );
+
+    let residentScans = 0;
+    let lastActivityReads = 0;
+    const origResidents = feature.summaries.residentSessionIDs.bind(
+      feature.summaries,
+    );
+    feature.summaries.residentSessionIDs = function* (leaves) {
+      residentScans++;
+      yield* origResidents(leaves);
+    };
+    const origLastActivity = feature.summaries.lastActivity.bind(
+      feature.summaries,
+    );
+    feature.summaries.lastActivity = (leaves) => {
+      lastActivityReads++;
+      return origLastActivity(leaves);
+    };
+
+    // Streaming updates and live state transitions must NOT call residentSessionIDs or lastActivity.
+    for (let i = 1; i <= 5; i++) {
+      timer.setWall(100_000 + i * 1000);
+      env.index.upsert(
+        session("s-0", "/big", {
+          title: `Streaming update ${i}`,
+          status: "busy",
+          activity: {
+            work: {
+              keys: ["r-0"],
+              fresh: true,
+              items: [{
+                id: "r-0",
+                kind: "execution",
+                label: "Run",
+                title: `r0-${i}`,
+                startedAt: 99_000,
+              }],
+            },
+          },
+        }),
+      );
+    }
+    env.index.upsert(
+      session("s-0", "/big", {
+        status: "idle",
+        activity: { terminal: 106_000, outcome: "succeeded" },
+      }),
+    );
+    env.stores.seen.acknowledge("local", "s-0", 106_000);
+
+    assertEquals(residentScans, 0);
+    assertEquals(lastActivityReads, 0);
+  } finally {
+    feature.close();
+    await env.db.close();
+  }
+});
+
+test("B2 #5: failed project status writes are reported through db.observerError while updating shown time", async () => {
+  const dir = await fixture();
+  const timer = makeClock(10_000);
+  const reported: unknown[] = [];
+  const env = createInboxEnv(dir, "local", timer.clock, {
+    observerError: (err) => reported.push(err),
+  });
+  env.stores.projects.add("local", "/p-fail");
+  env.statusStore.set = () => {
+    throw new StorageFailure("full", "otk.db", "write", new Error("disk full"));
+  };
+  const feature = env.open();
+  try {
+    env.index.upsert(
+      session("s-f", "/p-fail", {
+        status: "busy",
+        activity: {
+          work: {
+            keys: ["r-f"],
+            fresh: true,
+            items: [{
+              id: "r-f",
+              kind: "execution",
+              label: "Run",
+              title: "rf",
+              startedAt: 9_000,
+            }],
+          },
+        },
+      }),
+    );
+    assertEquals(
+      feature.states.get(entityKey("project", "/p-fail"))?.stateSince,
+      9_000,
+    );
+    assertEquals(reported.length, 1);
+    assert(reported[0] instanceof StorageFailure);
+  } finally {
+    feature.close();
+    await env.db.close();
+  }
+});
+
+test("direct-connected adapters settle immediately while historyStarted adapters wait for bootstrapComplete", async () => {
+  const dir1 = await fixture();
+  const timer1 = makeClock(50_000);
+  const env1 = createInboxEnv(dir1, "local", timer1.clock);
+  env1.stores.projects.add("local", "/direct");
+  const direct = env1.open();
+  try {
+    // Direct adapter connects straight to connected without connecting/historyStarted.
+    direct.unseenRestored("host");
+    direct.instanceConnection("host", "connected");
+    env1.ownership.claim("s-direct", "host");
+    env1.index.upsert(
+      session("s-direct", "/direct", {
+        status: "busy",
+        activity: { work: { keys: ["r-direct"], fresh: true } },
+      }),
+    );
+    assertEquals(
+      direct.states.get(entityKey("project", "/direct"))?.stateSince,
+      50_000,
+    );
+    assertEquals(env1.writes(), 1);
+  } finally {
+    direct.close();
+    await env1.db.close();
+  }
+
+  const dir2 = await fixture();
+  const timer2 = makeClock(50_000);
+  const env2 = createInboxEnv(dir2, "local", timer2.clock);
+  env2.stores.projects.add("local", "/gated");
+  env2.statusStore.set("local", "/gated", "working", 10_000);
+  env2.resetWrites();
+  const gated = env2.open();
+  try {
+    // Adapter signals historyStarted before connecting -> stays settling until bootstrapComplete.
+    gated.historyStarted("host");
+    env2.index.projectSeeds([{
+      directory: "/gated",
+      hasSessions: true,
+      sessionCount: 1,
+      lastActivity: 15_000,
+      authority: "current",
+    }], "host");
+    gated.unseenRestored("host");
+    gated.instanceConnection("host", "connected");
+    assertEquals(
+      gated.states.get(entityKey("project", "/gated"))?.stateSince,
+      undefined,
+    );
+    assertEquals(env2.writes(), 0);
+
+    gated.bootstrapComplete("host");
+    assertEquals(
+      gated.states.get(entityKey("project", "/gated"))?.stateSince,
+      15_000,
+    );
+    assertEquals(env2.writes(), 1);
+  } finally {
+    gated.close();
+    await env2.db.close();
+  }
+});

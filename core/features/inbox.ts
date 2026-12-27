@@ -10,6 +10,7 @@ import {
   entityRetainsVisibility,
   type EntityState,
   errorMessage,
+  type HarnessState,
   type InboxBaseline,
   type InboxSnapshot,
   inboxSnapshotRecord,
@@ -38,6 +39,7 @@ import type {
   PersistedDeliveryReceipt,
   ProgramStore,
   Projects,
+  ProjectStatusStore,
   ProjectTemplates,
   Seen,
   StoreWrite,
@@ -52,6 +54,7 @@ import {
   staleRetainedFinish,
 } from "../index/supervision.ts";
 import { EntityStates } from "../index/entity-states.ts";
+import { parseStoredProjectStates } from "../index/project-state-since.ts";
 import {
   ProjectIdentity,
   seedPreparationBudgetMs,
@@ -146,6 +149,7 @@ export function entityPublishesInSnapshot(
     return taskEntityPublishesGlobally(value, taskClosed);
   }
   if (value.kind === "global") return true;
+  if (value.kind === "project" && value.stateSince !== undefined) return true;
   return entityHasActiveLamp(value);
 }
 
@@ -315,6 +319,7 @@ import type {
 } from "../terminals/tracking.ts";
 export interface InboxStores {
   projects: Projects;
+  projectStatus?: ProjectStatusStore;
   order?: ProjectOrderStore;
   tasks: Tasks;
   seen: Seen;
@@ -447,7 +452,7 @@ export class InboxFeature implements FrameSource {
       this.#dependencyAbort.signal,
       (rows) => {
         if (!current() || this.user !== user) return;
-        const placements: [string, string][] = [];
+        const placements: [string, string, number?][] = [];
         for (const identity of rows) {
           const { id, directory, projectID } = identity;
           if (
@@ -457,6 +462,7 @@ export class InboxFeature implements FrameSource {
             placements.push([
               id,
               this.summaries.leaf(directory, projectID, instance),
+              this.#finishes.get(id),
             ]);
           }
         }
@@ -967,6 +973,49 @@ export class InboxFeature implements FrameSource {
       (id) => this.index.hierarchy.directory(id),
       (id) => !!this.#tasks.get(id)?.closed,
       (checkout) => this.#hasOpenTasks(checkout),
+      {
+        facts: (_directory, leaves) => {
+          const owners = this.summaries?.contributors(leaves) ??
+            [this.index.defaultInstance];
+          const stale = owners.some((id) => this.#instanceStale(id));
+          const settling = owners.some((id) => this.#instanceSettling(id));
+          return {
+            stale,
+            settling,
+            knownFinish: () => {
+              if (!this.summaries) return undefined;
+              let knownFinish = 0;
+              for (const id of this.summaries.residentSessionIDs(leaves)) {
+                const t = this.#finishes.get(id) ??
+                  this.index.getMetadata(id)?.activity?.terminal ?? 0;
+                if (t > knownFinish) knownFinish = t;
+              }
+              const leafSet = new Set(leaves);
+              for (const task of this.#tasks.values()) {
+                if (!leafSet.has(this.summaries.leaf(task.directory))) continue;
+                for (const id of task.sessions) {
+                  const t = this.#finishes.get(id) ?? 0;
+                  if (t > knownFinish) knownFinish = t;
+                }
+              }
+              return knownFinish > 0 ? knownFinish : undefined;
+            },
+            lastActivity: () => this.summaries?.lastActivity(leaves),
+          };
+        },
+        persist: (directory, state, since) => {
+          if (!this.stores.projectStatus || !this.#user) return;
+          try {
+            this.stores.projectStatus.set(this.#user, directory, state, since);
+          } catch (error) {
+            if (error instanceof StorageFailure) {
+              this.stores.projectStatus.db.observerError(error);
+              return;
+            }
+            throw error;
+          }
+        },
+      },
     );
     const identityOwner = new ProjectIdentity(
       stores.checkouts,
@@ -1701,6 +1750,112 @@ export class InboxFeature implements FrameSource {
     this.#entityPublication.clear();
     this.#visibleSessions.clear();
     this.states.reset();
+    if (this.stores.projectStatus) {
+      const stored = parseStoredProjectStates(
+        this.stores.projectStatus.list(user),
+      );
+      this.#defaultAwaitingStartup =
+        !this.#instanceStates.has(this.index.defaultInstance) &&
+        [...stored.values()].some((row) => row.state !== "none");
+      this.states.loadProjectStates(stored);
+    } else {
+      this.#defaultAwaitingStartup = false;
+    }
+  }
+  #defaultAwaitingStartup = false;
+  #instanceStates = new Map<
+    string,
+    { state: HarnessState; bootstrapped: boolean; unseenRestored: boolean }
+  >();
+  #instanceSettling(instance: string): boolean {
+    const entry = this.#instanceStates.get(instance);
+    if (!entry) {
+      return instance === this.index.defaultInstance &&
+        this.#defaultAwaitingStartup;
+    }
+    if (entry.state === "unavailable") return false;
+    return !(entry.bootstrapped && entry.unseenRestored);
+  }
+  #instanceStale(instance: string): boolean {
+    if (this.#instanceStates.get(instance)?.state === "unavailable") {
+      return true;
+    }
+    return this.summaries?.isInstanceStale(instance) ?? false;
+  }
+  instanceConnection(instance: string, state: HarnessState): void {
+    if (instance === this.index.defaultInstance) {
+      this.#defaultAwaitingStartup = false;
+    }
+    if (state === "connecting" || state === "reconnecting") {
+      this.#instanceStates.set(instance, {
+        state,
+        bootstrapped: false,
+        unseenRestored: false,
+      });
+    } else if (state === "unavailable") {
+      this.#instanceStates.set(instance, {
+        state,
+        bootstrapped: true,
+        unseenRestored: true,
+      });
+      this.states.reconcilePendingProjects();
+    } else {
+      const entry = this.#instanceStates.get(instance);
+      if (entry) {
+        entry.state = state;
+      } else {
+        // An adapter that connects directly without entering connecting,
+        // reconnecting, or historyStarted has no async bootstrap pending.
+        this.#instanceStates.set(instance, {
+          state,
+          bootstrapped: true,
+          unseenRestored: true,
+        });
+        this.states.reconcilePendingProjects();
+      }
+    }
+  }
+  historyStarted(instance: string): void {
+    if (instance === this.index.defaultInstance) {
+      this.#defaultAwaitingStartup = false;
+    }
+    const entry = this.#instanceStates.get(instance);
+    this.#instanceStates.set(instance, {
+      state: entry?.state ?? "connecting",
+      bootstrapped: false,
+      unseenRestored: entry?.unseenRestored ?? false,
+    });
+  }
+  bootstrapComplete(instance: string): void {
+    if (instance === this.index.defaultInstance) {
+      this.#defaultAwaitingStartup = false;
+    }
+    const entry = this.#instanceStates.get(instance) ?? {
+      state: "connected" as const,
+      bootstrapped: false,
+      unseenRestored: false,
+    };
+    entry.bootstrapped = true;
+    this.#instanceStates.set(instance, entry);
+    if (!this.#instanceSettling(instance)) {
+      this.states.reconcilePendingProjects();
+    }
+  }
+  unseenRestored(instance: string): void {
+    if (instance === this.index.defaultInstance) {
+      this.#defaultAwaitingStartup = false;
+    }
+    const existing = this.#instanceStates.get(instance);
+    const entry = existing ?? {
+      state: "connected" as const,
+      bootstrapped: true,
+      unseenRestored: false,
+    };
+    entry.unseenRestored = true;
+    this.#instanceStates.set(instance, entry);
+    if (!this.#instanceSettling(instance)) {
+      this.states.reconcilePendingProjects();
+    }
   }
   #refreshPrincipal(user: string): void {
     if (this.programs) {
@@ -1710,6 +1865,7 @@ export class InboxFeature implements FrameSource {
       this.#operationInput(target);
     }
     this.summaries?.refresh();
+    this.states.reconcilePendingProjects();
   }
   get(view?: ViewLease, leased?: ReadonlySet<string>): InboxSnapshot {
     this.#identity();

@@ -873,14 +873,18 @@ export class ProjectSummaries {
     const row = this.#sessions.get(id);
     if (row) this.#update(row.leaf);
   }
-  restoredFinish(id: string, leaf?: string): void {
-    this.restoreFinishes([[id, leaf]]);
+  restoredFinish(id: string, leaf?: string, finishedAt?: number): void {
+    this.restoreFinishes([[id, leaf, finishedAt]]);
   }
-  restoreFinishes(placements: Iterable<readonly [string, string?]>): void {
+  restoreFinishes(
+    placements: Iterable<readonly [string, string?, number?]>,
+  ): void {
     const leaves = new Set<string>();
     this.states.publicationPacket(() => {
-      for (const [id, leaf] of placements) {
-        for (const changed of this.states.restoredFinish(id, leaf)) {
+      for (const [id, leaf, finishedAt] of placements) {
+        for (
+          const changed of this.states.restoredFinish(id, leaf, finishedAt)
+        ) {
           leaves.add(changed);
         }
       }
@@ -889,6 +893,45 @@ export class ProjectSummaries {
         this.#update(changed);
       }
     });
+  }
+  /** Latest positive native/index activity timestamp across a project's leaves. */
+  lastActivity(leaves: readonly string[]): number | undefined {
+    let latest = 0;
+    for (const leaf of leaves) {
+      const value = this.#direct.get(leaf)?.lastActivity;
+      if (typeof value === "number" && value > latest) latest = value;
+    }
+    return latest > 0 ? latest : undefined;
+  }
+  /** Instances currently contributing seeds or resident sessions to these leaves,
+   * or the default instance when none have arrived yet. */
+  contributors(leaves: readonly string[]): string[] {
+    const owners = new Set<string>();
+    for (const leaf of leaves) {
+      for (const seed of this.#leafSeeds.get(leaf)?.values() ?? []) {
+        owners.add(seed.instance);
+      }
+      for (const instance of this.#residents.get(leaf)?.keys() ?? []) {
+        owners.add(instance);
+      }
+    }
+    if (!owners.size) owners.add(this.identity.legacyInstance);
+    return [...owners];
+  }
+  /** True when this instance currently has stale authority. */
+  isInstanceStale(instance: string): boolean {
+    return this.#authority.get(instance) === "stale";
+  }
+  /** True when any contributing instance for these leaves currently has stale authority. */
+  isStale(leaves: readonly string[]): boolean {
+    return this.contributors(leaves).some((id) => this.isInstanceStale(id));
+  }
+  /** Session IDs currently resident in the index for these checkout leaves. */
+  *residentSessionIDs(leaves: readonly string[]): Iterable<string> {
+    for (const leaf of leaves) {
+      const entries = this.#projects.get(leaf);
+      if (entries) yield* entries.keys();
+    }
   }
   /** Re-read one directory's attention from the owner. */
   touch(directory: string): void {
