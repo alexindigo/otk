@@ -181,8 +181,9 @@ Deno.test("header project leading content is injected and its lamp borrows the r
     new URL("../components/ProjectChip.tsx", import.meta.url),
   );
   assert(chip.includes("leading?: Element"));
-  assert(chip.includes("leading={props.leading}"));
-  assert(chip.includes("<Show when={props.project?.icon}>"));
+  assert(chip.includes("{props.leading}"));
+  assert(chip.includes('size="compact"'));
+  assert(chip.includes('fallback="none"'));
   assert(!chip.includes("const avatar ="));
   const binding = await Deno.readTextFile(
     new URL("../features/project-chip.tsx", import.meta.url),

@@ -1331,8 +1331,8 @@ the catalog binding through `ProjectTabs.projectChip`; standalone tabs retain
 the same project lamp/path chip from their model's entity store. ProjectLamp
 renders the row, header and fallback's canonical state, running ring and
 dependency description from one project entity. Shell supplies only its entity
-store; stale dependency evidence is omitted. The trigger never uses an initial;
-the menu heading shows a native icon only when supplied. Project identity is
+store; stale dependency evidence is omitted. The trigger and menu heading show a
+native icon only when supplied, never an initial fallback. Project identity is
 demanded at mount. Repository state is first demanded on menu open, explicitly
 refreshed on later opens, and renewed through the same native invalidation
 owner.
