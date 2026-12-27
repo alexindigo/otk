@@ -193,4 +193,36 @@ Deno.test("showTailNewerLoading renders only on populated non-streaming transcri
     }),
     false,
   );
+  // Failed catch-up (pageError set, loadingNewer cleared) hides the loading
+  // indicator instead of spinning forever; starting a retry shows it again.
+  assertEquals(
+    showTailNewerLoading({
+      behind: true,
+      loadingNewer: false,
+      hasError: true,
+      messageCount: 5,
+      liveStreaming: false,
+    }),
+    false,
+  );
+  assertEquals(
+    showTailNewerLoading({
+      behind: true,
+      loadingNewer: true,
+      hasError: true,
+      messageCount: 5,
+      liveStreaming: false,
+    }),
+    true,
+  );
+  assertEquals(
+    showTailNewerLoading({
+      behind: true,
+      loadingNewer: false,
+      hasError: false,
+      messageCount: 5,
+      liveStreaming: false,
+    }),
+    true,
+  );
 });

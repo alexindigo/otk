@@ -310,6 +310,74 @@ export function isTranscriptBehind(
   return true;
 }
 
+export interface ReconcileServerHeadInput {
+  serverHead: TranscriptServerHead | undefined;
+  headAtStart: TranscriptServerHead | undefined;
+  nextClock: ContentClock;
+  priorEpoch?: string;
+  priorOwner?: string;
+  nextOwner?: string;
+  hasMessage?: (messageID: string) => boolean;
+}
+
+/** Reconcile pending serverHead against an accepted authoritative page.
+ * Retires heads belonging to a replaced stream epoch or replaced owner while
+ * preserving newer heads that arrived after the read began. */
+export function reconcileServerHead(
+  input: ReconcileServerHeadInput,
+): { serverHead: TranscriptServerHead | undefined; behind: boolean } {
+  let head = input.serverHead;
+  if (head) {
+    const unchanged = head === input.headAtStart;
+    if (unchanged && !head.clock) {
+      head = undefined;
+    } else if (head.clock && head.clock.epoch !== input.nextClock.epoch) {
+      const epochReplaced = (input.priorEpoch !== undefined &&
+        head.clock.epoch === input.priorEpoch) ||
+        (input.priorOwner !== undefined &&
+          input.nextOwner !== undefined &&
+          input.priorOwner !== input.nextOwner &&
+          unchanged) ||
+        (input.priorEpoch === undefined && unchanged);
+      if (epochReplaced) {
+        head = undefined;
+      }
+    }
+  }
+  const behind = isTranscriptBehind(
+    input.nextClock,
+    head,
+    input.hasMessage,
+  );
+  return {
+    serverHead: behind ? head : undefined,
+    behind,
+  };
+}
+
+export interface FollowUpCatchupInput {
+  behind: boolean;
+  temperature: Temperature;
+  fetching: boolean;
+  missing: boolean;
+  cause: string;
+  serverHead: TranscriptServerHead | undefined;
+  headAtStart: TranscriptServerHead | undefined;
+}
+
+/** Whether a settled newest-page read should immediately trigger one follow-up
+ * catch-up read because a newer head arrived mid-flight while on screen. */
+export function shouldFollowUpCatchup(input: FollowUpCatchupInput): boolean {
+  return input.behind &&
+    input.temperature === "screen" &&
+    !input.fetching &&
+    !input.missing &&
+    input.cause !== "head-repair" &&
+    input.serverHead !== undefined &&
+    input.serverHead !== input.headAtStart &&
+    isServerHeadNewer(input.serverHead, input.headAtStart);
+}
+
 export interface TranscriptState {
   questionTurns?: MessagePage["questionTurns"];
   presence: TranscriptPresence;
@@ -1115,6 +1183,7 @@ export function createTranscript(
   // Keep the last accepted clock even when live admission drops its clock.
   let lastClock: ContentClock | undefined;
   let serverHead: TranscriptServerHead | undefined;
+  let replacedEpoch: string | undefined;
   const hasMessage = (id: string) => !!projection.state.messagesByID[id];
   // Earlier reads can overlap live changes, including removals of bodies yet
   // to be acquired. Keep only bounded clocked identity evidence, not bodies.
@@ -1689,7 +1758,11 @@ export function createTranscript(
     const recovering = state.recovering.filter((value) =>
       !pageIDs.has(value.messageID)
     );
-    clock = lastClock = replay.at(-1)?.clock ?? page.clock;
+    const priorEpoch = lastClock?.epoch ?? clock?.epoch ?? replacedEpoch;
+    const priorOwner = state.info?.owner;
+    const nextClock = replay.at(-1)?.clock ?? page.clock;
+    clock = lastClock = nextClock;
+    replacedEpoch = undefined;
     if (clock.epoch !== mutationEpoch) resetMutations(clock.epoch);
     for (const frame of [...page.catchup, ...replay]) noteMutation(frame);
     authority = page.version;
@@ -1746,14 +1819,19 @@ export function createTranscript(
       draft.insertion = insertion(draft.revision + 1) ?? draft.insertion;
       publishGaps(draft);
       draft.info = info;
-      draft.clock = clock;
-      if (serverHead && serverHead === headAtStart && !serverHead.clock) {
-        serverHead = undefined;
-      }
-      const stillBehind = isTranscriptBehind(clock, serverHead, hasMessage);
-      if (!stillBehind) serverHead = undefined;
+      draft.clock = nextClock;
+      const reconciledHead = reconcileServerHead({
+        serverHead,
+        headAtStart,
+        nextClock,
+        priorEpoch,
+        priorOwner,
+        nextOwner: info.owner,
+        hasMessage,
+      });
+      serverHead = reconciledHead.serverHead;
       draft.serverHead = serverHead;
-      draft.behind = stillBehind;
+      draft.behind = reconciledHead.behind;
       draft.loadingNewer = false;
       draft.version = authority;
       draft.latestPrompt = latestPrompt;
@@ -1765,9 +1843,39 @@ export function createTranscript(
     });
     persistCachedWindow();
     reportSessionMetadata(info);
-    // Head repair's caller will run the batch. Otherwise only an on-screen
-    // transcript bridges automatically, after newest waiters can settle.
+    // If a newer content.head arrived mid-flight while on screen, schedule one
+    // follow-up catch-up read once this settled read finishes finalizing.
     if (
+      shouldFollowUpCatchup({
+        behind: state.behind,
+        temperature: state.temperature,
+        fetching,
+        missing,
+        cause,
+        serverHead,
+        headAtStart,
+      })
+    ) {
+      const request = load;
+      queueMicrotask(() => {
+        if (
+          request === load &&
+          shouldFollowUpCatchup({
+            behind: state.behind,
+            temperature: state.temperature,
+            fetching,
+            missing,
+            cause,
+            serverHead,
+            headAtStart,
+          })
+        ) {
+          void reacquireNewest("catchup");
+        }
+      });
+    } else if (
+      // Head repair's caller will run the batch. Otherwise only an on-screen
+      // transcript bridges automatically, after newest waiters can settle.
       cause !== "head-repair" && state.gaps.length &&
       state.temperature === "screen"
     ) {
@@ -1830,7 +1938,7 @@ export function createTranscript(
         ? false
         : !(hasCachedPreview && !recovering);
       draft.loadingNewer = keepPaintedCatchup ||
-        (cause === "catchup" && draft.behind);
+        ((cause === "catchup" || cause === "retry") && draft.behind);
       draft.paging = false;
       draft.continuity = recovering
         ? "missing"
@@ -2093,6 +2201,7 @@ export function createTranscript(
     bufferBytes = 0;
     clock = lastClock = undefined;
     serverHead = undefined;
+    replacedEpoch = undefined;
     resetMutations();
     resuming = false;
     authority = undefined;
@@ -2868,15 +2977,22 @@ export function createTranscript(
           (observedWitness?.owner.instanceID !== key.instanceID ||
             state.info?.owner !== key.instanceID);
         if (ownerChanged) {
+          replacedEpoch = lastClock?.epoch ?? clock?.epoch ??
+            serverHead?.clock?.epoch ?? replacedEpoch;
           authority = undefined;
           observedWitness = { owner: key, version: frame.version };
           scheduledWake = undefined;
           ownerMismatchRetried = false;
           clock = lastClock = undefined;
+          serverHead = undefined;
           resetMutations();
           uninterruptedLive = false;
           sources.invalidate();
           missing = true;
+          setState((draft) => {
+            draft.serverHead = undefined;
+            draft.behind = false;
+          });
           void reacquireNewest("invalidated");
           return;
         }

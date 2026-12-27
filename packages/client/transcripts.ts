@@ -320,11 +320,15 @@ export function createTranscripts(o: {
   const scheduleIdlePrefetch = (server: string, reset = false) => {
     if (stopped) return;
     const candidate = findBehindPrefetchTarget(server);
+    if (!candidate) {
+      cancelIdlePrefetch(server);
+      return;
+    }
     if (
       !canStartIdlePrefetch({
         foregroundBusy: foregroundBusy(server),
         hasPolicy: policy(server) !== undefined,
-        hasBehindCandidate: !!candidate,
+        hasBehindCandidate: true,
       })
     ) {
       cancelIdlePrefetch(server);

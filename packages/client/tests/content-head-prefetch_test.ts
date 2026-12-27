@@ -15,6 +15,8 @@ import {
   isClockNewer,
   isServerHeadNewer,
   isTranscriptBehind,
+  reconcileServerHead,
+  shouldFollowUpCatchup,
 } from "../transcript.ts";
 import {
   canStartIdlePrefetch,
@@ -256,6 +258,92 @@ Deno.test("isTranscriptBehind, isClockNewer, isServerHeadNewer, and canStartIdle
       foregroundBusy: false,
       hasPolicy: true,
       hasBehindCandidate: false,
+    }),
+    false,
+  );
+
+  // reconcileServerHead pure contracts
+  const oldHead = { clock: { epoch: "old", seq: 20 } };
+  assertEquals(
+    reconcileServerHead({
+      serverHead: oldHead,
+      headAtStart: oldHead,
+      nextClock: { epoch: "new", seq: 5 },
+      priorEpoch: "old",
+    }),
+    { serverHead: undefined, behind: false },
+  );
+  // Late old-epoch head arriving mid-flight is also retired when epoch was replaced.
+  assertEquals(
+    reconcileServerHead({
+      serverHead: { clock: { epoch: "old", seq: 21 } },
+      headAtStart: undefined,
+      nextClock: { epoch: "new", seq: 5 },
+      priorEpoch: "old",
+    }),
+    { serverHead: undefined, behind: false },
+  );
+  // Mid-flight new-epoch head newer than page is preserved.
+  const newMidFlightHead = { clock: { epoch: "new", seq: 8 } };
+  assertEquals(
+    reconcileServerHead({
+      serverHead: newMidFlightHead,
+      headAtStart: oldHead,
+      nextClock: { epoch: "new", seq: 5 },
+      priorEpoch: "old",
+    }),
+    { serverHead: newMidFlightHead, behind: true },
+  );
+  // Stale page still in priorEpoch does NOT retire a head already in a newer epoch.
+  const aheadNewEpochHead = { clock: { epoch: "new", seq: 1 } };
+  assertEquals(
+    reconcileServerHead({
+      serverHead: aheadNewEpochHead,
+      headAtStart: aheadNewEpochHead,
+      nextClock: { epoch: "old", seq: 10 },
+      priorEpoch: "old",
+    }),
+    { serverHead: aheadNewEpochHead, behind: true },
+  );
+
+  // shouldFollowUpCatchup pure contracts
+  const startHead = { clock: { epoch: "e1", seq: 8 } };
+  const newerHead = { clock: { epoch: "e1", seq: 10 } };
+  assertEquals(
+    shouldFollowUpCatchup({
+      behind: true,
+      temperature: "screen",
+      fetching: false,
+      missing: false,
+      cause: "prefetch",
+      serverHead: newerHead,
+      headAtStart: startHead,
+    }),
+    true,
+  );
+  // Loop guard: unchanged headAtStart never re-triggers.
+  assertEquals(
+    shouldFollowUpCatchup({
+      behind: true,
+      temperature: "screen",
+      fetching: false,
+      missing: false,
+      cause: "catchup",
+      serverHead: startHead,
+      headAtStart: startHead,
+    }),
+    false,
+  );
+  // Warm background transcript does not trigger foreground follow-up.
+  assertEquals(
+    shouldFollowUpCatchup({
+      behind: true,
+      temperature: "warm",
+      fetching: false,
+      missing: false,
+      cause: "prefetch",
+      serverHead: newerHead,
+      headAtStart: startHead,
     }),
     false,
   );
@@ -558,5 +646,275 @@ Deno.test("stale content.head never marks transcript behind, and live content ad
     assertEquals(trA.state.serverHead, undefined);
   } finally {
     f.stop();
+  }
+});
+
+Deno.test("owner-changed invalidation and epoch replacement retire stale serverHead so idle prefetch does not spin", async () => {
+  const f = makeFixture(undefined, 1500);
+  const a = { sidecarId: "server", sessionID: "a" };
+  const b = { sidecarId: "server", sessionID: "b" };
+
+  try {
+    f.owner.setDemand({ sessions: [a, b], selected: a });
+    {
+      const req = f.requests.splice(0, 1)[0];
+      const page = fixturePage(
+        "a",
+        [
+          {
+            id: "a-000",
+            sessionID: "a",
+            role: "user",
+            time: { created: 0 },
+            parts: [],
+          },
+        ],
+        undefined,
+        undefined,
+        { epoch: "old-epoch", seq: 5 },
+      );
+      page.version = { generation: 5, revision: 3 };
+      page.session = { ...page.session, owner: "inst-old" };
+      replyRequest(f.connection.rpc, req, page);
+      await turns();
+    }
+    f.owner.setDemand({ sessions: [a, b], selected: b });
+    while (f.requests.length) await f.reply(0, 5, { epoch: "fixture", seq: 5 });
+
+    const trA = f.owner.get(a)!;
+    assertEquals(trA.state.temperature, "warm");
+
+    // Warm transcript receives a clocked head in the old epoch.
+    f.owner.receive("server", {
+      t: "content.head",
+      sessionID: "a",
+      clock: { epoch: "old-epoch", seq: 20 },
+      messageID: "a-019",
+    }, true);
+    assertEquals(trA.state.behind, true);
+
+    // Owner changes to inst-new, starting a replacement read.
+    f.owner.receive("server", {
+      t: "transcript.invalidated",
+      sessionID: "a",
+      instanceID: "inst-new",
+      fromInstanceID: "inst-old",
+      reason: "owner-changed",
+      version: { generation: 0, revision: 1 },
+    }, true);
+    await turns();
+    assertEquals(f.requests.length, 1);
+
+    // Replacement page settles under the new owner and new stream epoch.
+    {
+      const req = f.requests.splice(0, 1)[0];
+      const page = fixturePage(
+        "a",
+        [
+          {
+            id: "a-000",
+            sessionID: "a",
+            role: "user",
+            time: { created: 0 },
+            parts: [],
+          },
+        ],
+        undefined,
+        undefined,
+        { epoch: "new-epoch", seq: 2 },
+      );
+      page.version = { generation: 0, revision: 1 };
+      page.session = { ...page.session, owner: "inst-new" };
+      replyRequest(f.connection.rpc, req, page);
+      await turns();
+    }
+
+    assertEquals(trA.state.behind, false);
+    assertEquals(trA.state.serverHead, undefined);
+
+    // Advancing idle clock must not spin prefetch for the replaced epoch.
+    f.time.advance(5000);
+    await turns();
+    assertEquals(f.requests.length, 0);
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("mid-flight content.head during an on-screen or transitioning read triggers one follow-up catch-up and cannot spin", async () => {
+  const f = makeFixture(undefined, 1500);
+  const a = { sidecarId: "server", sessionID: "a" };
+  const b = { sidecarId: "server", sessionID: "b" };
+
+  try {
+    f.owner.setDemand({ sessions: [a, b], selected: a });
+    while (f.requests.length) await f.reply(0, 5, { epoch: "fixture", seq: 5 });
+    f.owner.setDemand({ sessions: [a, b], selected: b });
+    while (f.requests.length) await f.reply(0, 5, { epoch: "fixture", seq: 5 });
+
+    const trA = f.owner.get(a)!;
+
+    // 1. Background head seq 8 starts an idle prefetch read.
+    f.owner.receive("server", {
+      t: "content.head",
+      sessionID: "a",
+      clock: { epoch: "fixture", seq: 8 },
+      messageID: "a-007",
+    }, true);
+    f.time.advance(1500);
+    await turns();
+    assertEquals(f.requests.length, 1);
+
+    // 2. While prefetch is in flight, newer head seq 10 arrives and user switches to a.
+    f.owner.receive("server", {
+      t: "content.head",
+      sessionID: "a",
+      clock: { epoch: "fixture", seq: 10 },
+      messageID: "a-009",
+    }, true);
+    f.owner.setDemand({ sessions: [a, b], selected: a });
+    await turns();
+    assertEquals(f.requests.length, 1);
+
+    // 3. First read settles at seq 8 -> still behind seq 10 while on screen -> triggers follow-up catch-up.
+    await f.reply(0, 8, { epoch: "fixture", seq: 8 });
+    assertEquals(
+      f.requests.length,
+      1,
+      "settled read still behind on screen must trigger one follow-up catch-up read",
+    );
+    assertEquals(trA.state.behind, true);
+    assertEquals(trA.state.loadingNewer, true);
+
+    // 4. Follow-up read settles at seq 10 -> clears behind and loadingNewer.
+    await f.reply(0, 10, { epoch: "fixture", seq: 10 });
+    assertEquals(trA.state.behind, false);
+    assertEquals(trA.state.loadingNewer, false);
+    assertEquals(trA.state.messageIDs.length, 10);
+    assertEquals(f.requests.length, 0);
+
+    // 5. Loop guard: if a follow-up read still fails to advance past seq 10, it must NOT spin forever.
+    f.owner.setDemand({ sessions: [a, b], selected: b });
+    await turns();
+    f.owner.receive("server", {
+      t: "content.head",
+      sessionID: "a",
+      clock: { epoch: "fixture", seq: 12 },
+    }, true);
+    f.time.advance(1500);
+    await turns();
+    assertEquals(f.requests.length, 1);
+
+    f.owner.receive("server", {
+      t: "content.head",
+      sessionID: "a",
+      clock: { epoch: "fixture", seq: 14 },
+    }, true);
+    f.owner.setDemand({ sessions: [a, b], selected: a });
+    await turns();
+
+    // First read settles at seq 12 -> triggers 1 follow-up read for seq 14.
+    await f.reply(0, 10, { epoch: "fixture", seq: 12 });
+    assertEquals(f.requests.length, 1);
+
+    // Follow-up read STILL returns seq 12 -> must stop, no infinite loop.
+    await f.reply(0, 10, { epoch: "fixture", seq: 12 });
+    assertEquals(
+      f.requests.length,
+      0,
+      "follow-up catch-up must not spin when server fails to advance for the same head",
+    );
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("removing a sidecar while reads or idle prefetch are in flight does not throw Unknown sidecar", async () => {
+  const time = fakeClock();
+  const requests: Extract<ClientFrame, { t: "request" }>[] = [];
+  let removed = false;
+  const connection = new SidecarConnection("http://example.test", {
+    status() {},
+    frame() {},
+  }, { messages: policy });
+  connection.send = (frame) => {
+    if (frame.t === "request") requests.push(frame);
+  };
+  Object.defineProperty(connection, "connected", {
+    configurable: true,
+    get: () => !removed,
+  });
+  connectRequests(connection.rpc);
+  connection.subscribe = () => {};
+
+  const owner = createTranscripts({
+    connection: (server) => {
+      if (removed) throw new Error(`Unknown sidecar: ${server}`);
+      return connection;
+    },
+    entry: () => undefined,
+    clock: time.value,
+    idlePrefetchMs: 1500,
+  });
+
+  const a = { sidecarId: "server", sessionID: "a" };
+  const b = { sidecarId: "server", sessionID: "b" };
+
+  try {
+    // 1. Open a and b, then trigger an idle prefetch on a.
+    owner.setDemand({ sessions: [a, b], selected: a });
+    {
+      const req = requests.splice(0, 1)[0];
+      replyRequest(
+        connection.rpc,
+        req,
+        fixturePage("a", [], undefined, undefined, {
+          epoch: "fixture",
+          seq: 1,
+        }),
+      );
+      await turns();
+    }
+    owner.setDemand({ sessions: [a, b], selected: b });
+    {
+      const req = requests.splice(0, 1)[0];
+      replyRequest(
+        connection.rpc,
+        req,
+        fixturePage("b", [], undefined, undefined, {
+          epoch: "fixture",
+          seq: 1,
+        }),
+      );
+      await turns();
+    }
+
+    owner.receive("server", {
+      t: "content.head",
+      sessionID: "a",
+      clock: { epoch: "fixture", seq: 5 },
+    }, true);
+    time.advance(1500);
+    await turns();
+    assertEquals(requests.length, 1);
+
+    // 2. Remove the sidecar while the prefetch read is in flight.
+    //    `removeServer` stops owners before the sidecar collection deletes the connection.
+    const inFlight = requests.splice(0, 1)[0];
+    owner.removeServer("server");
+    removed = true;
+
+    // 3. Settle the in-flight request after removal -> must not throw Unknown sidecar.
+    replyRequest(
+      connection.rpc,
+      inFlight,
+      fixturePage("a", [], undefined, undefined, { epoch: "fixture", seq: 5 }),
+    );
+    await turns();
+    // Yield a macrotask so any unhandled rejection surfaces cleanly.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  } finally {
+    owner.stop();
+    connection.rpc.close();
   }
 });

@@ -319,6 +319,14 @@ Deno.test("ConnectionOutbox coalesces repeated keyed packets to latest value per
     outbox.cancelCoalesced("content.head:s1");
     await Promise.resolve();
     assertEquals(sent, ["third", "other"]);
+
+    // Promotion delivers pending coalesced frame immediately and clears it.
+    outbox.coalesced("content.head:s1", "promoted");
+    assertEquals(outbox.promoteCoalesced("content.head:s1"), true);
+    assertEquals(outbox.promoteCoalesced("content.head:s1"), false);
+    assertEquals(sent, ["third", "other", "promoted"]);
+    await Promise.resolve();
+    assertEquals(sent, ["third", "other", "promoted"]);
   } finally {
     outbox.close();
   }
@@ -522,6 +530,161 @@ test("Connections negotiates contentHead, streams first response after prompt, a
     assertEquals(headFrames[0].sessionID, "tstv1-a");
     assertEquals(headFrames[0].clock, { epoch: "ea", seq: 6 });
     assertEquals(headFrames[0].messageID, "a2");
+  } finally {
+    connections.close();
+    await requests.coordinator.stop();
+    await db.close();
+  }
+});
+
+test("Connections keeps pending content.head across attention ops and delivers it on selection under backpressure", async () => {
+  const db = new OtkDb(await fixture(), [prefsMigrations, requestsMigrations], {
+    busyms: 5000,
+  });
+  const backend: Harness = {
+    core: {
+      kind: "test",
+      version: "1",
+      start: () => Promise.resolve(),
+      stop: () => Promise.resolve(),
+      subscriptions() {},
+      identities: () => Promise.resolve([]),
+      getSession: () => Promise.reject(new Error("not requested")),
+      createSession: () => Promise.reject(new Error("not requested")),
+      listChildren: () => Promise.resolve([]),
+      listSessions: () =>
+        Promise.resolve({ items: [], older: null, generation: "fixture" }),
+      listMessages: (id) => Promise.resolve(fixturePage(id)),
+    },
+    capabilities: {},
+  };
+  const rpc = new RpcRegistry(backend, db);
+  const requests = await requestServices(rpc, db);
+  const connections = new Connections(
+    backend,
+    new IndexStore(),
+    "test",
+    new Prefs(db, prefsOptions),
+    rpc,
+    fixtureMessagePolicy,
+    { ...requests, server: { build: "test", instance: "test" } },
+  );
+
+  try {
+    const frames: ServerFrame[] = [];
+    const socket = {
+      readyState: WebSocket.OPEN,
+      bufferedAmount: 0,
+      close() {},
+      send(data: string) {
+        frames.push(JSON.parse(data));
+      },
+      onmessage: null,
+    } as unknown as WebSocket;
+    connections.accept(socket);
+    const sendClient = async (frame: unknown) => {
+      await socket.onmessage!.call(
+        socket,
+        new MessageEvent("message", { data: JSON.stringify(frame) }),
+      );
+    };
+    await sendClient({
+      t: "hello",
+      protocol: PROTOCOL_VERSION,
+      view: { epoch: 1, selected: "tstv1-a", crumbs: [], rows: [] },
+      contentHead: true,
+    });
+    await sendClient({ t: "subscribe", sessionID: "tstv1-a" });
+    await sendClient({ t: "subscribe", sessionID: "tstv1-b" });
+    frames.length = 0;
+
+    // 1. Omitted background body queues content.head; an attention op on the
+    //    same background session must NOT cancel the pending content.head.
+    connections.content(
+      "tstv1-b",
+      partBlocks("bg-m1", "omitted body"),
+      { epoch: "eb", seq: 6 },
+    );
+    connections.content("tstv1-b", {
+      op: "question.upsert",
+      request: { id: "q-bg-1", sessionID: "tstv1-b", questions: [] },
+    });
+    await Promise.resolve();
+
+    const headsAfterAttention = frames.filter(
+      (f): f is ContentHeadFrame =>
+        f.t === "content.head" && f.sessionID === "tstv1-b",
+    );
+    assertEquals(
+      frames.filter((f) => f.t === "content").length,
+      1,
+      "attention frame should still deliver immediately",
+    );
+    assertEquals(
+      headsAfterAttention.length,
+      1,
+      "attention op must not cancel pending content.head for omitted bodies",
+    );
+    assertEquals(headsAfterAttention[0].clock, { epoch: "eb", seq: 6 });
+
+    // 2. Under socket backpressure, content.head stays queued in outbox.
+    //    Selecting that session must NOT drop the pending content.head.
+    frames.length = 0;
+    (socket as unknown as { bufferedAmount: number }).bufferedAmount =
+      10_000_000;
+    connections.content(
+      "tstv1-b",
+      partBlocks("bg-m2", "omitted under backpressure"),
+      { epoch: "eb", seq: 7 },
+    );
+    await Promise.resolve();
+    assertEquals(
+      frames.filter((f) => f.t === "content.head").length,
+      0,
+      "content.head should stay pending while socket is backed up",
+    );
+
+    await sendClient({
+      t: "view",
+      epoch: 2,
+      selected: "tstv1-b",
+      crumbs: [],
+      rows: [],
+    });
+    (socket as unknown as { bufferedAmount: number }).bufferedAmount = 0;
+    await new Promise((resolve) => setTimeout(resolve, 60));
+
+    const headsAfterSelect = frames.filter(
+      (f): f is ContentHeadFrame =>
+        f.t === "content.head" && f.sessionID === "tstv1-b",
+    );
+    assertEquals(
+      headsAfterSelect.length,
+      1,
+      "selecting a session must deliver its pending content.head instead of dropping it",
+    );
+    assertEquals(headsAfterSelect[0].clock, { epoch: "eb", seq: 7 });
+
+    // 3. Unsubscribing still cancels a pending content.head.
+    frames.length = 0;
+    (socket as unknown as { bufferedAmount: number }).bufferedAmount =
+      10_000_000;
+    connections.content(
+      "tstv1-a",
+      partBlocks("bg-m3", "omitted before unsubscribe"),
+      { epoch: "ea", seq: 1 },
+    );
+    await Promise.resolve();
+    await sendClient({ t: "unsubscribe", sessionID: "tstv1-a" });
+    (socket as unknown as { bufferedAmount: number }).bufferedAmount = 0;
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assertEquals(
+      frames.filter(
+        (f) => f.t === "content.head" && f.sessionID === "tstv1-a",
+      ).length,
+      0,
+      "unsubscribe must still cancel pending content.head",
+    );
   } finally {
     connections.close();
     await requests.coordinator.stop();

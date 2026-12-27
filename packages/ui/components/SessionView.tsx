@@ -1765,6 +1765,8 @@ export default function SessionView(props: {
                                     behind: !!props.transcript?.state.behind,
                                     loadingNewer: !!props.transcript?.state
                                       .loadingNewer,
+                                    hasError: !!props.transcript?.state
+                                      .pageError,
                                     messageCount: count(),
                                     liveStreaming:
                                       progressRecord() !== undefined,

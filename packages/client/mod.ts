@@ -137,6 +137,8 @@ export {
   isServerHeadNewer,
   isTranscriptBehind,
   newestCommittedWindow,
+  reconcileServerHead,
+  shouldFollowUpCatchup,
   shouldJoinNewestRead,
   type TranscriptOwner,
   type TranscriptServerHead,

@@ -578,7 +578,6 @@ export class Connections {
           serializedFull = JSON.stringify(fullFrame);
           this.diagnostics?.("serialize:content", performance.now() - start);
         }
-        c.outbox.cancelCoalesced(headKey);
         c.outbox.immediate(serializedFull);
         delivered++;
       } else {
@@ -1094,7 +1093,7 @@ export class Connections {
             this.requests.coordinator.cancelTranscriptResume(recipient);
             c.contentPolicy.noteSelection(next.selected);
             if (next.selected) {
-              c.outbox.cancelCoalesced(`content.head:${next.selected}`);
+              c.outbox.promoteCoalesced(`content.head:${next.selected}`);
             }
           }
           c.view = {

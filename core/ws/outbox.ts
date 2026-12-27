@@ -46,6 +46,16 @@ export class ConnectionOutbox {
     this.#coalesced.delete(key);
   }
 
+  /** Deliver a pending coalesced frame immediately via the urgent lane. */
+  promoteCoalesced(key: string): boolean {
+    if (!this.#ready || !this.ports.open()) return false;
+    const payload = this.#coalesced.get(key);
+    if (payload === undefined) return false;
+    this.#coalesced.delete(key);
+    this.immediate(payload);
+    return true;
+  }
+
   #scheduleCoalesced(): void {
     if (
       this.#coalescedScheduled || this.#coalescedCancel || !this.#ready ||
