@@ -600,6 +600,56 @@ test("pure drain helpers: model formatting, 3-state gate, witness, tree order, b
   assertEquals(missingVerdict.missingModels, ["anthropic/sonnet (high)"]);
   assert(missingVerdict.blockedReason?.includes("anthropic/sonnet (high)"));
 
+  // Model available on source + missing on target -> still blocks.
+  const sourceWithAnthropic: AvailableModelEntry[] = [
+    ...catalog,
+    { provider: "anthropic", model: "sonnet", variants: ["low", "high"] },
+  ];
+  assertEquals(
+    checkTreeModelAvailability(
+      { model: { provider: "anthropic", model: "sonnet" }, variant: "high" },
+      catalog,
+      sourceWithAnthropic,
+    ).state,
+    "missing",
+  );
+  // Model available on source (even without a stale variant) + model missing on target -> still blocks.
+  assertEquals(
+    checkTreeModelAvailability(
+      { model: { provider: "anthropic", model: "sonnet" }, variant: "stale" },
+      catalog,
+      sourceWithAnthropic,
+    ).state,
+    "missing",
+  );
+  // Model missing on BOTH source and target (retired/removed/test fixture) -> transfers cleanly.
+  assertEquals(
+    checkTreeModelAvailability(
+      { model: { provider: "fake", model: "scripted" } },
+      catalog,
+      catalog,
+    ),
+    { state: "available", missingModels: [] },
+  );
+  // Variant missing on BOTH source and target (model present on both) -> transfers cleanly.
+  assertEquals(
+    checkTreeModelAvailability(
+      { model: { provider: "openai", model: "gpt-6.1-sol" }, variant: "max" },
+      catalog,
+      catalog,
+    ),
+    { state: "available", missingModels: [] },
+  );
+  // Variant available on source + missing on target -> still blocks.
+  assertEquals(
+    checkTreeModelAvailability(
+      { model: { provider: "openai", model: "gpt-6.1-sol" }, variant: "high" },
+      [{ provider: "openai", model: "gpt-6.1-sol", variants: ["low"] }],
+      catalog,
+    ).state,
+    "missing",
+  );
+
   assertEquals(
     checkTreeModelAvailability(
       { model: { provider: "anthropic", model: "sonnet" } },
@@ -904,6 +954,11 @@ test("addendum 1(b): parent with missing model holds on source with missingModel
       scope: env.scope,
       template: "debian",
     });
+    const sourceTransfer = env.transfers.get(sourceID)!;
+    sourceTransfer.models = [
+      ...(sourceTransfer.models as AvailableModelEntry[]),
+      { provider: "anthropic", model: "sonnet-next", variants: ["high"] },
+    ];
     env.registerSession(sourceID, "parent-missing", {
       model: { provider: "anthropic", model: "sonnet-next" },
       variant: "high",
@@ -2807,6 +2862,111 @@ test("startupPacket staging silences idle transferred rows and warns on non-idle
     } finally {
       stopLate();
     }
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("2.381: model missing on both source and target transfers cleanly and completes upgrade", async () => {
+  const env = await createTestEnv();
+  try {
+    const sourceID = await env.runtime.start({
+      mode: "container",
+      scope: env.scope,
+      template: "debian",
+    });
+    env.registerSession(sourceID, "sess-fake", {
+      model: { provider: "fake", model: "scripted" },
+    });
+    env.registerSession(sourceID, "sess-retired", {
+      model: { provider: "legacy", model: "retired-v0" },
+      variant: "high",
+    });
+
+    const { drainID } = env.coordinator.startUpgrade(sourceID);
+    await env.coordinator.waitForIdle(drainID);
+
+    const drain = env.drainsStore.get(drainID)!;
+    assertEquals(drain.state, "completed");
+    assert(drain.targetInstance);
+    assertEquals(env.ownership.get("sess-fake"), drain.targetInstance);
+    assertEquals(env.ownership.get("sess-retired"), drain.targetInstance);
+    assertEquals(env.stopped, [sourceID]);
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("2.381: source-available model missing on target still blocks while source-absent sibling transfers", async () => {
+  const env = await createTestEnv();
+  try {
+    const sourceID = await env.runtime.start({
+      mode: "container",
+      scope: env.scope,
+      template: "debian",
+    });
+    const sourceTransfer = env.transfers.get(sourceID)!;
+    sourceTransfer.models = [
+      ...(sourceTransfer.models as AvailableModelEntry[]),
+      { provider: "anthropic", model: "sonnet-next", variants: ["high"] },
+    ];
+    env.registerSession(sourceID, "sess-needs-signin", {
+      model: { provider: "anthropic", model: "sonnet-next" },
+      variant: "high",
+    });
+    env.registerSession(sourceID, "sess-fake-sibling", {
+      model: { provider: "fake", model: "scripted" },
+    });
+
+    const { drainID } = env.coordinator.startUpgrade(sourceID);
+    await env.coordinator.waitForIdle(drainID);
+
+    const drain = env.drainsStore.get(drainID)!;
+    assertEquals(drain.state, "active");
+    const targetID = drain.targetInstance!;
+    // Source-absent fixture model transferred immediately.
+    assertEquals(env.ownership.get("sess-fake-sibling"), targetID);
+    // Source-available model missing on target stays blocked until sign-in.
+    assertEquals(env.ownership.get("sess-needs-signin"), sourceID);
+    const summary = env.coordinator.summaryFor(sourceID)!;
+    assertEquals(summary.moved, 1);
+    assertEquals(summary.blocked, 1);
+    assertEquals(summary.missingModels, ["anthropic/sonnet-next (high)"]);
+    assertEquals(
+      summary.blockedReason,
+      "Missing on new container: anthropic/sonnet-next (high) -- sign in on the new container",
+    );
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("2.381: unreadable source catalog fails safe and keeps missing target model blocked", async () => {
+  const env = await createTestEnv();
+  try {
+    const sourceID = await env.runtime.start({
+      mode: "container",
+      scope: env.scope,
+      template: "debian",
+    });
+    env.transfers.get(sourceID)!.models = new Error("source catalog failed");
+    env.registerSession(sourceID, "sess-unknown-source", {
+      model: { provider: "fake", model: "scripted" },
+    });
+
+    const { drainID } = env.coordinator.startUpgrade(sourceID);
+    await env.coordinator.waitForIdle(drainID);
+
+    const drain = env.drainsStore.get(drainID)!;
+    assertEquals(drain.state, "active");
+    assertEquals(env.ownership.get("sess-unknown-source"), sourceID);
+    const summary = env.coordinator.summaryFor(sourceID)!;
+    assertEquals(summary.blocked, 1);
+    assertEquals(summary.missingModels, ["fake/scripted"]);
+    assertEquals(
+      summary.blockedReason,
+      "Missing on new container: fake/scripted -- sign in on the new container",
+    );
   } finally {
     await env.cleanup();
   }

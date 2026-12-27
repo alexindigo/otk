@@ -142,17 +142,35 @@ export function checkModelAvailability(
  * Per addendum 1, once no subagent in the tree is running, only the root/parent
  * session's effective selection is checked against the target catalog; finished
  * subagents' historical models migrate as history and do not block the parent.
+ * When the model (or missing variant) is absent on the source container too
+ * (retired/removed model, removed provider, or test fixture model), moving the
+ * idle session loses no capability and does not block the upgrade.
  */
 export function checkTreeModelAvailability(
   rootSelection: AppliedSelection,
-  catalog: readonly AvailableModelEntry[] | undefined,
+  targetCatalog: readonly AvailableModelEntry[] | undefined,
+  sourceCatalog?: readonly AvailableModelEntry[] | undefined,
 ): TreeModelAvailabilityVerdict {
-  const verdict = checkModelAvailability(rootSelection, catalog);
+  const verdict = checkModelAvailability(rootSelection, targetCatalog);
   if (verdict.state === "available") {
     return { state: "available", missingModels: [] };
   }
   if (verdict.state === "unknown") {
     return { state: "unknown", missingModels: [] };
+  }
+  if (sourceCatalog !== undefined) {
+    const targetHasModel = checkModelAvailability(
+      { model: rootSelection.model },
+      targetCatalog,
+    ).state === "available";
+    const sourceSelection = targetHasModel
+      ? rootSelection
+      : { model: rootSelection.model };
+    if (
+      checkModelAvailability(sourceSelection, sourceCatalog).state === "missing"
+    ) {
+      return { state: "available", missingModels: [] };
+    }
   }
   const missing = verdict.missing!;
   return {
@@ -1664,6 +1682,29 @@ export class ContainerDrainCoordinator {
         return undefined;
       }
     };
+    const sourceCatalogCache = new Map<
+      string,
+      readonly AvailableModelEntry[] | undefined
+    >();
+    const readSourceCatalog = async (
+      directory: string,
+    ): Promise<readonly AvailableModelEntry[] | undefined> => {
+      if (sourceCatalogCache.has(directory)) {
+        return sourceCatalogCache.get(directory);
+      }
+      try {
+        const result = await sourceTransfer.availableModels(
+          { directory },
+          signal,
+        );
+        sourceCatalogCache.set(directory, result.items);
+        return result.items;
+      } catch (cause) {
+        if (signal.aborted) throw cause;
+        sourceCatalogCache.set(directory, undefined);
+        return undefined;
+      }
+    };
 
     let busySessions = 0;
     let blockedSessions = 0;
@@ -1878,9 +1919,18 @@ export class ContainerDrainCoordinator {
         const rootQ = quiescenceByID.get(rootID)!;
         const targetCatalog = await readTargetCatalog(rootQ.directory);
         signal.throwIfAborted();
+        let sourceCatalog: readonly AvailableModelEntry[] | undefined;
+        if (
+          checkModelAvailability(rootQ.effectiveSelection, targetCatalog)
+            .state === "missing"
+        ) {
+          sourceCatalog = await readSourceCatalog(rootQ.directory);
+          signal.throwIfAborted();
+        }
         const modelVerdict = checkTreeModelAvailability(
           rootQ.effectiveSelection,
           targetCatalog,
+          sourceCatalog,
         );
         if (modelVerdict.state === "unknown") {
           recordFailedAttempt(
