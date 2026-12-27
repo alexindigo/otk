@@ -1477,6 +1477,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
             header={() => (
               <SidebarRow
                 artwork={false}
+                metaReserve
                 tooltip={project().worktreeTitle
                   ? `${project().worktreeTitle!.tooltip}\n${
                     hints.tooltip(open.commandId)
