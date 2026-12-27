@@ -233,6 +233,26 @@ export function requestStorage(
     },
   };
 }
+/** Order reconnect subscriptions so the currently selected session is always
+ * subscribed first, ahead of older warm background sessions. */
+export function orderedReconnectSubscriptions<T>(
+  subscriptions: ReadonlyMap<string, T>,
+  selectedSessionID: string | undefined,
+): [string, T][] {
+  if (
+    selectedSessionID === undefined || !subscriptions.has(selectedSessionID)
+  ) {
+    return [...subscriptions];
+  }
+  const ordered: [string, T][] = [
+    [selectedSessionID, subscriptions.get(selectedSessionID)!],
+  ];
+  for (const entry of subscriptions) {
+    if (entry[0] !== selectedSessionID) ordered.push(entry);
+  }
+  return ordered;
+}
+
 /** Preserve "OTK is back" outage reachability only while transport is still
  * reconnecting; clear it once live recovery or an update takes ownership. */
 export function reachedContinuity(
@@ -856,7 +876,12 @@ export class SidecarConnection {
           this.#publishHarnesses(harnesses);
           this.http.policy(this.#policy);
           this.#reconcileView();
-          for (const [id, position] of this.#subscriptions) {
+          for (
+            const [id, position] of orderedReconnectSubscriptions(
+              this.#subscriptions,
+              this.#view.selected,
+            )
+          ) {
             this.#sendSubscribe(id, position);
           }
           this.requests.connect(
