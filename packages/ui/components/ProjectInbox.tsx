@@ -9,6 +9,7 @@ import {
   type Disclosures,
   type DisclosureState,
   failureValue,
+  type ProgramSectionEntry,
   type ProjectBranch,
   projectBranchPresentation,
   projectGroup,
@@ -17,6 +18,8 @@ import {
   projectSections,
   projectTree,
   treePaths,
+  visibleProgramNeighbor,
+  visibleProgramSections,
 } from "@otk/client";
 import {
   archiveEntityID,
@@ -314,49 +317,9 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
   );
   const projectLists = createMemo(() => projectSections(props.projects));
   const liveRows = () => projectLists().active;
-  type ProgramSection = {
-    key: string;
-    sidecarId: string;
-    id: string;
-    name: string;
-    nodes: ProjectBranch<ProjectRow>[];
-  };
+  type ProgramSection = ProgramSectionEntry<ProjectRow>;
   const programKey = (sidecarId: string, id: string) =>
     JSON.stringify([sidecarId, id]);
-  const programSections = createMemo(() => {
-    const listed = props.servers.flatMap((server) =>
-      (props.programs?.(server.id).programs ?? []).map((p) => ({
-        key: programKey(server.id, p.id),
-        sidecarId: server.id,
-        id: p.id,
-        name: p.name,
-        nodes: [],
-      } satisfies ProgramSection))
-    );
-    if (!listed.length) return [];
-    // Presentation partition of the published order/membership, never a sort.
-    const other = props.servers.map((server): ProgramSection => ({
-      key: programKey(server.id, OTHER_PROGRAM_ID),
-      sidecarId: server.id,
-      id: OTHER_PROGRAM_ID,
-      name: OTHER_PROGRAM,
-      nodes: [],
-    }));
-    const sections = new Map<string, ProgramSection>(
-      [...listed, ...other].map((p) => [p.key, p]),
-    );
-    for (const node of liveRows()) {
-      const { sidecarId, program } = node.project;
-      sections.get(programKey(sidecarId, program?.id ?? OTHER_PROGRAM_ID))
-        ?.nodes.push(node);
-    }
-    return [
-      ...listed,
-      ...other.filter((p) =>
-        p.nodes.length || listed.some((item) => item.sidecarId === p.sidecarId)
-      ),
-    ];
-  });
   type Section = "Active" | "Inactive" | "Discovered";
   const roots = (section: Section) =>
     section === "Active"
@@ -415,9 +378,15 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
           id: target.id,
           name,
         });
-      } else {await props.mutateProgram!(target.sidecarId, "programs.create", {
-          name,
-        });}
+      } else {
+        await props.mutateProgram!(
+          target.sidecarId,
+          "programs.create",
+          {
+            name,
+          },
+        );
+      }
     },
     failure: (cause, target) =>
       failureValue(cause, {
@@ -426,6 +395,65 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
       }),
     reportOperation: ports.reportOperation,
   });
+  const programSections = createMemo(() => {
+    const listed = props.servers.flatMap((server) =>
+      (props.programs?.(server.id).programs ?? []).map((p) => ({
+        key: programKey(server.id, p.id),
+        sidecarId: server.id,
+        id: p.id,
+        name: p.name,
+        nodes: [],
+      } satisfies ProgramSection))
+    );
+    if (!listed.length) {
+      return { all: [] as ProgramSection[], shown: [] as ProgramSection[] };
+    }
+    // Presentation partition of the published order/membership, never a sort.
+    const other = props.servers.map((server): ProgramSection => ({
+      key: programKey(server.id, OTHER_PROGRAM_ID),
+      sidecarId: server.id,
+      id: OTHER_PROGRAM_ID,
+      name: OTHER_PROGRAM,
+      nodes: [],
+    }));
+    const sections = new Map<string, ProgramSection>(
+      [...listed, ...other].map((p) => [p.key, p]),
+    );
+    for (const node of liveRows()) {
+      const { sidecarId, program } = node.project;
+      sections.get(programKey(sidecarId, program?.id ?? OTHER_PROGRAM_ID))
+        ?.nodes.push(node);
+    }
+    const all = [
+      ...listed,
+      ...other.filter((p) =>
+        p.nodes.length || listed.some((item) => item.sidecarId === p.sidecarId)
+      ),
+    ];
+    const editing = programEditor.state.editing;
+    const renaming = editing?.id
+      ? programKey(editing.sidecarId, editing.id)
+      : undefined;
+    const shown = visibleProgramSections(all, {
+      created: (section) =>
+        !!props.programs?.(section.sidecarId).createdProgram?.(section.id),
+      renaming,
+    });
+    return { all, shown };
+  });
+  const allProgramSections = () => programSections().all;
+  const shownProgramSections = () => programSections().shown;
+  createEffect(
+    () =>
+      allProgramSections().filter((section) => section.nodes.length > 0).map((
+        section,
+      ) => [section.sidecarId, section.id] as const),
+    (filled) => {
+      for (const [sidecarId, id] of filled) {
+        props.programs?.(sidecarId).retireCreatedProgram?.(id);
+      }
+    },
+  );
   const creating = () =>
     !!programEditor.state.editing && !programEditor.state.editing.id;
   const newProgramServer = (sidecar?: string) =>
@@ -484,9 +512,11 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
   type ProgramStep = ProgramTarget & { delta: -1 | 1 };
   const programNeighbor = (target: ProgramStep) => {
     if (!connectedProgram(target.sidecarId)) return;
-    const programs = currentPrograms(target.sidecarId);
-    const index = programs.findIndex((p) => p.id === target.id);
-    return index === -1 ? undefined : programs[index + target.delta];
+    return visibleProgramNeighbor(
+      shownProgramSections(),
+      target,
+      OTHER_PROGRAM_ID,
+    );
   };
   const programMoveCommand = "program.move";
   ownedCommand<ProgramStep>(ports, {
@@ -641,16 +671,16 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
     scope.startsWith("program:");
   const groupIn = (scope: ReorderScope) =>
     grouped(scope)
-      ? programSections().find((group) => scopeFor(group) === scope)
+      ? allProgramSections().find((group) => scopeFor(group) === scope)
       : undefined;
   const nodesIn = (scope: Exclude<ReorderScope, "Programs">) =>
     grouped(scope) ? groupIn(scope)?.nodes ?? [] : roots(scope);
   const reorderable = (node: ProjectBranch<ProjectRow>) =>
     assignable(node.project);
   const sectionOf = (key: string) =>
-    (programSections().length
+    (shownProgramSections().length
       ? [
-        ...programSections().map(scopeFor),
+        ...shownProgramSections().map(scopeFor),
         ...sections().filter((s) => s !== "Active"),
       ]
       : sections()).find((section) =>
@@ -707,7 +737,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
   }
   type Step = { sidecarId?: string; directory?: string; delta: -1 | 1 };
   const focusedProgram = () =>
-    programSections().find((p) =>
+    shownProgramSections().find((p) =>
       p.id !== OTHER_PROGRAM_ID &&
       programButtons.get(p.key) === document.activeElement
     );
@@ -805,7 +835,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
     };
   });
   const programReorderable = () =>
-    programSections().filter((p) => p.id !== OTHER_PROGRAM_ID);
+    shownProgramSections().filter((p) => p.id !== OTHER_PROGRAM_ID);
   async function commitDrop(key: string, drop: RowDrop<ReorderScope>) {
     if (drop.section === "Programs") {
       const source = programReorderable().find((p) => p.key === key);
@@ -851,7 +881,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
       if (!grouped(from) || !connectedProgram(sidecar)) return;
       const over = hit.closest<HTMLElement>("[data-program-key]")?.dataset
         .programKey;
-      const group = programSections().find((p) =>
+      const group = shownProgramSections().find((p) =>
         p.key === over && p.sidecarId === sidecar
       );
       if (group) return { section: scopeFor(group), onto: group.key };
@@ -1134,7 +1164,9 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
         <Show
           when={reorder.before("Programs", key) ||
             (program === OTHER_PROGRAM_ID &&
-              programSections().find((group) => group.id === OTHER_PROGRAM_ID)
+              shownProgramSections().find((group) =>
+                  group.id === OTHER_PROGRAM_ID
+                )
                   ?.key === key &&
               reorder.before("Programs"))}
         >
@@ -1152,6 +1184,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
           binding={intent}
           hasContent={section.value.nodes.length > 0}
           compact={collapsed()}
+          sticky={!collapsed()}
           controls={id}
           status={state()}
           light={() => <StatusLight state={state()} running={running()} />}
@@ -1477,6 +1510,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
             header={() => (
               <SidebarRow
                 artwork={false}
+                metaReserve
                 tooltip={project().worktreeTitle
                   ? `${project().worktreeTitle!.tooltip}\n${
                     hints.tooltip(open.commandId)
@@ -1596,7 +1630,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
       side="left"
       bodyID={props.regionID}
       collapsed={collapsed()}
-      fillNarrow={programSections().length > 0}
+      fillNarrow={shownProgramSections().length > 0}
       width={width()}
       bodyClass="otk-inbox-scroll otk-sidebar-list"
       viewport={(element) => {
@@ -1726,7 +1760,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
         {orderStatus.text()}
       </span>
       <Show
-        when={programSections().length}
+        when={shownProgramSections().length}
         fallback={
           <>
             <Show when={creating() && !collapsed()}>
@@ -1737,7 +1771,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
         }
       >
         <div class="otk-program-groups">
-          <For each={programSections()} keyed={(p) => p.key}>
+          <For each={shownProgramSections()} keyed={(p) => p.key}>
             {(p) => (
               <>
                 <Show
@@ -1751,6 +1785,21 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
               </>
             )}
           </For>
+          <Show
+            when={creating() && !collapsed() &&
+              !shownProgramSections().some((p) =>
+                p.id === OTHER_PROGRAM_ID &&
+                p.sidecarId === programEditor.state.editing?.sidecarId
+              )}
+          >
+            <NewProgram />
+          </Show>
+          <Show
+            when={reorder.before("Programs") &&
+              !shownProgramSections().some((p) => p.id === OTHER_PROGRAM_ID)}
+          >
+            <DropMarker />
+          </Show>
         </div>
       </Show>
       <For each={orphanArchives()} keyed={repositoryKey}>

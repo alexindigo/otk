@@ -7,6 +7,7 @@ import {
   type LayoutRevision,
   type ServerFrame,
   SHELL_CHROME_FIELDS,
+  SHELL_WIDTHS,
   type ShellChromeField,
   type ShellLayout,
   type ShellLayoutCommit,
@@ -172,6 +173,99 @@ function restore(value: unknown, field: ShellLayoutField): DurableChoice {
   return { value: selected, at, revision, base, admission, intent };
 }
 
+export type RememberedChromeLayout = Pick<
+  ShellLayout,
+  "leftWidth" | "leftCollapsed" | "rightCollapsed" | "rightWidth"
+>;
+
+export interface ChromeLayoutStorage {
+  key: string;
+  area: Storage | null;
+}
+
+function validWidth(
+  value: unknown,
+  bounds: { readonly min: number; readonly max: number },
+): value is number {
+  return typeof value === "number" && Number.isFinite(value) &&
+    value >= bounds.min && value <= bounds.max;
+}
+
+/** Parse browser-remembered chrome layout fields; bad or missing fields fall back to default. */
+export function parseRememberedChromeLayout(
+  raw: string | null,
+): Partial<RememberedChromeLayout> {
+  if (!raw) return {};
+  let parsed: unknown;
+  try {
+    parsed = parseJson(raw);
+  } catch {
+    return {};
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+  const value = parsed as Record<string, unknown>;
+  const result: Partial<RememberedChromeLayout> = {};
+  if (validWidth(value.leftWidth, SHELL_WIDTHS.left)) {
+    result.leftWidth = value.leftWidth;
+  }
+  if (typeof value.leftCollapsed === "boolean") {
+    result.leftCollapsed = value.leftCollapsed;
+  }
+  if (typeof value.rightCollapsed === "boolean") {
+    result.rightCollapsed = value.rightCollapsed;
+  }
+  if (validWidth(value.rightWidth, SHELL_WIDTHS.right)) {
+    result.rightWidth = value.rightWidth;
+  }
+  return result;
+}
+
+/** Extract the accepted chrome geometry fields for first-frame reload stability. */
+export function pickRememberedChromeLayout(
+  layout: ShellLayout,
+): Partial<RememberedChromeLayout> {
+  const result: Partial<RememberedChromeLayout> = {};
+  if (validWidth(layout.leftWidth, SHELL_WIDTHS.left)) {
+    result.leftWidth = layout.leftWidth;
+  }
+  if (typeof layout.leftCollapsed === "boolean") {
+    result.leftCollapsed = layout.leftCollapsed;
+  }
+  if (typeof layout.rightCollapsed === "boolean") {
+    result.rightCollapsed = layout.rightCollapsed;
+  }
+  if (validWidth(layout.rightWidth, SHELL_WIDTHS.right)) {
+    result.rightWidth = layout.rightWidth;
+  }
+  return result;
+}
+
+export function readRememberedChromeLayout(
+  storage?: ChromeLayoutStorage,
+): Partial<RememberedChromeLayout> {
+  if (!storage?.area) return {};
+  try {
+    return parseRememberedChromeLayout(storage.area.getItem(storage.key));
+  } catch {
+    return {};
+  }
+}
+
+export function writeRememberedChromeLayout(
+  storage: ChromeLayoutStorage | undefined,
+  layout: ShellLayout,
+): void {
+  if (!storage?.area) return;
+  try {
+    storage.area.setItem(
+      storage.key,
+      JSON.stringify(pickRememberedChromeLayout(layout)),
+    );
+  } catch {
+    // Remembered geometry is a first-frame hint; storage errors never block layout updates.
+  }
+}
+
 /** The preference snapshot and the newest local choice publish together. */
 export function createShellLayout(o: {
   factory?: StateFactory;
@@ -193,6 +287,7 @@ export function createShellLayout(o: {
   storage?: {
     key: string;
     area: Storage | null;
+    chrome?: ChromeLayoutStorage;
     diagnostic(cause: unknown): void;
   };
   checkStorage?: () => Pick<
@@ -205,7 +300,10 @@ export function createShellLayout(o: {
     field: ShellLayoutField,
   ): void;
 }): ShellLayoutOwner {
-  let accepted = { ...DEFAULT_PREFS.shellLayout };
+  let accepted: ShellLayout = {
+    ...DEFAULT_PREFS.shellLayout,
+    ...readRememberedChromeLayout(o.storage?.chrome),
+  };
   let commits: ShellLayoutCommits | undefined;
   let continuity: Partial<ShellLayoutContinuity> = {};
   let booted = false;
@@ -584,6 +682,7 @@ export function createShellLayout(o: {
       if (incoming) commits = { epoch: incoming.epoch, fields };
       continuity = nextContinuity;
       accepted = next;
+      writeRememberedChromeLayout(o.storage?.chrome, accepted);
       if (!booted) {
         booted = true;
         load();
