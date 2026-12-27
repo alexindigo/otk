@@ -178,6 +178,8 @@ export class SessionIndex {
     _previous?: IndexEntry,
     _delta?: DigestIndexDelta,
   ): void {}
+  /** Native evidence disproved these parent receipts; omission never does. */
+  withdrawDeliveries(_ids: readonly string[]): void {}
   protected admitCatalog(_entries: readonly IndexEntry[]): void {}
   protected removed(_id: string): void {}
   #materialize(entry: SessionMetadata, previous?: IndexEntry): IndexEntry {

@@ -160,3 +160,43 @@ Deno.test("only an uncovered helper failure owns needs-you lamps and the project
   assertEquals(owner.session(row, seen).state, "none");
   assertEquals(summaries.values.get("/fixture")?.status, "none");
 });
+
+Deno.test("a central delivery covers only the matching parent, terminal and known run", () => {
+  const parent = "parent";
+  const receipt = {
+    parentID: parent,
+    terminal: 100,
+    runID: "run-a",
+    receipt: "result",
+  };
+  const owner = new SessionSupervision(undefined, undefined, () => receipt);
+  const historical = {
+    terminal: 100,
+    outcome: "failed",
+    terminalOrigin: "historical",
+  } as const;
+  const delivered = entry({ ...historical, runID: "run-a" }, parent);
+  const verdict = owner.session(delivered, 0);
+  assertEquals(verdict.state, "none");
+  assertEquals(verdict.outcome, "failed");
+  assertEquals(verdict.unseen, false);
+  assertEquals(owner.observeNative(delivered, 0).unseen, false);
+  assertEquals(owner.session(entry(historical, parent), 0).unseen, false);
+  assertEquals(owner.session(entry(undefined, parent), 0, 100).unseen, false);
+  assertEquals(owner.session(delivered, 0, 110).unseen, false);
+  assertEquals(
+    owner.session(entry({ ...historical, runID: "run-b" }, parent), 0).state,
+    "needsYou",
+  );
+  assertEquals(
+    owner.session(
+      entry({ ...historical, terminal: 101, runID: "run-a" }, parent),
+      0,
+    ).state,
+    "needsYou",
+  );
+  assertEquals(
+    owner.session({ ...delivered, parentID: "other-parent" }, 0).state,
+    "needsYou",
+  );
+});
