@@ -13,6 +13,8 @@ import {
   createTranscriptInteraction,
   type NativeSourceOwner,
   recordKindKey,
+  type ToolDetailOwner,
+  type ToolDetailState,
   type TranscriptInteraction,
   type TranscriptOwner,
   type TranscriptReply,
@@ -69,25 +71,82 @@ const Interaction = createContext<
 type SourceReader = (
   ref: string,
 ) => NativeSourceOwner;
+type ToolDetailReader = (
+  messageID: string | undefined,
+  partID: string,
+) => ToolDetailOwner;
 const Sources = createContext<SourceReader | null>(null);
+const ToolDetailsContext = createContext<ToolDetailReader | null>(null);
 /** The transcript's on-demand reader for plugin-owned source references. */
 export function useNativeSource(): SourceReader | null {
   return useContext(Sources);
+}
+/** The transcript's on-demand reader for collapsed tool part details. */
+export function useToolDetail(): ToolDetailReader | null {
+  return useContext(ToolDetailsContext);
+}
+/** Retain and observe one collapsed tool detail owner while expanded. */
+export function useToolDetailOwner(
+  owner: () => ToolDetailOwner | undefined,
+  active: () => boolean,
+): () => ToolDetailState | undefined {
+  const [revision, setRevision] = createSignal(0);
+  createEffect(() => [active(), owner()] as const, ([expanded, current]) => {
+    if (!expanded || !current) return;
+    const off = current.subscribe(() => setRevision((v) => v + 1));
+    const release = current.retain();
+    onCleanup(() => {
+      off();
+      release();
+    });
+  });
+  return () => {
+    revision();
+    return owner()?.state;
+  };
+}
+/** Retain and observe multiple collapsed tool detail owners while expanded. */
+export function useToolDetailOwners(
+  owners: () => readonly ToolDetailOwner[],
+  active: () => boolean,
+): () => readonly ToolDetailState[] {
+  const [revision, setRevision] = createSignal(0);
+  createEffect(() => [active(), owners()] as const, ([expanded, list]) => {
+    if (!expanded || !list.length) return;
+    const cleanups = list.map((current) => {
+      const off = current.subscribe(() => setRevision((v) => v + 1));
+      const release = current.retain();
+      return () => {
+        off();
+        release();
+      };
+    });
+    onCleanup(() => {
+      for (const cleanup of cleanups) cleanup();
+    });
+  });
+  return () => {
+    revision();
+    return owners().map((current) => current.state);
+  };
 }
 /** Record surfaces share their source resource and lifetime, not fold intent. */
 export function TranscriptRecords(props: {
   interaction: TranscriptInteraction;
   placement: RecordPlacement;
   nativeSource?: SourceReader;
+  toolDetail?: ToolDetailReader;
   children: Element;
 }): Element {
   return (
     <Sources value={props.nativeSource ?? null}>
-      <Interaction
-        value={{ owner: props.interaction, placement: props.placement }}
-      >
-        {props.children}
-      </Interaction>
+      <ToolDetailsContext value={props.toolDetail ?? null}>
+        <Interaction
+          value={{ owner: props.interaction, placement: props.placement }}
+        >
+          {props.children}
+        </Interaction>
+      </ToolDetailsContext>
     </Sources>
   );
 }
@@ -289,6 +348,7 @@ export function TranscriptContext(props: {
   children: Element;
   interaction?: TranscriptInteraction;
   nativeSource?: SourceReader;
+  toolDetail?: ToolDetailReader;
   focusHome?: () => void;
   visibility?(
     element: HTMLElement,
@@ -304,6 +364,7 @@ export function TranscriptContext(props: {
         interaction={interaction}
         placement="transcript"
         nativeSource={props.nativeSource}
+        toolDetail={props.toolDetail}
       >
         <TranscriptActions>
           <DisclosuresProvider owner={interaction.disclosures}>

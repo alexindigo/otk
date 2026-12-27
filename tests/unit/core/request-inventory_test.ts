@@ -513,6 +513,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     "sessions.list",
     "sessions.identities",
     "session.messages",
+    "session.part",
     "permission.reply",
     "permission.auto",
     "permission.preview",
@@ -682,7 +683,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
       }
     }
     assertEquals(counts, {
-      read: 63,
+      read: 64,
       native: 34,
       local: 49,
       "prepared-local": 13,

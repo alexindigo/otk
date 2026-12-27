@@ -1639,6 +1639,85 @@ Deno.test("Source cache replaces same-reference results when their canonical par
   }
 });
 
+Deno.test("TranscriptOwner.toolDetail fetches collapsed tool parts via session.part and caches across re-expand", async () => {
+  const f = fixture(policy);
+  try {
+    f.owner.setDemand({
+      scope: scope(),
+      sessions: [target("a")],
+      selected: target("a"),
+    });
+    await f.reply();
+    await f.reply();
+    const a = f.owner.get(target("a"))!;
+    f.owner.receive("server", {
+      t: "content",
+      sessionID: "a",
+      clock: { epoch: "fixture", seq: 1 },
+      event: {
+        op: "part.upsert",
+        messageID: "a-079",
+        part: {
+          kind: "tool",
+          id: "tool-collapsed",
+          call: {
+            tool: "bash",
+            callID: "c-1",
+            status: "completed",
+            command: "deno test",
+            output: "",
+            collapsed: true,
+            detailBytes: 4096,
+            time: { start: 1, end: 2 },
+          },
+        },
+      },
+    }, true);
+
+    const detail = a.toolDetail!("a-079", "tool-collapsed");
+    const release = detail.retain();
+    await turns();
+    const req = f.requests.find((r) => r.method === "session.part")!;
+    assert(req, "expected session.part request on expand");
+    assertEquals(req.params, {
+      sessionID: "a",
+      messageID: "a-079",
+      partID: "tool-collapsed",
+    });
+    f.requests.splice(f.requests.indexOf(req), 1);
+    replyRequest(f.connection.rpc, req, {
+      part: {
+        kind: "tool",
+        id: "tool-collapsed",
+        call: {
+          tool: "bash",
+          callID: "c-1",
+          status: "completed",
+          command: "deno test",
+          output: "all 42 tests passed",
+          time: { start: 1, end: 2 },
+        },
+      },
+    });
+    await turns();
+    assertEquals(detail.state.state, "ready");
+    if (detail.state.state === "ready" && detail.state.call.tool === "bash") {
+      assertEquals(detail.state.call.output, "all 42 tests passed");
+    }
+    // Collapse and re-expand must serve from cache without another session.part RPC.
+    release();
+    const reexpand = a.toolDetail!("a-079", "tool-collapsed").retain();
+    await turns();
+    assertEquals(
+      f.requests.filter((r) => r.method === "session.part").length,
+      0,
+    );
+    reexpand();
+  } finally {
+    f.stop();
+  }
+});
+
 Deno.test("tail readiness joins the newest baseline without traversing older history", async () => {
   const f = fixture(policy);
   try {

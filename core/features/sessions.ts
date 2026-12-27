@@ -13,6 +13,7 @@ import {
   MESSAGE_WINDOW_SIZE,
   messageBodyDigests,
   type MessagePage,
+  type Part,
   SESSION_LIST_SIZE,
   type SessionListInput,
   type SessionListPage,
@@ -42,7 +43,7 @@ import type { HeldTranscriptWindow } from "./held-transcripts.ts";
 import { rawHeldPage } from "../held-transcript-input.ts";
 import { sessionMissing } from "../index/session-reads.ts";
 import type { HelperStartLabels } from "./helper-start-labels.ts";
-import { deliverBodies } from "./message-bodies.ts";
+import { CollapsedPartCache, deliverBodies } from "./message-bodies.ts";
 
 declare module "@otk/protocol" {
   interface RequestReceipts {
@@ -98,6 +99,7 @@ export function register(
     return load;
   };
   const lists = new Map<string, SessionListPage>();
+  const collapsedParts = new CollapsedPartCache();
   const parseList = (p: Record<string, unknown>): SessionListInput => {
     if (
       Object.keys(p).some((key) =>
@@ -377,13 +379,19 @@ export function register(
       if (
         Object.keys(p).some((key) =>
           key !== "sessionID" && key !== "before" && key !== "retryRecovery" &&
-          key !== "readOutcome" && key !== "known"
+          key !== "readOutcome" && key !== "known" &&
+          key !== "collapsedTools"
         )
       ) throw new HarnessError("params", "Unknown message page parameter");
       if (
         p.retryRecovery !== undefined && typeof p.retryRecovery !== "boolean"
       ) {
         throw new HarnessError("params", "Invalid response retry intent");
+      }
+      if (
+        p.collapsedTools !== undefined && typeof p.collapsedTools !== "boolean"
+      ) {
+        throw new HarnessError("params", "Invalid collapsed tools option");
       }
       const before = text(p, "before", true);
       if (p.readOutcome !== undefined && p.readOutcome !== true) {
@@ -408,6 +416,7 @@ export function register(
         retryRecovery: p.retryRecovery as boolean | undefined,
         readOutcome: p.readOutcome as true | undefined,
         known,
+        collapsedTools: p.collapsedTools as boolean | undefined,
       };
     },
     cancelled: (p, request) =>
@@ -451,9 +460,14 @@ export function register(
             );
           }
         };
-        // Digests cover the labelled form, which is what the reader keeps.
+        // Digests cover the collapsed, labelled form, which is what the reader keeps.
+        const collapseTools = p.collapsedTools !== false;
         const deliver = <T extends { items: Message[] }>(value: T): T =>
-          deliverBodies(value, p.known);
+          deliverBodies(value, p.known, {
+            collapseTools,
+            onCollapsed: (messageID, part) =>
+              collapsedParts.set(p.sessionID, messageID, part),
+          });
         const items = key && newest ? held?.messages(key) : undefined;
         const preview = items &&
           (target?.transcript
@@ -545,6 +559,120 @@ export function register(
       } finally {
         if (settle) signal?.removeEventListener("abort", settle);
       }
+    },
+  });
+  rpc.register("session.part", {
+    execution: readExecution((p: {
+      sessionID: string;
+      messageID: string;
+      partID: string;
+    }) => ({
+      sessionID: p.sessionID,
+      resource: `${p.messageID}:${p.partID}`,
+    })),
+    params(p) {
+      if (
+        Object.keys(p).some((key) =>
+          key !== "sessionID" && key !== "messageID" && key !== "partID"
+        )
+      ) throw new HarnessError("params", "Unknown session part parameter");
+      const messageID = text(p, "messageID");
+      const partID = text(p, "partID");
+      if (
+        !messageID || messageID.length > MAX_MESSAGE_CURSOR_LENGTH ||
+        !partID || partID.length > MAX_MESSAGE_CURSOR_LENGTH
+      ) throw new HarnessError("params", "Invalid session part identity");
+      return { sessionID: sessionID(p)!, messageID, partID };
+    },
+    async handler(ctx, p) {
+      const signal = ctx.execution?.signal ?? ctx.request?.signal;
+      signal?.throwIfAborted();
+      const target = held ? ctx.sessionTarget(p.sessionID) : undefined;
+      const instanceID = target?.sessionAdmission?.instanceID;
+      const key = instanceID && held
+        ? { instanceID, sessionID: p.sessionID }
+        : undefined;
+      const generation = key ? held?.directory.generation(key) : undefined;
+      const requireCurrent = () => {
+        signal?.throwIfAborted();
+        if (
+          key &&
+          (generation === undefined ||
+            !held!.directory.current(key, generation))
+        ) {
+          throw sessionMissing(held!.directory.verdict(key));
+        }
+      };
+      requireCurrent();
+      const labelPart = (message: Message, part: Part): Part => {
+        if (!helperStartLabels) return part;
+        const labelled = helperStartLabels.messages({
+          instance: instanceID,
+          directory: ctx.sessionMetadata?.(p.sessionID)?.directory,
+        }, [{ ...message, parts: [part] }]);
+        return labelled[0]?.parts[0] ?? part;
+      };
+      const isCollapsedTool = (part: Part): boolean =>
+        part.kind === "tool" && part.call.collapsed === true;
+      // 1. Local SQLite held window (newest 50 messages, always uncollapsed).
+      if (key && held) {
+        const heldMessage = held.messages(key).find((row) =>
+          row.id === p.messageID
+        );
+        if (heldMessage) {
+          const preview = target?.transcript
+            ? target.transcript.heldPreview(heldMessage)
+            : heldMessage;
+          const found = preview.parts.find((part) => part.id === p.partID);
+          if (found && !isCollapsedTool(found)) {
+            return { part: labelPart(preview, found) };
+          }
+        }
+      }
+      // 2. Bounded in-memory LRU of parts recently collapsed by session.messages.
+      const cached = collapsedParts.get(p.sessionID, p.messageID, p.partID);
+      if (cached && !isCollapsedTool(cached)) {
+        return { part: cached };
+      }
+      // 3. Exact single-message read via snapshotMessages (older pages / post-restart).
+      let snapshot: MessagePage | undefined;
+      try {
+        snapshot = await ctx.sessionReads.snapshotMessages(
+          p.sessionID,
+          { scope: { messageIDs: [p.messageID], bodyOnly: true } },
+          signal,
+        );
+      } catch (error) {
+        if (
+          !(error instanceof HarnessError && error.code === "unsupported")
+        ) throw error;
+      }
+      requireCurrent();
+      if (snapshot) {
+        const msg = snapshot.items.find((row) => row.id === p.messageID);
+        const found = msg?.parts.find((part) => part.id === p.partID);
+        if (msg && found) {
+          const result = labelPart(msg, found);
+          collapsedParts.set(p.sessionID, p.messageID, result);
+          return { part: result };
+        }
+      } else {
+        // 4. Fallback for minimal/legacy harnesses without snapshotMessages.
+        const page = await ctx.sessionReads.listMessages(
+          p.sessionID,
+          { foreground: true },
+          signal,
+        );
+        requireCurrent();
+        const msg = page.items.find((row) => row.id === p.messageID);
+        const found = msg?.parts.find((part) => part.id === p.partID);
+        if (msg && found) {
+          const result = labelPart(msg, found);
+          collapsedParts.set(p.sessionID, p.messageID, result);
+          return { part: result };
+        }
+      }
+      throw new HarnessError("not-found", "Tool detail is not available.");
     },
   });
   rpc.register("history.messages", {

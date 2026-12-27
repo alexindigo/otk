@@ -11,7 +11,13 @@ import {
   Switch,
   untrack,
 } from "solid-js";
-import { type CodeBlockSource, helperOpenLabel, metaList } from "@otk/client";
+import {
+  type CodeBlockSource,
+  helperOpenLabel,
+  metaList,
+  toolStopDetails,
+  type TurnPathToolDetail,
+} from "@otk/client";
 import type { Preferences } from "@otk/protocol";
 import ActionButton from "./ActionButton.tsx";
 import {
@@ -26,6 +32,8 @@ import {
   type ContentIdentity,
   ContentIdentityProvider,
   transcriptDisclosureIdentity,
+  useToolDetail,
+  useToolDetailOwners,
 } from "../features/transcript-context.tsx";
 import { useOptionalSessionPorts } from "../registries/session.tsx";
 import { scopedEntityFacts } from "../entity-facts.ts";
@@ -252,13 +260,53 @@ export function TurnPathChipStop(props: {
   progress?: boolean;
 }): Element {
   const identify = transcriptDisclosureIdentity();
+  const readDetail = useToolDetail();
   const binding = useDisclosure(
     "turnPathStop",
     () => identify({ owner: props.stop.id }),
   );
   const hasDetail = () =>
     !!(props.stop.detail || props.stop.toolDetails?.length ||
-      props.stop.records?.length);
+      props.stop.collapsedParts?.length || props.stop.records?.length);
+  const collapsedOwners = createMemo(() =>
+    binding.open() && readDetail && props.stop.collapsedParts?.length
+      ? props.stop.collapsedParts.map((entry) =>
+        readDetail(entry.messageID, entry.partID)
+      )
+      : []
+  );
+  const detailStates = useToolDetailOwners(
+    collapsedOwners,
+    () => binding.open() && collapsedOwners().length > 0,
+  );
+  const waitingDetails = () =>
+    collapsedOwners().length > 0 &&
+    detailStates().some((state) =>
+      state.state === "idle" || state.state === "loading"
+    );
+  const failedOwners = () =>
+    collapsedOwners().filter((owner) => owner.state.state === "failed");
+  const resolvedToolDetails = createMemo((): readonly TurnPathToolDetail[] => {
+    const base = props.stop.toolDetails ?? [];
+    if (!props.stop.collapsedParts?.length || !readDetail) return base;
+    const states = detailStates();
+    const hydratedById = new Map<string, TurnPathToolDetail>();
+    const extras: TurnPathToolDetail[] = [];
+    for (const state of states) {
+      if (state.state !== "ready") continue;
+      const detail = toolStopDetails(state.call);
+      if (!detail) continue;
+      if (base.some((item) => item.id === detail.id)) {
+        hydratedById.set(detail.id, detail);
+      } else {
+        extras.push(detail);
+      }
+    }
+    return [
+      ...base.map((item) => hydratedById.get(item.id) ?? item),
+      ...extras,
+    ];
+  });
   const openChildAction = turnPathStopAction(() => {
     if (props.stop.childSessionID) {
       props.onOpenChild?.(props.stop.childSessionID);
@@ -333,13 +381,42 @@ export function TurnPathChipStop(props: {
               </Show>
             </div>
           </Show>
-          <Show when={props.stop.toolDetails?.length}>
+          <Show when={waitingDetails()}>
+            <div class="otk-turn-path-note" aria-busy="true">
+              <small class="otk-muted">Loading details...</small>
+            </div>
+          </Show>
+          <Show when={failedOwners().length}>
+            <div class="otk-turn-path-note">
+              <small class="otk-muted">Details unavailable</small>
+              <ActionButton
+                action={{
+                  availability: () => ({ available: true }),
+                  subscribe: (listener) => {
+                    const offs = failedOwners().map((owner) =>
+                      owner.subscribe(listener)
+                    );
+                    return () => {
+                      for (const off of offs) off();
+                    };
+                  },
+                  run: () => {
+                    for (const owner of failedOwners()) owner.retry();
+                    return Promise.resolve({ kind: "shown" });
+                  },
+                }}
+              >
+                Retry
+              </ActionButton>
+            </div>
+          </Show>
+          <Show when={resolvedToolDetails().length}>
             <ScrollRegion
               class="otk-turn-path-tool-details"
               aria-label="Tool details"
             >
               <For
-                each={props.stop.toolDetails ?? []}
+                each={resolvedToolDetails()}
                 keyed={(detail) => detail.id}
               >
                 {(detail) => (

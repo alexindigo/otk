@@ -212,6 +212,7 @@ test("single harness application RPC methods and welcome wire", async () => {
       "session.create",
       "session.get",
       "session.messages",
+      "session.part",
       "sessions.acknowledge",
       "sessions.acknowledgeMissing",
       "sessions.finishes",
