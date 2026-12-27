@@ -434,6 +434,16 @@ test.describe("session families surface, stability, wrap and narrow layout", () 
         "Audit link targets",
         "Check keyboard shortcuts",
         "Review release checklist",
+        "Verify theme contrast",
+        "Check mobile gutters",
+        "Audit error messages",
+        "Review offline drafts",
+        "Check reconnect flow",
+        "Verify panel toggles",
+        "Inspect status lamps",
+        "Review search filter",
+        "Check prompt history",
+        "Verify final signoff",
       ];
       for (const title of titles) {
         helpers.push(await seed(state, title, readme.nativeID));
@@ -543,32 +553,59 @@ test.describe("session families surface, stability, wrap and narrow layout", () 
           "page",
         );
 
-        const narrow = await page.evaluate((currentID) => {
-          const header = document.querySelector(".otk-breadcrumb-row")!
-            .getBoundingClientRect();
-          const overflow = document.querySelector(
-            ".otk-task-crumbs .otk-overflow-row",
-          )!.getBoundingClientRect();
-          const lane = document.querySelector(
-            ".otk-task-crumbs .otk-overflow-items",
-          )!.getBoundingClientRect();
-          const composer = document.querySelector(".otk-prompt")!
-            .getBoundingClientRect();
-          const current = document.querySelector(
-            `[data-crumb="${currentID}"]`,
-          )!.getBoundingClientRect();
-          return {
-            headerBottom: header.bottom,
-            composerTop: composer.top,
-            overflowHeight: overflow.height,
-            currentInView: current.top >= lane.top - 1 &&
-              current.bottom <= lane.bottom + 1,
-          };
-        }, lastHelper.id);
+        const crumbPosition = (currentID: string) =>
+          page.evaluate((id) => {
+            const header = document.querySelector(".otk-breadcrumb-row")!
+              .getBoundingClientRect();
+            const overflow = document.querySelector(
+              ".otk-task-crumbs .otk-overflow-row",
+            )!.getBoundingClientRect();
+            const lane = document.querySelector(
+              ".otk-task-crumbs .otk-overflow-items",
+            )!.getBoundingClientRect();
+            const composer = document.querySelector(".otk-prompt")!
+              .getBoundingClientRect();
+            const current = document.querySelector(
+              `[data-crumb="${id}"]`,
+            )!.getBoundingClientRect();
+            return {
+              headerBottom: header.bottom,
+              composerTop: composer.top,
+              overflowHeight: overflow.height,
+              inView: current.top >= lane.top - 1 &&
+                current.bottom <= lane.bottom + 1,
+              belowLane: current.bottom > lane.bottom + 1,
+            };
+          }, currentID);
+
+        const narrow = await crumbPosition(lastHelper.id);
         expect(narrow.headerBottom).toBeLessThanOrEqual(narrow.composerTop + 1);
         expect(narrow.overflowHeight).toBeLessThanOrEqual(800 * 0.4 + 2);
-        expect(narrow.currentInView).toBe(true);
+        expect(narrow.inView).toBe(true);
         await saveReviewShot(page, "narrow-600x800");
+
+        // Prove the app's own reveal scrolls the row, not Playwright's click:
+        // return to the first session so the last helper sits below the 40dvh
+        // scrollport, then navigate to the last helper by URL route.
+        await taskCrumb(page, readme.id).click();
+        await expect(taskCrumb(page, readme.id)).toHaveAttribute(
+          "aria-current",
+          "page",
+        );
+        await expect.poll(async () =>
+          (await crumbPosition(lastHelper.id)).belowLane
+        )
+          .toBe(true);
+
+        await viewByUrl(state, page, lastHelper.id);
+        await expect(taskCrumb(page, lastHelper.id)).toHaveAttribute(
+          "aria-current",
+          "page",
+        );
+        await expect.poll(async () =>
+          (await crumbPosition(lastHelper.id)).inView
+        )
+          .toBe(true);
       } finally {
         await state.native(`/session/${readme.nativeID}`, "DELETE");
         for (const held of gates) await state.release(held.gate);
