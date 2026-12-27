@@ -61,6 +61,39 @@ const missingAcknowledgedReceipt = metadataReceipt(
   },
 );
 
+const MAX_FALLBACK_PART_PAGES = 200;
+
+/** Walk newest-to-older `listMessages` pages to locate one message part when a
+ * harness does not implement `snapshotMessages`. Guards against cursor cycles
+ * and bounds the walk so a broken or huge backend cannot loop forever. */
+export async function findPartAcrossMessagePages(
+  readPage: (before?: string) => Promise<MessagePage>,
+  messageID: string,
+  partID: string,
+  options?: {
+    maxPages?: number;
+    onPage?: () => void;
+  },
+): Promise<{ message: Message; part: Part } | undefined> {
+  const maxPages = options?.maxPages ?? MAX_FALLBACK_PART_PAGES;
+  const seenCursors = new Set<string>();
+  let before: string | undefined;
+  for (let walked = 0; walked < maxPages; walked++) {
+    const page = await readPage(before);
+    options?.onPage?.();
+    const message = page.items.find((row) => row.id === messageID);
+    if (message) {
+      const part = message.parts.find((item) => item.id === partID);
+      return part ? { message, part } : undefined;
+    }
+    const next = page.older;
+    if (!next || seenCursors.has(next)) return undefined;
+    seenCursors.add(next);
+    before = next;
+  }
+  return undefined;
+}
+
 export function register(
   rpc: RpcRegistry,
   _harness: Harness,
@@ -658,16 +691,19 @@ export function register(
         }
       } else {
         // 4. Fallback for minimal/legacy harnesses without snapshotMessages.
-        const page = await ctx.sessionReads.listMessages(
-          p.sessionID,
-          { foreground: true },
-          signal,
+        const located = await findPartAcrossMessagePages(
+          (before) =>
+            ctx.sessionReads.listMessages(
+              p.sessionID,
+              { ...(before !== undefined ? { before } : {}), foreground: true },
+              signal,
+            ),
+          p.messageID,
+          p.partID,
+          { onPage: requireCurrent },
         );
-        requireCurrent();
-        const msg = page.items.find((row) => row.id === p.messageID);
-        const found = msg?.parts.find((part) => part.id === p.partID);
-        if (msg && found) {
-          const result = labelPart(msg, found);
+        if (located) {
+          const result = labelPart(located.message, located.part);
           collapsedParts.set(p.sessionID, p.messageID, result);
           return { part: result };
         }

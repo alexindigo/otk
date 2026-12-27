@@ -10,7 +10,10 @@ import type {
 } from "@otk/protocol";
 import { OtkDb } from "@otk/store";
 import { RpcRegistry } from "../../../core/ws/registry.ts";
-import { register } from "../../../core/features/sessions.ts";
+import {
+  findPartAcrossMessagePages,
+  register,
+} from "../../../core/features/sessions.ts";
 import { fixture } from "../../support/config.ts";
 import { test } from "../../support/resources.ts";
 
@@ -55,14 +58,18 @@ const fullToolMessage = (
   }],
 });
 
-const pageOf = (sessionID: string, items: Message[]): MessagePage => ({
+const pageOf = (
+  sessionID: string,
+  items: Message[],
+  older: string | null = null,
+): MessagePage => ({
   sessionID,
   version: { generation: 1, revision: 1 },
   clock: { epoch: "e1", seq: 1 },
   from: { epoch: "e1", seq: 0 },
   session: sessionInfo(sessionID),
   items,
-  older: null,
+  older,
   catchup: [],
   turns: {},
   helpers: {},
@@ -277,4 +284,131 @@ test("session.part falls back to listMessages when harness does not support snap
   } finally {
     await store.close();
   }
+});
+
+test("session.part walks older listMessages pages when harness lacks snapshotMessages and target is evicted from newest page", async () => {
+  const sid = "tstv1-nosnap-older";
+  const newestMsg = fullToolMessage(sid, "m-new", "p-new", "newest");
+  const middleMsg = fullToolMessage(sid, "m-mid", "p-mid", "middle");
+  const oldestOutput = "evicted-older-page-output\n".repeat(200);
+  const oldestMsg = fullToolMessage(sid, "m-old", "p-old", oldestOutput);
+  const cursors: (string | undefined)[] = [];
+
+  const pages = new Map<string | undefined, MessagePage>([
+    [undefined, pageOf(sid, [newestMsg], "before-mid")],
+    ["before-mid", pageOf(sid, [middleMsg], "before-old")],
+    ["before-old", pageOf(sid, [oldestMsg], null)],
+  ]);
+
+  const backend: Harness = {
+    core: {
+      kind: "test",
+      version: "1",
+      start: () => Promise.resolve(),
+      stop: () => Promise.resolve(),
+      subscriptions() {},
+      identities: () => Promise.resolve([]),
+      getSession: (id) => Promise.resolve(sessionInfo(id)),
+      listChildren: () => Promise.resolve([]),
+      listSessions: () =>
+        Promise.resolve({ items: [], older: null, generation: "g" }),
+      createSession: () => Promise.reject(new Error("read only")),
+      listMessages: (id, opts) => {
+        cursors.push(opts.before);
+        return Promise.resolve(pages.get(opts.before) ?? pageOf(id, [], null));
+      },
+    },
+    capabilities: {},
+  };
+
+  const store = new OtkDb(await fixture(), [], { busyms: 5000 });
+  const rpc = new RpcRegistry(backend, store);
+  register(rpc, backend);
+  try {
+    // Cold cache (simulating LRU eviction or restart): walks newest -> mid -> old.
+    const expanded = await rpc.dispatch("session.part", {
+      sessionID: sid,
+      messageID: "m-old",
+      partID: "p-old",
+    }) as RpcResult<"session.part">;
+    assertEquals(cursors, [undefined, "before-mid", "before-old"]);
+    assert(expanded.part.kind === "tool" && expanded.part.call.tool === "bash");
+    assertEquals(expanded.part.call.output, oldestOutput);
+
+    // Subsequent fetch hits the populated cache without walking again.
+    const cached = await rpc.dispatch("session.part", {
+      sessionID: sid,
+      messageID: "m-old",
+      partID: "p-old",
+    }) as RpcResult<"session.part">;
+    assertEquals(cursors.length, 3);
+    assertEquals(cached.part, expanded.part);
+
+    // Missing message exhausts pages cleanly and throws not-found.
+    await assertRejects(() =>
+      rpc.dispatch("session.part", {
+        sessionID: sid,
+        messageID: "m-gone",
+        partID: "p-gone",
+      })
+    );
+    assertEquals(cursors, [
+      undefined,
+      "before-mid",
+      "before-old",
+      undefined,
+      "before-mid",
+      "before-old",
+    ]);
+  } finally {
+    await store.close();
+  }
+});
+
+test("findPartAcrossMessagePages guards cursor cycles, bounds maxPages, and stops when message lacks part", async () => {
+  const sid = "tstv1-cycle";
+  const m1 = fullToolMessage(sid, "m1", "p1", "one");
+  const m2 = fullToolMessage(sid, "m2", "p2", "two");
+
+  // 1. Cursor cycle c1 -> c2 -> c1 terminates without infinite loop.
+  const cycleVisited: (string | undefined)[] = [];
+  const cycleResult = await findPartAcrossMessagePages(
+    (before) => {
+      cycleVisited.push(before);
+      if (before === undefined) return Promise.resolve(pageOf(sid, [m1], "c1"));
+      if (before === "c1") return Promise.resolve(pageOf(sid, [m2], "c2"));
+      return Promise.resolve(pageOf(sid, [], "c1"));
+    },
+    "m-missing",
+    "p-missing",
+  );
+  assertEquals(cycleResult, undefined);
+  assertEquals(cycleVisited, [undefined, "c1", "c2"]);
+
+  // 2. Respects maxPages bound even on an endless cursor chain.
+  let boundWalks = 0;
+  const boundedResult = await findPartAcrossMessagePages(
+    () => {
+      boundWalks++;
+      return Promise.resolve(pageOf(sid, [], `cursor-${boundWalks}`));
+    },
+    "m-never",
+    "p-never",
+    { maxPages: 3 },
+  );
+  assertEquals(boundedResult, undefined);
+  assertEquals(boundWalks, 3);
+
+  // 3. Stops immediately when target message is found without the requested partID.
+  let missingPartWalks = 0;
+  const missingPartResult = await findPartAcrossMessagePages(
+    () => {
+      missingPartWalks++;
+      return Promise.resolve(pageOf(sid, [m1], "more-pages"));
+    },
+    "m1",
+    "p-other",
+  );
+  assertEquals(missingPartResult, undefined);
+  assertEquals(missingPartWalks, 1);
 });

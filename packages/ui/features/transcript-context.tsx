@@ -14,7 +14,6 @@ import {
   type NativeSourceOwner,
   recordKindKey,
   type ToolDetailOwner,
-  type ToolDetailState,
   type TranscriptInteraction,
   type TranscriptOwner,
   type TranscriptReply,
@@ -85,51 +84,11 @@ export function useNativeSource(): SourceReader | null {
 export function useToolDetail(): ToolDetailReader | null {
   return useContext(ToolDetailsContext);
 }
-/** Retain and observe one collapsed tool detail owner while expanded. */
-export function useToolDetailOwner(
-  owner: () => ToolDetailOwner | undefined,
-  active: () => boolean,
-): () => ToolDetailState | undefined {
-  const [revision, setRevision] = createSignal(0);
-  createEffect(() => [active(), owner()] as const, ([expanded, current]) => {
-    if (!expanded || !current) return;
-    const off = current.subscribe(() => setRevision((v) => v + 1));
-    const release = current.retain();
-    onCleanup(() => {
-      off();
-      release();
-    });
-  });
-  return () => {
-    revision();
-    return owner()?.state;
-  };
-}
-/** Retain and observe multiple collapsed tool detail owners while expanded. */
-export function useToolDetailOwners(
-  owners: () => readonly ToolDetailOwner[],
-  active: () => boolean,
-): () => readonly ToolDetailState[] {
-  const [revision, setRevision] = createSignal(0);
-  createEffect(() => [active(), owners()] as const, ([expanded, list]) => {
-    if (!expanded || !list.length) return;
-    const cleanups = list.map((current) => {
-      const off = current.subscribe(() => setRevision((v) => v + 1));
-      const release = current.retain();
-      return () => {
-        off();
-        release();
-      };
-    });
-    onCleanup(() => {
-      for (const cleanup of cleanups) cleanup();
-    });
-  });
-  return () => {
-    revision();
-    return owners().map((current) => current.state);
-  };
-}
+export {
+  failedToolDetailOwners,
+  useToolDetailOwner,
+  useToolDetailOwners,
+} from "./tool-detail-bindings.ts";
 /** Record surfaces share their source resource and lifetime, not fold intent. */
 export function TranscriptRecords(props: {
   interaction: TranscriptInteraction;
