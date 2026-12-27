@@ -258,6 +258,8 @@ export const PROXMOX_LXC_DESCRIPTOR: TargetProviderDescriptor = {
       description:
         "Host secret ref only (env:PROXMOX_API_TOKEN or file:<name> under ~/.config/otk/secrets/). Never paste raw tokens.",
       type: "string",
+      required: true,
+      secret: true,
       placeholder: "env:PROXMOX_API_TOKEN",
       when: [{ key: "managementTransport", op: "eq", value: "api" }],
     },

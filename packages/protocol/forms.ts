@@ -21,6 +21,7 @@ interface FormFieldBase {
   title?: string;
   description?: string;
   required?: boolean;
+  secret?: boolean;
   hidden?: boolean;
   when?: FormCondition[];
 }
