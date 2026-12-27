@@ -26,6 +26,8 @@ import {
   generateForkID,
   intersectProviderCapabilities,
   parseTargetSummaryReceipt,
+  preserveExistingSecretFields,
+  stripSecretConfigFields,
   TARGET_SECURITY_FIELDS,
   TargetsFeature,
   validateForkID,
@@ -33,6 +35,7 @@ import {
   validateTargetID,
   validateTargetScope,
 } from "../../../core/features/targets.ts";
+import { createDigitalOceanProvider } from "@otk/target-digitalocean";
 import { test } from "../../support/resources.ts";
 import { cfg, fixture } from "./support.ts";
 
@@ -427,7 +430,7 @@ test("TargetsFeature RPCs handle live upsert, provider-change rejection, addHook
     );
   } finally {
     feature.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -493,7 +496,7 @@ test("targets.discover filters preset IDs and exposes only provider public confi
     );
   } finally {
     feature.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -551,7 +554,7 @@ test("create-only upsert rejects a competing creation during provider validation
   } finally {
     validated.resolve();
     feature.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -610,7 +613,7 @@ test("targets.list and snapshot() never consume pending grant revocation diffs o
   } finally {
     unlisten();
     feature.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -712,7 +715,7 @@ test("targets.upsert request recovery replays the exact upserted target rather t
   } finally {
     await coordinator.stop();
     feature.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -836,7 +839,7 @@ test("TargetsFeature publishes provider descriptors, enforces allowlist publicCo
     });
   } finally {
     feature.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -1163,6 +1166,314 @@ test("Target pools enforce reserved f- namespace, ON DELETE RESTRICT, mode lock,
     assertEquals(feature.getTarget("dev-pool"), undefined);
   } finally {
     await reaper.stop();
+    feature.close();
+    await db.close();
+  }
+});
+
+test("TargetsFeature.poolCapacity matches reserveForkIntent pool_limit across all active fork states", async () => {
+  const now = 1_000_000;
+  const db = new OtkDb(await fixture(), [computeTargetsMigrations], {
+    busyms: 5000,
+  });
+  const store = new ComputeTargetsStore(db, () => now);
+  const { provider } = createStatefulPoolProvider("fake-pool");
+  const feature = new TargetsFeature(store, [provider]);
+
+  try {
+    const scope = { kind: "program", id: "prog-cap" } as const;
+    store.upsert({
+      id: "cap-pool",
+      label: "Cap Pool",
+      provider: "fake-pool",
+      mode: "pool",
+      config: { workspace: "/home/tester/work", maxInstances: 3 },
+      capabilities: {},
+    });
+    store.upsert({
+      id: "default-pool",
+      label: "Default Pool",
+      provider: "fake-pool",
+      mode: "pool",
+      config: { workspace: "/home/tester/work" },
+      capabilities: {},
+    });
+    store.grant(scope, "cap-pool");
+
+    const pool = feature.getTarget("cap-pool")!;
+    const defaultPool = feature.getTarget("default-pool")!;
+    assertEquals(feature.poolCapacity(pool), {
+      active: 0,
+      max: 3,
+      available: 3,
+    });
+    assertEquals(feature.poolCapacity(defaultPool), {
+      active: 0,
+      max: 4,
+      available: 4,
+    });
+
+    // 1. creating -> counts as active.
+    const r1 = store.reserveForkIntent({
+      id: "f-000000000001",
+      poolID: "cap-pool",
+      provider: "fake-pool",
+      ownerScope: scope,
+      label: "Creating Fork",
+      ttlExpiresAt: now + 3_600_000,
+      maxPoolInstances: 3,
+      maxScopeInstances: 3,
+    });
+    assertEquals(r1.ok, true);
+    assertEquals(feature.poolCapacity(pool), {
+      active: 1,
+      max: 3,
+      available: 2,
+    });
+
+    // 2. ready -> still counts as active.
+    store.markForkReady(
+      "f-000000000001",
+      "manual-ext-1",
+      { workspace: "/home/tester/forks/f-000000000001" },
+      { provider: "fake-pool" },
+    );
+    assertEquals(feature.poolCapacity(pool), {
+      active: 1,
+      max: 3,
+      available: 2,
+    });
+
+    // 3. failed -> still counts toward pool_limit until deleted.
+    const r2 = store.reserveForkIntent({
+      id: "f-000000000002",
+      poolID: "cap-pool",
+      provider: "fake-pool",
+      ownerScope: scope,
+      label: "Failed Fork",
+      ttlExpiresAt: now + 3_600_000,
+      maxPoolInstances: 3,
+      maxScopeInstances: 3,
+    });
+    assertEquals(r2.ok, true);
+    store.markForkFailed("f-000000000002");
+    assertEquals(feature.poolCapacity(pool), {
+      active: 2,
+      max: 3,
+      available: 1,
+    });
+
+    // 4. destroying -> still counts toward pool_limit until deleted.
+    const r3 = store.reserveForkIntent({
+      id: "f-000000000003",
+      poolID: "cap-pool",
+      provider: "fake-pool",
+      ownerScope: scope,
+      label: "Destroying Fork",
+      ttlExpiresAt: now + 3_600_000,
+      maxPoolInstances: 3,
+      maxScopeInstances: 3,
+    });
+    assertEquals(r3.ok, true);
+    store.compareAndSetDestroying("f-000000000003");
+    assertEquals(feature.poolCapacity(pool), {
+      active: 3,
+      max: 3,
+      available: 0,
+    });
+
+    // available === 0 matches 429 pool_limit 1:1.
+    const limitErr = await assertRejects(
+      () => feature.forkFromPool(scope, "cap-pool"),
+      Error,
+      "Pool instance limit (3) reached",
+    );
+    assertEquals((limitErr as { status?: number }).status, 429);
+    assertEquals((limitErr as { code?: string }).code, "pool_limit");
+
+    // Lowering maxInstances below active clamps available to 0 (never negative).
+    assertEquals(
+      feature.poolCapacity({
+        ...pool,
+        config: { ...pool.config, maxInstances: 1 },
+      }),
+      { active: 3, max: 1, available: 0 },
+    );
+
+    // Deleting a destroyed row frees a slot and lets forkFromPool succeed again.
+    store.deleteForkRecord("f-000000000003");
+    assertEquals(feature.poolCapacity(pool), {
+      active: 2,
+      max: 3,
+      available: 1,
+    });
+    const forked = await feature.forkFromPool(scope, "cap-pool", {
+      name: "Recovered Slot",
+    });
+    assertEquals(forked.fork.state, "ready");
+    assertEquals(feature.poolCapacity(pool), {
+      active: 3,
+      max: 3,
+      available: 0,
+    });
+  } finally {
+    feature.close();
+    await db.close();
+  }
+});
+
+test("TargetsFeature preserves secret fields on edit, supports DigitalOcean maxInstances 8 -> 16, and never leaks secrets on wire", async () => {
+  const db = new OtkDb(await fixture(), [computeTargetsMigrations], {
+    busyms: 5000,
+  });
+  const store = new ComputeTargetsStore(db);
+  const doProvider = createDigitalOceanProvider();
+
+  // Direct unit checks of preserveExistingSecretFields and stripSecretConfigFields.
+  assertEquals(
+    preserveExistingSecretFields(
+      { maxInstances: 16 },
+      { apiTokenRef: "env:DIGITALOCEAN_ACCESS_TOKEN", maxInstances: 8 },
+      doProvider.descriptor,
+    ),
+    { maxInstances: 16, apiTokenRef: "env:DIGITALOCEAN_ACCESS_TOKEN" },
+  );
+  assertEquals(
+    preserveExistingSecretFields(
+      { apiTokenRef: "  ", maxInstances: 16 },
+      { apiTokenRef: "env:DIGITALOCEAN_ACCESS_TOKEN", maxInstances: 8 },
+      doProvider.descriptor,
+    ),
+    { maxInstances: 16, apiTokenRef: "env:DIGITALOCEAN_ACCESS_TOKEN" },
+  );
+  assertEquals(
+    preserveExistingSecretFields(
+      { apiTokenRef: "file:do-prod", maxInstances: 16 },
+      { apiTokenRef: "env:DIGITALOCEAN_ACCESS_TOKEN", maxInstances: 8 },
+      doProvider.descriptor,
+    ),
+    { maxInstances: 16, apiTokenRef: "file:do-prod" },
+  );
+  assertEquals(
+    stripSecretConfigFields(
+      {
+        apiTokenRef: "env:DIGITALOCEAN_ACCESS_TOKEN",
+        maxInstances: 16,
+      },
+      doProvider.descriptor,
+    ),
+    { maxInstances: 16 },
+  );
+
+  const feature = new TargetsFeature(store, [doProvider]);
+  const rpc = new RpcRegistry({ core: {}, capabilities: {} } as Harness, db);
+  feature.register(rpc);
+  try {
+    // Wire descriptor exposes secret: true on apiTokenRef.
+    const listedInitial = await rpc.dispatch("targets.list", {}) as {
+      providers?: {
+        kind: string;
+        fields: { key: string; secret?: boolean; required?: boolean }[];
+      }[];
+    };
+    const doDesc = listedInitial.providers?.find((p) =>
+      p.kind === "digitalocean"
+    );
+    const tokenField = doDesc?.fields.find((f) => f.key === "apiTokenRef");
+    assertEquals(tokenField?.secret, true);
+    assertEquals(tokenField?.required, true);
+
+    // 1. Create DigitalOcean pool with maxInstances: 8 and apiTokenRef.
+    const created = await rpc.dispatch("targets.upsert", {
+      id: "do-pool",
+      label: "DigitalOcean Pool",
+      provider: "digitalocean",
+      mode: "pool",
+      config: {
+        apiTokenRef: "env:DIGITALOCEAN_ACCESS_TOKEN",
+        networkType: "public",
+        image: "ubuntu-24-04-x64",
+        size: "s-8vcpu-16gb",
+        region: "sfo3",
+        sshKeyIds: "12345678",
+        sshUser: "tester",
+        workspace: "/home/tester/work",
+        sshKeyPath: "/home/user/.ssh/do_ed25519",
+        maxInstances: 8,
+        maxTtlHours: 4,
+      },
+      capabilities: { lifecycle: { start: true, stop: true } },
+    }) as {
+      revision: number;
+      target: { id: string; config: Record<string, unknown> };
+    };
+    assertEquals(created.target.config.maxInstances, 8);
+    assertEquals("apiTokenRef" in created.target.config, false);
+
+    // 2. Edit pool omitting apiTokenRef (as the browser does after redaction) and bump maxInstances 8 -> 16.
+    const edited = await rpc.dispatch("targets.upsert", {
+      id: "do-pool",
+      label: "DigitalOcean Pool",
+      provider: "digitalocean",
+      mode: "pool",
+      config: {
+        networkType: "public",
+        image: "ubuntu-24-04-x64",
+        size: "s-8vcpu-16gb",
+        region: "sfo3",
+        sshKeyIds: "12345678",
+        sshUser: "tester",
+        workspace: "/home/tester/work",
+        sshKeyPath: "/home/user/.ssh/do_ed25519",
+        maxInstances: 16,
+        maxTtlHours: 4,
+      },
+      capabilities: { lifecycle: { start: true, stop: true } },
+    }) as {
+      revision: number;
+      target: { id: string; config: Record<string, unknown> };
+    };
+    assertEquals(edited.target.config.maxInstances, 16);
+    assertEquals("apiTokenRef" in edited.target.config, false);
+
+    // Stored record preserved apiTokenRef and updated maxInstances.
+    const storedAfterBump = feature.getTarget("do-pool");
+    assertEquals(storedAfterBump?.config.maxInstances, 16);
+    assertEquals(
+      storedAfterBump?.config.apiTokenRef,
+      "env:DIGITALOCEAN_ACCESS_TOKEN",
+    );
+
+    // 3. Explicit secret rotation replaces apiTokenRef while staying redacted on wire.
+    const rotated = await rpc.dispatch("targets.upsert", {
+      id: "do-pool",
+      label: "DigitalOcean Pool",
+      provider: "digitalocean",
+      mode: "pool",
+      config: {
+        apiTokenRef: "file:do-prod",
+        networkType: "public",
+        image: "ubuntu-24-04-x64",
+        size: "s-8vcpu-16gb",
+        region: "sfo3",
+        sshKeyIds: "12345678",
+        sshUser: "tester",
+        workspace: "/home/tester/work",
+        sshKeyPath: "/home/user/.ssh/do_ed25519",
+        maxInstances: 16,
+        maxTtlHours: 4,
+      },
+      capabilities: { lifecycle: { start: true, stop: true } },
+    }) as {
+      revision: number;
+      target: { id: string; config: Record<string, unknown> };
+    };
+    assertEquals("apiTokenRef" in rotated.target.config, false);
+    assertEquals(
+      feature.getTarget("do-pool")?.config.apiTokenRef,
+      "file:do-prod",
+    );
+  } finally {
     feature.close();
     db.close();
   }

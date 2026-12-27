@@ -78,7 +78,7 @@ function session(id: string): SessionMetadata {
 test("digest routing drops a detached bridge before installing its replacement", async () => {
   const path = await fixture();
   const db = new OtkDb(path, [sessionOwnersMigrations], { busyms: 5000 });
-  using _close = { [Symbol.dispose]: () => db.close() };
+  await using _close = { [Symbol.asyncDispose]: () => db.close() };
   const host = { ...descriptor, digestStatePath: path };
   const ownership = new OwnershipMap(new SessionOwners(db), () => {});
   const registry = new InstanceRegistry(host, noHarness);
@@ -104,7 +104,7 @@ test("eviction retires only live rows and keeps saved approval policies and owne
     permissionMigrations,
     sessionOwnersMigrations,
   ], { busyms: 5000 });
-  using _close = { [Symbol.dispose]: () => db.close() };
+  await using _close = { [Symbol.asyncDispose]: () => db.close() };
   const index = new IndexStore();
   const ownership = new OwnershipMap(new SessionOwners(db), () => {});
   const registry = new InstanceRegistry(descriptor, noHarness);

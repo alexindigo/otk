@@ -39,7 +39,7 @@ test("retained startup page reads only matching visible rows without native inve
       ["child"],
     );
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -130,7 +130,7 @@ test("digest storage is separate, private, metadata-only and independently durab
     })
   );
   store.markDeleted([session.id], 123, "provider");
-  db.close();
+  await db.close();
   const reopened = new DigestDb(root, [digestMigrations], { busyms: 100 });
   const durable = new DigestStore(reopened);
   assertEquals(durable.catalog("test-v1", "", 10)[0].deleted_at, 123);
@@ -171,8 +171,8 @@ test("digest storage is separate, private, metadata-only and independently durab
     user.connection.prepare("SELECT value FROM user_data").get()!.value,
     "keep",
   );
-  reopened.close();
-  user.close();
+  await reopened.close();
+  await user.close();
 });
 
 test("DigestDb supports worker background WAL checkpointing and sets journal_size_limit", async () => {
@@ -195,6 +195,6 @@ test("DigestDb supports worker background WAL checkpointing and sets journal_siz
       | undefined;
     assertEquals(Number(limit?.journal_size_limit), 64 * 1024 * 1024);
   } finally {
-    db.close();
+    await db.close();
   }
 });

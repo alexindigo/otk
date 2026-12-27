@@ -81,7 +81,7 @@ test("roots follow placement, children keep their admitted parent's instance", a
     assertEquals(owners.get("tstv1-other-new"), "other");
     assertEquals(owners.get("tstv1-host-new"), "host");
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -180,7 +180,7 @@ test("native project edit recovers after reopen on its receipt instance, not new
   } finally {
     await first.requests.stop();
     await first.owner.stop();
-    first.db.close();
+    await first.db.close();
   }
   assignment = "host";
   const next = open();
@@ -192,7 +192,7 @@ test("native project edit recovers after reopen on its receipt instance, not new
     assertEquals(next.receipts.get(key)?.state, "succeeded");
   } finally {
     await next.requests.stop();
-    next.db.close();
+    await next.db.close();
   }
 });
 
@@ -357,7 +357,7 @@ test("provider watches and attempts remain on the explicitly selected instance",
     ]);
   } finally {
     for (const release of deferred) release();
-    db.close();
+    await db.close();
   }
 });
 
@@ -422,7 +422,7 @@ test("provider changes from stale dialogs cannot reach a successor or another pr
     assertEquals(effects, 2);
   } finally {
     await instances.default.stop();
-    db.close();
+    await db.close();
   }
 });
 
@@ -488,6 +488,6 @@ test("an attachment recalled on a singleton keeps its origin after a second owne
     });
     assertEquals(calls, ["host"]);
   } finally {
-    db.close();
+    await db.close();
   }
 });

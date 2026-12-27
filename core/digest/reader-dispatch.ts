@@ -94,7 +94,7 @@ export function dispatchReader(options: ReaderDispatchOptions) {
         return request.done;
       }));
     } finally {
-      area?.close();
+      await area?.close();
       options.post({ t: "closed" });
       options.exit();
     }

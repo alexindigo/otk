@@ -212,6 +212,15 @@ type InboxReplay = {
   release(): void;
 };
 
+/** Keys still absent from the index after a completed native lookup do not
+ * exist on that native instance. */
+export function absentAfterHydration(
+  requested: readonly string[],
+  hasMetadata: (id: string) => boolean,
+): string[] {
+  return requested.filter((id) => !hasMetadata(id));
+}
+
 /** Shared consumers use durable ownership, never provider kind or an ID prefix. */
 export function bindInstanceDigests(
   instances: InstanceRegistry,
@@ -222,6 +231,20 @@ export function bindInstanceDigests(
 ) {
   const bridges = new Map<string, DigestBridge>();
   const bridgeListeners = new Set<() => void>();
+  const absentListeners = new Set<(ids: readonly string[]) => void>();
+  const reportAbsent = (
+    instance: InstanceRuntime,
+    requested: readonly string[],
+    sig: AbortSignal | undefined,
+  ): void => {
+    if (sig?.aborted || !instance.serving || !absentListeners.size) return;
+    const absent = absentAfterHydration(
+      requested,
+      (id) => !!index.getMetadata(id),
+    );
+    if (!absent.length) return;
+    for (const listener of absentListeners) listener(absent);
+  };
   const add = (instance: InstanceRuntime) => {
     const digest = instance.digest;
     if (!digest) return;
@@ -288,7 +311,11 @@ export function bindInstanceDigests(
           if (++count === bridge.publishrows) break;
         }
         if (missing.length) {
-          await instance.harness.core.hydrate?.(missing, replaySignal);
+          const nativeHydrate = instance.harness.core.hydrate;
+          if (nativeHydrate) {
+            await nativeHydrate(missing, replaySignal);
+            reportAbsent(instance, missing, replaySignal);
+          }
         } else if (keys.size) {
           // Inventory can satisfy an entire chunk; still yield before the next.
           await new Promise<void>((resolve) => setTimeout(resolve, 0));
@@ -337,7 +364,11 @@ export function bindInstanceDigests(
       !bridge ||
       (options?.mode !== "view" && !instance.initialInventoryPending)
     ) {
-      return instance.harness.core.hydrate?.(keys, requestSignal);
+      const nativeHydrate = instance.harness.core.hydrate;
+      if (!nativeHydrate) return;
+      await nativeHydrate(keys, requestSignal);
+      reportAbsent(instance, keys, requestSignal);
+      return;
     }
     const entry = inboxReplay(instance, bridge, requestSignal ?? signal);
     entry.reads++;
@@ -383,6 +414,10 @@ export function bindInstanceDigests(
       bridgeListeners.add(listener);
       return () => bridgeListeners.delete(listener);
     },
+    observeAbsent(listener: (ids: readonly string[]) => void) {
+      absentListeners.add(listener);
+      return () => absentListeners.delete(listener);
+    },
     projectEvidence: instances.default.digest?.bridge.projectEvidence.bind(
       instances.default.digest.bridge,
     ),
@@ -391,6 +426,7 @@ export function bindInstanceDigests(
       stopAdding();
       stopRemoving();
       bridgeListeners.clear();
+      absentListeners.clear();
     },
     owner,
     attention: (id: string) => digestFor(id)?.attention(id),

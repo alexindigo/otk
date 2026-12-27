@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { expectPrompt, promptBox } from "../support/prompt.ts";
 import { expect, test } from "../fixtures/evidence.ts";
+import { catalogDeliveryPart } from "../fixtures/catalog-delivery.ts";
 import { receivedPrompt } from "../fixtures/provider.ts";
 import type { Page } from "@playwright/test";
 
@@ -27,7 +28,9 @@ async function holdReadiness(page: Page, sessionID?: string) {
       const read = reads.get(frame.ref?.key ?? frame.request?.key);
       const kind = frame.t.startsWith("inbox.")
         ? "inbox"
-        : frame.t.startsWith("catalog.") || read?.method === "catalogs.watch"
+        : frame.t.startsWith("catalog.") ||
+            read?.method === "catalogs.watch" ||
+            catalogDeliveryPart(frame, read)
         ? "catalog"
         : read?.method === "session.messages" && read.sessionID === sessionID
         ? "page"

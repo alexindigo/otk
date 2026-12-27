@@ -49,6 +49,7 @@ Deno.test("crumb presentation uses the published marker, ancestry, title and liv
   assertEquals(face.title, "Saving title");
   assertEquals(face.separator, true);
   assertEquals(face.place["aria-current"], "page");
+  assertEquals(face.place.class.includes("otk-navigation"), true);
   assertEquals(face.attributes, {
     "data-crumb": "child",
     "data-depth": 1,
@@ -70,6 +71,7 @@ Deno.test("crumb presentation uses the published marker, ancestry, title and liv
   const menu = crumbPresentation(child, true);
   assertEquals(menu.attributes["data-crumb"], undefined);
   assertEquals(menu.place["aria-current"], undefined);
+  assertEquals(menu.place.class.includes("otk-navigation"), false);
   assertEquals(menu.separator, false);
 });
 

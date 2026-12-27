@@ -195,7 +195,7 @@ test("2.320-r10: attended task:* entities publish connection-wide on frame 0 and
     awayView.close?.();
     localView.close?.();
     feature.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -250,7 +250,7 @@ test("2.320-r10: #listedTasks includes tasks on secondary repository worktree le
   } finally {
     view.close?.();
     feature.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -334,7 +334,7 @@ test("2.320-r10: authoritative native qualifying-idle terminal beats stale highe
     );
   } finally {
     first.feature.close();
-    first.db.close();
+    await first.db.close();
   }
 
   // Persisted across reopen: reconciled token survives restart.
@@ -346,6 +346,6 @@ test("2.320-r10: authoritative native qualifying-idle terminal beats stale highe
     );
   } finally {
     reopened.feature.close();
-    reopened.db.close();
+    await reopened.db.close();
   }
 });

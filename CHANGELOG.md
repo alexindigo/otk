@@ -4,6 +4,21 @@
 
 #### Fix
 
+- **Task lamps match clickable tabs, archived tabs close, and inactive projects
+  stay inactive:** closed task roots with an unseen finish or active work now
+  appear in the task strip so any coloured task lamp can be cleared,
+  pre-hydration restored finishes respect per-run acknowledgements and retire
+  when native lookup confirms a session is gone, archiving a session closes its
+  open tab mark, and marking a project inactive acknowledges older non-active
+  unseen finishes so only live work or new finishes reactivate it.
+- **Newly added projects stay in Active without a false green lamp:** adding a
+  project no longer flashes a green working lamp before any session exists, and
+  an explicitly added project with zero sessions stays in the Active list
+  instead of dropping into Discovered.
+- **Delivered prompts leave the queue:** a prompt that started while its session
+  was off screen no longer stays at the bottom as "Waiting in opencode's queue",
+  with its old reply below newer ones, or comes back after a page reload. It
+  also no longer hides the "Earlier messages not loaded" marker above it.
 - **Opened history stays in the tab:** a session you opened keeps every loaded
   turn for the page lifetime instead of shrinking to its newest 20 rows after a
   switch or cooling. Its history is released when the session is deleted, its
@@ -11,6 +26,9 @@
   another user signs in. A short folded newest turn keeps loading earlier turns
   until the transcript can scroll, and newer live turns no longer replace the
   cached ones above them.
+- **Model, agent and command lists always answer:** opening a picker now ends in
+  its choices or in a failure with Retry. A list lost on the way to the browser
+  no longer leaves "Loading models..." on screen until a reload.
 
 ## [0.1.0-beta.2] - 2026-12-21
 

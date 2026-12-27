@@ -24,7 +24,7 @@ Deno.test("checkout remote migration is additive and preserves first observation
   let db = new OtkDb(path, [v3], { busyms: 0 });
   try {
     new Checkouts(db).save([record]);
-    db.close();
+    await db.close();
     db = new OtkDb(path, [checkoutsMigrations], { busyms: 0 });
     let store = new Checkouts(db);
     assertEquals(store.list(), [record]);
@@ -53,7 +53,7 @@ Deno.test("checkout remote migration is additive and preserves first observation
       firstSeen: 2,
       readAt: 2,
     }]);
-    db.close();
+    await db.close();
     db = new OtkDb(path, [checkoutsMigrations], { busyms: 0 });
     store = new Checkouts(db);
     assertEquals(store.list(), [record]);
@@ -68,7 +68,7 @@ Deno.test("checkout remote migration is additive and preserves first observation
       repository: root,
     }]);
   } finally {
-    db.close();
+    await db.close();
     await Deno.remove(path, { recursive: true });
   }
 });
@@ -92,7 +92,7 @@ test("checkout history keeps a discovered repository across reopen", async () =>
     scope: "/repo.review/src",
     repository: "/repo",
   }]);
-  db.close();
+  await db.close();
   db = new OtkDb(path, [checkoutsMigrations], { busyms: 0 });
   try {
     assertEquals(new Checkouts(db).list(), [row, {
@@ -101,6 +101,6 @@ test("checkout history keeps a discovered repository across reopen", async () =>
       repository: "/repo",
     }]);
   } finally {
-    db.close();
+    await db.close();
   }
 });

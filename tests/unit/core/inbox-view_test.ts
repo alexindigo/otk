@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertStrictEquals } from "@std/assert";
-import type { IndexMetadata } from "@otk/protocol";
+import type { EntityState, IndexMetadata } from "@otk/protocol";
 import {
   createInboxViewHydrator,
   hydrateInboxViewMetadata,
+  selectedSessionEntity,
 } from "../../../core/features/inbox-view.ts";
 
 const metadata = (id: string, parentID?: string): IndexMetadata => ({
@@ -132,4 +133,27 @@ Deno.test("createInboxViewHydrator cancels superseded epochs and close, swallows
   gates.get(3)!.reject(new Error("late failure after abort"));
   await p3;
   assertEquals(errors, [boom]);
+});
+
+Deno.test("selectedSessionEntity attaches composerLink and owning taskKey when assigned", () => {
+  const base: EntityState = {
+    kind: "session",
+    id: "ses-1",
+    state: "none",
+    previous: "none",
+    counts: { blocked: 0, working: 0, finished: 0, unseen: 0 },
+  };
+  const assigned = selectedSessionEntity({
+    composerLink: () => "running",
+    taskOf: () => "task/main-task",
+  }, base);
+  assertEquals(assigned.composerLink, "running");
+  assertEquals(assigned.taskKey, "task:task/main-task");
+
+  const unassigned = selectedSessionEntity({
+    composerLink: () => "none",
+    taskOf: () => undefined,
+  }, base);
+  assertEquals(unassigned.composerLink, "none");
+  assertEquals("taskKey" in unassigned, false);
 });

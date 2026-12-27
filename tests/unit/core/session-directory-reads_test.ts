@@ -37,7 +37,7 @@ Deno.test("provisional absence writes nothing and settled absence records missin
     );
     assertEquals(f.directory.verdict(key).state, "missing");
   } finally {
-    f.close();
+    await f.close();
   }
 });
 
@@ -104,8 +104,8 @@ function setup(alive: string[]) {
     live,
     calls,
     core,
-    close() {
-      db.close();
+    async close() {
+      await db.close();
       Deno.removeSync(path, { recursive: true });
     },
   };
@@ -138,7 +138,7 @@ Deno.test("unowned sessions are proven by one batched probe before any read", as
     await refused(() => t.reads.listMessages("ses_stale_2", {}));
     assertEquals(t.calls.length, 2);
   } finally {
-    t.close();
+    await t.close();
   }
 });
 
@@ -156,7 +156,7 @@ Deno.test("native's missing verdict on an owned session closes it for every late
       "missing",
     );
   } finally {
-    t.close();
+    await t.close();
   }
 });
 
@@ -172,7 +172,7 @@ Deno.test("an ordinary read failure does not close the session", async () => {
       "live",
     );
   } finally {
-    t.close();
+    await t.close();
   }
 });
 
@@ -186,7 +186,7 @@ Deno.test("positive native evidence reopens a missing session", async () => {
     t.directory.found(key);
     assertEquals((await t.reads.getSession("ses_back")).id, "ses_back");
   } finally {
-    t.close();
+    await t.close();
   }
 });
 
@@ -210,7 +210,7 @@ Deno.test("identities answers closed sessions without native and records omissio
       "missing",
     );
   } finally {
-    t.close();
+    await t.close();
   }
 });
 
@@ -224,7 +224,7 @@ Deno.test("reads bound to a routed target use the same guard", async () => {
     assertEquals(await t.reads.for(target).identities(["ses_gone"]), []);
     assertEquals(t.calls, ["get:ses_gone"]);
   } finally {
-    t.close();
+    await t.close();
   }
 });
 
@@ -246,6 +246,6 @@ Deno.test("a refusal carries its verdict's revision and stored dismissal", async
     );
     assertEquals(later.failure.facts?.acknowledged, true);
   } finally {
-    t.close();
+    await t.close();
   }
 });

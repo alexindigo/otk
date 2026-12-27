@@ -55,6 +55,7 @@ export const DIGITALOCEAN_DESCRIPTOR: TargetProviderDescriptor = {
         "Host secret ref only (env:DIGITALOCEAN_ACCESS_TOKEN or file:<name> under ~/.config/otk/secrets/). Never paste raw tokens.",
       type: "string",
       required: true,
+      secret: true,
       placeholder: "env:DIGITALOCEAN_ACCESS_TOKEN",
     },
     {

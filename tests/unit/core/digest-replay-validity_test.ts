@@ -80,7 +80,7 @@ test("pre-contract cache migration retains knowledge without inventing finality 
     INSERT INTO digest_turns(session_id,turn_id,call_count,cost,revision) VALUES('opcv1-ses_retained','turn',1,0,7);
     INSERT INTO digest_helpers(session_id,state,revision,tool_count) VALUES('opcv1-ses_retained','digesting',7,2);
   `);
-  old.close();
+  await old.close();
   const db = new DigestDb(root, [digestMigrations], { busyms: 100 });
   try {
     const store = new DigestStore(db);
@@ -101,7 +101,7 @@ test("pre-contract cache migration retains knowledge without inventing finality 
       { state: "pending" },
     );
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -225,7 +225,7 @@ test("multipart cached replay under held credit and worker restart preserve each
     turns: { upsert: {}, remove: ["retired"] },
     deleted: null,
   });
-  db.close();
+  await db.close();
   const server = new SessionIndex(), client = createIndex();
   server.upsertMetadata(metadata);
   assertEquals(sessionSummary(server.get(metadata.id)), undefined);

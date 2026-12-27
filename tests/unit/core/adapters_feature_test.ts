@@ -91,7 +91,7 @@ test("auto host selection applies C5 to the displaced fallback before committing
   const db = new OtkDb(await fixture(), [adapterSettingsMigrations], {
     busyms: 5000,
   });
-  using _close = { [Symbol.dispose]: () => db.close() };
+  await using _close = { [Symbol.asyncDispose]: () => db.close() };
   const store = new AdapterSettingsStore(db);
   const root = await tempDir("auto-host-");
   let registered = false;
@@ -231,7 +231,7 @@ test("concurrent toggles admit against the runtime left by the previous intent",
   const db = new OtkDb(await fixture(), [adapterSettingsMigrations], {
     busyms: 5000,
   });
-  using _close = { [Symbol.dispose]: () => db.close() };
+  await using _close = { [Symbol.asyncDispose]: () => db.close() };
   const store = new AdapterSettingsStore(db);
   const rpc = new RpcRegistry(noHarness, db);
   const applied = new Set<string>();
@@ -290,7 +290,7 @@ for (const enabled of [false, true]) {
     const db = new OtkDb(await fixture(), [adapterSettingsMigrations], {
       busyms: 5000,
     });
-    using _close = { [Symbol.dispose]: () => db.close() };
+    await using _close = { [Symbol.asyncDispose]: () => db.close() };
     const store = new AdapterSettingsStore(db);
     const rpc = new RpcRegistry(noHarness, db);
     const kind = "fixture";
@@ -343,7 +343,7 @@ test("failed compensation keeps applied aligned with the committed setting and r
   const db = new OtkDb(await fixture(), [adapterSettingsMigrations], {
     busyms: 5000,
   });
-  using _close = { [Symbol.dispose]: () => db.close() };
+  await using _close = { [Symbol.asyncDispose]: () => db.close() };
   const store = new AdapterSettingsStore(db);
   const rpc = new RpcRegistry(noHarness, db);
   const kind = "fixture";

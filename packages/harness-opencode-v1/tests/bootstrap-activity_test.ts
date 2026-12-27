@@ -202,7 +202,7 @@ test("seed-only reconciliation clears previously observed busy activity using de
     try {
       await adapter.core.stop();
     } finally {
-      records.close();
+      await records.close();
     }
   }
 });

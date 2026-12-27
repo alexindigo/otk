@@ -46,11 +46,11 @@ test("project order persists dense ranks and aliases across reopen", async () =>
       { id: c, root: "/c", directories: ["/c"] },
     ];
     assertEquals(order.list("u"), expected);
-    db.close();
+    await db.close();
     db = new OtkDb(dir, [projectsMigrations], { busyms: 5000 });
     assertEquals(new ProjectOrderStore(db).list("u"), expected);
   } finally {
-    db.close();
+    await db.close();
     await Deno.remove(dir, { recursive: true });
   }
 });
@@ -65,7 +65,7 @@ test("project order migration stages saved positions by user", async () => {
     db.connection.exec(
       "INSERT INTO projects(user,directory,position,last_visit) VALUES ('u','/a',1,0),('u','/b',0,0),('other','/x',0,0)",
     );
-    db.close();
+    await db.close();
     db = new OtkDb(dir, [projectsMigrations], { busyms: 5000 });
     const order = new ProjectOrderStore(db);
     assertEquals(order.legacy("u"), [{ directory: "/b", position: 0 }, {
@@ -76,7 +76,7 @@ test("project order migration stages saved positions by user", async () => {
     assertEquals(order.legacy("u"), []);
     assertEquals(order.legacy("other"), [{ directory: "/x", position: 0 }]);
   } finally {
-    db.close();
+    await db.close();
     await Deno.remove(dir, { recursive: true });
   }
 });

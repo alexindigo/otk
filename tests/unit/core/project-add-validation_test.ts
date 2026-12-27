@@ -155,9 +155,9 @@ function inboxHarness(root: string) {
     calls,
     projectOrder: () => inbox.projectOrder.frame("local"),
     placements: () => placements,
-    close() {
+    async close() {
       inbox.close();
-      db.close();
+      await db.close();
     },
   };
 }
@@ -232,7 +232,7 @@ test("projects.add maps missing, non-directory, and blank paths to directory fie
     );
     assertEquals(h.calls, [], "invalid directories must never create sessions");
   } finally {
-    h.close();
+    await h.close();
   }
 });
 
@@ -355,6 +355,6 @@ test("projects.add creates by name or explicit opt-in and tracks the resolved di
     );
     assertEquals(invalid.failure.code, "project.directory.invalid");
   } finally {
-    h.close();
+    await h.close();
   }
 });

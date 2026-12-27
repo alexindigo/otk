@@ -48,7 +48,7 @@ test("SQLite contention is a fail-fast readiness condition with a stable busy co
   } finally {
     if (contender.isTransaction) contender.exec("ROLLBACK");
     contender.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -131,6 +131,6 @@ test("a lock-starved writer yields to an essential SQLite read and resumes after
     await scheduler.stop();
     await outcome.catch(() => {});
     blocker.close();
-    db.close();
+    await db.close();
   }
 });

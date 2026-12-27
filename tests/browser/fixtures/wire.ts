@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { promptBox } from "../support/prompt.ts";
 import { expect, type Page, type WebSocketRoute } from "@playwright/test";
+import { catalogDeliveryPart, deliverBehind } from "./catalog-delivery.ts";
 import type { TestState } from "./test-state.ts";
 import { observeTranscript } from "./transcript-publication.ts";
 import type { LoadChunk, ShellLayout } from "@otk/protocol";
@@ -28,6 +29,7 @@ export async function wire(
   const sockets: WebSocketRoute[] = [];
   const held: { frame: Frame; request?: Frame; deliver(): void }[] = [];
   let predicate = (_frame: Frame, _request?: Frame) => false;
+  let catalogKinds: readonly string[] = [];
   let opened = 0, closed = 0;
   await page.routeWebSocket("**/ws", (socket) => {
     let didClose = false;
@@ -59,13 +61,12 @@ export async function wire(
         ? (frame.request as LoadChunk["request"]).key
         : frame.ref?.key;
       const request = key === undefined ? undefined : requests.get(key);
-      if (predicate(frame, request)) {
-        held.push({
-          frame,
-          request,
-          deliver: () => socket.send(message),
-        });
-      } else socket.send(message);
+      const deliver = () => socket.send(message);
+      const part = catalogDeliveryPart(frame, request, catalogKinds);
+      if (part === "reply" && deliverBehind(held, deliver)) return;
+      if (part || predicate(frame, request)) {
+        held.push({ frame, request, deliver });
+      } else deliver();
     });
     socket.onClose(() => {
       if (didClose) return;
@@ -85,8 +86,16 @@ export async function wire(
     hold(check: typeof predicate) {
       predicate = check;
     },
+    /** Hold the whole delivery of these catalog kinds: "this list hasn't arrived
+     * yet". The socket is first in, first out, so the reply to a demand never
+     * overtakes the chunks it reports; `held` lists the chunks. To lose a
+     * value instead, drop its chunks and let the reply pass. */
+    holdCatalog(...kinds: string[]) {
+      catalogKinds = kinds;
+    },
     release() {
       predicate = () => false;
+      catalogKinds = [];
       for (const frame of held.splice(0)) frame.deliver();
     },
     close() {

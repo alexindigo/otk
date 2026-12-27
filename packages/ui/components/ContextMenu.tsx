@@ -35,6 +35,7 @@ export default function ContextMenu(
   props: {
     root: HTMLElement;
     control?(openFor: (element: HTMLElement) => void): void;
+    openLink?: import("../features/link-target.ts").OpenLink;
   },
 ): import("solid-js").Element {
   const { commands, keyboard: dispatcher } = useCommandPorts();
@@ -48,7 +49,7 @@ export default function ContextMenu(
     retained = [];
   };
   onCleanup(releaseOrigin);
-  onCleanup(registerBrowserContextCommands(commands));
+  onCleanup(registerBrowserContextCommands(commands, props.openLink));
   const open = (
     path: EventTarget[],
     reason: PopoverOpenReason,

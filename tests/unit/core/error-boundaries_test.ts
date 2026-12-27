@@ -112,7 +112,7 @@ test("permission reply validates original literals before capability or journal 
       received.length = 0;
     }
   } finally {
-    db.close();
+    await db.close();
   }
 });
 

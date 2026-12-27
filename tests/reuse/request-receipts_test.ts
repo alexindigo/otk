@@ -54,7 +54,7 @@ test("independent public store consumer recovers the original task result withou
       receipt_json: JSON.stringify(created),
     }, tx);
   });
-  db.close();
+  await db.close();
   // A newer authoritative edit cannot rewrite the immutable original receipt.
   db = new OtkDb(path, [requestsMigrations, tasksMigrations], { busyms: 5000 });
   try {
@@ -77,6 +77,6 @@ test("independent public store consumer recovers the original task result withou
       closeRevision: 1,
     }]);
   } finally {
-    db.close();
+    await db.close();
   }
 });

@@ -57,7 +57,7 @@ test("@attention @transport pending startup permission is auto-approved once aft
     try {
       new PermissionStore(db).setAuto(session.id, true);
     } finally {
-      db.close();
+      await db.close();
     }
     // OTK has never connected to this native. Its stored policy must apply to
     // the initial pending inventory, without a browser or a changed fingerprint.
@@ -192,7 +192,7 @@ for (const outcome of [false, true, "rejected", "ack-pending"] as const) {
     try {
       new PermissionStore(db).setAuto(root.id, true);
     } finally {
-      db.close();
+      await db.close();
     }
     const prior = await stack.sidecar({ state });
     const priorClient = new WsClient(prior.url);

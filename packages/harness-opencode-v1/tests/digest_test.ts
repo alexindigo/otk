@@ -395,7 +395,7 @@ test("V1 A10 reader joins a durable native delivery hint to the exact terminal r
     );
   } finally {
     f.close();
-    area.close();
+    await area.close();
   }
 });
 test("requested metadata coverage is descending, inclusive and extensible without sweeping old baselines", async () => {

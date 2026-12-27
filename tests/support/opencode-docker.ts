@@ -49,7 +49,7 @@ async function clearFixturePath(path: string, uid: number, readOnly = false) {
   return needsNamespace;
 }
 
-export function storeContainer(
+export async function storeContainer(
   statePath: string,
   enabled: boolean,
   template: string,
@@ -62,7 +62,7 @@ export function storeContainer(
       template,
     );
   } finally {
-    store.close();
+    await store.close();
   }
 }
 

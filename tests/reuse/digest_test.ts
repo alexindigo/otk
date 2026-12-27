@@ -277,6 +277,6 @@ test("independent public-entry consumer composes native sink, scheduler and deri
     );
   } finally {
     await scheduler.stop();
-    db.close();
+    await db.close();
   }
 });

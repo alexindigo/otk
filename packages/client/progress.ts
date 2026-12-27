@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { nativePermitWait, type ProgressFacts } from "@otk/protocol";
 import { createState, type StateFactory } from "./state.ts";
+import {
+  browserEnvironment,
+  type ClientEnvironment,
+  type EnvironmentTimer,
+} from "./environment.ts";
 import { elapsed, remaining } from "./format.ts";
 import { equalRecordContent } from "./reconcile-keyed.ts";
 
@@ -155,6 +160,7 @@ export function scopedProgressDisplay(
 
 export function createProgress(
   factory: StateFactory = createState,
+  environment: ClientEnvironment = browserEnvironment(),
 ): ProgressOwner {
   const state = factory({ keys: {} as Record<string, number> });
   const estimates = new Map<string, ProgressEstimate>();
@@ -163,10 +169,10 @@ export function createProgress(
     ProgressDisplay & { phase: ProgressFacts["phase"] | undefined }
   >();
   const active = new Set<string>();
-  let timer: ReturnType<typeof setInterval> | undefined;
+  let timer: EnvironmentTimer | undefined;
   const tick = () => {
     const changed: string[] = [];
-    const now = Date.now();
+    const now = environment.now();
     for (const [key, estimate] of estimates) {
       // The caller supplies its own label. Compare the changing presentation
       // with a fixed label so that clock time alone is never an invalidation.
@@ -189,7 +195,7 @@ export function createProgress(
       });
     }
     if (!active.size) {
-      clearInterval(timer);
+      environment.clearInterval(timer);
       timer = undefined;
     }
   };
@@ -202,7 +208,7 @@ export function createProgress(
     reset(key: string) {
       estimates.delete(key);
       active.delete(key);
-      if (published.has(key)) timer ??= setInterval(tick, 1000);
+      if (published.has(key)) timer ??= environment.setInterval(tick, 1000);
     },
     receive(key: string, facts: ProgressFacts) {
       let estimate = estimates.get(key);
@@ -210,17 +216,21 @@ export function createProgress(
       estimate.update(facts);
       if (facts.phase === "ready") active.delete(key);
       else active.add(key);
-      timer ??= setInterval(tick, 1000);
+      timer ??= environment.setInterval(tick, 1000);
     },
     has: (directory) => phase(directory) !== undefined,
     phase,
-    display(key: string, label: string, at = Date.now()): ProgressDisplay {
+    display(
+      key: string,
+      label: string,
+      at = environment.now(),
+    ): ProgressDisplay {
       void state.state.keys[key];
       return estimates.get(key)?.display(label, at) ??
         { busy: false, text: "" };
     },
     stop() {
-      clearInterval(timer);
+      environment.clearInterval(timer);
       timer = undefined;
       estimates.clear();
       published.clear();

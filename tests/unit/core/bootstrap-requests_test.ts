@@ -177,6 +177,6 @@ test("bootstrap features acknowledge setup/login/discovery and replay cookies on
   } finally {
     held.resolve();
     await bootstrap.stop();
-    db.close();
+    await db.close();
   }
 });

@@ -37,7 +37,7 @@ test("connection transaction commits values, rolls back errors and rejects nesti
       ["saved", "outer"],
     );
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -54,7 +54,7 @@ test("connection transaction preserves a primary failure after an automatic roll
     assertStrictEquals(error, failure);
     assertEquals(db.transaction(() => "still usable"), "still usable");
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -76,6 +76,6 @@ test("a genuine rollback failure retains both causes with the primary first", as
   } finally {
     db.connection.exec = exec;
     if (db.connection.isTransaction) db.connection.exec("ROLLBACK");
-    db.close();
+    await db.close();
   }
 });

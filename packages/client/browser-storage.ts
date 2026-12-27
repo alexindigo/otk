@@ -1,49 +1,87 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { reportDiagnostic } from "./diagnostics.ts";
 
-type WebStorageArea = "localStorage" | "sessionStorage";
+export type WebStorageArea = "localStorage" | "sessionStorage";
 type StorageArea = WebStorageArea | "indexedDB";
-let unavailable: StorageArea | undefined;
-const listeners = new Set<(area: StorageArea) => void>();
 
-function storageUnavailable(area: StorageArea) {
-  if (unavailable) return;
-  unavailable = area;
-  for (const listener of listeners) {
+/** Where one client environment's web storage areas come from. */
+export interface EnvironmentStorage {
+  /** Resolve an area; resolving can throw when persistence is blocked. */
+  area(kind: WebStorageArea): Storage | undefined;
+  /** A browser page hosts this client (the runtime's own storage does not count). */
+  inPage(): boolean;
+}
+/** The storage part of a client environment. */
+export interface StorageEnvironment {
+  readonly storage: EnvironmentStorage;
+}
+
+/** The page's own storage: globals, resolved at each use as before. */
+export const pageStorage: EnvironmentStorage = {
+  area: (kind) => globalThis[kind],
+  inPage: () => typeof document !== "undefined",
+};
+const pageStorageEnvironment: StorageEnvironment = { storage: pageStorage };
+
+type Availability = {
+  unavailable?: StorageArea;
+  listeners: Set<(area: StorageArea) => void>;
+};
+/** The first loss of persistence is per environment (one page = one state). */
+const availability = new WeakMap<EnvironmentStorage, Availability>();
+function availabilityOf(storage: EnvironmentStorage): Availability {
+  let state = availability.get(storage);
+  if (!state) availability.set(storage, state = { listeners: new Set() });
+  return state;
+}
+
+function storageUnavailable(
+  area: StorageArea,
+  environment: StorageEnvironment = pageStorageEnvironment,
+) {
+  const state = availabilityOf(environment.storage);
+  if (state.unavailable) return;
+  state.unavailable = area;
+  for (const listener of state.listeners) {
     reportDiagnostic(() => listener(area), area);
   }
-  listeners.clear();
+  state.listeners.clear();
 }
 
 /** Observe the first loss of browser persistence in this page, even during startup. */
 export function onBrowserStorageUnavailable(
   listener: (area: StorageArea) => void,
+  environment: StorageEnvironment = pageStorageEnvironment,
 ): () => void {
-  if (unavailable) {
-    const area = unavailable;
+  const state = availabilityOf(environment.storage);
+  if (state.unavailable) {
+    const area = state.unavailable;
     reportDiagnostic(() => listener(area), area);
-  } else listeners.add(listener);
-  return () => listeners.delete(listener);
+  } else state.listeners.add(listener);
+  return () => state.listeners.delete(listener);
 }
 
 /** Only wrap storage I/O, never payload encoding or validation. Owners keep live state. */
 export function tryStorageOperation<T>(
   run: () => T,
   area: WebStorageArea = "localStorage",
+  environment: StorageEnvironment = pageStorageEnvironment,
 ): T | undefined {
   try {
     return run();
   } catch {
-    storageUnavailable(area);
+    storageUnavailable(area, environment);
   }
 }
 
 /** Resolving the property itself can throw when browser persistence is blocked. */
 export function browserStorage(
   kind: WebStorageArea = "localStorage",
+  environment: StorageEnvironment = pageStorageEnvironment,
 ): Storage | null {
-  const area = tryStorageOperation(() => globalThis[kind], kind);
-  if (!area && typeof document !== "undefined") storageUnavailable(kind);
+  const { storage } = environment;
+  const area = tryStorageOperation(() => storage.area(kind), kind, environment);
+  if (!area && storage.inPage()) storageUnavailable(kind, environment);
   return area ?? null;
 }
 

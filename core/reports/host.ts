@@ -1456,12 +1456,17 @@ export function hostContractAdapter(
             purpose: "hydrate",
           }, call(signal)));
           signal.throwIfAborted();
-          if (start !== generation || session.id !== id) return;
+          if (start !== generation || session.id !== id) {
+            throw new DOMException("Hydration superseded", "AbortError");
+          }
           sink?.indexUpsert(sessionFactToMetadata(session));
           if (session.parentID && acceptsSession(session.parentID)) {
             pending.add(session.parentID);
           }
         } catch (error) {
+          if (start !== generation) {
+            throw new DOMException("Hydration superseded", "AbortError");
+          }
           if (!isSessionNotFound(error)) throw error;
         }
       }

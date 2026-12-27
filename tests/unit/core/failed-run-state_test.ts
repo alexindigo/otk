@@ -102,6 +102,6 @@ test("an unseen failed top-level run blocks every rollup until seen (2.72)", asy
     assertEquals(seen.entities["session:failed-root"].outcome, "failed");
   } finally {
     feature.close();
-    db.close();
+    await db.close();
   }
 });

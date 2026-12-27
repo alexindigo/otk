@@ -109,7 +109,7 @@ for (const kind of ["opencode-v1", "opencode-v2-server"] as const) {
       assertEquals(seen.time("local", "seeded"), 0);
       assertEquals(seen.tokens().some((row) => row.session === "other"), false);
     } finally {
-      store.close();
+      await store.close();
     }
   });
 }
@@ -216,7 +216,7 @@ test("scale viewed-history fixture follows the native V1 terminal inventory", as
     verify();
     assertEquals(seen.runTerminal("local", "error", "new-invalid"), 0);
   } finally {
-    store.close();
+    await store.close();
   }
 });
 
@@ -257,7 +257,7 @@ for (
       );
       assertEquals(new Seen(store).time("local", "mapped-seed"), 0);
     } finally {
-      store.close();
+      await store.close();
     }
   });
 }
@@ -290,6 +290,6 @@ test("scale viewed-history fixture traverses every native V2 terminal page with 
       assertEquals(values.get(`mapped-${row.id}`), 1000 + i);
     }
   } finally {
-    store.close();
+    await store.close();
   }
 });

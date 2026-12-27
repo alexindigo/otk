@@ -181,7 +181,7 @@ test("V2 A10 reader interleaves live DeliveryObservations before initial termina
     assertEquals(step2.done, false);
   } finally {
     sink.close();
-    records.close();
+    await records.close();
     store.close();
     await server.shutdown();
   }

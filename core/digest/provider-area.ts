@@ -102,11 +102,11 @@ function copyLegacyTables(dest: DatabaseSync, legacy: DatabaseSync): void {
 
 /** Seed a private area once from the previously co-located reader tables. The
  * legacy file is not modified. A failed import rolls back the marker and rows. */
-export function openProviderArea(
+export async function openProviderArea(
   statePath: string,
   reader: string,
   migrations: FeatureMigrations,
-): DigestDb {
+): Promise<DigestDb> {
   const db = new DigestDb(
     providerAreaPath(statePath, reader),
     [],
@@ -172,7 +172,17 @@ export function openProviderArea(
     }
     return db;
   } catch (error) {
-    db.close();
+    try {
+      await db.close();
+    } catch (cleanup) {
+      throw new AggregateError(
+        [error, cleanup],
+        "Reader area startup and cleanup failed",
+        {
+          cause: error,
+        },
+      );
+    }
     throw error;
   }
 }

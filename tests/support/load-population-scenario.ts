@@ -194,7 +194,7 @@ export async function loadPopulationScenario(large: boolean) {
       }),
     );
   } finally {
-    store.close();
+    await store.close();
   }
   const app = await start(config);
   resources().defer("load application", () => app.stop());

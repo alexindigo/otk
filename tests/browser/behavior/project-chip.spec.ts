@@ -14,7 +14,8 @@ test("chrome.project-chip-native-facts-menu-and-copy-path", {
   await clipboard(page);
   const chip = page.locator(".otk-project-chip-trigger");
   await expect(chip).toBeVisible();
-  await expect(chip.locator(".otk-project-avatar")).toBeVisible();
+  await expect(chip.locator(".otk-project-avatar")).toHaveCount(0);
+  await expect(chip.locator(".otk-status-light")).toHaveCount(1);
   await expect(chip.locator(".otk-control-label")).not.toBeEmpty();
   await expect.poll(() =>
     traffic.received.filter((frame) =>

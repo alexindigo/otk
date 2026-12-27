@@ -678,7 +678,7 @@ function mixedCheckout(
       },
       {
         container: true,
-        beforeStart(statePath) {
+        async beforeStart(statePath) {
           if (adapterCase !== "toggle") return;
           const db = new OtkDb(statePath, [adapterSettingsMigrations], {
             busyms: 5000,
@@ -691,7 +691,7 @@ function mixedCheckout(
               1,
             );
           } finally {
-            db.close();
+            await db.close();
           }
         },
       },
@@ -2336,7 +2336,7 @@ Deno.test("Other starts on explicit use with live shared config and private reta
       template = templateName,
     ) =>
       a.app.restart(async () => {
-        storeContainer(a.app.statePath, enabled, template);
+        await storeContainer(a.app.statePath, enabled, template);
         if (enabled && template === templateName) {
           assert((await a.bind()).success);
         }

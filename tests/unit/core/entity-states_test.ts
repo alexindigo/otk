@@ -1082,7 +1082,7 @@ test("the inbox publishes session entities with the snapshot and as lease patche
   } finally {
     stop();
     feature.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -1241,7 +1241,7 @@ test("the inbox leases one task identity independently of D8, and refreshes its 
     for (const view of views) view.close?.();
     stop();
     feature.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -1448,7 +1448,7 @@ test("2.265 addendum 1: the inbox borrows operation blockers but not operation w
     assertEquals(feature.get().entities?.[key]?.state, "none");
   } finally {
     feature.close();
-    db.close();
+    await db.close();
   }
 });
 

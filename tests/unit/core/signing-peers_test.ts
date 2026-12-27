@@ -235,8 +235,8 @@ Deno.test("direct pool survives a dialer's disconnect without replaying its sign
   } finally {
     held?.resolve(new Uint8Array());
     await Promise.all([holder.close(), recipient.close()]);
-    dbA.close();
-    dbB.close();
+    await dbA.close();
+    await dbB.close();
     await Deno.remove(root, { recursive: true });
   }
 });

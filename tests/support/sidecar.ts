@@ -79,7 +79,7 @@ export class SidecarTest {
       home?: string;
       container?: boolean;
       overrideAdapters?: boolean;
-      beforeStart?(statePath: string): void;
+      beforeStart?(statePath: string): void | Promise<void>;
     } = {},
   ): Promise<SidecarTest> {
     return await acquire("sidecar fixture", async () => {
@@ -125,7 +125,7 @@ export class SidecarTest {
         env: {},
       }).config;
       instance.statePath = config.state.path;
-      options.beforeStart?.(instance.statePath);
+      await options.beforeStart?.(instance.statePath);
       const env: Record<
         string,
         string | undefined

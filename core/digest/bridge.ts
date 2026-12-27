@@ -332,8 +332,13 @@ export class DigestBridge implements DigestPort {
     const gate = Promise.withResolvers<void>();
     const id = this.#post({ t: "stop" });
     this.#pending.set(id, {
-      receive(message) {
-        if (message.t === "stopped") gate.resolve();
+      receive: (message) => {
+        if (message.t === "stopped") {
+          if (message.error) {
+            this.options.diagnostic?.(new Error(message.error));
+          }
+          gate.resolve();
+        }
       },
       reject: gate.reject,
     });
@@ -1605,8 +1610,20 @@ export class DigestBridge implements DigestPort {
     return this.#stop ??= this.#close();
   }
   async #close(): Promise<void> {
-    this.#adapterArea?.close();
+    // Retire worker/caller authority synchronously, then join independent owners.
+    const worker = this.#closeWorker();
+    const adapter = this.#adapterArea?.close();
     this.#adapterArea = undefined;
+    const results = await Promise.allSettled([worker, adapter]);
+    const errors = results.flatMap((result) =>
+      result.status === "rejected" ? [result.reason] : []
+    );
+    if (errors.length === 1) throw errors[0];
+    if (errors.length) {
+      throw new AggregateError(errors, "Digest bridge cleanup failed");
+    }
+  }
+  async #closeWorker(): Promise<void> {
     const released = new ReaderGenerationEnded("Digest bridge stopped");
     this.#opening?.abort(released);
     clearTimeout(this.#retry);
@@ -1635,6 +1652,9 @@ export class DigestBridge implements DigestPort {
       receive: (message) => {
         if (message.t === "stopped") {
           this.#pending.delete(id);
+          if (message.error) {
+            this.options.diagnostic?.(new Error(message.error));
+          }
           gate.resolve();
         }
       },

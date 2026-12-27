@@ -208,15 +208,25 @@ results. A durable server snapshot can supply a refreshing value on the first
 watch. Watching alone performs no native acquisition. `warm(kinds)` releases
 low-priority, revocable reads without an idle delay; `ready(kind)`
 promotes/joins that kind on consumer intent. A kind view refreshes only itself.
-File mentions request files, and resources only when supported. ServerResources
-has one injected `pageReady(project, release)` input; its current default
-releases models, agents, commands and skills at project acquisition. The
-selected session's native working folder wins over its displayed repository
-root; project-only routes use the project folder. Metadata moves rebind the same
-directory lease and release input. The input can move once decision 30 is
-settled without changing the owner. External compositions inject equivalent
-leases through the ordinary session/composer ports. Standalone
-`createModelCatalog` and load-port composers remain independently usable.
+A finished demand leaves each kind ready or failed: its answer is installed
+under the stream's order rules, whichever arrives first, and doesn't wait for
+the watch receipt. While the watch is active the first ask leaves values to the
+stream, so a normal load carries each once; a kind the stream didn't deliver is
+asked for again with its value. An answer that a newer header overtook is asked
+for again while the server's revision advances; so is one of another generation
+once the tab's own generation changed since the ask, because generations have no
+order. A request rejected after that change is asked again for the kinds still
+open. An answer that can't be used fails the kind. Retry behind a refused or
+silent watch starts another watch. File mentions request files, and resources
+only when supported. ServerResources has one injected
+`pageReady(project, release)` input; its current default releases models,
+agents, commands and skills at project acquisition. The selected session's
+native working folder wins over its displayed repository root; project-only
+routes use the project folder. Metadata moves rebind the same directory lease
+and release input. The input can move once decision 30 is settled without
+changing the owner. External compositions inject equivalent leases through the
+ordinary session/composer ports. Standalone `createModelCatalog` and load-port
+composers remain independently usable.
 
 Session bootstrap/reconnect facts are scoped to the selected server. A borrowed
 directory model view keeps its own native invalidation lifetime; the selected
@@ -274,6 +284,15 @@ Send; after preparation the owner rechecks the same projection. Explicit local
 commands do not acquire a native Send reservation. Refusals leave the draft
 untouched and publish the live reason; custody begins only at dispatch.
 `createPrimaryAction` is the generic primary owner for request docks.
+
+`submitComposerDraft(ports, draft, activation, delivery)` is the Send that
+follows activation. It captures the draft before serializing it, offers it to
+the features in order and uses the default send only when none handled it. Every
+feature's `submitted` then runs, and each failure goes to `fail`. A failed send
+rejects before any `submitted`. The view passes `serialize` and its features.
+`createInterruptConfirmation({interrupt, armed, environment?})` owns the
+5-second window in which a second press interrupts. It uses the environment's
+clock and timers; `reset` closes the window and `dispose` is final.
 
 `createFormIntent({capture, presenter, diagnostic?})` owns a form's captured
 values, synchronous pending reservation, joined submission promise and safe
@@ -784,12 +803,35 @@ compose one `SidecarConnection` directly. Navigation accepts an injected
 history/location environment, so its accepted-route model is usable without
 browser globals.
 
+`createClientRuntime(environment, options)` is the shell's composition: index,
+server resources and sidecars, session, drafts, reload checkpoint, actions,
+rename, project rename, revert, input guard, branch history, shell navigation,
+storage and prompt reconciliation, legacy-send upgrade and transcript scopes. It
+takes a `ClientEnvironment` (the page's `browserEnvironment()` in the shell),
+`options.factory` (`createState`, or the UI's reactive store) and ports for what
+only a UI or page can supply: the disclosure owner's builder, presence, the
+render acknowledgement, page reload, checkpoint export, optionally the desktop
+app around the page, history/location and network boundaries. `dispose()`
+releases its subscriptions and page-exit listener, then stops the session and
+the server resources. Its module graph imports no UI framework
+(`tests/arch/runtime-graph_test.ts`). The runtime's decisions about what to
+re-observe (model catalog connection, rename observation, history neighbours,
+branch-history selection, transcript scopes, the committed session pane, the
+view observation and project tabs) are `shell-reactions.ts` reactions, and
+publishing to the desktop app (`desktop-bridge.ts`) is another:
+`createReactions()` watches every store built through the runtime's factory,
+re-reads each reaction once per microtask after a change (and on presence
+changes) and applies the ones whose shallow reading changed, in registration
+order. The runtime also delivers every accepted server frame to the session, and
+drops a removed server from it (`session-frames.ts`).
+
 `ConnectionOptions.policy` injects application-owned initial request policy for
 first contact, including a failed very first session read. Checked session and
 welcome policy replace it with target-server authority. `createSidecars`
-forwards that common policy and after-render port to saved remotes, but not the
-local API base or request storage. Independent callers without initial policy
-retain the explicit-policy requirement; there is no library fallback table.
+forwards that common policy, after-render port, client environment and network
+boundaries to saved remotes, but not the local API base or request storage.
+Independent callers without initial policy retain the explicit-policy
+requirement; there is no library fallback table.
 
 `connect()` returns `ConnectionAttempt`: `checked` with this attempt's auth,
 `failed` with its original cause, or `superseded`. Last-good resources/auth
@@ -905,6 +947,14 @@ submission. `choose*`, serialized `cycleAgent`, `cycleVariant`, serialized
 returns refs, keys, favourite flags and subtitles (only favourite/recent
 groups). Dispose ends catalog publication and deferred draft intents. Captured
 successful normal sends can still record recency after view replacement.
+
+`draft-place.ts` decides where an unsent session would run
+(`resolveDraftPlaceInstances`), which slot and instance its composer uses, what
+that instance accepts and the model source of each slot.
+`createDraftCatalogs(resources)` owns the catalog leases borrowed for that
+place. `update(facts)` can be repeated: the same project and instances keep
+their leases and only move the selection, a change releases them before new ones
+open, and a live session releases them. `dispose` is final.
 
 `createModelCatalog({connection, load, factory?})` owns one session/directory's
 model metadata: one in-flight request, invocation-current
@@ -1516,6 +1566,13 @@ keyed `layout.project` intent to the serving layout owner. `treePaths` supplies
 virtual session-row continuation flags from the complete projected preorder,
 never mounted DOM neighbours.
 
+`treePaths(rows, depth, base?)` can extend a program's visible-order path
+through its flattened project/worktree/archive rows.
+`laneStates(path, row, origin?)` defaults to the unchanged lamp-origin
+representation. Box origin puts incoming tees/elbows in the last guide lane and
+reserves the row's junction for an open box's outgoing stem; artwork never
+becomes a second branch origin.
+
 `createTabs(inbox.promote, factory?)` projects published task records and
 `SessionHierarchy` membership. `publishedTaskGroups` groups these verdicts
 without looking through parent links or deciding membership from a local
@@ -1848,6 +1905,13 @@ session deletion or server retirement removes them. The UI binding forwards
 accepted question/form removals; permission settlement remains independent.
 Retained inputs bypass concurrent permission grace but never create blocked
 activity when upstream supervision has already cleared it.
+
+`nextPermissionDock(previous, facts)` and `nextQuestionSurface(previous, facts)`
+decide which request a session's composer dock shows; `requestDockFacts` reads
+their facts from the server resources. A permission answered elsewhere stays
+`held`, without controls, until its evidence is gone. Dismissing it or losing
+its server clears it. The dock returns its previous object while nothing
+changed; the question list is a new array of the same request objects.
 
 `createApprovals(rpc, lookup, factory?)` is a per-sidecar authoritative policy
 and activity resource. Welcome invalidates older operations; `approvals` frames

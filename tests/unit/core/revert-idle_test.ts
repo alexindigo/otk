@@ -233,7 +233,7 @@ for (const scenario of ["join", "teardown", "rejected", "unknown"] as const) {
     } finally {
       idle.resolve();
       await coordinator.stop();
-      db.close();
+      await db.close();
     }
   });
 }

@@ -12,6 +12,8 @@ import {
   signingWrapperMarker,
 } from "../git-wrapper.ts";
 import {
+  containerSshShimMarker,
+  renderContainerSshShim,
   renderGitSshAuthWrapper,
   sshAuthWrapperMarker,
 } from "../ssh-auth-wrapper.ts";
@@ -155,6 +157,28 @@ Deno.test("SSH auth wrappers install in the bin directory and protect existing u
         renderGitSshAuthWrapper(target),
       );
       assertEquals((await Deno.lstat(path)).mode! & 0o777, 0o700);
+      const shimPath = join(home, ".local/bin/otk-ssh");
+      if (target === "container") {
+        assertEquals(
+          await Deno.readTextFile(shimPath),
+          renderContainerSshShim(),
+        );
+        assertEquals((await Deno.lstat(shimPath)).mode! & 0o777, 0o700);
+        const oldShim = `#!/bin/sh\n${containerSshShimMarker}\nexit 0\n`;
+        await Deno.writeTextFile(shimPath, oldShim);
+        using openedShim = await Deno.open(shimPath, { read: true });
+        await installSigning(home, target, uid);
+        assertNotEquals(
+          (await Deno.lstat(shimPath)).ino,
+          (await openedShim.stat()).ino,
+        );
+        assertEquals(
+          await Deno.readTextFile(shimPath),
+          renderContainerSshShim(),
+        );
+      } else {
+        await assertRejects(() => Deno.lstat(shimPath), Deno.errors.NotFound);
+      }
       const previous = `#!/bin/sh\n${sshAuthWrapperMarker}\nexit 0\n`;
       await Deno.writeTextFile(path, previous);
       using opened = await Deno.open(path, { read: true });

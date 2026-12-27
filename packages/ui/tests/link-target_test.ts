@@ -1,7 +1,20 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
-import { contextTargets } from "../components/context-target.ts";
-import { linkContext, linkContextAt } from "../features/link-target.ts";
+import { CommandHub } from "@otk/client";
+import {
+  bindContextTarget,
+  contextTargets,
+} from "../components/context-target.ts";
+import { registerBrowserContextCommands } from "../features/context-menu.ts";
+import {
+  linkContext,
+  linkContextAt,
+  linkOwner,
+  linksWithOwner,
+  newTabDestination,
+  newTabLinkHandler,
+  type OpenLink,
+} from "../features/link-target.ts";
 import {
   bindTerminalLinkTarget,
   openTerminalLinkMenu,
@@ -98,5 +111,131 @@ Deno.test("terminal link activation dispatches the link context menu instead of 
     } else {
       (globalThis as Record<string, unknown>).HTMLElement = previousElement;
     }
+  }
+});
+
+const url = "https://example.test/page";
+const owner = { sidecarId: "local", sessionID: "s1", directory: undefined };
+
+function click(
+  path: unknown[],
+  change: Partial<MouseEvent> = {},
+): MouseEvent {
+  return {
+    defaultPrevented: false,
+    button: 0,
+    ctrlKey: false,
+    metaKey: false,
+    shiftKey: false,
+    altKey: false,
+    composedPath: () => path,
+    ...change,
+  } as MouseEvent;
+}
+
+Deno.test("only a plain click on a new-tab link has a new-tab destination", () => {
+  const link = { tagName: "A", target: "_blank", href: url };
+  const path = [{ tagName: "CODE" }, link, { tagName: "P" }, {}];
+  assertEquals(newTabDestination(click(path)), url);
+  for (
+    const change of [
+      { ctrlKey: true },
+      { metaKey: true },
+      { shiftKey: true },
+      { altKey: true },
+      { button: 1 },
+      { defaultPrevented: true },
+    ]
+  ) assertEquals(newTabDestination(click(path, change)), undefined);
+  assertEquals(newTabDestination(click([{ ...link, target: "" }])), undefined);
+  assertEquals(newTabDestination(click([{ ...link, href: "" }])), undefined);
+  assertEquals(newTabDestination(click([{ tagName: "P" }])), undefined);
+});
+
+Deno.test("a link takes the nearest session or project around it", () => {
+  const link = linkContext(url);
+  const session = { kind: "text-snippet", data: { ...owner, text: "x" } };
+  const project = {
+    kind: "project",
+    data: { sidecarId: "local", directory: "/work" },
+  };
+  assertEquals(linkOwner([link, session, project]), owner);
+  assertEquals(linkOwner([link, project]), {
+    sidecarId: "local",
+    sessionID: undefined,
+    directory: "/work",
+  });
+  assertEquals(
+    linkOwner([link, { kind: "terminal", data: undefined }]),
+    undefined,
+  );
+  assertEquals(linksWithOwner([link]), [link]);
+  assertEquals(linksWithOwner([link, session]), [
+    { kind: "link", data: { text: url, owner } },
+    session,
+  ]);
+});
+
+Deno.test("a new-tab click is cancelled only when the desktop app takes it", () => {
+  const previous = (globalThis as Record<string, unknown>).HTMLElement;
+  class FakeElement extends EventTarget {}
+  Object.assign(globalThis, { HTMLElement: FakeElement });
+  try {
+    const message = new FakeElement() as HTMLElement;
+    const release = bindContextTarget(
+      message,
+      () => ({ kind: "reply", data: owner }),
+    );
+    const link = { tagName: "A", target: "_blank", href: url };
+    const opened: unknown[] = [];
+    let takes = true;
+    const activate = newTabLinkHandler((...args) => {
+      opened.push(args);
+      return takes;
+    });
+    const dispatch = () => {
+      const event = new Event("click", { cancelable: true });
+      Object.defineProperties(event, {
+        button: { value: 0 },
+        composedPath: { value: () => [link, message] },
+      });
+      activate(event);
+      return event.defaultPrevented;
+    };
+    assertEquals(dispatch(), true);
+    takes = false;
+    assertEquals(dispatch(), false);
+    assertEquals(opened, [[url, owner], [url, owner]]);
+    release();
+  } finally {
+    if (previous === undefined) {
+      delete (globalThis as Record<string, unknown>).HTMLElement;
+    } else (globalThis as Record<string, unknown>).HTMLElement = previous;
+  }
+});
+
+Deno.test("Open link in new tab asks the desktop app first, then the browser", async () => {
+  const previous = globalThis.open;
+  const browser: unknown[] = [];
+  globalThis.open = ((...args: unknown[]) => {
+    browser.push(args);
+    return null;
+  }) as typeof globalThis.open;
+  async function run(openLink?: OpenLink) {
+    const commands = new CommandHub(() => ({}));
+    const release = registerBrowserContextCommands(commands, openLink);
+    await commands.run("context.link.open", { text: url, owner });
+    release();
+    return browser.splice(0);
+  }
+  try {
+    const native = [[url, "_blank", "noopener,noreferrer"]];
+    const app: unknown[] = [];
+    assertEquals(await run(), native);
+    assertEquals(await run(() => false), native);
+    assertEquals(await run((...args) => app.push(args) > 0), []);
+    assertEquals(app, [[url, owner]]);
+  } finally {
+    globalThis.open = previous;
   }
 });

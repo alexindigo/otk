@@ -76,6 +76,6 @@ test("native permission 404 retires automatic reply through resync and snapshot 
   } finally {
     absence.resolve();
     feature.close();
-    db.close();
+    await db.close();
   }
 });

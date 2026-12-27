@@ -197,5 +197,5 @@ export type FromWorker =
       sessionID?: string;
       message: string;
     }
-    | { t: "stopped" }
+    | { t: "stopped"; error?: string }
   );

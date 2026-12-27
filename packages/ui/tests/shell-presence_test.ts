@@ -87,9 +87,46 @@ function verifyShellPresence() {
   });
 }
 
+function verifyPresenceSubscription() {
+  let hasFocus = false;
+  let visibilityState: DocumentVisibilityState = "visible";
+  const doc = {
+    hasFocus: () => hasFocus,
+    get visibilityState() {
+      return visibilityState;
+    },
+  };
+  createRoot((dispose) => {
+    try {
+      const presence = createShellPresence(doc);
+      let notified = 0;
+      const release = presence.subscribe(() => void notified++);
+      presence.observe();
+      assertEquals(notified, 0, "unchanged presence does not notify");
+      hasFocus = true;
+      presence.observe();
+      assertEquals(notified, 1, "focus change notifies");
+      presence.reconcile(false);
+      assertEquals(notified, 1, "a seen interaction does not notify");
+      presence.reconcile(true);
+      assertEquals(notified, 2, "an interaction with unseen work notifies");
+      visibilityState = "hidden";
+      presence.observe();
+      assertEquals(notified, 3, "visibility change notifies");
+      release();
+      hasFocus = false;
+      presence.observe();
+      assertEquals(notified, 3, "a released listener is not notified");
+    } finally {
+      dispose();
+    }
+  });
+}
+
 if (import.meta.main) {
   verifyLivePresence();
   verifyShellPresence();
+  verifyPresenceSubscription();
 } else {
   Deno.test("2.314 shell presence reads live document focus/visibility and reconciles on interaction", async () => {
     // Exercise Solid's client reactivity; its default Deno export is for SSR.

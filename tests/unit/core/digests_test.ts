@@ -105,7 +105,7 @@ test("visible scopes are validated, optional, connection-owned replacements and 
     second[0]();
     assertEquals(released, ["one", "two"]);
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -156,7 +156,7 @@ test("visible digest leases partition claimed sessions and retire owners that le
       ["other", "socket", "release"],
     ]);
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -237,6 +237,6 @@ test("digests.scope leases re-partition from source to target when ownership tra
     assertEquals(otherRuntime.descriptor.id, "other");
   } finally {
     stopDigests();
-    db.close();
+    await db.close();
   }
 });

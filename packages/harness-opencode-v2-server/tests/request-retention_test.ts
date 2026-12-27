@@ -118,7 +118,7 @@ test("V2 placement revision is durable and changes only when an existing index p
       "Evidence strengthening does not move a position",
     );
     await owner.close();
-    db.close();
+    await db.close();
     db = testPluginRecords(root);
     const reopenedPort = legacyRecordStorage(
       db.store.scope("opencode-v2-server"),
@@ -130,7 +130,7 @@ test("V2 placement revision is durable and changes only when an existing index p
     assertEquals(await revision(reopened), 2);
     await reopened.close();
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -168,7 +168,7 @@ test("V2 request schema survives SQLite reopen and identical hostile-plugin name
       }
     }
     await retention.close();
-    db.close();
+    await db.close();
     db = testPluginRecords(root);
     const scopes = db.store,
       scope = legacyRecordStorage(scopes.scope("opencode-v2-server"));
@@ -246,7 +246,7 @@ test("V2 request schema survives SQLite reopen and identical hostile-plugin name
       "Unsupported V2 request schema",
     );
   } finally {
-    db.close();
+    await db.close();
   }
 });
 test("V2 observation positions rank within a native sequence gap, bound pages, keep clock fallbacks and retire at a revert boundary", async () => {

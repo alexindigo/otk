@@ -4,7 +4,12 @@ import { copyText, selectionTextAt } from "../clipboard.ts";
 import { nativeTextField } from "../keyboard/ownership.ts";
 import { type ContentIdentity, TEXT_SNIPPET } from "./content-target.ts";
 import type { ContextPoint } from "../components/context-target.ts";
-import { linkContext } from "./link-target.ts";
+import {
+  linkContext,
+  linksWithOwner,
+  type LinkTarget,
+  type OpenLink,
+} from "./link-target.ts";
 
 interface TextTarget {
   text: string;
@@ -83,11 +88,12 @@ export function browserContextTargets(
       targets.splice(index, 0, target);
     }
   }
-  return selectedContextTargets(targets, selectedText);
+  return linksWithOwner(selectedContextTargets(targets, selectedText));
 }
 
 export function registerBrowserContextCommands(
   commands: CommandHub,
+  openLink?: OpenLink,
 ): () => void {
   const releases: (() => void)[] = [];
   const copy = (target: TextTarget) => copyText(target.text);
@@ -106,7 +112,8 @@ export function registerBrowserContextCommands(
     category: "Browser",
     arguments: { type: "object", properties: { text: { type: "string" } } },
     context: { kind: "link" },
-    run: (_ctx, target: TextTarget) => {
+    run: (_ctx, target: LinkTarget) => {
+      if (openLink?.(target.text, target.owner)) return;
       globalThis.open(target.text, "_blank", "noopener,noreferrer");
     },
   }));

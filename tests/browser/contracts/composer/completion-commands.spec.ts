@@ -27,9 +27,7 @@ test("composer.slash-shows-known-commands-before-the-remote-catalog", {
   tag: ["@composer", "@menus", "@isolated"],
 }, async ({ isolatedState: state, page }, info) => {
   const frames = await wire(page);
-  frames.hold((frame) =>
-    frame.t === "catalog.chunk" && frame.kind === "commands"
-  );
+  frames.holdCatalog("commands");
   const session = await state.native<{ id: string }>("/session", "POST", {
     title: "Cold slash commands",
   });
@@ -65,9 +63,7 @@ test("composer.palette-separates-loading-from-no-matching-commands", {
   tag: ["@composer", "@menus", "@isolated"],
 }, async ({ isolatedState: state, page }, info) => {
   const frames = await wire(page);
-  frames.hold((frame) =>
-    frame.t === "catalog.chunk" && frame.kind === "commands"
-  );
+  frames.holdCatalog("commands");
   const session = await state.native<{ id: string }>("/session", "POST", {
     title: "Cold command palette",
   });

@@ -128,7 +128,7 @@ test("D84 remote evidence preserves native IDs and retains anchors across missin
       "absence is not current after restart",
     );
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -799,14 +799,14 @@ const seed = (
   }],
 });
 
-Deno.test("checkout history survives store reopen and canonical relocation without changing source scopes", () => {
+Deno.test("checkout history survives store reopen and canonical relocation without changing source scopes", async () => {
   const directory = Deno.makeTempDirSync({ prefix: "checkout-history-" });
   try {
     let db = new OtkDb(directory, [checkoutsMigrations], { busyms: 0 });
     new ProjectIdentity(new Checkouts(db)).learn([
       seed("/tree/src", "/tree", ["/repo", "/tree"]),
     ]);
-    db.close();
+    await db.close();
     db = new OtkDb(directory, [checkoutsMigrations], { busyms: 0 });
     try {
       const owner = new ProjectIdentity(new Checkouts(db));
@@ -823,7 +823,7 @@ Deno.test("checkout history survives store reopen and canonical relocation witho
       assertEquals(owner.availability("/tree"), "removed");
       assertEquals(new Checkouts(db).list()[0].scope, "/tree/src");
     } finally {
-      db.close();
+      await db.close();
     }
   } finally {
     Deno.removeSync(directory, { recursive: true });
@@ -831,7 +831,7 @@ Deno.test("checkout history survives store reopen and canonical relocation witho
 });
 
 for (const replacement of ["scope", "source"] as const) {
-  Deno.test(`durable ${replacement} authority does not revive old owners when inventory is unavailable after restart`, () => {
+  Deno.test(`durable ${replacement} authority does not revive old owners when inventory is unavailable after restart`, async () => {
     const directory = Deno.makeTempDirSync({ prefix: "checkout-authority-" });
     let db: OtkDb | undefined;
     try {
@@ -853,7 +853,7 @@ for (const replacement of ["scope", "source"] as const) {
       const memberships = owner.memberships("/tree/src").map((
         { source, repoID, directory, leafDirectory },
       ) => ({ source, repoID, directory, leafDirectory }));
-      db.close();
+      await db.close();
       db = new OtkDb(directory, [checkoutsMigrations], { busyms: 0 });
       const restarted = new ProjectIdentity(new Checkouts(db));
       assertEquals(restarted.records().length, 2, "history is preserved");
@@ -867,7 +867,7 @@ for (const replacement of ["scope", "source"] as const) {
       );
       assertEquals(restarted.availability("/tree/src"), "unknown");
     } finally {
-      db?.close();
+      await db?.close();
       Deno.removeSync(directory, { recursive: true });
     }
   });
@@ -902,7 +902,7 @@ Deno.test("authority-only persistence failures cannot change the live owner or d
   assertEquals(owner.memberships("/shared").length, 1);
 });
 
-Deno.test("checkout v1 upgrades preserve history without inventing authority and atomically persist the next positive owner", () => {
+Deno.test("checkout v1 upgrades preserve history without inventing authority and atomically persist the next positive owner", async () => {
   const directory = Deno.makeTempDirSync({ prefix: "checkout-upgrade-" });
   let db: OtkDb | undefined;
   try {
@@ -922,7 +922,7 @@ Deno.test("checkout v1 upgrades preserve history without inventing authority and
       "present",
       1,
     );
-    db.close();
+    await db.close();
     db = new OtkDb(directory, [checkoutsMigrations], { busyms: 0 });
     const store = new Checkouts(db);
     assertEquals(
@@ -963,14 +963,14 @@ Deno.test("checkout v1 upgrades preserve history without inventing authority and
       identities: [{ ...first.identities![0], canonicalRoot: "/moved" }],
     }]);
     assertEquals(owner.topology("/tree")?.parentDirectory, "/moved");
-    db.close();
+    await db.close();
     db = new OtkDb(directory, [checkoutsMigrations], { busyms: 0 });
     assertEquals(
       new ProjectIdentity(new Checkouts(db)).topology("/tree")?.parentDirectory,
       "/moved",
     );
   } finally {
-    db?.close();
+    await db?.close();
     Deno.removeSync(directory, { recursive: true });
   }
 });

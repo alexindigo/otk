@@ -64,8 +64,8 @@ Deno.test("reader commit coordinator invalidates provider checkpoints when proje
       1,
     );
   } finally {
-    db?.close();
-    providerDb?.close();
+    await db?.close();
+    await providerDb?.close();
     await Deno.remove(root, { recursive: true });
   }
 });
@@ -125,8 +125,8 @@ Deno.test("reader commit coordinator reconciles incomplete commit pairs on resta
       ],
     );
   } finally {
-    db?.close();
-    providerDb?.close();
+    await db?.close();
+    await providerDb?.close();
     await Deno.remove(root, { recursive: true });
   }
 });

@@ -32,7 +32,7 @@ test("receipt instance migration preserves pre-placement rows and pins once", as
       })`,
     ).run(...Object.values(input));
   } finally {
-    old.close();
+    await old.close();
   }
   const db = new OtkDb(path, [requestsMigrations], { busyms: 0 });
   try {
@@ -51,7 +51,7 @@ test("receipt instance migration preserves pre-placement rows and pins once", as
       receipts.transition(input, next.seq, { scope_instance: null })
     );
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -83,7 +83,7 @@ test("scope conflict witnesses outlive retention while an older native outcome i
     receipts.transition(old, 1, { state: "released", updated_at: 302 });
     assertEquals(receipts.sweep(303, 64), 2);
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -117,7 +117,7 @@ test("a failed receipt with unknown effect remains a durable conflict witness", 
       error_facts: '{"outcome":"unknown"}',
     });
   } finally {
-    db.close();
+    await db.close();
   }
   const reopened = new OtkDb(path, [requestsMigrations], { busyms: 0 });
   try {
@@ -128,7 +128,7 @@ test("a failed receipt with unknown effect remains a durable conflict witness", 
     rest.transition(old, 1, { state: "released" });
     assertEquals(rest.sweep(302, 64), 2);
   } finally {
-    reopened.close();
+    await reopened.close();
   }
 });
 
@@ -204,8 +204,8 @@ test("request admission, CAS, expiry and bounded recovery retain unknown effects
       assertEquals(requests.get(rejected), undefined);
     });
   } finally {
-    other.close();
-    db.close();
+    await other.close();
+    await db.close();
   }
 });
 
@@ -229,7 +229,7 @@ test("effect and completion receipt commit together and survive reopen without a
         throw new Error("before COMMIT");
       })
     );
-    db.close();
+    await db.close();
     db = new OtkDb(path, [requestsMigrations, tasksMigrations], {
       busyms: 5000,
     });
@@ -245,7 +245,7 @@ test("effect and completion receipt commit together and survive reopen without a
         receipt_json: JSON.stringify(task),
       }, tx);
     });
-    db.close();
+    await db.close();
     db = new OtkDb(path, [requestsMigrations, tasksMigrations], {
       busyms: 5000,
     });
@@ -262,7 +262,7 @@ test("effect and completion receipt commit together and survive reopen without a
     assertEquals(columns.includes("params"), false);
     assertEquals(columns.includes("result"), false);
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -275,7 +275,7 @@ test("request migration rolls back and retries without changing existing user me
   const markerSchema = db.connection.prepare(
     "SELECT sql FROM sqlite_master WHERE name='session_reference_upgrades'",
   ).get();
-  db.close();
+  await db.close();
   const sql = await Deno.readTextFile(
     new URL("../features/migrations/requests/001.sql", import.meta.url),
   );
@@ -299,7 +299,7 @@ test("request migration rolls back and retries without changing existing user me
     assertEquals(new Tasks(db).get(task.id), task);
     assertEquals(new Prefs(db, prefsOptions).get().timestamps, true);
   } finally {
-    db.close();
+    await db.close();
   }
   db = new OtkDb(path, [...before, requestsMigrations], { busyms: 5000 });
   try {
@@ -318,6 +318,6 @@ test("request migration rolls back and retries without changing existing user me
     );
     assertEquals(new Requests(db).inFlight(undefined, 1), []);
   } finally {
-    db.close();
+    await db.close();
   }
 });

@@ -2,15 +2,20 @@
 import {
   type ClientSession,
   type ClientTabs,
+  createDraftCatalogs,
   type Draft,
   draftApprovalPolicy,
-  type DraftCatalogBorrower,
+  draftCapabilities,
+  draftInstance,
   type DraftOfferCapabilities,
   draftOfferIssues,
+  draftSlot,
+  draftSlottedModels,
   loadHistory,
+  nextDraftFrecencyTarget,
   type PendingTaskMember,
-  placeDraftInstances,
   type ProjectSelection,
+  resolveDraftPlaceInstances,
   type Selection,
   type ServerResources,
   type SessionActions,
@@ -24,58 +29,6 @@ import type {
 import { createEffect, createMemo, onCleanup } from "solid-js";
 import type { SessionPorts } from "../registries/session.tsx";
 import { sessionPorts } from "./session-ports.ts";
-
-function slotOf(instance: HarnessInstance): string {
-  return instance.adapterKind ?? instance.kind;
-}
-
-/** Resolve all candidate instances for a draft's live execution place. */
-export function resolveDraftPlaceInstances(
-  resources: ServerResources,
-  waiting: PendingTaskMember,
-): {
-  readonly connected: readonly HarnessInstance[];
-  readonly stoppedSlots: readonly { slot: string; label: string }[];
-} {
-  const { sidecarId } = waiting.target;
-  const server = resources.server(sidecarId);
-  const roster = server?.roster?.instances ?? [];
-  const execution = resources.projectExecutionTarget(waiting.target);
-  const profile = resources.programs(sidecarId).profile(
-    execution?.targetProfile,
-  );
-  if (execution?.desired.mode === "container") {
-    if (profile?.status === "running") {
-      return {
-        connected: placeDraftInstances(profile.instance, roster),
-        stoppedSlots: [],
-      };
-    }
-    const known = profile?.instance
-      ? roster.filter((item) =>
-        (item.place ?? item.profileID ?? item.id) === profile.instance
-      )
-      : [];
-    if (known.length) {
-      return {
-        connected: [],
-        stoppedSlots: known.map((item) => ({
-          slot: slotOf(item),
-          label: item.displayName ?? item.label,
-        })),
-      };
-    }
-    const enabled = (resources.adapterSettings(sidecarId) ?? [])
-      .filter((item) => item.applied)
-      .map((item) => ({ slot: item.kind, label: item.label }));
-    return { connected: [], stoppedSlots: enabled };
-  }
-  const hostInstances = roster.filter((item) =>
-    item.status === "connected" && !item.container && !item.profileID &&
-    !item.place
-  );
-  return { connected: hostInstances, stoppedSlots: [] };
-}
 
 /** Unified reactive SessionPorts surviving draft -> materialized session without remounting. */
 export function createConversationPorts(o: {
@@ -127,30 +80,16 @@ export function createConversationPorts(o: {
     return resolveDraftPlaceInstances(o.resources, waiting);
   });
 
-  let borrower: DraftCatalogBorrower | undefined;
-  let borrowerKey = "";
   const activeSlot = createMemo((): string | undefined => {
     if (o.liveTarget()) return undefined;
     const info = placeInfo();
     if (!info) return undefined;
-    const explicit = o.draft().slot ?? o.liveWaiting()?.slot;
-    if (explicit) {
-      if (
-        info.connected.some((inst) => slotOf(inst) === explicit) ||
-        info.stoppedSlots.some((entry) => entry.slot === explicit)
-      ) return explicit;
-    }
-    return info.connected[0]
-      ? slotOf(info.connected[0])
-      : info.stoppedSlots[0]?.slot;
+    return draftSlot(info, o.draft().slot ?? o.liveWaiting()?.slot);
   });
 
-  const activeInstance = createMemo((): HarnessInstance | undefined => {
-    const info = placeInfo();
-    const slot = activeSlot();
-    if (!info || !slot) return undefined;
-    return info.connected.find((inst) => slotOf(inst) === slot);
-  });
+  const activeInstance = createMemo((): HarnessInstance | undefined =>
+    draftInstance(placeInfo(), activeSlot())
+  );
 
   const preview = o.resources.permissionPreview(() => {
     const waiting = o.liveWaiting();
@@ -168,15 +107,13 @@ export function createConversationPorts(o: {
   createEffect(preview.connection, preview.resource.connect);
   onCleanup(preview.resource.dispose);
 
-  const draftFrecencyTarget = createMemo((previous?: ProjectSelection) => {
-    if (livePorts()?.frecencyCatalog) return;
-    const target = o.liveWaiting()?.target;
-    if (!target) return o.liveTarget() ? previous : undefined;
-    const { sidecarId, directory } = target;
-    return previous?.sidecarId === sidecarId && previous.directory === directory
-      ? previous
-      : { sidecarId, directory };
-  });
+  const draftFrecencyTarget = createMemo((previous?: ProjectSelection) =>
+    nextDraftFrecencyTarget(previous, {
+      liveCatalog: Boolean(livePorts()?.frecencyCatalog),
+      draft: () => o.liveWaiting()?.target,
+      live: () => Boolean(o.liveTarget()),
+    })
+  );
   const draftFrecency = createMemo(() => {
     const target = draftFrecencyTarget();
     if (!target) return;
@@ -188,91 +125,36 @@ export function createConversationPorts(o: {
     return lease;
   });
 
-  const ensureBorrower = () => {
-    if (o.liveTarget()) {
-      borrower?.dispose();
-      borrower = undefined;
-      borrowerKey = "";
-      return undefined;
-    }
-    const waiting = o.liveWaiting();
-    const info = placeInfo();
-    if (!waiting || !info) return undefined;
-    const ids = info.connected
-      .filter((inst) => inst.capabilities.includes("catalogs"))
-      .map((inst) => inst.id);
-    const nextKey = JSON.stringify([
-      waiting.target.sidecarId,
-      waiting.target.directory,
-      ids,
-    ]);
-    if (nextKey !== borrowerKey) {
-      borrower?.dispose();
-      borrower = ids.length
-        ? o.resources.draftCatalogs?.(
-          waiting.target.sidecarId,
-          waiting.target.directory,
-          ids,
-          activeInstance()?.id,
-        )
-        : undefined;
-      borrowerKey = nextKey;
-    } else {
-      borrower?.select(activeInstance()?.id);
-    }
-    return borrower;
-  };
+  const catalogs = createDraftCatalogs(o.resources);
+  const borrowCatalogs = () =>
+    catalogs.update({
+      live: Boolean(o.liveTarget()),
+      target: () => o.liveWaiting()?.target,
+      place: placeInfo,
+      selected: () => activeInstance()?.id,
+    });
 
   createEffect(
     () => [o.liveTarget(), o.liveWaiting(), placeInfo(), activeInstance()],
     () => {
-      ensureBorrower();
+      borrowCatalogs();
     },
   );
-  onCleanup(() => {
-    borrower?.dispose();
-    borrower = undefined;
-    borrowerKey = "";
-  });
+  onCleanup(catalogs.dispose);
 
   const slottedModels = createMemo((): readonly SlottedModelCatalog[] => {
     if (o.liveTarget()) return [];
     const info = placeInfo();
     if (!info) return [];
-    const currentBorrower = ensureBorrower();
-    if (info.connected.length) {
-      return info.connected.map((inst) => {
-        const lease = currentBorrower?.leases.get(inst.id);
-        return {
-          slot: slotOf(inst),
-          label: inst.displayName ?? inst.label,
-          catalog: lease?.state.catalog?.values.models?.value,
-          connected: true,
-        };
-      });
-    }
-    return info.stoppedSlots.map((entry) => ({
-      slot: entry.slot,
-      label: entry.label,
-      connected: false,
-    }));
+    const borrower = borrowCatalogs();
+    return draftSlottedModels(
+      info,
+      (id) => borrower?.leases.get(id)?.state.catalog?.values.models?.value,
+    );
   });
 
-  const capabilities = (): DraftOfferCapabilities => {
-    const inst = activeInstance();
-    if (!inst) {
-      // Stopped container or single-host default: allow standard capabilities
-      // until container starts; server validates slot capabilities at Send.
-      return { files: true, images: true, pdf: true, shell: true };
-    }
-    const caps = inst.capabilities;
-    return {
-      files: caps.includes("files"),
-      images: caps.includes("images") || caps.includes("prompt"),
-      pdf: caps.includes("files"),
-      shell: caps.includes("shell"),
-    };
-  };
+  const capabilities = (): DraftOfferCapabilities =>
+    draftCapabilities(activeInstance());
 
   const issues = (): string[] => {
     if (o.liveTarget() || !o.liveWaiting()) return [];
@@ -283,8 +165,8 @@ export function createConversationPorts(o: {
     const live = livePorts();
     if (live) return live.directoryCatalog;
     const inst = activeInstance();
-    const currentBorrower = ensureBorrower();
-    return inst ? currentBorrower?.leases.get(inst.id) : undefined;
+    const borrower = borrowCatalogs();
+    return inst ? borrower?.leases.get(inst.id) : undefined;
   };
 
   const unavailable = (): Promise<never> =>

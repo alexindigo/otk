@@ -316,7 +316,7 @@ test("providers.tool.refresh awaits async refresh and providers.cancel checks be
     assertEquals(statusCalls, 1);
   } finally {
     await instances.default.stop();
-    db.close();
+    await db.close();
   }
 });
 
@@ -522,7 +522,7 @@ test("container provider sign-in starts guided and verifies the selected tool be
     exit.resolve({ reason: "closed", exitCode: null });
     await instances.default.stop();
     await terminals.stop();
-    db.close();
+    await db.close();
   }
 });
 
@@ -791,6 +791,6 @@ test("providers.guided and providers.complete route guided terminal attempts whi
     assertEquals(rejected.code, "providers.code");
   } finally {
     await instances.default.stop();
-    db.close();
+    await db.close();
   }
 });

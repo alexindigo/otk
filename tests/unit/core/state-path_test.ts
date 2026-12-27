@@ -75,7 +75,7 @@ for (
         await auth.setup({ type: "none" });
         assertEquals(auth.setupRequired, false);
       } finally {
-        db.close();
+        await db.close();
       }
       assert((await Deno.stat(join(expected, "otk.db"))).isFile);
       assert((await Deno.stat(join(expected, "auth.toml"))).isFile);
@@ -89,7 +89,7 @@ for (
       try {
         assertEquals(new Prefs(reopened, prefsOptions).get().timestamps, true);
       } finally {
-        reopened.close();
+        await reopened.close();
       }
     } finally {
       await Deno.remove(root, { recursive: true });

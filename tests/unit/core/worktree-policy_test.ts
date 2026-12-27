@@ -29,8 +29,9 @@ test("leaf activity restores only its own policy and repo context, including lat
     finishesMigrations,
     projectTemplatesMigrations,
   ], { busyms: 5000 });
+  let now = 5;
   const stores = {
-    projects: new Projects(db),
+    projects: new Projects(db, () => now),
     tasks: new Tasks(db),
     seen: new Seen(db),
     finishes: new Finishes(db),
@@ -97,14 +98,15 @@ test("leaf activity restores only its own policy and repo context, including lat
       assertEquals(stores.projects.get(user, "/work/one").inactive, false);
       assertEquals(stores.projects.get(user, "/work/two").inactive, true);
     }
-    index.upsert({ ...idle, activity: { terminal: 10 } });
-    stores.seen.acknowledge("bob", idle.id, 10);
+    owner.close();
     for (const user of ["alice", "bob"]) {
       for (const directory of ["/repo", "/work/one"]) {
         stores.projects.inactive(user, directory, true);
       }
     }
-    owner.close();
+    now = 10;
+    index.upsert({ ...idle, activity: { terminal: 10 } });
+    stores.seen.acknowledge("bob", idle.id, 10);
     owner = new InboxFeature(stores, index, "alice", () => Promise.resolve([]));
     index.projectSeeds([seed("/repo"), seed("/work/one"), seed("/work/two")]);
     assertEquals(stores.projects.get("alice", "/work/one").inactive, false);
@@ -113,7 +115,7 @@ test("leaf activity restores only its own policy and repo context, including lat
     assertEquals(stores.projects.get("alice", "/work/two").inactive, true);
   } finally {
     owner?.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -188,6 +190,6 @@ test("recorded-root admission reactivates the resolved leaf and context without 
     assertEquals(index.getMetadata(active.id)?.directory, "/tree/sub");
   } finally {
     owner.close();
-    db.close();
+    await db.close();
   }
 });

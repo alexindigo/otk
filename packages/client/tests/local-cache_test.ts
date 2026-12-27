@@ -2,6 +2,11 @@
 import { assert, assertEquals } from "@std/assert";
 import type { Message, ProjectSummary } from "@otk/protocol";
 import {
+  manualEnvironment,
+  MemoryStorage,
+} from "../../../tests/support/manual-environment.ts";
+import { onBrowserStorageUnavailable } from "../browser-storage.ts";
+import {
   createMemoryCacheStorage,
   estimateTranscriptBytes,
   LocalCache,
@@ -555,4 +560,54 @@ Deno.test("selectCachedProjectPreview chooses open preferred session or newest o
   const preferred = selectCachedProjectPreview(cached, "s-old");
   assertEquals(preferred?.sessionID, "s-old");
   assertEquals(preferred?.destination.task?.id, "t-open");
+});
+
+Deno.test("LocalCache reports principal storage failures to its own environment", () => {
+  const denied = () => {
+    throw new DOMException("denied", "QuotaExceededError");
+  };
+  for (
+    const [operation, principalStore] of [
+      ["read", { getItem: denied, setItem() {} }],
+      ["write", { getItem: () => null, setItem: denied }],
+    ] as const
+  ) {
+    const environment = manualEnvironment();
+    const lost: string[] = [];
+    onBrowserStorageUnavailable((area) => lost.push(area), environment);
+    const cache = new LocalCache("http://localhost:1502", {
+      storage: createMemoryCacheStorage(),
+      principalStore,
+      environment,
+    });
+    cache.setPrincipal("alice");
+    assertEquals(cache.principal, "alice");
+    assertEquals(lost, ["localStorage"], operation);
+  }
+});
+
+Deno.test("LocalCache reads the page's principal only when no store is given", () => {
+  const origin = "http://localhost:1502";
+  const page = new MemoryStorage();
+  const storage = createMemoryCacheStorage();
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    value: page,
+  });
+  try {
+    new LocalCache(origin, { storage }).setPrincipal("alice");
+    assertEquals(new LocalCache(origin, { storage }).principal, "alice");
+    const unavailable = new LocalCache(origin, {
+      storage,
+      principalStore: null,
+    });
+    assertEquals(unavailable.principal, undefined);
+    unavailable.setPrincipal("bob");
+    assertEquals(unavailable.principal, "bob");
+    assertEquals(new LocalCache(origin, { storage }).principal, "alice");
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "localStorage", previous);
+    else Reflect.deleteProperty(globalThis, "localStorage");
+  }
 });

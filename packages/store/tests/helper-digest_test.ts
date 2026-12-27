@@ -11,7 +11,7 @@ test("helper feature v2 upgrades, rolls back atomically, reopens and removes onl
   old.connection.exec(
     "INSERT INTO digest_sessions(id,provider,directory,project_id,title,time_created,time_updated,archived,state) VALUES('opcv1-child','opencode-v1','/p','p','Keep title',1,2,0,'ready')",
   );
-  old.close();
+  await old.close();
   let db = new DigestDb(root, [digestMigrations], { busyms: 100 });
   let store = new DigestStore(db);
   const row = {
@@ -44,7 +44,7 @@ test("helper feature v2 upgrades, rolls back atomically, reopens and removes onl
   assertEquals(store.helpers([row.session_id]), []);
   assertEquals(store.summary([row.session_id])[0].title, "Keep title");
   store.commit(batch);
-  db.close();
+  await db.close();
   db = new DigestDb(root, [digestMigrations], { busyms: 100 });
   store = new DigestStore(db);
   assertEquals(store.helpers([row.session_id]), [row]);
@@ -58,5 +58,5 @@ test("helper feature v2 upgrades, rolls back atomically, reopens and removes onl
   store.commit({ ...batch, helpers: { upsert: [], remove: [row.session_id] } });
   assertEquals(store.helpers([row.session_id]), []);
   assertEquals(store.summary([row.session_id])[0].title, "Keep title");
-  db.close();
+  await db.close();
 });

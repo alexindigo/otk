@@ -517,7 +517,7 @@ Deno.test("approvals scan and manual reply fall back to native listPermissions u
   } finally {
     feature.close();
     await harness.core.stop();
-    db.close();
+    await db.close();
     await Deno.remove(dir, { recursive: true });
   }
 });

@@ -1,0 +1,1461 @@
+{
+  "issue": "Workspace visual refresh v8: one selection outline, project tree, header lamp",
+  "frames": {
+    "composer-idle@1280": {
+      "right-rail": {
+        "expect": "The selected panel has one orange outline."
+      },
+      "sidebar": {
+        "expect": "The open project has one orange outline; the avatar gap is gone."
+      },
+      "task-crumbs": {
+        "expect": "The current session has one orange outline."
+      },
+      "task-strip": {
+        "rects": [[248, 0, 984, 52]],
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      }
+    },
+    "composer-steer@1280": {
+      "right-rail": {
+        "expect": "The selected panel has one orange outline."
+      },
+      "sidebar": {
+        "expect": "The open project has one orange outline; the avatar gap is gone."
+      },
+      "task-crumbs": {
+        "expect": "The current session has one orange outline."
+      },
+      "task-strip": {
+        "rects": [[248, 0, 984, 52]],
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      }
+    },
+    "model-picker@1280": {
+      "right-rail": {
+        "expect": "The selected panel has one orange outline."
+      },
+      "sidebar": {
+        "expect": "The open project has one orange outline; the avatar gap is gone."
+      },
+      "task-crumbs": {
+        "expect": "The current session has one orange outline."
+      },
+      "task-strip": {
+        "rects": [[248, 0, 984, 52]],
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      }
+    },
+    "task-crumbs@1280": {
+      "right-rail": {
+        "expect": "The selected panel has one orange outline."
+      },
+      "sidebar": {
+        "expect": "The open project has one orange outline; the avatar gap is gone."
+      },
+      "task-crumbs": {
+        "expect": "The current session has one orange outline."
+      },
+      "task-strip": {
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      }
+    },
+    "sidebar@1280": {
+      "sessions-panel": {
+        "expect": "The selected panel has one orange outline."
+      },
+      "sidebar": {
+        "expect": "The open project has one orange outline; the avatar gap is gone."
+      },
+      "task-crumbs": {
+        "expect": "The current session has one orange outline."
+      },
+      "task-strip": {
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      }
+    },
+    "toast-update@1280": {
+      "right-rail": {
+        "expect": "The selected panel has one orange outline."
+      },
+      "sidebar": {
+        "expect": "The open project has one orange outline; the avatar gap is gone."
+      },
+      "task-crumbs": {
+        "expect": "The current session has one orange outline."
+      },
+      "task-strip": {
+        "rects": [[248, 0, 984, 52]],
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      }
+    },
+    "question-dock@1280": {
+      "right-rail": {
+        "expect": "The selected panel has one orange outline."
+      },
+      "task-crumbs": {
+        "expect": "The current session has one orange outline."
+      },
+      "project-list": {
+        "rects": [[0, 94, 248, 124]],
+        "expect": "The open project has one orange outline; the avatar gap is gone."
+      },
+      "task-strip": {
+        "rects": [[248, 0, 984, 52]],
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      }
+    },
+    "settings-rows@1280": {
+      "right-rail": {
+        "expect": "The selected panel has one orange outline."
+      },
+      "sidebar": {
+        "expect": "The open project has one orange outline; the avatar gap is gone."
+      }
+    },
+    "composer-idle@600": {
+      "right-rail": {
+        "expect": "The selected panel has one orange outline."
+      },
+      "sidebar": {
+        "expect": "The open project's mark and fill become one orange outline."
+      },
+      "task-crumbs": {
+        "expect": "The current session has one orange outline."
+      },
+      "task-strip": {
+        "rects": [[48, 0, 504, 52]],
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      }
+    },
+    "composer-steer@600": {
+      "right-rail": {
+        "expect": "The selected panel has one orange outline."
+      },
+      "sidebar": {
+        "expect": "The open project's mark and fill become one orange outline."
+      },
+      "task-crumbs": {
+        "expect": "The current session has one orange outline."
+      },
+      "task-strip": {
+        "rects": [[48, 0, 504, 52]],
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      }
+    },
+    "model-picker@600": {
+      "right-rail": {
+        "expect": "The selected panel has one orange outline."
+      },
+      "sidebar": {
+        "expect": "The open project's mark and fill become one orange outline."
+      },
+      "task-crumbs": {
+        "expect": "The current session has one orange outline."
+      },
+      "task-strip": {
+        "rects": [[48, 0, 504, 52]],
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      }
+    },
+    "task-crumbs@600": {
+      "right-rail": {
+        "expect": "The selected panel has one orange outline."
+      },
+      "sidebar": {
+        "expect": "The open project has one orange outline; the avatar gap is gone."
+      },
+      "task-crumbs": {
+        "expect": "The current session has one orange outline."
+      },
+      "task-strip": {
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      }
+    },
+    "sidebar@600": {
+      "sessions-panel": {
+        "expect": "The selected panel has one orange outline."
+      },
+      "sidebar": {
+        "expect": "The open project's mark and fill become one orange outline."
+      }
+    },
+    "toast-update@600": {
+      "right-rail": {
+        "expect": "The selected panel has one orange outline."
+      },
+      "sidebar": {
+        "expect": "The open project's mark and fill become one orange outline."
+      },
+      "task-crumbs": {
+        "expect": "The current session has one orange outline."
+      },
+      "task-strip": {
+        "rects": [[48, 0, 504, 52]],
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      }
+    },
+    "question-dock@600": {
+      "right-rail": {
+        "expect": "The selected panel has one orange outline."
+      },
+      "task-crumbs": {
+        "expect": "The current session has one orange outline."
+      },
+      "project-list": {
+        "rects": [[0, 158, 48, 32]],
+        "expect": "The open project's mark and fill become one orange outline."
+      },
+      "task-strip": {
+        "rects": [[48, 0, 504, 52]],
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      }
+    },
+    "settings-rows@600": {
+      "right-rail": {
+        "expect": "The selected panel has one orange outline."
+      },
+      "sidebar": {
+        "expect": "The open project's mark and fill become one orange outline."
+      }
+    },
+    "composer-model@1280": {
+      "task-crumbs": {
+        "expect": "The current session has one orange outline."
+      },
+      "task-strip": {
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "project-list": {
+        "rects": [[0, 112, 248, 242]],
+        "expect": "Projects hang from their program's box; the open one has one orange outline; no avatar gap."
+      },
+      "right-rail": {
+        "rects": [[1232, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "composer-agent@1280": {
+      "task-crumbs": {
+        "expect": "The current session has one orange outline."
+      },
+      "task-strip": {
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "project-list": {
+        "rects": [[0, 112, 248, 242]],
+        "expect": "Projects hang from their program's box; the open one has one orange outline; no avatar gap."
+      },
+      "right-rail": {
+        "rects": [[1232, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "composer-variant@1280": {
+      "task-crumbs": {
+        "expect": "The current session has one orange outline."
+      },
+      "task-strip": {
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "project-list": {
+        "rects": [[0, 112, 248, 242]],
+        "expect": "Projects hang from their program's box; the open one has one orange outline; no avatar gap."
+      },
+      "right-rail": {
+        "rects": [[1232, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "composer-draft@1280": {
+      "task-crumbs": {
+        "expect": "The current session has one orange outline."
+      },
+      "task-strip": {
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "project-list": {
+        "rects": [[0, 112, 248, 242]],
+        "expect": "Projects hang from their program's box; the open one has one orange outline; no avatar gap."
+      },
+      "right-rail": {
+        "rects": [[1232, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "transcript-reply@1280": {
+      "sidebar": {
+        "expect": "Projects hang from their program's box; the open one has one orange outline; no avatar gap."
+      },
+      "task-crumbs": {
+        "expect": "The current session has one orange outline."
+      },
+      "task-strip": {
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "right-rail": {
+        "rects": [[1232, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "terminal-dock@1280": {
+      "task-crumbs": {
+        "expect": "The current session has one orange outline."
+      },
+      "task-strip": {
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "project-list": {
+        "rects": [[0, 112, 248, 242]],
+        "expect": "Projects hang from their program's box; the open one has one orange outline; no avatar gap."
+      },
+      "right-rail": {
+        "rects": [[1232, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "panel-sessions@1280": {
+      "right-panel": {
+        "expect": "The selected panel has one orange outline."
+      },
+      "task-crumbs": {
+        "expect": "The current session has one orange outline."
+      },
+      "task-strip": {
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "project-list": {
+        "rects": [[0, 112, 248, 242]],
+        "expect": "Projects hang from their program's box; the open one has one orange outline; no avatar gap."
+      }
+    },
+    "panel-timeline@1280": {
+      "right-panel": {
+        "expect": "The selected panel has one orange outline."
+      },
+      "task-crumbs": {
+        "expect": "The current session has one orange outline."
+      },
+      "task-strip": {
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "project-list": {
+        "rects": [[0, 112, 248, 242]],
+        "expect": "Projects hang from their program's box; the open one has one orange outline; no avatar gap."
+      }
+    },
+    "panel-work-collapsed@1280": {
+      "right-panel": {
+        "expect": "The selected panel has one orange outline."
+      },
+      "task-crumbs": {
+        "expect": "The current session has one orange outline."
+      },
+      "task-strip": {
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "project-list": {
+        "rects": [[0, 112, 248, 242]],
+        "expect": "Projects hang from their program's box; the open one has one orange outline; no avatar gap."
+      }
+    },
+    "panel-work-expanded@1280": {
+      "right-panel": {
+        "expect": "The selected panel has one orange outline."
+      },
+      "task-crumbs": {
+        "expect": "The current session has one orange outline."
+      },
+      "task-strip": {
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "project-list": {
+        "rects": [[0, 112, 248, 242]],
+        "expect": "Projects hang from their program's box; the open one has one orange outline; no avatar gap."
+      }
+    },
+    "panel-images-yours@1280": {
+      "right-panel": {
+        "expect": "The selected panel has one orange outline."
+      },
+      "task-crumbs": {
+        "expect": "The current session has one orange outline."
+      },
+      "task-strip": {
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "project-list": {
+        "rects": [[0, 112, 248, 242]],
+        "expect": "Projects hang from their program's box; the open one has one orange outline; no avatar gap."
+      }
+    },
+    "panel-images-agent@1280": {
+      "right-panel": {
+        "expect": "The selected panel has one orange outline."
+      },
+      "task-crumbs": {
+        "expect": "The current session has one orange outline."
+      },
+      "task-strip": {
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "project-list": {
+        "rects": [[0, 112, 248, 242]],
+        "expect": "Projects hang from their program's box; the open one has one orange outline; no avatar gap."
+      }
+    },
+    "image-dialog@1280": {
+      "image-dialog": {
+        "expect": "Behind the dimmed dialog, selected items have orange outlines and the project shows its lamp."
+      },
+      "right-panel": {
+        "expect": "The selected panel has one orange outline."
+      },
+      "task-crumbs": {
+        "expect": "The current session has one orange outline."
+      },
+      "task-strip": {
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "project-list": {
+        "rects": [[0, 112, 248, 242]],
+        "expect": "Projects hang from their program's box; the open one has one orange outline; no avatar gap."
+      }
+    },
+    "display-dialog@1280": {
+      "display-dialog": {
+        "expect": "Behind the dimmed dialog, selected items have orange outlines and the project shows its lamp."
+      },
+      "project-list": {
+        "rects": [[0, 94, 248, 124]],
+        "expect": "The open project has one orange outline; the avatar gap is gone."
+      },
+      "task-strip": {
+        "rects": [[248, 0, 65, 52], [967, 0, 265, 52]],
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "task-crumbs": {
+        "rects": [[248, 52, 65, 35]],
+        "expect": "The current session has one orange outline."
+      },
+      "right-rail": {
+        "rects": [[1232, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "display-dialog@600": {
+      "display-dialog": {
+        "expect": "Behind the dimmed dialog, selected items have orange outlines and the project shows its lamp."
+      }
+    },
+    "permission-dock@1280": {
+      "task-crumbs": {
+        "expect": "The current session has one orange outline."
+      },
+      "task-strip": {
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "project-list": {
+        "rects": [[0, 112, 248, 242]],
+        "expect": "Projects hang from their program's box; the open one has one orange outline; no avatar gap."
+      },
+      "right-rail": {
+        "rects": [[1232, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "panel-activity@1280": {
+      "right-panel": {
+        "expect": "The selected panel has one orange outline."
+      },
+      "task-crumbs": {
+        "expect": "The current session has one orange outline."
+      },
+      "task-strip": {
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "project-list": {
+        "rects": [[0, 112, 248, 242]],
+        "expect": "Projects hang from their program's box; the open one has one orange outline; no avatar gap."
+      }
+    },
+    "transcript-running@1280": {
+      "task-crumbs": {
+        "expect": "The current session has one orange outline."
+      },
+      "task-strip": {
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "project-list": {
+        "rects": [[0, 112, 248, 242]],
+        "expect": "Projects hang from their program's box; the open one has one orange outline; no avatar gap."
+      },
+      "right-rail": {
+        "rects": [[1232, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "transcript-error@1280": {
+      "task-crumbs": {
+        "expect": "The current session has one orange outline."
+      },
+      "task-strip": {
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "project-list": {
+        "rects": [[0, 112, 248, 242]],
+        "expect": "Projects hang from their program's box; the open one has one orange outline; no avatar gap."
+      },
+      "right-rail": {
+        "rects": [[1232, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "settings-programs@1280": {
+      "project-list": {
+        "rects": [[0, 112, 248, 242]],
+        "expect": "Projects hang from their program's box; the open one has one orange outline; no avatar gap."
+      },
+      "right-rail": {
+        "rects": [[1232, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "settings-execution@1280": {
+      "settings-dialog": {
+        "expect": "Behind the dimmed dialog, selected items have orange outlines and the project shows its lamp."
+      }
+    },
+    "form-dock@1280": {
+      "task-crumbs": {
+        "expect": "The current session has one orange outline."
+      },
+      "task-strip": {
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "project-list": {
+        "rects": [[0, 112, 248, 242]],
+        "expect": "Projects hang from their program's box; the open one has one orange outline; no avatar gap."
+      },
+      "right-rail": {
+        "rects": [[1232, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "task-crumbs-opened@1280": {
+      "task-crumbs": {
+        "expect": "The current session has one orange outline."
+      },
+      "project-list": {
+        "rects": [[0, 94, 248, 124]],
+        "expect": "The open project has one orange outline; the avatar gap is gone."
+      },
+      "task-strip": {
+        "rects": [[248, 0, 984, 52]],
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "right-rail": {
+        "rects": [[1232, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "task-crumbs-opened@600": {
+      "task-crumbs": {
+        "expect": "The current session has one orange outline."
+      },
+      "project-list": {
+        "rects": [[0, 158, 48, 32]],
+        "expect": "The open project's mark and fill become one orange outline."
+      },
+      "task-strip": {
+        "rects": [[48, 0, 504, 52]],
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "right-rail": {
+        "rects": [[552, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "question-hidden@1280": {
+      "right-rail": {
+        "expect": "The selected panel has one orange outline."
+      },
+      "sidebar": {
+        "expect": "The open project has one orange outline; the avatar gap is gone."
+      },
+      "task-crumbs": {
+        "expect": "The current session has one orange outline."
+      },
+      "task-strip": {
+        "rects": [[248, 0, 984, 52]],
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      }
+    },
+    "question-hidden@600": {
+      "right-rail": {
+        "expect": "The selected panel has one orange outline."
+      },
+      "sidebar": {
+        "expect": "The open project's mark and fill become one orange outline."
+      },
+      "task-crumbs": {
+        "expect": "The current session has one orange outline."
+      },
+      "task-strip": {
+        "rects": [[48, 0, 504, 52]],
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      }
+    },
+    "permission-hidden@1280": {
+      "right-rail": {
+        "expect": "The selected panel has one orange outline."
+      },
+      "sidebar": {
+        "expect": "Projects hang from their program's box; the open one has one orange outline; no avatar gap."
+      },
+      "task-crumbs": {
+        "expect": "The current session has one orange outline."
+      },
+      "task-strip": {
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      }
+    },
+    "permission-hidden@600": {
+      "right-rail": {
+        "expect": "The selected panel has one orange outline."
+      },
+      "sidebar": {
+        "expect": "The open project's mark and fill become one orange outline."
+      },
+      "task-crumbs": {
+        "expect": "The current session has one orange outline."
+      },
+      "task-strip": {
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      }
+    },
+    "question-composer-answer@1280": {
+      "project-list": {
+        "rects": [[0, 94, 248, 124]],
+        "expect": "The open project has one orange outline; the avatar gap is gone."
+      },
+      "task-strip": {
+        "rects": [[248, 0, 984, 52]],
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "task-crumbs": {
+        "rects": [[248, 52, 984, 35]],
+        "expect": "The current session has one orange outline."
+      },
+      "right-rail": {
+        "rects": [[1232, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "question-composer-answer@600": {
+      "project-list": {
+        "rects": [[0, 158, 48, 32]],
+        "expect": "The open project's mark and fill become one orange outline."
+      },
+      "task-strip": {
+        "rects": [[48, 0, 504, 52]],
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "task-crumbs": {
+        "rects": [[48, 52, 504, 35]],
+        "expect": "The current session has one orange outline."
+      },
+      "right-rail": {
+        "rects": [[552, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "question-answered@1280": {
+      "project-list": {
+        "rects": [[0, 94, 248, 124]],
+        "expect": "The open project has one orange outline; the avatar gap is gone."
+      },
+      "task-strip": {
+        "rects": [[248, 0, 984, 52]],
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "task-crumbs": {
+        "rects": [[248, 52, 984, 35]],
+        "expect": "The current session has one orange outline."
+      },
+      "right-rail": {
+        "rects": [[1232, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "question-answered@600": {
+      "project-list": {
+        "rects": [[0, 158, 48, 32]],
+        "expect": "The open project's mark and fill become one orange outline."
+      },
+      "task-strip": {
+        "rects": [[48, 0, 504, 52]],
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "task-crumbs": {
+        "rects": [[48, 52, 504, 35]],
+        "expect": "The current session has one orange outline."
+      },
+      "right-rail": {
+        "rects": [[552, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "recovered-retry@1280": {
+      "project-list": {
+        "rects": [[0, 94, 248, 124]],
+        "expect": "The open project has one orange outline; the avatar gap is gone."
+      },
+      "task-strip": {
+        "rects": [[248, 0, 984, 52]],
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "task-crumbs": {
+        "rects": [[248, 52, 984, 35]],
+        "expect": "The current session has one orange outline."
+      },
+      "right-rail": {
+        "rects": [[1232, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "recovered-retry@600": {
+      "project-list": {
+        "rects": [[0, 158, 48, 32]],
+        "expect": "The open project's mark and fill become one orange outline."
+      },
+      "task-strip": {
+        "rects": [[48, 0, 504, 52]],
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "task-crumbs": {
+        "rects": [[48, 52, 504, 35]],
+        "expect": "The current session has one orange outline."
+      },
+      "right-rail": {
+        "rects": [[552, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "run-failed@1280": {
+      "project-list": {
+        "rects": [[0, 94, 248, 124]],
+        "expect": "The open project has one orange outline; the avatar gap is gone."
+      },
+      "task-strip": {
+        "rects": [[248, 0, 984, 52]],
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "task-crumbs": {
+        "rects": [[248, 52, 984, 35]],
+        "expect": "The current session has one orange outline."
+      },
+      "right-rail": {
+        "rects": [[1232, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "run-failed@600": {
+      "project-list": {
+        "rects": [[0, 158, 48, 32]],
+        "expect": "The open project's mark and fill become one orange outline."
+      },
+      "task-strip": {
+        "rects": [[48, 0, 504, 52]],
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "task-crumbs": {
+        "rects": [[48, 52, 504, 35]],
+        "expect": "The current session has one orange outline."
+      },
+      "right-rail": {
+        "rects": [[552, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "question-answered-native@1280": {
+      "project-list": {
+        "rects": [[0, 94, 248, 124]],
+        "expect": "The open project has one orange outline; the avatar gap is gone."
+      },
+      "task-strip": {
+        "rects": [[248, 0, 984, 52]],
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "task-crumbs": {
+        "rects": [[248, 52, 984, 35]],
+        "expect": "The current session has one orange outline."
+      },
+      "right-rail": {
+        "rects": [[1232, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "question-answered-native@600": {
+      "project-list": {
+        "rects": [[0, 158, 48, 32]],
+        "expect": "The open project's mark and fill become one orange outline."
+      },
+      "task-strip": {
+        "rects": [[48, 0, 504, 52]],
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "task-crumbs": {
+        "rects": [[48, 52, 504, 35]],
+        "expect": "The current session has one orange outline."
+      },
+      "right-rail": {
+        "rects": [[552, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "completion-mention@1280": {
+      "project-list": {
+        "rects": [[0, 94, 248, 124]],
+        "expect": "The open project has one orange outline; the avatar gap is gone."
+      },
+      "task-strip": {
+        "rects": [[248, 0, 984, 52]],
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "task-crumbs": {
+        "rects": [[248, 52, 984, 35]],
+        "expect": "The current session has one orange outline."
+      },
+      "right-rail": {
+        "rects": [[1232, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "completion-mention@600": {
+      "project-list": {
+        "rects": [[0, 158, 48, 32]],
+        "expect": "The open project's mark and fill become one orange outline."
+      },
+      "task-strip": {
+        "rects": [[48, 0, 504, 52]],
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "task-crumbs": {
+        "rects": [[48, 52, 504, 35]],
+        "expect": "The current session has one orange outline."
+      },
+      "right-rail": {
+        "rects": [[552, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "completion-slash@1280": {
+      "project-list": {
+        "rects": [[0, 94, 248, 124]],
+        "expect": "The open project has one orange outline; the avatar gap is gone."
+      },
+      "task-strip": {
+        "rects": [[248, 0, 984, 52]],
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "task-crumbs": {
+        "rects": [[248, 52, 984, 35]],
+        "expect": "The current session has one orange outline."
+      },
+      "right-rail": {
+        "rects": [[1232, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "completion-slash@600": {
+      "project-list": {
+        "rects": [[0, 158, 48, 32]],
+        "expect": "The open project's mark and fill become one orange outline."
+      },
+      "task-strip": {
+        "rects": [[48, 0, 504, 52]],
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "task-crumbs": {
+        "rects": [[48, 52, 504, 35]],
+        "expect": "The current session has one orange outline."
+      },
+      "right-rail": {
+        "rects": [[552, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "composer-shield-held@1280": {
+      "right-rail": {
+        "expect": "The selected panel has one orange outline."
+      },
+      "sidebar": {
+        "expect": "The open project has one orange outline; the avatar gap is gone."
+      },
+      "task-crumbs": {
+        "expect": "The current session has one orange outline."
+      },
+      "task-strip": {
+        "rects": [[248, 0, 984, 52]],
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      }
+    },
+    "composer-shield-held@600": {
+      "right-rail": {
+        "expect": "The selected panel has one orange outline."
+      },
+      "sidebar": {
+        "expect": "The open project's mark and fill become one orange outline."
+      },
+      "task-crumbs": {
+        "expect": "The current session has one orange outline."
+      },
+      "task-strip": {
+        "rects": [[48, 0, 504, 52]],
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      }
+    },
+    "composer-stop-held@1280": {
+      "project-list": {
+        "rects": [[0, 94, 248, 124]],
+        "expect": "The open project has one orange outline; the avatar gap is gone."
+      },
+      "task-strip": {
+        "rects": [[248, 0, 984, 52]],
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "task-crumbs": {
+        "rects": [[248, 52, 984, 35]],
+        "expect": "The current session has one orange outline."
+      },
+      "right-rail": {
+        "rects": [[1232, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "composer-stop-held@600": {
+      "project-list": {
+        "rects": [[0, 158, 48, 32]],
+        "expect": "The open project's mark and fill become one orange outline."
+      },
+      "task-strip": {
+        "rects": [[48, 0, 504, 52]],
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "task-crumbs": {
+        "rects": [[48, 52, 504, 35]],
+        "expect": "The current session has one orange outline."
+      },
+      "right-rail": {
+        "rects": [[552, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "settings-program-auto-held@1280": {
+      "project-list": {
+        "rects": [[0, 94, 248, 124]],
+        "expect": "The open project has one orange outline; the avatar gap is gone."
+      },
+      "right-rail": {
+        "rects": [[1232, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "settings-program-auto-held@600": {
+      "project-list": {
+        "rects": [[0, 158, 48, 32]],
+        "expect": "The open project's mark and fill become one orange outline."
+      },
+      "right-rail": {
+        "rects": [[552, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "settings-templates-held@1280": {
+      "project-list": {
+        "rects": [[0, 94, 248, 124]],
+        "expect": "The open project has one orange outline; the avatar gap is gone."
+      },
+      "right-rail": {
+        "rects": [[1232, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "settings-templates-held@600": {
+      "project-list": {
+        "rects": [[0, 158, 48, 32]],
+        "expect": "The open project's mark and fill become one orange outline."
+      },
+      "right-rail": {
+        "rects": [[552, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "settings-program-execution-held@1280": {
+      "project-list": {
+        "rects": [[0, 112, 248, 242]],
+        "expect": "Projects hang from their program's box; the open one has one orange outline; no avatar gap."
+      },
+      "right-rail": {
+        "rects": [[1232, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "settings-program-execution-held@600": {
+      "project-list": {
+        "rects": [[0, 198, 48, 32]],
+        "expect": "The open project's mark and fill become one orange outline."
+      },
+      "right-rail": {
+        "rects": [[552, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "settings-template-changes@1280": {
+      "project-list": {
+        "rects": [[0, 112, 248, 242]],
+        "expect": "Projects hang from their program's box; the open one has one orange outline; no avatar gap."
+      },
+      "right-rail": {
+        "rects": [[1232, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "settings-template-changes@600": {
+      "project-list": {
+        "rects": [[0, 198, 48, 32]],
+        "expect": "The open project's mark and fill become one orange outline."
+      },
+      "right-rail": {
+        "rects": [[552, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "settings-project-execution-held@1280": {
+      "task-strip": {
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "project-list": {
+        "rects": [[0, 112, 16, 203]],
+        "expect": "Projects hang from their program's box; the open one has one orange outline; no avatar gap."
+      },
+      "right-rail": {
+        "rects": [[1232, 0, 48, 16], [1264, 16, 16, 768], [1232, 784, 48, 16]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "settings-project-execution-held@600": {
+      "task-strip": {
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "project-list": {
+        "rects": [[0, 198, 16, 32]],
+        "expect": "The open project's mark and fill become one orange outline."
+      },
+      "right-rail": {
+        "rects": [[552, 0, 48, 16], [584, 16, 16, 768], [552, 784, 48, 16]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "project-inactive-held@1280": {
+      "sidebar": {
+        "expect": "The pending outline covers the whole row; the avatar gap is gone."
+      },
+      "task-strip": {
+        "rects": [[248, 0, 984, 52]],
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "task-crumbs": {
+        "rects": [[248, 52, 984, 35]],
+        "expect": "The current session has one orange outline."
+      },
+      "right-rail": {
+        "rects": [[1232, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "project-inactive-held@600": {
+      "sidebar": {
+        "expect": "The pending outline covers the whole row; the avatar gap is gone."
+      },
+      "task-strip": {
+        "rects": [[248, 0, 304, 52]],
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "task-crumbs": {
+        "rects": [[248, 52, 304, 35]],
+        "expect": "The current session has one orange outline."
+      },
+      "right-rail": {
+        "rects": [[552, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "discovered-working@1280": {
+      "task-strip": {
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "project-list": {
+        "rects": [[0, 112, 248, 242]],
+        "expect": "Projects hang from their program's box; the open one has one orange outline; no avatar gap."
+      },
+      "task-crumbs": {
+        "rects": [[248, 52, 984, 9], [248, 73, 984, 14], [248, 61, 823, 12]],
+        "expect": "The current session has one orange outline."
+      },
+      "right-rail": {
+        "rects": [[1232, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "discovered-working@600": {
+      "task-strip": {
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "project-list": {
+        "rects": [[0, 198, 48, 32]],
+        "expect": "The open project's mark and fill become one orange outline."
+      },
+      "task-crumbs": {
+        "rects": [[48, 52, 504, 9], [48, 73, 504, 14], [48, 61, 343, 12]],
+        "expect": "The current session has one orange outline."
+      },
+      "right-rail": {
+        "rects": [[552, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "transcript-compaction@1280": {
+      "project-list": {
+        "rects": [[0, 94, 248, 124]],
+        "expect": "The open project has one orange outline; the avatar gap is gone."
+      },
+      "task-strip": {
+        "rects": [[248, 0, 984, 52]],
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "task-crumbs": {
+        "rects": [[248, 52, 984, 35]],
+        "expect": "The current session has one orange outline."
+      },
+      "right-rail": {
+        "rects": [[1232, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "transcript-compaction@600": {
+      "project-list": {
+        "rects": [[0, 158, 48, 32]],
+        "expect": "The open project's mark and fill become one orange outline."
+      },
+      "task-strip": {
+        "rects": [[48, 0, 504, 52]],
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "task-crumbs": {
+        "rects": [[48, 52, 504, 35]],
+        "expect": "The current session has one orange outline."
+      },
+      "right-rail": {
+        "rects": [[552, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "sidebar-worktrees@1280": {
+      "sidebar": {
+        "expect": "Worktrees hang from the project's box inside one orange outline; no avatar gap."
+      },
+      "task-strip": {
+        "rects": [[248, 0, 984, 52]],
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "task-crumbs": {
+        "rects": [[248, 52, 984, 35]],
+        "expect": "The current session has one orange outline."
+      },
+      "right-rail": {
+        "rects": [[1232, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "sidebar-worktrees@600": {
+      "sidebar": {
+        "expect": "Worktrees hang from the project's box inside one orange outline; no avatar gap."
+      },
+      "task-strip": {
+        "rects": [[200, 0, 352, 52]],
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "task-crumbs": {
+        "rects": [[200, 52, 352, 35]],
+        "expect": "The current session has one orange outline."
+      },
+      "right-rail": {
+        "rects": [[552, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "sidebar-run-clock@1280": {
+      "sidebar": {
+        "expect": "The open project has one orange outline; the avatar gap is gone."
+      },
+      "task-strip": {
+        "rects": [[248, 0, 984, 52]],
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "task-crumbs": {
+        "rects": [[248, 52, 984, 35]],
+        "expect": "The current session has one orange outline."
+      },
+      "right-rail": {
+        "rects": [[1232, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "sidebar-run-clock@600": {
+      "sidebar": {
+        "expect": "The open project has one orange outline; the avatar gap is gone."
+      },
+      "task-strip": {
+        "rects": [[200, 0, 352, 52]],
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "task-crumbs": {
+        "rects": [[200, 52, 352, 35]],
+        "expect": "The current session has one orange outline."
+      },
+      "right-rail": {
+        "rects": [[552, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "cta-delete-program@1280": {
+      "project-list": {
+        "rects": [[0, 112, 248, 194]],
+        "expect": "Projects hang from their program's box; the open one has one orange outline; no avatar gap."
+      },
+      "task-strip": {
+        "rects": [[248, 0, 984, 52]],
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "task-crumbs": {
+        "rects": [[248, 52, 984, 35]],
+        "expect": "The current session has one orange outline."
+      },
+      "right-rail": {
+        "rects": [[1232, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "cta-retry-execution@1280": {
+      "sidebar": {
+        "expect": "The open project has one orange outline; the avatar gap is gone."
+      },
+      "task-crumbs": {
+        "expect": "The current session has one orange outline."
+      },
+      "task-strip": {
+        "rects": [[248, 0, 984, 48]],
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "right-rail": {
+        "rects": [[1232, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "cta-terminal-run@1280": {
+      "project-list": {
+        "rects": [[0, 94, 248, 124]],
+        "expect": "The open project has one orange outline; the avatar gap is gone."
+      },
+      "task-strip": {
+        "rects": [[248, 0, 984, 52]],
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "task-crumbs": {
+        "rects": [[248, 52, 984, 35]],
+        "expect": "The current session has one orange outline."
+      },
+      "right-rail": {
+        "rects": [[1232, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "cta-connect-provider@1280": {
+      "project-list": {
+        "rects": [[0, 94, 248, 124]],
+        "expect": "The open project has one orange outline; the avatar gap is gone."
+      },
+      "right-rail": {
+        "rects": [[1232, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "cta-start-sign-in@1280": {
+      "project-list": {
+        "rects": [[0, 94, 248, 124]],
+        "expect": "The open project has one orange outline; the avatar gap is gone."
+      },
+      "right-rail": {
+        "rects": [[1232, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "cta-complete-sign-in@1280": {
+      "project-list": {
+        "rects": [[0, 94, 248, 124]],
+        "expect": "The open project has one orange outline; the avatar gap is gone."
+      },
+      "right-rail": {
+        "rects": [[1232, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "cta-rename-account@1280": {
+      "project-list": {
+        "rects": [[0, 94, 248, 124]],
+        "expect": "The open project has one orange outline; the avatar gap is gone."
+      },
+      "right-rail": {
+        "rects": [[1232, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "cta-activate-account@1280": {
+      "project-list": {
+        "rects": [[0, 94, 248, 124]],
+        "expect": "The open project has one orange outline; the avatar gap is gone."
+      },
+      "right-rail": {
+        "rects": [[1232, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "cta-remove-account@1280": {
+      "project-list": {
+        "rects": [[0, 94, 248, 124]],
+        "expect": "The open project has one orange outline; the avatar gap is gone."
+      },
+      "right-rail": {
+        "rects": [[1232, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "cta-add-project@1280": {
+      "project-list": {
+        "rects": [[0, 94, 248, 124]],
+        "expect": "The open project has one orange outline; the avatar gap is gone."
+      },
+      "task-strip": {
+        "rects": [[248, 0, 984, 52]],
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "task-crumbs": {
+        "rects": [[248, 52, 984, 35]],
+        "expect": "The current session has one orange outline."
+      },
+      "right-rail": {
+        "rects": [[1232, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "cta-save-task@1280": {
+      "project-list": {
+        "rects": [[0, 94, 248, 124]],
+        "expect": "The open project has one orange outline; the avatar gap is gone."
+      },
+      "task-strip": {
+        "rects": [[248, 0, 984, 52]],
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "task-crumbs": {
+        "rects": [[248, 52, 984, 35]],
+        "expect": "The current session has one orange outline."
+      },
+      "right-rail": {
+        "rects": [[1232, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "cta-add-server@1280": {
+      "project-list": {
+        "rects": [[0, 94, 248, 124]],
+        "expect": "The open project has one orange outline; the avatar gap is gone."
+      },
+      "right-rail": {
+        "rects": [[1232, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "cta-save-project@1280": {
+      "project-list": {
+        "rects": [[0, 94, 248, 32]],
+        "expect": "The open project has one orange outline; the avatar gap is gone."
+      },
+      "task-strip": {
+        "rects": [[248, 0, 984, 52]],
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "right-rail": {
+        "rects": [
+          [1232, 0, 48, 506],
+          [1232, 506, 15, 118],
+          [1251, 506, 29, 118],
+          [1232, 624, 48, 176]
+        ],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "cta-save-execution@1280": {
+      "project-list": {
+        "rects": [[0, 112, 248, 203]],
+        "expect": "Projects hang from their program's box; the open one has one orange outline; no avatar gap."
+      },
+      "task-strip": {
+        "rects": [[248, 0, 984, 52]],
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "right-rail": {
+        "rects": [[1232, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "cta-save-theme@1280": {
+      "project-list": {
+        "rects": [[0, 94, 248, 124]],
+        "expect": "The open project has one orange outline; the avatar gap is gone."
+      },
+      "task-strip": {
+        "rects": [[248, 0, 984, 52]],
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "task-crumbs": {
+        "rects": [[248, 52, 984, 35]],
+        "expect": "The current session has one orange outline."
+      },
+      "right-rail": {
+        "rects": [[1232, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    },
+    "cta-confirm-close@1280": {
+      "project-list": {
+        "rects": [[0, 94, 248, 124]],
+        "expect": "The open project has one orange outline; the avatar gap is gone."
+      },
+      "task-strip": {
+        "rects": [[248, 0, 984, 52]],
+        "expect": "The project shows its row's lamp; the selected task has one orange outline."
+      },
+      "task-crumbs": {
+        "rects": [[248, 52, 984, 35]],
+        "expect": "The current session has one orange outline."
+      },
+      "right-rail": {
+        "rects": [[1232, 0, 48, 800]],
+        "expect": "The selected panel has one orange outline."
+      }
+    }
+  }
+}

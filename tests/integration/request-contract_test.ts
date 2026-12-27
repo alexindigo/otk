@@ -210,7 +210,7 @@ test("authoritative finish attention compares both the lease watermark and the l
   } finally {
     attention.close();
     inbox.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -696,7 +696,7 @@ test("a durable user intent is accepted while background admission is full", asy
   } finally {
     held.resolve("done");
     await coordinator.stop();
-    db.close();
+    await db.close();
   }
 });
 
@@ -775,7 +775,7 @@ test("fenced native ambiguity survives disconnect and coordinator restart withou
     );
   } finally {
     await coordinator.stop();
-    db.close();
+    await db.close();
   }
 });
 
@@ -866,7 +866,7 @@ test("read cancellation is recipient-owned, liveness is nonterminal and success 
     assertEquals(receipts.get(record)?.seq, record.seq);
   } finally {
     await coordinator.stop();
-    db.close();
+    await db.close();
   }
 });
 
@@ -906,7 +906,7 @@ test("a lost admission asks for the same payload while expired unknown intents c
     );
   } finally {
     await coordinator.stop();
-    db.close();
+    await db.close();
   }
 });
 
@@ -974,8 +974,8 @@ test("two SQLite-backed coordinators cannot dispatch one native intent twice or 
     );
   } finally {
     await Promise.all([first.stop(), second.stop()]);
-    firstDb.close();
-    secondDb.close();
+    await firstDb.close();
+    await secondDb.close();
   }
 });
 
@@ -1063,7 +1063,7 @@ test("read readiness yields existing interactive pressure and last release cance
   } finally {
     held.resolve("cleanup");
     await coordinator.stop();
-    db.close();
+    await db.close();
   }
 });
 
@@ -1202,7 +1202,7 @@ test("Inbox and visible session list settle beside queued deduplicated backgroun
   } finally {
     release.resolve();
     await coordinator.stop();
-    db.close();
+    await db.close();
   }
 });
 
@@ -1307,7 +1307,7 @@ test("resume retries an unavailable read and rechecks a native outcome without r
     assertEquals(events.at(-1)?.t, "request.result");
   } finally {
     await coordinator.stop();
-    db.close();
+    await db.close();
   }
 });
 
@@ -1455,6 +1455,6 @@ test("actual task creation stays pending for forty seconds through same-intent r
     tracker.stop();
     await coordinator.stop();
     inbox.close();
-    db.close();
+    await db.close();
   }
 });

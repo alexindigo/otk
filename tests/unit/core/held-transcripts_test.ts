@@ -31,7 +31,7 @@ Deno.test("held-window retention uses the authority of the newest page", () => {
   assertEquals(retainsHeldOlderRow(legacy, undefined, pageIds), true);
 });
 
-Deno.test("an ordered newest page evicts unordered held history", () => {
+Deno.test("an ordered newest page evicts unordered held history", async () => {
   const path = Deno.makeTempDirSync();
   const db = new OtkDb(path, [heldTranscriptsMigrations], { busyms: 1000 });
   try {
@@ -54,7 +54,7 @@ Deno.test("an ordered newest page evicts unordered held history", () => {
 
     assertEquals(window.messages(key), [...older, ...items]);
   } finally {
-    db.close();
+    await db.close();
     Deno.removeSync(path, { recursive: true });
   }
 });

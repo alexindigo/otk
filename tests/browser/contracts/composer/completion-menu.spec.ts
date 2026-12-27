@@ -87,9 +87,7 @@ test("composer.completion-keeps-selection-when-a-held-catalog-arrives", {
   tag: ["@composer", "@isolated"],
 }, async ({ isolatedState: state, page }, info) => {
   const transport = await wire(page);
-  transport.hold((frame) =>
-    frame.t === "catalog.chunk" && frame.kind === "files"
-  );
+  transport.holdCatalog("files");
   const menu = await openLargeMenu(state, page);
   const options = menu.getByRole("option");
   const input = prompt(page);

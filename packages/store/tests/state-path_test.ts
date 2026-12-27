@@ -16,7 +16,7 @@ test("store rejects the unresolved empty path before creating files in the curre
     );
     assertEquals([...Deno.readDirSync(root)], []);
     const db = new OtkDb("relative-state", [], { busyms: 5000 });
-    db.close();
+    await db.close();
     assertEquals(
       Deno.statSync(join(root, "relative-state", "otk.db")).isFile,
       true,

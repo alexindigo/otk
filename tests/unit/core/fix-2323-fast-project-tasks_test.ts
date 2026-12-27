@@ -243,7 +243,7 @@ test("2.323: inboxSnapshot publishes local project tasks immediately while hydra
     stopListen();
     view.close?.();
     feature.close();
-    db.close();
+    await db.close();
   }
 });
 

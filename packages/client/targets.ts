@@ -498,12 +498,56 @@ function buildCapabilityControls(
   return controls;
 }
 
+const KEEP_EXISTING_SECRET_PLACEHOLDER = "Leave blank to keep existing value";
+
+/** Adjust provider fields for edit mode so redacted secret fields stay optional unless replaced. */
+export function effectiveTargetFields(
+  descriptor: TargetProviderDescriptor | undefined,
+  editing: boolean,
+): readonly FormField[] {
+  const fields = descriptor?.fields ?? [];
+  if (!editing) return fields;
+  return fields.map((field) => {
+    if (field.type === "external" || !field.secret) return field;
+    if (field.type === "string") {
+      return {
+        ...field,
+        required: false,
+        placeholder: KEEP_EXISTING_SECRET_PLACEHOLDER,
+      };
+    }
+    return { ...field, required: false };
+  });
+}
+
+/** Treat blank secret field drafts on edit as omitted so kept secrets pass validation. */
+export function effectiveTargetFieldDrafts(
+  fields: readonly FormField[],
+  fieldDrafts: Readonly<Record<string, FormDraft>>,
+  editing: boolean,
+): Readonly<Record<string, FormDraft>> {
+  if (!editing) return fieldDrafts;
+  let changed = false;
+  const out: Record<string, FormDraft> = { ...fieldDrafts };
+  for (const field of fields) {
+    if (field.type === "external" || !field.secret) continue;
+    const entry = fieldDrafts[field.key];
+    if (entry && typeof entry.value === "string" && !entry.value.trim()) {
+      out[field.key] = { ...entry, value: undefined };
+      changed = true;
+    }
+  }
+  return changed ? out : fieldDrafts;
+}
+
 function deriveFieldProjection(
   draft: TargetFormDraft,
   descriptor?: TargetProviderDescriptor,
 ) {
-  const fields = descriptor?.fields ?? [];
-  const derived = deriveForm(fields, draft.fieldDrafts, { mode: draft.mode });
+  const editing = Boolean(draft.editingID);
+  const fields = effectiveTargetFields(descriptor, editing);
+  const drafts = effectiveTargetFieldDrafts(fields, draft.fieldDrafts, editing);
+  const derived = deriveForm(fields, drafts, { mode: draft.mode });
   const issues: Record<string, string> = { ...derived.issues };
   for (const field of derived.active) {
     if (field.type === "string" && field.required) {
@@ -533,7 +577,10 @@ export function buildUpsertInput(
       if (value === undefined) continue;
       if (field.type === "string" && typeof value === "string") {
         const trimmed = value.trim();
-        if (!trimmed && !field.required) continue;
+        if (
+          !trimmed &&
+          (!field.required || (Boolean(draft.editingID) && field.secret))
+        ) continue;
         config[field.key] = trimmed;
       } else {
         config[field.key] = Array.isArray(value) ? [...value] : value;

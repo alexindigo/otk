@@ -278,6 +278,6 @@ test("2.322: sessions.opened, sessions.seen, and frecency.bump succeed idempoten
   } finally {
     await coordinator.stop();
     f.inbox.close();
-    f.db.close();
+    await f.db.close();
   }
 });

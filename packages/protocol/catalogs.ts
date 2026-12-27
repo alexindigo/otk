@@ -111,6 +111,46 @@ export interface CatalogDemand {
   kinds: (keyof DirectoryCatalogKinds)[];
   intent: CatalogDemandIntent;
 }
+/** The catalog revision a client's complete value of one kind belongs to. */
+export interface CatalogHeld {
+  generation: string;
+  revision: number;
+}
+/** Only completely received kinds are listed; a partial transfer is not held. */
+export type CatalogHeldKinds = {
+  [K in keyof DirectoryCatalogKinds]?: CatalogHeld;
+};
+/** What the client already has, so that an answer can leave values out. */
+export interface CatalogDemandKnown {
+  held?: CatalogHeldKinds;
+  /** The client has a watch: tell it the result, not the value. */
+  streamed?: true;
+}
+/** How one demanded kind's read ended. */
+export type CatalogDemandOutcome<K extends keyof CatalogChunkKinds> =
+  /** The client's complete value is the current one. */
+  | { state: "held" }
+  /** The value is on the client's stream, at the answer's revision or later. */
+  | { state: "ready" }
+  /** The complete value, encoded by the kind's codec. */
+  | { state: "value"; items: CatalogChunkKinds[K][] }
+  /** The published failure; absent when the harness reported none. */
+  | { state: "failed"; failure?: PublicFailure };
+export type CatalogDemandOutcomes = {
+  [K in keyof CatalogChunkKinds]?: CatalogDemandOutcome<K>;
+};
+/** A finished demand. The stream only carries what changes after it. */
+export interface CatalogDemandAnswer {
+  directory: string;
+  instance: string;
+  generation: string;
+  /** Ordered with the stream's snapshot and chunk revisions. */
+  revision: number;
+  paths: PathSemantics;
+  /** Every kind this harness offers; a demanded kind outside it has no outcome. */
+  offered: (keyof DirectoryCatalogKinds)[];
+  outcomes: CatalogDemandOutcomes;
+}
 interface CatalogLocation {
   directory: string;
   /** A captured lease target, independent of later view changes. */
@@ -124,8 +164,9 @@ export interface CatalogRpcMethods {
     result: CatalogPublication | CatalogFilesRetainReceipt;
   };
   "catalogs.demand": {
-    params: CatalogLocation & CatalogDemand;
-    result: null;
+    params: CatalogLocation & CatalogDemand & CatalogDemandKnown;
+    /** Null from a server or harness that answers only on the stream. */
+    result: CatalogDemandAnswer | null;
   };
   "catalogs.refresh": {
     params: CatalogLocation & { kinds?: (keyof DirectoryCatalogKinds)[] };
@@ -144,6 +185,14 @@ export interface CatalogsCapability {
     demand: CatalogDemand,
     signal?: AbortSignal,
   ): Promise<void>;
+  /** Demand, then return the catalog in which every offered kind's read has
+   * ended: with a value or its published failure. Rejects when a read ended
+   * without either. A port without it answers only through its watch. */
+  answer?(
+    directory: string,
+    demand: CatalogDemand,
+    signal?: AbortSignal,
+  ): Promise<DirectoryCatalog>;
   refresh(
     directory: string,
     signal?: AbortSignal,

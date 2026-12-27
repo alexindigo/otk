@@ -32,6 +32,8 @@ export interface ProxmoxConfigUpdate {
   readonly description?: string;
   readonly tags?: string;
   readonly net0?: string;
+  readonly cores?: number;
+  readonly memory?: number;
 }
 
 export type ProxmoxCloneOutcome =

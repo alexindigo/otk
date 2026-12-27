@@ -125,7 +125,7 @@ export async function populationScaleScenario(profile: Profile) {
         member.run(`scale-task-${n}`, native.manifest.sessions[n].id);
       }
     });
-    db.close();
+    await db.close();
   }
   if (["contract-scale-sessions", "contract-scale-paint"].includes(profile)) {
     // This case qualifies new interactive work over viewed history. First-run
@@ -135,7 +135,7 @@ export async function populationScaleScenario(profile: Profile) {
     try {
       seedScaleSeen(db, native.db, nativeKind, native.manifest.sessions);
     } finally {
-      db.close();
+      await db.close();
     }
   }
   const serving = servingProbe(false),

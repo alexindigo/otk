@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 export interface DockerSigning {
   wrapper: string;
+  sshWrapper?: string;
   wrapperVersion?: number;
   open(
     profile: {
@@ -11,6 +12,7 @@ export interface DockerSigning {
 }
 
 export const launchSigningProgram = "/usr/local/bin/otk-git-sign";
+export const launchSshProgram = "/usr/local/bin/ssh";
 export const legacyCompatibilityMount = "/opt/1Password/op-ssh-sign";
 
 export const legacySigningConfig = {

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertThrows } from "@std/assert";
+import type { PipeInput } from "@otk/contract";
 import {
   encodeInitFrame,
   processLauncher,
@@ -28,9 +29,14 @@ Deno.test("the contained signaller refuses bad arguments before calling killpg",
   }
 });
 
-async function launch(input: Uint8Array, rest?: Uint8Array) {
+async function launch(
+  input: Uint8Array,
+  rest?: Uint8Array,
+  env?: Record<string, string>,
+) {
   const child = new Deno.Command("python3", {
     args: ["-c", processLauncher],
+    env,
     stdin: "piped",
     stderr: "piped",
     stdout: "piped",
@@ -74,6 +80,11 @@ Deno.test("process init frame rejects malformed and oversized data without discl
   assertThrows(function invalidEnvironmentName() {
     encodeInitFrame({ argv: ["cat"], env: { "BAD=NAME": "sentinel" } });
   });
+  for (const name of ["", "BAD=NAME", "BAD\0NAME"]) {
+    assertThrows(function invalidUnsetName() {
+      encodeInitFrame({ argv: ["cat"], unset: ["GOOD", name] });
+    });
+  }
   for (
     const data of [
       "01\nx",
@@ -88,6 +99,47 @@ Deno.test("process init frame rejects malformed and oversized data without discl
     const result = await launch(encoder.encode(data));
     assertEquals(result.code, 124);
     assertEquals(decoder.decode(result.stdout), "");
+    assertEquals(
+      decoder.decode(result.stderr),
+      "Cannot initialize the container process.\n",
+    );
+  }
+});
+
+Deno.test("launcher removes unset names from the inherited environment before applying env", async function launchWithoutInherited() {
+  const inherited = { OTK_KEPT: "inherited", OTK_GONE: "inherited" };
+  async function seen(input: Pick<PipeInput, "env" | "unset">) {
+    const result = await launch(
+      encodeInitFrame({
+        ...input,
+        argv: [
+          "python3",
+          "-c",
+          "import json, os; print(json.dumps({k: os.environ[k] for k in ('OTK_KEPT', 'OTK_GONE') if k in os.environ}))",
+        ],
+      }),
+      undefined,
+      inherited,
+    );
+    assertEquals(result.code, 0, decoder.decode(result.stderr));
+    return JSON.parse(decoder.decode(result.stdout));
+  }
+  assertEquals(await seen({}), inherited);
+  assertEquals(await seen({ unset: [] }), inherited);
+  assertEquals(await seen({ unset: ["OTK_GONE", "OTK_ABSENT"] }), {
+    OTK_KEPT: "inherited",
+  });
+  assertEquals(
+    await seen({ unset: ["OTK_GONE"], env: { OTK_GONE: "input" } }),
+    { OTK_KEPT: "inherited", OTK_GONE: "input" },
+  );
+});
+
+Deno.test("launcher validates unset names itself", async function validateUnset() {
+  for (const unset of ["NAME", [""], ["BAD=NAME"], ["BAD\0NAME"], [1], null]) {
+    const body = JSON.stringify({ argv: ["true"], env: {}, unset });
+    const result = await launch(encoder.encode(`${body.length}\n${body}`));
+    assertEquals(result.code, 124);
     assertEquals(
       decoder.decode(result.stderr),
       "Cannot initialize the container process.\n",

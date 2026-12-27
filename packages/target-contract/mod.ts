@@ -27,6 +27,7 @@ interface TargetProviderFieldBase {
   readonly title?: string;
   readonly description?: string;
   readonly required?: boolean;
+  readonly secret?: boolean;
   readonly hidden?: boolean;
   readonly when?: readonly TargetFieldCondition[];
 }

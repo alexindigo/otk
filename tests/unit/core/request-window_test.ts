@@ -77,7 +77,7 @@ test("restart accepts reloadable reads under a retained valid durable window", a
     );
   } finally {
     await coordinator.stop();
-    db.close();
+    await db.close();
   }
 });
 
@@ -131,6 +131,6 @@ test("expired admission preserves action, target, reason and recovery", async ()
     assert(rejected.error.facts?.recovery?.includes("before"));
   } finally {
     await coordinator.stop();
-    db.close();
+    await db.close();
   }
 });

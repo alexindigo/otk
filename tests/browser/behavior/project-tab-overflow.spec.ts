@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { expectPrompt, promptBox } from "../support/prompt.ts";
 import { expect, test } from "../fixtures/evidence.ts";
+import { catalogDeliveryPart } from "../fixtures/catalog-delivery.ts";
 import { seedSessionTask } from "../pages/crumbs.ts";
 import { taskTab } from "../pages/task-strip.ts";
 
@@ -10,23 +11,24 @@ test(
   async ({ state, page }, info) => {
     // Hold real catalog delivery: independent chrome must remain usable while
     // the composer can accept input but its optional choices are still unknown.
-    const reads = new Set<string>();
+    const reads = new Map<string, { method: string }>();
     const held: (() => void)[] = [];
     let holding = true;
     await page.routeWebSocket("**/ws", (socket) => {
       const server = socket.connectToServer();
       socket.onMessage((message) => {
         const frame = JSON.parse(message.toString());
-        if (frame.t === "request" && frame.method === "catalogs.watch") {
-          reads.add(frame.ref.key);
-        }
+        if (frame.t === "request") reads.set(frame.ref.key, frame);
         server.send(message);
       });
       server.onMessage((message) => {
         const frame = JSON.parse(message.toString());
+        const read = reads.get(frame.ref?.key);
         if (
           holding &&
-          (frame.t.startsWith("catalog.") || reads.has(frame.ref?.key))
+          (frame.t.startsWith("catalog.") ||
+            read?.method === "catalogs.watch" ||
+            catalogDeliveryPart(frame, read))
         ) held.push(() => socket.send(message));
         else socket.send(message);
       });

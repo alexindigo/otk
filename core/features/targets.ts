@@ -209,6 +209,12 @@ export interface TargetPoolLimits {
   readonly maxTtlHours: number;
 }
 
+export interface TargetPoolCapacity {
+  readonly active: number;
+  readonly max: number;
+  readonly available: number;
+}
+
 function positiveInt(value: unknown, fallback: number): number {
   if (typeof value === "number" && Number.isInteger(value) && value >= 1) {
     return value;
@@ -280,6 +286,7 @@ function toProtocolField(field: TargetProviderField): FormField {
       ? { description: field.description }
       : {}),
     ...(field.required !== undefined ? { required: field.required } : {}),
+    ...(field.secret !== undefined ? { secret: field.secret } : {}),
     ...(field.hidden !== undefined ? { hidden: field.hidden } : {}),
     ...(field.when !== undefined
       ? { when: field.when.map((w) => ({ ...w })) }
@@ -368,6 +375,44 @@ function targetProviderParams(
   return { provider };
 }
 
+/** Strip any descriptor-declared secret fields from wire-facing target config. */
+export function stripSecretConfigFields(
+  config: Readonly<Record<string, unknown>>,
+  descriptor?: TargetProviderDescriptor,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...config };
+  if (!descriptor) return out;
+  for (const field of descriptor.fields) {
+    if (field.secret) delete out[field.key];
+  }
+  return out;
+}
+
+/** Preserve stored secret fields on edit when the incoming edit omits or leaves them blank. */
+export function preserveExistingSecretFields(
+  inputConfig: Readonly<Record<string, unknown>>,
+  existingConfig: Readonly<Record<string, unknown>> | undefined,
+  descriptor?: TargetProviderDescriptor,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...inputConfig };
+  if (!existingConfig || !descriptor) return out;
+  for (const field of descriptor.fields) {
+    if (!field.secret) continue;
+    const incoming = out[field.key];
+    const missing = incoming === undefined || incoming === null ||
+      (typeof incoming === "string" && !incoming.trim());
+    if (!missing) continue;
+    const previous = existingConfig[field.key];
+    if (
+      previous !== undefined && previous !== null &&
+      (typeof previous !== "string" || previous.trim().length > 0)
+    ) {
+      out[field.key] = previous;
+    }
+  }
+  return out;
+}
+
 function publicPresets(
   provider: TargetProvider,
   presets: readonly TargetPreset[],
@@ -378,7 +423,10 @@ function publicPresets(
       label: preset.label,
       ...(preset.detail !== undefined ? { detail: preset.detail } : {}),
       mode: preset.mode,
-      config: provider.publicConfig(preset.config),
+      config: stripSecretConfigFields(
+        provider.publicConfig(preset.config),
+        provider.descriptor,
+      ),
       capabilities: intersectProviderCapabilities(
         preset.capabilities,
         provider,
@@ -539,7 +587,12 @@ export function storedToTargetSummary(
     label: row.label,
     provider: row.provider,
     mode: targetModeFromStored(row),
-    config: provider ? provider.publicConfig(cleanConfig) : {},
+    config: provider
+      ? stripSecretConfigFields(
+        provider.publicConfig(cleanConfig),
+        provider.descriptor,
+      )
+      : {},
     capabilities: row.capabilities as TargetCapabilitiesView,
     revision: row.revision,
     createdAt: row.createdAt,
@@ -1037,6 +1090,17 @@ export class TargetsFeature implements FrameSource {
       .filter((target) => target.mode === "pool");
   }
 
+  /** Live pool capacity matching `reserveForkIntent`'s `pool_limit` predicate 1:1. */
+  poolCapacity(pool: TargetRecord): TargetPoolCapacity {
+    const max = poolLimitsOf(pool).maxInstances;
+    const active = this.store.countForksForPool(pool.id);
+    return {
+      active,
+      max,
+      available: Math.max(0, max - active),
+    };
+  }
+
   /** Fork an ephemeral instance from a granted pool with durable pre-create intent and post-fork grant verification. */
   async forkFromPool(
     scope: TargetScope,
@@ -1396,12 +1460,18 @@ export class TargetsFeature implements FrameSource {
             `Cannot change mode for target ${input.id} while active forks exist; destroy active forks first`,
           );
         }
+        const existingConfig = existing
+          ? stripInternalConfigKeys(existing.config)
+          : undefined;
+        const candidateConfig = preserveExistingSecretFields(
+          input.config,
+          existingConfig,
+          provider.descriptor,
+        );
         let validatedConfig: Readonly<Record<string, unknown>>;
         try {
-          validatedConfig = await provider.validateConfig(input.config, {
-            existing: existing
-              ? stripInternalConfigKeys(existing.config)
-              : undefined,
+          validatedConfig = await provider.validateConfig(candidateConfig, {
+            existing: existingConfig,
             mode,
             signal: ctx.execution?.signal ?? ctx.request?.signal,
           });

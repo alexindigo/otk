@@ -23,6 +23,8 @@ export {
   signingWrapperVersion,
 } from "./git-wrapper.ts";
 export {
+  containerSshShimMarker,
+  renderContainerSshShim,
   renderGitSshAuthWrapper,
   sshAuthWrapperMarker,
 } from "./ssh-auth-wrapper.ts";

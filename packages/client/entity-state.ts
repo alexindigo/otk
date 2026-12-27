@@ -392,3 +392,23 @@ export function sessionComposerLink(
     ? "none"
     : store.get(entityKey("session", sessionID))?.composerLink ?? "none";
 }
+
+/** Read the server's selected session task entity key, with the usual stale fence. */
+export function sessionTaskKey(
+  store: EntityStateStore | undefined,
+  sessionID: string,
+): string | undefined {
+  return !store || store.isStale
+    ? undefined
+    : store.get(entityKey("session", sessionID))?.taskKey;
+}
+
+/** Prefer the server-published task entity key for the selected session,
+ * falling back to the client trail's task key when absent. */
+export function resolveSubagentsTaskKey(
+  store: EntityStateStore | undefined,
+  sessionID: string,
+  trailTask?: string,
+): string | undefined {
+  return sessionTaskKey(store, sessionID) ?? trailTask;
+}

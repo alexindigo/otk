@@ -48,6 +48,6 @@ test("restore is independently capability gated and validates the session before
     );
     assertEquals(calls, ["tstv1-s"]);
   } finally {
-    db.close();
+    await db.close();
   }
 });

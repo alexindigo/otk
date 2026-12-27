@@ -199,7 +199,7 @@ test("socket scheduling logs actual grants, a queued selection change, and a lat
     hashing.resolve();
     selectedRelease.resolve();
     await coordinator.stop();
-    db.close();
+    await db.close();
   }
 });
 
@@ -300,7 +300,7 @@ test("bounded read chunks retain their ingress view across asynchronous admissio
   } finally {
     release.resolve("fingerprint");
     await coordinator.stop();
-    db.close();
+    await db.close();
   }
 });
 
@@ -355,7 +355,7 @@ test("a read released before dispatch publishes its terminal receipt without nat
     assertEquals(calls, 0);
   } finally {
     await coordinator.stop();
-    db.close();
+    await db.close();
   }
 });
 
@@ -529,7 +529,7 @@ test("every body/catalog read has volatile recovery, target scope and caller can
     } finally {
       release();
       await coordinator.stop();
-      db.close();
+      await db.close();
     }
   }
 });

@@ -398,7 +398,7 @@ test("every native feature fences its backend effect, checkpoints only metadata 
   } finally {
     await coordinator.stop();
     inbox.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -580,6 +580,6 @@ test("projects.add uses local execution and recovers pre-upgrade createdReceipt 
   } finally {
     await coordinator.stop();
     inbox.close();
-    db.close();
+    await db.close();
   }
 });

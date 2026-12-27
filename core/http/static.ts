@@ -39,6 +39,78 @@ const NAVIGATION_DESTINATIONS = new Set([
   "frame",
   "empty",
 ]);
+const COMPRESSIBLE_EXTENSIONS = new Set([
+  ".html",
+  ".js",
+  ".mjs",
+  ".css",
+  ".svg",
+  ".json",
+  ".wasm",
+  ".txt",
+]);
+const MIN_GZIP_BYTES = 1024;
+const MAX_GZIP_CACHE_ENTRIES = 64;
+const HASHED_ASSET_PATTERN = /^assets\/.+-[A-Za-z0-9_-]{6,}\.[A-Za-z0-9]+$/;
+const gzipCache = new Map<
+  string,
+  { size: number; gzipped: Uint8Array<ArrayBuffer> }
+>();
+
+/** Content-hashed Vite bundles under assets/ can be cached immutably by browsers. */
+export function isImmutableAssetPath(safe: string): boolean {
+  return HASHED_ASSET_PATTERN.test(safe);
+}
+
+/** True when the client advertises gzip support without q=0 rejection. */
+export function acceptsGzip(
+  acceptEncoding: string | null | undefined,
+): boolean {
+  if (!acceptEncoding) return false;
+  for (const part of acceptEncoding.split(",")) {
+    const [rawName, ...params] = part.trim().toLowerCase().split(";");
+    if (rawName.trim() !== "gzip") continue;
+    const qParam = params.map((p) => p.trim()).find((p) => p.startsWith("q="));
+    if (!qParam) return true;
+    const q = Number.parseFloat(qParam.slice(2));
+    return Number.isFinite(q) && q > 0;
+  }
+  return false;
+}
+
+/** Decide whether a static asset should be served gzip-compressed. */
+export function shouldGzipAsset(
+  ext: string,
+  byteLength: number,
+  acceptEncoding: string | null | undefined,
+): boolean {
+  return byteLength >= MIN_GZIP_BYTES &&
+    COMPRESSIBLE_EXTENSIONS.has(ext.toLowerCase()) &&
+    acceptsGzip(acceptEncoding);
+}
+
+async function gzipBytes(
+  bytes: Uint8Array<ArrayBuffer>,
+  cacheKey?: string,
+): Promise<Uint8Array<ArrayBuffer>> {
+  if (cacheKey) {
+    const cached = gzipCache.get(cacheKey);
+    if (cached && cached.size === bytes.byteLength) return cached.gzipped;
+  }
+  const stream = new Blob([bytes]).stream().pipeThrough(
+    new CompressionStream("gzip"),
+  );
+  const compressed = new Uint8Array(await new Response(stream).arrayBuffer());
+  if (cacheKey) {
+    if (gzipCache.size >= MAX_GZIP_CACHE_ENTRIES) {
+      const oldest = gzipCache.keys().next().value;
+      if (oldest !== undefined) gzipCache.delete(oldest);
+    }
+    gzipCache.set(cacheKey, { size: bytes.byteLength, gzipped: compressed });
+  }
+  return compressed;
+}
+
 function notFound() {
   return new Response("Not found", {
     status: 404,
@@ -75,7 +147,7 @@ export async function staticResponse(
     build?: string;
     pageSeed?: PageSeed;
   },
-  request?: { dest?: string | null },
+  request?: { dest?: string | null; acceptEncoding?: string | null },
 ): Promise<Response> {
   if (path === "/api" || path.startsWith("/api/")) {
     return Response.json({ code: "not_found" }, { status: 404 });
@@ -119,15 +191,28 @@ export async function staticResponse(
       },
     });
   };
-  const bytes = await staticFile(join(root, safe));
+  const fullPath = join(root, safe);
+  const bytes = await staticFile(fullPath);
   if (bytes !== null) {
-    if (extname(safe) === ".html") return html(bytes);
-    return new Response(bytes, {
-      headers: {
-        "content-type": types[extname(safe)] || "application/octet-stream",
-        "X-Content-Type-Options": "nosniff",
-      },
-    });
+    const ext = extname(safe);
+    if (ext === ".html") return html(bytes);
+    const headers: Record<string, string> = {
+      "content-type": types[ext] || "application/octet-stream",
+      "X-Content-Type-Options": "nosniff",
+    };
+    if (isImmutableAssetPath(safe)) {
+      headers["Cache-Control"] = "public, max-age=31536000, immutable";
+    }
+    if (shouldGzipAsset(ext, bytes.byteLength, request?.acceptEncoding)) {
+      const compressed = await gzipBytes(
+        bytes,
+        isImmutableAssetPath(safe) ? fullPath : undefined,
+      );
+      headers["Content-Encoding"] = "gzip";
+      headers["Vary"] = "Accept-Encoding";
+      return new Response(compressed, { headers });
+    }
+    return new Response(bytes, { headers });
   }
   if (
     (request?.dest && !NAVIGATION_DESTINATIONS.has(request.dest)) ||

@@ -185,7 +185,7 @@ test("closing the last breakdown cancels actual worker detail; finished cancels 
     connections.close();
     await requests.coordinator.stop();
     await bridge.stop();
-    db.close();
+    await db.close();
   }
 });
 
@@ -314,6 +314,6 @@ test("RPC read cancellation is connection-scoped and ignores completed, duplicat
   } finally {
     connections.close();
     await requests.coordinator.stop();
-    db.close();
+    await db.close();
   }
 });

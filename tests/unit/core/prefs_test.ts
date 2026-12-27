@@ -38,12 +38,12 @@ test("app storage retains every preference default, validator and params error",
     }
     assertEquals(prefs.get(), expected);
   } finally {
-    db.close();
+    await db.close();
   }
   const next = new OtkDb(root, migrations, { busyms: 5000 });
   try {
     assertEquals(new Prefs(next, prefsOptions).get(), expected);
   } finally {
-    next.close();
+    await next.close();
   }
 });

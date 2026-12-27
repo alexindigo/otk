@@ -87,7 +87,7 @@ test("Item #7a: scoped approvals emits snapshot to listeners when late-admitted 
   } finally {
     stop();
     approvals.close();
-    db.close();
+    await db.close();
   }
 });
 

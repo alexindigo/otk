@@ -213,7 +213,7 @@ test("native ready serves Send, an approval and two historical sessions while hi
   try {
     new PermissionStore(db).setAuto(approval.id, true);
   } finally {
-    db.close();
+    await db.close();
   }
   const port = Deno.listen({ hostname: "127.0.0.1", port: 0 });
   settings.server.port = port.addr.port;

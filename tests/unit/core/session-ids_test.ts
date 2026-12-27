@@ -48,7 +48,7 @@ const dump = (db: OtkDb) =>
     db.connection.prepare(`SELECT * FROM ${name} ORDER BY rowid`).all()
   );
 
-Deno.test("independent proven upgrades preserve references and join metadata contributors atomically", () => {
+Deno.test("independent proven upgrades preserve references and join metadata contributors atomically", async () => {
   const root = Deno.makeTempDirSync();
   const db = new OtkDb(root, migrations, { busyms: 5000 });
   try {
@@ -92,12 +92,12 @@ Deno.test("independent proven upgrades preserve references and join metadata con
       [{ session: "opcv2-ses_one" }, { session: "opcv1-ses_other" }],
     );
   } finally {
-    db.close();
+    await db.close();
     Deno.removeSync(root, { recursive: true });
   }
 });
 
-Deno.test("beta.1 references migrate atomically, merge only permitted collisions and preserve JSON", () => {
+Deno.test("beta.1 references migrate atomically, merge only permitted collisions and preserve JSON", async () => {
   const root = Deno.makeTempDirSync();
   const diagnostics: string[] = [];
   const upgrade = createSessionReferenceUpgrade(opencodeV1SessionID.legacy, {
@@ -199,12 +199,12 @@ Deno.test("beta.1 references migrate atomically, merge only permitted collisions
     const after = dump(db);
     upgrade(db);
     assertEquals(dump(db), after);
-    db.close();
+    await db.close();
     db = new OtkDb(root, migrations, { busyms: 5000 });
     upgrade(db);
     assertEquals(dump(db), after);
   } finally {
-    db.close();
+    await db.close();
     Deno.removeSync(root, { recursive: true });
   }
 });
@@ -221,7 +221,7 @@ for (
     "marker",
   ]
 ) {
-  Deno.test(`ID upgrade rolls back after ${failed} and retries after reopen`, () => {
+  Deno.test(`ID upgrade rolls back after ${failed} and retries after reopen`, async () => {
     const root = Deno.makeTempDirSync();
     let db = new OtkDb(root, migrations, { busyms: 5000 });
     try {
@@ -239,7 +239,7 @@ for (
         "injected failure",
       );
       assertEquals(dump(db), before);
-      db.close();
+      await db.close();
       db = new OtkDb(root, migrations, { busyms: 5000 });
       createSessionReferenceUpgrade(opencodeV1SessionID.legacy, {
         diagnose: () => {},
@@ -251,13 +251,13 @@ for (
         1,
       );
     } finally {
-      db.close();
+      await db.close();
       Deno.removeSync(root, { recursive: true });
     }
   });
 }
 
-Deno.test("conflicting task ownership aborts the entire ID upgrade", () => {
+Deno.test("conflicting task ownership aborts the entire ID upgrade", async () => {
   const root = Deno.makeTempDirSync();
   const db = new OtkDb(root, migrations, { busyms: 5000 });
   try {
@@ -273,12 +273,12 @@ Deno.test("conflicting task ownership aborts the entire ID upgrade", () => {
     );
     assertEquals(dump(db), before);
   } finally {
-    db.close();
+    await db.close();
     Deno.removeSync(root, { recursive: true });
   }
 });
 
-Deno.test("unknown references and malformed preferences survive with field-only diagnostics", () => {
+Deno.test("unknown references and malformed preferences survive with field-only diagnostics", async () => {
   const root = Deno.makeTempDirSync();
   const db = new OtkDb(root, migrations, { busyms: 5000 });
   try {
@@ -300,7 +300,7 @@ Deno.test("unknown references and malformed preferences survive with field-only 
     });
     assertEquals(diagnostics, ["task_sessions.session", "prefs.shellLayout"]);
   } finally {
-    db.close();
+    await db.close();
     Deno.removeSync(root, { recursive: true });
   }
 });
@@ -309,7 +309,7 @@ Deno.test("two independent startup contenders serialize the upgrade and publish 
   const root = Deno.makeTempDirSync();
   let db = new OtkDb(root, migrations, { busyms: 5000 });
   seed(db);
-  db.close();
+  await db.close();
   const owner =
     new URL("../../../core/features/session-ids.ts", import.meta.url).href;
   const code =
@@ -317,7 +317,7 @@ Deno.test("two independent startup contenders serialize the upgrade and publish 
       JSON.stringify(owner)
     }; const db = new OtkDb(${
       JSON.stringify(root)
-    }, [], {busyms: 5000}); try { createSessionReferenceUpgrade(opencodeV1SessionID.legacy, {diagnose() {}})(db); } finally { db.close(); }`;
+    }, [], {busyms: 5000}); try { createSessionReferenceUpgrade(opencodeV1SessionID.legacy, {diagnose() {}})(db); } finally { await db.close(); }`;
   try {
     const outcomes = await Promise.all(
       [0, 1].map(() =>
@@ -343,7 +343,7 @@ Deno.test("two independent startup contenders serialize the upgrade and publish 
     );
   } finally {
     try {
-      db.close();
+      await db.close();
     } catch { /* Closed parent before child startup. */ }
     Deno.removeSync(root, { recursive: true });
   }

@@ -225,7 +225,7 @@ test("stock WAL metadata and bounded API fallback reach revert, task cards and a
     console.info("Stock metadata evidence:", oc.root);
   } finally {
     for (const adapter of adapters) await adapter.core.stop();
-    store.close();
+    await store.close();
     await oc.stop();
     await fake.stop();
   }

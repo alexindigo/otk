@@ -87,6 +87,8 @@ export function SectionHeader(props: {
   compact?: boolean;
   sidebar?: boolean;
   path?: readonly boolean[];
+  origin?: "lamp" | "box";
+  surface?: "content" | "row";
   hasChildren?: boolean;
   controls?: string;
   leading?(): Element;
@@ -141,7 +143,11 @@ export function SectionHeader(props: {
         <TreeNode
           compact={props.compact}
           path={props.path}
-          selected={props.sidebar ? false : undefined}
+          origin={props.origin}
+          surface={props.surface}
+          selected={props.sidebar && props.surface !== "row"
+            ? false
+            : undefined}
           class={[
             "otk-section-tree",
             props.sidebar ? "otk-sidebar-tree" : "",

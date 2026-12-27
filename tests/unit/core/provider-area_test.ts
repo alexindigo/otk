@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals, assertThrows } from "@std/assert";
+import { assertEquals, assertRejects, assertThrows } from "@std/assert";
 import { DigestDb } from "@otk/store";
 import {
   openProviderArea,
@@ -14,6 +14,26 @@ const migrations = {
   }],
 };
 
+Deno.test("failed reader area open releases its file before a corrected reopen", async function testFailedOpen() {
+  const path = await Deno.makeTempDir();
+  try {
+    await assertRejects(() =>
+      openProviderArea(path, "fixture-reader", {
+        ...migrations,
+        migrations: [{ version: 1, sql: "invalid migration SQL" }],
+      })
+    );
+    const db = await openProviderArea(path, "fixture-reader", migrations);
+    try {
+      assertEquals(db.connection.prepare("SELECT * FROM records").all(), []);
+    } finally {
+      await db.close();
+    }
+  } finally {
+    await Deno.remove(path, { recursive: true });
+  }
+});
+
 Deno.test("reader area preserves legacy rows once without sharing its writes", async function testReaderArea() {
   const path = await Deno.makeTempDir();
   let original: DigestDb | undefined;
@@ -22,7 +42,7 @@ Deno.test("reader area preserves legacy rows once without sharing its writes", a
     original = new DigestDb(path, [migrations], { busyms: 0 });
     original.connection.exec("INSERT INTO records VALUES ('legacy')");
     assertThrows(() => providerAreaPath(path, "../escape"), TypeError);
-    reader = openProviderArea(path, "fixture-reader", migrations);
+    reader = await openProviderArea(path, "fixture-reader", migrations);
     assertEquals(
       reader.connection.prepare("SELECT value FROM records").get()?.value,
       "legacy",
@@ -32,16 +52,16 @@ Deno.test("reader area preserves legacy rows once without sharing its writes", a
       original.connection.prepare("SELECT value FROM records").get()?.value,
       "legacy",
     );
-    reader.close();
+    await reader.close();
     reader = undefined;
-    reader = openProviderArea(path, "fixture-reader", migrations);
+    reader = await openProviderArea(path, "fixture-reader", migrations);
     assertEquals(
       reader.connection.prepare("SELECT value FROM records").get()?.value,
       "private",
     );
   } finally {
-    reader?.close();
-    original?.close();
+    await reader?.close();
+    await original?.close();
     await Deno.remove(path, { recursive: true });
   }
 });
@@ -74,7 +94,7 @@ Deno.test("reader area applies pending provider data migrations to imported lega
     original.connection.exec(
       "INSERT INTO scan_state VALUES ('s1', 0, 7)",
     );
-    reader = openProviderArea(path, "fixture-scan", v2);
+    reader = await openProviderArea(path, "fixture-scan", v2);
     const imported = reader.connection.prepare(
       "SELECT dirty, complete_revision FROM scan_state WHERE session_id='s1'",
     ).get();
@@ -94,8 +114,8 @@ Deno.test("reader area applies pending provider data migrations to imported lega
       { dirty: 0, complete_revision: 7 },
     );
   } finally {
-    reader?.close();
-    original?.close();
+    await reader?.close();
+    await original?.close();
     await Deno.remove(path, { recursive: true });
   }
 });

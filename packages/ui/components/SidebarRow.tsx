@@ -12,6 +12,7 @@ import "./SidebarRow.css" with { type: "text" };
 
 type Frame = {
   selected: boolean;
+  navigation?: boolean;
   class: string;
   ref?: (el: HTMLElement) => void;
   // Pending class, accessibility and style come only from the unsettled port.
@@ -33,8 +34,8 @@ export function SidebarFrame(
       }}
       {...selection({
         class: `otk-sidebar-frame ${props.frame.class}${
-          paint() ? ` ${paint()!.class}` : ""
-        }`,
+          props.frame.navigation ? " otk-navigation" : ""
+        }${paint() ? ` ${paint()!.class}` : ""}`,
         kind: "current",
         selected: props.frame.selected,
       })}
@@ -74,6 +75,7 @@ export function SidebarLampAction(props: {
 
 /** Tree owns disclosure, depth and the lamp. SidebarRow owns row content. */
 export default function SidebarRow(props: {
+  artwork?: boolean;
   avatar?: { name: string; color?: string };
   title?: {
     text: string;
@@ -98,17 +100,19 @@ export default function SidebarRow(props: {
   function Main() {
     return (
       <>
-        <span class="otk-sidebar-slot otk-sidebar-icon">
-          <Show when={props.avatar}>
-            {(avatar) => (
-              <ProjectAvatar
-                size="compact"
-                name={avatar().name}
-                color={avatar().color}
-              />
-            )}
-          </Show>
-        </span>
+        <Show when={props.artwork !== false}>
+          <span class="otk-sidebar-slot otk-sidebar-icon">
+            <Show when={props.avatar}>
+              {(avatar) => (
+                <ProjectAvatar
+                  size="compact"
+                  name={avatar().name}
+                  color={avatar().color}
+                />
+              )}
+            </Show>
+          </span>
+        </Show>
         <span
           class="otk-sidebar-slot otk-sidebar-label"
           data-row-title
@@ -143,7 +147,12 @@ export default function SidebarRow(props: {
     );
   }
   const row = () => (
-    <span class={["otk-sidebar-row", { "is-flat": props.flat }]}>
+    <span
+      class={["otk-sidebar-row", {
+        "is-flat": props.flat,
+        "has-no-artwork": props.artwork === false,
+      }]}
+    >
       <span class="otk-sidebar-row-grid">
         <Show
           when={props.action && !props.editing}

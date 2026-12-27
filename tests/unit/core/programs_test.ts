@@ -76,9 +76,9 @@ async function setup(runtime?: ProgramContainerRuntime) {
     a,
     b,
     c,
-    close() {
+    async close() {
       programs.close();
-      db.close();
+      await db.close();
     },
   };
 }
@@ -169,7 +169,7 @@ test("D129: a program choice survives regrouping until cleared", async () => {
     programs.delete("u", zeta);
     assertEquals(frame().members[a], undefined);
   } finally {
-    close();
+    await close();
   }
 });
 
@@ -195,7 +195,7 @@ test("program delete receipts apply D129 fallback and D84 owner dismissal", asyn
     assertEquals(automatic!.members[b], { program: alpha.id, by: "auto" });
     assertEquals(automatic!.members[a], undefined);
   } finally {
-    close();
+    await close();
   }
 });
 
@@ -235,7 +235,7 @@ test("program assignment receipt carries the same membership and rank owners pub
       unlisten();
     }
   } finally {
-    close();
+    await close();
   }
 });
 
@@ -260,7 +260,7 @@ test("execution publishes owner kind even when the explicit setting equals its d
     assertObjectMatch(target(a), { targetKind: "container-custom" });
     assertObjectMatch(target(b), { targetKind: "container-default" });
   } finally {
-    close();
+    await close();
   }
 });
 
@@ -429,7 +429,7 @@ test("execution profile publications follow lifecycle and retain old containers 
       profiles: [{ key: "p-work", status: "running", scopes: [] }],
     });
   } finally {
-    close();
+    await close();
   }
 });
 
@@ -532,7 +532,7 @@ test("path edits publish one programs revision and recompute just the affected c
     assertEquals(updates, ["A", "A", "B"]);
     assertEquals(programs.frame("u").revision, after.revision + 1);
   } finally {
-    close();
+    await close();
   }
 });
 
@@ -642,7 +642,7 @@ test("execution publishes the full project, program and Other precedence matrix"
     });
     assertEquals(programs.store.policies.execution(auto), undefined);
   } finally {
-    close();
+    await close();
   }
 });
 
@@ -764,7 +764,7 @@ test("project retirement keeps the survivor's execution and reports the discarde
     });
     stop();
   } finally {
-    close();
+    await close();
   }
 });
 
@@ -829,7 +829,7 @@ test("Other's container setting is server-scoped and independent of the running 
       restarted.close();
     }
   } finally {
-    close();
+    await close();
   }
 });
 
@@ -849,7 +849,7 @@ test("auto grouping survives reopening without overriding choices or reviving a 
     });
     programs.delete("u", zeta.id);
   } finally {
-    close();
+    await close();
   }
   const db = new OtkDb(path, [projectsMigrations, programsMigrations], {
     busyms: 5000,
@@ -880,7 +880,7 @@ test("auto grouping survives reopening without overriding choices or reviving a 
     });
   } finally {
     reopened.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -948,7 +948,7 @@ test("programs honor explicit choices and stable automatic admission", async () 
     ]);
     assertEquals(programs.frame("other").programs, []);
   } finally {
-    close();
+    await close();
   }
 });
 
@@ -984,7 +984,7 @@ test("assignment and move commit together; merge forgets only the retired ID", a
     programs.delete("u", first);
     assertEquals(programs.frame("u").members[a]?.program ?? null, null);
   } finally {
-    close();
+    await close();
   }
 });
 
@@ -1131,7 +1131,7 @@ test("readStartupPathMaterializations recovers a committed Docker profile staged
     // Subsequent scope defaults written after crash stay intact when the empty handover recovers.
     paths.replace({ scope }, defaults);
   } finally {
-    db.close();
+    await db.close();
   }
 
   // Without witness proof, only the finalized legacy record is returned.
@@ -1167,6 +1167,6 @@ test("readStartupPathMaterializations recovers a committed Docker profile staged
     assertEquals(paths.list({ instance: committedKey }), []);
     assertEquals(paths.list({ scope }), defaults);
   } finally {
-    verify.close();
+    await verify.close();
   }
 });

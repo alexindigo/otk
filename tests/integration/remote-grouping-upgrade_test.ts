@@ -137,7 +137,7 @@ test("D128/D129: added and template-discovered zero-session projects follow late
     gate.resolve();
     await inbox.stopDependencies();
     inbox.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -346,7 +346,7 @@ test("D84 upgrade groups existing clones without resurfacing or losing user stat
     s.projects.inactive(user, clone, true);
     expected = await rows(before);
   } finally {
-    before.close();
+    await before.close();
   }
 
   for (const restart of [false, true]) {
@@ -486,7 +486,7 @@ test("D84 upgrade groups existing clones without resurfacing or losing user stat
       entriesReady.resolve();
       await inbox.stopDependencies();
       inbox.close();
-      db.close();
+      await db.close();
     }
   }
 });

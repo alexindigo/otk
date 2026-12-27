@@ -164,13 +164,14 @@ export function createServerCatalogs(o: {
             files: true,
             ...route,
           }),
-        demand: (directory, kinds, intent, signal) =>
+        demand: (directory, kinds, intent, signal, known) =>
           o.connection(id).rpc.call("catalogs.demand", {
             directory,
             kinds,
             intent,
+            ...known,
             ...route,
-          }, signal).then(() => {}),
+          }, signal),
         refresh: (directory, kinds, signal) =>
           o.connection(id).rpc.call("catalogs.refresh", {
             directory,

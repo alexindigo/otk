@@ -186,6 +186,6 @@ test("equal native input IDs route by their issued owner, and location forms agg
     await Promise.all(
       [...instances.values()].map((instance) => instance.stop()),
     );
-    db.close();
+    await db.close();
   }
 });

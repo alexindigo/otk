@@ -125,7 +125,7 @@ test("independent HTTP composition holds cookie headers until result and consume
     await http.stop();
     await adapter.stop();
     await server.shutdown();
-    db.close();
+    await db.close();
   }
 });
 

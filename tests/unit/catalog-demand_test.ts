@@ -442,10 +442,12 @@ Deno.test("catalog demand: readiness follows an accepted native generation inste
     paths: { style: "posix", separator: "/" },
     values: { agents: { state: "digesting", revision: 0 } },
   });
+  let demands = 0;
   const owner = createDirectoryCatalogs({
     codecs: createCatalogCodecs(),
     watch: () => ({ result: Promise.resolve(initial("old")), release() {} }),
     demand: () => {
+      if (++demands > 1) return Promise.resolve(null); // An older server.
       started.resolve();
       return pending.promise;
     },

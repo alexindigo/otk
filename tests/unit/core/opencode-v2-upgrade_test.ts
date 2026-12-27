@@ -81,13 +81,13 @@ function fixture() {
         INSERT INTO session_v2 VALUES('ses_one','p','/repo',NULL,1,1);
         INSERT INTO session VALUES('ses_one','/repo',1);`);
     },
-    close() {
-      store.close();
+    async close() {
+      await store.close();
       Deno.removeSync(root, { recursive: true });
     },
   };
 }
-Deno.test("V2 proven reference upgrade preserves all allowlisted receipts and foreign locations", () => {
+Deno.test("V2 proven reference upgrade preserves all allowlisted receipts and foreign locations", async () => {
   const f = fixture();
   try {
     assertEquals(
@@ -182,10 +182,10 @@ Deno.test("V2 proven reference upgrade preserves all allowlisted receipts and fo
     Deno.removeSync(f.nativePath);
     assertEquals(migrateV1ToV2(f.store, f.nativePath).rewritten, 0);
   } finally {
-    f.close();
+    await f.close();
   }
 });
-Deno.test("V2 reference collision rolls back every owner and the marker", () => {
+Deno.test("V2 reference collision rolls back every owner and the marker", async () => {
   const f = fixture();
   try {
     f.db.exec(
@@ -209,6 +209,6 @@ Deno.test("V2 reference collision rolls back every owner and the marker", () => 
       "opcv1-ses_one",
     );
   } finally {
-    f.close();
+    await f.close();
   }
 });

@@ -1,9 +1,10 @@
 /* SPDX-License-Identifier: LGPL-3.0-only */
 .otk-section-label {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-rows: minmax(var(--row-compact), auto);
   align-items: center;
   min-inline-size: 0;
-  padding-inline-start: var(--selection-mark);
   color: var(--otk-fg-faint);
   border-radius: var(--radius-row);
 }
@@ -11,6 +12,7 @@
   display: none;
 }
 .otk-section-toggle {
+  grid-area: 1 / 1;
   --disclosure-gutter: var(--tree-indent);
   flex: 1 1 auto;
   min-inline-size: 0;
@@ -20,6 +22,7 @@
 }
 .otk-section-name {
   text-transform: uppercase;
+  letter-spacing: .08em;
   margin-inline-start: var(--space-1);
 }
 .otk-section-toggle:hover {
@@ -27,8 +30,12 @@
   background: var(--otk-hover);
 }
 .otk-section-label.is-compact {
+  display: flex;
   justify-content: center;
   padding-inline: 0;
+}
+.otk-section-label:has(.otk-section-edit) {
+  display: flex;
 }
 .otk-section-label.is-compact .otk-section-toggle {
   --disclosure-gutter: var(--icon-compact);

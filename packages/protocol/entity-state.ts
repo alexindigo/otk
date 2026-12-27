@@ -133,6 +133,8 @@ export interface EntityState {
   evidence?: SessionEvidence;
   /** Published only for the socket's selected session; independent of its lamp. */
   composerLink?: ComposerLinkState;
+  /** Published only for the socket's selected session; owning task entity key. */
+  taskKey?: string;
   /** D66/D58: ordered helpers belonging to this task. */
   helpers?: TaskHelpers;
   /** Fresh shell inventory belonging only to this session. */

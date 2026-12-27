@@ -833,3 +833,105 @@ Deno.test("digitalocean static mode: status, start/stop, public vs private IPv4,
     await Deno.remove(stateDir, { recursive: true });
   }
 });
+
+Deno.test("digitalocean pool.fork checkpoints droplet destroyMeta unconditionally for non-volume forks", async () => {
+  const secretToken = "dop_v1_checkpoint_test_token";
+  const dropletId = 700_123;
+  const server = Deno.serve(
+    { hostname: "127.0.0.1", port: 0, onListen() {} },
+    async (req) => {
+      if (req.headers.get("authorization") !== `Bearer ${secretToken}`) {
+        return Response.json({ message: "Unauthorized" }, { status: 401 });
+      }
+      const url = new URL(req.url);
+      if (req.method === "POST" && url.pathname === "/v2/droplets") {
+        await req.json();
+        return Response.json({
+          droplet: {
+            id: dropletId,
+            name: "otk-fork-checkpoint",
+            status: "active",
+            networks: {
+              v4: [{ ip_address: "203.0.113.77", type: "public" }],
+            },
+          },
+        });
+      }
+      if (
+        req.method === "GET" && url.pathname === `/v2/droplets/${dropletId}`
+      ) {
+        return Response.json({
+          droplet: {
+            id: dropletId,
+            name: "otk-fork-checkpoint",
+            status: "active",
+            networks: {
+              v4: [{ ip_address: "203.0.113.77", type: "public" }],
+            },
+          },
+        });
+      }
+      return Response.json({ message: "Unhandled" }, { status: 404 });
+    },
+  );
+
+  const stateDir = await Deno.makeTempDir({ prefix: "otk-do-checkpoint-" });
+  const fakeSsh: SshSpawner = (args): SshProcess => {
+    const nonce = extractNonce(args);
+    return {
+      stdin: new WritableStream<Uint8Array>(),
+      stdout: streamFromBytes(new Uint8Array(0)),
+      stderr: streamFromBytes(enc.encode(`\nOTK-EXIT:${nonce}:0:\n`)),
+      status: Promise.resolve({ code: 0 }),
+      kill() {},
+    };
+  };
+
+  try {
+    const provider = createDigitalOceanProvider({
+      apiBaseUrl: `http://127.0.0.1:${server.addr.port}/v2`,
+      ssh: fakeSsh,
+      knownHostsStore: new KnownHostsStore(stateDir),
+      stateDir,
+      resolveSecret: () => Promise.resolve(secretToken),
+      readyPollIntervalMs: 5,
+    });
+
+    const poolRecord = makeTargetRecord("do-pool-plain", {
+      apiTokenRef: "env:DO_API_TOKEN",
+      image: "ubuntu-24-04-x64",
+      size: "s-4vcpu-8gb",
+      region: "sfo3",
+      sshUser: "tester",
+      workspace: "/home/tester/work",
+      sshKeyPath: "/home/user/.ssh/do_ed25519",
+      sshKeyIds: "445566",
+      maxInstances: 2,
+      maxTtlHours: 2,
+      networkType: "public",
+    }, "pool");
+
+    const checkpoints: Array<[string, Record<string, unknown>]> = [];
+    const result = await provider.pool!.fork(poolRecord, {
+      instanceID: "f-plain-01",
+      installID: "install-test",
+      ttlExpiresAt: Date.now() + 3_600_000,
+      recordDestroyMeta: (ref, meta) => checkpoints.push([ref, { ...meta }]),
+    });
+
+    assertEquals(result.externalRef, String(dropletId));
+    assertEquals(checkpoints.length, 1);
+    assertEquals(checkpoints[0][0], String(dropletId));
+    assertEquals(checkpoints[0][1], {
+      provider: "digitalocean",
+      instanceID: "f-plain-01",
+      installID: "install-test",
+      apiTokenRef: "env:DO_API_TOKEN",
+      region: "sfo3",
+      dropletId,
+    });
+  } finally {
+    await server.shutdown();
+    await Deno.remove(stateDir, { recursive: true });
+  }
+});

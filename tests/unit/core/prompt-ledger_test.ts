@@ -303,7 +303,7 @@ test("the enqueue receipt owns the input before the native send and Recall retir
     );
   } finally {
     ledger.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -367,7 +367,7 @@ test("Stop returns only the shared unstarted queue, leaving handed, unknown and 
     );
   } finally {
     ledger.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -445,7 +445,7 @@ test("2.240 Check send retains verified absence for Recall, never offers a resen
     assertEquals(mutations, 0);
   } finally {
     ledger.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -496,9 +496,9 @@ async function composed(
     ledger,
     store: new PromptLedgerStore<LedgerState>(db),
     start: () => ledger.start(lane, "local"),
-    [Symbol.dispose]() {
+    async [Symbol.asyncDispose]() {
       ledger.close();
-      db.close();
+      await db.close();
     },
   };
 }
@@ -535,7 +535,7 @@ async function until<T>(read: () => T, done: (value: T) => boolean) {
 
 test("2.249 V2: Queue prompts reach native admission in order while helpers keep the session busy", async () => {
   const posts: string[] = [];
-  using app = await composed(v2, (input) => {
+  await using app = await composed(v2, (input) => {
     posts.push(`${input.messageID}:${input.delivery}`);
     return Promise.resolve({
       messageID: input.messageID!,
@@ -589,7 +589,7 @@ test("2.249 V2: Queue prompts reach native admission in order while helpers keep
 
 test("V1 holds a Queue prompt with its named limit, then hands it once at a qualified idle", async () => {
   const posts: string[] = [];
-  using app = await composed(v1, (input) => {
+  await using app = await composed(v1, (input) => {
     posts.push(`${input.messageID}:${input.delivery}`);
     return Promise.resolve({ messageID: input.messageID!, state: "accepted" });
   });
@@ -640,7 +640,7 @@ test("V1 holds a Queue prompt with its named limit, then hands it once at a qual
 
 test("a command and a shell record go to their own ports at once, while a reply runs", async () => {
   const posts: string[] = [];
-  using app = await composed(v1, (input) => {
+  await using app = await composed(v1, (input) => {
     posts.push(`prompt:${input.messageID}`);
     return Promise.resolve({ messageID: input.messageID!, state: "accepted" });
   }, {
@@ -853,7 +853,7 @@ test("2.275: a held selection change is not re-handed when a permission is asked
   const world = { busy: true, posts: [] as string[] };
   let handoffs = 0;
   const port = selectionPort(world);
-  using app = await composed(v2, (input) => {
+  await using app = await composed(v2, (input) => {
     handoffs++;
     return port(input) as Promise<PromptReceipt>;
   });
@@ -906,7 +906,7 @@ test("2.275: a held selection change is not re-handed when a permission is asked
 
 test("a restarted ledger hands a restored selection wait once when the session is already idle", async () => {
   const world = { busy: false, posts: [] as string[] };
-  using app = await composed(
+  await using app = await composed(
     v2,
     selectionPort(world) as (input: PromptInput) => Promise<PromptReceipt>,
   );
@@ -1000,7 +1000,7 @@ test("2.320 admitKnownLedgerSession and enqueue admit known persistent sessions 
     );
   } finally {
     ledger.close();
-    db.close();
+    await db.close();
   }
 });
 
@@ -1059,6 +1059,6 @@ test("2.345: a held record projects its edited selection, never its captured con
     );
   } finally {
     ledger.close();
-    db.close();
+    await db.close();
   }
 });

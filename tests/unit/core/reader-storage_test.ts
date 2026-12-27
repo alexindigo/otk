@@ -38,7 +38,7 @@ test("shared storage wakes its reader only once a blocked write has committed", 
     });
   } finally {
     lock?.close();
-    area.close();
+    await area.close();
   }
 });
 
@@ -57,15 +57,15 @@ test("adapter and reader share a durable namespace unique to the instance", asyn
         call,
       );
     } finally {
-      reader.close();
+      await reader.close();
     }
     assertEquals(await adapter.storage.get({ key }, call), {
       value: { id: "test", title: "Native" },
     });
     assertEquals(await other.storage.get({ key }, call), {});
   } finally {
-    adapter.close();
-    other.close();
+    await adapter.close();
+    await other.close();
   }
 });
 
@@ -96,8 +96,8 @@ test("instance record import keeps worker records and does not restore removed l
     await importInstanceRecords(prior.storage, shared.storage, call);
     assertEquals(await shared.storage.get({ key: "retained/item" }, call), {});
   } finally {
-    shared.close();
-    prior.close();
+    await shared.close();
+    await prior.close();
   }
 });
 
@@ -144,8 +144,8 @@ Deno.test("reader records survive generation close inside their own area", async
     assertEquals(await storage.get({ key: "batch/b" }, call), { value: 2 });
     await storage.delete({ key: "batch/b" }, call);
   } finally {
-    second.close();
-    first.close();
+    await second.close();
+    await first.close();
     const reloaded = openReaderStorage(join(root, "first"));
     try {
       assertEquals(await reloaded.storage.get({ key: "batch/a" }, call), {
@@ -153,7 +153,7 @@ Deno.test("reader records survive generation close inside their own area", async
       });
       assertEquals(await reloaded.storage.get({ key: "batch/b" }, call), {});
     } finally {
-      reloaded.close();
+      await reloaded.close();
       await Deno.remove(root, { recursive: true });
     }
   }
@@ -192,7 +192,7 @@ test("legacy provider-scoped settled request records migrate into reader storage
       value: "1",
     });
   } finally {
-    shared.close();
-    legacyDb.close();
+    await shared.close();
+    await legacyDb.close();
   }
 });

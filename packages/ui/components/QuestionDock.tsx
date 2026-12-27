@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { tooltip } from "./tooltip.ts";
 import {
   createPrimaryAction,
   type QuestionForm,

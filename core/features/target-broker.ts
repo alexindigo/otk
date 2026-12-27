@@ -233,7 +233,23 @@ export function createBoundedByteStream(
   }, new CountQueuingStrategy({ highWaterMark: 1 }));
 }
 
+/** Return true for expected pool/scope contention errors (HTTP 429) that should log concisely. */
+export function isExpectedLimitError(error: unknown): error is TargetError {
+  return error instanceof TargetError &&
+    (error.code === "pool_limit" || error.code === "scope_limit");
+}
+
+/** Format a single-line broker error summary without stack-trace spam. */
+export function formatBrokerError(context: string, error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  return `target-broker ${context}: ${message}`;
+}
+
 function defaultOnError(context: string, error: unknown): void {
+  if (isExpectedLimitError(error)) {
+    console.warn(formatBrokerError(context, error));
+    return;
+  }
   console.error(`target-broker ${context}:`, error);
 }
 
@@ -726,8 +742,10 @@ export async function answerTargetBrokerRequest(
           return {
             id: target.id,
             label: target.label,
+            provider: target.provider,
             mode,
             state: "pool",
+            capacity: feature.poolCapacity(target),
             workspace,
             capabilities: target.capabilities,
           };
@@ -741,6 +759,7 @@ export async function answerTargetBrokerRequest(
         return {
           id: target.id,
           label: target.label,
+          provider: target.provider,
           mode,
           state,
           workspace,

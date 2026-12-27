@@ -161,7 +161,7 @@ test("admitted transcript content is durable before fanout, even without recipie
     await acknowledged(host.sink);
     assertEquals(writes, 1);
   } finally {
-    reader.close();
+    await reader.close();
     await app.stop();
   }
 });
@@ -207,7 +207,7 @@ test("offscreen native transcript mutations update only held content without fan
     await acknowledged(host.sink);
     assertEquals(bodies(), []);
   } finally {
-    reader.close();
+    await reader.close();
     await app.stop();
   }
 });
@@ -246,7 +246,7 @@ test("native transcript repair invalidates only the affected held records", asyn
     await acknowledged(host.sink);
     assertEquals(ids(), []);
   } finally {
-    reader.close();
+    await reader.close();
     await app.stop();
   }
 });
@@ -708,7 +708,7 @@ test("upgraded user DB restores ownership after tombstone, eviction and restart"
   const legacy = new OtkDb(cfg.state.path, [prefsMigrations], cfg.storage);
   const before = legacy.connection.prepare("SELECT * FROM otk_migrations")
     .all();
-  legacy.close();
+  await legacy.close();
   const host = publisher("host");
   const app = await startApplication(cfg, host.instances, cfg.state.path);
   try {
@@ -749,7 +749,7 @@ test("upgraded user DB restores ownership after tombstone, eviction and restart"
         has_clock: 1,
       }]);
     } finally {
-      db.close();
+      await db.close();
     }
   } finally {
     await reopened.stop();

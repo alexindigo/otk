@@ -539,7 +539,7 @@ test("PromptLedger holds prompts with session-operation while migrating and deli
     ledger.close();
     pubA.stop();
     pubB.stop();
-    db.close();
+    await db.close();
   }
 });
 
@@ -638,7 +638,7 @@ test("prepareTerminalCreate waits out migration and re-resolves container PTY ta
   } finally {
     pubA.stop();
     pubB.stop();
-    db.close();
+    await db.close();
   }
 });
 

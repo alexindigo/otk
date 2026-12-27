@@ -77,7 +77,7 @@ Deno.test("startup evidence uses distinct durable session owners and only occupi
     );
     assertEquals(profiles.occupiedSlots(new Set()), new Set());
   } finally {
-    db.close();
+    await db.close();
     await Deno.remove(directory, { recursive: true });
   }
 });
@@ -120,7 +120,7 @@ Deno.test("first start records only the supplied upgrade evidence and never seed
       new Map([["first", false], ["second", false], ["third", true]]),
     );
   } finally {
-    db.close();
+    await db.close();
     await Deno.remove(directory, { recursive: true });
   }
 });
@@ -154,7 +154,7 @@ Deno.test("first start with no session evidence persists all adapters off", asyn
     );
     assertEquals(store.list(), off);
   } finally {
-    db.close();
+    await db.close();
     await Deno.remove(directory, { recursive: true });
   }
 });

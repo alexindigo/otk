@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
+import { inboxRequestMetadata } from "@otk/protocol";
 import {
   placeProjectRow,
   projectBranchPlacement,
@@ -87,4 +88,81 @@ Deno.test("branch placement preserves the manual mark and only live children lif
     inactive: false,
     inactivePolicy: true,
   });
+  const groupedInactiveChild = placeProjectRow({
+    ...quiet,
+    inactive: true,
+    lifecycle: {
+      archived: false,
+      topology: {
+        repoID: "repo",
+        canonicalRoot: "/repo",
+        leafDirectory: "/repo-wt",
+        parentDirectory: "/repo",
+        group: "github.com/org/repo",
+      },
+    },
+  });
+  assertEquals(groupedInactiveChild.section, "live");
+  assertEquals(groupedInactiveChild.inactivePolicy, true);
+  assertEquals(
+    projectBranchPlacement(parent, [archived, groupedInactiveChild]),
+    undefined,
+  );
+});
+
+Deno.test("explicitly added projects stay live even with zero sessions until marked inactive or archived", () => {
+  assertEquals(
+    placeProjectRow({
+      status: "none",
+      inactive: false,
+      added: true,
+      hasSessions: false,
+    }),
+    {
+      section: "live",
+      annotation: undefined,
+      group: "active",
+      inactive: false,
+    },
+  );
+  assertEquals(
+    placeProjectRow({
+      status: "none",
+      inactive: true,
+      added: true,
+      hasSessions: false,
+    }).section,
+    "inactive",
+  );
+  assertEquals(
+    placeProjectRow({
+      lifecycle: { archived: true },
+      status: "none",
+      inactive: false,
+      added: true,
+      hasSessions: false,
+    }).section,
+    "archived",
+  );
+  assertEquals(
+    placeProjectRow({
+      lifecycle: {
+        archived: false,
+        topology: {
+          repoID: "repo",
+          canonicalRoot: "/repo",
+          leafDirectory: "/repo-wt",
+          parentDirectory: "/repo",
+          group: "github.com/org/repo",
+        },
+      },
+      status: "none",
+      inactive: true,
+      added: true,
+      hasSessions: false,
+    }).section,
+    "discovered",
+  );
+  assertEquals(inboxRequestMetadata["projects.add"].suppressLamp, true);
+  assertEquals(inboxRequestMetadata["projects.inactive"].suppressLamp, true);
 });

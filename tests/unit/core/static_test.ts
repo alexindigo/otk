@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
 import { join } from "@std/path";
-import { staticResponse } from "../../../core/http/static.ts";
+import {
+  acceptsGzip,
+  isImmutableAssetPath,
+  shouldGzipAsset,
+  staticResponse,
+} from "../../../core/http/static.ts";
 import { tempDir, test } from "../../support/resources.ts";
 
 test("static owner resolves regular files and SPA paths by type with mount-relative HTML", async () => {
@@ -118,4 +123,50 @@ test("static owner uses bundled fallback when the configured index is absent or 
       assertEquals(await response.text(), bundled, path);
     }
   }
+});
+
+test("2.375: hashed static bundles set immutable Cache-Control and gzip compress when accepted", async () => {
+  assertEquals(isImmutableAssetPath("assets/index-CCn42Emx.js"), true);
+  assertEquals(isImmutableAssetPath("assets/index-ZipdYuFT.css"), true);
+  assertEquals(isImmutableAssetPath("assets/app.js"), false);
+  assertEquals(isImmutableAssetPath("index.html"), false);
+  assertEquals(acceptsGzip("gzip, deflate, br"), true);
+  assertEquals(acceptsGzip("br, gzip;q=0"), false);
+  assertEquals(acceptsGzip(null), false);
+  assertEquals(shouldGzipAsset(".js", 2048, "gzip"), true);
+  assertEquals(shouldGzipAsset(".js", 100, "gzip"), false);
+  assertEquals(shouldGzipAsset(".png", 4096, "gzip"), false);
+
+  const root = await tempDir("static-gzip-");
+  await Deno.mkdir(join(root, "assets"));
+  const body = "export const payload = '" + "a".repeat(4000) + "';\n";
+  await Deno.writeTextFile(join(root, "assets/index-AbCd1234.js"), body);
+
+  const plain = await staticResponse("/assets/index-AbCd1234.js", {
+    staticRoot: root,
+  });
+  assertEquals(
+    plain.headers.get("cache-control"),
+    "public, max-age=31536000, immutable",
+  );
+  assertEquals(plain.headers.get("content-encoding"), null);
+  assertEquals(await plain.text(), body);
+
+  const compressed = await staticResponse(
+    "/assets/index-AbCd1234.js",
+    { staticRoot: root },
+    { acceptEncoding: "gzip, deflate, br" },
+  );
+  assertEquals(
+    compressed.headers.get("cache-control"),
+    "public, max-age=31536000, immutable",
+  );
+  assertEquals(compressed.headers.get("content-encoding"), "gzip");
+  assertEquals(compressed.headers.get("vary"), "Accept-Encoding");
+  const gzBytes = new Uint8Array(await compressed.arrayBuffer());
+  assertEquals(gzBytes.byteLength < body.length / 4, true);
+  const inflated = await new Response(
+    new Blob([gzBytes]).stream().pipeThrough(new DecompressionStream("gzip")),
+  ).text();
+  assertEquals(inflated, body);
 });

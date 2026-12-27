@@ -104,7 +104,7 @@ async function setup(
     },
     async close() {
       await coordinator.stop();
-      db.close();
+      await db.close();
     },
   };
 }

@@ -292,7 +292,7 @@ test("metadata feature registrations declare local atomic recovery and volatile 
     );
   } finally {
     f.inbox.close();
-    f.db.close();
+    await f.db.close();
   }
 });
 
@@ -352,7 +352,7 @@ for (const history of [false, true]) {
       }
     } finally {
       f.inbox.close();
-      f.db.close();
+      await f.db.close();
     }
   });
 }
@@ -694,7 +694,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     approvals.close();
     outbox.close();
     f.inbox.close();
-    f.db.close();
+    await f.db.close();
   }
 });
 
@@ -802,7 +802,7 @@ test("retained history RPC delegates an opaque page and rejects invalid or unsup
     assertEquals(calls.length, 3);
   } finally {
     f.inbox.close();
-    f.db.close();
+    await f.db.close();
   }
 });
 
@@ -910,7 +910,7 @@ for (
       held.resolve();
       await coordinator.stop();
       f.inbox.close();
-      f.db.close();
+      await f.db.close();
     }
   });
 }
@@ -1110,6 +1110,6 @@ test("real metadata actions settle with their writes and replay original results
     for (const stop of stops) stop();
     await coordinator.stop();
     f.inbox.close();
-    f.db.close();
+    await f.db.close();
   }
 });

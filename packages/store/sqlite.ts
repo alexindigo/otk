@@ -179,6 +179,7 @@ export class SqliteDb {
   readonly #storage: StorageConnection;
   readonly #checkpointer?: WalCheckpointController;
   #closed = false;
+  #closing?: Promise<void>;
   constructor(
     statePath: string,
     filename: string,
@@ -199,6 +200,9 @@ export class SqliteDb {
     this.availability = options.availability ?? processStorage;
     const owner = this.availability;
     const guard = <T>(operation: string, run: () => T): T => {
+      if (this.#closed && operation !== "close") {
+        throw new Error("SQLite database is closed");
+      }
       try {
         return run();
       } catch (cause) {
@@ -321,7 +325,7 @@ export class SqliteDb {
       logSettings(db, options.diagnostic);
       this.#storage = owner.register(path, this.#probeWrite);
     } catch (error) {
-      this.#checkpointer?.terminate();
+      // Checkpoint workers are lazy: no work is admitted during construction.
       try {
         db.close();
       } catch (cleanup) {
@@ -353,21 +357,21 @@ export class SqliteDb {
   drainCheckpoints(): Promise<CheckpointDrainResult | undefined> {
     return this.#checkpointer?.drain() ?? Promise.resolve(undefined);
   }
-  /** Drain background checkpoints before closing the SQLite writer connection. */
-  async closeAsync(): Promise<void> {
+  /** Refuse new work immediately and join release of every owned connection. */
+  close(): Promise<void> {
+    if (this.#closing) return this.#closing;
+    this.#closed = true;
+    return this.#closing = this.#close();
+  }
+  async #close(): Promise<void> {
     try {
       await this.drainCheckpoints();
     } finally {
-      this.close();
-    }
-  }
-  close(): void {
-    this.#closed = true;
-    this.#checkpointer?.terminate();
-    try {
-      this.connection.close();
-    } finally {
-      this.#storage.close();
+      try {
+        this.connection.close();
+      } finally {
+        this.#storage.close();
+      }
     }
   }
 }

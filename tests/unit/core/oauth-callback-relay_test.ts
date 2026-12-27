@@ -302,6 +302,6 @@ test("providers.start advertises paste for loopback auto OAuth and providers.com
   } finally {
     for (const release of deferred) release();
     await server.shutdown();
-    db.close();
+    await db.close();
   }
 });

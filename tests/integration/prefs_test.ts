@@ -11,14 +11,14 @@ import { OtkDb, prefsMigrations } from "@otk/store";
 test("old server text size seeds the page but is no longer a preference", async () => {
   const fake = new FakeLlm(), oc = await selectedNative(fake);
   const server = await SidecarTest.start(oc, {}, {
-    beforeStart(statePath) {
+    async beforeStart(statePath) {
       const db = new OtkDb(statePath, [prefsMigrations], { busyms: 5000 });
       try {
         db.connection.prepare(
           "INSERT INTO prefs(key, value, updated) VALUES (?, ?, ?)",
         ).run("textSize", '"125"', 1);
       } finally {
-        db.close();
+        await db.close();
       }
     },
   });
@@ -64,14 +64,14 @@ test("existing stored disclosures survive startup and accept unguarded saves", a
     },
   };
   const server = await SidecarTest.start(oc, {}, {
-    beforeStart(statePath) {
+    async beforeStart(statePath) {
       const db = new OtkDb(statePath, [prefsMigrations], { busyms: 5000 });
       try {
         db.connection.prepare(
           "INSERT INTO prefs(key, value, updated) VALUES (?, ?, ?)",
         ).run("shellLayout", JSON.stringify(stored), 1);
       } finally {
-        db.close();
+        await db.close();
       }
     },
   });

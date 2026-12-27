@@ -116,7 +116,7 @@ test("session actions are capability-gated and validate before forwarding a trim
     assertEquals(result, expected);
     assertEquals(created, [expected.directory]);
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -174,6 +174,6 @@ test("compact validates model references and session identity and requires its a
     );
     assertEquals(calls, [["tstv1-s", { provider: "p", model: "m" }]]);
   } finally {
-    db.close();
+    await db.close();
   }
 });

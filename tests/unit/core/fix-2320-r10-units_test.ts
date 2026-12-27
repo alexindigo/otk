@@ -320,6 +320,6 @@ test("Finishes.reconcile lowers stale higher terminals while Finishes.observe st
       stop();
     }
   } finally {
-    db.close();
+    await db.close();
   }
 });

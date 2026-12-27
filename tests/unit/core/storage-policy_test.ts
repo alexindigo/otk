@@ -28,7 +28,7 @@ test("startup upgrades the existing sidecar with empty held transcript tables", 
   try {
     new SessionOwners(before).claim("host", ["existing"], 123);
   } finally {
-    before.close();
+    await before.close();
   }
   const db = openApplicationStore(config.state.path, config.storage);
   try {
@@ -43,7 +43,7 @@ test("startup upgrades the existing sidecar with empty held transcript tables", 
       [],
     );
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -61,7 +61,7 @@ test("storage busy policy layers leaf overrides and reaches the user-data connec
       7,
     );
   } finally {
-    db.close();
+    await db.close();
   }
   assertEquals(
     loadServiceConfig({ defaultsPath, env: { OTK_STORAGE_BUSYMS: "0" } }).config

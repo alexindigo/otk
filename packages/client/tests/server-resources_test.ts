@@ -549,6 +549,34 @@ Deno.test("Issue 2.313: project order aliases (ordinal > 0) inherit their slot p
   }
 });
 
+Deno.test("a project's Program is unknown until both owners load, then its member or Other", () => {
+  const f = fixture();
+  const program = (directory: string) =>
+    f.resources.projectProgram({ sidecarId: "local", directory });
+  try {
+    publishOrder(f, "local", [["/p", "/p.alias"], "/free"], 1, false);
+    assertEquals(program("/p"), undefined);
+    f.receive("local", {
+      t: "programs",
+      revision: 1,
+      auto: true,
+      programs: [{
+        id: "first",
+        name: "First",
+        named: true,
+        origin: "user",
+      }],
+      members: { "/p": { program: "first", by: "user" } },
+    });
+    assertEquals(
+      ["/p", "/p.alias", "/free", "/unknown"].map(program),
+      ["first", "first", "none", "none"],
+    );
+  } finally {
+    f.resources.stop();
+  }
+});
+
 Deno.test("sidebar identities stay ordered through state/recency ticks, explicit moves reorder and arrivals append", () => {
   const f = fixture();
   const inbox = metadata();
@@ -1334,6 +1362,7 @@ Deno.test("catalog page-ready input gates only current-folder warm-up, including
       directory: "/p",
       kinds: ["models", "agents", "commands", "skills"],
       intent: "warm",
+      streamed: true,
     }]]);
     // A same-folder session visit borrows the resource without another release point.
     f.resources.scope({ sidecarId: "local", directory: "/p" }, ["session"]);
@@ -1351,6 +1380,7 @@ Deno.test("catalog page-ready input gates only current-folder warm-up, including
       directory: "/other",
       kinds: ["models", "agents", "commands", "skills"],
       intent: "warm",
+      streamed: true,
     });
     // Navigation may display the repository while the selected composer uses a
     // nested native folder. The same release input follows that actual folder.
@@ -1371,6 +1401,7 @@ Deno.test("catalog page-ready input gates only current-folder warm-up, including
       directory: "/other/src",
       kinds: ["models", "agents", "commands", "skills"],
       intent: "warm",
+      streamed: true,
     });
     f.receive("local", {
       t: "index.patch",
@@ -1385,6 +1416,7 @@ Deno.test("catalog page-ready input gates only current-folder warm-up, including
       directory: "/other/moved",
       kinds: ["models", "agents", "commands", "skills"],
       intent: "warm",
+      streamed: true,
     });
   } finally {
     f.resources.stop();

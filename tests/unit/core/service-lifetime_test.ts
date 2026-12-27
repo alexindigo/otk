@@ -74,7 +74,7 @@ test("current plugin schema reopens in the legacy scope and isolates new same-ki
     previous.connection.prepare("INSERT INTO plugin_storage VALUES(?,?,?)")
       .run(kind, "same/key", "legacy");
   } finally {
-    previous.close();
+    await previous.close();
   }
 
   for (
@@ -430,7 +430,7 @@ for (
       occupied?.close();
       await service?.server.shutdown();
       service?.connections.close();
-      if (store.connection.isOpen) store.close();
+      if (store.connection.isOpen) await store.close();
     }
   });
 }

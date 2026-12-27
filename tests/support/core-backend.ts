@@ -45,7 +45,7 @@ export async function coreBackendFixture(
     & {
       emptyTranscript?: boolean;
       instances?: (backend: Harness) => InstanceRegistry;
-      beforeStart?: (settings: ReturnType<typeof cfg>) => void;
+      beforeStart?: (settings: ReturnType<typeof cfg>) => void | Promise<void>;
     } = {},
 ) {
   const scope = resources();
@@ -154,7 +154,7 @@ export async function coreBackendFixture(
     },
     capabilities,
   };
-  beforeStart?.(settings);
+  await beforeStart?.(settings);
   const app = await startApplication(
     settings,
     instances?.(backend) ?? InstanceRegistry.standalone(backend),

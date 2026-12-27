@@ -2,13 +2,15 @@
 import { assertEquals } from "@std/assert";
 import { heldTranscriptsMigrations, OtkDb, SessionDirectory } from "../mod.ts";
 
-function directory<T>(run: (directory: SessionDirectory) => T): T {
+async function directory<T>(
+  run: (directory: SessionDirectory) => T,
+): Promise<T> {
   const path = Deno.makeTempDirSync();
   const db = new OtkDb(path, [heldTranscriptsMigrations], { busyms: 1000 });
   try {
     return run(new SessionDirectory(db));
   } finally {
-    db.close();
+    await db.close();
     Deno.removeSync(path, { recursive: true });
   }
 }
@@ -58,7 +60,7 @@ Deno.test("an index resurrection also ends a missing verdict", () =>
     assertEquals(d.verdict(key), { state: "live", generation: 2 });
   }));
 
-Deno.test("the missing cache survives a new owner of the same database", () => {
+Deno.test("the missing cache survives a new owner of the same database", async () => {
   const path = Deno.makeTempDirSync();
   const db = new OtkDb(path, [heldTranscriptsMigrations], { busyms: 1000 });
   try {
@@ -68,7 +70,7 @@ Deno.test("the missing cache survives a new owner of the same database", () => {
     assertEquals(reopened.found(key), true);
     assertEquals(new SessionDirectory(db).verdict(key).state, "live");
   } finally {
-    db.close();
+    await db.close();
     Deno.removeSync(path, { recursive: true });
   }
 });

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
   compareMessages,
+  type ContentSession,
   type Message,
   type MessageCursor,
   type MessagePage,
@@ -40,6 +41,12 @@ export interface CoverageGap {
   older: string;
 }
 
+/** Queue rows have no place in history yet: they prove neither coverage nor
+ * overlap, and one delivered later can land any distance from its old
+ * neighbors. */
+const inQueue = (message: Message) =>
+  message.role === "user" && !!message.inbox;
+
 const has = (link: PageLink, matches: (id: string) => boolean) =>
   link.groups.some((ids) => ids.some(matches));
 
@@ -67,7 +74,7 @@ function install(
   range.next = older;
   for (const message of messages) {
     range.ids.set(message.id, position(message));
-    range.overlapIDs.add(message.id);
+    if (!inQueue(message)) range.overlapIDs.add(message.id);
   }
   return link;
 }
@@ -154,6 +161,26 @@ function absent(
   return deleted;
 }
 
+/** A newest page says so when the server could not read its queue. */
+export function listsQueue(session: Pick<ContentSession, "notices">): boolean {
+  return !session.notices?.some(({ code }) =>
+    code === "queued-messages.unsupported"
+  );
+}
+
+/** No page boundary covers a queue row, but a newest page lists the whole
+ * native queue: a held queue row it omits was delivered or cancelled unseen,
+ * however old that row is. */
+function departed(
+  held: readonly Message[],
+  items: readonly Message[],
+): string[] {
+  const present = new Set(items.map((item) => item.id));
+  return held.flatMap((message) =>
+    inQueue(message) && !present.has(message.id) ? [message.id] : []
+  );
+}
+
 /** Owns coverage, not bodies. A cursor is the first unacquired boundary. */
 export function createAcquiredRange() {
   let ranges: Range[] = [];
@@ -214,7 +241,7 @@ export function createAcquiredRange() {
   function replaceHead(
     head: Range,
     items: readonly Message[],
-    held: readonly Message[],
+    deleted: readonly string[],
     same: boolean,
     older: Frontier,
   ) {
@@ -233,10 +260,9 @@ export function createAcquiredRange() {
         if (range.next !== null) range.next = undefined;
       }
     }
-    const deleted = absent(held, items, older);
     ranges = [head, ...retained];
     prune(deleted, items, head);
-    return { joined: count > 0, deleted };
+    return { joined: count > 0 };
   }
 
   function extend(
@@ -321,25 +347,34 @@ export function createAcquiredRange() {
       const head = newest(items);
       for (const message of items) {
         head.ids.set(message.id, position(message));
-        head.overlapIDs.add(message.id);
+        if (!inQueue(message)) head.overlapIDs.add(message.id);
       }
-      const { deleted } = replaceHead(
-        head,
-        items,
-        held,
-        false,
-        items.length ? undefined : null,
-      );
+      const older = items.length ? undefined : null;
+      const deleted = absent(held, items, older);
+      replaceHead(head, items, deleted, false, older);
       return { deleted };
     },
     head(
       page: Pick<MessagePage, "items" | "older">,
       held: readonly Message[],
-      { same }: { same: boolean },
+      { same, queue = true }: { same: boolean; queue?: boolean },
     ) {
       const head = newest(page.items);
       install(head, undefined, page.older, page.items);
-      return replaceHead(head, page.items, held, same, page.older);
+      const deleted = [
+        ...new Set([
+          ...absent(held, page.items, page.older),
+          ...(queue ? departed(held, page.items) : []),
+        ]),
+      ];
+      const { joined } = replaceHead(
+        head,
+        page.items,
+        deleted,
+        same,
+        page.older,
+      );
+      return { joined, deleted };
     },
     extend,
     /** Read against the exact acquired range, not a key a replacement can reuse. */
@@ -412,7 +447,9 @@ export function createAcquiredRange() {
       if (head && !ranges.some((range) => range.ids.has(message.id))) {
         head.ids.set(message.id, position(message));
         head.observed.add(message.id);
-        if (uninterrupted) head.overlapIDs.add(message.id);
+        if (uninterrupted && !inQueue(message)) {
+          head.overlapIDs.add(message.id);
+        }
       }
     },
     remove(id: string) {

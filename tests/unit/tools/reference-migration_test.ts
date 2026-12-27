@@ -124,7 +124,7 @@ test("the legacy migration previews on a copy and explicitly applies the same tr
     )
       .run(scenario.nativeID);
   } finally {
-    db.close();
+    await db.close();
   }
   const original = await Deno.readFile(join(preview, "otk.db"));
   await Deno.copyFile(join(preview, "otk.db"), join(apply, "otk.db"));
@@ -162,7 +162,7 @@ test("the migration backs up a stopped WAL and uses its committed rows", async (
       await Deno.copyFile(join(writer, file), join(state, file));
     }
   } finally {
-    store.close();
+    await store.close();
   }
   const original = await Promise.all(
     names.map((file) => Deno.readFile(join(state, file))),
@@ -228,7 +228,7 @@ test("V2 proven reference upgrade previews a matched native witness and leaves u
         }),
       );
   } finally {
-    store.close();
+    await store.close();
   }
   const nativeBytes = await Deno.readFile(path);
   const preview = await run(
@@ -272,7 +272,7 @@ test("V2 proven reference upgrade previews a matched native witness and leaves u
     insert.run(scenario.sourceID);
     insert.run(scenario.targetID);
   } finally {
-    conflicting.close();
+    await conflicting.close();
   }
   const rejected = await run(
     collision,

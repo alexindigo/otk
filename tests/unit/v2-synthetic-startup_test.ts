@@ -98,7 +98,7 @@ test("seedSyntheticUpgradeOtkDb writes v3 tasks + host owners that migrate to v4
     assertEquals(saved.get(hostAdapterKinds.second.kind), true);
     assertEquals(saved.get(hostAdapterKinds.first.kind), false);
   } finally {
-    store.close();
+    await store.close();
   }
 });
 

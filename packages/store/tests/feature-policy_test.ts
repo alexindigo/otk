@@ -13,7 +13,7 @@ test("user-store busy admission is supplied by its composition", async () => {
       7,
     );
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -31,6 +31,6 @@ test("frecency validates the supplied native path bound before canonicalization"
     );
     assertEquals(files.list("/project"), []);
   } finally {
-    db.close();
+    await db.close();
   }
 });

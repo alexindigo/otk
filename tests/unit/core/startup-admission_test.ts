@@ -163,7 +163,7 @@ test("2,000 reads wait in order with population-independent ingress and no recei
     } finally {
       held.resolve("cleanup");
       await coordinator.stop();
-      db.close();
+      await db.close();
     }
   }
 });
@@ -301,7 +301,7 @@ test("replaying and resuming a selected read moves the same intent between lanes
     } finally {
       held.resolve();
       await coordinator.stop();
-      db.close();
+      await db.close();
     }
   }
 });
@@ -412,7 +412,7 @@ for (const budget of ["active", "bytes"] as const) {
       handler.resolve("done");
       await Promise.allSettled(pending);
       await coordinator.stop();
-      db.close();
+      await db.close();
     }
   });
 }

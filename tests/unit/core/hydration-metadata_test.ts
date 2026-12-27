@@ -273,6 +273,6 @@ test("Inbox exposes per-directory taskVersion, paged tasks.list, tasks.sessionsL
     stop();
     requestAttention.close();
     inbox.close();
-    db.close();
+    await db.close();
   }
 });

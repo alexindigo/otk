@@ -65,9 +65,7 @@ export function TargetSettingsPort(props: { owner: Targets; fail: Failure }) {
         unshown: "Could not show manual target fields.",
         recovery: "Try again.",
       })}
-      onSave={async () => {
-        await owner.save();
-      }}
+      onSave={() => owner.save()}
       removeAction={(id) =>
         commands.control(remove.commandId, id, {
           target: {

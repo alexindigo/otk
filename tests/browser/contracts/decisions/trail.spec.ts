@@ -8,10 +8,18 @@ import { subagents } from "../../pages/crumbs.ts";
 import { viewByUrl } from "../../pages/sessions.ts";
 
 async function expectPlainTrail(row: Locator) {
-  const painted = await row.evaluate((row) =>
+  const result = await row.evaluate((row) => {
+    const probe = document.createElement("span");
+    probe.style.boxShadow = "inset 0 0 0 1.5px var(--otk-accent)";
+    row.append(probe);
+    const accentOutline = getComputedStyle(probe).boxShadow;
+    probe.remove();
+    const current = Array.from(
+      row.querySelectorAll('.otk-session-crumb[aria-current="page"]'),
+    );
     // Inspect the breadcrumb's own boxes, not the shared scroll thumb,
     // status light artwork or the context meter.
-    [
+    const painted = [
       row,
       ...Array.from(
         row.querySelectorAll(
@@ -29,10 +37,21 @@ async function expectPlainTrail(row: Locator) {
           css.borderBottomWidth,
           css.borderLeftWidth,
         ];
+        const expectedShadow = pseudo === null &&
+            (element.matches(
+              '.otk-session-crumb.is-current[aria-current="page"]',
+            ) ||
+              (!!element.closest(
+                ".otk-overflow-measure, .otk-overflow-compact-measure",
+              ) &&
+                element.matches(".otk-session-crumb.is-current")))
+          ? accentOutline
+          : "none";
         const decoration = css.textDecorationLine !== "none" ||
           border.some((width) => width !== "0px") ||
           css.backgroundColor !== "rgba(0, 0, 0, 0)" ||
-          css.backgroundImage !== "none" || css.boxShadow !== "none" ||
+          css.backgroundImage !== "none" ||
+          css.boxShadow !== expectedShadow ||
           !!pseudo && !["none", "normal"].includes(css.content);
         return decoration
           ? [{
@@ -42,14 +61,20 @@ async function expectPlainTrail(row: Locator) {
             border,
             background: css.backgroundColor,
             shadow: css.boxShadow,
+            expectedShadow,
             content: css.content,
           }]
           : [];
       })
-    )
-  );
-  expect(painted, "no fill, underline, shadow or bar on the resting trail")
-    .toEqual([]);
+    );
+    return { accentOutline, currentCount: current.length, painted };
+  });
+  expect(result.accentOutline).not.toBe("none");
+  expect(result.currentCount).toBeGreaterThanOrEqual(1);
+  expect(
+    result.painted,
+    "no fill, underline, border or bar; only the current crumb has the 1.5px inset accent shadow",
+  ).toEqual([]);
 }
 
 async function expectLinkMark(crumb: Locator) {
@@ -58,7 +83,16 @@ async function expectLinkMark(crumb: Locator) {
     "underline",
   );
   await expect(crumb).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
-  await expect(crumb).toHaveCSS("box-shadow", "none");
+  const expectedShadow = await crumb.evaluate((el) => {
+    if (el.getAttribute("aria-current") !== "page") return "none";
+    const probe = document.createElement("span");
+    probe.style.boxShadow = "inset 0 0 0 1.5px var(--otk-accent)";
+    el.append(probe);
+    const shadow = getComputedStyle(probe).boxShadow;
+    probe.remove();
+    return shadow;
+  });
+  await expect(crumb).toHaveCSS("box-shadow", expectedShadow);
   const inline = await cssLength(crumb, "--space-2");
   const block = await cssLength(crumb, "--space-1");
   const gaps = await crumb.evaluate((el) => {

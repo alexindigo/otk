@@ -56,10 +56,7 @@ test("composer.plain-send-does-not-await-unreferenced-catalogs", {
     title: "Independent plain send",
   });
   const frames = await wire(page);
-  frames.hold((frame) =>
-    frame.t === "catalog.chunk" &&
-    ["commands", "skills", "agents", "models"].includes(String(frame.kind))
-  );
+  frames.holdCatalog("commands", "skills", "agents", "models");
   await openSession(state, page, session.id);
   await expect.poll(() =>
     [...new Set(frames.held.map(({ frame }) => frame.kind))].sort()

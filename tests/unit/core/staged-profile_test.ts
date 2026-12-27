@@ -354,7 +354,7 @@ test("createStagedUpgradeProfile passes the source home and overrides without co
     // Scope defaults must remain intact (not consumed by a staged upgrade).
     assertEquals(store.paths.list({ scope }), scopeDefaults);
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -495,7 +495,7 @@ test("directoryInTargetMounts accepts mounted checkouts and rejects missing moun
       false,
     );
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
@@ -632,6 +632,6 @@ test("directoryInTargetMounts uses running container activeMounts instead of pen
       ),
     );
   } finally {
-    db.close();
+    await db.close();
   }
 });

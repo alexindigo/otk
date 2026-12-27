@@ -448,19 +448,22 @@ export class WalCheckpointController {
       return await gate.promise;
     } finally {
       this.#drainWaiter = undefined;
-      this.terminate();
+      // "drained" is sent only after the worker closes its SQLite connection.
+      // The healthy worker exits itself; forced termination is for failure only.
+      this.#closed = true;
+      this.#detachWorker();
+      this.#rejectPending(new Error("Checkpoint worker closed"));
     }
   }
 
-  /** Synchronous termination fallback so sync db.close() never leaks workers. */
-  terminate(): void {
+  /** A failed worker cannot participate in the drain protocol. */
+  #terminate(error: Error): void {
     this.#closed = true;
-    this.#detachWorker();
-    const closed = new Error("Checkpoint worker closed");
-    this.#rejectPending(closed);
+    this.#detachWorker(true);
+    this.#rejectPending(error);
   }
 
-  #detachWorker(): void {
+  #detachWorker(terminate = false): void {
     const worker = this.#worker;
     const onClose = this.#onUnexpectedClose;
     this.#worker = undefined;
@@ -474,7 +477,7 @@ export class WalCheckpointController {
       worker.onerror = null;
       worker.onmessageerror = null;
       if (onClose) worker.removeEventListener("close", onClose);
-      worker.terminate();
+      if (terminate) worker.terminate();
     }
   }
 
@@ -498,7 +501,7 @@ export class WalCheckpointController {
       this.#fail("Invalid WAL checkpoint worker reply");
     };
     const onClose = this.#onUnexpectedClose = () => {
-      if (worker === this.#worker && !this.#closed && !this.#draining) {
+      if (worker === this.#worker && !this.#closed) {
         this.#fail("WAL checkpoint worker exited unexpectedly");
       }
     };
@@ -609,7 +612,7 @@ export class WalCheckpointController {
     this.#closed = true;
     this.#diagnostic?.(`WAL checkpoint worker failed: ${message}`);
     const error = new Error(message);
-    this.#detachWorker();
+    this.#terminate(error);
     try {
       this.#onError?.({
         error,
