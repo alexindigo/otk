@@ -189,9 +189,9 @@ async function navigationMarks(
         accentOutline,
         beforePaint: getComputedStyle(node, "::before").backgroundColor,
         afterPaint: getComputedStyle(node, "::after").backgroundColor,
-        treeMark: node.closest(".otk-tree-heading")?.querySelector(
+        treeMark: !!node.closest(".otk-tree-heading")?.querySelector(
           ":scope > .otk-tree-selection",
-        ) !== null,
+        ),
         shift: Math.max(
           Math.abs(before.width - after.width),
           Math.abs(before.height - after.height),
