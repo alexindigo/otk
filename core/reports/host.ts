@@ -1464,6 +1464,9 @@ export function hostContractAdapter(
             pending.add(session.parentID);
           }
         } catch (error) {
+          if (start !== generation) {
+            throw new DOMException("Hydration superseded", "AbortError");
+          }
           if (!isSessionNotFound(error)) throw error;
         }
       }
