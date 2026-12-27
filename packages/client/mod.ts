@@ -328,9 +328,12 @@ export {
 } from "./project-tree.ts";
 export {
   createProjectOrderAnnouncement,
+  type ProgramSectionEntry,
   projectRepository,
   projectRepositoryKey,
   projectSections,
+  visibleProgramNeighbor,
+  visibleProgramSections,
 } from "./project-tree.ts";
 export {
   type AncestorLane,
