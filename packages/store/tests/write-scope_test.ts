@@ -42,6 +42,32 @@ test("explicit write scopes reject foreign, expired, async and accidental nested
     );
     assertThrows(() => db.write(() => Promise.resolve("async")));
     assertEquals(new Tasks(db).list().map((t) => t.name), ["kept"]);
+
+    // afterCurrentWrite runs immediately outside a write, defers until commit
+    // inside a write, and invokes onRollback without running onCommit on abort.
+    const events: string[] = [];
+    db.afterCurrentWrite(() => events.push("outside"));
+    assertEquals(events, ["outside"]);
+    db.write((tx) => {
+      new Tasks(db).create("/p", "committed", [], tx);
+      db.afterCurrentWrite(
+        () => events.push("committed"),
+        () => events.push("rolled-back-unused"),
+      );
+      events.push("in-tx");
+    });
+    assertEquals(events, ["outside", "in-tx", "committed"]);
+    assertThrows(() =>
+      db.write((tx) => {
+        new Tasks(db).create("/p", "aborted", [], tx);
+        db.afterCurrentWrite(
+          () => events.push("should-not-commit"),
+          () => events.push("rolled-back"),
+        );
+        throw new Error("abort");
+      })
+    );
+    assertEquals(events, ["outside", "in-tx", "committed", "rolled-back"]);
   } finally {
     await db.close();
     await other.close();

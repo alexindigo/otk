@@ -25,6 +25,7 @@ import {
   PRE_READY_UNSEEN_LIMIT,
   startInstance,
 } from "../../../core/service.ts";
+import { RpcRegistry } from "../../../core/ws/registry.ts";
 import type { Harness, HarnessSink } from "@otk/harness";
 import {
   entityKey,
@@ -1770,3 +1771,337 @@ test("Gap 2: restoreUnseen failures settle unseenRestored once for the current c
     }
   }
 });
+
+test("B3 #1: projects.inactive and all write paths into #project defer status writes until after commit and discard them on rollback", async () => {
+  // 1a. Exact reproduction of CodeRabbit Major #5068859082:
+  // A project with an unseen finish marked inactive via real RpcRegistry + OtkDb.
+  {
+    const dir = await fixture();
+    const timer = makeClock(50_000);
+    const env = createInboxEnv(dir, "local", timer.clock);
+    env.stores.projects.add("local", "/p-inactive");
+    const feature = env.open();
+    try {
+      env.index.upsert(
+        session("s-fin", "/p-inactive", {
+          status: "idle",
+          activity: { terminal: 10_000, outcome: "succeeded" },
+        }),
+      );
+      assertEquals(
+        feature.states.get(entityKey("project", "/p-inactive"))?.state,
+        "finished",
+      );
+      assertEquals(env.statusStore.list("local").get("/p-inactive"), {
+        state: "finished",
+        since: 10_000,
+      });
+
+      // Trigger a status change inside #observe(..., tx) during projects.inactive.
+      // Also include a second session whose finish is observed inside tx so #observe
+      // itself recomputes the project while the surrounding localWrite tx is open.
+      const rpc = new RpcRegistry({} as Harness, env.db);
+      feature.register(rpc);
+      timer.setWall(60_000);
+      await rpc.dispatch("projects.inactive", {
+        directory: "/p-inactive",
+        inactive: true,
+      });
+      assertEquals(
+        env.stores.projects.get("local", "/p-inactive").inactive,
+        true,
+      );
+      assertEquals(
+        feature.states.get(entityKey("project", "/p-inactive"))?.state,
+        "none",
+      );
+      assertEquals(env.statusStore.list("local").get("/p-inactive"), {
+        state: "none",
+        since: 60_000,
+      });
+
+      // Case 1b: #observe(..., tx) itself triggers persist() while projects.inactive's
+      // localWrite tx is STILL open (e.g. project tracker was none/different before
+      // #observe runs inside tx, then post-commit seen listener transitions to none).
+      env.stores.projects.add("local", "/p-new-fin");
+      env.index.upsert(
+        session("s-new-fin", "/p-new-fin", {
+          status: "idle",
+          activity: { terminal: 55_000, outcome: "succeeded" },
+        }),
+      );
+      // Reset tracker to settled "working" so #observe(..., tx) inside projects.inactive
+      // transitions working -> finished inside tx (calling persist inside tx!),
+      // and then post-commit seen listener transitions finished -> none (superseding it).
+      feature.states.loadProjectStates(
+        new Map([["/p-new-fin", { state: "working", since: 50_000 }]]),
+      );
+      feature.unseenRestored("host");
+      feature.instanceConnection("host", "connected");
+      timer.setWall(70_000);
+      await rpc.dispatch("projects.inactive", {
+        directory: "/p-new-fin",
+        inactive: true,
+      });
+      assertEquals(
+        env.stores.projects.get("local", "/p-new-fin").inactive,
+        true,
+      );
+      assertEquals(env.statusStore.list("local").get("/p-new-fin"), {
+        state: "none",
+        since: 70_000,
+      });
+    } finally {
+      feature.close();
+      await env.db.close();
+    }
+  }
+
+  // 1c. Every other write path that can reach #project inside or via a store write,
+  // plus rollback proof that an aborted write never leaves a status row behind.
+  {
+    const dir = await fixture();
+    const timer = makeClock(10_000);
+    const env = createInboxEnv(dir, "local", timer.clock);
+    const feature = env.open();
+    try {
+      // Path: project add + status change inside open db.write + rollback
+      env.stores.projects.add("local", "/p-paths");
+      env.stores.projects.add("local", "/p-rb");
+      env.index.upsert(
+        session("s-rb", "/p-rb", {
+          status: "idle",
+          timeUpdated: 0,
+        }),
+      );
+      assertEquals(env.statusStore.list("local").get("/p-rb"), undefined);
+      let rolledBack = false;
+      try {
+        env.db.write((tx) => {
+          env.stores.projects.visit("local", "/p-rb", tx);
+          feature.states.session(
+            session("s-rb", "/p-rb", {
+              status: "busy",
+              activity: {
+                work: {
+                  keys: ["r-rb"],
+                  fresh: true,
+                  items: [{
+                    id: "r-rb",
+                    kind: "execution",
+                    label: "Run",
+                    title: "rb",
+                    startedAt: 9_000,
+                  }],
+                },
+              },
+            }),
+            0,
+            0,
+          );
+          throw new Error("force rollback");
+        });
+      } catch (e) {
+        rolledBack = e instanceof Error && e.message === "force rollback";
+      }
+      assertEquals(rolledBack, true);
+      assertEquals(env.statusStore.list("local").get("/p-rb"), undefined);
+
+      // Next committed write must NOT flush the rolled-back /p-rb status row.
+      env.db.write((tx) => {
+        env.stores.projects.add("local", "/p-unrelated", tx);
+      });
+      assertEquals(env.statusStore.list("local").get("/p-rb"), undefined);
+
+      // Path: multiple status transitions inside one open db.write coalesce into ONE write after commit
+      env.index.upsert(
+        session("s-1", "/p-paths", {
+          status: "idle",
+          timeUpdated: 0,
+        }),
+      );
+      timer.setWall(20_000);
+      env.resetWrites();
+      env.db.write((tx) => {
+        env.stores.projects.visit("local", "/p-paths", tx);
+        feature.states.session(
+          session("s-1", "/p-paths", {
+            status: "busy",
+            activity: {
+              work: {
+                keys: ["r-1"],
+                fresh: true,
+                items: [{
+                  id: "r-1",
+                  kind: "execution",
+                  label: "Run",
+                  title: "r1",
+                  startedAt: 18_000,
+                }],
+              },
+            },
+          }),
+          0,
+          0,
+        );
+        feature.states.session(
+          session("s-1", "/p-paths", {
+            status: "idle",
+            activity: { terminal: 19_500, outcome: "succeeded" },
+          }),
+          0,
+          19_500,
+        );
+      });
+      assertEquals(env.statusStore.list("local").get("/p-paths"), {
+        state: "finished",
+        since: 19_500,
+      });
+      // Coalesced to one write after commit (not two).
+      assertEquals(env.writes(), 1);
+      // Sync index with s-1's finished state so seen.acknowledge refreshes it.
+      env.index.upsert(
+        session("s-1", "/p-paths", {
+          status: "idle",
+          activity: { terminal: 19_500, outcome: "succeeded" },
+        }),
+      );
+
+      // Path: acknowledge (seen.acknowledge) + rollback
+      timer.setWall(25_000);
+      try {
+        env.db.write((tx) => {
+          env.stores.seen.acknowledge("local", "s-1", 19_500, tx);
+          throw new Error("abort ack");
+        });
+      } catch {
+        // expected
+      }
+      assertEquals(env.statusStore.list("local").get("/p-paths"), {
+        state: "finished",
+        since: 19_500,
+      });
+      env.stores.seen.acknowledge("local", "s-1", 19_500);
+      assertEquals(env.statusStore.list("local").get("/p-paths"), {
+        state: "none",
+        since: 25_000,
+      });
+
+      // Path: task create / move / close + rollback
+      timer.setWall(30_000);
+      env.index.upsert(
+        session("s-task", "/p-paths", {
+          status: "idle",
+          activity: { terminal: 29_000, outcome: "succeeded" },
+        }),
+      );
+      assertEquals(env.statusStore.list("local").get("/p-paths"), {
+        state: "finished",
+        since: 29_000,
+      });
+      const task = env.stores.tasks.create("/p-paths", "T1", ["s-task"]);
+      const task2 = env.stores.tasks.create("/p-paths", "T2", []);
+      env.stores.tasks.reorder("/p-paths", [task2.id, task.id]);
+      timer.setWall(32_000);
+      try {
+        env.db.write((tx) => {
+          env.stores.tasks.close(task.id, tx);
+          throw new Error("abort close");
+        });
+      } catch {
+        // expected
+      }
+      assertEquals(env.statusStore.list("local").get("/p-paths"), {
+        state: "finished",
+        since: 29_000,
+      });
+      env.stores.tasks.close(task.id);
+      assertEquals(
+        feature.states.get(entityKey("project", "/p-paths"))?.state,
+        "none",
+      );
+      assertEquals(env.statusStore.list("local").get("/p-paths"), {
+        state: "none",
+        since: 32_000,
+      });
+
+      // Path: session delete and archive inside an open db.write + rollback
+      timer.setWall(40_000);
+      env.index.upsert(
+        session("s-del", "/p-paths", {
+          status: "idle",
+          activity: { terminal: 39_000, outcome: "succeeded" },
+        }),
+      );
+      assertEquals(env.statusStore.list("local").get("/p-paths"), {
+        state: "finished",
+        since: 39_000,
+      });
+      timer.setWall(42_000);
+      env.db.write((tx) => {
+        env.stores.projects.visit("local", "/p-paths", tx);
+        feature.states.session(
+          session("s-del", "/p-paths", {
+            status: "idle",
+            archived: true,
+            deleted: { at: 42_000, how: "provider" },
+            activity: { terminal: 39_000, outcome: "succeeded" },
+          }),
+          0,
+          39_000,
+        );
+      });
+      assertEquals(env.statusStore.list("local").get("/p-paths"), {
+        state: "none",
+        since: 42_000,
+      });
+
+      // Path: restoreUnseenProjects inside an open db.write
+      env.stores.projects.add("local", "/p-restore");
+      env.stores.finishes.observe("s-restored", 44_000);
+      timer.setWall(45_000);
+      env.db.write((tx) => {
+        env.stores.projects.visit("local", "/p-restore", tx);
+        feature.summaries.restoreFinishes([
+          ["s-restored", "/p-restore", 44_000],
+        ]);
+      });
+      assertEquals(env.statusStore.list("local").get("/p-restore"), {
+        state: "finished",
+        since: 44_000,
+      });
+
+      // Path: project inactive on unrelated project inside an open db.write
+      env.db.write((tx) => {
+        env.stores.projects.inactive("local", "/p-unrelated", true, tx);
+      });
+    } finally {
+      feature.close();
+      await env.db.close();
+    }
+
+    // Path: migrations at start (upgrade an existing DB without project-status)
+    const upgradeDir = await fixture();
+    const oldDb = new OtkDb(upgradeDir, [
+      projectsMigrations,
+      tasksMigrations,
+      seenMigrations,
+      finishesMigrations,
+      projectTemplatesMigrations,
+      sessionOwnersMigrations,
+    ], { busyms: 5000, backgroundCheckpoint: false });
+    oldDb.write((tx) => {
+      new Projects(oldDb, () => 1_000).add("local", "/p-migrated", tx);
+    });
+    await oldDb.close();
+    const upgraded = createInboxEnv(upgradeDir, "local", timer.clock);
+    const upgradedFeature = upgraded.open();
+    try {
+      assertEquals(upgraded.statusStore.list("local").size, 0);
+    } finally {
+      upgradedFeature.close();
+      await upgraded.db.close();
+    }
+  }
+});
+

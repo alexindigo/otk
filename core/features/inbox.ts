@@ -20,6 +20,7 @@ import {
   type OpenedEcho,
   type ProjectMove,
   type ProjectRecord,
+  type ProjectStatus,
   type ServerFrame,
   taskEntityID,
   type TaskOpenWitness,
@@ -1004,16 +1005,7 @@ export class InboxFeature implements FrameSource {
           };
         },
         persist: (directory, state, since) => {
-          if (!this.stores.projectStatus || !this.#user) return;
-          try {
-            this.stores.projectStatus.set(this.#user, directory, state, since);
-          } catch (error) {
-            if (error instanceof StorageFailure) {
-              this.stores.projectStatus.db.observerError(error);
-              return;
-            }
-            throw error;
-          }
+          this.#persistProjectStatus(directory, state, since);
         },
       },
     );
@@ -1763,6 +1755,77 @@ export class InboxFeature implements FrameSource {
     }
   }
   #defaultAwaitingStartup = false;
+  #pendingStatusWrites?: Map<
+    string,
+    { user: string; directory: string; state: ProjectStatus; since: number }
+  >;
+  #persistProjectStatus(
+    directory: string,
+    state: ProjectStatus,
+    since: number,
+  ): void {
+    const store = this.stores.projectStatus;
+    const user = this.#user;
+    if (!store || !user) return;
+    const entry = { user, directory, state, since };
+    const key = `${user}\0${directory}`;
+    if (!store.db.inWrite) {
+      // Drop any older queued entry from a just-committed tx so a later
+      // post-commit flush cannot overwrite this newer value.
+      this.#pendingStatusWrites?.delete(key);
+      this.#writeProjectStatusBatch([entry]);
+      return;
+    }
+    let batch = this.#pendingStatusWrites;
+    if (!batch) {
+      batch = new Map();
+      this.#pendingStatusWrites = batch;
+      const queued = batch;
+      store.db.afterCurrentWrite(
+        () => {
+          if (this.#pendingStatusWrites === queued) {
+            this.#pendingStatusWrites = undefined;
+          }
+          this.#writeProjectStatusBatch([...queued.values()]);
+        },
+        () => {
+          if (this.#pendingStatusWrites === queued) {
+            this.#pendingStatusWrites = undefined;
+          }
+        },
+      );
+    }
+    batch.set(key, entry);
+  }
+  #writeProjectStatusBatch(
+    entries: readonly {
+      user: string;
+      directory: string;
+      state: ProjectStatus;
+      since: number;
+    }[],
+  ): void {
+    const store = this.stores.projectStatus;
+    if (!store || !entries.length) return;
+    try {
+      if (entries.length === 1) {
+        const { user, directory, state, since } = entries[0];
+        store.set(user, directory, state, since);
+        return;
+      }
+      store.db.write((tx) => {
+        for (const { user, directory, state, since } of entries) {
+          store.set(user, directory, state, since, tx);
+        }
+      });
+    } catch (error) {
+      if (error instanceof StorageFailure) {
+        store.db.observerError(error);
+        return;
+      }
+      throw error;
+    }
+  }
   #instanceStates = new Map<
     string,
     { state: HarnessState; bootstrapped: boolean; unseenRestored: boolean }
