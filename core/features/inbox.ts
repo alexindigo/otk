@@ -1952,10 +1952,12 @@ export class InboxFeature implements FrameSource {
     acknowledged?: { user: string; sessions: ReadonlySet<string> },
   ): void {
     const s = this.stores;
-    this.summaries.restoredFinish(entry.id);
     this.#bindLegacyTerminal(entry, tx);
     const prepare = this.#prepareFinishes([entry]);
     if (prepare) s.finishes.db.write(prepare, tx);
+    if (!this.states.memberOf(entry.id)) {
+      this.states.member(entry.id, this.summaries.sessionLeaf(entry));
+    }
     const supervision = this.states.session(
       entry,
       this.#seenTerminal(entry.id, this.user),

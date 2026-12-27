@@ -578,6 +578,7 @@ export class EntityStates {
   membershipChanged(roots: Iterable<string>): void {
     const upserts: EntityState[] = [], removals: string[] = [];
     const dirty = new Set<string>(), projects = new Set<string>();
+    const checkouts = new Set<string>();
     const seenRestored = new Set<string>();
     const reconcileRestored = (id: string) => {
       if (seenRestored.has(id) || this.#own.has(id)) return;
@@ -587,19 +588,27 @@ export class EntityStates {
       for (
         const changed of this.#applyRestoredFinish(id, existing.checkout, dirty)
       ) {
-        this.#checkout(changed, upserts);
+        checkouts.add(changed);
       }
     };
     for (const root of roots) {
       reconcileRestored(root);
       for (const id of this.family.descendants(root)) {
         if (this.#own.has(id)) {
-          this.#reassign(id, this.#contribution(id), dirty, projects, upserts);
+          this.#reassign(
+            id,
+            this.#contribution(id),
+            dirty,
+            projects,
+            checkouts,
+            upserts,
+          );
         } else {
           reconcileRestored(id);
         }
       }
     }
+    for (const checkout of checkouts) this.#checkout(checkout, upserts);
     this.#refreshTasks(dirty, upserts, removals);
     this.#refreshHelperProjects(projects, upserts);
     if (upserts.length || removals.length) this.publish(upserts, removals);
@@ -607,6 +616,10 @@ export class EntityStates {
 
   taskOf(id: string): string | undefined {
     return this.#assignments.get(id)?.key;
+  }
+
+  memberOf(id: string): string | undefined {
+    return this.#checkoutOf.get(id);
   }
 
   listed(checkout: string): Iterable<string> {
@@ -776,9 +789,11 @@ export class EntityStates {
     );
     const upserts: EntityState[] = [], removals: string[] = [];
     const tasks = new Set<string>(), projects = new Set<string>();
+    const checkouts = new Set<string>();
     const clearedRestored = this.#restoredFinishes.has(entry.id)
       ? this.#applyRestoredFinish(entry.id, undefined, tasks)
       : [];
+    for (const checkout of clearedRestored) checkouts.add(checkout);
     const contribution = this.#contribution(entry.id);
     const admitted = !this.#own.has(entry.id);
     let helperChanged = false;
@@ -833,6 +848,7 @@ export class EntityStates {
       contribution,
       tasks,
       projects,
+      checkouts,
       upserts,
     );
     const discovered = this.#discoveredOf.get(entry.id);
@@ -848,8 +864,15 @@ export class EntityStates {
         tasks,
       );
     }
-    this.#contribute(entry.id, contribution, tasks, projects, upserts);
-    for (const checkout of clearedRestored) {
+    this.#contribute(
+      entry.id,
+      contribution,
+      tasks,
+      projects,
+      checkouts,
+      upserts,
+    );
+    for (const checkout of checkouts) {
       this.#checkout(checkout, upserts);
     }
     this.#refreshTasks(tasks, upserts, removals);
@@ -870,14 +893,18 @@ export class EntityStates {
     this.#retire(id, removals);
     for (const ancestor of ancestors) this.#refresh(ancestor, upserts);
     const tasks = new Set<string>(), projects = new Set<string>();
+    const checkouts = new Set<string>();
     const clearedRestored = this.#restoredFinishes.has(id)
       ? this.#applyRestoredFinish(id, undefined, tasks)
       : [];
+    for (const checkout of clearedRestored) checkouts.add(checkout);
     const proved = this.#assignmentIdentities.delete(id);
-    this.#reassign(id, contribution, tasks, projects, upserts);
-    if (proved) this.#reassignDescendants(id, tasks, projects, upserts);
-    this.#contribute(id, contribution, tasks, projects, upserts);
-    for (const checkout of clearedRestored) {
+    this.#reassign(id, contribution, tasks, projects, checkouts, upserts);
+    if (proved) {
+      this.#reassignDescendants(id, tasks, projects, checkouts, upserts);
+    }
+    this.#contribute(id, contribution, tasks, projects, checkouts, upserts);
+    for (const checkout of checkouts) {
       this.#checkout(checkout, upserts);
     }
     this.#checkoutOf.delete(id);
@@ -912,6 +939,7 @@ export class EntityStates {
     contribution: Contribution,
     tasks: Set<string>,
     projects: Set<string>,
+    checkouts: Set<string>,
     upserts: EntityState[],
   ): void {
     const { id } = entry;
@@ -932,16 +960,22 @@ export class EntityStates {
       : undefined;
     this.#rememberAssignmentIdentity(id, current);
     if (entry.deleted ? !!task : admitted || reparented || scoped || resolved) {
-      this.#reassign(id, contribution, tasks, projects, upserts);
+      this.#reassign(id, contribution, tasks, projects, checkouts, upserts);
     }
     if (reparented || scoped) {
-      this.#reassignDescendants(id, tasks, projects, upserts);
+      this.#reassignDescendants(id, tasks, projects, checkouts, upserts);
     }
     // Catalog activity can arrive after hierarchy proof. Only members that
     // actually recorded this missing identity need reconsidering on arrival.
-    this.#resolveAssignmentWaiters(id, tasks, projects, upserts);
+    this.#resolveAssignmentWaiters(id, tasks, projects, checkouts, upserts);
     if (resolved) {
-      this.#resolveAssignmentWaiters(resolved, tasks, projects, upserts);
+      this.#resolveAssignmentWaiters(
+        resolved,
+        tasks,
+        projects,
+        checkouts,
+        upserts,
+      );
     }
   }
 
@@ -949,6 +983,7 @@ export class EntityStates {
     id: string,
     tasks: Set<string>,
     projects: Set<string>,
+    checkouts: Set<string>,
     upserts: EntityState[],
   ): void {
     const waiters = this.#assignmentWaiters.get(id);
@@ -959,6 +994,7 @@ export class EntityStates {
         this.#contribution(member),
         tasks,
         projects,
+        checkouts,
         upserts,
       );
     }
@@ -968,6 +1004,7 @@ export class EntityStates {
     id: string,
     tasks: Set<string>,
     projects: Set<string>,
+    checkouts: Set<string>,
     upserts: EntityState[],
   ): void {
     for (const member of this.family.descendants(id)) {
@@ -977,6 +1014,7 @@ export class EntityStates {
           this.#contribution(member),
           tasks,
           projects,
+          checkouts,
           upserts,
         );
       }
@@ -988,9 +1026,10 @@ export class EntityStates {
     contribution: Contribution,
     tasks: Set<string>,
     projects: Set<string>,
+    checkouts: Set<string>,
     upserts: EntityState[],
   ): void {
-    this.#assign(id, contribution, tasks, projects, upserts);
+    this.#assign(id, contribution, tasks, projects, checkouts, upserts);
     const missing = this.#own.has(id) ? this.#missingAncestor(id) : undefined;
     const before = this.#assignmentBlocker.get(id);
     const blocker = this.taskOf(id) === `pending/${id}` ? missing : undefined;
@@ -1041,6 +1080,7 @@ export class EntityStates {
     contribution: Contribution,
     tasks: Set<string>,
     projects: Set<string>,
+    checkouts: Set<string>,
     upserts: EntityState[],
   ): void {
     const member = this.#own.has(id) ? this.membership(id) : undefined;
@@ -1154,7 +1194,7 @@ export class EntityStates {
       checkout &&
       (beforeBucket !== afterBucket || hadOpenTasks !== hasOpenTasks)
     ) {
-      this.#checkout(checkout, upserts);
+      checkouts.add(checkout);
     }
   }
 
@@ -1311,6 +1351,7 @@ export class EntityStates {
     before: Contribution,
     tasks: Set<string>,
     projects: Set<string>,
+    checkouts: Set<string>,
     upserts: EntityState[],
   ): void {
     const after = this.#contribution(id);
@@ -1338,7 +1379,7 @@ export class EntityStates {
     if (checkout) {
       this.#addCheckoutContribution(checkout, before, bucket, -1);
       this.#addCheckoutContribution(checkout, after, bucket, 1);
-      this.#checkout(checkout, upserts);
+      checkouts.add(checkout);
     }
     const beforeGlobal = checkoutContribution(before, bucket === "suppressed");
     const afterGlobal = checkoutContribution(after, bucket === "suppressed");

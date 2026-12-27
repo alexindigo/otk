@@ -941,3 +941,83 @@ test("projects.inactive keeps active task sessions unacknowledged and preserves 
     await db.close();
   }
 });
+
+test("hydrating a restored finish binds the session before retiring it and never dips through none", async () => {
+  for (const inTask of [false, true]) {
+    const db = new OtkDb(await fixture(), [
+      projectsMigrations,
+      tasksMigrations,
+      seenMigrations,
+      finishesMigrations,
+      projectTemplatesMigrations,
+    ], { busyms: 5000 });
+    const stores = {
+      projects: new Projects(db, () => 1000),
+      tasks: new Tasks(db),
+      seen: new Seen(db, () => 1000),
+      finishes: new Finishes(db),
+      templates: new ProjectTemplates(db),
+    };
+    const index = new IndexStore();
+    stores.projects.add("local", "/repo");
+    stores.finishes.observe("s1", 500);
+    if (inTask) {
+      stores.tasks.create("/repo", "Task", ["s1"]);
+      index.hierarchy.entry({ id: "s1", directory: "/repo" });
+    }
+    const feature = new InboxFeature(
+      stores,
+      index,
+      "local",
+      () => Promise.resolve([]),
+    );
+    try {
+      await feature.restoreUnseenProjects(
+        index.defaultInstance,
+        [{ id: "s1", directory: "/repo", projectID: "p" }],
+        () => true,
+      );
+      const projectKey = entityKey("project", "/repo");
+      assertEquals(feature.states.get(projectKey)?.state, "finished");
+      const seenStates: string[] = [];
+      const origPublish = feature.states.publish;
+      const states = feature.states as {
+        publish: typeof origPublish;
+      };
+      states.publish = (upserts, removals) => {
+        for (const u of upserts) {
+          if (u.kind === "project" && u.id === "/repo") {
+            seenStates.push(u.state);
+          }
+        }
+        origPublish(upserts, removals);
+      };
+      index.upsert({
+        id: "s1",
+        directory: "/repo",
+        projectID: "p",
+        title: "Finished session",
+        timeCreated: 1,
+        timeUpdated: 500,
+        archived: false,
+        status: "idle",
+        activity: { terminal: 500, outcome: "succeeded" },
+        attention: {
+          permissions: 0,
+          questions: 0,
+          childPermissions: 0,
+          childQuestions: 0,
+        },
+      });
+      assertEquals(feature.states.get(projectKey)?.state, "finished");
+      assertEquals(
+        seenStates,
+        [],
+        `inTask=${inTask} dipped through: ${seenStates.join(" -> ")}`,
+      );
+    } finally {
+      feature.close();
+      await db.close();
+    }
+  }
+});
