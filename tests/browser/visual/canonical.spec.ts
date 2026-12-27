@@ -589,7 +589,9 @@ async function captureCanonical(
           "task-strip",
           "sidebar",
           "right-rail",
-          ...(width === 600 ? ["composer-toolbar" as const] : []),
+          ...(width === 600
+            ? ["composer-toolbar" as const, "transcript" as const]
+            : []),
         ],
         async () => {
           await sidebarPose(true);
@@ -599,14 +601,14 @@ async function captureCanonical(
           );
           await expect(taskCrumb(page, parent)).toBeAttached();
           if (width === 600) {
-            await expect.poll(async () => {
-              const crumb = taskCrumb(page, parent);
-              const title = await crumb.locator(".otk-crumb-title")
-                .textContent();
-              return title !== "Approve the visual regression workflow" ||
-                await crumbRow(page).locator(".otk-overflow-row.is-paged")
-                    .count() > 0;
-            }).toBe(true);
+            await expect.poll(() =>
+              crumbRow(page).locator("[data-crumb]").evaluateAll((nodes) =>
+                new Set(
+                    nodes.map((n) => Math.round(n.getBoundingClientRect().top)),
+                  ).size > 1 ||
+                nodes.some((n) => !!n.querySelector(".otk-trail-compact-title"))
+              )
+            ).toBe(true);
           }
         },
       );
@@ -661,7 +663,11 @@ async function captureCanonical(
       const dock = regions["question-dock"]();
       const reopen = regions["collapsed-takeover"]();
       const pose: Region[] = hidden
-        ? [...chrome, "collapsed-takeover"]
+        ? [
+          ...chrome,
+          "collapsed-takeover",
+          ...(width === 600 ? ["transcript" as const] : []),
+        ]
         : scene === "question-composer-answer"
         ? ["question-composer", "transcript"]
         : answered
@@ -865,50 +871,62 @@ async function captureCanonical(
         await expect(summary).toBeInViewport();
       });
     case "recovered-retry":
-      return await shot(["reply-footer", "records"], async () => {
-        await state.controller.call("scenario", {
-          lease: state.lease.lease,
-          sessionID: child,
-          action: "succeed",
-        });
-        await openParent();
-        await open(child);
-        const project = projectRow();
-        await expect(project).toHaveAttribute("data-source", "tracked");
-        await expect(project).toBeVisible();
-        if (width === 1280) {
-          const visit = projectVisit();
-          await expect(visit).toHaveText("now");
-          await expect(visit).toBeVisible();
-        }
-        const reply = transcript(page);
-        await expect(reply.getByText("The release checklist is ready.", {
-          exact: true,
-        })).toBeInViewport();
-        await expect(regions["reply-footer"]()).toBeInViewport();
-        await expect(regions.records()).toBeInViewport();
-      });
+      return await shot(
+        [
+          "reply-footer",
+          "records",
+          ...(width === 600 ? ["transcript" as const] : []),
+        ],
+        async () => {
+          await state.controller.call("scenario", {
+            lease: state.lease.lease,
+            sessionID: child,
+            action: "succeed",
+          });
+          await openParent();
+          await open(child);
+          const project = projectRow();
+          await expect(project).toHaveAttribute("data-source", "tracked");
+          await expect(project).toBeVisible();
+          if (width === 1280) {
+            const visit = projectVisit();
+            await expect(visit).toHaveText("now");
+            await expect(visit).toBeVisible();
+          }
+          const reply = transcript(page);
+          await expect(reply.getByText("The release checklist is ready.", {
+            exact: true,
+          })).toBeInViewport();
+          await expect(regions["reply-footer"]()).toBeInViewport();
+          await expect(regions.records()).toBeInViewport();
+        },
+      );
     case "run-failed":
-      return await shot(["reply-footer"], async () => {
-        if (width === 1280) await visitProject();
-        await openParent();
-        await state.controller.call("scenario", {
-          lease: state.lease.lease,
-          sessionID: child,
-          action: "fail",
-        });
-        await open(child);
-        if (width === 1280) await expect(projectVisit()).toHaveText("now");
-        const reply = transcript(page);
-        await expect(reply.getByText("I started checking the release bundle.", {
-          exact: true,
-        })).toBeInViewport();
-        await expect(
-          reply.getByText("The provider refused the release check.", {
-            exact: false,
-          }).filter({ visible: true }).first(),
-        ).toBeInViewport();
-      });
+      return await shot(
+        ["reply-footer", ...(width === 600 ? ["transcript" as const] : [])],
+        async () => {
+          if (width === 1280) await visitProject();
+          await openParent();
+          await state.controller.call("scenario", {
+            lease: state.lease.lease,
+            sessionID: child,
+            action: "fail",
+          });
+          await open(child);
+          if (width === 1280) await expect(projectVisit()).toHaveText("now");
+          const reply = transcript(page);
+          await expect(
+            reply.getByText("I started checking the release bundle.", {
+              exact: true,
+            }),
+          ).toBeInViewport();
+          await expect(
+            reply.getByText("The provider refused the release check.", {
+              exact: false,
+            }).filter({ visible: true }).first(),
+          ).toBeInViewport();
+        },
+      );
     case "toast-update":
       return await shot([
         "task-crumbs",

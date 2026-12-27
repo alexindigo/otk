@@ -1,0 +1,640 @@
+{
+  "issue": "Workspace visual refresh v8: group active sessions beside their parent",
+  "frames": {
+    "completion-mention@1280": {
+      "task-crumbs": {
+        "expect": "The session crumb uses the wider lamp-to-title gap (--space-2) so the running ring clears the title."
+      }
+    },
+    "completion-mention@600": {
+      "task-crumbs": {
+        "expect": "The session crumb uses the wider lamp-to-title gap (--space-2) so the running ring clears the title."
+      }
+    },
+    "completion-slash@1280": {
+      "task-crumbs": {
+        "expect": "The session crumb uses the wider lamp-to-title gap (--space-2) so the running ring clears the title."
+      }
+    },
+    "completion-slash@600": {
+      "task-crumbs": {
+        "expect": "The session crumb uses the wider lamp-to-title gap (--space-2) so the running ring clears the title."
+      }
+    },
+    "composer-agent@1280": {
+      "task-crumbs": {
+        "expect": "The session crumb uses the wider lamp-to-title gap (--space-2) so the running ring clears the title."
+      }
+    },
+    "composer-draft@1280": {
+      "task-crumbs": {
+        "expect": "The session crumb uses the wider lamp-to-title gap (--space-2) so the running ring clears the title."
+      }
+    },
+    "composer-idle@1280": {
+      "task-crumbs": {
+        "expect": "The session crumb uses the wider lamp-to-title gap (--space-2) so the running ring clears the title."
+      }
+    },
+    "composer-idle@600": {
+      "task-crumbs": {
+        "expect": "The session crumb uses the wider lamp-to-title gap (--space-2) so the running ring clears the title."
+      }
+    },
+    "composer-model@1280": {
+      "task-crumbs": {
+        "expect": "The session crumb uses the wider lamp-to-title gap (--space-2) so the running ring clears the title."
+      }
+    },
+    "composer-shield-held@1280": {
+      "task-crumbs": {
+        "expect": "The session crumb uses the wider lamp-to-title gap (--space-2) so the running ring clears the title."
+      }
+    },
+    "composer-shield-held@600": {
+      "task-crumbs": {
+        "expect": "The session crumb uses the wider lamp-to-title gap (--space-2) so the running ring clears the title."
+      }
+    },
+    "composer-steer@1280": {
+      "task-crumbs": {
+        "expect": "The session crumb uses the wider lamp-to-title gap (--space-2) so the running ring clears the title."
+      }
+    },
+    "composer-steer@600": {
+      "task-crumbs": {
+        "expect": "The session crumb uses the wider lamp-to-title gap (--space-2) so the running ring clears the title."
+      }
+    },
+    "composer-stop-held@1280": {
+      "task-crumbs": {
+        "expect": "The session crumb uses the wider lamp-to-title gap (--space-2) so the running ring clears the title."
+      }
+    },
+    "composer-stop-held@600": {
+      "task-crumbs": {
+        "expect": "The session crumb uses the wider lamp-to-title gap (--space-2) so the running ring clears the title."
+      }
+    },
+    "composer-variant@1280": {
+      "task-crumbs": {
+        "expect": "The session crumb uses the wider lamp-to-title gap (--space-2) so the running ring clears the title."
+      }
+    },
+    "cta-add-project@1280": {
+      "task-crumbs": {
+        "expect": "The session crumb uses the wider lamp-to-title gap (--space-2) so the running ring clears the title."
+      }
+    },
+    "cta-confirm-close@1280": {
+      "task-crumbs": {
+        "expect": "The session crumb uses the wider lamp-to-title gap (--space-2) so the running ring clears the title."
+      }
+    },
+    "cta-delete-program@1280": {
+      "task-crumbs": {
+        "expect": "The session crumb uses the wider lamp-to-title gap (--space-2) so the running ring clears the title."
+      }
+    },
+    "cta-retry-execution@1280": {
+      "task-crumbs": {
+        "expect": "The session crumb uses the wider lamp-to-title gap (--space-2) so the running ring clears the title."
+      }
+    },
+    "cta-save-task@1280": {
+      "task-crumbs": {
+        "expect": "The session crumb uses the wider lamp-to-title gap (--space-2) so the running ring clears the title."
+      }
+    },
+    "cta-save-theme@1280": {
+      "task-crumbs": {
+        "expect": "The session crumb uses the wider lamp-to-title gap (--space-2) so the running ring clears the title."
+      }
+    },
+    "cta-terminal-run@1280": {
+      "task-crumbs": {
+        "expect": "The session crumb uses the wider lamp-to-title gap (--space-2) so the running ring clears the title."
+      }
+    },
+    "discovered-working@1280": {
+      "task-crumbs": {
+        "expect": "The session crumb uses the wider lamp-to-title gap (--space-2) so the running ring clears the title."
+      }
+    },
+    "discovered-working@600": {
+      "task-crumbs": {
+        "expect": "The session crumb uses the wider lamp-to-title gap (--space-2) so the running ring clears the title."
+      }
+    },
+    "display-dialog@1280": {
+      "display-dialog": {
+        "expect": "Behind the dimmed dialog scrim, the session crumb uses the wider lamp-to-title gap (--space-2)."
+      }
+    },
+    "display-dialog@600": {
+      "display-dialog": {
+        "expect": "Behind the dimmed dialog scrim, the session crumb uses the wider lamp-to-title gap (--space-2)."
+      }
+    },
+    "form-dock@1280": {
+      "task-crumbs": {
+        "expect": "The session crumb uses the wider lamp-to-title gap (--space-2) so the running ring clears the title."
+      }
+    },
+    "image-dialog@1280": {
+      "image-dialog": {
+        "expect": "Behind the dimmed dialog scrim, the session crumb uses the wider lamp-to-title gap (--space-2)."
+      }
+    },
+    "model-picker@1280": {
+      "task-crumbs": {
+        "expect": "The session crumb uses the wider lamp-to-title gap (--space-2) so the running ring clears the title."
+      }
+    },
+    "model-picker@600": {
+      "task-crumbs": {
+        "expect": "The session crumb uses the wider lamp-to-title gap (--space-2) so the running ring clears the title."
+      }
+    },
+    "panel-activity@1280": {
+      "task-crumbs": {
+        "expect": "The session crumb uses the wider lamp-to-title gap (--space-2) so the running ring clears the title."
+      }
+    },
+    "panel-images-agent@1280": {
+      "task-crumbs": {
+        "expect": "The session crumb uses the wider lamp-to-title gap (--space-2) so the running ring clears the title."
+      }
+    },
+    "panel-images-yours@1280": {
+      "task-crumbs": {
+        "expect": "The session crumb uses the wider lamp-to-title gap (--space-2) so the running ring clears the title."
+      }
+    },
+    "panel-sessions@1280": {
+      "task-crumbs": {
+        "expect": "The session crumb uses the wider lamp-to-title gap (--space-2) so the running ring clears the title."
+      }
+    },
+    "panel-timeline@1280": {
+      "task-crumbs": {
+        "expect": "The session crumb uses the wider lamp-to-title gap (--space-2) so the running ring clears the title."
+      }
+    },
+    "panel-work-collapsed@1280": {
+      "task-crumbs": {
+        "expect": "The session crumb uses the wider lamp-to-title gap (--space-2) so the running ring clears the title."
+      }
+    },
+    "panel-work-expanded@1280": {
+      "task-crumbs": {
+        "expect": "The session crumb uses the wider lamp-to-title gap (--space-2) so the running ring clears the title."
+      }
+    },
+    "permission-dock@1280": {
+      "task-crumbs": {
+        "expect": "The session crumb uses the wider lamp-to-title gap (--space-2) so the running ring clears the title."
+      }
+    },
+    "permission-hidden@1280": {
+      "task-crumbs": {
+        "expect": "The session crumb uses the wider lamp-to-title gap (--space-2) so the running ring clears the title."
+      }
+    },
+    "permission-hidden@600": {
+      "task-crumbs": {
+        "expect": "The session crumb uses the wider lamp-to-title gap (--space-2) so the running ring clears the title."
+      }
+    },
+    "project-inactive-held@1280": {
+      "task-crumbs": {
+        "expect": "The session crumb uses the wider lamp-to-title gap (--space-2) so the running ring clears the title."
+      }
+    },
+    "project-inactive-held@600": {
+      "task-crumbs": {
+        "expect": "The session crumb uses the wider lamp-to-title gap (--space-2) so the running ring clears the title."
+      }
+    },
+    "question-answered-native@1280": {
+      "task-crumbs": {
+        "expect": "The parent and helper sit inside one subtle raised family surface with the wider lamp-to-title gap (--space-2)."
+      }
+    },
+    "question-answered-native@600": {
+      "task-crumbs": {
+        "rects": [
+          [
+            48,
+            52,
+            504,
+            64
+          ]
+        ],
+        "expect": "The parent and helper share one raised family surface with the wider lamp gap and wrap cleanly to two lines instead of sideways paging."
+      },
+      "transcript": {
+        "rects": [
+          [
+            48,
+            116,
+            504,
+            546
+          ]
+        ],
+        "expect": "Transcript content shifts down by one wrapped crumb row because the session row grew to two lines."
+      }
+    },
+    "question-answered@1280": {
+      "task-crumbs": {
+        "expect": "The parent and helper sit inside one subtle raised family surface with the wider lamp-to-title gap (--space-2)."
+      }
+    },
+    "question-answered@600": {
+      "task-crumbs": {
+        "rects": [
+          [
+            48,
+            52,
+            504,
+            64
+          ]
+        ],
+        "expect": "The parent and helper share one raised family surface with the wider lamp gap and wrap cleanly to two lines instead of sideways paging."
+      },
+      "transcript": {
+        "rects": [
+          [
+            48,
+            116,
+            504,
+            546
+          ]
+        ],
+        "expect": "Transcript content shifts down by one wrapped crumb row because the session row grew to two lines."
+      }
+    },
+    "question-composer-answer@1280": {
+      "task-crumbs": {
+        "expect": "The parent and helper sit inside one subtle raised family surface with the wider lamp-to-title gap (--space-2)."
+      }
+    },
+    "question-composer-answer@600": {
+      "task-crumbs": {
+        "rects": [
+          [
+            48,
+            52,
+            504,
+            64
+          ]
+        ],
+        "expect": "The parent and helper share one raised family surface with the wider lamp gap and wrap cleanly to two lines instead of sideways paging."
+      },
+      "transcript": {
+        "rects": [
+          [
+            72,
+            116,
+            456,
+            344
+          ],
+          [
+            72,
+            460,
+            350,
+            66
+          ],
+          [
+            72,
+            526,
+            456,
+            16
+          ]
+        ],
+        "expect": "Transcript content shifts down by one wrapped crumb row because the session row grew to two lines."
+      },
+      "request-cta": {
+        "rects": [
+          [
+            422,
+            494,
+            106,
+            32
+          ],
+          [
+            422,
+            460,
+            106,
+            32
+          ],
+          [
+            405,
+            735,
+            106,
+            32
+          ]
+        ],
+        "expect": "Inline question primary action shifts down by one wrapped crumb row inside the transcript."
+      }
+    },
+    "question-dock@1280": {
+      "task-crumbs": {
+        "expect": "The parent and helper sit inside one subtle raised family surface with the wider lamp-to-title gap (--space-2)."
+      }
+    },
+    "question-dock@600": {
+      "task-crumbs": {
+        "rects": [
+          [
+            48,
+            52,
+            504,
+            64
+          ]
+        ],
+        "expect": "The parent and helper share one raised family surface with the wider lamp gap and wrap cleanly to two lines instead of sideways paging."
+      },
+      "transcript": {
+        "rects": [
+          [
+            72,
+            116,
+            456,
+            344
+          ],
+          [
+            72,
+            460,
+            350,
+            66
+          ],
+          [
+            72,
+            526,
+            456,
+            16
+          ]
+        ],
+        "expect": "Transcript content shifts down by one wrapped crumb row because the session row grew to two lines."
+      },
+      "request-cta": {
+        "rects": [
+          [
+            422,
+            494,
+            106,
+            32
+          ],
+          [
+            422,
+            460,
+            106,
+            32
+          ],
+          [
+            405,
+            735,
+            106,
+            32
+          ]
+        ],
+        "expect": "Inline question primary action shifts down by one wrapped crumb row inside the transcript."
+      }
+    },
+    "question-hidden@1280": {
+      "task-crumbs": {
+        "expect": "The parent and helper sit inside one subtle raised family surface with the wider lamp-to-title gap (--space-2)."
+      }
+    },
+    "question-hidden@600": {
+      "task-crumbs": {
+        "rects": [
+          [
+            48,
+            52,
+            504,
+            64
+          ]
+        ],
+        "expect": "The parent and helper share one raised family surface with the wider lamp gap and wrap cleanly to two lines instead of sideways paging."
+      },
+      "transcript": {
+        "rects": [
+          [
+            48,
+            116,
+            504,
+            130
+          ]
+        ],
+        "expect": "Transcript content shifts down by one wrapped crumb row because the session row grew to two lines."
+      }
+    },
+    "recovered-retry@1280": {
+      "task-crumbs": {
+        "expect": "The parent and helper sit inside one subtle raised family surface with the wider lamp-to-title gap (--space-2)."
+      }
+    },
+    "recovered-retry@600": {
+      "task-crumbs": {
+        "rects": [
+          [
+            48,
+            52,
+            504,
+            64
+          ]
+        ],
+        "expect": "The parent and helper share one raised family surface with the wider lamp gap and wrap cleanly to two lines instead of sideways paging."
+      },
+      "transcript": {
+        "rects": [
+          [
+            48,
+            116,
+            504,
+            129
+          ]
+        ],
+        "expect": "Transcript content shifts down by one wrapped crumb row because the session row grew to two lines."
+      },
+      "reply-footer": {
+        "expect": "Reply footer shifts down by one wrapped crumb row because the session row grew to two lines."
+      }
+    },
+    "run-failed@1280": {
+      "task-crumbs": {
+        "expect": "The parent and helper sit inside one subtle raised family surface with the wider lamp-to-title gap (--space-2)."
+      }
+    },
+    "run-failed@600": {
+      "task-crumbs": {
+        "rects": [
+          [
+            48,
+            52,
+            504,
+            64
+          ]
+        ],
+        "expect": "The parent and helper share one raised family surface with the wider lamp gap and wrap cleanly to two lines instead of sideways paging."
+      },
+      "transcript": {
+        "rects": [
+          [
+            48,
+            116,
+            504,
+            129
+          ]
+        ],
+        "expect": "Transcript content shifts down by one wrapped crumb row because the session row grew to two lines."
+      },
+      "reply-footer": {
+        "expect": "Reply footer shifts down by one wrapped crumb row because the session row grew to two lines."
+      }
+    },
+    "sidebar-run-clock@1280": {
+      "task-crumbs": {
+        "expect": "The session crumb uses the wider lamp-to-title gap (--space-2) so the running ring clears the title."
+      }
+    },
+    "sidebar-run-clock@600": {
+      "task-crumbs": {
+        "expect": "The session crumb uses the wider lamp-to-title gap (--space-2) so the running ring clears the title."
+      }
+    },
+    "sidebar-worktrees@1280": {
+      "task-crumbs": {
+        "expect": "The session crumb uses the wider lamp-to-title gap (--space-2) so the running ring clears the title."
+      }
+    },
+    "sidebar-worktrees@600": {
+      "task-crumbs": {
+        "expect": "The session crumb uses the wider lamp-to-title gap (--space-2) so the running ring clears the title."
+      }
+    },
+    "sidebar@1280": {
+      "task-crumbs": {
+        "expect": "The parent and helper sit inside one subtle raised family surface with the wider lamp-to-title gap (--space-2)."
+      }
+    },
+    "task-crumbs-opened@1280": {
+      "task-crumbs": {
+        "expect": "The parent and helper sit inside one subtle raised family surface with the wider lamp-to-title gap (--space-2)."
+      }
+    },
+    "task-crumbs-opened@600": {
+      "task-crumbs": {
+        "expect": "The opened root and helper wrap cleanly inside one shared raised family surface with the wider lamp gap."
+      }
+    },
+    "task-crumbs@1280": {
+      "task-crumbs": {
+        "expect": "The parent and helper sit inside one subtle raised family surface with the wider lamp-to-title gap (--space-2)."
+      }
+    },
+    "task-crumbs@600": {
+      "task-crumbs": {
+        "rects": [
+          [
+            200,
+            52,
+            352,
+            64
+          ]
+        ],
+        "expect": "The parent and helper share one raised family surface with the wider lamp gap and wrap cleanly to two lines instead of sideways paging."
+      },
+      "transcript": {
+        "rects": [
+          [
+            200,
+            116,
+            352,
+            130
+          ]
+        ],
+        "expect": "Transcript content shifts down by one wrapped crumb row because the session row grew to two lines."
+      }
+    },
+    "terminal-dock@1280": {
+      "task-crumbs": {
+        "expect": "The session crumb uses the wider lamp-to-title gap (--space-2) so the running ring clears the title."
+      }
+    },
+    "toast-update@1280": {
+      "task-crumbs": {
+        "expect": "The session crumb uses the wider lamp-to-title gap (--space-2) so the running ring clears the title."
+      }
+    },
+    "toast-update@600": {
+      "task-crumbs": {
+        "expect": "The session crumb uses the wider lamp-to-title gap (--space-2) so the running ring clears the title."
+      }
+    },
+    "transcript-compaction@1280": {
+      "task-crumbs": {
+        "expect": "The parent and helper sit inside one subtle raised family surface with the wider lamp-to-title gap (--space-2)."
+      }
+    },
+    "transcript-compaction@600": {
+      "task-crumbs": {
+        "rects": [
+          [
+            48,
+            52,
+            504,
+            64
+          ]
+        ],
+        "expect": "The parent and helper share one raised family surface with the wider lamp gap and wrap cleanly to two lines instead of sideways paging."
+      },
+      "transcript": {
+        "rects": [
+          [
+            48,
+            116,
+            504,
+            136
+          ],
+          [
+            48,
+            264,
+            504,
+            398
+          ],
+          [
+            48,
+            252,
+            311,
+            12
+          ],
+          [
+            398,
+            252,
+            154,
+            12
+          ]
+        ],
+        "expect": "Transcript content shifts down by one wrapped crumb row because the session row grew to two lines."
+      }
+    },
+    "transcript-error@1280": {
+      "task-crumbs": {
+        "expect": "The session crumb uses the wider lamp-to-title gap (--space-2) so the running ring clears the title."
+      }
+    },
+    "transcript-reply@1280": {
+      "task-crumbs": {
+        "expect": "The session crumb uses the wider lamp-to-title gap (--space-2) so the running ring clears the title."
+      }
+    },
+    "transcript-running@1280": {
+      "task-crumbs": {
+        "expect": "The session crumb uses the wider lamp-to-title gap (--space-2) so the running ring clears the title."
+      }
+    }
+  }
+}
