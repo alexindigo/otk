@@ -21,6 +21,7 @@ import type {
   ClientFrame,
   ClientRequestPolicy,
   ContentClock,
+  ContentHeadFrame,
   ContentOp,
   HarnessInstance,
   HarnessRoster,
@@ -56,6 +57,11 @@ import { layoutCommits } from "../features/layout-commits.ts";
 import type { HelperStartLabels } from "../features/helper-start-labels.ts";
 import { ConnectionOutbox } from "./outbox.ts";
 import { InboxDelivery, type InboxWire } from "./inbox-delivery.ts";
+import {
+  BackgroundContentPolicy,
+  contentEventMessageID,
+  isPromptAdmissionMethod,
+} from "./content-delivery.ts";
 
 interface Connection {
   open(): boolean;
@@ -65,6 +71,8 @@ interface Connection {
   welcomed: boolean;
   principal: string;
   transcriptResume?: true;
+  contentHead?: true;
+  contentPolicy: BackgroundContentPolicy;
   orderRevision?: number;
   programsRevision?: number;
   sessions: Set<string>;
@@ -537,15 +545,65 @@ export class Connections {
     const recipients = isAttentionOp(event)
       ? [sessionID, ...this.index.ancestors(sessionID)]
       : [sessionID];
-    const delivered = this.#fanout({
-      t: "content",
-      sessionID,
-      event: this.helperStartLabels?.event(
-        () => this.#labelScope(sessionID),
-        event,
-      ) ?? event,
-      ...(clock ? { clock } : {}),
-    }, (c) => c.welcomed && recipients.some((id) => c.sessions.has(id)));
+    let fullFrame: Extract<ServerFrame, { t: "content" }> | undefined;
+    let serializedFull: string | undefined;
+    let headFrame: ContentHeadFrame | undefined;
+    let serializedHead: string | undefined;
+    const headKey = `content.head:${sessionID}`;
+    let delivered = 0;
+    for (const c of this.#connections) {
+      if (
+        !c.welcomed || !c.open() ||
+        !recipients.some((id) => c.sessions.has(id))
+      ) continue;
+      const tier = c.contentHead
+        ? c.contentPolicy.classify(sessionID, c.view.selected, event, clock)
+        : "full";
+      if (tier === "drop") continue;
+      if (tier === "full") {
+        if (!fullFrame) {
+          fullFrame = {
+            t: "content",
+            sessionID,
+            event: this.helperStartLabels?.event(
+              () => this.#labelScope(sessionID),
+              event,
+            ) ?? event,
+            ...(clock ? { clock } : {}),
+          };
+        }
+        this.#beforeFrame(c, fullFrame);
+        if (serializedFull === undefined) {
+          const start = performance.now();
+          serializedFull = JSON.stringify(fullFrame);
+          this.diagnostics?.("serialize:content", performance.now() - start);
+        }
+        c.outbox.immediate(serializedFull);
+        delivered++;
+      } else {
+        if (!headFrame) {
+          const messageID = contentEventMessageID(event);
+          headFrame = {
+            t: "content.head",
+            sessionID,
+            ...(clock ? { clock } : {}),
+            ...(messageID ? { messageID } : {}),
+            updatedAt: Date.now(),
+          };
+        }
+        this.#beforeFrame(c, headFrame);
+        if (serializedHead === undefined) {
+          const start = performance.now();
+          serializedHead = JSON.stringify(headFrame);
+          this.diagnostics?.(
+            "serialize:content.head",
+            performance.now() - start,
+          );
+        }
+        c.outbox.coalesced(headKey, serializedHead);
+        delivered++;
+      }
+    }
     this.contentDelivery.record({
       sessionID,
       operation: event.op,
@@ -563,7 +621,11 @@ export class Connections {
   ): void {
     if (enabled === c.sessions.has(id)) return;
     if (enabled) c.sessions.add(id);
-    else c.sessions.delete(id);
+    else {
+      c.sessions.delete(id);
+      c.contentPolicy.noteUnsubscribe(id);
+      c.outbox.cancelCoalesced(`content.head:${id}`);
+    }
     if (enabled && this.#handovers.has(id)) {
       clearTimeout(this.#handovers.get(id));
       this.#handovers.delete(id);
@@ -674,6 +736,7 @@ export class Connections {
       }),
       welcomed: false,
       principal: "",
+      contentPolicy: new BackgroundContentPolicy(),
       sessions: new Set(),
       view: { epoch: 0, crumbs: [], rows: [] },
       index: undefined as unknown as IndexView,
@@ -832,6 +895,7 @@ export class Connections {
     };
     const dispose = () => {
       if (!this.#connections.delete(c)) return;
+      c.contentPolicy.clear();
       inbox.close();
       c.outbox.close();
       clearTimeout(helloDeadline);
@@ -915,6 +979,8 @@ export class Connections {
           socketHeartbeat = controlHeartbeat && frame.socketHeartbeat === true;
           if (socketHeartbeat) clearTimeout(silenceDeadline);
           if (frame.transcriptResume === true) c.transcriptResume = true;
+          if (frame.contentHead === true) c.contentHead = true;
+          c.contentPolicy.noteSelection(c.view.selected);
           inbox.credited = frame.inboxFlow === true;
           principal = c.principal = this.requests.identity();
           const identity = await requestFingerprint(`principal:${principal}`);
@@ -933,6 +999,7 @@ export class Connections {
             transcriptReadOutcomes: true,
             ...(inbox.credited ? { inboxFlow: true } : {}),
             ...(c.transcriptResume ? { transcriptResume: true } : {}),
+            ...(c.contentHead ? { contentHead: true } : {}),
             messages: this.messages,
             ...(this.requests.hydrationSettings
               ? { hydrationSettings: this.requests.hydrationSettings }
@@ -1024,6 +1091,10 @@ export class Connections {
           if (next.selected !== c.view.selected) {
             selectionGeneration++;
             this.requests.coordinator.cancelTranscriptResume(recipient);
+            c.contentPolicy.noteSelection(next.selected);
+            if (next.selected) {
+              c.outbox.promoteCoalesced(`content.head:${next.selected}`);
+            }
           }
           c.view = {
             ...next,
@@ -1091,6 +1162,25 @@ export class Connections {
             if (frame.t === "request") {
               if (typeof raw.method !== "string") {
                 throw new HarnessError("frame", "Invalid request method");
+              }
+              if (
+                isPromptAdmissionMethod(raw.method) &&
+                raw.params !== null &&
+                typeof raw.params === "object" &&
+                !Array.isArray(raw.params)
+              ) {
+                const params = raw.params as Record<string, unknown>;
+                if (
+                  typeof params.sessionID === "string" &&
+                  isSessionID(params.sessionID)
+                ) {
+                  c.contentPolicy.notePromptSent(
+                    params.sessionID,
+                    typeof params.messageID === "string"
+                      ? params.messageID
+                      : undefined,
+                  );
+                }
               }
             } else {
               const refs = frame.t === "request.resume" ? raw.items : raw.refs;

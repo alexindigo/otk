@@ -20,6 +20,12 @@ export {
   RpcRegistry,
 } from "./ws/registry.ts";
 export { Connections, type FrameSource } from "./ws/connections.ts";
+export {
+  BackgroundContentPolicy,
+  type ContentDeliveryTier,
+  contentEventMessageID,
+  isPromptAdmissionMethod,
+} from "./ws/content-delivery.ts";
 export { IndexStore } from "./index/store.ts";
 export * from "./config/loader.ts";
 export * from "./config/schema.ts";
