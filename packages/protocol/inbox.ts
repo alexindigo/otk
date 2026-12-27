@@ -23,12 +23,12 @@ export const inboxRequestMetadata: Readonly<Record<string, RequestMetadata>> = {
   "projects.add": {
     kind: "mutation",
     pending: "Adding project",
-    presentation: "bookkeeping",
+    suppressLamp: true,
   },
   "projects.inactive": {
     kind: "mutation",
     pending: "Saving project",
-    presentation: "bookkeeping",
+    suppressLamp: true,
   },
   "projects.move": {
     kind: "mutation",

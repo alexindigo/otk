@@ -125,11 +125,24 @@ Deno.test("explicitly added projects stay live even with zero sessions until mar
     "archived",
   );
   assertEquals(
-    inboxRequestMetadata["projects.add"].presentation,
-    "bookkeeping",
+    placeProjectRow({
+      lifecycle: {
+        archived: false,
+        topology: {
+          repoID: "repo",
+          canonicalRoot: "/repo",
+          leafDirectory: "/repo-wt",
+          parentDirectory: "/repo",
+          group: "github.com/org/repo",
+        },
+      },
+      status: "none",
+      inactive: true,
+      added: true,
+      hasSessions: false,
+    }).section,
+    "discovered",
   );
-  assertEquals(
-    inboxRequestMetadata["projects.inactive"].presentation,
-    "bookkeeping",
-  );
+  assertEquals(inboxRequestMetadata["projects.add"].suppressLamp, true);
+  assertEquals(inboxRequestMetadata["projects.inactive"].suppressLamp, true);
 });
