@@ -161,6 +161,54 @@ function cloneDomainNameFor(instanceID: string): string {
   return validateLibvirtDomainName(`otk-${instanceID}`, "domain");
 }
 
+/** Every libvirt clone forked by OTK carries the `otk-` domain name prefix. */
+export function isOtkCloneDomainName(domain: string): boolean {
+  return domain.startsWith("otk-");
+}
+
+/** Canonical scope key for deduplicating `listManaged` across pools sharing a
+ *  hypervisor, URI, storage directory, and clone strategy. */
+export function libvirtPoolScanScopeKey(pool: TargetRecord): string {
+  const poolCfg = validateLibvirtPoolConfig(pool.config);
+  const hv = extractHypervisorConfig(poolCfg);
+  return JSON.stringify([
+    poolCfg.uri,
+    hv?.hypervisorHost ?? "",
+    hv?.hypervisorPort ?? 22,
+    hv?.hypervisorSshUser ?? "",
+    hv?.hypervisorSshKeyPath ?? "",
+    poolCfg.storageDir,
+    poolCfg.cloneStrategy,
+  ]);
+}
+
+const DEFAULT_LIST_MANAGED_CONCURRENCY = 6;
+
+/** Run an async mapper with bounded concurrency while preserving input order. */
+export async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T) => Promise<R>,
+  signal?: AbortSignal,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const concurrency = Math.max(1, Math.min(limit, items.length));
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+
+  async function worker(): Promise<void> {
+    while (true) {
+      if (signal?.aborted) return;
+      const index = nextIndex++;
+      if (index >= items.length) return;
+      results[index] = await fn(items[index]);
+    }
+  }
+
+  await Promise.all(Array.from({ length: concurrency }, () => worker()));
+  return results;
+}
+
 function pendingCloneRef(domain: string): string {
   return `pending:${domain}`;
 }
@@ -1428,6 +1476,9 @@ export class LibvirtLocalProvider implements TargetProvider {
       }
     },
 
+    listManagedScopeKey: (pool: TargetRecord): string =>
+      libvirtPoolScanScopeKey(pool),
+
     listManaged: async (
       pool: TargetRecord,
       installID: string,
@@ -1437,54 +1488,63 @@ export class LibvirtLocalProvider implements TargetProvider {
       const hv = extractHypervisorConfig(poolCfg);
       const virsh = this.#virshFor(hv);
       const domains = await virshListDomains(virsh, poolCfg.uri, signal);
-      const managed: TargetManagedInstance[] = [];
+      // Only domains created by OTK (`otk-<instanceID>`) can be managed forks.
+      // Skipping unmanaged user domains avoids 2 `virsh metadata` spawns per VM.
+      const candidateDomains = domains.filter(isOtkCloneDomainName);
+      const hypervisorFields = hv ? { ...hv } : {};
 
-      for (const domain of domains) {
-        const meta = await virshGetOtkMetadata(
-          virsh,
-          poolCfg.uri,
-          domain,
-          signal,
-        );
-        if (!meta || meta.install !== installID) continue;
-        const uuidLookup = await virshDomuuid(
-          virsh,
-          poolCfg.uri,
-          domain,
-          signal,
-        );
-        if (!uuidLookup.uuid) continue;
-
-        const blocks = await virshDomblklist(
-          virsh,
-          poolCfg.uri,
-          domain,
-          signal,
-        );
-        const overlayPaths = storageDiskPaths(poolCfg.storageDir, blocks);
-
-        // Deduplicate while preserving order.
-        const uniqueOverlays = [...new Set(overlayPaths)];
-        const hypervisorFields = hv ? { ...hv } : {};
-        managed.push({
-          instanceID: meta.instance,
-          externalRef: uuidLookup.uuid,
-          destroyMeta: {
-            provider: this.kind,
-            uri: poolCfg.uri,
-            uuid: uuidLookup.uuid,
+      const inspected = await mapWithConcurrency(
+        candidateDomains,
+        DEFAULT_LIST_MANAGED_CONCURRENCY,
+        async (domain): Promise<TargetManagedInstance | undefined> => {
+          const meta = await virshGetOtkMetadata(
+            virsh,
+            poolCfg.uri,
             domain,
-            overlayPaths: uniqueOverlays,
-            storageDir: poolCfg.storageDir,
-            installID: meta.install,
-            instanceID: meta.instance,
-            cloneStrategy: poolCfg.cloneStrategy,
-            ...hypervisorFields,
-          },
-        });
-      }
+            signal,
+          );
+          if (!meta || meta.install !== installID) return undefined;
+          const uuidLookup = await virshDomuuid(
+            virsh,
+            poolCfg.uri,
+            domain,
+            signal,
+          );
+          if (!uuidLookup.uuid) return undefined;
 
-      return managed;
+          const blocks = await virshDomblklist(
+            virsh,
+            poolCfg.uri,
+            domain,
+            signal,
+          );
+          const overlayPaths = storageDiskPaths(poolCfg.storageDir, blocks);
+
+          // Deduplicate while preserving order.
+          const uniqueOverlays = [...new Set(overlayPaths)];
+          return {
+            instanceID: meta.instance,
+            externalRef: uuidLookup.uuid,
+            destroyMeta: {
+              provider: this.kind,
+              uri: poolCfg.uri,
+              uuid: uuidLookup.uuid,
+              domain,
+              overlayPaths: uniqueOverlays,
+              storageDir: poolCfg.storageDir,
+              installID: meta.install,
+              instanceID: meta.instance,
+              cloneStrategy: poolCfg.cloneStrategy,
+              ...hypervisorFields,
+            },
+          };
+        },
+        signal,
+      );
+
+      return inspected.filter((item): item is TargetManagedInstance =>
+        item !== undefined
+      );
     },
   };
 }

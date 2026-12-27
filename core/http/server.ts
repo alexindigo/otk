@@ -68,6 +68,17 @@ export function bind(
     },
   };
 }
+/** Stop a bound HTTP server without hanging indefinitely on open streaming
+ *  responses (e.g. NDJSON streams) once application teardown has drained
+ *  connections and request coordinators. */
+export async function stopHttpServer(
+  server: Pick<Deno.HttpServer, "finished">,
+  abort: AbortController,
+): Promise<void> {
+  if (!abort.signal.aborted) abort.abort();
+  await server.finished;
+}
+
 export async function serve(
   app: App,
   signal?: AbortSignal,

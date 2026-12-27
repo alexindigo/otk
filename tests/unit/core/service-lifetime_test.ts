@@ -31,6 +31,7 @@ import {
 } from "@otk/protocol";
 import { clientRequestPolicy } from "../../../core/config/schema.ts";
 import { MAX_UPLOAD_BYTES } from "../../../core/features/prompt-parts.ts";
+import { bind, stopHttpServer } from "../../../core/http/server.ts";
 
 function harness(overrides: Partial<Harness["core"]> = {}): Harness {
   return {
@@ -434,3 +435,103 @@ for (
     }
   });
 }
+
+test("2.392: stopHttpServer aborts open streaming responses and startCore.stop awaits async source cleanup", async () => {
+  // 1. Direct unit test of stopHttpServer with an open streaming HTTP response.
+  const settings = cfg();
+  settings.server.port = 0;
+  const serverAbort = new AbortController();
+  const streamOpened = Promise.withResolvers<void>();
+  const server = Deno.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    signal: serverAbort.signal,
+    onListen() {},
+  }, () => {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("chunk\n"));
+        streamOpened.resolve();
+      },
+    });
+    return new Response(body, {
+      headers: { "content-type": "application/x-ndjson" },
+    });
+  });
+  const response = await fetch(
+    `http://127.0.0.1:${(server.addr as Deno.NetAddr).port}/stream`,
+  );
+  const reader = response.body!.getReader();
+  await reader.read();
+  await streamOpened.promise;
+  await bounded(
+    "stopHttpServer with open stream",
+    stopHttpServer(server, serverAbort),
+  );
+  await reader.cancel().catch(() => {});
+
+  // 2. startCore.stop() awaits async FrameSource.close() before completing and closing the store.
+  const root = await fixture();
+  const coreSettings = cfg();
+  coreSettings.state.path = root;
+  coreSettings.server.port = 0;
+  coreSettings.auth.type = "none";
+
+  const order: string[] = [];
+  const asyncSourceStarted = Promise.withResolvers<void>();
+  const releaseAsyncSource = Promise.withResolvers<void>();
+  const backend = harness({
+    stop() {
+      order.push("backend.stop");
+      return Promise.resolve();
+    },
+  });
+  const instances = InstanceRegistry.standalone(backend);
+  const store = new OtkDb(root, [
+    prefsMigrations,
+    requestsMigrations,
+    sessionOwnersMigrations,
+  ], { busyms: 5000 });
+  const prefs = new Prefs(store, prefsOptions);
+  const service = await startCore({
+    cfg: coreSettings,
+    instances,
+    store,
+    prefs,
+    rpc: new RpcRegistry(backend, store),
+    staticRoot: root,
+    sources: [{
+      listen: () => () => {},
+      async close() {
+        order.push("source.close:start");
+        asyncSourceStarted.resolve();
+        await releaseAsyncSource.promise;
+        order.push("source.close:done");
+      },
+    }],
+  });
+
+  try {
+    const stopping = service.stop();
+    await asyncSourceStarted.promise;
+    // Backend stop must not have completed before async source close finishes.
+    assertEquals(order, ["source.close:start"]);
+    releaseAsyncSource.resolve();
+    await bounded("service.stop with async source", stopping);
+    assertEquals(order, [
+      "source.close:start",
+      "source.close:done",
+      "backend.stop",
+    ]);
+  } finally {
+    if (store.connection.isOpen) await store.close();
+  }
+
+  // Verify bind() accepts an AbortSignal usable by stopHttpServer.
+  const boundAbort = new AbortController();
+  const listener = bind(settings, boundAbort.signal);
+  await bounded(
+    "stopHttpServer on bind()",
+    stopHttpServer(listener.server, boundAbort),
+  );
+});

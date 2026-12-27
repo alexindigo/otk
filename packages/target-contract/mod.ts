@@ -316,6 +316,11 @@ export interface TargetPoolCapability {
     installID: string,
     signal?: AbortSignal,
   ): Promise<readonly TargetManagedInstance[]>;
+  /** Optional key identifying the shared inventory scope of `listManaged(pool)`.
+   *  Pools of the same provider that return the same non-empty key share one
+   *  `listManaged` pass per reaper sweep instead of scanning the same hypervisor
+   *  repeatedly. */
+  listManagedScopeKey?(pool: TargetRecord): string | undefined;
 }
 
 export interface TargetPreset {

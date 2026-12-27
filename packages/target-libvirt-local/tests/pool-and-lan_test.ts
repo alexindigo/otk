@@ -20,8 +20,11 @@ import {
   defaultRemoveLocalOverlayFile,
   ensureLocalUvmEvidence,
   formatOtkManagedMetadata,
+  isOtkCloneDomainName,
   isPathStrictlyInsideDir,
   isUndefineNvramError,
+  libvirtPoolScanScopeKey,
+  mapWithConcurrency,
   parseOtkManagedMetadata,
   parseUvmForkResult,
   runHypervisorCommandOverSsh,
@@ -1993,4 +1996,153 @@ Deno.test("virshUndefineDomain retries with --nvram on UEFI NVRAM/varstore error
   for (const call of calls) {
     assertEquals(call.includes("--remove-all-storage"), false);
   }
+});
+
+Deno.test("2.392: isOtkCloneDomainName, libvirtPoolScanScopeKey, mapWithConcurrency, and listManaged skip unmanaged domains", async () => {
+  assertEquals(isOtkCloneDomainName("otk-f-0123456789ab"), true);
+  assertEquals(isOtkCloneDomainName("otk-custom"), true);
+  assertEquals(isOtkCloneDomainName("arch-niri"), false);
+  assertEquals(isOtkCloneDomainName("unmanaged-user-vm"), false);
+
+  const baseConfig = {
+    uri: "qemu:///session",
+    baseDomain: "base-a",
+    cloneStrategy: "uvm-fork",
+    storageDir: "/home/user/vms/forks",
+    maxInstances: 4,
+    maxTtlHours: 24,
+    sshUser: "tester",
+    workspace: "/home/tester/work",
+  };
+  const poolA: TargetRecord = {
+    id: "pool-a",
+    label: "Pool A",
+    provider: "libvirt-local",
+    mode: "pool",
+    config: baseConfig,
+    capabilities: { lifecycle: { start: true, stop: true } },
+    revision: 1,
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  const poolB: TargetRecord = {
+    ...poolA,
+    id: "pool-b",
+    label: "Pool B",
+    config: { ...baseConfig, baseDomain: "base-b" },
+  };
+  const poolOtherStorage: TargetRecord = {
+    ...poolA,
+    id: "pool-c",
+    config: { ...baseConfig, storageDir: "/home/user/vms/other-forks" },
+  };
+  const poolRemote: TargetRecord = {
+    ...poolA,
+    id: "pool-remote",
+    config: {
+      ...baseConfig,
+      hypervisorHost: "ark.home",
+      hypervisorSshUser: "hv-op",
+      hypervisorSshKeyPath: "/home/user/.ssh/hv_ed25519",
+    },
+  };
+
+  // Pools on the same hypervisor + URI + storageDir + cloneStrategy share a scope key.
+  assertEquals(libvirtPoolScanScopeKey(poolA), libvirtPoolScanScopeKey(poolB));
+  assert(
+    libvirtPoolScanScopeKey(poolA) !==
+      libvirtPoolScanScopeKey(poolOtherStorage),
+  );
+  assert(
+    libvirtPoolScanScopeKey(poolA) !== libvirtPoolScanScopeKey(poolRemote),
+  );
+
+  // mapWithConcurrency bounds active work and preserves input ordering.
+  let active = 0;
+  let peak = 0;
+  const mapped = await mapWithConcurrency(
+    [1, 2, 3, 4, 5, 6],
+    2,
+    async (value) => {
+      active++;
+      peak = Math.max(peak, active);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      active--;
+      return value * 10;
+    },
+  );
+  assertEquals(mapped, [10, 20, 30, 40, 50, 60]);
+  assertEquals(peak, 2);
+
+  // listManaged never probes `virsh metadata` on non-`otk-` domains.
+  const metadataProbed: string[] = [];
+  const provider = createLibvirtLocalProvider({
+    virsh: (args) => {
+      const subcmd = args[2];
+      if (subcmd === "list") {
+        return Promise.resolve({
+          code: 0,
+          stdout: [
+            "arch-niri",
+            "globnotes-devbase",
+            "melofon-test",
+            "otk-f-111111111111",
+            "otk-f-222222222222",
+          ].join("\n") + "\n",
+          stderr: "",
+        });
+      }
+      if (subcmd === "metadata") {
+        const domain = args[args.indexOf("--domain") + 1];
+        metadataProbed.push(domain);
+        if (domain === "otk-f-111111111111") {
+          return Promise.resolve({
+            code: 0,
+            stdout: formatOtkManagedMetadata(
+              "f-111111111111",
+              "install-alpha",
+            ),
+            stderr: "",
+          });
+        }
+        return Promise.resolve({
+          code: 1,
+          stdout: "",
+          stderr: "metadata not found",
+        });
+      }
+      if (subcmd === "domuuid") {
+        return Promise.resolve({
+          code: 0,
+          stdout: "11111111-1111-1111-1111-111111111111\n",
+          stderr: "",
+        });
+      }
+      if (subcmd === "domblklist") {
+        return Promise.resolve({
+          code: 0,
+          stdout:
+            " Type Device Target Source\n----\n file disk vda /home/user/vms/forks/otk-f-111111111111/vda.qcow2\n",
+          stderr: "",
+        });
+      }
+      return Promise.resolve({ code: 1, stdout: "", stderr: "unexpected" });
+    },
+  });
+
+  assertEquals(
+    provider.pool.listManagedScopeKey?.(poolA),
+    provider.pool.listManagedScopeKey?.(poolB),
+  );
+  const managed = await provider.pool.listManaged!(poolA, "install-alpha");
+  assertEquals(managed.map((m) => m.instanceID), ["f-111111111111"]);
+  assertEquals(
+    metadataProbed.some((d) => !d.startsWith("otk-")),
+    false,
+    `Expected no virsh metadata probes for unmanaged domains, got: ${
+      metadataProbed.join(", ")
+    }`,
+  );
+  assertEquals(metadataProbed.includes("otk-f-111111111111"), true);
+  assertEquals(metadataProbed.includes("otk-f-222222222222"), true);
 });

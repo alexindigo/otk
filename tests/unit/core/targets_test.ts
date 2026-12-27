@@ -20,7 +20,10 @@ import type {
   TargetProvider,
 } from "@otk/target-contract";
 import { RequestCoordinator, RpcRegistry } from "../../../core/mod.ts";
-import { TargetReaper } from "../../../core/features/target-reaper.ts";
+import {
+  groupPoolsByScanScope,
+  TargetReaper,
+} from "../../../core/features/target-reaper.ts";
 import {
   diffTargetSecurityFields,
   generateForkID,
@@ -1475,6 +1478,154 @@ test("TargetsFeature preserves secret fields on edit, supports DigitalOcean maxI
     );
   } finally {
     feature.close();
-    db.close();
+    await db.close();
+  }
+});
+
+test("2.392: TargetReaper deduplicates shared listManaged scopes across pools, propagates failures, and runs non-blocking startup reconciliation", async () => {
+  const dir = await fixture();
+  const db = new OtkDb(dir, [
+    computeTargetsMigrations,
+    requestsMigrations,
+    programsMigrations,
+  ], { busyms: 5000 });
+  const store = new ComputeTargetsStore(db);
+  const now = 5_000_000;
+  let listCalls = 0;
+  let failList = false;
+  let onListStart: (() => void) | undefined;
+  let releaseList: (() => void) | undefined;
+  const destroyed: string[] = [];
+
+  const base = fakeProvider("shared-pool", {
+    start: true,
+    stop: true,
+    modes: ["pool"],
+    publicKeys: ["workspace", "scope"],
+  });
+  const sharedPoolProvider: TargetProvider = {
+    ...base,
+    pool: {
+      listManagedScopeKey(pool) {
+        return typeof pool.config.scope === "string"
+          ? pool.config.scope
+          : undefined;
+      },
+      fork(_pool, input) {
+        return Promise.resolve({
+          externalRef: `ext-${input.instanceID}`,
+          config: { host: "127.0.0.1" },
+          destroyMeta: { provider: "shared-pool", id: input.instanceID },
+        });
+      },
+      destroy(_meta, externalRef) {
+        destroyed.push(externalRef);
+        return Promise.resolve();
+      },
+      async listManaged(_pool, _installID, signal) {
+        listCalls++;
+        onListStart?.();
+        if (releaseList) {
+          await new Promise<void>((resolve, reject) => {
+            const onAbort = () =>
+              reject(new DOMException("Aborted", "AbortError"));
+            signal?.addEventListener("abort", onAbort, { once: true });
+            const prev = releaseList!;
+            releaseList = () => {
+              signal?.removeEventListener("abort", onAbort);
+              prev();
+              resolve();
+            };
+          });
+        }
+        if (failList) throw new Error("hypervisor unreachable");
+        return [{
+          instanceID: "f-orphan000001",
+          externalRef: "ext-orphan-1",
+          destroyMeta: { provider: "shared-pool", id: "f-orphan000001" },
+        }];
+      },
+    },
+  };
+
+  const feature = new TargetsFeature(store, [sharedPoolProvider]);
+  const rpc = new RpcRegistry({ core: {}, capabilities: {} } as Harness, db);
+  feature.register(rpc);
+  const reaper = new TargetReaper(feature, {
+    clock: () => now,
+    intervalMs: 0,
+    onError: () => {},
+  });
+
+  try {
+    for (const id of ["pool-1", "pool-2", "pool-3"]) {
+      await rpc.dispatch("targets.upsert", {
+        id,
+        label: id,
+        provider: "shared-pool",
+        mode: "pool",
+        config: { workspace: "/work", scope: "qemu:///session|/vms/forks" },
+        capabilities: { lifecycle: { start: true, stop: true } },
+      });
+    }
+    await rpc.dispatch("targets.upsert", {
+      id: "pool-separate",
+      label: "Separate",
+      provider: "shared-pool",
+      mode: "pool",
+      config: { workspace: "/work", scope: "qemu:///session|/vms/other" },
+      capabilities: { lifecycle: { start: true, stop: true } },
+    });
+
+    const groups = groupPoolsByScanScope(
+      feature.listPools(),
+      (kind) => feature.provider(kind),
+    );
+    assertEquals(groups.length, 2);
+    assertEquals(groups[0].poolIDs, ["pool-1", "pool-2", "pool-3"]);
+    assertEquals(groups[1].poolIDs, ["pool-separate"]);
+
+    // One reconcile pass scans the shared scope once (plus the separate scope once = 2 total, not 4).
+    const report = await reaper.reconcile();
+    assertEquals(listCalls, 2);
+    assertEquals(report.orphansDestroyed, 2);
+    assertEquals(destroyed.length, 2);
+
+    // When a shared scope scan fails, stuck creating intents on ALL pools in that scope are spared.
+    store.reserveForkIntent({
+      id: "f-stuck0000001",
+      poolID: "pool-2",
+      provider: "shared-pool",
+      ownerScope: { kind: "program", id: "prog-a" },
+      label: "Stuck on pool-2",
+      ttlExpiresAt: now + 3_600_000,
+      maxPoolInstances: 4,
+      maxScopeInstances: 4,
+    });
+    failList = true;
+    const failedReport = await reaper.reconcile({ startup: true });
+    assertEquals(failedReport.errors, 2);
+    assertEquals(failedReport.stuckDestroyed, 0);
+    assertEquals(store.getFork("f-stuck0000001")?.state, "creating");
+
+    // start({ startupReconcile: true }) returns immediately while listManaged is pending and aborts cleanly on stop().
+    failList = false;
+    releaseList = () => {};
+    listCalls = 0;
+    const blockingStarted = Promise.withResolvers<void>();
+    onListStart = () => blockingStarted.resolve();
+    const blockingReaper = new TargetReaper(feature, {
+      clock: () => now,
+      intervalMs: 0,
+      onError: () => {},
+    });
+    blockingReaper.start({ startupReconcile: true });
+    await blockingStarted.promise;
+    assertEquals(listCalls, 1);
+    await blockingReaper.stop();
+  } finally {
+    await reaper.stop();
+    feature.close();
+    await db.close();
   }
 });

@@ -108,7 +108,7 @@ export interface FrameSource {
     publish: (wire: InboxWire) => void,
   ): Promise<void>;
   listen(listener: (frame: ServerFrame) => void): () => void;
-  close?(): void;
+  close?: (() => void) | (() => Promise<void>);
 }
 export interface ConnectionRequests {
   coordinator: RequestCoordinator;
@@ -711,7 +711,11 @@ export class Connections {
         c.index.refresh();
         this.#send(c, { ...frame, epoch: c.view.epoch });
       }));
-      if (source.close) releases.add(() => source.close!());
+      if (source.close) {
+        releases.add(() => {
+          void source.close!();
+        });
+      }
     }
     let hasInboxSnapshot = false;
     let inboxSnapshotDirectory: string | undefined;
@@ -1133,17 +1137,26 @@ export class Connections {
       }
     };
   }
-  close(): void {
-    if (this.#closed) return;
+  #closeSyncParts(): {
+    errors: unknown[];
+    pending: Promise<unknown>[];
+  } {
+    const errors: unknown[] = [];
+    const pending: Promise<unknown>[] = [];
+    if (this.#closed) return { errors, pending };
     this.#closed = true;
-    const errors: unknown[] = [],
-      attempt = (release: () => void) => {
-        try {
-          release();
-        } catch (error) {
-          errors.push(error);
+    const attempt = (release: () => unknown) => {
+      try {
+        const result = release();
+        if (
+          result && typeof (result as PromiseLike<unknown>).then === "function"
+        ) {
+          pending.push(Promise.resolve(result));
         }
-      };
+      } catch (error) {
+        errors.push(error);
+      }
+    };
     for (const stop of this.#stops.splice(0).reverse()) attempt(stop);
     for (const source of this.sources) attempt(() => source.close?.());
     for (const [id, timer] of this.#handovers) {
@@ -1155,6 +1168,23 @@ export class Connections {
     for (const c of this.#connections) {
       attempt(() => c.close());
       attempt(() => c.disconnect(1001, "server stopping"));
+    }
+    return { errors, pending };
+  }
+  close(): void {
+    const { errors } = this.#closeSyncParts();
+    if (errors.length) {
+      throw new AggregateError(errors, "Connection cleanup failed");
+    }
+  }
+  /** Close connections and await async feature-source cleanups (brokers, reapers, peers). */
+  async closeAsync(): Promise<void> {
+    const { errors, pending } = this.#closeSyncParts();
+    if (pending.length) {
+      const settled = await Promise.allSettled(pending);
+      for (const result of settled) {
+        if (result.status === "rejected") errors.push(result.reason);
+      }
     }
     if (errors.length) {
       throw new AggregateError(errors, "Connection cleanup failed");

@@ -24,8 +24,11 @@ export {
 export {
   createLibvirtLocalProvider,
   ensureLocalUvmEvidence,
+  isOtkCloneDomainName,
   LibvirtLocalProvider,
+  libvirtPoolScanScopeKey,
   type LibvirtProviderPorts,
+  mapWithConcurrency,
   parseUvmForkResult,
   uvmForkArtifactPaths,
 } from "./provider.ts";

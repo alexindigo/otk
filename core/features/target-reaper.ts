@@ -1,5 +1,57 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type { TargetProvider, TargetRecord } from "@otk/target-contract";
 import type { TargetsFeature } from "./targets.ts";
+
+/** One deduplicated `listManaged` scan group covering one or more pools. */
+export interface PoolScanGroup {
+  readonly representative: TargetRecord;
+  readonly provider: TargetProvider;
+  readonly poolIDs: readonly string[];
+}
+
+/** Group pools sharing the same provider-declared `listManagedScopeKey` so a
+ *  single reaper sweep scans each shared hypervisor scope once. */
+export function groupPoolsByScanScope(
+  pools: readonly TargetRecord[],
+  resolveProvider: (kind: string) => TargetProvider | undefined,
+): PoolScanGroup[] {
+  const groups: {
+    representative: TargetRecord;
+    provider: TargetProvider;
+    poolIDs: string[];
+  }[] = [];
+  const byScope = new Map<string, (typeof groups)[number]>();
+
+  for (const pool of pools) {
+    const provider = resolveProvider(pool.provider);
+    if (!provider?.pool?.listManaged) continue;
+    let scopeKey: string | undefined;
+    try {
+      scopeKey = provider.pool.listManagedScopeKey?.(pool);
+    } catch {
+      scopeKey = undefined;
+    }
+    if (scopeKey) {
+      const fullKey = `${provider.kind}\0${scopeKey}`;
+      const existing = byScope.get(fullKey);
+      if (existing) {
+        existing.poolIDs.push(pool.id);
+        continue;
+      }
+      const created = {
+        representative: pool,
+        provider,
+        poolIDs: [pool.id],
+      };
+      byScope.set(fullKey, created);
+      groups.push(created);
+      continue;
+    }
+    groups.push({ representative: pool, provider, poolIDs: [pool.id] });
+  }
+
+  return groups;
+}
 
 /** Default periodic sweep interval for expired/failed/orphaned forks (60 seconds). */
 export const DEFAULT_REAPER_INTERVAL_MS = 60_000;
@@ -133,12 +185,15 @@ export class TargetReaper {
     }
 
     const failedListPools = new Set<string>();
-    for (const pool of this.feature.listPools()) {
+    const scanGroups = groupPoolsByScanScope(
+      this.feature.listPools(),
+      (kind) => this.feature.provider(kind),
+    );
+    for (const group of scanGroups) {
       if (signal.aborted) break;
-      const provider = this.feature.provider(pool.provider);
-      if (!provider?.pool?.listManaged) continue;
+      const { representative: pool, provider, poolIDs } = group;
       try {
-        const managed = await provider.pool.listManaged(
+        const managed = await provider.pool!.listManaged!(
           pool,
           installID,
           signal,
@@ -148,7 +203,7 @@ export class TargetReaper {
           const dbFork = this.feature.store.getFork(item.instanceID);
           if (!dbFork) {
             try {
-              await provider.pool.destroy(
+              await provider.pool!.destroy(
                 item.destroyMeta,
                 item.externalRef,
                 signal,
@@ -182,7 +237,7 @@ export class TargetReaper {
         }
       } catch (error) {
         errors++;
-        failedListPools.add(pool.id);
+        for (const id of poolIDs) failedListPools.add(id);
         this.#onError(`list-managed:${pool.id}`, error);
       }
     }
@@ -210,9 +265,16 @@ export class TargetReaper {
     };
   }
 
-  /** Start the periodic reaper timer. */
-  start(): void {
-    if (this.#stopped || this.#timer !== undefined || this.#intervalMs <= 0) {
+  /** Start the periodic reaper timer and optionally run the startup
+   *  reconciliation pass asynchronously without blocking HTTP port binding. */
+  start(options: { readonly startupReconcile?: boolean } = {}): void {
+    if (this.#stopped) return;
+    if (options.startupReconcile) {
+      void this.reconcile({ startup: true }).catch((error) => {
+        if (!this.#stopped) this.#onError("startup", error);
+      });
+    }
+    if (this.#timer !== undefined || this.#intervalMs <= 0) {
       return;
     }
     this.#timer = setInterval(() => {
