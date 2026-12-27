@@ -51,6 +51,15 @@ test("sessions.settings-auto-programs", { tag: ["@sessions"] }, async (
   const manualLabel = program(manual.id);
   await page.goto(state.url);
   await expect.poll(listed).toEqual(["Manual"]);
+  // Prove the sidebar has loaded the project and program list before checking Manual is hidden.
+  const projectRow = page.locator(
+    `.otk-project-row[data-project=${JSON.stringify(state.directory)}]`,
+  );
+  await expect(projectRow).toBeVisible();
+  await projectRow.getByRole("button", { name: /^Project menu for / }).click();
+  await page.getByRole("menuitem", { name: "Move to program..." }).click();
+  await expect(page.getByRole("option", { name: /Manual/ })).toBeVisible();
+  await page.keyboard.press("Escape");
   await expect(manualLabel).toHaveCount(0);
   await page.locator(".otk-settings-entry").click();
   const settings = page.getByRole("region", { name: "Settings", exact: true });

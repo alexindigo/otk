@@ -322,13 +322,8 @@ test("sessions.sidebar-a1-empty-programs-hidden", tags, async ({
   });
 
   const labels = page.locator(".otk-section-name");
-  // Empty, InactiveOnly, and empty Other are all hidden; only Filled is shown.
+  // Move to program picker proves the client has the full program list (including hidden empty ones).
   await expect(labels).toHaveText(["Filled"]);
-  await expect(program(page, empty)).toHaveCount(0);
-  await expect(program(page, inactiveOnly)).toHaveCount(0);
-  await expect(program(page, "none")).toHaveCount(0);
-
-  // Move to program picker still lists every program, including hidden empty ones.
   await project(page, a.directories[0])
     .getByRole("button", { name: /^Project menu for / })
     .click();
@@ -337,6 +332,10 @@ test("sessions.sidebar-a1-empty-programs-hidden", tags, async ({
   await expect(page.getByRole("option", { name: /InactiveOnly/ }))
     .toBeVisible();
   await page.keyboard.press("Escape");
+  // Empty, InactiveOnly, and empty Other are all hidden; only Filled is shown.
+  await expect(program(page, empty)).toHaveCount(0);
+  await expect(program(page, inactiveOnly)).toHaveCount(0);
+  await expect(program(page, "none")).toHaveCount(0);
 
   // A program created in this tab stays visible until it gets a project or reload.
   await page.locator(".otk-inbox-scroll").click({

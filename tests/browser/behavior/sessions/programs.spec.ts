@@ -653,6 +653,18 @@ test(
     try {
       const second = await other.newPage();
       await second.goto(state.url);
+      // Prove the second tab has loaded the program list before checking absence.
+      const secondRow = project(second, row.directories[0]);
+      await expect(secondRow).toBeVisible();
+      await secondRow.getByRole("button", { name: /^Project menu for / })
+        .click();
+      await second.getByRole("menuitem", { name: "Move to program..." })
+        .click();
+      await expect(second.getByRole("option", { name: /Atmosphera/ }))
+        .toBeVisible();
+      await expect(second.getByRole("option", { name: /Workbench/ }))
+        .toBeVisible();
+      await second.keyboard.press("Escape");
       await expect(program(second, id)).toHaveCount(0);
       await from.getByRole("button", { name: /^Project menu for / }).click();
       await page.getByRole("menuitem", { name: "Move to program..." }).click();
