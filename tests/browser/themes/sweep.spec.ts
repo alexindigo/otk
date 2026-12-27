@@ -160,6 +160,64 @@ async function centers(page: Page, selector: string, a: string, b: string) {
   expect(deltas.length).toBeGreaterThan(0);
   for (const delta of deltas) expect(delta).toBeLessThanOrEqual(.5);
 }
+async function navigationMarks(
+  page: Page,
+  targets: readonly string[],
+) {
+  for (const target of targets) {
+    await expect(page.locator(target)).toBeVisible();
+  }
+  const items = await page.locator(targets.join(",")).evaluateAll((nodes) => {
+    const probe = document.createElement("span");
+    probe.style.boxShadow = "inset 0 0 0 1.5px var(--otk-accent)";
+    document.body.append(probe);
+    const accentOutline = getComputedStyle(probe).boxShadow;
+    probe.remove();
+    return nodes.map((node) => {
+      const style = getComputedStyle(node);
+      const before = node.getBoundingClientRect();
+      node.classList.toggle("is-selected");
+      const after = node.getBoundingClientRect();
+      node.classList.toggle("is-selected");
+      return {
+        navigation: node.classList.contains("otk-navigation"),
+        selected: node.classList.contains("is-selected"),
+        ariaCurrent: node.getAttribute("aria-current"),
+        ariaSelected: node.getAttribute("aria-selected"),
+        fill: style.backgroundColor,
+        shadow: style.boxShadow,
+        accentOutline,
+        beforePaint: getComputedStyle(node, "::before").backgroundColor,
+        afterPaint: getComputedStyle(node, "::after").backgroundColor,
+        treeMark: node.closest(".otk-tree-heading")?.querySelector(
+          ":scope > .otk-tree-selection",
+        ) !== null,
+        shift: Math.max(
+          Math.abs(before.width - after.width),
+          Math.abs(before.height - after.height),
+        ),
+      };
+    });
+  });
+  expect(items).toHaveLength(targets.length);
+  for (const item of items) {
+    expect(item.navigation).toBe(true);
+    expect(item.selected).toBe(true);
+    expect(item.shift).toBe(0);
+    expect(item.fill).toBe("rgba(0, 0, 0, 0)");
+    expect(item.accentOutline).not.toBe("none");
+    expect(item.shadow).toBe(item.accentOutline);
+    expect(item.beforePaint).toBe("rgba(0, 0, 0, 0)");
+    expect(item.afterPaint).toBe("rgba(0, 0, 0, 0)");
+    expect(item.treeMark).toBe(false);
+    expect(item.ariaCurrent === "page" || item.ariaSelected === "true").toBe(
+      true,
+    );
+  }
+  await expect(
+    page.locator(".otk-tab [popover],.otk-tab button[popovertarget]"),
+  ).toHaveCount(0);
+}
 async function marks(
   page: Page,
   cdp: CDPSession,
@@ -685,16 +743,18 @@ test(
                   await expect(taskCrumb(page, "tstv1-child"))
                     .toHaveAttribute("aria-current", "page");
                   const activeMark = "[data-otk-selection].is-selected";
-                  await marks(page, cdp, [
+                  await navigationMarks(page, [
                     `.otk-project-row[data-project$="/projects/otk"]${activeMark}`,
                     `${taskTabIdentity(task.id)}${activeMark}`,
                     `${
                       right ? ".otk-right-rail" : ".otk-panel-icons"
                     } [data-panel-view="sessions"]${activeMark}`,
-                    ...(right ? [] : [
-                      `.otk-project-sessions [data-session="tstv1-child"]${activeMark}`,
-                    ]),
                   ]);
+                  if (!right) {
+                    await marks(page, cdp, [
+                      `.otk-project-sessions [data-session="tstv1-child"]${activeMark}`,
+                    ]);
+                  }
                   expect(
                     await page.evaluate(() =>
                       !!document.querySelector(

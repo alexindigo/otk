@@ -53,7 +53,10 @@ async function inspect(list: Locator) {
         if (!node || !label || !box(frame).height) return [];
         return [{ frame, node, label, depth: Number(node.dataset.depth ?? 0) }];
       });
-    const axis = new Map<number, number[]>();
+    const axis = new Map<
+      number,
+      { lamp: number; art?: number; title: number }
+    >();
     let hidden = 0;
     let facts = 0;
     let avatars = 0;
@@ -92,21 +95,43 @@ async function inspect(list: Locator) {
         }
       }
       const section = frame.classList.contains("otk-section-header");
+      const projectRow = frame.classList.contains("otk-project-row");
       const lamp = box(own(".otk-tree-node-lane")!);
-      const art = section
-        ? box(q(".otk-disclosure-lead"))
-        : box(q(".otk-sidebar-icon"));
       const title = box(label);
-      const columns = [lamp.left, art.left, title.left];
       if (section) {
+        const art = box(q(".otk-disclosure-lead"));
         check(
           near(art.x + art.width / 2, lamp.x + lamp.width / 2),
           "section artwork axis",
         );
-      } else {
+      } else if (projectRow) {
+        check(!q(".otk-sidebar-icon"), "project row icon column");
+        check(!q(".otk-project-avatar"), "project row avatar");
+        const lampBody = q(".otk-status-light");
+        check(
+          !!lampBody && title.left > box(lampBody).right &&
+            title.left - box(lampBody).right >=
+              (lamp.width - box(lampBody).width) / 2 - .5,
+          "project lamp-to-title gap",
+        );
+        const columns = { lamp: lamp.left, title: title.left };
         const prior = axis.get(depth);
         if (prior) {
-          check(columns.every((x, j) => near(x, prior[j])), "label/slot axis");
+          check(
+            near(columns.lamp, prior.lamp) && near(columns.title, prior.title),
+            "label/slot axis",
+          );
+        } else axis.set(depth, columns);
+      } else {
+        const art = box(q(".otk-sidebar-icon"));
+        const columns = { lamp: lamp.left, art: art.left, title: title.left };
+        const prior = axis.get(depth);
+        if (prior) {
+          check(
+            near(columns.lamp, prior.lamp) && prior.art !== undefined &&
+              near(columns.art, prior.art) && near(columns.title, prior.title),
+            "label/slot axis",
+          );
         } else axis.set(depth, columns);
       }
       const avatar = q(".otk-project-avatar");
@@ -162,7 +187,12 @@ async function inspect(list: Locator) {
         check(item.scrollWidth <= item.clientWidth + .5, "meta clipped");
         check(row.right - box(item).right >= space - .5, "meta edge padding");
       }
-      const stem = own(".otk-tree-node-lane.is-stem .otk-tree-stem-paint");
+      const boxOrigin = node.querySelector(
+        ":scope > .otk-tree-heading.is-box-origin",
+      ) !== null;
+      const stem = boxOrigin
+        ? own(".otk-tree-junction.is-stem .otk-tree-lower")
+        : own(".otk-tree-node-lane.is-stem .otk-tree-stem-paint");
       if (!next) continue;
       const nextOwn = (selector: string) =>
         next.node.querySelector<HTMLElement>(
@@ -170,10 +200,14 @@ async function inspect(list: Locator) {
         );
       if (stem && shown(stem)) {
         stems++;
-        const incoming = nextOwn(
-          ".otk-tree-junction:is(.is-tee, .is-elbow) .otk-tree-upper",
-        );
-        const extension = own(".otk-tree-node-lane > .otk-tree-lane-extension");
+        const incoming = boxOrigin
+          ? nextOwn(".otk-tree-lane:is(.is-tee, .is-elbow) .otk-tree-upper")
+          : nextOwn(
+            ".otk-tree-junction:is(.is-tee, .is-elbow) .otk-tree-upper",
+          );
+        const extension = boxOrigin
+          ? own(".otk-tree-junction.is-stem > .otk-tree-lane-extension")
+          : own(".otk-tree-node-lane > .otk-tree-lane-extension");
         const tail = extension && box(extension).height ? extension : stem;
         check(
           !!incoming && near(box(incoming).left, box(tail).left) &&
@@ -183,7 +217,7 @@ async function inspect(list: Locator) {
       }
       for (
         const lower of Array.from(node.querySelectorAll(
-          ":scope > .otk-tree-heading :is(.otk-tree-lane.is-through .otk-tree-through-paint, .otk-tree-junction.is-tee .otk-tree-lower)",
+          ":scope > .otk-tree-heading :is(.otk-tree-lane.is-through .otk-tree-through-paint, .otk-tree-lane.is-tee .otk-tree-lower, .otk-tree-junction.is-tee .otk-tree-lower)",
         ))
       ) {
         const painted = (el: Element) =>
@@ -194,7 +228,9 @@ async function inspect(list: Locator) {
           ),
         ).filter(painted);
         if (!painted(lower)) continue;
-        const endpoint = own(".otk-tree-junction > .otk-tree-lane-extension");
+        const endpoint = lower.closest(".otk-tree-lane, .otk-tree-junction")
+          ?.querySelector(":scope > .otk-tree-lane-extension") ??
+          own(".otk-tree-junction > .otk-tree-lane-extension");
         if (!endpoint) continue;
         through++;
         check(
@@ -209,7 +245,7 @@ async function inspect(list: Locator) {
     const indent = measure(list, "var(--tree-indent)");
     for (const [depth, columns] of axis) {
       const parent = axis.get(depth - 1);
-      if (parent && !near(columns[2] - parent[2], indent)) {
+      if (parent && !near(columns.title - parent.title, indent)) {
         issues.push(`depth ${depth}: title step`);
       }
     }
@@ -279,7 +315,7 @@ async function matrix(state: TestState, page: Page, side: "left" | "right") {
         expect.soft(report.rows, `${id}: populated fixture`).toBeGreaterThan(2);
         expect.soft(report.stems, `${id}: open parent`).toBeGreaterThan(0);
         if (side === "left") {
-          expect.soft(report.avatars, `${id}: project art`).toBeGreaterThan(0);
+          expect.soft(report.avatars, `${id}: no project avatars`).toBe(0);
         }
         if (width === widths[0]) narrow = report.hidden;
         else {
