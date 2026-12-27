@@ -5,6 +5,9 @@ export interface RequestMetadata {
   /** Bookkeeping is fallback feedback; feature-owned work is never projected
    * by the generic sink. Both leave the primary action's feedback intact. */
   readonly presentation?: "bookkeeping" | "feature-owned";
+  /** Omit this mutation from the target's live working lamp while keeping
+   * normal failure reporting intact (e.g. project metadata edits). */
+  readonly suppressLamp?: true;
   /** Typed input can contain credentials and is never checkpointed in the browser. */
   readonly privatePayload?: true;
   /** An opted-in feature can restore its own payload and dispatch admission. */

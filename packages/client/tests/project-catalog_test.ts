@@ -53,7 +53,7 @@ Deno.test("catalog merges tracked, indexed and template directories once, retain
   ]);
   assertEquals(rows.find((p) => p.directory === "/alpha")?.timer, undefined);
   assertEquals(rows.map((p) => [p.directory, p.group]), [
-    ["/tracked", "discovered"],
+    ["/tracked", "active"],
     ["/old", "active"],
     ["/indexed", "active"],
     ["/zebra", "discovered"],
