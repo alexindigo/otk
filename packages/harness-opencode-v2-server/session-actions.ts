@@ -174,6 +174,19 @@ export function isNativeBusy409(cause: unknown): boolean {
     cause.cause._tag === "SessionBusyError";
 }
 
+/** Build the V2 `session.create` payload for an empty-history fork, preserving
+ * the source's parent session when it is a child (XOR with `location`). */
+export function emptyForkCreateInput(
+  raw: Pick<NativeSession, "location" | "parentID" | "title">,
+) {
+  return {
+    ...(raw.parentID === undefined
+      ? { location: raw.location }
+      : { parentID: raw.parentID }),
+    title: raw.title,
+  };
+}
+
 export function sessionActions(ports: {
   client(): V2Client;
   observed(raw: NativeSession): void;
@@ -420,10 +433,7 @@ export function sessionActions(ports: {
           const fork = await client.effect(
             (api) =>
               empty
-                ? api.session.create({
-                  location: raw.location,
-                  title: raw.title,
-                })
+                ? api.session.create(emptyForkCreateInput(raw))
                 : api.session.fork({
                   sessionID: raw.id,
                   ...(boundary ? { before: boundary } : {}),
