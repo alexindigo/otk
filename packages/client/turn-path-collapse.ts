@@ -115,9 +115,15 @@ export function summarizeReplyCollapseFacts(
   return facts;
 }
 
-function unsettledRun(runStatus: TranscriptReply["runStatus"]): boolean {
-  return runStatus?.state === "running" || runStatus?.state === "retrying" ||
-    runStatus?.state === "failed";
+function isLiveRun(runStatus: TranscriptReply["runStatus"]): boolean {
+  return runStatus?.state === "running" || runStatus?.state === "retrying";
+}
+
+function isFailedRun(
+  reply: Pick<TranscriptReply, "message" | "runStatus">,
+): boolean {
+  return reply.runStatus?.state === "failed" ||
+    (reply.message.role === "assistant" && !!reply.message.error);
 }
 
 export function isReplyTurnSettled(
@@ -125,15 +131,15 @@ export function isReplyTurnSettled(
   live: boolean,
 ): boolean {
   return isAssistantTerminal(reply.message) && !reply.pending && !live &&
-    !unsettledRun(reply.runStatus);
+    !isLiveRun(reply.runStatus);
 }
 
 export function isCollapsibleSilentTurn(
   reply: TranscriptReply,
   facts: ReplyCollapseFacts = summarizeReplyCollapseFacts(reply.segments),
 ): boolean {
-  return isReplyTurnSettled(reply, facts.live) && facts.actions > 0 &&
-    !facts.hasProse && !facts.hasQuestion;
+  return isReplyTurnSettled(reply, facts.live) && !isFailedRun(reply) &&
+    facts.actions > 0 && !facts.hasProse && !facts.hasQuestion;
 }
 
 export function shouldCompactTurnSteps(
@@ -160,7 +166,7 @@ export function isFoldableIntervalRow(
     ) &&
     group.members.every((key) => {
       const reply = replies[key];
-      return reply && !reply.pending && !unsettledRun(reply.runStatus) &&
+      return reply && !reply.pending && !isLiveRun(reply.runStatus) &&
         (reply.message.role !== "assistant" ||
           isAssistantTerminal(reply.message)) &&
         !reply.segments.some(({ parts }) =>

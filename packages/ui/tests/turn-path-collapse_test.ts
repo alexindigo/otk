@@ -5,6 +5,7 @@ import {
   aggregateTurnPathBadges,
   isCollapsibleSilentTurn,
   isFoldableIntervalRow,
+  isReplyTurnSettled,
   overlayTurnPathCollapse,
   projectTurnPathCollapse,
   resolveTranscriptAnchor,
@@ -155,11 +156,116 @@ Deno.test("only settled replies that did work and have no prose are silent", () 
       cause: "Retry failed",
       attempt: 1,
     };
-    // A pending/retrying outcome can arrive with a terminal assistant body.
+    // A live run or a failed turn with a visible error card must never hide
+    // inside an opaque silent-turns fold.
     assertEquals(
       isCollapsibleSilentTurn({ ...settled, runStatus }),
       false,
       state,
+    );
+  }
+  if (settled.message.role !== "assistant") throw new Error("Expected a reply");
+  const errored: TranscriptReply = {
+    ...settled,
+    message: {
+      ...settled.message,
+      error: {
+        kind: "usage-limit",
+        message: "The usage limit has been reached",
+      },
+    },
+  };
+  assertEquals(isCollapsibleSilentTurn(errored), false);
+});
+
+Deno.test("failed terminal turns settle for step compaction while staying outside silent folds", () => {
+  const twoSteps = [
+    action,
+    {
+      ...action,
+      id: "read-2",
+      call: { ...action.call, callID: "read-2" },
+    },
+  ];
+  const base = reply("failed-turn", twoSteps);
+  if (base.message.role !== "assistant") throw new Error("Expected a reply");
+  const failedByStatus: TranscriptReply = {
+    ...base,
+    runStatus: {
+      turnID: "failed-turn",
+      at: 1001,
+      state: "failed",
+      cause: "The usage limit has been reached",
+    },
+  };
+  const failedByMessageError: TranscriptReply = {
+    ...base,
+    key: "errored-turn",
+    message: {
+      ...base.message,
+      error: {
+        kind: "usage-limit",
+        message: "The usage limit has been reached",
+      },
+    },
+  };
+  const stops = [{ kind: "tool" }, { kind: "tool" }] as const;
+
+  for (const failed of [failedByStatus, failedByMessageError]) {
+    assertEquals(isReplyTurnSettled(failed, false), true, failed.key);
+    assertEquals(
+      shouldCompactTurnSteps(isReplyTurnSettled(failed, false), stops),
+      true,
+      failed.key,
+    );
+    assertEquals(isCollapsibleSilentTurn(failed), false, failed.key);
+
+    const projection = projectTurnPathCollapse({
+      keys: ["s1", "s2", failed.key],
+      groups: {},
+      replies: {
+        s1: reply("s1", [action]),
+        s2: reply("s2", [action]),
+        [failed.key]: failed,
+      },
+    });
+    assertEquals(projection.settledReplies.has(failed.key), true, failed.key);
+    assertEquals(projection.members.has(failed.key), false, failed.key);
+    assertEquals(projection.keys, ["silent-turns:s1", failed.key], failed.key);
+  }
+
+  const liveStatuses: NonNullable<TranscriptReply["runStatus"]>[] = [
+    { turnID: "running-turn", at: 1001, state: "running" },
+    {
+      turnID: "retrying-turn",
+      at: 1001,
+      state: "retrying",
+      attempt: 2,
+      cause: "Rate limited",
+    },
+  ];
+  for (const runStatus of liveStatuses) {
+    const liveReply: TranscriptReply = {
+      ...base,
+      key: runStatus.turnID,
+      runStatus,
+    };
+    assertEquals(isReplyTurnSettled(liveReply, false), false, runStatus.state);
+    assertEquals(
+      shouldCompactTurnSteps(isReplyTurnSettled(liveReply, false), stops),
+      false,
+      runStatus.state,
+    );
+    assertEquals(isCollapsibleSilentTurn(liveReply), false, runStatus.state);
+    const projection = projectTurnPathCollapse({
+      keys: [liveReply.key],
+      groups: {},
+      replies: { [liveReply.key]: liveReply },
+    });
+    assertEquals(
+      projection.settledReplies.has(liveReply.key),
+      false,
+      runStatus.state,
     );
   }
 });
@@ -167,6 +273,36 @@ Deno.test("only settled replies that did work and have no prose are silent", () 
 Deno.test("only settled allowed-permission and milestone intervals can be absorbed", () => {
   const p = permission("p", "once");
   assertEquals(isFoldableIntervalRow(interval, { p }), true);
+  assertEquals(
+    isFoldableIntervalRow(interval, {
+      p: {
+        ...p,
+        runStatus: { turnID: "t", at: 1, state: "failed", cause: "Failed" },
+      },
+    }),
+    true,
+  );
+  assertEquals(
+    isFoldableIntervalRow(interval, {
+      p: { ...p, runStatus: { turnID: "t", at: 1, state: "running" } },
+    }),
+    false,
+  );
+  assertEquals(
+    isFoldableIntervalRow(interval, {
+      p: {
+        ...p,
+        runStatus: {
+          turnID: "t",
+          at: 1,
+          state: "retrying",
+          attempt: 1,
+          cause: "Retry",
+        },
+      },
+    }),
+    false,
+  );
   assertEquals(
     isFoldableIntervalRow({ ...interval, breakouts: ["p"] }, { p }),
     false,
