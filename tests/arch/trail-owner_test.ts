@@ -135,9 +135,9 @@ Deno.test("D67 ancestry and D66 subagents have separate owners", async () => {
   const renderer = await Deno.readTextFile(
     "packages/ui/components/CrumbRow.tsx",
   );
-  assert(renderer.includes("singleLine"));
+  assert(renderer.includes("scrollable"));
   assert(renderer.includes("items={props.items}"));
-  assert(renderer.includes("compactMeasure"));
+  assert(renderer.includes("group="));
   assert(!renderer.includes("props.model.helpers"));
   const subagents = await Deno.readTextFile(
     "packages/ui/components/Subagents.tsx",
@@ -162,6 +162,9 @@ Deno.test("D85 task chrome renders one owned crumb projection", async () => {
   const navigation = await Deno.readTextFile(
     "packages/client/task-navigation.ts",
   );
+  const families = await Deno.readTextFile(
+    "packages/client/session-families.ts",
+  );
   const chrome = await Deno.readTextFile(
     "packages/ui/components/ProjectTabs.tsx",
   );
@@ -169,8 +172,8 @@ Deno.test("D85 task chrome renders one owned crumb projection", async () => {
   assert(tabs.includes("sources?.taskNavigation?.(path)"));
   assert(tabs.includes("standaloneRoute?.current(path)"));
   assert(resources.includes("taskNavigation?.current(path)"));
-  assert(navigation.includes("new Set(path.map(({ id }) => id))"));
-  assert(navigation.includes("if (onPath.has(id)) continue"));
+  assert(navigation.includes("orderTaskFamilies("));
+  assert(families.includes("if (seen.has(id)) continue"));
   assert(chrome.includes("taskNavigation().crumbs.map(crumbFace)"));
   assert(
     chrome.includes("taskNavigation().visibleCrumbs(keys).map(crumbFace)"),

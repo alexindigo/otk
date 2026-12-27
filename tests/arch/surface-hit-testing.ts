@@ -20,7 +20,6 @@ const transparent: Readonly<Record<string, readonly string[]>> = {
   "components/MessageActions.css": [".otk-copy-confirmation"],
   "components/OverflowRow.css": [
     ".otk-overflow-measure",
-    ".otk-overflow-compact-measure",
   ],
   "components/ScrollRegion.css": [".otk-scroll-thumb"],
   "components/SessionView.css": [".otk-viewport-range"],

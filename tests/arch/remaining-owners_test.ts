@@ -40,8 +40,8 @@ Deno.test("remaining UI owners keep native select arrows, form width and overflo
     tabs.includes("<OverflowRow") &&
       tabs.includes("required={row().required}") &&
       rows.includes("item.required || item.current || item.editing") &&
-      tabs.includes("compactMeasure=") &&
-      tabs.includes("uncompacted={row().editor ? [row().editor!] : undefined}"),
+      tabs.includes("group=") &&
+      tabs.includes("scrollable"),
   );
   assert(
     !/\b(?:width|height)\s*:[^;]*\b\d+(?:vh|vw)\b/.test(editor),

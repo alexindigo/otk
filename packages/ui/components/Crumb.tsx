@@ -3,11 +3,12 @@ import { Show } from "solid-js";
 import { MAX_SESSION_TITLE } from "@otk/protocol";
 import type { ActionControl } from "@otk/client";
 import ActionButton from "./ActionButton.tsx";
-import { ChevronIcon } from "./ChromeIcons.tsx";
+import { ChevronIcon, PeerDividerIcon } from "./ChromeIcons.tsx";
 import { ExecutionLed } from "./ConnectionLight.tsx";
 import { nativeAttributes } from "./native-attributes.ts";
 import StatusLight from "./StatusLight.tsx";
 import TitleEditor, {
+  ReservedLabel,
   type TitleFieldEvents,
   TitleLabel,
 } from "./TitleEditor.tsx";
@@ -35,9 +36,8 @@ export type CrumbActions = {
 export default function Crumb(props: {
   item: CrumbItem;
   actions: CrumbActions;
-  measure?: "full" | "compact";
+  measure?: "full";
   compact?: boolean;
-  paged?: boolean;
   menu?: boolean;
   feedbackID?: string;
   onShown?(): void;
@@ -65,33 +65,35 @@ export default function Crumb(props: {
       {(state) => <ExecutionLed state={state()} />}
     </Show>
   );
+  const isCompact = () =>
+    showCompactCrumbTitle(props.item, !!props.compact, !!props.menu);
   const label = () => (
-    <span class="otk-trail-title otk-crumb-title otk-control-label">
-      <Show
-        when={showCompactCrumbTitle(
-          props.item,
-          !!props.compact || props.measure === "compact",
-          !!props.menu,
-        )}
-        fallback={
-          <TitleLabel pending={props.item.pendingTitle}>
-            {props.item.title}
-          </TitleLabel>
-        }
-      >
-        <span class="otk-trail-compact-title">
-          <span class="otk-trail-first">
-            {compactTitle().first}
-          </span>
-          <Show when={compactTitle().tail}>
-            <span class="otk-trail-ellipsis">{omission}</span>
-            <span class="otk-trail-tail">
-              <span>{compactTitle().tail}</span>
+    <ReservedLabel
+      reserve={!isCompact() && !props.menu ? face().title : undefined}
+    >
+      <span class="otk-trail-title otk-crumb-title otk-control-label">
+        <Show
+          when={isCompact()}
+          fallback={
+            <TitleLabel pending={props.item.pendingTitle}>
+              {props.item.title}
+            </TitleLabel>
+          }
+        >
+          <span class="otk-trail-compact-title">
+            <span class="otk-trail-first">
+              {compactTitle().first}
             </span>
-          </Show>
-        </span>
-      </Show>
-    </span>
+            <Show when={compactTitle().tail}>
+              <span class="otk-trail-ellipsis">{omission}</span>
+              <span class="otk-trail-tail">
+                <span>{compactTitle().tail}</span>
+              </span>
+            </Show>
+          </span>
+        </Show>
+      </span>
+    </ReservedLabel>
   );
   let control: HTMLElement | undefined;
   const item = () => props.item;
@@ -107,12 +109,17 @@ export default function Crumb(props: {
   };
   return (
     <span
-      class={["otk-trail-link", { "is-paged": props.paged }]}
+      class="otk-trail-link"
       ref={(frame) => focus?.(frame)}
     >
-      <Show when={face().separator}>
+      <Show when={face().separator === "child"}>
         <span class="otk-trail-separator" aria-hidden="true">
           <ChevronIcon />
+        </span>
+      </Show>
+      <Show when={face().separator === "peer"}>
+        <span class="otk-trail-peer-divider" aria-hidden="true">
+          <PeerDividerIcon />
         </span>
       </Show>
       <Show

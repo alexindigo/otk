@@ -62,9 +62,28 @@ test("menus.narrow-trail-items-start-at-the-row-edge", {
   }).locator(".otk-trail").filter({ has: taskCrumb(page, "leaf") });
   await expect(trail.locator("a[data-crumb]")).toHaveCount(2);
   const row = trail.locator(".otk-overflow-row");
-  await expect(row).toHaveAttribute("data-fit-mode", "scroll");
+  await expect(trail.locator(".otk-trail-compact-title")).toBeVisible();
   const lane = row.locator(".otk-overflow-items");
-  await lane.evaluate((el) => el.scrollTo({ left: 0, behavior: "instant" }));
+  await expect.poll(() =>
+    trail.evaluate((el) => {
+      const bounds = el.getBoundingClientRect();
+      const flow = el.querySelector(".otk-overflow-row")!
+        .getBoundingClientRect();
+      const items = el.querySelector(".otk-overflow-items")!
+        .getBoundingClientRect();
+      const first = el.querySelector(".otk-overflow-item")!
+        .getBoundingClientRect();
+      return {
+        rowWithinTrail: flow.right <= bounds.right + 0.5,
+        itemWithinLane: first.right <= items.right + 0.5,
+        startOffset: Math.abs(first.left - items.left),
+      };
+    })
+  ).toEqual({
+    rowWithinTrail: true,
+    itemWithinLane: true,
+    startOffset: expect.any(Number),
+  });
   await expect.poll(() =>
     lane.evaluate((el) =>
       Math.abs(

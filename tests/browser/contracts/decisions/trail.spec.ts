@@ -137,8 +137,7 @@ for (
       });
       await state.product("sessions.opened", { sessionID: root, opened: true });
       const taskRow = page.locator(".otk-task-crumbs"),
-        trail = taskRow.locator(".otk-trail"),
-        fit = trail.locator("[data-fit-mode]");
+        trail = taskRow.locator(".otk-trail");
       const breadcrumbRow = page.locator(".otk-breadcrumb-row");
       const crumb = (id: string) => trail.locator(`[data-crumb="${id}"]`);
       const crumbIDs = (scope: Locator) =>
@@ -155,6 +154,13 @@ for (
         "tstv1-trail-blocked",
         "tstv1-trail-cont-1",
         deep,
+      ];
+      const familyOrder = [
+        root,
+        child,
+        deep,
+        "tstv1-trail-blocked",
+        "tstv1-trail-cont-1",
       ];
       const frames = await wire(page);
       const wireCursor = () => ({
@@ -197,7 +203,7 @@ for (
         theme,
       );
       await expect.poll(ids).toEqual([root]);
-      await expect.poll(() => crumbIDs(taskRow)).toEqual([root]);
+      await expect.poll(() => crumbIDs(taskRow)).toEqual(familyOrder);
       await expect(trail.locator(`[data-crumb="${root}"]`)).toHaveText(
         "comm#ark | main",
       );
@@ -299,37 +305,44 @@ for (
       await expect(page).toHaveURL(new RegExp(`${child}$`));
       await expectOpenSaved(child, since);
       await expect.poll(ids).toEqual([root, child]);
-      await expect.poll(() => crumbIDs(taskRow)).toEqual([root, ...openedIDs]);
+      await expect.poll(() => crumbIDs(taskRow)).toEqual(familyOrder);
       await crumb(root).click();
       await expect(page).toHaveURL(new RegExp(`${root}$`));
       await expect.poll(ids).toEqual([root]);
-      await expect.poll(() => crumbIDs(taskRow)).toEqual([root, ...openedIDs]);
+      await expect.poll(() => crumbIDs(taskRow)).toEqual(familyOrder);
       // D103: a direct view doesn't open the session or its ancestors.
+      // `tstv1-trail-cont-1` was already seen above, so closing it removes it.
+      const stillActive = [root, child, deep, "tstv1-trail-blocked"];
       for (const sessionID of openedIDs) {
         await state.product("sessions.opened", { sessionID, opened: false });
       }
       await page.reload();
-      await expect.poll(() => crumbIDs(taskRow)).toEqual([root]);
+      await expect.poll(() => crumbIDs(taskRow)).toEqual(stillActive);
       await viewByUrl(state, page, deep);
       await page.setViewportSize({ width: 1920, height: 1000 });
-      await expect.poll(ids).toEqual([root, deep]);
+      await expect.poll(ids).toEqual([root, child, deep]);
       await expect(crumb(deep)).toHaveAttribute("aria-current", "page");
       await viewByUrl(state, page, root);
-      await expect.poll(() => crumbIDs(taskRow)).toEqual([root]);
+      await expect.poll(() => crumbIDs(taskRow)).toEqual(stillActive);
       await viewByUrl(state, page, deep);
       await expect(crumb(deep)).toHaveAttribute("aria-current", "page");
       const beforeOpen = wireCursor();
       await crumb(deep).click();
       await expectOpenSaved(deep, beforeOpen);
       await viewByUrl(state, page, root);
-      await expect.poll(() => crumbIDs(taskRow)).toEqual([root, deep]);
+      await expect.poll(() => crumbIDs(taskRow)).toEqual(stillActive);
       await viewByUrl(state, page, deep);
       await state.product("sessions.opened", {
         sessionID: child,
         opened: true,
       });
       await expect.poll(ids).toEqual([root, child, deep]);
-      await expect(fit).toHaveAttribute("data-fit-mode", "full");
+      await expect.poll(() =>
+        trail.locator("[data-crumb]").evaluateAll((nodes) =>
+          new Set(nodes.map((n) => Math.round(n.getBoundingClientRect().top)))
+            .size
+        )
+      ).toBe(1);
       await page.mouse.move(0, 999);
       await expectPlainTrail(breadcrumbRow);
       for (const id of [root, child, deep]) {
@@ -374,24 +387,26 @@ for (
       await shot("deep-focus", name);
       await crumb(root).blur();
       await page.setViewportSize({ width: 900, height: 1000 });
-      await expect(fit).toHaveAttribute("data-fit-mode", "compact");
+      await expect.poll(() =>
+        trail.locator("[data-crumb]").evaluateAll((nodes) =>
+          new Set(nodes.map((n) => Math.round(n.getBoundingClientRect().top)))
+            .size
+        )
+      ).toBeGreaterThan(1);
       await expect.poll(ids).toEqual([root, child, deep]);
-      for (const id of [root, child]) {
-        await expect(crumb(id).locator(".otk-trail-compact-title"))
-          .toBeVisible();
-      }
       const currentTitle = crumb(deep).locator(".otk-trail-title");
       await expect(currentTitle).toBeVisible();
       await expect(currentTitle).toHaveText("Nested verification branch tail");
       await expect(currentTitle).toHaveCSS("text-overflow", "ellipsis");
       await expect.poll(() =>
-        trail.locator("[data-crumb] .otk-trail-first:visible").evaluateAll((
+        trail.locator("[data-crumb] .otk-trail-title:visible").evaluateAll((
           nodes,
         ) =>
           nodes.every((node) => {
-            const first = node.getBoundingClientRect(),
+            const box = node.getBoundingClientRect(),
               control = node.closest("[data-crumb]")!.getBoundingClientRect();
-            return first.left >= control.left && first.right <= control.right;
+            return box.left >= control.left && box.right <= control.right &&
+              node.scrollWidth <= node.clientWidth + 1;
           })
         )
       ).toBe(true);
@@ -407,7 +422,7 @@ for (
       });
       await viewByUrl(state, page, deep);
       await page.reload();
-      await expect.poll(ids).toEqual([root, deep]);
+      await expect.poll(ids).toEqual([root, child, deep]);
       await state.product("sessions.opened", {
         sessionID: deep,
         opened: false,

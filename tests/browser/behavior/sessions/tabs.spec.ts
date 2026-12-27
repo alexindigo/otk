@@ -61,6 +61,9 @@ test.describe("task tabs", () => {
     "sessions.task-tabs-native-create-rename-order-close-crumbs-meter-draft-and-reload",
     { tag: ["@sessions", "@contracts", "@isolated"] },
     async ({ isolatedState: state, page }) => {
+      // Navigation takes width before the meter when 4 active crumbs and both
+      // sidebars share the header; commit 3 moves the meter and restores 1280px.
+      await page.setViewportSize({ width: 1440, height: 1000 });
       await openSession(state, page, "tstv1-otk");
       for (const name of ["Plan", "Execution"]) {
         await page.locator(".otk-task-new").click();
@@ -93,7 +96,7 @@ test.describe("task tabs", () => {
         "aria-current",
         "page",
       );
-      await expect(page.locator("[data-crumb=tstv1-helper]")).toHaveCount(0);
+      await expect(page.locator("[data-crumb=tstv1-helper]")).toBeVisible();
       await expect(page.getByRole("button", { name: /^Subagents:/ }))
         .toHaveAccessibleName("Subagents: 2 running");
       await expect(page.locator(".otk-context-meter")).toHaveAttribute(
@@ -114,7 +117,7 @@ test.describe("task tabs", () => {
         .not.toHaveAttribute("aria-valuenow", /.+/);
       await page.locator('[data-session="tstv1-helper"]').click();
       await expect(page).toHaveURL(/tstv1-otk\/tstv1-helper$/);
-      await expect(page.locator("[data-crumb=tstv1-nested]")).toHaveCount(0);
+      await expect(page.locator("[data-crumb=tstv1-nested]")).toBeVisible();
       await page.locator('[data-session="tstv1-nested"]').click();
       await expect(page.locator("[data-crumb=tstv1-nested]")).toHaveAttribute(
         "data-depth",
@@ -289,12 +292,20 @@ test.describe("task tabs", () => {
     const trail = page.locator(".otk-trail");
     const current = trail.locator('[data-crumb][aria-current="page"]');
     await expect(chip).toBeVisible();
-    // WP9 keeps every D67 ancestor navigable when compact titles cannot fit.
+    // Wrapping keeps every active ancestor navigable with full unclipped titles.
     await expect(trail.locator("a[data-crumb]")).toHaveCount(ids.length);
-    await expect(trail.locator("[data-fit-mode]")).toHaveAttribute(
-      "data-fit-mode",
-      "scroll",
-    );
+    await expect.poll(() =>
+      trail.locator("a[data-crumb]").evaluateAll((nodes) => {
+        const rows = new Set(
+          nodes.map((node) => Math.round(node.getBoundingClientRect().top)),
+        );
+        const clipped = nodes.filter((node) => {
+          const title = node.querySelector<HTMLElement>(".otk-crumb-title")!;
+          return title.scrollWidth > title.clientWidth + 1;
+        });
+        return { wrapped: rows.size > 1, clipped: clipped.length };
+      })
+    ).toEqual({ wrapped: true, clipped: 0 });
     await expect(current).toHaveAttribute("data-crumb", "tstv1-chain-8");
     await expect(current).toBeInViewport({ ratio: 0.99 });
     await current.focus();

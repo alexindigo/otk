@@ -15,6 +15,13 @@ import {
 import type { OpenedMark } from "./inbox.ts";
 import type { ProjectSelection } from "./project-navigation.ts";
 import { equalRecordContent, reconcileKeyed } from "./reconcile-keyed.ts";
+import {
+  type CrumbLink,
+  familyAnchor,
+  linkSessionFamilyRows,
+  orderTaskFamilies,
+  requiredTaskHelpers,
+} from "./session-families.ts";
 import { sessionTitle } from "./session-title.ts";
 import { createState, type StateFactory } from "./state.ts";
 import type { TrailCrumb, TrailModel } from "./task-breadcrumbs.ts";
@@ -196,12 +203,14 @@ interface CrumbFace {
   readonly dependencies?: number;
   readonly current: boolean;
   readonly required: boolean;
-  readonly childOfPrevious: boolean;
+  readonly link?: CrumbLink;
+  readonly visibleDepth: number;
 }
 
 export interface SessionCrumb extends CrumbFace {
   readonly key: string;
   readonly sessionID: string;
+  readonly family: string;
   readonly depth: number;
   readonly helper: boolean;
   readonly activePath: boolean;
@@ -215,27 +224,14 @@ export interface SessionCrumb extends CrumbFace {
 
 export interface WaitingCrumb extends CrumbFace {
   readonly key: string;
+  readonly family?: undefined;
   readonly waiting: NonNullable<TaskMember["waiting"]>;
 }
 
 export type CrumbRowItem = SessionCrumb | WaitingCrumb;
-type UnlinkedCrumb = Omit<SessionCrumb, "childOfPrevious"> | WaitingCrumb;
-
-/** Link adjacent projected sessions, not the component or the selected path. */
-function linkCrumbRow(
-  items: readonly UnlinkedCrumb[],
-  parentOf: (id: string) => string | undefined,
-): CrumbRowItem[] {
-  return items.map((item, at) => {
-    if ("waiting" in item) return item;
-    const previous = items[at - 1];
-    return {
-      ...item,
-      childOfPrevious: !!previous && "sessionID" in previous &&
-        parentOf(item.sessionID) === previous.sessionID,
-    };
-  });
-}
+type UnlinkedCrumb =
+  | Omit<SessionCrumb, "link" | "visibleDepth">
+  | Omit<WaitingCrumb, "link" | "visibleDepth">;
 
 export interface TaskNavigationView {
   task?: TaskRecord;
@@ -277,6 +273,7 @@ export function createTaskNavigation(
         title: string;
         parentID?: string;
         directory?: string;
+        timeCreated?: number;
         hierarchy?: Pick<SessionHierarchyNode, "rootID">;
       }
       | undefined;
@@ -319,7 +316,11 @@ export function createTaskNavigation(
     pending && pending.id === route.state.selectedWaiting ? pending : undefined;
   let published = emptyTaskNavigation;
   let publishedParents: [string, string | undefined][] = [];
-  const current = (activePath: TrailModel["path"] = []): TaskNavigationView => {
+  let previousTaskKey: string | undefined;
+  let previousOrder: string[] = [];
+  const current = (activePath?: TrailModel["path"]): TaskNavigationView => {
+    const hasPath = activePath !== undefined;
+    const pathInput = activePath ?? [];
     const location = follow();
     const task = taskAt(location);
     const pending = waitingAt(location, task);
@@ -342,6 +343,8 @@ export function createTaskNavigation(
       }]
       : [];
     if (!location || location.kind === "task" && !task) {
+      previousTaskKey = undefined;
+      previousOrder = [];
       if (
         published.crumbs.length || published.task ||
         !equalRecordContent(published.follow, location)
@@ -357,13 +360,6 @@ export function createTaskNavigation(
     const entities = sources?.entities(location);
     const stale = entities?.isStale;
     const routeID = location.member;
-    const activeRoot = routeID &&
-      (task?.sessions.includes(routeID)
-        ? routeID
-        : entry(routeID)?.hierarchy?.rootID);
-    const rooted = new Map<string, (OpenedMark & { id: string })[]>(
-      task?.sessions.map((id) => [id, []]),
-    );
     const opened = sources?.opened?.(location) ?? new Map(
       [...entities?.values() ?? []].flatMap((value) =>
         value.kind === "session" && value.opened
@@ -371,16 +367,19 @@ export function createTaskNavigation(
           : []
       ),
     );
+    const requiredHelpers = task ? requiredTaskHelpers(entities, task.id) : [];
+    const requiredHelperSet = new Set(requiredHelpers);
     const path = task
-      ? activePath.filter(({ id }) => id === routeID || opened.has(id))
-      : activePath;
+      ? pathInput.filter(({ id }) =>
+        id === routeID || opened.has(id) || requiredHelperSet.has(id)
+      )
+      : pathInput;
     const pathSlot = path[0]?.id;
-    const onPath = new Set(path.map(({ id }) => id));
-    for (const [id, mark] of opened) {
-      if (onPath.has(id)) continue;
-      const owner = rooted.has(id) ? id : entry(id)?.hierarchy?.rootID;
-      if (owner) rooted.get(owner)?.push({ id, ...mark });
-    }
+    const pathByID = new Map(path.map((item) => [item.id, item]));
+    const anchors = new Set(task?.sessions ?? []);
+    const activeRoot = routeID && task
+      ? familyAnchor(routeID, anchors, entry)
+      : undefined;
     const member = (id: string): TaskMember => {
       // Retain last-known attention for fitting across a disconnected gap;
       // do not paint a live lamp while the replica is stale.
@@ -396,18 +395,32 @@ export function createTaskNavigation(
       };
     };
     const parents = new Map<string, string | undefined>();
-    const session = (id: string, pathItem?: TrailCrumb): UnlinkedCrumb => {
+    const recordAncestry = (id: string) => {
+      let cursor: string | undefined = id;
+      while (cursor && !parents.has(cursor)) {
+        const parent: string | undefined = entry(cursor)?.parentID;
+        parents.set(cursor, parent);
+        cursor = parent;
+      }
+    };
+    const session = (
+      id: string,
+      family: string,
+      pathItem?: TrailCrumb,
+      requiredRoot = false,
+    ): UnlinkedCrumb => {
       const metadata = entry(id);
       const key = entityKey("session", id);
       const { title, lamp, dependencies, required } = member(id);
-      parents.set(id, metadata?.parentID);
+      recordAncestry(id);
       return {
         key: id,
         sessionID: id,
+        family,
         title,
         lamp,
         dependencies,
-        required: !!pathItem || required,
+        required: !!pathItem || requiredRoot || required,
         current: id === routeID && !selected,
         depth: pathItem?.depth ??
           sessionAncestors(id, (key) => ({ parentID: entry(key)?.parentID }))
@@ -422,43 +435,61 @@ export function createTaskNavigation(
         },
       };
     };
-    const sessions = task?.sessions.flatMap((anchor) => {
-      const rest = rooted.get(anchor)!.sort((a, b) =>
-        Number(b.id === anchor) - Number(a.id === anchor) ||
-        (a.pendingOrder ?? 0) - (b.pendingOrder ?? 0) ||
-        (a.openedAt ?? -1) - (b.openedAt ?? -1) ||
-        (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
-      );
-      return [
-        ...(anchor === activeRoot
-          ? path.map((item) => session(item.id, item))
-          : []),
-        ...rest.map(({ id }) => session(id)),
-      ];
-    }) ?? path.map((item) => session(item.id, item));
-    const rows = [
+    const sessions: UnlinkedCrumb[] = task
+      ? (() => {
+        const taskKey = `${location.sidecarId}\0${task.directory}\0${task.id}`;
+        const previous = taskKey === previousTaskKey ? previousOrder : [];
+        const ordered = orderTaskFamilies({
+          roots: task.sessions,
+          activePath: path.map(({ id }) => id),
+          opened,
+          requiredHelpers,
+          entry,
+          activeRoot,
+          previous,
+        });
+        if (hasPath) {
+          previousTaskKey = taskKey;
+          previousOrder = ordered.map(({ id }) => id);
+        }
+        return ordered.map(({ id, family, requiredRoot }) =>
+          session(id, family, pathByID.get(id), requiredRoot)
+        );
+      })()
+      : (() => {
+        if (hasPath) {
+          previousTaskKey = undefined;
+          previousOrder = [];
+        }
+        const familyRoot = path[0]?.id;
+        return path.map((item) =>
+          session(item.id, familyRoot ?? item.id, item)
+        );
+      })();
+    const rows: UnlinkedCrumb[] = [
       ...sessions,
-      ...pendingRow.map(({ id, waiting, title, lamp }): WaitingCrumb => ({
+      ...pendingRow.map(({ id, waiting, title, lamp }): UnlinkedCrumb => ({
         key: id,
         title,
         lamp,
         required: true,
         current: id === selected?.id,
-        childOfPrevious: false,
         waiting: waiting!,
       })),
     ];
     const parentOf = (id: string) => parents.get(id);
     const crumbs = reconcileKeyed(
       published.crumbs,
-      linkCrumbRow(rows, parentOf),
+      linkSessionFamilyRows(rows, parentOf),
       (row) => row.key,
     );
     // Compatibility for the old renderer until it switches to the flat list.
     const members = task
       ? sessions.flatMap((row): TaskMember[] => {
         if (
-          !("sessionID" in row) || row.activePath && row.sessionID !== pathSlot
+          !("sessionID" in row) ||
+          (!opened.has(row.sessionID) && row.sessionID !== pathSlot) ||
+          (row.activePath && row.sessionID !== pathSlot)
         ) {
           return [];
         }
@@ -477,7 +508,7 @@ export function createTaskNavigation(
       ...pendingRow,
     ], (row) => row.id);
     const selectedID = selected?.id ??
-      (activeRoot && rooted.has(activeRoot) ? pathSlot : undefined);
+      (activeRoot && anchors.has(activeRoot) ? pathSlot : undefined);
     const nextParents = [...parents];
     if (
       crumbs === published.crumbs && nextMembers === published.members &&
@@ -496,7 +527,10 @@ export function createTaskNavigation(
         const visible = new Set(keys);
         return visibleRows = reconcileKeyed(
           visibleRows,
-          linkCrumbRow(rows.filter((row) => visible.has(row.key)), parentOf),
+          linkSessionFamilyRows(
+            rows.filter((row) => visible.has(row.key)),
+            parentOf,
+          ),
           (row) => row.key,
         );
       },

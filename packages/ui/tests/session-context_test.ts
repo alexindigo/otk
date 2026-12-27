@@ -267,6 +267,33 @@ Deno.test("session context transitions: current-place no-ops vanish, background 
   assertEquals(items(), []);
 });
 
+Deno.test("automatic unopened helper context menu omits Close session until opened", () => {
+  const commands = new CommandHub();
+  const helper = { sidecarId: "one", sessionID: "auto-helper" };
+  let closeEligible = false;
+  const release = registerSessionTargetCommands(commands, {
+    current: () => ({ sidecarId: "one", sessionID: "parent" }),
+    exists: () => true,
+    connected: () => true,
+    eligible: () => ({ live: true, close: closeEligible }),
+    open: () => true,
+    close: () => Promise.resolve(true),
+    hasNested: () => false,
+    closeNested: () => Promise.resolve(true),
+  });
+  try {
+    const titles = () =>
+      commands.contextActions({ kind: "session", data: helper }).map((item) =>
+        item.title
+      );
+    assertEquals(titles(), ["Open"]);
+    closeEligible = true;
+    assertEquals(titles(), ["Open", "Close session"]);
+  } finally {
+    release();
+  }
+});
+
 Deno.test("fork commands share availability and capture complete reply boundaries", async () => {
   const commands = new CommandHub();
   const target = {

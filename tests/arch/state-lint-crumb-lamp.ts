@@ -211,8 +211,9 @@ function rowItem(source: ViewSource, jsx: t.JSXOpeningElement) {
   if (direct) {
     const mode = property(site.name);
     if (
+      mode !== "measure" ||
       measuring?.type !== "StringLiteral" ||
-      measuring.value !== (mode === "measure" ? "full" : "compact")
+      measuring.value !== "full"
     ) return false;
   } else if (
     jsx.attributes.some((attr) =>
@@ -238,8 +239,8 @@ function rowItem(source: ViewSource, jsx: t.JSXOpeningElement) {
     )
   ) return false;
   return ownedItem && (!direct ||
-    ["measure", "compactMeasure"].includes(property(site.name) ?? "") &&
-      field(source, opening, property(site.name)!) === fn);
+    property(site.name) === "measure" &&
+      field(source, opening, "measure") === fn);
 }
 
 function approvedInputs(source: ViewSource) {

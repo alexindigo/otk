@@ -1156,15 +1156,30 @@ checks in the assigned OTK VM.
 
 `fitOverflow({keys,widths,available,required,preferred?,moreWidth,gap})`
 projects one measured snapshot into ordered visible/overflow identities.
-Required values never enter overflow, even if their labels must shrink.
-`overflowPreference` prioritizes the root, then nearest selected ancestors, then
-remaining original order, with cycle protection. These owners know no DOM,
-framework or item count folding threshold. The UI retains stable frames and
-supplies measured widths.
+Required values never enter overflow and wrap with full titles when needed; idle
+optional items fill what remains of the first line and the rest go to the More
+menu. `itemExceedsOverflowRow` selects the compact face (`first ... end`) only
+when a single item's natural width exceeds the available row width.
+`groupOverflowItems` partitions consecutive items sharing a group key into keyed
+runs. `overflowPreference` prioritizes the root, then nearest selected
+ancestors, then remaining original order, with cycle protection. These owners
+know no DOM, framework or item count folding threshold. The UI retains stable
+frames and supplies measured widths.
 
-Breadcrumbs use the one-line shrinking contract, with independent More controls
-for omitted identities. Task strips render the client-owned stable saved order
-directly in a horizontal scroll lane, without overflow fitting or wrapping.
+Session families in `session-families.ts` (`requiredTaskHelpers`,
+`familyAnchor`, `nearestVisibleAncestor`, `stabilizeSiblingOrder`,
+`orderSessionFamily`, `orderTaskFamilies`, `linkSessionFamilyRows`) project task
+navigation rows from the union of the current path, opened members, active
+unopened helpers (working, blocked, or finished with undelivered results, read
+directly from the task entity store so disconnects keep last-known rows), and
+any waiting row. Families follow `task.sessions`, order root-first and
+depth-first under each session's nearest visible ancestor, keep already-shown
+siblings in place while the same task stays shown, and recompute `family`,
+`link` (`child` or `peer`), and `visibleDepth` from visible rows. An unopened
+family root is marked `required` while it owns an active helper and leaves with
+its last such helper without writing opened or seen marks. Task strips render
+the client-owned stable saved order directly in a horizontal scroll lane,
+without overflow fitting or wrapping.
 
 `createInputGuard({drafts, key, confirm})` owns loss checks, not draft custody.
 Ordinary routing keeps keyed prompt/editor drafts and request-owned drafts;
@@ -1607,19 +1622,19 @@ changing membership. Add to task and Move to task capture the chosen root and
 destination; only an explicit successful edit moves the family. The existing
 trail owner supplies ancestry and the separate eligible helper inventory.
 
-`task-breadcrumbs.ts/buildTrail` alone builds the D67/D66/D3 model. It borrows
-the disjoint partition and entity-state replica. `crumbs` and `path` contain
-every known native ancestor followed by the selected session, including quiet
-and delivered sessions. The main shows only itself; siblings never enter that
-path. Independently, `helpers` includes working and blocked in-task descendants
-plus finished helpers whose terminal has no matching parent delivery receipt.
-Human seen does not substitute for delivery. Delivered failures may still need
-human attention elsewhere but do not remain merely for that reason. Entities
-supply eligibility, lamps and native run clocks. `family` borrows `helpers`;
-`working` supplies positive execution lifetimes for Stop admission. `TaskTrail`
-delegates whole-first-word plus fitting-tail compaction to `OverflowRow`,
-keeping every ancestor reachable. `Subagents` renders the same owner's helper
-set in the composer header, using the shared Menu and duration formatter.
+`task-breadcrumbs.ts/createTrail` builds the selected ancestry path (`crumbs`
+and `path`) from the disjoint partition and entity-state replica. Task session
+rows in `task-navigation.ts` combine that path with opened members and active
+task helpers from `session-families.ts`, grouping each parent with its helpers
+in depth-first family order without writing opened or seen marks. Independently,
+`helpers` includes working and blocked in-task descendants plus finished helpers
+whose terminal has no matching parent delivery receipt. Human seen does not
+substitute for delivery. Delivered failures may still need human attention
+elsewhere but do not remain merely for that reason. Entities supply eligibility,
+lamps and native run clocks. `family` borrows `helpers`; `working` supplies
+positive execution lifetimes for Stop admission. `Subagents` continues to render
+that helper set in the composer header, using the shared Menu and duration
+formatter.
 
 `taskReady(id, signal?)` joins canonical task publication. A retiring borrower's
 signal settles only its own wait as false; the shared model and other waiters

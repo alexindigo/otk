@@ -1,98 +1,44 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
 import {
-  compactOverflowTitle,
   fitOverflow,
+  groupOverflowItems,
+  itemExceedsOverflowRow,
   overflowPreference,
 } from "../overflow.ts";
 
-Deno.test("D67 compact fitting treats all non-current titles alike", () => {
-  assertEquals(compactOverflowTitle("full", "root", "child"), false);
-  for (const mode of ["compact", "collapsed", "scroll"] as const) {
-    assertEquals(compactOverflowTitle(mode, "root", "child", true), true);
-    assertEquals(compactOverflowTitle(mode, "child", "child", true), false);
-  }
-  assertEquals(compactOverflowTitle("compact", "root"), true);
-  assertEquals(compactOverflowTitle("scroll", "root"), false);
+Deno.test("itemExceedsOverflowRow compacts only a single item wider than the available row", () => {
+  assertEquals(itemExceedsOverflowRow(400, 320), true);
+  assertEquals(itemExceedsOverflowRow(320, 320), false);
+  assertEquals(itemExceedsOverflowRow(180, 320), false);
+  assertEquals(itemExceedsOverflowRow(400, 0), false);
+  assertEquals(itemExceedsOverflowRow(undefined, 320), false);
 });
 
-Deno.test("crumb fitting saves room for the current title before expanding others", () => {
-  const fit = fitOverflow({
-    keys: ["root", "child"],
-    widths: new Map([["root", 130], ["child", 221]]),
-    compactWidths: new Map([["root", 117], ["child", 105]]),
-    required: ["root", "child"],
-    available: 310,
-    gap: 4,
-    moreWidth: 28,
-    preserveTitle: "child",
-  });
-  assertEquals(fit.mode, "compact");
-  assertEquals(fit.visible, ["root", "child"]);
-  assertEquals([...fit.widths!], [["root", 117], ["child", 189]]);
+Deno.test("groupOverflowItems groups consecutive items with the same key and keeps keys unique", () => {
+  const items = [
+    { key: "r1", family: "r1" },
+    { key: "h1", family: "r1" },
+    { key: "h2", family: "r1" },
+    { key: "r2", family: "r2" },
+    { key: "wait", family: undefined },
+    { key: "h3", family: "r1" },
+  ];
+  assertEquals(
+    groupOverflowItems(items, (item) => item.family).map((g) => [
+      g.key,
+      g.items.map((item) => item.key),
+    ]),
+    [
+      ["r1", ["r1", "h1", "h2"]],
+      ["r2", ["r2"]],
+      ["wait", ["wait"]],
+      ["r1#1", ["h3"]],
+    ],
+  );
+  assertEquals(groupOverflowItems([], () => undefined), []);
 });
-Deno.test("D66 progressive fitting compacts every title before aggregating the whole row", () => {
-  const input = {
-    keys: ["root", "a", "b"],
-    widths: new Map([["root", 50], ["a", 150], ["b", 200]]),
-    compactWidths: new Map([["root", 30], ["a", 70], ["b", 80]]),
-    required: [],
-    moreWidth: 0,
-    gap: 4,
-  };
-  assertEquals(fitOverflow({ ...input, available: 408 }), {
-    visible: input.keys,
-    overflow: [],
-    mode: "full",
-  });
-  assertEquals(fitOverflow({ ...input, available: 248 }), {
-    visible: input.keys,
-    overflow: [],
-    mode: "compact",
-    widths: new Map([["root", 50], ["a", 90], ["b", 100]]),
-  });
-  assertEquals(fitOverflow({ ...input, available: 188 }), {
-    visible: input.keys,
-    overflow: [],
-    mode: "compact",
-    widths: input.compactWidths,
-  });
-  assertEquals(fitOverflow({ ...input, available: 187 }), {
-    visible: [],
-    overflow: input.keys,
-    mode: "collapsed",
-    widths: new Map(),
-  });
-  assertEquals(
-    fitOverflow({ ...input, available: 187, required: ["root", "b"] }),
-    {
-      visible: ["root", "b"],
-      overflow: ["a"],
-      mode: "collapsed",
-      widths: new Map([["root", 30], ["b", 80]]),
-    },
-  );
-  // D67: ancestry is never replaced by an aggregate. If whole first words
-  // cannot fit, retain their measured minima in the shared horizontal lane.
-  assertEquals(
-    fitOverflow({ ...input, available: 100, required: input.keys }),
-    {
-      visible: input.keys,
-      overflow: [],
-      mode: "compact",
-      widths: input.compactWidths,
-    },
-  );
-  assertEquals(
-    fitOverflow({
-      ...input,
-      available: 100,
-      required: input.keys,
-      scrollRequired: true,
-    }),
-    { visible: input.keys, overflow: [], mode: "scroll" },
-  );
-});
+
 Deno.test("overflow partitions by measured width, preserving required identity and preference order", () => {
   const keys = ["root", "a", "b", "selected", "tail"],
     widths = new Map(keys.map((key) => [key, 80]));
@@ -131,6 +77,7 @@ Deno.test("overflow partitions by measured width, preserving required identity a
     { visible: ["selected"], overflow: ["root", "a", "b", "tail"] },
   );
 });
+
 Deno.test("overflow preference follows ancestry rather than adjacent unrelated chips", () => {
   const parents: Record<string, string> = {
     selected: "parent",
@@ -155,7 +102,7 @@ Deno.test("overflow preference follows ancestry rather than adjacent unrelated c
   );
 });
 
-Deno.test("required crumbs remain available to shrink when their widths exceed the lane", () => {
+Deno.test("required items remain visible to wrap when their widths exceed the lane", () => {
   const input = {
     keys: ["other", "root", "parent", "selected", "editing", "tail"],
     widths: new Map(
@@ -168,7 +115,7 @@ Deno.test("required crumbs remain available to shrink when their widths exceed t
     moreWidth: 28,
     gap: 4,
   };
-  assertEquals<unknown>(fitOverflow(input), {
+  assertEquals(fitOverflow(input), {
     visible: ["root", "parent", "selected", "editing"],
     overflow: ["other", "tail"],
   });

@@ -24,3 +24,23 @@
   text-decoration: underline dotted;
   text-underline-offset: 0.18em;
 }
+.otk-reserved-label {
+  display: inline-grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: center;
+  min-inline-size: 0;
+}
+.otk-reserved-label > * {
+  grid-area: 1 / 1;
+}
+.otk-reserved-label[data-reserve]::after {
+  content: attr(data-reserve) / "";
+  grid-area: 1 / 1;
+  font-weight: 500;
+  white-space: nowrap;
+  block-size: 0;
+  min-inline-size: 0;
+  overflow: hidden;
+  visibility: hidden;
+  user-select: none;
+}

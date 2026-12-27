@@ -52,16 +52,23 @@
   /* The trail's intrinsic contribution is resolved before the flexible meter
      track. Meter width can never take space away from navigation. */
   grid-template-columns: auto minmax(0, max-content) minmax(0, 1fr);
+  align-items: start;
   container: otk-session-header / inline-size;
   min-height: var(--row-compact);
   padding: 0 var(--lane-gutter);
   color: var(--otk-fg-3);
   font-size: var(--text-ui);
 }
+.otk-crumb-primary {
+  display: flex;
+  align-items: center;
+  min-block-size: var(--row-compact);
+}
 .otk-task-crumbs {
   display: grid;
   grid-column: 2;
   grid-template-columns: minmax(0, 1fr);
+  align-items: start;
 }
 .otk-crumb-primary:empty {
   display: none;
@@ -89,6 +96,7 @@
 .otk-context-fit {
   grid-column: 3;
   justify-self: end;
+  min-block-size: var(--row-compact);
   --meta-row-gap: var(--space-2);
 }
 /* On the narrow Discovered view give navigation the entire row. */
@@ -129,7 +137,13 @@
   flex: none;
 }
 .otk-task-crumbs:has(.otk-discovered-crumb) {
-  grid-template-columns: max-content auto minmax(0, 1fr);
+  grid-template-columns: max-content minmax(0, 1fr);
+}
+.otk-discovered-lead {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-block-size: var(--row-compact);
 }
 .otk-discovered-crumb {
   white-space: nowrap;
@@ -139,7 +153,7 @@
 .otk-discovered-crumb.is-current {
   color: var(--otk-fg);
 }
-.otk-task-crumbs > svg,
+.otk-discovered-lead > svg,
 .otk-crumb-add > svg {
   inline-size: var(--icon-compact);
   block-size: var(--icon-compact);

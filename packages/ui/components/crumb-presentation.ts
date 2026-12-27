@@ -51,7 +51,7 @@ export function crumbPresentation(
   const waiting = "waiting" in item ? item.waiting : undefined;
   return {
     title: item.pendingTitle ?? item.title,
-    separator: !menu && item.childOfPrevious,
+    separator: menu ? undefined : item.link,
     place: location({
       class: "otk-session-crumb otk-task-member-control" +
         (menu ? "" : " otk-navigation"),

@@ -31,8 +31,7 @@ function crumbFixture() {
       export default function CrumbRow(props) {
         return <><For each={props.items.filter(item => item.key)}>{item => <Crumb item={item()} menu />}</For>
           <OverflowRow items={props.items} presented={props.actions.onVisible}
-            measure={item => <Crumb item={item()} measure="full" />}
-            compactMeasure={item => <Crumb item={item()} measure="compact" />}>
+            measure={item => <Crumb item={item()} measure="full" />}>
             {item => <Crumb item={item()} />}
           </OverflowRow></>;
       }`,

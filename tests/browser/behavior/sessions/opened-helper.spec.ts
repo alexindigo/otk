@@ -266,12 +266,12 @@ test("sessions.opened-helpers-are-ordered-crumbs-until-closed", tags, async ({
     );
   const expectOrder = async (p: Page) => {
     await expect.poll(() => rowIDs(p))
-      .toEqual([parent.id, first.id, second.id]);
+      .toEqual([parent.id, second.id, first.id]);
     await expect.poll(() =>
       taskRow(p).locator("button[aria-label], a[aria-label]").evaluateAll(
         (els) => els.map((el) => el.getAttribute("aria-label")),
       )
-    ).toEqual(["Review plan", "Check outputs", "Check inputs"]);
+    ).toEqual(["Review plan", "Check inputs", "Check outputs"]);
   };
 
   for (const helper of [first, second]) {
