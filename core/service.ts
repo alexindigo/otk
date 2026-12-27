@@ -48,6 +48,19 @@ import { heldOperation, rawHeldContent } from "./held-transcript-input.ts";
 
 export const PRE_READY_UNSEEN_LIMIT = 256;
 
+/** Run a settle callback at most once while its connection edge is still current. */
+export function createEdgeSettler(
+  current: () => boolean,
+  onSettle: () => void,
+): () => void {
+  let settled = false;
+  return () => {
+    if (settled || !current()) return;
+    settled = true;
+    onSettle();
+  };
+}
+
 /** Bound pre-ready unseen restoration so Send-ready never stalls on thousands of
  * legacy rows while small/active sets still join before native-ready. */
 export function splitRestoreUnseenBatch(
@@ -174,7 +187,10 @@ export function startInstance(
   let unseenRestored = false;
   /** Undefined when nothing retained needs restoring, so readiness stays
    * synchronous; otherwise the restoration readiness must join. */
-  function restoreUnseen(current: () => boolean): Promise<void> | undefined {
+  function restoreUnseen(
+    current: () => boolean,
+    settleUnseen: () => void,
+  ): Promise<void> | undefined {
     const digest = instance.digest?.bridge;
     if (unseenRestored || !digest) return;
     const owners = sources.filter((source) => source.restoreUnseenProjects);
@@ -203,33 +219,37 @@ export function startInstance(
       }
     };
     return (async () => {
-      await applyBatch(immediate, "user");
+      try {
+        await applyBatch(immediate, "user");
+      } catch (error) {
+        if (!signal.aborted) settleUnseen();
+        throw error;
+      }
       if (!current() || signal.aborted) return;
       if (!deferred.length) {
         unseenRestored = current();
-        if (unseenRestored) {
-          for (const source of sources) source.unseenRestored?.(instanceID);
-        }
+        if (unseenRestored) settleUnseen();
         return;
       }
       // Continue hydrating remaining historical rows after Send-ready without
       // holding publishConnection("connected").
       void (async () => {
-        for (
-          let offset = 0;
-          offset < deferred.length;
-          offset += PRE_READY_UNSEEN_LIMIT
-        ) {
-          if (!current() || signal.aborted) return;
-          const chunk = deferred
-            .slice(offset, offset + PRE_READY_UNSEEN_LIMIT)
-            .filter((id) => !index.getMetadata(id));
-          if (!chunk.length) continue;
-          await applyBatch(chunk, "background");
-        }
-        if (current() && !signal.aborted) {
-          unseenRestored = true;
-          for (const source of sources) source.unseenRestored?.(instanceID);
+        try {
+          for (
+            let offset = 0;
+            offset < deferred.length;
+            offset += PRE_READY_UNSEEN_LIMIT
+          ) {
+            if (!current() || signal.aborted) return;
+            const chunk = deferred
+              .slice(offset, offset + PRE_READY_UNSEEN_LIMIT)
+              .filter((id) => !index.getMetadata(id));
+            if (!chunk.length) continue;
+            await applyBatch(chunk, "background");
+          }
+          if (current() && !signal.aborted) unseenRestored = true;
+        } finally {
+          if (!signal.aborted) settleUnseen();
         }
       })().catch(() => {});
     })();
@@ -303,14 +323,15 @@ export function startInstance(
         const current = () =>
           active() && edge === connectionEdge &&
           instance.connectionState === "connected";
-        const restore = restoreUnseen(current);
+        const settleUnseen = createEdgeSettler(current, () => {
+          for (const source of sources) source.unseenRestored?.(instanceID);
+        });
+        const restore = restoreUnseen(current, settleUnseen);
         void publishAfterJoin(
           restore,
           current,
           () => {
-            if (!restore) {
-              for (const source of sources) source.unseenRestored?.(instanceID);
-            }
+            if (!restore) settleUnseen();
             publishConnection(state);
           },
         );

@@ -19,6 +19,13 @@ import {
   tasksMigrations,
 } from "@otk/store";
 import { OwnershipMap } from "../../../core/index/ownership.ts";
+import { InstanceRegistry } from "../../../core/instances.ts";
+import {
+  createEdgeSettler,
+  PRE_READY_UNSEEN_LIMIT,
+  startInstance,
+} from "../../../core/service.ts";
+import type { Harness, HarnessSink } from "@otk/harness";
 import {
   entityKey,
   INBOX_PACKET_BYTES,
@@ -1458,5 +1465,308 @@ test("direct-connected adapters settle immediately while historyStarted adapters
   } finally {
     gated.close();
     await env2.db.close();
+  }
+});
+
+test("Gap 1: finished -> none while a contributing adapter is stale or unavailable records now and stores it", async () => {
+  assertEquals(
+    staleRealEventTime("none", "finished", 1_000, {}, 5_000),
+    5_000,
+  );
+  assertEquals(
+    staleRealEventTime("none", "working", 1_000, {}, 5_000),
+    undefined,
+  );
+  assertEquals(
+    staleRealEventTime("none", "blocked", 1_000, {}, 5_000),
+    undefined,
+  );
+
+  for (const mode of ["stale", "unavailable"] as const) {
+    const dir = await fixture();
+    const day1 = 1_000_000;
+    const day4 = 4_000_000;
+    const timer = makeClock(day1);
+    const env = createInboxEnv(dir, "local", timer.clock);
+    env.stores.projects.add("local", "/shared");
+    const feature = env.open();
+    try {
+      feature.instanceConnection("host", "connecting");
+      feature.instanceConnection("other", "connecting");
+      env.ownership.claim("s-host", "host");
+      env.index.projectSeeds([{
+        directory: "/shared",
+        hasSessions: true,
+        sessionCount: 1,
+        lastActivity: day1,
+        authority: "current",
+      }], "host");
+      env.index.projectSeeds([{
+        directory: "/shared",
+        hasSessions: true,
+        sessionCount: 1,
+        lastActivity: day1,
+        authority: "current",
+      }], "other");
+      env.index.upsert(
+        session("s-host", "/shared", {
+          status: "idle",
+          activity: { terminal: day1, outcome: "succeeded" },
+        }),
+      );
+      feature.unseenRestored("host");
+      feature.bootstrapComplete("host");
+      feature.unseenRestored("other");
+      feature.bootstrapComplete("other");
+      assertEquals(
+        feature.states.get(entityKey("project", "/shared"))?.state,
+        "finished",
+      );
+      assertEquals(
+        feature.states.get(entityKey("project", "/shared"))?.stateSince,
+        day1,
+      );
+      env.resetWrites();
+
+      if (mode === "stale") {
+        feature.instanceConnection("other", "reconnecting");
+        env.index.projectAuthority("stale", "other");
+      } else {
+        feature.instanceConnection("other", "unavailable");
+      }
+      assertEquals(
+        feature.states.get(entityKey("project", "/shared"))?.state,
+        "finished",
+      );
+      assertEquals(env.writes(), 0);
+
+      // Day 4: user reads / acknowledges the finished session while "other" is stale/unavailable.
+      timer.setWall(day4);
+      env.stores.seen.acknowledge("local", "s-host", day1);
+      assertEquals(
+        feature.states.get(entityKey("project", "/shared"))?.state,
+        "none",
+      );
+      assertEquals(
+        feature.states.get(entityKey("project", "/shared"))?.stateSince,
+        day4,
+      );
+      assertEquals(env.statusStore.list("local").get("/shared"), {
+        state: "none",
+        since: day4,
+      });
+      assertEquals(env.writes(), 1);
+    } finally {
+      feature.close();
+      await env.db.close();
+    }
+  }
+});
+
+test("Gap 2: restoreUnseen failures settle unseenRestored once for the current connection and never for a superseded connection", async () => {
+  let edgeCount = 0;
+  let edgeCurrent = true;
+  const once = createEdgeSettler(() => edgeCurrent, () => {
+    edgeCount++;
+  });
+  once();
+  once();
+  assertEquals(edgeCount, 1);
+  edgeCurrent = false;
+  const staleOnce = createEdgeSettler(() => edgeCurrent, () => {
+    edgeCount++;
+  });
+  staleOnce();
+  assertEquals(edgeCount, 1);
+
+  const makeStub = (onStart: (sink: HarnessSink) => void): Harness => ({
+    core: {
+      kind: "stub",
+      version: "1",
+      start(sink) {
+        onStart(sink);
+        return Promise.resolve();
+      },
+      stop: () => Promise.resolve(),
+      subscriptions() {},
+      identities: () => Promise.resolve([]),
+      getSession: () => Promise.reject(new Error("unused")),
+      listChildren: () => Promise.resolve([]),
+      listSessions: () => Promise.reject(new Error("unused")),
+      listMessages: () => Promise.reject(new Error("unused")),
+      createSession: () => Promise.reject(new Error("unused")),
+    },
+    capabilities: {},
+  });
+
+  // Case A: immediate applyBatch throws -> settles once for current connection.
+  {
+    const db = new OtkDb(await fixture(), [sessionOwnersMigrations], {
+      busyms: 5000,
+      backgroundCheckpoint: false,
+    });
+    const ownership = new OwnershipMap(new SessionOwners(db), () => {});
+    const index = new IndexStore();
+    index.bindProjectOwners(ownership, "host");
+    let sink!: HarnessSink;
+    const instances = new InstanceRegistry(
+      { id: "host", kind: "stub" },
+      makeStub((s) => {
+        sink = s;
+      }),
+    );
+    const runtime = instances.default;
+    Reflect.set(runtime, "digest", {
+      bridge: {
+        read: () => Promise.reject(new Error("digest unavailable")),
+        stop: () => Promise.resolve(),
+      },
+    });
+    let restoredCalls = 0;
+    let connectedCalls = 0;
+    const transport = {
+      broadcast() {},
+      transcriptInvalidated() {},
+      content() {},
+      publishHarness() {},
+      connection(state: string) {
+        if (state === "connected") connectedCalls++;
+      },
+    };
+    const sources = [{
+      listen: () => () => {},
+      retainedTerminals: () => ["s-1"],
+      restoreUnseenProjects: () => Promise.resolve(),
+      unseenRestored: () => {
+        restoredCalls++;
+      },
+    }];
+    try {
+      await startInstance(runtime, index, ownership, transport, sources, true);
+      sink.connection("connected");
+      await new Promise((r) => setTimeout(r, 30));
+      assertEquals(connectedCalls, 1);
+      assertEquals(restoredCalls, 1);
+    } finally {
+      await runtime.stop();
+      await db.close();
+    }
+  }
+
+  // Case B: deferred background batch throws (> PRE_READY_UNSEEN_LIMIT) -> settles once.
+  {
+    const db = new OtkDb(await fixture(), [sessionOwnersMigrations], {
+      busyms: 5000,
+      backgroundCheckpoint: false,
+    });
+    const ownership = new OwnershipMap(new SessionOwners(db), () => {});
+    const index = new IndexStore();
+    index.bindProjectOwners(ownership, "host");
+    let sink!: HarnessSink;
+    const instances = new InstanceRegistry(
+      { id: "host", kind: "stub" },
+      makeStub((s) => {
+        sink = s;
+      }),
+    );
+    const runtime = instances.default;
+    let readCount = 0;
+    Reflect.set(runtime, "digest", {
+      bridge: {
+        read: () => {
+          readCount++;
+          if (readCount === 1) return Promise.resolve([]);
+          return Promise.reject(new Error("background batch failed"));
+        },
+        stop: () => Promise.resolve(),
+      },
+    });
+    const ids = Array.from(
+      { length: PRE_READY_UNSEEN_LIMIT + 5 },
+      (_, i) => `s-${i}`,
+    );
+    let restoredCalls = 0;
+    let connectedCalls = 0;
+    const transport = {
+      broadcast() {},
+      transcriptInvalidated() {},
+      content() {},
+      publishHarness() {},
+      connection(state: string) {
+        if (state === "connected") connectedCalls++;
+      },
+    };
+    const sources = [{
+      listen: () => () => {},
+      retainedTerminals: () => ids,
+      restoreUnseenProjects: () => Promise.resolve(),
+      unseenRestored: () => {
+        restoredCalls++;
+      },
+    }];
+    try {
+      await startInstance(runtime, index, ownership, transport, sources, true);
+      sink.connection("connected");
+      await new Promise((r) => setTimeout(r, 30));
+      assertEquals(connectedCalls, 1);
+      assertEquals(readCount, 2);
+      assertEquals(restoredCalls, 1);
+    } finally {
+      await runtime.stop();
+      await db.close();
+    }
+  }
+
+  // Case C: immediate batch rejects AFTER connection was superseded -> never fires for old edge.
+  {
+    const db = new OtkDb(await fixture(), [sessionOwnersMigrations], {
+      busyms: 5000,
+      backgroundCheckpoint: false,
+    });
+    const ownership = new OwnershipMap(new SessionOwners(db), () => {});
+    const index = new IndexStore();
+    index.bindProjectOwners(ownership, "host");
+    let sink!: HarnessSink;
+    const instances = new InstanceRegistry(
+      { id: "host", kind: "stub" },
+      makeStub((s) => {
+        sink = s;
+      }),
+    );
+    const runtime = instances.default;
+    const gate = Promise.withResolvers<never>();
+    Reflect.set(runtime, "digest", {
+      bridge: {
+        read: () => gate.promise,
+        stop: () => Promise.resolve(),
+      },
+    });
+    let restoredCalls = 0;
+    const transport = {
+      broadcast() {},
+      transcriptInvalidated() {},
+      content() {},
+      publishHarness() {},
+      connection() {},
+    };
+    const sources = [{
+      listen: () => () => {},
+      retainedTerminals: () => ["s-1"],
+      restoreUnseenProjects: () => Promise.resolve(),
+      unseenRestored: () => {
+        restoredCalls++;
+      },
+    }];
+    try {
+      await startInstance(runtime, index, ownership, transport, sources, true);
+      sink.connection("connected");
+      sink.connection("reconnecting");
+      gate.reject(new Error("late failure on old edge"));
+      await new Promise((r) => setTimeout(r, 30));
+      assertEquals(restoredCalls, 0);
+    } finally {
+      await runtime.stop();
+      await db.close();
+    }
   }
 });

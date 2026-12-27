@@ -121,8 +121,16 @@ export function staleRealEventTime(
   events: ProjectStateEvents,
   now: number,
 ): number | undefined {
-  if (state === knownState || state === "none") return undefined;
+  if (state === knownState) return undefined;
   const safeNow = Math.floor(now);
+  if (state === "none") {
+    // Losing an adapter drops working and blocked, never finished; a finished
+    // -> none transition while stale means the user acknowledged the finish.
+    return knownState === "finished" && Number.isSafeInteger(safeNow) &&
+        safeNow > 0
+      ? safeNow
+      : undefined;
+  }
   if (state === "working") {
     const at = clampProjectStateTime(events.runStartedAt, safeNow);
     return at !== undefined && (knownSince === undefined || at > knownSince)
