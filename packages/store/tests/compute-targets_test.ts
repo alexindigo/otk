@@ -327,19 +327,51 @@ Deno.test("compute-targets 001->002 upgrade preserves Slice 1 rows, migrates __o
         )
       );
 
+      // renewForkTtl extends ready & creating rows forward, never shortens, and ignores non-active states.
+      const beforeReadyExpiry = ready1!.ttlExpiresAt;
+      assertEquals(
+        store.renewForkTtl("f-11111111", beforeReadyExpiry - 100),
+        false,
+      );
+      assertEquals(store.renewForkTtl("f-11111111", beforeReadyExpiry), false);
+      assertEquals(store.renewForkTtl("f-11111111", Number.NaN), false);
+      assertEquals(
+        store.renewForkTtl("f-11111111", beforeReadyExpiry + 2500.4),
+        true,
+      );
+      assertEquals(
+        store.getFork("f-11111111")?.ttlExpiresAt,
+        beforeReadyExpiry + 2500,
+      );
+      // Creating fork can also be renewed; unknown fork returns false.
+      const creatingTargetExpiry = now + 20_000;
+      assertEquals(
+        store.renewForkTtl("f-22222222", creatingTargetExpiry),
+        true,
+      );
+      assertEquals(
+        store.getFork("f-22222222")?.ttlExpiresAt,
+        creatingTargetExpiry,
+      );
+      assertEquals(
+        store.renewForkTtl("f-99999999", creatingTargetExpiry),
+        false,
+      );
+
       // Stuck creating query sees f-22222222, expired query sees f-11111111 after clock advances.
       assertEquals(
         store.listStuckCreating(now + 10_000).map((f) => f.id),
         ["f-22222222"],
       );
       assertEquals(
-        store.listExpiredForks(ready1!.ttlExpiresAt).map((f) => f.id),
+        store.listExpiredForks(beforeReadyExpiry + 2500).map((f) => f.id),
         ["f-11111111"],
       );
 
       // Single-flight compareAndSetDestroying claims once and rejects concurrent claim.
       const claimed = store.compareAndSetDestroying("f-11111111");
       assertEquals(claimed?.state, "destroying");
+      assertEquals(store.renewForkTtl("f-11111111", now + 999_999), false);
       assertEquals(store.compareAndSetDestroying("f-11111111"), undefined);
       assertEquals(
         store.listDestroyingForks().map((f) => f.id),
