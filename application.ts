@@ -524,8 +524,12 @@ export async function startApplication(
           error,
         ),
     });
-    await targetReaper.reconcile({ startup: true, signal: options.signal });
-    targetReaper.start();
+    // Run startup target reconciliation asynchronously so hypervisor/cloud
+    // probes never delay HTTP port binding. start() synchronously snapshots
+    // pre-boot `creating` fork IDs here (before targetBroker/HTTP admission)
+    // so live forks created after startup are excluded from crash recovery;
+    // stop() aborts and joins any in-flight pass.
+    targetReaper.start({ startupReconcile: true });
     sources.push({
       listen: () => () => {},
       close: () => targetReaper.stop(),

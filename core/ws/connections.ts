@@ -116,7 +116,7 @@ export interface FrameSource {
     publish: (wire: InboxWire) => void,
   ): Promise<void>;
   listen(listener: (frame: ServerFrame) => void): () => void;
-  close?(): void;
+  close?: (() => void) | (() => Promise<void>);
 }
 export interface ConnectionRequests {
   coordinator: RequestCoordinator;
@@ -164,6 +164,8 @@ export class Connections {
   #handovers = new Map<string, ReturnType<typeof setTimeout>>();
   harnessState: HarnessState = "connecting";
   #stops: (() => void)[] = [];
+  #pendingLeaseCloses = new Set<Promise<void>>();
+  #leaseCloseErrors: unknown[] = [];
   #closed = false;
   constructor(
     private readonly initialBackend: Harness,
@@ -774,7 +776,11 @@ export class Connections {
         c.index.refresh();
         this.#send(c, { ...frame, epoch: c.view.epoch });
       }));
-      if (source.close) releases.add(() => source.close!());
+      if (source.close) {
+        releases.add(() => {
+          this.#trackLeaseClose(source.close!());
+        });
+      }
     }
     let hasInboxSnapshot = false;
     let inboxSnapshotDirectory: string | undefined;
@@ -1223,17 +1229,26 @@ export class Connections {
       }
     };
   }
-  close(): void {
-    if (this.#closed) return;
+  #closeSyncParts(): {
+    errors: unknown[];
+    pending: Promise<unknown>[];
+  } {
+    const errors: unknown[] = [];
+    const pending: Promise<unknown>[] = [];
+    if (this.#closed) return { errors, pending };
     this.#closed = true;
-    const errors: unknown[] = [],
-      attempt = (release: () => void) => {
-        try {
-          release();
-        } catch (error) {
-          errors.push(error);
+    const attempt = (release: () => unknown) => {
+      try {
+        const result = release();
+        if (
+          result && typeof (result as PromiseLike<unknown>).then === "function"
+        ) {
+          pending.push(Promise.resolve(result));
         }
-      };
+      } catch (error) {
+        errors.push(error);
+      }
+    };
     for (const stop of this.#stops.splice(0).reverse()) attempt(stop);
     for (const source of this.sources) attempt(() => source.close?.());
     for (const [id, timer] of this.#handovers) {
@@ -1245,6 +1260,52 @@ export class Connections {
     for (const c of this.#connections) {
       attempt(() => c.close());
       attempt(() => c.disconnect(1001, "server stopping"));
+    }
+    return { errors, pending };
+  }
+  close(): void {
+    const { errors } = this.#closeSyncParts();
+    if (errors.length) {
+      throw new AggregateError(errors, "Connection cleanup failed");
+    }
+  }
+  #trackLeaseClose(result: unknown): void {
+    if (
+      !result || typeof (result as PromiseLike<unknown>).then !== "function"
+    ) return;
+    const tracked: Promise<void> = Promise.resolve(result).then(
+      () => {},
+      (error) => {
+        if (this.#closed) {
+          this.#leaseCloseErrors.push(error);
+        } else {
+          publicFailure(
+            error,
+            (id, cause) =>
+              this.requests.diagnostic?.("ws.lease.close", id, cause),
+          );
+        }
+      },
+    ).finally(() => {
+      this.#pendingLeaseCloses.delete(tracked);
+    });
+    this.#pendingLeaseCloses.add(tracked);
+  }
+  /** Close connections and await async feature-source and lease cleanups (brokers, reapers, peers). */
+  async closeAsync(): Promise<void> {
+    const { errors, pending } = this.#closeSyncParts();
+    const initial = [...pending, ...this.#pendingLeaseCloses];
+    if (initial.length) {
+      const settled = await Promise.allSettled(initial);
+      for (const result of settled) {
+        if (result.status === "rejected") errors.push(result.reason);
+      }
+    }
+    while (this.#pendingLeaseCloses.size > 0) {
+      await Promise.allSettled([...this.#pendingLeaseCloses]);
+    }
+    if (this.#leaseCloseErrors.length) {
+      errors.push(...this.#leaseCloseErrors.splice(0));
     }
     if (errors.length) {
       throw new AggregateError(errors, "Connection cleanup failed");

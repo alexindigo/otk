@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { fixturePage } from "../../support/message-pages.ts";
+import {
+  fixtureMessagePolicy,
+  fixturePage,
+} from "../../support/message-pages.ts";
 import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
 import type { Harness } from "@otk/harness";
 import {
@@ -10,12 +13,14 @@ import {
   sessionOwnersMigrations,
 } from "@otk/store";
 import {
+  Connections,
   IndexStore,
   InstanceRegistry,
   prefsOptions,
   RpcRegistry,
   startCore,
 } from "../../../core/mod.ts";
+import { requestServices } from "../../support/core-request-services.ts";
 import { test } from "../../support/resources.ts";
 import { bounded } from "../../support/resources.ts";
 import { StoppedError } from "@otk/protocol";
@@ -31,6 +36,7 @@ import {
 } from "@otk/protocol";
 import { clientRequestPolicy } from "../../../core/config/schema.ts";
 import { MAX_UPLOAD_BYTES } from "../../../core/features/prompt-parts.ts";
+import { bind, stopHttpServer } from "../../../core/http/server.ts";
 
 function harness(overrides: Partial<Harness["core"]> = {}): Harness {
   return {
@@ -434,3 +440,223 @@ for (
     }
   });
 }
+
+test("2.392: stopHttpServer aborts open streaming responses and startCore.stop awaits async source cleanup", async () => {
+  // 1. Direct unit test of stopHttpServer with an open streaming HTTP response.
+  const settings = cfg();
+  settings.server.port = 0;
+  const serverAbort = new AbortController();
+  const streamOpened = Promise.withResolvers<void>();
+  const server = Deno.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    signal: serverAbort.signal,
+    onListen() {},
+  }, () => {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("chunk\n"));
+        streamOpened.resolve();
+      },
+    });
+    return new Response(body, {
+      headers: { "content-type": "application/x-ndjson" },
+    });
+  });
+  const response = await fetch(
+    `http://127.0.0.1:${(server.addr as Deno.NetAddr).port}/stream`,
+  );
+  const reader = response.body!.getReader();
+  await reader.read();
+  await streamOpened.promise;
+  await bounded(
+    "stopHttpServer with open stream",
+    stopHttpServer(server, serverAbort),
+  );
+  await reader.cancel().catch(() => {});
+
+  // 2. startCore.stop() awaits async FrameSource.close() before completing and closing the store.
+  const root = await fixture();
+  const coreSettings = cfg();
+  coreSettings.state.path = root;
+  coreSettings.server.port = 0;
+  coreSettings.auth.type = "none";
+
+  const order: string[] = [];
+  const asyncSourceStarted = Promise.withResolvers<void>();
+  const releaseAsyncSource = Promise.withResolvers<void>();
+  const backend = harness({
+    stop() {
+      order.push("backend.stop");
+      return Promise.resolve();
+    },
+  });
+  const instances = InstanceRegistry.standalone(backend);
+  const store = new OtkDb(root, [
+    prefsMigrations,
+    requestsMigrations,
+    sessionOwnersMigrations,
+  ], { busyms: 5000 });
+  const prefs = new Prefs(store, prefsOptions);
+  const service = await startCore({
+    cfg: coreSettings,
+    instances,
+    store,
+    prefs,
+    rpc: new RpcRegistry(backend, store),
+    staticRoot: root,
+    sources: [{
+      listen: () => () => {},
+      async close() {
+        order.push("source.close:start");
+        asyncSourceStarted.resolve();
+        await releaseAsyncSource.promise;
+        order.push("source.close:done");
+      },
+    }],
+  });
+
+  try {
+    let stopSettled = false;
+    const stopping = service.stop().finally(() => {
+      stopSettled = true;
+    });
+    await asyncSourceStarted.promise;
+    // Hold the async source close gate open across multiple ticks so a
+    // non-awaited synchronous connections.close() would advance into backend.stop.
+    for (let i = 0; i < 3; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    assertEquals(stopSettled, false);
+    assertEquals(order, ["source.close:start"]);
+    releaseAsyncSource.resolve();
+    await bounded("service.stop with async source", stopping);
+    assertEquals(order, [
+      "source.close:start",
+      "source.close:done",
+      "backend.stop",
+    ]);
+  } finally {
+    releaseAsyncSource.resolve();
+    if (store.connection.isOpen) await store.close();
+  }
+
+  // Verify bind() accepts an AbortSignal usable by stopHttpServer.
+  const boundAbort = new AbortController();
+  const listener = bind(settings, boundAbort.signal);
+  await bounded(
+    "stopHttpServer on bind()",
+    stopHttpServer(listener.server, boundAbort),
+  );
+});
+
+test("2.392: Connections.closeAsync awaits async per-connection lease close and reports rejections", async () => {
+  const dir = await fixture();
+  const db = new OtkDb(dir, [prefsMigrations, requestsMigrations], {
+    busyms: 5000,
+  });
+  const backend = harness();
+  const rpc = new RpcRegistry(backend, db);
+  const requests = await requestServices(rpc, db);
+
+  const openLeaseStarted = Promise.withResolvers<void>();
+  const releaseOpenLease = Promise.withResolvers<void>();
+  const detachedLeaseStarted = Promise.withResolvers<void>();
+  const releaseDetachedLease = Promise.withResolvers<void>();
+  const events: string[] = [];
+  let leaseCount = 0;
+
+  const connections = new Connections(
+    backend,
+    new IndexStore(),
+    "test",
+    new Prefs(db, prefsOptions),
+    rpc,
+    fixtureMessagePolicy,
+    { ...requests, server: { build: "test", instance: "test" } },
+    [{
+      listen: () => () => {},
+      open() {
+        const index = ++leaseCount;
+        return {
+          listen: () => () => {},
+          async close() {
+            if (index === 1) {
+              events.push("detached:start");
+              detachedLeaseStarted.resolve();
+              await releaseDetachedLease.promise;
+              events.push("detached:reject");
+              throw new Error("detached-lease-failed");
+            }
+            events.push("open:start");
+            openLeaseStarted.resolve();
+            await releaseOpenLease.promise;
+            events.push("open:done");
+          },
+        };
+      },
+    }],
+  );
+
+  const makeSocket = () => ({
+    readyState: WebSocket.OPEN,
+    bufferedAmount: 0,
+    close() {},
+    send() {},
+    onmessage: null,
+    onclose: null as (() => void) | null,
+  });
+
+  try {
+    // Socket 1 disconnects before shutdown while its async lease close is still pending.
+    const socket1 = makeSocket();
+    connections.accept(socket1 as unknown as globalThis.WebSocket);
+    socket1.onclose!();
+    await detachedLeaseStarted.promise;
+
+    // Socket 2 remains open until Connections.closeAsync() triggers dispose().
+    const socket2 = makeSocket();
+    connections.accept(socket2 as unknown as globalThis.WebSocket);
+
+    let closeSettled = false;
+    const closing = connections.closeAsync().finally(() => {
+      closeSettled = true;
+    });
+    await openLeaseStarted.promise;
+
+    // Hold both lease close gates across ticks; closeAsync() must stay pending.
+    for (let i = 0; i < 3; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    assertEquals(closeSettled, false);
+    assertEquals(events, ["detached:start", "open:start"]);
+
+    // Release the open-socket lease first; closeAsync() must still wait for the detached lease.
+    releaseOpenLease.resolve();
+    for (let i = 0; i < 3; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    assertEquals(closeSettled, false);
+    assertEquals(events, ["detached:start", "open:start", "open:done"]);
+
+    // Release the detached lease (which rejects); closeAsync() must surface it in AggregateError.
+    releaseDetachedLease.resolve();
+    const err = await assertRejects(() => closing, AggregateError);
+    assertEquals(events, [
+      "detached:start",
+      "open:start",
+      "open:done",
+      "detached:reject",
+    ]);
+    assert(
+      err.errors.some((cause) =>
+        cause instanceof Error && cause.message === "detached-lease-failed"
+      ),
+    );
+  } finally {
+    releaseOpenLease.resolve();
+    releaseDetachedLease.resolve();
+    await requests.coordinator.stop();
+    await db.close();
+  }
+});

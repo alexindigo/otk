@@ -21,7 +21,7 @@ import { qualifyContent } from "./index/session-history.ts";
 import { Connections } from "./ws/connections.ts";
 import type { ConnectionRequests, FrameSource } from "./ws/connections.ts";
 import type { RpcRegistry } from "./ws/registry.ts";
-import { bind } from "./http/server.ts";
+import { bind, stopHttpServer } from "./http/server.ts";
 import { servedBuild } from "./http/served-build.ts";
 import { diagnosticsLog } from "./diagnostics-log.ts";
 import { operationDiagnostic, publicFailure } from "./requests/failures.ts";
@@ -390,6 +390,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
   let maintenance: ReturnType<typeof setInterval> | undefined;
   let connections: Connections | undefined,
     server: Deno.HttpServer<Deno.NetAddr> | undefined;
+  const serverAbort = new AbortController();
   let stopping: Promise<void> | undefined;
   const starts = new Map<InstanceRuntime, Promise<void>>();
   const stop = (): Promise<void> => {
@@ -404,21 +405,23 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
           errors.push(error);
         }
       };
-      if (connections) await attempt(() => connections!.close());
+      if (connections) await attempt(() => connections!.closeAsync());
       else {
-        for (const source of sources) {
-          await attempt(() => source.close?.());
-        }
+        await Promise.all(
+          sources.map((source) => attempt(() => source.close?.())),
+        );
       }
       // Cancel and join in-flight profile materialization before taking the
       // final registry snapshot. Registered native lifetimes detach below.
       await attempt(() => options.stopInstanceAdmission?.());
       await attempt(() => requests?.stop());
       if (bootstrap) await attempt(() => bootstrap!.stop());
-      for (const owner of instances.values()) await attempt(() => owner.stop());
+      await Promise.all(
+        [...instances.values()].map((owner) => attempt(() => owner.stop())),
+      );
       // Retire the adapters first so a bootstrap waiting on native I/O can return.
       await Promise.allSettled(starts.values());
-      if (server) await attempt(() => server!.shutdown());
+      if (server) await attempt(() => stopHttpServer(server!, serverAbort));
       await attempt(() => store.close());
       if (errors.length) {
         throw new AggregateError(errors, "Service cleanup failed");
@@ -522,7 +525,12 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       instance: crypto.randomUUID(),
     };
     check();
-    const listener = bind(cfg, undefined, diagnostic, options.requested);
+    const listener = bind(
+      cfg,
+      serverAbort.signal,
+      diagnostic,
+      options.requested,
+    );
     server = listener.server;
     options.phase?.("port-bound");
     const auth = new AuthState(cfg, server.addr.port);

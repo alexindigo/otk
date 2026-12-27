@@ -890,6 +890,11 @@ export class ContainerDrainCoordinator {
     }
   }
 
+  #clearRetryTimers(): void {
+    for (const timer of this.#retryTimers.values()) clearTimeout(timer);
+    this.#retryTimers.clear();
+  }
+
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
@@ -900,8 +905,7 @@ export class ContainerDrainCoordinator {
       clearInterval(this.#periodicTimer);
       this.#periodicTimer = undefined;
     }
-    for (const timer of this.#retryTimers.values()) clearTimeout(timer);
-    this.#retryTimers.clear();
+    this.#clearRetryTimers();
     for (const controller of this.#drainAborts.values()) {
       controller.abort(this.#stop.signal.reason);
     }
@@ -919,6 +923,8 @@ export class ContainerDrainCoordinator {
       ...this.#bootstraps.values(),
       ...this.#runningPasses.values(),
     ]);
+    // Defensively clear any retry timer armed while in-flight passes unwound.
+    this.#clearRetryTimers();
     this.#listeners.clear();
   }
 
@@ -1297,6 +1303,7 @@ export class ContainerDrainCoordinator {
     rootID: string,
     attempt: number,
   ): void {
+    if (this.#closed) return;
     const key = `${drainID}\n${rootID}`;
     const delay = drainBackoffMs(attempt, this.#backoffMs);
     this.#retryAfter.set(key, this.#now() + delay);
@@ -1708,7 +1715,9 @@ export class ContainerDrainCoordinator {
         });
         if (next.retry) {
           busySessions += count;
-          this.#scheduleTreeRetry(drainID, rootID, next.attempts);
+          if (!signal.aborted && !this.#closed) {
+            this.#scheduleTreeRetry(drainID, rootID, next.attempts);
+          }
         } else {
           blockedSessions += count;
           addReason(reason);
@@ -2269,6 +2278,7 @@ export class ContainerDrainCoordinator {
     }
 
     if (finalInventoryUnknown) {
+      if (signal.aborted || this.#closed) return;
       const attempt = (this.#retireInventoryAttempts.get(drainID) ?? 0) + 1;
       this.#retireInventoryAttempts.set(drainID, attempt);
       this.#scheduleTreeRetry(drainID, "__retire__", attempt);

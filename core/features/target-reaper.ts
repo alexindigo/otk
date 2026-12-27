@@ -1,5 +1,64 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type { TargetProvider, TargetRecord } from "@otk/target-contract";
 import type { TargetsFeature } from "./targets.ts";
+
+/** One deduplicated `listManaged` scan group covering one or more pools. */
+export interface PoolScanGroup {
+  readonly representative: TargetRecord;
+  readonly provider: TargetProvider;
+  readonly poolIDs: readonly string[];
+}
+
+/** Group pools sharing the same provider-declared `listManagedScopeKey` so a
+ *  single reaper sweep scans each shared hypervisor scope once. */
+export function groupPoolsByScanScope(
+  pools: readonly TargetRecord[],
+  resolveProvider: (kind: string) => TargetProvider | undefined,
+): PoolScanGroup[] {
+  const groups: {
+    representative: TargetRecord;
+    provider: TargetProvider;
+    poolIDs: string[];
+  }[] = [];
+  const byScope = new Map<string, (typeof groups)[number]>();
+
+  for (const pool of pools) {
+    const provider = resolveProvider(pool.provider);
+    if (!provider?.pool?.listManaged) continue;
+    let scopeKey: string | undefined;
+    try {
+      scopeKey = provider.pool.listManagedScopeKey?.(pool);
+    } catch {
+      scopeKey = undefined;
+    }
+    if (scopeKey) {
+      const fullKey = `${provider.kind}\0${scopeKey}`;
+      const existing = byScope.get(fullKey);
+      if (existing) {
+        existing.poolIDs.push(pool.id);
+        continue;
+      }
+      const created = {
+        representative: pool,
+        provider,
+        poolIDs: [pool.id],
+      };
+      byScope.set(fullKey, created);
+      groups.push(created);
+      continue;
+    }
+    groups.push({ representative: pool, provider, poolIDs: [pool.id] });
+  }
+
+  return groups;
+}
+
+/** Snapshot IDs of forks already in `creating` state before async startup recovery begins. */
+export function snapshotCreatingForkIds(
+  forks: readonly { readonly id: string }[],
+): ReadonlySet<string> {
+  return new Set(forks.map((row) => row.id));
+}
 
 /** Default periodic sweep interval for expired/failed/orphaned forks (60 seconds). */
 export const DEFAULT_REAPER_INTERVAL_MS = 60_000;
@@ -50,7 +109,11 @@ export class TargetReaper {
 
   /** Run one reconciliation & TTL-reaping pass (single-flight). */
   reconcile(
-    options: { readonly startup?: boolean; readonly signal?: AbortSignal } = {},
+    options: {
+      readonly startup?: boolean;
+      readonly startupCreatingIds?: ReadonlySet<string>;
+      readonly signal?: AbortSignal;
+    } = {},
   ): Promise<TargetReaperReport> {
     if (this.#inFlight) return this.#inFlight;
     const run = this.#reconcileOnce(options);
@@ -63,13 +126,25 @@ export class TargetReaper {
   }
 
   async #reconcileOnce(
-    options: { readonly startup?: boolean; readonly signal?: AbortSignal },
+    options: {
+      readonly startup?: boolean;
+      readonly startupCreatingIds?: ReadonlySet<string>;
+      readonly signal?: AbortSignal;
+    },
   ): Promise<TargetReaperReport> {
     const signal = options.signal
       ? AbortSignal.any([this.#shutdown.signal, options.signal])
       : this.#shutdown.signal;
     const now = this.#clock();
     const installID = this.feature.store.installation();
+    // Snapshot pre-boot `creating` fork IDs synchronously before any async cleanup
+    // so live forks admitted after startup are never treated as crashed pre-boot intents.
+    const startupCreatingIds = options.startup
+      ? (options.startupCreatingIds ??
+        snapshotCreatingForkIds(
+          this.feature.store.listForks({ state: "creating" }),
+        ))
+      : undefined;
 
     let destroyingRecovered = 0;
     let expiredDestroyed = 0;
@@ -120,8 +195,12 @@ export class TargetReaper {
     }
 
     // 4. Identify stuck `creating` intent rows and reconcile provider-managed orphans.
+    // On startup, restrict crash recovery strictly to the pre-boot `creating` snapshot
+    // so live forks admitted concurrently with startup reconciliation are spared.
     const stuckRows = options.startup
-      ? this.feature.store.listForks({ state: "creating" })
+      ? this.feature.store.listForks({ state: "creating" }).filter((row) =>
+        startupCreatingIds!.has(row.id)
+      )
       : this.feature.store.listStuckCreating(now - this.#stuckCreatingGraceMs);
     const stuckMap = new Map(stuckRows.map((row) => [row.id, row]));
     if (!options.startup) {
@@ -133,12 +212,15 @@ export class TargetReaper {
     }
 
     const failedListPools = new Set<string>();
-    for (const pool of this.feature.listPools()) {
+    const scanGroups = groupPoolsByScanScope(
+      this.feature.listPools(),
+      (kind) => this.feature.provider(kind),
+    );
+    for (const group of scanGroups) {
       if (signal.aborted) break;
-      const provider = this.feature.provider(pool.provider);
-      if (!provider?.pool?.listManaged) continue;
+      const { representative: pool, provider, poolIDs } = group;
       try {
-        const managed = await provider.pool.listManaged(
+        const managed = await provider.pool!.listManaged!(
           pool,
           installID,
           signal,
@@ -148,7 +230,7 @@ export class TargetReaper {
           const dbFork = this.feature.store.getFork(item.instanceID);
           if (!dbFork) {
             try {
-              await provider.pool.destroy(
+              await provider.pool!.destroy(
                 item.destroyMeta,
                 item.externalRef,
                 signal,
@@ -182,7 +264,7 @@ export class TargetReaper {
         }
       } catch (error) {
         errors++;
-        failedListPools.add(pool.id);
+        for (const id of poolIDs) failedListPools.add(id);
         this.#onError(`list-managed:${pool.id}`, error);
       }
     }
@@ -210,9 +292,30 @@ export class TargetReaper {
     };
   }
 
-  /** Start the periodic reaper timer. */
-  start(): void {
-    if (this.#stopped || this.#timer !== undefined || this.#intervalMs <= 0) {
+  /** Start the periodic reaper timer and optionally run the startup
+   *  reconciliation pass asynchronously without blocking HTTP port binding.
+   *  When `startupReconcile` is enabled, pre-boot `creating` fork IDs are
+   *  snapshotted synchronously before returning so newly admitted forks are
+   *  never classified as crashed pre-boot intents. */
+  start(
+    options: {
+      readonly startupReconcile?: boolean;
+      readonly startupCreatingIds?: ReadonlySet<string>;
+    } = {},
+  ): void {
+    if (this.#stopped) return;
+    if (options.startupReconcile) {
+      const startupCreatingIds = options.startupCreatingIds ??
+        snapshotCreatingForkIds(
+          this.feature.store.listForks({ state: "creating" }),
+        );
+      void this.reconcile({ startup: true, startupCreatingIds }).catch(
+        (error) => {
+          if (!this.#stopped) this.#onError("startup", error);
+        },
+      );
+    }
+    if (this.#timer !== undefined || this.#intervalMs <= 0) {
       return;
     }
     this.#timer = setInterval(() => {

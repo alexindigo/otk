@@ -2660,6 +2660,46 @@ test("idle startup inventory and catalog sync do not false-warn on transferred s
   }
 });
 
+test("2.392: ContainerDrainCoordinator.close does not leak a retry timer when an in-flight pass unwinds after close", async () => {
+  const env = await createTestEnv({
+    backoffMs: [30_000],
+    maxAttempts: 3,
+  });
+  try {
+    const sourceID = await env.runtime.start({
+      mode: "container",
+      scope: env.scope,
+      template: "debian",
+    });
+    env.registerSession(sourceID, "sess-close-race", {
+      model: { provider: "openai", model: "gpt-6.1-sol" },
+    });
+    const sourceControl = env.transfers.get(sourceID)!;
+    const quiescenceStarted = Promise.withResolvers<void>();
+    const releaseQuiescence = Promise.withResolvers<void>();
+    sourceControl.quiescenceHandler = async () => {
+      quiescenceStarted.resolve();
+      await releaseQuiescence.promise;
+      // Throw a non-abort error so recordFailedAttempt runs while unwinding during close().
+      throw new Error("transient quiescence read failure");
+    };
+
+    const { drainID } = env.coordinator.startUpgrade(sourceID);
+    await quiescenceStarted.promise;
+
+    // Close the coordinator while the pass is in flight; once quiescence rejects,
+    // #scheduleTreeRetry must not arm a leaked 30_000ms timer (enforced by Deno op sanitizer).
+    env.instances.get(sourceID)!.retirePublications();
+    const closing = env.coordinator.close();
+    releaseQuiescence.resolve();
+    await closing;
+
+    assertEquals(env.drainsStore.get(drainID)?.state, "active");
+  } finally {
+    await env.cleanup();
+  }
+});
+
 test("startupPacket staging silences idle transferred rows and warns on non-idle session and parent conflicts", async () => {
   const env = await createTestEnv({ backoffMs: [500], maxAttempts: 3 });
   try {

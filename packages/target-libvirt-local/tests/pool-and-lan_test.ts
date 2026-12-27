@@ -20,8 +20,11 @@ import {
   defaultRemoveLocalOverlayFile,
   ensureLocalUvmEvidence,
   formatOtkManagedMetadata,
+  isOtkCloneDomainName,
   isPathStrictlyInsideDir,
   isUndefineNvramError,
+  libvirtPoolScanScopeKey,
+  mapWithConcurrency,
   parseOtkManagedMetadata,
   parseUvmForkResult,
   runHypervisorCommandOverSsh,
@@ -1992,5 +1995,243 @@ Deno.test("virshUndefineDomain retries with --nvram on UEFI NVRAM/varstore error
   ]);
   for (const call of calls) {
     assertEquals(call.includes("--remove-all-storage"), false);
+  }
+});
+
+Deno.test("2.392: isOtkCloneDomainName, libvirtPoolScanScopeKey, mapWithConcurrency, and listManaged skip unmanaged domains", async () => {
+  assertEquals(isOtkCloneDomainName("otk-f-0123456789ab"), true);
+  assertEquals(isOtkCloneDomainName("otk-custom"), true);
+  assertEquals(isOtkCloneDomainName("arch-niri"), false);
+  assertEquals(isOtkCloneDomainName("unmanaged-user-vm"), false);
+
+  const baseConfig = {
+    uri: "qemu:///session",
+    baseDomain: "base-a",
+    cloneStrategy: "uvm-fork",
+    storageDir: "/home/user/vms/forks",
+    maxInstances: 4,
+    maxTtlHours: 24,
+    sshUser: "tester",
+    workspace: "/home/tester/work",
+  };
+  const poolA: TargetRecord = {
+    id: "pool-a",
+    label: "Pool A",
+    provider: "libvirt-local",
+    mode: "pool",
+    config: baseConfig,
+    capabilities: { lifecycle: { start: true, stop: true } },
+    revision: 1,
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  const poolB: TargetRecord = {
+    ...poolA,
+    id: "pool-b",
+    label: "Pool B",
+    config: { ...baseConfig, baseDomain: "base-b" },
+  };
+  const poolOtherStorage: TargetRecord = {
+    ...poolA,
+    id: "pool-c",
+    config: { ...baseConfig, storageDir: "/home/user/vms/other-forks" },
+  };
+  const poolRemote: TargetRecord = {
+    ...poolA,
+    id: "pool-remote",
+    config: {
+      ...baseConfig,
+      hypervisorHost: "ark.home",
+      hypervisorSshUser: "hv-op",
+      hypervisorSshKeyPath: "/home/user/.ssh/hv_ed25519",
+    },
+  };
+
+  // Pools on the same hypervisor + URI + storageDir + cloneStrategy share a scope key.
+  assertEquals(libvirtPoolScanScopeKey(poolA), libvirtPoolScanScopeKey(poolB));
+  assert(
+    libvirtPoolScanScopeKey(poolA) !==
+      libvirtPoolScanScopeKey(poolOtherStorage),
+  );
+  assert(
+    libvirtPoolScanScopeKey(poolA) !== libvirtPoolScanScopeKey(poolRemote),
+  );
+
+  // Remote pools with different hypervisorKnownHosts must NOT share a scan scope key,
+  // while pools with identical (or normalized-equivalent) known-hosts files still coalesce.
+  const poolRemoteKhA: TargetRecord = {
+    ...poolRemote,
+    id: "pool-remote-kh-a",
+    config: {
+      ...poolRemote.config,
+      hypervisorKnownHosts: "/home/user/.ssh/known_hosts_a",
+    },
+  };
+  const poolRemoteKhANorm: TargetRecord = {
+    ...poolRemote,
+    id: "pool-remote-kh-a-norm",
+    config: {
+      ...poolRemote.config,
+      baseDomain: "base-b",
+      hypervisorKnownHosts: "/home/user/.ssh//known_hosts_a",
+    },
+  };
+  const poolRemoteKhB: TargetRecord = {
+    ...poolRemote,
+    id: "pool-remote-kh-b",
+    config: {
+      ...poolRemote.config,
+      hypervisorKnownHosts: "/home/user/.ssh/known_hosts_b",
+    },
+  };
+  assertEquals(
+    libvirtPoolScanScopeKey(poolRemoteKhA),
+    libvirtPoolScanScopeKey(poolRemoteKhANorm),
+  );
+  assert(
+    libvirtPoolScanScopeKey(poolRemoteKhA) !==
+      libvirtPoolScanScopeKey(poolRemoteKhB),
+  );
+  assert(
+    libvirtPoolScanScopeKey(poolRemoteKhA) !==
+      libvirtPoolScanScopeKey(poolRemote),
+  );
+
+  // mapWithConcurrency bounds active work and preserves input ordering.
+  let active = 0;
+  let peak = 0;
+  const mapped = await mapWithConcurrency(
+    [1, 2, 3, 4, 5, 6],
+    2,
+    async (value) => {
+      active++;
+      peak = Math.max(peak, active);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      active--;
+      return value * 10;
+    },
+  );
+  assertEquals(mapped, [10, 20, 30, 40, 50, 60]);
+  assertEquals(peak, 2);
+
+  // listManaged never probes `virsh metadata` on non-`otk-` domains.
+  const metadataProbed: string[] = [];
+  const provider = createLibvirtLocalProvider({
+    virsh: (args) => {
+      const subcmd = args[2];
+      if (subcmd === "list") {
+        return Promise.resolve({
+          code: 0,
+          stdout: [
+            "arch-niri",
+            "globnotes-devbase",
+            "melofon-test",
+            "otk-f-111111111111",
+            "otk-f-222222222222",
+          ].join("\n") + "\n",
+          stderr: "",
+        });
+      }
+      if (subcmd === "metadata") {
+        const domain = args[args.indexOf("--domain") + 1];
+        metadataProbed.push(domain);
+        if (domain === "otk-f-111111111111") {
+          return Promise.resolve({
+            code: 0,
+            stdout: formatOtkManagedMetadata(
+              "f-111111111111",
+              "install-alpha",
+            ),
+            stderr: "",
+          });
+        }
+        return Promise.resolve({
+          code: 1,
+          stdout: "",
+          stderr: "metadata not found",
+        });
+      }
+      if (subcmd === "domuuid") {
+        return Promise.resolve({
+          code: 0,
+          stdout: "11111111-1111-1111-1111-111111111111\n",
+          stderr: "",
+        });
+      }
+      if (subcmd === "domblklist") {
+        return Promise.resolve({
+          code: 0,
+          stdout:
+            " Type Device Target Source\n----\n file disk vda /home/user/vms/forks/otk-f-111111111111/vda.qcow2\n",
+          stderr: "",
+        });
+      }
+      return Promise.resolve({ code: 1, stdout: "", stderr: "unexpected" });
+    },
+  });
+
+  assertEquals(
+    provider.pool.listManagedScopeKey?.(poolA),
+    provider.pool.listManagedScopeKey?.(poolB),
+  );
+  const managed = await provider.pool.listManaged!(poolA, "install-alpha");
+  assertEquals(managed.map((m) => m.instanceID), ["f-111111111111"]);
+  assertEquals(
+    metadataProbed.some((d) => !d.startsWith("otk-")),
+    false,
+    `Expected no virsh metadata probes for unmanaged domains, got: ${
+      metadataProbed.join(", ")
+    }`,
+  );
+  assertEquals(metadataProbed.includes("otk-f-111111111111"), true);
+  assertEquals(metadataProbed.includes("otk-f-222222222222"), true);
+});
+
+Deno.test("2.392: mapWithConcurrency joins active workers before propagating error and stops claiming new items", async () => {
+  const startedItems: number[] = [];
+  const item2Started = Promise.withResolvers<void>();
+  const releaseItem2 = Promise.withResolvers<void>();
+  let item2Settled = false;
+  let mapRejected = false;
+  let mapError: unknown;
+  const failingMap = mapWithConcurrency(
+    [1, 2, 3],
+    2,
+    async (item) => {
+      startedItems.push(item);
+      if (item === 1) {
+        await item2Started.promise;
+        throw new Error("worker-1-failed");
+      }
+      if (item === 2) {
+        item2Started.resolve();
+        await releaseItem2.promise;
+        item2Settled = true;
+        return item * 10;
+      }
+      return item * 10;
+    },
+  ).then(
+    () => {},
+    (error) => {
+      mapRejected = true;
+      mapError = error;
+    },
+  );
+  try {
+    await item2Started.promise;
+    for (let i = 0; i < 3; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    assertEquals(mapRejected, false);
+    assertEquals(item2Settled, false);
+    releaseItem2.resolve();
+    await failingMap;
+    assertEquals(mapRejected, true);
+    assert(mapError instanceof Error && mapError.message === "worker-1-failed");
+    assertEquals(item2Settled, true);
+    assertEquals(startedItems, [1, 2]);
+  } finally {
+    releaseItem2.resolve();
   }
 });
