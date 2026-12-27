@@ -71,8 +71,8 @@ for (
       await expect(meter).toHaveAttribute("data-tokens", /\d+/);
       await expect(toasts).toHaveCount(0);
       const after = await headerGeometry(page, "after digest");
-      expect(before.modes.length).toBeGreaterThan(0);
-      expect.soft(after.modes, "crumb fitting modes").toEqual(before.modes);
+      expect(before.crumbs.length).toBeGreaterThan(0);
+      expect.soft(after.crumbs, "visible crumbs").toEqual(before.crumbs);
       expect.soft(
         Math.abs(after.boxes[0].height - before.boxes[0].height),
         "header height",
@@ -125,13 +125,13 @@ async function headerGeometry(page: Page, phase: string) {
       const nav = row.querySelector("nav")!;
       return {
         columns: getComputedStyle(row).gridTemplateColumns,
-        modes: Array.from(
-          nav.querySelectorAll("[data-fit-mode]"),
-          (flow) => flow.getAttribute("data-fit-mode"),
+        crumbs: Array.from(
+          nav.querySelectorAll("[data-crumb]"),
+          (crumb) => crumb.getAttribute("data-crumb"),
         ),
       };
     },
   );
   console.log(JSON.stringify({ phase, boxes, breadcrumb }));
-  return { boxes: boxes.map(({ rect }) => rect), modes: breadcrumb.modes };
+  return { boxes: boxes.map(({ rect }) => rect), crumbs: breadcrumb.crumbs };
 }

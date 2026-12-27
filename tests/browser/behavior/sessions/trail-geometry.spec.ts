@@ -35,10 +35,11 @@ test("sessions.compact-trail-keeps-complete-crumb-frames", {
   const lane = trail.locator(".otk-overflow-items");
   const current = lane.locator('[aria-current="page"]');
   await expect(current).toHaveAttribute("data-crumb", nested);
-  await expect(trail.locator("[data-fit-mode]")).toHaveAttribute(
-    "data-fit-mode",
-    "scroll",
-  );
+  await expect.poll(() =>
+    lane.locator("[data-crumb]").evaluateAll((nodes) =>
+      new Set(nodes.map((n) => Math.round(n.getBoundingClientRect().top))).size
+    )
+  ).toBeGreaterThan(1);
   await expect(current).toHaveCSS("border-block-end-width", "0px");
   const accentOutline = await current.evaluate((el) => {
     const probe = document.createElement("span");
@@ -68,23 +69,18 @@ test("sessions.compact-trail-keeps-complete-crumb-frames", {
         const link = row.querySelector("[data-crumb]")!;
         const title = link.querySelector(".otk-trail-title")!;
         const box = link.getBoundingClientRect();
-        const separator = row.querySelector(".otk-trail-separator")
-          ?.getBoundingClientRect();
         return {
           id: link.getAttribute("data-crumb"),
-          complete: Math.abs(box.left - bounds.left) <= 0.5 &&
-            Math.abs(box.right - bounds.right) <= 0.5,
-          visibleSeparator: !!separator && separator.right > bounds.left &&
-            separator.left < bounds.right,
-          titleFits: title.scrollWidth <= title.clientWidth ||
+          withinLane: box.left >= bounds.left - 0.5 &&
+            box.right <= bounds.right + 0.5,
+          titleFits: title.scrollWidth <= title.clientWidth + 1 ||
             getComputedStyle(title).textOverflow === "ellipsis",
         };
       });
     })
   ).toEqual([root, helper, nested].map((id) => ({
     id,
-    complete: id === nested,
-    visibleSeparator: false,
+    withinLane: true,
     titleFits: true,
   })));
   // All ancestors stay keyboard reachable despite the narrow viewport.
@@ -94,10 +90,11 @@ test("sessions.compact-trail-keeps-complete-crumb-frames", {
   await page.keyboard.press("Enter");
   await expect(current).toHaveAttribute("data-crumb", helper);
   await page.setViewportSize({ width: 1920, height: 800 });
-  await expect(trail.locator("[data-fit-mode]")).toHaveAttribute(
-    "data-fit-mode",
-    "full",
-  );
+  await expect.poll(() =>
+    lane.locator("[data-crumb]").evaluateAll((nodes) =>
+      new Set(nodes.map((n) => Math.round(n.getBoundingClientRect().top))).size
+    )
+  ).toBe(1);
   await expect(
     lane.locator(".otk-trail-link").first().locator(".otk-trail-separator"),
   )

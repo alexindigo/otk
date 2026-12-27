@@ -132,7 +132,11 @@ test("a helper reports, runs again, is cleared and finishes once more", async ()
     step("the helper works", async () => {
       core.native(helper, running("run-1"));
       await tells("working | working | 1 running | 0");
-      assertEquals(view.crumbs(), [`${main} none`], "its parent is idle");
+      assertEquals(
+        view.crumbs(),
+        [`${main} none`, `${helper} working`],
+        "its parent is idle while the working helper appears beside it",
+      );
     }),
     step("its parent received the result: nothing is left to see", async () => {
       core.native(helper, { ...finished(20, "run-1"), ...delivered });

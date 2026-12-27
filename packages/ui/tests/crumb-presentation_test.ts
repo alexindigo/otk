@@ -24,7 +24,9 @@ const child: CrumbItem = {
   retryLabel: "Retry in 5s",
   current: true,
   required: false,
-  childOfPrevious: true,
+  family: "root",
+  link: "child",
+  visibleDepth: 1,
   depth: 1,
   helper: true,
   kind: "helper",
@@ -47,7 +49,7 @@ Deno.test("compact crumb title preserves the first word and measures one tail ch
 Deno.test("crumb presentation uses the published marker, ancestry, title and live lamp", () => {
   const face = crumbPresentation({ ...child, pendingTitle: "Saving title" });
   assertEquals(face.title, "Saving title");
-  assertEquals(face.separator, true);
+  assertEquals(face.separator, "child");
   assertEquals(face.place["aria-current"], "page");
   assertEquals(face.place.class.includes("otk-navigation"), true);
   assertEquals(face.attributes, {
@@ -72,7 +74,12 @@ Deno.test("crumb presentation uses the published marker, ancestry, title and liv
   assertEquals(menu.attributes["data-crumb"], undefined);
   assertEquals(menu.place["aria-current"], undefined);
   assertEquals(menu.place.class.includes("otk-navigation"), false);
-  assertEquals(menu.separator, false);
+  assertEquals(menu.separator, undefined);
+  assertEquals(crumbPresentation({ ...child, link: "peer" }).separator, "peer");
+  assertEquals(
+    crumbPresentation({ ...child, link: undefined }).separator,
+    undefined,
+  );
 });
 
 Deno.test("crumb row protects the current item and editor without reordering", () => {

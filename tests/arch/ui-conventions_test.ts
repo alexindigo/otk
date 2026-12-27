@@ -592,7 +592,7 @@ Deno.test("UI convention: composer header accepts in-flow owner styles", () => {
   assertEquals(composerHeaderErrors(headerFixture()), []);
 });
 
-Deno.test("UI convention: breadcrumb trails use one compact overflow row", async () => {
+Deno.test("UI convention: breadcrumb trails use one wrapping grouped overflow row", async () => {
   const component = await Deno.readTextFile(
     "packages/ui/components/CrumbRow.tsx",
   );
@@ -606,10 +606,18 @@ Deno.test("UI convention: breadcrumb trails use one compact overflow row", async
   assert(
     source.all.some((node) =>
       node.type === "JSXOpeningElement" &&
-      source.name(node.name) === "OverflowRow" && node.attributes.some((attr) =>
-        attr.type === "JSXAttribute" && property(attr.name) === "singleLine"
+      source.name(node.name) === "OverflowRow" &&
+      node.attributes.some((attr) =>
+        attr.type === "JSXAttribute" && property(attr.name) === "scrollable"
+      ) &&
+      node.attributes.some((attr) =>
+        attr.type === "JSXAttribute" && property(attr.name) === "group"
       )
     ),
+  );
+  assert(
+    /\.otk-overflow-row\.is-scrollable\s*\{\s*max-block-size:\s*40dvh/
+      .test(overflow),
   );
   assert(
     /\.otk-overflow-row\.is-single-line\s+\.otk-overflow-items\s*\{\s*flex-wrap:\s*nowrap/

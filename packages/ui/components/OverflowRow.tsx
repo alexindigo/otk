@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { compactOverflowTitle, fitOverflow } from "@otk/client";
+import {
+  fitOverflow,
+  groupOverflowItems,
+  itemExceedsOverflowRow,
+} from "@otk/client";
 import {
   createMemo,
   createSignal,
@@ -12,6 +16,7 @@ import {
 import "./OverflowRow.css" with { type: "text" };
 import ContentSlot from "./ContentSlot.tsx";
 import ScrollRegion from "./ScrollRegion.tsx";
+
 /** Owns only its item frames. Measurement content has no controls or registrations. */
 export default function OverflowRow<T extends { key: string }>(props: {
   items: readonly T[];
@@ -26,38 +31,28 @@ export default function OverflowRow<T extends { key: string }>(props: {
   fitItem?: string;
   /** Size to the items' intrinsic extent, bounded by the available space. */
   intrinsic?: boolean;
-  /** Compact navigation trails fold optional items; they never grow more rows. */
+  /** Keep inline action strips on one line. */
   singleLine?: boolean;
-  /** Allow paging required items when even the compact row cannot fit. */
-  scrollRequired?: boolean;
+  /** Cap height at 40% of the viewport and scroll vertically past that. */
+  scrollable?: boolean;
+  /** Group consecutive items with the same key in one keyed wrapper. */
+  group?(item: T): string | undefined;
   /** The layout consumer receives visible keys; its owner can link adjacent data. */
   presented?(visible: readonly string[]): readonly T[];
-  /** Prefer the full width of one item before expanding other compact items. */
-  preserveTitle?: string;
-  /** Ordered full -> compact-all -> aggregate fitting, never a partial trail. */
-  compactMeasure?(item: () => T): Element;
-  /** Preserve editors without replacing their live keyed control. */
-  uncompacted?: readonly string[];
-  /** Keep the current crumb reachable when whole first words exceed the lane. */
+  /** Keep the current or edited item scrolled into view. */
   reveal?: string;
   /** Readable content floor; required items reflow instead of clipping it. */
   minimumItemSize?(item: T): string;
   measure(item: () => T): Element;
-  children(
-    item: () => T,
-    compact: () => boolean,
-    scrolling: () => boolean,
-  ): Element;
+  children(item: () => T, compact: () => boolean): Element;
   more(keys: () => readonly string[]): Element;
 }): Element {
   let root!: HTMLDivElement, sizing!: HTMLSpanElement;
   const frames = new Map<string, HTMLElement>();
-  const compactFrames = new Map<string, HTMLElement>();
   const liveFrames = new Map<string, HTMLElement>();
   const [measurements, setMeasurements] = createSignal({
     available: 0,
     widths: new Map<string, number>(),
-    compactWidths: undefined as Map<string, number> | undefined,
     gap: 0,
     moreWidth: 0,
   });
@@ -75,8 +70,6 @@ export default function OverflowRow<T extends { key: string }>(props: {
       ) => [key, element.getBoundingClientRect().width]),
     );
     for (const key of props.required) {
-      // In a progressive row only editors can exceed their measured title.
-      if (props.compactMeasure && !props.uncompacted?.includes(key)) continue;
       const current = liveFrames.get(key)?.getBoundingClientRect().width;
       // A required item may already have shrunk to make room for its optional
       // neighbours. Feeding that compressed width back into fitting lets those
@@ -85,20 +78,9 @@ export default function OverflowRow<T extends { key: string }>(props: {
       if (current) widths.set(key, Math.max(widths.get(key) ?? 0, current));
     }
     const css = getComputedStyle(root);
-    const compactWidths = props.compactMeasure
-      ? new Map(
-        [...compactFrames].map((
-          [key, element],
-        ) => [key, element.getBoundingClientRect().width]),
-      )
-      : undefined;
-    for (const key of props.uncompacted ?? []) {
-      if (compactWidths) compactWidths.set(key, widths.get(key) ?? 0);
-    }
     const next = {
       available: root.getBoundingClientRect().width,
       widths,
-      compactWidths,
       gap: parseFloat(css.columnGap) || 0,
       moreWidth: sizing.getBoundingClientRect().width,
     };
@@ -106,8 +88,7 @@ export default function OverflowRow<T extends { key: string }>(props: {
       old.available === next.available &&
         old.gap === next.gap &&
         old.moreWidth === next.moreWidth && props.items.every((item) =>
-          old.widths.get(item.key) === widths.get(item.key) &&
-          old.compactWidths?.get(item.key) === next.compactWidths?.get(item.key)
+          old.widths.get(item.key) === widths.get(item.key)
         )
         ? old
         : next
@@ -118,7 +99,6 @@ export default function OverflowRow<T extends { key: string }>(props: {
     observer.observe(root);
     observer.observe(sizing);
     for (const frame of frames.values()) observer.observe(frame);
-    for (const frame of compactFrames.values()) observer.observe(frame);
     for (const frame of liveFrames.values()) observer.observe(frame);
     let active = true;
     void document.fonts.ready.then(() => {
@@ -152,30 +132,31 @@ export default function OverflowRow<T extends { key: string }>(props: {
     };
   });
   const fitSnapshot = () => {
-    const items = props.items,
-      fit = fitOverflow({
-        ...measurements(),
-        keys: items.map((item) => item.key),
-        required: props.required,
-        preferred: props.preferred,
-        scrollRequired: props.scrollRequired ?? props.singleLine,
-        preserveTitle: props.preserveTitle,
-      });
+    const items = props.items;
+    const measured = measurements();
+    const fit = fitOverflow({
+      ...measured,
+      keys: items.map((item) => item.key),
+      required: props.required,
+      preferred: props.preferred,
+    });
     const reveal = props.reveal;
     if (reveal) {
       queueMicrotask(() =>
         liveFrames.get(reveal)?.scrollIntoView({
-          inline: fit.mode === "scroll" ? "end" : "nearest",
+          inline: "nearest",
           block: "nearest",
         })
       );
     }
+    const laneAvailable = fit.overflow.length
+      ? Math.max(0, measured.available - measured.moreWidth - measured.gap)
+      : measured.available;
     return {
       visible: items.filter((item) => fit.visible.includes(item.key)),
       overflow: fit.overflow,
-      mode: fit.mode,
-      widths: fit.widths,
-      naturalWidths: measurements().widths,
+      naturalWidths: measured.widths,
+      laneAvailable,
     };
   };
   const fitted = createMemo(fitSnapshot);
@@ -186,9 +167,12 @@ export default function OverflowRow<T extends { key: string }>(props: {
         .map((item) => [item.key, item]),
     )
   );
+  const grouped = createMemo(() =>
+    props.group ? groupOverflowItems(props.items, props.group) : undefined
+  );
   const splitPoint = () =>
     props.items.findIndex((item) => item.key === props.splitAfter) + 1;
-  const items = (inTrack: () => readonly T[]) => (
+  const renderItems = (inTrack: () => readonly T[]) => (
     <For
       each={inTrack()}
       keyed={(item) => item.key}
@@ -203,9 +187,7 @@ export default function OverflowRow<T extends { key: string }>(props: {
         const visible = () =>
           snapshot().visible.some((value) => value.key === key);
         const fittedWidth = () =>
-          props.fitItem === key && snapshot().mode === "full"
-            ? snapshot().naturalWidths.get(key)
-            : snapshot().widths?.get(key);
+          props.fitItem === key ? snapshot().naturalWidths.get(key) : undefined;
         return (
           <div
             class="otk-overflow-item"
@@ -213,9 +195,7 @@ export default function OverflowRow<T extends { key: string }>(props: {
             data-fit-item={props.fitItem === key ? "true" : undefined}
             data-pinned={props.required.includes(key) ? "true" : undefined}
             style={{
-              "min-inline-size": props.compactMeasure
-                ? undefined
-                : props.minimumItemSize?.(item()),
+              "min-inline-size": props.minimumItemSize?.(item()),
               "--overflow-item-width": fittedWidth() === undefined
                 ? undefined
                 : `${fittedWidth()}px`,
@@ -233,19 +213,35 @@ export default function OverflowRow<T extends { key: string }>(props: {
                 props.children(
                   () => presented().get(key) ?? item(),
                   () =>
-                    compactOverflowTitle(
-                      snapshot().mode,
-                      key,
-                      props.preserveTitle,
-                      props.presented !== undefined,
+                    itemExceedsOverflowRow(
+                      snapshot().naturalWidths.get(key),
+                      snapshot().laneAvailable,
                     ),
-                  () => snapshot().mode === "scroll",
                 )}
             />
           </div>
         );
       }}
     </For>
+  );
+  const laneContent = () => (
+    <Show
+      when={grouped()}
+      fallback={renderItems(() => props.items)}
+    >
+      {(groups) => (
+        <For each={groups()} keyed={(group) => group.key}>
+          {(group) => (
+            <div
+              class="otk-overflow-group"
+              data-overflow-group={group().key}
+            >
+              {renderItems(() => group().items)}
+            </div>
+          )}
+        </For>
+      )}
+    </Show>
   );
   const more = () => (
     <Show when={!!snapshot().overflow.length}>
@@ -260,13 +256,9 @@ export default function OverflowRow<T extends { key: string }>(props: {
         "has-overflow": snapshot().overflow.length > 0,
         "is-intrinsic": props.intrinsic === true,
         "is-single-line": props.singleLine === true,
+        "is-scrollable": props.scrollable === true,
         "is-split": props.splitAfter !== undefined,
-        "is-compact": snapshot().mode === "compact" ||
-          snapshot().mode === "collapsed",
-        "is-progressive": !!props.compactMeasure,
-        "is-paged": snapshot().mode === "scroll",
       }]}
-      data-fit-mode={snapshot().mode}
       ref={(e) => root = e}
       onPointerDown={() => {
         clearTimeout(releaseClick);
@@ -302,55 +294,28 @@ export default function OverflowRow<T extends { key: string }>(props: {
         </For>
         <span ref={(e) => sizing = e}>...</span>
       </div>
-      <Show when={props.compactMeasure}>
-        <div class="otk-overflow-compact-measure" aria-hidden="true" inert>
-          <For each={props.items} keyed={(item) => item.key}>
-            {(item) => {
-              const key = item().key;
-              let element: HTMLElement;
-              onCleanup(() => {
-                if (element) observer?.unobserve(element);
-                compactFrames.delete(key);
-              });
-              return (
-                <span
-                  data-overflow-key={key}
-                  ref={(frame) => {
-                    element = frame;
-                    compactFrames.set(key, frame);
-                    observer?.observe(frame);
-                  }}
-                >
-                  <ContentSlot content={() => props.compactMeasure!(item)} />
-                </span>
-              );
-            }}
-          </For>
-        </div>
-      </Show>
       <Show
         when={props.splitAfter !== undefined}
         fallback={
           <>
             <ScrollRegion
-              axis="x"
+              axis="y"
               frameClass="otk-overflow-lane"
               class="otk-overflow-items"
-              borrowed={!props.compactMeasure ||
-                !(props.scrollRequired ?? props.singleLine)}
+              borrowed={!props.scrollable}
             >
-              {items(() => props.items)}
+              {laneContent()}
             </ScrollRegion>
             {more()}
           </>
         }
       >
         <div class="otk-overflow-items otk-overflow-leading-slot">
-          {items(() => props.items.slice(0, splitPoint()))}
+          {renderItems(() => props.items.slice(0, splitPoint()))}
           {props.afterLeading?.()}
         </div>
         <div class="otk-overflow-items otk-overflow-trailing-slot">
-          {items(() => props.items.slice(splitPoint()))}
+          {renderItems(() => props.items.slice(splitPoint()))}
           {more()}
         </div>
       </Show>

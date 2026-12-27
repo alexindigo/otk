@@ -5,12 +5,15 @@
  * state at once, but nothing is published until the story says so, so a story
  * decides whether the receipt or the publication reaches the page first. */
 import {
+  entityKey,
   type EntityState,
   type IndexEntry,
   projectSessionHierarchy,
+  type ProjectStatus,
   type RpcParams,
   type SessionHierarchyNode,
   type TaskDestination,
+  taskEntityID,
   type TaskProjectionReceipt,
   type TaskRecord,
 } from "@otk/protocol";
@@ -45,6 +48,11 @@ export interface Workspace {
   setOpened(sessionID: string, opened: boolean): void;
   /** Mark a session as running a native reply, or idle; publish() sends it. */
   setRunning(sessionID: string, running: boolean): void;
+  /** Set a helper session's published supervision state and update its task helper roster. */
+  setHelperState(
+    sessionID: string,
+    state: Exclude<ProjectStatus, "dependencies">,
+  ): void;
   /** What the server publishes after every welcome. */
   baseline(): void;
   /** Publish everything that changed since the last publication. */
@@ -78,6 +86,11 @@ export function workspace(host: FakeHost, o: WorkspaceOptions): Workspace {
   const tasks = new Map<string, TaskRecord>();
   const opened = new Map<string, number>();
   const running = new Set<string>();
+  const helperStates = new Map<
+    string,
+    Exclude<ProjectStatus, "dependencies">
+  >();
+  let helperEntitiesEnabled = false;
   let opens = 0, revision = 0, indexRevision = 1;
   /** Writes so far: receipts and publications carry them, so the page can
    * tell which of the two is newer. */
@@ -126,6 +139,20 @@ export function workspace(host: FakeHost, o: WorkspaceOptions): Workspace {
     else running.delete(id);
     rows.set(id, { ...row, status: active ? "busy" : "idle" });
   };
+  const setHelperState = (
+    id: string,
+    state: Exclude<ProjectStatus, "dependencies">,
+  ) => {
+    const row = rows.get(id);
+    if (!row) throw new Error(`the workspace has no session ${id}`);
+    helperEntitiesEnabled = true;
+    entityRevision++;
+    if (state === "none") helperStates.delete(id);
+    else helperStates.set(id, state);
+    if (state === "working") running.add(id);
+    else running.delete(id);
+    rows.set(id, { ...row, status: state === "working" ? "busy" : "idle" });
+  };
   o.sessions.forEach(add);
   Object.entries(o.tasks).forEach(([id, sessions], order) =>
     tasks.set(id, { id, name: id, order, directory, sessions: [...sessions] })
@@ -146,34 +173,97 @@ export function workspace(host: FakeHost, o: WorkspaceOptions): Workspace {
       hierarchy: nodes.get(row.id),
     }));
   };
-  const entity = (id: string): EntityState => ({
-    kind: "session",
-    id,
-    state: running.has(id) ? "working" : "none",
-    previous: "none",
-    counts: {
-      blocked: 0,
-      working: running.has(id) ? 1 : 0,
-      finished: 0,
-      unseen: 0,
-    },
-    ...(running.has(id)
-      ? {
-        evidence: {
-          work: true,
-          nativeRun: true,
-          permissions: 0,
-          questions: 0,
-          descendants: { blocked: 0, working: 0, finished: 0, unseen: 0 },
-        },
-      }
-      : {}),
-    ...(opened.has(id) ? { opened: true, openedAt: opened.get(id) } : {}),
-  });
+  const entity = (id: string): EntityState => {
+    const state = helperStates.get(id) ??
+      (running.has(id) ? "working" : "none");
+    const helper = state === "working"
+      ? "running" as const
+      : state === "blocked"
+      ? "needsYou" as const
+      : state === "finished"
+      ? "finished" as const
+      : undefined;
+    return {
+      kind: "session",
+      id,
+      state,
+      previous: "none",
+      counts: {
+        blocked: state === "blocked" ? 1 : 0,
+        working: state === "working" ? 1 : 0,
+        finished: state === "finished" ? 1 : 0,
+        unseen: state === "finished" ? 1 : 0,
+      },
+      ...(state !== "none"
+        ? {
+          evidence: {
+            ...(helper && rows.get(id)?.parentID ? { helper } : {}),
+            work: state === "working",
+            ...(state === "working" ? { nativeRun: true as const } : {}),
+            permissions: state === "blocked" ? 1 : 0,
+            questions: 0,
+            descendants: { blocked: 0, working: 0, finished: 0, unseen: 0 },
+          },
+        }
+        : {}),
+      ...(opened.has(id) ? { opened: true, openedAt: opened.get(id) } : {}),
+    };
+  };
+  const taskEntities = (): [string, EntityState][] => {
+    if (!helperEntitiesEnabled) return [];
+    const nodes = hierarchy();
+    return [...tasks.values()].map((item) => {
+      const ids = [...rows.values()]
+        .filter((row) =>
+          !!row.parentID && nodes.get(row.id)?.taskID === item.id &&
+          helperStates.has(row.id)
+        )
+        .map((row) => row.id);
+      const runningCount = ids.filter((id) =>
+        helperStates.get(id) === "working"
+      ).length;
+      const blockedCount =
+        ids.filter((id) => helperStates.get(id) === "blocked").length;
+      const finishedCount =
+        ids.filter((id) => helperStates.get(id) === "finished").length;
+      const state: Exclude<ProjectStatus, "dependencies"> = blockedCount
+        ? "blocked"
+        : runningCount
+        ? "working"
+        : finishedCount
+        ? "finished"
+        : "none";
+      const id = taskEntityID("task", item.id);
+      return [
+        entityKey("task", id),
+        {
+          kind: "task",
+          id,
+          state,
+          previous: "none",
+          counts: {
+            blocked: blockedCount,
+            working: runningCount,
+            finished: finishedCount,
+            unseen: finishedCount,
+          },
+          helpers: {
+            counts: {
+              running: runningCount,
+              needsYou: blockedCount,
+              finished: finishedCount,
+            },
+            ids,
+          },
+        } satisfies EntityState,
+      ];
+    });
+  };
   const entities = () =>
-    Object.fromEntries(
-      [...rows.keys()].map((id) => [`session:${id}`, entity(id)]),
-    );
+    Object.fromEntries([
+      ...[...rows.keys()].map((id) => [`session:${id}`, entity(id)] as const),
+      ...taskEntities(),
+    ]);
   const destination = (id: string): TaskDestination | null => {
     const node = hierarchy().get(id);
     if (!node) return null;
@@ -186,6 +276,9 @@ export function workspace(host: FakeHost, o: WorkspaceOptions): Workspace {
       ...entries().map((row) => [`row ${row.id}`, row] as const),
       ...[...tasks.values()].map((item) => [`task ${item.id}`, item] as const),
       ...[...rows.keys()].map((id) => [`entity ${id}`, entity(id)] as const),
+      ...taskEntities().map(([key, value]) =>
+        [`entity ${key}`, value] as const
+      ),
     ]);
   const remember = () => {
     published = new Map(
@@ -215,6 +308,7 @@ export function workspace(host: FakeHost, o: WorkspaceOptions): Workspace {
     },
     setOpened,
     setRunning,
+    setHelperState,
     baseline() {
       host.push({
         t: "index.snapshot",

@@ -15,7 +15,6 @@
 .otk-crumb-more {
   display: inline-flex;
   align-items: center;
-  gap: var(--space-1);
   min-inline-size: 0;
   block-size: var(--control-size);
   padding: var(--space-1) var(--space-2);
@@ -23,6 +22,13 @@
   color: var(--otk-fg-3);
   text-decoration: none;
   white-space: nowrap;
+}
+.otk-session-crumb {
+  gap: var(--space-2);
+  font-weight: 400;
+}
+.otk-crumb-more {
+  gap: var(--space-1);
 }
 .otk-session-crumb.is-current {
   color: var(--otk-fg);
@@ -52,6 +58,18 @@
   block-size: var(--icon-compact);
   flex: none;
 }
+.otk-trail-peer-divider {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  color: color-mix(in srgb, var(--otk-fg-3) 35%, var(--otk-border));
+}
+.otk-trail-peer-divider > svg {
+  inline-size: var(--icon-compact);
+  block-size: var(--icon-compact);
+  flex: none;
+}
 .otk-trail-compact-title {
   display: flex;
   align-items: center;
@@ -72,12 +90,4 @@
   min-inline-size: 0;
   overflow: hidden;
   flex: 1 1 auto;
-}
-.otk-trail-link.is-paged {
-  inline-size: max-content;
-}
-.otk-trail-link.is-paged > .otk-session-crumb {
-  flex: none;
-  inline-size: 100cqi;
-  scroll-snap-align: start;
 }

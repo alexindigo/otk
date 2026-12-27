@@ -159,22 +159,36 @@ pending feedback. The task name editor exempts the exact captured value from
 discard review only until the intent settles.
 
 `OverflowRow` receives keyed data, required/preferred identities, noninteractive
-measurement content, live content and one overflow-menu callback. Its ordered
-item frames and controls stay mounted in source order; omitted rows are hidden
-and inert. More renders independent controls rather than adopting row nodes.
-Fitting cannot move or replace a focused required frame. Required frames reserve
-their natural measurement width or a larger live editor width, never a
-compressed width left by optional neighbours. Other values use inert measurement
-frames. More occupies a separate trailing grid track, so editor blur cannot move
-its pointer target between press and release as the live chip width changes. Its
-control-height track aligns to the first item row, not the centre of a changing
-wrapped item collection, so ending an editor cannot shift it vertically either.
+measurement content, live content, optional `group(item)` grouping, optional
+vertical `scrollable` capping, and one overflow-menu callback. Its ordered item
+frames and controls stay mounted in source order; omitted rows are hidden and
+inert. When `group` is supplied, consecutive items with the same key sit in one
+keyed `.otk-overflow-group` wrapper (including a lone root) so arriving or
+leaving siblings never remount a crumb, its editor or its focus; CSS paints the
+raised `--otk-surface` backdrop with `--radius-control` only when a group holds
+two or more visible items, with no extra inline padding or state. Consumers that
+omit `group` (such as `FittedActions`) keep their direct item DOM. More renders
+independent controls rather than adopting row nodes. Fitting cannot move or
+replace a focused required frame. Required frames reserve their natural
+measurement width or a larger live editor width, never a compressed width left
+by optional neighbours. Other values use inert measurement frames. More occupies
+a separate trailing grid track, so editor blur cannot move its pointer target
+between press and release as the live chip width changes. Its control-height
+track aligns to the first item row, not the centre of a changing wrapped item
+collection, so ending an editor cannot shift it vertically either.
 ResizeObserver and font completion belong to this component. The client owns
-`fitOverflow` and ancestry preference. A consumer-supplied item minimum belongs
-to the frame; required frames reflow as whole controls rather than clipping
-their readable labels. Breadcrumb consumers select `singleLine`: optional crumbs
-fold into +N, while the open session and editor retain their slots. Breadcrumb
-metadata yields to its own line under pressure. Task tabs instead use the
+`fitOverflow`, `groupOverflowItems`, `itemExceedsOverflowRow` and ancestry
+preference. A consumer-supplied item minimum belongs to the frame; required
+frames reflow as whole controls rather than clipping their readable labels.
+`CrumbRow` uses wrapping with `scrollable` and `group`: everything stays on one
+line if it fits, otherwise required crumbs (current, editor, waiting, attention,
+family root of an active helper) wrap with full titles while idle opened crumbs
+fill what remains of the first line and the rest go to the `N more` menu. A
+single title wider than the available row width uses the compact face
+(`first ... end`). Past 40% of the viewport height, `OverflowRow` scrolls
+vertically via `ScrollRegion` with the current crumb scrolled into view; the
+surrounding header controls stay aligned with the first line by layout. Inline
+action strips (`FittedActions`) keep `singleLine`. Task tabs instead use the
 horizontal `ScrollRegion`: one chrome-header-height row, equal flex widths with
 a 90px minimum, ellipsized labels and a thin hover scrollbar. Vertical wheel
 deltas scroll horizontally unless Ctrl/Meta is held. Selection and lane resize
@@ -804,45 +818,47 @@ response body. In both layouts the transcript takes the remaining space and
 overflow scrolls in the Surface body. Revert records belong to the transcript,
 not a composer overlay.
 
-Breadcrumbs stay in one measured row and fold optional controls under pressure.
-RecordList owns record spacing and supplies topology to the shared Tree; views
-borrow canonical span identities and retained disclosure state rather than
-regrouping mounted neighbours. Background intervals share one outer conversation
-gap and compact internal record rhythm, including actionable breakouts. Their
-folded line is plain muted meta text with producer-owned counts and client-owned
-failure wording, no Activity prefix or time range. Footer-borrowed successful
-completions never add a title count. Successful completion-only intervals borrow
-a footer junction instead of adding a status row; direct reveal opens the same
-retained interval. Read-only helper transcripts mount those same attention
-owners; only prompt submission is unavailable. With no active takeover, helpers
-mount no empty composer. That same owner supplies the open session's draft
-presence, so draft-kept copy appears only while an unsent draft is retained.
-Permission docks and notifications share RequestAge presentation and the
-client's requestIdle formatter/resumption threshold, using the asking session's
-activity clock rather than request age. Permission and question surfaces replace
-the composer with a raised, bordered, 20px-radius Takeover and a common
-blocked-light header. Consumer-supplied session location names the project/task;
-question tabs/options use shared underline/pointer primitives. Static keyboard
-hints are in titles, Keys and the palette, not the surface. Question
-step/collapse changes focus a visible option or review action; leaving an
-own-answer field focuses Answer. Arrival does not focus an answer action.
-Takeover layout sections are programmatic-only landmarks, not Tab stops. The
-prompt restores its own input when a takeover releases focus to the document,
-while preserving focus the reader moved elsewhere. Shared focus paint admits
-semantic controls and explicitly marked visible content (message/date reveals),
-never layout wrappers or programmatic-only targets, including browser-focusable
-scroll containers. Actual keyboard controls retain visible focus. The composer's
-rounded border owns focus-within rather than a second textarea rectangle;
-own-answer input focuses its visible row. ComposerTakeovers delegates field
-paint through `--prompt-input-outline`; without that enclosing box, a standalone
-Prompt retains its own field focus outline. Permission takeovers and
-notification toasts share one PermissionSummary: exact tool, command/working
-directory, edit file paths/counts or generic target and requested patterns.
-Notification enrichment carries the neutral request alongside its originating
-action through the hub's opaque detail port. A permission-owned adapter supplies
-injected toast content; the generic hub and toast host know no permission
-schema. Permission and question owners preserve dirty state through reconnects.
-The legacy `Docks` API remains independently reusable for existing consumers.
+Session crumbs group each parent with its helpers on one shared surface, wrap
+required rows cleanly up to 40% viewport height, and fold idle optional crumbs
+under pressure. RecordList owns record spacing and supplies topology to the
+shared Tree; views borrow canonical span identities and retained disclosure
+state rather than regrouping mounted neighbours. Background intervals share one
+outer conversation gap and compact internal record rhythm, including actionable
+breakouts. Their folded line is plain muted meta text with producer-owned counts
+and client-owned failure wording, no Activity prefix or time range.
+Footer-borrowed successful completions never add a title count. Successful
+completion-only intervals borrow a footer junction instead of adding a status
+row; direct reveal opens the same retained interval. Read-only helper
+transcripts mount those same attention owners; only prompt submission is
+unavailable. With no active takeover, helpers mount no empty composer. That same
+owner supplies the open session's draft presence, so draft-kept copy appears
+only while an unsent draft is retained. Permission docks and notifications share
+RequestAge presentation and the client's requestIdle formatter/resumption
+threshold, using the asking session's activity clock rather than request age.
+Permission and question surfaces replace the composer with a raised, bordered,
+20px-radius Takeover and a common blocked-light header. Consumer-supplied
+session location names the project/task; question tabs/options use shared
+underline/pointer primitives. Static keyboard hints are in titles, Keys and the
+palette, not the surface. Question step/collapse changes focus a visible option
+or review action; leaving an own-answer field focuses Answer. Arrival does not
+focus an answer action. Takeover layout sections are programmatic-only
+landmarks, not Tab stops. The prompt restores its own input when a takeover
+releases focus to the document, while preserving focus the reader moved
+elsewhere. Shared focus paint admits semantic controls and explicitly marked
+visible content (message/date reveals), never layout wrappers or
+programmatic-only targets, including browser-focusable scroll containers. Actual
+keyboard controls retain visible focus. The composer's rounded border owns
+focus-within rather than a second textarea rectangle; own-answer input focuses
+its visible row. ComposerTakeovers delegates field paint through
+`--prompt-input-outline`; without that enclosing box, a standalone Prompt
+retains its own field focus outline. Permission takeovers and notification
+toasts share one PermissionSummary: exact tool, command/working directory, edit
+file paths/counts or generic target and requested patterns. Notification
+enrichment carries the neutral request alongside its originating action through
+the hub's opaque detail port. A permission-owned adapter supplies injected toast
+content; the generic hub and toast host know no permission schema. Permission
+and question owners preserve dirty state through reconnects. The legacy `Docks`
+API remains independently reusable for existing consumers.
 
 Context part renderers receive their original canonical message clock through
 `recordTime`. The fallback shows it, including milliseconds and the local zone,
@@ -1152,11 +1168,14 @@ server/project-scoped task actions and injected guarded navigation. It renders
 task/phantom/preview tabs, the data-only `TaskTrail` and reported usage, using
 8px status lights. Shell injects the corner controls into the panel headers,
 where they share the header centerline in either layout. The 52px centre bar
-contains quiet task pills and injected Display options. `TaskTrail` renders the
-canonical model's ancestry only, with clickable titles and chevron boundaries.
-Shared `OverflowRow` measures matching inert content for full and
-whole-first-word/fitting-tail compact states, preserving every ancestor. The
-composer's `Subagents` control renders that model's separate D66 helper set
+contains quiet task pills and injected Display options. `CrumbRow` renders the
+canonical task navigation families with clickable titles, chevron separators for
+direct visible children, short vertical peer dividers for siblings, `aria-level`
+from visible depth, and a shared raised surface when a family has two or more
+visible items. Shared `OverflowRow` measures matching inert content, wraps
+required crumbs without clipping or sideways paging, and applies the
+whole-first-word/fitting-tail compact face only to a single title wider than the
+row. The composer's `Subagents` control renders that model's separate helper set
 once: lamps and titles left, shared duration-owner values right, with navigation
 and existing Stop admission. `LiveWork` displays shell jobs only. Reported usage
 fills the context bar against the reporting model's catalog context window;

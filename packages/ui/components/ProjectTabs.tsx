@@ -796,19 +796,21 @@ export default function ProjectTabs(props: {
                 </span>
               }
             >
-              <ActionButton
-                class="otk-discovered-crumb"
-                tooltip="Discovered sessions - return to the session list."
-                action={action(() =>
-                  run(
-                    Promise.resolve(props.onSelectDiscovered?.(true)),
-                    "Opening Discovered sessions",
-                  )
-                )}
-              >
-                Discovered sessions
-              </ActionButton>
-              <ChevronIcon />
+              <span class="otk-discovered-lead">
+                <ActionButton
+                  class="otk-discovered-crumb"
+                  tooltip="Discovered sessions - return to the session list."
+                  action={action(() =>
+                    run(
+                      Promise.resolve(props.onSelectDiscovered?.(true)),
+                      "Opening Discovered sessions",
+                    )
+                  )}
+                >
+                  Discovered sessions
+                </ActionButton>
+                <ChevronIcon />
+              </span>
             </Show>
           </Show>
           <CrumbRow

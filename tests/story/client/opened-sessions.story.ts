@@ -149,25 +149,28 @@ Deno.test("opened helpers stay until the user closes them", async () => {
       await crumbsBecome(`${parent} (current)`, outputs);
       await confirm(outputs);
     }),
-    step("a second one joins it in the order they were opened", async () => {
+    step("a nested helper's parent joins ahead of its child", async () => {
       await openHeld(inputs);
       open(parent);
-      await crumbsBecome(`${parent} (current)`, outputs, inputs);
+      await crumbsBecome(`${parent} (current)`, inputs, outputs);
       await confirm(inputs);
-      assertEquals(crumbs(), [`${parent} (current)`, outputs, inputs]);
+      assertEquals(crumbs(), [`${parent} (current)`, inputs, outputs]);
     }),
     step("a reload keeps the row and opens nothing itself", async () => {
       const before = writes();
       await reload(2);
-      await crumbsBecome(`${parent} (current)`, outputs, inputs);
+      await crumbsBecome(`${parent} (current)`, inputs, outputs);
       assertEquals(writes(), before);
     }),
-    step("the selected helper's own ancestry comes in order", async () => {
-      open(outputs);
-      await crumbsBecome(parent, inputs, `${outputs} (current)`);
-      open(parent);
-      await crumbsBecome(`${parent} (current)`, outputs, inputs);
-    }),
+    step(
+      "selecting the nested helper keeps the same family order",
+      async () => {
+        open(outputs);
+        await crumbsBecome(parent, inputs, `${outputs} (current)`);
+        open(parent);
+        await crumbsBecome(`${parent} (current)`, inputs, outputs);
+      },
+    ),
     step("a closed helper leaves before the server confirms", async () => {
       const closed = await closeHeld(outputs);
       await crumbsBecome(`${parent} (current)`, inputs);

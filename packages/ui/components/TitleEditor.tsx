@@ -25,6 +25,16 @@ export function TitleLabel(props: { pending?: string; children: Element }) {
   );
 }
 
+/** Reserve the heavier selected weight's width in one shared grid cell so
+ * switching selection between regular and medium labels moves nothing. */
+export function ReservedLabel(props: { reserve?: string; children: Element }) {
+  return (
+    <span class="otk-reserved-label" data-reserve={props.reserve}>
+      {props.children}
+    </span>
+  );
+}
+
 /** Native input only. The injected owner owns editing, admission and failures. */
 export function TitleFeedback(
   props: {

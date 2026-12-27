@@ -155,6 +155,11 @@ export const ChevronIcon = (props: { class?: string; left?: boolean } = {}) => (
     <path d={props.left ? "m15 6-6 6 6 6" : "m9 18 6-6-6-6"} />
   </Icon>
 );
+export const PeerDividerIcon = (props: { class?: string } = {}) => (
+  <Icon class={props.class}>
+    <path d="M12 3v18" />
+  </Icon>
+);
 export const ChevronDownIcon = (props: { class?: string } = {}) => (
   <Icon class={props.class}>
     <path d="m6 9 6 6 6-6" />

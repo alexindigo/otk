@@ -788,7 +788,7 @@ Deno.test("D85/D103: Open, Close and visible ancestry ignore session kind", asyn
       call.type === "CallExpression" &&
       source.text.slice(call.arguments[0].start!, call.arguments[0].end!)
     ),
-    ["item.id", "id", "item.id"],
+    ["id", "item.id"],
   );
 });
 

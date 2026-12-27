@@ -56,12 +56,12 @@ Deno.test("crumb snapshots preserve keys across reorder, shrink and empty rows a
       true,
     );
     const facts = (rows: typeof view.crumbs) =>
-      rows.map((item) => [item.key, item.childOfPrevious, item.current]);
+      rows.map((item) => [item.key, item.family, item.link, item.current]);
     assertEquals(facts(view.crumbs), [
-      ["root", false, false],
-      ["peer", true, false],
-      ["helper", false, false],
-      ["other", false, true],
+      ["root", "root", undefined, false],
+      ["peer", "root", "child", false],
+      ["helper", "root", "peer", false],
+      ["other", "other", undefined, true],
     ]);
     const visible = view.visibleCrumbs(["root", "helper", "other"]);
     assertEquals(
@@ -69,28 +69,29 @@ Deno.test("crumb snapshots preserve keys across reorder, shrink and empty rows a
       true,
     );
     assertEquals(facts(visible), [
-      ["root", false, false],
-      ["helper", true, false],
-      ["other", false, true],
+      ["root", "root", undefined, false],
+      ["helper", "root", "child", false],
+      ["other", "other", undefined, true],
     ]);
     assertEquals(facts(view.visibleCrumbs(["peer", "helper", "other"])), [
-      ["peer", false, false],
-      ["helper", false, false],
-      ["other", false, true],
+      ["peer", "root", undefined, false],
+      ["helper", "root", "peer", false],
+      ["other", "other", undefined, true],
     ]);
     const retained = view.crumbs[2];
     assertEquals(facts(view.visibleCrumbs(["helper"])), [[
       "helper",
-      false,
+      "root",
+      undefined,
       false,
     ]]);
     assertEquals(view.visibleCrumbs([]), []);
     task = { ...task, sessions: ["other", "root"] };
     assertEquals(facts(navigation.current([trailCrumb("other")]).crumbs), [
-      ["other", false, true],
-      ["root", false, false],
-      ["peer", true, false],
-      ["helper", false, false],
+      ["other", "other", undefined, true],
+      ["root", "root", undefined, false],
+      ["peer", "root", "child", false],
+      ["helper", "root", "peer", false],
     ]);
     assertEquals(retained.key, "helper");
     assertEquals("sessionID" in retained && retained.sessionID, "helper");

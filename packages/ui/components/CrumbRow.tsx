@@ -65,22 +65,18 @@ export default function CrumbRow(props: {
     >
       <OverflowRow<CrumbItem>
         intrinsic
-        singleLine
+        scrollable
         items={props.items}
         required={row().required}
-        preserveTitle={row().current}
+        group={(item) => item.family ?? item.key}
         reveal={row().editor ?? row().current}
-        uncompacted={row().editor ? [row().editor!] : undefined}
         presented={props.actions.onVisible}
         measure={(item) => (
           <Crumb item={item()} actions={props.actions} measure="full" />
         )}
-        compactMeasure={(item) => (
-          <Crumb item={item()} actions={props.actions} measure="compact" />
-        )}
         more={folded}
       >
-        {(item, compact, scrolling) => {
+        {(item, compact) => {
           const waiting = () => {
             const row = item();
             if (!("waiting" in row)) return undefined;
@@ -99,6 +95,7 @@ export default function CrumbRow(props: {
           return (
             <div
               role="listitem"
+              aria-level={item().visibleDepth + 1}
               ref={native.ref}
               {...native.attributes}
               data-task-member={item().key}
@@ -108,7 +105,6 @@ export default function CrumbRow(props: {
                 item={item()}
                 actions={props.actions}
                 compact={compact()}
-                paged={scrolling()}
                 feedbackID={props.feedbackID}
               />
             </div>

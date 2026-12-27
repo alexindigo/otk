@@ -90,8 +90,10 @@ export {
   type NativeSourceState,
 } from "./native-sources.ts";
 export {
-  compactOverflowTitle,
   fitOverflow,
+  groupOverflowItems,
+  itemExceedsOverflowRow,
+  type OverflowGroup,
   overflowPreference,
 } from "./overflow.ts";
 export * from "./directory-catalogs.ts";
@@ -273,6 +275,7 @@ export * from "./project-rename.ts";
 export * from "./session-title.ts";
 export * from "./input-guard.ts";
 export * from "./shell-navigation.ts";
+export * from "./session-families.ts";
 export * from "./task-navigation.ts";
 export * from "./draft-place.ts";
 export * from "./draft-catalogs.ts";

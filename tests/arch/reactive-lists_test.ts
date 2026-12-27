@@ -91,7 +91,7 @@ function snapshotMeasurementRenderers(text: string): string[] {
       : node.callee;
     if (callee.type !== "MemberExpression") return [];
     const name = property(callee.property);
-    if (name !== "measure" && name !== "compactMeasure") return [];
+    if (name !== "measure") return [];
     return node.arguments[0]?.type === "CallExpression" ? [name] : [];
   });
 }
@@ -100,14 +100,12 @@ Deno.test("overflow faces consume keyed record accessors rather than rebuild on 
   assertEquals(
     snapshotMeasurementRenderers(`
     <span>{props.measure(record())}</span>;
-    <span>{props.compactMeasure!(record())}</span>;
   `),
-    ["measure", "compactMeasure"],
+    ["measure"],
   );
   assertEquals(
     snapshotMeasurementRenderers(`
     <ContentSlot content={() => props.measure(record)} />;
-    <ContentSlot content={() => props.compactMeasure(record)} />;
   `),
     [],
   );

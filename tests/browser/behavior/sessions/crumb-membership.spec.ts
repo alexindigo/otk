@@ -72,7 +72,7 @@ test(
     });
     await expect.poll(() => frames.held.length).toBeGreaterThan(0);
     const helper = taskCrumb(page, child);
-    await expect(helper).toHaveCount(0);
+    await expect(helper).toBeVisible();
     for (let n = 0; n < 3; n++) {
       await subagents(page).click();
       await subagent(page, child).locator(".otk-subagent-name").click();

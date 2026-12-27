@@ -14,7 +14,8 @@ export function overflowPreference(
   }
   return [...order, ...keys.filter((key) => !order.has(key))];
 }
-/** One measured snapshot; required values may shrink, never disappear. */
+
+/** One measured snapshot; required items always stay visible and wrap when needed. */
 export function fitOverflow(input: {
   keys: readonly string[];
   widths: ReadonlyMap<string, number>;
@@ -23,14 +24,9 @@ export function fitOverflow(input: {
   preferred?: readonly string[];
   moreWidth: number;
   gap: number;
-  compactWidths?: ReadonlyMap<string, number>;
-  scrollRequired?: boolean;
-  preserveTitle?: string;
 }): {
   visible: string[];
   overflow: string[];
-  mode?: "full" | "compact" | "collapsed" | "scroll";
-  widths?: ReadonlyMap<string, number>;
 } {
   const { keys, widths, available, gap } = input;
   const width = (key: string) => widths.get(key) ?? 0;
@@ -41,62 +37,7 @@ export function fitOverflow(input: {
     return {
       visible: [...keys],
       overflow: [],
-      ...(input.compactWidths ? { mode: "full" as const } : {}),
     };
-  }
-  if (input.compactWidths) {
-    const compact = new Map(
-      keys.map((key) => [key, input.compactWidths!.get(key) ?? width(key)]),
-    );
-    let visible = [...keys];
-    let overflow: string[] = [];
-    let mode: "compact" | "collapsed" = "compact";
-    if (
-      input.preserveTitle !== undefined &&
-      [...compact.values()].reduce((sum, w) => sum + w, 0) +
-            Math.max(0, keys.length - 1) * gap > available
-    ) {
-      visible = keys.filter((key) => input.required.includes(key));
-      overflow = keys.filter((key) => !input.required.includes(key));
-      if (overflow.length) mode = "collapsed";
-    }
-    const widths = new Map(visible.map((key) => [key, compact.get(key)!]));
-    const more = overflow.length ? input.moreWidth + gap : 0;
-    let spare = available - more - Math.max(0, visible.length - 1) * gap -
-      [...widths.values()].reduce((a, b) => a + b, 0);
-    if (spare < 0) {
-      if (input.preserveTitle !== undefined && input.scrollRequired) {
-        return { visible, overflow, mode: "scroll" };
-      }
-      const required = keys.filter((key) => input.required.includes(key));
-      if (input.scrollRequired && required.length === keys.length) {
-        return { visible: required, overflow: [], mode: "scroll" };
-      }
-      return {
-        visible: required,
-        overflow: keys.filter((key) => !input.required.includes(key)),
-        mode: required.length === keys.length ? "compact" : "collapsed",
-        widths: new Map(required.map((key) => [key, widths.get(key)!])),
-      };
-    }
-    const preferred = input.preserveTitle;
-    if (preferred !== undefined && widths.has(preferred)) {
-      const base = widths.get(preferred)!;
-      const extra = Math.max(0, Math.min(spare, width(preferred) - base));
-      widths.set(preferred, base + extra);
-      spare -= extra;
-    }
-    let growing = visible.filter((key) => widths.get(key)! < width(key));
-    while (spare > 0.1 && growing.length) {
-      const share = spare / growing.length;
-      for (const key of growing) {
-        const add = Math.min(share, width(key) - widths.get(key)!);
-        widths.set(key, widths.get(key)! + add);
-        spare -= add;
-      }
-      growing = growing.filter((key) => widths.get(key)! + 0.1 < width(key));
-    }
-    return { visible, overflow, mode, widths };
   }
   const visible = new Set(input.required.filter((key) => keys.includes(key)));
   let used = [...visible].reduce((sum, key) => sum + width(key), 0) +
@@ -114,15 +55,40 @@ export function fitOverflow(input: {
   };
 }
 
-/** The fit mode selects the title treatment; a short title cannot opt out
- * of the compact treatment while its row is compact. */
-export function compactOverflowTitle(
-  mode: ReturnType<typeof fitOverflow>["mode"],
-  key: string,
-  preserveTitle?: string,
-  compactPaging = false,
+/** Use the compact face only when one item's natural width exceeds the row. */
+export function itemExceedsOverflowRow(
+  naturalWidth: number | undefined,
+  available: number,
 ): boolean {
-  if (key === preserveTitle) return false;
-  return mode === "compact" || mode === "collapsed" ||
-    (mode === "scroll" && compactPaging);
+  return available > 0 && naturalWidth !== undefined &&
+    naturalWidth > available;
+}
+
+export interface OverflowGroup<T> {
+  readonly key: string;
+  readonly items: readonly T[];
+}
+
+/** Partition consecutive items sharing a group key into keyed runs. */
+export function groupOverflowItems<T extends { key: string }>(
+  items: readonly T[],
+  group: (item: T) => string | undefined,
+): OverflowGroup<T>[] {
+  const groups: OverflowGroup<T>[] = [];
+  const counts = new Map<string, number>();
+  let currentRaw: string | undefined;
+  for (const item of items) {
+    const raw = group(item) ?? item.key;
+    const last = groups.at(-1);
+    if (last && currentRaw === raw) {
+      (last.items as T[]).push(item);
+    } else {
+      const seen = counts.get(raw) ?? 0;
+      counts.set(raw, seen + 1);
+      const key = seen === 0 ? raw : `${raw}#${seen}`;
+      groups.push({ key, items: [item] });
+      currentRaw = raw;
+    }
+  }
+  return groups;
 }
