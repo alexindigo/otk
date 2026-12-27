@@ -364,6 +364,12 @@ export async function startApplication(
           diagnostic("warn", "project Git evidence", error),
       },
     );
+    sources.push({
+      listen: () => () => {},
+      close: digests.observeAbsent((ids) =>
+        inbox.retireAbsentRestoredFinishes(ids)
+      ),
+    });
     const containers = options.programContainers;
     const desiredFor = (scope: import("./core/placement.ts").PlacementScope) =>
       inbox.programs?.desiredExecution(principal(), scope);
