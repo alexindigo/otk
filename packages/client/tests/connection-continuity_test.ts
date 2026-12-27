@@ -10,6 +10,7 @@ import {
   fixtureRequests,
 } from "../../../tests/support/request-wire.ts";
 import {
+  orderedReconnectSubscriptions,
   reachedContinuity,
   shouldDropStaleEpochFrame,
   shouldWakeReconnect,
@@ -776,6 +777,128 @@ Deno.test("live WebSocket recovery clears outage after HTTP health answered OTK 
     });
     assertEquals(states.at(-1), { kind: "live" });
     assertEquals(states.at(-1)?.outage, undefined);
+  } finally {
+    connection.stop();
+  }
+});
+
+Deno.test("orderedReconnectSubscriptions places the selected session first and preserves other order", () => {
+  const subs = new Map<string, string>([
+    ["bg-1", "p1"],
+    ["bg-2", "p2"],
+    ["sel", "p3"],
+    ["bg-3", "p4"],
+  ]);
+  assertEquals(
+    orderedReconnectSubscriptions(subs, "sel"),
+    [
+      ["sel", "p3"],
+      ["bg-1", "p1"],
+      ["bg-2", "p2"],
+      ["bg-3", "p4"],
+    ],
+  );
+  assertEquals(
+    orderedReconnectSubscriptions(subs, "bg-1"),
+    [
+      ["bg-1", "p1"],
+      ["bg-2", "p2"],
+      ["sel", "p3"],
+      ["bg-3", "p4"],
+    ],
+  );
+  assertEquals(
+    orderedReconnectSubscriptions(subs, "missing"),
+    [...subs],
+  );
+  assertEquals(
+    orderedReconnectSubscriptions(subs, undefined),
+    [...subs],
+  );
+  assertEquals(
+    orderedReconnectSubscriptions(new Map(), "sel"),
+    [],
+  );
+});
+
+Deno.test("SidecarConnection reconnect subscribes the selected session ahead of older warm subscriptions", async () => {
+  const sent: { t: string; sessionID?: string; from?: unknown }[] = [];
+  let socket!: {
+    readyState: number;
+    onopen?(): void;
+    onmessage?(event: { data: string }): void;
+    onclose?(): void;
+    send(data: string): void;
+    close(): void;
+  };
+  const connection = new SidecarConnection("http://example.test", {
+    status() {},
+    frame() {},
+  }, {
+    fetcher: bootstrapFetch(),
+    socket() {
+      socket = {
+        readyState: WebSocket.OPEN,
+        send(data: string) {
+          sent.push(JSON.parse(data));
+        },
+        close() {
+          this.readyState = WebSocket.CLOSED;
+        },
+      };
+      return socket as unknown as WebSocket;
+    },
+  });
+  const welcome = {
+    t: "welcome",
+    protocol: PROTOCOL_VERSION,
+    transcriptResume: true,
+    contentHead: true,
+    messages: fixtureMessagePolicy,
+    requests: fixtureRequests(),
+    sidecar: {
+      build: "b1",
+      instance: "inst-1",
+      version: "test",
+      harness: { kind: "test", version: "test", url: "" },
+    },
+  };
+  const pos = (seq: number) => ({
+    clock: { epoch: "e1", seq },
+    version: { generation: 0, revision: 0 },
+  });
+  try {
+    // Subscribe older warm background sessions BEFORE the currently selected session.
+    connection.subscribe("bg-1", true, () => pos(1));
+    connection.subscribe("bg-2", true, () => pos(2));
+    connection.subscribe("sel", true, () => pos(3));
+    connection.subscribe("bg-3", true, () => pos(4));
+    connection.view({ selected: "sel", crumbs: [], rows: [] });
+
+    await connection.connect();
+    socket.onopen!();
+    socket.onmessage!({ data: JSON.stringify(welcome) });
+
+    const firstSubs = sent.filter((f) => f.t === "subscribe");
+    assertEquals(
+      firstSubs.map((f) => f.sessionID),
+      ["sel", "bg-1", "bg-2", "bg-3"],
+      "initial connect must subscribe selected session first",
+    );
+
+    // Switch selection to bg-2 and reconnect -> bg-2 must now be subscribed FIRST.
+    connection.view({ selected: "bg-2", crumbs: [], rows: [] });
+    sent.length = 0;
+    await connection.connect();
+    socket.onopen!();
+    socket.onmessage!({ data: JSON.stringify(welcome) });
+
+    const reconnectSubs = sent.filter((f) => f.t === "subscribe");
+    assertEquals(
+      reconnectSubs.map((f) => f.sessionID),
+      ["bg-2", "bg-1", "sel", "bg-3"],
+      "reconnect must subscribe newly selected session ahead of older warm subscriptions",
+    );
   } finally {
     connection.stop();
   }
