@@ -612,6 +612,25 @@ export type SupersededReadResolution =
   | { kind: "clear-loading-missing" }
   | { kind: "noop" };
 
+/** Decide how an in-flight read settles when its signal aborted or another
+ * read replaced `boundaryRead`. A displaced newest read counts as superseded
+ * (routing through the existing superseded path), never as a page error. */
+export function boundaryReadReplacementOutcome(input: {
+  aborted: boolean;
+  reason: unknown;
+  before: string | undefined;
+  witness: TranscriptReadWitness;
+}): TranscriptReadOutcome<never> {
+  if (!input.aborted && input.before === undefined) {
+    return supersededTranscript(input.witness);
+  }
+  return {
+    kind: "failed",
+    reason: input.reason ??
+      new DOMException("Message boundary was replaced", "AbortError"),
+  };
+}
+
 /** Decide how a superseded transcript read settles so loading is never orphaned
  * without a successor and a populated transcript missing continuity or still
  * behind the server never silently freezes as "ready". */
@@ -793,6 +812,9 @@ export function createTranscript(
     clearResumeTimer();
     retireReadNotice();
     controller?.abort();
+    pagingController?.abort();
+    pagingController = undefined;
+    pagingWaitingForNewest = false;
     if (selected && subscribed) {
       connection(selected.sidecarId).subscribe(selected.sessionID, false);
     }
@@ -1027,11 +1049,17 @@ export function createTranscript(
           ...(request.offered ? { known: bodies.list(request.offered) } : {}),
         }, { intent, signal: requestSignal }).then((reply) => {
           if (requestSignal.aborted || boundaryRead !== request) {
-            early.resolve({
-              kind: "failed",
-              reason: requestSignal.reason ??
-                new DOMException("Message boundary was replaced", "AbortError"),
-            });
+            early.resolve(
+              boundaryReadReplacementOutcome({
+                aborted: requestSignal.aborted,
+                reason: requestSignal.reason,
+                before,
+                witness: readWitness() ?? {
+                  owner: readOwner(state.info?.owner),
+                  version: authority ?? { generation: 0, revision: 0 },
+                },
+              }),
+            );
             return;
           }
           if (isTranscriptSuperseded(reply)) return reply;
@@ -1056,7 +1084,7 @@ export function createTranscript(
     // through first paint. Waiting here does not reserve a shared read slot.
     const previous = boundarySettlement;
     const done =
-      (previous?.signal === signal && previous.waitingForCoverage()
+      (previous && !previous.signal.aborted && previous.waitingForCoverage()
         ? previous.done.then(admit)
         : admit())
         .then((outcome) => {
@@ -1710,6 +1738,9 @@ export function createTranscript(
     count: number;
   } | undefined;
   let controller: AbortController | undefined;
+  let pagingController: AbortController | undefined;
+  let newestRead: Promise<void> | undefined;
+  let pagingWaitingForNewest = false;
   type AttentionKind = "permission" | "question";
   type AttentionProof = {
     abort: AbortController;
@@ -1912,7 +1943,7 @@ export function createTranscript(
     controller?.abort();
     setState((draft) => {
       draft.loading = transient && !hasBaseline && !draft.messageIDs.length;
-      draft.paging = false;
+      if (!pagingWaitingForNewest) draft.paging = false;
       draft.continuity = "missing";
       draft.load = undefined;
       draft.pageError = draft.error = transient ? undefined : failure;
@@ -1950,6 +1981,10 @@ export function createTranscript(
     bufferBytes = 0;
     load++;
     controller?.abort();
+    pagingController?.abort();
+    pagingController = undefined;
+    pagingWaitingForNewest = false;
+    newestRead = undefined;
     boundaryRead = undefined;
     fetching = false;
     readAdmitted = false;
@@ -2248,12 +2283,20 @@ export function createTranscript(
         })
       ) {
         const request = load;
+        const deferred = Promise.withResolvers<void>();
+        const pending = newestRead = deferred.promise;
         queueMicrotask(() => {
+          const finish = () => {
+            if (newestRead === pending) newestRead = undefined;
+            deferred.resolve();
+          };
           if (
             request === load && state.behind &&
             state.temperature === "screen" && !fetching && !missing && !resuming
           ) {
-            void reacquireNewest("catchup");
+            void reacquireNewest("catchup").finally(finish);
+          } else {
+            finish();
           }
         });
       } else {
@@ -2328,8 +2371,12 @@ export function createTranscript(
     readLabel = "Loading messages";
     readStage("queued", progressGeneration);
     controller?.abort();
-    inFlight = undefined;
-    bridging = undefined;
+    if (!pagingWaitingForNewest) {
+      pagingController?.abort();
+      pagingController = undefined;
+      inFlight = undefined;
+      bridging = undefined;
+    }
     const abort = controller = new AbortController();
     const witnessAtStart = readWitness();
     let consumed: TranscriptReadWitness | undefined;
@@ -2365,7 +2412,7 @@ export function createTranscript(
       } else if (!keepCappedFailed && !draft.behind) {
         applyNewerMessages(draft, { kind: "idle" });
       }
-      draft.paging = false;
+      if (!pagingWaitingForNewest) draft.paging = false;
       draft.continuity = recovering
         ? "missing"
         : hasBaseline || hasCachedPreview
@@ -2376,143 +2423,154 @@ export function createTranscript(
       draft.retryOlderPage = undefined;
       publishGaps(draft);
     });
-    try {
-      refreshAttention();
-      const outcome = await readBoundary(
-        undefined,
-        abort.signal,
-        retryRecovery,
-        () => {
-          readAdmitted = true;
-          consumed = readWitness();
-          headAtSend = serverHead;
-          headVersionAtSend = headVersion;
-          readStage("reading", progressGeneration);
-          if (trackNewer && current(id, request)) {
-            setState((draft) => {
-              applyNewerMessages(draft, { kind: "loading" });
-            });
+    const newestSettled = Promise.withResolvers<void>();
+    const tracked = newestRead = newestSettled.promise;
+    const settleNewest = () => {
+      if (newestRead === tracked) newestRead = undefined;
+      newestSettled.resolve();
+    };
+    const run = (async () => {
+      try {
+        refreshAttention();
+        const outcome = await readBoundary(
+          undefined,
+          abort.signal,
+          retryRecovery,
+          () => {
+            readAdmitted = true;
+            consumed = readWitness();
+            headAtSend = serverHead;
+            headVersionAtSend = headVersion;
+            readStage("reading", progressGeneration);
+            if (trackNewer && current(id, request)) {
+              setState((draft) => {
+                applyNewerMessages(draft, { kind: "loading" });
+              });
+            }
+          },
+          replaced,
+          (error) => failNewest(error, "Loading messages"),
+        );
+        if (!current(id, request)) return;
+        if (outcome.kind === "superseded") {
+          replaced(outcome);
+          return;
+        }
+        if (outcome.kind === "failed") throw outcome.reason;
+        const page = outcome.value;
+        const messages = page.items;
+        if (boundaryRead) {
+          boundaryRead.deliver = undefined;
+          boundaryRead.prompt = page.prompt?.id;
+        }
+        const acceptedCoverage = page.load ? coverage(page.load) : false;
+        const clearLoad = !acceptedCoverage && !boundaryRead?.streamed;
+        const witness = {
+          owner: readOwner(page.session.owner),
+          version: page.version,
+        };
+        const ownerMismatch = observedWitness?.owner.instanceID !== undefined &&
+          witness.owner.instanceID !== undefined &&
+          witness.owner.instanceID !== observedWitness.owner.instanceID;
+        if (
+          observedWitness &&
+          (ownerMismatch ||
+            (witnessVersionOrder(witness, observedWitness) ?? 0) < 0)
+        ) {
+          if (ownerMismatch) {
+            if (!ownerMismatchRetried) {
+              ownerMismatchRetried = true;
+              fetching = false;
+              readAdmitted = false;
+              reconcileSuperseded(
+                supersededTranscript(observedWitness),
+                undefined,
+              );
+              return;
+            }
+            throw new Error(
+              `Transcript page returned stale session owner ${witness.owner.instanceID}; expected ${observedWitness.owner.instanceID}`,
+            );
           }
-        },
-        replaced,
-        (error) => failNewest(error, "Loading messages"),
-      );
-      if (!current(id, request)) return;
-      if (outcome.kind === "superseded") {
-        replaced(outcome);
-        return;
-      }
-      if (outcome.kind === "failed") throw outcome.reason;
-      const page = outcome.value;
-      const messages = page.items;
-      if (boundaryRead) {
-        boundaryRead.deliver = undefined;
-        boundaryRead.prompt = page.prompt?.id;
-      }
-      const acceptedCoverage = page.load ? coverage(page.load) : false;
-      const clearLoad = !acceptedCoverage && !boundaryRead?.streamed;
-      const witness = {
-        owner: readOwner(page.session.owner),
-        version: page.version,
-      };
-      const ownerMismatch = observedWitness?.owner.instanceID !== undefined &&
-        witness.owner.instanceID !== undefined &&
-        witness.owner.instanceID !== observedWitness.owner.instanceID;
-      if (
-        observedWitness &&
-        (ownerMismatch ||
-          (witnessVersionOrder(witness, observedWitness) ?? 0) < 0)
-      ) {
-        if (ownerMismatch) {
-          if (!ownerMismatchRetried) {
-            ownerMismatchRetried = true;
-            fetching = false;
-            readAdmitted = false;
-            reconcileSuperseded(
-              supersededTranscript(observedWitness),
-              undefined,
+          replaced(supersededTranscript(observedWitness));
+          return;
+        }
+        if (
+          page.sessionID !== target.sessionID ||
+          page.from.epoch !== page.clock.epoch || page.from.seq > page.clock.seq
+        ) throw new Error("Invalid message baseline");
+        let nextClock = page.clock;
+        const replay: ClockedContent[] = [];
+        const replayStart = boundaryRead?.replayStart ?? 0;
+        for (const [at, frame] of buffer.entries()) {
+          if (frame.clock.epoch !== page.clock.epoch) {
+            // 2.155/D82 can readmit a session while retired subscription frames
+            // are still in flight. The new read's marker fences those frames;
+            // matching-epoch frames and everything after it still prove continuity.
+            if (at < replayStart) continue;
+            replaced(
+              supersededTranscript({
+                ...witness,
+                clock: frame.clock,
+              }),
             );
             return;
           }
-          throw new Error(
-            `Transcript page returned stale session owner ${witness.owner.instanceID}; expected ${observedWitness.owner.instanceID}`,
-          );
+          if (frame.clock.seq <= nextClock.seq) continue;
+          if (frame.clock.seq !== nextClock.seq + 1) {
+            replaced(
+              supersededTranscript({
+                ...witness,
+                clock: frame.clock,
+              }),
+            );
+            return;
+          }
+          nextClock = frame.clock;
+          replay.push(frame);
         }
-        replaced(supersededTranscript(observedWitness));
-        return;
-      }
-      if (
-        page.sessionID !== target.sessionID ||
-        page.from.epoch !== page.clock.epoch || page.from.seq > page.clock.seq
-      ) throw new Error("Invalid message baseline");
-      let nextClock = page.clock;
-      const replay: ClockedContent[] = [];
-      const replayStart = boundaryRead?.replayStart ?? 0;
-      for (const [at, frame] of buffer.entries()) {
-        if (frame.clock.epoch !== page.clock.epoch) {
-          // 2.155/D82 can readmit a session while retired subscription frames
-          // are still in flight. The new read's marker fences those frames;
-          // matching-epoch frames and everything after it still prove continuity.
-          if (at < replayStart) continue;
-          replaced(
-            supersededTranscript({
-              ...witness,
-              clock: frame.clock,
-            }),
-          );
-          return;
+        // If bodies painted early, subsequent metadata retirement compares with
+        // the body that actually painted, not the earlier admission baseline.
+        painted = { ...witness, clock: nextClock };
+        reconcileNewest(
+          page,
+          replay,
+          cause,
+          clearLoad,
+          headAtSend ?? headAtStart,
+          headVersionAtSend !== undefined
+            ? headVersion === headVersionAtSend
+            : serverHead === headAtStart,
+        );
+        queueMicrotask(reserve);
+        deliveryDiagnostics.record({
+          ...target,
+          operation: "page",
+          clock,
+          state: "accepted",
+        });
+        connection(target.sidecarId).firstPage?.(target.sessionID)();
+        if (!page.load || page.load.state === "complete") {
+          readStage("ready", progressGeneration, messages.length);
         }
-        if (frame.clock.seq <= nextClock.seq) continue;
-        if (frame.clock.seq !== nextClock.seq + 1) {
-          replaced(
-            supersededTranscript({
-              ...witness,
-              clock: frame.clock,
-            }),
-          );
-          return;
+        if (boundaryRead) boundaryRead.painted = true;
+        finishCoverage();
+        if (!boundaryRead?.streamed || page.load?.state === "complete") {
+          if (!state.behind) readRecovered();
+          else {
+            retireReadNotice();
+            retireDirectoryNotice();
+          }
         }
-        nextClock = frame.clock;
-        replay.push(frame);
+      } catch (error) {
+        if (!current(id, request)) return;
+        // A replaced read never reaches this lifetime's failure path.
+        failNewest(error, "Loading messages");
+      } finally {
+        settleNewest();
       }
-      // If bodies painted early, subsequent metadata retirement compares with
-      // the body that actually painted, not the earlier admission baseline.
-      painted = { ...witness, clock: nextClock };
-      reconcileNewest(
-        page,
-        replay,
-        cause,
-        clearLoad,
-        headAtSend ?? headAtStart,
-        headVersionAtSend !== undefined
-          ? headVersion === headVersionAtSend
-          : serverHead === headAtStart,
-      );
-      queueMicrotask(reserve);
-      deliveryDiagnostics.record({
-        ...target,
-        operation: "page",
-        clock,
-        state: "accepted",
-      });
-      connection(target.sidecarId).firstPage?.(target.sessionID)();
-      if (!page.load || page.load.state === "complete") {
-        readStage("ready", progressGeneration, messages.length);
-      }
-      if (boundaryRead) boundaryRead.painted = true;
-      finishCoverage();
-      if (!boundaryRead?.streamed || page.load?.state === "complete") {
-        if (!state.behind) readRecovered();
-        else {
-          retireReadNotice();
-          retireDirectoryNotice();
-        }
-      }
-    } catch (error) {
-      if (!current(id, request)) return;
-      // A replaced read never reaches this lifetime's failure path.
-      failNewest(error, "Loading messages");
-    }
+    })();
+    return await run;
   };
   function resumePosition(): TranscriptPosition | undefined {
     if (fetching || missing) return;
@@ -2726,7 +2784,8 @@ export function createTranscript(
     acquired.clear();
     // Body acquisition can reset without retiring the tab's interaction scope.
     // Deletion and stop own retirement of disclosure choices and anchors.
-    inFlight = repairingHead = undefined;
+    inFlight = repairingHead = newestRead = undefined;
+    pagingWaitingForNewest = false;
     bridging = undefined;
     missing = false;
     fetching = false;
@@ -3943,19 +4002,37 @@ export function createTranscript(
     failedCursor?: MessageCursor,
     isAutomatic = automatic,
   ): Promise<void> => {
-    if (!selected || state.loading || state.paging || inFlight || missing) {
+    const waitingForNewest = !!(fetching || newestRead);
+    if (
+      !selected || state.loading || state.paging || inFlight ||
+      (missing && !waitingForNewest)
+    ) {
       return Promise.resolve();
     }
-    let lease = acquired.leasePage();
-    if (!lease) return Promise.resolve();
-    if (failedCursor !== undefined && lease.before !== failedCursor) {
-      lease.release();
-      return Promise.resolve();
+    let lease: ReturnType<typeof acquired.leasePage> = undefined;
+    if (waitingForNewest) {
+      // Exhausted transcript with no gaps has nothing to wait for.
+      if (acquired.next === null && !state.gaps.length) {
+        return Promise.resolve();
+      }
+      if (
+        failedCursor !== undefined && acquired.next !== failedCursor &&
+        !state.gaps.some((gap) => gap.older === failedCursor)
+      ) {
+        return Promise.resolve();
+      }
+    } else {
+      lease = acquired.leasePage();
+      if (!lease) return Promise.resolve();
+      if (failedCursor !== undefined && lease.before !== failedCursor) {
+        lease.release();
+        return Promise.resolve();
+      }
     }
     const limit = pages ?? policy()?.bridgepages ?? 1;
     const target = selected,
-      id = generation,
-      request = load;
+      id = generation;
+    let request = load;
     let repair = false;
     let published = false;
     const retain = !isAutomatic && !gapKey;
@@ -3968,23 +4045,53 @@ export function createTranscript(
     if (retain) {
       for (const message of state.content.messages) visited.add(message.id);
     }
+    if (waitingForNewest) pagingWaitingForNewest = true;
     if (
-      showStatus || gapKey || state.error !== undefined ||
-      state.pageError !== undefined || state.retryOlderPage !== undefined
+      showStatus || gapKey ||
+      (!waitingForNewest &&
+        (state.error !== undefined || state.pageError !== undefined ||
+          state.retryOlderPage !== undefined))
     ) {
       setState((draft) => {
         if (showStatus) draft.paging = true;
-        draft.error = undefined;
-        draft.pageError = undefined;
-        draft.retryOlderPage = undefined;
+        if (!waitingForNewest) {
+          draft.error = undefined;
+          draft.pageError = undefined;
+          draft.retryOlderPage = undefined;
+        }
         bridging = gapKey ? { key: gapKey } : undefined;
         if (gapKey) publishGaps(draft);
       });
     } else {
       bridging = undefined;
     }
+    const olderAbort = pagingController = new AbortController();
     const read = async () => {
       try {
+        if (waitingForNewest) {
+          try {
+            while (
+              !olderAbort.signal.aborted &&
+              generation === id && selected && (newestRead || fetching)
+            ) {
+              const pending = newestRead;
+              if (!pending) break;
+              await pending;
+            }
+          } finally {
+            pagingWaitingForNewest = false;
+          }
+          if (olderAbort.signal.aborted || generation !== id || !selected) {
+            return;
+          }
+          request = load;
+          lease = acquired.leasePage();
+          if (!lease) return;
+          if (failedCursor !== undefined && lease.before !== failedCursor) {
+            lease.release();
+            return;
+          }
+        }
         for (let i = 0; i < limit && lease;) {
           const boundary = lease;
           const { before } = boundary;
@@ -4014,7 +4121,7 @@ export function createTranscript(
           };
           const outcome = await readBoundary(
             before,
-            controller!.signal,
+            olderAbort.signal,
             false,
             () => {
               consumed = readWitness();
@@ -4173,7 +4280,11 @@ export function createTranscript(
           if (boundaryRead) boundaryRead.painted = true;
           finishCoverage();
           if (!boundaryRead?.streamed || page.load?.state === "complete") {
-            readRecovered();
+            if (!state.behind) readRecovered();
+            else {
+              retireReadNotice();
+              retireDirectoryNotice();
+            }
           }
           if (!again || next == null) return;
           lease = acquired.leasePage();
@@ -4215,6 +4326,7 @@ export function createTranscript(
       }
     };
     const work = read().finally(() => {
+      pagingWaitingForNewest = false;
       lease?.release();
       if (inFlight === work) {
         inFlight = undefined;

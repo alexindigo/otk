@@ -15,6 +15,7 @@ import { RequestFailure } from "../failures.ts";
 import { createMemoryCacheStorage, LocalCache } from "../local-cache.ts";
 import { createSessionVerdicts } from "../session-verdicts.ts";
 import {
+  boundaryReadReplacementOutcome,
   createTranscript,
   decideSupersededReadResolution,
   isNewerReadInProgress,
@@ -34,7 +35,7 @@ import {
   fixtureMessagePolicy,
   fixturePage,
 } from "../../../tests/support/message-pages.ts";
-import type { ClientEnvironment } from "../environment.ts";
+import { browserEnvironment, type ClientEnvironment } from "../environment.ts";
 
 function fakeTimers() {
   let now = 1000;
@@ -52,6 +53,7 @@ function fakeTimers() {
     },
   };
   const environment = {
+    ...browserEnvironment(),
     now: () => now,
     setTimeout: (run: () => void, ms?: number) =>
       clock.set(run, ms ?? 0) as unknown as ReturnType<typeof setTimeout>,
@@ -168,7 +170,7 @@ function makeFixture(options: {
     const base = fixturePage(
       input.sessionID,
       items,
-      input.before,
+      undefined,
       undefined,
       clock,
     );
@@ -1579,4 +1581,382 @@ Deno.test("queued prompt in a quiet session (no streaming reply) settles cleanly
   } finally {
     f.stop();
   }
+});
+
+Deno.test("head repair with a held follow-up catch-up lets bridge wait without failing catch-up", async () => {
+  const f = makeFixture();
+  const pilot = { sidecarId: "server", sessionID: "pilot" };
+  const olderMsgs = Array.from(
+    { length: 10 },
+    (_, i) => userMsg(`old_${i}`, i + 1),
+  );
+  const newerMsgs = Array.from(
+    { length: 10 },
+    (_, i) => userMsg(`new_${i}`, i + 20),
+  );
+  const latestMsg = userMsg("new_10", 30);
+  try {
+    f.owner.setDemand({ sessions: [pilot], selected: pilot });
+    await turns();
+    // Initial load with unknown older cursor so older() triggers head-repair.
+    await f.reply(f.requests.shift()!, olderMsgs, { epoch: "e1", seq: 10 }, {
+      older: undefined as unknown as null,
+    });
+    await turns();
+    const tr = f.owner.get(pilot)!;
+    if (f.requests.length === 0) {
+      void tr.older();
+      await turns();
+    }
+    assertEquals(f.requests.length, 1, "expected head-repair read");
+
+    // Mid-flight head arrives during head-repair.
+    f.owner.receive("server", {
+      t: "content.head",
+      sessionID: "pilot",
+      clock: { epoch: "e1", seq: 12 },
+      messageID: latestMsg.id,
+    }, true);
+    await turns();
+
+    // Head-repair settles disjoint from olderMsgs (creating a gap!) and still behind seq 12.
+    // Its .then(() => owner.bridge()) must wait for the follow-up catch-up instead of displacing it.
+    await f.reply(f.requests.shift()!, newerMsgs, { epoch: "e1", seq: 11 }, {
+      older: "cur-gap",
+    });
+
+    const catchupReq = f.requests.find((r) =>
+      !(r.params as { before?: string }).before
+    );
+    const bridgeReqsBefore = f.requests.filter((r) =>
+      !!(r.params as { before?: string }).before
+    );
+    assert(catchupReq, "follow-up catch-up must be in flight");
+    assertEquals(
+      bridgeReqsBefore.length,
+      0,
+      "bridge read must wait until held catch-up settles",
+    );
+
+    // Complete held catch-up -> must succeed with no pageError, then bridge runs.
+    f.requests.splice(f.requests.indexOf(catchupReq), 1);
+    await f.reply(catchupReq, [...newerMsgs, latestMsg], {
+      epoch: "e1",
+      seq: 12,
+    }, { older: "cur-gap" });
+    assertEquals(tr.state.pageError, undefined);
+    assertEquals(tr.state.behind, false);
+
+    const bridgeReq = f.requests.find((r) =>
+      (r.params as { before?: string }).before === "cur-gap"
+    );
+    assert(bridgeReq, "waiting bridge read must run once catch-up settles");
+    f.requests.splice(f.requests.indexOf(bridgeReq), 1);
+    await f.reply(bridgeReq, olderMsgs, { epoch: "e1", seq: 12 }, {
+      older: null,
+    });
+    assertEquals(tr.state.pageError, undefined);
+    assertEquals(tr.state.gaps.length, 0);
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("older() and bridge() during a held catch-up wait with paging shown, then load without failing catch-up", async () => {
+  // Scrolling up (older()) during a held catch-up.
+  {
+    const f = makeFixture();
+    const pilot = { sidecarId: "server", sessionID: "pilot" };
+    const page1 = Array.from(
+      { length: 25 },
+      (_, i) => userMsg(`m_${i + 10}`, i + 10),
+    );
+    const page0 = Array.from({ length: 10 }, (_, i) => userMsg(`m_${i}`, i));
+    const latest = userMsg("m_60", 60);
+    try {
+      f.owner.setDemand({ sessions: [pilot], selected: pilot });
+      await turns();
+      await f.reply(f.requests.shift()!, page1, { epoch: "e1", seq: 20 }, {
+        items: page1,
+        older: "cur-1",
+      });
+
+      const tr = f.owner.get(pilot)!;
+      // Start catch-up and hold it on the wire.
+      f.owner.receive("server", {
+        t: "content.head",
+        sessionID: "pilot",
+        clock: { epoch: "e1", seq: 21 },
+        messageID: latest.id,
+      }, true);
+      await turns();
+      assertEquals(f.requests.length, 1);
+      const catchupReq = f.requests.shift()!;
+      assertEquals(
+        (catchupReq.params as { before?: string }).before,
+        undefined,
+      );
+
+      // User scrolls up during the held catch-up.
+      const olderPromise = tr.older();
+      await turns();
+      assertEquals(
+        tr.state.paging,
+        true,
+        "paging must show while older() waits for catch-up",
+      );
+      assertEquals(
+        f.requests.length,
+        0,
+        "older() must wait for running catch-up instead of displacing boundaryRead",
+      );
+
+      // Catch-up settles -> no pageError, then older read runs and loads page0.
+      await f.reply(catchupReq, [...page1, latest], { epoch: "e1", seq: 21 }, {
+        items: [...page1, latest],
+        older: "cur-1",
+      });
+      assertEquals(tr.state.pageError, undefined);
+      assertEquals(tr.state.behind, false);
+      assertEquals(f.requests.length, 1);
+      const olderReq = f.requests.shift()!;
+      assertEquals((olderReq.params as { before?: string }).before, "cur-1");
+
+      await f.reply(olderReq, page0, { epoch: "e1", seq: 21 }, { older: null });
+      await olderPromise;
+      assertEquals(tr.state.paging, false);
+      assertEquals(tr.state.pageError, undefined);
+      assert(tr.state.messagesByID["m_0"], "older messages must load");
+      assert(tr.state.messagesByID[latest.id], "newer message must remain");
+    } finally {
+      f.stop();
+    }
+  }
+
+  // Explicit bridge() during a held catch-up.
+  {
+    const f = makeFixture();
+    const pilot = { sidecarId: "server", sessionID: "pilot" };
+    const early = Array.from(
+      { length: 10 },
+      (_, i) => userMsg(`e_${i}`, i + 1),
+    );
+    const mid = Array.from(
+      { length: 10 },
+      (_, i) => userMsg(`mid_${i}`, i + 20),
+    );
+    const latest = userMsg("mid_10", 30);
+    try {
+      f.owner.setDemand({ sessions: [pilot], selected: pilot });
+      await turns();
+      await f.reply(f.requests.shift()!, early, { epoch: "e1", seq: 10 }, {
+        older: null,
+      });
+      // Disjoint refetch creates a gap while remaining at >= 20 total messages.
+      const tr = f.owner.get(pilot)!;
+      void tr.refetch();
+      await turns();
+      await f.reply(f.requests.shift()!, mid, { epoch: "e1", seq: 20 }, {
+        older: "cur-gap",
+      });
+      // Drain any automatic bridge from reconcileNewest by holding? Wait: let's test
+      // explicit bridge when gaps exist and a catch-up is held.
+      if (f.requests.length) {
+        // Fail the automatic bridge transiently or reply disjoint? Even simpler:
+        // keep the gap by replying with a second non-overlapping chunk or cancel.
+        const autoBridge = f.requests.shift()!;
+        replyRequest(f.connection.rpc, autoBridge, undefined, {
+          code: "fixture.fail",
+          retry: "new-intent",
+          diagnosticID: "diag-gap",
+        });
+        await turns();
+      }
+      assert(tr.state.gaps.length > 0, "expected a gap to bridge");
+      const gapKey = tr.state.gaps[0].key;
+
+      // Start catch-up and hold it.
+      f.owner.receive("server", {
+        t: "content.head",
+        sessionID: "pilot",
+        clock: { epoch: "e1", seq: 21 },
+        messageID: latest.id,
+      }, true);
+      await turns();
+      const catchupReq = f.requests.shift()!;
+      assertEquals(
+        (catchupReq.params as { before?: string }).before,
+        undefined,
+      );
+
+      // Call bridge(gapKey) while catch-up is held.
+      const bridgePromise = tr.bridge(gapKey);
+      await turns();
+      assertEquals(tr.state.paging, true);
+      assertEquals(
+        f.requests.length,
+        0,
+        "bridge() must wait for held catch-up",
+      );
+
+      // Complete catch-up -> bridge runs next and closes the gap.
+      await f.reply(catchupReq, [...mid, latest], { epoch: "e1", seq: 21 }, {
+        older: "cur-gap",
+      });
+      assertEquals(tr.state.pageError, undefined);
+      assertEquals(f.requests.length, 1);
+      const bridgeReq = f.requests.shift()!;
+      assertEquals((bridgeReq.params as { before?: string }).before, "cur-gap");
+      await f.reply(bridgeReq, early, { epoch: "e1", seq: 21 }, {
+        older: null,
+      });
+      await bridgePromise;
+      assertEquals(tr.state.paging, false);
+      assertEquals(tr.state.gaps.length, 0);
+      assertEquals(tr.state.pageError, undefined);
+    } finally {
+      f.stop();
+    }
+  }
+});
+
+Deno.test("older: null control sends no older read when exhausted before or after held catch-up", async () => {
+  const f = makeFixture();
+  const pilot = { sidecarId: "server", sessionID: "pilot" };
+  const page1 = Array.from({ length: 20 }, (_, i) => userMsg(`m_${i}`, i));
+  const latest = userMsg("m_20", 20);
+  try {
+    f.owner.setDemand({ sessions: [pilot], selected: pilot });
+    await turns();
+    await f.reply(f.requests.shift()!, page1, { epoch: "e1", seq: 20 }, {
+      older: null,
+    });
+
+    const tr = f.owner.get(pilot)!;
+    f.owner.receive("server", {
+      t: "content.head",
+      sessionID: "pilot",
+      clock: { epoch: "e1", seq: 21 },
+      messageID: latest.id,
+    }, true);
+    await turns();
+    const catchupReq = f.requests.shift()!;
+
+    // Calling older() on an exhausted (older: null) transcript during catch-up does nothing.
+    await tr.older();
+    assertEquals(tr.state.paging, false);
+    assertEquals(f.requests.length, 0);
+
+    await f.reply(catchupReq, [...page1, latest], { epoch: "e1", seq: 21 }, {
+      older: null,
+    });
+    assertEquals(f.requests.length, 0);
+    assertEquals(tr.state.pageError, undefined);
+    assertEquals(tr.state.exhausted, true);
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("catch-up failing for real while older() waits keeps its own failure and older() still runs", async () => {
+  const f = makeFixture();
+  const pilot = { sidecarId: "server", sessionID: "pilot" };
+  const page1 = Array.from(
+    { length: 25 },
+    (_, i) => userMsg(`m_${i + 10}`, i + 10),
+  );
+  const page0 = Array.from({ length: 10 }, (_, i) => userMsg(`m_${i}`, i));
+  try {
+    f.owner.setDemand({ sessions: [pilot], selected: pilot });
+    await turns();
+    await f.reply(f.requests.shift()!, page1, { epoch: "e1", seq: 20 }, {
+      items: page1,
+      older: "cur-1",
+    });
+
+    const tr = f.owner.get(pilot)!;
+    f.owner.receive("server", {
+      t: "content.head",
+      sessionID: "pilot",
+      clock: { epoch: "e1", seq: 21 },
+      messageID: "m_35",
+    }, true);
+    await turns();
+    const catchupReq = f.requests.shift()!;
+
+    // User scrolls up while catch-up is held.
+    const olderPromise = tr.older();
+    await turns();
+    assertEquals(tr.state.paging, true);
+    assertEquals(f.requests.length, 0);
+
+    // Catch-up fails with a real non-transient failure.
+    replyRequest(f.connection.rpc, catchupReq, undefined, {
+      code: "fixture.boom",
+      retry: "new-intent",
+      diagnosticID: "diag-catchup-boom",
+    });
+    await turns();
+
+    // Catch-up failure is preserved, AND the waiting older read now runs!
+    const errCode = (value: TranscriptState["pageError"]) =>
+      typeof value === "object" && value !== null
+        ? value.failure?.value.code
+        : undefined;
+    assertEquals(errCode(tr.state.pageError), "fixture.boom");
+    assertEquals(f.requests.length, 1);
+    const olderReq = f.requests.shift()!;
+    assertEquals((olderReq.params as { before?: string }).before, "cur-1");
+
+    await f.reply(olderReq, page0, { epoch: "e1", seq: 20 }, { older: null });
+    await olderPromise;
+    assertEquals(tr.state.paging, false);
+    assert(
+      tr.state.messagesByID["m_0"],
+      "waiting older read still loaded page0",
+    );
+    assertEquals(
+      errCode(tr.state.pageError),
+      "fixture.boom",
+      "catch-up's real failure must stay visible",
+    );
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("displaced newest read resolves as superseded, never as a page error", () => {
+  const witness = {
+    owner: { sessionID: "pilot" },
+    version: { generation: 0, revision: 0 },
+    clock: { epoch: "e1", seq: 5 },
+  };
+  assertEquals(
+    boundaryReadReplacementOutcome({
+      aborted: false,
+      reason: undefined,
+      before: undefined,
+      witness,
+    }),
+    supersededTranscript(witness),
+  );
+  // Aborted newest reads and displaced older reads still surface failed/AbortError.
+  assertEquals(
+    boundaryReadReplacementOutcome({
+      aborted: true,
+      reason: new DOMException("Aborted", "AbortError"),
+      before: undefined,
+      witness,
+    }).kind,
+    "failed",
+  );
+  assertEquals(
+    boundaryReadReplacementOutcome({
+      aborted: false,
+      reason: undefined,
+      before: "cur-1",
+      witness,
+    }).kind,
+    "failed",
+  );
 });

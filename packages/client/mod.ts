@@ -138,6 +138,7 @@ export * from "./send-outcome.ts";
 export { projectGroup } from "./inbox.ts";
 export {
   applyAuthoritativeHeldPreview,
+  boundaryReadReplacementOutcome,
   createTranscript,
   isClockNewer,
   isNewerReadInProgress,
