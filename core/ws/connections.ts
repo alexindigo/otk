@@ -60,6 +60,7 @@ import { ConnectionOutbox } from "./outbox.ts";
 import { InboxDelivery, type InboxWire } from "./inbox-delivery.ts";
 import {
   BackgroundContentPolicy,
+  classifyResumeDelivery,
   contentEventMessageID,
   isPromptAdmissionMethod,
 } from "./content-delivery.ts";
@@ -338,6 +339,21 @@ export class Connections {
       } else if (frame.t === "programs") {
         connection.programsRevision = frame.revision;
       }
+    }
+  }
+  #sendCoalesced(
+    connection: Connection,
+    key: string,
+    frame: ServerFrame,
+  ): void {
+    if (
+      this.#connections.has(connection) &&
+      connection.open()
+    ) {
+      this.#beforeFrame(connection, frame);
+      const start = performance.now(), serialized = JSON.stringify(frame);
+      this.diagnostics?.(`serialize:${frame.t}`, performance.now() - start);
+      connection.outbox.coalesced(key, serialized);
     }
   }
   #prefsFrame(prefs = this.prefs.get()): ServerFrame {
@@ -646,6 +662,7 @@ export class Connections {
     else {
       c.sessions.delete(id);
       c.contentPolicy.noteUnsubscribe(id);
+      c.outbox.cancelCoalesced(`transcript.resume:${id}`);
       c.outbox.cancelCoalesced(`content.head:${id}`);
     }
     if (enabled && this.#handovers.has(id)) {
@@ -1122,6 +1139,7 @@ export class Connections {
             this.requests.coordinator.cancelTranscriptResume(recipient);
             c.contentPolicy.noteSelection(next.selected);
             if (next.selected) {
+              c.outbox.promoteCoalesced(`transcript.resume:${next.selected}`);
               c.outbox.promoteCoalesced(`content.head:${next.selected}`);
             }
           }
@@ -1153,7 +1171,15 @@ export class Connections {
             const from = transcriptPosition(raw.from);
             const delta = from &&
               this.#bound.get(id)?.resumeTranscript?.(id, from);
-            resumed = delta !== undefined;
+            const decision = classifyResumeDelivery({
+              sessionID: id,
+              selectedSessionID: c.view.selected,
+              contentHead: c.contentHead === true,
+              armed: c.contentPolicy.isArmed(id),
+              delta,
+            });
+            resumed = decision.kind === "resume" &&
+              decision.delta !== undefined;
             if (resumed) {
               this.requests.coordinator.cancelTranscriptResume(recipient, id);
             } else if (from && id === c.view.selected && !c.view.pageSettled) {
@@ -1163,21 +1189,43 @@ export class Connections {
                 id,
               );
             }
-            // Use one synchronous cut: no newer publication can overtake this
-            // acknowledgement on the newly attached socket.
-            this.#send(c, {
-              t: "transcript.resume",
-              sessionID: id,
-              delta: delta && this.helperStartLabels
-                ? {
-                  ...delta,
-                  events: this.helperStartLabels.events(
-                    this.#labelScope(id),
-                    delta.events,
-                  ),
-                }
-                : delta,
-            });
+            if (decision.kind === "head-miss") {
+              this.#sendCoalesced(c, `transcript.resume:${id}`, {
+                t: "transcript.resume",
+                sessionID: id,
+              });
+              this.#sendCoalesced(c, `content.head:${id}`, {
+                t: "content.head",
+                sessionID: id,
+                clock: decision.clock,
+                ...(decision.messageID
+                  ? { messageID: decision.messageID }
+                  : {}),
+                updatedAt: Date.now(),
+              });
+            } else {
+              // Use one synchronous cut for urgent resumes: no newer
+              // publication can overtake this acknowledgement on the socket.
+              const resumeFrame: ServerFrame = {
+                t: "transcript.resume",
+                sessionID: id,
+                delta: decision.delta && decision.delta.events.length &&
+                    this.helperStartLabels
+                  ? {
+                    ...decision.delta,
+                    events: this.helperStartLabels.events(
+                      this.#labelScope(id),
+                      decision.delta.events,
+                    ),
+                  }
+                  : decision.delta,
+              };
+              if (decision.urgent) {
+                this.#send(c, resumeFrame);
+              } else {
+                this.#sendCoalesced(c, `transcript.resume:${id}`, resumeFrame);
+              }
+            }
           }
           this.#subscribe(c, id, frame.t === "subscribe", { resumed });
         } else if (frame.t === "resnapshot") {

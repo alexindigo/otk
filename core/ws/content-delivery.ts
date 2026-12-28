@@ -4,9 +4,23 @@ import {
   type ContentOp,
   isAssistantTerminal,
   isAttentionOp,
+  type TranscriptDelta,
 } from "@otk/protocol";
 
 export type ContentDeliveryTier = "full" | "head" | "drop";
+
+export type ResumeDeliveryDecision =
+  | {
+    kind: "resume";
+    delta: TranscriptDelta | undefined;
+    urgent: boolean;
+  }
+  | {
+    kind: "head-miss";
+    clock: ContentClock;
+    messageID?: string;
+    urgent: false;
+  };
 
 interface FirstResponseWindow {
   stage: "awaiting-assistant" | "streaming-assistant";
@@ -28,6 +42,51 @@ export function contentEventMessageID(event: ContentOp): string | undefined {
     return event.messageID;
   }
   return undefined;
+}
+
+/** Return the newest message ID referenced in a transcript delta, if any. */
+export function lastDeltaMessageID(
+  events: readonly { event: ContentOp }[],
+): string | undefined {
+  for (let i = events.length - 1; i >= 0; i--) {
+    const messageID = contentEventMessageID(events[i].event);
+    if (messageID !== undefined) return messageID;
+  }
+  return undefined;
+}
+
+/** Decide how a server answers a `subscribe` with `from`.
+ * - Legacy clients (`!contentHead`), the selected session, or an armed
+ *   first-response session receive an immediate `transcript.resume` with any
+ *   available delta (preserving instant zero-read reload/reconnect).
+ * - Unselected background sessions on `contentHead` clients never flood
+ *   `outbox.immediate()` with missed delta bodies: empty deltas stay zero-read
+ *   via a coalesced resume, non-empty deltas downgrade to a coalesced miss plus
+ *   a `content.head` watermark, and replay misses send a coalesced miss. */
+export function classifyResumeDelivery(input: {
+  sessionID: string;
+  selectedSessionID: string | undefined;
+  contentHead: boolean;
+  armed: boolean;
+  delta: TranscriptDelta | undefined;
+}): ResumeDeliveryDecision {
+  if (
+    !input.contentHead ||
+    input.sessionID === input.selectedSessionID ||
+    input.armed
+  ) {
+    return { kind: "resume", delta: input.delta, urgent: true };
+  }
+  if (input.delta && input.delta.events.length > 0) {
+    const messageID = lastDeltaMessageID(input.delta.events);
+    return {
+      kind: "head-miss",
+      clock: input.delta.clock,
+      ...(messageID !== undefined ? { messageID } : {}),
+      urgent: false,
+    };
+  }
+  return { kind: "resume", delta: input.delta, urgent: false };
 }
 
 /** Per-connection 3-tier transcript delivery policy:
