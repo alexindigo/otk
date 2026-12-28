@@ -38,21 +38,35 @@ test.describe("inbox ownership", () => {
     const row = page.locator(
       `[data-project=${JSON.stringify(state.directory)}]`,
     );
-    const project = (await state.product("inbox.get", {})).inbox.projects.find(
-      (p) => p.directory === state.directory,
-    )!;
-    // S4 (decision 62): visit age never tints the name; only the neutral
-    // visit clock moves.
+    const entityKey = `project:${state.directory}`;
+    const stateSince = async () =>
+      (await state.product("inbox.get", {})).inbox.entities![entityKey]!
+        .stateSince!;
+
+    // Trigger a real status change (working -> finished) to anchor the status clock.
+    await activity(state, "tstv1-otk", "hold");
+    await expect(row).toHaveAttribute("data-rollup", "working");
+    await activity(state, "tstv1-otk", "release");
+    await expect(row).toHaveAttribute("data-rollup", "finished");
+    const finishedSince = await stateSince();
+
+    // S4 (decision 62): ageing never tints the name; only the status clock moves.
     const plain = await row.locator(".otk-sidebar-title-text").evaluate((e) =>
       getComputedStyle(e).color
     );
     for (
-      const [hours, text] of [[0, "now"], [2, "2h"], [8, "8h"], [24, "1d"]]
+      const [hours, text, spoken] of [
+        [0, "now", "Finished just now"],
+        [2, "2h", "Finished 2 hours ago"],
+        [8, "8h", "Finished 8 hours ago"],
+        [24, "1d", "Finished 1 day ago"],
+      ] as const
     ) {
       await page.evaluate(
-        `inboxNow=${project.lastVisit + Number(hours) * 3600000};inboxTick()`,
+        `inboxNow=${finishedSince + hours * 3600000};inboxTick()`,
       );
-      await expect(row.locator("time")).toHaveText(String(text));
+      await expect(row.locator("time")).toHaveText(text);
+      await expect(row.locator("time")).toHaveAccessibleName(spoken);
       await expect(row.locator(".otk-sidebar-title-text")).toHaveCSS(
         "color",
         plain,
@@ -68,48 +82,79 @@ test.describe("inbox ownership", () => {
       "none",
     );
     await state.product("prefs.set", { key: "reducedColors", value: false });
-    await page.evaluate(
-      "inboxNow=performance.timeOrigin+performance.now();inboxTick()",
-    );
-    await row.locator(".otk-project-open").click();
-    await expect(row.locator("time")).toHaveText("now");
-    const opened =
-      (await state.product("inbox.get", {})).inbox.projects.find((p) =>
-        p.directory === state.directory
-      )!.lastVisit;
-    expect(opened).toBeGreaterThanOrEqual(project.lastVisit);
+
+    // Acknowledging the unseen finish changes status to quiet ("none").
     await openSession(state, page, "tstv1-otk");
     await expect.poll(async () =>
-      Object.hasOwn( // An acknowledgement exists; with no terminal its token is 0.
+      Object.hasOwn(
         (await state.product("inbox.get", {})).inbox.seen,
         "tstv1-otk",
       )
     ).toBe(true);
-    const visit =
+    await expect(row).toHaveAttribute("data-rollup", "none");
+    const quietSince = await stateSince();
+    const quietDatetime = await row.locator("time").getAttribute("datetime");
+    await page.evaluate(`inboxNow=${quietSince + 3600000};inboxTick()`);
+    await expect(row.locator("time")).toHaveText("1h");
+    await expect(row.locator("time")).toHaveAccessibleName(
+      "No activity for 1 hour",
+    );
+
+    // Visiting an already-quiet project updates lastVisit but changes nothing on the clock.
+    const visitBefore =
       (await state.product("inbox.get", {})).inbox.projects.find((p) =>
         p.directory === state.directory
       )!.lastVisit;
-    await page.evaluate(`inboxNow=${visit + 3600000};inboxTick()`);
-    await expect(row.locator("time")).toHaveText("1h");
-    await prompt(page, "Reset the project visit");
-    await expectPrompt(promptBox(page), "");
-    await expect.poll(async () =>
+    await row.locator(".otk-project-open").click();
+    await page.mouse.move(600, 500);
+    await row.locator(".otk-project-open").blur();
+    await state.product("projects.visit", {
+      directory: state.directory,
+      active: true,
+    });
+    const visitAfter =
       (await state.product("inbox.get", {})).inbox.projects.find((p) =>
         p.directory === state.directory
-      )!.lastVisit
-    ).toBeGreaterThan(opened);
-    await page.evaluate(
-      "inboxNow=performance.timeOrigin+performance.now();inboxTick()",
+      )!.lastVisit;
+    expect(visitAfter).toBeGreaterThanOrEqual(visitBefore);
+    await expect(row.locator("time")).toHaveAttribute(
+      "datetime",
+      quietDatetime!,
     );
+    await expect(row.locator("time")).toHaveText("1h");
+    await expect(row.locator("time")).toHaveAccessibleName(
+      "No activity for 1 hour",
+    );
+
+    // A real status change resets the clock to the new status transition.
+    await activity(state, "tstv1-otk", "hold");
+    await expect(row).toHaveAttribute("data-rollup", "working");
+    const workingSince = await stateSince();
+    await page.evaluate(`inboxNow=${workingSince};inboxTick()`);
     await expect(row.locator("time")).toHaveText("now");
+    await expect(row.locator("time")).toHaveAccessibleName(
+      "Working, just started",
+    );
+    await activity(state, "tstv1-otk", "release");
+    await expect(row).not.toHaveAttribute("data-rollup", "working");
+
+    // Marking a project inactive does not pause its status clock: it keeps counting.
     await row.locator(".otk-project-menu > button").click();
     await page.getByRole("menuitem", { name: "Mark inactive", exact: true })
       .click();
     await page.locator(".otk-inactive-toggle").click();
     await expect(row).toBeVisible();
-    const paused = await row.locator("time").textContent();
-    await page.evaluate("inboxNow+=100*3600000;inboxTick()");
-    await expect(row.locator("time")).toHaveText(paused!);
+    await expect(row).toHaveAttribute("data-rollup", "none");
+    const inactiveSince = await stateSince();
+    await page.evaluate(`inboxNow=${inactiveSince};inboxTick()`);
+    await expect(row.locator("time")).toHaveText("now");
+    await page.evaluate(
+      `inboxNow=${inactiveSince + 100 * 3600000};inboxTick()`,
+    );
+    await expect(row.locator("time")).toHaveText("4d 4h");
+    await expect(row.locator("time")).toHaveAccessibleName(
+      "No activity for 4 days, 4 hours",
+    );
   });
   test(
     "sessions.inbox-add-empty-scanned-project-width-reload-and-retained-draft",
