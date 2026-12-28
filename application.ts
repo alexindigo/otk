@@ -614,6 +614,7 @@ export async function startApplication(
           });
         }
       },
+      inbox.taskCreation.forkTaskProjection,
     );
     const preservePromptBranch = registerSavedBranches(
       rpc,
