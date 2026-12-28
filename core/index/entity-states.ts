@@ -415,6 +415,30 @@ export class EntityStates {
     }
     if (upserts.length) this.publish(upserts, []);
   }
+  /** Mark rolled-back project status writes as not stored so the next
+   * observation (including of the same state) persists them. */
+  markProjectStatesUnstored(directories: Iterable<string>): void {
+    for (const directory of directories) {
+      const tracker = this.#projectTrackers.get(directory);
+      if (!tracker) continue;
+      this.#projectTrackers.set(directory, {
+        pending: tracker.pending,
+        knownState: tracker.knownState,
+        knownSince: tracker.knownSince,
+        unstored: true,
+      });
+    }
+  }
+  #hasUnstoredProject(checkout: string): boolean {
+    const projects = this.#projectsOf.get(checkout);
+    if (projects) {
+      for (const dir of projects) {
+        if (this.#projectTrackers.get(dir)?.unstored) return true;
+      }
+      return false;
+    }
+    return !!this.#projectTrackers.get(checkout)?.unstored;
+  }
   get(key: string): EntityState | undefined {
     return this.#states.get(key);
   }
@@ -1421,7 +1445,13 @@ export class EntityStates {
         before.runStartedAt !== after.runStartedAt,
       );
     }
-    if (JSON.stringify(before) === JSON.stringify(after)) return;
+    const checkout = this.#checkoutOf.get(id);
+    if (JSON.stringify(before) === JSON.stringify(after)) {
+      if (checkout && this.#hasUnstoredProject(checkout)) {
+        checkouts.add(checkout);
+      }
+      return;
+    }
     for (const task of [assignment?.key, this.#discoveredOf.get(id)]) {
       if (!task) continue;
       this.#delta(task, before, -1, tasks);
@@ -1431,7 +1461,6 @@ export class EntityStates {
       assignment,
       this.#discoveredOf.has(id),
     );
-    const checkout = this.#checkoutOf.get(id);
     if (checkout) {
       this.#addCheckoutContribution(checkout, before, bucket, -1);
       this.#addCheckoutContribution(checkout, after, bucket, 1);

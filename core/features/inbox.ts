@@ -1792,6 +1792,9 @@ export class InboxFeature implements FrameSource {
           if (this.#pendingStatusWrites === queued) {
             this.#pendingStatusWrites = undefined;
           }
+          this.states.markProjectStatesUnstored(
+            [...queued.values()].map((item) => item.directory),
+          );
         },
       );
     }

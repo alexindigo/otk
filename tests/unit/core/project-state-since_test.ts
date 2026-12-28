@@ -1912,11 +1912,15 @@ test("B3 #1: projects.inactive and all write paths into #project defer status wr
       assertEquals(rolledBack, true);
       assertEquals(env.statusStore.list("local").get("/p-rb"), undefined);
 
-      // Next committed write must NOT flush the rolled-back /p-rb status row.
+      // Next committed write on an unrelated project must NOT flush the discarded batch
+      // when /p-rb itself is not re-observed (only a re-observation of /p-rb stores it).
+      env.db.write((tx) => {
+        env.stores.projects.visit("local", "/p-paths", tx);
+      });
+      assertEquals(env.statusStore.list("local").get("/p-rb"), undefined);
       env.db.write((tx) => {
         env.stores.projects.add("local", "/p-unrelated", tx);
       });
-      assertEquals(env.statusStore.list("local").get("/p-rb"), undefined);
 
       // Path: multiple status transitions inside one open db.write coalesce into ONE write after commit
       env.index.upsert(
@@ -2326,5 +2330,156 @@ test("B3 #3: a pending stored finish is not treated as acknowledged while its ow
       feature.close();
       await env.db.close();
     }
+  }
+});
+
+test("B4 #1: first start after update ignores settling none so an earlier running session keeps its run start", async () => {
+  const dir = await fixture();
+  const timer = makeClock(100_000);
+  const env = createInboxEnv(dir, "local", timer.clock);
+  env.stores.projects.add("local", "/p-first");
+  env.resetWrites();
+
+  const feature = env.open();
+  try {
+    // Adapter starts connecting (settling = true), no stored row yet.
+    feature.instanceConnection("host", "connecting");
+    // Seed arrives with lastActivity 90_000 while project currently reads none.
+    env.index.projectSeeds([{
+      directory: "/p-first",
+      hasSessions: true,
+      sessionCount: 2,
+      lastActivity: 90_000,
+      authority: "current",
+    }], "host");
+    // Now the running session arrives (started at 40_000, earlier than lastActivity 90_000).
+    env.ownership.claim("s-run", "host");
+    env.index.upsert(
+      session("s-run", "/p-first", {
+        status: "busy",
+        activity: {
+          work: {
+            keys: ["r-first"],
+            fresh: true,
+            items: [{
+              id: "r-first",
+              kind: "execution",
+              label: "Run",
+              title: "rf",
+              startedAt: 40_000,
+            }],
+          },
+        },
+      }),
+    );
+    // Startup settles at 100_000 -> must show and store the run's start (40_000), NOT settle time (100_000)!
+    feature.unseenRestored("host");
+    feature.bootstrapComplete("host");
+    assertEquals(
+      feature.states.get(entityKey("project", "/p-first"))?.state,
+      "working",
+    );
+    assertEquals(
+      feature.states.get(entityKey("project", "/p-first"))?.stateSince,
+      40_000,
+    );
+    assertEquals(env.statusStore.list("local").get("/p-first"), {
+      state: "working",
+      since: 40_000,
+    });
+    assertEquals(env.writes(), 1);
+  } finally {
+    feature.close();
+    await env.db.close();
+  }
+});
+
+test("B4 #2: rolled-back status write marks tracker unstored so the next observation of the same state writes it", async () => {
+  const dir = await fixture();
+  const timer = makeClock(10_000);
+  const env = createInboxEnv(dir, "local", timer.clock);
+  env.stores.projects.add("local", "/p-rb-retry");
+  const feature = env.open();
+  try {
+    env.index.upsert(
+      session("s-rb", "/p-rb-retry", {
+        status: "idle",
+        timeUpdated: 0,
+      }),
+    );
+    assertEquals(env.statusStore.list("local").get("/p-rb-retry"), undefined);
+
+    // Status transitions to working (9_000) inside a write that rolls back.
+    const busySession = session("s-rb", "/p-rb-retry", {
+      status: "busy",
+      activity: {
+        work: {
+          keys: ["r-rb"],
+          fresh: true,
+          items: [{
+            id: "r-rb",
+            kind: "execution",
+            label: "Run",
+            title: "rb",
+            startedAt: 9_000,
+          }],
+        },
+      },
+    });
+    let threw = false;
+    try {
+      env.db.write((tx) => {
+        env.stores.projects.visit("local", "/p-rb-retry", tx);
+        feature.states.session(busySession, 0, 0);
+        throw new Error("rollback");
+      });
+    } catch {
+      threw = true;
+    }
+    assertEquals(threw, true);
+    assertEquals(env.statusStore.list("local").get("/p-rb-retry"), undefined);
+
+    // Next observation of the SAME state (working) outside a rolled-back write MUST store it!
+    timer.setWall(12_000);
+    feature.states.session(busySession, 0, 0);
+    assertEquals(env.statusStore.list("local").get("/p-rb-retry"), {
+      state: "working",
+      since: 9_000,
+    });
+
+    // Same for a rolled-back finished -> none transition: next observation of none writes it!
+    timer.setWall(20_000);
+    const finSession = session("s-rb", "/p-rb-retry", {
+      status: "idle",
+      activity: { terminal: 19_000, outcome: "succeeded" },
+    });
+    feature.states.session(finSession, 0, 19_000);
+    assertEquals(env.statusStore.list("local").get("/p-rb-retry"), {
+      state: "finished",
+      since: 19_000,
+    });
+    timer.setWall(25_000);
+    try {
+      env.db.write((tx) => {
+        env.stores.projects.visit("local", "/p-rb-retry", tx);
+        feature.states.session(finSession, 19_000, 19_000);
+        throw new Error("rollback none");
+      });
+    } catch {
+      // expected
+    }
+    assertEquals(env.statusStore.list("local").get("/p-rb-retry"), {
+      state: "finished",
+      since: 19_000,
+    });
+    timer.setWall(28_000);
+    feature.states.session(finSession, 19_000, 19_000);
+    assertEquals(env.statusStore.list("local").get("/p-rb-retry"), {
+      state: "none",
+      since: 25_000,
+    });
+  } finally {
+    feature.close();
+    await env.db.close();
   }
 });

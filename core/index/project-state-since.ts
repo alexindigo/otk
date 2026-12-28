@@ -46,6 +46,7 @@ export interface ProjectStateTracker {
   pending: boolean;
   knownState?: ProjectStatus;
   knownSince?: number;
+  unstored?: boolean;
 }
 
 export interface ProjectStateDecisionInput {
@@ -306,8 +307,27 @@ export function decideProjectStateSince(
     };
   }
 
-  // No stored row yet (first start after update or brand-new project).
+  // No stored row yet (first start after update, brand-new project, or rollback).
   if (!tracker?.stored) {
+    if (
+      tracker?.unstored && !settling && state === tracker.knownState &&
+      tracker.knownSince !== undefined
+    ) {
+      const nextStored: StoredProjectState = {
+        state,
+        since: tracker.knownSince,
+      };
+      return {
+        tracker: {
+          stored: nextStored,
+          pending: false,
+          knownState: state,
+          knownSince: tracker.knownSince,
+        },
+        stateSince: tracker.knownSince,
+        persist: nextStored,
+      };
+    }
     if (state === "none") {
       if (tracker?.knownState && tracker.knownState !== "none") {
         if (settling) {
@@ -326,6 +346,12 @@ export function decideProjectStateSince(
           },
           stateSince: now,
           persist: nextStored,
+        };
+      }
+      if (settling) {
+        return {
+          tracker: tracker ?? { pending: false },
+          stateSince: undefined,
         };
       }
       const since = tracker?.knownSince ?? firstStartNoneTime(events, now);
