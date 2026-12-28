@@ -31,11 +31,13 @@ export function renderTargetsCliWrapper(): string {
   return `#!/usr/bin/env python3
 ${targetsWrapperMarker}
 import base64
+import errno
 import hashlib
 import http.client
 import json
 import math
 import os
+import select
 import signal
 import socket
 import sys
@@ -58,20 +60,58 @@ class UnixHTTPConnection(http.client.HTTPConnection):
         self.sock = sock
 
 
+class EarlyBrokerResponse(OSError):
+    """Raised when the broker already wrote an HTTP response mid-upload (e.g. 413)."""
+
+
 class ChunkedStreamWriter:
-    """File-like writer that streams bytes as HTTP/1.1 chunked encoding."""
+    """File-like writer that streams bytes as HTTP/1.1 chunked encoding and stops
+    immediately if the broker sends an early HTTP response mid-upload."""
 
     def __init__(self, conn: http.client.HTTPConnection):
         self._conn = conn
         self.total = 0
+        self.early_response = False
+
+    def _send_all_or_detect_response(self, data: bytes | bytearray | memoryview) -> None:
+        if self.early_response:
+            raise EarlyBrokerResponse(errno.EPIPE, "Broker sent an early response")
+        sock = getattr(self._conn, "sock", None)
+        if sock is None:
+            self._conn.send(data)
+            return
+        view = memoryview(data)
+        offset = 0
+        total_len = len(view)
+        prev_timeout = sock.gettimeout()
+        sock.setblocking(False)
+        try:
+            while offset < total_len:
+                rlist, wlist, _ = select.select([sock], [sock], [], prev_timeout)
+                if rlist:
+                    self.early_response = True
+                    raise EarlyBrokerResponse(errno.EPIPE, "Broker sent an early response")
+                if not wlist:
+                    raise socket.timeout("timed out writing sync payload")
+                try:
+                    sent = sock.send(view[offset:])
+                except BlockingIOError:
+                    continue
+                if sent == 0:
+                    raise BrokenPipeError(errno.EPIPE, "Broker closed connection")
+                offset += sent
+        finally:
+            try:
+                sock.settimeout(prev_timeout)
+            except OSError:
+                pass
 
     def write(self, data: bytes | bytearray | memoryview) -> int:
         if not data:
             return 0
         view = memoryview(data)
-        self._conn.send(f"{len(view):x}\\r\\n".encode("ascii"))
-        self._conn.send(view)
-        self._conn.send(b"\\r\\n")
+        frame = f"{len(view):x}\\r\\n".encode("ascii") + view.tobytes() + b"\\r\\n"
+        self._send_all_or_detect_response(frame)
         self.total += len(view)
         return len(view)
 
@@ -79,7 +119,7 @@ class ChunkedStreamWriter:
         pass
 
     def finish(self) -> None:
-        self._conn.send(b"0\\r\\n\\r\\n")
+        self._send_all_or_detect_response(b"0\\r\\n\\r\\n")
 
 
 def resolve_broker() -> tuple[str, str | None]:
@@ -413,7 +453,7 @@ def cmd_sync(args: list[str]) -> None:
                     full = os.path.join(local_dir, entry)
                     archive.add(full, arcname=entry, recursive=True)
             writer.finish()
-        except (BrokenPipeError, ConnectionResetError) as exc:
+        except (EarlyBrokerResponse, BrokenPipeError, ConnectionResetError) as exc:
             write_error = exc
         try:
             resp = conn.getresponse()
