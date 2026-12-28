@@ -1639,6 +1639,85 @@ Deno.test("Source cache replaces same-reference results when their canonical par
   }
 });
 
+Deno.test("TranscriptOwner.toolDetail fetches collapsed tool parts via session.part and caches across re-expand", async () => {
+  const f = fixture(policy);
+  try {
+    f.owner.setDemand({
+      scope: scope(),
+      sessions: [target("a")],
+      selected: target("a"),
+    });
+    await f.reply();
+    await f.reply();
+    const a = f.owner.get(target("a"))!;
+    f.owner.receive("server", {
+      t: "content",
+      sessionID: "a",
+      clock: { epoch: "fixture", seq: 1 },
+      event: {
+        op: "part.upsert",
+        messageID: "a-079",
+        part: {
+          kind: "tool",
+          id: "tool-collapsed",
+          call: {
+            tool: "bash",
+            callID: "c-1",
+            status: "completed",
+            command: "deno test",
+            output: "",
+            collapsed: true,
+            detailBytes: 4096,
+            time: { start: 1, end: 2 },
+          },
+        },
+      },
+    }, true);
+
+    const detail = a.toolDetail!("a-079", "tool-collapsed");
+    const release = detail.retain();
+    await turns();
+    const req = f.requests.find((r) => r.method === "session.part")!;
+    assert(req, "expected session.part request on expand");
+    assertEquals(req.params, {
+      sessionID: "a",
+      messageID: "a-079",
+      partID: "tool-collapsed",
+    });
+    f.requests.splice(f.requests.indexOf(req), 1);
+    replyRequest(f.connection.rpc, req, {
+      part: {
+        kind: "tool",
+        id: "tool-collapsed",
+        call: {
+          tool: "bash",
+          callID: "c-1",
+          status: "completed",
+          command: "deno test",
+          output: "all 42 tests passed",
+          time: { start: 1, end: 2 },
+        },
+      },
+    });
+    await turns();
+    assertEquals(detail.state.state, "ready");
+    if (detail.state.state === "ready" && detail.state.call.tool === "bash") {
+      assertEquals(detail.state.call.output, "all 42 tests passed");
+    }
+    // Collapse and re-expand must serve from cache without another session.part RPC.
+    release();
+    const reexpand = a.toolDetail!("a-079", "tool-collapsed").retain();
+    await turns();
+    assertEquals(
+      f.requests.filter((r) => r.method === "session.part").length,
+      0,
+    );
+    reexpand();
+  } finally {
+    f.stop();
+  }
+});
+
 Deno.test("tail readiness joins the newest baseline without traversing older history", async () => {
   const f = fixture(policy);
   try {
@@ -2738,6 +2817,117 @@ Deno.test("2.345: a stale prompt repair after session.selection never replaces t
       )?.model,
       neon,
     );
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("2.389: reconciling a newer newest page drops stale inbox messages and keeps still-queued ones", async () => {
+  const f = fixture(policy);
+  const queued = (id: string, created: number): Message => ({
+    id,
+    sessionID: "a",
+    role: "user",
+    time: { created },
+    inbox: { delivery: "queue" },
+    parts: [],
+  });
+  const historyMsg = (id: string, created: number): Message => ({
+    id,
+    sessionID: "a",
+    role: "user",
+    time: { created },
+    parts: [],
+  });
+  try {
+    f.owner.setDemand({
+      scope: scope(),
+      sessions: [target("a")],
+      selected: target("a"),
+    });
+    const transcript = f.owner.get(target("a"))!;
+    // Yesterday's newest page had committed history plus a queued inbox prompt (9:32 PM).
+    const yesterday = [
+      historyMsg("m01", 100),
+      historyMsg("m02", 200),
+      queued("msg_yesterday_queue", 300),
+    ];
+    replyRequest(
+      f.connection.rpc,
+      f.requests.shift()!,
+      fixturePage("a", yesterday),
+    );
+    await turns();
+    assertEquals(transcript.state.messageIDs.at(-1), "msg_yesterday_queue");
+    assertEquals([...transcript.state.queuedIDs], ["msg_yesterday_queue"]);
+    assertEquals(transcript.state.headRevision, 1);
+
+    // Later today (10:54 AM): yesterday's prompt already promoted and scrolled above the
+    // newest 10 messages; the newest page has 10 newer normal messages and zero inbox entries.
+    const today = Array.from(
+      { length: 10 },
+      (_, i) => historyMsg(`today_${i}`, 10_000 + i),
+    );
+    const refresh = transcript.refetch();
+    const request = f.requests.shift()!;
+    replyRequest(
+      f.connection.rpc,
+      request,
+      {
+        ...fixturePage("a", [
+          historyMsg("m01", 100),
+          historyMsg("m02", 200),
+          historyMsg("msg_yesterday_queue", 500),
+          ...today,
+        ]),
+        items: today,
+        older: "before-today",
+        from: { epoch: "fixture-2", seq: 1 },
+        clock: { epoch: "fixture-2", seq: 1 },
+      },
+    );
+    await refresh;
+    await turns();
+    assertEquals(transcript.state.headRevision, 2);
+    assertEquals(
+      transcript.state.messagesByID["msg_yesterday_queue"],
+      undefined,
+    );
+    assertEquals(
+      transcript.state.messageIDs.includes("msg_yesterday_queue"),
+      false,
+    );
+    assertEquals(
+      transcript.state.content.messages.some(({ id }) =>
+        id === "msg_yesterday_queue"
+      ),
+      false,
+    );
+    assertEquals([...transcript.state.queuedIDs], []);
+    assertEquals(transcript.state.messageIDs.at(-1), "today_9");
+
+    // A still-queued inbox message present in a fresh newest page stays pinned at the bottom.
+    const stillWaiting = queued("msg_still_queued", 20_000);
+    f.requests.length = 0;
+    const refresh2 = transcript.refetch();
+    const request2 = f.requests.shift()!;
+    assertEquals((request2.params as { before?: string }).before, undefined);
+    replyRequest(
+      f.connection.rpc,
+      request2,
+      {
+        ...fixturePage("a", [...today, stillWaiting]),
+        items: [...today, stillWaiting],
+        older: "before-today",
+        from: { epoch: "fixture-3", seq: 1 },
+        clock: { epoch: "fixture-3", seq: 1 },
+      },
+    );
+    await refresh2;
+    await turns();
+    assertEquals(transcript.state.headRevision, 3);
+    assertEquals(transcript.state.messageIDs.at(-1), "msg_still_queued");
+    assertEquals([...transcript.state.queuedIDs], ["msg_still_queued"]);
   } finally {
     f.stop();
   }

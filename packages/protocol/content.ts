@@ -128,6 +128,11 @@ export interface ToolBase {
   output?: string;
   outputContent?: ToolResult;
   selectionIntent?: { agent: string };
+  /** True when the server stripped bulky detail fields for a collapsed wire summary;
+   * expanding the tool fetches the full part via `session.part`. */
+  collapsed?: true;
+  /** Approximate UTF-8 byte size of the omitted detail payload when `collapsed` is true. */
+  detailBytes?: number;
 }
 export interface BashCall extends ToolBase {
   tool: "bash";

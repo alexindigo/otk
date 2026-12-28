@@ -8,9 +8,11 @@ import {
 import { onBrowserStorageUnavailable } from "../browser-storage.ts";
 import {
   buildCachedTranscript,
+  type CachedTranscript,
   createMemoryCacheStorage,
   estimateTranscriptBytes,
   fitTranscriptBodies,
+  isTransientInboxMessage,
   joinTranscriptUse,
   LocalCache,
   MAX_CACHED_TRANSCRIPT_ITEMS,
@@ -20,6 +22,7 @@ import {
   selectCachedProjectPreview,
   selectTranscriptEvictions,
   selectWarmTranscripts,
+  stripTransientInboxMessages,
   TRANSCRIPT_SNAPSHOT_SCHEMA,
 } from "../local-cache.ts";
 
@@ -821,4 +824,131 @@ Deno.test("LocalCache reads the page's principal only when no store is given", (
     if (previous) Object.defineProperty(globalThis, "localStorage", previous);
     else Reflect.deleteProperty(globalThis, "localStorage");
   }
+});
+
+Deno.test("LocalCache strips transient inbox messages on both save and read", async () => {
+  const origin = "http://example.test";
+  const storage = createMemoryCacheStorage();
+  const principalStore = fakePrincipalStore();
+  const committed: Message = {
+    id: "m-committed",
+    sessionID: "s1",
+    role: "user",
+    time: { created: 1 },
+    parts: [],
+  };
+  const queuedUser: Message = {
+    id: "m-queued",
+    sessionID: "s1",
+    role: "user",
+    inbox: { delivery: "queue" },
+    time: { created: 2 },
+    parts: [],
+  };
+  const inboxSource: Message = {
+    id: "m-inbox-source",
+    sessionID: "s1",
+    role: "context",
+    source: { kind: "harness/inbox" },
+    time: { created: 3 },
+    parts: [],
+  };
+
+  assertEquals(isTransientInboxMessage(committed), false);
+  assertEquals(isTransientInboxMessage(queuedUser), true);
+  assertEquals(isTransientInboxMessage(inboxSource), true);
+  assertEquals(
+    stripTransientInboxMessages([committed, queuedUser, inboxSource]).map((m) =>
+      m.id
+    ),
+    ["m-committed"],
+  );
+
+  // buildCachedTranscript drops transient inbox rows and omits resume when
+  // stripped so a reload never resumes past an excluded live queue row.
+  const builtWithQueue = buildCachedTranscript(
+    "s1",
+    [committed, queuedUser, inboxSource],
+    {
+      digests: {
+        "m-committed": "d1",
+        "m-queued": "d2",
+        "m-inbox-source": "d3",
+      },
+      resume: {
+        position,
+        first: "m-committed",
+        older: null,
+        boundaries: [],
+      },
+    },
+    10,
+  );
+  assertEquals(builtWithQueue.items.map((m) => m.id), ["m-committed"]);
+  assertEquals(builtWithQueue.digests, { "m-committed": "d1" });
+  assertEquals(builtWithQueue.resume, undefined);
+
+  // Save path never persists transient inbox items.
+  const writer = new LocalCache(origin, { storage, principalStore });
+  writer.setPrincipal("alice");
+  await writer.saveTranscript("s1", [committed, queuedUser, inboxSource]);
+  assertEquals(writer.transcript("s1")?.items.map((m) => m.id), [
+    "m-committed",
+  ]);
+  const storedAfterSave = await storage.get<CachedTranscript>("transcripts", [
+    origin,
+    "alice",
+    "s1",
+  ]);
+  assertEquals(storedAfterSave?.items.map((m) => m.id), ["m-committed"]);
+
+  // Pre-existing stale inbox rows in IndexedDB are stripped on loadTranscript and rewritten clean.
+  const staleItems = [committed, queuedUser, inboxSource];
+  await storage.put("transcripts", [origin, "alice", "s-stale"], {
+    sessionID: "s-stale",
+    items: staleItems,
+    bytes: estimateTranscriptBytes(staleItems),
+    viewedAt: 100,
+  });
+  const loader = new LocalCache(origin, { storage, principalStore });
+  const loaded = await loader.loadTranscript("s-stale");
+  assertEquals(loaded?.items.map((m) => m.id), ["m-committed"]);
+  assertEquals(loaded?.bytes, estimateTranscriptBytes([committed]));
+  const storedAfterLoad = await storage.get<CachedTranscript>("transcripts", [
+    origin,
+    "alice",
+    "s-stale",
+  ]);
+  assertEquals(storedAfterLoad?.items.map((m) => m.id), ["m-committed"]);
+
+  // Schema-2 stored entries with stale inbox rows also strip them, drop resume,
+  // filter digests, and rewrite clean when warmed via warmTranscripts.
+  await storage.put("transcripts", [origin, "alice", "s-warm"], {
+    schema: TRANSCRIPT_SNAPSHOT_SCHEMA,
+    sessionID: "s-warm",
+    items: staleItems,
+    digests: { "m-committed": "d1", "m-queued": "d2" },
+    resume: {
+      position,
+      first: "m-committed",
+      older: null,
+      boundaries: [],
+    },
+    bytes: estimateTranscriptBytes(staleItems),
+    viewedAt: 200,
+    savedAt: 200,
+  });
+  const warmer = new LocalCache(origin, { storage, principalStore });
+  await warmer.warmTranscripts(() => true);
+  assertEquals(warmer.transcript("s-warm")?.items.map((m) => m.id), [
+    "m-committed",
+  ]);
+  assertEquals(warmer.transcript("s-warm")?.digests, { "m-committed": "d1" });
+  assertEquals(warmer.transcript("s-warm")?.resume, undefined);
+  const storedAfterWarm = await storage.get<CachedTranscript>(
+    "transcripts",
+    [origin, "alice", "s-warm"],
+  );
+  assertEquals(storedAfterWarm?.items.map((m) => m.id), ["m-committed"]);
+  assertEquals(storedAfterWarm?.resume, undefined);
 });

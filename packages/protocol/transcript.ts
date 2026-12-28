@@ -232,6 +232,9 @@ export interface MessagePageInput {
   /** Bodies the reader holds exactly as delivered. An empty list asks for
    * digests only. Send it when the welcome offers `transcriptBodyDigests`. */
   known?: MessageBodyDigest[];
+  /** Ship collapsed summaries for bulky completed tool calls (default true).
+   * Pass `false` to request full tool bodies inline. */
+  collapsedTools?: boolean;
 }
 export interface HeldMessageWindow {
   generation: number;

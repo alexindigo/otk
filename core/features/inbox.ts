@@ -654,6 +654,8 @@ export class InboxFeature implements FrameSource {
       if (directory) {
         keys.add(entityKey("task", taskEntityID("discovered", directory)));
       }
+      const sessionKey = entityKey("session", id);
+      if (this.states.get(sessionKey)) keys.add(sessionKey);
     }
     return {
       inbox: {

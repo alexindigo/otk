@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertStrictEquals, assertThrows } from "@std/assert";
 import type { Message, MessagePage } from "@otk/protocol";
-import { createAcquiredRange } from "../acquired-range.ts";
+import {
+  createAcquiredRange,
+  staleInboxMessageIDs,
+} from "../acquired-range.ts";
 import { createTranscriptProjection } from "../transcript-projection.ts";
 
 const messages = (...positions: number[]): Message[] =>
@@ -25,6 +28,24 @@ const queued = (n: number, created = n): Message => ({
   role: "user",
   time: { created },
   inbox: { delivery: "queue" },
+});
+
+Deno.test("2.389: staleInboxMessageIDs returns only held inbox messages omitted from the newest page", () => {
+  const yesterdayQueued = queued(1, 1_000);
+  const stillQueued = queued(2, 2_000);
+  const held = [...messages(0), yesterdayQueued, stillQueued];
+  const newerPage = [...messages(10, 11, 12, 13, 14, 15, 16, 17, 18, 19)];
+  assertEquals(staleInboxMessageIDs(held, newerPage), ["m1", "m2"]);
+  assertEquals(
+    staleInboxMessageIDs(held, [...newerPage, stillQueued]),
+    ["m1"],
+  );
+  // A promoted prompt that still appears in the newest page is not stale.
+  const promoted = { ...messages(1)[0], time: { created: 1_500 } };
+  assertEquals(
+    staleInboxMessageIDs(held, [promoted, ...newerPage, stillQueued]),
+    [],
+  );
 });
 
 Deno.test("a disjoint head retires every queue row it no longer lists", () => {
