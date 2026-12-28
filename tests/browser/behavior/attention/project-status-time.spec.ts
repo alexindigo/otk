@@ -13,6 +13,15 @@ test(
     tag: ["@attention", "@projects", "@isolated"],
   },
   async ({ isolatedState: state, page }, info) => {
+    const welcomes: { build: string; instance: string }[] = [];
+    page.on("websocket", (socket) => {
+      if (!new URL(socket.url()).pathname.endsWith("/api/ws")) return;
+      socket.on("framereceived", ({ payload }) => {
+        if (typeof payload !== "string") return;
+        const frame = JSON.parse(payload);
+        if (frame.t === "welcome") welcomes.push(frame.sidecar);
+      });
+    });
     const root = path.dirname(state.directory);
     const finSeed = await state.controller.call<{
       id: string;
@@ -209,12 +218,18 @@ test(
       await page.setViewportSize({ width: 1440, height: 1000 });
       await setTextSize(state, page, "100");
 
-      // 5. Restart OTK sidecar and verify ALL 4 projects keep their exact stateSince!
+      // 5. Restart OTK sidecar, wait for the browser to reconnect to the new
+      // sidecar instance, and verify ALL 4 projects keep their exact stateSince!
+      expect(welcomes.length).toBeGreaterThan(0);
+      const beforeInstance = welcomes.at(-1)!.instance;
       await new Promise((resolve) => setTimeout(resolve, 1500));
       await state.controller.call("restart", {
         lease: state.lease.lease,
         target: "sidecar",
       });
+      await expect.poll(() => welcomes.at(-1)?.instance).not.toBe(
+        beforeInstance,
+      );
 
       await expect(row(dirs.working)).toHaveAttribute("data-rollup", "working");
       await expect(row(dirs.blocked)).toHaveAttribute("data-rollup", "blocked");

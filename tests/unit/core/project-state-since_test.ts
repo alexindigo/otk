@@ -36,6 +36,7 @@ import {
   clampProjectStateTime,
   decideProjectStateSince,
   firstStartNoneTime,
+  liveTransitionTime,
   parseStoredProjectStates,
   pendingEventTime,
   projectEventTime,
@@ -1471,15 +1472,19 @@ test("direct-connected adapters settle immediately while historyStarted adapters
 
 test("Gap 1: finished -> none while a contributing adapter is stale or unavailable records now and stores it", async () => {
   assertEquals(
-    staleRealEventTime("none", "finished", 1_000, {}, 5_000),
+    staleRealEventTime("none", "finished", 1_000, {}, 5_000, true),
     5_000,
   );
   assertEquals(
-    staleRealEventTime("none", "working", 1_000, {}, 5_000),
+    staleRealEventTime("none", "finished", 1_000, {}, 5_000, false),
     undefined,
   );
   assertEquals(
-    staleRealEventTime("none", "blocked", 1_000, {}, 5_000),
+    staleRealEventTime("none", "working", 1_000, {}, 5_000, false),
+    undefined,
+  );
+  assertEquals(
+    staleRealEventTime("none", "blocked", 1_000, {}, 5_000, false),
     undefined,
   );
 
@@ -2105,3 +2110,221 @@ test("B3 #1: projects.inactive and all write paths into #project defer status wr
   }
 });
 
+test("B3 #2: live status changes use event time only if later than the previous state's known time, else now", async () => {
+  assertEquals(
+    liveTransitionTime("working", 20_000, { runStartedAt: 10_000 }, 30_000),
+    30_000,
+  );
+  assertEquals(
+    liveTransitionTime("working", 10_000, { runStartedAt: 25_000 }, 30_000),
+    25_000,
+  );
+  assertEquals(
+    liveTransitionTime("finished", 30_000, { latestFinish: 15_000 }, 40_000),
+    40_000,
+  );
+  assertEquals(
+    liveTransitionTime("finished", 15_000, { latestFinish: 35_000 }, 40_000),
+    35_000,
+  );
+
+  const dir = await fixture();
+  const timer = makeClock(10_000);
+  const env = createInboxEnv(dir, "local", timer.clock);
+  env.stores.projects.add("local", "/p-live");
+  const feature = env.open();
+  try {
+    // 1. Run starts at 10_000 -> working since 10_000.
+    env.index.upsert(
+      session("s-run", "/p-live", {
+        status: "busy",
+        activity: {
+          work: {
+            keys: ["run-1"],
+            fresh: true,
+            items: [{
+              id: "run-1",
+              kind: "execution",
+              label: "Run",
+              title: "r1",
+              startedAt: 10_000,
+            }],
+          },
+        },
+      }),
+    );
+    assertEquals(
+      feature.states.get(entityKey("project", "/p-live"))?.stateSince,
+      10_000,
+    );
+
+    // 2. Question arrives at 20_000 -> blocked since 20_000.
+    timer.setWall(20_000);
+    env.index.upsert(
+      session("s-run", "/p-live", {
+        status: "busy",
+        activity: {
+          work: {
+            keys: ["run-1"],
+            fresh: true,
+            items: [{
+              id: "run-1",
+              kind: "execution",
+              label: "Run",
+              title: "r1",
+              startedAt: 10_000,
+            }],
+          },
+          inputs: { keys: ["q-1"], fresh: true },
+        },
+      }),
+    );
+    assertEquals(
+      feature.states.get(entityKey("project", "/p-live"))?.state,
+      "blocked",
+    );
+    assertEquals(
+      feature.states.get(entityKey("project", "/p-live"))?.stateSince,
+      20_000,
+    );
+
+    // 3. Unblocked at 30_000 with same run (startedAt 10_000 < 20_000) -> working since 30_000 (now)!
+    timer.setWall(30_000);
+    env.index.upsert(
+      session("s-run", "/p-live", {
+        status: "busy",
+        activity: {
+          work: {
+            keys: ["run-1"],
+            fresh: true,
+            items: [{
+              id: "run-1",
+              kind: "execution",
+              label: "Run",
+              title: "r1",
+              startedAt: 10_000,
+            }],
+          },
+          inputs: { keys: [], fresh: true },
+        },
+      }),
+    );
+    assertEquals(
+      feature.states.get(entityKey("project", "/p-live"))?.state,
+      "working",
+    );
+    assertEquals(
+      feature.states.get(entityKey("project", "/p-live"))?.stateSince,
+      30_000,
+    );
+
+    // 4. Older unseen finish (from 15_000) arriving while working (since 30_000)
+    // transitions working -> finished at 35_000 (now, NOT 15_000)!
+    timer.setWall(35_000);
+    env.index.upsert(
+      session("s-old-fin", "/p-live", {
+        status: "idle",
+        activity: { terminal: 15_000, outcome: "succeeded" },
+      }),
+    );
+    assertEquals(
+      feature.states.get(entityKey("project", "/p-live"))?.state,
+      "finished",
+    );
+    assertEquals(
+      feature.states.get(entityKey("project", "/p-live"))?.stateSince,
+      35_000,
+    );
+
+    // 5. Blocker arrives at 40_000 (blocked since 40_000), then clears at 50_000
+    // exposing the older unseen finish (15_000 < 40_000) -> finished since 50_000 (now)!
+    timer.setWall(40_000);
+    env.index.upsert(
+      session("s-run", "/p-live", {
+        status: "busy",
+        activity: {
+          work: { keys: ["run-1"], fresh: true },
+          inputs: { keys: ["q-2"], fresh: true },
+        },
+      }),
+    );
+    assertEquals(
+      feature.states.get(entityKey("project", "/p-live"))?.state,
+      "blocked",
+    );
+    assertEquals(
+      feature.states.get(entityKey("project", "/p-live"))?.stateSince,
+      40_000,
+    );
+    timer.setWall(50_000);
+    env.index.upsert(
+      session("s-run", "/p-live", {
+        status: "idle",
+        activity: {
+          work: { keys: [], fresh: true },
+          inputs: { keys: [], fresh: true },
+        },
+      }),
+    );
+    assertEquals(
+      feature.states.get(entityKey("project", "/p-live"))?.state,
+      "finished",
+    );
+    assertEquals(
+      feature.states.get(entityKey("project", "/p-live"))?.stateSince,
+      50_000,
+    );
+    assertEquals(env.statusStore.list("local").get("/p-live"), {
+      state: "finished",
+      since: 50_000,
+    });
+  } finally {
+    feature.close();
+    await env.db.close();
+  }
+});
+
+test("B3 #3: a pending stored finish is not treated as acknowledged while its owning adapter is stale or unavailable", async () => {
+  for (const mode of ["stale", "unavailable"] as const) {
+    const dir = await fixture();
+    const day1 = 1_000_000;
+    const day4 = 4_000_000;
+    const timer = makeClock(day4);
+    const env = createInboxEnv(dir, "local", timer.clock);
+    env.stores.projects.add("local", "/p-pending-fin");
+    env.statusStore.set("local", "/p-pending-fin", "finished", day1);
+    env.resetWrites();
+
+    const feature = env.open();
+    try {
+      feature.instanceConnection("other", "connecting");
+      env.index.projectSeeds([{
+        directory: "/p-pending-fin",
+        hasSessions: true,
+        sessionCount: 1,
+        lastActivity: day1,
+        authority: "unknown",
+      }], "other");
+      if (mode === "stale") {
+        feature.instanceConnection("other", "reconnecting");
+        env.index.projectAuthority("stale", "other");
+      } else {
+        feature.instanceConnection("other", "unavailable");
+      }
+      // Stored row was pending (never observed as finished in this server process).
+      // Reading none while "other" is stale/unavailable must keep stored finished at day1 with 0 writes.
+      assertEquals(
+        feature.states.get(entityKey("project", "/p-pending-fin"))?.stateSince,
+        day1,
+      );
+      assertEquals(env.statusStore.list("local").get("/p-pending-fin"), {
+        state: "finished",
+        since: day1,
+      });
+      assertEquals(env.writes(), 0);
+    } finally {
+      feature.close();
+      await env.db.close();
+    }
+  }
+});

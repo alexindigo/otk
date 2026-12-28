@@ -112,6 +112,26 @@ export function pendingEventTime(
   return undefined;
 }
 
+/** Event time on a live state change: use the event's own timestamp only when
+ * it is later than the previous state's known time; otherwise the change
+ * happened now (Addendum B3 #2). */
+export function liveTransitionTime(
+  state: ProjectStatus,
+  previousSince: number | undefined,
+  events: ProjectStateEvents,
+  now: number,
+): number {
+  const safeNow = Math.floor(now);
+  const eventTime = pendingEventTime(state, events, safeNow);
+  if (
+    eventTime !== undefined &&
+    (previousSince === undefined || eventTime > previousSince)
+  ) {
+    return eventTime;
+  }
+  return safeNow;
+}
+
 /** Return a real new event timestamp that occurred after knownSince while another
  * contributing adapter is stale, or undefined when not proven newer (Addendum B2 #2). */
 export function staleRealEventTime(
@@ -120,14 +140,15 @@ export function staleRealEventTime(
   knownSince: number | undefined,
   events: ProjectStateEvents,
   now: number,
+  observedFinish = false,
 ): number | undefined {
   if (state === knownState) return undefined;
   const safeNow = Math.floor(now);
   if (state === "none") {
     // Losing an adapter drops working and blocked, never finished; a finished
-    // -> none transition while stale means the user acknowledged the finish.
-    return knownState === "finished" && Number.isSafeInteger(safeNow) &&
-        safeNow > 0
+    // -> none transition while stale is a real acknowledgement only when this
+    // server process itself observed that finish (settled, not pending).
+    return observedFinish && Number.isSafeInteger(safeNow) && safeNow > 0
       ? safeNow
       : undefined;
   }
@@ -207,12 +228,14 @@ export function decideProjectStateSince(
   if (stale) {
     const knownState = tracker?.knownState ?? tracker?.stored?.state;
     const knownSince = tracker?.knownSince ?? tracker?.stored?.since;
+    const observedFinish = tracker?.knownState === "finished";
     const freshEvent = staleRealEventTime(
       state,
       knownState,
       knownSince,
       events,
       now,
+      observedFinish,
     );
     if (freshEvent !== undefined) {
       const nextStored: StoredProjectState = { state, since: freshEvent };
@@ -321,7 +344,9 @@ export function decideProjectStateSince(
         stateSince: pendingEventTime(state, events, now),
       };
     }
-    const since = projectEventTime(state, events, now);
+    const since = tracker?.knownState !== undefined
+      ? liveTransitionTime(state, tracker.knownSince, events, now)
+      : projectEventTime(state, events, now);
     const nextStored: StoredProjectState = { state, since };
     return {
       tracker: {
@@ -344,7 +369,7 @@ export function decideProjectStateSince(
   }
 
   // Live state change from a known earlier state.
-  const since = projectEventTime(state, events, now);
+  const since = liveTransitionTime(state, tracker.knownSince, events, now);
   const nextStored: StoredProjectState = { state, since };
   return {
     tracker: {
