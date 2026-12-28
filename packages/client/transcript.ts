@@ -665,28 +665,44 @@ export function shouldDeferPagingForNewest(cause: NewestCause): boolean {
     cause === "resume-miss";
 }
 
-/** Decide the next `error` / `pageError` values when an older-page read fails,
- * preserving any existing newest/continuity error while continuity is missing. */
+/** Decide the next `error`, `pageError`, and `retryOlderPage` values when an
+ * older-page read fails, preserving any existing newest/continuity error and
+ * keeping its Retry aimed at the newest read while deferring the older load. */
 export function nextOlderPageFailureError(input: {
   recover: boolean;
   missing: boolean;
   existingError: FailureValue | undefined;
   existingPageError: FailureValue | undefined;
   olderFailure: FailureValue;
+  retryPage: (() => Promise<void>) | undefined;
 }): {
   error: FailureValue | undefined;
   pageError: FailureValue | undefined;
+  retryOlderPage: (() => Promise<void>) | undefined;
+  deferOlderRetry: boolean;
 } {
   if (input.missing && input.existingPageError !== undefined) {
     return {
       error: input.existingError,
       pageError: input.existingPageError,
+      retryOlderPage: undefined,
+      deferOlderRetry: input.retryPage !== undefined,
     };
   }
   if (input.recover) {
-    return { error: undefined, pageError: undefined };
+    return {
+      error: undefined,
+      pageError: undefined,
+      retryOlderPage: input.retryPage,
+      deferOlderRetry: input.retryPage !== undefined,
+    };
   }
-  return { error: input.olderFailure, pageError: input.olderFailure };
+  return {
+    error: input.olderFailure,
+    pageError: input.olderFailure,
+    retryOlderPage: input.retryPage,
+    deferOlderRetry: false,
+  };
 }
 
 /** Decide how an in-flight read settles when its signal aborted or another
@@ -1864,14 +1880,18 @@ export function createTranscript(
   };
   let pagingOp: PagingOperation | undefined;
   let pendingOlderRetry: (() => Promise<void>) | undefined;
+  let olderRetryAction: (() => Promise<void>) | undefined;
   const deferPagingForNewest = () => {
     if (!pagingOp) return;
     pagingOp.waitingForNewest = true;
     pagingOp.stepAbort?.abort();
     pagingOp.stepAbort = undefined;
   };
-  const retirePaging = () => {
-    pendingOlderRetry = undefined;
+  const retirePaging = (clearDeferred = true) => {
+    if (clearDeferred) {
+      pendingOlderRetry = undefined;
+      olderRetryAction = undefined;
+    }
     if (!pagingOp) return;
     const stale = pagingOp;
     pagingOp = undefined;
@@ -1994,6 +2014,12 @@ export function createTranscript(
   function readRecovered(): void {
     if (shouldResetReadRetry({ missing, behind: state.behind })) {
       resetReadRetry();
+      if (state.retryOlderPage !== undefined && state.pageError === undefined) {
+        olderRetryAction = undefined;
+        setState((draft) => {
+          draft.retryOlderPage = undefined;
+        });
+      }
     }
     retireReadNotice();
     retireDirectoryNotice();
@@ -2089,6 +2115,11 @@ export function createTranscript(
       draft.continuity = "missing";
       draft.load = undefined;
       if (!transient) {
+        if (!refused && olderRetryAction) {
+          pendingOlderRetry = olderRetryAction;
+        }
+        olderRetryAction = undefined;
+        draft.retryOlderPage = undefined;
         draft.pageError = draft.error = failure;
       } else if (!draft.retryOlderPage) {
         draft.pageError = draft.error = undefined;
@@ -2504,6 +2535,12 @@ export function createTranscript(
     if (!isPagingWaitingForNewest(pagingOp)) {
       if (pagingOp && shouldDeferPagingForNewest(cause)) {
         deferPagingForNewest();
+      } else if (cause === "retry") {
+        // User Retry recovers the head first; keep any deferred older load so
+        // it runs automatically once the newest read succeeds.
+        retirePaging(false);
+        olderRetryAction = undefined;
+        bridging = undefined;
       } else if (!shouldDeferPagingForNewest(cause)) {
         retirePaging();
         bridging = undefined;
@@ -3837,6 +3874,15 @@ export function createTranscript(
         newerRetryCapped = false;
         cancelReadRetry();
         clearResumeTimer();
+        if (
+          state.retryOlderPage !== undefined && state.pageError === undefined
+        ) {
+          pendingOlderRetry = undefined;
+          olderRetryAction = undefined;
+          setState((draft) => {
+            draft.retryOlderPage = undefined;
+          });
+        }
         resuming =
           connection(sidecarId).resumingTranscript?.(target.sessionID) ?? false;
         if (resuming) {
@@ -4135,9 +4181,13 @@ export function createTranscript(
       if (acquired.next !== undefined && !missing) return paginate();
       const lifetime = generation;
       const work = reacquireNewest("head-repair").then(() => {
-        if (generation !== lifetime || state.pageError) return;
-        if (!missing) return owner.bridge();
-        if (retry !== undefined) pendingOlderRetry = () => owner.bridge();
+        if (
+          generation !== lifetime || verdicts?.refused(target) !== undefined
+        ) return;
+        if (!missing && !state.pageError) return owner.bridge();
+        if (retry !== undefined || hasNewestPageError()) {
+          pendingOlderRetry = () => owner.bridge();
+        }
       }).finally(() => {
         if (repairingHead === work) repairingHead = undefined;
       });
@@ -4216,6 +4266,7 @@ export function createTranscript(
       for (const message of state.content.messages) visited.add(message.id);
     }
     const olderAbort = new AbortController();
+    olderRetryAction = undefined;
     if (pendingOlderRetry) {
       pendingOlderRetry = undefined;
       if (!missing && !state.behind) cancelReadRetry();
@@ -4520,32 +4571,39 @@ export function createTranscript(
             ? undefined
             : retry;
           const olderFailure = failureValue(error);
+          const nextErrors = nextOlderPageFailureError({
+            recover,
+            missing,
+            existingError: state.error,
+            existingPageError: state.pageError,
+            olderFailure,
+            retryPage,
+          });
+          const olderLoader = () =>
+            paginate(failedGap, requested, undefined, 1, cursor);
+          olderRetryAction = nextErrors.retryOlderPage
+            ? olderLoader
+            : undefined;
           setState((draft) => {
-            const nextErrors = nextOlderPageFailureError({
-              recover,
-              missing,
-              existingError: draft.error,
-              existingPageError: draft.pageError,
-              olderFailure,
-            });
             draft.paging = false;
             draft.load = undefined;
             draft.error = nextErrors.error;
             draft.pageError = nextErrors.pageError;
-            draft.retryOlderPage = retryPage;
+            draft.retryOlderPage = nextErrors.retryOlderPage;
             if (failedGap) {
               bridging = {
                 key: failedGap,
                 failure: recover ? undefined : olderFailure,
-                retry: retryPage,
+                retry: nextErrors.retryOlderPage,
               };
             }
             publishGaps(draft);
           });
-          if (recover) {
-            pendingOlderRetry = () =>
-              paginate(failedGap, requested, undefined, 1, cursor);
-            schedule(() => void retry());
+          if (nextErrors.deferOlderRetry) {
+            pendingOlderRetry = olderLoader;
+            if (recover && nextErrors.retryOlderPage) {
+              schedule(() => void retry());
+            }
           }
         }
       }
