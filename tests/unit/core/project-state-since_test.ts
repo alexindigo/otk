@@ -31,6 +31,7 @@ import {
   entityKey,
   INBOX_PACKET_BYTES,
   type IndexMetadata,
+  type ProjectStatus,
 } from "@otk/protocol";
 import {
   clampProjectStateTime,
@@ -40,8 +41,11 @@ import {
   parseStoredProjectStates,
   pendingEventTime,
   projectEventTime,
+  type ProjectStateEvents,
+  type ProjectStateTracker,
   settledNoneTime,
   staleRealEventTime,
+  type StoredProjectState,
 } from "../../../core/index/project-state-since.ts";
 import {
   entityPublishesInSnapshot,
@@ -835,7 +839,18 @@ test("first start with no stored rows backfills none from finish then lastActivi
       feature.states.get(entityKey("project", "/p-empty"))?.stateSince,
       undefined,
     );
-    assertEquals(env.writes(), 0);
+    // Addendum B5 #3: first-start none with known time is stored so a restart
+    // keeps it; empty projects with no known time stay unstored.
+    assertEquals(env.statusStore.list("local").get("/p-fin-seen"), {
+      state: "none",
+      since: 70_000,
+    });
+    assertEquals(env.statusStore.list("local").get("/p-seed"), {
+      state: "none",
+      since: 55_000,
+    });
+    assertEquals(env.statusStore.list("local").get("/p-empty"), undefined);
+    assertEquals(env.writes(), 2);
   } finally {
     feature.close();
     await env.db.close();
@@ -1398,8 +1413,8 @@ test("B2 #5: failed project status writes are reported through db.observerError 
       feature.states.get(entityKey("project", "/p-fail"))?.stateSince,
       9_000,
     );
-    assertEquals(reported.length, 1);
-    assert(reported[0] instanceof StorageFailure);
+    assert(reported.length >= 1);
+    assert(reported.every((err) => err instanceof StorageFailure));
   } finally {
     feature.close();
     await env.db.close();
@@ -2482,4 +2497,504 @@ test("B4 #2: rolled-back status write marks tracker unstored so the next observa
     feature.close();
     await env.db.close();
   }
+});
+
+test("B5 #2 (#5070581367): a stored row matching an early observation stays pending until settling ends", async () => {
+  const dir = await fixture();
+  const timer = makeClock(200_000);
+  const env = createInboxEnv(dir, "local", timer.clock);
+  env.stores.projects.add("local", "/p-match-settle");
+  env.statusStore.set("local", "/p-match-settle", "finished", 40_000);
+  env.resetWrites();
+
+  const feature = env.open();
+  try {
+    feature.instanceConnection("host", "connecting");
+    env.ownership.claim("s-ms", "host");
+    // Early observation matches stored finished while still settling.
+    env.index.upsert(
+      session("s-ms", "/p-match-settle", {
+        status: "idle",
+        activity: { terminal: 40_000, outcome: "succeeded" },
+      }),
+    );
+    feature.summaries.restoreFinishes([["s-ms", "/p-match-settle", 40_000]]);
+    assertEquals(
+      feature.states.get(entityKey("project", "/p-match-settle"))?.stateSince,
+      40_000,
+    );
+    // Transient none during startup settling (e.g. before restored finish settles).
+    feature.states.session(
+      session("s-ms", "/p-match-settle", { status: "idle" }),
+      0,
+      0,
+    );
+    assertEquals(env.writes(), 0);
+    assertEquals(env.statusStore.list("local").get("/p-match-settle"), {
+      state: "finished",
+      since: 40_000,
+    });
+    // Real finished arrives and startup settles: stored 40_000 survives with zero writes.
+    feature.states.session(
+      session("s-ms", "/p-match-settle", {
+        status: "idle",
+        activity: { terminal: 40_000, outcome: "succeeded" },
+      }),
+      0,
+      40_000,
+    );
+    feature.unseenRestored("host");
+    feature.bootstrapComplete("host");
+    assertEquals(
+      feature.states.get(entityKey("project", "/p-match-settle"))?.stateSince,
+      40_000,
+    );
+    assertEquals(env.statusStore.list("local").get("/p-match-settle"), {
+      state: "finished",
+      since: 40_000,
+    });
+    assertEquals(env.writes(), 0);
+  } finally {
+    feature.close();
+    await env.db.close();
+  }
+});
+
+test("B5 #3 (#5070581372): first none with a known time is stored so restart keeps it; without known time it stays unstored", async () => {
+  const dir = await fixture();
+  const timer = makeClock(100_000);
+  {
+    const env = createInboxEnv(dir, "local", timer.clock);
+    env.stores.projects.add("local", "/p-known");
+    env.stores.projects.add("local", "/p-empty");
+    const feature = env.open();
+    try {
+      env.index.projectSeeds([
+        {
+          directory: "/p-known",
+          hasSessions: true,
+          sessionCount: 1,
+          lastActivity: 70_000,
+          authority: "current",
+        },
+        {
+          directory: "/p-empty",
+          hasSessions: false,
+          sessionCount: 0,
+          lastActivity: null,
+          authority: "current",
+        },
+      ], env.index.defaultInstance);
+      assertEquals(
+        feature.states.get(entityKey("project", "/p-known"))?.stateSince,
+        70_000,
+      );
+      assertEquals(env.statusStore.list("local").get("/p-known"), {
+        state: "none",
+        since: 70_000,
+      });
+      assertEquals(
+        feature.states.get(entityKey("project", "/p-empty"))?.stateSince,
+        undefined,
+      );
+      assertEquals(env.statusStore.list("local").get("/p-empty"), undefined);
+    } finally {
+      feature.close();
+      await env.db.close();
+    }
+  }
+  // Restart with a later lastActivity on /p-known: stored 70_000 survives!
+  timer.setWall(200_000);
+  {
+    const env = createInboxEnv(dir, "local", timer.clock);
+    const feature = env.open();
+    try {
+      env.index.projectSeeds([
+        {
+          directory: "/p-known",
+          hasSessions: true,
+          sessionCount: 1,
+          lastActivity: 150_000,
+          authority: "current",
+        },
+      ], env.index.defaultInstance);
+      assertEquals(
+        feature.states.get(entityKey("project", "/p-known"))?.stateSince,
+        70_000,
+      );
+      assertEquals(env.statusStore.list("local").get("/p-known"), {
+        state: "none",
+        since: 70_000,
+      });
+      assertEquals(env.writes(), 0);
+    } finally {
+      feature.close();
+      await env.db.close();
+    }
+  }
+});
+
+test("B5 #4 (#5070581356): a direct status write failing with StorageFailure marks projects unstored so recovery writes on next observation", async () => {
+  const dir = await fixture();
+  const timer = makeClock(10_000);
+  const reported: unknown[] = [];
+  const env = createInboxEnv(dir, "local", timer.clock, {
+    observerError: (err) => reported.push(err),
+  });
+  env.stores.projects.add("local", "/p-sf-retry");
+  const realSet = env.statusStore.set.bind(env.statusStore);
+  let failWrites = true;
+  env.statusStore.set = (user, directory, state, since, tx) => {
+    if (failWrites) {
+      throw new StorageFailure(
+        "full",
+        "otk.db",
+        "write",
+        new Error("disk full"),
+      );
+    }
+    return realSet(user, directory, state, since, tx);
+  };
+  const feature = env.open();
+  try {
+    const busySession = session("s-sf", "/p-sf-retry", {
+      status: "busy",
+      activity: {
+        work: {
+          keys: ["r-sf"],
+          fresh: true,
+          items: [{
+            id: "r-sf",
+            kind: "execution",
+            label: "Run",
+            title: "sf",
+            startedAt: 9_000,
+          }],
+        },
+      },
+    });
+    env.index.upsert(busySession);
+    assertEquals(
+      feature.states.get(entityKey("project", "/p-sf-retry"))?.stateSince,
+      9_000,
+    );
+    assert(reported.length >= 1);
+    assert(reported.every((err) => err instanceof StorageFailure));
+    assertEquals(env.statusStore.list("local").get("/p-sf-retry"), undefined);
+
+    // Storage recovers; next observation of the SAME state persists the row.
+    failWrites = false;
+    timer.setWall(12_000);
+    feature.states.session(busySession, 0, 0);
+    assertEquals(env.statusStore.list("local").get("/p-sf-retry"), {
+      state: "working",
+      since: 9_000,
+    });
+  } finally {
+    feature.close();
+    await env.db.close();
+  }
+});
+
+test("B5 #5: all observation orders up to length 4 preserve every status-time invariant", () => {
+  const STATES: readonly ProjectStatus[] = [
+    "none",
+    "working",
+    "blocked",
+    "finished",
+    "dependencies",
+  ];
+  const MODES: readonly { settling: boolean; stale: boolean; tag: string }[] = [
+    { settling: true, stale: false, tag: "settle" },
+    { settling: true, stale: true, tag: "settle+stale" },
+    { settling: false, stale: false, tag: "live" },
+    { settling: false, stale: true, tag: "stale" },
+  ];
+  const T_STORED = 50_000;
+  const STARTS: readonly {
+    name: string;
+    tracker?: ProjectStateTracker;
+    dbRow?: StoredProjectState;
+  }[] = [
+    { name: "no-row", tracker: undefined, dbRow: undefined },
+    ...STATES.map((state) => ({
+      name: `stored:${state}`,
+      tracker: { stored: { state, since: T_STORED }, pending: true },
+      dbRow: { state, since: T_STORED },
+    })),
+    ...STATES.map((state) => ({
+      name: `rollback:${state}`,
+      tracker: {
+        pending: false,
+        knownState: state,
+        knownSince: T_STORED,
+        unstored: true,
+      },
+      dbRow: undefined,
+    })),
+  ];
+
+  const PROFILES: readonly {
+    name: string;
+    maxDepth: number;
+    events: ProjectStateEvents;
+    hasEventTimes: boolean;
+    hasFutureEvents: boolean;
+  }[] = [
+    {
+      name: "events-between",
+      maxDepth: 4,
+      events: {
+        runStartedAt: 60_000,
+        latestFinish: 70_000,
+        knownFinish: 70_000,
+        lastActivity: 80_000,
+      },
+      hasEventTimes: true,
+      hasFutureEvents: false,
+    },
+    {
+      name: "events-empty",
+      maxDepth: 3,
+      events: {},
+      hasEventTimes: false,
+      hasFutureEvents: false,
+    },
+    {
+      name: "events-older",
+      maxDepth: 3,
+      events: {
+        runStartedAt: 20_000,
+        latestFinish: 30_000,
+        knownFinish: 30_000,
+        lastActivity: 40_000,
+      },
+      hasEventTimes: true,
+      hasFutureEvents: false,
+    },
+    {
+      name: "events-future",
+      maxDepth: 3,
+      events: {
+        runStartedAt: 999_999,
+        latestFinish: 999_999,
+        knownFinish: 999_999,
+        lastActivity: 999_999,
+      },
+      hasEventTimes: true,
+      hasFutureEvents: true,
+    },
+  ];
+
+  const violations = new Map<string, string>();
+  const record = (kind: string, detail: string) => {
+    if (!violations.has(kind)) violations.set(kind, detail);
+  };
+
+  for (const profile of PROFILES) {
+    const walk = (
+      startName: string,
+      depth: number,
+      tracker: ProjectStateTracker | undefined,
+      dbRow: StoredProjectState | undefined,
+      lastSettledState: ProjectStatus | undefined,
+      lastSettledSince: number | undefined,
+      awaitingRetry: boolean,
+      trace: string[],
+    ) => {
+      if (depth >= profile.maxDepth) return;
+      const now = 100_000 + depth * 10_000;
+      for (const state of STATES) {
+        for (const mode of MODES) {
+          const decision = decideProjectStateSince({
+            state,
+            tracker,
+            events: profile.events,
+            stale: mode.stale,
+            settling: mode.settling,
+            now,
+          });
+          const stepLabel = `${state}/${mode.tag}@${now}`;
+          const nextTrace = [...trace, stepLabel];
+          const seq = `${profile.name} [${startName}] -> ${
+            nextTrace.join(" -> ")
+          }`;
+
+          // Rule 1: nothing is stored while settling.
+          if (mode.settling && decision.persist !== undefined) {
+            record(
+              `persist-while-settling:${mode.tag}`,
+              `${seq} persisted ${JSON.stringify(decision.persist)}`,
+            );
+          }
+
+          // Rule 4a: no time is in the future.
+          if (decision.stateSince !== undefined && decision.stateSince > now) {
+            record(
+              `future-stateSince:${mode.tag}`,
+              `${seq} stateSince=${decision.stateSince} > now=${now}`,
+            );
+          }
+          if (decision.persist && decision.persist.since > now) {
+            record(
+              `future-persist:${mode.tag}`,
+              `${seq} persist.since=${decision.persist.since} > now=${now}`,
+            );
+          }
+
+          // Rule 4b: none is `now` unless the state changed live (excluding
+          // future timestamps clamped to now, and non-event states settling
+          // into a different/unrecorded state).
+          if (!profile.hasFutureEvents && decision.stateSince === now) {
+            const liveChange = !mode.settling &&
+              tracker?.knownState !== undefined &&
+              state !== tracker.knownState &&
+              (!tracker.pending ||
+                (mode.stale && state === "none" &&
+                  tracker.knownState === "finished") ||
+                (mode.stale &&
+                  (state === "blocked" ||
+                    (state === "dependencies" &&
+                      tracker.knownState === "none"))));
+            const settledNewNonEventState = !mode.settling &&
+              (state === "blocked" ||
+                (!mode.stale && state === "dependencies") ||
+                (!mode.stale && !profile.hasEventTimes &&
+                  (state === "working" || state === "finished"))) &&
+              tracker?.stored?.state !== state;
+            if (!liveChange && !settledNewNonEventState) {
+              record(
+                `unexpected-now:${state}/${mode.tag}`,
+                `${seq} stateSince=now (${now}) without live state change (prev tracker=${
+                  JSON.stringify(tracker)
+                })`,
+              );
+            }
+          }
+
+          const nextDbRow = decision.persist ?? dbRow;
+          let nextSettledState = lastSettledState;
+          let nextSettledSince = lastSettledSince;
+          let nextAwaitingRetry = awaitingRetry;
+
+          if (!mode.settling && !mode.stale) {
+            // Rule 2: shown state's time never changes while settled state is unchanged.
+            if (
+              lastSettledState !== undefined && state === lastSettledState &&
+              decision.stateSince !== lastSettledSince
+            ) {
+              record(
+                `time-changed-same-settled-state:${state}`,
+                `${seq} was ${lastSettledSince}, became ${decision.stateSince}`,
+              );
+            }
+
+            // Rule 5: after a failed or rolled-back write, the next settled observation stores.
+            if (
+              awaitingRetry && decision.stateSince !== undefined &&
+              decision.persist === undefined
+            ) {
+              record(
+                `missing-retry-persist:${state}`,
+                `${seq} awaitingRetry=true stateSince=${decision.stateSince} persist=undefined`,
+              );
+            }
+
+            // Rule 3: restart after any settled step (new tracker from what was stored,
+            // same events) shows the same time as before and does not re-persist.
+            const restartedTracker: ProjectStateTracker | undefined = nextDbRow
+              ? { stored: nextDbRow, pending: true }
+              : undefined;
+            const afterRestart = decideProjectStateSince({
+              state,
+              tracker: restartedTracker,
+              events: profile.events,
+              stale: false,
+              settling: false,
+              now: now + 5_000,
+            });
+            if (afterRestart.stateSince !== decision.stateSince) {
+              record(
+                `restart-time-mismatch:${state}`,
+                `${seq} before=${decision.stateSince} afterRestart=${afterRestart.stateSince} dbRow=${
+                  JSON.stringify(nextDbRow)
+                }`,
+              );
+            }
+            if (afterRestart.persist !== undefined) {
+              record(
+                `restart-extra-persist:${state}`,
+                `${seq} afterRestart persisted ${
+                  JSON.stringify(afterRestart.persist)
+                } dbRow=${JSON.stringify(nextDbRow)}`,
+              );
+            }
+            // Also verify restart with a later lastActivity still preserves stored none time.
+            if (state === "none" && decision.stateSince !== undefined) {
+              const afterLaterActivity = decideProjectStateSince({
+                state: "none",
+                tracker: restartedTracker,
+                events: { ...profile.events, lastActivity: now + 2_000 },
+                stale: false,
+                settling: false,
+                now: now + 5_000,
+              });
+              if (afterLaterActivity.stateSince !== decision.stateSince) {
+                record(
+                  `restart-none-shifted-by-activity`,
+                  `${seq} before=${decision.stateSince} afterLaterActivity=${afterLaterActivity.stateSince} dbRow=${
+                    JSON.stringify(nextDbRow)
+                  }`,
+                );
+              }
+            }
+
+            nextSettledState = state;
+            nextSettledSince = decision.stateSince;
+            if (decision.persist !== undefined) nextAwaitingRetry = false;
+            else if (decision.stateSince === undefined) {
+              nextAwaitingRetry = false;
+            }
+          } else if (!mode.settling && mode.stale && decision.persist) {
+            // A real live transition while stale updates settled state & clears retry.
+            nextSettledState = state;
+            nextSettledSince = decision.stateSince;
+            nextAwaitingRetry = false;
+          }
+
+          walk(
+            startName,
+            depth + 1,
+            decision.tracker,
+            nextDbRow,
+            nextSettledState,
+            nextSettledSince,
+            nextAwaitingRetry,
+            nextTrace,
+          );
+        }
+      }
+    };
+
+    for (const start of STARTS) {
+      walk(
+        start.name,
+        0,
+        start.tracker,
+        start.dbRow,
+        undefined,
+        undefined,
+        !!start.tracker?.unstored,
+        [],
+      );
+    }
+  }
+
+  assertEquals(
+    [...violations.entries()],
+    [],
+    `All-orders violations:\n${
+      [...violations.entries()].map(([k, v]) => `- [${k}] ${v}`).join("\n")
+    }`,
+  );
 });

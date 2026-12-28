@@ -853,26 +853,27 @@ changes do no summary work. Inbox baselines include `summaries` and their
 independent revision; additive `inbox.summaries` frames publish changed
 projects. Automatic-permission coverage borrows the existing policy owner.
 `EntityStates` records each project's `stateSince` wall-clock ms (persisted per
-user and directory in `ProjectStatusStore` on real state changes only; status
-writes triggered inside an active `OtkDb.write` coalesce and flush once after
-commit, and are discarded on rollback; storage write failures report through
-`db.observerError` while updating the shown time). Startup and reconnect
-reconcile stored non-`none` rows per project once its contributing instances (or
-the default instance when none exist yet) finish `bootstrapComplete`,
-`unseenRestored`, and any active permission grace on that project; unavailable
-instances stop settling and count as stale. While stale, a real newer event
-(`runStartedAt`/`latestFinish` after the known time or a new blocker) still
-records; older uncovered states do not write and never borrow another state's
-time. `knownFinish` and `lastActivity` are read lazily only for pending or
-first-start `none`. Session hydration binds checkout membership before retiring
-a restored finish so project lamps never dip through `none`. Leased snapshots
-include quiet `project` entities carrying `stateSince`. Population authority is
-independent of supervision. Native presentation, inventory, and activity are
-partitioned by instance before aggregating at the shared checkout. Stale
-activity stops counting for the affected instance only. Archives borrow those
-checkout states and qualified native repository keys; recorded Git remote
-grouping still takes precedence. No row requires session metadata to render its
-lamp or counts.
+user and directory in `ProjectStatusStore` on real state changes and the first
+`none` with a known time; nothing is stored while settling; status writes
+triggered inside an active `OtkDb.write` coalesce and flush once after commit;
+rolled-back or failed writes mark the project unstored so the next observation
+retries, with storage write failures reported through `db.observerError` while
+updating the shown time). Startup and reconnect reconcile stored rows per
+project once its non-stale contributing instances (or the default instance when
+none exist yet) finish `bootstrapComplete`, `unseenRestored`, and any active
+permission grace on that project; stale and unavailable instances do not settle.
+While stale, a real newer event (`runStartedAt`/`latestFinish` after the known
+time or a new blocker) still records; older uncovered states do not write and
+never borrow another state's time. `knownFinish` and `lastActivity` are read
+lazily only for pending or first-start `none`. Session hydration binds checkout
+membership before retiring a restored finish so project lamps never dip through
+`none`. Leased snapshots include quiet `project` entities carrying `stateSince`.
+Population authority is independent of supervision. Native presentation,
+inventory, and activity are partitioned by instance before aggregating at the
+shared checkout. Stale activity stops counting for the affected instance only.
+Archives borrow those checkout states and qualified native repository keys;
+recorded Git remote grouping still takes precedence. No row requires session
+metadata to render its lamp or counts.
 
 Optional seed topology adds worktree leaves beneath their canonical repo. The
 summary owner preserves direct-checkout counts and deduplicates repo rollups;

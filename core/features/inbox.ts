@@ -981,7 +981,9 @@ export class InboxFeature implements FrameSource {
           const owners = this.summaries?.contributors(leaves) ??
             [this.index.defaultInstance];
           const stale = owners.some((id) => this.#instanceStale(id));
-          const settling = owners.some((id) => this.#instanceSettling(id));
+          const settling = owners.some((id) =>
+            !this.#instanceStale(id) && this.#instanceSettling(id)
+          );
           return {
             stale,
             settling,
@@ -1826,6 +1828,9 @@ export class InboxFeature implements FrameSource {
     } catch (error) {
       if (error instanceof StorageFailure) {
         store.db.observerError(error);
+        this.states.markProjectStatesUnstored(
+          entries.map((entry) => entry.directory),
+        );
         return;
       }
       throw error;

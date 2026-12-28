@@ -142,6 +142,7 @@ export function staleRealEventTime(
   events: ProjectStateEvents,
   now: number,
   observedFinish = false,
+  observedNone = knownState === "none",
 ): number | undefined {
   if (state === knownState) return undefined;
   const safeNow = Math.floor(now);
@@ -172,7 +173,7 @@ export function staleRealEventTime(
       ? safeNow
       : undefined;
   }
-  if (state === "dependencies" && knownState === "none") {
+  if (state === "dependencies" && observedNone) {
     return knownSince === undefined || safeNow > knownSince
       ? safeNow
       : undefined;
@@ -217,19 +218,48 @@ export function firstStartNoneTime(
 }
 
 /** Pure state-since decision for one project entity across startup, reconnect,
- * first start, and live transitions (Plan B3 + Addendum B1 + Addendum B2). */
+ * first start, and live transitions (Plan B3 + Addenda B1-B5). */
 export function decideProjectStateSince(
   input: ProjectStateDecisionInput,
 ): ProjectStateDecision {
   const { state, tracker, events, stale, settling } = input;
   const now = Math.floor(input.now);
 
-  // Addendum B1 #2 + B2 #2: stale authority never freezes real newer events from
-  // healthy adapters, and never pairs a state with another state's time.
+  // Phase 1: startup or reconnect settling. Never persist, never invent `now`,
+  // and never promote a settling observation into settled `knownState`.
+  if (settling) {
+    if (tracker?.stored) {
+      const { stored } = tracker;
+      const shown = state === stored.state
+        ? clampProjectStateTime(stored.since, now) ?? stored.since
+        : pendingEventTime(state, events, now);
+      return {
+        tracker: {
+          stored,
+          pending: true,
+          knownState: tracker.knownState,
+          knownSince: tracker.knownSince,
+          unstored: tracker.unstored,
+        },
+        stateSince: shown,
+      };
+    }
+    const next: ProjectStateTracker = tracker ?? { pending: false };
+    const shown = tracker?.unstored && state === tracker.knownState &&
+        tracker.knownSince !== undefined
+      ? clampProjectStateTime(tracker.knownSince, now)
+      : pendingEventTime(state, events, now);
+    return { tracker: next, stateSince: shown };
+  }
+
+  // Phase 2: live operation with stale authority. Never freeze real newer
+  // events from healthy adapters, never pair mismatched states and times,
+  // and preserve `unstored` across stale observations.
   if (stale) {
     const knownState = tracker?.knownState ?? tracker?.stored?.state;
     const knownSince = tracker?.knownSince ?? tracker?.stored?.since;
     const observedFinish = tracker?.knownState === "finished";
+    const observedNone = tracker?.knownState === "none";
     const freshEvent = staleRealEventTime(
       state,
       knownState,
@@ -237,6 +267,7 @@ export function decideProjectStateSince(
       events,
       now,
       observedFinish,
+      observedNone,
     );
     if (freshEvent !== undefined) {
       const nextStored: StoredProjectState = { state, since: freshEvent };
@@ -257,15 +288,36 @@ export function decideProjectStateSince(
         pending: tracker.stored !== undefined,
         knownState: tracker.knownState,
         knownSince: tracker.knownSince,
+        ...(tracker.unstored ? { unstored: true } : {}),
       }
       : { pending: false };
     const shownSince = state === knownState || state === "none"
-      ? knownSince
+      ? clampProjectStateTime(knownSince, now)
       : pendingEventTime(state, events, now);
     return { tracker: next, stateSince: shownSince };
   }
 
-  // Addendum B1 #1: pending stored row awaiting startup/reconnect settle.
+  // Phase 3: settled and authoritative.
+  // 3a. Retry a rolled-back or failed write when the same state is observed again.
+  if (
+    tracker?.unstored && state === tracker.knownState &&
+    tracker.knownSince !== undefined
+  ) {
+    const since = clampProjectStateTime(tracker.knownSince, now) ?? now;
+    const nextStored: StoredProjectState = { state, since };
+    return {
+      tracker: {
+        stored: nextStored,
+        pending: false,
+        knownState: state,
+        knownSince: since,
+      },
+      stateSince: since,
+      persist: nextStored,
+    };
+  }
+
+  // 3b. Settle a pending stored row after startup or reconnect.
   if (tracker?.pending && tracker.stored) {
     const { stored } = tracker;
     if (state === stored.state) {
@@ -278,17 +330,6 @@ export function decideProjectStateSince(
           knownSince: since,
         },
         stateSince: since,
-      };
-    }
-    if (settling) {
-      return {
-        tracker: {
-          stored,
-          pending: true,
-          knownState: tracker.knownState,
-          knownSince: tracker.knownSince,
-        },
-        stateSince: pendingEventTime(state, events, now),
       };
     }
     const since = state === "none"
@@ -307,95 +348,51 @@ export function decideProjectStateSince(
     };
   }
 
-  // No stored row yet (first start after update, brand-new project, or rollback).
-  if (!tracker?.stored) {
-    if (
-      tracker?.unstored && !settling && state === tracker.knownState &&
-      tracker.knownSince !== undefined
-    ) {
-      const nextStored: StoredProjectState = {
-        state,
-        since: tracker.knownSince,
-      };
+  // 3c. Already settled with a stored row on the same state.
+  if (tracker?.stored && state === tracker.knownState) {
+    const since = clampProjectStateTime(tracker.knownSince, now) ??
+      tracker.knownSince;
+    return {
+      tracker: since === tracker.knownSince
+        ? tracker
+        : { ...tracker, knownSince: since },
+      stateSince: since,
+    };
+  }
+
+  // 3d. First start (no stored row) or live transition.
+  if (
+    !tracker?.stored && state === "none" &&
+    (tracker?.knownState === undefined || tracker.knownState === "none")
+  ) {
+    const since = clampProjectStateTime(tracker?.knownSince, now) ??
+      firstStartNoneTime(events, now);
+    if (since !== undefined) {
+      const nextStored: StoredProjectState = { state: "none", since };
       return {
         tracker: {
           stored: nextStored,
-          pending: false,
-          knownState: state,
-          knownSince: tracker.knownSince,
-        },
-        stateSince: tracker.knownSince,
-        persist: nextStored,
-      };
-    }
-    if (state === "none") {
-      if (tracker?.knownState && tracker.knownState !== "none") {
-        if (settling) {
-          return {
-            tracker,
-            stateSince: undefined,
-          };
-        }
-        const nextStored: StoredProjectState = { state: "none", since: now };
-        return {
-          tracker: {
-            stored: nextStored,
-            pending: false,
-            knownState: "none",
-            knownSince: now,
-          },
-          stateSince: now,
-          persist: nextStored,
-        };
-      }
-      if (settling) {
-        return {
-          tracker: tracker ?? { pending: false },
-          stateSince: undefined,
-        };
-      }
-      const since = tracker?.knownSince ?? firstStartNoneTime(events, now);
-      return {
-        tracker: {
           pending: false,
           knownState: "none",
           knownSince: since,
         },
         stateSince: since,
+        persist: nextStored,
       };
     }
-    if (settling) {
-      return {
-        tracker: tracker ?? { pending: false },
-        stateSince: pendingEventTime(state, events, now),
-      };
-    }
-    const since = tracker?.knownState !== undefined
-      ? liveTransitionTime(state, tracker.knownSince, events, now)
-      : projectEventTime(state, events, now);
-    const nextStored: StoredProjectState = { state, since };
     return {
       tracker: {
-        stored: nextStored,
         pending: false,
-        knownState: state,
-        knownSince: since,
+        knownState: "none",
+        knownSince: undefined,
       },
-      stateSince: since,
-      persist: nextStored,
+      stateSince: undefined,
     };
   }
 
-  // Already settled with a stored row.
-  if (state === tracker.knownState) {
-    return {
-      tracker,
-      stateSince: tracker.knownSince,
-    };
-  }
-
-  // Live state change from a known earlier state.
-  const since = liveTransitionTime(state, tracker.knownSince, events, now);
+  const since = tracker?.knownState !== undefined
+    ? liveTransitionTime(state, tracker.knownSince, events, now)
+    : projectEventTime(state, events, now);
   const nextStored: StoredProjectState = { state, since };
   return {
     tracker: {
