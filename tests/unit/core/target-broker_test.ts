@@ -37,6 +37,7 @@ import {
   constantTimeEqual,
   createBoundedByteStream,
   formatBrokerError,
+  hasActiveBrokerJob,
   isExpectedLimitError,
   mapBoundedConcurrency,
   ndjsonStream,
@@ -2832,5 +2833,186 @@ assert "connection: close" in resp.lower(), resp
     feature.close();
     await db.close();
     await Deno.remove(tmpRoot, { recursive: true }).catch(() => {});
+  }
+});
+
+test("TargetBroker slides fork idle TTL on exec/sync/pull/snapshot/start, leaves status/stop non-renewing, and reports active jobs", async () => {
+  const scope = { kind: "program", id: "prog-ttl-slide" } as const;
+  const activeMap = new Map<string, ActiveTargetJob>([
+    [
+      "j-destroy",
+      {
+        id: "j-destroy",
+        leaseID: "l1",
+        scope,
+        targetID: "f-11111111",
+        operation: "destroy",
+        abort: new AbortController(),
+      },
+    ],
+    [
+      "j-exec",
+      {
+        id: "j-exec",
+        leaseID: "l1",
+        scope,
+        targetID: "f-22222222",
+        operation: "exec",
+        abort: new AbortController(),
+      },
+    ],
+  ]);
+  assertEquals(hasActiveBrokerJob(activeMap, "f-11111111"), false);
+  assertEquals(hasActiveBrokerJob(activeMap, "f-22222222"), true);
+  assertEquals(hasActiveBrokerJob(activeMap, "f-33333333"), false);
+
+  let now = 30_000_000;
+  const dir = await fixture();
+  const db = new OtkDb(dir, [computeTargetsMigrations], { busyms: 5_000 });
+  const store = new ComputeTargetsStore(db, () => now);
+  const state = defaultFakeState();
+  const baseProvider = createFakeProvider(state);
+  const poolProvider: TargetProvider = {
+    ...baseProvider,
+    descriptor: {
+      ...baseProvider.descriptor,
+      modes: ["static", "pool"],
+    },
+    pool: {
+      fork(_pool, input) {
+        return Promise.resolve({
+          externalRef: `ext-${input.instanceID}`,
+          config: { workspace: `/home/tester/forks/${input.instanceID}` },
+          destroyMeta: { provider: "fake-vm", instanceID: input.instanceID },
+        });
+      },
+      destroy() {
+        return Promise.resolve();
+      },
+    },
+  };
+  const feature = new TargetsFeature(store, [poolProvider]);
+  const caller: TargetBrokerCaller = { leaseID: "lease-slide", scope };
+  const activeJobs = new Map<string, ActiveTargetJob>();
+
+  store.upsert({
+    id: "work-pool",
+    label: "Work Pool",
+    provider: "fake-vm",
+    mode: "pool",
+    config: {
+      workspace: "/home/tester/base",
+      defaultTtlHours: 2,
+      maxTtlHours: 8,
+    },
+    capabilities: {
+      lifecycle: { start: true, stop: true },
+      snapshots: { list: true, create: true, revert: true, delete: true },
+    },
+  });
+  store.grant(scope, "work-pool");
+
+  try {
+    const forked = await feature.forkFromPool(scope, "work-pool");
+    const forkID = forked.fork.id;
+    const ttlMs = 2 * 3_600_000;
+    assertEquals(store.getFork(forkID)?.ttlExpiresAt, now + ttlMs);
+
+    // 1. status probe does NOT slide TTL.
+    now += 30 * 60_000;
+    const statusResp = await answerTargetBrokerRequest(
+      new Request(`http://localhost/targets/${forkID}/status`),
+      caller,
+      feature,
+      activeJobs,
+    );
+    assertEquals(statusResp.status, 200);
+    assertEquals(store.getFork(forkID)?.ttlExpiresAt, 30_000_000 + ttlMs);
+
+    // 2. exec slides TTL forward past initial window.
+    now += 60 * 60_000; // t0 + 1.5h
+    const execResp = await answerTargetBrokerRequest(
+      new Request(`http://localhost/targets/${forkID}/exec`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ argv: ["echo", "hi"] }),
+      }),
+      caller,
+      feature,
+      activeJobs,
+    );
+    assertEquals(execResp.status, 200);
+    await execResp.text();
+    assertEquals(store.getFork(forkID)?.ttlExpiresAt, now + ttlMs);
+
+    // 3. sync slides TTL forward again (now past the original 2h mark!).
+    now += 60 * 60_000; // t0 + 2.5h
+    const syncResp = await answerTargetBrokerRequest(
+      new Request(`http://localhost/targets/${forkID}/sync`, {
+        method: "POST",
+        body: new Uint8Array([1, 2, 3, 4]),
+      }),
+      caller,
+      feature,
+      activeJobs,
+    );
+    assertEquals(syncResp.status, 200);
+    assertEquals(store.getFork(forkID)?.ttlExpiresAt, now + ttlMs);
+
+    // 4. pull slides TTL forward.
+    now += 30 * 60_000;
+    const pullResp = await answerTargetBrokerRequest(
+      new Request(`http://localhost/targets/${forkID}/pull?path=out.txt`),
+      caller,
+      feature,
+      activeJobs,
+    );
+    assertEquals(pullResp.status, 200);
+    await pullResp.text();
+    assertEquals(store.getFork(forkID)?.ttlExpiresAt, now + ttlMs);
+
+    // 5. snapshot list/create slides TTL forward.
+    now += 30 * 60_000;
+    const snapResp = await answerTargetBrokerRequest(
+      new Request(`http://localhost/targets/${forkID}/snapshots`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name: "cp1" }),
+      }),
+      caller,
+      feature,
+      activeJobs,
+    );
+    assertEquals(snapResp.status, 201);
+    assertEquals(store.getFork(forkID)?.ttlExpiresAt, now + ttlMs);
+
+    // 6. start slides TTL forward; stop does NOT slide TTL.
+    now += 30 * 60_000;
+    const startResp = await answerTargetBrokerRequest(
+      new Request(`http://localhost/targets/${forkID}/start`, {
+        method: "POST",
+      }),
+      caller,
+      feature,
+      activeJobs,
+    );
+    assertEquals(startResp.status, 200);
+    const afterStartExpiry = now + ttlMs;
+    assertEquals(store.getFork(forkID)?.ttlExpiresAt, afterStartExpiry);
+
+    now += 30 * 60_000;
+    const stopResp = await answerTargetBrokerRequest(
+      new Request(`http://localhost/targets/${forkID}/stop`, {
+        method: "POST",
+      }),
+      caller,
+      feature,
+      activeJobs,
+    );
+    assertEquals(stopResp.status, 200);
+    assertEquals(store.getFork(forkID)?.ttlExpiresAt, afterStartExpiry);
+  } finally {
+    feature.close();
+    await db.close();
   }
 });

@@ -54,6 +54,7 @@ import {
   ContentIdentityProvider,
   contentOwner,
   sourceRegion,
+  useToolDetail,
 } from "../features/transcript-context.tsx";
 import { replyCopyTarget, reportAction } from "../features/content-target.ts";
 import { bindReplyCopy } from "../features/reply-copy.ts";
@@ -442,11 +443,15 @@ export default function Message(
   );
   const hasFailedRuns = () =>
     !!(props.work?.runs.showStrip && props.work.runs.failed.length);
+  const readToolDetail = useToolDetail();
   const openSkill = (skill: TurnPathSkill) => {
     void commands.run("dialog.open", {
       id: "skill-preview",
       input: {
         ...skill,
+        detail: skill.collapsed && skill.partID
+          ? readToolDetail?.(skill.messageID, skill.partID)
+          : undefined,
         sessionDirectory: props.directory,
         pathSemantics: pathSemantics(),
         identity: identity(),

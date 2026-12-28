@@ -2,7 +2,10 @@
 import { assertEquals, assertNotEquals, assertObjectMatch } from "@std/assert";
 import type { Activity, Message } from "@otk/protocol";
 import { activitySpans, createTranscriptProjection } from "../mod.ts";
-import { createRecordProjection } from "../activity-spans.ts";
+import {
+  createRecordProjection,
+  isOutgoingContextReply,
+} from "../activity-spans.ts";
 
 function record(id: string, activity: Partial<Activity> = {}): Message {
   return {
@@ -353,4 +356,80 @@ Deno.test("singletons mint intervals and identical groups do not cross kinds or 
     value.groups["activity:r1"].children?.map((row) => row.members),
     [["r1"], ["r2"], ["r3"]],
   );
+});
+
+Deno.test("outgoing user-sent context rows stay separate from incoming intervals and assistant completions", () => {
+  const incomingCompletion = record("r1", {
+    kindLabel: "Execution",
+    title: "Execution succeeded",
+    summary: { kind: "execution", noun: "run", plural: "runs" },
+    completion: { placement: "footer" },
+  });
+  const userShell = record("r2", {
+    kindLabel: "User shell",
+    title: "You ran shell: Exited with code 2",
+    detail: "! 1) Make programs names smaller",
+    summary: { kind: "shell", noun: "shell command", plural: "shell commands" },
+    direction: "outgoing",
+    category: "outgoing",
+    tone: "error",
+  });
+  const userShellSent = record("r3", {
+    kindLabel: "Shell sent to model",
+    title: "Sent to model (shell): Exited with code 2",
+    detail: "! 1) Make programs names smaller",
+    summary: { kind: "shell", noun: "shell result", plural: "shell results" },
+    direction: "outgoing",
+    category: "outgoing",
+    tone: "error",
+  });
+  const incomingPerm = record("r4", { title: "Permission once" });
+
+  const projection = createTranscriptProjection();
+  projection.reset([
+    answer("a0"),
+    incomingCompletion,
+    userShell,
+    userShellSent,
+    incomingPerm,
+  ]);
+  assertEquals(
+    isOutgoingContextReply(projection.state.repliesByID["r1"]),
+    false,
+  );
+  assertEquals(
+    isOutgoingContextReply(projection.state.repliesByID["r2"]),
+    true,
+  );
+  assertEquals(
+    isOutgoingContextReply(projection.state.repliesByID["reply:a0"]),
+    false,
+  );
+
+  const value = projection.state.records;
+  assertEquals(value.keys, [
+    "reply:a0",
+    "activity:r1",
+    "activity:r2",
+    "activity:r4",
+  ]);
+  // The preceding assistant completion stays silent and attached to reply:a0.
+  assertEquals(value.groups["activity:r1"].members, ["r1"]);
+  assertEquals(value.groups["activity:r1"].silent, true);
+  assertEquals(value.groups["activity:r1"].direction, undefined);
+  assertEquals(value.completions["reply:a0"], "activity:r1");
+  // Outgoing user-sent records form their own outgoing interval, never mixed with incoming.
+  assertEquals(value.groups["activity:r2"].members, ["r2", "r3"]);
+  assertEquals(value.groups["activity:r2"].direction, "outgoing");
+  assertEquals(value.groups["activity:r2"].category, "outgoing");
+  assertEquals(value.groups["activity:r2"].completionOf, undefined);
+  // Following incoming record starts a fresh incoming interval.
+  assertEquals(value.groups["activity:r4"].members, ["r4"]);
+  assertEquals(value.groups["activity:r4"].direction, undefined);
+
+  // Direct outgoing record right after an assistant reply never becomes its footer completion.
+  const directAfterReply = group([answer("a1"), userShell]);
+  assertEquals(directAfterReply.completions["reply:a1"], undefined);
+  assertEquals(directAfterReply.groups["activity:r2"].direction, "outgoing");
+  assertEquals(directAfterReply.groups["activity:r2"].completionOf, undefined);
 });

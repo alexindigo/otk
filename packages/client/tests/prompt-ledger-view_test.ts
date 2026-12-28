@@ -17,6 +17,7 @@ import {
   createPromptLedgerView,
   runningCommands,
   selectionConfirmed,
+  shouldCancelRetiredSend,
 } from "../prompt-ledger-view.ts";
 import { deliveryLabel, promptView, recallLimit } from "../prompt-view.ts";
 import { createTranscriptProjection } from "../transcript-projection.ts";
@@ -52,9 +53,13 @@ function fixture(
     for (const listener of listeners) listener();
   };
   const transcript = {
-    state: {} as {
+    state: { headRevision: 0 } as {
+      headRevision?: number;
       latestPrompt?: PromptSelection & { id: string };
-      info?: { selection?: PromptSelection };
+      info?: {
+        selection?: PromptSelection;
+        notices?: import("@otk/protocol").ContentSession["notices"];
+      };
     },
     projection,
     send(value: import("../pending-send.ts").PendingSend) {
@@ -99,6 +104,18 @@ function fixture(
     Object.assign(transcript.state, { info: { selection } });
     publish();
   };
+  const reconcileHead = (
+    notices?: import("@otk/protocol").ContentSession["notices"],
+  ) => {
+    transcript.state.headRevision = (transcript.state.headRevision ?? 0) + 1;
+    Object.assign(transcript.state, {
+      info: {
+        ...transcript.state.info,
+        ...(notices ? { notices } : { notices: undefined }),
+      },
+    });
+    publish();
+  };
   return {
     view,
     projection,
@@ -107,6 +124,7 @@ function fixture(
     publish,
     applySelection,
     applyLive,
+    reconcileHead,
   };
 }
 
@@ -934,4 +952,149 @@ Deno.test("2.345: confirmation needs the applied values, in Send order", () => {
     ),
     ["a", "b", "c"],
   );
+});
+
+Deno.test("2.389: shouldCancelRetiredSend distinguishes immediate cancel, seamless handoff and stale newest-page reconciliation", () => {
+  assertEquals(
+    shouldCancelRetiredSend({
+      final: { phase: "withdrawn", by: "recall" },
+      headRevision: 0,
+      sinceHeadRevision: 0,
+      queueListed: true,
+    }),
+    true,
+  );
+  assertEquals(
+    shouldCancelRetiredSend({
+      final: { phase: "settled", result: "failed", reason: "Refused" },
+      headRevision: 0,
+      sinceHeadRevision: 0,
+      queueListed: true,
+    }),
+    true,
+  );
+  // Seamless handoff right when started: keep until a newer newest page proves absence.
+  assertEquals(
+    shouldCancelRetiredSend({
+      final: { phase: "started", evidence: "native-promotion" },
+      headRevision: 1,
+      sinceHeadRevision: 1,
+      queueListed: true,
+    }),
+    false,
+  );
+  assertEquals(
+    shouldCancelRetiredSend({
+      final: { phase: "started", evidence: "native-promotion" },
+      headRevision: 2,
+      sinceHeadRevision: 1,
+      queueListed: false,
+    }),
+    true,
+  );
+  // Snapshot omission (no settled): waits for a newer newest page that lists the queue.
+  assertEquals(
+    shouldCancelRetiredSend({
+      final: undefined,
+      headRevision: 1,
+      sinceHeadRevision: 1,
+      queueListed: true,
+    }),
+    false,
+  );
+  assertEquals(
+    shouldCancelRetiredSend({
+      final: undefined,
+      headRevision: 2,
+      sinceHeadRevision: 1,
+      queueListed: true,
+    }),
+    true,
+  );
+  assertEquals(
+    shouldCancelRetiredSend({
+      final: undefined,
+      headRevision: 2,
+      sinceHeadRevision: 1,
+      queueListed: false,
+    }),
+    false,
+  );
+});
+
+Deno.test("2.389: retired outbox rows cancel orphaned PendingSends once a newer newest page omits them", () => {
+  const { view, projection, reconcileHead } = fixture();
+  try {
+    // 1. Settled failed retirement drops the pending bubble immediately.
+    view.frame([item("failed_row", { phase: "admitted" })]);
+    assertEquals(
+      projection.entry("failed_row")?.send?.message.id,
+      "failed_row",
+    );
+    view.frame([], [{
+      messageID: "failed_row",
+      state: { phase: "settled", result: "failed", reason: "No" },
+    }]);
+    assertEquals(projection.entry("failed_row"), undefined);
+
+    // 2. Started retirement keeps the pending bubble for live handoff, then drops
+    // it if a newer newest page arrives without the prompt (scrolled above window).
+    view.frame([
+      item("started_row", { phase: "handed", evidence: "in-flight" }),
+    ]);
+    view.frame([], [{
+      messageID: "started_row",
+      state: { phase: "started", evidence: "native-promotion" },
+    }]);
+    assertEquals(
+      projection.entry("started_row")?.send?.message.id,
+      "started_row",
+    );
+    reconcileHead();
+    assertEquals(projection.entry("started_row"), undefined);
+
+    // 3. Empty outbox snapshot before newest page (reconnect order A): drops once
+    // the fresh newest page reconciles without the prompt.
+    view.frame([
+      item("snap_a", { phase: "accepted", evidence: "native-inbox" }),
+    ]);
+    view.frame([]);
+    assertEquals(projection.entry("snap_a")?.send?.message.id, "snap_a");
+    reconcileHead();
+    assertEquals(projection.entry("snap_a"), undefined);
+
+    // 4. Newest page before empty outbox snapshot (reconnect order B): drops as
+    // soon as the empty outbox snapshot retires the stale row.
+    view.frame([
+      item("snap_b", { phase: "accepted", evidence: "native-inbox" }),
+    ]);
+    reconcileHead();
+    assertEquals(projection.entry("snap_b")?.send?.message.id, "snap_b");
+    view.frame([]);
+    assertEquals(projection.entry("snap_b"), undefined);
+
+    // 5. If the server could not read the native queue, a snapshot omission does
+    // not evict a potentially still-queued prompt.
+    view.frame([
+      item("unsupported_q", { phase: "accepted", evidence: "native-inbox" }),
+    ]);
+    view.frame([]);
+    reconcileHead([{
+      code: "queued-messages.unsupported",
+      retry: "none",
+      diagnosticID: "diag",
+      facts: {
+        actionLabel: "Loading queued messages",
+        target: { sessionID: "tstv1-root" },
+        reason: "Queued messages aren't available on this server.",
+        origin: "session",
+      },
+    }]);
+    assertEquals(
+      projection.entry("unsupported_q")?.send?.message.id,
+      "unsupported_q",
+    );
+  } finally {
+    view.stop();
+  }
 });

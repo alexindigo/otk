@@ -12,10 +12,12 @@ import {
 import { OtkDb, Prefs, prefsMigrations, requestsMigrations } from "@otk/store";
 import {
   BackgroundContentPolicy,
+  classifyResumeDelivery,
   Connections,
   contentEventMessageID,
   IndexStore,
   isPromptAdmissionMethod,
+  lastDeltaMessageID,
   prefsOptions,
   RpcRegistry,
 } from "../../../core/mod.ts";
@@ -685,6 +687,324 @@ test("Connections keeps pending content.head across attention ops and delivers i
       0,
       "unsubscribe must still cancel pending content.head",
     );
+  } finally {
+    connections.close();
+    await requests.coordinator.stop();
+    await db.close();
+  }
+});
+
+Deno.test("classifyResumeDelivery and lastDeltaMessageID pure contracts", () => {
+  const from = {
+    clock: { epoch: "e1", seq: 5 },
+    version: { generation: 0, revision: 0 },
+  };
+  const emptyDelta = { from, clock: { epoch: "e1", seq: 5 }, events: [] };
+  const nonEmptyDelta = {
+    from,
+    clock: { epoch: "e1", seq: 8 },
+    events: [
+      {
+        clock: { epoch: "e1", seq: 6 },
+        event: {
+          op: "message.upsert" as const,
+          message: assistantMessage("a1", { sessionID: "s-bg" }),
+        },
+      },
+      {
+        clock: { epoch: "e1", seq: 7 },
+        event: partBlocks("a1", "chunk-1"),
+      },
+      {
+        clock: { epoch: "e1", seq: 8 },
+        event: { op: "stream.reconcile" as const },
+      },
+    ],
+  };
+
+  assertEquals(lastDeltaMessageID([]), undefined);
+  assertEquals(lastDeltaMessageID(nonEmptyDelta.events), "a1");
+
+  // Selected session always gets immediate full delta.
+  assertEquals(
+    classifyResumeDelivery({
+      sessionID: "s-sel",
+      selectedSessionID: "s-sel",
+      contentHead: true,
+      armed: false,
+      delta: nonEmptyDelta,
+    }),
+    { kind: "resume", delta: nonEmptyDelta, urgent: true },
+  );
+
+  // Legacy (!contentHead) client always gets immediate full delta.
+  assertEquals(
+    classifyResumeDelivery({
+      sessionID: "s-bg",
+      selectedSessionID: "s-sel",
+      contentHead: false,
+      armed: false,
+      delta: nonEmptyDelta,
+    }),
+    { kind: "resume", delta: nonEmptyDelta, urgent: true },
+  );
+
+  // Armed first-response session gets immediate full delta.
+  assertEquals(
+    classifyResumeDelivery({
+      sessionID: "s-bg",
+      selectedSessionID: "s-sel",
+      contentHead: true,
+      armed: true,
+      delta: nonEmptyDelta,
+    }),
+    { kind: "resume", delta: nonEmptyDelta, urgent: true },
+  );
+
+  // Unselected background session on contentHead client with non-empty delta
+  // downgrades to head-miss (no body flood).
+  assertEquals(
+    classifyResumeDelivery({
+      sessionID: "s-bg",
+      selectedSessionID: "s-sel",
+      contentHead: true,
+      armed: false,
+      delta: nonEmptyDelta,
+    }),
+    {
+      kind: "head-miss",
+      clock: { epoch: "e1", seq: 8 },
+      messageID: "a1",
+      urgent: false,
+    },
+  );
+
+  // Unselected background session with empty delta stays zero-read via coalesced resume.
+  assertEquals(
+    classifyResumeDelivery({
+      sessionID: "s-bg",
+      selectedSessionID: "s-sel",
+      contentHead: true,
+      armed: false,
+      delta: emptyDelta,
+    }),
+    { kind: "resume", delta: emptyDelta, urgent: false },
+  );
+
+  // Unselected background session replay miss sends coalesced miss.
+  assertEquals(
+    classifyResumeDelivery({
+      sessionID: "s-bg",
+      selectedSessionID: "s-sel",
+      contentHead: true,
+      armed: false,
+      delta: undefined,
+    }),
+    { kind: "resume", delta: undefined, urgent: false },
+  );
+});
+
+test("Connections reconnect sends immediate delta for selected session and coalesced head/miss for unselected warm sessions", async () => {
+  const db = new OtkDb(await fixture(), [prefsMigrations, requestsMigrations], {
+    busyms: 5000,
+  });
+  const from = (seq: number) => ({
+    clock: { epoch: "e1", seq },
+    version: { generation: 0, revision: 0 },
+  });
+  const deltas: Record<
+    string,
+    import("@otk/protocol").TranscriptDelta | undefined
+  > = {
+    "tstv1-a": {
+      from: from(5),
+      clock: { epoch: "e1", seq: 7 },
+      events: [
+        {
+          clock: { epoch: "e1", seq: 6 },
+          event: {
+            op: "message.upsert",
+            message: assistantMessage("sel-m6", { sessionID: "tstv1-a" }),
+          },
+        },
+        {
+          clock: { epoch: "e1", seq: 7 },
+          event: partBlocks("sel-m6", "selected delta"),
+        },
+      ],
+    },
+    "tstv1-b": {
+      from: from(5),
+      clock: { epoch: "e1", seq: 25 },
+      events: Array.from({ length: 20 }, (_, i) => ({
+        clock: { epoch: "e1", seq: 6 + i },
+        event: partBlocks("bg-m25", `huge background chunk ${i}`),
+      })),
+    },
+    "tstv1-c": {
+      from: from(5),
+      clock: { epoch: "e1", seq: 5 },
+      events: [],
+    },
+    "tstv1-d": undefined,
+  };
+  const backend: Harness = {
+    core: {
+      kind: "test",
+      version: "1",
+      start: () => Promise.resolve(),
+      stop: () => Promise.resolve(),
+      subscriptions() {},
+      resumeTranscript: (id) => deltas[id],
+      identities: () => Promise.resolve([]),
+      getSession: () => Promise.reject(new Error("not requested")),
+      createSession: () => Promise.reject(new Error("not requested")),
+      listChildren: () => Promise.resolve([]),
+      listSessions: () =>
+        Promise.resolve({ items: [], older: null, generation: "fixture" }),
+      listMessages: (id) => Promise.resolve(fixturePage(id)),
+    },
+    capabilities: {},
+  };
+  const rpc = new RpcRegistry(backend, db);
+  const requests = await requestServices(rpc, db);
+  const connections = new Connections(
+    backend,
+    new IndexStore(),
+    "test",
+    new Prefs(db, prefsOptions),
+    rpc,
+    fixtureMessagePolicy,
+    { ...requests, server: { build: "test", instance: "test" } },
+  );
+
+  const openClient = async (contentHead: boolean) => {
+    const frames: ServerFrame[] = [];
+    const socket = {
+      readyState: WebSocket.OPEN,
+      bufferedAmount: 0,
+      close() {},
+      send(data: string) {
+        frames.push(JSON.parse(data));
+      },
+      onmessage: null,
+    } as unknown as WebSocket;
+    connections.accept(socket);
+    const sendClient = async (frame: unknown) => {
+      await socket.onmessage!.call(
+        socket,
+        new MessageEvent("message", { data: JSON.stringify(frame) }),
+      );
+    };
+    await sendClient({
+      t: "hello",
+      protocol: PROTOCOL_VERSION,
+      view: { epoch: 1, selected: "tstv1-a", crumbs: [], rows: [] },
+      transcriptResume: true,
+      ...(contentHead ? { contentHead: true } : {}),
+    });
+    return { frames, socket, sendClient };
+  };
+
+  try {
+    // Prime bound subscriptions so resumeTranscript is available on reconnect.
+    const primer = await openClient(true);
+    for (const id of ["tstv1-a", "tstv1-b", "tstv1-c", "tstv1-d"]) {
+      await primer.sendClient({ t: "subscribe", sessionID: id });
+    }
+
+    // Modern (contentHead: true) client reconnects.
+    const modern = await openClient(true);
+    modern.frames.length = 0;
+
+    // Even if unselected sessions arrive while socket is backed up, selected gets immediate delta
+    // and unselected background sessions never flood outbox.immediate().
+    (modern.socket as unknown as { bufferedAmount: number }).bufferedAmount =
+      10_000_000;
+    await modern.sendClient({
+      t: "subscribe",
+      sessionID: "tstv1-b",
+      from: from(5),
+    });
+    await modern.sendClient({
+      t: "subscribe",
+      sessionID: "tstv1-c",
+      from: from(5),
+    });
+    await modern.sendClient({
+      t: "subscribe",
+      sessionID: "tstv1-d",
+      from: from(5),
+    });
+    await modern.sendClient({
+      t: "subscribe",
+      sessionID: "tstv1-a",
+      from: from(5),
+    });
+
+    // Synchronously while backed up: ONLY selected tstv1-a's full delta went via immediate!
+    assertEquals(
+      modern.frames.map((f) =>
+        f.t === "transcript.resume"
+          ? `${f.sessionID}:${f.delta ? f.delta.events.length : "miss"}`
+          : f.t
+      ),
+      ["tstv1-a:2"],
+      "selected session must resume immediately ahead of backed-up background sessions",
+    );
+
+    // Switching view to tstv1-b while still backed up immediately promotes its resume miss + head.
+    modern.frames.length = 0;
+    await modern.sendClient({
+      t: "view",
+      epoch: 2,
+      selected: "tstv1-b",
+      crumbs: [],
+      rows: [],
+    });
+    const promotedB = modern.frames.filter((f) =>
+      (f.t === "transcript.resume" || f.t === "content.head") &&
+      f.sessionID === "tstv1-b"
+    );
+    assertEquals(
+      promotedB.map((f) => f.t),
+      ["transcript.resume", "content.head"],
+      "promoting a newly selected session must flush resume miss before content.head",
+    );
+    assert(promotedB[0].t === "transcript.resume");
+    assertEquals(promotedB[0].delta, undefined);
+    assert(promotedB[1].t === "content.head");
+    assertEquals(promotedB[1].clock, { epoch: "e1", seq: 25 });
+    assertEquals(promotedB[1].messageID, "bg-m25");
+
+    // Drain socket -> remaining coalesced background resumes flush cleanly without body floods.
+    modern.frames.length = 0;
+    (modern.socket as unknown as { bufferedAmount: number }).bufferedAmount = 0;
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    const drainedResumes = modern.frames.filter(
+      (f): f is Extract<ServerFrame, { t: "transcript.resume" }> =>
+        f.t === "transcript.resume",
+    );
+    assertEquals(
+      drainedResumes.map((f) =>
+        `${f.sessionID}:${f.delta ? f.delta.events.length : "miss"}`
+      ),
+      ["tstv1-c:0", "tstv1-d:miss"],
+      "unchanged background gets empty delta and evicted background gets miss",
+    );
+
+    // Legacy (contentHead: false) client preserves immediate full delta for unselected sessions.
+    const legacy = await openClient(false);
+    legacy.frames.length = 0;
+    await legacy.sendClient({
+      t: "subscribe",
+      sessionID: "tstv1-b",
+      from: from(5),
+    });
+    const legacyResume = legacy.frames.find((f) => f.t === "transcript.resume");
+    assert(legacyResume && legacyResume.t === "transcript.resume");
+    assertEquals(legacyResume.sessionID, "tstv1-b");
+    assertEquals(legacyResume.delta?.events.length, 20);
   } finally {
     connections.close();
     await requests.coordinator.stop();

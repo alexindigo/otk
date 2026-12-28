@@ -46,6 +46,18 @@ function activity(reply: TranscriptReply | undefined): Activity | undefined {
     ? part.activity
     : undefined;
 }
+/** Whether a context row carries outgoing user-sent activity. Outgoing rows
+ * never merge into incoming assistant-side intervals or reply completions. */
+export function isOutgoingContextReply(
+  reply: TranscriptReply | undefined,
+): boolean {
+  if (!reply || reply.message.role !== "context") return false;
+  const parts = reply.message.parts;
+  return parts.length > 0 &&
+    parts.every((part) =>
+      part.kind === "external" && part.activity?.direction === "outgoing"
+    );
+}
 /** Unknown, pending, active, blocked and failed facts remain visible in place. */
 function foldable(reply: TranscriptReply): boolean {
   const value = activity(reply), part = reply.message.parts[0];
@@ -188,6 +200,11 @@ export function createRecordProjection(): {
         const id = ids[index];
         const reply = replies[id];
         const boundary = sessionBoundary(reply.message);
+        const outgoing = !boundary && isOutgoingContextReply(reply);
+        if (interval && (interval.direction === "outgoing") !== outgoing) {
+          interval = undefined;
+          conversation = undefined;
+        }
         if (
           !boundary && reply.message.role === "context" && index >= contextEnd
         ) {
@@ -196,7 +213,8 @@ export function createRecordProjection(): {
           while (
             contextEnd < ids.length &&
             replies[ids[contextEnd]].message.role === "context" &&
-            !sessionBoundary(replies[ids[contextEnd]].message)
+            !sessionBoundary(replies[ids[contextEnd]].message) &&
+            isOutgoingContextReply(replies[ids[contextEnd]]) === outgoing
           ) {
             contextHasContent ||= !!replies[ids[contextEnd]].message.parts
               .length;
@@ -245,21 +263,23 @@ export function createRecordProjection(): {
             interval: true,
             silent: true,
             revision: 0,
+            ...(outgoing
+              ? {
+                direction: "outgoing" as const,
+                category: "outgoing" as const,
+              }
+              : {}),
           };
           next.keys.push(key);
           if (
-            conversation && replies[conversation].message.role === "assistant"
+            !outgoing && conversation &&
+            replies[conversation].message.role === "assistant"
           ) {
             interval.completionOf = conversation;
             next.completions[conversation] = key;
           }
         }
         assignment.set(id, interval.key);
-        if (!interval.members.length) {
-          interval.direction = activity(reply)?.direction;
-        } else if (interval.direction !== activity(reply)?.direction) {
-          interval.direction = undefined;
-        }
         interval.members.push(id);
         next.owners[id] = interval.key;
         const safe = foldable(reply), facts = activity(reply);
@@ -325,6 +345,8 @@ export function createRecordProjection(): {
           group.children,
           group.failureTitle,
           group.completionOf,
+          group.direction,
+          group.category,
         ]);
         next.revisions[group.key] = group.revision;
         if (previous && equalRecordContent(previous, group)) {

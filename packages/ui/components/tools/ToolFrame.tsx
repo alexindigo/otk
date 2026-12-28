@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import "./ToolFrame.css" with { type: "text" };
-import { type Element, Show } from "solid-js";
+import { createMemo, type Element, Show } from "solid-js";
 import type { Preferences, ToolCall } from "@otk/protocol";
 import { errorFeedback, segmentTime, toolFailure } from "@otk/client";
+import ActionButton from "../ActionButton.tsx";
 import FeedbackStatus from "../FeedbackStatus.tsx";
 import ActivityIndicator from "../ActivityIndicator.tsx";
 import { ToolIcon } from "../ChromeIcons.tsx";
@@ -25,15 +26,17 @@ import {
   transcriptDisclosureIdentity,
   useContentIdentity,
   useRecordPlacement,
+  useToolDetail,
+  useToolDetailOwner,
 } from "../../features/transcript-context.tsx";
 
 export default function ToolFrame(props: {
   call: ToolCall;
   row?: PartRowSlots;
   waiting: boolean;
-  body(): Element;
+  body(call?: ToolCall): Element;
   hasContent?(): boolean;
-  nested?(after: boolean): Element;
+  nested?(after: boolean, call?: ToolCall): Element;
   presentation?: ToolPresentation;
   prefs?: Preferences;
   onOpenChild?(id: string): void;
@@ -41,6 +44,7 @@ export default function ToolFrame(props: {
   const session = useOptionalSessionPorts();
   const parent = useContentIdentity();
   const placement = useRecordPlacement();
+  const readDetail = useToolDetail();
   const failure = () => toolFailure(props.call);
   const brief = () => toolBrief(props.call, props.presentation);
   const identity = () => ({ ...parent, callID: props.call.callID });
@@ -51,9 +55,20 @@ export default function ToolFrame(props: {
     prefs: () => props.prefs ?? {},
     required: props.row?.required,
   });
-  const hasContent = () => !!props.row?.extra || (props.hasContent?.() ?? true);
+  const collapsed = () => props.call.collapsed === true;
+  const hasContent = () =>
+    !!props.row?.extra || collapsed() || (props.hasContent?.() ?? true);
   const state = useDisclosure("tool", disclosure, input);
   const open = () => hasContent() && state.open();
+  const lazy = () => collapsed() && !!readDetail && !!parent.partID;
+  const detailOwner = createMemo(() =>
+    lazy() && open() ? readDetail!(parent.messageID, parent.partID!) : undefined
+  );
+  const detailState = useToolDetailOwner(detailOwner, () => lazy() && open());
+  const resolvedCall = () => {
+    const current = detailState();
+    return current?.state === "ready" ? current.call : props.call;
+  };
   const toggle = () => {
     if (hasContent()) void state.set(!open());
   };
@@ -73,7 +88,7 @@ export default function ToolFrame(props: {
             ...identity(),
             placement,
             ...props.presentation?.copy,
-            output: props.call.output,
+            output: resolvedCall().output,
           },
         }))}
         class={["otk-tool-line", {
@@ -208,17 +223,63 @@ export default function ToolFrame(props: {
             />
           )}
         >
-          {() => (
-            <>
-              <TreeItem last={!props.nested && !props.row?.extra}>
-                <TreeNode
-                  header={() => <div class="otk-tool-body">{props.body()}</div>}
-                />
-              </TreeItem>
-              {props.nested?.(!!props.row?.extra)}
-              {props.row?.extra?.()}
-            </>
-          )}
+          {() => {
+            const current = () => detailState();
+            const waitingDetails = () =>
+              lazy() &&
+              (!current() || current()?.state === "idle" ||
+                current()?.state === "loading");
+            const failedDetails = () => lazy() && current()?.state === "failed";
+            const activeCall = () => resolvedCall();
+            const hasNested = () =>
+              !waitingDetails() && !failedDetails() && !!props.nested &&
+              !!activeCall().children?.length;
+            return (
+              <>
+                <TreeItem last={!hasNested() && !props.row?.extra}>
+                  <TreeNode
+                    header={() => (
+                      <div
+                        class="otk-tool-body"
+                        aria-busy={waitingDetails() ? "true" : undefined}
+                      >
+                        <Show when={waitingDetails()}>
+                          <small class="otk-muted">Loading details...</small>
+                        </Show>
+                        <Show when={failedDetails()}>
+                          <small class="otk-muted">Details unavailable</small>
+                          <Show when={detailOwner()}>
+                            {(owner) => (
+                              <ActionButton
+                                action={{
+                                  availability: () => ({ available: true }),
+                                  subscribe: (listener) =>
+                                    owner().subscribe(listener),
+                                  run: () => {
+                                    owner().retry();
+                                    return Promise.resolve({ kind: "shown" });
+                                  },
+                                }}
+                              >
+                                Retry
+                              </ActionButton>
+                            )}
+                          </Show>
+                        </Show>
+                        <Show when={!waitingDetails() && !failedDetails()}>
+                          {props.body(activeCall())}
+                        </Show>
+                      </div>
+                    )}
+                  />
+                </TreeItem>
+                <Show when={hasNested()}>
+                  {props.nested?.(!!props.row?.extra, activeCall())}
+                </Show>
+                {props.row?.extra?.()}
+              </>
+            );
+          }}
         </BoundDisclosure>
       </section>
     </ContentIdentityProvider>

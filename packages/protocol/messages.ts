@@ -98,6 +98,7 @@ export type ClientFrame =
     socketHeartbeat?: true;
     inboxFlow?: true;
     contentHead?: true;
+    compress?: "gzip";
     attentionWatermark?: number;
   }
   | ({ t: "view" } & import("./view.ts").ViewLease)

@@ -90,6 +90,12 @@ export {
   type NativeSourceState,
 } from "./native-sources.ts";
 export {
+  createToolDetails,
+  type ToolDetailOwner,
+  type ToolDetails,
+  type ToolDetailState,
+} from "./tool-details.ts";
+export {
   compactOverflowTitle,
   fitOverflow,
   overflowPreference,
@@ -138,6 +144,7 @@ export {
   isTranscriptBehind,
   newestCommittedWindow,
   reconcileServerHead,
+  shouldDeferBackgroundResumeMiss,
   shouldFollowUpCatchup,
   shouldJoinNewestRead,
   type TranscriptOwner,

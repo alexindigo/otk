@@ -944,7 +944,7 @@ for (const reverted of [false, true]) {
   );
 }
 
-Deno.test("a reload drops a saved queue row that was delivered while away and keeps one still waiting", async () => {
+Deno.test("a reload never paints cached queue rows and live reconcile keeps only still-waiting queue rows", async () => {
   const environment = manualEnvironment();
   const f = fixture({
     policy: fixtureMessagePolicy,
@@ -956,8 +956,8 @@ Deno.test("a reload drops a saved queue row that was delivered while away and ke
     inbox: { delivery: "queue" },
   });
   try {
-    // The last visit saved both prompts as waiting. "delivered" then entered
-    // history, and more than a page of newer rows followed it.
+    // Saving a window containing queued items strips them from LocalCache so
+    // reload paints only committed history until live state arrives.
     await f.cache.saveTranscript("a", [
       msg("a", "old", 1),
       queued("delivered", 2),
@@ -970,7 +970,8 @@ Deno.test("a reload drops a saved queue row that was delivered while away and ke
       selected: target,
     });
     const a = f.owner.get(target)!;
-    assertEquals(a.state.messageIDs, ["old", "delivered", "waiting"]);
+    assertEquals(a.state.messageIDs, ["old"]);
+    assertEquals([...a.state.queuedIDs], []);
     const history = [
       msg("a", "old", 1),
       msg("a", "delivered", 10),
@@ -985,9 +986,11 @@ Deno.test("a reload drops a saved queue row that was delivered while away and ke
     assertEquals(a.state.messagesByID["delivered"], undefined);
     assertEquals(a.state.messageIDs.at(-1), "waiting");
     assertEquals([...a.state.queuedIDs], ["waiting"]);
-    // The next reload must not paint it again.
+    // Neither delivered nor still-waiting queue rows are persisted to LocalCache.
     assertEquals(
-      f.cache.transcript("a")?.items.some(({ id }) => id === "delivered"),
+      f.cache.transcript("a")?.items.some((m) =>
+        m.id === "delivered" || m.id === "waiting"
+      ),
       false,
     );
   } finally {
@@ -995,13 +998,9 @@ Deno.test("a reload drops a saved queue row that was delivered while away and ke
   }
 });
 
-Deno.test("a page that could not read the queue keeps a saved waiting prompt", async () => {
+Deno.test("a page that could not read the queue keeps a held waiting prompt", async () => {
   const f = fixture({ policy: fixtureMessagePolicy, principal: "alice" });
   try {
-    await f.cache.saveTranscript("a", [
-      msg("a", "old", 1),
-      { ...msg("a", "waiting", 2), inbox: { delivery: "queue" } },
-    ]);
     const target = { sidecarId: "server", sessionID: "a" };
     f.owner.setDemand({
       scope: { sidecarId: "server", directory: "/a" },
@@ -1009,6 +1008,24 @@ Deno.test("a page that could not read the queue keeps a saved waiting prompt", a
       selected: target,
     });
     const a = f.owner.get(target)!;
+    replyRequest(
+      f.connection.rpc,
+      f.requests.shift()!,
+      fixturePage("a", [
+        msg("a", "old", 1),
+        { ...msg("a", "waiting", 2), inbox: { delivery: "queue" } },
+      ]),
+    );
+    await flush();
+    assertEquals(a.state.messageIDs.at(-1), "waiting");
+    assertEquals([...a.state.queuedIDs], ["waiting"]);
+
+    // Reconnect and reply with a page that could not read the native queue.
+    f.owner.receive("server", {
+      t: "welcome",
+      messages: fixtureMessagePolicy,
+      requests: { principal: "alice" },
+    } as never, true);
     const page = fixturePage("a", [
       msg("a", "old", 1),
       ...Array.from({ length: 12 }, (_, i) => msg("a", `new${i}`, 20 + i)),
