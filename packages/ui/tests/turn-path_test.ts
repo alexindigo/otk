@@ -1616,6 +1616,66 @@ Deno.test("equalTurnPathConnections compares row link flags by value and turnPat
   assertEquals(calls, ["first", "second"]);
 });
 
+Deno.test("projectReplyTurnPath preserves collapsed tool and skill identities for lazy hydration", () => {
+  const collapsedBash: Part = {
+    kind: "tool",
+    id: "p-bash",
+    call: {
+      tool: "bash",
+      callID: "c-bash",
+      status: "completed",
+      command: "deno test",
+      output: "",
+      collapsed: true,
+      detailBytes: 4096,
+      time: { start: 10, end: 20 },
+    },
+  };
+  const collapsedSkill: Part = {
+    kind: "tool",
+    id: "p-skill",
+    call: {
+      tool: "skill",
+      callID: "c-skill",
+      name: "otk-vm",
+      status: "completed",
+      collapsed: true,
+      detailBytes: 8192,
+      time: { start: 21, end: 25 },
+    },
+  };
+  const prose: Part = {
+    kind: "text",
+    id: "p-text",
+    synthetic: false,
+    blocks: [{ b: "paragraph", inline: [{ i: "text", text: "Done." }] }],
+  };
+  const path = projectReplyTurnPath({
+    ownerID: "reply:m1",
+    segments: [
+      { messageID: "m-seg-1", parts: [collapsedBash] },
+      { messageID: "m-seg-2", parts: [collapsedSkill, prose] },
+    ],
+    runs: [
+      run({ key: "r-bash", label: "Run deno test", partIDs: ["p-bash"] }),
+      run({ key: "r-skill", label: "Load skill otk-vm", partIDs: ["p-skill"] }),
+    ],
+  });
+  assertEquals(path.before.length, 2);
+  assertEquals(path.before[0].collapsedParts, [
+    { messageID: "m-seg-1", partID: "p-bash" },
+  ]);
+  assertEquals(path.before[1].kind, "skill");
+  assertEquals(path.before[1].skill, {
+    name: "otk-vm",
+    text: "",
+    status: "completed",
+    collapsed: true,
+    messageID: "m-seg-2",
+    partID: "p-skill",
+  });
+});
+
 Deno.test("outgoing user-sent intervals never project onto the assistant turn-path spine or link chain rows", async () => {
   const { isFoldableIntervalRow } = await import("@otk/client");
   const assistantReply = (id: string): TranscriptReply => ({
