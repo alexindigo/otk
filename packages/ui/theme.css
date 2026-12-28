@@ -59,8 +59,8 @@
   --text-prose: calc(14 * var(--otk-unit));
   --text-heading: calc(16 * var(--otk-unit));
   --text-meta: calc(12 * var(--otk-unit));
-  /* Program group labels are intentionally 11px (below the 12px floor) at the user's request. */
-  --text-label: calc(11 * var(--otk-unit));
+  /* Program group labels are intentionally 10px (below the 12px floor) at the user's request. */
+  --text-label: calc(10 * var(--otk-unit));
   --text-minimum: calc(12 * var(--otk-unit));
   --line-ui: calc(20 * var(--otk-unit));
   --line-prose: calc(24 * var(--otk-unit));

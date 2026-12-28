@@ -255,7 +255,7 @@ test("prefs RPC persists across sidecar restart and broadcasts to other connecti
     }
     for (
       const patch of [
-        { leftWidth: 199 },
+        { leftWidth: 159 },
         { leftWidth: 361 },
         { leftCollapsed: "true" },
         { rightCollapsed: null },
