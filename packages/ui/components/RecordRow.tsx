@@ -15,6 +15,8 @@ export default function RecordRow(props: {
   children: Element;
   status?(): Element;
   actions?: readonly FittedAction[];
+  /** Keep a single explicit action (e.g. tail Retry) at its natural width on narrow screens. */
+  keepActions?: boolean;
   failed?: boolean;
   outgoing?: boolean;
 }): Element {
@@ -25,6 +27,7 @@ export default function RecordRow(props: {
         "has-icon": !!props.icon,
         "has-action-slot": props.actions !== undefined,
         "is-intrinsic": props.intrinsic,
+        "keep-actions": props.keepActions,
       }]}
     >
       <FailureSignal

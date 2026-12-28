@@ -4,10 +4,27 @@
   block-size: var(--control-size);
 }
 
+.otk-transcript-gap.is-wrapping {
+  block-size: auto;
+  min-block-size: var(--control-size);
+}
+
+.otk-transcript-gap-label {
+  flex: 0 1 auto;
+  min-inline-size: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .otk-transcript-gap-rule {
   flex: 1;
   min-inline-size: var(--space-6);
   border-block-start: 1px dotted var(--otk-fg-3);
+}
+
+.otk-transcript-gap.is-wrapping .otk-transcript-gap-rule {
+  flex: 1 1 0;
+  min-inline-size: 0;
 }
 
 .otk-transcript-gap-row {
