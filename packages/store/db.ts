@@ -11,6 +11,7 @@ export interface StoreWrite {
 export class OtkDb extends SqliteDb {
   #scope?: StoreWrite;
   #publish: (() => void)[] = [];
+  #rollback: (() => void)[] = [];
   constructor(
     readonly statePath: string,
     migrations: readonly FeatureMigrations[],
@@ -29,16 +30,38 @@ export class OtkDb extends SqliteDb {
     }
     const scope = Object.freeze({}) as StoreWrite;
     const publish: (() => void)[] = [];
-    const result = this.transaction(() => {
-      this.#scope = scope;
-      this.#publish = publish;
-      try {
-        return this.#sync(run, scope);
-      } finally {
-        this.#scope = undefined;
-        this.#publish = [];
+    const rollback: (() => void)[] = [];
+    let result: T;
+    try {
+      result = this.transaction(() => {
+        this.#scope = scope;
+        this.#publish = publish;
+        this.#rollback = rollback;
+        try {
+          return this.#sync(run, scope);
+        } finally {
+          this.#scope = undefined;
+          this.#publish = [];
+          this.#rollback = [];
+        }
+      });
+    } catch (error) {
+      for (const undo of rollback) {
+        try {
+          undo();
+        } catch (undoError) {
+          try {
+            this.observerError(undoError);
+          } catch (reportError) {
+            console.error(
+              "Store rollback cleanup failed",
+              new AggregateError([undoError, reportError]),
+            );
+          }
+        }
       }
-    });
+      throw error;
+    }
     for (const notify of publish) {
       try {
         notify();
@@ -58,6 +81,21 @@ export class OtkDb extends SqliteDb {
   afterCommit(tx: StoreWrite, publish: () => void): void {
     this.#validate(tx);
     this.#publish.push(publish);
+  }
+  /** True while this connection is inside an active OtkDb.write transaction. */
+  get inWrite(): boolean {
+    return this.#scope !== undefined;
+  }
+  /** Run `onCommit` after the active write commits, or immediately when no
+   * write is open. On rollback, `onRollback` runs instead and `onCommit` is
+   * discarded. */
+  afterCurrentWrite(onCommit: () => void, onRollback?: () => void): void {
+    if (this.#scope !== undefined) {
+      this.#publish.push(onCommit);
+      if (onRollback) this.#rollback.push(onRollback);
+      return;
+    }
+    onCommit();
   }
   #validate(tx: StoreWrite): void {
     if (this.#scope === undefined || tx !== this.#scope) {

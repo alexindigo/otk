@@ -55,7 +55,41 @@ const units = Object.fromEntries(
 ) as Record<TimeUnit, Intl.NumberFormat>;
 const list = new Intl.ListFormat("en-US", { style: "long", type: "unit" });
 
-type AgeReference = "now" | "inactive" | "attention" | "run";
+type AgeReference =
+  | "now"
+  | "inactive"
+  | "attention"
+  | "run"
+  | "working"
+  | "blocked"
+  | "finished"
+  | "dependencies"
+  | "quiet";
+
+/** Format accessible spoken text for an elapsed age and semantic reference. */
+export function formatAgeSpoken(
+  duration: string | undefined,
+  reference: AgeReference,
+): string {
+  if (!duration) {
+    if (reference === "run") return "Running, just started";
+    if (reference === "working") return "Working, just started";
+    if (reference === "blocked") return "Waiting for you, just started";
+    if (reference === "finished") return "Finished just now";
+    if (reference === "dependencies") return "Terminal running, just started";
+    if (reference === "quiet") return "No activity, just now";
+    return "just now";
+  }
+  if (reference === "run") return `Running for ${duration}`;
+  if (reference === "working") return `Working for ${duration}`;
+  if (reference === "blocked") return `Waiting for you for ${duration}`;
+  if (reference === "finished") return `Finished ${duration} ago`;
+  if (reference === "dependencies") return `Terminal running for ${duration}`;
+  if (reference === "quiet") return `No activity for ${duration}`;
+  if (reference === "inactive") return `${duration} before it became inactive`;
+  return `${duration} ago`;
+}
+
 function build(
   parts: readonly TimePart[],
   age?: { at: number; reference: AgeReference },
@@ -65,7 +99,7 @@ function build(
       parts,
       word: "now",
       text: "now",
-      spoken: age.reference === "run" ? "Running, just started" : "just now",
+      spoken: formatAgeSpoken(undefined, age.reference),
       iso: new Date(age.at).toISOString(),
     };
   }
@@ -74,15 +108,10 @@ function build(
     parts.map(({ value, unit }) => units[unit].format(Number(value))),
   );
   if (age) {
-    const suffix = age.reference === "inactive"
-      ? " before it became inactive"
-      : " ago";
     return {
       parts,
       text,
-      spoken: age.reference === "run"
-        ? `Running for ${spoken}`
-        : spoken + suffix,
+      spoken: formatAgeSpoken(spoken, age.reference),
       iso: new Date(age.at).toISOString(),
     };
   }
@@ -136,9 +165,11 @@ export function age(
     parts.push({ value: String(Math.floor(hours / 24)), unit: "d" });
   }
   if (hours % 24) parts.push({ value: String(hours % 24), unit: "h" });
-  // The two active sidebar timers share minute precision below a day.
-  // Ordinary visit/history ages retain their existing hour precision.
-  const minutePrecision = reference === "attention" || reference === "run";
+  // Active sidebar timers share minute precision below a day.
+  // Ordinary quiet/visit/history ages retain their existing hour precision.
+  const minutePrecision = reference === "attention" || reference === "run" ||
+    reference === "working" || reference === "blocked" ||
+    reference === "finished";
   if (minutes % 60 && (hours === 0 || minutePrecision && hours < 24)) {
     parts.push({ value: String(minutes % 60), unit: "m" });
   }

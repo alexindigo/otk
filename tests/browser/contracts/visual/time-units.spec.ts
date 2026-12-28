@@ -203,13 +203,16 @@ test("visual.time-units-accessible-text", tags, async (
 ) => {
   // Inspect Chromium's native time mapping: Playwright's role matcher omits
   // the accessible name of <time> even when Chromium exposes it.
-  async function exposesTime(name: string) {
+  async function exposesTime(
+    name: string,
+    role: "time" | "timer" = "time",
+  ) {
     const cdp = await page.context().newCDPSession(page);
     try {
       const { nodes } = await cdp.send("Accessibility.getFullAXTree");
       expect(
         nodes.some((node) =>
-          !node.ignored && node.role?.value === "time" &&
+          !node.ignored && node.role?.value === role &&
           node.name?.value === name
         ),
       ).toBe(true);
@@ -218,9 +221,10 @@ test("visual.time-units-accessible-text", tags, async (
     }
   }
   await open(page, state.url + sidebarScene);
-  const visit = page.locator('[data-project="/projects/ndash"] time');
-  await expect(visit).toHaveText("15h");
-  await exposesTime("15 hours ago");
+  const statusTime = page.locator('[data-project="/projects/ndash"] time');
+  await expect(statusTime).toHaveText("15h");
+  await expect(statusTime).toHaveAccessibleName("Finished 15 hours ago");
+  await exposesTime("Finished 15 hours ago", "timer");
   await openList(page, state.url);
   const run = page.locator(helperRows).filter({
     hasText: "Explore: find time formatters",

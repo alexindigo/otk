@@ -1,0 +1,340 @@
+{
+  "issue": "Sidebar times count from the last status change",
+  "frames": {
+    "completion-mention@1280": {
+      "project-list": {
+        "expect": "Project rows with recorded status or activity (otk and working luch) show their status time now."
+      }
+    },
+    "completion-slash@1280": {
+      "project-list": {
+        "expect": "Project rows with recorded status or activity (otk and working luch) show their status time now."
+      }
+    },
+    "composer-agent@1280": {
+      "project-list": {
+        "expect": "Working project luch shows muted now from its status transition."
+      }
+    },
+    "composer-draft@1280": {
+      "project-list": {
+        "expect": "Working project luch shows muted now from its status transition."
+      }
+    },
+    "composer-idle@1280": {
+      "sidebar": {
+        "expect": "Project rows with recorded status or activity (otk and working luch) show their status time now."
+      }
+    },
+    "composer-model@1280": {
+      "project-list": {
+        "expect": "Working project luch shows muted now from its status transition."
+      }
+    },
+    "composer-shield-held@1280": {
+      "sidebar": {
+        "expect": "Working project luch shows muted now from its status transition."
+      }
+    },
+    "composer-steer@1280": {
+      "sidebar": {
+        "expect": "Project rows with recorded status or activity (otk and working luch) show their status time now."
+      }
+    },
+    "composer-stop-held@1280": {
+      "project-list": {
+        "expect": "Project rows with recorded status or activity (otk and working luch) show their status time now."
+      }
+    },
+    "composer-variant@1280": {
+      "project-list": {
+        "expect": "Working project luch shows muted now from its status transition."
+      }
+    },
+    "cta-activate-account@1280": {
+      "project-list": {
+        "expect": "Project rows with recorded status or activity (otk and working luch) show their status time now."
+      }
+    },
+    "cta-add-project@1280": {
+      "project-list": {
+        "expect": "Project rows with recorded status or activity (otk and working luch) show their status time now."
+      }
+    },
+    "cta-add-server@1280": {
+      "project-list": {
+        "expect": "Project rows with recorded status or activity (otk and working luch) show their status time now."
+      }
+    },
+    "cta-complete-sign-in@1280": {
+      "project-list": {
+        "expect": "Project rows with recorded status or activity (otk and working luch) show their status time now."
+      }
+    },
+    "cta-confirm-close@1280": {
+      "project-list": {
+        "expect": "Project rows with recorded status or activity (otk and working luch) show their status time now."
+      }
+    },
+    "cta-connect-provider@1280": {
+      "project-list": {
+        "expect": "Project rows with recorded status or activity (otk and working luch) show their status time now."
+      }
+    },
+    "cta-delete-program@1280": {
+      "project-list": {
+        "expect": "Project rows with recorded status or activity (otk and working luch) show their status time now."
+      }
+    },
+    "cta-remove-account@1280": {
+      "project-list": {
+        "expect": "Project rows with recorded status or activity (otk and working luch) show their status time now."
+      }
+    },
+    "cta-rename-account@1280": {
+      "project-list": {
+        "expect": "Project rows with recorded status or activity (otk and working luch) show their status time now."
+      }
+    },
+    "cta-retry-execution@1280": {
+      "sidebar": {
+        "expect": "Project rows with recorded status or activity (otk and working luch) show their status time now."
+      }
+    },
+    "cta-save-task@1280": {
+      "project-list": {
+        "expect": "Project rows with recorded status or activity (otk and working luch) show their status time now."
+      }
+    },
+    "cta-save-theme@1280": {
+      "project-list": {
+        "expect": "Project rows with recorded status or activity (otk and working luch) show their status time now."
+      }
+    },
+    "cta-start-sign-in@1280": {
+      "project-list": {
+        "expect": "Project rows with recorded status or activity (otk and working luch) show their status time now."
+      }
+    },
+    "cta-terminal-run@1280": {
+      "project-list": {
+        "expect": "Project rows with recorded status or activity (otk and working luch) show their status time now."
+      }
+    },
+    "discovered-working@1280": {
+      "project-list": {
+        "expect": "Project rows with recorded status or activity (otk and working luch) show their status time now."
+      }
+    },
+    "display-dialog@1280": {
+      "project-list": {
+        "expect": "Project rows with recorded status or activity (otk and working luch) show their status time now."
+      }
+    },
+    "form-dock@1280": {
+      "project-list": {
+        "expect": "Working project luch shows muted now from its status transition."
+      }
+    },
+    "image-dialog@1280": {
+      "project-list": {
+        "expect": "Working project luch shows muted now from its status transition."
+      }
+    },
+    "model-picker@1280": {
+      "sidebar": {
+        "expect": "Project rows with recorded status or activity (otk and working luch) show their status time now."
+      }
+    },
+    "panel-activity@1280": {
+      "project-list": {
+        "expect": "Working project luch shows muted now from its status transition."
+      }
+    },
+    "panel-images-agent@1280": {
+      "project-list": {
+        "expect": "Working project luch shows muted now from its status transition."
+      }
+    },
+    "panel-images-yours@1280": {
+      "project-list": {
+        "expect": "Working project luch shows muted now from its status transition."
+      }
+    },
+    "panel-sessions@1280": {
+      "project-list": {
+        "expect": "Working project luch shows muted now from its status transition."
+      }
+    },
+    "panel-timeline@1280": {
+      "project-list": {
+        "expect": "Working project luch shows muted now from its status transition."
+      }
+    },
+    "panel-work-collapsed@1280": {
+      "project-list": {
+        "expect": "Working project luch shows muted now from its status transition."
+      }
+    },
+    "panel-work-expanded@1280": {
+      "project-list": {
+        "expect": "Working project luch shows muted now from its status transition."
+      }
+    },
+    "permission-dock@1280": {
+      "project-list": {
+        "expect": "Working project luch shows muted now from its status transition."
+      }
+    },
+    "permission-hidden@1280": {
+      "sidebar": {
+        "expect": "Working project luch shows muted now from its status transition."
+      }
+    },
+    "project-inactive-held@1280": {
+      "sidebar": {
+        "expect": "Working project luch shows muted now from its status transition."
+      }
+    },
+    "project-inactive-held@600": {
+      "sidebar": {
+        "expect": "Working project luch shows muted now from its status transition."
+      }
+    },
+    "question-answered-native@1280": {
+      "project-list": {
+        "expect": "Working project luch shows muted now from its status transition."
+      }
+    },
+    "question-answered@1280": {
+      "project-list": {
+        "expect": "Working project luch shows muted now from its status transition."
+      }
+    },
+    "question-composer-answer@1280": {
+      "project-list": {
+        "expect": "Project rows with recorded status or activity (otk and working luch) show their status time now."
+      }
+    },
+    "question-dock@1280": {
+      "project-list": {
+        "expect": "Project rows with recorded status or activity (otk and working luch) show their status time now."
+      }
+    },
+    "question-hidden@1280": {
+      "sidebar": {
+        "expect": "Project rows with recorded status or activity (otk and working luch) show their status time now."
+      }
+    },
+    "recovered-retry@1280": {
+      "project-list": {
+        "expect": "Working project luch shows muted now from its status transition."
+      }
+    },
+    "run-failed@1280": {
+      "project-list": {
+        "expect": "Working project luch shows muted now from its status transition."
+      }
+    },
+    "settings-program-auto-held@1280": {
+      "project-list": {
+        "expect": "Project rows with recorded status or activity (otk and working luch) show their status time now."
+      }
+    },
+    "settings-program-execution-held@1280": {
+      "project-list": {
+        "expect": "Working project luch shows muted now from its status transition."
+      }
+    },
+    "settings-programs@1280": {
+      "project-list": {
+        "expect": "Working project luch shows muted now from its status transition."
+      }
+    },
+    "settings-rows@1280": {
+      "sidebar": {
+        "expect": "Project rows with recorded status or activity (otk and working luch) show their status time now."
+      }
+    },
+    "settings-template-changes@1280": {
+      "project-list": {
+        "expect": "Working project luch shows muted now from its status transition."
+      }
+    },
+    "settings-templates-held@1280": {
+      "project-list": {
+        "expect": "Project rows with recorded status or activity (otk and working luch) show their status time now."
+      }
+    },
+    "sidebar-run-clock@1280": {
+      "sidebar": {
+        "expect": "Working project luch shows muted now from its status transition."
+      }
+    },
+    "sidebar-run-clock@600": {
+      "sidebar": {
+        "expect": "Working project luch shows muted now from its status transition."
+      }
+    },
+    "sidebar-worktrees@1280": {
+      "sidebar": {
+        "expect": "Sibling worktree rows show 1m from last activity instead of visit now, and working luch shows muted now."
+      }
+    },
+    "sidebar-worktrees@600": {
+      "sidebar": {
+        "expect": "Sibling worktree rows show 1m from last activity instead of visit now, and working luch shows muted now."
+      }
+    },
+    "sidebar@1280": {
+      "sidebar": {
+        "expect": "Project rows with recorded status or activity (otk and working luch) show their status time now."
+      }
+    },
+    "task-crumbs-opened@1280": {
+      "project-list": {
+        "expect": "Project rows with recorded status or activity (otk and working luch) show their status time now."
+      }
+    },
+    "task-crumbs@1280": {
+      "sidebar": {
+        "expect": "Project rows with recorded status or activity (otk and working luch) show their status time now."
+      }
+    },
+    "task-crumbs@600": {
+      "sidebar": {
+        "expect": "Project rows with recorded status or activity (otk and working luch) show their status time now."
+      }
+    },
+    "terminal-dock@1280": {
+      "project-list": {
+        "expect": "Working project luch shows muted now from its status transition."
+      }
+    },
+    "toast-update@1280": {
+      "sidebar": {
+        "expect": "Project rows with recorded status or activity (otk and working luch) show their status time now."
+      }
+    },
+    "transcript-compaction@1280": {
+      "project-list": {
+        "expect": "Project rows with recorded status or activity (otk and working luch) show their status time now."
+      }
+    },
+    "transcript-error@1280": {
+      "project-list": {
+        "expect": "Working project luch shows muted now from its status transition."
+      }
+    },
+    "transcript-reply@1280": {
+      "sidebar": {
+        "expect": "Working project luch shows muted now from its status transition."
+      }
+    },
+    "transcript-running@1280": {
+      "project-list": {
+        "expect": "Project rows with recorded status or activity (otk and working luch) show their status time now."
+      }
+    }
+  }
+}

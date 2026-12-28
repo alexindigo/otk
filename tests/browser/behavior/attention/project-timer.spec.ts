@@ -76,19 +76,20 @@ test("attention.sidebar-timers-use-run-and-visit-clocks", {
     await expect(run).toHaveAttribute("data-tone", "muted");
     const taskRun = page.locator(`[data-session-group="${task.id}"] time`);
     await expect(taskRun).toHaveAttribute("data-tone", "muted");
-    // 2.273: only the duration is visible; assistive technology names the run.
+    // 2.273 / B3: only the duration is visible; assistive technology names the state.
     await expect(run).toHaveText("now");
-    await expect(run).toHaveAccessibleName("Running, just started");
+    await expect(run).toHaveAccessibleName("Working, just started");
+    await expect(taskRun).toHaveAccessibleName("Running, just started");
     await page.clock.fastForward(60_000);
-    for (const shown of [run, taskRun]) {
-      await expect(shown).toHaveText("1m");
-      await expect(shown).toHaveAccessibleName("Running for 1 minute");
-    }
+    await expect(run).toHaveText("1m");
+    await expect(run).toHaveAccessibleName("Working for 1 minute");
+    await expect(taskRun).toHaveText("1m");
+    await expect(taskRun).toHaveAccessibleName("Running for 1 minute");
     await page.clock.fastForward(3_540_000);
-    for (const shown of [run, taskRun]) {
-      await expect(shown).toHaveText("1h");
-      await expect(shown).toHaveAccessibleName("Running for 1 hour");
-    }
+    await expect(run).toHaveText("1h");
+    await expect(run).toHaveAccessibleName("Working for 1 hour");
+    await expect(taskRun).toHaveText("1h");
+    await expect(taskRun).toHaveAccessibleName("Running for 1 hour");
     await expect(timer(yellow)).toHaveText("1h");
     await expect(timer(yellow)).toHaveAttribute("datetime", yellowVisit!);
     expect(await green.boundingBox()).toEqual(box);
@@ -188,14 +189,14 @@ test.describe("native sidebar shell clock", () => {
         await expect(row).toHaveAttribute("data-rollup", "working");
         await expect(clock).toBeVisible();
       }
-      // 2.273: a shell-only run uses the same visible and accessible labels.
+      // 2.273 / B3: a shell-only run uses the same visible and accessible labels.
       await expect(clock).toHaveText(/^(?:now|\d+[dhm](?: \d+[hm])?)$/);
       await expect(clock).toHaveAccessibleName(
-        /^Running(?:, just started| for .+)$/,
+        /^Working(?:, just started| for .+)$/,
       );
       await expect(clock.locator("..")).toHaveAttribute(
         "title",
-        /oldest active run.*not time spent working/,
+        /^Working(?:, just started| for .+)$/,
       );
     } finally {
       await writeFile(`${state.directory}/${release}`, "done\n");

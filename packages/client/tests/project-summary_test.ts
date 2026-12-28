@@ -9,19 +9,13 @@ import {
   type ProjectSummary,
 } from "@otk/protocol";
 import { createEntityStateStore, presentedEntity } from "../entity-state.ts";
-import { age } from "../format.ts";
-import { sidebarTimer } from "../sidebar-timer.ts";
+import { age, formatAgeSpoken } from "../format.ts";
+import { projectStatusTimer, sidebarTimer } from "../sidebar-timer.ts";
 import type { MergedMetadata } from "../index.ts";
 import { shellEntry } from "./shell-fixture.ts";
 
 Deno.test("D79: run and attention timers format the same duration identically", () => {
   const start = 1234;
-  const project = {
-    directory: "/p",
-    added: true,
-    inactive: false,
-    lastVisit: start,
-  };
   for (
     const [ms, text] of [
       [30_800, "now"],
@@ -30,26 +24,71 @@ Deno.test("D79: run and attention timers format the same duration identically", 
       [3_600_000 + 2 * 60_000 + 30_800, "1h 2m"],
     ] as const
   ) {
-    const run = sidebarTimer("working", start, start + ms)!;
-    const attention = sidebarTimer("finished", undefined, start + ms, project)!;
-    assertEquals([run.kind, attention.kind], ["run", "attention"]);
-    assertEquals(run.time.text, attention.time.text);
-    assertEquals(run.time.parts, attention.time.parts);
-    assertEquals(run.time.text, text);
+    // Right-panel Sessions task timer keeps its existing run behavior.
+    const taskRun = sidebarTimer("working", start, start + ms)!;
+    const projectRun = sidebarTimer("working", start, start + ms, "project")!;
+    const attention = sidebarTimer("finished", start, start + ms, "project")!;
+    assertEquals(
+      [taskRun.kind, projectRun.kind, attention.kind],
+      ["run", "run", "attention"],
+    );
+    assertEquals(taskRun.time.text, attention.time.text);
+    assertEquals(projectRun.time.text, attention.time.text);
+    assertEquals(projectRun.time.parts, attention.time.parts);
+    assertEquals(projectRun.time.text, text);
   }
+  // Right-panel Sessions list leaves non-working states without a timer.
+  assertEquals(sidebarTimer("finished", start, start + 60_000), undefined);
+  assertEquals(sidebarTimer("none", start, start + 60_000), undefined);
+  // Unknown stateSince shows nothing for project rows.
+  assertEquals(
+    projectStatusTimer("none", undefined, start + 60_000),
+    undefined,
+  );
+  assertEquals(
+    projectStatusTimer("working", undefined, start + 60_000),
+    undefined,
+  );
+  // Spoken labels for every status reference.
+  assertEquals(formatAgeSpoken(undefined, "working"), "Working, just started");
+  assertEquals(
+    formatAgeSpoken("2 minutes", "working"),
+    "Working for 2 minutes",
+  );
+  assertEquals(
+    formatAgeSpoken(undefined, "blocked"),
+    "Waiting for you, just started",
+  );
+  assertEquals(
+    formatAgeSpoken("5 minutes", "blocked"),
+    "Waiting for you for 5 minutes",
+  );
+  assertEquals(formatAgeSpoken(undefined, "finished"), "Finished just now");
+  assertEquals(formatAgeSpoken("1 hour", "finished"), "Finished 1 hour ago");
+  assertEquals(
+    formatAgeSpoken(undefined, "dependencies"),
+    "Terminal running, just started",
+  );
+  assertEquals(
+    formatAgeSpoken("3 hours", "dependencies"),
+    "Terminal running for 3 hours",
+  );
+  assertEquals(formatAgeSpoken(undefined, "quiet"), "No activity, just now");
+  assertEquals(formatAgeSpoken("4 hours", "quiet"), "No activity for 4 hours");
 });
 
-Deno.test("D79: project timer selects the clock and tone from the rollup", () => {
+Deno.test("D79: project timer uses stateSince for all states, including inactive and stale reconnects", () => {
   for (
-    const [status, kind, tone] of [
-      ["working", "run", "muted"],
-      ["blocked", "attention", "default"],
-      ["finished", "attention", "default"],
-      ["none", "visit", "default"],
-      ["dependencies", "visit", "default"],
+    const [status, kind, tone, reference] of [
+      ["working", "run", "muted", "working"],
+      ["blocked", "attention", "default", "blocked"],
+      ["finished", "attention", "default", "finished"],
+      ["none", "visit", "default", "quiet"],
+      ["dependencies", "visit", "default", "dependencies"],
     ] as const
   ) {
     const directory = "/p";
+    const since = 90_000;
     const inbox: InboxSnapshot = {
       projects: [{ directory, added: true, inactive: false, lastVisit: 0 }],
       tasks: [],
@@ -60,7 +99,8 @@ Deno.test("D79: project timer selects the clock and tone from the rollup", () =>
       entities: {
         [entityKey("project", directory)]: {
           ...presentedEntity("project", directory, status),
-          ...{ runStartedAt: 90_000 },
+          runStartedAt: 10_000,
+          stateSince: since,
         },
       },
     };
@@ -80,26 +120,39 @@ Deno.test("D79: project timer selects the clock and tone from the rollup", () =>
       );
     };
     if (status === "none") {
-      // Inactive grey rows freeze the age at deactivation, not at render time.
+      // Inactive rows also use stateSince (never frozen at inactiveAt).
       inbox.projects[0].inactive = true;
-      inbox.projects[0].inactiveAt = 60_000;
+      inbox.projects[0].inactiveAt = 100_000;
       projection.inbox(inbox);
-      check(120_000, { kind, tone, time: age(0, 60_000, "inactive") });
+      const time = age(since, 210_000, "quiet");
+      check(210_000, { kind, tone, time, title: time.spoken });
       inbox.projects[0] = { ...inbox.projects[0], inactive: false };
     }
     projection.inbox(inbox);
     for (const now of [120_000, 150_000]) {
-      check(now, {
-        kind,
-        tone,
-        time: status === "working" ? age(90_000, now, "run") : age(0, now),
-      });
+      const time = age(since, now, reference);
+      check(now, { kind, tone, time, title: time.spoken });
     }
     if (status === "none") {
-      const now = 3_720_000;
-      check(now, { kind, tone, time: age(0, now) });
+      const now = 3_810_000;
+      const time = age(since, now, "quiet");
+      check(now, { kind, tone, time, title: time.spoken });
       assertEquals(projection.row(directory, now)?.timer?.time.text, "1h");
     }
+    // Addendum B1 #2: when entity store becomes stale (disconnected), lamp goes
+    // gray while the row keeps its last known time without disappearing or jumping.
+    store.stale(true);
+    const staleRow = projection.row(directory, 210_000)!;
+    assertEquals(staleRow.status, "none");
+    const keptTime = age(since, 210_000, reference);
+    const kept: unknown = {
+      kind,
+      tone,
+      time: keptTime,
+      title: keptTime.spoken,
+    };
+    assertEquals(Reflect.get(staleRow, "timer"), kept);
+    store.stale(false);
   }
 });
 
