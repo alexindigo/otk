@@ -20,6 +20,7 @@ import {
   decideScreenWake,
   decideSupersededReadResolution,
   isNewerReadInProgress,
+  isPagingWaitingForNewest,
   isTranscriptRetryDelayCapped,
   reconcileNewerPage,
   TRANSCRIPT_READ_DEADLINE_MS,
@@ -2235,5 +2236,118 @@ Deno.test("resume timeout retires connection pending resume, ignores late answer
   } finally {
     owner.stop();
     connection.stop();
+  }
+});
+
+Deno.test("isPagingWaitingForNewest reads only the current operation object", () => {
+  const first = { abort: new AbortController(), waitingForNewest: true };
+  const second = { abort: new AbortController(), waitingForNewest: true };
+  assertEquals(isPagingWaitingForNewest(undefined), false);
+  assertEquals(isPagingWaitingForNewest(second), true);
+  // Clearing the stale first operation never affects the current second operation.
+  first.waitingForNewest = false;
+  assertEquals(isPagingWaitingForNewest(second), true);
+  second.waitingForNewest = false;
+  assertEquals(isPagingWaitingForNewest(second), false);
+});
+
+Deno.test("stale paging waiter settling after reopen cannot cancel replacement waiter when a newer read starts", async () => {
+  const storage = createMemoryCacheStorage();
+  const cache = new LocalCache("http://example.test", {
+    storage,
+    principalStore: { getItem: () => "fixture", setItem() {} },
+  });
+  const page1 = Array.from(
+    { length: 25 },
+    (_, i) => userMsg(`m_${i + 10}`, i + 10),
+  );
+  const page0 = Array.from({ length: 10 }, (_, i) => userMsg(`m_${i}`, i));
+  const latest = userMsg("m_60", 60);
+  await cache.saveTranscript("pilot", page1, {
+    info: {
+      id: "pilot",
+      directory: "/p",
+      projectID: "p",
+      title: "Pilot",
+      archived: false,
+      time: { created: 1, updated: 2 },
+    },
+  });
+  await cache.loadTranscript("pilot");
+  const f = makeFixture({ cache });
+  const pilot = { sidecarId: "server", sessionID: "pilot" };
+  try {
+    f.owner.setDemand({ sessions: [pilot], selected: pilot });
+    await turns();
+    await f.reply(f.requests.shift()!, page1, { epoch: "e1", seq: 20 }, {
+      items: page1,
+      older: "cur-1",
+    });
+
+    const tr = f.owner.get(pilot)!;
+    // Operation A waits on a held catch-up read.
+    f.owner.receive("server", {
+      t: "content.head",
+      sessionID: "pilot",
+      clock: { epoch: "e1", seq: 21 },
+      messageID: latest.id,
+    }, true);
+    await turns();
+    assertEquals(f.requests.length, 1);
+    f.requests.shift(); // hold catch-up A on the wire
+
+    const waitA = tr.older();
+    assertEquals(tr.state.paging, true);
+
+    // Reopen the session synchronously so cached preview paints (loading=false)
+    // and a new newest read (B1) starts while stale waiter A has not settled yet.
+    tr.temperature("cold");
+    tr.temperature("screen");
+    assertEquals(tr.state.loading, false);
+
+    // Replacement operation B waits on B1.
+    const waitB = tr.bridge();
+    assertEquals(tr.state.paging, true);
+
+    // Let stale operation A settle and run its cleanup while B1 is still held.
+    await waitA;
+    await turns();
+    assertEquals(tr.state.paging, true);
+
+    // A newer read starts while B is still waiting; B must stay intact.
+    void tr.refetch();
+    await turns();
+    assertEquals(
+      tr.state.paging,
+      true,
+      "replacement waiter B must keep paging across a newer read start",
+    );
+
+    const newestReq = f.requests.at(-1)!;
+    assertEquals(
+      (newestReq.params as { before?: string }).before,
+      undefined,
+    );
+    f.requests.length = 0;
+    await f.reply(newestReq, [...page1, latest], { epoch: "e1", seq: 22 }, {
+      items: [...page1, latest],
+      older: "cur-1",
+    });
+
+    // Once the newer read settles, B's older-page request must run and load page0.
+    const olderReq = f.requests.find((r) =>
+      (r.params as { before?: string }).before === "cur-1"
+    );
+    assert(olderReq, "replacement waiter B must still send its older read");
+    f.requests.splice(f.requests.indexOf(olderReq), 1);
+    await f.reply(olderReq, page0, { epoch: "e1", seq: 22 }, {
+      items: page0,
+      older: null,
+    });
+    await waitB;
+    assertEquals(tr.state.paging, false);
+    assert(tr.state.messagesByID["m_0"], "B's older page must load");
+  } finally {
+    f.stop();
   }
 });

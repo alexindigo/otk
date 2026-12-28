@@ -612,6 +612,20 @@ export type SupersededReadResolution =
   | { kind: "clear-loading-missing" }
   | { kind: "noop" };
 
+export interface PagingOperationLike {
+  abort: AbortController;
+  waitingForNewest: boolean;
+}
+
+/** True only when the current paging operation is waiting for a running newest
+ * read. Waiting state belongs to the operation object so a stale retired
+ * operation cannot clear or affect a replacement's wait. */
+export function isPagingWaitingForNewest(
+  current: PagingOperationLike | undefined,
+): boolean {
+  return current?.waitingForNewest === true;
+}
+
 /** Decide how an in-flight read settles when its signal aborted or another
  * read replaced `boundaryRead`. A displaced newest read counts as superseded
  * (routing through the existing superseded path), never as a page error. */
@@ -855,9 +869,7 @@ export function createTranscript(
     clearResumeTimer();
     retireReadNotice();
     controller?.abort();
-    pagingController?.abort();
-    pagingController = undefined;
-    pagingWaitingForNewest = false;
+    retirePaging();
     if (selected && subscribed) {
       connection(selected.sidecarId).subscribe(selected.sessionID, false);
     }
@@ -1785,9 +1797,18 @@ export function createTranscript(
     count: number;
   } | undefined;
   let controller: AbortController | undefined;
-  let pagingController: AbortController | undefined;
   let newestRead: Promise<void> | undefined;
-  let pagingWaitingForNewest = false;
+  type PagingOperation = PagingOperationLike & {
+    work: Promise<void>;
+  };
+  let pagingOp: PagingOperation | undefined;
+  const retirePaging = () => {
+    if (!pagingOp) return;
+    const stale = pagingOp;
+    pagingOp = undefined;
+    stale.waitingForNewest = false;
+    stale.abort.abort();
+  };
   type AttentionKind = "permission" | "question";
   type AttentionProof = {
     abort: AbortController;
@@ -1820,7 +1841,6 @@ export function createTranscript(
       return true;
     };
   };
-  let inFlight: Promise<void> | undefined;
   let repairingHead: Promise<void> | undefined;
   let reconciling: Promise<void> | undefined;
   let automatic = false;
@@ -1990,7 +2010,7 @@ export function createTranscript(
     controller?.abort();
     setState((draft) => {
       draft.loading = transient && !hasBaseline && !draft.messageIDs.length;
-      if (!pagingWaitingForNewest) draft.paging = false;
+      if (!isPagingWaitingForNewest(pagingOp)) draft.paging = false;
       draft.continuity = "missing";
       draft.load = undefined;
       draft.pageError = draft.error = transient ? undefined : failure;
@@ -2028,14 +2048,11 @@ export function createTranscript(
     bufferBytes = 0;
     load++;
     controller?.abort();
-    pagingController?.abort();
-    pagingController = undefined;
-    pagingWaitingForNewest = false;
+    retirePaging();
     newestRead = undefined;
     boundaryRead = undefined;
     fetching = false;
     readAdmitted = false;
-    inFlight = undefined;
     bridging = undefined;
     retireAttention();
     setState((draft) => {
@@ -2418,10 +2435,8 @@ export function createTranscript(
     readLabel = "Loading messages";
     readStage("queued", progressGeneration);
     controller?.abort();
-    if (!pagingWaitingForNewest) {
-      pagingController?.abort();
-      pagingController = undefined;
-      inFlight = undefined;
+    if (!isPagingWaitingForNewest(pagingOp)) {
+      retirePaging();
       bridging = undefined;
     }
     const abort = controller = new AbortController();
@@ -2459,7 +2474,7 @@ export function createTranscript(
       } else if (!keepCappedFailed && !draft.behind) {
         applyNewerMessages(draft, { kind: "idle" });
       }
-      if (!pagingWaitingForNewest) draft.paging = false;
+      if (!isPagingWaitingForNewest(pagingOp)) draft.paging = false;
       draft.continuity = recovering
         ? "missing"
         : hasBaseline || hasCachedPreview
@@ -2831,8 +2846,8 @@ export function createTranscript(
     acquired.clear();
     // Body acquisition can reset without retiring the tab's interaction scope.
     // Deletion and stop own retirement of disclosure choices and anchors.
-    inFlight = repairingHead = newestRead = undefined;
-    pagingWaitingForNewest = false;
+    retirePaging();
+    repairingHead = newestRead = undefined;
     bridging = undefined;
     missing = false;
     fetching = false;
@@ -3050,7 +3065,7 @@ export function createTranscript(
   const canReserve = () =>
     canPromoteTopEdge() && state.load?.state !== "loading";
   const reserve = () => {
-    if (!canReserve() || state.paging || inFlight) return;
+    if (!canReserve() || state.paging || pagingOp) return;
     if (state.gaps.length) {
       if (
         state.temperature === "screen" && readingEdge &&
@@ -3404,11 +3419,11 @@ export function createTranscript(
           loading: state.loading,
         })
       ) {
-        if (inFlight && canPromoteTopEdge()) {
+        if (pagingOp && canPromoteTopEdge()) {
           promotePaging();
           return;
         }
-        if (!inFlight && !state.paging && canReserve()) {
+        if (!pagingOp && !state.paging && canReserve()) {
           readingEdge = undefined;
           void owner.older();
           return;
@@ -3446,7 +3461,7 @@ export function createTranscript(
             work = owner.latest(signal);
           } else if (state.exhausted) {
             throw missingMessage();
-          } else if (!state.gaps.length && acquired.next != null && !inFlight) {
+          } else if (!state.gaps.length && acquired.next != null && !pagingOp) {
             work = paginate(undefined, undefined, ready);
           } else work = owner.older();
           await Promise.race([work, cancelled.promise]);
@@ -4012,9 +4027,9 @@ export function createTranscript(
       }
     },
     older(): Promise<void> {
-      if (inFlight) {
+      if (pagingOp) {
         if (!automatic) promotePaging();
-        return inFlight;
+        return pagingOp.work;
       }
       if (repairingHead) return repairingHead;
       if (!selected || state.loading || state.paging) return Promise.resolve();
@@ -4045,7 +4060,7 @@ export function createTranscript(
       return repairingHead = work;
     },
     bridge(key) {
-      if (inFlight) return inFlight;
+      if (pagingOp) return pagingOp.work;
       if (key && !state.gaps.some((gap) => gap.key === key)) {
         return Promise.resolve();
       }
@@ -4075,7 +4090,7 @@ export function createTranscript(
   ): Promise<void> => {
     const waitingForNewest = !!(fetching || newestRead);
     if (
-      !selected || state.loading || state.paging || inFlight ||
+      !selected || state.loading || state.paging || pagingOp ||
       (missing && !waitingForNewest)
     ) {
       return Promise.resolve();
@@ -4116,7 +4131,13 @@ export function createTranscript(
     if (retain) {
       for (const message of state.content.messages) visited.add(message.id);
     }
-    if (waitingForNewest) pagingWaitingForNewest = true;
+    const olderAbort = new AbortController();
+    const op: PagingOperation = {
+      abort: olderAbort,
+      waitingForNewest,
+      work: Promise.resolve(),
+    };
+    pagingOp = op;
     if (
       showStatus || gapKey ||
       (!waitingForNewest &&
@@ -4136,13 +4157,13 @@ export function createTranscript(
     } else {
       bridging = undefined;
     }
-    const olderAbort = pagingController = new AbortController();
     const read = async () => {
       try {
         if (waitingForNewest) {
           try {
             while (
               !olderAbort.signal.aborted &&
+              pagingOp === op &&
               generation === id && selected && (newestRead || fetching)
             ) {
               const pending = newestRead;
@@ -4150,9 +4171,12 @@ export function createTranscript(
               await pending;
             }
           } finally {
-            pagingWaitingForNewest = false;
+            op.waitingForNewest = false;
           }
-          if (olderAbort.signal.aborted || generation !== id || !selected) {
+          if (
+            olderAbort.signal.aborted || pagingOp !== op ||
+            generation !== id || !selected
+          ) {
             return;
           }
           request = load;
@@ -4175,7 +4199,9 @@ export function createTranscript(
           }
           let consumed: TranscriptReadWitness | undefined;
           const replaced = (result: TranscriptSuperseded) => {
-            if (!current(id, request) || !boundary.current()) return;
+            if (
+              !current(id, request) || pagingOp !== op || !boundary.current()
+            ) return;
             reconcileSuperseded(
               result,
               consumed,
@@ -4200,11 +4226,13 @@ export function createTranscript(
             },
             (result) => {
               // Its bodies already painted, so only repair the head.
-              if (current(id, request)) reconcileSuperseded(result, consumed);
+              if (current(id, request) && pagingOp === op) {
+                reconcileSuperseded(result, consumed);
+              }
             },
             (error) => failNewest(error, label, isAutomatic),
           );
-          if (!current(id, request)) return;
+          if (!current(id, request) || pagingOp !== op) return;
           if (!boundary.current()) {
             boundary.release();
             lease = acquired.leasePage();
@@ -4363,7 +4391,8 @@ export function createTranscript(
         }
       } catch (error) {
         if (
-          current(id, request) && lease?.current() && !isCancellation(error)
+          pagingOp === op && current(id, request) && lease?.current() &&
+          !isCancellation(error)
         ) {
           const cursor = lease.before;
           const failedGap = bridging?.key;
@@ -4397,11 +4426,10 @@ export function createTranscript(
       }
     };
     const work = read().finally(() => {
-      pagingWaitingForNewest = false;
+      op.waitingForNewest = false;
       lease?.release();
-      if (inFlight === work) {
-        inFlight = undefined;
-      }
+      if (pagingOp !== op) return;
+      pagingOp = undefined;
       if (current(id, request)) {
         if (
           readFacts?.generation === `${id}:${request}:older:top` &&
@@ -4422,7 +4450,7 @@ export function createTranscript(
         if (readingEdge) reserve();
       }
     });
-    inFlight = work;
+    op.work = work;
     return work;
   };
   const refreshWork = () => {
