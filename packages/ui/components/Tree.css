@@ -22,8 +22,8 @@
 .otk-tree-junction.is-tee :is(.otk-tree-lower, .otk-tree-lane-extension),
 .otk-tree-node-lane.is-stem :is(.otk-tree-stem-paint, .otk-tree-lane-extension) {
   inline-size: 1px;
-  background-image: repeating-linear-gradient(to bottom, var(--otk-fg-3) 0 1px,
-    transparent 1px 2px);
+  background-image: repeating-linear-gradient(to bottom, var(--tree-line-color)
+    0 1px, transparent 1px 2px);
   background-size: 1px 2px;
 }
 .otk-tree-upper,
@@ -41,8 +41,8 @@
   grid-area: 2 / 3;
   align-self: center;
   block-size: 1px;
-  background-image: repeating-linear-gradient(to right, var(--otk-fg-3) 0 1px,
-    transparent 1px 2px);
+  background-image: repeating-linear-gradient(to right, var(--tree-line-color)
+    0 1px, transparent 1px 2px);
   background-size: 2px 1px;
 }
 .otk-tree-selection {
@@ -131,8 +131,8 @@
   visibility: hidden;
 }
 .otk-tree-row.is-outgoing .otk-tree-junction-line > .otk-tree-connector {
-  background-image: repeating-linear-gradient(to left, var(--otk-fg-3) 0 1px,
-    transparent 1px 2px);
+  background-image: repeating-linear-gradient(to left, var(--tree-line-color)
+    0 1px, transparent 1px 2px);
 }
 .otk-tree-junction > .otk-tree-lane-extension {
   grid-column: 2;
@@ -340,7 +340,7 @@
   place-self: start center;
   block-size: var(--space-1);
   inline-size: 1px;
-  border-inline-start: 1px dotted var(--otk-fg-3);
+  border-inline-start: 1px dotted var(--tree-line-color);
 }
 .otk-tree-junction.is-branch-open .otk-tree-lower {
   align-self: stretch;
@@ -351,14 +351,14 @@
   block-size: auto;
 }
 .otk-tree-junction.is-branch-open > .otk-tree-lane-extension {
-  border-inline-start: 1px dotted var(--otk-fg-3);
+  border-inline-start: 1px dotted var(--tree-line-color);
 }
 .otk-tree-branch-turn {
   grid-column: junction-start / node-end;
   grid-row: line-start / feedback-end;
   place-self: end center;
   inline-size: var(--tree-indent);
-  border-block-end: 1px dotted var(--otk-fg-3);
+  border-block-end: 1px dotted var(--tree-line-color);
   pointer-events: none;
 }
 .otk-tree-trigger-slot {
@@ -426,8 +426,8 @@
 .otk-tree-row.is-box-origin > .otk-tree-junction.is-stem .otk-tree-lower,
 .otk-tree-heading-stem > .otk-tree-stem-paint {
   inline-size: 1px;
-  background-image: repeating-linear-gradient(to bottom, var(--otk-fg-3) 0 1px,
-    transparent 1px 2px);
+  background-image: repeating-linear-gradient(to bottom, var(--tree-line-color)
+    0 1px, transparent 1px 2px);
   background-size: 1px 2px;
 }
 .otk-tree-row.is-box-origin .otk-tree-lane:not(.is-tee, .is-elbow) .otk-tree-connector {

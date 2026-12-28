@@ -27,7 +27,7 @@ import type { Preferences } from "../preference-contract.ts";
 import { isSessionID } from "../session-id.ts";
 /** Persisted column widths, shared by validation and interactive consumers. */
 export const SHELL_WIDTHS = Object.freeze({
-  left: Object.freeze({ min: 200, max: 360, default: 248 }),
+  left: Object.freeze({ min: 160, max: 360, default: 216 }),
   right: Object.freeze({ min: 280, max: 480, default: 320 }),
 });
 export interface ProjectLocation {

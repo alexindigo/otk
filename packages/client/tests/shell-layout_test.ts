@@ -191,7 +191,7 @@ Deno.test("D85 shell layout retains rejected intent past unrelated snapshots", a
   const next = owner.patch({ leftWidth: 300 });
   await Promise.resolve();
   assertEquals(sent[1].patch, { leftWidth: 300 });
-  assertEquals(owner.state.layout.leftWidth, 248);
+  assertEquals(owner.state.layout.leftWidth, 216);
   receive({ rightView: "external", leftWidth: 300 }, {
     // A genuinely later write can repeat the old persisted value.
     rightView: { order: 3, request: other("2") },
