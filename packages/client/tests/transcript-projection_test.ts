@@ -4,13 +4,15 @@ import {
   assertNotStrictEquals,
   assertStrictEquals,
 } from "@std/assert";
-import type { AssistantMessage, Message } from "@otk/protocol";
+import type { AssistantMessage, Message, UserMessage } from "@otk/protocol";
 import { pendingMessage } from "../pending-send.ts";
 import {
   createTranscriptProjection,
+  insertOrderedKey,
   isSameTurnContinuationContext,
   partitionReplyRuns,
   replyKey,
+  shouldDemoteProvisional,
 } from "../transcript-projection.ts";
 import { createTranscript } from "../transcript.ts";
 import { SidecarConnection } from "../connection.ts";
@@ -1049,4 +1051,195 @@ Deno.test("contiguous reply partitioning keeps chronological order across contex
     "a2",
   ]);
   assertEquals(retryProjection.state.repliesByID["reply:p1:1"], undefined);
+});
+
+Deno.test("2.393: shouldDemoteProvisional demotes on message/part evidence or committed phase, never on pending/failed decorations", () => {
+  assertEquals(shouldDemoteProvisional("message", undefined), true);
+  assertEquals(shouldDemoteProvisional("message", "pending"), true);
+  assertEquals(shouldDemoteProvisional("part", "pending"), true);
+  assertEquals(shouldDemoteProvisional("part", "failed"), true);
+  assertEquals(shouldDemoteProvisional("part", undefined), true);
+  assertEquals(shouldDemoteProvisional(undefined, "committed"), true);
+  assertEquals(shouldDemoteProvisional(undefined, "pending"), false);
+  assertEquals(shouldDemoteProvisional(undefined, "failed"), false);
+  assertEquals(shouldDemoteProvisional(undefined, undefined), false);
+});
+
+Deno.test("2.393: prompt committed via part.upsert never renders below newer reconciled or live history", () => {
+  const projection = createTranscriptProjection();
+  const t458 = Date.UTC(2026, 11, 25, 16, 58, 22);
+  const t459 = Date.UTC(2026, 11, 25, 16, 59, 51);
+  const t503a = Date.UTC(2026, 11, 25, 17, 3, 28);
+  const t503b = Date.UTC(2026, 11, 25, 17, 3, 54);
+
+  const prompt458: UserMessage = {
+    ...pendingMessage("msg_458", "tstv1-s", [{
+      kind: "text",
+      text: "4:58 PM",
+    }]),
+    time: { created: t458 },
+  };
+  projection.send({
+    intent: { clientID: "tab", key: "send_458" },
+    message: prompt458,
+    phase: "pending",
+  });
+
+  // Native part confirms delivery before message.upsert arrives.
+  projection.apply({
+    op: "part.upsert",
+    messageID: prompt458.id,
+    part: {
+      id: "prt_458_native",
+      kind: "text",
+      synthetic: false,
+      blocks: [{ b: "paragraph", inline: [{ i: "text", text: "4:58 PM" }] }],
+    },
+  });
+  assertEquals(projection.committed(prompt458.id), true);
+  assertEquals(projection.entry(prompt458.id)?.send?.phase, "committed");
+
+  // Authoritative newest page (5:03 PM) arrives without 4:58 PM (already older
+  // than the newest 10 items). 4:58 PM must stay ABOVE 5:03 PM.
+  const page503: Message[] = [
+    { ...step("msg_459_reply", "msg_older", t459), sourceOrder: 10713 },
+    {
+      ...pendingMessage("msg_503_prompt", "tstv1-s", [{
+        kind: "text",
+        text: "5:03 PM",
+      }]),
+      time: { created: t503a },
+      sourceOrder: 10750,
+    },
+    { ...step("msg_503_reply", "msg_503_prompt", t503b), sourceOrder: 10768 },
+  ];
+  projection.reconcile(page503, {
+    clock: { epoch: "e1", seq: 10 },
+    revisions: {
+      msg_459_reply: 1,
+      msg_503_prompt: 1,
+      msg_503_reply: 1,
+    },
+  });
+
+  assertEquals(projection.state.messageIDs, [
+    "msg_458",
+    "msg_459_reply",
+    "msg_503_prompt",
+    "msg_503_reply",
+  ]);
+  assertEquals(projection.state.replyIDs, [
+    "send_458",
+    "reply:msg_older",
+    "msg_503_prompt",
+    "reply:msg_503_prompt",
+  ]);
+  assertEquals(projection.state.records.keys, [
+    "send_458",
+    "reply:msg_older",
+    "msg_503_prompt",
+    "reply:msg_503_prompt",
+  ]);
+
+  // Also verify live newer messages arriving right after part.upsert stay below
+  // the earlier committed prompt even without reconcile.
+  const live = createTranscriptProjection();
+  live.send({
+    intent: { clientID: "tab", key: "send_458_live" },
+    message: prompt458,
+    phase: "pending",
+  });
+  live.apply({
+    op: "part.upsert",
+    messageID: prompt458.id,
+    part: {
+      id: "prt_458_native",
+      kind: "text",
+      synthetic: false,
+      blocks: [{ b: "paragraph", inline: [{ i: "text", text: "4:58 PM" }] }],
+    },
+  });
+  live.apply({
+    op: "message.upsert",
+    message: {
+      ...pendingMessage("msg_503_live", "tstv1-s", [{
+        kind: "text",
+        text: "5:03 PM",
+      }]),
+      time: { created: t503a },
+      sourceOrder: 10750,
+    },
+  });
+  assertEquals(live.state.messageIDs, ["msg_458", "msg_503_live"]);
+  assertEquals(live.state.replyIDs, ["send_458_live", "msg_503_live"]);
+  assertEquals(live.state.records.keys, ["send_458_live", "msg_503_live"]);
+});
+
+Deno.test("2.393: insertOrderedKey keeps sourceOrder monotonic across a sourceOrder-less pivot with clock skew", () => {
+  const mk = (
+    id: string,
+    created: number,
+    sourceOrder?: number,
+  ): UserMessage => ({
+    ...pendingMessage(id, "tstv1-s", [{ kind: "text", text: id }]),
+    time: { created },
+    ...(sourceOrder !== undefined ? { sourceOrder } : {}),
+  });
+  const byID: Record<string, UserMessage> = {
+    p1: mk("p1", 10, 100),
+    u: mk("u", 50),
+    p2: mk("p2", 60, 200),
+    // Promoted queued prompt: higher sourceOrder than p2, earlier created clock than u.
+    p3: mk("p3", 40, 250),
+    // Earlier sourceOrder than p1, later created clock than u.
+    p0: mk("p0", 90, 50),
+  };
+  const order = (a: Message, b: Message) =>
+    a.sourceOrder !== undefined && b.sourceOrder !== undefined
+      ? a.sourceOrder - b.sourceOrder || a.id.localeCompare(b.id)
+      : a.time.created - b.time.created || a.id.localeCompare(b.id);
+  const meta = (m: Message) => ({
+    rank: 0,
+    hasSourceOrder: m.sourceOrder !== undefined,
+  });
+
+  const withP3 = insertOrderedKey(
+    ["p1", "u", "p2"],
+    "p3",
+    (id) => byID[id],
+    order,
+    meta,
+  );
+  assertEquals(withP3, ["p1", "u", "p2", "p3"]);
+
+  const withP0 = insertOrderedKey(
+    withP3,
+    "p0",
+    (id) => byID[id],
+    order,
+    meta,
+  );
+  assertEquals(withP0, ["p0", "p1", "u", "p2", "p3"]);
+
+  // End-to-end through projection: both messageIDs and replyIDs preserve sourceOrder.
+  const projection = createTranscriptProjection();
+  projection.reconcile([byID.p1, byID.p2]);
+  projection.send({
+    intent: { clientID: "tab", key: "send_u" },
+    message: byID.u,
+    phase: "pending",
+  });
+  projection.apply({
+    op: "part.upsert",
+    messageID: "u",
+    part: {
+      id: "prt_u",
+      kind: "text",
+      synthetic: false,
+      blocks: [{ b: "paragraph", inline: [{ i: "text", text: "u" }] }],
+    },
+  });
+  projection.reconcile([byID.p3, byID.p0]);
+  assertEquals(projection.state.messageIDs, ["p0", "p1", "u", "p2", "p3"]);
+  assertEquals(projection.state.replyIDs, ["p0", "p1", "send_u", "p2", "p3"]);
 });
