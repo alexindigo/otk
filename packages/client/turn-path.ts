@@ -605,12 +605,32 @@ function milestoneStop(
   };
 }
 
+/** Whether an interval group represents user-sent outgoing activity, which
+ * renders right-aligned and never joins the assistant's left turn-path spine. */
+export function isOutgoingActivityGroup(
+  group: Pick<ActivityGroup, "direction" | "members">,
+  replies?: Readonly<Record<string, TranscriptReply>>,
+): boolean {
+  if (group.direction === "outgoing") return true;
+  if (!replies || !group.members.length) return false;
+  return group.members.every((id) => {
+    const parts = replies[id]?.message.parts;
+    return !!parts?.length &&
+      parts.every((part) =>
+        part.kind === "external" && part.activity?.direction === "outgoing"
+      );
+  });
+}
+
 /** Preserve group-supplied detail for a standalone completion milestone. */
 export function projectMilestoneStop(
   group: ActivityGroup,
   replies: Readonly<Record<string, TranscriptReply>>,
 ): TurnPathStop | undefined {
-  if (!group.interval || group.silent || group.breakouts?.length) {
+  if (
+    !group.interval || group.silent || group.breakouts?.length ||
+    isOutgoingActivityGroup(group, replies)
+  ) {
     return undefined;
   }
   const visible = group.members.filter((id) => {
@@ -776,7 +796,9 @@ export function projectIntervalStops(
   replies: Readonly<Record<string, TranscriptReply>>,
   onMember?: (key: string, stopID: string) => void,
 ): TurnPathStop[] {
-  if (!group.interval || group.silent) return [];
+  if (
+    !group.interval || group.silent || isOutgoingActivityGroup(group, replies)
+  ) return [];
   const runs: { members: string[]; stops: TurnPathStop[] }[] = [];
   for (const id of group.members) {
     const reply = replies[id];
@@ -854,6 +876,7 @@ export function isTurnPathChainRow(input: {
   if (input.isGap || input.isRevert || input.isBoundary) return false;
   if (input.key.startsWith("silent-turns:")) return true;
   if (input.group) {
+    if (isOutgoingActivityGroup(input.group, input.replies)) return false;
     return projectIntervalStops(input.group, input.replies).length > 0;
   }
   if (!input.reply) return false;

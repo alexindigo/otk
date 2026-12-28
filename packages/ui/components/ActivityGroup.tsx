@@ -19,6 +19,7 @@ import type { FittedAction } from "./FittedActions.tsx";
 import { BoundDisclosure, useDisclosure } from "./Disclosure.tsx";
 import { useRecordKindsRegion } from "./RecordKinds.tsx";
 import {
+  activityGroupDirectOutgoing,
   activityGroupDisclosure,
   activityGroupHasContent,
   activityGroupRenderable,
@@ -155,7 +156,8 @@ export default function ActivityGroup(props: {
   const breakouts = () => !!props.group.breakouts?.length;
   const rowHeading = { class: "otk-record-group-heading" };
   const outgoing = () => props.group.direction === "outgoing";
-  const hasSpine = () => !!props.spineActive && !!props.spine;
+  const directOutgoing = () => activityGroupDirectOutgoing(props.group);
+  const hasSpine = () => !outgoing() && !!props.spineActive && !!props.spine;
   return (
     <Show
       when={activityGroupRenderable(
@@ -167,6 +169,7 @@ export default function ActivityGroup(props: {
       <section
         class={["otk-tool-line otk-record-group", {
           "is-interval": props.group.interval && !hasSpine(),
+          "is-outgoing": outgoing(),
         }]}
         data-background-interval={props.group.interval
           ? props.group.key
@@ -178,63 +181,70 @@ export default function ActivityGroup(props: {
           when={hasSpine()}
           fallback={
             <Show
-              when={props.group.interval || props.group.title ||
-                props.group.silent}
-              fallback={<ContentSlot content={props.breakouts} />}
-            >
-              <Show
-                when={props.collapsible !== false}
-                fallback={
-                  <TreeNode
-                    class="otk-activity-group"
-                    heading={rowHeading}
-                    outgoing={outgoing()}
-                    node={art}
-                    header={heading}
-                    trail={trail}
-                  />
-                }
-              >
-                <BoundDisclosure
-                  tooltip="Activity - show or hide this group's activity records."
-                  kind={kind()}
-                  binding={binding}
-                  variant="label"
-                  class="otk-tool-toggle otk-record-group-toggle"
-                  label={title()}
-                  labelContent={heading}
-                  lead={art}
-                  hasContent={hasContent}
-                  regionId={props.meta ? recordKinds?.id : undefined}
-                  regionLabel={props.meta ? recordKinds?.label : undefined}
-                  layout={({ trigger, region, open, frame }) => (
-                    <TreeNode
-                      class="otk-activity-group has-disclosure"
-                      heading={rowHeading}
-                      ref={frame}
-                      trigger={{ variant: "span", element: trigger }}
-                      outgoing={outgoing()}
-                      branch={open() ? "open" : "closed"}
-                      bodyVisible={open() || breakouts()}
-                      trail={props.meta || props.group.entity ||
-                          props.group.child || props.actions || props.status ||
-                          props.failed
-                        ? trail
-                        : undefined}
-                      region={() => (
-                        <>
-                          {region()}
-                          <Show when={!open()}>
-                            <ContentSlot content={props.breakouts} />
-                          </Show>
-                        </>
-                      )}
-                    />
-                  )}
+              when={directOutgoing()}
+              fallback={
+                <Show
+                  when={props.group.interval || props.group.title ||
+                    props.group.silent}
+                  fallback={<ContentSlot content={props.breakouts} />}
                 >
-                  {() => props.body()}
-                </BoundDisclosure>
-              </Show>
+                  <Show
+                    when={props.collapsible !== false}
+                    fallback={
+                      <TreeNode
+                        class="otk-activity-group"
+                        heading={rowHeading}
+                        outgoing={outgoing()}
+                        node={art}
+                        header={heading}
+                        trail={trail}
+                      />
+                    }
+                  >
+                    <BoundDisclosure
+                      tooltip="Activity - show or hide this group's activity records."
+                      kind={kind()}
+                      binding={binding}
+                      variant="label"
+                      class="otk-tool-toggle otk-record-group-toggle"
+                      label={title()}
+                      labelContent={heading}
+                      lead={art}
+                      hasContent={hasContent}
+                      regionId={props.meta ? recordKinds?.id : undefined}
+                      regionLabel={props.meta ? recordKinds?.label : undefined}
+                      layout={({ trigger, region, open, frame }) => (
+                        <TreeNode
+                          class="otk-activity-group has-disclosure"
+                          heading={rowHeading}
+                          ref={frame}
+                          trigger={{ variant: "span", element: trigger }}
+                          outgoing={outgoing()}
+                          branch={open() ? "open" : "closed"}
+                          bodyVisible={open() || breakouts()}
+                          trail={props.meta || props.group.entity ||
+                              props.group.child || props.actions ||
+                              props.status || props.failed
+                            ? trail
+                            : undefined}
+                          region={() => (
+                            <>
+                              {region()}
+                              <Show when={!open()}>
+                                <ContentSlot content={props.breakouts} />
+                              </Show>
+                            </>
+                          )}
+                        />
+                      )}
+                    >
+                      {() => props.body()}
+                    </BoundDisclosure>
+                  </Show>
+                </Show>
+              }
+            >
+              <ContentSlot content={props.body} />
             </Show>
           }
         >

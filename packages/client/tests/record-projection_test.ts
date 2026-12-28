@@ -59,8 +59,12 @@ Deno.test("record projection mints multi-record spans and preserves append topol
     op: "message.upsert",
     message: record(16, { direction: "outgoing" }),
   });
-  assertEquals(p.state.records.keys, [key]);
-  assertEquals(p.state.records.owners.r16, key);
+  const outgoingKey = p.state.records.owners.r16;
+  assertNotEquals(outgoingKey, key);
+  assertEquals(p.state.records.keys, [key, outgoingKey]);
+  assertEquals(p.state.records.groups[outgoingKey].direction, "outgoing");
+  assertEquals(p.state.records.groups[outgoingKey].category, "outgoing");
+  assertEquals(p.state.records.groups[key].members.length, 15);
   p.reset([]);
   p.reset([record(15)]);
   assertEquals(p.state.records.keys, [key]);

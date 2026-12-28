@@ -150,14 +150,18 @@ test.describe("V1 records", () => {
   }, async ({ isolatedState: state, page }) => {
     await page.setViewportSize({ width: 1280, height: 1000 });
     await openSession(state, page, "tstv1-otk");
-    const standaloneSelector = '[data-turn-path-members~="context"]';
+    const standaloneSelector = '[data-message="context"]';
     await revealAcquired(page, standaloneSelector);
     const standalone = page.locator(standaloneSelector);
-    await expect(standalone).toHaveAttribute("data-turn-path-kind", "event");
+    await expect(standalone).toHaveAttribute("data-role", "context");
+    await expect(standalone.locator(".otk-tree-node").first()).toHaveClass(
+      /is-outgoing/,
+    );
     await expect(standalone.locator(".otk-user-bubble")).toHaveCount(0);
-    const standaloneChip = standalone.locator(".otk-turn-path-chip");
-    await expect(standaloneChip).toContainText("Outgoing context");
-    await expect(standaloneChip).toHaveAttribute("aria-expanded", "false");
+    await expect(page.locator('[data-turn-path-members~="context"]'))
+      .toHaveCount(0);
+    await expect(standalone.getByRole("button", { name: "Outgoing context" }))
+      .toHaveAttribute("aria-expanded", "false");
     const prompt = page.locator('[data-message="prompt"]');
     await expect(prompt).toHaveAttribute("data-role", "user");
     await expect(prompt.locator(".otk-user-bubble")).toContainText(
@@ -237,7 +241,7 @@ test.describe("V1 records", () => {
     ).toHaveCount(0);
     await page.reload();
     await revealAcquired(page, standaloneSelector);
-    await expect(standalone).toHaveAttribute("data-turn-path-kind", "event");
+    await expect(standalone).toHaveAttribute("data-role", "context");
     await expect(prompt.locator(".otk-user-bubble")).toContainText(
       "Please investigate",
     );
@@ -455,8 +459,13 @@ test.describe("V2 records", () => {
       ).toHaveCount(0);
       await expect(page.locator('[data-turn-path-members~="msg_idle"]'))
         .toContainText("The usage limit has been reached");
+      const shell = page.locator('[data-message="msg_shell"]');
+      await expect(shell).toContainText("Exited with code 7");
+      await expect(shell.locator(".otk-tree-node").first()).toHaveClass(
+        /is-outgoing/,
+      );
       await expect(page.locator('[data-turn-path-members~="msg_shell"]'))
-        .toContainText("Exited with code 7");
+        .toHaveCount(0);
       const outcomeSelector = '[data-turn-path-members~="request:frm_fixture"]';
       const outcome = page.locator(outcomeSelector);
       await revealAcquired(page, outcomeSelector);
