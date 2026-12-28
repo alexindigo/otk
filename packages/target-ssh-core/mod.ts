@@ -28,8 +28,10 @@ export {
 export { BoundedAsyncQueue, type BoundedQueueOptions } from "./queue.ts";
 export {
   DEFAULT_ABORT_GRACE_MS,
+  DEFAULT_SYNC_KILL_GRACE_MS,
   DEFAULT_SYNC_MAX_BYTES,
   defaultSshSpawner,
+  readBoundedStderr,
   sshExec,
   type SshProcess,
   sshPull,
@@ -37,6 +39,7 @@ export {
   type SshSpawner,
   sshSync,
   type SshTargetConnection,
+  terminateSyncProcess,
 } from "./ssh.ts";
 export {
   createJobNonce,
