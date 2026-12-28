@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { gzipSync } from "node:zlib";
 import { parseJson } from "@otk/json";
 import {
   capabilityNames,
@@ -63,6 +64,24 @@ import {
   isPromptAdmissionMethod,
 } from "./content-delivery.ts";
 
+const wireTextEncoder = new TextEncoder();
+export const WS_GZIP_MIN_BYTES = 1024;
+
+/** Compress large outbound WS JSON packets as binary gzip frames when negotiated. */
+export function encodeWirePacket(
+  packet: string,
+  compressGzip: boolean,
+): string | Uint8Array<ArrayBuffer> {
+  if (!compressGzip || packet.length < WS_GZIP_MIN_BYTES) return packet;
+  const raw = wireTextEncoder.encode(packet);
+  if (raw.byteLength < WS_GZIP_MIN_BYTES) return packet;
+  const compressed = gzipSync(raw);
+  if (compressed.byteLength >= raw.byteLength) return packet;
+  const { buffer, byteOffset, byteLength } = compressed;
+  if (!(buffer instanceof ArrayBuffer)) return new Uint8Array(compressed);
+  return new Uint8Array(buffer, byteOffset, byteLength);
+}
+
 interface Connection {
   open(): boolean;
   disconnect(code: number, reason: string): void;
@@ -72,6 +91,7 @@ interface Connection {
   principal: string;
   transcriptResume?: true;
   contentHead?: true;
+  compressGzip?: true;
   contentPolicy: BackgroundContentPolicy;
   orderRevision?: number;
   programsRevision?: number;
@@ -729,7 +749,8 @@ export class Connections {
         open,
         bufferedAmount: () => ws.bufferedAmount,
         bufferedBulkLimit: INBOX_PACKET_BYTES,
-        send: (packet) => ws.send(packet),
+        send: (packet) =>
+          ws.send(encodeWirePacket(packet, c.compressGzip === true)),
         nextBulk: () => inbox.pull(),
         defer: (run, blocked) => {
           const timer = setTimeout(run, blocked ? 10 : 0);
@@ -986,6 +1007,7 @@ export class Connections {
           if (socketHeartbeat) clearTimeout(silenceDeadline);
           if (frame.transcriptResume === true) c.transcriptResume = true;
           if (frame.contentHead === true) c.contentHead = true;
+          if (frame.compress === "gzip") c.compressGzip = true;
           c.contentPolicy.noteSelection(c.view.selected);
           inbox.credited = frame.inboxFlow === true;
           principal = c.principal = this.requests.identity();
