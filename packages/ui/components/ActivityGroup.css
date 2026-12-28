@@ -15,3 +15,6 @@
 .otk-record-group.is-interval .otk-record-group-toggle {
   font: inherit;
 }
+.otk-record-group.is-interval.is-outgoing {
+  margin-block-end: var(--message-gap, var(--space-6));
+}

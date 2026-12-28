@@ -10,7 +10,13 @@ import {
 } from "@otk/protocol";
 import type { ClientIntent, RequestOptions } from "../requests.ts";
 import { RequestFailure } from "../failures.ts";
-import { createShellLayout } from "../shell-layout.ts";
+import {
+  createShellLayout,
+  parseRememberedChromeLayout,
+  pickRememberedChromeLayout,
+  readRememberedChromeLayout,
+  writeRememberedChromeLayout,
+} from "../shell-layout.ts";
 
 const tab = (key: string): ClientIntent => ({ clientID: "tab", key });
 const other = (key: string): ClientIntent => ({ clientID: "other", key });
@@ -185,7 +191,7 @@ Deno.test("D85 shell layout retains rejected intent past unrelated snapshots", a
   const next = owner.patch({ leftWidth: 300 });
   await Promise.resolve();
   assertEquals(sent[1].patch, { leftWidth: 300 });
-  assertEquals(owner.state.layout.leftWidth, 248);
+  assertEquals(owner.state.layout.leftWidth, 216);
   receive({ rightView: "external", leftWidth: 300 }, {
     // A genuinely later write can repeat the old persisted value.
     rightView: { order: 3, request: other("2") },
@@ -378,4 +384,160 @@ Deno.test("D85 direct peers without commit projections settle by result", async 
   sent[0].save.resolve(DEFAULT_PREFS);
   await save;
   assertEquals(owner.state.layout.rightView, "images");
+});
+
+Deno.test("remembered chrome layout parses valid fields and falls back on bad or missing data", () => {
+  assertEquals(parseRememberedChromeLayout(null), {});
+  assertEquals(parseRememberedChromeLayout("not-json"), {});
+  assertEquals(parseRememberedChromeLayout("[]"), {});
+  assertEquals(
+    parseRememberedChromeLayout(JSON.stringify({
+      leftWidth: 340,
+      leftCollapsed: true,
+      rightCollapsed: false,
+      rightWidth: 420,
+      extra: "ignored",
+    })),
+    {
+      leftWidth: 340,
+      leftCollapsed: true,
+      rightCollapsed: false,
+      rightWidth: 420,
+    },
+  );
+  assertEquals(
+    parseRememberedChromeLayout(JSON.stringify({
+      leftWidth: 999,
+      leftCollapsed: "yes",
+      rightCollapsed: false,
+      rightWidth: 50,
+    })),
+    { rightCollapsed: false },
+  );
+  assertEquals(
+    pickRememberedChromeLayout({
+      ...DEFAULT_PREFS.shellLayout,
+      leftWidth: 320,
+      leftCollapsed: true,
+      rightCollapsed: false,
+      rightWidth: 400,
+    }),
+    {
+      leftWidth: 320,
+      leftCollapsed: true,
+      rightCollapsed: false,
+      rightWidth: 400,
+    },
+  );
+});
+
+Deno.test("createShellLayout starts from remembered chrome per server without booting early and lets server win", async () => {
+  const data = new Map<string, string>();
+  const area: Storage = {
+    get length() {
+      return data.size;
+    },
+    key: (index: number) => [...data.keys()][index] ?? null,
+    getItem: (key: string) => data.get(key) ?? null,
+    setItem: (key: string, value: string) => data.set(key, value),
+    removeItem: (key: string) => data.delete(key),
+    clear: () => data.clear(),
+  };
+  const chromeA = { key: "otk.shell-layout.v1:http://a", area };
+  const chromeB = { key: "otk.shell-layout.v1:http://b", area };
+
+  // First visit without memory starts at default.
+  const first = fixture({
+    storage: {
+      key: "pending-a",
+      area,
+      chrome: chromeA,
+      diagnostic(cause) {
+        throw cause;
+      },
+    },
+  });
+  assertEquals(
+    first.owner.state.layout.leftWidth,
+    DEFAULT_PREFS.shellLayout.leftWidth,
+  );
+  assertEquals(
+    first.owner.state.layout.leftCollapsed,
+    DEFAULT_PREFS.shellLayout.leftCollapsed,
+  );
+
+  // Accepting prefs writes chrome geometry for server A only.
+  first.receive({
+    leftWidth: 360,
+    leftCollapsed: false,
+    rightCollapsed: false,
+    rightWidth: 440,
+  });
+  assertEquals(readRememberedChromeLayout(chromeA), {
+    leftWidth: 360,
+    leftCollapsed: false,
+    rightCollapsed: false,
+    rightWidth: 440,
+  });
+  assertEquals(readRememberedChromeLayout(chromeB), {});
+
+  // Reloading server A starts with 360 immediately, before prefs arrives,
+  // and does not mark booted (patching before receive does not pump yet).
+  const reloaded = fixture({
+    storage: {
+      key: "pending-a",
+      area,
+      chrome: chromeA,
+      diagnostic(cause) {
+        throw cause;
+      },
+    },
+  });
+  assertEquals(reloaded.owner.state.layout.leftWidth, 360);
+  assertEquals(reloaded.owner.state.layout.rightWidth, 440);
+  assertEquals(reloaded.owner.state.layout.rightCollapsed, false);
+  const early = reloaded.owner.patch({ rightCollapsed: true });
+  await Promise.resolve();
+  assertEquals(reloaded.sent.length, 0);
+
+  // Server value wins when prefs arrives and updates remembered chrome.
+  reloaded.receive({
+    leftWidth: 280,
+    leftCollapsed: true,
+    rightCollapsed: true,
+    rightWidth: 320,
+  });
+  assertEquals(reloaded.owner.state.layout.leftWidth, 280);
+  assertEquals(reloaded.owner.state.layout.leftCollapsed, true);
+  assertEquals(readRememberedChromeLayout(chromeA).leftWidth, 280);
+
+  // Writing to a throwing storage never throws.
+  const brokenArea: Storage = {
+    length: 0,
+    key: () => null,
+    getItem: () => {
+      throw new Error("quota");
+    },
+    setItem: () => {
+      throw new Error("quota");
+    },
+    removeItem: () => {},
+    clear: () => {},
+  };
+  assertEquals(readRememberedChromeLayout({ key: "k", area: brokenArea }), {});
+  writeRememberedChromeLayout(
+    { key: "k", area: brokenArea },
+    DEFAULT_PREFS.shellLayout,
+  );
+  await Promise.resolve();
+  reloaded.sent[0]?.save.resolve(DEFAULT_PREFS);
+  reloaded.receive({
+    leftWidth: 280,
+    leftCollapsed: true,
+    rightCollapsed: true,
+    rightWidth: 320,
+  }, {
+    rightCollapsed: { order: 1, request: tab("1") },
+  });
+  await early;
 });

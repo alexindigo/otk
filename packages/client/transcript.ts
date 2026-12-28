@@ -384,6 +384,17 @@ export interface FollowUpCatchupInput {
   headAtStart: TranscriptServerHead | undefined;
 }
 
+/** Whether a reconnect/resume miss on a warm background transcript should defer
+ * to the content.head / idle-prefetch / catch-up-on-switch-back path instead of
+ * firing an immediate `session.messages` read storm. */
+export function shouldDeferBackgroundResumeMiss(input: {
+  temperature: Temperature;
+  hasBaseline: boolean;
+  contentHead: boolean;
+}): boolean {
+  return input.temperature === "warm" && input.hasBaseline && input.contentHead;
+}
+
 /** Whether a settled newest-page read should immediately trigger one follow-up
  * catch-up read because a newer head arrived mid-flight while on screen. */
 export function shouldFollowUpCatchup(input: FollowUpCatchupInput): boolean {
@@ -2217,6 +2228,24 @@ export function createTranscript(
   }
   const resumeMiss = () => {
     sources.invalidate();
+    if (
+      shouldDeferBackgroundResumeMiss({
+        temperature: state.temperature,
+        hasBaseline,
+        contentHead: connection(target.sidecarId).contentHead,
+      })
+    ) {
+      if (!serverHead) {
+        serverHead = { updatedAt: environment.now() };
+      }
+      if (!state.behind || state.serverHead !== serverHead) {
+        setState((draft) => {
+          draft.serverHead = serverHead;
+          draft.behind = true;
+        });
+      }
+      return;
+    }
     void reacquireNewest("resume-miss");
   };
   const applyLive = (

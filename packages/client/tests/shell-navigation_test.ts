@@ -2655,6 +2655,159 @@ Deno.test("D135 confirmFork confirms once through the stable reply boundary and 
   }
 });
 
+Deno.test("confirmFork keeps the forked session in the same task crumb strip immediately and allows switching back", async () => {
+  const f = fixture(undefined, undefined, true, true, true);
+  try {
+    const task = shellTask("main", [forkSource.sessionID]);
+    const baseSource = {
+      ...forkSourceEntry(),
+      title: "PDF digest into topic markdown files",
+    };
+    const sourceEntry = {
+      ...baseSource,
+      hierarchy: projectSessionHierarchy([baseSource], [task]).get(
+        forkSource.sessionID,
+      ),
+    };
+    const forkID = "tstv1-fork";
+    const forkInfo = {
+      ...shellInfo(forkID),
+      title: "PDF digest into topic markdown files (fork #1)",
+    };
+    const updatedTask = {
+      ...task,
+      sessions: [forkSource.sessionID, forkID],
+    };
+    const baseFork = {
+      ...shellEntry(forkID),
+      title: forkInfo.title,
+    };
+    const forkHierarchy = projectSessionHierarchy(
+      [baseSource, baseFork],
+      [updatedTask],
+    ).get(forkID)!;
+    f.entries("local", [sourceEntry]);
+    f.resources.receive("local", {
+      t: "inbox.snapshot",
+      generation: "fork-test",
+      revision: 0,
+      inbox: {
+        ...f.resources.inbox("local").state.inbox,
+        tasks: [task],
+        entities: {
+          [entityKey("session", forkSource.sessionID)]: {
+            kind: "session",
+            id: forkSource.sessionID,
+            state: "none",
+            previous: "none",
+            opened: true,
+            openedAt: 1,
+            counts: { working: 0, blocked: 0, finished: 0, unseen: 0 },
+          },
+        },
+      },
+    });
+    f.navigation.taskNavigation.accept({
+      sidecarId: "local",
+      directory: "/p",
+      kind: "task",
+      taskID: task.id,
+      member: forkSource.sessionID,
+    });
+    await settled();
+    f.consent(true);
+    const rpc = f.resources.sidecars.connection("local").rpc;
+    const baseCall = rpc.call.bind(rpc);
+    rpc.call = (<M extends RpcMethod>(
+      method: M,
+      params: RpcParams<M>,
+    ) => {
+      if (
+        method === "tasks.destination" &&
+        (params as { sessionID?: string })?.sessionID === forkID
+      ) {
+        return Promise.resolve({
+          directory: "/p",
+          task: updatedTask,
+          hierarchy: forkHierarchy,
+        }) as Promise<RpcResult<M>>;
+      }
+      return baseCall(method, params);
+    }) as typeof rpc.call;
+    f.reply((_id, method) => {
+      if (method === "session.fork") return Promise.resolve(forkInfo);
+      return Promise.resolve(null);
+    });
+    await f.navigation.confirmFork(forkSource);
+    await settled();
+
+    // Still before index entry or inbox.patch delivers forkID, the fork must
+    // stay in task "main" and appear as the current clickable crumb.
+    assertEquals(f.navigation.taskNavigation.follow(), {
+      sidecarId: "local",
+      directory: "/p",
+      kind: "task",
+      taskID: task.id,
+      member: forkID,
+    });
+    const immediate = f.navigation.taskNavigation.current([]);
+    assertEquals(
+      immediate.crumbs.map((c) => [c.key, c.current, c.required]),
+      [[forkSource.sessionID, false, false], [forkID, true, true]],
+    );
+
+    // Once inbox + index deliver the fork, switching back to source keeps both.
+    f.entries("local", [
+      sourceEntry,
+      { ...baseFork, hierarchy: forkHierarchy },
+    ]);
+    f.resources.receive("local", {
+      t: "inbox.snapshot",
+      generation: "fork-test",
+      revision: 1,
+      inbox: {
+        ...f.resources.inbox("local").state.inbox,
+        tasks: [updatedTask],
+        entities: {
+          [entityKey("session", forkSource.sessionID)]: {
+            kind: "session",
+            id: forkSource.sessionID,
+            state: "none",
+            previous: "none",
+            opened: true,
+            openedAt: 1,
+            counts: { working: 0, blocked: 0, finished: 0, unseen: 0 },
+          },
+          [entityKey("session", forkID)]: {
+            kind: "session",
+            id: forkID,
+            state: "none",
+            previous: "none",
+            opened: true,
+            openedAt: 2,
+            counts: { working: 0, blocked: 0, finished: 0, unseen: 0 },
+          },
+        },
+      },
+    });
+    f.navigation.navigate(forkSource);
+    await settled();
+    const backToSource = f.navigation.taskNavigation.current([{
+      id: forkSource.sessionID,
+      kind: "member",
+      helper: false,
+      depth: 0,
+      status: "none",
+    }]);
+    assertEquals(
+      backToSource.crumbs.map((c) => [c.key, c.current]),
+      [[forkSource.sessionID, true], [forkID, false]],
+    );
+  } finally {
+    f.stop();
+  }
+});
+
 for (
   const scenario of [
     { name: "cancels without consent" },

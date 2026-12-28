@@ -74,6 +74,9 @@
   shape-rendering: crispEdges;
   stroke-width: 1px;
 }
+.otk-disclosure-icon.is-box svg {
+  color: var(--tree-line-color);
+}
 .otk-disclosure-icon:where(:not(.is-card-lead)) rect {
   fill: none;
   stroke: currentColor;
@@ -166,7 +169,7 @@
   align-self: start;
   block-size: var(--space-1);
   max-block-size: 100%;
-  border-inline-start: 1px dotted var(--otk-fg-3);
+  border-inline-start: 1px dotted var(--tree-line-color);
 }
 
 .otk-disclosure-button.is-framed {

@@ -146,6 +146,8 @@ export interface ProgramsReplica {
   readonly auto: boolean;
   readonly containerSettings: ProgramsFrame["containerSettings"];
   readonly programs: readonly Readonly<ProgramsFrame["programs"][number]>[];
+  createdProgram?(id: string): boolean;
+  retireCreatedProgram?(id: string): void;
   unsettledProgram?(id: string): boolean;
   unsettledProject?(id: string): boolean;
   mutate<M extends ProgramCollectionMethod>(
@@ -303,7 +305,26 @@ export function createPrograms(
   let seeded = false;
   let members = new Map<string, ProjectProgram>();
   const pending = new Map<string, IntentFlight<Pending>>();
+  const createdEmpty = new Set<string>();
+  const retiredBeforeReply = new Set<string>();
   const pathEditors = new Map<string, ProgramPathsEditor>();
+  function hasPendingCreate(): boolean {
+    for (const pair of pending.values()) {
+      if (
+        pair.flight.value.method === "programs.create" ||
+        pair.queued?.value.method === "programs.create"
+      ) return true;
+    }
+    return false;
+  }
+  function admitCreatedEmpty(id: string | undefined) {
+    if (!id) return;
+    if (retiredBeforeReply.delete(id)) return;
+    createdEmpty.add(id);
+  }
+  function pruneRetiredBeforeReply() {
+    if (!hasPendingCreate()) retiredBeforeReply.clear();
+  }
   function pathTemplate(name: string): ProgramTemplate | undefined {
     return owner.containerSettings?.templates.find((template) =>
       template.name === name
@@ -409,10 +430,40 @@ export function createPrograms(
         admittedIntent(flight, remember),
       );
       if (pending.get(key) !== pair) return;
+      const createdID = method === "programs.create" &&
+          !(params as RpcParams<"programs.create">).projects?.length
+        ? (result as RpcResult<"programs.create">).id
+        : undefined;
+      if (method === "programs.delete") {
+        const deletedID = (params as RpcParams<"programs.delete">).id;
+        createdEmpty.delete(deletedID);
+        retiredBeforeReply.delete(deletedID);
+      }
       const { projection } = result;
       if (projection?.order) io.order(projection.order);
-      if (projection?.programs) owner.receive(projection.programs);
-      else await owner.settled(result.revision);
+      if (projection?.programs) {
+        admitCreatedEmpty(createdID);
+        // Retire the pending create and apply the server projection in one
+        // reactive tick so the new heading never drops or duplicates.
+        const advanced = advanceIntent(pending, key, pair, (_k, v) => v);
+        if (advanced) {
+          pruneRetiredBeforeReply();
+          try {
+            remember();
+          } catch (cause) {
+            reportSaved(cause);
+          }
+        }
+        const beforeRev = clock.state.revision;
+        owner.receive(projection.programs);
+        if (advanced) {
+          if (clock.state.revision === beforeRev) changed();
+          pump();
+        }
+      } else {
+        await owner.settled(result.revision);
+        admitCreatedEmpty(createdID);
+      }
       flight.done?.resolve(result);
     } catch (cause) {
       if (flight.done) flight.done.reject(cause);
@@ -423,6 +474,7 @@ export function createPrograms(
   }
   function finish(key: string, pair: IntentFlight<Pending>) {
     if (!advanceIntent(pending, key, pair, (_key, value) => value)) return;
+    pruneRetiredBeforeReply();
     try {
       remember();
     } catch (cause) {
@@ -448,6 +500,8 @@ export function createPrograms(
     seeded = false;
     frame = undefined;
     members.clear();
+    createdEmpty.clear();
+    retiredBeforeReply.clear();
     clock.update((s) => s.revision = 0);
     for (const waiter of waiters) {
       waiter.reject(new Error("Programs connection changed"));
@@ -488,6 +542,17 @@ export function createPrograms(
       void clock.state.revision;
       void clock.state.edits;
       return projectProgramChoices(frame?.programs ?? [], latest());
+    },
+    createdProgram(id) {
+      void clock.state.edits;
+      return createdEmpty.has(id);
+    },
+    retireCreatedProgram(id) {
+      if (createdEmpty.delete(id)) {
+        changed();
+        return;
+      }
+      if (hasPendingCreate()) retiredBeforeReply.add(id);
     },
     unsettledProgram(id) {
       void clock.state.edits;
@@ -631,6 +696,11 @@ export function createPrograms(
       }
       seeded = false;
       frame = next;
+      const live = new Set(next.programs.map((program) => program.id));
+      for (const id of createdEmpty) if (!live.has(id)) createdEmpty.delete(id);
+      for (const id of retiredBeforeReply) {
+        if (!live.has(id)) retiredBeforeReply.delete(id);
+      }
       restore();
       const previous = members;
       members = new Map(

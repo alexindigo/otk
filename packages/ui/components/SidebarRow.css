@@ -8,6 +8,7 @@
 .otk-sidebar-row-grid {
   --sidebar-art-track: calc(var(--avatar-compact) + var(--space-2));
   --sidebar-control-reserve: 0px;
+  --sidebar-meta-reserve: 6.5ch;
   --sidebar-padding-start: 0px;
   --sidebar-padding-end: var(--space-2);
   --sidebar-content: calc(100cqi - var(--sidebar-padding-start) - var(--sidebar-padding-end) - var(--sidebar-art-track));
@@ -107,6 +108,11 @@
 .otk-sidebar-row-grid .otk-sidebar-meta-track:not(:empty) {
   margin-inline-start: var(--space-2);
   max-inline-size: max(0px, 100% - var(--space-2));
+}
+.otk-sidebar-row.has-meta-reserve .otk-sidebar-row-grid:has(.otk-sidebar-control) .otk-sidebar-meta-track {
+  margin-inline-start: var(--space-2);
+  max-inline-size: max(0px, 100% - var(--space-2));
+  inline-size: max(var(--meta-intrinsic, 0px), var(--sidebar-meta-reserve));
 }
 .otk-sidebar-control {
   display: grid;

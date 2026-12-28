@@ -1142,7 +1142,7 @@ Template-only rows reserve the same marker track without a lamp (a name initial
 identifies them in the rail). Discovered row context offers the shared captured
 New session action, while tracked rows retain their active/inactive action. Add
 project creates an initial session rather than tracking an empty directory
-alone. Width (200–360px, 248 default) and collapsed states follow the serving
+alone. Width (160-360px, 216 default) and collapsed states follow the serving
 server's `shellLayout` preference. Controls pass independent
 `Partial<ShellLayout>` field intents through `onLayout`; the shell sends
 `layout.patch`, whose core owner merges against persisted state before
@@ -1382,14 +1382,21 @@ retained. Elastic labels combine both slots to contribute no intrinsic width, so
 long text yields before a row wraps its controls. Component styles do not supply
 their own control-label whitespace policy. Separate picker subtitles remain
 separate lines. The code/small text floor remains independently owned by
-`--text-minimum` (12px). `.otk-pill`, `.otk-icon-button` and `.otk-send-button`
-provide action pills, 28px icons and 32px circular Send. Radii use shared role
-tokens: controls/rows 8px, inline code 5px, cards 10px, bubbles 18px and
-composer 20px. Accent identifies primary actions, focus and navigation
-selection. Source selection and code geometry retain their existing contracts.
-Transcript, composer and takeovers share `--lane-width: 736px` (the prototype's
-46rem at its default 16px root), centred within 24px gutters independently of
-the 13px interface root. User bubbles occupy at most 80% of that lane.
+`--text-minimum` (12px). Program group labels in `.otk-section-toggle` use
+`--text-label` (10px, weight 400), intentionally below the 12px floor at the
+user's request; nothing else uses it. In the expanded left sidebar, program
+headings stick to the top of `.otk-inbox-scroll` with the sidebar's background
+and `scroll-padding-block-start` while empty programs (including Other) stay
+hidden without mutating server state; a newly created empty program stays
+visible in the tab until it gets its first visible project or the page reloads.
+`.otk-pill`, `.otk-icon-button` and `.otk-send-button` provide action pills,
+28px icons and 32px circular Send. Radii use shared role tokens: controls/rows
+8px, inline code 5px, cards 10px, bubbles 18px and composer 20px. Accent
+identifies primary actions, focus and navigation selection. Source selection and
+code geometry retain their existing contracts. Transcript, composer and
+takeovers share `--lane-width: 736px` (the prototype's 46rem at its default 16px
+root), centred within 24px gutters independently of the 13px interface root.
+User bubbles occupy at most 80% of that lane.
 
 Lists opt into `data-otk-selection="vertical"` or `"horizontal"` and spread
 `selection({ selected, kind, class? })` onto each item. This binding alone owns

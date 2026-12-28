@@ -87,6 +87,7 @@ export default function SidebarRow(props: {
   editor?: Element;
   label?: Element;
   meta?: Element;
+  metaReserve?: boolean;
   control?: Element;
   controlSize?: "text";
   flat?: boolean;
@@ -151,6 +152,7 @@ export default function SidebarRow(props: {
       class={["otk-sidebar-row", {
         "is-flat": props.flat,
         "has-no-artwork": props.artwork === false,
+        "has-meta-reserve": props.metaReserve,
       }]}
     >
       <span class="otk-sidebar-row-grid">
