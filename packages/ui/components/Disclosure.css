@@ -74,6 +74,9 @@
   shape-rendering: crispEdges;
   stroke-width: 1px;
 }
+.otk-disclosure-icon.is-box svg {
+  color: var(--tree-line-color);
+}
 .otk-disclosure-icon:where(:not(.is-card-lead)) rect {
   fill: none;
   stroke: currentColor;

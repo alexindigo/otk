@@ -4,7 +4,6 @@
   --tree-box-size: calc(9 * var(--otk-unit));
   --tree-icon-size: var(--icon-compact);
   --tree-default-row-height: calc(var(--tree-icon-size) * 2);
-  --tree-line-color: color-mix(in srgb, var(--otk-fg-3) 38%, transparent);
   --selection-mark: calc(3 * var(--otk-unit));
 }
 /* The disclosure, artwork, content and paint share one row grid. */
