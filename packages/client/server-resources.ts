@@ -369,6 +369,8 @@ export interface ServerResources {
       | "hasData"
       | "auto"
       | "programs"
+      | "createdProgram"
+      | "retireCreatedProgram"
       | "settled"
       | "unsettledProgram"
       | "pathsEditor"

@@ -515,7 +515,10 @@ export async function startApplication(
     );
     targets.register(rpc);
     sources.push(targets);
+    let targetBroker: TargetBroker | undefined;
     const targetReaper = new TargetReaper(targets, {
+      hasActiveWork: (targetID) =>
+        targetBroker?.hasActiveWork(targetID) ?? false,
       onError: (context, error) =>
         operationDiagnostic(
           diagnostic,
@@ -535,12 +538,13 @@ export async function startApplication(
       close: () => targetReaper.stop(),
     });
     if (options.targetBroker) {
-      const targetBroker = new TargetBroker(targets);
+      const broker = new TargetBroker(targets);
+      targetBroker = broker;
       sources.push({
         listen: () => () => {},
-        close: () => targetBroker.close(),
+        close: () => broker.close(),
       });
-      await options.targetBroker(targetBroker);
+      await options.targetBroker(broker);
     }
     registerPrefs(rpc, backend, prefs);
     registerLayout(
@@ -614,6 +618,7 @@ export async function startApplication(
           });
         }
       },
+      inbox.taskCreation.forkTaskProjection,
     );
     const preservePromptBranch = registerSavedBranches(
       rpc,
@@ -803,6 +808,9 @@ export async function startApplication(
         migrating: rpc.migrating,
         directory: heldTranscripts.directory,
         heldTranscripts: heldTranscripts.store,
+        sessionReads: {
+          for: (target) => rpc.context.sessionReads.for(target),
+        },
         permissions: permissionStore,
         profileInstances: profileInstancesStore,
         promptLedger,

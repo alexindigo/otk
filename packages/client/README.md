@@ -1283,9 +1283,16 @@ same-project clicks do not bypass resolution. Locations live in the existing
 host-sidecar `shellLayout` preference; `layout.location` merges one
 server/directory intent at the persistence owner, so concurrent project visits
 cannot overwrite one another. Pending saves bridge immediate switches;
-preference broadcasts own the saved snapshot. Current task membership resolves
-the restored session's tab, including helper ancestry. Missing, foreign or
-closed locations use the same resolver's newest-root fallback.
+preference broadcasts own the saved snapshot. `createShellLayout` remembers the
+last accepted chrome widths and collapsed flags per server in browser storage so
+reloads paint at the saved sidebar width from the first frame while the server's
+`prefs` frame remains authoritative and layout boot/resizing stays gated on it.
+`visibleProgramSections`, `visibleProgramNeighbor`, and `createPrograms`'s
+tab-local created-empty tracking keep empty programs hidden in the sidebar while
+preserving the full program list for pickers, settings and commands. Current
+task membership resolves the restored session's tab, including helper ancestry.
+Missing, foreign or closed locations use the same resolver's newest-root
+fallback.
 
 `close(target?)` releases the view locally and saves the explicit opened flag
 separately. It returns helpers to their immediate parent, keeps drafts and

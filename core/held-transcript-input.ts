@@ -1,6 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { ContentOp, Message, MessagePage, Part } from "@otk/protocol";
 
+/** Transient native inbox queue items are ephemeral live queue state, not
+ * committed transcript history, and must never enter durable held storage. */
+export function isTransientInboxMessage(message: Message): boolean {
+  return (message.role === "user" && !!message.inbox) ||
+    message.source?.kind?.endsWith("/inbox") === true;
+}
+
 type HeldOperation = Extract<ContentOp, {
   op:
     | "message.upsert"
@@ -57,6 +64,7 @@ export function rawHeldContent(
 ): RawHeldContent | undefined {
   switch (op.op) {
     case "message.upsert": {
+      if (isTransientInboxMessage(op.message)) return;
       const body = rawMessage(op.message, part);
       if (body.unresolved.size) return;
       return { [raw]: { ...op, message: body.message } };
@@ -79,7 +87,9 @@ export function rawHeldPage(
   part: RawPart = unprojected,
 ): RawHeldPage {
   return {
-    [raw]: page.items.map((m) => rawMessage(m, part)),
+    [raw]: page.items
+      .filter((m) => !isTransientInboxMessage(m))
+      .map((m) => rawMessage(m, part)),
     older: page.older,
   };
 }

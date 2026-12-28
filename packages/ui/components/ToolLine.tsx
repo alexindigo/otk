@@ -18,43 +18,47 @@ export default function ToolLine(props: ToolProps): import("solid-js").Element {
       waiting={props.waiting}
       prefs={props.prefs}
       onOpenChild={props.onOpenChild}
-      hasContent={() => !!(renderer() || props.call.children?.length)}
+      hasContent={() =>
+        !!(renderer() || props.call.children?.length || props.call.collapsed)}
       presentation={tools.presentation(props.call, {
         directory: props.directory,
         paths: paths(),
         prefs: props.prefs,
       })}
-      body={() => (
-        <>
-          <Show when={renderer()} keyed>
-            {(renderer) => {
-              const Component = renderer;
-              return <Component {...props} />;
-            }}
+      body={(hydrated) => {
+        const call = hydrated ?? props.call;
+        const resolved = tools.resolve(call);
+        return (
+          <Show when={resolved} keyed>
+            {(Component) => <Component {...props} call={call} />}
           </Show>
-        </>
-      )}
-      nested={props.call.children?.length
-        ? (after) => (
-          <For
-            each={props.call.children}
-            keyed={(call) => call.callID}
-          >
-            {(call) => (
-              <TreeItem
-                last={!after &&
-                  call().callID === props.call.children?.at(-1)?.callID}
-              >
-                <ToolLine
-                  {...props}
-                  call={call()}
-                  row={undefined}
-                  waiting={false}
-                />
-              </TreeItem>
-            )}
-          </For>
-        )
+        );
+      }}
+      nested={props.call.children?.length || props.call.collapsed
+        ? (after, hydrated) => {
+          const children = (hydrated ?? props.call).children;
+          if (!children?.length) return undefined;
+          return (
+            <For
+              each={children}
+              keyed={(call) => call.callID}
+            >
+              {(call) => (
+                <TreeItem
+                  last={!after &&
+                    call().callID === children.at(-1)?.callID}
+                >
+                  <ToolLine
+                    {...props}
+                    call={call()}
+                    row={undefined}
+                    waiting={false}
+                  />
+                </TreeItem>
+              )}
+            </For>
+          );
+        }
         : undefined}
     />
   );

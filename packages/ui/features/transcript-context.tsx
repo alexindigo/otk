@@ -13,6 +13,7 @@ import {
   createTranscriptInteraction,
   type NativeSourceOwner,
   recordKindKey,
+  type ToolDetailOwner,
   type TranscriptInteraction,
   type TranscriptOwner,
   type TranscriptReply,
@@ -69,25 +70,42 @@ const Interaction = createContext<
 type SourceReader = (
   ref: string,
 ) => NativeSourceOwner;
+type ToolDetailReader = (
+  messageID: string | undefined,
+  partID: string,
+) => ToolDetailOwner;
 const Sources = createContext<SourceReader | null>(null);
+const ToolDetailsContext = createContext<ToolDetailReader | null>(null);
 /** The transcript's on-demand reader for plugin-owned source references. */
 export function useNativeSource(): SourceReader | null {
   return useContext(Sources);
 }
+/** The transcript's on-demand reader for collapsed tool part details. */
+export function useToolDetail(): ToolDetailReader | null {
+  return useContext(ToolDetailsContext);
+}
+export {
+  failedToolDetailOwners,
+  useToolDetailOwner,
+  useToolDetailOwners,
+} from "./tool-detail-bindings.ts";
 /** Record surfaces share their source resource and lifetime, not fold intent. */
 export function TranscriptRecords(props: {
   interaction: TranscriptInteraction;
   placement: RecordPlacement;
   nativeSource?: SourceReader;
+  toolDetail?: ToolDetailReader;
   children: Element;
 }): Element {
   return (
     <Sources value={props.nativeSource ?? null}>
-      <Interaction
-        value={{ owner: props.interaction, placement: props.placement }}
-      >
-        {props.children}
-      </Interaction>
+      <ToolDetailsContext value={props.toolDetail ?? null}>
+        <Interaction
+          value={{ owner: props.interaction, placement: props.placement }}
+        >
+          {props.children}
+        </Interaction>
+      </ToolDetailsContext>
     </Sources>
   );
 }
@@ -289,6 +307,7 @@ export function TranscriptContext(props: {
   children: Element;
   interaction?: TranscriptInteraction;
   nativeSource?: SourceReader;
+  toolDetail?: ToolDetailReader;
   focusHome?: () => void;
   visibility?(
     element: HTMLElement,
@@ -304,6 +323,7 @@ export function TranscriptContext(props: {
         interaction={interaction}
         placement="transcript"
         nativeSource={props.nativeSource}
+        toolDetail={props.toolDetail}
       >
         <TranscriptActions>
           <DisclosuresProvider owner={interaction.disclosures}>

@@ -177,11 +177,11 @@ export function listsQueue(session: Pick<ContentSession, "notices">): boolean {
 /** No page boundary covers a queue row, but a newest page lists the whole
  * native queue: a held queue row it omits was delivered or cancelled unseen,
  * however old that row is. */
-function departed(
+export function staleInboxMessageIDs(
   held: readonly Message[],
-  items: readonly Message[],
+  pageItems: readonly Message[],
 ): string[] {
-  const present = new Set(items.map((item) => item.id));
+  const present = new Set(pageItems.map((item) => item.id));
   return held.flatMap((message) =>
     inQueue(message) && !present.has(message.id) ? [message.id] : []
   );
@@ -376,7 +376,7 @@ export function createAcquiredRange() {
       const deleted = [
         ...new Set([
           ...absent(held, page.items, page.older),
-          ...(queue ? departed(held, page.items) : []),
+          ...(queue ? staleInboxMessageIDs(held, page.items) : []),
         ]),
       ];
       const { joined } = replaceHead(

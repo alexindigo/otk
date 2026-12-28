@@ -77,6 +77,7 @@ type Managed = {
   staged?: boolean;
   privateHome?: string;
   promoteProfile?: () => Promise<void>;
+  demoteProfile?: () => Promise<void>;
 };
 
 function primaryInstance(profile: Managed): InstanceRuntime | undefined {
@@ -913,6 +914,35 @@ export class ProgramContainerRuntime {
     profile.staged = false;
     this.#publishPlacement();
     for (const listener of this.#listeners) listener();
+  }
+
+  async demoteProfile(targetID: string): Promise<void> {
+    this.#abort.signal.throwIfAborted();
+    const profile = this.#profiles.get(targetID);
+    if (!profile) {
+      throw unavailableContainer(
+        new Error(`Unknown container instance: ${targetID}`),
+      );
+    }
+    if (profile.staged) return;
+    await profile.demoteProfile?.();
+    profile.staged = true;
+    this.#publishPlacement();
+    for (const listener of this.#listeners) listener();
+  }
+
+  previousCurrentForScope(
+    scope: ExecutionScope,
+    excludeID: string,
+  ): string | undefined {
+    let latest: Managed | undefined;
+    for (const profile of this.#profiles.values()) {
+      if (profile.staged) continue;
+      if (profile.instance.descriptor.id === excludeID) continue;
+      if (scopeKey(profile.scope) !== scopeKey(scope)) continue;
+      if (!latest || profile.generation > latest.generation) latest = profile;
+    }
+    return latest?.instance.descriptor.id;
   }
 
   isStaged(id: string): boolean {

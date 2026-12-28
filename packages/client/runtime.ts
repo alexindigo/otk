@@ -223,6 +223,10 @@ export function createClientRuntime(
     layoutStorage: {
       key: `otk.pending-layout.v1:${o.api.href}`,
       area: area("sessionStorage"),
+      chrome: {
+        key: `otk.shell-layout.v1:${o.api.href}`,
+        area: storage,
+      },
       diagnostic: (cause) =>
         o.reportOperation(operationFailure(cause, {
           facts: {

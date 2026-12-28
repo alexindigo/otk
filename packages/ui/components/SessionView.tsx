@@ -30,6 +30,7 @@ import type {
 import Message, { type MessageControl } from "./Message.tsx";
 import SessionBoundary from "./SessionBoundary.tsx";
 import ActivityGroup from "./ActivityGroup.tsx";
+import { activityGroupUsesSpine } from "./activity-group.ts";
 import { TurnPathInterval } from "./TurnPath.tsx";
 import TurnPathFold, { TurnPathStepFold } from "./TurnPathFold.tsx";
 import {
@@ -627,6 +628,12 @@ export default function SessionView(props: {
                           id: "skill-preview",
                           input: {
                             ...skill,
+                            detail: skill.collapsed && skill.partID
+                              ? props.transcript?.toolDetail?.(
+                                skill.messageID,
+                                skill.partID,
+                              )
+                              : undefined,
                             identity: identity(),
                             sessionDirectory: props.info?.directory,
                             pathSemantics: sessionPorts.directoryCatalog?.state
@@ -644,7 +651,10 @@ export default function SessionView(props: {
                     onOpenChild={props.onOpenChild}
                     prefs={props.prefs}
                     meta={meta}
-                    spineActive={stops().length > 0}
+                    spineActive={activityGroupUsesSpine(
+                      group(),
+                      stops().length,
+                    )}
                     spine={() => (
                       <Show
                         when={turnPathCollapse().compactedIntervals.has(key)}
@@ -1263,6 +1273,7 @@ export default function SessionView(props: {
       <TranscriptContext
         interaction={interaction}
         nativeSource={props.transcript?.nativeSource}
+        toolDetail={props.transcript?.toolDetail}
         visibility={attachSource}
         focusHome={() => focusHome?.focus({ preventScroll: true })}
       >

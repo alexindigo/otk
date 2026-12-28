@@ -37,12 +37,14 @@ import {
 import {
   buildDrainSummary,
   buildSessionTree,
+  canReconcileCancelledEmptyTarget,
   checkModelAvailability,
   checkTreeModelAvailability,
   ContainerDrainCoordinator,
   type ContainerDrainDeps,
   drainBackoffMs,
   drainFailureTransition,
+  findMatchingSecondarySlot,
   findRootSessionID,
   formatLateActivityWarning,
   formatModelSelection,
@@ -55,8 +57,12 @@ import {
   OwnershipMap,
   shouldNotifyLateSourceActivity,
 } from "../../../core/index/ownership.ts";
+import { SessionReads } from "../../../core/index/session-reads.ts";
 import { IndexStore } from "../../../core/index/store.ts";
-import { InstanceRegistry } from "../../../core/instances.ts";
+import {
+  InstanceRegistry,
+  type InstanceRuntime,
+} from "../../../core/instances.ts";
 import { MigratingSessions } from "../../../core/requests/migrating.ts";
 import type { ProcessInfo } from "../../../core/terminals/frames.ts";
 import { terminalGroup } from "../../../core/terminals/ownership.ts";
@@ -239,8 +245,16 @@ async function createTestEnv(options: {
   maxAttempts?: number;
   now?: () => number;
   withSecondarySlot?: boolean;
+  secondarySlotKind?: string;
+  secondaryConnects?: boolean;
+  secondaryIdentities?: (
+    profileID: string,
+    slotID: string,
+    ids: readonly string[],
+  ) => Promise<{ id: string; directory: string; parentID?: string }[]>;
   startContainerHook?: (id: string) => Promise<void>;
   promoteProfileHook?: (id: string) => Promise<void>;
+  demoteProfileHook?: (id: string) => Promise<void>;
   credentialPorts?: (
     generation: number,
     control: FakeTransferControl,
@@ -279,6 +293,7 @@ async function createTestEnv(options: {
   const transfers = new Map<string, FakeTransferControl>();
   const stopped: string[] = [];
   const promoted: string[] = [];
+  const demoted: string[] = [];
   const scope: ExecutionScope = { kind: "program", id: "work" };
   const mounts = options.mounts ?? ["/work"];
   let seq = 1;
@@ -298,11 +313,24 @@ async function createTestEnv(options: {
           ...options.credentialPorts?.(generation, control),
         }, control.providerListeners),
       );
-      const additional = [];
+      const additional: InstanceRuntime[] = [];
       if (options.withSecondarySlot) {
-        const secondaryID = profileInstances.instanceFor(id, "secondary");
+        const slotKind = options.secondarySlotKind ?? "secondary";
+        const secondaryID = profileInstances.instanceFor(id, slotKind);
+        const base = stub();
+        const harness = options.secondaryIdentities
+          ? {
+            ...base,
+            core: {
+              ...base.core,
+              kind: slotKind,
+              identities: (ids: readonly string[]) =>
+                options.secondaryIdentities!(id, secondaryID, ids),
+            },
+          }
+          : base;
         additional.push(
-          instances.add({ id: secondaryID, kind: "secondary" }, stub()),
+          instances.add({ id: secondaryID, kind: slotKind }, harness),
         );
       }
       return Promise.resolve(runtime.add({
@@ -315,11 +343,19 @@ async function createTestEnv(options: {
             }
             runtime.publishStatus(id, "running");
             instance.connectionState = "connected";
+            if (options.secondaryConnects) {
+              for (const extra of additional) {
+                extra.connectionState = "connected";
+              }
+            }
           },
           stopContainer: () => {
             stopped.push(id);
             runtime.publishStatus(id, "stopped");
             instance.connectionState = "reconnecting";
+            for (const extra of additional) {
+              extra.connectionState = "reconnecting";
+            }
             return Promise.resolve();
           },
           applyContainerTemplate: idle,
@@ -334,6 +370,12 @@ async function createTestEnv(options: {
             await options.promoteProfileHook(id);
           }
           promoted.push(id);
+        },
+        demoteProfile: async () => {
+          if (options.demoteProfileHook) {
+            await options.demoteProfileHook(id);
+          }
+          demoted.push(id);
         },
       }));
     },
@@ -404,6 +446,13 @@ async function createTestEnv(options: {
     },
   };
 
+  const sessionReads = new SessionReads(
+    () => ({ core: instances.default.harness.core }),
+    instances,
+    ownership,
+    heldStore.directory,
+  );
+
   const coordinator = new ContainerDrainCoordinator(
     {
       store: drainsStore,
@@ -414,6 +463,7 @@ async function createTestEnv(options: {
       migrating,
       directory: heldStore.directory,
       heldTranscripts: heldStore,
+      sessionReads,
       permissions: permissionStore,
       profileInstances,
       promptLedger,
@@ -514,6 +564,7 @@ async function createTestEnv(options: {
     transfers,
     stopped,
     promoted,
+    demoted,
     scope,
     terminals,
     terminalProcesses,
@@ -599,6 +650,56 @@ test("pure drain helpers: model formatting, 3-state gate, witness, tree order, b
   assertEquals(missingVerdict.state, "missing");
   assertEquals(missingVerdict.missingModels, ["anthropic/sonnet (high)"]);
   assert(missingVerdict.blockedReason?.includes("anthropic/sonnet (high)"));
+
+  // Model available on source + missing on target -> still blocks.
+  const sourceWithAnthropic: AvailableModelEntry[] = [
+    ...catalog,
+    { provider: "anthropic", model: "sonnet", variants: ["low", "high"] },
+  ];
+  assertEquals(
+    checkTreeModelAvailability(
+      { model: { provider: "anthropic", model: "sonnet" }, variant: "high" },
+      catalog,
+      sourceWithAnthropic,
+    ).state,
+    "missing",
+  );
+  // Model available on source (even without a stale variant) + model missing on target -> still blocks.
+  assertEquals(
+    checkTreeModelAvailability(
+      { model: { provider: "anthropic", model: "sonnet" }, variant: "stale" },
+      catalog,
+      sourceWithAnthropic,
+    ).state,
+    "missing",
+  );
+  // Model missing on BOTH source and target (retired/removed/test fixture) -> transfers cleanly.
+  assertEquals(
+    checkTreeModelAvailability(
+      { model: { provider: "fake", model: "scripted" } },
+      catalog,
+      catalog,
+    ),
+    { state: "available", missingModels: [] },
+  );
+  // Variant missing on BOTH source and target (model present on both) -> transfers cleanly.
+  assertEquals(
+    checkTreeModelAvailability(
+      { model: { provider: "openai", model: "gpt-6.1-sol" }, variant: "max" },
+      catalog,
+      catalog,
+    ),
+    { state: "available", missingModels: [] },
+  );
+  // Variant available on source + missing on target -> still blocks.
+  assertEquals(
+    checkTreeModelAvailability(
+      { model: { provider: "openai", model: "gpt-6.1-sol" }, variant: "high" },
+      [{ provider: "openai", model: "gpt-6.1-sol", variants: ["low"] }],
+      catalog,
+    ).state,
+    "missing",
+  );
 
   assertEquals(
     checkTreeModelAvailability(
@@ -904,6 +1005,11 @@ test("addendum 1(b): parent with missing model holds on source with missingModel
       scope: env.scope,
       template: "debian",
     });
+    const sourceTransfer = env.transfers.get(sourceID)!;
+    sourceTransfer.models = [
+      ...(sourceTransfer.models as AvailableModelEntry[]),
+      { provider: "anthropic", model: "sonnet-next", variants: ["high"] },
+    ];
     env.registerSession(sourceID, "parent-missing", {
       model: { provider: "anthropic", model: "sonnet-next" },
       variant: "high",
@@ -1614,7 +1720,10 @@ test("cancelDrain aborts in-flight pre-commit transfer, cleans up unowned copies
     startContainerHook: (id) => {
       if (id.startsWith("gen2-")) {
         env.transfers.get(id)!.importHandler = (input, signal) => {
-          if (input.sessionID === "parent-cancel") {
+          if (
+            input.sessionID === "already-moved" ||
+            input.sessionID === "parent-cancel"
+          ) {
             return Promise.resolve({ outcome: "imported" });
           }
           // Block on child import so cancelDrain aborts mid-tree before commit!
@@ -1635,6 +1744,9 @@ test("cancelDrain aborts in-flight pre-commit transfer, cleans up unowned copies
       scope: env.scope,
       template: "debian",
     });
+    env.registerSession(sourceID, "already-moved", {
+      model: { provider: "openai", model: "gpt-6.1-sol" },
+    });
     env.registerSession(sourceID, "parent-cancel", {
       model: { provider: "openai", model: "gpt-6.1-sol" },
       childIDs: ["child-cancel"],
@@ -1651,7 +1763,9 @@ test("cancelDrain aborts in-flight pre-commit transfer, cleans up unowned copies
     const cancelled = env.drainsStore.get(drainID)!;
     assertEquals(cancelled.state, "cancelled");
     const targetID = cancelled.targetInstance!;
-    // Ownership stayed on source; already-imported parent copy was removed from target!
+    // Ownership of already-moved stayed on target (so target stays promoted);
+    // parent-cancel + child-cancel stayed on source and unowned parent copy was removed!
+    assertEquals(env.ownership.get("already-moved"), targetID);
     assertEquals(env.ownership.get("parent-cancel"), sourceID);
     assertEquals(env.ownership.get("child-cancel"), sourceID);
     assertEquals(env.transfers.get(targetID)!.removed, ["parent-cancel"]);
@@ -1746,6 +1860,9 @@ test("ProjectPrograms RPC wiring: upgrade, cancelDrain, drain, template-switch r
       mode: "container",
       scope: { kind: "program", id: programID },
       template: "debian",
+    });
+    env.registerSession(sourceID, "rpc-moved", {
+      model: { provider: "openai", model: "gpt-6.1-sol" },
     });
     env.registerSession(sourceID, "rpc-busy", {
       idle: false,
@@ -1842,6 +1959,9 @@ test("deferred cleanup skips sessions now durably owned by target after later co
       scope: env.scope,
       template: "debian",
     });
+    env.registerSession(sourceID, "sess-def-kept", {
+      model: { provider: "openai", model: "gpt-6.1-sol" },
+    });
     env.registerSession(sourceID, "sess-def", {
       model: { provider: "openai", model: "gpt-6.1-sol" },
     });
@@ -1849,12 +1969,18 @@ test("deferred cleanup skips sessions now durably owned by target after later co
     const sourceControl = env.transfers.get(sourceID)!;
     let quiescenceCalls = 0;
     sourceControl.quiescenceHandler = ({ sessionID }) => {
-      quiescenceCalls++;
       const row = structuredClone(sourceControl.quiescence.get(sessionID)!);
-      if (quiescenceCalls === 2) {
-        // Trigger pre-commit witness mismatch on pass 1 so cleanup runs and fails.
-        row.witness = { ...row.witness, messageCount: 99, timeUpdated: 9_999 };
-        sourceControl.quiescence.get(sessionID)!.witness = row.witness;
+      if (sessionID === "sess-def") {
+        quiescenceCalls++;
+        if (quiescenceCalls === 2) {
+          // Trigger pre-commit witness mismatch on pass 1 so cleanup runs and fails.
+          row.witness = {
+            ...row.witness,
+            messageCount: 99,
+            timeUpdated: 9_999,
+          };
+          sourceControl.quiescence.get(sessionID)!.witness = row.witness;
+        }
       }
       return Promise.resolve(row);
     };
@@ -2105,6 +2231,9 @@ test("rolled-back ownership transfer cleans up tentative imports while post-comm
       scope: env.scope,
       template: "debian",
     });
+    env.registerSession(sourceID, "sess-rb-kept", {
+      model: { provider: "openai", model: "gpt-6.1-sol" },
+    });
     env.registerSession(sourceID, "sess-rb", {
       model: { provider: "openai", model: "gpt-6.1-sol" },
     });
@@ -2115,7 +2244,7 @@ test("rolled-back ownership transfer cleans up tentative imports while post-comm
     );
     let failBumpOnce = true;
     env.heldStore.directory.bumpGeneration = (ids, instanceID, tx) => {
-      if (failBumpOnce) {
+      if (failBumpOnce && ids.includes("sess-rb")) {
         failBumpOnce = false;
         throw new Error("simulated directory bump rollback");
       }
@@ -2242,8 +2371,17 @@ test("cancelDrain serializes with promoteStagedProfile across both cancel-first 
     releasePromote.resolve();
     await cancelWork;
     const gen2 = envA.drainsStore.get(drainID)!.targetInstance!;
-    assertEquals(envA.runtime.isStaged(gen2), false);
-    assertEquals(envA.runtime.currentForScope(envA.scope), gen2);
+    // Once promotion settles and cancel completes with 0 sessions on gen2,
+    // empty unused gen2 is demoted & stopped and gen1 is restored as current!
+    assertEquals(envA.promoted, [gen2]);
+    assertEquals(envA.demoted, [gen2]);
+    assertEquals(envA.runtime.isStaged(gen2), true);
+    assertEquals(envA.runtime.currentForScope(envA.scope), gen1);
+    assertEquals(
+      !!envA.instances.get(gen1)?.container?.existingSessionsOnly,
+      false,
+    );
+    assertEquals(envA.stopped.includes(gen2), true);
     assertEquals(envA.drainsStore.get(drainID)!.state, "cancelled");
   } finally {
     releasePromote.resolve();
@@ -2806,6 +2944,359 @@ test("startupPacket staging silences idle transferred rows and warns on non-idle
       assertEquals(env.diagnostics.length, beforeDiag);
     } finally {
       stopLate();
+    }
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("2.381: model missing on both source and target transfers cleanly and completes upgrade", async () => {
+  const env = await createTestEnv();
+  try {
+    const sourceID = await env.runtime.start({
+      mode: "container",
+      scope: env.scope,
+      template: "debian",
+    });
+    env.registerSession(sourceID, "sess-fake", {
+      model: { provider: "fake", model: "scripted" },
+    });
+    env.registerSession(sourceID, "sess-retired", {
+      model: { provider: "legacy", model: "retired-v0" },
+      variant: "high",
+    });
+
+    const { drainID } = env.coordinator.startUpgrade(sourceID);
+    await env.coordinator.waitForIdle(drainID);
+
+    const drain = env.drainsStore.get(drainID)!;
+    assertEquals(drain.state, "completed");
+    assert(drain.targetInstance);
+    assertEquals(env.ownership.get("sess-fake"), drain.targetInstance);
+    assertEquals(env.ownership.get("sess-retired"), drain.targetInstance);
+    assertEquals(env.stopped, [sourceID]);
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("2.381: source-available model missing on target still blocks while source-absent sibling transfers", async () => {
+  const env = await createTestEnv();
+  try {
+    const sourceID = await env.runtime.start({
+      mode: "container",
+      scope: env.scope,
+      template: "debian",
+    });
+    const sourceTransfer = env.transfers.get(sourceID)!;
+    sourceTransfer.models = [
+      ...(sourceTransfer.models as AvailableModelEntry[]),
+      { provider: "anthropic", model: "sonnet-next", variants: ["high"] },
+    ];
+    env.registerSession(sourceID, "sess-needs-signin", {
+      model: { provider: "anthropic", model: "sonnet-next" },
+      variant: "high",
+    });
+    env.registerSession(sourceID, "sess-fake-sibling", {
+      model: { provider: "fake", model: "scripted" },
+    });
+
+    const { drainID } = env.coordinator.startUpgrade(sourceID);
+    await env.coordinator.waitForIdle(drainID);
+
+    const drain = env.drainsStore.get(drainID)!;
+    assertEquals(drain.state, "active");
+    const targetID = drain.targetInstance!;
+    // Source-absent fixture model transferred immediately.
+    assertEquals(env.ownership.get("sess-fake-sibling"), targetID);
+    // Source-available model missing on target stays blocked until sign-in.
+    assertEquals(env.ownership.get("sess-needs-signin"), sourceID);
+    const summary = env.coordinator.summaryFor(sourceID)!;
+    assertEquals(summary.moved, 1);
+    assertEquals(summary.blocked, 1);
+    assertEquals(summary.missingModels, ["anthropic/sonnet-next (high)"]);
+    assertEquals(
+      summary.blockedReason,
+      "Missing on new container: anthropic/sonnet-next (high) -- sign in on the new container",
+    );
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("2.381: unreadable source catalog fails safe and keeps missing target model blocked", async () => {
+  const env = await createTestEnv();
+  try {
+    const sourceID = await env.runtime.start({
+      mode: "container",
+      scope: env.scope,
+      template: "debian",
+    });
+    env.transfers.get(sourceID)!.models = new Error("source catalog failed");
+    env.registerSession(sourceID, "sess-unknown-source", {
+      model: { provider: "fake", model: "scripted" },
+    });
+
+    const { drainID } = env.coordinator.startUpgrade(sourceID);
+    await env.coordinator.waitForIdle(drainID);
+
+    const drain = env.drainsStore.get(drainID)!;
+    assertEquals(drain.state, "active");
+    assertEquals(env.ownership.get("sess-unknown-source"), sourceID);
+    const summary = env.coordinator.summaryFor(sourceID)!;
+    assertEquals(summary.blocked, 1);
+    assertEquals(summary.missingModels, ["fake/scripted"]);
+    assertEquals(
+      summary.blockedReason,
+      "Missing on new container: fake/scripted -- sign in on the new container",
+    );
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("findMatchingSecondarySlot and canReconcileCancelledEmptyTarget enforce exact matching contracts", () => {
+  const source = { descriptor: { id: "slot-1", kind: "shared-secondary" } };
+  const targetPrimary = {
+    descriptor: { id: "gen2", kind: "shared-secondary" },
+  };
+  const targetWrongKind = { descriptor: { id: "slot-2", kind: "other" } };
+  const targetMatch = {
+    descriptor: { id: "slot-3", kind: "shared-secondary" },
+  };
+  assertEquals(
+    findMatchingSecondarySlot(source, "gen2", [targetPrimary, targetWrongKind]),
+    undefined,
+  );
+  assertEquals(
+    findMatchingSecondarySlot(source, "gen2", [
+      targetPrimary,
+      targetWrongKind,
+      targetMatch,
+    ]),
+    targetMatch,
+  );
+
+  const validBase = {
+    drainState: "cancelled" as const,
+    sourceKnown: true,
+    targetKnown: true,
+    sourceStaged: false,
+    targetStaged: false,
+    targetIsCurrent: true,
+    sourceIsPreviousCurrent: true,
+    isLatestDrainForTarget: true,
+    hasLiveDrain: false,
+    targetLiveSessions: 0,
+    targetHasActiveEffect: false,
+    targetOpenPtys: 0,
+    hasPendingImports: false,
+  };
+  assertEquals(canReconcileCancelledEmptyTarget(validBase), true);
+  assertEquals(
+    canReconcileCancelledEmptyTarget({ ...validBase, drainState: "active" }),
+    false,
+  );
+  assertEquals(
+    canReconcileCancelledEmptyTarget({ ...validBase, targetLiveSessions: 1 }),
+    false,
+  );
+  assertEquals(
+    canReconcileCancelledEmptyTarget({ ...validBase, hasPendingImports: true }),
+    false,
+  );
+  assertEquals(
+    canReconcileCancelledEmptyTarget({
+      ...validBase,
+      sourceIsPreviousCurrent: false,
+    }),
+    false,
+  );
+  assertEquals(
+    canReconcileCancelledEmptyTarget({
+      ...validBase,
+      isLatestDrainForTarget: false,
+    }),
+    false,
+  );
+});
+
+test("secondary slot shared-state sessions transfer when idle and observed on target, wait when busy, and block when unobserved", async () => {
+  const sharedIDs = new Set(["sec-idle-1", "sec-idle-2", "sec-busy"]);
+  const env = await createTestEnv({
+    withSecondarySlot: true,
+    secondarySlotKind: "shared-secondary",
+    secondaryConnects: true,
+    secondaryIdentities: (_profileID, _slotID, ids) =>
+      Promise.resolve(
+        ids
+          .filter((id) => sharedIDs.has(id))
+          .map((id) => ({ id, directory: "/work/app" })),
+      ),
+  });
+  try {
+    const sourceID = await env.runtime.start({
+      mode: "container",
+      scope: env.scope,
+      template: "debian",
+    });
+    const sourceSecondary = env.profileInstances.instanceFor(
+      sourceID,
+      "shared-secondary",
+    );
+    env.registerSession(sourceID, "primary-sess-1", {
+      model: { provider: "openai", model: "gpt-6.1-sol" },
+    });
+
+    // Claim 2 idle shared sessions, 1 busy shared session, and 1 unobserved session on source secondary slot.
+    for (
+      const [id, status] of [
+        ["sec-idle-1", "idle"],
+        ["sec-idle-2", "idle"],
+        ["sec-busy", "busy"],
+        ["sec-unshared", "idle"],
+      ] as const
+    ) {
+      env.ownersStore.claim(sourceSecondary, [id], 1_000);
+      env.index.upsertMetadata(
+        metadataRow(id, sourceSecondary, "/work/app", { status }),
+      );
+    }
+
+    const { drainID } = env.coordinator.startUpgrade(sourceID);
+    await env.coordinator.waitForIdle(drainID);
+
+    const drain = env.drainsStore.get(drainID)!;
+    const targetID = drain.targetInstance!;
+    const targetSecondary = env.profileInstances.instanceFor(
+      targetID,
+      "shared-secondary",
+    );
+
+    // Primary + 2 idle shared secondary sessions transferred immediately!
+    assertEquals(env.ownership.get("primary-sess-1"), targetID);
+    assertEquals(env.ownership.get("sec-idle-1"), targetSecondary);
+    assertEquals(env.ownership.get("sec-idle-2"), targetSecondary);
+    assertEquals(
+      env.index.getMetadata("sec-idle-1")?.owner,
+      targetSecondary,
+    );
+    // Busy shared session stayed on source (counted busy, NOT blocked/non-transferable).
+    assertEquals(env.ownership.get("sec-busy"), sourceSecondary);
+    // Unobserved session stayed blocked as non-transferable.
+    assertEquals(env.ownership.get("sec-unshared"), sourceSecondary);
+
+    const midSummary = env.coordinator.summaryFor(sourceID)!;
+    assertEquals(midSummary.busy, 1);
+    assertEquals(midSummary.blocked, 1);
+    assert(midSummary.blockedReason?.includes("1 session remains"));
+    assert(midSummary.blockedReason?.includes("non-transferable"));
+    assertEquals(env.stopped, []);
+
+    // Busy shared session finishes -> transitions to idle -> transfers automatically!
+    env.index.upsertMetadata(
+      metadataRow("sec-busy", sourceSecondary, "/work/app", {
+        status: "idle",
+      }),
+    );
+    await env.coordinator.waitForIdle(drainID);
+    assertEquals(env.ownership.get("sec-busy"), targetSecondary);
+    assertEquals(env.coordinator.summaryFor(sourceID)!.busy, 0);
+    assertEquals(env.coordinator.summaryFor(sourceID)!.blocked, 1);
+
+    // Once target observes sec-unshared and attempts publication, foreign publication wakes drain -> completes!
+    sharedIDs.add("sec-unshared");
+    const targetSecondaryRuntime = env.instances.get(targetSecondary)!;
+    const targetScope = env.ownership.scope(
+      targetSecondaryRuntime.publication(),
+    );
+    assertEquals(targetScope.claim("sec-unshared"), false);
+    await env.coordinator.waitForIdle(drainID);
+
+    assertEquals(env.ownership.get("sec-unshared"), targetSecondary);
+    assertEquals(env.drainsStore.get(drainID)!.state, "completed");
+    assertEquals(env.stopped, [sourceID]);
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("cancelDrain demotes and stops empty target, restoring source existingSessionsOnly = false; resume() reconciles persisted cancelled drains on startup", async () => {
+  const env = await createTestEnv();
+  try {
+    const sourceID = await env.runtime.start({
+      mode: "container",
+      scope: env.scope,
+      template: "debian",
+    });
+    env.registerSession(sourceID, "sess-busy-1", {
+      idle: false,
+      status: "busy",
+      model: { provider: "openai", model: "gpt-6.1-sol" },
+    });
+    env.registerSession(sourceID, "sess-busy-2", {
+      idle: false,
+      status: "busy",
+      model: { provider: "openai", model: "gpt-6.1-sol" },
+    });
+
+    const { drainID } = env.coordinator.startUpgrade(sourceID);
+    await env.coordinator.waitForIdle(drainID);
+    const targetID = env.drainsStore.get(drainID)!.targetInstance!;
+
+    // While active, gen2 is current and gen1 is existingSessionsOnly = true.
+    assertEquals(env.runtime.isCurrent(targetID), true);
+    assertEquals(
+      env.instances.get(sourceID)?.container?.existingSessionsOnly,
+      true,
+    );
+
+    // Cancel while target has 0 sessions -> target demoted & stopped, source restored!
+    await env.coordinator.cancelDrain(sourceID);
+    assertEquals(env.drainsStore.get(drainID)!.state, "cancelled");
+    assertEquals(env.runtime.isStaged(targetID), true);
+    assertEquals(env.runtime.isCurrent(sourceID), true);
+    assertEquals(env.runtime.currentForScope(env.scope), sourceID);
+    assertEquals(
+      env.instances.get(sourceID)?.container?.existingSessionsOnly,
+      false,
+    );
+    assertEquals(env.demoted, [targetID]);
+    assertEquals(env.stopped.includes(targetID), true);
+
+    // Now simulate the thrudhame live state on restart: a persisted cancelled drain in SQLite
+    // where empty Gen 2 is STILL non-staged/running and Gen 1 is stuck existingSessionsOnly = true.
+    await env.runtime.start(targetID);
+    await env.runtime.promoteStagedProfile(targetID);
+    assertEquals(env.runtime.isCurrent(targetID), true);
+    assertEquals(
+      env.instances.get(sourceID)?.container?.existingSessionsOnly,
+      true,
+    );
+    env.stopped.length = 0;
+    env.demoted.length = 0;
+
+    await env.coordinator.close();
+    const restarted = new ContainerDrainCoordinator({
+      ...env.coordinator.deps,
+      ownership: new OwnershipMap(
+        env.ownersStore,
+        env.coordinator.deps.diagnostic,
+      ),
+    });
+    try {
+      await restarted.resume();
+      assertEquals(env.runtime.isStaged(targetID), true);
+      assertEquals(env.runtime.isCurrent(sourceID), true);
+      assertEquals(env.runtime.currentForScope(env.scope), sourceID);
+      assertEquals(
+        env.instances.get(sourceID)?.container?.existingSessionsOnly,
+        false,
+      );
+      assertEquals(env.demoted, [targetID]);
+      assertEquals(env.stopped.includes(targetID), true);
+    } finally {
+      await restarted.close();
     }
   } finally {
     await env.cleanup();

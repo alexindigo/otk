@@ -15,6 +15,12 @@ export type LateSourceActivityListener = (
   sessionID: string,
 ) => void;
 
+export type ForeignPublicationListener = (
+  fromInstance: string,
+  ownerInstance: string,
+  sessionID: string,
+) => void;
+
 export function foreignSession(): never {
   throw new ExecutionFailure({
     code: "session.owner",
@@ -66,6 +72,7 @@ export class OwnershipMap {
   #admitted = new Set<(id: string) => void>();
   #transferred = new Set<OwnershipTransferListener>();
   #lateSourceActivity = new Set<LateSourceActivityListener>();
+  #foreignPublication = new Set<ForeignPublicationListener>();
   #quietTransferred = new Map<string, Set<string>>();
   #quietPendingImport = new Map<string, Set<string>>();
 
@@ -93,6 +100,11 @@ export class OwnershipMap {
   observeLateSourceActivity(listener: LateSourceActivityListener): () => void {
     this.#lateSourceActivity.add(listener);
     return () => this.#lateSourceActivity.delete(listener);
+  }
+
+  observeForeignPublication(listener: ForeignPublicationListener): () => void {
+    this.#foreignPublication.add(listener);
+    return () => this.#foreignPublication.delete(listener);
   }
 
   /** Seed or record sessions explicitly transferred off `fromInstance` so
@@ -268,6 +280,9 @@ export class OwnershipMap {
       }
       if (this.isQuietPendingImport(instanceID, id)) {
         return false;
+      }
+      for (const listener of this.#foreignPublication) {
+        listener(instanceID, owner, id);
       }
       this.diagnostic(
         "warn",

@@ -53,6 +53,7 @@ import {
   createNativeSources,
   type NativeSourceOwner,
 } from "./native-sources.ts";
+import { createToolDetails, type ToolDetailOwner } from "./tool-details.ts";
 import {
   compareMessages,
   isRealPrompt,
@@ -453,6 +454,17 @@ export interface FollowUpCatchupInput {
   headAtStart: TranscriptServerHead | undefined;
 }
 
+/** Whether a reconnect/resume miss on a warm background transcript should defer
+ * to the content.head / idle-prefetch / catch-up-on-switch-back path instead of
+ * firing an immediate `session.messages` read storm. */
+export function shouldDeferBackgroundResumeMiss(input: {
+  temperature: Temperature;
+  hasBaseline: boolean;
+  contentHead: boolean;
+}): boolean {
+  return input.temperature === "warm" && input.hasBaseline && input.contentHead;
+}
+
 /** Whether a settled newest-page read should immediately trigger one follow-up
  * catch-up read because a newer head arrived mid-flight while on screen (or a
  * background prefetch was promoted to screen). */
@@ -475,6 +487,8 @@ export interface TranscriptState {
   appendRevision?: number;
   temperature: Temperature;
   revision: number;
+  /** Counts authoritative newest-page / resume reconciliations for this transcript. */
+  headRevision?: number;
   messageIDs: string[];
   messagesByID: Record<string, Message>;
   replyIDs: string[];
@@ -547,6 +561,11 @@ export interface TranscriptOwner {
   nativeSource?(
     ref: string,
   ): NativeSourceOwner;
+  /** Borrow one on-demand detail resource for a collapsed tool part. */
+  toolDetail?(
+    messageID: string | undefined,
+    partID: string,
+  ): ToolDetailOwner;
   subscribe(listener: (state: TranscriptState) => void): () => void;
   /** Live completions in this open lifetime; snapshots/paging are silent. */
   onToolCompleted(
@@ -578,6 +597,8 @@ export interface TranscriptOwner {
 }
 /** Opened Source folds in one transcript lifetime, each a bounded preview. */
 const SOURCE_RESULTS = 64;
+/** Expanded collapsed tool details kept in memory per transcript lifetime. */
+const TOOL_DETAIL_RESULTS = 128;
 const missingMessage = () =>
   new RequestFailure({
     code: "message.missing",
@@ -806,6 +827,18 @@ export function createTranscript(
         ref,
       }, signal),
     limit: SOURCE_RESULTS,
+  });
+  const toolDetails = createToolDetails({
+    target,
+    reportOperation,
+    messages: () => projection.state.messagesByID,
+    load: (messageID, partID, signal) =>
+      connection(target.sidecarId).rpc.call("session.part", {
+        sessionID: target.sessionID,
+        messageID,
+        partID,
+      }, signal),
+    limit: TOOL_DETAIL_RESULTS,
   });
   const readProgress = createProgress(factory, environment);
   let readFacts: import("@otk/protocol").ProgressFacts | undefined;
@@ -1151,21 +1184,21 @@ export function createTranscript(
     // Structural location, not decoding an opaque ref, identifies this owner.
     if (op.op === "message.upsert") {
       sources.changed(op.message.id, undefined, op.message);
+      toolDetails.changed(op.message.id, undefined, op.message);
     } else if (
       "messageID" in op && op.messageID !== undefined &&
       ["part.upsert", "part.remove", "part.blocks", "message.clock"].includes(
         op.op,
       )
     ) {
-      sources.changed(
-        op.messageID,
-        op.op === "part.upsert"
-          ? op.part.id
-          : "partID" in op
-          ? op.partID
-          : undefined,
-        op.op === "part.upsert" ? op.part : undefined,
-      );
+      const partID = op.op === "part.upsert"
+        ? op.part.id
+        : "partID" in op
+        ? op.partID
+        : undefined;
+      const nextPart = op.op === "part.upsert" ? op.part : undefined;
+      sources.changed(op.messageID, partID, nextPart);
+      toolDetails.changed(op.messageID, partID, nextPart);
     }
     const recordBefore = projection.state.records;
     const projected = projection.apply(op);
@@ -1207,6 +1240,7 @@ export function createTranscript(
     presence: "unknown",
     temperature: "cold",
     revision: 0,
+    headRevision: 0,
     messageIDs: [],
     messagesByID: {},
     replyIDs: [],
@@ -1316,6 +1350,7 @@ export function createTranscript(
     state.turnPathCollapse = projection.state.turnPathCollapse;
     state.appendRevision = projection.state.appendRevision;
     sources.sync();
+    toolDetails.sync();
     const previousRecovery = state.recovering;
     state.recovering = state.content.recovering ?? [];
     state.presence = state.messageIDs.length || (creation && creationHasMessage)
@@ -1630,16 +1665,7 @@ export function createTranscript(
     });
     if (resolution.kind === "noop") return;
     if (resolution.kind === "schedule-recovery") {
-      missing = true;
-      setState((draft) => {
-        draft.loading = false;
-        draft.continuity = "missing";
-        draft.load = undefined;
-        if (!draft.behind && !newerRetryCapped) {
-          applyNewerMessages(draft, { kind: "idle" });
-        }
-      });
-      schedule();
+      deferContinuityRecovery();
       return;
     }
     if (resolution.kind === "clear-loading-retained") {
@@ -1858,6 +1884,20 @@ export function createTranscript(
       });
     }
   }
+  /** Leave accepted content visible while marking continuity missing and arming
+   * non-failure recovery so a stale populated transcript cannot freeze. */
+  function deferContinuityRecovery(): void {
+    missing = true;
+    setState((draft) => {
+      draft.loading = false;
+      draft.continuity = "missing";
+      draft.load = undefined;
+      if (!draft.behind && !newerRetryCapped) {
+        applyNewerMessages(draft, { kind: "idle" });
+      }
+    });
+    schedule();
+  }
   function failNewest(error: unknown, label: string, automatic = false): void {
     const disposition = handleReadFailure(error, label, automatic);
     const refused = disposition === "terminal-missing";
@@ -1903,6 +1943,7 @@ export function createTranscript(
     resetReadRetry();
     uninterruptedLive = false;
     sources.invalidate();
+    toolDetails.invalidate();
     creation = false;
     missing = true;
     buffer = [];
@@ -2177,6 +2218,9 @@ export function createTranscript(
       draft.loading = false;
       draft.continuity = "ready";
       draft.syncState = "live";
+      if (cause !== "resume") {
+        draft.headRevision = (draft.headRevision ?? 0) + 1;
+      }
       if (clearLoad) draft.load = undefined;
     });
     seenEpochs.add(nextClock.epoch);
@@ -2479,6 +2523,31 @@ export function createTranscript(
   }
   const resumeMiss = () => {
     sources.invalidate();
+    toolDetails.invalidate();
+    if (
+      shouldDeferBackgroundResumeMiss({
+        temperature: state.temperature,
+        hasBaseline,
+        contentHead: connection(target.sidecarId).contentHead,
+      })
+    ) {
+      if (!serverHead) {
+        serverHead = { updatedAt: environment.now() };
+        epochsBeforeHead = new Set(seenEpochs);
+        headVersion = ++headSeq;
+      }
+      if (
+        !state.behind || state.serverHead !== serverHead ||
+        state.newerMessages.kind !== "idle"
+      ) {
+        setState((draft) => {
+          draft.serverHead = serverHead;
+          draft.behind = true;
+          applyNewerMessages(draft, { kind: "idle" });
+        });
+      }
+      return;
+    }
     void reacquireNewest("resume-miss");
   };
   const applyLive = (
@@ -2560,6 +2629,7 @@ export function createTranscript(
       } else {
         applyNewerMessages(draft, { kind: "idle" });
       }
+      draft.headRevision = (draft.headRevision ?? 0) + 1;
     };
     if (delta.events.length) {
       setState((draft) => {
@@ -2988,6 +3058,7 @@ export function createTranscript(
       );
     },
     nativeSource: sources.get,
+    toolDetail: toolDetails.get,
     residentSource(messageID, text) {
       void binding.state.revision;
       void copyState.state.revision;
@@ -3496,6 +3567,7 @@ export function createTranscript(
           resetMutations();
           uninterruptedLive = false;
           sources.invalidate();
+          toolDetails.invalidate();
           missing = true;
           setState((draft) => {
             draft.serverHead = undefined;
@@ -3522,6 +3594,7 @@ export function createTranscript(
         clock = undefined;
         uninterruptedLive = false;
         sources.invalidate();
+        toolDetails.invalidate();
         missing = true;
         void reacquireNewest("invalidated");
         return;
@@ -3858,6 +3931,7 @@ export function createTranscript(
       retireScope?.(scope);
       retireDirectoryNotice();
       sources.stop();
+      toolDetails.stop();
       owner.temperature("cold");
     },
   };

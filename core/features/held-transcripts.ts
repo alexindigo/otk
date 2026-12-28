@@ -12,9 +12,12 @@ import type { HeldRepair } from "@otk/harness";
 import {
   heldOperation,
   heldPageItems,
+  isTransientInboxMessage,
   type RawHeldContent,
   type RawHeldPage,
 } from "../held-transcript-input.ts";
+
+export { isTransientInboxMessage } from "../held-transcript-input.ts";
 
 function decodeHeld(body: string): Message {
   const message = parseJson(body) as Message;
@@ -51,8 +54,22 @@ export class HeldTranscriptWindow {
     return this.store.directory;
   }
 
+  #read(key: HeldTranscriptKey): { kept: Message[]; hadTransient: boolean } {
+    const rows = this.store.read(key).map(({ body }) => decodeHeld(body));
+    const kept = rows.filter((row) => !isTransientInboxMessage(row));
+    return { kept, hadTransient: kept.length !== rows.length };
+  }
+
   messages(key: HeldTranscriptKey): Message[] {
-    return this.store.read(key).map(({ body }) => decodeHeld(body));
+    const { kept, hadTransient } = this.#read(key);
+    if (hadTransient) {
+      try {
+        this.#save(key, kept);
+      } catch {
+        // Read filtering still holds even if cleanup write cannot run.
+      }
+    }
+    return kept;
   }
 
   #save(
@@ -61,8 +78,11 @@ export class HeldTranscriptWindow {
     generation = this.directory.generation(key),
   ): void {
     if (generation === undefined) return;
+    const durable = messages.filter((record) =>
+      !isTransientInboxMessage(record)
+    );
     const pending = new Set(
-      messages.flatMap((record) =>
+      durable.flatMap((record) =>
         record.role === "assistant" && !isAssistantTerminal(record) &&
           record.replyTo
           ? [record.replyTo]
@@ -71,7 +91,7 @@ export class HeldTranscriptWindow {
     );
     this.store.replace(
       key,
-      messages.sort(compareMessages).map((record) => ({
+      durable.sort(compareMessages).map((record) => ({
         id: record.id,
         body: JSON.stringify(record),
         inProgress:
@@ -86,8 +106,10 @@ export class HeldTranscriptWindow {
 
   newest(key: HeldTranscriptKey, page: RawHeldPage, generation: number): void {
     if (!this.directory.current(key, generation)) return;
-    const previous = this.messages(key);
-    const items = heldPageItems(page, previous);
+    const { kept: previous } = this.#read(key);
+    const items = heldPageItems(page, previous).filter((row) =>
+      !isTransientInboxMessage(row)
+    );
     const first = items[0];
     const ids = new Set(items.map(({ id }) => id));
     const older = page.older === null
@@ -103,20 +125,35 @@ export class HeldTranscriptWindow {
   ): void {
     const op = heldOperation(input);
     if (op.op !== "message.upsert" && op.op !== "message.remove") {
+      let stale = false;
       this.store.update(key, op.messageID, (body) => {
         const previous = decodeHeld(body);
+        if (isTransientInboxMessage(previous)) {
+          stale = true;
+          return body;
+        }
         const next = reduceMessage(previous, op);
         return next === previous ? body : JSON.stringify(next);
       });
+      if (stale) this.#save(key, this.#read(key).kept);
+      return;
+    }
+    if (op.op === "message.upsert" && isTransientInboxMessage(op.message)) {
       return;
     }
     const id = op.op === "message.upsert" ? op.message.id : op.messageID;
-    const messages = this.messages(key);
+    const { kept: messages, hadTransient } = this.#read(key);
     const at = messages.findIndex((row) => row.id === id);
-    if (at < 0 && existing) return;
+    if (at < 0 && existing) {
+      if (hadTransient) this.#save(key, messages);
+      return;
+    }
     const previous = messages[at];
     const next = reduceMessage(previous, op);
-    if (next === previous) return;
+    if (next === previous) {
+      if (hadTransient) this.#save(key, messages);
+      return;
+    }
     if (at < 0 && next) messages.push(next);
     else if (at >= 0 && next) messages[at] = next;
     else if (at >= 0) messages.splice(at, 1);
@@ -124,8 +161,11 @@ export class HeldTranscriptWindow {
   }
 
   invalidate(key: HeldTranscriptKey, target: HeldRepair): void {
-    const messages = this.messages(key);
-    if (!messages.length) return;
+    const { kept: messages, hadTransient } = this.#read(key);
+    if (!messages.length) {
+      if (hadTransient) this.#save(key, messages);
+      return;
+    }
     let remaining: Message[];
     if (target.kind === "message") {
       remaining = messages.filter(({ id }) => id !== target.messageID);
@@ -141,6 +181,8 @@ export class HeldTranscriptWindow {
       const at = messages.findIndex(({ id }) => id === target.boundaryID);
       remaining = at < 0 ? [] : messages.slice(0, at);
     }
-    if (remaining.length !== messages.length) this.#save(key, remaining);
+    if (remaining.length !== messages.length || hadTransient) {
+      this.#save(key, remaining);
+    }
   }
 }

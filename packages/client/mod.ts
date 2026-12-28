@@ -90,6 +90,12 @@ export {
   type NativeSourceState,
 } from "./native-sources.ts";
 export {
+  createToolDetails,
+  type ToolDetailOwner,
+  type ToolDetails,
+  type ToolDetailState,
+} from "./tool-details.ts";
+export {
   compactOverflowTitle,
   fitOverflow,
   overflowPreference,
@@ -144,6 +150,7 @@ export {
   type ReconciledNewerOutcome,
   reconcileNewerPage,
   type ReconcileNewerPageInput,
+  shouldDeferBackgroundResumeMiss,
   shouldFollowUpCatchup,
   shouldJoinNewestRead,
   TRANSCRIPT_READ_DEADLINE_MS,
@@ -336,9 +343,12 @@ export {
 } from "./project-tree.ts";
 export {
   createProjectOrderAnnouncement,
+  type ProgramSectionEntry,
   projectRepository,
   projectRepositoryKey,
   projectSections,
+  visibleProgramNeighbor,
+  visibleProgramSections,
 } from "./project-tree.ts";
 export {
   type AncestorLane,

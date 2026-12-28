@@ -31,6 +31,8 @@ import { type ExitTrailerResult, StderrTrailerFilter } from "./trailer.ts";
 export const DEFAULT_SYNC_MAX_BYTES = 256 * 1024 * 1024;
 /** Fallback grace period before host sends SIGTERM to `ssh` after closing stdin on abort. */
 export const DEFAULT_ABORT_GRACE_MS = 5_000;
+/** Grace period after SIGTERM before escalating to SIGKILL on an aborted sync child process. */
+export const DEFAULT_SYNC_KILL_GRACE_MS = 2_000;
 const STDERR_SNIPPET_MAX_BYTES = 2048;
 
 export interface SshProcess {
@@ -139,23 +141,76 @@ async function resolveHostKeyLease(
 function appendBoundedSnippet(
   current: Uint8Array,
   incoming: Uint8Array,
+  maxBytes: number = STDERR_SNIPPET_MAX_BYTES,
 ): Uint8Array {
-  if (incoming.byteLength === 0) return current;
-  if (incoming.byteLength >= STDERR_SNIPPET_MAX_BYTES) {
-    return incoming.slice(incoming.byteLength - STDERR_SNIPPET_MAX_BYTES);
+  if (incoming.byteLength === 0 || maxBytes <= 0) return current;
+  if (incoming.byteLength >= maxBytes) {
+    return incoming.slice(incoming.byteLength - maxBytes);
   }
   const total = current.byteLength + incoming.byteLength;
-  if (total <= STDERR_SNIPPET_MAX_BYTES) {
+  if (total <= maxBytes) {
     const out = new Uint8Array(total);
     out.set(current, 0);
     out.set(incoming, current.byteLength);
     return out;
   }
-  const drop = total - STDERR_SNIPPET_MAX_BYTES;
-  const out = new Uint8Array(STDERR_SNIPPET_MAX_BYTES);
+  const drop = total - maxBytes;
+  const out = new Uint8Array(maxBytes);
   out.set(current.subarray(drop), 0);
   out.set(incoming, current.byteLength - drop);
   return out;
+}
+
+/** Drain a child stderr stream while retaining only the trailing `maxBytes` so
+ *  verbose remote errors can never grow process RSS unboundedly. */
+export async function readBoundedStderr(
+  stream: ReadableStream<Uint8Array>,
+  maxBytes: number = STDERR_SNIPPET_MAX_BYTES,
+): Promise<string> {
+  const reader = stream.getReader();
+  let snippet: Uint8Array = new Uint8Array(0);
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value.byteLength === 0) continue;
+      snippet = appendBoundedSnippet(snippet, value, maxBytes);
+    }
+  } catch {
+    // Stream cancelled or errored during abort/teardown.
+  } finally {
+    reader.releaseLock();
+  }
+  return new TextDecoder().decode(snippet);
+}
+
+/** Terminate an aborted sync child with SIGTERM and escalate to SIGKILL if it
+ *  does not exit within `graceMs`, always clearing its timer cleanly. */
+export async function terminateSyncProcess(
+  proc: SshProcess,
+  graceMs: number = DEFAULT_SYNC_KILL_GRACE_MS,
+): Promise<void> {
+  proc.kill("SIGTERM");
+  const effectiveGrace = Math.max(0, graceMs);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      proc.status.then(() => undefined, () => undefined),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(() => {
+          timer = undefined;
+          proc.kill("SIGKILL");
+          resolve();
+        }, effectiveGrace);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+  }
+  await proc.status.catch(() => {});
 }
 
 /** Execute a command on a target over hardened OpenSSH with POSIX `set -m`
@@ -428,8 +483,9 @@ export async function sshSync(
       input.signal?.addEventListener("abort", onAbort, { once: true });
     }
 
-    const stderrPromise = new Response(proc.stderr).text().catch(() => "");
+    const stderrPromise = readBoundedStderr(proc.stderr);
     const stdoutPromise = proc.stdout.cancel().catch(() => {});
+    const killGraceMs = options.abortGraceMs ?? DEFAULT_SYNC_KILL_GRACE_MS;
 
     let bytes = 0;
     const writer = proc.stdin!.getWriter();
@@ -439,23 +495,20 @@ export async function sshSync(
         const { done, value } = await reader.read();
         if (done) break;
         if (bytes + value.byteLength > maxBytes) {
-          const limitError = new Error(
-            `sync stream exceeded ${maxBytes} bytes`,
-          );
-          await reader.cancel().catch(() => {});
-          await writer.abort(limitError).catch(() => {});
-          proc.kill("SIGTERM");
-          await Promise.allSettled([proc.status, stderrPromise, stdoutPromise]);
-          throw limitError;
+          throw new Error(`sync stream exceeded ${maxBytes} bytes`);
         }
         bytes += value.byteLength;
         await writer.write(value);
       }
       await writer.close();
     } catch (error) {
+      await reader.cancel(error).catch(() => {});
       await writer.abort(error).catch(() => {});
-      proc.kill("SIGTERM");
-      await Promise.allSettled([proc.status, stderrPromise, stdoutPromise]);
+      await Promise.allSettled([
+        terminateSyncProcess(proc, killGraceMs),
+        stderrPromise,
+        stdoutPromise,
+      ]);
       throw error;
     } finally {
       reader.releaseLock();

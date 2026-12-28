@@ -26,3 +26,26 @@ Deno.test("shared type sizes and line metrics have no literal consumer copies", 
   }
   assertEquals(errors, [], errors.join("\n"));
 });
+
+// --text-label (10px) goes below the 12px floor intentionally at the user's
+// request, and is restricted to .otk-section-toggle so nothing else shrinks.
+Deno.test("--text-label below the 12px floor is restricted to .otk-section-toggle", async () => {
+  const errors: string[] = [];
+  for (const [path, css] of await uiSources()) {
+    if (!path.endsWith(".css")) continue;
+    for (const rule of rules(css)) {
+      for (const [property, value] of rule.declarations) {
+        if (path === "packages/ui/theme.css" && property === "--text-label") {
+          continue;
+        }
+        if (
+          value.includes("--text-label") &&
+          rule.selector !== ".otk-section-toggle"
+        ) {
+          errors.push(`${path}: ${rule.selector}: ${property}: ${value}`);
+        }
+      }
+    }
+  }
+  assertEquals(errors, [], errors.join("\n"));
+});

@@ -16,6 +16,7 @@ import {
   isServerHeadNewer,
   isTranscriptBehind,
   reconcileNewerPage,
+  shouldDeferBackgroundResumeMiss,
   shouldFollowUpCatchup,
 } from "../transcript.ts";
 import {
@@ -920,5 +921,203 @@ Deno.test("removing a sidecar while reads or idle prefetch are in flight does no
   } finally {
     owner.stop();
     connection.rpc.close();
+  }
+});
+
+Deno.test("shouldDeferBackgroundResumeMiss pure contract", () => {
+  assertEquals(
+    shouldDeferBackgroundResumeMiss({
+      temperature: "warm",
+      hasBaseline: true,
+      contentHead: true,
+    }),
+    true,
+  );
+  assertEquals(
+    shouldDeferBackgroundResumeMiss({
+      temperature: "screen",
+      hasBaseline: true,
+      contentHead: true,
+    }),
+    false,
+  );
+  assertEquals(
+    shouldDeferBackgroundResumeMiss({
+      temperature: "warm",
+      hasBaseline: false,
+      contentHead: true,
+    }),
+    false,
+  );
+  assertEquals(
+    shouldDeferBackgroundResumeMiss({
+      temperature: "warm",
+      hasBaseline: true,
+      contentHead: false,
+    }),
+    false,
+  );
+  assertEquals(
+    shouldDeferBackgroundResumeMiss({
+      temperature: "cold",
+      hasBaseline: true,
+      contentHead: true,
+    }),
+    false,
+  );
+});
+
+Deno.test("reconnect with warm background sessions avoids session.messages storm and catches up cleanly on return or idle", async () => {
+  const f = makeFixture(undefined, 1500);
+  f.connection.contentHead = true;
+  const a = { sidecarId: "server", sessionID: "a" };
+  const b = { sidecarId: "server", sessionID: "b" };
+  const c = { sidecarId: "server", sessionID: "c" };
+  const d = { sidecarId: "server", sessionID: "d" };
+
+  try {
+    // Load a, c, d, then select b so a, c, d are warm with baselines at seq 5.
+    for (const target of [a, c, d, b]) {
+      f.owner.setDemand({ sessions: [a, b, c, d], selected: target });
+      while (f.requests.length) {
+        await f.reply(0, 5, { epoch: "fixture", seq: 5 });
+      }
+    }
+    const trA = f.owner.get(a)!;
+    const trC = f.owner.get(c)!;
+    const trD = f.owner.get(d)!;
+    assertEquals(trA.state.temperature, "warm");
+    assertEquals(trC.state.temperature, "warm");
+    assertEquals(trD.state.temperature, "warm");
+
+    // Simulate reconnect welcome where all four sessions sent `from`.
+    f.connection.resumingTranscript = () => true;
+    f.owner.receive(
+      "server",
+      {
+        t: "welcome",
+        protocol: PROTOCOL_VERSION,
+        contentHead: true,
+        transcriptResume: true,
+        messages: policy,
+        requests: fixtureRequests(),
+        sidecar: {
+          version: "test",
+          build: "test",
+          instance: "inst-1",
+          harness: { kind: "test", version: "1", url: "" },
+        },
+      },
+      true,
+    );
+    await turns();
+    assertEquals(f.requests.length, 0);
+
+    // Selected b resumes with an immediate delta -> 0 page reads.
+    f.connection.resumingTranscript = (id) => id !== "b";
+    f.owner.receive(
+      "server",
+      {
+        t: "transcript.resume",
+        sessionID: "b",
+        delta: {
+          from: {
+            clock: { epoch: "fixture", seq: 5 },
+            version: { generation: 0, revision: 0 },
+          },
+          clock: { epoch: "fixture", seq: 5 },
+          events: [],
+        },
+      },
+      true,
+    );
+
+    // Warm background a had missed events -> server sends coalesced miss + content.head (seq 8).
+    f.connection.resumingTranscript = (id) => id === "c" || id === "d";
+    f.owner.receive("server", { t: "transcript.resume", sessionID: "a" }, true);
+    f.owner.receive(
+      "server",
+      {
+        t: "content.head",
+        sessionID: "a",
+        clock: { epoch: "fixture", seq: 8 },
+        messageID: "a-007",
+      },
+      true,
+    );
+
+    // Warm background c was unchanged -> server sends empty delta -> stays live, behind = false.
+    f.connection.resumingTranscript = (id) => id === "d";
+    f.owner.receive(
+      "server",
+      {
+        t: "transcript.resume",
+        sessionID: "c",
+        delta: {
+          from: {
+            clock: { epoch: "fixture", seq: 5 },
+            version: { generation: 0, revision: 0 },
+          },
+          clock: { epoch: "fixture", seq: 5 },
+          events: [],
+        },
+      },
+      true,
+    );
+
+    // Warm background d missed replay (e.g. server restart) -> miss with no content.head.
+    f.connection.resumingTranscript = () => false;
+    f.owner.receive("server", { t: "transcript.resume", sessionID: "d" }, true);
+    await turns();
+
+    // Zero session.messages storm immediately after reconnect!
+    assertEquals(
+      f.requests.length,
+      0,
+      "warm background resume misses must not trigger immediate session.messages storm",
+    );
+    assertEquals(trA.state.behind, true);
+    assertEquals(trA.state.serverHead?.clock, { epoch: "fixture", seq: 8 });
+    assertEquals(trA.state.messageIDs.length, 5);
+    assertEquals(trC.state.behind, false);
+    assertEquals(trD.state.behind, true);
+
+    // Switching back to unchanged c triggers ZERO session.messages reads.
+    f.owner.setDemand({ sessions: [a, b, c, d], selected: c });
+    await turns();
+    assertEquals(f.requests.length, 0);
+
+    // Switching back to behind a immediately catches up while keeping 5 cached messages painted.
+    f.owner.setDemand({ sessions: [a, b, c, d], selected: a });
+    await turns();
+    assertEquals(f.requests.length, 1);
+    assertEquals(
+      (f.requests[0].params as { sessionID: string }).sessionID,
+      "a",
+    );
+    assertEquals(trA.state.loadingNewer, true);
+    assertEquals(trA.state.loading, false);
+    assertEquals(trA.state.messageIDs.length, 5);
+
+    await f.reply(0, 8, { epoch: "fixture", seq: 8 });
+    assertEquals(trA.state.behind, false);
+    assertEquals(trA.state.loadingNewer, false);
+    assertEquals(trA.state.messageIDs.length, 8);
+    assertEquals(f.requests.length, 0);
+
+    // Behind background d catches up cleanly via idle prefetch after debounce.
+    f.time.advance(1500);
+    await turns();
+    assertEquals(f.requests.length, 1);
+    assertEquals(
+      (f.requests[0].params as { sessionID: string }).sessionID,
+      "d",
+    );
+    await f.reply(0, 8, { epoch: "fixture", seq: 8 });
+    assertEquals(trD.state.behind, false);
+    assertEquals(trD.state.messageIDs.length, 8);
+    assertEquals(f.requests.length, 0);
+  } finally {
+    f.stop();
   }
 });

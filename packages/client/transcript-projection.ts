@@ -197,6 +197,15 @@ const compare = compareMessages;
 function inboxRank(message: Message): number {
   return message.role === "user" && message.inbox ? 1 : 0;
 }
+/** A send proven by native message or part evidence, or already marked
+ * committed, leaves the provisional tail so newer history cannot sort above it. */
+export function shouldDemoteProvisional(
+  evidence: "message" | "part" | undefined,
+  sendPhase: PendingSend["phase"] | undefined,
+): boolean {
+  return evidence === "message" || evidence === "part" ||
+    sendPhase === "committed";
+}
 const runObservation = (message: Message | undefined) =>
   message?.role === "assistant" || message?.role === "context"
     ? message.runStatus
@@ -287,21 +296,76 @@ export function activeProgressRecord(
   return record;
 }
 
+/** Binary-insert `id` while preventing a `sourceOrder`-less pivot from
+ * mis-directing a `sourceOrder`-bearing target across a non-monotonic clock. */
+export function insertOrderedKey<T>(
+  ids: readonly string[],
+  id: string,
+  read: (id: string) => T,
+  order: (a: T, b: T) => number,
+  meta: (value: T) => { rank: number; hasSourceOrder: boolean },
+): string[] {
+  const result = [...ids];
+  const target = read(id);
+  const targetMeta = meta(target);
+  let low = 0, high = result.length;
+  while (low < high) {
+    const middle = (low + high) >>> 1;
+    const pivot = read(result[middle]);
+    const pivotMeta = meta(pivot);
+    if (
+      targetMeta.hasSourceOrder && !pivotMeta.hasSourceOrder &&
+      pivotMeta.rank === targetMeta.rank
+    ) {
+      let left = middle - 1;
+      while (left >= low) {
+        const candidate = read(result[left]);
+        const candidateMeta = meta(candidate);
+        if (candidateMeta.rank !== targetMeta.rank) {
+          left = -1;
+          break;
+        }
+        if (candidateMeta.hasSourceOrder) break;
+        left--;
+      }
+      if (left >= low && order(read(result[left]), target) >= 0) {
+        high = left;
+        continue;
+      }
+      let right = middle + 1;
+      while (right < high) {
+        const candidate = read(result[right]);
+        const candidateMeta = meta(candidate);
+        if (candidateMeta.rank !== targetMeta.rank) {
+          right = high;
+          break;
+        }
+        if (candidateMeta.hasSourceOrder) break;
+        right++;
+      }
+      if (right < high && order(read(result[right]), target) < 0) {
+        low = right + 1;
+        continue;
+      }
+    }
+    if (order(pivot, target) < 0) low = middle + 1;
+    else high = middle;
+  }
+  result.splice(low, 0, id);
+  return result;
+}
+
 function insert(
   ids: string[],
   id: string,
   read: (id: string) => Message,
   order = compare,
+  rank: (message: Message) => number = () => 0,
 ): string[] {
-  const result = [...ids];
-  let low = 0, high = result.length;
-  while (low < high) {
-    const middle = (low + high) >>> 1;
-    if (order(read(result[middle]), read(id)) < 0) low = middle + 1;
-    else high = middle;
-  }
-  result.splice(low, 0, id);
-  return result;
+  return insertOrderedKey(ids, id, read, order, (message) => ({
+    rank: rank(message),
+    hasSourceOrder: message.sourceOrder !== undefined,
+  }));
 }
 /** Sole canonical body and grouping owner. Compatibility arrays are explicit lazy reads. */
 export interface TranscriptProjection {
@@ -538,7 +602,8 @@ export function createTranscriptProjection(): TranscriptProjection {
       previous?.time.created === next?.time.created &&
       previous?.sourceOrder === next?.sourceOrder &&
       (previous?.role !== "user" || next?.role !== "user" ||
-        previous.origin === next.origin) &&
+        previous.origin === next.origin &&
+          !!previous.inbox === !!next.inbox) &&
       oldTurn === newTurn &&
       oldUnfinished === newUnfinished
     ) return;
@@ -598,19 +663,18 @@ export function createTranscriptProjection(): TranscriptProjection {
         : undefined;
       return { message: anchor ?? message, reply: anchor ? 1 : 0 };
     };
-    const target = position(key);
-    const keys = state.replyIDs.filter((id) => id !== key);
-    let low = 0, high = keys.length;
-    while (low < high) {
-      const mid = (low + high) >>> 1, other = position(keys[mid]);
-      if (
-        (compareProjected(other.message, target.message) ||
-          other.reply - target.reply) < 0
-      ) low = mid + 1;
-      else high = mid;
-    }
-    keys.splice(low, 0, key);
-    state.replyIDs = keys;
+    state.replyIDs = insertOrderedKey(
+      state.replyIDs.filter((id) => id !== key),
+      key,
+      position,
+      (other, target) =>
+        compareProjected(other.message, target.message) ||
+        other.reply - target.reply,
+      (pos) => ({
+        rank: pendingRank(pos.message),
+        hasSourceOrder: pos.message.sourceOrder !== undefined,
+      }),
+    );
   };
   const group = (
     key: string,
@@ -913,7 +977,8 @@ export function createTranscriptProjection(): TranscriptProjection {
       new Map(message.parts.map((part, i) => [part.id, i])),
     );
   };
-  // A native part proves delivery, but only a native message proves chronology.
+  // Native message or part evidence proves delivery and ends provisional tail
+  // placement; a later native message refines chronology with sourceOrder.
   // Decorations and derived clocks establish neither.
   const put = (
     message: Message,
@@ -925,7 +990,7 @@ export function createTranscriptProjection(): TranscriptProjection {
     if (storedHandoffDeferral(message)) return;
     const send = sends.get(message.id);
     if (isIncompletePromptHeader(message, send)) return;
-    const promoted = evidence === "message" &&
+    const promoted = shouldDemoteProvisional(evidence, send?.phase) &&
       provisional.delete(message.id);
     if (send && evidence && message.role === "user") {
       if (send.phase !== "committed") {
@@ -1025,6 +1090,7 @@ export function createTranscriptProjection(): TranscriptProjection {
         message.id,
         read,
         compareProjected,
+        pendingRank,
       );
     }
     const affectedBases = new Set<string>();
@@ -1045,6 +1111,7 @@ export function createTranscriptProjection(): TranscriptProjection {
           message.id,
           read,
           compareProjected,
+          pendingRank,
         ),
       );
       affectedBases.add(key);
@@ -1151,6 +1218,20 @@ export function createTranscriptProjection(): TranscriptProjection {
     }
     detached = undefined;
   };
+  const demoteCommittedProvisionals = (): boolean => {
+    let demoted = false;
+    for (const id of [...provisional.keys()]) {
+      if (!shouldDemoteProvisional(undefined, sends.get(id)?.phase)) continue;
+      const existing = read(id);
+      if (!existing || parked.has(id)) {
+        provisional.delete(id);
+        continue;
+      }
+      put(existing, true, "message");
+      demoted = true;
+    }
+    return demoted;
+  };
   const merge = (message: Message) => {
     if (parked.has(message.id)) remove(message.id);
     if (!read(message.id) || sends.has(message.id)) {
@@ -1185,12 +1266,13 @@ export function createTranscriptProjection(): TranscriptProjection {
       return reply?.role === "assistant" && isAssistantTerminal(reply);
     },
     releaseCommittedSends() {
-      for (const [id, send] of sends) {
+      const demoted = demoteCommittedProvisionals();
+      for (const [id, send] of [...sends]) {
         if (send.phase !== "committed") continue;
         sends.delete(id);
-        provisional.delete(id);
         localParts.delete(id);
       }
+      if (demoted) queues();
     },
     cancelSend(messageID: string, withdrawn = false) {
       const send = sends.get(messageID);
@@ -1206,7 +1288,9 @@ export function createTranscriptProjection(): TranscriptProjection {
       const known = sends.get(id);
       // Native evidence wins over late acknowledgement, timeout and rejection.
       if (known?.phase === "committed" || (!known && read(id))) return;
-      if (!provisional.has(id)) provisional.set(id, sendRank++);
+      if (value.phase !== "committed" && !provisional.has(id)) {
+        provisional.set(id, sendRank++);
+      }
       // Older checkpoints stamped their provisional position into sourceOrder.
       const { sourceOrder: _, ...message } = value.message;
       value = { ...value, message };
@@ -1346,12 +1430,14 @@ export function createTranscriptProjection(): TranscriptProjection {
       messages: readonly Message[],
       source?: Pick<MessagePage, "clock" | "revisions">,
     ) {
+      demoteCommittedProvisionals();
       for (const message of messages) {
         const { id } = message;
         const previous = read(id), known = witnesses.get(id);
         const epoch = source?.clock.epoch, revision = source?.revisions?.[id];
-        const equal = previous && (known && known.epoch === epoch &&
-            known.revision === revision || sameMessage(previous, message));
+        const equal = previous && inboxRank(previous) === inboxRank(message) &&
+          (known && known.epoch === epoch &&
+              known.revision === revision || sameMessage(previous, message));
         const next = equal ? previous : retainStreamMessage(previous, message);
         const body = !equal && previous ? retainParts(previous, next) : next;
         if (parked.has(id)) merge(body);

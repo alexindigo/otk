@@ -1,0 +1,202 @@
+{
+  "issue": "Sidebar quick fixes: quieter 11px program labels, intrinsic row timer reserve, and hidden empty programs",
+  "frames": {
+    "composer-agent@1280": {
+      "project-list": {
+        "expect": "Program headings use the 11px label scale and the empty Design Tools program is hidden, shifting Other and its projects up."
+      }
+    },
+    "composer-draft@1280": {
+      "project-list": {
+        "expect": "Program headings use the 11px label scale and the empty Design Tools program is hidden, shifting Other and its projects up."
+      }
+    },
+    "composer-model@1280": {
+      "project-list": {
+        "expect": "Program headings use the 11px label scale and the empty Design Tools program is hidden, shifting Other and its projects up."
+      }
+    },
+    "composer-variant@1280": {
+      "project-list": {
+        "expect": "Program headings use the 11px label scale and the empty Design Tools program is hidden, shifting Other and its projects up."
+      }
+    },
+    "cta-delete-program@1280": {
+      "project-list": {
+        "expect": "Program headings (Review program and Other) use the 11px label scale."
+      }
+    },
+    "cta-save-execution@1280": {
+      "project-list": {
+        "expect": "Only the left sidebar sliver visible behind the dialog backdrop shifts up after hiding the empty Design Tools program."
+      }
+    },
+    "discovered-working@1280": {
+      "project-list": {
+        "expect": "Program headings use the 11px label scale and the empty Design Tools program is hidden, shifting Other and its projects up."
+      }
+    },
+    "discovered-working@600": {
+      "project-list": {
+        "rects": [
+          [
+            0,
+            198,
+            48,
+            200
+          ]
+        ],
+        "expect": "The empty Design Tools program toggle is hidden in the collapsed icon rail, shifting Other and its project icons up."
+      }
+    },
+    "form-dock@1280": {
+      "project-list": {
+        "expect": "Program headings use the 11px label scale and the empty Design Tools program is hidden, shifting Other and its projects up."
+      }
+    },
+    "image-dialog@1280": {
+      "project-list": {
+        "expect": "Program headings use the 11px label scale and the empty Design Tools program is hidden, shifting Other and its projects up."
+      }
+    },
+    "panel-activity@1280": {
+      "project-list": {
+        "expect": "Program headings use the 11px label scale and the empty Design Tools program is hidden, shifting Other and its projects up."
+      }
+    },
+    "panel-images-agent@1280": {
+      "project-list": {
+        "expect": "Program headings use the 11px label scale and the empty Design Tools program is hidden, shifting Other and its projects up."
+      }
+    },
+    "panel-images-yours@1280": {
+      "project-list": {
+        "expect": "Program headings use the 11px label scale and the empty Design Tools program is hidden, shifting Other and its projects up."
+      }
+    },
+    "panel-sessions@1280": {
+      "project-list": {
+        "expect": "Program headings use the 11px label scale and the empty Design Tools program is hidden, shifting Other and its projects up."
+      }
+    },
+    "panel-timeline@1280": {
+      "project-list": {
+        "expect": "Program headings use the 11px label scale and the empty Design Tools program is hidden, shifting Other and its projects up."
+      }
+    },
+    "panel-work-collapsed@1280": {
+      "project-list": {
+        "expect": "Program headings use the 11px label scale and the empty Design Tools program is hidden, shifting Other and its projects up."
+      }
+    },
+    "panel-work-expanded@1280": {
+      "project-list": {
+        "expect": "Program headings use the 11px label scale and the empty Design Tools program is hidden, shifting Other and its projects up."
+      }
+    },
+    "permission-dock@1280": {
+      "project-list": {
+        "expect": "Program headings use the 11px label scale and the empty Design Tools program is hidden, shifting Other and its projects up."
+      }
+    },
+    "permission-hidden@1280": {
+      "sidebar": {
+        "expect": "Program headings use the 11px label scale and the empty Design Tools program is hidden, shifting Other and its projects up."
+      }
+    },
+    "permission-hidden@600": {
+      "sidebar": {
+        "expect": "The empty Design Tools program toggle is hidden in the collapsed icon rail, shifting Other and its project icons up."
+      }
+    },
+    "settings-execution@1280": {
+      "settings-dialog": {
+        "expect": "Only the left sidebar sliver visible behind the dialog backdrop shifts up after hiding the empty Design Tools program."
+      }
+    },
+    "settings-program-execution-held@1280": {
+      "project-list": {
+        "expect": "Program headings use the 11px label scale and the empty Design Tools program is hidden, shifting Other and its projects up."
+      }
+    },
+    "settings-program-execution-held@600": {
+      "project-list": {
+        "rects": [
+          [
+            0,
+            198,
+            48,
+            200
+          ]
+        ],
+        "expect": "The empty Design Tools program toggle is hidden in the collapsed icon rail, shifting Other and its project icons up."
+      }
+    },
+    "settings-programs@1280": {
+      "project-list": {
+        "expect": "Program headings use the 11px label scale and the empty Design Tools program is hidden, shifting Other and its projects up."
+      }
+    },
+    "settings-project-execution-held@1280": {
+      "project-list": {
+        "expect": "Only the left sidebar sliver visible behind the dialog backdrop shifts up after hiding the empty Design Tools program."
+      }
+    },
+    "settings-project-execution-held@600": {
+      "project-list": {
+        "rects": [
+          [
+            0,
+            198,
+            16,
+            200
+          ]
+        ],
+        "expect": "Only the left icon-rail sliver visible behind the dialog backdrop shifts up after hiding the empty Design Tools program."
+      }
+    },
+    "settings-template-changes@1280": {
+      "project-list": {
+        "expect": "Program headings use the 11px label scale and the empty Design Tools program is hidden, shifting Other and its projects up."
+      }
+    },
+    "settings-template-changes@600": {
+      "project-list": {
+        "rects": [
+          [
+            0,
+            198,
+            48,
+            200
+          ]
+        ],
+        "expect": "The empty Design Tools program toggle is hidden in the collapsed icon rail, shifting Other and its project icons up."
+      }
+    },
+    "sidebar-worktrees@1280": {
+      "sidebar": {
+        "expect": "Long worktree names truncate earlier to reserve intrinsic width for the right-hand timer slot."
+      }
+    },
+    "terminal-dock@1280": {
+      "project-list": {
+        "expect": "Program headings use the 11px label scale and the empty Design Tools program is hidden, shifting Other and its projects up."
+      }
+    },
+    "transcript-error@1280": {
+      "project-list": {
+        "expect": "Program headings use the 11px label scale and the empty Design Tools program is hidden, shifting Other and its projects up."
+      }
+    },
+    "transcript-reply@1280": {
+      "sidebar": {
+        "expect": "Program headings use the 11px label scale and the empty Design Tools program is hidden, shifting Other and its projects up."
+      }
+    },
+    "transcript-running@1280": {
+      "project-list": {
+        "expect": "Program headings use the 11px label scale and the empty Design Tools program is hidden, shifting Other and its projects up."
+      }
+    }
+  }
+}

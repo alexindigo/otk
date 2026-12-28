@@ -20,10 +20,12 @@ import {
   buildSshEnv,
   createJobNonce,
   DEFAULT_ABORT_GRACE_MS,
+  DEFAULT_SYNC_KILL_GRACE_MS,
   DEFAULT_SYNC_MAX_BYTES,
   encodeRemotePosixScript,
   type KnownHostsLease,
   type KnownHostsStore,
+  readBoundedStderr,
   resolveGuestSubdir,
   sharedKnownHostsStore,
   shellQuote,
@@ -32,6 +34,7 @@ import {
   type SshRunOptions,
   type SshSpawner,
   StderrTrailerFilter,
+  terminateSyncProcess,
 } from "@otk/target-ssh-core";
 import {
   type ProxmoxSshManagementConfig,
@@ -1010,8 +1013,9 @@ export async function pctSyncOverSsh(
       input.signal?.addEventListener("abort", onAbort, { once: true });
     }
 
-    const stderrPromise = new Response(proc.stderr).text().catch(() => "");
+    const stderrPromise = readBoundedStderr(proc.stderr);
     const stdoutPromise = proc.stdout.cancel().catch(() => {});
+    const killGraceMs = options.abortGraceMs ?? DEFAULT_SYNC_KILL_GRACE_MS;
 
     let bytes = 0;
     const writer = proc.stdin!.getWriter();
@@ -1021,23 +1025,20 @@ export async function pctSyncOverSsh(
         const { done, value } = await reader.read();
         if (done) break;
         if (bytes + value.byteLength > maxBytes) {
-          const limitError = new Error(
-            `sync stream exceeded ${maxBytes} bytes`,
-          );
-          await reader.cancel().catch(() => {});
-          await writer.abort(limitError).catch(() => {});
-          proc.kill("SIGTERM");
-          await Promise.allSettled([proc.status, stderrPromise, stdoutPromise]);
-          throw limitError;
+          throw new Error(`sync stream exceeded ${maxBytes} bytes`);
         }
         bytes += value.byteLength;
         await writer.write(value);
       }
       await writer.close();
     } catch (error) {
+      await reader.cancel(error).catch(() => {});
       await writer.abort(error).catch(() => {});
-      proc.kill("SIGTERM");
-      await Promise.allSettled([proc.status, stderrPromise, stdoutPromise]);
+      await Promise.allSettled([
+        terminateSyncProcess(proc, killGraceMs),
+        stderrPromise,
+        stdoutPromise,
+      ]);
       throw error;
     } finally {
       reader.releaseLock();

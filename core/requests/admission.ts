@@ -56,6 +56,7 @@ const interactiveReads: ReadonlySet<string> = new Set<RpcMethod>([
   "find.files",
   "frecency.list",
   "source.get",
+  "session.part",
   "usage.get",
   "file.stat",
   "file.preview",

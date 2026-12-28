@@ -16,7 +16,15 @@ import { referenced } from "../native-source.ts";
 import { assert, assertEquals } from "@std/assert";
 import { isRealPrompt } from "../native-message-state.ts";
 import type { MessagePolicy } from "../native-policies.ts";
-import { inboxMessage, mapMessage, mapTool } from "../map.ts";
+import {
+  inboxMessage,
+  isOutgoingSynthetic,
+  isUserShellSynthetic,
+  mapMessage,
+  mapTool,
+  userShellActivity,
+  userShellSyntheticCommand,
+} from "../map.ts";
 
 type ExternalPart = Extract<
   Part,
@@ -244,12 +252,160 @@ Deno.test("V2 shell rows keep process failure distinct from native completion", 
     });
     assertEquals(part.activity?.state?.key, metadata.state);
     assertEquals(part.activity?.tone, "error");
+    assertEquals(part.activity?.direction, "outgoing");
+    assertEquals(part.activity?.category, "outgoing");
     assert(
       part.activity?.parameters?.some((p) =>
         ["exit", "timeout", "signal"].includes(p.key)
       ),
     );
   }
+});
+
+Deno.test("V2 user shell commands, user shell synthetics, and goal kickoffs classify as outgoing while model shell jobs stay incoming", () => {
+  assertEquals(
+    isUserShellSynthetic({
+      source: "shell",
+      shellID: "sh_1",
+      state: "completed",
+    }),
+    true,
+  );
+  assertEquals(
+    isUserShellSynthetic({ source: "shell", state: "error" }),
+    true,
+  );
+  assertEquals(
+    isUserShellSynthetic({
+      source: "shell",
+      shellID: "sh_1",
+      jobID: "job_1",
+      state: "completed",
+    }),
+    false,
+  );
+  assertEquals(
+    isUserShellSynthetic({ source: "subagent", state: "completed" }),
+    false,
+  );
+
+  const envelopeText =
+    'The following shell command was executed by the user:\n<background-result kind="shell" id="sh_u1" state="completed" command="1) Make programs names smaller">\nsh: syntax error\n\nExit code: 2\n</background-result>';
+  assertEquals(
+    userShellSyntheticCommand(undefined, envelopeText, "sh_u1", "completed"),
+    "1) Make programs names smaller",
+  );
+  assertEquals(
+    userShellSyntheticCommand("ls -la", "User shell command failed to start"),
+    "ls -la",
+  );
+
+  assertEquals(isOutgoingSynthetic(undefined, {}), true);
+  assertEquals(
+    isOutgoingSynthetic("Goal: shrink names", { source: "goal", goalID: "g1" }),
+    true,
+  );
+  assertEquals(isOutgoingSynthetic("Fork notice", {}), false);
+  assertEquals(
+    isOutgoingSynthetic(undefined, { source: "codemode", jobID: "job_2" }),
+    false,
+  );
+
+  const directActivity = userShellActivity("exited", "ok", {
+    command: "git status",
+    exit: 0,
+  }, "command");
+  assertEquals(directActivity.direction, "outgoing");
+  assertEquals(directActivity.category, "outgoing");
+  assertEquals(directActivity.title, "You ran shell");
+  assertEquals(directActivity.detail, "! git status");
+
+  // User `!` shell message (`type: "shell"`).
+  const rawUserShell: Extract<NativeMessage, { type: "shell" }> = {
+    id: "msg_user_shell",
+    type: "shell",
+    shellID: "sh_u1",
+    command: "1) Make programs names smaller",
+    status: "exited",
+    exit: 2,
+    output: { output: "syntax error", cursor: 12, size: 12, truncated: false },
+    time: { created: 1, completed: 2 },
+  };
+  const mappedUserShell = mapMessage(rawUserShell, sid, { order: 1 });
+  assertEquals(mappedUserShell.role, "context");
+  assertEquals(isRealPrompt(mappedUserShell), false);
+  assertEquals(JSON.parse(mappedUserShell.source!.payload!), rawUserShell);
+  const userShell = presentedPart(
+    mappedUserShell.parts[0],
+    mappedUserShell.role,
+  );
+  assert(userShell.kind === "external" && userShell.activity);
+  assertEquals(userShell.activity.direction, "outgoing");
+  assertEquals(userShell.activity.category, "outgoing");
+  assertEquals(userShell.activity.tone, "error");
+  assertEquals(userShell.activity.title, "You ran shell: Exited with code 2");
+  assertEquals(userShell.activity.detail, "! 1) Make programs names smaller");
+  assertEquals(userShell.activity.work, { kind: "shell" });
+
+  // User `!` shell completion synthetic sent to the model (no `jobID`, no `description`).
+  const userShellSent = notice({
+    id: "msg_user_shell_syn",
+    type: "synthetic",
+    text: envelopeText,
+    metadata: {
+      source: "shell",
+      shellID: "sh_u1",
+      state: "completed",
+      exit: 2,
+    },
+    time: { created: 3 },
+  });
+  assertEquals(userShellSent.activity?.direction, "outgoing");
+  assertEquals(userShellSent.activity?.category, "outgoing");
+  assertEquals(userShellSent.activity?.tone, "error");
+  assertEquals(
+    userShellSent.activity?.title,
+    "Sent to model (shell): Exited with code 2",
+  );
+  assertEquals(
+    userShellSent.activity?.detail,
+    "! 1) Make programs names smaller",
+  );
+  assertEquals(userShellSent.activity?.work, { kind: "shell" });
+
+  // Model-initiated background shell job (`jobID` present) stays incoming on assistant rail.
+  const modelShell = notice({
+    id: "msg_model_shell_syn",
+    type: "synthetic",
+    description: "deno test",
+    text: "test output",
+    metadata: {
+      source: "shell",
+      shellID: "sh_m1",
+      jobID: "job_m1",
+      state: "completed",
+      exit: 9,
+    },
+    time: { created: 4 },
+  });
+  assertEquals(modelShell.activity?.direction, undefined);
+  assertEquals(modelShell.activity?.category, "record");
+  assertEquals(modelShell.activity?.tone, "error");
+  assertEquals(modelShell.activity?.title, "Shell: Exited with code 9");
+  assertEquals(modelShell.activity?.detail, "deno test");
+
+  // User `/goal` kickoff carries `description` + `source: "goal"` and stays outgoing.
+  const goalKickoff = notice({
+    id: "msg_goal",
+    type: "synthetic",
+    description: "Goal: ship 2.397",
+    text: "Goal kickoff instructions",
+    metadata: { source: "goal", goalID: "goal_1" },
+    time: { created: 5 },
+  });
+  assertEquals(goalKickoff.activity?.direction, "outgoing");
+  assertEquals(goalKickoff.activity?.category, "outgoing");
+  assertEquals(goalKickoff.activity?.title, "Goal: ship 2.397");
 });
 
 for (

@@ -6,6 +6,7 @@ import type {
   NativeSource,
   Part,
   SkillCall,
+  ToolCall,
 } from "@otk/protocol";
 import type { ActionControl } from "./commands.ts";
 import type { ActivityGroup } from "./activity-spans.ts";
@@ -47,6 +48,14 @@ export interface TurnPathSkill {
   directory?: string;
   paths?: string[];
   status: SkillCall["status"];
+  collapsed?: true;
+  messageID?: string;
+  partID?: string;
+}
+
+export interface TurnPathCollapsedPart {
+  messageID?: string;
+  partID: string;
 }
 
 export interface TurnPathStop {
@@ -60,6 +69,8 @@ export interface TurnPathStop {
   detail?: string;
   /** Structured input and output previews for the run's tool calls. */
   toolDetails?: readonly TurnPathToolDetail[];
+  /** Collapsed tool parts whose full details fetch on demand when expanded. */
+  collapsedParts?: readonly TurnPathCollapsedPart[];
   /** Native facts for the existing record detail and source renderers. */
   records?: readonly TurnPathRecord[];
   memberIDs?: readonly string[];
@@ -141,23 +152,26 @@ function partOrdinals(
 ): {
   ordinals: Map<string, number>;
   partsByID: Map<string, Part>;
+  messageIDs: Map<string, string>;
   firstProse: number;
 } {
   const ordinals = new Map<string, number>();
   const partsByID = new Map<string, Part>();
+  const messageIDs = new Map<string, string>();
   let index = 0;
   let firstProse = Infinity;
   for (const segment of segments) {
     for (const part of segment.parts) {
       ordinals.set(part.id, index);
       partsByID.set(part.id, part);
+      messageIDs.set(part.id, segment.messageID);
       if (part.kind === "text" && firstProse === Infinity) {
         firstProse = index;
       }
       index++;
     }
   }
-  return { ordinals, partsByID, firstProse };
+  return { ordinals, partsByID, messageIDs, firstProse };
 }
 
 function runPosition(
@@ -179,33 +193,49 @@ export function skillEmptyMessage(status: TurnPathSkill["status"]): string {
     : "No skill content returned.";
 }
 
+/** Extract rendered text, base directory, and file paths from a skill tool call. */
+export function skillCallFields(
+  call: ToolCall,
+): Pick<TurnPathSkill, "text" | "directory" | "paths"> | undefined {
+  if (call.tool !== "skill") return undefined;
+  const content = call.outputContent;
+  if (content?.kind === "skill") {
+    return {
+      text: content.text || call.output || "",
+      ...(content.directory ? { directory: content.directory } : {}),
+      ...(content.paths.length ? { paths: content.paths } : {}),
+    };
+  }
+  const text = content?.kind === "text"
+    ? (content.text || call.output || "")
+    : (call.output ?? "");
+  return { text };
+}
+
 /** Extract the skill payload when a non-failed single-part WorkRun is a `skill` tool call. */
 export function skillStopPayload(
   run: WorkRun,
   partsByID?: ReadonlyMap<string, Part>,
+  messageIDs?: ReadonlyMap<string, string>,
 ): TurnPathSkill | undefined {
   if (run.failed || run.partIDs.length !== 1 || !partsByID) return undefined;
   const part = partsByID.get(run.partIDs[0]);
   if (part?.kind !== "tool" || part.call.tool !== "skill") return undefined;
   const call = part.call;
   const name = call.name.trim() || run.label.trim() || "skill";
-  const content = call.outputContent;
-  if (content?.kind === "skill") {
-    return {
-      name,
-      text: content.text || call.output || "",
-      ...(content.directory ? { directory: content.directory } : {}),
-      ...(content.paths.length ? { paths: content.paths } : {}),
-      status: call.status,
-    };
-  }
-  const text = content?.kind === "text"
-    ? (content.text || call.output || "")
-    : (call.output ?? "");
+  const fields = skillCallFields(call) ?? { text: "" };
+  const messageID = messageIDs?.get(part.id);
   return {
     name,
-    text,
+    ...fields,
     status: call.status,
+    ...(call.collapsed
+      ? {
+        collapsed: true as const,
+        partID: part.id,
+        ...(messageID ? { messageID } : {}),
+      }
+      : {}),
   };
 }
 
@@ -214,8 +244,9 @@ export function turnPathRunStop(
   ownerID: string,
   run: WorkRun,
   partsByID?: ReadonlyMap<string, Part>,
+  messageIDs?: ReadonlyMap<string, string>,
 ): TurnPathStop {
-  const skill = skillStopPayload(run, partsByID);
+  const skill = skillStopPayload(run, partsByID, messageIDs);
   if (skill) {
     return {
       id: `${ownerID}:run:${run.key}`,
@@ -234,8 +265,16 @@ export function turnPathRunStop(
     : label;
   const countSuffix = run.partIDs.length > 1 ? ` (${run.partIDs.length})` : "";
   const chipLabel = `${label}${countSuffix}`;
+  const collapsedParts: TurnPathCollapsedPart[] = [];
   const toolDetails = run.partIDs.flatMap((id) => {
     const part = partsByID?.get(id);
+    if (part?.kind === "tool" && part.call.collapsed) {
+      const messageID = messageIDs?.get(id);
+      collapsedParts.push({
+        partID: id,
+        ...(messageID ? { messageID } : {}),
+      });
+    }
     const block = part?.kind === "tool"
       ? toolStopDetails(part.call)
       : undefined;
@@ -244,7 +283,7 @@ export function turnPathRunStop(
   const preview = `${detail}${countSuffix}`;
   const note = run.failureReason
     ? `${detail} - ${run.failureReason}`
-    : !toolDetails.length || run.child
+    : (!toolDetails.length && !collapsedParts.length) || run.child
     ? preview
     : undefined;
   return {
@@ -254,6 +293,7 @@ export function turnPathRunStop(
     preview,
     ...(note ? { detail: note } : {}),
     ...(toolDetails.length ? { toolDetails } : {}),
+    ...(collapsedParts.length ? { collapsedParts } : {}),
     runKey: run.key,
     childSessionID: run.child,
     ...timingFields(run.start, runDuration(run)),
@@ -331,12 +371,14 @@ export function projectReplyTurnPath(input: {
   replyStartedAt?: number;
   replyDurationMs?: number;
 }): ReplyTurnPath {
-  const { ordinals, partsByID, firstProse } = partOrdinals(input.segments);
+  const { ordinals, partsByID, messageIDs, firstProse } = partOrdinals(
+    input.segments,
+  );
   const before: TurnPathStop[] = [];
   const after: TurnPathStop[] = [];
   for (const run of input.runs ?? []) {
     if (run.lane === "thinking" || run.failed) continue;
-    const stop = turnPathRunStop(input.ownerID, run, partsByID);
+    const stop = turnPathRunStop(input.ownerID, run, partsByID, messageIDs);
     if (runPosition(run, ordinals) < firstProse) before.push(stop);
     else after.push(stop);
   }
@@ -605,12 +647,32 @@ function milestoneStop(
   };
 }
 
+/** Whether an interval group represents user-sent outgoing activity, which
+ * renders right-aligned and never joins the assistant's left turn-path spine. */
+export function isOutgoingActivityGroup(
+  group: Pick<ActivityGroup, "direction" | "members">,
+  replies?: Readonly<Record<string, TranscriptReply>>,
+): boolean {
+  if (group.direction === "outgoing") return true;
+  if (!replies || !group.members.length) return false;
+  return group.members.every((id) => {
+    const parts = replies[id]?.message.parts;
+    return !!parts?.length &&
+      parts.every((part) =>
+        part.kind === "external" && part.activity?.direction === "outgoing"
+      );
+  });
+}
+
 /** Preserve group-supplied detail for a standalone completion milestone. */
 export function projectMilestoneStop(
   group: ActivityGroup,
   replies: Readonly<Record<string, TranscriptReply>>,
 ): TurnPathStop | undefined {
-  if (!group.interval || group.silent || group.breakouts?.length) {
+  if (
+    !group.interval || group.silent || group.breakouts?.length ||
+    isOutgoingActivityGroup(group, replies)
+  ) {
     return undefined;
   }
   const visible = group.members.filter((id) => {
@@ -776,7 +838,9 @@ export function projectIntervalStops(
   replies: Readonly<Record<string, TranscriptReply>>,
   onMember?: (key: string, stopID: string) => void,
 ): TurnPathStop[] {
-  if (!group.interval || group.silent) return [];
+  if (
+    !group.interval || group.silent || isOutgoingActivityGroup(group, replies)
+  ) return [];
   const runs: { members: string[]; stops: TurnPathStop[] }[] = [];
   for (const id of group.members) {
     const reply = replies[id];
@@ -854,6 +918,7 @@ export function isTurnPathChainRow(input: {
   if (input.isGap || input.isRevert || input.isBoundary) return false;
   if (input.key.startsWith("silent-turns:")) return true;
   if (input.group) {
+    if (isOutgoingActivityGroup(input.group, input.replies)) return false;
     return projectIntervalStops(input.group, input.replies).length > 0;
   }
   if (!input.reply) return false;
