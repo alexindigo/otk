@@ -1510,14 +1510,7 @@ export function createTranscript(
     });
     if (resolution.kind === "noop") return;
     if (resolution.kind === "schedule-recovery") {
-      missing = true;
-      setState((draft) => {
-        draft.loading = false;
-        draft.loadingNewer = false;
-        draft.continuity = "missing";
-        draft.load = undefined;
-      });
-      schedule();
+      deferContinuityRecovery();
       return;
     }
     if (resolution.kind === "clear-loading-retained") {
@@ -1704,6 +1697,18 @@ export function createTranscript(
       },
       transcriptRetryDelayMs(retryAttempt++, settings.retryms),
     );
+  }
+  /** Leave accepted content visible while marking continuity missing and arming
+   * non-failure recovery so a stale populated transcript cannot freeze. */
+  function deferContinuityRecovery(): void {
+    missing = true;
+    setState((draft) => {
+      draft.loading = false;
+      draft.loadingNewer = false;
+      draft.continuity = "missing";
+      draft.load = undefined;
+    });
+    schedule();
   }
   function failNewest(error: unknown, label: string, automatic = false): void {
     const disposition = handleReadFailure(error, label, automatic);
