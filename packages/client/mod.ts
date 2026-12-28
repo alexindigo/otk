@@ -143,6 +143,7 @@ export {
   decideScreenWake,
   isClockNewer,
   isNewerReadInProgress,
+  isPagingRetired,
   isPagingWaitingForNewest,
   isServerHeadNewer,
   isTranscriptBehind,

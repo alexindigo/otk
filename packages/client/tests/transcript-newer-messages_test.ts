@@ -20,6 +20,7 @@ import {
   decideScreenWake,
   decideSupersededReadResolution,
   isNewerReadInProgress,
+  isPagingRetired,
   isPagingWaitingForNewest,
   isTranscriptRetryDelayCapped,
   reconcileNewerPage,
@@ -2239,16 +2240,23 @@ Deno.test("resume timeout retires connection pending resume, ignores late answer
   }
 });
 
-Deno.test("isPagingWaitingForNewest reads only the current operation object", () => {
+Deno.test("isPagingWaitingForNewest and isPagingRetired read only the operation object", () => {
   const first = { abort: new AbortController(), waitingForNewest: true };
   const second = { abort: new AbortController(), waitingForNewest: true };
   assertEquals(isPagingWaitingForNewest(undefined), false);
   assertEquals(isPagingWaitingForNewest(second), true);
-  // Clearing the stale first operation never affects the current second operation.
+  assertEquals(isPagingRetired(first), false);
+  assertEquals(isPagingRetired(second), false);
+  // Clearing or retiring the stale first operation never affects the second.
   first.waitingForNewest = false;
+  first.abort.abort();
+  assertEquals(isPagingRetired(first), true);
+  assertEquals(isPagingRetired(second), false);
   assertEquals(isPagingWaitingForNewest(second), true);
+  // Normal completion clears waitingForNewest without retiring the operation.
   second.waitingForNewest = false;
   assertEquals(isPagingWaitingForNewest(second), false);
+  assertEquals(isPagingRetired(second), false);
 });
 
 Deno.test("stale paging waiter settling after reopen cannot cancel replacement waiter when a newer read starts", async () => {
@@ -2349,5 +2357,190 @@ Deno.test("stale paging waiter settling after reopen cannot cancel replacement w
     assert(tr.state.messagesByID["m_0"], "B's older page must load");
   } finally {
     f.stop();
+  }
+});
+
+Deno.test("streamed older page superseded after completion schedules head repair, even with a next older read running", async () => {
+  for (const startNextOlder of [false, true]) {
+    const f = makeFixture();
+    const pilot = { sidecarId: "server", sessionID: "pilot" };
+    const page2 = Array.from(
+      { length: 25 },
+      (_, i) => userMsg(`m_${i + 20}`, i + 20),
+    );
+    const page1 = Array.from(
+      { length: 10 },
+      (_, i) => userMsg(`m_${i + 10}`, i + 10),
+    );
+    try {
+      f.owner.setDemand({ sessions: [pilot], selected: pilot });
+      await turns();
+      await f.reply(f.requests.shift()!, page2, { epoch: "e1", seq: 20 }, {
+        items: page2,
+        older: "cur-1",
+      });
+
+      const tr = f.owner.get(pilot)!;
+      const older1 = tr.older();
+      await turns();
+      const req1 = f.requests.shift()!;
+      assertEquals((req1.params as { before?: string }).before, "cur-1");
+
+      const load = {
+        id: req1.ref.key,
+        scope: { kind: "session-messages", sessionID: "pilot" },
+        boundary: { kind: "page", before: "cur-1", limit: 10 },
+        generation: "source",
+        revision: 1,
+        state: "loading",
+      } as const;
+      const streamedPage = {
+        ...fixturePage("pilot", page1, undefined, undefined, {
+          epoch: "e1",
+          seq: 20,
+        }),
+        items: page1,
+        older: "cur-2",
+        load,
+      };
+      // Streamed older page paints early -> op1 finishes normally (not retired).
+      f.owner.receive("server", {
+        t: "load.chunk",
+        request: req1.ref,
+        epoch: 0,
+        load,
+        data: { kind: "message-page", page: streamedPage },
+      }, true);
+      await older1;
+      await turns();
+      assertEquals(tr.state.paging, false);
+      assert(tr.state.messagesByID["m_10"], "streamed older page painted");
+
+      if (startNextOlder) {
+        // Start a second older-page load while req1 is still waiting for coverage.
+        void tr.older();
+        await turns();
+        assertEquals(tr.state.paging, true);
+      }
+
+      // Final RPC outcome for req1 returns superseded with an advanced witness.
+      replyRequest(f.connection.rpc, req1, {
+        kind: "superseded",
+        owner: { sessionID: "pilot" },
+        version: { generation: 1, revision: 0 },
+        clock: { epoch: "e1", seq: 21 },
+      });
+      await turns();
+
+      const headRepair = f.requests.find((r) =>
+        (r.params as { before?: string }).before === undefined
+      );
+      assert(
+        headRepair,
+        `expected head repair after streamed older page superseded (startNextOlder=${startNextOlder})`,
+      );
+    } finally {
+      f.stop();
+    }
+  }
+});
+
+Deno.test("retired streamed older page ignores late superseded and late failure without scheduling repair or page error", async () => {
+  for (const outcome of ["superseded", "failure"] as const) {
+    const f = makeFixture();
+    const pilot = { sidecarId: "server", sessionID: "pilot" };
+    const page2 = Array.from(
+      { length: 25 },
+      (_, i) => userMsg(`m_${i + 20}`, i + 20),
+    );
+    try {
+      f.owner.setDemand({ sessions: [pilot], selected: pilot });
+      await turns();
+      await f.reply(f.requests.shift()!, page2, { epoch: "e1", seq: 20 }, {
+        items: page2,
+        older: "cur-1",
+      });
+
+      const tr = f.owner.get(pilot)!;
+      // Start an older read, paint streamed chunk with already-known items so
+      // `again` stays true and op stays active (not finished) when retired.
+      const older1 = tr.older();
+      await turns();
+      const req1 = f.requests.shift()!;
+      assertEquals((req1.params as { before?: string }).before, "cur-1");
+
+      const load = {
+        id: req1.ref.key,
+        scope: { kind: "session-messages", sessionID: "pilot" },
+        boundary: { kind: "page", before: "cur-1", limit: 10 },
+        generation: "source",
+        revision: 1,
+        state: "loading",
+      } as const;
+      const streamedPage = {
+        ...fixturePage("pilot", page2, undefined, undefined, {
+          epoch: "e1",
+          seq: 20,
+        }),
+        items: page2,
+        older: "cur-2",
+        load,
+      };
+      f.owner.receive("server", {
+        t: "load.chunk",
+        request: req1.ref,
+        epoch: 0,
+        load,
+        data: { kind: "message-page", page: streamedPage },
+      }, true);
+      await turns();
+
+      // Retire op1 via a newest read (refetch -> retirePaging() aborts op1).
+      void tr.refetch();
+      await turns();
+      await older1;
+      // Complete the refetch cleanly so no error or repair is pending.
+      const refetchReq = f.requests.shift()!;
+      assertEquals(
+        (refetchReq.params as { before?: string }).before,
+        undefined,
+      );
+      await f.reply(refetchReq, page2, { epoch: "e1", seq: 20 }, {
+        items: page2,
+        older: "cur-1",
+      });
+      assertEquals(f.requests.length, 0);
+      assertEquals(tr.state.pageError, undefined);
+
+      // Deliver late superseded or late failure for the retired req1.
+      if (outcome === "superseded") {
+        replyRequest(f.connection.rpc, req1, {
+          kind: "superseded",
+          owner: { sessionID: "pilot" },
+          version: { generation: 1, revision: 0 },
+          clock: { epoch: "e1", seq: 25 },
+        });
+      } else {
+        replyRequest(f.connection.rpc, req1, undefined, {
+          code: "fixture.late-boom",
+          retry: "new-intent",
+          diagnosticID: "diag-late-retired",
+        });
+      }
+      await turns();
+
+      assertEquals(
+        f.requests.length,
+        0,
+        `retired older op (${outcome}) must not schedule head repair`,
+      );
+      assertEquals(
+        tr.state.pageError,
+        undefined,
+        `retired older op (${outcome}) must not report a page error`,
+      );
+    } finally {
+      f.stop();
+    }
   }
 });

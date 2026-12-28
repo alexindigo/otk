@@ -626,6 +626,14 @@ export function isPagingWaitingForNewest(
   return current?.waitingForNewest === true;
 }
 
+/** True when a paging operation was retired (aborted by `retirePaging()`).
+ * Distinguishes retirement from normal completion: a finished operation is not
+ * retired and may still run late transcript-level callbacks (such as repairing
+ * the head when a streamed page is superseded). */
+export function isPagingRetired(op: PagingOperationLike): boolean {
+  return op.abort.signal.aborted;
+}
+
 /** Decide how an in-flight read settles when its signal aborted or another
  * read replaced `boundaryRead`. A displaced newest read counts as superseded
  * (routing through the existing superseded path), never as a page error. */
@@ -1029,6 +1037,7 @@ export function createTranscript(
   const finishCoverage = () => {
     const pending = boundaryRead, page = pending?.complete;
     if (!pending?.painted || !page) return;
+    if (pending.signal.aborted) return;
     pending.complete = undefined;
     if (
       !state.version ||
@@ -4162,8 +4171,7 @@ export function createTranscript(
         if (waitingForNewest) {
           try {
             while (
-              !olderAbort.signal.aborted &&
-              pagingOp === op &&
+              !isPagingRetired(op) &&
               generation === id && selected && (newestRead || fetching)
             ) {
               const pending = newestRead;
@@ -4174,8 +4182,7 @@ export function createTranscript(
             op.waitingForNewest = false;
           }
           if (
-            olderAbort.signal.aborted || pagingOp !== op ||
-            generation !== id || !selected
+            isPagingRetired(op) || generation !== id || !selected
           ) {
             return;
           }
@@ -4200,7 +4207,8 @@ export function createTranscript(
           let consumed: TranscriptReadWitness | undefined;
           const replaced = (result: TranscriptSuperseded) => {
             if (
-              !current(id, request) || pagingOp !== op || !boundary.current()
+              !current(id, request) || isPagingRetired(op) ||
+              !boundary.current()
             ) return;
             reconcileSuperseded(
               result,
@@ -4222,17 +4230,23 @@ export function createTranscript(
             false,
             () => {
               consumed = readWitness();
-              if (showStatus) readStage("reading", progressGeneration);
+              if (showStatus && pagingOp === op) {
+                readStage("reading", progressGeneration);
+              }
             },
             (result) => {
               // Its bodies already painted, so only repair the head.
-              if (current(id, request) && pagingOp === op) {
+              if (current(id, request) && !isPagingRetired(op)) {
                 reconcileSuperseded(result, consumed);
               }
             },
-            (error) => failNewest(error, label, isAutomatic),
+            (error) => {
+              if (current(id, request) && !isPagingRetired(op)) {
+                failNewest(error, label, isAutomatic);
+              }
+            },
           );
-          if (!current(id, request) || pagingOp !== op) return;
+          if (!current(id, request) || isPagingRetired(op)) return;
           if (!boundary.current()) {
             boundary.release();
             lease = acquired.leasePage();
