@@ -65,6 +65,7 @@ import {
   containerTemplatePaths,
   createDockerPlace,
   createMaterializedDockerProfile,
+  demoteDockerProfile,
   dockerConfigForProfile,
   dockerPaths,
   type DockerProfile,
@@ -630,6 +631,9 @@ async function compose(
       ...(profile.key === OTHER_CONTAINER_PROGRAM ? {} : {
         promoteProfile: async () => {
           await promoteDockerProfile(profile);
+        },
+        demoteProfile: async () => {
+          await demoteDockerProfile(profile);
         },
       }),
     }, recorded);
