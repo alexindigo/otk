@@ -1,0 +1,351 @@
+{
+  "issue": "Sidebar status times on the new sidebar (#644 and #646 baselines)",
+  "frames": {
+    "composer-agent@1280": {
+      "project-list": {
+        "expect": "Program labels shrink to 10px and tree connectors and +/- disclosure boxes use the dimmed --tree-line-color token (#644, #646)."
+      }
+    },
+    "composer-draft@1280": {
+      "project-list": {
+        "expect": "Program labels shrink to 10px and tree connectors and +/- disclosure boxes use the dimmed --tree-line-color token (#644, #646)."
+      }
+    },
+    "composer-model@1280": {
+      "project-list": {
+        "expect": "Program labels shrink to 10px and tree connectors and +/- disclosure boxes use the dimmed --tree-line-color token (#644, #646)."
+      }
+    },
+    "composer-variant@1280": {
+      "project-list": {
+        "expect": "Program labels shrink to 10px and tree connectors and +/- disclosure boxes use the dimmed --tree-line-color token (#644, #646)."
+      }
+    },
+    "cta-add-project@1280": {
+      "add-project-dialog": {
+        "expect": "Tree +/- disclosure box uses the dimmed --tree-line-color token (#646)."
+      }
+    },
+    "cta-delete-program@1280": {
+      "project-list": {
+        "expect": "Program labels shrink to 10px and tree connectors and +/- disclosure boxes use the dimmed --tree-line-color token (#644, #646)."
+      }
+    },
+    "cta-login@1280": {
+      "primary-cta": {
+        "expect": "Centered auth card and primary CTA shift left with the narrower 216px default sidebar (#644).",
+        "rects": [
+          [
+            250,
+            0,
+            710,
+            800
+          ]
+        ]
+      },
+      "sidebar": {
+        "expect": "Default left sidebar narrows from 248px to 216px (#644).",
+        "rects": [
+          [
+            0,
+            0,
+            250,
+            12
+          ],
+          [
+            0,
+            12,
+            76,
+            28
+          ],
+          [
+            132,
+            12,
+            118,
+            28
+          ],
+          [
+            0,
+            40,
+            250,
+            760
+          ]
+        ]
+      }
+    },
+    "cta-save-execution@1280": {
+      "project-list": {
+        "expect": "Program labels shrink to 10px and tree connectors and +/- disclosure boxes use the dimmed --tree-line-color token (#644, #646)."
+      }
+    },
+    "cta-setup@1280": {
+      "primary-cta": {
+        "expect": "Centered auth card and primary CTA shift left with the narrower 216px default sidebar (#644).",
+        "rects": [
+          [
+            250,
+            0,
+            710,
+            800
+          ]
+        ]
+      },
+      "sidebar": {
+        "expect": "Default left sidebar narrows from 248px to 216px (#644).",
+        "rects": [
+          [
+            0,
+            0,
+            250,
+            12
+          ],
+          [
+            0,
+            12,
+            76,
+            28
+          ],
+          [
+            132,
+            12,
+            118,
+            28
+          ],
+          [
+            0,
+            40,
+            250,
+            760
+          ]
+        ]
+      }
+    },
+    "discovered-working@1280": {
+      "project-list": {
+        "expect": "Program labels shrink to 10px and tree connectors and +/- disclosure boxes use the dimmed --tree-line-color token (#644, #646)."
+      }
+    },
+    "discovered-working@600": {
+      "project-list": {
+        "expect": "Collapsed sidebar +/- disclosure boxes and tree connectors use the dimmed --tree-line-color token (#644, #646).",
+        "rects": [
+          [
+            0,
+            170,
+            48,
+            228
+          ]
+        ]
+      }
+    },
+    "form-dock@1280": {
+      "form-dock": {
+        "expect": "Tree +/- disclosure box uses the dimmed --tree-line-color token (#646)."
+      },
+      "project-list": {
+        "expect": "Program labels shrink to 10px and tree connectors and +/- disclosure boxes use the dimmed --tree-line-color token (#644, #646)."
+      }
+    },
+    "image-dialog@1280": {
+      "project-list": {
+        "expect": "Program labels shrink to 10px and tree connectors and +/- disclosure boxes use the dimmed --tree-line-color token (#644, #646)."
+      }
+    },
+    "panel-activity@1280": {
+      "project-list": {
+        "expect": "Program labels shrink to 10px and tree connectors and +/- disclosure boxes use the dimmed --tree-line-color token (#644, #646)."
+      },
+      "right-panel": {
+        "expect": "Tree connectors and +/- disclosure boxes in the right panel use the dimmed --tree-line-color token (#644, #646)."
+      }
+    },
+    "panel-images-agent@1280": {
+      "project-list": {
+        "expect": "Program labels shrink to 10px and tree connectors and +/- disclosure boxes use the dimmed --tree-line-color token (#644, #646)."
+      }
+    },
+    "panel-images-yours@1280": {
+      "project-list": {
+        "expect": "Program labels shrink to 10px and tree connectors and +/- disclosure boxes use the dimmed --tree-line-color token (#644, #646)."
+      }
+    },
+    "panel-sessions@1280": {
+      "project-list": {
+        "expect": "Program labels shrink to 10px and tree connectors and +/- disclosure boxes use the dimmed --tree-line-color token (#644, #646)."
+      },
+      "right-panel": {
+        "expect": "Tree connectors and +/- disclosure boxes in the right panel use the dimmed --tree-line-color token (#644, #646)."
+      }
+    },
+    "panel-timeline@1280": {
+      "project-list": {
+        "expect": "Program labels shrink to 10px and tree connectors and +/- disclosure boxes use the dimmed --tree-line-color token (#644, #646)."
+      }
+    },
+    "panel-work-collapsed@1280": {
+      "project-list": {
+        "expect": "Program labels shrink to 10px and tree connectors and +/- disclosure boxes use the dimmed --tree-line-color token (#644, #646)."
+      },
+      "right-panel": {
+        "expect": "Tree connectors and +/- disclosure boxes in the right panel use the dimmed --tree-line-color token (#644, #646)."
+      }
+    },
+    "panel-work-expanded@1280": {
+      "project-list": {
+        "expect": "Program labels shrink to 10px and tree connectors and +/- disclosure boxes use the dimmed --tree-line-color token (#644, #646)."
+      },
+      "right-panel": {
+        "expect": "Tree connectors and +/- disclosure boxes in the right panel use the dimmed --tree-line-color token (#644, #646)."
+      }
+    },
+    "permission-dock@1280": {
+      "permission-dock": {
+        "expect": "Tree +/- disclosure box uses the dimmed --tree-line-color token (#646)."
+      },
+      "project-list": {
+        "expect": "Program labels shrink to 10px and tree connectors and +/- disclosure boxes use the dimmed --tree-line-color token (#644, #646)."
+      }
+    },
+    "permission-hidden@1280": {
+      "sidebar": {
+        "expect": "Program labels shrink to 10px and tree connectors and +/- disclosure boxes use the dimmed --tree-line-color token (#644, #646)."
+      }
+    },
+    "permission-hidden@600": {
+      "sidebar": {
+        "expect": "Collapsed sidebar +/- disclosure boxes and tree connectors use the dimmed --tree-line-color token (#644, #646)."
+      }
+    },
+    "question-composer-answer@1280": {
+      "transcript": {
+        "expect": "Tree +/- disclosure box uses the dimmed --tree-line-color token (#646)."
+      }
+    },
+    "question-composer-answer@600": {
+      "transcript": {
+        "expect": "Tree +/- disclosure box uses the dimmed --tree-line-color token (#646)."
+      }
+    },
+    "question-dock@1280": {
+      "transcript": {
+        "expect": "Tree +/- disclosure box uses the dimmed --tree-line-color token (#646)."
+      }
+    },
+    "question-dock@600": {
+      "transcript": {
+        "expect": "Tree +/- disclosure box uses the dimmed --tree-line-color token (#646)."
+      }
+    },
+    "run-failed@1280": {
+      "reply-footer": {
+        "expect": "Tree +/- disclosure box uses the dimmed --tree-line-color token (#646)."
+      }
+    },
+    "run-failed@600": {
+      "reply-footer": {
+        "expect": "Tree +/- disclosure box uses the dimmed --tree-line-color token (#646)."
+      }
+    },
+    "settings-execution@1280": {
+      "settings-dialog": {
+        "expect": "Tree +/- disclosure box uses the dimmed --tree-line-color token (#646)."
+      }
+    },
+    "settings-program-execution-held@1280": {
+      "project-list": {
+        "expect": "Program labels shrink to 10px and tree connectors and +/- disclosure boxes use the dimmed --tree-line-color token (#644, #646)."
+      }
+    },
+    "settings-program-execution-held@600": {
+      "project-list": {
+        "expect": "Collapsed sidebar +/- disclosure boxes and tree connectors use the dimmed --tree-line-color token (#644, #646).",
+        "rects": [
+          [
+            0,
+            170,
+            48,
+            228
+          ]
+        ]
+      }
+    },
+    "settings-programs@1280": {
+      "project-list": {
+        "expect": "Program labels shrink to 10px and tree connectors and +/- disclosure boxes use the dimmed --tree-line-color token (#644, #646)."
+      }
+    },
+    "settings-project-execution-held@1280": {
+      "project-list": {
+        "expect": "Program labels shrink to 10px and tree connectors and +/- disclosure boxes use the dimmed --tree-line-color token (#644, #646)."
+      }
+    },
+    "settings-template-changes@1280": {
+      "project-list": {
+        "expect": "Program labels shrink to 10px and tree connectors and +/- disclosure boxes use the dimmed --tree-line-color token (#644, #646)."
+      }
+    },
+    "settings-template-changes@600": {
+      "project-list": {
+        "expect": "Collapsed sidebar +/- disclosure boxes and tree connectors use the dimmed --tree-line-color token (#644, #646).",
+        "rects": [
+          [
+            0,
+            170,
+            48,
+            228
+          ]
+        ]
+      }
+    },
+    "sidebar-worktrees@1280": {
+      "sidebar": {
+        "expect": "Worktree dotted tree connectors and +/- disclosure box use the dimmed --tree-line-color token (#644, #646)."
+      }
+    },
+    "sidebar-worktrees@600": {
+      "sidebar": {
+        "expect": "Collapsed sidebar +/- disclosure boxes and tree connectors use the dimmed --tree-line-color token (#644, #646)."
+      }
+    },
+    "sidebar@1280": {
+      "sessions-panel": {
+        "expect": "Tree connectors and +/- disclosure boxes in the right panel use the dimmed --tree-line-color token (#644, #646)."
+      }
+    },
+    "sidebar@600": {
+      "sessions-panel": {
+        "expect": "Tree connectors and +/- disclosure boxes in the right panel use the dimmed --tree-line-color token (#644, #646)."
+      }
+    },
+    "terminal-dock@1280": {
+      "project-list": {
+        "expect": "Program labels shrink to 10px and tree connectors and +/- disclosure boxes use the dimmed --tree-line-color token (#644, #646)."
+      }
+    },
+    "transcript-compaction@1280": {
+      "transcript": {
+        "expect": "Tree +/- disclosure box uses the dimmed --tree-line-color token (#646)."
+      }
+    },
+    "transcript-compaction@600": {
+      "transcript": {
+        "expect": "Tree +/- disclosure box uses the dimmed --tree-line-color token (#646)."
+      }
+    },
+    "transcript-error@1280": {
+      "project-list": {
+        "expect": "Program labels shrink to 10px and tree connectors and +/- disclosure boxes use the dimmed --tree-line-color token (#644, #646)."
+      }
+    },
+    "transcript-reply@1280": {
+      "sidebar": {
+        "expect": "Program labels shrink to 10px and tree connectors and +/- disclosure boxes use the dimmed --tree-line-color token (#644, #646)."
+      }
+    },
+    "transcript-running@1280": {
+      "project-list": {
+        "expect": "Program labels shrink to 10px and tree connectors and +/- disclosure boxes use the dimmed --tree-line-color token (#644, #646)."
+      }
+    }
+  }
+}
