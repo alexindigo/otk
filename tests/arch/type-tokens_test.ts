@@ -27,7 +27,7 @@ Deno.test("shared type sizes and line metrics have no literal consumer copies", 
   assertEquals(errors, [], errors.join("\n"));
 });
 
-// --text-label (11px) goes below the 12px floor intentionally at the user's
+// --text-label (10px) goes below the 12px floor intentionally at the user's
 // request, and is restricted to .otk-section-toggle so nothing else shrinks.
 Deno.test("--text-label below the 12px floor is restricted to .otk-section-toggle", async () => {
   const errors: string[] = [];

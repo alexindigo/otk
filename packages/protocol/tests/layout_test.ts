@@ -4,13 +4,13 @@ import { DEFAULT_PREFS, isPreference } from "../preferences.ts";
 Deno.test("shell layout preference validates persisted bounds and complete collapsed state", () => {
   const base = DEFAULT_PREFS.shellLayout;
   assertEquals(base, {
-    leftWidth: 248,
+    leftWidth: 216,
     leftCollapsed: false,
     rightCollapsed: true,
     rightWidth: 320,
     rightView: "",
   });
-  for (const leftWidth of [200, 248, 360]) {
+  for (const leftWidth of [160, 216, 360]) {
     assertEquals(isPreference("shellLayout", { ...base, leftWidth }), true);
   }
   for (const discoveredCollapsed of [false, true]) {
@@ -60,11 +60,11 @@ Deno.test("shell layout preference validates persisted bounds and complete colla
   );
   for (
     const value of [
-      { ...base, leftWidth: 199 },
+      { ...base, leftWidth: 159 },
       { ...base, leftWidth: 361 },
       { ...base, leftCollapsed: "true" },
       { ...base, discoveredCollapsed: "true" },
-      { leftWidth: 248, leftCollapsed: false },
+      { leftWidth: 216, leftCollapsed: false },
       { ...base, unknown: true },
       { ...base, rightWidth: 279 },
       { ...base, rightWidth: 481 },

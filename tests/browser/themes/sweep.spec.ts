@@ -876,7 +876,7 @@ test(
         await layout(state, page, false, false);
         for (
           const [selector, key, min, max, initial, direction] of [
-            [".otk-inbox-resizer", "leftWidth", 200, 360, 248, 1],
+            [".otk-inbox-resizer", "leftWidth", 160, 360, 216, 1],
             [".otk-panel-resizer", "rightWidth", 280, 480, 320, -1],
           ] as const
         ) {
