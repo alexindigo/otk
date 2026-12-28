@@ -174,11 +174,11 @@ test.describe("inbox ownership", () => {
         page.locator(".otk-project-inbox").evaluate((e) =>
           e.getBoundingClientRect().width
         )
-      ).toBe(200);
+      ).toBe(160);
       // Width paint is transient until the resize command persists its value.
       await expect.poll(async () =>
         (await state.product("prefs.get", {})).shellLayout.leftWidth
-      ).toBe(200);
+      ).toBe(160);
       await page.reload();
       await expect(page).toHaveURL(new RegExp(`${created.id}$`));
       expect((await state.product("tasks.select", { id: task.id }))?.sessionID)
@@ -187,7 +187,7 @@ test.describe("inbox ownership", () => {
         page.locator(".otk-project-inbox").evaluate((e) =>
           e.getBoundingClientRect().width
         )
-      ).toBe(200);
+      ).toBe(160);
       await page.setViewportSize({ width: 720, height: 800 });
       await expect(page.locator(".otk-project-inbox")).toHaveCSS(
         "position",

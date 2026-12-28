@@ -36,6 +36,7 @@ export function register(
     target: SessionTarget,
     sessionID: string,
   ) => void | Promise<void>,
+  forkTaskProjection?: ReturnType<typeof taskCreate>["forkTaskProjection"],
 ): void {
   if (!standalone || standalone.capabilities.sessionArchive) {
     rpc.register("session.archive", {
@@ -122,6 +123,17 @@ export function register(
         (p: { sessionID: string }) => ({ sessionID: p.sessionID }),
         createdReceipt,
       ),
+      ...(forkTaskProjection
+        ? {
+          taskProjection(record) {
+            if (
+              record.receipt_kind !== createdReceipt.kind ||
+              record.receipt_json === null
+            ) return undefined;
+            return forkTaskProjection(createdReceipt.restore(record).id);
+          },
+        }
+        : {}),
       recover: async (ctx, record, execution) => {
         if (record.receipt_kind !== createdReceipt.kind) {
           return Promise.resolve({

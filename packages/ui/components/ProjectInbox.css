@@ -6,6 +6,7 @@
   height: var(--chrome-header-height);
   flex: none;
   padding-inline: var(--corner);
+  container-type: inline-size;
 }
 .otk-inbox-brand strong {
   font-family: var(--font-mono);
@@ -101,6 +102,7 @@
   display: flex;
   align-items: center;
   flex: 1;
+  min-inline-size: 0;
 }
 .otk-inbox-history-gap {
   /* Free space fills this gap first; pressure empties it before the next gap. */
@@ -114,6 +116,18 @@
 }
 .otk-inbox-mark {
   flex: none;
+}
+@container (inline-size < 174px) {
+  .otk-inbox-brand strong,
+  .otk-inbox-mark-gap {
+    display: none;
+  }
+}
+@container (inline-size < 150px) {
+  .otk-inbox-mark,
+  .otk-inbox-history-gap {
+    display: none;
+  }
 }
 .otk-project-inbox[data-collapsed=true] .otk-inbox-leading {
   --history-axis: column;

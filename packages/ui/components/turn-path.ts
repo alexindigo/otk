@@ -4,6 +4,7 @@ export {
   equalTurnPathConnections,
   formatTurnPathTiming,
   intervalRecordCategory,
+  isOutgoingActivityGroup,
   isTurnPathChainRow,
   permissionStopDetail,
   type PermissionStopEntry,
