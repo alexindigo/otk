@@ -17,6 +17,7 @@ import { createSessionVerdicts } from "../session-verdicts.ts";
 import {
   boundaryReadReplacementOutcome,
   createTranscript,
+  decideScreenWake,
   decideSupersededReadResolution,
   isNewerReadInProgress,
   isTranscriptRetryDelayCapped,
@@ -27,6 +28,7 @@ import {
 import { activeProgressRecord } from "../transcript-projection.ts";
 import { createTranscripts, type TranscriptClock } from "../transcripts.ts";
 import {
+  bootstrapFetch,
   connectRequests,
   fixtureRequests,
   replyRequest,
@@ -492,7 +494,7 @@ Deno.test("isTranscriptRetryDelayCapped detects cap across fast and default retr
   assertEquals(isTranscriptRetryDelayCapped(2, 5000), true);
 });
 
-Deno.test("state 1: same-epoch lower seq retries with backoff, turns into failed at cap while retrying, and clears on catch-up", async () => {
+Deno.test("same-epoch lower seq retries with backoff, turns into failed at cap while retrying, and clears on catch-up", async () => {
   const f = makeFixture();
   const pilot = { sidecarId: "server", sessionID: "pilot" };
   const msgs = [userMsg("m1", 1), userMsg("m2", 2)];
@@ -527,7 +529,7 @@ Deno.test("state 1: same-epoch lower seq retries with backoff, turns into failed
         inFlightReads: f.requests.length,
         pendingTimers: f.timers.pendingCount(),
       },
-      "state 1 after first lower-seq reply",
+      "after first lower-seq reply",
     );
 
     // Repeated lower-seq replies hit the delay cap -> state becomes failed with Retry,
@@ -549,7 +551,7 @@ Deno.test("state 1: same-epoch lower seq retries with backoff, turns into failed
         inFlightReads: f.requests.length,
         pendingTimers: f.timers.pendingCount(),
       },
-      "state 1 at backoff cap",
+      "at backoff cap",
     );
 
     // Background retry runs without flickering out of failed, then clears to idle on seq >= 10.
@@ -569,14 +571,14 @@ Deno.test("state 1: same-epoch lower seq retries with backoff, turns into failed
         inFlightReads: f.requests.length,
         pendingTimers: f.timers.pendingCount(),
       },
-      "state 1 after catching up",
+      "after catching up",
     );
   } finally {
     f.stop();
   }
 });
 
-Deno.test("state 2a: page from epoch seen before head retries until caught up; state 2b: unseen replacement epoch settles to idle", async () => {
+Deno.test("page from epoch seen before head retries until caught up; unseen replacement epoch settles to idle", async () => {
   // 2a: baseline in e1, head in e2, page returns old epoch e1 -> keep head and retry.
   {
     const f = makeFixture();
@@ -605,7 +607,7 @@ Deno.test("state 2a: page from epoch seen before head retries until caught up; s
           inFlightReads: f.requests.length,
           pendingTimers: f.timers.pendingCount(),
         },
-        "state 2a old epoch before head",
+        "old epoch before head",
       );
 
       f.timers.advance(500);
@@ -650,7 +652,7 @@ Deno.test("state 2a: page from epoch seen before head retries until caught up; s
           inFlightReads: f.requests.length,
           pendingTimers: f.timers.pendingCount(),
         },
-        "state 2b unseen replacement epoch",
+        "unseen replacement epoch",
       );
     } finally {
       f.stop();
@@ -658,7 +660,7 @@ Deno.test("state 2a: page from epoch seen before head retries until caught up; s
   }
 });
 
-Deno.test("state 3a: clocked head for unmaterialized queued/hidden/remapped message settles at seq >= head and retries at seq < head", async () => {
+Deno.test("clocked head for unmaterialized queued/hidden/remapped message settles at seq >= head and retries at seq < head", async () => {
   const f = makeFixture();
   const pilot = { sidecarId: "server", sessionID: "pilot" };
   const msgs = [userMsg("m1", 1)];
@@ -687,7 +689,7 @@ Deno.test("state 3a: clocked head for unmaterialized queued/hidden/remapped mess
         inFlightReads: f.requests.length,
         pendingTimers: f.timers.pendingCount(),
       },
-      "state 3a lower seq retries",
+      "lower seq retries",
     );
 
     // Once the page reaches seq 6 (even without msg_queued_unmaterialized), transcript is up to date.
@@ -703,14 +705,14 @@ Deno.test("state 3a: clocked head for unmaterialized queued/hidden/remapped mess
         inFlightReads: f.requests.length,
         pendingTimers: f.timers.pendingCount(),
       },
-      "state 3a at seq >= head with absent messageID",
+      "at seq >= head with absent messageID",
     );
   } finally {
     f.stop();
   }
 });
 
-Deno.test("state 3b: clockless head never borrows an older head's clock and clears once a covering read settles", async () => {
+Deno.test("clockless head never borrows an older head's clock and clears once a covering read settles", async () => {
   const f = makeFixture();
   const pilot = { sidecarId: "server", sessionID: "pilot" };
   const msgs = [userMsg("m1", 1), userMsg("m2", 2)];
@@ -752,14 +754,14 @@ Deno.test("state 3b: clockless head never borrows an older head's clock and clea
         inFlightReads: f.requests.length,
         pendingTimers: f.timers.pendingCount(),
       },
-      "state 3b after covering read",
+      "after covering read",
     );
   } finally {
     f.stop();
   }
 });
 
-Deno.test("state 3c & 4: head-repair settling with a mid-flight clockless or clocked head triggers follow-up catch-up and settles", async () => {
+Deno.test("head-repair settling with a mid-flight clockless or clocked head triggers follow-up catch-up and settles", async () => {
   const f = makeFixture();
   const pilot = { sidecarId: "server", sessionID: "pilot" };
   const msgs = [userMsg("m1", 1), userMsg("m2", 2)];
@@ -801,7 +803,7 @@ Deno.test("state 3c & 4: head-repair settling with a mid-flight clockless or clo
         inFlightReads: f.requests.length,
         pendingTimers: f.timers.pendingCount(),
       },
-      "state 4 during follow-up catch-up",
+      "during follow-up catch-up",
     );
 
     // Covering catch-up settles -> clears clockless head to idle.
@@ -816,14 +818,14 @@ Deno.test("state 3c & 4: head-repair settling with a mid-flight clockless or clo
         inFlightReads: f.requests.length,
         pendingTimers: f.timers.pendingCount(),
       },
-      "state 3c/4 after follow-up catch-up",
+      "after follow-up catch-up",
     );
   } finally {
     f.stop();
   }
 });
 
-Deno.test("state 5: missing policy/connection enters waiting(policy|connection) and wakes automatically on welcome", async () => {
+Deno.test("missing policy/connection enters waiting(policy|connection) and wakes automatically on welcome", async () => {
   let currentPolicy: MessagePolicy | undefined = policy;
   let isConnected = true;
   const f = makeFixture({
@@ -859,7 +861,7 @@ Deno.test("state 5: missing policy/connection enters waiting(policy|connection) 
         pendingTimers: f.timers.pendingCount(),
         awaitingPolicyOrConnection: true,
       },
-      "state 5 disconnected/no policy",
+      "disconnected/no policy",
     );
 
     // Welcome brings policy back and wakes automatically.
@@ -892,7 +894,7 @@ Deno.test("state 5: missing policy/connection enters waiting(policy|connection) 
   }
 });
 
-Deno.test("state 6: deleted entry early return settles newerMessages to idle", async () => {
+Deno.test("deleted entry early return settles newerMessages to idle", async () => {
   let deleted = false;
   const f = makeFixture({
     entry: (_sidecar, id) =>
@@ -932,14 +934,14 @@ Deno.test("state 6: deleted entry early return settles newerMessages to idle", a
         inFlightReads: f.requests.length,
         pendingTimers: f.timers.pendingCount(),
       },
-      "state 6 deleted entry",
+      "deleted entry",
     );
   } finally {
     f.stop();
   }
 });
 
-Deno.test("state 7: refused session early return settles behind=false and newerMessages=idle", async () => {
+Deno.test("refused session early return settles behind=false and newerMessages=idle", async () => {
   const timers = fakeTimers();
   const requests: Extract<ClientFrame, { t: "request" }>[] = [];
   const connection = new SidecarConnection("http://example.test", {
@@ -1006,7 +1008,7 @@ Deno.test("state 7: refused session early return settles behind=false and newerM
     assertNewerMessagesInvariant(
       tr.state,
       { inFlightReads: requests.length, pendingTimers: timers.pendingCount() },
-      "state 7 refused session",
+      "refused session",
     );
   } finally {
     tr.stop();
@@ -1014,7 +1016,7 @@ Deno.test("state 7: refused session early return settles behind=false and newerM
   }
 });
 
-Deno.test("state 8: unanswered transcript.resume waits with existing deadline timer then takes resume-miss path", async () => {
+Deno.test("unanswered transcript.resume waits with existing deadline timer then takes resume-miss path", async () => {
   const f = makeFixture();
   const pilot = { sidecarId: "server", sessionID: "pilot" };
   const msgs = [userMsg("m1", 1), userMsg("m2", 2)];
@@ -1059,7 +1061,7 @@ Deno.test("state 8: unanswered transcript.resume waits with existing deadline ti
         inFlightReads: f.requests.length,
         pendingTimers: f.timers.pendingCount(),
       },
-      "state 8 waiting for resume",
+      "waiting for resume",
     );
 
     // After the shared client deadline passes with no transcript.resume, resumeMiss() fires.
@@ -1077,7 +1079,7 @@ Deno.test("state 8: unanswered transcript.resume waits with existing deadline ti
   }
 });
 
-Deno.test("state 9: superseded read on cached preview (hasBaseline=false) while behind schedules recovery", async () => {
+Deno.test("superseded read on cached preview (hasBaseline=false) while behind schedules recovery", async () => {
   const storage = createMemoryCacheStorage();
   const cache = new LocalCache("http://example.test", {
     storage,
@@ -1144,7 +1146,7 @@ Deno.test("state 9: superseded read on cached preview (hasBaseline=false) while 
         inFlightReads: f.requests.length,
         pendingTimers: f.timers.pendingCount(),
       },
-      "state 9 superseded cached preview",
+      "superseded cached preview",
     );
 
     f.timers.advance(500);
@@ -1161,7 +1163,7 @@ Deno.test("state 9: superseded read on cached preview (hasBaseline=false) while 
   }
 });
 
-Deno.test("state 10: missing=true with no pendingRecovery wakes immediately once policy returns", async () => {
+Deno.test("missing=true with no pendingRecovery wakes immediately once policy returns", async () => {
   let currentPolicy: MessagePolicy | undefined = policy;
   const f = makeFixture({ policy: () => currentPolicy });
   const pilot = { sidecarId: "server", sessionID: "pilot" };
@@ -1199,7 +1201,7 @@ Deno.test("state 10: missing=true with no pendingRecovery wakes immediately once
         inFlightReads: f.requests.length,
         pendingTimers: f.timers.pendingCount(),
       },
-      "state 10 recovery after policy returns",
+      "recovery after policy returns",
     );
 
     await f.reply(f.requests.shift()!, [...msgs, userMsg("m3", 3)], {
@@ -1215,7 +1217,7 @@ Deno.test("state 10: missing=true with no pendingRecovery wakes immediately once
   }
 });
 
-Deno.test("state 11: superseded catch-up interrupted by welcome(resuming=true) transitions cleanly to waiting(resume) with deadline timer", async () => {
+Deno.test("superseded catch-up interrupted by welcome(resuming=true) transitions cleanly to waiting(resume) with deadline timer", async () => {
   const f = makeFixture();
   const pilot = { sidecarId: "server", sessionID: "pilot" };
   const msgs = [userMsg("m1", 1), userMsg("m2", 2)];
@@ -1284,7 +1286,7 @@ Deno.test("state 11: superseded catch-up interrupted by welcome(resuming=true) t
         inFlightReads: f.requests.length,
         pendingTimers: f.timers.pendingCount(),
       },
-      "state 11 after welcome(resuming=true)",
+      "after welcome(resuming=true)",
     );
 
     // Unanswered resume deadline fires and catches up.
@@ -1302,7 +1304,7 @@ Deno.test("state 11: superseded catch-up interrupted by welcome(resuming=true) t
   }
 });
 
-Deno.test("state 12: opening session goes first while selected waits for lane, then selected is admitted on settle, fail, or drop", async () => {
+Deno.test("opening session goes first while selected waits for lane, then selected is admitted on settle, fail, or drop", async () => {
   for (const mode of ["settle", "fail", "drop"] as const) {
     const f = makeFixture();
     const pilot = { sidecarId: "server", sessionID: "pilot" };
@@ -1348,7 +1350,7 @@ Deno.test("state 12: opening session goes first while selected waits for lane, t
           pendingTimers: f.timers.pendingCount(),
           laneBlocked: true,
         },
-        `state 12 (${mode}) while incoming owns lane`,
+        `(${mode}) while incoming owns lane`,
       );
 
       // Release incoming via settle, fail, or drop -> pilot's queued read must be admitted!
@@ -1385,7 +1387,7 @@ Deno.test("state 12: opening session goes first while selected waits for lane, t
   }
 });
 
-Deno.test("state 13: repeated transient failures reach cap -> failed with Retry while automatic retries continue; Retry, live catch-up, new head, and selection read/clear", async () => {
+Deno.test("repeated transient failures reach cap -> failed with Retry while automatic retries continue; Retry, live catch-up, new head, and selection read/clear", async () => {
   const f = makeFixture();
   const pilot = { sidecarId: "server", sessionID: "pilot" };
   const other = { sidecarId: "server", sessionID: "other" };
@@ -1434,7 +1436,7 @@ Deno.test("state 13: repeated transient failures reach cap -> failed with Retry 
         inFlightReads: f.requests.length,
         pendingTimers: f.timers.pendingCount(),
       },
-      "state 13 at delay cap",
+      "at delay cap",
     );
 
     // 1. Clicking Retry reads immediately and shows loading.
@@ -1959,4 +1961,279 @@ Deno.test("displaced newest read resolves as superseded, never as a page error",
     }).kind,
     "failed",
   );
+});
+
+Deno.test("decideScreenWake distinguishes selection from unchanged-temperature updates", () => {
+  const base = {
+    selectedNow: false,
+    resuming: false,
+    fetching: false,
+    retryScheduled: false,
+    hasPendingRecovery: false,
+    missing: false,
+    behind: true,
+    hasPageError: false,
+    hasPolicy: true,
+  };
+  // Unchanged temperature with armed retry or pending recovery does nothing.
+  assertEquals(decideScreenWake({ ...base, retryScheduled: true }), "noop");
+  assertEquals(
+    decideScreenWake({ ...base, hasPendingRecovery: true }),
+    "noop",
+  );
+  // Unchanged temperature starts catchup only when nothing runs and nothing is scheduled.
+  assertEquals(decideScreenWake(base), "catchup");
+  // Changing to "screen" (selecting the session) reads at once and resets backoff.
+  assertEquals(
+    decideScreenWake({ ...base, selectedNow: true, retryScheduled: true }),
+    "catchup-reset",
+  );
+  assertEquals(
+    decideScreenWake({
+      ...base,
+      selectedNow: true,
+      missing: true,
+      hasPendingRecovery: true,
+    }),
+    "recover-pending-now",
+  );
+});
+
+Deno.test("repeated same-temperature reconcile/inbox updates preserve armed retry pace and path to failed", async () => {
+  const runSequence = async (withReconciles: boolean) => {
+    const f = makeFixture();
+    const pilot = { sidecarId: "server", sessionID: "pilot" };
+    const msgs = [userMsg("m1", 1), userMsg("m2", 2)];
+    let totalCatchupReads = 0;
+    try {
+      f.owner.setDemand({ sessions: [pilot], selected: pilot });
+      await turns();
+      await f.reply(f.requests.shift()!, msgs, { epoch: "e1", seq: 5 });
+
+      f.owner.receive("server", {
+        t: "content.head",
+        sessionID: "pilot",
+        clock: { epoch: "e1", seq: 10 },
+        messageID: "m3",
+      }, true);
+      await turns();
+
+      const tr = f.owner.get(pilot)!;
+      const states: string[] = [];
+      for (let step = 0; step < 5; step++) {
+        assertEquals(f.requests.length, 1, `expected read at step ${step}`);
+        totalCatchupReads++;
+        await f.reply(f.requests.shift()!, msgs, { epoch: "e1", seq: 8 });
+        states.push(tr.state.newerMessages.kind);
+        if (withReconciles) {
+          // Simulate ordinary inbox.snapshot / reconcile() reapplying "screen" between retries.
+          for (let k = 0; k < 3; k++) {
+            f.owner.receive("server", {
+              t: "inbox.snapshot",
+              generation: "g1",
+              revision: k + 1,
+              inbox: {
+                projects: [],
+                tasks: [],
+                attention: [],
+                seen: {},
+                finishes: {},
+                pathTemplates: [],
+              },
+            }, true);
+            tr.temperature("screen");
+            await turns();
+          }
+          assertEquals(
+            f.requests.length,
+            0,
+            "same-temperature reconcile must not fire an immediate retry",
+          );
+        }
+        if (step < 4) {
+          f.timers.advance(20_000);
+          await turns();
+        }
+      }
+      return {
+        totalCatchupReads,
+        states,
+        finalKind: tr.state.newerMessages.kind,
+      };
+    } finally {
+      f.stop();
+    }
+  };
+
+  const baseline = await runSequence(false);
+  const withUpdates = await runSequence(true);
+  assertEquals(baseline.finalKind, "failed");
+  assertEquals(withUpdates, baseline);
+});
+
+Deno.test("resume timeout retires connection pending resume, ignores late answer, and admits background reads", async () => {
+  const timers = fakeTimers();
+  const sent: ClientFrame[] = [];
+  const busy: boolean[] = [];
+  let socket!: {
+    readyState: number;
+    onopen?(): void;
+    onmessage?(event: { data: string }): void;
+    onclose?(): void;
+    send(data: string): void;
+    close(): void;
+  };
+  const reqs = fixtureRequests();
+  const longReqs = {
+    ...reqs,
+    policy: { ...reqs.policy, silencems: 180_000 },
+  };
+  const connection = new SidecarConnection("http://example.test", {
+    status() {},
+    frame: (frame) => owner.receive("server", frame, true),
+  }, {
+    fetcher: bootstrapFetch({
+      authenticated: true,
+      setupRequired: false,
+      authType: "none",
+      principal: "fixture",
+      requests: longReqs,
+    }),
+    environment: timers.environment,
+    socket() {
+      socket = {
+        readyState: WebSocket.OPEN,
+        send(data: string) {
+          sent.push(JSON.parse(data));
+        },
+        close() {
+          this.readyState = WebSocket.CLOSED;
+        },
+      };
+      return socket as unknown as WebSocket;
+    },
+  });
+  connection.onForeground((value) => busy.push(value));
+  const owner = createTranscripts({
+    connection: () => connection,
+    entry: () => undefined,
+    clock: timers.clock,
+    environment: timers.environment,
+    idlePrefetchMs: 1500,
+  });
+
+  const a = { sidecarId: "server", sessionID: "a" };
+  const b = { sidecarId: "server", sessionID: "b" };
+  const scope = { sidecarId: "server", directory: "/proj" };
+  const requestsFor = (id: string) =>
+    sent.filter((f): f is Extract<ClientFrame, { t: "request" }> =>
+      f.t === "request" && f.method === "session.messages" &&
+      (f.params as { sessionID: string }).sessionID === id
+    );
+  const welcomeFrame = {
+    t: "welcome",
+    protocol: PROTOCOL_VERSION,
+    transcriptResume: true,
+    contentHead: true,
+    messages: policy,
+    requests: longReqs,
+    sidecar: {
+      version: "test",
+      build: "test",
+      instance: "inst-1",
+      harness: { kind: "test", version: "1", url: "" },
+    },
+  };
+
+  try {
+    await connection.connect();
+    socket.onopen!();
+    socket.onmessage!({ data: JSON.stringify(welcomeFrame) });
+    await turns();
+
+    // Load baseline for selected a.
+    owner.setDemand({ scope, sessions: [a], selected: a });
+    await turns();
+    const initA = requestsFor("a").at(-1)!;
+    replyRequest(
+      connection.rpc,
+      initA,
+      fixturePage("a", [userMsg("a1", 1, "a")], undefined, undefined, {
+        epoch: "e1",
+        seq: 5,
+      }),
+    );
+    await turns();
+
+    // Reconnect: a subscribes with `from` -> connection marks `a` resuming.
+    await connection.connect();
+    socket.onopen!();
+    socket.onmessage!({ data: JSON.stringify(welcomeFrame) });
+    await turns();
+    assertEquals(connection.resumingTranscript("a"), true);
+
+    // Queue a background read for b on the same server -> blocked while a is resuming.
+    const reqsBeforeB = requestsFor("b").length;
+    owner.setDemand({ scope, sessions: [a, b], selected: a });
+    await turns();
+    assertEquals(connection.foregroundBusy, true);
+    assertEquals(
+      requestsFor("b").length,
+      reqsBeforeB,
+      "background read for b is blocked while a awaits transcript.resume",
+    );
+
+    // Resume timeout fires -> retires connection's pending resume for a, runs resume-miss for a,
+    // and once a's read settles, foreground clears and b's queued background read is admitted.
+    timers.advance(TRANSCRIPT_READ_DEADLINE_MS);
+    await turns();
+    assertEquals(
+      connection.resumingTranscript("a"),
+      false,
+      "timeout must retire connection pending resume for a",
+    );
+
+    const missA = requestsFor("a").at(-1)!;
+    assert(missA !== initA, "timeout must trigger resume-miss read for a");
+    replyRequest(
+      connection.rpc,
+      missA,
+      fixturePage(
+        "a",
+        [userMsg("a1", 1, "a"), userMsg("a2", 2, "a")],
+        undefined,
+        undefined,
+        { epoch: "e1", seq: 6 },
+      ),
+    );
+    await turns();
+
+    // Late transcript.resume for a arrives after timeout -> must be ignored.
+    socket.onmessage!({
+      data: JSON.stringify({
+        t: "transcript.resume",
+        sessionID: "a",
+        delta: {
+          from: {
+            clock: { epoch: "e1", seq: 5 },
+            version: { generation: 0, revision: 0 },
+          },
+          clock: { epoch: "e1", seq: 5 },
+          events: [],
+        },
+      }),
+    });
+    await turns();
+    assertEquals(owner.get(a)!.state.clock, { epoch: "e1", seq: 6 });
+
+    // Background read for b on the same server must now be admitted and foreground cleared.
+    assertEquals(connection.foregroundBusy, false);
+    assert(
+      requestsFor("b").length > reqsBeforeB,
+      "background read for b must be admitted after a's resume timeout retired",
+    );
+  } finally {
+    owner.stop();
+    connection.stop();
+  }
 });

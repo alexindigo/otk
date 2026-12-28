@@ -710,6 +710,12 @@ export class SidecarConnection {
   resumingTranscript(sessionID: string): boolean {
     return this.#attachment?.resuming?.has(sessionID) ?? false;
   }
+  /** Retire a pending transcript.resume wait (for example after a local
+   * timeout) so a late resume frame is ignored and foreground publication no
+   * longer counts it busy. */
+  retireTranscriptResume(sessionID: string): boolean {
+    return this.#attachment?.resuming?.delete(sessionID) ?? false;
+  }
   async connect(discovered?: AuthStatus): Promise<ConnectionAttempt> {
     if (this.#stopped) return { kind: "superseded" };
     this.#retire();

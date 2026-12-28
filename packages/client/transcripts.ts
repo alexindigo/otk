@@ -540,6 +540,10 @@ export function createTranscripts(o: {
           o.localCache?.(target.sidecarId),
           o.onSessionOwner,
           environment,
+          () => {
+            pump();
+            scheduleIdlePrefetch(target.sidecarId);
+          },
         ),
       };
       resources.set(key(target), value);

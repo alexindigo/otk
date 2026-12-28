@@ -631,6 +631,48 @@ export function boundaryReadReplacementOutcome(input: {
   };
 }
 
+export type ScreenWakeAction =
+  | "wait-resume"
+  | "noop"
+  | "recover-pending-now"
+  | "catchup-reset"
+  | "recovery-reset"
+  | "catchup"
+  | "recovery";
+
+/** Decide what `wakeScreen()` should do on a screen temperature application.
+ * Selecting a session (temperature changing to "screen") is a recovery event
+ * and reads at once. Reapplying "screen" while already on screen (for example
+ * from ordinary Inbox updates via `reconcile()`) never touches an armed retry,
+ * its count or `newerRetryCapped`, and only starts a read when nothing runs
+ * and nothing is scheduled. */
+export function decideScreenWake(input: {
+  selectedNow: boolean;
+  resuming: boolean;
+  fetching: boolean;
+  retryScheduled: boolean;
+  hasPendingRecovery: boolean;
+  missing: boolean;
+  behind: boolean;
+  hasPageError: boolean;
+  hasPolicy: boolean;
+}): ScreenWakeAction {
+  if (input.resuming) return "wait-resume";
+  if (input.fetching || input.hasPageError) return "noop";
+  if (input.selectedNow) {
+    if (input.missing && input.hasPendingRecovery) {
+      return "recover-pending-now";
+    }
+    if (input.behind) return "catchup-reset";
+    if (input.missing && input.hasPolicy) return "recovery-reset";
+    return "noop";
+  }
+  if (input.retryScheduled || input.hasPendingRecovery) return "noop";
+  if (input.behind) return "catchup";
+  if (input.missing && input.hasPolicy) return "recovery";
+  return "noop";
+}
+
 /** Decide how a superseded transcript read settles so loading is never orphaned
  * without a successor and a populated transcript missing continuity or still
  * behind the server never silently freezes as "ready". */
@@ -748,6 +790,7 @@ export function createTranscript(
   cache?: LocalCache,
   onSessionOwner?: (target: BodyTarget, owner: string) => void,
   environment: ClientEnvironment = browserEnvironment(),
+  onResumeRetired?: () => void,
 ): TranscriptOwner {
   // This transcript owns its read failures (plan decision 3): one notice
   // cause per failure kind, retired when a read of this session succeeds.
@@ -1445,7 +1488,11 @@ export function createTranscript(
       resumeTimer = undefined;
       if (!resuming || !selected || id !== generation) return;
       resuming = false;
+      connection(selected.sidecarId).retireTranscriptResume?.(
+        selected.sessionID,
+      );
       resumeMiss();
+      onResumeRetired?.();
     }, TRANSCRIPT_READ_DEADLINE_MS);
   }
   function policyWaitReason(): NewerMessagesWaitReason {
@@ -3231,27 +3278,51 @@ export function createTranscript(
       else if (value === "cold") opened = false;
       const retentionChanged = retainedWindow !== retained;
       retainedWindow = retained;
-      const wakeScreen = () => {
-        if (resuming) {
-          if (resumeTimer === undefined) armResumeTimer();
-          if (state.behind && state.newerMessages.kind !== "waiting") {
-            setState((draft) => {
-              applyNewerMessages(draft, { kind: "waiting", reason: "resume" });
-            });
-          }
-          return;
-        }
-        if (fetching) return;
-        if (missing && pendingRecovery && !state.pageError) {
-          schedule(pendingRecovery, true);
-        } else if (state.behind && !state.pageError) {
-          retryAttempt = 0;
-          newerRetryCapped = false;
-          void reacquireNewest("catchup");
-        } else if (missing && !state.pageError && policy()) {
-          retryAttempt = 0;
-          newerRetryCapped = false;
-          void reacquireNewest("recovery");
+      const wakeScreen = (selectedNow: boolean) => {
+        const action = decideScreenWake({
+          selectedNow,
+          resuming,
+          fetching: fetching || !!newestRead,
+          retryScheduled: retry !== undefined,
+          hasPendingRecovery: !!pendingRecovery,
+          missing,
+          behind: state.behind,
+          hasPageError: !!state.pageError,
+          hasPolicy: !!policy(),
+        });
+        switch (action) {
+          case "wait-resume":
+            if (resumeTimer === undefined) armResumeTimer();
+            if (state.behind && state.newerMessages.kind !== "waiting") {
+              setState((draft) => {
+                applyNewerMessages(draft, {
+                  kind: "waiting",
+                  reason: "resume",
+                });
+              });
+            }
+            return;
+          case "recover-pending-now":
+            if (pendingRecovery) schedule(pendingRecovery, true);
+            return;
+          case "catchup-reset":
+            retryAttempt = 0;
+            newerRetryCapped = false;
+            void reacquireNewest("catchup");
+            return;
+          case "recovery-reset":
+            retryAttempt = 0;
+            newerRetryCapped = false;
+            void reacquireNewest("recovery");
+            return;
+          case "catchup":
+            void reacquireNewest("catchup");
+            return;
+          case "recovery":
+            void reacquireNewest("recovery");
+            return;
+          case "noop":
+            return;
         }
       };
       if (value === state.temperature) {
@@ -3259,7 +3330,7 @@ export function createTranscript(
           open(target);
           return;
         }
-        if (value === "screen") wakeScreen();
+        if (value === "screen") wakeScreen(false);
         if (retentionChanged && value !== "cold") {
           trim();
           reserve();
@@ -3289,7 +3360,7 @@ export function createTranscript(
       else {
         if (value === "screen") {
           refreshAttention();
-          wakeScreen();
+          wakeScreen(true);
         } else {
           retireReadNotice();
           retireAttention();

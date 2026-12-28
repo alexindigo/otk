@@ -46,10 +46,12 @@ interface WireFrame {
 async function interceptNewer(page: Page, retryms = 50) {
   const sockets: WebSocketRoute[] = [];
   const requests = new Map<string, WireFrame>();
+  const requestCounts = new Map<string, number>();
   const lastClock = new Map<string, { epoch: string; seq: number }>();
   const held: Array<{ sessionID: string; deliver(): void }> = [];
   let holdSession: string | undefined;
   let lagSession: string | undefined;
+  let dropLiveSession: string | undefined;
   let lagCapSeq = 0;
 
   await page.routeWebSocket("**/ws", (socket) => {
@@ -60,6 +62,10 @@ async function interceptNewer(page: Page, retryms = 50) {
       const frame = JSON.parse(text) as WireFrame;
       if (frame.t === "request" && frame.ref?.key) {
         requests.set(frame.ref.key, frame);
+        if (frame.method === "session.messages" && frame.params?.sessionID) {
+          const sid = frame.params.sessionID;
+          requestCounts.set(sid, (requestCounts.get(sid) ?? 0) + 1);
+        }
       }
       server.send(text);
     });
@@ -118,6 +124,11 @@ async function interceptNewer(page: Page, retryms = 50) {
         frame.t === "content" && frame.sessionID && frame.clock
       ) {
         lastClock.set(frame.sessionID, { ...frame.clock });
+        if (frame.sessionID === dropLiveSession) return;
+      } else if (
+        frame.t === "content.head" && frame.sessionID === dropLiveSession
+      ) {
+        return;
       }
 
       const deliver = () => socket.send(out);
@@ -138,6 +149,7 @@ async function interceptNewer(page: Page, retryms = 50) {
 
   return {
     clockFor: (id: string) => lastClock.get(id),
+    requestCount: (id: string) => requestCounts.get(id) ?? 0,
     hold(id?: string) {
       holdSession = id;
     },
@@ -149,6 +161,9 @@ async function interceptNewer(page: Page, retryms = 50) {
     lag(id: string | undefined, maxSeq = 0) {
       lagSession = id;
       lagCapSeq = maxSeq;
+    },
+    dropLive(id?: string) {
+      dropLiveSession = id;
     },
     injectHead(
       sessionID: string,
@@ -249,7 +264,7 @@ test(
     const setTextSize = async (size: "100" | "150", expectedScale: string) => {
       await page.evaluate((value) => {
         localStorage.setItem("otk.textSize", value);
-        window.dispatchEvent(
+        globalThis.dispatchEvent(
           new StorageEvent("storage", {
             key: "otk.textSize",
             newValue: value,
@@ -338,9 +353,11 @@ test(
     await assertReadableLayout();
     await setTextSize("100", "1");
 
-    // 3. Still at 390px phone width: stop lagging and advance real session clock;
-    //    clicking Retry directly at 390px loads newer messages and clears the row.
-    wire.lag(undefined);
+    // 3. Still at 390px phone width: keep recovery blocked while the server
+    //    produces "Recovered reply", click Retry unconditionally, verify the
+    //    click starts the read, then let delivery through and verify the line
+    //    goes away.
+    wire.dropLive(session.id);
     await state.queue(["Recovered reply"]);
     await state.product("session.prompt", {
       sessionID: session.id,
@@ -349,9 +366,21 @@ test(
     });
     await settledNativeReply(state, session.id, "Recovered reply");
 
-    if (await retryButton.isVisible()) {
-      await retryButton.click();
-    }
+    await expect(retryButton).toBeVisible();
+    wire.lag(undefined);
+    wire.hold(session.id);
+    const requestsBeforeRetry = wire.requestCount(session.id);
+    await retryButton.click();
+    await expect.poll(() => wire.requestCount(session.id)).toBeGreaterThan(
+      requestsBeforeRetry,
+    );
+    await expect(
+      transcript.getByText("Loading newer messages...", { exact: true }),
+    ).toBeVisible();
+    await expect.poll(() => wire.heldCount()).toBeGreaterThan(0);
+
+    wire.dropLive(undefined);
+    wire.release();
     await expect(transcript.getByText("Recovered reply", { exact: true }))
       .toBeVisible();
     await expect(
