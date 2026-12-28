@@ -30,6 +30,7 @@ import type {
 import Message, { type MessageControl } from "./Message.tsx";
 import SessionBoundary from "./SessionBoundary.tsx";
 import ActivityGroup from "./ActivityGroup.tsx";
+import { activityGroupUsesSpine } from "./activity-group.ts";
 import { TurnPathInterval } from "./TurnPath.tsx";
 import TurnPathFold, { TurnPathStepFold } from "./TurnPathFold.tsx";
 import {
@@ -642,7 +643,10 @@ export default function SessionView(props: {
                     onOpenChild={props.onOpenChild}
                     prefs={props.prefs}
                     meta={meta}
-                    spineActive={stops().length > 0}
+                    spineActive={activityGroupUsesSpine(
+                      group(),
+                      stops().length,
+                    )}
                     spine={() => (
                       <Show
                         when={turnPathCollapse().compactedIntervals.has(key)}
