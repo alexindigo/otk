@@ -731,6 +731,23 @@ read starts while it has a read queued or running or awaits `transcript.resume`.
 The queue reports this through `SidecarConnection.foreground(busy)`; the
 metadata hydrator and the cache warm-up follow `onForeground`.
 
+`state.newerMessages` is the single owner for tail newer-message progress:
+`idle`, `loading`, `waiting` (`retry`, `lane`, `resume`, `policy`, or
+`connection`), or `failed` with `retry()`. Leaving `loading` always enters one
+of the other states, and views render from `newerMessages` rather than `behind`.
+`reconcileNewerPage` settles complete newest pages against pending
+`content.head` watermarks: same-epoch pages at or above the head sequence (and
+unchanged clockless heads, or unseen replacement epochs read after the head)
+settle to `idle`; same-epoch lower sequences and epochs seen before the head
+never disprove the head and retry with existing backoff; mid-flight newer heads
+read again. A clockless head never borrows an older head's clock. Automatic
+retries continue indefinitely across outages; once the backoff delay reaches its
+cap (`isTranscriptRetryDelayCapped`), `newerMessages` becomes `failed` while
+background retries keep running until success, live catch-up, Retry, a new head,
+reconnect, or selection. Unanswered `transcript.resume` waits use
+`TRANSCRIPT_READ_DEADLINE_MS` before taking `resumeMiss()`. Deleted and refused
+sessions settle to `idle`.
+
 ### Browser cache and reload
 
 `LocalCache` keeps one snapshot per session in IndexedDB: the newest messages,

@@ -15,7 +15,7 @@ import {
   isClockNewer,
   isServerHeadNewer,
   isTranscriptBehind,
-  reconcileServerHead,
+  reconcileNewerPage,
   shouldFollowUpCatchup,
 } from "../transcript.ts";
 import {
@@ -262,48 +262,52 @@ Deno.test("isTranscriptBehind, isClockNewer, isServerHeadNewer, and canStartIdle
     false,
   );
 
-  // reconcileServerHead pure contracts
+  // reconcileNewerPage pure contracts (migrated from reconcileServerHead)
   const oldHead = { clock: { epoch: "old", seq: 20 } };
   assertEquals(
-    reconcileServerHead({
+    reconcileNewerPage({
       serverHead: oldHead,
       headAtStart: oldHead,
       nextClock: { epoch: "new", seq: 5 },
-      priorEpoch: "old",
+      epochsBeforeHead: new Set(["old"]),
+      readSentAfterHead: true,
     }),
-    { serverHead: undefined, behind: false },
+    { kind: "up-to-date", serverHead: undefined, behind: false },
   );
   // Late old-epoch head arriving mid-flight is also retired when epoch was replaced.
   assertEquals(
-    reconcileServerHead({
+    reconcileNewerPage({
       serverHead: { clock: { epoch: "old", seq: 21 } },
       headAtStart: undefined,
       nextClock: { epoch: "new", seq: 5 },
-      priorEpoch: "old",
+      epochsBeforeHead: new Set(["old"]),
+      readSentAfterHead: false,
     }),
-    { serverHead: undefined, behind: false },
+    { kind: "up-to-date", serverHead: undefined, behind: false },
   );
   // Mid-flight new-epoch head newer than page is preserved.
   const newMidFlightHead = { clock: { epoch: "new", seq: 8 } };
   assertEquals(
-    reconcileServerHead({
+    reconcileNewerPage({
       serverHead: newMidFlightHead,
       headAtStart: oldHead,
       nextClock: { epoch: "new", seq: 5 },
-      priorEpoch: "old",
+      epochsBeforeHead: new Set(["old"]),
+      readSentAfterHead: false,
     }),
-    { serverHead: newMidFlightHead, behind: true },
+    { kind: "read-again", serverHead: newMidFlightHead, behind: true },
   );
   // Stale page still in priorEpoch does NOT retire a head already in a newer epoch.
   const aheadNewEpochHead = { clock: { epoch: "new", seq: 1 } };
   assertEquals(
-    reconcileServerHead({
+    reconcileNewerPage({
       serverHead: aheadNewEpochHead,
       headAtStart: aheadNewEpochHead,
       nextClock: { epoch: "old", seq: 10 },
-      priorEpoch: "old",
+      epochsBeforeHead: new Set(["old"]),
+      readSentAfterHead: true,
     }),
-    { serverHead: aheadNewEpochHead, behind: true },
+    { kind: "retry", serverHead: aheadNewEpochHead, behind: true },
   );
 
   // shouldFollowUpCatchup pure contracts
