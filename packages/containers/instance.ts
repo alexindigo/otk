@@ -60,6 +60,21 @@ const nativeDb = ".local/share/opencode/opencode.db";
 const nativeTmp = ".cache/opencode/tmp";
 const nativeBinary = "/usr/local/lib/otk/opencode";
 const cliBinary = "/usr/local/bin/opencode";
+
+/** Default container PID ceiling; overrides Podman's default 2048 limit for dev workloads. */
+export const DEFAULT_CONTAINER_PIDS_LIMIT = 16384;
+
+/** Build the `--pids-limit` argv pair passed to `podman run`. */
+export function containerPidsLimitArgs(
+  limit: number = DEFAULT_CONTAINER_PIDS_LIMIT,
+): readonly ["--pids-limit", string] {
+  if (!Number.isSafeInteger(limit) || limit < 1) {
+    throw new RangeError(
+      `Container PID limit must be a positive integer, got ${limit}`,
+    );
+  }
+  return ["--pids-limit", String(limit)];
+}
 type Bind = readonly [string, "ro" | "rw"];
 type PreparedLaunch = { binds: readonly Bind[]; releases?: ReleaseFiles };
 const cliWrapper = `#!/bin/sh
@@ -1039,6 +1054,7 @@ export class DockerInstance {
         "--label",
         `otk.launch=${await launchFingerprint(snapshot)}`,
         "--userns=keep-id",
+        ...containerPidsLimitArgs(),
         cfg.network === "pasta"
           // Distinct from the host LAN address: host-bound services must route out.
           ? "--network=pasta:-a,10.0.2.15,-n,24,-g,10.0.2.2"

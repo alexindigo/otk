@@ -5,6 +5,7 @@ import type {
   HierarchySession,
   RpcParams,
   RpcResult,
+  SessionHierarchyNode,
   TaskCreateCorrelation,
 } from "@otk/protocol";
 import type {
@@ -66,6 +67,60 @@ export async function findCorrelatedSession(
     );
   if (!witnessed) return undefined;
   return await ctx.sessionReads.for(target).getSession(witnessed, signal);
+}
+
+export type ForkPlacement =
+  | {
+    kind: "sibling-session";
+    parentID: string;
+    directory: string;
+    taskID?: string;
+    reopen?: true;
+  }
+  | {
+    kind: "task-root";
+    directory: string;
+    taskID?: string;
+    reopen?: true;
+  };
+
+/** Resolve where a forked session belongs as a sibling of its source:
+ * - If the fork keeps the source's parent session (`parentID`), it stays under
+ *   that parent session and is never promoted to a task root.
+ * - Otherwise it stays as a root sibling in the source's task (or creates a
+ *   new task when the source was unassigned). */
+export function resolveForkPlacement(input: {
+  session: Pick<ContentSession, "directory" | "parentID">;
+  sourceParentID?: string;
+  membership: SessionHierarchyNode["membership"];
+  taskDirectory?: string;
+}): ForkPlacement {
+  const { session, sourceParentID, membership, taskDirectory } = input;
+  if (!membership || membership.kind === "pending") {
+    throw new HarnessError("params", "Fork source ancestry is unavailable");
+  }
+  const assigned = membership.kind === "assigned" ? membership : undefined;
+  const taskID = assigned?.taskID;
+  const directory = assigned
+    ? taskDirectory ?? assigned.taskDirectory
+    : session.directory;
+  if (session.parentID !== undefined) {
+    if (session.parentID !== sourceParentID) {
+      throw new HarnessError(
+        "params",
+        "Created session does not match the captured task",
+      );
+    }
+    return {
+      kind: "sibling-session",
+      parentID: session.parentID,
+      directory,
+      ...(taskID ? { taskID, reopen: true as const } : {}),
+    };
+  }
+  return taskID
+    ? { kind: "task-root", directory, taskID, reopen: true as const }
+    : { kind: "task-root", directory };
 }
 
 /** The receipt owns the reservation; neither the browser nor native metadata owns membership. */
@@ -138,6 +193,22 @@ export function taskCreate(
   return {
     pending,
     placeSession,
+    forkTaskProjection(sessionID: string) {
+      if (!taskProjection) return undefined;
+      const node = index.hierarchy.node(sessionID);
+      const rootID = node?.rootID ?? sessionID;
+      const taskID = tasks.owner(sessionID) ??
+        (node?.membership?.kind === "assigned"
+          ? node.membership.taskID
+          : undefined) ??
+        tasks.owner(rootID);
+      const roots = rootID === sessionID ? [sessionID] : [rootID, sessionID];
+      return taskID
+        ? taskProjection([taskID], roots)
+        : node?.membership?.kind === "unassigned"
+        ? taskProjection([], roots)
+        : undefined;
+    },
     async prepareFork(ctx: RpcContext, sourceID: string) {
       const { hierarchy } = index;
       if (hierarchy.node(sourceID)?.ancestry !== "complete") {
@@ -148,30 +219,53 @@ export function taskCreate(
         );
         await (ctx.execution?.wait?.(ready) ?? ready);
       }
-      const destination = (session: ContentSession) => {
-        const membership = hierarchy.node(sourceID)?.membership;
-        if (!membership || membership.kind === "pending") {
-          throw new HarnessError(
-            "params",
-            "Fork source ancestry is unavailable",
-          );
-        }
-        if (membership.kind === "unassigned") {
-          return { directory: session.directory };
-        }
-        const task = tasks.get(membership.taskID);
-        return {
-          directory: task.directory,
-          taskID: task.id,
-          reopen: true as const,
-        };
-      };
       // Do not dispatch a native fork before the source's task is known.
       if (hierarchy.node(sourceID)?.ancestry !== "complete") {
         throw new HarnessError("params", "Fork source ancestry is unavailable");
       }
-      return (session: ContentSession, tx: StoreWrite) =>
-        placeSession(ctx, session, destination(session), tx).session;
+      return (session: ContentSession, tx: StoreWrite) => {
+        const membership = hierarchy.node(sourceID)?.membership;
+        const task = membership?.kind === "assigned"
+          ? tasks.get(membership.taskID)
+          : undefined;
+        const placement = resolveForkPlacement({
+          session,
+          sourceParentID: index.getMetadata(sourceID)?.parentID ??
+            hierarchy.identity(sourceID)?.parentID,
+          membership,
+          taskDirectory: task?.directory,
+        });
+        if (placement.kind === "sibling-session") {
+          const before = placement.taskID
+            ? tasks.get(placement.taskID)
+            : undefined;
+          const matches = index.hierarchy.repository(session.directory) ===
+            index.hierarchy.repository(placement.directory);
+          if (!matches || before && before.directory !== placement.directory) {
+            throw new HarnessError(
+              "params",
+              "Created session does not match the captured task",
+            );
+          }
+          if (before?.closed && placement.reopen) {
+            tasks.reopen(
+              before.id,
+              before.closeRevision ?? 0,
+              session.id,
+              tx,
+            );
+          }
+          seen.setOpened(
+            ctx.execution?.principal ?? principal(),
+            session.id,
+            true,
+            tx,
+          );
+          activate(session.directory, tx);
+          return session;
+        }
+        return placeSession(ctx, session, placement, tx).session;
+      };
     },
     register(rpc: RpcRegistry) {
       rpc.register("tasks.createSession", {

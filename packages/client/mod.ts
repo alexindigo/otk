@@ -144,6 +144,7 @@ export {
   isTranscriptBehind,
   newestCommittedWindow,
   reconcileServerHead,
+  shouldDeferBackgroundResumeMiss,
   shouldFollowUpCatchup,
   shouldJoinNewestRead,
   type TranscriptOwner,

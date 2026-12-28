@@ -589,6 +589,26 @@ export class ComputeTargetsStore extends MetadataChanges {
     }, tx);
   }
 
+  /** Extend a fork's idle TTL forward without ever shortening it. */
+  renewForkTtl(
+    id: string,
+    nextExpiresAt: number,
+    tx?: StoreWrite,
+  ): boolean {
+    if (!Number.isFinite(nextExpiresAt)) return false;
+    const rounded = Math.round(nextExpiresAt);
+    return this.db.write((write) => {
+      const result = this.db.connection.prepare(
+        `UPDATE compute_target_instances
+         SET ttl_expires_at = MAX(ttl_expires_at, ?), updated_at = ?
+         WHERE id = ? AND state IN ('creating', 'ready') AND ttl_expires_at < ?`,
+      ).run(rounded, this.clock(), key(id), rounded);
+      if (!result.changes) return false;
+      this.changed(undefined, write);
+      return true;
+    }, tx);
+  }
+
   /** Delete a fork record ONLY after verified provider destruction. */
   deleteForkRecord(id: string, tx?: StoreWrite): boolean {
     return this.db.write((write) => {

@@ -2821,3 +2821,114 @@ Deno.test("2.345: a stale prompt repair after session.selection never replaces t
     f.stop();
   }
 });
+
+Deno.test("2.389: reconciling a newer newest page drops stale inbox messages and keeps still-queued ones", async () => {
+  const f = fixture(policy);
+  const queued = (id: string, created: number): Message => ({
+    id,
+    sessionID: "a",
+    role: "user",
+    time: { created },
+    inbox: { delivery: "queue" },
+    parts: [],
+  });
+  const historyMsg = (id: string, created: number): Message => ({
+    id,
+    sessionID: "a",
+    role: "user",
+    time: { created },
+    parts: [],
+  });
+  try {
+    f.owner.setDemand({
+      scope: scope(),
+      sessions: [target("a")],
+      selected: target("a"),
+    });
+    const transcript = f.owner.get(target("a"))!;
+    // Yesterday's newest page had committed history plus a queued inbox prompt (9:32 PM).
+    const yesterday = [
+      historyMsg("m01", 100),
+      historyMsg("m02", 200),
+      queued("msg_yesterday_queue", 300),
+    ];
+    replyRequest(
+      f.connection.rpc,
+      f.requests.shift()!,
+      fixturePage("a", yesterday),
+    );
+    await turns();
+    assertEquals(transcript.state.messageIDs.at(-1), "msg_yesterday_queue");
+    assertEquals([...transcript.state.queuedIDs], ["msg_yesterday_queue"]);
+    assertEquals(transcript.state.headRevision, 1);
+
+    // Later today (10:54 AM): yesterday's prompt already promoted and scrolled above the
+    // newest 10 messages; the newest page has 10 newer normal messages and zero inbox entries.
+    const today = Array.from(
+      { length: 10 },
+      (_, i) => historyMsg(`today_${i}`, 10_000 + i),
+    );
+    const refresh = transcript.refetch();
+    const request = f.requests.shift()!;
+    replyRequest(
+      f.connection.rpc,
+      request,
+      {
+        ...fixturePage("a", [
+          historyMsg("m01", 100),
+          historyMsg("m02", 200),
+          historyMsg("msg_yesterday_queue", 500),
+          ...today,
+        ]),
+        items: today,
+        older: "before-today",
+        from: { epoch: "fixture-2", seq: 1 },
+        clock: { epoch: "fixture-2", seq: 1 },
+      },
+    );
+    await refresh;
+    await turns();
+    assertEquals(transcript.state.headRevision, 2);
+    assertEquals(
+      transcript.state.messagesByID["msg_yesterday_queue"],
+      undefined,
+    );
+    assertEquals(
+      transcript.state.messageIDs.includes("msg_yesterday_queue"),
+      false,
+    );
+    assertEquals(
+      transcript.state.content.messages.some(({ id }) =>
+        id === "msg_yesterday_queue"
+      ),
+      false,
+    );
+    assertEquals([...transcript.state.queuedIDs], []);
+    assertEquals(transcript.state.messageIDs.at(-1), "today_9");
+
+    // A still-queued inbox message present in a fresh newest page stays pinned at the bottom.
+    const stillWaiting = queued("msg_still_queued", 20_000);
+    f.requests.length = 0;
+    const refresh2 = transcript.refetch();
+    const request2 = f.requests.shift()!;
+    assertEquals((request2.params as { before?: string }).before, undefined);
+    replyRequest(
+      f.connection.rpc,
+      request2,
+      {
+        ...fixturePage("a", [...today, stillWaiting]),
+        items: [...today, stillWaiting],
+        older: "before-today",
+        from: { epoch: "fixture-3", seq: 1 },
+        clock: { epoch: "fixture-3", seq: 1 },
+      },
+    );
+    await refresh2;
+    await turns();
+    assertEquals(transcript.state.headRevision, 3);
+    assertEquals(transcript.state.messageIDs.at(-1), "msg_still_queued");
+    assertEquals([...transcript.state.queuedIDs], ["msg_still_queued"]);
+  } finally {
+    f.stop();
+  }
+});

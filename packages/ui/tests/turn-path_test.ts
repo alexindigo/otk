@@ -6,6 +6,7 @@ import type { WorkRun } from "../components/work-log.ts";
 import {
   equalTurnPathConnections,
   formatTurnPathTiming,
+  isOutgoingActivityGroup,
   isTurnPathChainRow,
   permissionStopDetail,
   permissionStopKind,
@@ -1673,4 +1674,186 @@ Deno.test("projectReplyTurnPath preserves collapsed tool and skill identities fo
     messageID: "m-seg-2",
     partID: "p-skill",
   });
+});
+
+Deno.test("outgoing user-sent intervals never project onto the assistant turn-path spine or link chain rows", async () => {
+  const { isFoldableIntervalRow } = await import("@otk/client");
+  const assistantReply = (id: string): TranscriptReply => ({
+    key: id,
+    firstID: id,
+    lastID: id,
+    messageIDs: [id],
+    segments: [],
+    message: {
+      id,
+      sessionID: "s",
+      role: "assistant",
+      time: { created: 1, completed: 2 },
+      agent: "build",
+      model: { provider: "test", model: "test" },
+      tokens: {
+        input: 0,
+        output: 0,
+        reasoning: 0,
+        cache: { read: 0, write: 0 },
+      },
+      cost: 0,
+      interrupted: false,
+      parts: [],
+    },
+    revision: 1,
+  });
+  const shellReply = (
+    id: string,
+    outgoing: boolean,
+    tone: "normal" | "error" = "normal",
+  ): TranscriptReply => ({
+    key: id,
+    firstID: id,
+    lastID: id,
+    messageIDs: [id],
+    segments: [],
+    message: {
+      id,
+      sessionID: "s",
+      role: "context",
+      time: { created: 3 },
+      parts: [{
+        kind: "external",
+        id: `${id}:record`,
+        name: outgoing ? "fixture/shell" : "fixture/synthetic",
+        activity: {
+          kindLabel: outgoing ? "User shell" : "Shell result",
+          summary: { kind: "shell", noun: "shell", plural: "shells" },
+          title: outgoing ? "You ran shell" : "Shell",
+          detail: outgoing ? "! pwd" : "deno test",
+          layout: "row",
+          category: outgoing ? "outgoing" : "record",
+          ...(outgoing ? { direction: "outgoing" as const } : {}),
+          tone,
+          state: {
+            key: "completed",
+            label: "completed",
+            facts: { active: false, terminal: true },
+          },
+        },
+      }],
+    },
+    revision: 1,
+  });
+
+  const userShell = shellReply("u_shell", true, "error");
+  const userShellOk = shellReply("u_shell_ok", true, "normal");
+  const modelShell = shellReply("m_shell", false, "normal");
+  const replies: Record<string, TranscriptReply> = {
+    a1: assistantReply("a1"),
+    u_shell: userShell,
+    u_shell_ok: userShellOk,
+    m_shell: modelShell,
+    a2: assistantReply("a2"),
+  };
+
+  const outgoingGroup: ActivityGroup = {
+    key: "activity:u_shell",
+    members: ["u_shell"],
+    title: "",
+    failureTitle: "1 failed",
+    interval: true,
+    silent: false,
+    breakouts: ["u_shell"],
+    direction: "outgoing",
+    category: "outgoing",
+    revision: 1,
+  };
+  // Even without group.direction populated, member-level direction guards against spine capture.
+  const outgoingMemberOnlyGroup: ActivityGroup = {
+    key: "activity:u_shell_ok",
+    members: ["u_shell_ok"],
+    title: "1 shell",
+    interval: true,
+    silent: false,
+    breakouts: [],
+    revision: 1,
+  };
+  const modelShellGroup: ActivityGroup = {
+    key: "activity:m_shell",
+    members: ["m_shell"],
+    title: "1 shell",
+    interval: true,
+    silent: false,
+    breakouts: [],
+    revision: 1,
+  };
+
+  assertEquals(isOutgoingActivityGroup(outgoingGroup, replies), true);
+  assertEquals(isOutgoingActivityGroup(outgoingMemberOnlyGroup, replies), true);
+  assertEquals(isOutgoingActivityGroup(modelShellGroup, replies), false);
+
+  assertEquals(projectIntervalStops(outgoingGroup, replies), []);
+  assertEquals(projectIntervalStops(outgoingMemberOnlyGroup, replies), []);
+  assertEquals(
+    projectMilestoneStop(outgoingMemberOnlyGroup, replies),
+    undefined,
+  );
+  assertEquals(isFoldableIntervalRow(outgoingMemberOnlyGroup, replies), false);
+
+  // Model-initiated background shell job still renders on the assistant spine.
+  assertEquals(
+    projectIntervalStops(modelShellGroup, replies).map((s) => s.kind),
+    ["finish"],
+  );
+  assertEquals(projectMilestoneStop(modelShellGroup, replies)?.kind, "finish");
+
+  const groups = {
+    "activity:u_shell": outgoingGroup,
+    "activity:m_shell": modelShellGroup,
+  };
+  assertEquals(
+    isTurnPathChainRow({
+      key: "activity:u_shell",
+      group: outgoingGroup,
+      replies,
+    }),
+    false,
+  );
+  assertEquals(
+    isTurnPathChainRow({
+      key: "activity:m_shell",
+      group: modelShellGroup,
+      replies,
+    }),
+    true,
+  );
+
+  // Outgoing user shell breaks the left spine between a1 and a2.
+  const keys = ["a1", "activity:u_shell", "a2"];
+  assertEquals(
+    turnPathRowConnectionsByKey({ keys, rowKey: "a1", groups, replies }),
+    { connectAbove: false, connectBelow: false },
+  );
+  assertEquals(
+    turnPathRowConnectionsByKey({
+      keys,
+      rowKey: "activity:u_shell",
+      groups,
+      replies,
+    }),
+    { connectAbove: false, connectBelow: false },
+  );
+  assertEquals(
+    turnPathRowConnectionsByKey({ keys, rowKey: "a2", groups, replies }),
+    { connectAbove: false, connectBelow: false },
+  );
+
+  // Model background shell keeps the assistant spine continuous between a1 and a2.
+  const modelKeys = ["a1", "activity:m_shell", "a2"];
+  assertEquals(
+    turnPathRowConnectionsByKey({
+      keys: modelKeys,
+      rowKey: "activity:m_shell",
+      groups,
+      replies,
+    }),
+    { connectAbove: true, connectBelow: true },
+  );
 });

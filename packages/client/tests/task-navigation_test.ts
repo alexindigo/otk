@@ -4,6 +4,8 @@ import { createTabs } from "../tabs.ts";
 import {
   createTaskNavigation,
   requiredTaskRootIDs,
+  resolveActiveTaskPath,
+  resolveTaskAnchors,
 } from "../task-navigation.ts";
 import { entityKey, type TaskRecord } from "@otk/protocol";
 import { createEntityStateStore, presentedEntity } from "../entity-state.ts";
@@ -346,5 +348,244 @@ Deno.test("project tabs name an unindexed session from its own record", () => {
     assertEquals(tabs.sessionTitle("unknown"), "unknown");
   } finally {
     tabs.stop();
+  }
+});
+
+Deno.test("resolveActiveTaskPath keeps the accepted task route session when activePath is empty", () => {
+  const opened = new Map([["source", {}]]);
+  assertEquals(
+    resolveActiveTaskPath({
+      activePath: [],
+      routeID: "fork-1",
+      opened,
+      hasTask: true,
+      parentOf: () => undefined,
+    }),
+    [{
+      id: "fork-1",
+      kind: "member",
+      helper: false,
+      depth: 0,
+      status: "none",
+    }],
+  );
+  assertEquals(
+    resolveActiveTaskPath({
+      activePath: [],
+      routeID: "helper-1",
+      opened,
+      hasTask: true,
+      parentOf: (id) => id === "helper-1" ? "source" : undefined,
+    }),
+    [
+      {
+        id: "source",
+        kind: "member",
+        helper: false,
+        depth: 0,
+        status: "none",
+      },
+      {
+        id: "helper-1",
+        kind: "helper",
+        helper: true,
+        depth: 1,
+        status: "none",
+      },
+    ],
+  );
+  assertEquals(
+    resolveActiveTaskPath({
+      activePath: [trailCrumb("fork-1")],
+      routeID: "fork-1",
+      opened,
+      hasTask: true,
+      parentOf: () => undefined,
+    }),
+    [trailCrumb("fork-1")],
+  );
+  assertEquals(
+    resolveActiveTaskPath({
+      activePath: [],
+      routeID: "external",
+      opened,
+      hasTask: false,
+      parentOf: () => undefined,
+    }),
+    [],
+  );
+});
+
+Deno.test("resolveTaskAnchors preserves an active route root even before TaskRecord.sessions catches up", () => {
+  assertEquals(
+    resolveTaskAnchors({
+      taskSessions: ["source"],
+      routeID: "fork-1",
+    }),
+    { activeRoot: "fork-1", anchors: ["source", "fork-1"] },
+  );
+  assertEquals(
+    resolveTaskAnchors({
+      taskSessions: ["source", "fork-1"],
+      routeID: "fork-1",
+    }),
+    { activeRoot: "fork-1", anchors: ["source", "fork-1"] },
+  );
+  assertEquals(
+    resolveTaskAnchors({
+      taskSessions: ["source"],
+      routeID: "helper-1",
+      entryRootID: "source",
+    }),
+    { activeRoot: "source", anchors: ["source"] },
+  );
+  assertEquals(
+    resolveTaskAnchors({
+      taskSessions: ["source"],
+      routeID: undefined,
+    }),
+    { activeRoot: undefined, anchors: ["source"] },
+  );
+});
+
+Deno.test("forked session stays in the same task crumb strip before index or opened catches up and switches cleanly", () => {
+  const project = { sidecarId: "local", directory: "/katana" };
+  let task: TaskRecord = {
+    id: "main",
+    directory: project.directory,
+    name: "main",
+    order: 0,
+    sessions: ["source"],
+  };
+  const opened = new Map([["source", { openedAt: 1 }]]);
+  const indexed = new Map<string, { title: string; parentID?: string }>([
+    ["source", { title: "PDF digest into topic markdown files" }],
+  ]);
+  const replica = createEntityStateStore({ read: () => undefined });
+  try {
+    const navigation = createTaskNavigation(() => task, undefined, {
+      entry: (_, id) => indexed.get(id),
+      title: (_, id) =>
+        id === "fork-1"
+          ? "PDF digest into topic markdown files (fork #1)"
+          : undefined,
+      entities: () => replica,
+      opened: () => opened,
+    });
+    const home = { ...project, kind: "task" as const, taskID: task.id };
+
+    // 1. Even before client task.sessions, index, or opened includes fork-1,
+    //    fork-1 must appear immediately as the active clickable crumb in main.
+    navigation.accept({ ...home, member: "fork-1" });
+    const beforeSync = navigation.current([]);
+    assertEquals(
+      beforeSync.crumbs.map((c) => [c.key, c.title, c.current, c.required]),
+      [
+        ["source", "PDF digest into topic markdown files", false, false],
+        [
+          "fork-1",
+          "PDF digest into topic markdown files (fork #1)",
+          true,
+          true,
+        ],
+      ],
+    );
+    assertEquals(beforeSync.selected, "fork-1");
+
+    // 2. Once task.sessions includes fork-1 (still before index/opened arrive),
+    //    fork-1 stays in the strip without duplication.
+    task = { ...task, sessions: ["source", "fork-1"] };
+    const afterTaskSync = navigation.current([]);
+    assertEquals(
+      afterTaskSync.crumbs.map((c) => [c.key, c.current, c.required]),
+      [["source", false, false], ["fork-1", true, true]],
+    );
+
+    // 3. Once index + opened catch up, switching between source and fork-1
+    //    keeps both sessions clickable in main's strip.
+    indexed.set("fork-1", {
+      title: "PDF digest into topic markdown files (fork #1)",
+    });
+    opened.set("fork-1", { openedAt: 2 });
+    navigation.accept({ ...home, member: "source" });
+    const onSource = navigation.current([trailCrumb("source")]);
+    assertEquals(
+      onSource.crumbs.map((c) => [c.key, c.current]),
+      [["source", true], ["fork-1", false]],
+    );
+    navigation.accept({ ...home, member: "fork-1" });
+    const backOnFork = navigation.current([trailCrumb("fork-1")]);
+    assertEquals(
+      backOnFork.crumbs.map((c) => [c.key, c.current]),
+      [["source", false], ["fork-1", true]],
+    );
+  } finally {
+    replica.stop();
+  }
+});
+
+Deno.test("forked child session stays under its parent session in the task crumb strip without becoming a task root", () => {
+  const project = { sidecarId: "local", directory: "/katana" };
+  const task: TaskRecord = {
+    id: "main",
+    directory: project.directory,
+    name: "main",
+    order: 0,
+    sessions: ["root"],
+  };
+  const opened = new Map([
+    ["root", { openedAt: 1 }],
+    ["child-1", { openedAt: 2 }],
+  ]);
+  const indexed = new Map<string, { title: string; parentID?: string }>([
+    ["root", { title: "Root session" }],
+    ["child-1", { title: "Child task", parentID: "root" }],
+    ["child-fork", { title: "Child task (fork #1)", parentID: "root" }],
+  ]);
+  const replica = createEntityStateStore({ read: () => undefined });
+  try {
+    const navigation = createTaskNavigation(() => task, undefined, {
+      entry: (_, id) => indexed.get(id),
+      entities: () => replica,
+      opened: () => opened,
+    });
+    const home = { ...project, kind: "task" as const, taskID: task.id };
+
+    // Forked child stays anchored under "root" (never appended as a new root),
+    // even before activePath or hierarchy metadata arrives.
+    navigation.accept({ ...home, member: "child-fork" });
+    const onFork = navigation.current([]);
+    assertEquals(
+      onFork.crumbs.map((c) => [
+        c.key,
+        c.childOfPrevious,
+        c.current,
+        c.required,
+      ]),
+      [
+        ["root", false, false, true],
+        ["child-fork", true, true, true],
+        ["child-1", false, false, false],
+      ],
+    );
+    assertEquals(onFork.selected, "root");
+
+    // Once opened catches up, switching back to child-1 keeps both siblings under root.
+    opened.set("child-fork", { openedAt: 3 });
+    navigation.accept({ ...home, member: "child-1" });
+    const onOriginalChild = navigation.current([
+      trailCrumb("root", 0),
+      trailCrumb("child-1", 1),
+    ]);
+    assertEquals(
+      onOriginalChild.crumbs.map((c) => [c.key, c.childOfPrevious, c.current]),
+      [
+        ["root", false, false],
+        ["child-1", true, true],
+        ["child-fork", false, false],
+      ],
+    );
+  } finally {
+    replica.stop();
   }
 });

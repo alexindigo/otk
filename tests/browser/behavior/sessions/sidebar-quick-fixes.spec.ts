@@ -77,10 +77,10 @@ test("sessions.sidebar-a2-no-jump-on-reload", tags, async ({
     ] as const
   ) {
     await setTextSize(state, page, textScale);
-    await state.product("layout.patch", { leftWidth: 248 });
+    await state.product("layout.patch", { leftWidth: 216 });
     await expect(page.locator(".otk-project-inbox")).toHaveCSS(
       "width",
-      "248px",
+      "216px",
     );
     const before = await project(page, targetDir).evaluate((row) => ({
       labelWidth: Math.round(
@@ -556,8 +556,8 @@ test("sessions.sidebar-a4-program-heading-typography", tags, async ({
 
   for (
     const [textScale, wantLabel, wantHeight, wantProject] of [
-      ["100", 11, 30, 13],
-      ["150", 16.5, 45, 19.5],
+      ["100", 10, 30, 13],
+      ["150", 15, 45, 19.5],
     ] as const
   ) {
     await setTextSize(state, page, textScale);
@@ -585,6 +585,127 @@ test("sessions.sidebar-a4-program-heading-typography", tags, async ({
     expect(metrics.height).toBeGreaterThanOrEqual(wantHeight - 0.5);
     expect(projectSize).toBeCloseTo(wantProject, 1);
     await expect(name).toBeVisible();
+  }
+});
+
+test("sessions.sidebar-compact-bounds-header-and-tree-lines", tags, async ({
+  page,
+  isolatedState: state,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  const rows = await openSidebar(page, state);
+  const [a] = rows;
+  await state.product("programs.create", {
+    name: "Studio",
+    projects: rows.map((row) => row.id),
+  });
+  await state.product("projects.visit", {
+    directory: a.directories[0],
+    active: true,
+  });
+
+  const inbox = page.locator(".otk-project-inbox");
+  const resizer = page.locator(".otk-inbox-resizer");
+  await expect(inbox).toHaveCSS("width", "216px");
+  await expect(resizer).toHaveAttribute("aria-valuemin", "160");
+  await expect(resizer).toHaveAttribute("aria-valuemax", "360");
+
+  // Tree dotted connectors and +/- disclosure boxes share the dimmed --tree-line-color token instead of full-strength --otk-fg-3.
+  const connector = await page.evaluate(() => {
+    const stem = document.querySelector(".otk-tree-stem-paint") ??
+      document.querySelector(".otk-tree-upper") ??
+      document.querySelector(".otk-tree-connector");
+    const boxSvg = document.querySelector(
+      ".otk-project-inbox .otk-disclosure-icon.is-box svg",
+    );
+    const boxRect = boxSvg?.querySelector("rect") ?? null;
+    const boxPath = boxSvg?.querySelector("path") ?? null;
+    const probe = document.createElement("span");
+    probe.style.color = "var(--tree-line-color)";
+    document.body.append(probe);
+    const resolvedTreeLine = getComputedStyle(probe).color;
+    probe.style.color = "var(--otk-fg-3)";
+    const resolvedFg3 = getComputedStyle(probe).color;
+    probe.remove();
+    const rootStyle = getComputedStyle(document.documentElement);
+    return {
+      token: rootStyle.getPropertyValue("--tree-line-color").trim(),
+      fg3: rootStyle.getPropertyValue("--otk-fg-3").trim(),
+      stemBg: stem ? getComputedStyle(stem).backgroundImage : "",
+      resolvedTreeLine,
+      resolvedFg3,
+      boxColor: boxSvg ? getComputedStyle(boxSvg).color : "",
+      boxRectStroke: boxRect ? getComputedStyle(boxRect).stroke : "",
+      boxPathStroke: boxPath ? getComputedStyle(boxPath).stroke : "",
+    };
+  });
+  expect(connector.token).toContain("color-mix");
+  expect(connector.stemBg).toContain("repeating-linear-gradient");
+  expect(connector.stemBg).not.toBe("none");
+  expect(connector.resolvedTreeLine).not.toBe("");
+  expect(connector.resolvedTreeLine).not.toBe(connector.resolvedFg3);
+  expect(connector.boxColor).toBe(connector.resolvedTreeLine);
+  expect(connector.boxRectStroke).toBe(connector.resolvedTreeLine);
+  expect(connector.boxPathStroke).toBe(connector.resolvedTreeLine);
+  expect(connector.stemBg).toContain(connector.resolvedTreeLine);
+
+  for (const width of [216, 160] as const) {
+    await state.product("layout.patch", { leftWidth: width });
+    await expect(inbox).toHaveCSS("width", `${width}px`);
+    const report = await page.evaluate(() => {
+      const aside = document.querySelector(".otk-project-inbox")!;
+      const asideBox = aside.getBoundingClientRect();
+      const brand = aside.querySelector(".otk-inbox-brand")!;
+      const controls = [
+        brand.querySelector(".otk-corner-left")!,
+        ...Array.from(brand.querySelectorAll(".otk-history button")),
+        brand.querySelector(".otk-add-project")!,
+      ].map((el) => {
+        const rect = el.getBoundingClientRect();
+        return {
+          left: rect.left,
+          right: rect.right,
+          top: rect.top,
+          bottom: rect.bottom,
+          width: rect.width,
+          height: rect.height,
+        };
+      });
+      const overlaps: string[] = [];
+      for (let i = 0; i < controls.length; i++) {
+        for (let j = i + 1; j < controls.length; j++) {
+          const x = controls[i], y = controls[j];
+          if (
+            x.left < y.right - 0.5 && y.left < x.right - 0.5 &&
+            x.top < y.bottom - 0.5 && y.top < x.bottom - 0.5
+          ) {
+            overlaps.push(`${i}:${j}`);
+          }
+        }
+      }
+      const rowOverflows = Array.from(
+        aside.querySelectorAll(".otk-project-row"),
+      ).filter((row) => row.getBoundingClientRect().right > asideBox.right + 1)
+        .length;
+      const scroller = aside.querySelector(".otk-inbox-scroll")!;
+      return {
+        asideLeft: asideBox.left,
+        asideRight: asideBox.right,
+        controls,
+        overlaps,
+        rowOverflows,
+        horizontalScroll: scroller.scrollWidth - scroller.clientWidth,
+      };
+    });
+    expect(report.controls).toHaveLength(4);
+    expect(report.overlaps).toEqual([]);
+    for (const control of report.controls) {
+      expect(control.width).toBeGreaterThanOrEqual(27.5);
+      expect(control.left).toBeGreaterThanOrEqual(report.asideLeft - 0.5);
+      expect(control.right).toBeLessThanOrEqual(report.asideRight + 0.5);
+    }
+    expect(report.rowOverflows).toBe(0);
+    expect(report.horizontalScroll).toBeLessThanOrEqual(1);
   }
 });
 

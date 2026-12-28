@@ -42,7 +42,11 @@ export {
 } from "./harness.ts";
 export type { DockerLifecycle } from "./harness.ts";
 export { NeedsRecovery, recordedDockerConfig } from "./snapshot.ts";
-export { dockerPaths } from "./instance.ts";
+export {
+  containerPidsLimitArgs,
+  DEFAULT_CONTAINER_PIDS_LIMIT,
+  dockerPaths,
+} from "./instance.ts";
 export type { DockerPaths, DockerStatus } from "./instance.ts";
 export type { PodmanRunner } from "./podman.ts";
 export { runPodman } from "./podman.ts";

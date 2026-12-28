@@ -283,6 +283,68 @@ export function requiredTaskRootIDs(
   );
 }
 
+/** Keep the accepted task route session on the active path even while index
+ * metadata or trail ancestry is still catching up (e.g. right after fork or
+ * on a cached reload). */
+export function resolveActiveTaskPath(input: {
+  activePath: readonly TrailCrumb[];
+  routeID?: string;
+  opened: ReadonlyMap<string, OpenedMark>;
+  hasTask: boolean;
+  parentOf(id: string): string | undefined;
+}): TrailCrumb[] {
+  const { activePath, routeID, opened, hasTask, parentOf } = input;
+  const filtered = hasTask
+    ? activePath.filter(({ id }) => id === routeID || opened.has(id))
+    : [...activePath];
+  if (!hasTask || !routeID || filtered.some(({ id }) => id === routeID)) {
+    return filtered;
+  }
+  const ancestors = sessionAncestors(
+    routeID,
+    (key) => ({ parentID: parentOf(key) }),
+  ).toReversed();
+  const chain: TrailCrumb[] = [];
+  for (let depth = 0; depth < ancestors.length; depth++) {
+    const id = ancestors[depth];
+    if (opened.has(id) && !filtered.some((item) => item.id === id)) {
+      chain.push({
+        id,
+        kind: depth > 0 ? "helper" : "member",
+        helper: depth > 0,
+        depth,
+        status: "none",
+      });
+    }
+  }
+  chain.push({
+    id: routeID,
+    kind: ancestors.length > 0 ? "helper" : "member",
+    helper: ancestors.length > 0,
+    depth: ancestors.length,
+    status: "none",
+  });
+  return [...filtered, ...chain];
+}
+
+/** Resolve the active route's root anchor and ordered task anchors so an
+ * accepted task member stays in the task's crumb strip even before the
+ * client's TaskRecord.sessions catches up. */
+export function resolveTaskAnchors(input: {
+  taskSessions: readonly string[];
+  routeID?: string;
+  entryRootID?: string;
+}): { activeRoot?: string; anchors: string[] } {
+  const { taskSessions, routeID, entryRootID } = input;
+  const activeRoot = routeID
+    ? (taskSessions.includes(routeID) ? routeID : entryRootID ?? routeID)
+    : undefined;
+  const anchors = activeRoot && !taskSessions.includes(activeRoot)
+    ? [...taskSessions, activeRoot]
+    : [...taskSessions];
+  return { activeRoot, anchors };
+}
+
 export function createTaskNavigation(
   tasks: (project: ProjectSelection, id: string) => TaskRecord | undefined,
   factory: StateFactory = createState,
@@ -374,12 +436,25 @@ export function createTaskNavigation(
     const entities = sources?.entities(location);
     const stale = entities?.isStale;
     const routeID = location.member;
-    const activeRoot = routeID &&
-      (task?.sessions.includes(routeID)
-        ? routeID
-        : entry(routeID)?.hierarchy?.rootID);
+    const parentOfMetadata = (id: string) => entry(id)?.parentID;
+    const rootOf = (id: string) =>
+      entry(id)?.hierarchy?.rootID ??
+        sessionAncestors(
+          id,
+          (key) => ({ parentID: parentOfMetadata(key) }),
+        ).at(-1);
+    const { activeRoot, anchors } = task
+      ? resolveTaskAnchors({
+        taskSessions: task.sessions,
+        routeID,
+        entryRootID: routeID ? rootOf(routeID) : undefined,
+      })
+      : {
+        activeRoot: routeID && entry(routeID)?.hierarchy?.rootID,
+        anchors: undefined,
+      };
     const rooted = new Map<string, (OpenedMark & { id: string })[]>(
-      task?.sessions.map((id) => [id, []]),
+      anchors?.map((id) => [id, []]),
     );
     const opened = sources?.opened?.(location) ?? new Map(
       [...entities?.values() ?? []].flatMap((value) =>
@@ -388,15 +463,19 @@ export function createTaskNavigation(
           : []
       ),
     );
-    const path = task
-      ? activePath.filter(({ id }) => id === routeID || opened.has(id))
-      : activePath;
+    const path = resolveActiveTaskPath({
+      activePath,
+      routeID,
+      opened,
+      hasTask: !!task,
+      parentOf: parentOfMetadata,
+    });
     const pathSlot = path[0]?.id;
     const onPath = new Set(path.map(({ id }) => id));
     const shown = new Set(onPath);
     for (const [id, mark] of opened) {
       if (onPath.has(id)) continue;
-      const owner = rooted.has(id) ? id : entry(id)?.hierarchy?.rootID;
+      const owner = rooted.has(id) ? id : rootOf(id);
       if (owner) {
         rooted.get(owner)?.push({ id, ...mark });
         shown.add(id);
@@ -452,7 +531,7 @@ export function createTaskNavigation(
         },
       };
     };
-    const sessions = task?.sessions.flatMap((anchor) => {
+    const sessions = anchors?.flatMap((anchor) => {
       const rest = rooted.get(anchor)!.sort((a, b) =>
         Number(b.id === anchor) - Number(a.id === anchor) ||
         (a.pendingOrder ?? 0) - (b.pendingOrder ?? 0) ||

@@ -233,6 +233,19 @@ export function createBoundedByteStream(
   }, new CountQueuingStrategy({ highWaterMark: 1 }));
 }
 
+/** Return true if any non-destroy broker job is currently active for `targetID`. */
+export function hasActiveBrokerJob(
+  activeJobs: ReadonlyMap<string, ActiveTargetJob>,
+  targetID: string,
+): boolean {
+  for (const active of activeJobs.values()) {
+    if (active.operation !== "destroy" && active.targetID === targetID) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** Return true for expected pool/scope contention errors (HTTP 429) that should log concisely. */
 export function isExpectedLimitError(error: unknown): error is TargetError {
   return error instanceof TargetError &&
@@ -1057,10 +1070,19 @@ export async function answerTargetBrokerRequest(
             "capability_disabled",
           );
         }
-        await fresh.resolved.provider.start(
-          fresh.resolved.target,
-          job.abort.signal,
-        );
+        if (fresh.resolved.kind === "fork") {
+          feature.touchForkActivity(targetID);
+        }
+        try {
+          await fresh.resolved.provider.start(
+            fresh.resolved.target,
+            job.abort.signal,
+          );
+        } finally {
+          if (fresh.resolved.kind === "fork") {
+            feature.touchForkActivity(targetID);
+          }
+        }
         statusCache?.delete(targetID);
         return jsonResponse({ ok: true });
       },
@@ -1205,12 +1227,16 @@ export async function answerTargetBrokerRequest(
           "cancelled",
         );
       }
+      if (fresh.resolved.kind === "fork") {
+        feature.touchForkActivity(targetID);
+      }
       const iterable = fresh.resolved.provider.exec(fresh.resolved.target, {
         argv: body.argv,
         cwd,
         env,
         signal: tracked.job.abort.signal,
       });
+      const touchOnExit = fresh.resolved.kind === "fork";
       handoff = true;
       return ndjsonStream({
         iterable,
@@ -1222,7 +1248,10 @@ export async function answerTargetBrokerRequest(
           onError(`exec:${targetID}`, error);
           return toSafeTargetError(error);
         },
-        onFinally: tracked.release,
+        onFinally: () => {
+          if (touchOnExit) feature.touchForkActivity(targetID);
+          tracked.release();
+        },
       });
     } catch (error) {
       return handleError(`exec:${targetID}`, error);
@@ -1271,6 +1300,7 @@ export async function answerTargetBrokerRequest(
       admitted.resolved.poolID,
     );
     if (!tracked.ok) return tracked.response;
+    let touchOnExit = false;
     try {
       const fresh = resolveTargetForOperation(
         feature,
@@ -1280,6 +1310,10 @@ export async function answerTargetBrokerRequest(
         onError,
       );
       if (!fresh.ok) return fresh.response;
+      if (fresh.resolved.kind === "fork") {
+        touchOnExit = true;
+        feature.touchForkActivity(targetID);
+      }
       const subdir = url.searchParams.get("subdir") || undefined;
       const bounded = createBoundedByteStream(
         request.body,
@@ -1295,6 +1329,7 @@ export async function answerTargetBrokerRequest(
     } catch (error) {
       return handleError(`sync:${targetID}`, error);
     } finally {
+      if (touchOnExit) feature.touchForkActivity(targetID);
       tracked.release();
     }
   }
@@ -1336,10 +1371,14 @@ export async function answerTargetBrokerRequest(
         onError,
       );
       if (!fresh.ok) return fresh.response;
+      if (fresh.resolved.kind === "fork") {
+        feature.touchForkActivity(targetID);
+      }
       const iterable = fresh.resolved.provider.pull(fresh.resolved.target, {
         path: remotePath,
         signal: tracked.job.abort.signal,
       });
+      const touchOnExit = fresh.resolved.kind === "fork";
       handoff = true;
       return ndjsonStream({
         iterable,
@@ -1349,7 +1388,10 @@ export async function answerTargetBrokerRequest(
           onError(`pull:${targetID}`, error);
           return toSafeTargetError(error);
         },
-        onFinally: tracked.release,
+        onFinally: () => {
+          if (touchOnExit) feature.touchForkActivity(targetID);
+          tracked.release();
+        },
       });
     } catch (error) {
       return handleError(`pull:${targetID}`, error);
@@ -1393,10 +1435,20 @@ export async function answerTargetBrokerRequest(
             "list",
           );
           if (denied) return denied;
-          const snapshots = await fresh.resolved.provider.snapshots!.list(
-            fresh.resolved.target,
-            job.abort.signal,
-          );
+          if (fresh.resolved.kind === "fork") {
+            feature.touchForkActivity(targetID);
+          }
+          let snapshots;
+          try {
+            snapshots = await fresh.resolved.provider.snapshots!.list(
+              fresh.resolved.target,
+              job.abort.signal,
+            );
+          } finally {
+            if (fresh.resolved.kind === "fork") {
+              feature.touchForkActivity(targetID);
+            }
+          }
           return jsonResponse({ snapshots });
         },
         admitted.resolved.poolID,
@@ -1447,11 +1499,21 @@ export async function answerTargetBrokerRequest(
             "create",
           );
           if (denied) return denied;
-          const created = await fresh.resolved.provider.snapshots!.create(
-            fresh.resolved.target,
-            body.name.trim(),
-            job.abort.signal,
-          );
+          if (fresh.resolved.kind === "fork") {
+            feature.touchForkActivity(targetID);
+          }
+          let created;
+          try {
+            created = await fresh.resolved.provider.snapshots!.create(
+              fresh.resolved.target,
+              body.name.trim(),
+              job.abort.signal,
+            );
+          } finally {
+            if (fresh.resolved.kind === "fork") {
+              feature.touchForkActivity(targetID);
+            }
+          }
           return jsonResponse(created, 201);
         },
         admitted.resolved.poolID,
@@ -1490,11 +1552,20 @@ export async function answerTargetBrokerRequest(
             "revert",
           );
           if (denied) return denied;
-          await fresh.resolved.provider.snapshots!.revert(
-            fresh.resolved.target,
-            name,
-            job.abort.signal,
-          );
+          if (fresh.resolved.kind === "fork") {
+            feature.touchForkActivity(targetID);
+          }
+          try {
+            await fresh.resolved.provider.snapshots!.revert(
+              fresh.resolved.target,
+              name,
+              job.abort.signal,
+            );
+          } finally {
+            if (fresh.resolved.kind === "fork") {
+              feature.touchForkActivity(targetID);
+            }
+          }
           statusCache?.delete(targetID);
           return jsonResponse({ ok: true });
         },
@@ -1531,11 +1602,20 @@ export async function answerTargetBrokerRequest(
             "delete",
           );
           if (denied) return denied;
-          await fresh.resolved.provider.snapshots!.delete(
-            fresh.resolved.target,
-            name,
-            job.abort.signal,
-          );
+          if (fresh.resolved.kind === "fork") {
+            feature.touchForkActivity(targetID);
+          }
+          try {
+            await fresh.resolved.provider.snapshots!.delete(
+              fresh.resolved.target,
+              name,
+              job.abort.signal,
+            );
+          } finally {
+            if (fresh.resolved.kind === "fork") {
+              feature.touchForkActivity(targetID);
+            }
+          }
           return jsonResponse({ ok: true });
         },
         admitted.resolved.poolID,
@@ -1580,6 +1660,11 @@ export class TargetBroker {
         }
       },
     });
+  }
+
+  /** Return true if any non-destroy broker job is currently active for `targetID`. */
+  hasActiveWork(targetID: string): boolean {
+    return hasActiveBrokerJob(this.#activeJobs, targetID);
   }
 
   cancelScopeTarget(scope: TargetScope, targetID: string): void {

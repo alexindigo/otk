@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type { StoredTargetFork } from "@otk/store";
 import type { TargetProvider, TargetRecord } from "@otk/target-contract";
 import type { TargetsFeature } from "./targets.ts";
 
@@ -69,16 +70,33 @@ export interface TargetReaperOptions {
   readonly intervalMs?: number;
   readonly stuckCreatingGraceMs?: number;
   readonly clock?: () => number;
+  readonly hasActiveWork?: (targetID: string) => boolean;
   readonly onError?: (context: string, error: unknown) => void;
 }
 
 export interface TargetReaperReport {
   readonly expiredDestroyed: number;
+  readonly expiredDeferred: number;
   readonly failedDestroyed: number;
   readonly stuckDestroyed: number;
   readonly orphansDestroyed: number;
   readonly destroyingRecovered: number;
   readonly errors: number;
+}
+
+/** Return true when a fork should NOT be reaped because active work is in flight on it. */
+export function shouldDeferForkExpiry(
+  row: Pick<StoredTargetFork, "id" | "state" | "ttlExpiresAt">,
+  now: number,
+  hasActiveWork: (targetID: string) => boolean,
+): boolean {
+  if (row.state === "creating") {
+    return hasActiveWork(row.id);
+  }
+  if (row.state === "ready") {
+    return row.ttlExpiresAt <= now && hasActiveWork(row.id);
+  }
+  return false;
 }
 
 function defaultOnError(context: string, error: unknown): void {
@@ -90,6 +108,7 @@ export class TargetReaper {
   readonly #intervalMs: number;
   readonly #stuckCreatingGraceMs: number;
   readonly #clock: () => number;
+  readonly #hasActiveWork?: (targetID: string) => boolean;
   readonly #onError: (context: string, error: unknown) => void;
   readonly #shutdown = new AbortController();
   #timer: ReturnType<typeof setInterval> | undefined;
@@ -104,6 +123,7 @@ export class TargetReaper {
     this.#stuckCreatingGraceMs = options.stuckCreatingGraceMs ??
       DEFAULT_STUCK_CREATING_GRACE_MS;
     this.#clock = options.clock ?? feature.store.clock;
+    this.#hasActiveWork = options.hasActiveWork;
     this.#onError = options.onError ?? defaultOnError;
   }
 
@@ -148,10 +168,15 @@ export class TargetReaper {
 
     let destroyingRecovered = 0;
     let expiredDestroyed = 0;
+    let expiredDeferred = 0;
     let failedDestroyed = 0;
     let stuckDestroyed = 0;
     let orphansDestroyed = 0;
     let errors = 0;
+
+    const isActive = (targetID: string): boolean =>
+      this.feature.isCreatingFork(targetID) ||
+      (this.#hasActiveWork?.(targetID) ?? false);
 
     // 1. On startup, finish any rows left in `destroying` from a prior crash.
     if (options.startup) {
@@ -170,11 +195,22 @@ export class TargetReaper {
       }
     }
 
-    // 2. Destroy forks whose TTL has expired.
+    // 2. Destroy forks whose TTL has expired, deferring and renewing any with active work.
     for (const row of this.feature.store.listExpiredForks(now)) {
       if (signal.aborted) break;
+      const current = this.feature.store.getFork(row.id);
+      if (!current) continue;
+      const checkNow = this.#clock();
+      if (current.state === "ready" && current.ttlExpiresAt > checkNow) {
+        continue;
+      }
+      if (shouldDeferForkExpiry(current, checkNow, isActive)) {
+        this.feature.touchForkActivity(current.id, checkNow);
+        expiredDeferred++;
+        continue;
+      }
       try {
-        const result = await this.feature.destroyFork(row.id, { signal });
+        const result = await this.feature.destroyFork(current.id, { signal });
         if (result.destroyed) expiredDestroyed++;
       } catch (error) {
         errors++;
@@ -208,6 +244,15 @@ export class TargetReaper {
         if (row.ttlExpiresAt <= now) {
           stuckMap.set(row.id, row);
         }
+      }
+    }
+    for (const [id, row] of [...stuckMap.entries()]) {
+      if (shouldDeferForkExpiry(row, now, isActive)) {
+        stuckMap.delete(id);
+        if (row.ttlExpiresAt <= now) {
+          this.feature.touchForkActivity(id, now);
+        }
+        expiredDeferred++;
       }
     }
 
@@ -244,6 +289,15 @@ export class TargetReaper {
           }
           if (stuckMap.has(dbFork.id)) {
             stuckMap.delete(dbFork.id);
+            const checkNow = this.#clock();
+            if (dbFork.state !== "creating") continue;
+            if (shouldDeferForkExpiry(dbFork, checkNow, isActive)) {
+              if (dbFork.ttlExpiresAt <= checkNow) {
+                this.feature.touchForkActivity(dbFork.id, checkNow);
+              }
+              expiredDeferred++;
+              continue;
+            }
             this.feature.store.markForkFailed(
               dbFork.id,
               dbFork.externalRef ? undefined : {
@@ -273,8 +327,18 @@ export class TargetReaper {
     for (const row of stuckMap.values()) {
       if (signal.aborted) break;
       if (failedListPools.has(row.poolID)) continue;
+      const current = this.feature.store.getFork(row.id);
+      if (!current || current.state !== "creating") continue;
+      const checkNow = this.#clock();
+      if (shouldDeferForkExpiry(current, checkNow, isActive)) {
+        if (current.ttlExpiresAt <= checkNow) {
+          this.feature.touchForkActivity(current.id, checkNow);
+        }
+        expiredDeferred++;
+        continue;
+      }
       try {
-        const result = await this.feature.destroyFork(row.id, { signal });
+        const result = await this.feature.destroyFork(current.id, { signal });
         if (result.destroyed) stuckDestroyed++;
       } catch (error) {
         errors++;
@@ -284,6 +348,7 @@ export class TargetReaper {
 
     return {
       expiredDestroyed,
+      expiredDeferred,
       failedDestroyed,
       stuckDestroyed,
       orphansDestroyed,
