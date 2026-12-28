@@ -99,6 +99,18 @@ export function isSameTurnContinuationContext(message: Message): boolean {
     part.activity?.summary?.kind === "context";
 }
 
+/** Whether `previous` belongs to the same logical reply run as `ids` rather
+ * than a different run whose ordinal key (`reply:<turnID>[:N]`) shifted when
+ * older pages prepended earlier runs of the same turn. */
+export function sameReplyRun(
+  previous: Pick<TranscriptReply, "messageIDs"> | undefined,
+  ids: readonly string[],
+): boolean {
+  if (!previous?.messageIDs.length || !ids.length) return false;
+  const prev = new Set(previous.messageIDs);
+  return ids.some((id) => prev.has(id));
+}
+
 /** Partition one logical `reply:<turnID>` bucket into contiguous runs so a
  * single reply group never spans an intervening chronological context row. */
 export function partitionReplyRuns(
@@ -757,11 +769,12 @@ export function createTranscriptProjection(): TranscriptProjection {
       oldTurn !== undefined && oldTurn !== newTurn &&
       pendingTurns.delete(oldTurn)
     ) touched.add(oldTurn);
+    const priorRun = sameReplyRun(previous, ids) ? previous : undefined;
     if (message.role === "assistant") {
-      message.interrupted = !!(previous?.message.role === "assistant" &&
-        previous.message.interrupted) || message.interrupted;
-      message.error ??= previous?.message.role === "assistant"
-        ? previous.message.error
+      message.interrupted = !!(priorRun?.message.role === "assistant" &&
+        priorRun.message.interrupted) || message.interrupted;
+      message.error ??= priorRun?.message.role === "assistant"
+        ? priorRun.message.error
         : undefined;
       if (message.replyTo !== undefined) {
         const pending = !isAssistantTerminal(message);
@@ -785,21 +798,21 @@ export function createTranscriptProjection(): TranscriptProjection {
       key,
       firstID: boundary?.firstID ?? first.id,
       lastID: boundary?.lastID &&
-          (!previous || previous.lastID !== previous.messageIDs.at(-1))
+          (!priorRun || priorRun.lastID !== priorRun.messageIDs.at(-1))
         ? boundary.lastID
         : last.id,
       messageIDs: ids,
       segments,
       message,
       ...(message.role !== "user"
-        ? previous
+        ? priorRun
           ? {
-            runStatus: previous.runStatus,
-            retryEvidence: previous.retryEvidence,
+            runStatus: priorRun.runStatus,
+            retryEvidence: priorRun.retryEvidence,
           }
           : runFacts(logicalTurn)
         : {}),
-      pending: previous?.pending,
+      pending: priorRun?.pending,
       send: sends.get(first.id),
       revision: (previous?.revision ?? 0) + 1,
     };

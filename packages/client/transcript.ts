@@ -405,8 +405,9 @@ export function shouldFollowUpCatchup(input: FollowUpCatchupInput): boolean {
     !input.missing &&
     input.cause !== "head-repair" &&
     input.serverHead !== undefined &&
-    input.serverHead !== input.headAtStart &&
-    isServerHeadNewer(input.serverHead, input.headAtStart);
+    (input.cause === "prefetch" ||
+      (input.serverHead !== input.headAtStart &&
+        isServerHeadNewer(input.serverHead, input.headAtStart)));
 }
 
 export interface TranscriptState {
@@ -536,18 +537,24 @@ const missingMessage = () =>
   });
 export type SupersededReadResolution =
   | { kind: "schedule-successor" }
+  | { kind: "schedule-recovery" }
   | { kind: "clear-loading-retained" }
   | { kind: "clear-loading-missing" }
   | { kind: "noop" };
 
-/** Decide how a superseded transcript read settles so loading is never orphaned without a successor. */
+/** Decide how a superseded transcript read settles so loading is never orphaned
+ * without a successor and a populated transcript missing continuity or still
+ * behind the server never silently freezes as "ready". */
 export function decideSupersededReadResolution(input: {
   witnessAdvanced: boolean;
   loading: boolean;
+  loadingNewer?: boolean;
   hasContentOrBaseline: boolean;
+  needsRecovery?: boolean;
 }): SupersededReadResolution {
   if (input.witnessAdvanced) return { kind: "schedule-successor" };
-  if (!input.loading) return { kind: "noop" };
+  if (input.needsRecovery) return { kind: "schedule-recovery" };
+  if (!input.loading && !input.loadingNewer) return { kind: "noop" };
   return input.hasContentOrBaseline
     ? { kind: "clear-loading-retained" }
     : { kind: "clear-loading-missing" };
@@ -1505,12 +1512,31 @@ export function createTranscript(
     if (key) observeWitness({ ...result, owner: key });
     const advanced = !!(observedWitness &&
       witnessAdvanced(observedWitness, consumed));
+    const accepted = hasBaseline && authority && lastClock
+      ? {
+        owner: readOwner(state.info?.owner),
+        version: authority,
+        clock: lastClock,
+      }
+      : undefined;
+    const needsRecovery = hasBaseline && (
+      clock === undefined ||
+      state.behind ||
+      !!(accepted && observedWitness &&
+        witnessAdvanced(observedWitness, accepted))
+    );
     const resolution = decideSupersededReadResolution({
       witnessAdvanced: advanced,
       loading: state.loading,
+      loadingNewer: state.loadingNewer,
       hasContentOrBaseline: hasBaseline || state.messageIDs.length > 0,
+      needsRecovery,
     });
     if (resolution.kind === "noop") return;
+    if (resolution.kind === "schedule-recovery") {
+      deferContinuityRecovery();
+      return;
+    }
     if (resolution.kind === "clear-loading-retained") {
       setState((draft) => {
         draft.loading = false;
@@ -1695,6 +1721,18 @@ export function createTranscript(
       },
       transcriptRetryDelayMs(retryAttempt++, settings.retryms),
     );
+  }
+  /** Leave accepted content visible while marking continuity missing and arming
+   * non-failure recovery so a stale populated transcript cannot freeze. */
+  function deferContinuityRecovery(): void {
+    missing = true;
+    setState((draft) => {
+      draft.loading = false;
+      draft.loadingNewer = false;
+      draft.continuity = "missing";
+      draft.load = undefined;
+    });
+    schedule();
   }
   function failNewest(error: unknown, label: string, automatic = false): void {
     const disposition = handleReadFailure(error, label, automatic);
@@ -2856,6 +2894,11 @@ export function createTranscript(
           return;
         }
         if (
+          value === "screen" && missing && pendingRecovery && !fetching &&
+          !resuming && !state.pageError
+        ) {
+          schedule(pendingRecovery, true);
+        } else if (
           value === "screen" && state.behind && !fetching && !missing &&
           !resuming
         ) {
@@ -2890,7 +2933,12 @@ export function createTranscript(
       else {
         if (value === "screen") {
           refreshAttention();
-          if (state.behind && !fetching && !missing && !resuming) {
+          if (
+            missing && pendingRecovery && !fetching && !resuming &&
+            !state.pageError
+          ) {
+            schedule(pendingRecovery, true);
+          } else if (state.behind && !fetching && !missing && !resuming) {
             void reacquireNewest("catchup");
           }
         } else {
