@@ -199,38 +199,81 @@ export async function mapBoundedConcurrency<T, R>(
   return results;
 }
 
+export interface BoundedByteStreamOptions {
+  /** Whether to call `source.cancel()` when stopping early. Defaults to `false`
+   *  because cancelling a `Deno.serve` HTTP `Request.body` mid-upload causes
+   *  Hyper to drain-spin the remainder of the body on the main thread; releasing
+   *  the reader lock and replying with `Connection: close` stops reading cleanly. */
+  readonly cancelSource?: boolean;
+}
+
 /** Wrap a ReadableStream so reading more than `maxBytes` fails immediately with HTTP 413 TargetError. */
 export function createBoundedByteStream(
   source: ReadableStream<Uint8Array>,
   maxBytes: number,
+  options: BoundedByteStreamOptions = {},
 ): ReadableStream<Uint8Array> {
   const reader = source.getReader();
+  const cancelSource = options.cancelSource === true;
   let total = 0;
+  let finished = false;
+  const finishSource = async (reason?: unknown): Promise<void> => {
+    if (finished) return;
+    finished = true;
+    if (cancelSource) {
+      await reader.cancel(reason).catch(() => {});
+    }
+    try {
+      reader.releaseLock();
+    } catch {
+      // Lock already released.
+    }
+  };
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
-      const { done, value } = await reader.read();
-      if (done) {
+      let chunk: ReadableStreamReadResult<Uint8Array>;
+      try {
+        chunk = await reader.read();
+      } catch (error) {
+        await finishSource(error);
+        controller.error(error);
+        return;
+      }
+      if (chunk.done) {
+        await finishSource();
         controller.close();
         return;
       }
+      const value = chunk.value;
       total += value.byteLength;
       if (total > maxBytes) {
-        await reader.cancel().catch(() => {});
-        controller.error(
-          new TargetError(
-            "payload_too_large",
-            `Sync payload exceeds limit of ${maxBytes} bytes`,
-            { status: 413 },
-          ),
+        const limitError = new TargetError(
+          "payload_too_large",
+          `Sync payload exceeds limit of ${maxBytes} bytes`,
+          { status: 413 },
         );
+        await finishSource(limitError);
+        controller.error(limitError);
         return;
       }
       controller.enqueue(value);
     },
     async cancel(reason) {
-      await reader.cancel(reason).catch(() => {});
+      await finishSource(reason);
     },
   }, new CountQueuingStrategy({ highWaterMark: 1 }));
+}
+
+/** Clone a Response with `Connection: close` so early-rejected streaming uploads
+ *  terminate cleanly instead of keeping the HTTP/1.1 connection open to drain. */
+export function withConnectionClose(response: Response): Response {
+  const headers = new Headers(response.headers);
+  headers.set("connection", "close");
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
 }
 
 /** Return true if any non-destroy broker job is currently active for `targetID`. */
@@ -1268,12 +1311,14 @@ export async function answerTargetBrokerRequest(
       "sync",
       onError,
     );
-    if (!admitted.ok) return admitted.response;
+    if (!admitted.ok) return withConnectionClose(admitted.response);
     if (!request.body) {
-      return errorResponse(
-        "sync requires a tar request body",
-        400,
-        "invalid_request",
+      return withConnectionClose(
+        errorResponse(
+          "sync requires a tar request body",
+          400,
+          "invalid_request",
+        ),
       );
     }
     const contentLengthHeader = request.headers.get("content-length");
@@ -1282,11 +1327,15 @@ export async function answerTargetBrokerRequest(
       if (
         Number.isFinite(contentLength) && contentLength > defaultSyncMaxBytes
       ) {
-        await request.body.cancel().catch(() => {});
-        return errorResponse(
-          `Sync payload exceeds limit of ${defaultSyncMaxBytes} bytes`,
-          413,
-          "payload_too_large",
+        // Do not call request.body.cancel(): on Deno.serve that triggers
+        // Hyper's unbounded body drain loop on the main thread. Reply with
+        // Connection: close so the client immediately stops uploading.
+        return withConnectionClose(
+          errorResponse(
+            `Sync payload exceeds limit of ${defaultSyncMaxBytes} bytes`,
+            413,
+            "payload_too_large",
+          ),
         );
       }
     }
@@ -1299,7 +1348,7 @@ export async function answerTargetBrokerRequest(
       maxJobsPerLease,
       admitted.resolved.poolID,
     );
-    if (!tracked.ok) return tracked.response;
+    if (!tracked.ok) return withConnectionClose(tracked.response);
     let touchOnExit = false;
     try {
       const fresh = resolveTargetForOperation(
@@ -1309,7 +1358,7 @@ export async function answerTargetBrokerRequest(
         "sync",
         onError,
       );
-      if (!fresh.ok) return fresh.response;
+      if (!fresh.ok) return withConnectionClose(fresh.response);
       if (fresh.resolved.kind === "fork") {
         touchOnExit = true;
         feature.touchForkActivity(targetID);
@@ -1327,7 +1376,7 @@ export async function answerTargetBrokerRequest(
       });
       return jsonResponse(result);
     } catch (error) {
-      return handleError(`sync:${targetID}`, error);
+      return withConnectionClose(handleError(`sync:${targetID}`, error));
     } finally {
       if (touchOnExit) feature.touchForkActivity(targetID);
       tracked.release();

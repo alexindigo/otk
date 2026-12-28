@@ -14,6 +14,7 @@ import {
   encodeRemotePosixScript,
   KnownHostsStore,
   parseExitTrailer,
+  readBoundedStderr,
   resolveGuestSubdir,
   shellQuote,
   SSH_MAX_COMMAND_BYTES,
@@ -22,6 +23,7 @@ import {
   sshPull,
   sshSync,
   StderrTrailerFilter,
+  terminateSyncProcess,
   validateKnownHostsKey,
   validateSshEnvKey,
   validateSshHost,
@@ -619,4 +621,98 @@ Deno.test("sshPull streams framed data chunks with SHA-256 and surfaces remote e
     t: "error",
     message: "cat: missing: No such file or directory",
   }]);
+});
+
+Deno.test("readBoundedStderr caps unbounded child stderr to trailing maxBytes", async () => {
+  const bigStream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(enc.encode("A".repeat(4096)));
+      controller.enqueue(enc.encode("B".repeat(100)));
+      controller.enqueue(enc.encode("TAIL-ERROR"));
+      controller.close();
+    },
+  });
+  const text = await readBoundedStderr(bigStream, 32);
+  assertEquals(text.length, 32);
+  assert(text.endsWith("TAIL-ERROR"));
+  assertEquals(text, "B".repeat(22) + "TAIL-ERROR");
+});
+
+Deno.test("terminateSyncProcess sends SIGTERM and escalates to SIGKILL when child ignores SIGTERM", async () => {
+  // 1. Exits cleanly on SIGTERM without escalating to SIGKILL.
+  const cleanSignals: (Deno.Signal | undefined)[] = [];
+  const cleanStatus = Promise.withResolvers<{ code: number }>();
+  const cleanProc: SshProcess = {
+    stdout: new ReadableStream({ start: (c) => c.close() }),
+    stderr: new ReadableStream({ start: (c) => c.close() }),
+    status: cleanStatus.promise,
+    kill(sig) {
+      cleanSignals.push(sig);
+      if (sig === "SIGTERM") cleanStatus.resolve({ code: 143 });
+    },
+  };
+  await terminateSyncProcess(cleanProc, 5_000);
+  assertEquals(cleanSignals, ["SIGTERM"]);
+
+  // 2. Ignores SIGTERM -> escalates to SIGKILL after grace period.
+  const stuckSignals: (Deno.Signal | undefined)[] = [];
+  const stuckStatus = Promise.withResolvers<{ code: number }>();
+  const stuckProc: SshProcess = {
+    stdout: new ReadableStream({ start: (c) => c.close() }),
+    stderr: new ReadableStream({ start: (c) => c.close() }),
+    status: stuckStatus.promise,
+    kill(sig) {
+      stuckSignals.push(sig);
+      if (sig === "SIGKILL") stuckStatus.resolve({ code: 137 });
+    },
+  };
+  await terminateSyncProcess(stuckProc, 15);
+  assertEquals(stuckSignals, ["SIGTERM", "SIGKILL"]);
+});
+
+Deno.test("sshSync escalates to SIGKILL on upstream stream abort error and bounds stderr", async () => {
+  const conn = {
+    host: "192.168.122.10",
+    sshUser: "tester",
+    workspace: "/home/tester/work",
+    sshKeyPath: "/home/user/.ssh/id_ed25519",
+  };
+  const signals: (Deno.Signal | undefined)[] = [];
+  const status = Promise.withResolvers<{ code: number }>();
+  let stderrCtrl!: ReadableStreamDefaultController<Uint8Array>;
+
+  const failingStream = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      controller.error(new Error("payload_too_large"));
+    },
+  });
+
+  await assertRejects(
+    () =>
+      sshSync(
+        (): SshProcess => ({
+          stdin: new WritableStream(),
+          stdout: new ReadableStream({ start: (c) => c.close() }),
+          stderr: new ReadableStream({
+            start(c) {
+              stderrCtrl = c;
+            },
+          }),
+          status: status.promise,
+          kill(sig) {
+            signals.push(sig);
+            if (sig === "SIGKILL") {
+              stderrCtrl.close();
+              status.resolve({ code: 137 });
+            }
+          },
+        }),
+        conn,
+        { stream: failingStream, maxBytes: 1024 },
+        { abortGraceMs: 15 },
+      ),
+    Error,
+    "payload_too_large",
+  );
+  assertEquals(signals, ["SIGTERM", "SIGKILL"]);
 });

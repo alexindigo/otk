@@ -27,6 +27,7 @@
   --applied-fg: var(--otk-fg-2);
   --control-color: var(--otk-fg-2);
   --control-focus: var(--otk-action-focus);
+  --tree-line-color: color-mix(in srgb, var(--otk-fg-3) 38%, transparent);
   /* Status meaning is shared; each active theme supplies its contrast-safe gel. */
   --status-light-blocked: var(--otk-lamp-blocked);
   --status-light-finished: var(--otk-lamp-finished);

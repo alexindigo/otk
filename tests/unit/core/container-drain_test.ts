@@ -57,6 +57,7 @@ import {
   OwnershipMap,
   shouldNotifyLateSourceActivity,
 } from "../../../core/index/ownership.ts";
+import { SessionReads } from "../../../core/index/session-reads.ts";
 import { IndexStore } from "../../../core/index/store.ts";
 import {
   InstanceRegistry,
@@ -445,6 +446,13 @@ async function createTestEnv(options: {
     },
   };
 
+  const sessionReads = new SessionReads(
+    () => ({ core: instances.default.harness.core }),
+    instances,
+    ownership,
+    heldStore.directory,
+  );
+
   const coordinator = new ContainerDrainCoordinator(
     {
       store: drainsStore,
@@ -455,6 +463,7 @@ async function createTestEnv(options: {
       migrating,
       directory: heldStore.directory,
       heldTranscripts: heldStore,
+      sessionReads,
       permissions: permissionStore,
       profileInstances,
       promptLedger,
@@ -3047,10 +3056,14 @@ test("2.381: unreadable source catalog fails safe and keeps missing target model
 });
 
 test("findMatchingSecondarySlot and canReconcileCancelledEmptyTarget enforce exact matching contracts", () => {
-  const source = { descriptor: { id: "slot-1", kind: "antigravity-acp" } };
-  const targetPrimary = { descriptor: { id: "gen2", kind: "antigravity-acp" } };
+  const source = { descriptor: { id: "slot-1", kind: "shared-secondary" } };
+  const targetPrimary = {
+    descriptor: { id: "gen2", kind: "shared-secondary" },
+  };
   const targetWrongKind = { descriptor: { id: "slot-2", kind: "other" } };
-  const targetMatch = { descriptor: { id: "slot-3", kind: "antigravity-acp" } };
+  const targetMatch = {
+    descriptor: { id: "slot-3", kind: "shared-secondary" },
+  };
   assertEquals(
     findMatchingSecondarySlot(source, "gen2", [targetPrimary, targetWrongKind]),
     undefined,
@@ -3108,11 +3121,11 @@ test("findMatchingSecondarySlot and canReconcileCancelledEmptyTarget enforce exa
   );
 });
 
-test("secondary slot shared-state sessions (antigravity-acp) transfer when idle and observed on target, wait when busy, and block when unobserved", async () => {
-  const sharedIDs = new Set(["agyv1-idle-1", "agyv1-idle-2", "agyv1-busy"]);
+test("secondary slot shared-state sessions transfer when idle and observed on target, wait when busy, and block when unobserved", async () => {
+  const sharedIDs = new Set(["sec-idle-1", "sec-idle-2", "sec-busy"]);
   const env = await createTestEnv({
     withSecondarySlot: true,
-    secondarySlotKind: "antigravity-acp",
+    secondarySlotKind: "shared-secondary",
     secondaryConnects: true,
     secondaryIdentities: (_profileID, _slotID, ids) =>
       Promise.resolve(
@@ -3129,19 +3142,19 @@ test("secondary slot shared-state sessions (antigravity-acp) transfer when idle 
     });
     const sourceSecondary = env.profileInstances.instanceFor(
       sourceID,
-      "antigravity-acp",
+      "shared-secondary",
     );
-    env.registerSession(sourceID, "opcv2-primary", {
+    env.registerSession(sourceID, "primary-sess-1", {
       model: { provider: "openai", model: "gpt-6.1-sol" },
     });
 
     // Claim 2 idle shared sessions, 1 busy shared session, and 1 unobserved session on source secondary slot.
     for (
       const [id, status] of [
-        ["agyv1-idle-1", "idle"],
-        ["agyv1-idle-2", "idle"],
-        ["agyv1-busy", "busy"],
-        ["agyv1-unshared", "idle"],
+        ["sec-idle-1", "idle"],
+        ["sec-idle-2", "idle"],
+        ["sec-busy", "busy"],
+        ["sec-unshared", "idle"],
       ] as const
     ) {
       env.ownersStore.claim(sourceSecondary, [id], 1_000);
@@ -3157,21 +3170,21 @@ test("secondary slot shared-state sessions (antigravity-acp) transfer when idle 
     const targetID = drain.targetInstance!;
     const targetSecondary = env.profileInstances.instanceFor(
       targetID,
-      "antigravity-acp",
+      "shared-secondary",
     );
 
-    // Primary + 2 idle shared agyv1-* sessions transferred immediately!
-    assertEquals(env.ownership.get("opcv2-primary"), targetID);
-    assertEquals(env.ownership.get("agyv1-idle-1"), targetSecondary);
-    assertEquals(env.ownership.get("agyv1-idle-2"), targetSecondary);
+    // Primary + 2 idle shared secondary sessions transferred immediately!
+    assertEquals(env.ownership.get("primary-sess-1"), targetID);
+    assertEquals(env.ownership.get("sec-idle-1"), targetSecondary);
+    assertEquals(env.ownership.get("sec-idle-2"), targetSecondary);
     assertEquals(
-      env.index.getMetadata("agyv1-idle-1")?.owner,
+      env.index.getMetadata("sec-idle-1")?.owner,
       targetSecondary,
     );
     // Busy shared session stayed on source (counted busy, NOT blocked/non-transferable).
-    assertEquals(env.ownership.get("agyv1-busy"), sourceSecondary);
+    assertEquals(env.ownership.get("sec-busy"), sourceSecondary);
     // Unobserved session stayed blocked as non-transferable.
-    assertEquals(env.ownership.get("agyv1-unshared"), sourceSecondary);
+    assertEquals(env.ownership.get("sec-unshared"), sourceSecondary);
 
     const midSummary = env.coordinator.summaryFor(sourceID)!;
     assertEquals(midSummary.busy, 1);
@@ -3182,25 +3195,25 @@ test("secondary slot shared-state sessions (antigravity-acp) transfer when idle 
 
     // Busy shared session finishes -> transitions to idle -> transfers automatically!
     env.index.upsertMetadata(
-      metadataRow("agyv1-busy", sourceSecondary, "/work/app", {
+      metadataRow("sec-busy", sourceSecondary, "/work/app", {
         status: "idle",
       }),
     );
     await env.coordinator.waitForIdle(drainID);
-    assertEquals(env.ownership.get("agyv1-busy"), targetSecondary);
+    assertEquals(env.ownership.get("sec-busy"), targetSecondary);
     assertEquals(env.coordinator.summaryFor(sourceID)!.busy, 0);
     assertEquals(env.coordinator.summaryFor(sourceID)!.blocked, 1);
 
-    // Once target observes agyv1-unshared and attempts publication, foreign publication wakes drain -> completes!
-    sharedIDs.add("agyv1-unshared");
+    // Once target observes sec-unshared and attempts publication, foreign publication wakes drain -> completes!
+    sharedIDs.add("sec-unshared");
     const targetSecondaryRuntime = env.instances.get(targetSecondary)!;
     const targetScope = env.ownership.scope(
       targetSecondaryRuntime.publication(),
     );
-    assertEquals(targetScope.claim("agyv1-unshared"), false);
+    assertEquals(targetScope.claim("sec-unshared"), false);
     await env.coordinator.waitForIdle(drainID);
 
-    assertEquals(env.ownership.get("agyv1-unshared"), targetSecondary);
+    assertEquals(env.ownership.get("sec-unshared"), targetSecondary);
     assertEquals(env.drainsStore.get(drainID)!.state, "completed");
     assertEquals(env.stopped, [sourceID]);
   } finally {

@@ -100,7 +100,7 @@ function permRecord(
     parts: [{
       id: `${id}:outcome`,
       kind: "external",
-      name: "opencode-v2/request-outcome",
+      name: "fixture/request-outcome",
       activity: {
         kindLabel: "Permission",
         summary: {
@@ -142,7 +142,7 @@ function assistantMsg(
     replyTo,
     sourceOrder: order,
     agent: "build",
-    model: { provider: "claude-agent", model: "opus" },
+    model: { provider: "fixture", model: "scripted" },
     cost: 0,
     tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
     time: { created, completed: created + 100 },

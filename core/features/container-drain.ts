@@ -25,6 +25,7 @@ import type {
   StoreWrite,
 } from "@otk/store";
 import type { OwnershipMap } from "../index/ownership.ts";
+import type { SessionReads } from "../index/session-reads.ts";
 import type { IndexStore } from "../index/store.ts";
 import type { InstanceRegistry, InstanceRuntime } from "../instances.ts";
 import type { MigratingSessions } from "../requests/migrating.ts";
@@ -80,6 +81,7 @@ export interface ContainerDrainDeps {
   migrating: MigratingSessions;
   directory: SessionDirectory;
   heldTranscripts: HeldTranscripts;
+  sessionReads: Pick<SessionReads, "for">;
   permissions?: PermissionStore;
   profileInstances?: ProfileInstancesStore;
   promptLedger?: DrainPromptLedgerPort;
@@ -2440,7 +2442,7 @@ export class ContainerDrainCoordinator {
       }
     }
 
-    // 3bis. Shared-state secondary slot ownership transfer (e.g. antigravity-acp):
+    // 3bis. Shared-state secondary slot ownership transfer:
     // when a secondary slot lacks sessionTransfer but a matching same-kind connected
     // target secondary slot already observes the idle session, hand off ownership cleanly.
     const secondaryAccounted = new Set<string>();
@@ -2468,7 +2470,12 @@ export class ContainerDrainCoordinator {
         parentID?: string;
       }[];
       try {
-        observedRows = await targetSlot.harness.core.identities(
+        // Route native identity lookup through SessionReads without target admission:
+        // slotLive is still owned by sourceSlotID (already filtered by SessionDirectory)
+        // and may not yet be observed on targetSlot.
+        observedRows = await this.deps.sessionReads.for({
+          harness: targetSlot.harness,
+        }).identities(
           slotLive,
           signal,
           "background",

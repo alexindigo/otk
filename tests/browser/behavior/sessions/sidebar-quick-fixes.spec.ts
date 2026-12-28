@@ -610,21 +610,44 @@ test("sessions.sidebar-compact-bounds-header-and-tree-lines", tags, async ({
   await expect(resizer).toHaveAttribute("aria-valuemin", "160");
   await expect(resizer).toHaveAttribute("aria-valuemax", "360");
 
-  // Tree dotted connectors use the dimmed --tree-line-color token instead of full-strength --otk-fg-3.
+  // Tree dotted connectors and +/- disclosure boxes share the dimmed --tree-line-color token instead of full-strength --otk-fg-3.
   const connector = await page.evaluate(() => {
     const stem = document.querySelector(".otk-tree-stem-paint") ??
       document.querySelector(".otk-tree-upper") ??
       document.querySelector(".otk-tree-connector");
+    const boxSvg = document.querySelector(
+      ".otk-project-inbox .otk-disclosure-icon.is-box svg",
+    );
+    const boxRect = boxSvg?.querySelector("rect") ?? null;
+    const boxPath = boxSvg?.querySelector("path") ?? null;
+    const probe = document.createElement("span");
+    probe.style.color = "var(--tree-line-color)";
+    document.body.append(probe);
+    const resolvedTreeLine = getComputedStyle(probe).color;
+    probe.style.color = "var(--otk-fg-3)";
+    const resolvedFg3 = getComputedStyle(probe).color;
+    probe.remove();
     const rootStyle = getComputedStyle(document.documentElement);
     return {
       token: rootStyle.getPropertyValue("--tree-line-color").trim(),
       fg3: rootStyle.getPropertyValue("--otk-fg-3").trim(),
       stemBg: stem ? getComputedStyle(stem).backgroundImage : "",
+      resolvedTreeLine,
+      resolvedFg3,
+      boxColor: boxSvg ? getComputedStyle(boxSvg).color : "",
+      boxRectStroke: boxRect ? getComputedStyle(boxRect).stroke : "",
+      boxPathStroke: boxPath ? getComputedStyle(boxPath).stroke : "",
     };
   });
   expect(connector.token).toContain("color-mix");
   expect(connector.stemBg).toContain("repeating-linear-gradient");
   expect(connector.stemBg).not.toBe("none");
+  expect(connector.resolvedTreeLine).not.toBe("");
+  expect(connector.resolvedTreeLine).not.toBe(connector.resolvedFg3);
+  expect(connector.boxColor).toBe(connector.resolvedTreeLine);
+  expect(connector.boxRectStroke).toBe(connector.resolvedTreeLine);
+  expect(connector.boxPathStroke).toBe(connector.resolvedTreeLine);
+  expect(connector.stemBg).toContain(connector.resolvedTreeLine);
 
   for (const width of [216, 160] as const) {
     await state.product("layout.patch", { leftWidth: width });

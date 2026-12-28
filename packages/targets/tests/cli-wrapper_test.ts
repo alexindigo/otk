@@ -330,3 +330,54 @@ finally:
 assert cap_sleeps == [5.0, 10.0, 15.0, 15.0, 15.0]
 `);
 });
+
+Deno.test("cli-wrapper unit: ChunkedStreamWriter stops immediately with EarlyBrokerResponse when broker responds mid-upload", async () => {
+  await runPythonTest(`
+import importlib.util, socket, sys
+spec = importlib.util.spec_from_file_location("otk_cli", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+client_sock, server_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+try:
+    class FakeConn:
+        def __init__(self, sock):
+            self.sock = sock
+        def send(self, data):
+            self.sock.sendall(data)
+
+    writer = mod.ChunkedStreamWriter(FakeConn(client_sock))
+    # First chunk writes cleanly while server has not responded yet.
+    assert writer.write(b"hello") == 5
+    assert writer.total == 5
+    assert writer.early_response is False
+    assert server_sock.recv(64) == b"5\\r\\nhello\\r\\n"
+
+    # Server sends an early 413 response and stops reading.
+    server_sock.sendall(
+        b"HTTP/1.1 413 Payload Too Large\\r\\n"
+        b"Connection: close\\r\\n"
+        b"Content-Length: 2\\r\\n\\r\\n{}"
+    )
+
+    # Next write detects readability and raises EarlyBrokerResponse immediately.
+    try:
+        writer.write(b"world")
+        raise AssertionError("expected EarlyBrokerResponse")
+    except mod.EarlyBrokerResponse:
+        pass
+    assert writer.early_response is True
+    assert writer.total == 5
+
+    # Subsequent write/finish calls also raise immediately without sending more bytes.
+    for fn in (lambda: writer.write(b"more"), writer.finish):
+        try:
+            fn()
+            raise AssertionError("expected EarlyBrokerResponse")
+        except mod.EarlyBrokerResponse:
+            pass
+finally:
+    client_sock.close()
+    server_sock.close()
+`);
+});
