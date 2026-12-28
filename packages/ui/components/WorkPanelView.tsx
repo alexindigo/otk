@@ -113,6 +113,7 @@ export default function WorkPanelView(props: {
     | "state"
     | "interaction"
     | "nativeSource"
+    | "toolDetail"
     | "projection"
     | "prepareSource"
     | "residentSource"
@@ -266,6 +267,7 @@ export default function WorkPanelView(props: {
                   interaction={owner().interaction}
                   placement="workPanel"
                   nativeSource={owner().nativeSource}
+                  toolDetail={owner().toolDetail}
                 >
                   <ContentIdentityProvider
                     value={identity()}

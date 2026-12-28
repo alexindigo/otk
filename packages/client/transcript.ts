@@ -53,6 +53,7 @@ import {
   createNativeSources,
   type NativeSourceOwner,
 } from "./native-sources.ts";
+import { createToolDetails, type ToolDetailOwner } from "./tool-details.ts";
 import {
   compareMessages,
   isRealPrompt,
@@ -416,6 +417,8 @@ export interface TranscriptState {
   appendRevision?: number;
   temperature: Temperature;
   revision: number;
+  /** Counts authoritative newest-page / resume reconciliations for this transcript. */
+  headRevision?: number;
   messageIDs: string[];
   messagesByID: Record<string, Message>;
   replyIDs: string[];
@@ -487,6 +490,11 @@ export interface TranscriptOwner {
   nativeSource?(
     ref: string,
   ): NativeSourceOwner;
+  /** Borrow one on-demand detail resource for a collapsed tool part. */
+  toolDetail?(
+    messageID: string | undefined,
+    partID: string,
+  ): ToolDetailOwner;
   subscribe(listener: (state: TranscriptState) => void): () => void;
   /** Live completions in this open lifetime; snapshots/paging are silent. */
   onToolCompleted(
@@ -518,6 +526,8 @@ export interface TranscriptOwner {
 }
 /** Opened Source folds in one transcript lifetime, each a bounded preview. */
 const SOURCE_RESULTS = 64;
+/** Expanded collapsed tool details kept in memory per transcript lifetime. */
+const TOOL_DETAIL_RESULTS = 128;
 const missingMessage = () =>
   new RequestFailure({
     code: "message.missing",
@@ -720,6 +730,18 @@ export function createTranscript(
         ref,
       }, signal),
     limit: SOURCE_RESULTS,
+  });
+  const toolDetails = createToolDetails({
+    target,
+    reportOperation,
+    messages: () => projection.state.messagesByID,
+    load: (messageID, partID, signal) =>
+      connection(target.sidecarId).rpc.call("session.part", {
+        sessionID: target.sessionID,
+        messageID,
+        partID,
+      }, signal),
+    limit: TOOL_DETAIL_RESULTS,
   });
   const readProgress = createProgress(factory, environment);
   let readFacts: import("@otk/protocol").ProgressFacts | undefined;
@@ -1061,21 +1083,21 @@ export function createTranscript(
     // Structural location, not decoding an opaque ref, identifies this owner.
     if (op.op === "message.upsert") {
       sources.changed(op.message.id, undefined, op.message);
+      toolDetails.changed(op.message.id, undefined, op.message);
     } else if (
       "messageID" in op && op.messageID !== undefined &&
       ["part.upsert", "part.remove", "part.blocks", "message.clock"].includes(
         op.op,
       )
     ) {
-      sources.changed(
-        op.messageID,
-        op.op === "part.upsert"
-          ? op.part.id
-          : "partID" in op
-          ? op.partID
-          : undefined,
-        op.op === "part.upsert" ? op.part : undefined,
-      );
+      const partID = op.op === "part.upsert"
+        ? op.part.id
+        : "partID" in op
+        ? op.partID
+        : undefined;
+      const nextPart = op.op === "part.upsert" ? op.part : undefined;
+      sources.changed(op.messageID, partID, nextPart);
+      toolDetails.changed(op.messageID, partID, nextPart);
     }
     const recordBefore = projection.state.records;
     const projected = projection.apply(op);
@@ -1117,6 +1139,7 @@ export function createTranscript(
     presence: "unknown",
     temperature: "cold",
     revision: 0,
+    headRevision: 0,
     messageIDs: [],
     messagesByID: {},
     replyIDs: [],
@@ -1225,6 +1248,7 @@ export function createTranscript(
     state.turnPathCollapse = projection.state.turnPathCollapse;
     state.appendRevision = projection.state.appendRevision;
     sources.sync();
+    toolDetails.sync();
     const previousRecovery = state.recovering;
     state.recovering = state.content.recovering ?? [];
     state.presence = state.messageIDs.length || (creation && creationHasMessage)
@@ -1698,6 +1722,7 @@ export function createTranscript(
     resetReadRetry();
     uninterruptedLive = false;
     sources.invalidate();
+    toolDetails.invalidate();
     creation = false;
     missing = true;
     buffer = [];
@@ -1954,6 +1979,9 @@ export function createTranscript(
       draft.loading = false;
       draft.continuity = "ready";
       draft.syncState = "live";
+      if (cause !== "resume") {
+        draft.headRevision = (draft.headRevision ?? 0) + 1;
+      }
       if (clearLoad) draft.load = undefined;
     });
     // A resumed window is saved once its missed changes have applied.
@@ -2195,6 +2223,7 @@ export function createTranscript(
   }
   const resumeMiss = () => {
     sources.invalidate();
+    toolDetails.invalidate();
     if (
       shouldDeferBackgroundResumeMiss({
         temperature: state.temperature,
@@ -2287,6 +2316,7 @@ export function createTranscript(
       draft.serverHead = serverHead;
       draft.behind = reconciledHead.behind;
       draft.loadingNewer = false;
+      draft.headRevision = (draft.headRevision ?? 0) + 1;
     };
     if (delta.events.length) {
       setState((draft) => {
@@ -2706,6 +2736,7 @@ export function createTranscript(
       );
     },
     nativeSource: sources.get,
+    toolDetail: toolDetails.get,
     residentSource(messageID, text) {
       void binding.state.revision;
       void copyState.state.revision;
@@ -3189,6 +3220,7 @@ export function createTranscript(
           resetMutations();
           uninterruptedLive = false;
           sources.invalidate();
+          toolDetails.invalidate();
           missing = true;
           setState((draft) => {
             draft.serverHead = undefined;
@@ -3214,6 +3246,7 @@ export function createTranscript(
         clock = undefined;
         uninterruptedLive = false;
         sources.invalidate();
+        toolDetails.invalidate();
         missing = true;
         void reacquireNewest("invalidated");
         return;
@@ -3496,6 +3529,7 @@ export function createTranscript(
       retireScope?.(scope);
       retireDirectoryNotice();
       sources.stop();
+      toolDetails.stop();
       owner.temperature("cold");
     },
   };

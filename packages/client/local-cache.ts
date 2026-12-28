@@ -518,11 +518,27 @@ function compactCachePart(part: Part): Part {
   return preview;
 }
 
+/** Transient native inbox queue items are ephemeral live queue state, not
+ * committed transcript history, and must never persist in LocalCache. */
+export function isTransientInboxMessage(message: Message): boolean {
+  return (message.role === "user" && !!message.inbox) ||
+    message.source?.kind?.endsWith("/inbox") === true;
+}
+
+/** Strip transient native inbox queue items from cached transcript windows. */
+export function stripTransientInboxMessages(
+  items: readonly Message[],
+): Message[] {
+  return items.filter((message) => !isTransientInboxMessage(message));
+}
+
 /** Build a detached preview without storing large native payloads or tool results. */
 export function compactTranscriptForCache(
   items: readonly Message[],
 ): Message[] {
-  const preview = items.map(({ source: _source, parts, ...message }) => ({
+  const preview = stripTransientInboxMessages(items).map((
+    { source: _source, parts, ...message },
+  ) => ({
     ...message,
     parts: parts.map(compactCachePart),
   }));
@@ -564,8 +580,10 @@ export function buildCachedTranscript(
   facts: CachedTranscriptFacts,
   now: number,
 ): CachedTranscript {
+  const durable = stripTransientInboxMessages(messages);
+  const stripped = durable.length !== messages.length;
   const { items, bytes, compacted } = fitTranscriptBodies(
-    messages.slice(-MAX_CACHED_TRANSCRIPT_ITEMS),
+    durable.slice(-MAX_CACHED_TRANSCRIPT_ITEMS),
   );
   const kept = new Set(items.map(({ id }) => id));
   const { digests, resume, ...shown } = facts;
@@ -575,7 +593,9 @@ export function buildCachedTranscript(
   const saved = toPlainCacheValue<CachedTranscriptFacts>({
     ...shown,
     ...(exact.length ? { digests: Object.fromEntries(exact) } : {}),
-    ...(resume && !compacted.size && kept.has(resume.first) ? { resume } : {}),
+    ...(resume && !stripped && !compacted.size && kept.has(resume.first)
+      ? { resume }
+      : {}),
   });
   return {
     ...saved,
@@ -630,19 +650,28 @@ export function readCachedTranscript(
     entry.sessionID !== sessionID || !Array.isArray(entry.items) ||
     !entry.items.every(isCachedMessage)
   ) return;
-  const { items, bytes, viewedAt } = entry;
+  const { bytes, viewedAt } = entry;
+  const items = stripTransientInboxMessages(entry.items);
+  const stripped = items.length !== entry.items.length;
   const painted: CachedTranscript = {
     sessionID,
     items,
-    bytes: Number.isFinite(bytes) ? bytes! : estimateTranscriptBytes(items),
+    bytes: !stripped && Number.isFinite(bytes)
+      ? bytes!
+      : estimateTranscriptBytes(items),
     viewedAt: Number.isFinite(viewedAt) ? viewedAt! : 0,
   };
   if (entry.schema !== TRANSCRIPT_SNAPSHOT_SCHEMA) return painted;
-  const resume = readCachedResume(entry.resume, items);
-  return {
-    ...painted,
-    schema: entry.schema,
-    savedAt: entry.savedAt,
+  const kept = new Set(items.map(({ id }) => id));
+  const digests = entry.digests
+    ? (stripped
+      ? Object.fromEntries(
+        Object.entries(entry.digests).filter(([id]) => kept.has(id)),
+      )
+      : entry.digests)
+    : undefined;
+  const resume = stripped ? undefined : readCachedResume(entry.resume, items);
+  const facts: CachedTranscriptFacts = {
     ...(entry.info?.id === sessionID ? { info: entry.info } : {}),
     ...(Array.isArray(entry.questionTurns)
       ? { questionTurns: entry.questionTurns }
@@ -650,8 +679,22 @@ export function readCachedTranscript(
     ...(typeof entry.latestPrompt?.id === "string"
       ? { latestPrompt: entry.latestPrompt }
       : {}),
-    ...(entry.digests ? { digests: entry.digests } : {}),
+    ...(digests && (!stripped || Object.keys(digests).length)
+      ? { digests }
+      : {}),
     ...(resume ? { resume } : {}),
+  };
+  return {
+    ...painted,
+    ...facts,
+    schema: entry.schema,
+    savedAt: entry.savedAt,
+    ...(stripped && Object.keys(facts).length
+      ? {
+        bytes: painted.bytes +
+          new TextEncoder().encode(JSON.stringify(facts)).byteLength,
+      }
+      : {}),
   };
 }
 
@@ -1089,7 +1132,8 @@ export class LocalCache {
   async loadTranscript(
     sessionID: string,
   ): Promise<CachedTranscript | undefined> {
-    if (!this.#principal) return undefined;
+    const principal = this.#principal;
+    if (!principal) return undefined;
     const transcripts = this.#transcripts, reads = this.#reads;
     const hit = transcripts.get(sessionID);
     if (hit) return hit;
@@ -1097,18 +1141,29 @@ export class LocalCache {
     if (!reading) {
       reading = this.#storage.get<unknown>("transcripts", [
         this.serverOrigin,
-        this.#principal,
+        principal,
         sessionID,
-      ]).then((raw) => {
+      ]).then(async (raw) => {
         if (reads !== this.#reads) return undefined;
         const current = transcripts.get(sessionID);
         if (current) return current;
         if (reads.get(sessionID) !== reading) return undefined;
+        const rawItems =
+          Array.isArray((raw as Partial<CachedTranscript>)?.items)
+            ? (raw as Partial<CachedTranscript>).items!
+            : undefined;
         const value = readCachedTranscript(raw, sessionID);
         if (value) {
           transcripts.set(sessionID, value);
           this.#trimTranscripts();
           this.#onTranscript?.(value);
+          if (rawItems && value.items.length !== rawItems.length) {
+            await this.#storage.put(
+              "transcripts",
+              [this.serverOrigin, principal, sessionID],
+              value,
+            );
+          }
         }
         return value;
       }).finally(() => {
