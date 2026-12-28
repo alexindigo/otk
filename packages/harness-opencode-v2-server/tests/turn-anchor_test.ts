@@ -114,7 +114,7 @@ for (const source of ["subagent", "shell"] as const) {
           childID: "ses_child",
           state: "completed",
         }
-        : { source: "shell", shellID: "sh_1", state: "exited" },
+        : { source: "shell", shellID: "sh_1", jobID: "job_1", state: "exited" },
       time: { created: 4 },
     };
     const rows: NativeMessage[] = [

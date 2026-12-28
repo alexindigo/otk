@@ -40,7 +40,7 @@ Deno.test("resize views consume protocol bounds rather than copied numeric polic
     for (const node of source.all) {
       if (
         node.type === "NumericLiteral" &&
-        [48, 200, 248, 280, 320, 360, 480].includes(node.value)
+        [48, 160, 216, 280, 320, 360, 480].includes(node.value)
       ) errors.push(`${path}: ${node.value}`);
     }
   }

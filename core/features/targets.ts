@@ -257,6 +257,18 @@ export function poolLimitsOf(pool: TargetRecord): TargetPoolLimits {
   };
 }
 
+/** Compute the next sliding idle expiry for a fork without ever shortening its current TTL. */
+export function computeRenewedForkExpiry(
+  now: number,
+  currentExpiry: number,
+  idleTtlMs: number,
+): number {
+  if (!Number.isFinite(now) || !Number.isFinite(idleTtlMs) || idleTtlMs <= 0) {
+    return currentExpiry;
+  }
+  return Math.max(currentExpiry, Math.round(now + idleTtlMs));
+}
+
 export function validatePoolForkOverrides(
   poolCapability: TargetPoolCapability,
   pool: TargetRecord,
@@ -731,6 +743,7 @@ export class TargetsFeature implements FrameSource {
   readonly #providers = new Map<string, TargetProvider>();
   readonly #listeners = new Set<(frame: ServerFrame) => void>();
   readonly #hooks = new Set<TargetsFeatureHooks>();
+  readonly #creating = new Set<string>();
   readonly #destroying = new Map<string, Promise<DestroyForkResult>>();
   #knownGrants: Set<string>;
   #frame: TargetsFrame;
@@ -1201,94 +1214,138 @@ export class TargetsFeature implements FrameSource {
     }
     this.#publish();
 
-    let created;
+    this.#creating.add(instanceID);
     try {
-      created = await provider.pool.fork(
-        pool,
-        {
-          instanceID,
-          installID,
-          ttlExpiresAt,
-          ...(trimmedName ? { name: trimmedName } : {}),
-          ...(overrides ? { overrides } : {}),
-          recordDestroyMeta: (externalRef, destroyMeta) => {
-            if (
-              !this.store.checkpointForkResources(
-                instanceID,
-                externalRef,
-                destroyMeta,
-              )
-            ) {
-              throw new TargetError(
-                "cancelled",
-                "Target fork was destroyed during creation",
-                {
-                  status: 409,
-                },
-              );
-            }
+      let created;
+      try {
+        created = await provider.pool.fork(
+          pool,
+          {
+            instanceID,
+            installID,
+            ttlExpiresAt,
+            ...(trimmedName ? { name: trimmedName } : {}),
+            ...(overrides ? { overrides } : {}),
+            recordDestroyMeta: (externalRef, destroyMeta) => {
+              if (
+                !this.store.checkpointForkResources(
+                  instanceID,
+                  externalRef,
+                  destroyMeta,
+                )
+              ) {
+                throw new TargetError(
+                  "cancelled",
+                  "Target fork was destroyed during creation",
+                  {
+                    status: 409,
+                  },
+                );
+              }
+            },
           },
-        },
-        input.signal,
-      );
-    } catch (error) {
-      this.store.markForkFailed(instanceID);
-      this.#publish();
-      throw error;
-    }
-
-    const revokedMidFork = !this.isGrantedLive(scope, pool.id) ||
-      !this.store.get(pool.id);
-    const abortedMidFork = input.signal?.aborted === true;
-    if (revokedMidFork || abortedMidFork) {
-      // Persist destroy metadata first so any transient destroy error remains recoverable by the reaper.
-      this.store.markForkFailed(instanceID, {
-        externalRef: created.externalRef,
-        destroyMeta: created.destroyMeta,
-      });
-      this.#publish();
-      try {
-        await this.destroyFork(instanceID);
-      } catch {
-        // Leave `failed` row with full destroy metadata for reaper retry.
+          input.signal,
+        );
+      } catch (error) {
+        this.store.markForkFailed(instanceID);
+        this.#publish();
+        throw error;
       }
-      if (revokedMidFork) {
-        throw new TargetError("not_found", "Target not found", { status: 404 });
-      }
-      throw new TargetError("cancelled", "Target operation cancelled", {
-        status: 499,
-      });
-    }
 
-    const ready = this.store.markForkReady(
-      instanceID,
-      created.externalRef,
-      created.config,
-      created.destroyMeta,
-    );
-    if (!ready) {
-      // Concurrently transitioned out of `creating` (e.g. operator destroyed it mid-fork).
-      try {
-        await provider.pool.destroy(created.destroyMeta, created.externalRef);
-        this.store.deleteForkRecord(instanceID);
-      } catch {
+      const revokedMidFork = !this.isGrantedLive(scope, pool.id) ||
+        !this.store.get(pool.id);
+      const abortedMidFork = input.signal?.aborted === true;
+      if (revokedMidFork || abortedMidFork) {
+        // Persist destroy metadata first so any transient destroy error remains recoverable by the reaper.
         this.store.markForkFailed(instanceID, {
           externalRef: created.externalRef,
           destroyMeta: created.destroyMeta,
         });
+        this.#publish();
+        try {
+          await this.destroyFork(instanceID);
+        } catch {
+          // Leave `failed` row with full destroy metadata for reaper retry.
+        }
+        if (revokedMidFork) {
+          throw new TargetError("not_found", "Target not found", {
+            status: 404,
+          });
+        }
+        throw new TargetError("cancelled", "Target operation cancelled", {
+          status: 499,
+        });
+      }
+
+      const ready = this.store.markForkReady(
+        instanceID,
+        created.externalRef,
+        created.config,
+        created.destroyMeta,
+      );
+      if (!ready) {
+        // Concurrently transitioned out of `creating` (e.g. operator destroyed it mid-fork).
+        try {
+          await provider.pool.destroy(created.destroyMeta, created.externalRef);
+          this.store.deleteForkRecord(instanceID);
+        } catch {
+          this.store.markForkFailed(instanceID, {
+            externalRef: created.externalRef,
+            destroyMeta: created.destroyMeta,
+          });
+        }
+        this.#publish();
+        throw new TargetError(
+          "cancelled",
+          "Target fork was destroyed during creation",
+          { status: 409 },
+        );
       }
       this.#publish();
-      throw new TargetError(
-        "cancelled",
-        "Target fork was destroyed during creation",
-        { status: 409 },
-      );
+      return {
+        fork: ready,
+        workspace: provider.workspaceOf(ready.config),
+      };
+    } finally {
+      this.#creating.delete(instanceID);
     }
-    this.#publish();
-    return {
-      fork: ready,
-      workspace: provider.workspaceOf(ready.config),
-    };
+  }
+
+  /** Return true while an in-process `forkFromPool` call is actively creating `instanceID`. */
+  isCreatingFork(instanceID: string): boolean {
+    return this.#creating.has(instanceID);
+  }
+
+  /** Slide an active fork's idle TTL window forward (fast, synchronous, fail-safe). */
+  touchForkActivity(instanceID: string, now?: number): boolean {
+    try {
+      const fork = this.store.getFork(instanceID);
+      if (!fork || (fork.state !== "ready" && fork.state !== "creating")) {
+        return false;
+      }
+      const poolRow = this.store.get(fork.poolID);
+      const limits = poolRow ? poolLimitsOf(this.#record(poolRow)) : {
+        maxInstances: DEFAULT_POOL_MAX_INSTANCES,
+        maxScopeInstances: DEFAULT_POOL_MAX_INSTANCES,
+        defaultTtlHours: DEFAULT_POOL_DEFAULT_TTL_HOURS,
+        maxTtlHours: DEFAULT_POOL_MAX_TTL_HOURS,
+      };
+      const effectiveHours = Math.min(
+        limits.defaultTtlHours,
+        limits.maxTtlHours,
+      );
+      const idleTtlMs = Math.round(effectiveHours * 3_600_000);
+      const at = now ?? this.store.clock();
+      const nextExpiresAt = computeRenewedForkExpiry(
+        at,
+        fork.ttlExpiresAt,
+        idleTtlMs,
+      );
+      if (nextExpiresAt <= fork.ttlExpiresAt) return false;
+      return this.store.renewForkTtl(instanceID, nextExpiresAt);
+    } catch {
+      return false;
+    }
   }
 
   /** Single-flight compare-and-set fork destruction; deletes DB row ONLY after verified provider destruction. */

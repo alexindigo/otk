@@ -129,6 +129,7 @@ function DisclosureIcon(
     <span
       class={["otk-disclosure-icon", {
         "has-continuation": props.continuation,
+        "is-box": !props.chevron && !props.card,
         "is-card-lead": !!props.card,
       }]}
       aria-hidden="true"

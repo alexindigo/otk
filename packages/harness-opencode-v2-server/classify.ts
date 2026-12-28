@@ -433,13 +433,13 @@ function deriveMessage(
       parts: [
         activityPart(
           raw,
-          shellActivity(raw.status, raw.output?.output ?? "", {
+          userShellActivity(raw.status, raw.output?.output ?? "", {
             shellID: raw.shellID,
             command: raw.command,
             exit: raw.exit,
             size: raw.output?.size,
             truncated: raw.output?.truncated,
-          }),
+          }, "command"),
         ),
       ],
     };
@@ -699,6 +699,27 @@ function deriveMessage(
       };
     }
     if (meta.source === "shell") {
+      if (isUserShellSynthetic(meta)) {
+        const command = userShellSyntheticCommand(
+          raw.description,
+          raw.text,
+          text(meta.shellID),
+          state,
+        );
+        return {
+          ...common,
+          role: "context",
+          parts: [
+            activityPart(
+              raw,
+              userShellActivity(state, raw.text, {
+                ...meta,
+                ...(command !== undefined ? { command } : {}),
+              }, "synthetic"),
+            ),
+          ],
+        };
+      }
       return {
         ...common,
         role: "context",
@@ -713,6 +734,7 @@ function deriveMessage(
         ],
       };
     }
+    const outgoing = isOutgoingSynthetic(raw.description, meta);
     return {
       ...common,
       role: "context",
@@ -725,8 +747,8 @@ function deriveMessage(
         },
         title: raw.description?.trim() || "Context sent to model",
         layout: "row",
-        category: raw.description?.trim() ? "record" : "outgoing",
-        ...(!raw.description?.trim() ? { direction: "outgoing" as const } : {}),
+        category: outgoing ? "outgoing" : "record",
+        ...(outgoing ? { direction: "outgoing" as const } : {}),
         tone: meta.error ? "error" : "normal",
         body: raw.text,
         parameters: parameters(meta),
@@ -948,6 +970,89 @@ function resultState(key: string): ActivityState {
     },
   };
 }
+const USER_SHELL_PREFIX =
+  "The following shell command was executed by the user:\n";
+
+/** User-initiated `!` shell synthetics have no background job ID; model
+ * background shell jobs carry `jobID` and belong on the assistant side. */
+export function isUserShellSynthetic(meta: Record<string, unknown>): boolean {
+  return meta.source === "shell" && meta.jobID === undefined;
+}
+
+/** Extract the user-run command from a user shell synthetic record when native
+ * omits `description` and encodes `command="..."` on the envelope header. */
+export function userShellSyntheticCommand(
+  description: string | undefined,
+  body: string,
+  shellID?: string,
+  state?: string,
+): string | undefined {
+  const direct = description?.trim();
+  if (direct) return direct;
+  const rest = body.startsWith(USER_SHELL_PREFIX)
+    ? body.slice(USER_SHELL_PREFIX.length)
+    : body;
+  if (shellID && state) {
+    const prefix =
+      `<background-result kind="shell" id="${shellID}" state="${state}" command="`;
+    if (rest.startsWith(prefix)) {
+      const end = rest.indexOf('">\n', prefix.length);
+      if (end !== -1) {
+        const command = rest.slice(prefix.length, end).trim();
+        if (command) return command;
+      }
+    }
+  }
+  return undefined;
+}
+
+/** Undescribed synthetic context (continuations, migrated user expansions) and
+ * user-driven goal kickoffs are outgoing; described native notices and
+ * background jobs stay incoming records. */
+export function isOutgoingSynthetic(
+  description: string | undefined,
+  meta: Record<string, unknown>,
+): boolean {
+  if (meta.jobID !== undefined) return false;
+  if (meta.source === "goal") return true;
+  return !description?.trim();
+}
+
+/** Outgoing user-initiated `!` shell activity (distinct from model shell jobs). */
+export function userShellActivity(
+  state: string,
+  output: string,
+  facts: Record<string, unknown>,
+  origin: "command" | "synthetic",
+): Activity {
+  const cause = shellFailure({ ...facts, status: state }) ??
+      (state === "error" ? "Shell failed" : undefined),
+    failed = !!cause;
+  const rawCommand = text(facts.command)?.trim();
+  const detail = rawCommand
+    ? rawCommand.startsWith("!") ? rawCommand : `! ${rawCommand}`
+    : undefined;
+  const baseTitle = origin === "command"
+    ? "You ran shell"
+    : "Sent to model (shell)";
+  return {
+    kindLabel: origin === "command" ? "User shell" : "Shell sent to model",
+    summary: origin === "command"
+      ? { kind: "shell", noun: "shell command", plural: "shell commands" }
+      : { kind: "shell", noun: "shell result", plural: "shell results" },
+    work: { kind: "shell" },
+    title: cause ? `${baseTitle}: ${cause}` : baseTitle,
+    detail,
+    layout: "row",
+    direction: "outgoing",
+    category: "outgoing",
+    tone: failed ? "error" : "normal",
+    state: resultState(state),
+    parameters: parameters({ state, ...facts }),
+    body: output,
+  };
+}
+
 function shellActivity(
   state: string,
   output: string,

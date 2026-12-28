@@ -24,6 +24,22 @@ export function activityGroupHasContent(group: ActivityGroup): boolean {
   return !!(group.members.length || group.breakouts?.length);
 }
 
+/** Outgoing user-sent intervals render their right-aligned records directly,
+ * never behind a generic collapsed interval heading or on the assistant rail. */
+export function activityGroupDirectOutgoing(
+  group: Pick<ActivityGroup, "interval" | "direction">,
+): boolean {
+  return !!group.interval && group.direction === "outgoing";
+}
+
+/** Whether an interval group uses the left assistant TurnPath spine. */
+export function activityGroupUsesSpine(
+  group: Pick<ActivityGroup, "direction">,
+  stopCount: number,
+): boolean {
+  return group.direction !== "outgoing" && stopCount > 0;
+}
+
 export function activityGroupRenderable(
   group: ActivityGroup,
   disclosure: () => Pick<DisclosureState, "open" | "chosen">,

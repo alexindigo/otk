@@ -167,6 +167,10 @@ Deno.test("project row navigation borrows a row-wide Tree frame and omits the ar
 });
 
 Deno.test("program headings retain production type and compact row roles", async () => {
+  const theme = await Deno.readTextFile(
+    new URL("../theme.css", import.meta.url),
+  );
+  assert(theme.includes("--text-label: calc(10 * var(--otk-unit));"));
   const css = await Deno.readTextFile(
     new URL("../components/SectionLabel.css", import.meta.url),
   );
@@ -174,6 +178,75 @@ Deno.test("program headings retain production type and compact row roles", async
   assertMatch(css, /font: 400 var\(--text-label\)/);
   assertMatch(css, /letter-spacing: 0?\.08em;/);
   assert(!css.includes("padding-inline-start: var(--selection-mark)"));
+});
+
+Deno.test("sidebar tree and disclosure dotted connectors and boxes share the dimmed --tree-line-color token", async () => {
+  const theme = await Deno.readTextFile(
+    new URL("../theme.css", import.meta.url),
+  );
+  const tree = await Deno.readTextFile(
+    new URL("../components/Tree.css", import.meta.url),
+  );
+  const disclosure = await Deno.readTextFile(
+    new URL("../components/Disclosure.css", import.meta.url),
+  );
+  const disclosureTsx = await Deno.readTextFile(
+    new URL("../components/Disclosure.tsx", import.meta.url),
+  );
+  assert(
+    theme.includes(
+      "--tree-line-color: color-mix(in srgb, var(--otk-fg-3) 38%, transparent);",
+    ),
+    "theme.css must declare the canonical --tree-line-color token",
+  );
+  assert(
+    !tree.includes("--tree-line-color:"),
+    "Tree.css must not duplicate the --tree-line-color declaration",
+  );
+  assertEquals(
+    tree.match(/var\(--tree-line-color\)/g)?.length,
+    7,
+  );
+  assert(
+    !/repeating-linear-gradient\([^)]*var\(--otk-fg-3\)/.test(tree),
+    "Tree.css repeating-linear-gradient connectors must use --tree-line-color",
+  );
+  assert(
+    !/1px dotted var\(--otk-fg-3\)/.test(tree),
+    "Tree.css dotted border connectors must use --tree-line-color",
+  );
+  assert(
+    disclosure.includes(
+      "border-inline-start: 1px dotted var(--tree-line-color);",
+    ),
+  );
+  assert(
+    !/1px dotted var\(--otk-fg-3\)/.test(disclosure),
+    "Disclosure.css dotted continuation stem must use --tree-line-color",
+  );
+  assert(
+    disclosureTsx.includes('"is-box": !props.chevron && !props.card'),
+    "DisclosureIcon must mark +/- box icons with is-box",
+  );
+  assertMatch(
+    disclosure,
+    /\.otk-disclosure-icon:where\(:not\(\.is-card-lead\)\) svg\s*\{[^}]*color: var\(--otk-fg-3\);/,
+    "Chevron disclosure icons must keep --otk-fg-3",
+  );
+  assertMatch(
+    disclosure,
+    /\.otk-disclosure-icon\.is-box svg\s*\{[^}]*color: var\(--tree-line-color\);/,
+    "Box disclosure icons must use --tree-line-color",
+  );
+  const boxRuleIndex = disclosure.indexOf(".otk-disclosure-icon.is-box svg");
+  const framedRuleIndex = disclosure.indexOf(
+    ".otk-disclosure-button.is-framed > .otk-disclosure-icon svg",
+  );
+  assert(
+    boxRuleIndex !== -1 && framedRuleIndex !== -1 &&
+      boxRuleIndex < framedRuleIndex,
+    "Framed disclosure rule must follow .otk-disclosure-icon.is-box svg so framed buttons keep color: inherit",
+  );
 });
 
 Deno.test("header project leading content is injected and its lamp borrows the row's store", async () => {
