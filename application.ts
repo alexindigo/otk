@@ -808,6 +808,9 @@ export async function startApplication(
         migrating: rpc.migrating,
         directory: heldTranscripts.directory,
         heldTranscripts: heldTranscripts.store,
+        sessionReads: {
+          for: (target) => rpc.context.sessionReads.for(target),
+        },
         permissions: permissionStore,
         profileInstances: profileInstancesStore,
         promptLedger,
