@@ -252,6 +252,61 @@ export function newestCommittedWindow(
   return slice.map((id) => projection.state.messagesByID[id]);
 }
 
+/** Whether a live content op should schedule a debounced LocalCache write.
+ * Covers user/assistant/context terminal commits AND committed part/clock
+ * mutations so trailing response parts persist into LocalCache. */
+export function shouldScheduleCacheSave(
+  event: ContentOp,
+  unsaved: boolean,
+  isCommittedMessage: (messageID: string) => boolean = () => true,
+): boolean {
+  if (event.op === "message.upsert") {
+    const { message } = event;
+    if (!isCommittedMessage(message.id)) return false;
+    if (message.role === "user" && !message.inbox) return true;
+    if (isAssistantTerminal(message)) return true;
+    if (
+      (message.role === "context" || message.role === "assistant") &&
+      (message.runStatus?.state === "done" ||
+        message.runStatus?.state === "failed")
+    ) {
+      return true;
+    }
+    return false;
+  }
+  if (
+    event.op === "part.upsert" ||
+    event.op === "part.blocks" ||
+    event.op === "part.remove" ||
+    event.op === "message.clock"
+  ) {
+    return unsaved && isCommittedMessage(event.messageID);
+  }
+  return event.op === "message.remove" ||
+    event.op === "session.selection" ||
+    event.op === "session.revert";
+}
+
+/** Whether a live content op represents a confirmed terminal turn cut that
+ * should flush LocalCache immediately (after `lastClock` advances) so continuous
+ * streaming cannot indefinitely postpone the 500ms debounce timer. */
+export function shouldFlushCacheNow(
+  event: ContentOp,
+  isCommittedMessage: (messageID: string) => boolean = () => true,
+): boolean {
+  if (event.op === "session.error") {
+    return Boolean(event.error) || event.errorState !== undefined;
+  }
+  if (event.op === "message.upsert") {
+    const { message } = event;
+    if (!isCommittedMessage(message.id)) return false;
+    return (message.role === "context" || message.role === "assistant") &&
+      (message.runStatus?.state === "done" ||
+        message.runStatus?.state === "failed");
+  }
+  return false;
+}
+
 export function mergeQuestionTurns(
   retained: MessagePage["questionTurns"],
   page: Pick<MessagePage, "questionTurns" | "turns">,
@@ -1681,20 +1736,11 @@ export function createTranscript(
     environment.clearTimeout(cacheSaveTimer);
     cacheSaveTimer = undefined;
   }
+  const isCommittedMessage = (messageID: string): boolean =>
+    projection.materialized(messageID) && projection.committed(messageID);
   const scheduleCacheSave = (event: ContentOp) => {
     if (!cache?.principal || !hasBaseline || view === "deleted") return;
-    if (event.op === "message.upsert") {
-      const { message } = event;
-      if (
-        !projection.materialized(message.id) ||
-        !projection.committed(message.id) ||
-        !(message.role === "user" && !message.inbox ||
-          isAssistantTerminal(message))
-      ) return;
-    } else if (
-      event.op !== "message.remove" && event.op !== "session.selection" &&
-      event.op !== "session.revert"
-    ) return;
+    if (!shouldScheduleCacheSave(event, unsaved, isCommittedMessage)) return;
     saveSoon();
   };
   function saveSoon(): void {
@@ -2893,6 +2939,12 @@ export function createTranscript(
     if (restored) {
       persistCachedWindow();
       queueMicrotask(reserve);
+    } else if (
+      delta.events.some(({ event }) =>
+        shouldFlushCacheNow(event, isCommittedMessage)
+      )
+    ) {
+      persistCachedWindow();
     }
     if (
       state.behind && state.temperature === "screen" && !fetching && !missing
@@ -4125,6 +4177,9 @@ export function createTranscript(
             }
           });
           lastClock = clock;
+          if (shouldFlushCacheNow(frame.event, isCommittedMessage)) {
+            persistCachedWindow();
+          }
           if (
             frame.event.op === "message.upsert" ||
             frame.event.op === "message.remove"
