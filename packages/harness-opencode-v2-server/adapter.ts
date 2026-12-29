@@ -129,6 +129,7 @@ import {
   type WorkerSessionFactsBatch,
 } from "./resync-owners.ts";
 import { Messages, type NativeSession } from "./messages.ts";
+import { awaitSignal } from "./native-readiness.ts";
 import { localHistory } from "./history.ts";
 import { apiImageAttachment } from "./task-images.ts";
 
@@ -903,7 +904,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
       ? AbortSignal.any([lifetime, generation])
       : lifetime;
     signal.throwIfAborted();
-    const result = await reader(input, signal);
+    const result = await awaitSignal(reader(input, signal), signal);
     signal.throwIfAborted();
     const value = result.served ? result.value as T | undefined : undefined;
     return value?.native ? value : undefined;
@@ -1019,11 +1020,14 @@ export class OpencodeV2ServerAdapter implements Adapter {
     lane: "activity" | "background" = "background",
   ): Promise<LocalProjectsResult> {
     if (this.config.reader) {
-      const result = await this.config.reader(
-        {
-          member: "projects.seeds",
-          input: directory === undefined ? {} : { directory },
-        },
+      const result = await awaitSignal(
+        this.config.reader(
+          {
+            member: "projects.seeds",
+            input: directory === undefined ? {} : { directory },
+          },
+          signal,
+        ),
         signal,
       );
       if (result.served) {
@@ -1795,6 +1799,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
     if (reconnect) {
       await this.#activityReview;
       await this.#refresh?.stop();
+      signal.throwIfAborted();
       this.#metadataRefresh.clear();
       this.#activeRead = undefined;
       this.#refresh = new EventRefresh(
@@ -1958,8 +1963,11 @@ export class OpencodeV2ServerAdapter implements Adapter {
         active,
         readWorkerFacts: reader
           ? async (encodedIDs, readSignal) => {
-            const result = await reader(
-              { member: "sessions.facts", input: { ids: encodedIDs } },
+            const result = await awaitSignal(
+              reader(
+                { member: "sessions.facts", input: { ids: encodedIDs } },
+                readSignal,
+              ),
               readSignal,
             );
             return result.served

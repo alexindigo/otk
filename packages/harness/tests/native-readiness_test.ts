@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals } from "@std/assert";
-import { NativeReadiness } from "../native-readiness.ts";
+import { assertEquals, assertRejects } from "@std/assert";
+import { awaitSignal, NativeReadiness } from "../native-readiness.ts";
 
 Deno.test("a native permit wait exposes its lane before any exchange starts", async () => {
   const permit = Promise.withResolvers<() => void>();
@@ -32,4 +32,27 @@ Deno.test("a native permit wait exposes its lane before any exchange starts", as
     [undefined, undefined],
     [true, undefined],
   ]);
+});
+
+Deno.test("awaitSignal aborts a stalled permit wait and NativeReadiness releases a late grant once", async () => {
+  const late = Promise.withResolvers<() => void>();
+  const cancel = new AbortController();
+  const reason = new DOMException("aborted", "AbortError");
+  const direct = awaitSignal(late.promise, cancel.signal);
+  let releases = 0;
+  const readiness = new NativeReadiness((value) => value, () => late.promise);
+  const run = readiness.run(
+    cancel.signal,
+    () => Promise.resolve("ok"),
+    "interactive",
+  );
+  cancel.abort(reason);
+  assertEquals(await assertRejects(() => direct, DOMException), reason);
+  assertEquals(await assertRejects(() => run, DOMException), reason);
+  late.resolve(() => {
+    releases++;
+  });
+  await Promise.resolve();
+  await Promise.resolve();
+  assertEquals(releases, 1);
 });
