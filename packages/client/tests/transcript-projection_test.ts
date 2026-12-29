@@ -1566,4 +1566,35 @@ Deno.test("2.408: isInTurnActivityRecord, replyRunFactsForSlice, and projection 
     split.state.repliesByID["reply:p1:1"].runStatus?.state,
     "running",
   );
+
+  // Removing, parking, or retaining away the leading assistant a1 from
+  // [p1, a1, system, a2] rebuilds surviving reply runs before releasing the
+  // absorbed system row so orderGroup never reads deleted a1.
+  for (const mode of ["remove", "park", "retain"] as const) {
+    const leading = createTranscriptProjection();
+    const sys = systemRow("sys_between", 20);
+    leading.reset([prompt, step("a1", "p1", 10), sys, step("a2", "p1", 30)]);
+    assertEquals(leading.state.repliesByID["reply:p1"].messageIDs, [
+      "a1",
+      "sys_between",
+      "a2",
+    ]);
+    assertEquals(leading.state.repliesByID["sys_between"], undefined);
+    if (mode === "remove") {
+      leading.apply({ op: "message.remove", messageID: "a1" });
+    } else if (mode === "park") {
+      leading.park(["a1"]);
+    } else {
+      leading.retain(new Set(["p1", "sys_between", "a2"]));
+    }
+    assertEquals(leading.state.replyIDs, ["p1", "sys_between", "reply:p1"]);
+    assertEquals(
+      leading.state.repliesByID["sys_between"]?.messageIDs,
+      ["sys_between"],
+    );
+    assertEquals(
+      leading.state.repliesByID["reply:p1"]?.messageIDs,
+      ["a2"],
+    );
+  }
 });

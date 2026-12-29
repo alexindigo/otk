@@ -9,7 +9,10 @@ import {
   scalarMessage,
   TranscriptReads,
 } from "../transcript-reads.ts";
-import { resolveActiveTurnReplyTo } from "../transcript.ts";
+import {
+  resolveActiveTurnReplyTo,
+  shouldApplyOpenTurnSnapshot,
+} from "../transcript.ts";
 import type { Messages, NativeMessage } from "../messages.ts";
 
 Deno.test("requestPatterns extracts unique non-empty strings from patterns or resources", () => {
@@ -383,6 +386,86 @@ Deno.test("2.408: advanceOpenTurn, resolveMidTurnReplyTo, resolveActiveTurnReply
     })!;
     assertEquals(openSql.contexts.sys_mid.replyTo, "u1");
     assertEquals(openSql.metadata.openTurn, "u1");
+  } finally {
+    db.close();
+  }
+});
+
+Deno.test("2.408: explicit native parentID on assistant governs openTurn for following system row in scanned and SQL paths", () => {
+  assertEquals(shouldApplyOpenTurnSnapshot(0, 0), true);
+  assertEquals(shouldApplyOpenTurnSnapshot(0, 1), false);
+
+  const rawRows: NativeMessage[] = [
+    { id: "u1", type: "user", text: "First prompt", time: { created: 10 } },
+    { id: "u2", type: "user", text: "Queued prompt", time: { created: 20 } },
+    {
+      id: "a1",
+      type: "assistant",
+      agent: "build",
+      model: { providerID: "p", id: "m" },
+      metadata: { parentID: "u1" },
+      content: [],
+      time: { created: 30, completed: 40 },
+    },
+    {
+      id: "sys_after_a1",
+      type: "system",
+      description: "Instructions updated",
+      text: "System update during u1",
+      time: { created: 50 },
+    },
+  ];
+  const scalars = rawRows.map((row, idx) => scalarMessage(row, idx + 1));
+  assertEquals(scalars[2].parentID, "u1");
+  assertEquals(
+    advanceOpenTurn("u2", scalars[2], "u2"),
+    "u1",
+  );
+  const scanned = factsFrom(scalars, ["a1", "sys_after_a1"]);
+  assertEquals(scanned.contexts.sys_after_a1.replyTo, "u1");
+  assertEquals(scanned.metadata.openTurn, "u1");
+
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec(`
+      CREATE TABLE session_message (
+        session_id TEXT NOT NULL,
+        id TEXT NOT NULL,
+        type TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        time_created INTEGER NOT NULL,
+        data TEXT NOT NULL
+      );
+      CREATE TABLE session_part (
+        session_id TEXT NOT NULL,
+        message_id TEXT NOT NULL,
+        type TEXT NOT NULL,
+        ordinal INTEGER NOT NULL,
+        data TEXT NOT NULL
+      );
+    `);
+    const insert = db.prepare(
+      "INSERT INTO session_message (session_id, id, type, seq, time_created, data) VALUES (?, ?, ?, ?, ?, ?)",
+    );
+    rawRows.forEach((row, index) => {
+      insert.run(
+        "ses_parent",
+        row.id,
+        row.type,
+        index + 1,
+        row.time.created,
+        JSON.stringify(row),
+      );
+    });
+    const reads = new TranscriptReads({} as Messages, () => db);
+    const headers = reads.sqlHeaders("opcv2-ses_parent", undefined, 10)!;
+    assertEquals(headers.find((h) => h.id === "a1")?.parentID, "u1");
+    const sqlResult = reads.sqlFacts({
+      sessionID: "opcv2-ses_parent",
+      messages: ["a1", "sys_after_a1"],
+    })!;
+    assertEquals(sqlResult.contexts.sys_after_a1.replyTo, "u1");
+    assertEquals(sqlResult.metadata.openTurn, "u1");
   } finally {
     db.close();
   }

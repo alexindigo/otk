@@ -86,6 +86,8 @@ export interface ScalarMessage {
   images?: DigestImageFact[];
   id: string;
   type: NativeMessage["type"];
+  /** Explicit native parent turn ID (`metadata.parentID`) on assistant rows. */
+  parentID?: string;
   syntheticSource?: TurnAnchorSyntheticSource;
   seq: number;
   created: number;
@@ -148,6 +150,9 @@ export function scalarMessage(
   replyTo?: string,
 ): ScalarMessage {
   const model = "model" in raw && raw.model ? raw.model : undefined;
+  const parentID = raw.type === "assistant"
+    ? text(record(raw.metadata).parentID)
+    : undefined;
   const syntheticSource = raw.type === "synthetic"
     ? syntheticSourceFromMetadata(raw.metadata)
     : undefined;
@@ -155,6 +160,7 @@ export function scalarMessage(
     images: nativeImageFacts(raw),
     id: raw.id,
     type: raw.type,
+    ...(parentID ? { parentID } : {}),
     ...(syntheticSource ? { syntheticSource } : {}),
     seq,
     created: millis(raw.time.created),
@@ -262,21 +268,35 @@ const TURN_CLOSING_TYPES = new Set<string>([
   "location-switched",
 ]);
 
-/** Advance the open-turn tracker across chronological native messages. */
+/** Advance the open-turn tracker across chronological native messages,
+ * honoring explicit native `parentID` provenance on assistant rows. */
 export function advanceOpenTurn(
   openTurn: string | undefined,
   row: {
     id: string;
     type: string;
+    parentID?: string;
     syntheticSource?: unknown;
     metadata?: unknown;
   },
   turnAnchor: string | undefined,
 ): string | undefined {
   if (isTurnAnchorMessage(row)) return row.id;
-  if (row.type === "assistant") return turnAnchor ?? row.id;
+  if (row.type === "assistant") {
+    return row.parentID ?? text(record(row.metadata).parentID) ?? turnAnchor ??
+      row.id;
+  }
   if (TURN_CLOSING_TYPES.has(row.type)) return undefined;
   return openTurn;
+}
+
+/** SQL expression matching `advanceOpenTurn` for the latest state-bearing row `alias`. */
+function openTurnExprSQL(alias: string): string {
+  return `CASE WHEN ${
+    turnAnchorSQL(alias)
+  } THEN ${alias}.id WHEN ${alias}.type='assistant' THEN COALESCE(CASE WHEN json_valid(${alias}.data) AND json_type(${alias}.data,'$.metadata.parentID')='text' THEN json_extract(${alias}.data,'$.metadata.parentID') ELSE NULL END,(SELECT u.id FROM session_message u WHERE u.session_id=${alias}.session_id AND ${
+    turnAnchorSQL("u")
+  } AND u.seq<=${alias}.seq ORDER BY u.seq DESC LIMIT 1),${alias}.id) ELSE NULL END`;
 }
 
 /** Resolve `replyTo` for a native row: assistant/idle always attach to the
@@ -624,6 +644,7 @@ export class TranscriptReads {
       json_extract(CASE WHEN json_valid(data) THEN data ELSE '{}' END,'$.model') AS model,
       json_extract(CASE WHEN json_valid(data) THEN data ELSE '{}' END,'$.cost') AS cost,
       json_extract(CASE WHEN json_valid(data) THEN data ELSE '{}' END,'$.tokens') AS tokens,
+      CASE WHEN m.type='assistant' AND json_valid(data) AND json_type(data,'$.metadata.parentID')='text' THEN json_extract(data,'$.metadata.parentID') ELSE NULL END AS parent_id,
       CASE WHEN m.type='synthetic' AND json_valid(data) THEN json_extract(data,'$.metadata.source') ELSE NULL END AS synthetic_source,
       (SELECT u.id FROM session_message u WHERE u.session_id=m.session_id AND ${
       turnAnchorSQL("u")
@@ -642,6 +663,7 @@ export class TranscriptReads {
     const images = sqlImageFacts(sql, sessionID, rows.map((r) => String(r.id)));
     return rows.map((r) => {
       const model = r.model ? record(parseJson(String(r.model))) : {};
+      const parentID = text(r.parent_id);
       const syntheticSource = isSyntheticTurnAnchorSource(r.synthetic_source)
         ? r.synthetic_source
         : undefined;
@@ -649,6 +671,7 @@ export class TranscriptReads {
         images: images.get(String(r.id)),
         id: String(r.id),
         type: r.type as NativeMessage["type"],
+        ...(parentID ? { parentID } : {}),
         ...(syntheticSource ? { syntheticSource } : {}),
         seq: Number(r.seq),
         created: r.native_created == null
@@ -891,11 +914,7 @@ export class TranscriptReads {
       } AND m.seq<? ORDER BY m.seq DESC LIMIT 1`,
     ).get(sid, end);
     const latestOpenTurnRow = sql.prepare(
-      `SELECT CASE WHEN ${
-        turnAnchorSQL("s")
-      } OR s.type='assistant' THEN COALESCE((SELECT u.id FROM session_message u WHERE u.session_id=s.session_id AND ${
-        turnAnchorSQL("u")
-      } AND u.seq<=s.seq ORDER BY u.seq DESC LIMIT 1), s.id) ELSE NULL END AS open_turn
+      `SELECT ${openTurnExprSQL("s")} AS open_turn
       FROM session_message s
       WHERE s.session_id=? AND s.seq<? AND (${
         turnAnchorSQL("s")
@@ -915,11 +934,7 @@ export class TranscriptReads {
       turnAnchorSQL("u")
     } AND u.seq<=m.seq ORDER BY u.seq DESC LIMIT 1) AS turn_id,
       CASE WHEN m.type='system' THEN (
-        SELECT CASE WHEN ${
-      turnAnchorSQL("s")
-    } OR s.type='assistant' THEN COALESCE((SELECT u.id FROM session_message u WHERE u.session_id=m.session_id AND ${
-      turnAnchorSQL("u")
-    } AND u.seq<=s.seq ORDER BY u.seq DESC LIMIT 1), s.id) ELSE NULL END
+        SELECT ${openTurnExprSQL("s")}
         FROM session_message s
         WHERE s.session_id=m.session_id AND s.seq<m.seq AND (${
       turnAnchorSQL("s")

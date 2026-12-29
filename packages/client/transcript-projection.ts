@@ -1104,9 +1104,6 @@ export function createTranscriptProjection(): TranscriptProjection {
         absorbedBy.set(id, baseKey);
       }
     }
-    releaseAbsorbed(baseKey, nextAbsorbed);
-    if (nextAbsorbed.size) baseAbsorbed.set(baseKey, nextAbsorbed);
-    else baseAbsorbed.delete(baseKey);
     const nextKeys = runs.map((run) => run.key);
     const kept = new Set(nextKeys);
     for (const oldKey of oldKeys) {
@@ -1133,6 +1130,9 @@ export function createTranscriptProjection(): TranscriptProjection {
         isTailRun,
       );
     }
+    releaseAbsorbed(baseKey, nextAbsorbed);
+    if (nextAbsorbed.size) baseAbsorbed.set(baseKey, nextAbsorbed);
+    else baseAbsorbed.delete(baseKey);
   };
   const indexParts = (message: Message) => {
     clearHelper(message.id);
