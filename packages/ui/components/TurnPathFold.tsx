@@ -127,7 +127,7 @@ function TurnPathFoldDisclosure(props: {
               <span
                 class="otk-turn-path-fold-badge"
                 role="img"
-                title={badge().label}
+                title={badge().details ?? badge().label}
                 aria-label={badge().label}
               >
                 <TurnPathMark kind={badge().kind} inline />

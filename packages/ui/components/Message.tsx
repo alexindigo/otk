@@ -8,6 +8,7 @@ import {
   messageOutcomeAt,
   messageTimeValue,
   partitionProgressiveTurnSteps,
+  selectExecutionStoppingFailures,
   shouldCompactTurnSteps,
   shouldShowEmptyProsePlaceholder,
   shouldShowReplyRow,
@@ -438,6 +439,7 @@ export default function Message(
         ownerID: props.ownerID ?? props.message.id,
         segments: segments(),
         runs: props.work?.runs.runs,
+        runStatus: props.runStatus,
         showWorkStrip: !!props.work?.runs.showStrip,
         workSummary: props.work?.runs.summary,
         workActionText: props.work?.runs.actionText,
@@ -448,8 +450,14 @@ export default function Message(
       : undefined
   );
   const isTailRun = () => props.isTailRun !== false;
+  const endFailedRuns = createMemo(function visibleEndFailedRuns() {
+    return selectExecutionStoppingFailures(props.work?.runs.failed ?? [], {
+      runStatus: props.runStatus,
+      segments: segments(),
+    });
+  });
   const hasFailedRuns = () =>
-    !!(props.work?.runs.showStrip && props.work.runs.failed.length);
+    !!(props.work?.runs.showStrip && endFailedRuns().length);
   const hasSliceEndRow = () =>
     isTailRun() || !!(props.work?.runs.showStrip && props.work);
   const readToolDetail = useToolDetail();
@@ -831,7 +839,7 @@ export default function Message(
                     >
                       {(work) => (
                         <For
-                          each={work().runs.failed}
+                          each={endFailedRuns()}
                           keyed={(run) => run.key}
                         >
                           {(run, index) => {
@@ -851,7 +859,7 @@ export default function Message(
                                 )}
                                 last={!props.connectBelow &&
                                   !(hasSliceEndRow() && turnPath()?.end) &&
-                                  index() === work().runs.failed.length - 1}
+                                  index() === endFailedRuns().length - 1}
                                 onBeadClick={show}
                               >
                                 <Show
@@ -862,7 +870,7 @@ export default function Message(
                                         run(),
                                         show,
                                       )}
-                                      summaryOnly
+                                      fullReason
                                       signal={false}
                                     />
                                   }

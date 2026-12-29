@@ -5,7 +5,9 @@ import {
   assertStrictEquals,
 } from "@std/assert";
 import {
+  projectReplyTurnPath,
   type RetryEvidence,
+  selectExecutionStoppingFailures,
   toolFailureEvidence,
   type TranscriptReply,
 } from "@otk/client";
@@ -155,6 +157,42 @@ Deno.test("consecutive identical failures keep all 49 records in one Work run", 
   assertEquals(ids.map(work.runOf), ids.map(() => "attempt-0"));
   assertEquals(work.actions, 49);
   assertEquals(work.failedText, ", 49 failed");
+});
+
+Deno.test("recovered repeated failures fold into steps without losing any Work log record", () => {
+  const { parts, add, fail, project } = failureFixture();
+  for (const id of ["first", "second", "third"]) fail(id);
+  add({
+    id: "recovered",
+    kind: "text",
+    synthetic: false,
+    blocks: [{ b: "paragraph", inline: [{ i: "text", text: "Completed." }] }],
+  }, { prose: true });
+  const work = project();
+  const segments = [{ messageID: "reply", parts }];
+  assertEquals(
+    selectExecutionStoppingFailures(work.failed, { segments }),
+    [],
+  );
+  const path = projectReplyTurnPath({
+    ownerID: "reply",
+    runs: work.runs,
+    segments,
+  });
+  assertEquals(
+    path.before.map((stop) => [
+      stop.kind,
+      stop.executionState,
+      stop.occurrenceCount,
+    ]),
+    [["error", "completed", 3]],
+  );
+  assertEquals(work.failed[0].partIDs, ["first", "second", "third"]);
+  assertEquals(
+    work.row("first")?.records.map((part) => part.id),
+    ["first", "second", "third"],
+  );
+  assertEquals(work.failed[0].repeatedFailure?.occurrences.length, 3);
 });
 
 Deno.test("different tools, failure kinds, messages and intervening records break failure groups", () => {

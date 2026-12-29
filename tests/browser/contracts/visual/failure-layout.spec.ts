@@ -7,6 +7,51 @@ test.use({
   timezoneId: "America/Los_Angeles",
 });
 
+test("messages.execution-stopping-errors-only", {
+  tag: ["@visual", "@isolated", "@messages"],
+}, async ({ isolatedState: state, page }) => {
+  await page.goto(
+    `${state.url}/?scene=failure-layout&surface=execution-errors`,
+  );
+  await expect(page.locator("html")).toHaveAttribute("data-ready", "true");
+  const recovered = page.locator('[data-message="recovered"]');
+  await expect(recovered.locator(".otk-reply-end .otk-turn-path-row.is-error"))
+    .toHaveCount(0);
+  await expect(recovered.locator(".otk-reply-end .otk-failure-content"))
+    .toHaveCount(0);
+  const fold = recovered.getByRole("button", { name: "2 steps", exact: true });
+  await expect(fold).toHaveAttribute("aria-expanded", "false");
+  const badge = fold.getByRole("img", { name: "1 error", exact: true });
+  await expect(badge).toContainText("x 1");
+  await expect(badge).toHaveAttribute("title", /Run grep - Exit code 1/);
+  await fold.click();
+  await expect(fold).toHaveAttribute("aria-expanded", "true");
+  const error = recovered.locator('[data-turn-path-kind="error"]');
+  await expect(error).toBeVisible();
+  await error.getByRole("button", { name: "Run grep", exact: true }).click();
+  await expect(error).toContainText("Full retained shell output");
+  await expect(error).toContainText("Complete diagnostic:");
+  for (const width of [1440, 360]) {
+    await page.setViewportSize({ width, height: 1100 });
+    for (const id of ["stopped", "stopped-repeated"]) {
+      const end = page.locator(`[data-message="${id}"] .otk-reply-end`);
+      const reason = end.locator(".otk-failure-main-reason").first();
+      await expect(reason).toBeVisible();
+      await expect(reason).toContainText(
+        "without losing this explanatory line.",
+      );
+      await expect(end.locator(".is-summary-only")).toHaveCount(0);
+      await expect(
+        end.getByRole("button", { name: "Show in Work log", exact: true })
+          .first(),
+      ).toBeVisible();
+      expect(
+        await reason.evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+      ).toBe(true);
+    }
+  }
+});
+
 test("visual.record-tree-content-gutter-preserves-both-artwork-axes", {
   tag: ["@visual", "@isolated", "@messages"],
 }, async ({ isolatedState: state, page }) => {

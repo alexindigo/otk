@@ -30,15 +30,17 @@ const badgeKinds = [
   ["event", "event"],
 ] as const;
 type BadgeKind = typeof badgeKinds[number][0];
-type StopFact = Pick<
-  TurnPathStop,
-  | "kind"
-  | "occurrenceCount"
-  | "skills"
-  | "records"
-  | "toolDetails"
-  | "completion"
->;
+type StopFact =
+  & Pick<
+    TurnPathStop,
+    | "kind"
+    | "occurrenceCount"
+    | "skills"
+    | "records"
+    | "toolDetails"
+    | "completion"
+  >
+  & Partial<Pick<TurnPathStop, "label" | "detail">>;
 
 export type ProgressiveStopFact =
   & Pick<
@@ -87,6 +89,7 @@ export interface TurnPathBadge {
   kind: BadgeKind;
   count: number;
   label: string;
+  details?: string;
 }
 
 export function turnPathStopCount(
@@ -119,7 +122,7 @@ export function isStopFoldBreakout(
     return true;
   }
   if (
-    stop.kind === "error" ||
+    stop.kind === "error" && stop.executionState !== "completed" ||
     stop.kind === "permission-pending" ||
     stop.kind === "permission-rejected"
   ) {
@@ -288,16 +291,29 @@ export function aggregateTurnPathBadges(
   stops: Iterable<StopFact>,
 ): TurnPathBadge[] {
   const counts = new Map<TurnPathKind, number>();
+  const errors = new Set<string>();
   for (const stop of stops) {
     if (stop.completion) continue;
     counts.set(
       stop.kind,
       (counts.get(stop.kind) ?? 0) + turnPathStopCount(stop),
     );
+    if (stop.kind === "error" && stop.label) {
+      errors.add(stop.detail ? `${stop.label} - ${stop.detail}` : stop.label);
+    }
   }
   return badgeKinds.flatMap(([kind, noun]) => {
     const count = counts.get(kind);
-    return count ? [{ kind, count, label: countLabel(count, noun) }] : [];
+    return count
+      ? [{
+        kind,
+        count,
+        label: countLabel(count, noun),
+        ...(kind === "error" && errors.size
+          ? { details: [...errors].join("\n") }
+          : {}),
+      }]
+      : [];
   });
 }
 

@@ -10,6 +10,7 @@ import {
   type Derived,
   knownDerived,
   type Message as MessageData,
+  type Part,
   type PublicFailure,
   type UsageSummary,
 } from "@otk/protocol";
@@ -160,6 +161,94 @@ const records: MessageData[] = [
   },
 ];
 
+/** Exercise the real reply/step consumers with retained failed-tool payloads. */
+function FailureTurn(props: { stopped: boolean; repeated?: boolean }) {
+  const id = props.stopped
+    ? props.repeated ? "stopped-repeated" : "stopped"
+    : "recovered";
+  const reason =
+    "Exit code 1: grep found no matching record.\nComplete diagnostic: the requested file was inspected without losing this explanatory line.";
+  const tool: Part = {
+    id: `${id}:grep`,
+    kind: "tool",
+    call: {
+      tool: "bash",
+      callID: `${id}:grep`,
+      command: "grep needle retained.txt",
+      status: "error",
+      error: reason,
+      output: "Full retained shell output",
+      time: { start: at, end: at + 1 },
+    },
+  };
+  const text: Part = {
+    id: `${id}:text`,
+    kind: "text",
+    synthetic: false,
+    blocks: [{
+      b: "paragraph",
+      inline: [{
+        i: "text",
+        text: "The agent continued and completed the task.",
+      }],
+    }],
+  };
+  const parts = props.stopped
+    ? props.repeated ? [tool, { ...tool, id: `${id}:again` }] : [tool]
+    : [tool, { kind: "meta", id: `${id}:check` } as Part, text];
+  const segments = [{ messageID: id, parts }];
+  const runStatus = props.stopped
+    ? {
+      turnID: id,
+      at: at + 2,
+      state: "failed" as const,
+      cause: reason,
+    }
+    : undefined;
+  const runs = workRuns({
+    parts,
+    segments,
+    terminal: true,
+    now: at + 2,
+    presentation: function failureTurnPresentation(part) {
+      if (part.kind === "text") return { hidden: true };
+      return {
+        work: { start: at, end: at + 1 },
+        run: {
+          label: part.kind === "tool" ? "Run grep" : "Check result",
+          ...(part.kind === "tool"
+            ? {
+              failureReason: reason,
+              toolError: { tool: "bash", kind: "error", message: reason },
+            }
+            : {}),
+        },
+      };
+    },
+  });
+  return (
+    <Message
+      message={{ ...base, id, parts, time: { created: at, completed: at + 2 } }}
+      segments={segments}
+      runStatus={runStatus}
+      prefs={DEFAULT_PREFS}
+      permissions={[]}
+      queued={false}
+      onOpenChild={() => {}}
+      work={{
+        runs,
+        shown: false,
+        action: () => ({
+          availability: () => ({ available: true }),
+          subscribe: () => () => {},
+          run: () => Promise.resolve({ kind: "shown" }),
+        }),
+        onFeedback: () => {},
+      }}
+    />
+  );
+}
+
 /** Shared production consumers with fixed facts for placement/geometry regression. */
 export default function FailureLayout() {
   const tree = createDisclosures({ factory: solidState });
@@ -177,6 +266,15 @@ export default function FailureLayout() {
       onOpenChild={() => {}}
     />
   );
+  if (surface === "execution-errors") {
+    return (
+      <section class="error-review-run">
+        <FailureTurn stopped={false} />
+        <FailureTurn stopped />
+        <FailureTurn stopped repeated />
+      </section>
+    );
+  }
   if (surface === "metadata") {
     const user: MessageData = {
       id: "user-queued",

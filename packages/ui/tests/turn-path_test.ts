@@ -302,7 +302,7 @@ Deno.test("formatTurnPathTiming combines clock start time and elapsed duration v
   assertEquals(formatTurnPathTiming(100, 1800), "1.8s");
 });
 
-Deno.test("turnPathRunStop and turnPathErrorStop carry real timing and skip failed runs from tool chips", () => {
+Deno.test("turnPathRunStop and turnPathErrorStop carry real timing and reserve terminal failures for the reply end", () => {
   const timed = turnPathRunStop(
     "reply:u1",
     run({ key: "r-time", start: 1000, end: 2800 }),
@@ -353,6 +353,12 @@ Deno.test("turnPathRunStop and turnPathErrorStop carry real timing and skip fail
     showWorkStrip: true,
     replyStartedAt: 1000,
     replyDurationMs: 2800,
+    runStatus: {
+      turnID: "u1",
+      state: "failed",
+      at: 3800,
+      cause: "Exited with code 7",
+    },
   });
   assertEquals(path.before.map((s) => s.runKey), ["r-ok"]);
   assertEquals(path.after, []);
@@ -1491,7 +1497,7 @@ Deno.test("skillStopPayload, turnPathRunStop, and projectReplyTurnPath classify 
     undefined,
   );
 
-  // projectReplyTurnPath emits kind="skill" before/after prose and skips failed skill runs.
+  // Failed skill calls are inspectable errors, not fatal agent execution errors.
   const path = projectReplyTurnPath({
     ownerID: "reply:u1",
     segments: [{
@@ -1522,6 +1528,7 @@ Deno.test("skillStopPayload, turnPathRunStop, and projectReplyTurnPath classify 
   ]);
   assertEquals(path.after.map((s) => [s.kind, s.label]), [
     ["skill", "plan-fidelity"],
+    ["error", "Load skill missing-skill"],
   ]);
 });
 
