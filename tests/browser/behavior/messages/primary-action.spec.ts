@@ -5,6 +5,7 @@ import { expectPrompt, promptBox, promptValue } from "../../support/prompt.ts";
 import { expect, test } from "../../fixtures/evidence.ts";
 import { patchHarnessCapabilities } from "../../fixtures/harness-roster.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
+import { parseWsTestFrame } from "../../../support/ws-frame.ts";
 import { completeUpload, holdUploads, upload } from "../../pages/composer.ts";
 import {
   primarySlot,
@@ -287,12 +288,12 @@ test(
     await page.routeWebSocket("**/ws", (socket) => {
       const server = socket.connectToServer();
       socket.onMessage((message) => {
-        const frame = JSON.parse(message.toString());
+        const frame = parseWsTestFrame(message);
         if (frame.method === "session.outbox.enqueue") prompts++;
         server.send(message);
       });
       server.onMessage((message) => {
-        const frame = JSON.parse(message.toString()) as ServerFrame;
+        const frame = parseWsTestFrame<ServerFrame>(message);
         if (frame.t !== "welcome" && frame.t !== "harness") {
           return socket.send(message);
         }

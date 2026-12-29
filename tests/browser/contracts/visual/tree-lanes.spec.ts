@@ -5,6 +5,7 @@ import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
 import { seed } from "../../pages/attention.ts";
+import { parseWsTestFrame } from "../../../support/ws-frame.ts";
 import {
   openWork,
   revealAcquired,
@@ -48,7 +49,7 @@ async function includeNestedWork(page: Page) {
   await page.routeWebSocket("**/ws", (client) => {
     const server = client.connectToServer();
     server.onMessage((data) => {
-      const frame = JSON.parse(data.toString());
+      const frame = parseWsTestFrame(data);
       const items: Message[] | undefined = frame.t === "load.chunk" &&
           frame.data.kind === "message-page"
         ? frame.data.page?.items

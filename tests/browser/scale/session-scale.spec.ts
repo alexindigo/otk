@@ -3,6 +3,7 @@ import { promptBox } from "../support/prompt.ts";
 import { isolatedTest as test } from "../fixtures/isolated.ts";
 import { expect } from "../fixtures/evidence.ts";
 import { type ScaleFrame, scaleWire } from "../fixtures/scale-wire.ts";
+import { browserWsDecodeHelperSource } from "../../support/ws-frame.ts";
 import {
   assertReadDemand,
   requestReads,
@@ -209,11 +210,12 @@ test(
       runs: unknown[] = [],
       observations: Record<string, unknown> = {};
     await page.addInitScript(`(()=>{
+    ${browserWsDecodeHelperSource()}
     const Native=WebSocket,titles=new Map(${
       JSON.stringify(sessions.slice(0, 251).map(({ id, title }) => [id, title]))
     }),added=new Map(JSON.parse(sessionStorage.getItem('scale-created-titles')??'[]'));globalThis.scale={snapshots:[],calls:[],cancels:[],results:[],paints:[]};
     globalThis.WebSocket=class extends Native{
-      constructor(...args){super(...args);this.addEventListener('message',event=>{const f=JSON.parse(event.data),at=performance.now();if(f.t==='request.result')scale.results.push({at,wall:Date.now(),...f,id:f.ref.key,ok:f.outcome.ok});const entries=f.t==='index.snapshot'?f.entries:f.t==='index.patch'?f.ops.filter(op=>op.op==='upsert').map(op=>op.entry):[];if(!entries.some(e=>e.id==='${selected.id}')||!location.hash.endsWith('/${selected.id}'))return;
+      constructor(...args){super(...args);if(!new URL(this.url).pathname.endsWith('/ws'))return;listenWsMessages(this,raw=>{const f=JSON.parse(raw),at=performance.now();if(f.t==='request.result')scale.results.push({at,wall:Date.now(),...f,id:f.ref.key,ok:f.outcome.ok});const entries=f.t==='index.snapshot'?f.entries:f.t==='index.patch'?f.ops.filter(op=>op.op==='upsert').map(op=>op.entry):[];if(!entries.some(e=>e.id==='${selected.id}')||!location.hash.endsWith('/${selected.id}'))return;
       const scoped=entries.filter(e=>e.directory===${
       JSON.stringify(selected.directory)
     }),snapshot={at,ready:scoped.every(e=>e.digest.state==='ready'),count:entries.length,ids:entries.map(e=>e.id),unready:scoped.filter(e=>e.digest.state!=='ready').slice(0,20).map(e=>({id:e.id,state:e.digest.state,revision:e.digest.revision}))};scale.snapshots.push(snapshot);

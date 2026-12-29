@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { join } from "node:path";
+import { parseWsTestFrame } from "../support/ws-frame.ts";
 
 const { chromium, expect } = createRequire(
   new URL("../browser/package.json", import.meta.url),
@@ -21,10 +22,10 @@ function observe(page) {
   page.on("websocket", function watch(socket) {
     if (new URL(socket.url()).pathname !== "/api/ws") return;
     socket.on("framesent", function send({ payload }) {
-      sent.push(JSON.parse(String(payload)));
+      sent.push(parseWsTestFrame(payload));
     });
     socket.on("framereceived", function receive({ payload }) {
-      received.push(JSON.parse(String(payload)));
+      received.push(parseWsTestFrame(payload));
     });
   });
   return { sent, received };

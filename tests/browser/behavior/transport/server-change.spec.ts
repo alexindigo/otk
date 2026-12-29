@@ -7,6 +7,7 @@ import { openSession, throughDuration, wire } from "../../fixtures/wire.ts";
 import { expectForwardedPromptHandoff } from "./forwarded-prompt.ts";
 import { reloadOutboxProbeIndex } from "./reload-probe.ts";
 import { auditUiRules } from "../../pages/ui-rules.ts";
+import { parseWsTestFrame } from "../../../support/ws-frame.ts";
 import {
   expectNoticeGeometry,
   noticeGeometry,
@@ -119,7 +120,7 @@ async function scenario(page: Page) {
     const server = client.connectToServer();
     client.onMessage((message) => server.send(message));
     server.onMessage((message) => {
-      const frame = JSON.parse(message.toString());
+      const frame = parseWsTestFrame(message);
       if (state.holdWelcome && frame.t !== "ping") return;
       if (frame.t !== "welcome") return client.send(message);
       welcomes.push({

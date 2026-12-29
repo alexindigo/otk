@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { browserWsDecodeHelperSource } from "./ws-frame.ts";
 
 /** Test-only receipt/paint observation. No product debug port or body mirror. */
 export async function measureMessagePaint(
@@ -13,6 +14,7 @@ export async function measureMessagePaint(
 ) {
   await browser.send("Page.addScriptToEvaluateOnNewDocument", {
     source: `(()=>{
+      ${browserWsDecodeHelperSource()}
       const target=${
       JSON.stringify(sessionID)
     },Native=WebSocket,NativeWorker=Worker;
@@ -22,8 +24,8 @@ export async function measureMessagePaint(
       };
       new PerformanceObserver(list=>{for(const e of list.getEntries())probe.longTasks.push({at:e.startTime,ms:e.duration})}).observe({type:'longtask',buffered:true});
       globalThis.WebSocket=class extends Native{
-        constructor(...args){super(...args);this.addEventListener('message',event=>{
-          const f=JSON.parse(event.data),at=performance.now();
+        constructor(...args){super(...args);if(!new URL(this.url).pathname.endsWith('/ws'))return;listenWsMessages(this,raw=>{
+          const f=JSON.parse(raw),at=performance.now();
           if(f.t==='index.snapshot')probe.snapshots.push({at,count:f.entries.length,ready:f.entries.every(e=>e.digest.state==='ready')});
           if(f.t==='bootstrap.complete')probe.bootstraps.push({at});
           if(f.t==='transcript.invalidated')probe.invalidations.push({at,version:f.version,sessionID:f.sessionID});

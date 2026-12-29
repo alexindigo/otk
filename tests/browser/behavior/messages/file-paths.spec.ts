@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { expect, test } from "../../fixtures/evidence.ts";
+import { parseWsTestFrame } from "../../../support/ws-frame.ts";
 import {
   drawing,
   imagePreview,
@@ -172,8 +173,7 @@ test(
     page.on("websocket", (socket) => {
       if (new URL(socket.url()).pathname !== "/api/ws") return;
       socket.on("framesent", ({ payload }) => {
-        if (typeof payload !== "string") return;
-        const frame = JSON.parse(payload);
+        const frame = parseWsTestFrame(payload);
         if (frame.method === "file.stat") requests.push(frame.params.paths);
       });
     });

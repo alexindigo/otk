@@ -2,6 +2,7 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import assert from "node:assert/strict";
+import { parseWsTestFrame } from "../support/ws-frame.ts";
 
 const { chromium, expect } = createRequire(
   new URL("../browser/package.json", import.meta.url),
@@ -50,7 +51,7 @@ try {
   await page.routeWebSocket("**/ws", (client) => {
     const server = client.connectToServer();
     client.onMessage((message) => {
-      const frame = JSON.parse(String(message));
+      const frame = parseWsTestFrame(message);
       if (frame.t === "request") {
         if (frame.method === "layout.location") {
           locationWrites.push(frame.params);
@@ -63,7 +64,7 @@ try {
       server.send(message);
     });
     server.onMessage((message) => {
-      const frame = JSON.parse(String(message));
+      const frame = parseWsTestFrame(message);
       if (frame.t === "request.result" && request.delete(frame.ref.key)) {
         assert.equal(frame.outcome.result.destination, host);
         assert.equal(frame.outcome.result.remembered, "selected");

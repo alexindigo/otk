@@ -12,6 +12,7 @@ import { newSessionInTask } from "../../pages/crumbs.ts";
 import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { prompt, settledNativeReply } from "../../pages/transcript.ts";
 import { cleanup, tabs, viewport } from "../../pages/terminal.ts";
+import { browserWsDecodeHelperSource } from "../../../support/ws-frame.ts";
 
 test.use({ profile: "revert-native", renderProbe: true });
 
@@ -223,7 +224,7 @@ test("composer.ledger-events-preserve-other-rendered-records", {
   const terminal = await terminalWire(page);
   const resolveExecutions = await attachRenderProbe(page);
   await page.addInitScript(
-    `globalThis.renderWitness = (${mutationWitness})();`,
+    `(() => { ${browserWsDecodeHelperSource()}\nglobalThis.renderWitness = (${mutationWitness})(listenWsMessages); })()`,
   );
   // Keep browser Date fixed through ledger replay and terminal events, while
   // timers and animation frames remain real for the protocol and rendering.
@@ -1579,7 +1580,9 @@ declare global {
   var renderWitness: ReturnType<typeof mutationWitness>;
 }
 
-function mutationWitness() {
+function mutationWitness(
+  listen: (socket: EventTarget, onRaw: (raw: string) => void) => void,
+) {
   const shell = ".otk-app";
   const sidebar = ".otk-right-panel";
   const projects = ".otk-project-inbox";
@@ -1691,12 +1694,16 @@ function mutationWitness() {
   globalThis.WebSocket = class extends Socket {
     constructor(...args: ConstructorParameters<typeof WebSocket>) {
       super(...args);
-      this.addEventListener("message", ({ data }) => {
-        const terminal = this.url.endsWith("/terminal");
-        if (!observer || !terminal && !this.url.endsWith("/ws")) return;
-        const { t, event, last, inboxCredit } = typeof data === "string"
-          ? JSON.parse(data)
-          : { t: "binary" };
+      const terminal = this.url.endsWith("/terminal");
+      const handleFrame = (
+        { t, event, last, inboxCredit }: {
+          t: string;
+          event?: { op: string };
+          last?: boolean;
+          inboxCredit?: number;
+        },
+      ) => {
+        if (!observer) return;
         // Reduction belongs to the completing fragment, never its prefix.
         if (!terminal && t === "inbox.fragment" && !last) return;
         record(observer.takeRecords());
@@ -1707,7 +1714,7 @@ function mutationWitness() {
           type: terminal
             ? `terminal:${t}`
             : t === "content"
-            ? `content:${event.op}`
+            ? `content:${event!.op}`
             : t,
           ...(!terminal && t === "inbox.fragment" && { credit: inboxCredit }),
           changes: [],
@@ -1715,7 +1722,16 @@ function mutationWitness() {
           writes: [],
         };
         frames.push(current);
-      });
+      };
+      if (terminal) {
+        this.addEventListener("message", ({ data }) => {
+          handleFrame(
+            typeof data === "string" ? JSON.parse(data) : { t: "binary" },
+          );
+        });
+      } else if (this.url.endsWith("/ws")) {
+        listen(this, (raw) => handleFrame(JSON.parse(raw)));
+      }
     }
   };
   function owns(node: Node) {

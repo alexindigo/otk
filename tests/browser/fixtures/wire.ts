@@ -9,6 +9,7 @@ import {
   type InboxFragment,
   reassembleInbox,
 } from "../../support/inbox-bulk.ts";
+import { parseWsTestFrame } from "../../support/ws-frame.ts";
 
 export interface Frame {
   t: string;
@@ -38,13 +39,13 @@ export async function wire(
     const server = socket.connectToServer();
     const reassemble = reassembleInbox();
     socket.onMessage((message) => {
-      const frame = JSON.parse(message.toString()) as Frame;
+      const frame = parseWsTestFrame<Frame>(message);
       sent.push({ frame, time: performance.now() });
       if (frame.t === "request") requests.set(frame.ref!.key, frame);
       server.send(JSON.stringify(outgoing(frame)));
     });
     server.onMessage((message) => {
-      const packet = JSON.parse(message.toString()) as Frame;
+      const packet = parseWsTestFrame<Frame>(message);
       let frame: Frame | undefined = packet;
       if (packet.t === "inbox.fragment") {
         const logical = reassemble(packet as InboxFragment);

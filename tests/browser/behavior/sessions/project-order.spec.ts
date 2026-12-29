@@ -5,6 +5,7 @@ import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
+import { parseWsTestFrame } from "../../../support/ws-frame.ts";
 
 test.use({ profile: "contract-sessions-inbox" });
 
@@ -33,7 +34,7 @@ test("sessions.project-order-no-reorder-on-load", {
     socket = client;
     const native = client.connectToServer();
     client.onMessage((message) => {
-      const frame = JSON.parse(String(message));
+      const frame = parseWsTestFrame(message);
       if (frame.t === "hello") {
         epoch = frame.view?.epoch ?? 0;
         native.send(message);
@@ -42,7 +43,7 @@ test("sessions.project-order-no-reorder-on-load", {
       if (frame.t === "index.applied") applied++;
     });
     native.onMessage((message) => {
-      const frame = JSON.parse(String(message));
+      const frame = parseWsTestFrame(message);
       // The real membership frame is part of the initial sidebar baseline.
       // Only the order and row frames are staged by this test.
       if (["welcome", "harness", "programs"].includes(frame.t)) {

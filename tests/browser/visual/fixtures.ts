@@ -11,6 +11,7 @@ import type { ClientFrame, ServerFrame } from "@otk/protocol";
 import { finishState, TestState } from "../fixtures/test-state.ts";
 import { Controller } from "../fixtures/protocol.ts";
 import type { TestLease } from "../../support/fixture-control.ts";
+import { parseWsTestFrame } from "../../support/ws-frame.ts";
 import { registry, visualRun } from "./artifacts.ts";
 import type { Rect, Regions } from "./regions.ts";
 
@@ -154,7 +155,7 @@ export function viewConversation(page: Page) {
     if (!new URL(socket.url()).pathname.endsWith("/api/ws")) return;
     const requests = new Map<string, (typeof saves)[number]>();
     socket.on("framesent", ({ payload }) => {
-      const frame: ClientFrame = JSON.parse(payload.toString());
+      const frame = parseWsTestFrame<ClientFrame>(payload);
       if (frame.t !== "request" || frame.method !== "sessions.seen") return;
       const { sessionID } = frame.params as { sessionID: string };
       const save = { sessionID, complete: false };
@@ -162,7 +163,7 @@ export function viewConversation(page: Page) {
       requests.set(frame.ref.id, save);
     });
     socket.on("framereceived", ({ payload }) => {
-      const frame: ServerFrame = JSON.parse(payload.toString());
+      const frame = parseWsTestFrame<ServerFrame>(payload);
       if (frame.t !== "request.result") return;
       const save = requests.get(frame.ref.id);
       if (save) save.complete = frame.outcome.ok;

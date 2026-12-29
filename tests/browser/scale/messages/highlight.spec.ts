@@ -14,6 +14,7 @@ import {
   type HighlightEvidence,
   highlightObservers,
 } from "../../../support/highlight-latency.ts";
+import { decodeWsTestPayload } from "../../../support/ws-frame.ts";
 import { writeFile } from "node:fs/promises";
 
 test("messages.highlight-2000-lines-passive-latency", {
@@ -26,9 +27,10 @@ test("messages.highlight-2000-lines-passive-latency", {
   page.on("websocket", (socket) => {
     if (!new URL(socket.url()).pathname.endsWith("/api/ws")) return;
     socket.on("framereceived", ({ payload }) => {
+      const text = decodeWsTestPayload(payload);
       if (
-        typeof payload === "string" && publication?.marker.test(payload) &&
-        /"(?:part\.blocks|part\.upsert|message-page)"/.test(payload)
+        publication?.marker.test(text) &&
+        /"(?:part\.blocks|part\.upsert|message-page)"/.test(text)
       ) {
         publication.seen();
         publication = undefined;

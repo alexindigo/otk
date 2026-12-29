@@ -4,6 +4,7 @@ import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import type { TestState } from "../../fixtures/test-state.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
+import { parseWsTestFrame } from "../../../support/ws-frame.ts";
 import { questions, seed, tool } from "../../pages/attention.ts";
 import { focusNotifications, toast } from "../../pages/notifications.ts";
 
@@ -154,7 +155,7 @@ async function stageServerUpdate(page: Page) {
     const server = client.connectToServer();
     socket = server;
     server.onMessage((bytes) => {
-      const message = JSON.parse(bytes.toString());
+      const message = parseWsTestFrame(bytes);
       if (!updated || message.t !== "welcome") return client.send(bytes);
       message.sidecar.build = "surface-click-witness-update";
       client.send(JSON.stringify(message));

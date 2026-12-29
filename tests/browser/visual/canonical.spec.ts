@@ -7,6 +7,7 @@ import {
   type WebSocketRoute,
 } from "@playwright/test";
 import { checksAnsweredQuestionInWorkLog } from "../../support/visual-answered-driver.ts";
+import { parseWsTestFrame } from "../../support/ws-frame.ts";
 import type { TestState } from "../fixtures/test-state.ts";
 import { wire } from "../fixtures/wire.ts";
 import { crumbRow, subagents, taskCrumb } from "../pages/crumbs.ts";
@@ -58,7 +59,7 @@ async function buildTransition(page: Page) {
     client = socket;
     const server = socket.connectToServer();
     server.onMessage((bytes) => {
-      const frame = JSON.parse(bytes.toString());
+      const frame = parseWsTestFrame(bytes);
       if (frame.t !== "welcome" || !next) return socket.send(bytes);
       frame.sidecar.build = "visual-canonical-update";
       socket.send(JSON.stringify(frame));

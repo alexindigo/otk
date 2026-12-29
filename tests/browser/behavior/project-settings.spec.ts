@@ -8,6 +8,7 @@ import { openSession, wire } from "../fixtures/wire.ts";
 import { prompt, seed, tool } from "../pages/attention.ts";
 import { noticeCapture, rects, sameRects } from "../pages/notice-geometry.ts";
 import type { RequestRef } from "@otk/protocol";
+import { parseWsTestFrame } from "../../support/ws-frame.ts";
 
 async function nativeProjectSession(state: TestState) {
   return await seed(state, "Project settings fixture");
@@ -24,7 +25,7 @@ test("projects.large-icon-save-survives-reload-and-delivers-once", {
   await page.routeWebSocket("**/api/ws", (socket) => {
     const server = socket.connectToServer();
     socket.onMessage((message) => {
-      const frame = JSON.parse(message.toString());
+      const frame = parseWsTestFrame(message);
       if (frame.t === "request" && frame.method === "project.update") {
         const { clientID, window, key } = frame.ref;
         sent.push({ clientID, window, key });

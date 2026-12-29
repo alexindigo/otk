@@ -7,6 +7,7 @@ import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { wire } from "../../fixtures/wire.ts";
 import { prompt } from "../../pages/composer.ts";
 import { settleComposerLayout } from "../../pages/notice-geometry.ts";
+import { parseWsTestFrame } from "../../../support/ws-frame.ts";
 
 test.use({ profile: "composer-pickers" });
 
@@ -17,7 +18,7 @@ async function loseModelChunks(page: Page) {
     const server = socket.connectToServer();
     socket.onMessage((message) => server.send(message));
     server.onMessage((message) => {
-      const frame = JSON.parse(message.toString()) as ServerFrame;
+      const frame = parseWsTestFrame<ServerFrame>(message);
       if (frame.t === "catalog.chunk" && frame.kind === "models") {
         lost.push(frame);
         return;
@@ -815,7 +816,7 @@ test("composer.model-picker-beside-unavailable-instance", {
     const server = socket.connectToServer();
     socket.onMessage((message) => server.send(message));
     server.onMessage((message) => {
-      const frame = JSON.parse(message.toString()) as ServerFrame;
+      const frame = parseWsTestFrame<ServerFrame>(message);
       if (frame.t !== "welcome" || !frame.roster) return socket.send(message);
       socket.send(JSON.stringify({
         ...frame,

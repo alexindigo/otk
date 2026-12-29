@@ -2,6 +2,7 @@
 import { openLatestWork } from "../../pages/transcript.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
+import { createBrowserWsScript } from "../../../support/ws-frame.ts";
 test.use({ profile: "messages-helper-pages" });
 test("messages.helper-held-parent-paint-progress-removal-reload", {
   tag: ["@messages"],
@@ -24,45 +25,48 @@ test("messages.helper-held-parent-paint-progress-removal-reload", {
   await page.setViewportSize({ width: 1280, height: 900 });
   // This progress-paint contract explicitly opts into visible helper bodies.
   await state.product("prefs.set", { key: "expandDelegation", value: true });
-  await page.addInitScript(() => {
-    const Native = WebSocket;
-    let start: number | undefined;
-    Object.assign(globalThis, { helperPaint: undefined });
-    globalThis.WebSocket = class extends Native {
-      constructor(url: string | URL, protocols?: string | string[]) {
-        super(url, protocols);
-        this.addEventListener("message", (e) => {
-          const f = JSON.parse(e.data);
-          if (f.t === "index.snapshot" && start === undefined) {
-            start = performance.now();
-          }
-        });
-      }
-    };
-    const inspect = () => {
-      const cards = Array.from(document.querySelectorAll(".otk-task-card"));
-      if (
-        start !== undefined &&
-        cards.some((e) =>
-          e.textContent!.includes("Preparing progress...") &&
-          e.getBoundingClientRect().bottom > 0 &&
-          e.getBoundingClientRect().top < innerHeight
-        )
-      ) {
-        requestAnimationFrame(() =>
-          Object.assign(globalThis, {
-            helperPaint: {
-              ms: performance.now() - start!,
-              cards: cards.length,
-            },
-          })
-        );
-        return;
-      }
+  await page.addInitScript(
+    createBrowserWsScript((listen) => {
+      const Native = WebSocket;
+      let start: number | undefined;
+      Object.assign(globalThis, { helperPaint: undefined });
+      globalThis.WebSocket = class extends Native {
+        constructor(url: string | URL, protocols?: string | string[]) {
+          super(url, protocols);
+          if (!new URL(this.url).pathname.endsWith("/ws")) return;
+          listen(this, (raw) => {
+            const f = JSON.parse(raw);
+            if (f.t === "index.snapshot" && start === undefined) {
+              start = performance.now();
+            }
+          });
+        }
+      };
+      const inspect = () => {
+        const cards = Array.from(document.querySelectorAll(".otk-task-card"));
+        if (
+          start !== undefined &&
+          cards.some((e) =>
+            e.textContent!.includes("Preparing progress...") &&
+            e.getBoundingClientRect().bottom > 0 &&
+            e.getBoundingClientRect().top < innerHeight
+          )
+        ) {
+          requestAnimationFrame(() =>
+            Object.assign(globalThis, {
+              helperPaint: {
+                ms: performance.now() - start!,
+                cards: cards.length,
+              },
+            })
+          );
+          return;
+        }
+        requestAnimationFrame(inspect);
+      };
       requestAnimationFrame(inspect);
-    };
-    requestAnimationFrame(inspect);
-  });
+    }),
+  );
   await page.goto(state.url + "/helper-review/#/local/" + parent.id);
   await openLatestWork(page);
   await expect.poll(() =>

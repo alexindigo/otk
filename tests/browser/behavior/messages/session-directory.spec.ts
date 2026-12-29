@@ -5,6 +5,7 @@
 import type { Page } from "@playwright/test";
 import type { InboxBulk, RequestRef, ServerFrame } from "@otk/protocol";
 import { transformFixtureInbox } from "../../../support/inbox-bulk.ts";
+import { parseWsTestFrame } from "../../../support/ws-frame.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { type Frame, openSession } from "../../fixtures/wire.ts";
@@ -44,7 +45,7 @@ async function superviseStale(page: Page, stale: string[]) {
       },
     );
     browser.onMessage((data) => {
-      const frame = JSON.parse(data.toString()) as Frame & { ref?: RequestRef };
+      const frame = parseWsTestFrame<Frame & { ref?: RequestRef }>(data);
       const sessionID = frame.method === "session.messages"
         ? frame.params?.sessionID as string | undefined
         : undefined;
@@ -63,7 +64,7 @@ async function superviseStale(page: Page, stale: string[]) {
       server.send(data);
     });
     server.onMessage((data) => {
-      const frame = JSON.parse(data.toString()) as ServerFrame;
+      const frame = parseWsTestFrame<ServerFrame>(data);
       if (frame.t === "welcome") retryms = frame.messages.retryms;
       if (
         frame.t === "request.result" && frame.outcome.ok &&

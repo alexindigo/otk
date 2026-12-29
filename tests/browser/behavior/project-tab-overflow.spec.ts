@@ -4,6 +4,7 @@ import { expect, test } from "../fixtures/evidence.ts";
 import { catalogDeliveryPart } from "../fixtures/catalog-delivery.ts";
 import { seedSessionTask } from "../pages/crumbs.ts";
 import { taskTab } from "../pages/task-strip.ts";
+import { parseWsTestFrame } from "../../support/ws-frame.ts";
 
 test(
   "chrome.project-tab-overflow",
@@ -17,12 +18,12 @@ test(
     await page.routeWebSocket("**/ws", (socket) => {
       const server = socket.connectToServer();
       socket.onMessage((message) => {
-        const frame = JSON.parse(message.toString());
+        const frame = parseWsTestFrame(message);
         if (frame.t === "request") reads.set(frame.ref.key, frame);
         server.send(message);
       });
       server.onMessage((message) => {
-        const frame = JSON.parse(message.toString());
+        const frame = parseWsTestFrame(message);
         const read = reads.get(frame.ref?.key);
         if (
           holding &&

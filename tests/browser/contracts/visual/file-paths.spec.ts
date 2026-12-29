@@ -3,6 +3,7 @@ import { setTextSize } from "../../pages/text-size.ts";
 import { type Page } from "@playwright/test";
 import { expect, test } from "../../fixtures/evidence.ts";
 import type { TestState } from "../../fixtures/test-state.ts";
+import { parseWsTestFrame } from "../../../support/ws-frame.ts";
 import {
   imagePreview,
   paths,
@@ -66,14 +67,14 @@ for (const [theme, label] of themes) {
       await page.routeWebSocket("**/api/ws", (socket) => {
         const server = socket.connectToServer();
         socket.onMessage((message) => {
-          const frame = JSON.parse(message.toString());
+          const frame = parseWsTestFrame(message);
           if (frame.t === "request" && frame.method === "file.stat") {
             keys.add(frame.ref.key);
           }
           server.send(message);
         });
         server.onMessage(async (message) => {
-          const frame = JSON.parse(message.toString());
+          const frame = parseWsTestFrame(message);
           if (frame.t === "request.result" && keys.has(frame.ref.key)) {
             await hold;
           }
