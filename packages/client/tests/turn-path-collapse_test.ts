@@ -14,6 +14,31 @@ import {
 } from "../turn-path-collapse.ts";
 import { createTranscriptProjection } from "../transcript-projection.ts";
 
+Deno.test("2.416: collapsed timing includes all coalesced event record timestamps", () => {
+  const records = [
+    {
+      messageID: "first",
+      time: 1000,
+      part: { kind: "meta" as const, id: "first" },
+    },
+    {
+      messageID: "last",
+      time: 5000,
+      part: { kind: "meta" as const, id: "last" },
+    },
+  ];
+  for (const startedAt of [undefined, 1000]) {
+    assertEquals(
+      summarizeTurnStepTiming([{ kind: "event", startedAt, records }]),
+      { startedAt: 1000, durationMs: 4000 },
+    );
+  }
+  assertEquals(
+    summarizeTurnStepTiming([{ kind: "event", records, completion: true }]),
+    { startedAt: undefined, durationMs: undefined },
+  );
+});
+
 Deno.test("2.416: collapsed timing spans model gaps and untimed failures without counting completions", () => {
   assertEquals(
     summarizeTurnStepTiming([

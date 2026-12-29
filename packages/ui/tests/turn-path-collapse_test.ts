@@ -648,6 +648,16 @@ Deno.test("2.416: step summary passes earliest start and overall wall-clock timi
   assertEquals(summary.count, 4);
   assertEquals(summary.startedAt, 1000);
   assertEquals(summary.durationMs, 4700);
+  const coalesced = summarizeTurnStepStops([{
+    kind: "event",
+    startedAt: 1000,
+    records: [
+      { messageID: "a", time: 1000, part: { kind: "meta", id: "a" } },
+      { messageID: "b", time: 5000, part: { kind: "meta", id: "b" } },
+    ],
+  }]);
+  assertEquals(coalesced.startedAt, 1000);
+  assertEquals(coalesced.durationMs, 4000);
 });
 
 Deno.test("coalesced skill rows count each skill toward the fold threshold and badges", async () => {

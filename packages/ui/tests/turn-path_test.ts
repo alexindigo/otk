@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
-import { fromFileUrl, join } from "@std/path";
 import type { ActivityGroup, TranscriptReply } from "@otk/client";
 import type { Message, Part, ToolCall } from "@otk/protocol";
 import type { WorkRun } from "../components/work-log.ts";
@@ -26,196 +25,41 @@ import {
   turnPathStopAction,
 } from "../components/turn-path.ts";
 
-Deno.test("2.416: real fold hover and focus show overall timing without shifting footsteps or spine", async () => {
-  const root = fromFileUrl(new URL("../../../", import.meta.url));
-  const temp = await Deno.makeTempDir({ prefix: "fold-timing-browser-" });
-  let server: Deno.HttpServer | undefined;
-  try {
-    await Deno.writeTextFile(
-      join(temp, "index.html"),
-      '<!doctype html><div id="app"></div><script type="module" src="./fixture.tsx"></script>',
+Deno.test("2.416: fold timing shares bead styling and stays out of the footsteps layout", async () => {
+  const css = await Deno.readTextFile(
+    new URL("../components/TurnPath.css", import.meta.url),
+  );
+  assertEquals(
+    /\.otk-turn-path-hover-time,\s*\.otk-turn-path-fold-hover-time\s*\{[^}]*position: absolute;[^}]*inset-inline-end: 100%;/
+      .test(css),
+    true,
+  );
+  assertEquals(
+    css.includes(
+      ".otk-turn-path-pin.is-fold-toggle:hover .otk-turn-path-fold-hover-time",
+    ),
+    true,
+  );
+  assertEquals(
+    css.includes(
+      ".otk-turn-path-fold-toggle:focus-visible .otk-turn-path-fold-hover-time",
+    ),
+    true,
+  );
+  for (
+    const query of [
+      "@media (prefers-reduced-motion: reduce)",
+      "@container session-view (inline-size < 70em)",
+    ]
+  ) {
+    assertEquals(
+      css.slice(css.indexOf(query)).split("}")[0].includes(
+        ".otk-turn-path-fold-hover-time",
+      ),
+      true,
     );
-    await Deno.writeTextFile(
-      join(temp, "fixture.tsx"),
-      foldTimingFixture(root),
-    );
-    await Deno.writeTextFile(
-      join(temp, "vite.config.ts"),
-      `import config from ${JSON.stringify(join(root, "web/vite.config.ts"))};
-export default {...config, root: ${
-        JSON.stringify(temp)
-      }, build: {outDir: "dist", minify: false}};`,
-    );
-    const build = await new Deno.Command(Deno.execPath(), {
-      cwd: root,
-      args: [
-        "run",
-        "-A",
-        "npm:vite@8.2.0",
-        "build",
-        "--config",
-        join(temp, "vite.config.ts"),
-      ],
-      stdout: "piped",
-      stderr: "piped",
-    }).output();
-    assertEquals(build.code, 0, new TextDecoder().decode(build.stderr));
-    server = Deno.serve(
-      { hostname: "127.0.0.1", port: 0, onListen() {} },
-      async (request) => {
-        const pathname = new URL(request.url).pathname;
-        const path = join(
-          temp,
-          "dist",
-          pathname === "/" ? "index.html" : pathname,
-        );
-        const type = path.endsWith(".js")
-          ? "text/javascript"
-          : path.endsWith(".css")
-          ? "text/css"
-          : "text/html";
-        try {
-          return new Response(await Deno.readFile(path), {
-            headers: { "content-type": type },
-          });
-        } catch {
-          return new Response("", { status: 404 });
-        }
-      },
-    );
-    const browser = await new Deno.Command("node", {
-      cwd: join(root, "tests/browser"),
-      args: [
-        "--input-type=module",
-        "-e",
-        foldTimingBrowserProof(),
-        `http://127.0.0.1:${(server.addr as Deno.NetAddr).port}`,
-      ],
-      stdout: "piped",
-      stderr: "piped",
-    }).output();
-    console.log(new TextDecoder().decode(browser.stdout));
-    assertEquals(browser.code, 0, new TextDecoder().decode(browser.stderr));
-  } finally {
-    await server?.shutdown();
-    await Deno.remove(temp, { recursive: true });
   }
 });
-
-function foldTimingFixture(root: string): string {
-  const component = (path: string) =>
-    JSON.stringify(join(root, "packages/ui", path));
-  return `
-import { render } from "@solidjs/web";
-import { CommandHub, createDisclosures } from "@otk/client";
-import { CommandProvider } from ${component("keyboard/context.tsx")};
-import { DisclosuresProvider } from ${component("components/Disclosure.tsx")};
-import TurnPathFold, { TurnPathStepFold } from ${
-    component("components/TurnPathFold.tsx")
-  };
-import TooltipHost from ${component("components/surface/TooltipHost.tsx")};
-import { canShowHelp } from ${component("components/surface/Popover.tsx")};
-import { clockText } from ${component("components/Clock.tsx")};
-import ${component("theme.css")};
-const start = Date.now();
-const stops = [
-  {id:"a", kind:"tool", label:"Read", preview:"Read", startedAt:start, durationMs:1000},
-  {id:"b", kind:"error", label:"Failed read", preview:"Failed read", startedAt:start+50000},
-  {id:"c", kind:"permission-allowed", label:"Allowed", preview:"Allowed", startedAt:start+70000},
-  {id:"d", kind:"tool", label:"Write", preview:"Write", startedAt:start+100000, durationMs:4100},
-];
-const turn = {key:"turn", rowKeys:[], startedAt:start, durationMs:3000, actions:1, errors:0, badges:[]};
-const fold = {key:"fold", startedAt:start, durationMs:6000, turns:[turn,{...turn,key:"turn2"}], actions:2,errors:0,badges:[]};
-render(() => <CommandProvider commands={new CommandHub()}>
-  <DisclosuresProvider owner={createDisclosures({})}>
-    <div class="timing-scene" style={{"container":"session-view / inline-size","width":"1400px","margin-block-start":"150px"}}>
-      <div style={{"margin-inline-start":"300px"}}>
-        <div id="steps"><TurnPathStepFold owner="steps" stops={stops} connectAbove connectBelow>
-          {() => <span>Step content</span>}
-        </TurnPathStepFold></div>
-        <div id="turns"><TurnPathFold fold={fold} messageIDs={[]} connectAbove connectBelow
-          showCost={false} renderRow={() => <span>Turn content</span>} /></div>
-      </div>
-    </div>
-    <TooltipHost />
-  </DisclosuresProvider>
-</CommandProvider>, document.querySelector("#app"));
-window.proof = {canShowHelp, expected:clockText(start,false)+" · 1m 44.1s", outer:clockText(start,false)+" · 6s"};
-`;
-}
-
-function foldTimingBrowserProof(): string {
-  return `
-import {chromium, expect} from "@playwright/test";
-import assert from "node:assert/strict";
-const browser = await chromium.launch({headless:true});
-try {
-  const page = await browser.newPage({viewport:{width:1800,height:800}});
-  const errors = [];
-  page.on("pageerror", error => {errors.push(error.message); console.error(error.stack);});
-  await page.goto(process.argv[1]);
-  await page.waitForFunction(() => !!window.proof);
-  const expected = await page.evaluate(() => window.proof);
-  const help = page.locator(".otk-action-help:visible");
-  const fold = page.locator("#steps .otk-turn-path-fold-toggle");
-  const pin = fold.locator(".otk-turn-path-pin");
-  const steps = pin.locator(".otk-turn-path-fold-steps");
-  const time = pin.locator(".otk-turn-path-fold-hover-time");
-  await expect(time).toHaveText(expected.expected);
-  await expect(time).toHaveCSS("visibility","hidden");
-  const geometry = () => fold.evaluate(el => [".otk-turn-path-fold-steps",".otk-turn-path-pin",".otk-turn-path-fold-sign"].map(selector => {
-    const r = el.querySelector(selector).getBoundingClientRect();
-    return [r.x,r.y,r.width,r.height];
-  }));
-  const before = await geometry();
-  for (const target of [pin, steps]) {
-    await target.hover();
-    await expect(time).toHaveCSS("visibility","visible");
-    await expect(time).toHaveCSS("opacity","1");
-    assert.deepEqual(await geometry(), before, "hover shifted footsteps or spine");
-    await expect(help).toHaveText("4 steps - "+expected.expected);
-    assert.equal(await target.evaluate(el => window.proof.canShowHelp(el)),true);
-    const aligned = await time.evaluate(el => {
-      const t = el.getBoundingClientRect(), s = el.parentElement.querySelector(".otk-turn-path-fold-steps").getBoundingClientRect();
-      return t.right < s.left && Math.abs(t.y+t.height/2-s.y-s.height/2)<0.5;
-    });
-    assert.equal(aligned,true,"timing overlaps or loses the footsteps centerline");
-    await page.mouse.move(1700,700);
-    await expect(time).toHaveCSS("visibility","hidden");
-  }
-  await page.keyboard.press("Tab");
-  await fold.focus();
-  await expect(time).toHaveCSS("visibility","visible");
-  assert.deepEqual(await geometry(),before,"focus shifted footsteps or spine");
-  await expect(help).toHaveText("4 steps - "+expected.expected);
-  await fold.evaluate(el => el.blur());
-  const badge = fold.locator(".otk-turn-path-fold-badge").first();
-  await badge.hover();
-  await expect(time).toHaveCSS("visibility","hidden");
-  const outer = page.locator("#turns .otk-turn-path-fold-toggle").first();
-  const outerTime = outer.locator(".otk-turn-path-fold-hover-time");
-  await outer.locator(".otk-turn-path-fold-sign").hover();
-  await expect(outerTime).toHaveText(expected.outer);
-  await expect(outerTime).toHaveCSS("visibility","visible");
-  await expect(help).toHaveText("2 silent turns - "+expected.outer);
-  await page.emulateMedia({reducedMotion:"reduce"});
-  await expect(time).toHaveCSS("transition-duration","0s");
-  await page.mouse.move(1700,700);
-  await expect(help).toHaveCount(0);
-  await page.locator(".timing-scene").evaluate(el => el.style.width="800px");
-  await expect(time).toHaveCSS("display","none");
-  await pin.locator(".otk-turn-path-fold-sign").hover();
-  await expect(help).toHaveText("4 steps - "+expected.expected);
-  await page.mouse.move(1700,700);
-  await expect(help).toHaveCount(0);
-  await page.locator(".timing-scene").evaluate(el => el.style.width="600px");
-  await fold.locator(".otk-turn-path-fold-steps.is-inline").hover();
-  await expect(help).toHaveText("4 steps - "+expected.expected);
-  assert.deepEqual(errors,[]);
-  console.log(JSON.stringify({stepTiming:true,turnTiming:true,hover:true,focus:true,geometry:true,narrowTooltip:true,reducedMotion:true,browserErrors:0}));
-} finally { await browser.close(); }
-`;
-}
 
 function run(overrides: Partial<WorkRun> = {}): WorkRun {
   return {

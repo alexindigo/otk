@@ -272,7 +272,7 @@ export function formatFoldDurationTooltip(
  * Without timestamps, retain whatever measured durations are available. */
 export function summarizeTurnStepTiming(
   stops: readonly (
-    & Pick<TurnPathStop, "startedAt" | "durationMs" | "completion">
+    & Pick<TurnPathStop, "startedAt" | "durationMs" | "completion" | "records">
     & Partial<Pick<TurnPathStop, "kind">>
   )[],
 ): { startedAt?: number; durationMs?: number } {
@@ -295,6 +295,11 @@ export function summarizeTurnStepTiming(
         maxEnd,
         stop.startedAt + (knownDuration ? duration : 0),
       );
+    }
+    for (const record of stop.records ?? []) {
+      if (!Number.isFinite(record.time)) continue;
+      minStart = Math.min(minStart, record.time);
+      maxEnd = Math.max(maxEnd, record.time);
     }
   }
   const startedAt = Number.isFinite(minStart) ? minStart : undefined;
