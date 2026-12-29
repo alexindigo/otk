@@ -662,6 +662,7 @@ export class Connections {
     if (this.#handovers.has(id)) {
       clearTimeout(this.#handovers.get(id));
       this.#handovers.delete(id);
+      this.#counts.delete(id);
       return;
     }
     try {
@@ -669,6 +670,11 @@ export class Connections {
     } catch (cause) {
       this.#subscriptionFailure(cause);
     }
+  }
+  /** Reap idle expired armed windows and settled watermarks on schedule. */
+  maintenance(): void {
+    if (this.#closed) return;
+    this.promptResponses.pruneExpired();
   }
   #releaseArmedLease(id: string, settled: boolean): void {
     if (!this.#armedLeases.delete(id) || this.#closed) return;
@@ -908,11 +914,7 @@ export class Connections {
               const bridgeFrame: Extract<ServerFrame, { t: "content" }> = {
                 t: "content",
                 sessionID,
-                event: collapseLiveContentEvent(
-                  sessionID,
-                  missed.event,
-                  this.collapsedParts,
-                ),
+                event: collapseLiveContentEvent(sessionID, missed.event),
                 clock: missed.clock,
               };
               this.#beforeFrame(c, bridgeFrame);
@@ -1021,6 +1023,7 @@ export class Connections {
     }
   }
   #updateSubscription(id: string, count: number, resumed?: boolean): void {
+    if (count === 0) this.#journal.clear(id);
     const owner = this.#bound.get(id) ??
       (count ? this.rpc.context.sessionReads.subscribedOwner(id) : undefined);
     if (!owner) return;
@@ -1562,11 +1565,7 @@ export class Connections {
                   : resumeDelta.events;
                 if (c.contentHead && id !== c.view.selected) {
                   events = events.map((item) => {
-                    const collapsed = collapseLiveContentEvent(
-                      id,
-                      item.event,
-                      this.collapsedParts,
-                    );
+                    const collapsed = collapseLiveContentEvent(id, item.event);
                     return collapsed === item.event
                       ? item
                       : { ...item, event: collapsed };

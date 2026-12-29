@@ -84,6 +84,8 @@ const DEFAULT_SETTLED_WATERMARK_TTL_MS = 10 * 60 * 1000;
 const DEFAULT_MAX_ARMED_SESSIONS = 256;
 const DEFAULT_JOURNAL_MAX_OPS = 512;
 const DEFAULT_JOURNAL_MAX_BYTES = 2 * 1024 * 1024;
+const DEFAULT_JOURNAL_MAX_SESSIONS = 128;
+const DEFAULT_JOURNAL_MAX_TOTAL_BYTES = 16 * 1024 * 1024;
 const journalEncoder = new TextEncoder();
 
 /** Methods that submit a new prompt from a browser connection or outbox. */
@@ -232,8 +234,17 @@ export function selectGapBridgeEvents(input: {
   return nextSeq === expectedEnd + 1 ? result : undefined;
 }
 
-/** Bounded per-session journal of recent clocked content events used to bridge
- * omitted `content.head` gaps contiguously when an unselected session is armed. */
+export interface SessionContentJournalOptions {
+  maxOps?: number;
+  maxBytes?: number;
+  maxSessions?: number;
+  maxTotalBytes?: number;
+}
+
+/** Bounded cross-session journal of recent clocked content events used to bridge
+ * omitted `content.head` gaps contiguously when an unselected session is armed.
+ * Enforces both per-session (ops/bytes) and global (sessions/total-bytes) caps
+ * with LRU eviction across sessions. */
 export class SessionContentJournal {
   readonly #sessions = new Map<
     string,
@@ -245,38 +256,63 @@ export class SessionContentJournal {
   >();
   readonly #maxOps: number;
   readonly #maxBytes: number;
+  readonly #maxSessions: number;
+  readonly #maxTotalBytes: number;
+  #totalBytes = 0;
 
-  constructor(options: { maxOps?: number; maxBytes?: number } = {}) {
+  constructor(options: SessionContentJournalOptions = {}) {
     this.#maxOps = options.maxOps ?? DEFAULT_JOURNAL_MAX_OPS;
     this.#maxBytes = options.maxBytes ?? DEFAULT_JOURNAL_MAX_BYTES;
+    this.#maxSessions = options.maxSessions ?? DEFAULT_JOURNAL_MAX_SESSIONS;
+    this.#maxTotalBytes = options.maxTotalBytes ??
+      Math.max(this.#maxBytes, DEFAULT_JOURNAL_MAX_TOTAL_BYTES);
+  }
+
+  get sessionCount(): number {
+    return this.#sessions.size;
+  }
+
+  get totalBytes(): number {
+    return this.#totalBytes;
   }
 
   record(sessionID: string, clock: ContentClock, event: ContentOp): void {
     if (event.op === "stream.reconcile") {
-      this.#sessions.delete(sessionID);
+      this.clear(sessionID);
       return;
     }
     let entry = this.#sessions.get(sessionID);
     if (!entry || entry.epoch !== clock.epoch) {
+      if (entry) this.#totalBytes -= entry.bytes;
       entry = { epoch: clock.epoch, items: [], bytes: 0 };
+      this.#sessions.delete(sessionID);
+      this.#sessions.set(sessionID, entry);
+    } else {
+      // Refresh LRU recency.
+      this.#sessions.delete(sessionID);
       this.#sessions.set(sessionID, entry);
     }
     const last = entry.items.at(-1);
     if (last && clock.seq <= last.frame.clock.seq) return;
     const frame: ClockedContent = { clock: { ...clock }, event };
     const bytes = journalEncoder.encode(JSON.stringify(frame)).byteLength;
-    if (bytes > this.#maxBytes) {
-      entry.items = [];
-      entry.bytes = 0;
+    const byteCap = Math.min(this.#maxBytes, this.#maxTotalBytes);
+    if (bytes > byteCap) {
+      this.#totalBytes -= entry.bytes;
+      this.#sessions.delete(sessionID);
       return;
     }
     entry.items.push({ frame, bytes });
     entry.bytes += bytes;
+    this.#totalBytes += bytes;
     while (
-      entry.items.length > this.#maxOps || entry.bytes > this.#maxBytes
+      entry.items.length > this.#maxOps || entry.bytes > byteCap
     ) {
-      entry.bytes -= entry.items.shift()!.bytes;
+      const dropped = entry.items.shift()!;
+      entry.bytes -= dropped.bytes;
+      this.#totalBytes -= dropped.bytes;
     }
+    this.#evictGlobal(sessionID);
   }
 
   sliceContiguous(
@@ -285,6 +321,10 @@ export class SessionContentJournal {
     beforeClock: ContentClock,
   ): ClockedContent[] | undefined {
     const entry = this.#sessions.get(sessionID);
+    if (entry) {
+      this.#sessions.delete(sessionID);
+      this.#sessions.set(sessionID, entry);
+    }
     return selectGapBridgeEvents({
       lastFullClock: afterClock,
       currentClock: beforeClock,
@@ -293,8 +333,41 @@ export class SessionContentJournal {
   }
 
   clear(sessionID?: string): void {
-    if (sessionID === undefined) this.#sessions.clear();
-    else this.#sessions.delete(sessionID);
+    if (sessionID === undefined) {
+      this.#sessions.clear();
+      this.#totalBytes = 0;
+      return;
+    }
+    const existing = this.#sessions.get(sessionID);
+    if (!existing) return;
+    this.#totalBytes -= existing.bytes;
+    this.#sessions.delete(sessionID);
+  }
+
+  #evictGlobal(activeSessionID: string): void {
+    while (
+      this.#sessions.size > this.#maxSessions ||
+      this.#totalBytes > this.#maxTotalBytes
+    ) {
+      let victimKey: string | undefined;
+      for (const key of this.#sessions.keys()) {
+        if (key !== activeSessionID) {
+          victimKey = key;
+          break;
+        }
+      }
+      if (victimKey !== undefined) {
+        this.clear(victimKey);
+        continue;
+      }
+      // Only the active session remains and still exceeds totalBytes: trim its oldest frames.
+      const active = this.#sessions.get(activeSessionID);
+      if (!active || !active.items.length) break;
+      const dropped = active.items.shift()!;
+      active.bytes -= dropped.bytes;
+      this.#totalBytes -= dropped.bytes;
+      if (!active.items.length) this.#sessions.delete(activeSessionID);
+    }
   }
 }
 
@@ -707,7 +780,8 @@ export class PromptResponseRegistry {
       if (turnID !== undefined && window.pendingPromptIDs.has(turnID)) {
         window.pendingPromptIDs.delete(turnID);
       } else if (
-        turnID === undefined && window.hasResponseActivity &&
+        turnID === undefined &&
+        (window.hasResponseActivity || event.op === "session.error") &&
         window.pendingPromptIDs.size > window.queuedTurns
       ) {
         this.#popOldestPendingPrompt(window);

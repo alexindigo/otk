@@ -737,6 +737,11 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       } catch (error) {
         diagnostic("warn", "request maintenance", error);
       }
+      try {
+        transport.maintenance();
+      } catch (error) {
+        diagnostic("warn", "connection maintenance", error);
+      }
     }, cfg.requests.livenessms);
     await listener.handle({
       cfg,

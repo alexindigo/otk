@@ -2363,3 +2363,387 @@ test("Connections bridges content.head gap on permission.reply with zero clock g
     await db.close();
   }
 });
+
+Deno.test("CodeRabbit fixes: SessionContentJournal cross-session LRU/byte bounds and session.error before assistant output", () => {
+  // 1. Cross-session cap evicts least-recently-used session and preserves unbridgeable fallback.
+  const bySessions = new SessionContentJournal({
+    maxOps: 8,
+    maxBytes: 64 * 1024,
+    maxSessions: 2,
+    maxTotalBytes: 64 * 1024,
+  });
+  bySessions.record("s1", { epoch: "e1", seq: 2 }, partBlocks("a1", "one"));
+  bySessions.record("s2", { epoch: "e2", seq: 2 }, partBlocks("a2", "two"));
+  // Touch s1 via sliceContiguous so s2 becomes the LRU victim.
+  assertEquals(
+    bySessions.sliceContiguous(
+      "s1",
+      { epoch: "e1", seq: 1 },
+      { epoch: "e1", seq: 3 },
+    )?.length,
+    1,
+  );
+  bySessions.record("s3", { epoch: "e3", seq: 2 }, partBlocks("a3", "three"));
+  assertEquals(bySessions.sessionCount, 2);
+  assertEquals(
+    bySessions.sliceContiguous(
+      "s2",
+      { epoch: "e2", seq: 1 },
+      { epoch: "e2", seq: 3 },
+    ),
+    undefined,
+    "LRU evicted session s2 must fall back to unbridgeable undefined",
+  );
+  assertEquals(
+    bySessions.sliceContiguous(
+      "s1",
+      { epoch: "e1", seq: 1 },
+      { epoch: "e1", seq: 3 },
+    )?.length,
+    1,
+  );
+  assertEquals(
+    bySessions.sliceContiguous(
+      "s3",
+      { epoch: "e3", seq: 1 },
+      { epoch: "e3", seq: 3 },
+    )?.length,
+    1,
+  );
+
+  // 2. Global total-byte cap evicts older sessions even when sessionCount <= maxSessions.
+  const sample = partBlocks("m1", "x".repeat(400));
+  const sampleBytes = new TextEncoder().encode(
+    JSON.stringify({ clock: { epoch: "e1", seq: 2 }, event: sample }),
+  ).byteLength;
+  const byBytes = new SessionContentJournal({
+    maxOps: 16,
+    maxBytes: sampleBytes * 4,
+    maxSessions: 10,
+    maxTotalBytes: sampleBytes * 2 + 32,
+  });
+  byBytes.record("s1", { epoch: "e1", seq: 2 }, sample);
+  byBytes.record("s2", { epoch: "e2", seq: 2 }, sample);
+  assertEquals(byBytes.sessionCount, 2);
+  byBytes.record("s3", { epoch: "e3", seq: 2 }, sample);
+  assert(byBytes.totalBytes <= sampleBytes * 2 + 32);
+  assertEquals(
+    byBytes.sliceContiguous(
+      "s1",
+      { epoch: "e1", seq: 1 },
+      { epoch: "e1", seq: 3 },
+    ),
+    undefined,
+    "oldest session s1 must be evicted to satisfy global total-byte cap",
+  );
+  assertEquals(byBytes.sessionCount, 2);
+  byBytes.clear();
+  assertEquals(byBytes.sessionCount, 0);
+  assertEquals(byBytes.totalBytes, 0);
+
+  // 3. Real session.error before any assistant output pops oldest pending prompt
+  //    so a failed prompt retires instead of wedging armed until TTL, while
+  //    preserving queued prompts behind it.
+  const registry = new PromptResponseRegistry();
+  registry.arm("s-fail", { promptMessageID: "u1" });
+  registry.observeContent(
+    "s-fail",
+    { op: "session.error", error: "provider rate limit" },
+    "busy",
+    { epoch: "ef", seq: 1 },
+  );
+  assertEquals(
+    registry.isArmed("s-fail"),
+    false,
+    "single prompt failing before assistant output must disarm immediately",
+  );
+
+  // Two prompts armed (u1 active, u2 queued behind u1): error before assistant
+  // output pops u1 and keeps u2 armed until u2's turn completes.
+  registry.arm("s-queued", { promptMessageID: "u1" });
+  registry.arm("s-queued", { promptMessageID: "u2" });
+  registry.observeContent(
+    "s-queued",
+    { op: "session.error", error: "u1 failed immediately" },
+    "busy",
+    { epoch: "eq", seq: 1 },
+  );
+  assertEquals(
+    registry.isArmed("s-queued"),
+    true,
+    "queued prompt u2 behind failed u1 must stay armed",
+  );
+  assertEquals([...registry.window("s-queued")!.pendingPromptIDs], ["u2"]);
+  registry.observeContent(
+    "s-queued",
+    {
+      op: "message.upsert",
+      message: assistantMessage("a2", { sessionID: "s-queued", replyTo: "u2" }),
+    },
+    "busy",
+    { epoch: "eq", seq: 2 },
+  );
+  registry.observeContent(
+    "s-queued",
+    {
+      op: "message.upsert",
+      message: contextDoneMessage("ctx-u2", "u2", "done", "s-queued"),
+    },
+    "busy",
+    { epoch: "eq", seq: 3 },
+  );
+  assertEquals(registry.isArmed("s-queued"), false);
+
+  // Prompt u2 queued behind an already-busy session (u1 not armed by us):
+  // error for u1 before any assistant event preserves u2.
+  registry.arm("s-busy-q", { promptMessageID: "u2", sessionBusy: true });
+  registry.observeContent(
+    "s-busy-q",
+    { op: "session.error", error: "prior turn failed" },
+    "busy",
+    { epoch: "eb", seq: 1 },
+  );
+  assertEquals(registry.isArmed("s-busy-q"), true);
+  assertEquals([...registry.window("s-busy-q")!.pendingPromptIDs], ["u2"]);
+});
+
+test("Connections CodeRabbit fixes: disconnect->handover->arm->settle retires lease, maintenance prunes expired leases, and replay never resurrects removed CollapsedPartCache entries", async () => {
+  const db = new OtkDb(await fixture(), [prefsMigrations, requestsMigrations], {
+    busyms: 5000,
+  });
+  const subCalls: [string, number][] = [];
+  let resumeDeltaForA: import("@otk/protocol").TranscriptDelta | undefined;
+  const backend: Harness = {
+    core: {
+      kind: "test",
+      version: "1",
+      start: () => Promise.resolve(),
+      stop: () => Promise.resolve(),
+      subscriptions(id, count) {
+        subCalls.push([id, count]);
+      },
+      resumeTranscript: (id) => id === "tstv1-a" ? resumeDeltaForA : undefined,
+      identities: () => Promise.resolve([]),
+      getSession: () => Promise.reject(new Error("not requested")),
+      createSession: () => Promise.reject(new Error("not requested")),
+      listChildren: () => Promise.resolve([]),
+      listSessions: () =>
+        Promise.resolve({ items: [], older: null, generation: "fixture" }),
+      listMessages: (id) => Promise.resolve(fixturePage(id)),
+    },
+    capabilities: {},
+  };
+  const rpc = new RpcRegistry(backend, db);
+  const collapsedParts = new CollapsedPartCache();
+  const requests = await requestServices(rpc, db);
+  const shortSilence = {
+    ...requests,
+    policy: { ...requests.policy, silencems: 30 },
+    server: { build: "test", instance: "test" },
+  };
+  const connections = new Connections(
+    backend,
+    new IndexStore(),
+    "test",
+    new Prefs(db, prefsOptions),
+    rpc,
+    fixtureMessagePolicy,
+    shortSilence,
+    [],
+    undefined,
+    undefined,
+    collapsedParts,
+  );
+
+  const openClient = async (selected: string) => {
+    const frames: ServerFrame[] = [];
+    let onclose: (() => void) | null = null;
+    let readyState: number = WebSocket.OPEN;
+    const socket = {
+      get readyState() {
+        return readyState;
+      },
+      bufferedAmount: 0,
+      close() {
+        readyState = WebSocket.CLOSED;
+      },
+      send(data: string) {
+        frames.push(JSON.parse(data));
+      },
+      onmessage: null,
+      get onclose() {
+        return onclose;
+      },
+      set onclose(fn: (() => void) | null) {
+        onclose = fn;
+      },
+    } as unknown as WebSocket;
+    connections.accept(socket);
+    const sendClient = async (frame: unknown) => {
+      await socket.onmessage!.call(
+        socket,
+        new MessageEvent("message", { data: JSON.stringify(frame) }),
+      );
+    };
+    await sendClient({
+      t: "hello",
+      protocol: PROTOCOL_VERSION,
+      view: { epoch: 1, selected, crumbs: [], rows: [] },
+      transcriptResume: true,
+      contentHead: true,
+    });
+    return {
+      frames,
+      sendClient,
+      disconnect: () => {
+        socket.close();
+        onclose?.();
+      },
+    };
+  };
+
+  try {
+    // 1. Disconnect -> detached handover -> arm during handover -> settle ->
+    //    settlement handover expires -> native subscription retires to 0 (no leak!).
+    const c1 = await openClient("tstv1-a");
+    await c1.sendClient({ t: "subscribe", sessionID: "tstv1-a" });
+    subCalls.length = 0;
+
+    c1.disconnect();
+    // Still inside detached handover (silencems=30ms), subscription not yet dropped.
+    assertEquals(subCalls, []);
+
+    // Arm during active handover (e.g. ledger handoff or HTTP prompt).
+    connections.notePromptActivity("session.prompt", "tstv1-a", {
+      promptMessageID: "u-handover",
+    });
+    // Wait past original handover window -> armed lease keeps subscription alive.
+    await new Promise((r) => setTimeout(r, 50));
+    assertEquals(
+      subCalls.some(([id, count]) => id === "tstv1-a" && count === 0),
+      false,
+    );
+
+    // Settle the armed turn while 0 clients are connected.
+    connections.content(
+      "tstv1-a",
+      {
+        op: "message.upsert",
+        message: contextDoneMessage("ctx-ho", "u-handover", "done", "tstv1-a"),
+      },
+      { epoch: "eh", seq: 1 },
+    );
+    // Wait past settlement handover window -> native subscription MUST retire to 0!
+    await new Promise((r) => setTimeout(r, 60));
+    assertEquals(
+      subCalls.some(([id, count]) => id === "tstv1-a" && count === 0),
+      true,
+      "clearing departed client count when arming during handover must allow post-settlement retirement to 0",
+    );
+
+    // 2. Connections.maintenance() prunes expired idle armed windows and releases their leases.
+    subCalls.length = 0;
+    connections.notePromptActivity("session.prompt", "tstv1-stale", {
+      promptMessageID: "u-stale",
+    });
+    assertEquals(connections.promptResponses.isArmed("tstv1-stale"), true);
+    assertEquals(
+      subCalls.some(([id, count]) => id === "tstv1-stale" && count === 1),
+      true,
+    );
+    // Age the window past TTL and run Connections.maintenance().
+    const win = connections.promptResponses.window("tstv1-stale") as {
+      armedAt: number;
+    };
+    win.armedAt = Date.now() - 60 * 60 * 1000;
+    subCalls.length = 0;
+    connections.maintenance();
+    assertEquals(connections.promptResponses.isArmed("tstv1-stale"), false);
+    assertEquals(
+      subCalls.some(([id, count]) => id === "tstv1-stale" && count === 0),
+      true,
+      "Connections.maintenance() must prune expired armed leases and retire native subscriptions",
+    );
+
+    // 3. Historical gap-bridge replay and reconnect resume replay must NOT resurrect
+    //    a removed part in CollapsedPartCache!
+    const c2 = await openClient("tstv1-a");
+    await c2.sendClient({ t: "subscribe", sessionID: "tstv1-a" });
+    await c2.sendClient({ t: "subscribe", sessionID: "tstv1-b" });
+    // Establish contiguous clock seq 1 on tstv1-a while selected.
+    connections.content(
+      "tstv1-a",
+      { op: "message.upsert", message: userMessage("u1", "tstv1-a") },
+      { epoch: "er", seq: 1 },
+    );
+    // Switch away to tstv1-b while unarmed.
+    await c2.sendClient({
+      t: "view",
+      epoch: 2,
+      selected: "tstv1-b",
+      crumbs: [],
+      rows: [],
+    });
+    const bigOutput = "removed tool output\n".repeat(200);
+    const bulkyTool = bulkyBashToolPart("p-removed", bigOutput, "completed");
+    // Unarmed seq 2 emits bulky tool (recorded in journal, head sent), seq 3 removes it!
+    connections.content(
+      "tstv1-a",
+      { op: "part.upsert", messageID: "a1", part: bulkyTool },
+      { epoch: "er", seq: 2 },
+    );
+    connections.content(
+      "tstv1-a",
+      { op: "part.remove", messageID: "a1", partID: "p-removed" },
+      { epoch: "er", seq: 3 },
+    );
+    await Promise.resolve();
+    assertEquals(collapsedParts.get("tstv1-a", "a1", "p-removed"), undefined);
+
+    // Now arm tstv1-a and emit seq 4 -> gap bridge replays seq 2 (collapsed) + seq 3 + seq 4,
+    // WITHOUT resurrecting p-removed in CollapsedPartCache!
+    connections.notePromptActivity("permission.reply", "tstv1-a");
+    connections.content(
+      "tstv1-a",
+      partBlocks("a1", "after remove"),
+      { epoch: "er", seq: 4 },
+    );
+    await Promise.resolve();
+    assertEquals(
+      collapsedParts.get("tstv1-a", "a1", "p-removed"),
+      undefined,
+      "gap-bridge replay must not resurrect a removed part in CollapsedPartCache",
+    );
+
+    // Same for reconnect resume replay of historical bulky tool part:
+    resumeDeltaForA = {
+      from: {
+        clock: { epoch: "er", seq: 1 },
+        version: { generation: 0, revision: 0 },
+      },
+      clock: { epoch: "er", seq: 2 },
+      events: [{
+        clock: { epoch: "er", seq: 2 },
+        event: { op: "part.upsert", messageID: "a1", part: bulkyTool },
+      }],
+    };
+    const c3 = await openClient("tstv1-b");
+    await c3.sendClient({
+      t: "subscribe",
+      sessionID: "tstv1-a",
+      from: {
+        clock: { epoch: "er", seq: 1 },
+        version: { generation: 0, revision: 0 },
+      },
+    });
+    assertEquals(
+      collapsedParts.get("tstv1-a", "a1", "p-removed"),
+      undefined,
+      "reconnect resume replay must not resurrect a removed part in CollapsedPartCache",
+    );
+  } finally {
+    connections.close();
+    await requests.coordinator.stop();
+    await db.close();
+  }
+});

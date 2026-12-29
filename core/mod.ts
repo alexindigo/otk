@@ -41,6 +41,7 @@ export {
   type ResumeDeliveryDecision,
   selectGapBridgeEvents,
   SessionContentJournal,
+  type SessionContentJournalOptions,
   type SessionRunState,
   type SettledResponseWatermark,
   shouldHoldArmedSubscription,
