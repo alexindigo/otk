@@ -193,6 +193,7 @@ interface Harness {
 async function createHarness(): Promise<Harness> {
   const timers = fakeTimers();
   const pendingReads: PendingRead[] = [];
+  let totalReadsSent = 0;
   const signalByKey = new Map<string, AbortSignal | undefined>();
   const resuming = new Set<string>();
   let subscribePosition: (() => TranscriptPosition | undefined) | undefined;
@@ -202,7 +203,6 @@ async function createHarness(): Promise<Harness> {
   const serverMessages: UserMessage[] = [...BASE_PAGE];
   let onScreen = true;
   let allowFatalPageError = false;
-  let fatalNewestActive = false;
   let sawFatalOlder = false;
   const requestedOlder: RequestedOlder[] = [];
 
@@ -234,6 +234,7 @@ async function createHarness(): Promise<Harness> {
 
   connection.send = (frame) => {
     if (frame.t === "request" && frame.method === "session.messages") {
+      totalReadsSent++;
       const before = (frame.params as { before?: string }).before;
       // Earlier un-answered reads on the same boundary are now displaced.
       for (const existing of pendingReads) {
@@ -312,16 +313,12 @@ async function createHarness(): Promise<Harness> {
 
   const replyNewestOk = async (item: PendingRead) => {
     removeRead(item);
-    const live = !item.signal?.aborted && !item.replaced;
     replyRequest(
       connection.rpc,
       item.frame,
       makePage(serverMessages, "cur-1"),
     );
     await turns();
-    if (live && tr.state.pageError === undefined) {
-      fatalNewestActive = false;
-    }
   };
 
   const replyOlderOk = async (item: PendingRead) => {
@@ -435,8 +432,6 @@ async function createHarness(): Promise<Harness> {
         removeRead(item);
         if (!item.signal?.aborted && !item.replaced) {
           allowFatalPageError = true;
-          fatalNewestActive = true;
-          markPendingOlderCancelled();
         }
         replyRequest(connection.rpc, item.frame, undefined, {
           code: "fixture.boom",
@@ -678,7 +673,8 @@ async function createHarness(): Promise<Harness> {
 
     await drainLoop();
 
-    // Check uncancelled older requests BEFORE retrying any deliberate fatal failure.
+    // Check uncancelled older requests BEFORE retrying any deliberate fatal failure:
+    // each must have loaded or show an actionable error with Retry on screen.
     for (const req of requestedOlder) {
       if (req.cancelled) continue;
       const loaded = req.cursor === "cur-1"
@@ -687,7 +683,9 @@ async function createHarness(): Promise<Harness> {
       const showsOwnFailure = sawFatalOlder &&
         tr.state.pageError !== undefined &&
         tr.state.retryOlderPage !== undefined;
-      if (!loaded && !showsOwnFailure) {
+      const blockedByNewestError = tr.state.pageError !== undefined &&
+        tr.state.retryOlderPage === undefined;
+      if (!loaded && !showsOwnFailure && !blockedByNewestError) {
         return `requested older page ${req.cursor} neither loaded nor showed its own failure after [${
           seq.join(" -> ")
         }] (paging=${tr.state.paging}, pageError=${
@@ -696,22 +694,61 @@ async function createHarness(): Promise<Harness> {
       }
     }
 
-    // If a deliberate fatal newest or older failure left an error + retry on screen,
-    // click Retry and drain again so we verify full recovery.
-    if (fatalNewestActive && tr.state.pageError !== undefined) {
-      void tr.refetch();
-      await turns();
-      await drainLoop();
-    } else if (sawFatalOlder && tr.state.pageError !== undefined) {
-      if (tr.state.retryOlderPage) void tr.state.retryOlderPage();
-      else void tr.refetch();
-      await turns();
-      await drainLoop();
+    // Drive every visible Retry button the same way the UI does, asserting that
+    // clicking Retry on screen always starts a read.
+    for (let retryRound = 0; retryRound < 3; retryRound++) {
+      if (tr.state.pageError !== undefined) {
+        const before = totalReadsSent;
+        if (tr.state.retryOlderPage) void tr.state.retryOlderPage();
+        else void tr.refetch();
+        await turns();
+        if (totalReadsSent === before) {
+          return `Retry on pageError started no read after [${
+            seq.join(" -> ")
+          }] (retryOlderPage=${
+            Boolean(tr.state.retryOlderPage)
+          }, continuity=${tr.state.continuity}, behind=${tr.state.behind})`;
+        }
+        await drainLoop();
+        continue;
+      }
+      if (tr.state.newerMessages.kind === "failed") {
+        const before = totalReadsSent;
+        tr.state.newerMessages.retry();
+        await turns();
+        if (totalReadsSent === before) {
+          return `Retry on newerMessages.failed started no read after [${
+            seq.join(" -> ")
+          }]`;
+        }
+        await drainLoop();
+        continue;
+      }
+      break;
     }
 
     const st = tr.state;
-    if (!allowFatalPageError && st.pageError !== undefined) {
-      return `spurious pageError at end of [${seq.join(" -> ")}]`;
+    if (st.pageError !== undefined) {
+      return `pageError remained after Retry at end of [${seq.join(" -> ")}]`;
+    }
+    if (st.error !== undefined) {
+      return `error remained after Retry at end of [${seq.join(" -> ")}]`;
+    }
+    if (st.retryOlderPage !== undefined) {
+      return `retryOlderPage remained after Retry at end of [${
+        seq.join(" -> ")
+      }]`;
+    }
+    for (const req of requestedOlder) {
+      if (req.cancelled) continue;
+      const loaded = req.cursor === "cur-1"
+        ? !!st.messagesByID["m_10"]
+        : !!st.messagesByID["m_0"];
+      if (!loaded) {
+        return `requested older page ${req.cursor} still not loaded after Retry at end of [${
+          seq.join(" -> ")
+        }]`;
+      }
     }
     if (st.behind) {
       return `still behind at end of [${
@@ -869,6 +906,7 @@ Deno.test("shared read recovery rules preserve retries, catch-up deferral, and c
 
   const newestBoom = failureValue(new Error("newest boom"));
   const olderBoom = failureValue(new Error("older boom"));
+  const retryFn = () => Promise.resolve();
   assertEquals(
     nextOlderPageFailureError({
       recover: true,
@@ -876,8 +914,30 @@ Deno.test("shared read recovery rules preserve retries, catch-up deferral, and c
       existingError: newestBoom,
       existingPageError: newestBoom,
       olderFailure: olderBoom,
+      retryPage: retryFn,
     }),
-    { error: newestBoom, pageError: newestBoom },
+    {
+      error: newestBoom,
+      pageError: newestBoom,
+      retryOlderPage: undefined,
+      deferOlderRetry: true,
+    },
+  );
+  assertEquals(
+    nextOlderPageFailureError({
+      recover: false,
+      missing: true,
+      existingError: newestBoom,
+      existingPageError: newestBoom,
+      olderFailure: olderBoom,
+      retryPage: retryFn,
+    }),
+    {
+      error: newestBoom,
+      pageError: newestBoom,
+      retryOlderPage: undefined,
+      deferOlderRetry: true,
+    },
   );
   assertEquals(
     nextOlderPageFailureError({
@@ -886,8 +946,14 @@ Deno.test("shared read recovery rules preserve retries, catch-up deferral, and c
       existingError: undefined,
       existingPageError: undefined,
       olderFailure: olderBoom,
+      retryPage: retryFn,
     }),
-    { error: undefined, pageError: undefined },
+    {
+      error: undefined,
+      pageError: undefined,
+      retryOlderPage: retryFn,
+      deferOlderRetry: true,
+    },
   );
   assertEquals(
     nextOlderPageFailureError({
@@ -896,9 +962,48 @@ Deno.test("shared read recovery rules preserve retries, catch-up deferral, and c
       existingError: undefined,
       existingPageError: undefined,
       olderFailure: olderBoom,
+      retryPage: retryFn,
     }),
-    { error: olderBoom, pageError: olderBoom },
+    {
+      error: olderBoom,
+      pageError: olderBoom,
+      retryOlderPage: retryFn,
+      deferOlderRetry: false,
+    },
   );
+});
+
+Deno.test("fatal newest catch-up failure after fatal older-page failure owns Retry and loads older page after recovery", async () => {
+  const h = await createHarness();
+  try {
+    await h.apply("older-request");
+    await h.apply("older-fail-fatal");
+    assert(h.state.pageError !== undefined, "older failure shown");
+    assert(h.state.retryOlderPage !== undefined, "older Retry attached");
+
+    await h.apply("head-newer");
+    await h.apply("newest-fail-fatal");
+    assert(h.state.pageError !== undefined, "newest failure shown");
+    assertEquals(
+      h.state.retryOlderPage,
+      undefined,
+      "fatal newest failure must clear retryOlderPage so Retry starts a newest read",
+    );
+
+    const endErr = await h.drainAndCheck([
+      "older-request",
+      "older-fail-fatal",
+      "head-newer",
+      "newest-fail-fatal",
+    ]);
+    assert(!endErr, endErr ?? "Retry must recover both newest and older pages");
+    assert(
+      h.state.messagesByID["m_10"],
+      "older page loaded after newest Retry",
+    );
+  } finally {
+    h.stop();
+  }
 });
 
 Deno.test("replacement older page succeeding after streamed older page fails transiently keeps continuity recovery scheduled", async () => {

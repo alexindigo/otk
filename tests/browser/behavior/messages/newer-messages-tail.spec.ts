@@ -84,15 +84,22 @@ async function interceptNewer(page: Page, retryms = 50) {
       const isMessages = req?.method === "session.messages";
       const sid = req?.params?.sessionID;
 
-      const recordClock = (clock?: { epoch: string; seq: number }) => {
-        if (sid && clock) lastClock.set(sid, { ...clock });
+      const recordClock = (
+        sessionID: string | undefined,
+        clock?: { epoch: string; seq: number },
+      ) => {
+        if (!sessionID || !clock) return;
+        const prev = lastClock.get(sessionID);
+        if (!prev || prev.epoch !== clock.epoch || clock.seq > prev.seq) {
+          lastClock.set(sessionID, { ...clock });
+        }
       };
 
       if (
         isMessages && sid && frame.t === "load.chunk" &&
         frame.data?.kind === "message-page" && frame.data.page?.clock
       ) {
-        recordClock(frame.data.page.clock);
+        recordClock(sid, frame.data.page.clock);
         if (sid === lagSession) {
           const seq = Math.min(frame.data.page.clock.seq, lagCapSeq);
           frame.data.page.clock = { ...frame.data.page.clock, seq };
@@ -108,7 +115,7 @@ async function interceptNewer(page: Page, retryms = 50) {
         isMessages && sid && frame.t === "request.result" &&
         frame.outcome?.ok && frame.outcome.result?.clock
       ) {
-        recordClock(frame.outcome.result.clock);
+        recordClock(sid, frame.outcome.result.clock);
         if (sid === lagSession) {
           const seq = Math.min(frame.outcome.result.clock.seq, lagCapSeq);
           frame.outcome.result.clock = { ...frame.outcome.result.clock, seq };
@@ -123,8 +130,8 @@ async function interceptNewer(page: Page, retryms = 50) {
       } else if (
         frame.t === "content" && frame.sessionID && frame.clock
       ) {
-        lastClock.set(frame.sessionID, { ...frame.clock });
         if (frame.sessionID === dropLiveSession) return;
+        recordClock(frame.sessionID, frame.clock);
       } else if (
         frame.t === "content.head" && frame.sessionID === dropLiveSession
       ) {
@@ -202,6 +209,9 @@ test(
       .toBeVisible();
     await settledNativeReply(state, session.id, "First settled reply");
 
+    // Block live frames before reading the delivered clock so trailing turn-1
+    // updates cannot overtake the injected head before Retry is clicked.
+    wire.dropLive(session.id);
     const baseClock = wire.clockFor(session.id);
     expect(baseClock).toBeTruthy();
 
@@ -210,7 +220,7 @@ test(
     wire.lag(session.id, baseClock!.seq);
     wire.injectHead(session.id, {
       epoch: baseClock!.epoch,
-      seq: baseClock!.seq + 5,
+      seq: baseClock!.seq + 1,
     }, "msg_future_1");
     await expect(
       transcript.getByText("Loading newer messages...", { exact: true }),
@@ -353,11 +363,10 @@ test(
     await assertReadableLayout();
     await setTextSize("100", "1");
 
-    // 3. Still at 390px phone width: keep recovery blocked while the server
-    //    produces "Recovered reply", click Retry unconditionally, verify the
-    //    click starts the read, then let delivery through and verify the line
-    //    goes away.
-    wire.dropLive(session.id);
+    // 3. Still at 390px phone width: live updates remain blocked while the
+    //    server produces "Recovered reply"; click Retry unconditionally, verify
+    //    the click starts the read, then let delivery through and verify the
+    //    line goes away.
     await state.queue(["Recovered reply"]);
     await state.product("session.prompt", {
       sessionID: session.id,
