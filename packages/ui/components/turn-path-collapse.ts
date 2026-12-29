@@ -1,17 +1,33 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
   aggregateTurnPathBadges,
+  isStopFoldBreakout,
+  partitionProgressiveTurnSteps,
+  shouldShowEmptyProsePlaceholder,
+  shouldShowReplyRow,
   sumKnown,
   type TurnPathStop,
   turnPathStopCount,
 } from "@otk/client";
 
-export { turnPathStopCount };
+export {
+  isStopFoldBreakout,
+  partitionProgressiveTurnSteps,
+  shouldShowEmptyProsePlaceholder,
+  shouldShowReplyRow,
+  turnPathStopCount,
+};
 
 export function summarizeTurnStepStops(
   stops: readonly Pick<
     TurnPathStop,
-    "kind" | "skills" | "durationMs" | "completion"
+    | "kind"
+    | "occurrenceCount"
+    | "skills"
+    | "records"
+    | "toolDetails"
+    | "durationMs"
+    | "completion"
   >[],
 ) {
   const steps = stops.filter((stop) => !stop.completion);

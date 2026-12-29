@@ -23,12 +23,15 @@ interface WorkRun {
   partIDs: readonly string[];
   start?: number;
   end?: number;
+  live?: boolean;
   failed: boolean;
   failureReason?: string;
   repeatedFailure?: { readonly caption: string };
   child?: string;
   agent?: string;
 }
+
+export type TurnPathExecutionState = "live" | "completed" | "failed";
 
 export type TurnPathKind =
   | "reply"
@@ -84,6 +87,10 @@ export interface TurnPathStop {
   skill?: TurnPathSkill;
   /** Skill payloads in chronological order for a coalesced `"skill"` stop. */
   skills?: readonly TurnPathSkill[];
+  /** Explicit neutral execution state carried from WorkRun or context Activity. */
+  executionState?: TurnPathExecutionState;
+  /** Explicit underlying occurrence count (tool parts, records, or skills). */
+  occurrenceCount?: number;
   /** Real start timestamp (epoch ms) when known. */
   startedAt?: number;
   /** Real elapsed duration in ms when known. */
@@ -295,6 +302,36 @@ export function turnPathRunStops(
   return [turnPathRunStop(ownerID, run, partsByID, messageIDs, partTimes)];
 }
 
+function aggregateExecutionState(
+  stops: readonly Pick<TurnPathStop, "executionState">[],
+): TurnPathExecutionState {
+  if (stops.some((stop) => stop.executionState === "failed")) return "failed";
+  if (stops.some((stop) => stop.executionState === "live")) return "live";
+  return "completed";
+}
+
+function workRunExecutionState(
+  run: Pick<WorkRun, "failed" | "live" | "partIDs">,
+  partsByID?: ReadonlyMap<string, Part>,
+): TurnPathExecutionState {
+  if (run.failed) return "failed";
+  if (run.live) return "live";
+  if (partsByID) {
+    for (const id of run.partIDs) {
+      const part = partsByID.get(id);
+      if (part?.kind === "tool") {
+        const status: string = part.call.status;
+        if (
+          status === "running" || status === "pending" || status === "streaming"
+        ) {
+          return "live";
+        }
+      }
+    }
+  }
+  return "completed";
+}
+
 /** Convert non-thinking WorkRuns into concise Variant C tool/delegation/skill stops. */
 export function turnPathRunStop(
   ownerID: string,
@@ -311,8 +348,14 @@ export function turnPathRunStop(
     partTimes,
   );
   if (external) return coalesceTurnPathStops(external)[0];
+  const occurrenceCount = Math.max(1, run.partIDs.length);
   const skill = skillStopPayload(run, partsByID, messageIDs);
   if (skill) {
+    const executionState: TurnPathExecutionState = run.failed
+      ? "failed"
+      : run.live || skill.status === "running" || skill.status === "pending"
+      ? "live"
+      : "completed";
     return {
       id: `${ownerID}:run:${run.key}`,
       kind: "skill",
@@ -320,6 +363,8 @@ export function turnPathRunStop(
       preview: `Load skill ${skill.name}`,
       runKey: run.key,
       skill,
+      executionState,
+      occurrenceCount,
       ...timingFields(run.start, runDuration(run)),
     };
   }
@@ -361,6 +406,8 @@ export function turnPathRunStop(
     ...(collapsedParts.length ? { collapsedParts } : {}),
     runKey: run.key,
     childSessionID: run.child,
+    executionState: workRunExecutionState(run, partsByID),
+    occurrenceCount,
     ...timingFields(run.start, runDuration(run)),
   };
 }
@@ -380,6 +427,8 @@ export function turnPathErrorStop(
     detail,
     runKey: run.key,
     childSessionID: run.child,
+    executionState: "failed",
+    occurrenceCount: Math.max(1, run.partIDs.length),
     ...timingFields(run.start, runDuration(run)),
   };
 }
@@ -415,6 +464,8 @@ export function coalesceSkillStops(
         skills,
         label,
         preview: `Load skills ${label}`,
+        executionState: aggregateExecutionState(run),
+        occurrenceCount: skills.length,
         ...timingFields(startedAt, durationMs),
       });
     }
@@ -836,6 +887,9 @@ function projectContextPartsStop(input: {
       activity.detail?.trim(),
     ]);
     const decision = permissionStopKind(activity);
+    const effectiveKind = decision === "permission-allowed" && pending
+      ? "permission-pending"
+      : decision;
     const detail = permissionStopDetail([{
       activity,
       source: part?.source ?? source,
@@ -843,13 +897,17 @@ function projectContextPartsStop(input: {
     }]);
     return {
       id: stopID,
-      kind: decision === "permission-allowed" && pending
-        ? "permission-pending"
-        : decision,
+      kind: effectiveKind,
       label,
       preview: detail !== label ? `${label} - ${detail}` : label,
       detail,
       records,
+      executionState: effectiveKind === "permission-pending"
+        ? "live"
+        : effectiveKind === "permission-rejected"
+        ? "failed"
+        : "completed",
+      occurrenceCount: Math.max(1, records.length),
       ...timing,
     };
   }
@@ -862,7 +920,12 @@ function projectContextPartsStop(input: {
     (kind === "subagent" || kind === "shell" ||
       activity.category === "delegation" && !!activity.child)
   ) {
-    return { ...milestoneStop(stopID, activity, recordTime), records };
+    return {
+      ...milestoneStop(stopID, activity, recordTime),
+      records,
+      executionState: "completed",
+      occurrenceCount: Math.max(1, records.length),
+    };
   }
   if (!error && activity && kind === "skill") {
     const name = activity.parameters?.find(({ key }) => key === "name")
@@ -879,6 +942,8 @@ function projectContextPartsStop(input: {
       label: name,
       preview: `Load skill ${name}`,
       skill,
+      executionState: active ? "live" : "completed",
+      occurrenceCount: 1,
       ...timing,
     };
   }
@@ -906,6 +971,8 @@ function projectContextPartsStop(input: {
     detail,
     records,
     childSessionID,
+    executionState: error ? "failed" : active ? "live" : "completed",
+    occurrenceCount: Math.max(1, records.length),
     ...timing,
   };
 }
@@ -944,7 +1011,12 @@ export function coalesceTurnPathStops(
         result.push(...coalesceSkillStops(run));
       } else {
         const records = run.flatMap((stop) => stop.records ?? []);
-        const count = records.length || run.length;
+        const count = run.reduce(
+          (sum, stop) =>
+            sum + (stop.occurrenceCount ?? stop.records?.length ?? 1),
+          0,
+        );
+        const executionState = aggregateExecutionState(run);
         const label = `${first.label} (${count})`;
         if (first.kind === "event") {
           const detail = [
@@ -956,6 +1028,8 @@ export function coalesceTurnPathStops(
             preview: label,
             detail,
             records,
+            executionState,
+            occurrenceCount: count,
           });
         } else {
           const entries = permissionEntriesFromRecords(records);
@@ -966,6 +1040,8 @@ export function coalesceTurnPathStops(
             preview: detail !== label ? `${label} - ${detail}` : label,
             detail,
             records,
+            executionState,
+            occurrenceCount: count,
             ...permissionRunTiming(entries),
           });
         }
@@ -1039,6 +1115,11 @@ export function projectIntervalStops(
     }
     const label = `${first.label} (${stops.length})`;
     const records = stops.flatMap((stop) => stop.records ?? []);
+    const executionState = aggregateExecutionState(stops);
+    const occurrenceCount = stops.reduce(
+      (sum, stop) => sum + (stop.occurrenceCount ?? stop.records?.length ?? 1),
+      0,
+    );
     if (first.kind === "event") {
       const detail = [
         ...new Set(stops.map((stop) => stop.detail).filter(Boolean)),
@@ -1051,6 +1132,8 @@ export function projectIntervalStops(
         preview: label,
         detail,
         records,
+        executionState,
+        occurrenceCount,
       };
     }
     const entries = members.map((member) =>
@@ -1065,6 +1148,8 @@ export function projectIntervalStops(
       preview: detail !== label ? `${label} - ${detail}` : label,
       detail,
       records,
+      executionState,
+      occurrenceCount,
       ...permissionRunTiming(entries),
     };
   });

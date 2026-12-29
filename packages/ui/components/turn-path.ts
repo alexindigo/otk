@@ -21,6 +21,7 @@ export {
   skillStopPayload,
   type TurnPathCollapsedPart,
   turnPathErrorStop,
+  type TurnPathExecutionState,
   type TurnPathKind,
   type TurnPathRecord,
   type TurnPathRowConnections,

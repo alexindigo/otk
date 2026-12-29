@@ -3,20 +3,34 @@ import { assertEquals } from "@std/assert";
 import {
   type ActivityGroup,
   aggregateTurnPathBadges,
+  createTranscriptProjection,
   isCollapsibleSilentTurn,
   isFoldableIntervalRow,
   isReplyTurnSettled,
+  isStopFoldBreakout,
   overlayTurnPathCollapse,
+  partitionProgressiveTurnSteps,
+  projectReplyTurnPath,
   projectTurnPathCollapse,
   resolveTranscriptAnchor,
   shouldCompactTurnSteps,
+  shouldShowEmptyProsePlaceholder,
+  shouldShowReplyRow,
   silentTurnFoldLabel,
   silentTurnFoldRowKeys,
   silentTurnOwnUsage,
   stepFoldLabel,
   type TranscriptReply,
+  turnPathStopCount,
 } from "@otk/client";
-import type { Part } from "@otk/protocol";
+import type {
+  AssistantMessage,
+  ContextMessage,
+  Message,
+  Part,
+} from "@otk/protocol";
+import { workRuns } from "../components/work-log.ts";
+import { unknownPartPresentation } from "../components/parts/unknown-part.ts";
 import {
   turnPathRowConnectionsByKey,
   type TurnPathStop,
@@ -625,4 +639,476 @@ Deno.test("fold labels retain the spoken units for accessible names and tooltips
   assertEquals(silentTurnFoldLabel(4), "4 silent turns");
   assertEquals(stepFoldLabel(1), "1 step");
   assertEquals(stepFoldLabel(3), "3 steps");
+});
+
+Deno.test("2.408: turnPathStopCount counts underlying occurrences across coalesced tools, permissions, and skills", () => {
+  assertEquals(
+    turnPathStopCount({ kind: "tool", occurrenceCount: 2 }),
+    2,
+  );
+  assertEquals(
+    turnPathStopCount({
+      kind: "permission-allowed",
+      records: [
+        { messageID: "p1", time: 1, part: { kind: "meta", id: "1" } },
+        { messageID: "p2", time: 2, part: { kind: "meta", id: "2" } },
+      ],
+    }),
+    2,
+  );
+  assertEquals(
+    turnPathStopCount({
+      kind: "tool",
+      toolDetails: [
+        { id: "c1" },
+        { id: "c2" },
+        { id: "c3" },
+      ],
+    }),
+    3,
+  );
+  // Single coalesced stop (e.g. Read 2 files (2)) meets the >= 2 fold threshold.
+  assertEquals(
+    shouldCompactTurnSteps(true, [{ kind: "tool", occurrenceCount: 2 }]),
+    true,
+  );
+});
+
+Deno.test("2.408: isStopFoldBreakout and partitionProgressiveTurnSteps fold finished stretches around breakouts with stable disclosure keys", () => {
+  const stop = (
+    id: string,
+    kind: TurnPathStop["kind"],
+    executionState: TurnPathStop["executionState"] = "completed",
+    occurrenceCount = 1,
+  ): TurnPathStop => ({
+    id,
+    kind,
+    label: id,
+    preview: id,
+    executionState,
+    occurrenceCount,
+  });
+
+  assertEquals(isStopFoldBreakout(stop("s1", "tool", "completed")), false);
+  assertEquals(isStopFoldBreakout(stop("s2", "tool", "live")), true);
+  assertEquals(isStopFoldBreakout(stop("s3", "tool", "failed")), true);
+  assertEquals(isStopFoldBreakout(stop("s4", "error", "completed")), true);
+  assertEquals(
+    isStopFoldBreakout(stop("s5", "permission-pending", "live")),
+    true,
+  );
+  assertEquals(
+    isStopFoldBreakout(stop("s6", "permission-rejected", "failed")),
+    true,
+  );
+
+  // As steps accrue during a live turn, the leading fold key stays stable ("reply:u1:before").
+  const s1 = stop("s1", "tool", "completed");
+  const s2 = stop("s2", "tool", "completed");
+  const s3Live = stop("s3", "tool", "live");
+  const firstFold = partitionProgressiveTurnSteps(
+    [s1, s2, s3Live],
+    false,
+    "reply:u1:before",
+  );
+  assertEquals(
+    firstFold.segments.map((seg) =>
+      seg.kind === "fold"
+        ? [seg.kind, seg.key, seg.stops.map((s) => s.id)]
+        : [seg.kind, seg.stops.map((s) => s.id)]
+    ),
+    [
+      ["fold", "reply:u1:before", ["s1", "s2"]],
+      ["visible", ["s3"]],
+    ],
+  );
+
+  const s3Done = stop("s3", "tool", "completed");
+  const s4Live = stop("s4", "tool", "live");
+  const secondFold = partitionProgressiveTurnSteps(
+    [s1, s2, s3Done, s4Live],
+    false,
+    "reply:u1:before",
+  );
+  assertEquals(
+    secondFold.segments.map((seg) =>
+      seg.kind === "fold"
+        ? [seg.kind, seg.key, seg.stops.map((s) => s.id)]
+        : [seg.kind, seg.stops.map((s) => s.id)]
+    ),
+    [
+      ["fold", "reply:u1:before", ["s1", "s2", "s3"]],
+      ["visible", ["s4"]],
+    ],
+  );
+
+  // Between model calls (no live stop yet): keep the single most-recent stop visible.
+  const betweenCalls = partitionProgressiveTurnSteps(
+    [s1, s2, s3Done],
+    false,
+    "reply:u1:before",
+  );
+  assertEquals(betweenCalls.completedPrefix.map((s) => s.id), ["s1", "s2"]);
+  assertEquals(betweenCalls.liveTail.map((s) => s.id), ["s3"]);
+
+  // Early breakout: fold finished stretches BOTH before and after the breakout with stable keys.
+  const breakout = stop("brk", "permission-rejected", "failed");
+  const s5 = stop("s5", "tool", "completed");
+  const s6 = stop("s6", "tool", "completed");
+  const s7Live = stop("s7", "tool", "live");
+  const aroundBreakout = partitionProgressiveTurnSteps(
+    [s1, s2, breakout, s5, s6, s7Live],
+    false,
+    "reply:u1:before",
+  );
+  assertEquals(
+    aroundBreakout.segments.map((seg) =>
+      seg.kind === "fold"
+        ? [seg.kind, seg.key, seg.stops.map((s) => s.id)]
+        : [seg.kind, seg.stops.map((s) => s.id)]
+    ),
+    [
+      ["fold", "reply:u1:before", ["s1", "s2"]],
+      ["visible", ["brk"]],
+      ["fold", "reply:u1:before:after:brk", ["s5", "s6"]],
+      ["visible", ["s7"]],
+    ],
+  );
+
+  // When the turn settles, all steps fold under the same leading key "reply:u1:before".
+  const settledAll = partitionProgressiveTurnSteps(
+    [s1, s2, breakout, s5, s6, stop("s7", "tool", "completed")],
+    true,
+    "reply:u1:before",
+  );
+  assertEquals(settledAll.segments.length, 1);
+  assertEquals(settledAll.segments[0].kind, "fold");
+  assertEquals(
+    settledAll.segments[0].kind === "fold" ? settledAll.segments[0].key : "",
+    "reply:u1:before",
+  );
+});
+
+Deno.test("2.408: shouldShowEmptyProsePlaceholder and shouldShowReplyRow never show empty prose while running or on intermediate slices", () => {
+  const base = {
+    hasTurnPath: true,
+    settled: true,
+    isTailRun: true,
+    streaming: false,
+    progress: false,
+    hasMessageBody: false,
+    hasEndContent: false,
+    hasRecovery: false,
+    hasActivity: true,
+  };
+  // Running turn -> never shows placeholder, omits empty reply row.
+  assertEquals(
+    shouldShowEmptyProsePlaceholder({ ...base, settled: false }),
+    false,
+  );
+  assertEquals(
+    shouldShowReplyRow({
+      hasTurnPath: true,
+      hasMessageBody: false,
+      hasEndContent: false,
+      progress: false,
+      hasRecovery: false,
+      showEmptyProsePlaceholder: false,
+      hasFoldedSteps: true,
+      hasAnySteps: true,
+    }),
+    false,
+  );
+  // Intermediate split slice -> never shows placeholder, omits empty reply row.
+  assertEquals(
+    shouldShowEmptyProsePlaceholder({ ...base, isTailRun: false }),
+    false,
+  );
+  // Settled tail with 1 non-folded tool -> shows placeholder and reply row.
+  assertEquals(shouldShowEmptyProsePlaceholder(base), true);
+  assertEquals(
+    shouldShowReplyRow({
+      hasTurnPath: true,
+      hasMessageBody: false,
+      hasEndContent: false,
+      progress: false,
+      hasRecovery: false,
+      showEmptyProsePlaceholder: true,
+      hasFoldedSteps: false,
+      hasAnySteps: true,
+    }),
+    true,
+  );
+  // Settled tail with folded steps -> suppresses empty reply row so fold meets footer.
+  assertEquals(
+    shouldShowReplyRow({
+      hasTurnPath: true,
+      hasMessageBody: false,
+      hasEndContent: false,
+      progress: false,
+      hasRecovery: false,
+      showEmptyProsePlaceholder: true,
+      hasFoldedSteps: true,
+      hasAnySteps: true,
+    }),
+    false,
+  );
+});
+
+Deno.test("2.408 regression: 15-call tool-only live turn with 1 mid-turn system and 6 mid-turn permission clusters stays 1 reply run, 1 footer, 0 empty prose while running, and folds completed prefix", () => {
+  const prompt: Message = {
+    id: "u1",
+    sessionID: "s",
+    role: "user",
+    time: { created: 1000 },
+    parts: [],
+  };
+  const toolStep = (
+    n: number,
+    running = false,
+  ): AssistantMessage => ({
+    id: `a${n}`,
+    sessionID: "s",
+    role: "assistant",
+    replyTo: "u1",
+    agent: "build",
+    model: { provider: "fixture", model: "scripted" },
+    tokens: {
+      input: 10,
+      output: 5,
+      reasoning: 0,
+      cache: { read: 0, write: 0 },
+    },
+    cost: 0.001,
+    interrupted: false,
+    time: running
+      ? { created: 1000 + n * 100 }
+      : { created: 1000 + n * 100, completed: 1000 + n * 100 + 50 },
+    runStatus: { turnID: "u1", at: 1000 + n * 100, state: "running" },
+    parts: [{
+      id: `a${n}:tool`,
+      kind: "tool",
+      call: n % 2 === 0
+        ? {
+          tool: "bash",
+          callID: `c${n}`,
+          status: running ? "running" : "completed",
+          command: `echo step-${n}`,
+          output: running ? "" : `step-${n}`,
+          time: running
+            ? { start: 1000 + n * 100 }
+            : { start: 1000 + n * 100, end: 1000 + n * 100 + 40 },
+        }
+        : {
+          tool: "read",
+          callID: `c${n}`,
+          status: running ? "running" : "completed",
+          path: `file-${n}.ts`,
+          loaded: [],
+          time: running
+            ? { start: 1000 + n * 100 }
+            : { start: 1000 + n * 100, end: 1000 + n * 100 + 40 },
+        },
+    }],
+  });
+  const midSystem: ContextMessage = {
+    id: "sys_mid",
+    sessionID: "s",
+    role: "context",
+    time: { created: 1260 },
+    source: {
+      kind: "fixture/system",
+      preview: "Updated workspace instructions",
+    },
+    parts: [{
+      id: "sys_mid:record",
+      kind: "external",
+      name: "fixture/system",
+      source: {
+        kind: "fixture/system",
+        preview: "Updated workspace instructions",
+      },
+      activity: {
+        kindLabel: "System",
+        summary: {
+          kind: "system",
+          noun: "system update",
+          plural: "system updates",
+        },
+        title: "System",
+        detail: "Instructions updated",
+        layout: "row",
+        category: "system",
+        tone: "normal",
+      },
+    }],
+  };
+  const midPerm = (
+    cluster: number,
+    index: number,
+    at: number,
+  ): ContextMessage => ({
+    id: `perm_${cluster}_${index}`,
+    sessionID: "s",
+    role: "context",
+    time: { created: at },
+    parts: [{
+      id: `perm_${cluster}_${index}:outcome`,
+      kind: "external",
+      name: "fixture/request-outcome",
+      source: {
+        kind: "fixture/request-outcome",
+        payload: JSON.stringify({
+          event: { data: { reply: "once", actor: "user" } },
+          request: {
+            action: "external_directory",
+            patterns: [`/ext/dir-${cluster}-${index}`],
+          },
+        }),
+      },
+      activity: {
+        kindLabel: "Permission",
+        summary: {
+          kind: "permission",
+          noun: "permission",
+          plural: "permissions",
+        },
+        title: "Permission once",
+        detail: "external_directory",
+        layout: "row",
+        category: "record",
+        tone: "normal",
+        state: {
+          key: "once",
+          label: "once",
+          facts: { active: false, terminal: true },
+        },
+        parameters: [
+          { key: "actor", label: "actor", value: "user" },
+          { key: "outcome", label: "outcome", value: "once" },
+          {
+            key: "patterns",
+            label: "patterns",
+            value: `/ext/dir-${cluster}-${index}`,
+          },
+        ],
+      },
+    }],
+  });
+
+  // Build exact chronological stream: 15 tool calls, 1 mid-turn system (after step 2),
+  // 6 mid-turn permission clusters (after steps 3, 5, 7, 9, 11, 13; 2 grants per cluster).
+  const messages: Message[] = [prompt];
+  for (let n = 1; n <= 15; n++) {
+    messages.push(toolStep(n, n === 15));
+    if (n === 2) messages.push(midSystem);
+    if (n >= 3 && n <= 13 && n % 2 === 1) {
+      const cluster = (n - 1) / 2;
+      messages.push(midPerm(cluster, 1, 1000 + n * 100 + 60));
+      messages.push(midPerm(cluster, 2, 1000 + n * 100 + 70));
+    }
+  }
+
+  const projection = createTranscriptProjection();
+  projection.reset(messages);
+
+  // 1. Single reply run + single tail footer owner (zero shattering).
+  assertEquals(projection.state.replyIDs, ["u1", "reply:u1"]);
+  assertEquals(projection.state.records.keys, ["u1", "reply:u1"]);
+  const replyEntry = projection.state.repliesByID["reply:u1"];
+  assertEquals(replyEntry.isTailRun, true);
+  assertEquals(replyEntry.runStatus?.state, "running");
+  // Every native record (15 steps + 1 system + 12 permissions = 28) is retained.
+  assertEquals(replyEntry.messageIDs.length, 28);
+  assertEquals(replyEntry.messageIDs.includes("sys_mid"), true);
+  assertEquals(replyEntry.messageIDs.includes("perm_6_2"), true);
+
+  // 2. Project work runs and turn-path stops.
+  const runs = workRuns({
+    parts: replyEntry.message.parts,
+    segments: replyEntry.segments,
+    terminal: false,
+    runStatus: replyEntry.runStatus,
+    now: 2600,
+    presentation: (part) => {
+      if (part.kind === "tool") {
+        return {
+          work: { start: part.call.time.start, end: part.call.time.end },
+          run: {
+            label: part.call.tool === "bash"
+              ? `Run ${part.call.command}`
+              : part.call.tool === "read"
+              ? `Read ${part.call.path}`
+              : part.call.tool,
+          },
+        };
+      }
+      return unknownPartPresentation(part);
+    },
+  });
+  const path = projectReplyTurnPath({
+    ownerID: replyEntry.key,
+    segments: replyEntry.segments,
+    runs: runs.runs,
+    showWorkStrip: runs.showStrip,
+    workSummary: runs.summary,
+    workActionText: runs.actionText,
+  });
+
+  // In-turn system and permission stops carry event dot, permission-allowed shields, and NativeSource records.
+  const systemStops = path.before.filter((s) => s.kind === "event");
+  const permStops = path.before.filter((s) => s.kind === "permission-allowed");
+  assertEquals(systemStops.length, 1);
+  assertEquals(systemStops[0].records?.length, 1);
+  assertEquals(permStops.length, 6);
+  for (const permStop of permStops) {
+    assertEquals(permStop.label, "Permission once · external_directory (2)");
+    assertEquals(permStop.occurrenceCount, 2);
+    assertEquals(permStop.records?.length, 2);
+  }
+
+  // 3. Progressive live folding: completed prefix folded, 15th active step visible, 0 empty-prose placeholder.
+  const settled = isReplyTurnSettled(replyEntry, true);
+  assertEquals(settled, false);
+  const progressive = partitionProgressiveTurnSteps(
+    path.before,
+    settled,
+    "reply:u1:before",
+  );
+  assertEquals(progressive.segments.length, 2);
+  assertEquals(progressive.segments[0].kind, "fold");
+  assertEquals(
+    progressive.segments[0].kind === "fold" ? progressive.segments[0].key : "",
+    "reply:u1:before",
+  );
+  assertEquals(progressive.liveTail.length, 1);
+  assertEquals(progressive.liveTail[0].executionState, "live");
+  assertEquals(progressive.liveTail[0].label, "Read file-15.ts");
+  assertEquals(
+    shouldShowEmptyProsePlaceholder({
+      hasTurnPath: true,
+      settled,
+      isTailRun: replyEntry.isTailRun !== false,
+      streaming: false,
+      progress: false,
+      hasMessageBody: false,
+      hasEndContent: false,
+      hasRecovery: false,
+      hasActivity: path.before.length > 0,
+    }),
+    false,
+  );
+  assertEquals(
+    shouldShowReplyRow({
+      hasTurnPath: true,
+      hasMessageBody: false,
+      hasEndContent: false,
+      progress: false,
+      hasRecovery: false,
+      showEmptyProsePlaceholder: false,
+      hasFoldedSteps: true,
+      hasAnySteps: path.before.length > 0,
+    }),
+    false,
+  );
 });

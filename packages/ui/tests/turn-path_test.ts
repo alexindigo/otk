@@ -47,6 +47,8 @@ Deno.test("turnPathRunStop formats action, repeated count, delegation agent, and
     detail: "Used 1 Shell",
     runKey: "r1",
     childSessionID: undefined,
+    executionState: "completed",
+    occurrenceCount: 1,
   });
 
   const repeated = turnPathRunStop(
@@ -60,6 +62,15 @@ Deno.test("turnPathRunStop formats action, repeated count, delegation agent, and
   );
   assertEquals(repeated.label, "Read file (3)");
   assertEquals(repeated.detail, "Read file - ENOENT");
+  assertEquals(repeated.occurrenceCount, 3);
+  assertEquals(repeated.executionState, "completed");
+
+  const liveRun = turnPathRunStop(
+    "reply:u1",
+    run({ key: "r-live", live: true, partIDs: ["p-live"] }),
+  );
+  assertEquals(liveRun.executionState, "live");
+  assertEquals(liveRun.occurrenceCount, 1);
 
   const delegation = turnPathRunStop(
     "reply:u1",
@@ -317,6 +328,8 @@ Deno.test("turnPathRunStop and turnPathErrorStop carry real timing and skip fail
     detail: "Run checks - Exited with code 7",
     runKey: "r-fail",
     childSessionID: undefined,
+    executionState: "failed",
+    occurrenceCount: 1,
     startedAt: 3000,
     durationMs: 800,
   });
@@ -1092,6 +1105,8 @@ Deno.test("projectIntervalStops collapses consecutive identical permission stops
       time: message.time.created,
       part: message.parts[0],
     })),
+    executionState: "completed",
+    occurrenceCount: 3,
     startedAt: 1000,
     durationMs: 2000,
   }]);
@@ -1173,6 +1188,8 @@ Deno.test("projectIntervalStops collapses consecutive identical permission stops
       time: message.time.created,
       part: message.parts[0],
     })),
+    executionState: "completed",
+    occurrenceCount: 3,
     startedAt: 5000,
   }]);
 
@@ -1404,6 +1421,8 @@ Deno.test("skillStopPayload, turnPathRunStop, and projectReplyTurnPath classify 
       paths: ["/repo/skills/git-commit-hygiene/SKILL.md"],
       status: "completed",
     },
+    executionState: "completed",
+    occurrenceCount: 1,
     startedAt: 1000,
     durationMs: 200,
   });
@@ -1567,6 +1586,8 @@ Deno.test("projectReplyTurnPath coalesces consecutive skills on either side of p
       text: `Instructions for ${name}.`,
       status: "completed" as const,
     })),
+    executionState: "completed",
+    occurrenceCount: 3,
     startedAt: 20,
     durationMs: 11,
   }]);

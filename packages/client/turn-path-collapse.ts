@@ -30,7 +30,58 @@ const badgeKinds = [
   ["event", "event"],
 ] as const;
 type BadgeKind = typeof badgeKinds[number][0];
-type StopFact = Pick<TurnPathStop, "kind" | "skills" | "completion">;
+type StopFact = Pick<
+  TurnPathStop,
+  | "kind"
+  | "occurrenceCount"
+  | "skills"
+  | "records"
+  | "toolDetails"
+  | "completion"
+>;
+
+export type ProgressiveStopFact =
+  & Pick<
+    TurnPathStop,
+    | "kind"
+    | "occurrenceCount"
+    | "skills"
+    | "skill"
+    | "records"
+    | "toolDetails"
+    | "completion"
+    | "executionState"
+  >
+  & { id?: string };
+
+export interface ProgressiveStepFold<
+  T extends ProgressiveStopFact = TurnPathStop,
+> {
+  kind: "fold";
+  /** Stable disclosure key so an expanded live fold stays open as steps accrue
+   * and when the turn settles. */
+  key: string;
+  stops: T[];
+}
+
+export interface ProgressiveStepVisible<
+  T extends ProgressiveStopFact = TurnPathStop,
+> {
+  kind: "visible";
+  stops: T[];
+}
+
+export type ProgressiveStepSegment<
+  T extends ProgressiveStopFact = TurnPathStop,
+> = ProgressiveStepFold<T> | ProgressiveStepVisible<T>;
+
+export interface ProgressiveTurnSteps<
+  T extends ProgressiveStopFact = TurnPathStop,
+> {
+  segments: ProgressiveStepSegment<T>[];
+  completedPrefix: T[];
+  liveTail: T[];
+}
 
 export interface TurnPathBadge {
   kind: BadgeKind;
@@ -39,9 +90,198 @@ export interface TurnPathBadge {
 }
 
 export function turnPathStopCount(
-  stop: Pick<TurnPathStop, "kind" | "skills">,
+  stop: Pick<
+    TurnPathStop,
+    "kind" | "occurrenceCount" | "skills" | "records" | "toolDetails"
+  >,
 ): number {
-  return stop.skills?.length ?? 1;
+  if (
+    stop.occurrenceCount !== undefined &&
+    Number.isSafeInteger(stop.occurrenceCount) &&
+    stop.occurrenceCount > 0
+  ) {
+    return stop.occurrenceCount;
+  }
+  return Math.max(
+    1,
+    stop.skills?.length ?? 0,
+    stop.records?.length ?? 0,
+    stop.toolDetails?.length ?? 0,
+  );
+}
+
+/** Whether a stop is active/pending or a failure/rejection breakout that must
+ * remain visible outside progressive live folds. */
+export function isStopFoldBreakout(
+  stop: Pick<TurnPathStop, "kind" | "executionState" | "skill" | "skills">,
+): boolean {
+  if (stop.executionState === "live" || stop.executionState === "failed") {
+    return true;
+  }
+  if (
+    stop.kind === "error" ||
+    stop.kind === "permission-pending" ||
+    stop.kind === "permission-rejected"
+  ) {
+    return true;
+  }
+  if (stop.skill?.status === "running" || stop.skill?.status === "pending") {
+    return true;
+  }
+  if (
+    stop.skills?.some((s) => s.status === "running" || s.status === "pending")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isLiveActiveStop(
+  stop: Pick<TurnPathStop, "kind" | "executionState" | "skill" | "skills">,
+): boolean {
+  return stop.executionState === "live" ||
+    stop.kind === "permission-pending" ||
+    stop.skill?.status === "running" ||
+    stop.skill?.status === "pending" ||
+    !!stop.skills?.some((s) =>
+      s.status === "running" || s.status === "pending"
+    );
+}
+
+function countNonCompletionStops(stops: readonly StopFact[]): number {
+  return stops.reduce(
+    (count, stop) => count + (stop.completion ? 0 : turnPathStopCount(stop)),
+    0,
+  );
+}
+
+/** Partition a turn's stops into folded finished stretches and visible active /
+ * breakout stops. When settled, folds the whole run under `owner` once the
+ * underlying item count reaches >= 2. While running, folds every finished
+ * stretch (>= 2 underlying items) around breakouts with stable disclosure keys
+ * (`owner` for the leading stretch, `${owner}:after:${breakoutID}` after a
+ * breakout) while keeping active/pending/error stops (or the single most-recent
+ * stop between model calls) visible. */
+export function partitionProgressiveTurnSteps<
+  T extends ProgressiveStopFact,
+>(
+  stops: readonly T[],
+  settled: boolean,
+  owner = "steps",
+): ProgressiveTurnSteps<T> {
+  if (!stops.length) {
+    return { segments: [], completedPrefix: [], liveTail: [] };
+  }
+  if (settled) {
+    if (shouldCompactTurnSteps(true, stops)) {
+      const all = [...stops];
+      return {
+        segments: [{ kind: "fold", key: owner, stops: all }],
+        completedPrefix: all,
+        liveTail: [],
+      };
+    }
+    const all = [...stops];
+    return {
+      segments: [{ kind: "visible", stops: all }],
+      completedPrefix: [],
+      liveTail: all,
+    };
+  }
+  const hasLiveStop = stops.some(isLiveActiveStop);
+  const foldableLimit = !hasLiveStop &&
+      !isStopFoldBreakout(stops[stops.length - 1])
+    ? stops.length - 1
+    : stops.length;
+  const segments: ProgressiveStepSegment<T>[] = [];
+  const pushVisible = (items: readonly T[]) => {
+    const previous = segments.at(-1);
+    if (previous?.kind === "visible") previous.stops.push(...items);
+    else segments.push({ kind: "visible", stops: [...items] });
+  };
+  for (let index = 0; index < stops.length;) {
+    if (index < foldableLimit && !isStopFoldBreakout(stops[index])) {
+      const start = index;
+      while (index < foldableLimit && !isStopFoldBreakout(stops[index])) {
+        index++;
+      }
+      const stretch = stops.slice(start, index);
+      if (countNonCompletionStops(stretch) >= 2) {
+        const key = start === 0
+          ? owner
+          : `${owner}:after:${stops[start - 1].id ?? start}`;
+        segments.push({ kind: "fold", key, stops: stretch });
+      } else {
+        pushVisible(stretch);
+      }
+    } else {
+      pushVisible([stops[index]]);
+      index++;
+    }
+  }
+  const completedPrefix = segments[0]?.kind === "fold" ? segments[0].stops : [];
+  const liveTail = segments[0]?.kind === "fold"
+    ? segments.slice(1).flatMap((segment) => segment.stops)
+    : [...stops];
+  return { segments, completedPrefix, liveTail };
+}
+
+/** Gate `No text beyond tool calls.` strictly to settled tail runs with no
+ * prose, end-content, progress, or recovery. Never shown while running or on
+ * intermediate split slices. */
+export function shouldShowEmptyProsePlaceholder(input: {
+  hasTurnPath: boolean;
+  settled: boolean;
+  isTailRun: boolean;
+  streaming: boolean;
+  progress: boolean;
+  hasMessageBody: boolean;
+  hasEndContent: boolean;
+  hasRecovery: boolean;
+  hasActivity: boolean;
+}): boolean {
+  if (
+    !input.hasTurnPath ||
+    !input.settled ||
+    !input.isTailRun ||
+    input.streaming ||
+    input.progress ||
+    input.hasMessageBody ||
+    input.hasEndContent ||
+    input.hasRecovery
+  ) {
+    return false;
+  }
+  return input.hasActivity;
+}
+
+/** Gate the entire reply row (including its spine dot) so live tool-only turns,
+ * intermediate split slices without prose, and folded settled silent turns
+ * never render an empty blank reply row. */
+export function shouldShowReplyRow(input: {
+  hasTurnPath: boolean;
+  hasMessageBody: boolean;
+  hasEndContent: boolean;
+  progress: boolean;
+  hasRecovery: boolean;
+  showEmptyProsePlaceholder: boolean;
+  hasFoldedSteps: boolean;
+  hasAnySteps: boolean;
+}): boolean {
+  if (
+    input.hasEndContent && !input.hasMessageBody && !input.progress &&
+    !input.hasRecovery
+  ) {
+    return false;
+  }
+  if (!input.hasTurnPath) return true;
+  if (
+    !input.hasMessageBody && !input.progress && !input.hasRecovery &&
+    !input.showEmptyProsePlaceholder && input.hasAnySteps
+  ) {
+    return false;
+  }
+  return !input.showEmptyProsePlaceholder || !input.hasFoldedSteps;
 }
 
 export function aggregateTurnPathBadges(

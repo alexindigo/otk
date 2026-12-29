@@ -7,7 +7,10 @@ import {
   isReplyTurnSettled,
   messageOutcomeAt,
   messageTimeValue,
+  partitionProgressiveTurnSteps,
   shouldCompactTurnSteps,
+  shouldShowEmptyProsePlaceholder,
+  shouldShowReplyRow,
   summarizeReplyCollapseFacts,
   workFailureFeedback,
 } from "@otk/client";
@@ -479,13 +482,29 @@ export default function Message(
     connectAbove: boolean;
     connectBelow: boolean;
   }): Element {
-    function stepRows(connectAbove: () => boolean): Element {
+    const owner = () => `${props.ownerID ?? props.message.id}:${run.position}`;
+    const segments = createMemo(() => {
+      if (!run.stops.length) return [];
+      if (props.inSilentFold) {
+        return [{ kind: "visible" as const, stops: [...run.stops] }];
+      }
+      return partitionProgressiveTurnSteps(
+        run.stops,
+        settledSteps(),
+        owner(),
+      ).segments;
+    });
+    function stepRows(
+      stops: () => readonly TurnPathStop[],
+      connectAbove: () => boolean,
+      connectBelow: () => boolean,
+    ): Element {
       return (
-        <For each={run.stops} keyed={(stop) => stop.id}>
+        <For each={stops()} keyed={(stop) => stop.id}>
           {(stop, index) => {
             const first = () => !connectAbove() && index() === 0;
             const last = () =>
-              !run.connectBelow && index() === run.stops.length - 1;
+              !connectBelow() && index() === stops().length - 1;
             return (
               <Show
                 when={stop().kind === "skill"}
@@ -521,19 +540,40 @@ export default function Message(
       );
     }
     return (
-      <Show
-        when={canCompactSteps(run.stops)}
-        fallback={stepRows(() => run.connectAbove)}
+      <For
+        each={segments()}
+        keyed={(segment) =>
+          segment.kind === "fold"
+            ? segment.key
+            : `visible:${segment.stops[0]?.id ?? ""}`}
       >
-        <TurnPathStepFold
-          owner={`${props.ownerID ?? props.message.id}:${run.position}`}
-          stops={run.stops}
-          connectAbove={run.connectAbove}
-          connectBelow={run.connectBelow}
-        >
-          {() => stepRows(() => true)}
-        </TurnPathStepFold>
-      </Show>
+        {(segment, index) => {
+          const above = () => run.connectAbove || index() > 0;
+          const below = () =>
+            run.connectBelow || index() < segments().length - 1;
+          const foldSegment = () => {
+            const current = segment();
+            return current.kind === "fold" ? current : undefined;
+          };
+          return (
+            <Show
+              when={foldSegment()}
+              fallback={stepRows(() => segment().stops, above, below)}
+            >
+              {(fold) => (
+                <TurnPathStepFold
+                  owner={fold().key}
+                  stops={fold().stops}
+                  connectAbove={above()}
+                  connectBelow={below()}
+                >
+                  {() => stepRows(() => fold().stops, () => true, below)}
+                </TurnPathStepFold>
+              )}
+            </Show>
+          );
+        }}
+      </For>
     );
   }
   function hasMessageBody() {
@@ -541,26 +581,34 @@ export default function Message(
   }
   function showEmptyProsePlaceholder() {
     const path = turnPath();
-    if (!path || streaming() || progress()) return false;
-    if (
-      hasMessageBody() ||
-      hasEndContent() ||
-      props.recovery
-    ) return false;
-    return path.before.length > 0 || path.after.length > 0 ||
-      (props.work?.runs.actions ?? 0) > 0;
+    return shouldShowEmptyProsePlaceholder({
+      hasTurnPath: !!path,
+      settled: settledSteps(),
+      isTailRun: isTailRun(),
+      streaming: streaming(),
+      progress: progress(),
+      hasMessageBody: hasMessageBody(),
+      hasEndContent: hasEndContent(),
+      hasRecovery: !!props.recovery,
+      hasActivity: !!path &&
+        (path.before.length > 0 || path.after.length > 0 ||
+          (props.work?.runs.actions ?? 0) > 0),
+    });
   }
   function showReplyRow() {
     const path = turnPath();
-    if (
-      hasEndContent() && !hasMessageBody() && !progress() && !props.recovery
-    ) {
-      return false;
-    }
-    // If the placeholder is all this row would render, let the fold and footer
-    // meet directly on the rail.
-    return !path || !showEmptyProsePlaceholder() ||
-      !(canCompactSteps(path.before) || canCompactSteps(path.after));
+    return shouldShowReplyRow({
+      hasTurnPath: !!path,
+      hasMessageBody: hasMessageBody(),
+      hasEndContent: hasEndContent(),
+      progress: progress(),
+      hasRecovery: !!props.recovery,
+      showEmptyProsePlaceholder: showEmptyProsePlaceholder(),
+      hasFoldedSteps: !!path &&
+        (canCompactSteps(path.before) || canCompactSteps(path.after)),
+      hasAnySteps: !!path &&
+        (path.before.length > 0 || path.after.length > 0),
+    });
   }
   function MessageBody(): Element {
     return (
