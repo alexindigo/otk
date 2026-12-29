@@ -69,3 +69,64 @@ Deno.test("awaitSignal and NativeReadiness reject promptly on abort even if admi
   assertEquals(releases, 1);
   stalled.resolve(() => {});
 });
+
+Deno.test("awaitSignal observes rejected work on already-aborted signals and preserves late permit release", async () => {
+  const unhandled: unknown[] = [];
+  const observe = (event: PromiseRejectionEvent) => {
+    unhandled.push(event.reason);
+    event.preventDefault();
+  };
+  globalThis.addEventListener("unhandledrejection", observe);
+  try {
+    const aborted = new AbortController();
+    const reason = new DOMException("already aborted", "AbortError");
+    aborted.abort(reason);
+
+    const immediate = Promise.reject(new Error("reader already aborted"));
+    assertEquals(
+      await assertRejects(
+        () => awaitSignal(immediate, aborted.signal),
+        DOMException,
+      ),
+      reason,
+    );
+
+    const lateReject = Promise.withResolvers<string>();
+    assertEquals(
+      await assertRejects(
+        () => awaitSignal(lateReject.promise, aborted.signal),
+        DOMException,
+      ),
+      reason,
+    );
+    lateReject.reject(new Error("late reader rejection"));
+
+    const lateGrant = Promise.withResolvers<() => void>();
+    let releases = 0;
+    const readiness = new NativeReadiness(
+      (value) => value,
+      () => lateGrant.promise,
+    );
+    assertEquals(
+      await assertRejects(
+        () =>
+          readiness.run(
+            aborted.signal,
+            () => Promise.resolve("never"),
+            "interactive",
+          ),
+        DOMException,
+      ),
+      reason,
+    );
+    lateGrant.resolve(() => {
+      releases++;
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assertEquals(releases, 1);
+    assertEquals(unhandled, []);
+  } finally {
+    globalThis.removeEventListener("unhandledrejection", observe);
+  }
+});
