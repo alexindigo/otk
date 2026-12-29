@@ -19,7 +19,7 @@
   grid-template-columns: var(--control-size) minmax(0, 1fr);
   column-gap: var(--space-2);
 }
-.otk-turn-path-row.is-tool,
+.otk-turn-path-row[data-turn-path-kind^="tool"],
 .otk-turn-path-row.is-skill,
 .otk-turn-path-row.is-permission-allowed,
 .otk-turn-path-row.is-permission-rejected,
@@ -131,10 +131,10 @@
 .otk-turn-path-mark.is-reply {
   background: var(--otk-fg);
 }
-.otk-turn-path-mark.is-tool {
-  border: 1.5px solid var(--otk-fg-3);
-  background: var(--otk-bg);
+.otk-turn-path-mark.is-tool-icon {
+  color: var(--otk-fg-2);
 }
+.otk-turn-path-mark.is-tool-icon,
 .otk-turn-path-mark.is-skill,
 .otk-turn-path-mark.is-permission-allowed,
 .otk-turn-path-mark.is-permission-rejected,
@@ -143,6 +143,10 @@
   block-size: var(--space-4);
   border-radius: 0;
   background: var(--otk-bg);
+}
+.otk-turn-path-mark > .otk-chrome-icon {
+  inline-size: 100%;
+  block-size: 100%;
 }
 .otk-turn-path-mark.is-skill {
   color: var(--otk-lamp-finished);

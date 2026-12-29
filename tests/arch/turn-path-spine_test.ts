@@ -12,6 +12,79 @@ import {
 } from "../../packages/ui/components/turn-path.ts";
 import { type Rule, rules } from "./styles.ts";
 
+Deno.test("2.417: tool marks share centered masked spine geometry and transparent inline badge styling", async () => {
+  const css = await Deno.readTextFile(
+    new URL("../../packages/ui/components/TurnPath.css", import.meta.url),
+  );
+  const sheet = rules(css);
+  const declarations = (selector: string) => {
+    const rule = sheet.find((rule) => rule.selector === selector);
+    assert(rule, `Missing rule: ${selector}`);
+    return rule.declarations;
+  };
+  const row = sheet.find((rule) =>
+    rule.selector.includes('data-turn-path-kind^="tool"')
+  );
+  assert(row);
+  assertEquals(
+    row.declarations.get("--turn-path-bead-size"),
+    "var(--control-size)",
+  );
+  const geometry = declarations(".otk-turn-path-mark.is-tool-icon");
+  const skillGeometry = declarations(".otk-turn-path-mark.is-skill");
+  for (const property of ["inline-size", "block-size", "border-radius"]) {
+    assertEquals(geometry.get(property), skillGeometry.get(property), property);
+  }
+  assertEquals(geometry.get("background"), "var(--otk-bg)");
+  assertEquals(geometry.get("color"), "var(--otk-fg-2)");
+  assertEquals(
+    declarations(".otk-turn-path-mark").get("place-items"),
+    "center",
+  );
+  assertEquals(
+    declarations(".otk-turn-path-mark>.otk-chrome-icon").get("inline-size"),
+    "100%",
+  );
+  const inline = sheet.find((rule) =>
+    rule.selector.includes(".otk-turn-path-mark.is-inline")
+  );
+  assertEquals(inline?.declarations.get("background"), "transparent");
+});
+
+Deno.test("2.417: StopGlyph routes all tool marks to existing shared glyphs without browser imports in fast tests", async () => {
+  const source = await Deno.readTextFile(
+    new URL("../../packages/ui/components/TurnPath.tsx", import.meta.url),
+  );
+  for (
+    const [kind, icon] of [
+      ["tool-shell", "TerminalIcon"],
+      ["tool-read", "FileIcon"],
+      ["tool-edit", "PencilIcon"],
+      ["tool-search", "SearchIcon"],
+      ["tool-fetch", "FetchIcon"],
+      ["tool-delegate", "DelegateIcon"],
+      ["tool-todo", "TasksIcon"],
+      ["tool-question", "QuestionIcon"],
+      ["tool", "ToolIcon"],
+      ["skill", "SkillIcon"],
+    ]
+  ) {
+    assert(
+      source.includes(
+        `<Match when={props.kind === "${kind}"}>\n        <${icon} />`,
+      ),
+      `${kind} must use ${icon}`,
+    );
+  }
+  assert(source.includes('"is-tool-icon": isToolTurnPathKind(props.kind)'));
+  assert(source.includes("<StopGlyph kind={props.kind} />"));
+  const fast = await Deno.readTextFile(
+    new URL("../../packages/ui/tests/turn-path_test.ts", import.meta.url),
+  );
+  assert(!/from\s+["'][^"']*\.tsx["']/.test(fast));
+  assert(!/import\s*\(\s*["'][^"']*\.tsx["']/.test(fast));
+});
+
 function movesOnPress({ selector, declarations }: Rule): boolean {
   return /:active\b/.test(selector) && (
     /\b(?:scale|translate)(?:[xyz]|3d)?\(/i.test(
