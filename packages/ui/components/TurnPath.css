@@ -288,6 +288,22 @@
   grid-row: 1 / -1;
   grid-template-rows: subgrid;
 }
+.otk-turn-path-fold-before {
+  position: absolute;
+  grid-column: 1;
+  grid-row: 2 / 4;
+  inset-inline-end: 100%;
+  margin-inline-end: var(--space-1);
+  align-self: center;
+  display: flex;
+  align-items: center;
+  white-space: nowrap;
+}
+@container session-view (inline-size < 54em) {
+  .otk-turn-path-fold-before {
+    display: none;
+  }
+}
 .otk-turn-path-pin.is-fold-toggle.is-first::before,
 .otk-turn-path-pin.is-fold-toggle.is-last::after {
   display: none;
