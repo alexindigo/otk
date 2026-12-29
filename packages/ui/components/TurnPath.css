@@ -70,7 +70,8 @@
 .otk-turn-path-row .otk-turn-path-hover-time {
   inset-block-start: var(--turn-path-row-pad-block);
 }
-.otk-turn-path-hover-time {
+.otk-turn-path-hover-time,
+.otk-turn-path-fold-hover-time {
   position: absolute;
   inset-inline-end: 100%;
   margin-inline-end: var(--space-1);
@@ -90,12 +91,14 @@
   opacity: 1;
 }
 @media (prefers-reduced-motion: reduce) {
-  .otk-turn-path-hover-time {
+  .otk-turn-path-hover-time,
+  .otk-turn-path-fold-hover-time {
     transition: none;
   }
 }
 @container session-view (inline-size < 70em) {
-  .otk-turn-path-hover-time {
+  .otk-turn-path-hover-time,
+  .otk-turn-path-fold-hover-time {
     display: none;
   }
 }
@@ -298,6 +301,14 @@
   display: flex;
   align-items: center;
   white-space: nowrap;
+}
+.otk-turn-path-fold-hover-time {
+  margin-inline-end: var(--space-2);
+}
+.otk-turn-path-pin.is-fold-toggle:hover .otk-turn-path-fold-hover-time,
+.otk-turn-path-fold-toggle:focus-visible .otk-turn-path-fold-hover-time {
+  visibility: visible;
+  opacity: 1;
 }
 @container session-view (inline-size < 54em) {
   .otk-turn-path-fold-before {

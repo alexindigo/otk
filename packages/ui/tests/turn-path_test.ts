@@ -25,6 +25,42 @@ import {
   turnPathStopAction,
 } from "../components/turn-path.ts";
 
+Deno.test("2.416: fold timing shares bead styling and stays out of the footsteps layout", async () => {
+  const css = await Deno.readTextFile(
+    new URL("../components/TurnPath.css", import.meta.url),
+  );
+  assertEquals(
+    /\.otk-turn-path-hover-time,\s*\.otk-turn-path-fold-hover-time\s*\{[^}]*position: absolute;[^}]*inset-inline-end: 100%;/
+      .test(css),
+    true,
+  );
+  assertEquals(
+    css.includes(
+      ".otk-turn-path-pin.is-fold-toggle:hover .otk-turn-path-fold-hover-time",
+    ),
+    true,
+  );
+  assertEquals(
+    css.includes(
+      ".otk-turn-path-fold-toggle:focus-visible .otk-turn-path-fold-hover-time",
+    ),
+    true,
+  );
+  for (
+    const query of [
+      "@media (prefers-reduced-motion: reduce)",
+      "@container session-view (inline-size < 70em)",
+    ]
+  ) {
+    assertEquals(
+      css.slice(css.indexOf(query)).split("}")[0].includes(
+        ".otk-turn-path-fold-hover-time",
+      ),
+      true,
+    );
+  }
+});
+
 function run(overrides: Partial<WorkRun> = {}): WorkRun {
   return {
     key: "r1",

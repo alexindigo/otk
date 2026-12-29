@@ -116,6 +116,7 @@ export function TurnPathFoldPin(props: {
   connectAbove: boolean;
   connectBelow: boolean;
   tooltip?: string;
+  hoverTiming?: string;
   before?: () => Element;
 }): Element {
   return (
@@ -128,8 +129,15 @@ export function TurnPathFoldPin(props: {
       }]}
       {...tooltip(props.tooltip)}
     >
-      <Show when={props.before}>
+      <Show when={props.before || props.hoverTiming}>
         <span class="otk-turn-path-fold-before">
+          <Show when={props.hoverTiming}>
+            {(text) => (
+              <span class="otk-turn-path-fold-hover-time" aria-hidden="true">
+                {text()}
+              </span>
+            )}
+          </Show>
           {props.before?.()}
         </span>
       </Show>

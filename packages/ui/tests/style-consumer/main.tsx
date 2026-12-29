@@ -105,6 +105,7 @@ const scenes = {
   "command-failures": () => import("./command-failures.tsx"),
   "error-surfaces": () => import("./error-surfaces.tsx"),
   "failure-layout": () => import("./failure-layout.tsx"),
+  "fold-timing": () => import("./fold-timing.tsx"),
   uiconv: () => import("./ui-conventions.tsx"),
   "sidebar-rows": () => import("./sidebar-rows.tsx"),
   execution: () => import("./execution.tsx"),

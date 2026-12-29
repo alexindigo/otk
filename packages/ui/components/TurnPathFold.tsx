@@ -17,14 +17,14 @@ import {
   transcriptDisclosureIdentity,
 } from "../features/transcript-context.tsx";
 import { FootstepsIcon } from "./ChromeIcons.tsx";
-import Clock from "./Clock.tsx";
+import Clock, { clockText, useClockDay } from "./Clock.tsx";
 import { isKnownClockInstant } from "./clock-day.ts";
 import { BoundDisclosure, useDisclosure } from "./Disclosure.tsx";
 import TimeText from "./TimeText.tsx";
 import { tooltip } from "./tooltip.ts";
 import { TurnPathFoldPin, TurnPathMark } from "./TurnPath.tsx";
 import { summarizeTurnStepStops } from "./turn-path-collapse.ts";
-import type { TurnPathStop } from "./turn-path.ts";
+import { formatTurnPathTiming, type TurnPathStop } from "./turn-path.ts";
 
 function FoldBadges(props: {
   badges: readonly TurnPathBadge[];
@@ -78,8 +78,15 @@ function TurnPathFoldDisclosure(props: {
   const firstSource = sourceRegion(() => props.messageIDs?.[0] ?? "");
   const lastSource = sourceRegion(() => props.messageIDs?.at(-1) ?? "");
   const hasStepsLead = () => props.stepsCount !== undefined;
+  const today = useClockDay();
+  const hoverTiming = () =>
+    formatTurnPathTiming(
+      props.startedAt,
+      props.durationMs,
+      (at) => clockText(at, false, today?.()),
+    );
   const durationTooltip = () =>
-    formatFoldDurationTooltip(props.title, props.durationMs);
+    formatFoldDurationTooltip(props.title, props.durationMs, hoverTiming());
   const hasTrailingFacts = () =>
     Boolean(props.errors) || props.cost !== undefined;
   let button: HTMLButtonElement | undefined;
@@ -115,6 +122,7 @@ function TurnPathFoldDisclosure(props: {
           connectAbove={props.connectAbove}
           connectBelow={props.connectBelow || binding.open()}
           tooltip={durationTooltip()}
+          hoverTiming={hoverTiming()}
           before={hasStepsLead()
             ? () => (
               <span
@@ -250,6 +258,7 @@ export function TurnPathStepFold(props: {
       owner={props.owner}
       title={stepFoldLabel(summary().count)}
       stepsCount={summary().count}
+      startedAt={summary().startedAt}
       durationMs={summary().durationMs}
       badges={summary().badges}
       connectAbove={props.connectAbove}
@@ -275,6 +284,7 @@ export default function TurnPathFold(props: {
       title={silentTurnFoldLabel(props.fold.turns.length)}
       stepsCount={props.fold.turns.length}
       messageIDs={props.messageIDs}
+      startedAt={props.fold.startedAt}
       errors={props.fold.errors}
       durationMs={props.fold.durationMs}
       cost={props.showCost ? props.fold.cost : undefined}

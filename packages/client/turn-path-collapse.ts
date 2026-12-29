@@ -259,12 +259,63 @@ export function formatTurnPathBadgeTooltip(
 export function formatFoldDurationTooltip(
   title: string,
   durationMs: number | undefined,
+  timing?: string,
 ): string {
   const duration = durationMs !== undefined && Number.isFinite(durationMs) &&
       durationMs >= 0
     ? elapsed(durationMs).text
     : UNKNOWN_TIME;
-  return `${title} - ${duration}`;
+  return `${title} - ${timing || duration}`;
+}
+
+/** Overall wall-clock span, including gaps and untimed intermediate stops.
+ * Without timestamps, retain whatever measured durations are available. */
+export function summarizeTurnStepTiming(
+  stops: readonly (
+    & Pick<TurnPathStop, "startedAt" | "durationMs" | "completion" | "records">
+    & Partial<Pick<TurnPathStop, "kind">>
+  )[],
+): { startedAt?: number; durationMs?: number } {
+  let minStart = Infinity;
+  let maxEnd = -Infinity;
+  let knownDurationSum = 0;
+  let hasKnownDuration = false;
+  for (const stop of stops) {
+    if (stop.completion) continue;
+    const duration = stop.durationMs;
+    const knownDuration = duration !== undefined && Number.isFinite(duration) &&
+      duration >= 0;
+    if (knownDuration) {
+      knownDurationSum += duration;
+      hasKnownDuration = true;
+    }
+    if (
+      stop.startedAt !== undefined && Number.isFinite(stop.startedAt) &&
+      stop.startedAt > 0
+    ) {
+      minStart = Math.min(minStart, stop.startedAt);
+      maxEnd = Math.max(
+        maxEnd,
+        stop.startedAt + (knownDuration ? duration : 0),
+      );
+    }
+    for (const record of stop.records ?? []) {
+      if (!Number.isFinite(record.time) || record.time <= 0) continue;
+      minStart = Math.min(minStart, record.time);
+      maxEnd = Math.max(maxEnd, record.time);
+    }
+  }
+  const startedAt = Number.isFinite(minStart) ? minStart : undefined;
+  const spanMs = startedAt !== undefined && Number.isFinite(maxEnd) &&
+      maxEnd >= startedAt
+    ? maxEnd - startedAt
+    : undefined;
+  const durationMs = spanMs !== undefined
+    ? spanMs > 0 || hasKnownDuration ? spanMs : undefined
+    : hasKnownDuration
+    ? knownDurationSum
+    : undefined;
+  return { startedAt, durationMs };
 }
 
 /** Sum combined duration across collapsed step stops without letting instantaneous
@@ -756,6 +807,7 @@ export interface SilentTurn extends UsageFacts {
 
 export interface SilentTurnFold extends UsageFacts {
   key: string;
+  startedAt?: number;
   turns: readonly SilentTurn[];
   actions: number;
   errors: number;
@@ -884,6 +936,7 @@ export function projectTurnPathCollapse(
     if (turns.length >= 2) {
       const fold: SilentTurnFold = {
         key: `silent-turns:${turns[0].key}`,
+        startedAt: summarizeTurnStepTiming(turns).startedAt,
         turns,
         actions: turns.reduce((sum, turn) => sum + turn.actions, 0),
         errors: turns.reduce((sum, turn) => sum + turn.errors, 0),

@@ -5,7 +5,7 @@ import {
   partitionProgressiveTurnSteps,
   shouldShowEmptyProsePlaceholder,
   shouldShowReplyRow,
-  sumTurnStepDuration,
+  summarizeTurnStepTiming,
   type TurnPathStop,
   turnPathStopCount,
 } from "@otk/client";
@@ -29,6 +29,7 @@ export function summarizeTurnStepStops(
       | "records"
       | "toolDetails"
       | "durationMs"
+      | "startedAt"
       | "completion"
     >
     & Partial<Pick<TurnPathStop, "label" | "detail" | "preview">>
@@ -37,7 +38,7 @@ export function summarizeTurnStepStops(
   const steps = stops.filter((stop) => !stop.completion);
   return {
     count: steps.reduce((count, stop) => count + turnPathStopCount(stop), 0),
-    durationMs: sumTurnStepDuration(steps),
+    ...summarizeTurnStepTiming(steps),
     badges: aggregateTurnPathBadges(steps),
   };
 }

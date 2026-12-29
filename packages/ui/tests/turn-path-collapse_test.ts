@@ -598,6 +598,7 @@ Deno.test("prose step summary counts projected stops, totals their own duration 
   const summary = summarizeTurnStepStops(stops);
   assertEquals(summary, {
     count: 4,
+    startedAt: undefined,
     durationMs: 2000,
     badges: [
       {
@@ -618,7 +619,8 @@ Deno.test("prose step summary counts projected stops, totals their own duration 
   });
   assertEquals(summarizeTurnStepStops([{ kind: "tool" }, ...stops]), {
     count: 5,
-    durationMs: undefined,
+    startedAt: undefined,
+    durationMs: 2000,
     badges: [
       summary.badges[0],
       {
@@ -630,6 +632,32 @@ Deno.test("prose step summary counts projected stops, totals their own duration 
       },
     ],
   });
+});
+
+Deno.test("2.416: step summary passes earliest start and overall wall-clock timing through untimed stops", async () => {
+  const { summarizeTurnStepStops } = await import(
+    "../components/turn-path-collapse.ts"
+  );
+  const summary = summarizeTurnStepStops([
+    { kind: "tool", startedAt: 1000, durationMs: 300 },
+    { kind: "error", startedAt: 3000 },
+    { kind: "permission-allowed", startedAt: 4000 },
+    { kind: "tool", startedAt: 5000, durationMs: 700 },
+    { kind: "event", startedAt: 10000, completion: true },
+  ]);
+  assertEquals(summary.count, 4);
+  assertEquals(summary.startedAt, 1000);
+  assertEquals(summary.durationMs, 4700);
+  const coalesced = summarizeTurnStepStops([{
+    kind: "event",
+    startedAt: 1000,
+    records: [
+      { messageID: "a", time: 1000, part: { kind: "meta", id: "a" } },
+      { messageID: "b", time: 5000, part: { kind: "meta", id: "b" } },
+    ],
+  }]);
+  assertEquals(coalesced.startedAt, 1000);
+  assertEquals(coalesced.durationMs, 4000);
 });
 
 Deno.test("coalesced skill rows count each skill toward the fold threshold and badges", async () => {
@@ -655,6 +683,7 @@ Deno.test("coalesced skill rows count each skill toward the fold threshold and b
     ]),
     {
       count: 7,
+      startedAt: undefined,
       durationMs: 2000,
       badges: [
         {

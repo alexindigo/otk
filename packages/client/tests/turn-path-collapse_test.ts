@@ -8,9 +8,178 @@ import {
   formatTurnPathBadgeTooltip,
   isCollapsibleSilentTurn,
   overlayTurnPathCollapse,
+  projectTurnPathCollapse,
+  summarizeTurnStepTiming,
   sumTurnStepDuration,
 } from "../turn-path-collapse.ts";
 import { createTranscriptProjection } from "../transcript-projection.ts";
+
+Deno.test("2.416: unknown zero creation times never extend collapsed timing to the Unix epoch", () => {
+  const start = Date.parse("2026-12-29T13:29:00-08:00");
+  const records = [
+    {
+      messageID: "unknown",
+      time: 0,
+      part: { kind: "meta" as const, id: "unknown" },
+    },
+    {
+      messageID: "first",
+      time: start,
+      part: { kind: "meta" as const, id: "first" },
+    },
+    {
+      messageID: "last",
+      time: start + 4000,
+      part: { kind: "meta" as const, id: "last" },
+    },
+  ];
+  assertEquals(
+    summarizeTurnStepTiming([{ kind: "event", records }]),
+    { startedAt: start, durationMs: 4000 },
+  );
+  assertEquals(
+    summarizeTurnStepTiming([{
+      kind: "event",
+      startedAt: 0,
+      records: records.slice(1),
+    }]),
+    { startedAt: start, durationMs: 4000 },
+  );
+  assertEquals(
+    summarizeTurnStepTiming([{
+      kind: "event",
+      startedAt: 0,
+      records: [records[0]],
+    }]),
+    { startedAt: undefined, durationMs: undefined },
+  );
+  assertEquals(
+    summarizeTurnStepTiming([{ kind: "tool", startedAt: 0, durationMs: 500 }]),
+    { startedAt: undefined, durationMs: 500 },
+  );
+});
+
+Deno.test("2.416: collapsed timing includes all coalesced event record timestamps", () => {
+  const records = [
+    {
+      messageID: "first",
+      time: 1000,
+      part: { kind: "meta" as const, id: "first" },
+    },
+    {
+      messageID: "last",
+      time: 5000,
+      part: { kind: "meta" as const, id: "last" },
+    },
+  ];
+  for (const startedAt of [undefined, 1000]) {
+    assertEquals(
+      summarizeTurnStepTiming([{ kind: "event", startedAt, records }]),
+      { startedAt: 1000, durationMs: 4000 },
+    );
+  }
+  assertEquals(
+    summarizeTurnStepTiming([{ kind: "event", records, completion: true }]),
+    { startedAt: undefined, durationMs: undefined },
+  );
+});
+
+Deno.test("2.416: collapsed timing spans model gaps and untimed failures without counting completions", () => {
+  assertEquals(
+    summarizeTurnStepTiming([
+      { kind: "tool", startedAt: 1000, durationMs: 400 },
+      { kind: "error", startedAt: 3000 },
+      { kind: "permission-allowed", startedAt: 4000 },
+      { kind: "tool", startedAt: 5000, durationMs: 1000 },
+      { kind: "event", startedAt: 10000, durationMs: 9999, completion: true },
+    ]),
+    { startedAt: 1000, durationMs: 5000 },
+  );
+});
+
+Deno.test("2.416: collapsed timing measures parallel stops by wall clock rather than duration sum", () => {
+  assertEquals(
+    summarizeTurnStepTiming([
+      { kind: "tool", startedAt: 1000, durationMs: 2000 },
+      { kind: "tool", startedAt: 1500, durationMs: 2000 },
+    ]),
+    { startedAt: 1000, durationMs: 2500 },
+  );
+  assertEquals(
+    summarizeTurnStepTiming([
+      { kind: "tool", startedAt: 1000, durationMs: 1800 },
+    ]),
+    { startedAt: 1000, durationMs: 1800 },
+  );
+});
+
+Deno.test("2.416: collapsed timing uses known durations only when timestamps are absent", () => {
+  assertEquals(
+    summarizeTurnStepTiming([
+      { kind: "tool", durationMs: 400 },
+      { kind: "error" },
+      { kind: "permission-allowed" },
+      { kind: "tool", durationMs: 600 },
+    ]),
+    { startedAt: undefined, durationMs: 1000 },
+  );
+  assertEquals(summarizeTurnStepTiming([]), {
+    startedAt: undefined,
+    durationMs: undefined,
+  });
+  assertEquals(
+    summarizeTurnStepTiming([
+      { kind: "tool", startedAt: NaN, durationMs: -1 },
+      { kind: "error", startedAt: Infinity, durationMs: Infinity },
+    ]),
+    { startedAt: undefined, durationMs: undefined },
+  );
+});
+
+Deno.test("2.416: collapsed timing distinguishes unmeasured instants from known zero duration", () => {
+  assertEquals(
+    summarizeTurnStepTiming([
+      { kind: "event", startedAt: 1000 },
+      { kind: "error", startedAt: 1000 },
+    ]),
+    { startedAt: 1000, durationMs: undefined },
+  );
+  assertEquals(
+    summarizeTurnStepTiming([
+      { kind: "event", startedAt: 1000 },
+      { kind: "error", startedAt: 2000 },
+    ]),
+    { startedAt: 1000, durationMs: 1000 },
+  );
+  assertEquals(
+    summarizeTurnStepTiming([
+      { kind: "tool", startedAt: 1000, durationMs: 0 },
+    ]),
+    { startedAt: 1000, durationMs: 0 },
+  );
+});
+
+Deno.test("2.416: fold duration tooltip shares the inline timing and preserves legacy fallback", () => {
+  assertEquals(
+    formatFoldDurationTooltip("4 steps", 104100, "1:29 PM · 1m 44.1s"),
+    "4 steps - 1:29 PM · 1m 44.1s",
+  );
+  assertEquals(
+    formatFoldDurationTooltip("4 steps", 104100),
+    "4 steps - 1m 44.1s",
+  );
+});
+
+Deno.test("2.416: silent folds expose the earliest finite turn start regardless of row order", () => {
+  const projection = createTranscriptProjection();
+  projection.reset([assistant("a", 3000), assistant("b", 1000)]);
+  const fold = projectTurnPathCollapse({
+    keys: ["reply:a", "reply:b"],
+    groups: {},
+    replies: projection.state.repliesByID,
+  }).folds.get("silent-turns:reply:a");
+  assertEquals(fold?.startedAt, 1000);
+});
 
 function assistant(
   id: string,
