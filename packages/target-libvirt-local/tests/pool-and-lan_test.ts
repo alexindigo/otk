@@ -16,19 +16,24 @@ import {
 } from "@otk/target-ssh-core";
 import {
   assertPathStrictlyInsideDir,
+  buildVirshUndefineArgs,
   createLibvirtLocalProvider,
   defaultRemoveLocalOverlayFile,
   ensureLocalUvmEvidence,
   formatOtkManagedMetadata,
   isOtkCloneDomainName,
   isPathStrictlyInsideDir,
+  isUndefineCheckpointsError,
+  isUndefineManagedSaveError,
   isUndefineNvramError,
+  isUndefineSnapshotsError,
   libvirtPoolScanScopeKey,
   mapWithConcurrency,
   parseOtkManagedMetadata,
   parseUvmForkResult,
   runHypervisorCommandOverSsh,
   type SshProcess,
+  undefineRetryFlagsForError,
   uvmForkArtifactPaths,
   validateLibvirtPoolConfig,
   validateLibvirtTargetConfig,
@@ -69,6 +74,10 @@ interface FakeDomain {
   running: boolean;
   ip?: string;
   metadata?: string;
+  snapshots?: number;
+  checkpoints?: number;
+  managedSave?: boolean;
+  nvram?: boolean;
   disks: { target: string; source: string; device?: string; type?: string }[];
 }
 
@@ -176,11 +185,48 @@ function createStatefulFakeLibvirt(
         "MUST NEVER pass --remove-all-storage to virsh undefine",
       );
       const name = rest.at(-1)!;
-      if (!domains.has(name)) {
+      const dom = domains.get(name);
+      if (!dom) {
         return Promise.resolve({
           code: 1,
           stdout: "",
           stderr: `error: failed to get domain '${name}'\n`,
+        });
+      }
+      if (dom.managedSave && !rest.includes("--managed-save")) {
+        return Promise.resolve({
+          code: 1,
+          stdout: "",
+          stderr:
+            `error: Failed to undefine domain '${name}'\nerror: Requested operation is not valid: Refusing to undefine while domain managed save image exists\n`,
+        });
+      }
+      if (
+        (dom.snapshots ?? 0) > 0 && !rest.includes("--snapshots-metadata")
+      ) {
+        return Promise.resolve({
+          code: 1,
+          stdout: "",
+          stderr:
+            `error: Failed to undefine domain '${name}'\nerror: Requested operation is not valid: cannot delete inactive domain with ${dom.snapshots} snapshots\n`,
+        });
+      }
+      if (
+        (dom.checkpoints ?? 0) > 0 && !rest.includes("--checkpoints-metadata")
+      ) {
+        return Promise.resolve({
+          code: 1,
+          stdout: "",
+          stderr:
+            `error: Failed to undefine domain '${name}'\nerror: Requested operation is not valid: cannot delete inactive domain with ${dom.checkpoints} checkpoints\n`,
+        });
+      }
+      if (dom.nvram && !rest.includes("--nvram")) {
+        return Promise.resolve({
+          code: 1,
+          stdout: "",
+          stderr:
+            `error: Failed to undefine domain '${name}'\nerror: Requested operation is not valid: Cannot undefine domain with NVRAM/varstore\n`,
         });
       }
       domains.delete(name);
@@ -2233,5 +2279,294 @@ Deno.test("2.392: mapWithConcurrency joins active workers before propagating err
     assertEquals(startedItems, [1, 2]);
   } finally {
     releaseItem2.resolve();
+  }
+});
+
+Deno.test("2.410: undefine error classifiers, flag selection, and arg builder handle libvirt metadata guards", () => {
+  assertEquals(
+    isUndefineSnapshotsError(
+      "error: Failed to undefine domain 'otk-f-7eb92f744a69'\nerror: Requested operation is not valid: cannot delete inactive domain with 1 snapshots",
+    ),
+    true,
+  );
+  assertEquals(
+    isUndefineSnapshotsError(
+      "error: Refusing to undefine while 2 snapshots exist",
+    ),
+    true,
+  );
+  assertEquals(
+    isUndefineSnapshotsError(
+      "error: failed to get domain 'otk-snapshot-vm'",
+    ),
+    false,
+  );
+
+  assertEquals(
+    isUndefineCheckpointsError(
+      "error: Requested operation is not valid: cannot delete inactive domain with 2 checkpoints",
+    ),
+    true,
+  );
+  assertEquals(
+    isUndefineCheckpointsError(
+      "error: failed to get domain 'otk-checkpoint-vm'",
+    ),
+    false,
+  );
+
+  assertEquals(
+    isUndefineManagedSaveError(
+      "error: Requested operation is not valid: Refusing to undefine while domain managed save image exists",
+    ),
+    true,
+  );
+  assertEquals(
+    isUndefineManagedSaveError("error: Domain not found"),
+    false,
+  );
+
+  assertEquals(
+    undefineRetryFlagsForError(
+      "Failed to undefine domain 'otk-f-7eb92f744a69': cannot delete inactive domain with 1 snapshots",
+    ),
+    ["--snapshots-metadata"],
+  );
+  assertEquals(
+    undefineRetryFlagsForError(
+      "error: Requested operation is not valid: Cannot undefine domain with NVRAM/varstore",
+    ),
+    ["--nvram"],
+  );
+  assertEquals(
+    undefineRetryFlagsForError(
+      "error: Failed to connect socket to '/run/libvirt/virtqemud-sock'",
+    ),
+    [],
+  );
+
+  assertEquals(buildVirshUndefineArgs("otk-f-plain"), [
+    "undefine",
+    "--",
+    "otk-f-plain",
+  ]);
+  assertEquals(
+    buildVirshUndefineArgs("otk-f-snap", [
+      "--snapshots-metadata",
+      "--nvram",
+      "--snapshots-metadata",
+    ]),
+    ["undefine", "--snapshots-metadata", "--nvram", "--", "otk-f-snap"],
+  );
+});
+
+Deno.test("2.410: virshUndefineDomain accumulates metadata/state flags across retries and stops cleanly on persistent failure", async () => {
+  // 1. Plain domain (0 snapshots, no NVRAM) undefines in one call with no extra flags.
+  const plainCalls: string[][] = [];
+  await virshUndefineDomain(
+    (args) => {
+      plainCalls.push([...args]);
+      return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+    },
+    "qemu:///session",
+    "otk-f-plain0000001",
+  );
+  assertEquals(plainCalls, [
+    ["-c", "qemu:///session", "undefine", "--", "otk-f-plain0000001"],
+  ]);
+
+  // 2. Domain with managed-save + snapshots + checkpoints + NVRAM accumulates all flags cleanly.
+  const combinedCalls: string[][] = [];
+  await virshUndefineDomain(
+    (args) => {
+      combinedCalls.push([...args]);
+      if (!args.includes("--managed-save")) {
+        return Promise.resolve({
+          code: 1,
+          stdout: "",
+          stderr:
+            "error: Requested operation is not valid: Refusing to undefine while domain managed save image exists\n",
+        });
+      }
+      if (!args.includes("--snapshots-metadata")) {
+        return Promise.resolve({
+          code: 1,
+          stdout: "",
+          stderr:
+            "error: Requested operation is not valid: cannot delete inactive domain with 1 snapshots\n",
+        });
+      }
+      if (!args.includes("--checkpoints-metadata")) {
+        return Promise.resolve({
+          code: 1,
+          stdout: "",
+          stderr:
+            "error: Requested operation is not valid: cannot delete inactive domain with 2 checkpoints\n",
+        });
+      }
+      if (!args.includes("--nvram")) {
+        return Promise.resolve({
+          code: 1,
+          stdout: "",
+          stderr:
+            "error: Requested operation is not valid: Cannot undefine domain with NVRAM/varstore\n",
+        });
+      }
+      return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+    },
+    "qemu:///session",
+    "otk-f-7eb92f744a69",
+  );
+  assertEquals(combinedCalls, [
+    ["-c", "qemu:///session", "undefine", "--", "otk-f-7eb92f744a69"],
+    [
+      "-c",
+      "qemu:///session",
+      "undefine",
+      "--managed-save",
+      "--",
+      "otk-f-7eb92f744a69",
+    ],
+    [
+      "-c",
+      "qemu:///session",
+      "undefine",
+      "--managed-save",
+      "--snapshots-metadata",
+      "--",
+      "otk-f-7eb92f744a69",
+    ],
+    [
+      "-c",
+      "qemu:///session",
+      "undefine",
+      "--managed-save",
+      "--snapshots-metadata",
+      "--checkpoints-metadata",
+      "--",
+      "otk-f-7eb92f744a69",
+    ],
+    [
+      "-c",
+      "qemu:///session",
+      "undefine",
+      "--managed-save",
+      "--snapshots-metadata",
+      "--checkpoints-metadata",
+      "--nvram",
+      "--",
+      "otk-f-7eb92f744a69",
+    ],
+  ]);
+  for (const call of combinedCalls) {
+    assertEquals(call.includes("--remove-all-storage"), false);
+  }
+
+  // 3. Domain vanishing mid-retry resolves cleanly as already undefined.
+  let vanishedAttempts = 0;
+  await virshUndefineDomain(
+    () => {
+      vanishedAttempts++;
+      if (vanishedAttempts === 1) {
+        return Promise.resolve({
+          code: 1,
+          stdout: "",
+          stderr: "cannot delete inactive domain with 1 snapshots\n",
+        });
+      }
+      return Promise.resolve({
+        code: 1,
+        stdout: "",
+        stderr: "error: failed to get domain 'otk-f-vanished'\n",
+      });
+    },
+    "qemu:///session",
+    "otk-f-vanished",
+  );
+  assertEquals(vanishedAttempts, 2);
+
+  // 4. Persistent failure even after adding the required flag throws instead of looping.
+  let stuckAttempts = 0;
+  await assertRejects(
+    () =>
+      virshUndefineDomain(
+        () => {
+          stuckAttempts++;
+          return Promise.resolve({
+            code: 1,
+            stdout: "",
+            stderr:
+              "error: Requested operation is not valid: cannot delete inactive domain with 1 snapshots\n",
+          });
+        },
+        "qemu:///session",
+        "otk-f-stuck",
+      ),
+    Error,
+    "cannot delete inactive domain with 1 snapshots",
+  );
+  assertEquals(stuckAttempts, 2);
+});
+
+Deno.test("2.410: uvm-fork destroy cleans up inactive OTK clone with snapshots and UEFI NVRAM", async () => {
+  const storageDir = await makeStorageFixture("otk-uvm-snap-");
+  try {
+    const fake = createStatefulFakeLibvirt([], storageDir);
+    const provider = createLibvirtLocalProvider({
+      virsh: fake.handleVirsh,
+      commandRunner(program, args, options) {
+        // Real uvm-cleanup refuses forks that carry snapshots.
+        if (program === "uvm-cleanup") {
+          return Promise.resolve({
+            code: 1,
+            stdout: "",
+            stderr: "Fork snapshot/checkpoint references block cleanup\n",
+          });
+        }
+        return fake.handleCommand(program, args, options);
+      },
+    });
+    const forked = await provider.pool.fork(
+      forkCleanupPool(storageDir, "uvm-fork"),
+      CLEANUP_FORK,
+    );
+    const dom = fake.domains.get(CLEANUP_DOMAIN)!;
+    dom.running = false;
+    dom.snapshots = 1;
+    dom.nvram = true;
+    fake.virshCalls.length = 0;
+
+    await provider.pool.destroy(forked.destroyMeta, forked.externalRef);
+
+    assertEquals(fake.domains.has(CLEANUP_DOMAIN), false);
+    await assertRejects(
+      () => Deno.stat(join(storageDir, CLEANUP_DOMAIN)),
+      Deno.errors.NotFound,
+    );
+    const undefineCalls = fake.virshCalls.filter((args) =>
+      args[2] === "undefine"
+    );
+    assertEquals(undefineCalls, [
+      ["-c", "qemu:///session", "undefine", "--", CLEANUP_DOMAIN],
+      [
+        "-c",
+        "qemu:///session",
+        "undefine",
+        "--snapshots-metadata",
+        "--",
+        CLEANUP_DOMAIN,
+      ],
+      [
+        "-c",
+        "qemu:///session",
+        "undefine",
+        "--snapshots-metadata",
+        "--nvram",
+        "--",
+        CLEANUP_DOMAIN,
+      ],
+    ]);
+  } finally {
+    await Deno.remove(storageDir, { recursive: true });
   }
 });

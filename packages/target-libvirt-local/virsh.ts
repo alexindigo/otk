@@ -518,14 +518,73 @@ export async function virshDestroyDomain(
   }
 }
 
+export type VirshUndefineFlag =
+  | "--nvram"
+  | "--snapshots-metadata"
+  | "--checkpoints-metadata"
+  | "--managed-save";
+
 /** Return true when `virsh undefine` failed because a UEFI/OVMF domain requires `--nvram`. */
 export function isUndefineNvramError(stderr: string): boolean {
   return /nvram|varstore/i.test(stderr);
 }
 
+/** Return true when `virsh undefine` failed because the inactive domain still has snapshot metadata. */
+export function isUndefineSnapshotsError(stderr: string): boolean {
+  return /(?:cannot delete inactive domain with|refusing to undefine while)\s+\d+\s+snapshots?\b|cannot undefine .*?\bsnapshots?\b/i
+    .test(stderr);
+}
+
+/** Return true when `virsh undefine` failed because the inactive domain still has checkpoint metadata. */
+export function isUndefineCheckpointsError(stderr: string): boolean {
+  return /(?:cannot delete inactive domain with|refusing to undefine while)\s+\d+\s+checkpoints?\b|cannot undefine .*?\bcheckpoints?\b/i
+    .test(stderr);
+}
+
+/** Return true when `virsh undefine` failed because the domain still has a managed save image. */
+export function isUndefineManagedSaveError(stderr: string): boolean {
+  return /managed save/i.test(stderr);
+}
+
+/** Return the additional `virsh undefine` flags required by a libvirt undefine rejection stderr. */
+export function undefineRetryFlagsForError(
+  stderr: string,
+): VirshUndefineFlag[] {
+  const flags: VirshUndefineFlag[] = [];
+  if (isUndefineSnapshotsError(stderr)) {
+    flags.push("--snapshots-metadata");
+  }
+  if (isUndefineCheckpointsError(stderr)) {
+    flags.push("--checkpoints-metadata");
+  }
+  if (isUndefineManagedSaveError(stderr)) {
+    flags.push("--managed-save");
+  }
+  if (isUndefineNvramError(stderr)) {
+    flags.push("--nvram");
+  }
+  return flags;
+}
+
+/** Build `virsh undefine` arguments with the requested metadata/state flags and never `--remove-all-storage`. */
+export function buildVirshUndefineArgs(
+  domain: string,
+  flags: readonly VirshUndefineFlag[] = [],
+): string[] {
+  const uniqueFlags: VirshUndefineFlag[] = [];
+  for (const flag of flags) {
+    if (!uniqueFlags.includes(flag)) {
+      uniqueFlags.push(flag);
+    }
+  }
+  return ["undefine", ...uniqueFlags, "--", domain];
+}
+
 /**
  * Undefine a domain WITHOUT `--remove-all-storage` so backing images can never be deleted.
- * Retries with `--nvram` when libvirt rejects undefining a UEFI/OVMF domain with NVRAM/varstore.
+ * Progressively retries with required metadata/state flags (`--snapshots-metadata`,
+ * `--checkpoints-metadata`, `--managed-save`, `--nvram`) while accumulating flags across
+ * retries so domains with combined state (e.g. snapshots + UEFI NVRAM) undefine cleanly.
  */
 export async function virshUndefineDomain(
   runner: VirshRunner,
@@ -533,23 +592,26 @@ export async function virshUndefineDomain(
   domain: string,
   signal?: AbortSignal,
 ): Promise<void> {
-  let res = await runVirsh(runner, uri, ["undefine", "--", domain], signal);
-  if (
-    res.code !== 0 &&
-    !isDomainNotFoundError(res.stderr) &&
-    isUndefineNvramError(res.stderr)
-  ) {
-    res = await runVirsh(
+  const flags: VirshUndefineFlag[] = [];
+  while (true) {
+    const res = await runVirsh(
       runner,
       uri,
-      ["undefine", "--nvram", "--", domain],
+      buildVirshUndefineArgs(domain, flags),
       signal,
     );
-  }
-  if (res.code !== 0 && !isDomainNotFoundError(res.stderr)) {
-    throw new Error(
-      res.stderr.trim() || `virsh undefine failed with code ${res.code}`,
+    if (res.code === 0 || isDomainNotFoundError(res.stderr)) {
+      return;
+    }
+    const nextFlags = undefineRetryFlagsForError(res.stderr).filter((flag) =>
+      !flags.includes(flag)
     );
+    if (nextFlags.length === 0) {
+      throw new Error(
+        res.stderr.trim() || `virsh undefine failed with code ${res.code}`,
+      );
+    }
+    flags.push(...nextFlags);
   }
 }
 
