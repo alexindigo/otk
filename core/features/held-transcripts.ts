@@ -7,7 +7,11 @@ import {
   MESSAGE_WINDOW_SIZE,
   reduceMessage,
 } from "@otk/protocol";
-import type { HeldTranscriptKey, HeldTranscripts } from "@otk/store";
+import type {
+  HeldTranscriptBody,
+  HeldTranscriptKey,
+  HeldTranscripts,
+} from "@otk/store";
 import type { HeldRepair } from "@otk/harness";
 import {
   heldOperation,
@@ -46,6 +50,60 @@ export function retainsHeldOlderRow(
   return compareMessages(row, first) < 0;
 }
 
+/** Collect the user-prompt anchor IDs of all non-terminal assistant turns. */
+export function activeHeldTurnAnchors(
+  messages: readonly Message[],
+): Set<string> {
+  const pending = new Set<string>();
+  for (const record of messages) {
+    if (
+      record.role === "assistant" && !isAssistantTerminal(record) &&
+      record.replyTo
+    ) {
+      pending.add(record.replyTo);
+    }
+  }
+  return pending;
+}
+
+/** Whether a held row belongs to an in-progress turn family (the non-terminal
+ * assistant row, its user prompt anchor, or any non-user row replying to that
+ * same anchor). Shared between full saves and incremental window trims. */
+export function isHeldRowInActiveTurn(
+  record: Message,
+  pendingAnchors: ReadonlySet<string>,
+): boolean {
+  return (record.role === "assistant" && !isAssistantTerminal(record)) ||
+    pendingAnchors.has(record.id) ||
+    (record.role !== "user" && !!record.replyTo &&
+      pendingAnchors.has(record.replyTo));
+}
+
+/** Select the IDs outside the newest `limit` window that are safe to evict
+ * without dropping any row belonging to an in-progress turn family. */
+export function selectEvictableHeldIds(
+  rows: readonly HeldTranscriptBody[],
+  limit: number,
+): string[] {
+  const first = Math.max(0, rows.length - limit);
+  if (first === 0) return [];
+  const messages = rows.map(({ body }) => decodeHeld(body));
+  const pending = activeHeldTurnAnchors(messages);
+  const evicted: string[] = [];
+  for (let index = 0; index < first; index++) {
+    if (!isHeldRowInActiveTurn(messages[index], pending)) {
+      evicted.push(rows[index].id);
+    }
+  }
+  return evicted;
+}
+
+/** Whether a message update preserves its sort key in the held window. */
+export function sameMessageOrderKey(previous: Message, next: Message): boolean {
+  return previous.sourceOrder === next.sourceOrder &&
+    previous.time.created === next.time.created;
+}
+
 /** Compose the protocol codec with the sidecar's one durable window owner. */
 export class HeldTranscriptWindow {
   constructor(readonly store: HeldTranscripts) {}
@@ -81,23 +139,13 @@ export class HeldTranscriptWindow {
     const durable = messages.filter((record) =>
       !isTransientInboxMessage(record)
     );
-    const pending = new Set(
-      durable.flatMap((record) =>
-        record.role === "assistant" && !isAssistantTerminal(record) &&
-          record.replyTo
-          ? [record.replyTo]
-          : []
-      ),
-    );
+    const pending = activeHeldTurnAnchors(durable);
     this.store.replace(
       key,
       durable.sort(compareMessages).map((record) => ({
         id: record.id,
         body: JSON.stringify(record),
-        inProgress:
-          (record.role === "assistant" && !isAssistantTerminal(record)) ||
-          pending.has(record.id) || (record.role !== "user" &&
-            !!record.replyTo && pending.has(record.replyTo)),
+        inProgress: isHeldRowInActiveTurn(record, pending),
       })),
       MESSAGE_WINDOW_SIZE,
       generation,
@@ -133,31 +181,80 @@ export class HeldTranscriptWindow {
           return body;
         }
         const next = reduceMessage(previous, op);
-        return next === previous ? body : JSON.stringify(next);
+        return !next || next === previous ? body : JSON.stringify(next);
       });
       if (stale) this.#save(key, this.#read(key).kept);
       return;
     }
-    if (op.op === "message.upsert" && isTransientInboxMessage(op.message)) {
+    if (op.op === "message.remove") {
+      const current = this.store.readOne(key, op.messageID);
+      if (!current) return;
+      this.store.removeMessage(key, op.messageID, current.generation);
       return;
     }
-    const id = op.op === "message.upsert" ? op.message.id : op.messageID;
-    const { kept: messages, hadTransient } = this.#read(key);
-    const at = messages.findIndex((row) => row.id === id);
-    if (at < 0 && existing) {
-      if (hadTransient) this.#save(key, messages);
+    if (isTransientInboxMessage(op.message)) return;
+    const id = op.message.id;
+    const current = this.store.readOne(key, id);
+    if (!current && existing) return;
+    if (current) {
+      const previous = decodeHeld(current.body);
+      if (isTransientInboxMessage(previous)) {
+        this.#save(key, this.#read(key).kept);
+        return;
+      }
+      const next = reduceMessage(previous, op);
+      if (!next || next === previous) return;
+      const encoded = JSON.stringify(next);
+      if (sameMessageOrderKey(previous, next)) {
+        if (encoded === current.body) return;
+        this.store.upsertMessage(
+          key,
+          { id, body: encoded, ordinal: current.ordinal },
+          MESSAGE_WINDOW_SIZE,
+          current.generation,
+          selectEvictableHeldIds,
+        );
+        return;
+      }
+      const { kept } = this.#read(key);
+      const at = kept.findIndex((row) => row.id === id);
+      if (at >= 0) kept[at] = next;
+      else kept.push(next);
+      this.#save(key, kept);
       return;
     }
-    const previous = messages[at];
-    const next = reduceMessage(previous, op);
-    if (next === previous) {
-      if (hadTransient) this.#save(key, messages);
+    const next = reduceMessage(undefined, op);
+    if (!next) return;
+    const generation = this.directory.generation(key);
+    if (generation === undefined) return;
+    const tail = this.store.tail(key);
+    if (!tail) {
+      this.store.upsertMessage(
+        key,
+        { id, body: JSON.stringify(next), ordinal: 0 },
+        MESSAGE_WINDOW_SIZE,
+        generation,
+        selectEvictableHeldIds,
+      );
       return;
     }
-    if (at < 0 && next) messages.push(next);
-    else if (at >= 0 && next) messages[at] = next;
-    else if (at >= 0) messages.splice(at, 1);
-    this.#save(key, messages);
+    const tailMessage = decodeHeld(tail.body);
+    if (
+      !isTransientInboxMessage(tailMessage) &&
+      compareMessages(tailMessage, next) <= 0
+    ) {
+      this.store.upsertMessage(
+        key,
+        { id, body: JSON.stringify(next), ordinal: tail.ordinal + 1 },
+        MESSAGE_WINDOW_SIZE,
+        generation,
+        selectEvictableHeldIds,
+      );
+      return;
+    }
+    const { kept } = this.#read(key);
+    kept.push(next);
+    this.#save(key, kept, generation);
   }
 
   invalidate(key: HeldTranscriptKey, target: HeldRepair): void {
