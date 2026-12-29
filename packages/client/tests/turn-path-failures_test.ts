@@ -183,7 +183,11 @@ Deno.test("recovered failures preserve chronological steps, details, payloads an
     kind: "error",
     count: 2,
     label: "2 errors",
-    details: `Run grep - ${failed.failureReason}`,
+    details: [
+      "Run grep - Exit code 1: no matches Full diagnostic output. (2)",
+    ],
+    tooltip:
+      "2 errors\n- Run grep - Exit code 1: no matches Full diagnostic output. (2)",
   }]);
 });
 

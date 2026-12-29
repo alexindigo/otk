@@ -214,6 +214,10 @@
   border-radius: var(--radius-control);
   transition: background 120ms;
 }
+.otk-fold-card-surface.no-chevron {
+  grid-template-columns: minmax(0, 1fr) minmax(0, max-content);
+  padding-inline-end: var(--space-3);
+}
 .otk-fold-card-surface.is-stacked {
   background: var(--otk-surface);
   outline: 1px solid var(--otk-border);
@@ -268,6 +272,9 @@ button:is(:hover, :focus-visible) > .otk-fold-card-surface,
   .otk-fold-card-surface {
     grid-template-columns: minmax(0, 1fr) auto;
     column-gap: 0;
+  }
+  .otk-fold-card-surface.no-chevron {
+    grid-template-columns: minmax(0, 1fr);
   }
   .otk-fold-card-detail {
     grid-area: 2 / 1;

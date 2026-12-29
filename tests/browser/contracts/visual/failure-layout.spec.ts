@@ -23,7 +23,10 @@ test("messages.execution-stopping-errors-only", {
   await expect(fold).toHaveAttribute("aria-expanded", "false");
   const badge = fold.getByRole("img", { name: "1 error", exact: true });
   await expect(badge).toContainText("x 1");
-  await expect(badge).toHaveAttribute("title", /Run grep - Exit code 1/);
+  await badge.hover();
+  await expect(page.getByRole("tooltip")).toContainText(
+    "Run grep - Exit code 1: grep found no matching record.",
+  );
   await fold.click();
   await expect(fold).toHaveAttribute("aria-expanded", "true");
   const error = recovered.locator('[data-turn-path-kind="error"]');

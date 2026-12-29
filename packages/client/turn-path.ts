@@ -123,6 +123,48 @@ function runDuration(run: Pick<WorkRun, "start" | "end">): number | undefined {
     : undefined;
 }
 
+function toolRunTiming(
+  run: Pick<WorkRun, "start" | "end" | "partIDs">,
+  partsByID?: ReadonlyMap<string, Part>,
+): Pick<TurnPathStop, "startedAt" | "durationMs"> {
+  const directDuration = runDuration(run);
+  if (run.start !== undefined && directDuration !== undefined) {
+    return timingFields(run.start, directDuration);
+  }
+  let minStart = run.start ?? Infinity;
+  let maxEnd = run.end ?? -Infinity;
+  let summedParts = 0;
+  let hasPartDuration = false;
+  if (partsByID) {
+    for (const id of run.partIDs) {
+      const part = partsByID.get(id);
+      if (part?.kind !== "tool") continue;
+      const { start, end } = part.call.time;
+      if (start !== undefined && Number.isFinite(start)) {
+        minStart = Math.min(minStart, start);
+      }
+      if (end !== undefined && Number.isFinite(end)) {
+        maxEnd = Math.max(maxEnd, end);
+      }
+      if (
+        start !== undefined && end !== undefined &&
+        Number.isFinite(start) && Number.isFinite(end)
+      ) {
+        summedParts += Math.max(0, end - start);
+        hasPartDuration = true;
+      }
+    }
+  }
+  const startedAt = Number.isFinite(minStart) ? minStart : undefined;
+  const durationMs = directDuration ??
+    (Number.isFinite(minStart) && Number.isFinite(maxEnd)
+      ? Math.max(0, maxEnd - minStart)
+      : hasPartDuration
+      ? summedParts
+      : undefined);
+  return timingFields(startedAt, durationMs);
+}
+
 function timingFields(
   startedAt?: number,
   durationMs?: number,
@@ -421,7 +463,7 @@ export function turnPathRunStop(
       skill,
       executionState,
       occurrenceCount,
-      ...timingFields(run.start, runDuration(run)),
+      ...toolRunTiming(run, partsByID),
     };
   }
   const agent = run.agent ? capitalize(run.agent) : undefined;
@@ -464,7 +506,7 @@ export function turnPathRunStop(
     childSessionID: run.child,
     executionState: workRunExecutionState(run, partsByID),
     occurrenceCount,
-    ...timingFields(run.start, runDuration(run)),
+    ...toolRunTiming(run, partsByID),
   };
 }
 
@@ -1146,6 +1188,16 @@ export function intervalRecordCategory(
     : undefined;
 }
 
+/** Clarify only spine-only success; native record and Work log text stay intact. */
+export function standaloneExecutionStopLabel(stop: TurnPathStop): string {
+  return stop.completion &&
+      stop.records?.some(({ part }) =>
+        part.kind === "external" && part.activity?.summary?.kind === "execution"
+      )
+    ? "Run completed (no reply)"
+    : stop.label;
+}
+
 /** Project all visible interval members in source order, including breakouts. */
 export function projectIntervalStops(
   group: ActivityGroup,
@@ -1160,10 +1212,14 @@ export function projectIntervalStops(
     const reply = replies[id];
     if (!reply) continue;
     const part = reply.message.parts[0];
-    const stop = {
+    let stop = {
       ...projectContextRecordStop(id, reply, group.key),
       completion: !!part && workLogBookkeeping(part) === "completion",
     };
+    if (!group.completionOf) {
+      const label = standaloneExecutionStopLabel(stop);
+      if (label !== stop.label) stop = { ...stop, label, preview: label };
+    }
     const previous = runs.at(-1);
     if (previous && sameIntervalStop(previous.stops[0], stop)) {
       previous.members.push(id);

@@ -20,6 +20,7 @@ import {
   replyKey,
   replyRunFactsForSlice,
   shouldDemoteProvisional,
+  shouldPreserveFailedRunStatus,
 } from "../transcript-projection.ts";
 import { createTranscript } from "../transcript.ts";
 import { SidecarConnection } from "../connection.ts";
@@ -98,6 +99,89 @@ Deno.test("run observations follow the causal turn across live events and acquir
   assertEquals(p.entry(broken.id)?.runStatus, attempt.runStatus);
   p.apply({ op: "message.remove", messageID: attempt.id });
   assertEquals(p.entry(broken.id)?.retryEvidence, []);
+});
+
+Deno.test("2.414: duplicate succeeded idle preserves failed run until new assistant work", () => {
+  const failed: ContextMessage = {
+    id: "failed",
+    sessionID: "tstv1-s",
+    role: "context",
+    time: { created: 3000 },
+    runStatus: {
+      turnID: "prompt",
+      state: "failed",
+      at: 3000,
+      cause: "ECONNRESET",
+    },
+    parts: [{ id: "failure", kind: "external", name: "idle" }],
+  };
+  const succeeded: ContextMessage = {
+    ...failed,
+    id: "succeeded",
+    time: { created: 3075 },
+    runStatus: { turnID: "prompt", state: "done", at: 3075 },
+    parts: [{ id: "success", kind: "external", name: "idle" }],
+  };
+  for (const records of [[failed, succeeded], [succeeded, failed]]) {
+    const p = createTranscriptProjection();
+    p.reset([step("a", "prompt", 1000), ...records]);
+    assertEquals(p.entry("a")?.runStatus, failed.runStatus);
+    assertEquals(p.state.messagesByID.succeeded, succeeded);
+    p.apply({
+      op: "message.upsert",
+      message: {
+        ...succeeded,
+        id: "later-idle",
+        runStatus: {
+          turnID: "prompt",
+          state: "done",
+          at: 6000,
+        },
+      },
+    });
+    assertEquals(p.entry("a")?.runStatus, failed.runStatus);
+    p.apply({ op: "message.upsert", message: step("retry", "prompt", 5000) });
+    assertEquals(p.entry("retry")?.runStatus?.state, "done");
+    p.apply({ op: "message.remove", messageID: "retry" });
+    assertEquals(p.entry("a")?.runStatus, failed.runStatus);
+  }
+});
+
+Deno.test("2.414: shouldPreserveFailedRunStatus distinguishes duplicate settlement from real work and new turns", () => {
+  const failed = {
+    turnID: "prompt",
+    state: "failed",
+    at: 3,
+    cause: "ECONNRESET",
+  } as const;
+  const done = { turnID: "prompt", state: "done", at: 6 } as const;
+  assertEquals(shouldPreserveFailedRunStatus(failed, done), true);
+  assertEquals(shouldPreserveFailedRunStatus(undefined, done), false);
+  assertEquals(shouldPreserveFailedRunStatus(done, done), false);
+  assertEquals(shouldPreserveFailedRunStatus(failed, failed), false);
+  assertEquals(
+    shouldPreserveFailedRunStatus(failed, { ...done, turnID: "new" }),
+    false,
+  );
+  assertEquals(
+    shouldPreserveFailedRunStatus(failed, done, [step("retry", "prompt", 5)]),
+    false,
+  );
+  assertEquals(
+    shouldPreserveFailedRunStatus(failed, done, [step("other", "other", 5)]),
+    true,
+  );
+  assertEquals(
+    shouldPreserveFailedRunStatus(failed, done, [step("later", "prompt", 7)]),
+    true,
+  );
+  assertEquals(
+    shouldPreserveFailedRunStatus(failed, done, [{
+      ...step("continued"),
+      time: { created: 1, lastOutput: 5 },
+    }]),
+    false,
+  );
 });
 
 Deno.test("cold local input keeps FIFO order after native history arrives", () => {

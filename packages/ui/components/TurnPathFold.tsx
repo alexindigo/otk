@@ -4,6 +4,7 @@ import { createMemo, type Element, For, Show } from "solid-js";
 import {
   countLabel,
   elapsed,
+  formatFoldDurationTooltip,
   type SilentTurnFold,
   silentTurnFoldLabel,
   stepFoldLabel,
@@ -20,15 +21,43 @@ import Clock from "./Clock.tsx";
 import { isKnownClockInstant } from "./clock-day.ts";
 import { BoundDisclosure, useDisclosure } from "./Disclosure.tsx";
 import TimeText from "./TimeText.tsx";
+import { tooltip } from "./tooltip.ts";
 import { TurnPathFoldPin, TurnPathMark } from "./TurnPath.tsx";
 import { summarizeTurnStepStops } from "./turn-path-collapse.ts";
 import type { TurnPathStop } from "./turn-path.ts";
+
+function FoldBadges(props: {
+  badges: readonly TurnPathBadge[];
+  trailing?: boolean;
+}): Element {
+  return (
+    <span
+      class={["otk-turn-path-fold-badges", {
+        "is-trailing": props.trailing,
+      }]}
+    >
+      <For each={props.badges} keyed={(badge) => badge.kind}>
+        {(badge) => (
+          <span
+            class="otk-turn-path-fold-badge"
+            role="img"
+            aria-label={badge().label}
+            {...tooltip(badge().tooltip)}
+          >
+            <TurnPathMark kind={badge().kind} inline />
+            <span>x {badge().count}</span>
+          </span>
+        )}
+      </For>
+    </span>
+  );
+}
 
 function TurnPathFoldDisclosure(props: {
   kind: "turnPathFold" | "turnPathTurn";
   owner: string;
   title: string;
-  titleContent?: () => Element;
+  stepsCount?: number;
   messageIDs?: readonly string[];
   startedAt?: number;
   errors?: number;
@@ -48,6 +77,11 @@ function TurnPathFoldDisclosure(props: {
   const outer = props.kind === "turnPathFold";
   const firstSource = sourceRegion(() => props.messageIDs?.[0] ?? "");
   const lastSource = sourceRegion(() => props.messageIDs?.at(-1) ?? "");
+  const hasStepsLead = () => props.stepsCount !== undefined;
+  const durationTooltip = () =>
+    formatFoldDurationTooltip(props.title, props.durationMs);
+  const hasTrailingFacts = () =>
+    Boolean(props.errors) || props.cost !== undefined;
   let button: HTMLButtonElement | undefined;
 
   function closeOnEscape(event: KeyboardEvent) {
@@ -64,9 +98,11 @@ function TurnPathFoldDisclosure(props: {
       kind={props.kind}
       binding={binding}
       variant="card"
+      hideChevron
       class="otk-turn-path-fold-toggle"
       label={props.title}
       accessibleLabel={props.title}
+      tooltip={durationTooltip()}
       hasContent={() => true}
       triggerRef={(element) => {
         button = element;
@@ -78,65 +114,95 @@ function TurnPathFoldDisclosure(props: {
           open={binding.open()}
           connectAbove={props.connectAbove}
           connectBelow={props.connectBelow || binding.open()}
+          tooltip={durationTooltip()}
+          before={hasStepsLead()
+            ? () => (
+              <span
+                class="otk-turn-path-fold-steps"
+                {...tooltip(durationTooltip())}
+              >
+                <FootstepsIcon class="otk-turn-path-fold-icon" />
+                <span>{props.stepsCount}</span>
+              </span>
+            )
+            : undefined}
         />
       )}
-      labelContent={() => (
-        <span class="otk-turn-path-fold-facts">
-          <span
-            class="otk-turn-path-fold-fact"
-            title={props.titleContent ? props.title : undefined}
-          >
-            {props.titleContent ? props.titleContent() : props.title}
-          </span>
-          <Show when={isKnownClockInstant(props.startedAt) && props.startedAt}>
-            {(at) => (
-              <span class="otk-turn-path-fold-fact">
-                <Clock at={at()} />
-              </span>
-            )}
-          </Show>
-          <Show when={props.errors}>
-            {(errors) => (
-              <span class="otk-turn-path-fold-fact is-error">
-                <TurnPathMark kind="error" />
-                {countLabel(errors(), "error")}
-              </span>
-            )}
-          </Show>
-          <Show when={props.durationMs !== undefined || props.showDuration}>
-            <span class="otk-turn-path-fold-fact">
-              <Show
-                when={props.durationMs !== undefined}
-                fallback={UNKNOWN_TIME}
+      labelContent={() =>
+        hasStepsLead()
+          ? (
+            <span class="otk-turn-path-fold-row">
+              <span
+                class="otk-turn-path-fold-steps is-inline"
+                aria-hidden="true"
+                {...tooltip(durationTooltip())}
               >
-                <TimeText time={elapsed(props.durationMs!)} />
+                <FootstepsIcon class="otk-turn-path-fold-icon" />
+                <span>{props.stepsCount}</span>
+              </span>
+              <FoldBadges badges={props.badges} />
+            </span>
+          )
+          : (
+            <span class="otk-turn-path-fold-facts">
+              <span class="otk-turn-path-fold-fact is-title">
+                {props.title}
+              </span>
+              <Show
+                when={isKnownClockInstant(props.startedAt) && props.startedAt}
+              >
+                {(at) => (
+                  <span class="otk-turn-path-fold-fact">
+                    <Clock at={at()} />
+                  </span>
+                )}
+              </Show>
+              <Show when={props.errors}>
+                {(errors) => (
+                  <span class="otk-turn-path-fold-fact is-error">
+                    <TurnPathMark kind="error" />
+                    {countLabel(errors(), "error")}
+                  </span>
+                )}
+              </Show>
+              <Show when={props.durationMs !== undefined || props.showDuration}>
+                <span class="otk-turn-path-fold-fact">
+                  <Show
+                    when={props.durationMs !== undefined}
+                    fallback={UNKNOWN_TIME}
+                  >
+                    <TimeText time={elapsed(props.durationMs!)} />
+                  </Show>
+                </span>
+              </Show>
+              <Show when={props.cost !== undefined}>
+                <span class="otk-turn-path-fold-fact">
+                  {usageCost(props.cost!)}
+                </span>
               </Show>
             </span>
-          </Show>
-          <Show when={props.cost !== undefined}>
-            <span class="otk-turn-path-fold-fact">
-              {usageCost(props.cost!)}
+          )}
+      meta={hasStepsLead()
+        ? hasTrailingFacts()
+          ? () => (
+            <span class="otk-turn-path-fold-facts is-trailing">
+              <Show when={props.errors}>
+                {(errors) => (
+                  <span class="otk-turn-path-fold-fact is-error">
+                    <TurnPathMark kind="error" />
+                    {countLabel(errors(), "error")}
+                  </span>
+                )}
+              </Show>
+              <Show when={props.cost !== undefined}>
+                <span class="otk-turn-path-fold-fact">
+                  {usageCost(props.cost!)}
+                </span>
+              </Show>
             </span>
-          </Show>
-        </span>
-      )}
-      meta={() => (
-        <span class="otk-turn-path-fold-badges">
-          <For each={props.badges} keyed={(badge) => badge.kind}>
-            {(badge) => (
-              <span
-                class="otk-turn-path-fold-badge"
-                role="img"
-                title={badge().details ?? badge().label}
-                aria-label={badge().label}
-              >
-                <TurnPathMark kind={badge().kind} inline />
-                <span>x {badge().count}</span>
-              </span>
-            )}
-          </For>
-        </span>
-      )}
+          )
+          : undefined
+        : () => <FoldBadges badges={props.badges} trailing />}
       cardLayers={outer
         ? () => (
           <>
@@ -183,12 +249,7 @@ export function TurnPathStepFold(props: {
       kind="turnPathTurn"
       owner={props.owner}
       title={stepFoldLabel(summary().count)}
-      titleContent={() => (
-        <>
-          <FootstepsIcon class="otk-turn-path-fold-icon" />
-          <span>{summary().count}</span>
-        </>
-      )}
+      stepsCount={summary().count}
       durationMs={summary().durationMs}
       badges={summary().badges}
       connectAbove={props.connectAbove}
@@ -212,16 +273,10 @@ export default function TurnPathFold(props: {
       kind="turnPathFold"
       owner={props.fold.key}
       title={silentTurnFoldLabel(props.fold.turns.length)}
-      titleContent={() => (
-        <>
-          <FootstepsIcon class="otk-turn-path-fold-icon" />
-          <span>{props.fold.turns.length}</span>
-        </>
-      )}
+      stepsCount={props.fold.turns.length}
       messageIDs={props.messageIDs}
       errors={props.fold.errors}
       durationMs={props.fold.durationMs}
-      showDuration
       cost={props.showCost ? props.fold.cost : undefined}
       badges={props.fold.badges}
       connectAbove={props.connectAbove}

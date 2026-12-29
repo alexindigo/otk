@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertNotEquals, assertObjectMatch } from "@std/assert";
-import type { Activity, Message } from "@otk/protocol";
+import type { Activity, ContextMessage, Message } from "@otk/protocol";
 import { activitySpans, createTranscriptProjection } from "../mod.ts";
 import {
+  completionMatchesReply,
   createRecordProjection,
   isOutgoingContextReply,
+  isReplyCompletionRecord,
 } from "../activity-spans.ts";
 
-function record(id: string, activity: Partial<Activity> = {}): Message {
+function record(id: string, activity: Partial<Activity> = {}): ContextMessage {
   return {
     id,
     sessionID: "session",
@@ -432,4 +434,119 @@ Deno.test("outgoing user-sent context rows stay separate from incoming intervals
   assertEquals(directAfterReply.completions["reply:a1"], undefined);
   assertEquals(directAfterReply.groups["activity:r2"].direction, "outgoing");
   assertEquals(directAfterReply.groups["activity:r2"].completionOf, undefined);
+});
+
+Deno.test("2.414: assistant -> Execution succeeded -> General finished -> assistant partitions footer ownership", () => {
+  for (const title of ["General finished", "System"]) {
+    const value = group([
+      answer("a1", "prompt"),
+      {
+        ...record("r2", {
+          title: "Execution succeeded",
+          completion: { placement: "footer" },
+        }),
+        runStatus: { turnID: "prompt", state: "done", at: 2000 },
+      },
+      record("r3", { title }),
+      answer("a4", "next"),
+    ]);
+    assertEquals(value.keys, [
+      "reply:prompt",
+      "activity:r2",
+      "activity:r3",
+      "reply:next",
+    ]);
+    assertEquals(value.groups["activity:r2"].members, ["r2"]);
+    assertEquals(value.groups["activity:r2"].silent, true);
+    assertEquals(value.groups["activity:r2"].completionOf, "reply:prompt");
+    assertEquals(value.completions, { "reply:prompt": "activity:r2" });
+    assertEquals(value.groups["activity:r3"].members, ["r3"]);
+    assertEquals(value.groups["activity:r3"].silent, false);
+    assertEquals(value.groups["activity:r3"].completionOf, undefined);
+  }
+});
+
+Deno.test("2.414: later completions never attach a non-completion interval to a reply", () => {
+  const value = group([
+    answer("a1"),
+    record("r2", { title: "System" }),
+    record("r3", { completion: { placement: "footer" } }),
+  ]);
+  assertEquals(value.groups["activity:r2"].members, ["r2", "r3"]);
+  assertEquals(value.groups["activity:r2"].silent, false);
+  assertEquals(value.groups["activity:r2"].completionOf, undefined);
+  assertEquals(Object.keys(value.completions), []);
+});
+
+Deno.test("2.414: foreign turn and session completions do not claim the preceding reply", () => {
+  for (
+    const foreign of [
+      { runStatus: { turnID: "other", state: "done" as const, at: 2000 } },
+      { sessionID: "other-session" },
+    ]
+  ) {
+    const value = group([
+      answer("a1", "prompt"),
+      { ...record("r2", { completion: { placement: "footer" } }), ...foreign },
+    ]);
+    assertEquals(Object.keys(value.completions), []);
+    assertEquals(value.groups["activity:r2"].completionOf, undefined);
+  }
+});
+
+Deno.test("2.414: completion helpers require settled incoming footer and matching assistant identity", () => {
+  const p = createTranscriptProjection();
+  const completion = record("r2", { completion: { placement: "footer" } });
+  p.reset([
+    answer("a1", "prompt"),
+    completion,
+    record("r3", {
+      completion: { placement: "footer" },
+      direction: "outgoing",
+    }),
+    record("r4", { completion: { placement: "footer" }, tone: "error" }),
+    record("r5", { title: "System" }),
+    record("r6", {
+      completion: { placement: "footer" },
+      state: {
+        key: "working",
+        label: "Working",
+        facts: { active: true, terminal: false },
+      },
+    }),
+    {
+      ...completion,
+      id: "r7",
+      parts: [...completion.parts, {
+        id: "extra",
+        kind: "unknown",
+        label: "Unknown",
+      }],
+    },
+  ]);
+  const replies = p.state.repliesByID;
+  assertEquals(isReplyCompletionRecord(replies.r2), true);
+  for (const id of ["r3", "r4", "r5", "r6", "r7", "reply:prompt"]) {
+    assertEquals(isReplyCompletionRecord(replies[id]), false);
+  }
+  assertEquals(
+    isReplyCompletionRecord({ ...replies.r2, pending: true }),
+    false,
+  );
+  assertEquals(
+    completionMatchesReply(replies.r2, replies["reply:prompt"]),
+    true,
+  );
+  assertEquals(completionMatchesReply(replies.r2, replies.r5), false);
+  p.reset([answer("a1"), {
+    ...completion,
+    runStatus: { turnID: "a1", state: "done", at: 2000 },
+  }]);
+  assertEquals(
+    completionMatchesReply(
+      p.state.repliesByID.r2,
+      p.state.repliesByID["reply:a1"],
+    ),
+    true,
+  );
 });
