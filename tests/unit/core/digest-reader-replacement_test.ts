@@ -418,6 +418,51 @@ Deno.test("awaitWithSignal settles on caller abort without waiting for a stalled
   stalled.resolve("late");
 });
 
+Deno.test("awaitWithSignal observes rejected work on already-aborted and post-abort signals without unhandled rejections", async () => {
+  const unhandled: unknown[] = [];
+  const observe = (event: PromiseRejectionEvent) => {
+    unhandled.push(event.reason);
+    event.preventDefault();
+  };
+  globalThis.addEventListener("unhandledrejection", observe);
+  try {
+    const aborted = new AbortController();
+    const reason = new DOMException("already aborted", "AbortError");
+    aborted.abort(reason);
+
+    const immediate = Promise.reject(new Error("bridge stopped"));
+    assertEquals(
+      await assertRejects(
+        () => awaitWithSignal(immediate, aborted.signal),
+        DOMException,
+      ),
+      reason,
+    );
+
+    const late = Promise.withResolvers<string>();
+    assertEquals(
+      await assertRejects(
+        () => awaitWithSignal(late.promise, aborted.signal),
+        DOMException,
+      ),
+      reason,
+    );
+    late.reject(new Error("late failure"));
+
+    const live = new AbortController();
+    const postAbort = Promise.withResolvers<string>();
+    const raced = awaitWithSignal(postAbort.promise, live.signal);
+    live.abort(reason);
+    assertEquals(await assertRejects(() => raced, DOMException), reason);
+    postAbort.reject(new Error("post-abort failure"));
+
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assertEquals(unhandled, []);
+  } finally {
+    globalThis.removeEventListener("unhandledrejection", observe);
+  }
+});
+
 Deno.test("shouldRetireWorkerFailure ignores intentional replacement and StoppedError", () => {
   assertEquals(
     shouldRetireWorkerFailure(new StoppedError("replaced"), false),
