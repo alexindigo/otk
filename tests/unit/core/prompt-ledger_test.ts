@@ -1164,16 +1164,22 @@ test("2.407: a selection-change hold clears on idle even while background jobs s
   assertEquals(world.posts, [messageID]);
 });
 
-test("2.407: transient start:<uuid> admission churn during a blocked handoff does not trigger a self-retry loop", async () => {
+test("2.407: transient start:<uuid> and native-confirmation churn during a blocked handoff does not trigger a self-retry loop", async () => {
   let handoffs = 0;
   await using app = await composed(v2, (input) => {
     handoffs++;
     const sid = input.sessionID;
-    // Simulate V2 #admit wrapping the blocked handoff with start:<uuid>.
+    // Simulate V2 #admit -> finally -> #confirmCompletion() bookkeeping.
     app.index.upsertMetadata(
       metadata(sid, "idle", [`start:admit-${handoffs}`]),
     );
-    app.index.upsertMetadata(metadata(sid, "idle", []));
+    app.index.upsertMetadata(metadata(sid, "idle", ["native-confirmation"]));
+    app.index.upsertMetadata({
+      ...metadata(sid, "idle", ["result:bg-1"]),
+      activity: {
+        completion: { pending: ["result:bg-1"], confirmed: 100 },
+      },
+    });
     return Promise.resolve({
       state: "blocked",
       messageID: input.messageID!,
@@ -1201,7 +1207,7 @@ test("2.407: transient start:<uuid> admission churn during a blocked handoff doe
   assertEquals(handoffs, 1);
 });
 
-test("2.407: an already-idle transient SelectionBlocked recovers via bounded recheck and stops after max attempts", async () => {
+test("2.407: an already-idle transient SelectionBlocked recovers via bounded recheck and stops after max attempts across async handed cycles", async () => {
   const db = new OtkDb(await fixture(), [
     sessionOwnersMigrations,
     promptLedgerMigrations,
@@ -1212,9 +1218,116 @@ test("2.407: an already-idle transient SelectionBlocked recovers via bounded rec
   const native = stub({
     prompt: {
       delivery: v2,
+      prompt: async (input) => {
+        handoffs++;
+        // Yield a macrotask so #advance/#forgetBlockers runs while state is "handed".
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        if (transient) {
+          return {
+            state: "blocked",
+            messageID: input.messageID!,
+            blocker: "selection-needs-idle",
+          } as unknown as PromptReceipt;
+        }
+        posts.push(input.messageID!);
+        return {
+          messageID: input.messageID!,
+          state: "queued",
+        };
+      },
+      abort: () => Promise.resolve(),
+    },
+  });
+  const instances = new InstanceRegistry({ id: "host", kind: "stub" }, native);
+  instances.default.connectionState = "connected";
+  const ownership = new OwnershipMap(new SessionOwners(db), () => {});
+  const rpc = new RpcRegistry(native, db);
+  const index = new IndexStore();
+  index.bindProjectOwners(ownership, "host");
+  const ledger = new PromptLedger(rpc, index, console.error, undefined, [
+    10,
+    15,
+    20,
+  ]);
+  rpc.bindSessions(instances, ownership);
+  const lane = {
+    listenSessionEffectSettled: () => () => {},
+    sessionEffectPending: () => false,
+    sessionEffect: (
+      _p: string,
+      _id: string,
+      _s: AbortSignal,
+      run: (wait: <R>(ready: Promise<R>) => Promise<R>) => Promise<unknown>,
+    ) => run((ready) => ready),
+  } as unknown as RequestCoordinator;
+  const store = new PromptLedgerStore<LedgerState>(db);
+  try {
+    // 1. Stays blocked across all 3 async bounded retries -> stops at 1 initial + 3 retries = 4.
+    const stuckSession = "tstv1-2407bound";
+    const stuckMsg = "msg_2407bound2407bound24";
+    index.upsertMetadata(metadata(stuckSession, "idle"));
+    await rpc.prepare("session.outbox.enqueue", {
+      sessionID: stuckSession,
+      messageID: stuckMsg,
+      mode: "normal",
+      variant: "low",
+      selectionEdits: ["variant"],
+      parts: [{ kind: "text", text: "bounded stop" }],
+    }).run();
+    ledger.start(lane, "local");
+    await until(() => handoffs, (n) => n >= 4);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assertEquals(handoffs, 4);
+    assertEquals(store.get(stuckSession, stuckMsg)?.state, {
+      phase: "waiting",
+      reason: "selection-change",
+    });
+
+    // 2. Transient block clears before first bounded recheck -> delivers automatically.
+    const recoverSession = "tstv1-2407recov";
+    const recoverMsg = "msg_2407recov2407recov24";
+    handoffs = 0;
+    transient = true;
+    index.upsertMetadata(metadata(recoverSession, "idle"));
+    await rpc.prepare("session.outbox.enqueue", {
+      sessionID: recoverSession,
+      messageID: recoverMsg,
+      mode: "normal",
+      variant: "low",
+      selectionEdits: ["variant"],
+      parts: [{ kind: "text", text: "recovers on recheck" }],
+    }).run();
+    await until(
+      () => store.get(recoverSession, recoverMsg)?.state.phase,
+      (phase) => phase === "waiting",
+    );
+    transient = false;
+    const accepted = await until(
+      () => store.get(recoverSession, recoverMsg)?.state,
+      (state) => state?.phase === "accepted",
+    );
+    assertEquals(accepted?.phase, "accepted");
+    assertEquals(handoffs, 2);
+    assertEquals(posts, [recoverMsg]);
+  } finally {
+    ledger.close();
+    await db.close();
+  }
+});
+
+test("2.407: clearing a blocker cancels its pending recheck timer so a replacement blocker schedules its own timer", async () => {
+  const db = new OtkDb(await fixture(), [
+    sessionOwnersMigrations,
+    promptLedgerMigrations,
+  ], { busyms: 5000 });
+  let handoffs = 0;
+  const posts: string[] = [];
+  const native = stub({
+    prompt: {
+      delivery: v2,
       prompt: (input) => {
         handoffs++;
-        if (transient) {
+        if (handoffs <= 2) {
           return Promise.resolve({
             state: "blocked",
             messageID: input.messageID!,
@@ -1236,9 +1349,10 @@ test("2.407: an already-idle transient SelectionBlocked recovers via bounded rec
   const rpc = new RpcRegistry(native, db);
   const index = new IndexStore();
   index.bindProjectOwners(ownership, "host");
+  // Delay 40ms: long enough for external agent change to replace blocker #1 before timer #1 fires.
   const ledger = new PromptLedger(rpc, index, console.error, undefined, [
-    15,
-    25,
+    40,
+    60,
   ]);
   rpc.bindSessions(instances, ownership);
   const lane = {
@@ -1253,50 +1367,35 @@ test("2.407: an already-idle transient SelectionBlocked recovers via bounded rec
   } as unknown as RequestCoordinator;
   const store = new PromptLedgerStore<LedgerState>(db);
   try {
-    // 1. Stays blocked across all bounded retries -> stops at 1 initial + 2 retries = 3.
-    const stuckSession = "tstv1-2407bound";
-    const stuckMsg = "msg_2407bound2407bound24";
-    index.upsertMetadata(metadata(stuckSession, "idle"));
+    const sid = "tstv1-2407repl";
+    const mid = "msg_2407repl2407repl2407";
+    index.upsertMetadata({ ...metadata(sid, "idle"), agent: "build" });
     await rpc.prepare("session.outbox.enqueue", {
-      sessionID: stuckSession,
-      messageID: stuckMsg,
+      sessionID: sid,
+      messageID: mid,
       mode: "normal",
       variant: "low",
       selectionEdits: ["variant"],
-      parts: [{ kind: "text", text: "bounded stop" }],
+      parts: [{ kind: "text", text: "replacement blocker timer" }],
     }).run();
     ledger.start(lane, "local");
-    await until(() => handoffs, (n) => n >= 3);
-    await new Promise((resolve) => setTimeout(resolve, 80));
-    assertEquals(handoffs, 3);
-    assertEquals(store.get(stuckSession, stuckMsg)?.state, {
-      phase: "waiting",
-      reason: "selection-change",
-    });
-
-    // 2. Transient block clears before first bounded recheck -> delivers automatically.
-    const recoverSession = "tstv1-2407recov";
-    const recoverMsg = "msg_2407recov2407recov24";
-    handoffs = 0;
-    transient = true;
-    index.upsertMetadata(metadata(recoverSession, "idle"));
-    await rpc.prepare("session.outbox.enqueue", {
-      sessionID: recoverSession,
-      messageID: recoverMsg,
-      mode: "normal",
-      variant: "low",
-      selectionEdits: ["variant"],
-      parts: [{ kind: "text", text: "recovers on recheck" }],
-    }).run();
+    // Wait for first blocked handoff (schedules timer #1 for blocker #1).
     await until(() => handoffs, (n) => n >= 1);
-    transient = false;
+    await until(
+      () => store.get(sid, mid)?.state.phase,
+      (phase) => phase === "waiting",
+    );
+    // External agent change clears blocker #1 before timer #1 fires -> triggers handoff #2 (blocker #2).
+    index.upsertMetadata({ ...metadata(sid, "idle"), agent: "plan" });
+    await until(() => handoffs, (n) => n >= 2);
+    // Blocker #2 MUST have its own active recheck timer and deliver on handoff #3.
     const accepted = await until(
-      () => store.get(recoverSession, recoverMsg)?.state,
+      () => store.get(sid, mid)?.state,
       (state) => state?.phase === "accepted",
     );
     assertEquals(accepted?.phase, "accepted");
-    assertEquals(handoffs, 2);
-    assertEquals(posts, [recoverMsg]);
+    assertEquals(handoffs, 3);
+    assertEquals(posts, [mid]);
   } finally {
     ledger.close();
     await db.close();

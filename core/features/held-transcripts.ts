@@ -187,46 +187,51 @@ export class HeldTranscriptWindow {
       return;
     }
     if (op.op === "message.remove") {
+      const generation = this.directory.generation(key);
+      if (generation === undefined) return;
       const current = this.store.readOne(key, op.messageID);
       if (!current) return;
-      this.store.removeMessage(key, op.messageID, current.generation);
+      this.store.removeMessage(key, op.messageID, generation);
       return;
     }
     if (isTransientInboxMessage(op.message)) return;
+    const generation = this.directory.generation(key);
+    if (generation === undefined) return;
     const id = op.message.id;
-    const current = this.store.readOne(key, id);
-    if (!current && existing) return;
+    let current = this.store.readOne(key, id);
     if (current) {
       const previous = decodeHeld(current.body);
       if (isTransientInboxMessage(previous)) {
-        this.#save(key, this.#read(key).kept);
+        this.#save(key, this.#read(key).kept, generation);
+        current = undefined;
+      } else {
+        const next = reduceMessage(previous, op);
+        if (!next || next === previous) return;
+        const encoded = JSON.stringify(next);
+        if (sameMessageOrderKey(previous, next)) {
+          if (encoded === current.body && current.generation === generation) {
+            return;
+          }
+          this.store.upsertMessage(
+            key,
+            { id, body: encoded, ordinal: current.ordinal },
+            MESSAGE_WINDOW_SIZE,
+            generation,
+            selectEvictableHeldIds,
+          );
+          return;
+        }
+        const { kept } = this.#read(key);
+        const at = kept.findIndex((row) => row.id === id);
+        if (at >= 0) kept[at] = next;
+        else kept.push(next);
+        this.#save(key, kept, generation);
         return;
       }
-      const next = reduceMessage(previous, op);
-      if (!next || next === previous) return;
-      const encoded = JSON.stringify(next);
-      if (sameMessageOrderKey(previous, next)) {
-        if (encoded === current.body) return;
-        this.store.upsertMessage(
-          key,
-          { id, body: encoded, ordinal: current.ordinal },
-          MESSAGE_WINDOW_SIZE,
-          current.generation,
-          selectEvictableHeldIds,
-        );
-        return;
-      }
-      const { kept } = this.#read(key);
-      const at = kept.findIndex((row) => row.id === id);
-      if (at >= 0) kept[at] = next;
-      else kept.push(next);
-      this.#save(key, kept);
-      return;
     }
+    if (!current && existing) return;
     const next = reduceMessage(undefined, op);
     if (!next) return;
-    const generation = this.directory.generation(key);
-    if (generation === undefined) return;
     const tail = this.store.tail(key);
     if (!tail) {
       this.store.upsertMessage(

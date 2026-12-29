@@ -63,39 +63,23 @@ export function promptSelectionIdle(row: IndexMetadata | undefined): boolean {
     !row.activity?.completion?.continuation?.length;
 }
 
-/** Strip transient V2 `start:<uuid>` admission keys from activity evidence so
- * a refused handoff cannot manufacture its own activity revision bump and spin
- * in a self-retry loop. */
+/** Normalize activity evidence for blocker clearance: exclude `completion.pending`
+ * (transient `start:<uuid>`, `native-confirmation`, background `result:*` jobs)
+ * and `completion.confirmed` bookkeeping so a refused admission's `#admit` /
+ * `#confirmCompletion` cycle cannot manufacture its own activity revision bump
+ * and spin. Retain non-`start:` `completion.continuation` entries plus other
+ * activity fields. */
 export function normalizedActivityForEvidence(
   activity: IndexMetadata["activity"],
-): IndexMetadata["activity"] | null {
+): Record<string, unknown> | null {
   if (!activity) return null;
   const { completion, ...rest } = activity;
-  let normalizedCompletion:
-    | NonNullable<IndexMetadata["activity"]>["completion"]
-    | undefined;
-  if (completion) {
-    const pending = completion.pending.filter((key) =>
-      !key.startsWith("start:")
-    );
-    const continuation = completion.continuation?.length
-      ? completion.continuation
-      : undefined;
-    if (
-      pending.length || continuation || completion.confirmed !== undefined
-    ) {
-      normalizedCompletion = {
-        pending,
-        ...(continuation ? { continuation } : {}),
-        ...(completion.confirmed !== undefined
-          ? { confirmed: completion.confirmed }
-          : {}),
-      };
-    }
-  }
-  const result = {
+  const continuation = completion?.continuation?.filter((key) =>
+    !key.startsWith("start:")
+  );
+  const result: Record<string, unknown> = {
     ...rest,
-    ...(normalizedCompletion ? { completion: normalizedCompletion } : {}),
+    ...(continuation?.length ? { completion: { continuation } } : {}),
   };
   return Object.keys(result).length ? result : null;
 }

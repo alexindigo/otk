@@ -469,3 +469,123 @@ Deno.test("2.407 M4: an active turn exceeding 50 rows retains its user prompt an
     Deno.removeSync(path, { recursive: true });
   }
 });
+
+Deno.test("2.407: incremental upsert and remove use live directory generation across a missing-and-found cycle", async () => {
+  const path = Deno.makeTempDirSync();
+  const db = new OtkDb(path, [heldTranscriptsMigrations], { busyms: 1000 });
+  try {
+    const store = new HeldTranscripts(db);
+    const window = new HeldTranscriptWindow(store);
+    const key = { instanceID: "native", sessionID: "missing-found" };
+    const original: UserMessage = {
+      ...user(1, 1),
+      id: "msg_resilient",
+      sessionID: key.sessionID,
+    };
+    window.content(
+      key,
+      rawHeldContent({ op: "message.upsert", message: original })!,
+    );
+    assertEquals(window.messages(key).map((m) => m.id), ["msg_resilient"]);
+
+    // Missing-and-found advances directory generation while leaving existing rows on gen 0.
+    assertEquals(window.directory.missing(key), true);
+    assertEquals(window.directory.generation(key), undefined);
+    assertEquals(window.directory.found(key), true);
+    assertEquals(window.directory.generation(key), 2);
+
+    const updated: UserMessage = {
+      ...original,
+      parts: [{
+        kind: "text",
+        id: "t_after_found",
+        blocks: [],
+        synthetic: false,
+      }],
+    };
+    window.content(
+      key,
+      rawHeldContent({ op: "message.upsert", message: updated })!,
+    );
+    assertEquals(
+      window.messages(key)[0]?.parts.map((p) => p.id),
+      ["t_after_found"],
+    );
+
+    window.content(
+      key,
+      rawHeldContent({ op: "message.remove", messageID: "msg_resilient" })!,
+    );
+    assertEquals(window.messages(key), []);
+  } finally {
+    await db.close();
+    Deno.removeSync(path, { recursive: true });
+  }
+});
+
+Deno.test("2.407: non-transient upsert replacing a legacy transient row with the same ID persists the new message", async () => {
+  const path = Deno.makeTempDirSync();
+  const db = new OtkDb(path, [heldTranscriptsMigrations], { busyms: 1000 });
+  try {
+    const store = new HeldTranscripts(db);
+    const window = new HeldTranscriptWindow(store);
+    const key = { instanceID: "native", sessionID: "legacy-promote" };
+    const generation = window.directory.generation(key)!;
+
+    const legacyTransient: UserMessage = {
+      ...user(1, 1),
+      id: "msg_promoted",
+      sessionID: key.sessionID,
+      inbox: { delivery: "queue" },
+      source: { kind: "harness/inbox" },
+    };
+    store.replace(
+      key,
+      [{
+        id: legacyTransient.id,
+        body: JSON.stringify(legacyTransient),
+        inProgress: false,
+      }],
+      50,
+      generation,
+    );
+
+    // With existing=true, the legacy transient row is cleaned without inserting a new row.
+    const promoted: UserMessage = {
+      ...user(1, 1),
+      id: "msg_promoted",
+      sessionID: key.sessionID,
+      parts: [{ kind: "text", id: "t_promoted", blocks: [], synthetic: false }],
+    };
+    window.content(
+      key,
+      rawHeldContent({ op: "message.upsert", message: promoted })!,
+      true,
+    );
+    assertEquals(window.messages(key), []);
+
+    // Re-seed legacy transient row, then send normal upsert (existing=false): must clean AND insert.
+    store.replace(
+      key,
+      [{
+        id: legacyTransient.id,
+        body: JSON.stringify(legacyTransient),
+        inProgress: false,
+      }],
+      50,
+      generation,
+    );
+    window.content(
+      key,
+      rawHeldContent({ op: "message.upsert", message: promoted })!,
+    );
+    assertEquals(window.messages(key).map((m) => m.id), ["msg_promoted"]);
+    assertEquals(
+      window.messages(key)[0]?.parts.map((p) => p.id),
+      ["t_promoted"],
+    );
+  } finally {
+    await db.close();
+    Deno.removeSync(path, { recursive: true });
+  }
+});

@@ -520,7 +520,7 @@ Deno.test("heldBlocker restores a selection wait without memory as needing only 
   );
 });
 
-Deno.test("activity evidence ignores attention, titles, timestamps and transient start: admissions, and tracks native agent changes", () => {
+Deno.test("activity evidence ignores attention, titles, timestamps and completion.pending bookkeeping, and tracks continuations and native agent changes", () => {
   const busy = metadata("busy");
   assertEquals(activityEvidence(asking("busy")), activityEvidence(busy));
   assertEquals(
@@ -530,24 +530,49 @@ Deno.test("activity evidence ignores attention, titles, timestamps and transient
   assertEquals(
     activityEvidence({
       ...busy,
-      activity: { completion: { pending: ["start:uuid-1"], continuation: [] } },
+      activity: {
+        completion: {
+          pending: ["start:uuid-1", "native-confirmation", "result:bg-1"],
+          continuation: [],
+          confirmed: 42,
+        },
+      },
     }),
     activityEvidence(busy),
   );
   assertEquals(
     normalizedActivityForEvidence({
+      terminal: 100,
       completion: {
-        pending: ["start:uuid-1", "result:bg-1"],
-        continuation: [],
+        pending: ["start:uuid-1", "native-confirmation", "result:bg-1"],
+        continuation: ["native-admission"],
+        confirmed: 100,
       },
     }),
-    { completion: { pending: ["result:bg-1"] } },
+    {
+      terminal: 100,
+      completion: { continuation: ["native-admission"] },
+    },
   );
   assertEquals(
     normalizedActivityForEvidence({
-      completion: { pending: ["start:uuid-1"], continuation: [] },
+      completion: {
+        pending: ["start:uuid-1", "native-confirmation"],
+        continuation: [],
+        confirmed: 100,
+      },
     }),
     null,
+  );
+  assertEquals(
+    activityEvidence(
+      metadata("idle", {
+        activity: {
+          completion: { pending: [], continuation: ["native-admission"] },
+        },
+      }),
+    ) === activityEvidence(metadata("idle")),
+    false,
   );
   assertEquals(
     activityEvidence(busy) === activityEvidence(metadata("idle")),

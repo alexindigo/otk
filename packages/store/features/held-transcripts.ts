@@ -329,8 +329,12 @@ export class HeldTranscripts {
            (instance_id, session_id, message_id, ordinal, generation, body)
          VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT(instance_id, session_id, message_id) DO UPDATE SET
-           ordinal = excluded.ordinal, body = excluded.body
-         WHERE ordinal <> excluded.ordinal OR body <> excluded.body`,
+           ordinal = excluded.ordinal,
+           generation = excluded.generation,
+           body = excluded.body
+         WHERE ordinal <> excluded.ordinal
+            OR generation <> excluded.generation
+            OR body <> excluded.body`,
       ).run(
         instanceID,
         sessionID,

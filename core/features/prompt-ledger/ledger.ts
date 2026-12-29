@@ -493,7 +493,7 @@ export class PromptLedger implements FrameSource {
     // Level-triggered: every session fact re-runs the decision.
     this.#unlisten.push(index.observe((entry, previous, delta) => {
       if (activityEvidence(entry) !== activityEvidence(previous)) {
-        this.#activityChanged(entry.id);
+        this.#activityChanged(entry.id, true);
       }
       if (delta || entry === previous) return;
       if (this.#sessions.has(entry.id)) this.#pulse(entry.id);
@@ -510,8 +510,13 @@ export class PromptLedger implements FrameSource {
     this.register();
   }
 
-  #activityChanged(id: string): void {
+  #activityChanged(id: string, external = false): void {
     this.#activity.set(id, (this.#activity.get(id) ?? 0) + 1);
+    if (external) {
+      for (const key of this.#recheckAttempts.keys()) {
+        if (key.startsWith(`${id}\n`)) this.#recheckAttempts.delete(key);
+      }
+    }
   }
 
   /** The one decision for a record, from the session's current facts and its
@@ -537,21 +542,32 @@ export class PromptLedger implements FrameSource {
     );
   }
 
-  /** Forget blockers of records no longer held here. */
+  /** Forget blockers of records no longer held here; preserve recheck attempt
+   * counts while a record stays live in `rows` (including while `handed`) so
+   * the bounded recheck budget is enforced across `waiting -> handed -> waiting`
+   * cycles. */
   #forgetBlockers(id: string, rows: readonly Row[]): void {
     const held = new Set(
       rows.filter(({ state }) => ledgerLocal(state)).map(({ messageID }) =>
         blockKey(id, messageID)
       ),
     );
+    const live = new Set(
+      rows.map(({ messageID }) => blockKey(id, messageID)),
+    );
     for (const key of this.#blockers.keys()) {
       if (key.startsWith(`${id}\n`) && !held.has(key)) {
         this.#blockers.delete(key);
-        this.#cancelRecheck(key, true);
+        this.#cancelRecheck(key, !live.has(key));
+      }
+    }
+    for (const key of this.#rechecks.keys()) {
+      if (key.startsWith(`${id}\n`) && !held.has(key)) {
+        this.#cancelRecheck(key, !live.has(key));
       }
     }
     for (const key of this.#recheckAttempts.keys()) {
-      if (key.startsWith(`${id}\n`) && !held.has(key)) {
+      if (key.startsWith(`${id}\n`) && !live.has(key)) {
         this.#cancelRecheck(key, true);
       }
     }
@@ -660,7 +676,7 @@ export class PromptLedger implements FrameSource {
       event.op === "message.upsert" && event.message.role === "user";
     // Only a native inbox can hold work ahead of a selection change.
     if (delivery.queue === "native" && inboxCleared(event)) {
-      this.#activityChanged(sessionID);
+      this.#activityChanged(sessionID, true);
     }
     if (inboxChanged) this.#pulse(sessionID);
   }
@@ -1549,7 +1565,9 @@ export class PromptLedger implements FrameSource {
         if (!sameBranchAdmission(before, current)) return;
         if (!this.#apply(current, { type: "handoff" })) return;
         // Cleared by fresh evidence: a new deferral records a new blocker.
-        this.#blockers.delete(blockKey(id, row.messageID));
+        const key = blockKey(id, row.messageID);
+        this.#blockers.delete(key);
+        this.#cancelRecheck(key);
         const handed = this.#store.get(id, row.messageID)!;
         let attempted = false;
         function observePrompt(progress: { code?: string }): void {
