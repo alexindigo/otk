@@ -11,6 +11,7 @@ import {
   onCleanup,
   Show,
   Switch,
+  untrack,
   useContext,
 } from "solid-js";
 import { dynamic } from "@solidjs/web";
@@ -27,6 +28,15 @@ import { contextTarget } from "./context-target.ts";
 import { TEXT_SNIPPET } from "../features/content-target.ts";
 import { useContentIdentity } from "../features/transcript-context.tsx";
 import { framePublication } from "../features/frame-publication.ts";
+import {
+  createLiveRevealController,
+  type PendingReveal,
+  pendingRevealLength,
+  prefersReducedMotion,
+  reconcilePendingAdvance,
+  resolveLiveEdgeBlocks,
+  snapLiveRevealBoundary,
+} from "../features/live-reveal.ts";
 import {
   proseContentKeys,
   type ProseRecord,
@@ -440,17 +450,57 @@ export default function Blocks(props: {
   createEffect(
     () => [body(), !!props.streaming] as const,
     ([value, streaming]) => {
-      publication.update(value, streaming);
+      publication.update(value, streaming && !props.settledMarkdown);
     },
   );
   onCleanup(publication.clear);
-  const shown = () => props.streaming ? live() : body();
-  const blocks = createMemo(() => {
+  const shown = () =>
+    props.streaming && !props.settledMarkdown ? live() : body();
+  const targetChars = createMemo(() => {
     const { blocks, pending } = shown();
-    return pending ? blocks.slice(0, pending.from) : blocks;
+    return pendingRevealLength({ allBlocks: blocks, pending });
   });
-  const pending = () => shown().pending?.text ?? "";
-  const hasPending = () => pending().trim().length > 0;
+  const [revealedChars, setRevealedChars] = createSignal(targetChars());
+  const [animateEdge, setAnimateEdge] = createSignal(false);
+  const reveal = createLiveRevealController({
+    publish(chars, animate) {
+      setRevealedChars(chars);
+      setAnimateEdge(animate);
+    },
+    request: (callback) => requestAnimationFrame(callback),
+    cancel: (handle) => cancelAnimationFrame(handle),
+    now: () => performance.now(),
+    reducedMotion: prefersReducedMotion,
+    snap: (chars) =>
+      snapLiveRevealBoundary({
+        allBlocks: shown().blocks,
+        pending: shown().pending,
+      }, chars),
+  });
+  let previousPending: PendingReveal | undefined;
+  createEffect(
+    () => [shown(), targetChars(), !!props.streaming] as const,
+    ([value, chars, streaming]) => {
+      const next = { allBlocks: value.blocks, pending: value.pending };
+      const baseline = previousPending?.pending?.from !== value.pending?.from ||
+          previousPending?.pending && value.pending &&
+            !value.pending.text.startsWith(previousPending.pending.text)
+        ? reconcilePendingAdvance(previousPending, next, revealedChars())
+        : undefined;
+      previousPending = next;
+      reveal.update(chars, streaming, baseline);
+    },
+  );
+  onCleanup(reveal.clear);
+  const edge = createMemo(() =>
+    resolveLiveEdgeBlocks({
+      allBlocks: shown().blocks,
+      pending: shown().pending,
+      revealedChars: revealedChars(),
+      streaming: !!props.streaming,
+    })
+  );
+  const blocks = () => edge().settled;
   const contentKey = proseContentKeys<Block>();
   const records = createMemo((previous?: readonly ProseRecord<Block>[]) =>
     retainProseRecords(blocks(), previous)
@@ -477,7 +527,7 @@ export default function Blocks(props: {
               class={["otk-prose-block", {
                 "is-compact-start": row().index === 0,
                 "is-compact-end": row().index === blocks().length - 1 &&
-                  !hasPending(),
+                  !edge().hasLiveEdge,
               }]}
             >
               <PathContext
@@ -507,11 +557,47 @@ export default function Blocks(props: {
       <Show when={props.settledMarkdown}>
         <div
           data-markdown-pending=""
-          hidden={!hasPending()}
-          class="otk-prose-pending"
-          style={{ "white-space": "pre-wrap" }}
+          hidden={!edge().hasLiveEdge}
+          class={["otk-prose-pending otk-prose-live-edge", {
+            "is-revealing": !!props.streaming,
+          }]}
         >
-          {pending()}
+          <PathContext
+            value={{
+              get streaming() {
+                return !!props.streaming;
+              },
+              get style() {
+                return paths()?.style;
+              },
+              get prompt() {
+                return props.prompt;
+              },
+            }}
+          >
+            <ProseRows
+              items={edge().liveEdge}
+              render={(block, index) => {
+                const ink = untrack(animateEdge);
+                return (
+                  <div
+                    class={["otk-prose-block", {
+                      "is-live-ink": ink,
+                      "is-compact-start": blocks().length === 0 && index === 0,
+                      "is-compact-end": index === edge().liveEdge.length - 1,
+                    }]}
+                  >
+                    <BlockView
+                      block={block()}
+                      streaming={!!props.streaming}
+                      conceal={props.conceal}
+                      compact={props.prompt}
+                    />
+                  </div>
+                );
+              }}
+            />
+          </PathContext>
         </div>
       </Show>
     </div>

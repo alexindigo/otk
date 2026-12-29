@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { isAssistantTerminal } from "@otk/protocol";
+import { isAssistantTerminal, type ToolCall } from "@otk/protocol";
 import type { ActivityGroup } from "./activity-spans.ts";
 import { countLabel } from "./count.ts";
-import { segmentDuration } from "./format.ts";
+import { externalToolTarget } from "./external-tool.ts";
+import { elapsed, metaList, segmentDuration } from "./format.ts";
+import { UNKNOWN_TIME } from "./message-presentation.ts";
 import {
   isRunAttemptRecord,
   passiveRecord,
@@ -13,6 +15,7 @@ import type { TranscriptAnchor } from "./transcript-interaction.ts";
 import type { TranscriptReply } from "./transcript-projection.ts";
 import {
   permissionStopKind,
+  permissionStopTargets,
   projectIntervalStops,
   type TurnPathKind,
   type TurnPathStop,
@@ -30,15 +33,20 @@ const badgeKinds = [
   ["event", "event"],
 ] as const;
 type BadgeKind = typeof badgeKinds[number][0];
-type StopFact = Pick<
-  TurnPathStop,
-  | "kind"
-  | "occurrenceCount"
-  | "skills"
-  | "records"
-  | "toolDetails"
-  | "completion"
->;
+const BADGE_DETAIL_LIMIT = 90;
+const BADGE_TOOLTIP_MAX_ITEMS = 8;
+type StopFact =
+  & Pick<
+    TurnPathStop,
+    | "kind"
+    | "occurrenceCount"
+    | "skill"
+    | "skills"
+    | "records"
+    | "toolDetails"
+    | "completion"
+  >
+  & Partial<Pick<TurnPathStop, "label" | "detail" | "preview">>;
 
 export type ProgressiveStopFact =
   & Pick<
@@ -87,6 +95,198 @@ export interface TurnPathBadge {
   kind: BadgeKind;
   count: number;
   label: string;
+  details: readonly string[];
+  tooltip: string;
+}
+
+function cleanBadgeDetail(
+  value: string | undefined,
+  limit = BADGE_DETAIL_LIMIT,
+): string | undefined {
+  if (!value) return undefined;
+  const line = value.trim().replace(/\s+/g, " ");
+  if (!line) return undefined;
+  return line.length > limit
+    ? `${line.slice(0, limit - 3).toWellFormed()}...`
+    : line;
+}
+
+function firstDetailLine(value: string | undefined): string | undefined {
+  if (!value) return undefined;
+  for (const raw of value.split(/\r?\n/)) {
+    const clean = cleanBadgeDetail(raw);
+    if (clean) return clean;
+  }
+  return undefined;
+}
+
+function stripTrailingCount(label: string): string {
+  return label.replace(/\s+\(\d+\)$/, "").trim();
+}
+
+function dedupeBadgeDetails(items: readonly string[]): string[] {
+  const counts = new Map<string, number>();
+  for (const item of items) {
+    const clean = cleanBadgeDetail(item);
+    if (!clean) continue;
+    counts.set(clean, (counts.get(clean) ?? 0) + 1);
+  }
+  return [...counts.entries()].map(([item, count]) =>
+    count > 1 ? `${item} (${count})` : item
+  );
+}
+
+/** Extract concise, human-readable item descriptions for a collapsed stop's badge tooltip. */
+export function collectTurnPathBadgeDetails(stop: StopFact): string[] {
+  if (stop.completion) return [];
+  if (stop.kind === "skill") {
+    const names = stop.skills?.length
+      ? stop.skills.map((skill) => cleanBadgeDetail(skill.name))
+      : stop.skill?.name
+      ? [cleanBadgeDetail(stop.skill.name)]
+      : [cleanBadgeDetail(stop.label)];
+    return names.filter((name): name is string => !!name);
+  }
+  if (stop.kind === "tool") {
+    if (stop.toolDetails && stop.toolDetails.length > 1) {
+      const items = stop.toolDetails
+        .map((detail) =>
+          cleanBadgeDetail(detail.heading) ??
+            firstDetailLine(detail.input?.text)
+        )
+        .filter((item): item is string => !!item);
+      if (items.length) return items;
+    }
+    const label = cleanBadgeDetail(stop.label);
+    if (label) return [label];
+    const single = stop.toolDetails?.[0];
+    const fromDetail = cleanBadgeDetail(single?.heading) ??
+      firstDetailLine(single?.input?.text);
+    if (fromDetail) return [fromDetail];
+    const preview = cleanBadgeDetail(stop.preview);
+    return preview ? [preview] : [];
+  }
+  if (
+    stop.kind === "permission-allowed" ||
+    stop.kind === "permission-rejected" ||
+    stop.kind === "permission-pending"
+  ) {
+    if (stop.records?.length) {
+      const items: string[] = [];
+      for (const record of stop.records) {
+        if (record.part.kind !== "external" || !record.part.activity) continue;
+        const activity = record.part.activity;
+        const targets = permissionStopTargets(activity, record.part.source);
+        const action = activity.detail?.trim() || activity.title.trim() ||
+          "Permission";
+        const line = targets.length
+          ? `${action}: ${targets.join(", ")}`
+          : metaList([activity.title.trim() || "Permission", activity.detail]);
+        const clean = cleanBadgeDetail(line);
+        if (clean) items.push(clean);
+      }
+      if (items.length) return items;
+    }
+    const baseLabel = cleanBadgeDetail(stop.label);
+    const detail = cleanBadgeDetail(stop.detail);
+    if (baseLabel && detail && !baseLabel.includes(detail)) {
+      const combined = cleanBadgeDetail(
+        `${stripTrailingCount(baseLabel)} - ${detail}`,
+      );
+      return combined ? [combined] : [baseLabel];
+    }
+    if (baseLabel) return [baseLabel];
+    return detail ? [detail] : [];
+  }
+  if (stop.kind === "error") {
+    const label = stop.label?.trim();
+    const detail = stop.detail?.trim();
+    const reason = label && detail && !detail.startsWith(label)
+      ? `${label} - ${detail}`
+      : detail || label;
+    const primary = cleanBadgeDetail(reason) ??
+      cleanBadgeDetail(stop.preview);
+    return primary ? [primary] : [];
+  }
+  if (stop.kind === "finish") {
+    const primary = cleanBadgeDetail(stop.preview) ??
+      cleanBadgeDetail(stop.label) ??
+      cleanBadgeDetail(stop.detail);
+    return primary ? [primary] : [];
+  }
+  if (stop.kind === "event") {
+    if (stop.records && stop.records.length > 1) {
+      const items: string[] = [];
+      for (const record of stop.records) {
+        if (record.part.kind !== "external") continue;
+        const activity = record.part.activity;
+        const title = activity?.title.trim() || activity?.kindLabel.trim() ||
+          record.part.name;
+        const line = firstDetailLine(activity?.detail);
+        const entry = cleanBadgeDetail(
+          metaList([title, line && line !== title ? line : undefined]),
+        );
+        if (entry) items.push(entry);
+      }
+      if (items.length) return items;
+    }
+    const primary = cleanBadgeDetail(stop.label) ??
+      firstDetailLine(stop.detail) ??
+      cleanBadgeDetail(stop.preview);
+    return primary ? [primary] : [];
+  }
+  return [];
+}
+
+/** Format a summary badge's multiline hover tooltip with bounded, deduplicated details. */
+export function formatTurnPathBadgeTooltip(
+  label: string,
+  details: readonly string[],
+  maxItems = BADGE_TOOLTIP_MAX_ITEMS,
+): string {
+  const unique = dedupeBadgeDetails(details);
+  if (!unique.length) return label;
+  const limit = Math.max(1, Math.floor(maxItems));
+  const visible = unique.slice(0, limit);
+  const lines = [label, ...visible.map((item) => `- ${item}`)];
+  if (unique.length > limit) {
+    lines.push(`+${unique.length - limit} more`);
+  }
+  return lines.join("\n");
+}
+
+/** Format combined elapsed duration hover tooltip for fold pin and footsteps count. */
+export function formatFoldDurationTooltip(
+  title: string,
+  durationMs: number | undefined,
+): string {
+  const duration = durationMs !== undefined && Number.isFinite(durationMs) &&
+      durationMs >= 0
+    ? elapsed(durationMs).text
+    : UNKNOWN_TIME;
+  return `${title} - ${duration}`;
+}
+
+/** Sum combined duration across collapsed step stops without letting instantaneous
+ * point-in-time context records (permissions/events) hide timed tool durations. */
+export function sumTurnStepDuration(
+  stops: readonly Pick<TurnPathStop, "kind" | "durationMs" | "completion">[],
+): number | undefined {
+  let total = 0;
+  let hasKnown = false;
+  for (const stop of stops) {
+    if (stop.completion) continue;
+    const duration = stop.durationMs;
+    if (duration !== undefined && Number.isFinite(duration) && duration >= 0) {
+      total += duration;
+      hasKnown = true;
+    } else if (
+      stop.kind === "tool" || stop.kind === "skill" || stop.kind === "error"
+    ) {
+      return undefined;
+    }
+  }
+  return hasKnown ? total : undefined;
 }
 
 export function turnPathStopCount(
@@ -119,7 +319,7 @@ export function isStopFoldBreakout(
     return true;
   }
   if (
-    stop.kind === "error" ||
+    stop.kind === "error" && stop.executionState !== "completed" ||
     stop.kind === "permission-pending" ||
     stop.kind === "permission-rejected"
   ) {
@@ -284,20 +484,84 @@ export function shouldShowReplyRow(input: {
   return !input.showEmptyProsePlaceholder || !input.hasFoldedSteps;
 }
 
+function summarizeToolCallLabel(call: ToolCall): string {
+  switch (call.tool) {
+    case "skill":
+      return call.name.trim() || "skill";
+    case "read":
+      return call.path ? `Read ${call.path}` : "Read";
+    case "edit":
+      return call.path ? `Edit ${call.path}` : "Edit";
+    case "write":
+      return call.path ? `Write ${call.path}` : "Write";
+    case "bash": {
+      const target = cleanBadgeDetail(call.description || call.command);
+      return target ? `Run ${target}` : "Run shell";
+    }
+    case "search": {
+      const target = [call.pattern?.trim(), call.path?.trim()]
+        .filter(Boolean)
+        .join(" in ");
+      return target ? `Search ${target}` : "Search";
+    }
+    case "fetch":
+      return call.url ? `Fetch ${call.url}` : "Fetch";
+    case "websearch":
+      return call.query ? `Web search ${call.query}` : "Web search";
+    case "patch": {
+      const paths = call.files
+        .map((file) => file.path ?? file.oldPath)
+        .filter(Boolean)
+        .join(", ");
+      return paths ? `Patch ${paths}` : "Patch";
+    }
+    case "todo":
+      return countLabel(call.items.length, "task");
+    case "question":
+      return "Question";
+    case "task":
+      return call.description?.trim() || "Task";
+    case "external": {
+      const target = externalToolTarget(call);
+      return target ? `${call.name} ${target}` : call.name;
+    }
+    default: {
+      const fallback = call as { title?: string; tool?: string };
+      return cleanBadgeDetail(fallback.title) ?? fallback.tool ?? "Tool";
+    }
+  }
+}
+
 export function aggregateTurnPathBadges(
   stops: Iterable<StopFact>,
 ): TurnPathBadge[] {
   const counts = new Map<TurnPathKind, number>();
+  const rawDetails = new Map<TurnPathKind, string[]>();
   for (const stop of stops) {
     if (stop.completion) continue;
     counts.set(
       stop.kind,
       (counts.get(stop.kind) ?? 0) + turnPathStopCount(stop),
     );
+    const items = collectTurnPathBadgeDetails(stop);
+    if (items.length) {
+      const bucket = rawDetails.get(stop.kind) ?? [];
+      bucket.push(...items);
+      rawDetails.set(stop.kind, bucket);
+    }
   }
   return badgeKinds.flatMap(([kind, noun]) => {
     const count = counts.get(kind);
-    return count ? [{ kind, count, label: countLabel(count, noun) }] : [];
+    if (!count) return [];
+    const label = countLabel(count, noun);
+    const details = dedupeBadgeDetails(rawDetails.get(kind) ?? []);
+    return [{
+      kind,
+      count,
+      label,
+      details,
+      tooltip: formatTurnPathBadgeTooltip(label, details),
+    }];
   });
 }
 
@@ -322,24 +586,28 @@ export function summarizeReplyCollapseFacts(
     hasQuestion: false,
     stops: [],
   };
-  for (const { parts } of segments) {
+  for (const { messageID, parts, time } of segments) {
     for (const part of parts) {
       if (workLogBookkeeping(part) || isRunAttemptRecord(part)) continue;
       if (part.kind === "text") facts.hasProse = true;
       if (part.kind === "tool") {
         if (part.call.tool === "question") facts.hasQuestion = true;
         const status: string = part.call.status;
-        const failed = !!toolFailure(part.call);
+        const failure = toolFailure(part.call);
+        const failed = !!failure;
         facts.live ||= status === "running" || status === "pending" ||
           status === "streaming";
         facts.actions++;
         if (failed) facts.errors++;
+        const label = summarizeToolCallLabel(part.call);
         facts.stops.push({
           kind: failed
             ? "error"
             : part.call.tool === "skill"
             ? "skill"
             : "tool",
+          label,
+          ...(failed ? { detail: `${label} - ${failure}` } : {}),
         });
       } else if (part.kind === "external") {
         const activity = part.activity;
@@ -350,16 +618,35 @@ export function summarizeReplyCollapseFacts(
         facts.actions++;
         if (failed) facts.errors++;
         const summaryKind = activity?.summary?.kind;
+        const kind: TurnPathKind = failed
+          ? "error"
+          : summaryKind === "permission" && activity
+          ? permissionStopKind(activity)
+          : summaryKind === "skill"
+          ? "skill"
+          : summaryKind === "subagent" || summaryKind === "shell"
+          ? "finish"
+          : "event";
+        const skillName = kind === "skill" && activity
+          ? activity.parameters?.find(({ key }) => key === "name")?.value
+            .trim() ||
+            activity.title.replace(/^Skill\s+/i, "").trim() || "skill"
+          : undefined;
+        const title = activity?.entity?.label
+          ? `${activity.entity.label} ${activity.title}`
+          : activity?.title.trim() || activity?.kindLabel.trim() || part.name;
+        const detail = part.failure?.facts?.reason?.trim() ||
+          activity?.detail?.trim();
         facts.stops.push({
-          kind: failed
-            ? "error"
-            : summaryKind === "permission" && activity
-            ? permissionStopKind(activity)
-            : summaryKind === "skill"
-            ? "skill"
-            : summaryKind === "subagent" || summaryKind === "shell"
-            ? "finish"
-            : "event",
+          kind,
+          label: skillName ??
+            metaList([title, detail && detail !== title ? detail : undefined]),
+          ...(detail ? { detail } : {}),
+          records: [{
+            messageID,
+            time: time?.created ?? 0,
+            part,
+          }],
         });
       }
     }

@@ -8,6 +8,33 @@
 .otk-turn-path-fold {
   container-type: inline-size;
 }
+.otk-turn-path-fold-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  min-inline-size: 0;
+}
+.otk-turn-path-fold-steps {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  font: 600 var(--text-ui) / var(--line-ui) var(--font-ui);
+  font-variant-numeric: tabular-nums;
+  color: var(--otk-fg);
+  white-space: nowrap;
+}
+.otk-turn-path-fold-steps.is-inline {
+  display: none;
+}
+.otk-turn-path-fold-turn .otk-turn-path-fold-steps {
+  font-weight: 500;
+}
+@container session-view (inline-size < 54em) {
+  .otk-turn-path-fold-steps.is-inline {
+    display: inline-flex;
+  }
+}
 .otk-turn-path-fold-facts,
 .otk-turn-path-fold-badges,
 .otk-turn-path-fold-fact,
@@ -23,16 +50,20 @@
   gap: 0 var(--space-2);
   padding-block: var(--space-2);
 }
+.otk-turn-path-fold-facts.is-trailing {
+  justify-content: flex-end;
+  padding-block: 0;
+}
 .otk-turn-path-fold-fact {
   gap: var(--space-1);
   white-space: nowrap;
 }
-.otk-turn-path-fold-fact:first-child {
+.otk-turn-path-fold-fact.is-title {
   font-size: var(--text-ui);
   font-weight: 600;
   color: var(--otk-fg);
 }
-.otk-turn-path-fold-turn .otk-turn-path-fold-fact:first-child {
+.otk-turn-path-fold-turn .otk-turn-path-fold-fact.is-title {
   font-weight: 500;
 }
 .otk-turn-path-fold-fact + .otk-turn-path-fold-fact::before {
@@ -50,8 +81,13 @@
 }
 .otk-turn-path-fold-badges {
   flex-wrap: wrap;
-  justify-content: flex-end;
+  justify-content: flex-start;
   gap: var(--space-2);
+  padding-block: var(--space-2);
+}
+.otk-turn-path-fold-badges.is-trailing {
+  justify-content: flex-end;
+  padding-block: 0;
 }
 .otk-turn-path-fold-badge {
   flex: none;
@@ -62,7 +98,11 @@
   .otk-turn-path-fold-facts {
     padding-block-end: var(--space-1);
   }
-  .otk-turn-path-fold-badges {
+  .otk-turn-path-fold-facts.is-trailing {
+    justify-content: flex-start;
+    padding-block: 0 var(--space-2);
+  }
+  .otk-turn-path-fold-badges.is-trailing {
     justify-content: flex-start;
     padding-block-end: var(--space-2);
   }

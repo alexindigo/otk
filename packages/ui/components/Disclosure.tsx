@@ -407,6 +407,8 @@ interface FoldProps {
   labelContent?: () => Element;
   lead?: () => Element;
   meta?: () => Element;
+  /** Omit the trailing chevron on card disclosures whose lead pin already toggles. */
+  hideChevron?: boolean;
   /** Optional tucked decoration below a card's surface. */
   cardLayers?: () => Element;
   /** A noninteractive compact rollup remains beside, not over, the box. */
@@ -493,7 +495,7 @@ export function BoundDisclosure(
           "has-content": !!props.labelContent,
           "otk-control-label": !props.labelContent,
         }]}
-        title={props.label}
+        title={props.variant === "card" ? undefined : props.label}
       >
         {props.labelContent?.() ?? props.label}
       </span>
@@ -536,13 +538,18 @@ export function BoundDisclosure(
           class={["otk-fold-card-surface", {
             "is-stacked": !!props.cardLayers,
             "is-open": visible(),
+            "no-chevron": !!props.hideChevron,
           }]}
         >
           {label(false)}
-          <span class="otk-fold-card-detail">{props.meta?.()}</span>
-          <span class="otk-fold-card-chevron" aria-hidden="true">
-            <ChevronDownIcon />
-          </span>
+          <Show when={props.meta}>
+            <span class="otk-fold-card-detail">{props.meta?.()}</span>
+          </Show>
+          <Show when={!props.hideChevron}>
+            <span class="otk-fold-card-chevron" aria-hidden="true">
+              <ChevronDownIcon />
+            </span>
+          </Show>
         </span>
         <Show when={props.cardLayers}>
           <span

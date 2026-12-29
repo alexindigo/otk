@@ -5,6 +5,8 @@ import type {
   ExternalPart,
   NativeSource,
   Part,
+  PublicFailure,
+  RunStatus,
   SkillCall,
   ToolCall,
 } from "@otk/protocol";
@@ -26,6 +28,7 @@ interface WorkRun {
   live?: boolean;
   failed: boolean;
   failureReason?: string;
+  failure?: PublicFailure;
   repeatedFailure?: { readonly caption: string };
   child?: string;
   agent?: string;
@@ -120,6 +123,48 @@ function runDuration(run: Pick<WorkRun, "start" | "end">): number | undefined {
     : undefined;
 }
 
+function toolRunTiming(
+  run: Pick<WorkRun, "start" | "end" | "partIDs">,
+  partsByID?: ReadonlyMap<string, Part>,
+): Pick<TurnPathStop, "startedAt" | "durationMs"> {
+  const directDuration = runDuration(run);
+  if (run.start !== undefined && directDuration !== undefined) {
+    return timingFields(run.start, directDuration);
+  }
+  let minStart = run.start ?? Infinity;
+  let maxEnd = run.end ?? -Infinity;
+  let summedParts = 0;
+  let hasPartDuration = false;
+  if (partsByID) {
+    for (const id of run.partIDs) {
+      const part = partsByID.get(id);
+      if (part?.kind !== "tool") continue;
+      const { start, end } = part.call.time;
+      if (start !== undefined && Number.isFinite(start)) {
+        minStart = Math.min(minStart, start);
+      }
+      if (end !== undefined && Number.isFinite(end)) {
+        maxEnd = Math.max(maxEnd, end);
+      }
+      if (
+        start !== undefined && end !== undefined &&
+        Number.isFinite(start) && Number.isFinite(end)
+      ) {
+        summedParts += Math.max(0, end - start);
+        hasPartDuration = true;
+      }
+    }
+  }
+  const startedAt = Number.isFinite(minStart) ? minStart : undefined;
+  const durationMs = directDuration ??
+    (Number.isFinite(minStart) && Number.isFinite(maxEnd)
+      ? Math.max(0, maxEnd - minStart)
+      : hasPartDuration
+      ? summedParts
+      : undefined);
+  return timingFields(startedAt, durationMs);
+}
+
 function timingFields(
   startedAt?: number,
   durationMs?: number,
@@ -195,6 +240,59 @@ function runPosition(
     if (pos !== undefined && pos < first) first = pos;
   }
   return first;
+}
+
+/** A failed tool is not a failed agent turn. Later model activity is recovery;
+ * otherwise only a failed turn or a retained non-tool execution failure stops it. */
+export function isExecutionStoppingRunFailure(
+  run: WorkRun,
+  context: {
+    runStatus?: RunStatus;
+    hasLaterActivity: boolean;
+    hasProseAfter: boolean;
+  },
+): boolean {
+  if (!run.failed || context.hasLaterActivity || context.hasProseAfter) {
+    return false;
+  }
+  return context.runStatus?.state === "failed" || !!run.failure;
+}
+
+/** The shared owner of which failed runs belong outside the chronological steps.
+ * Compare against the final part of a grouped run, not its first occurrence.
+ * Native bookkeeping is not evidence that the model continued. */
+export function selectExecutionStoppingFailures<T extends WorkRun>(
+  runs: readonly T[],
+  context: {
+    runStatus?: RunStatus;
+    segments: readonly TranscriptReply["segments"][number][];
+  },
+): T[] {
+  const parts = context.segments.flatMap((segment) => segment.parts);
+  const ordinals = new Map<string, number>();
+  let lastProse = -1;
+  let lastActivity = -1;
+  for (const [index, part] of parts.entries()) {
+    ordinals.set(part.id, index);
+    if (part.kind === "text") lastProse = index;
+    if (
+      part.kind === "tool" || part.kind === "reasoning" ||
+      part.kind === "external" && !!part.activity &&
+        !workLogBookkeeping(part) && !passiveRecord(part.activity)
+    ) lastActivity = index;
+  }
+  return runs.filter((run) => {
+    if (!run.failed) return false;
+    const last = run.partIDs.reduce(
+      (position, id) => Math.max(position, ordinals.get(id) ?? -1),
+      -1,
+    );
+    return isExecutionStoppingRunFailure(run, {
+      runStatus: context.runStatus,
+      hasProseAfter: last >= 0 && lastProse > last,
+      hasLaterActivity: last >= 0 && lastActivity > last,
+    });
+  });
 }
 
 /** Quiet fallback message when a skill call has not returned text yet or is empty. */
@@ -365,7 +463,7 @@ export function turnPathRunStop(
       skill,
       executionState,
       occurrenceCount,
-      ...timingFields(run.start, runDuration(run)),
+      ...toolRunTiming(run, partsByID),
     };
   }
   const agent = run.agent ? capitalize(run.agent) : undefined;
@@ -408,7 +506,7 @@ export function turnPathRunStop(
     childSessionID: run.child,
     executionState: workRunExecutionState(run, partsByID),
     occurrenceCount,
-    ...timingFields(run.start, runDuration(run)),
+    ...toolRunTiming(run, partsByID),
   };
 }
 
@@ -480,6 +578,7 @@ export function projectReplyTurnPath(input: {
   ownerID: string;
   segments: readonly TranscriptReply["segments"][number][];
   runs?: readonly WorkRun[];
+  runStatus?: RunStatus;
   showWorkStrip?: boolean;
   workSummary?: string;
   workActionText?: string;
@@ -493,9 +592,14 @@ export function projectReplyTurnPath(input: {
     );
   const before: TurnPathStop[] = [];
   const after: TurnPathStop[] = [];
+  const stopping = new Set(
+    selectExecutionStoppingFailures(input.runs ?? [], input).map((run) =>
+      run.key
+    ),
+  );
   for (const run of input.runs ?? []) {
-    if (run.lane === "thinking" || run.failed) continue;
-    const stops = projectExternalRunStops(
+    if (run.lane === "thinking" || stopping.has(run.key)) continue;
+    const projected = projectExternalRunStops(
       input.ownerID,
       run,
       partsByID,
@@ -503,6 +607,17 @@ export function projectReplyTurnPath(input: {
       partTimes,
     ) ??
       [turnPathRunStop(input.ownerID, run, partsByID, messageIDs, partTimes)];
+    const stops = run.failed
+      ? projected.map((stop): TurnPathStop => ({
+        ...stop,
+        kind: "error",
+        executionState: "completed",
+        detail: run.failureReason ?? stop.detail,
+        preview: run.failureReason
+          ? `${stop.label} - ${run.failureReason}`
+          : stop.preview,
+      }))
+      : projected;
     if (runPosition(run, ordinals) < firstProse) before.push(...stops);
     else after.push(...stops);
   }
@@ -1073,6 +1188,16 @@ export function intervalRecordCategory(
     : undefined;
 }
 
+/** Clarify only spine-only success; native record and Work log text stay intact. */
+export function standaloneExecutionStopLabel(stop: TurnPathStop): string {
+  return stop.completion &&
+      stop.records?.some(({ part }) =>
+        part.kind === "external" && part.activity?.summary?.kind === "execution"
+      )
+    ? "Run completed (no reply)"
+    : stop.label;
+}
+
 /** Project all visible interval members in source order, including breakouts. */
 export function projectIntervalStops(
   group: ActivityGroup,
@@ -1087,10 +1212,14 @@ export function projectIntervalStops(
     const reply = replies[id];
     if (!reply) continue;
     const part = reply.message.parts[0];
-    const stop = {
+    let stop = {
       ...projectContextRecordStop(id, reply, group.key),
       completion: !!part && workLogBookkeeping(part) === "completion",
     };
+    if (!group.completionOf) {
+      const label = standaloneExecutionStopLabel(stop);
+      if (label !== stop.label) stop = { ...stop, label, preview: label };
+    }
     const previous = runs.at(-1);
     if (previous && sameIntervalStop(previous.stops[0], stop)) {
       previous.members.push(id);

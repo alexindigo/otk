@@ -416,9 +416,27 @@ Deno.test("settled mixed intervals with an event and a skill join silent folds",
     0,
   );
   assertEquals(projection.folds.get("silent-turns:a")?.badges, [
-    { kind: "skill", count: 1, label: "1 skill load" },
-    { kind: "tool", count: 2, label: "2 tool stops" },
-    { kind: "event", count: 1, label: "1 event" },
+    {
+      kind: "skill",
+      count: 1,
+      label: "1 skill load",
+      details: ["skill"],
+      tooltip: "1 skill load\n- skill",
+    },
+    {
+      kind: "tool",
+      count: 2,
+      label: "2 tool stops",
+      details: ["Read notes.txt (2)"],
+      tooltip: "2 tool stops\n- Read notes.txt (2)",
+    },
+    {
+      kind: "event",
+      count: 1,
+      label: "1 event",
+      details: ["system"],
+      tooltip: "1 event\n- system",
+    },
   ]);
   assertEquals(
     isFoldableIntervalRow(group, {
@@ -582,8 +600,20 @@ Deno.test("prose step summary counts projected stops, totals their own duration 
     count: 4,
     durationMs: 2000,
     badges: [
-      { kind: "skill", count: 1, label: "1 skill load" },
-      { kind: "tool", count: 3, label: "3 tool stops" },
+      {
+        kind: "skill",
+        count: 1,
+        label: "1 skill load",
+        details: [],
+        tooltip: "1 skill load",
+      },
+      {
+        kind: "tool",
+        count: 3,
+        label: "3 tool stops",
+        details: [],
+        tooltip: "3 tool stops",
+      },
     ],
   });
   assertEquals(summarizeTurnStepStops([{ kind: "tool" }, ...stops]), {
@@ -591,7 +621,13 @@ Deno.test("prose step summary counts projected stops, totals their own duration 
     durationMs: undefined,
     badges: [
       summary.badges[0],
-      { kind: "tool", count: 4, label: "4 tool stops" },
+      {
+        kind: "tool",
+        count: 4,
+        label: "4 tool stops",
+        details: [],
+        tooltip: "4 tool stops",
+      },
     ],
   });
 });
@@ -621,8 +657,20 @@ Deno.test("coalesced skill rows count each skill toward the fold threshold and b
       count: 7,
       durationMs: 2000,
       badges: [
-        { kind: "skill", count: 4, label: "4 skill loads" },
-        { kind: "tool", count: 3, label: "3 tool stops" },
+        {
+          kind: "skill",
+          count: 4,
+          label: "4 skill loads",
+          details: ["a", "b", "c"],
+          tooltip: "4 skill loads\n- a\n- b\n- c",
+        },
+        {
+          kind: "tool",
+          count: 3,
+          label: "3 tool stops",
+          details: [],
+          tooltip: "3 tool stops",
+        },
       ],
     },
   );
@@ -692,7 +740,15 @@ Deno.test("2.408: isStopFoldBreakout and partitionProgressiveTurnSteps fold fini
   assertEquals(isStopFoldBreakout(stop("s1", "tool", "completed")), false);
   assertEquals(isStopFoldBreakout(stop("s2", "tool", "live")), true);
   assertEquals(isStopFoldBreakout(stop("s3", "tool", "failed")), true);
-  assertEquals(isStopFoldBreakout(stop("s4", "error", "completed")), true);
+  assertEquals(isStopFoldBreakout(stop("s4", "error", "completed")), false);
+  assertEquals(isStopFoldBreakout(stop("fatal", "error", "failed")), true);
+  assertEquals(
+    isStopFoldBreakout({
+      ...stop("unknown", "error"),
+      executionState: undefined,
+    }),
+    true,
+  );
   assertEquals(
     isStopFoldBreakout(stop("s5", "permission-pending", "live")),
     true,
@@ -1111,4 +1167,136 @@ Deno.test("2.408 regression: 15-call tool-only live turn with 1 mid-turn system 
     }),
     false,
   );
+});
+
+Deno.test("2.412: summarizeTurnStepStops preserves combined duration across mid-turn permissions/events and builds detailed badge tooltips", async () => {
+  const { summarizeTurnStepStops } = await import(
+    "../components/turn-path-collapse.ts"
+  );
+  const stops: TurnPathStop[] = [
+    {
+      id: "s-skill",
+      kind: "skill",
+      label: "otk-vm",
+      preview: "Load skill otk-vm",
+      skill: { name: "otk-vm", text: "", status: "completed" },
+      durationMs: 300,
+    },
+    {
+      id: "s-perm",
+      kind: "permission-allowed",
+      label: "Permission once · external_directory",
+      preview: "Permission once · external_directory",
+      detail: "/home/user/Documents/otk/*",
+    },
+    {
+      id: "s-read",
+      kind: "tool",
+      label: "Read TurnPathFold.tsx",
+      preview: "Read TurnPathFold.tsx",
+      durationMs: 700,
+    },
+    {
+      id: "s-sys",
+      kind: "event",
+      label: "System · Instructions updated",
+      preview: "System · Instructions updated",
+    },
+    {
+      id: "s-bash",
+      kind: "tool",
+      label: "Run deno test",
+      preview: "Run deno test",
+      durationMs: 1500,
+    },
+  ];
+  const summary = summarizeTurnStepStops(stops);
+  assertEquals(summary.count, 5);
+  assertEquals(summary.durationMs, 2500);
+  assertEquals(summary.badges, [
+    {
+      kind: "skill",
+      count: 1,
+      label: "1 skill load",
+      details: ["otk-vm"],
+      tooltip: "1 skill load\n- otk-vm",
+    },
+    {
+      kind: "permission-allowed",
+      count: 1,
+      label: "1 allowed permission",
+      details: [
+        "Permission once · external_directory - /home/user/Documents/otk/*",
+      ],
+      tooltip:
+        "1 allowed permission\n- Permission once · external_directory - /home/user/Documents/otk/*",
+    },
+    {
+      kind: "tool",
+      count: 2,
+      label: "2 tool stops",
+      details: ["Read TurnPathFold.tsx", "Run deno test"],
+      tooltip: "2 tool stops\n- Read TurnPathFold.tsx\n- Run deno test",
+    },
+    {
+      kind: "event",
+      count: 1,
+      label: "1 event",
+      details: ["System · Instructions updated"],
+      tooltip: "1 event\n- System · Instructions updated",
+    },
+  ]);
+});
+
+Deno.test("2.412: fold row places footsteps+count left of +, summary badges right of +, drops caret, and wires duration/detail tooltips", async () => {
+  const read = (path: string) =>
+    Deno.readTextFile(new URL(`../components/${path}`, import.meta.url));
+  const disclosureTsx = await read("Disclosure.tsx");
+  const disclosureCss = await read("Disclosure.css");
+  const foldTsx = await read("TurnPathFold.tsx");
+  const foldCss = await read("TurnPathFold.css");
+  const turnPathTsx = await read("TurnPath.tsx");
+  const turnPathCss = await read("TurnPath.css");
+
+  // TurnPathFoldPin renders the left-of-pin slot before the + sign svg, and Disclosure omits the right caret.
+  const beforeIdx = turnPathTsx.indexOf("otk-turn-path-fold-before");
+  const signIdx = turnPathTsx.indexOf("otk-turn-path-fold-sign");
+  assertEquals(beforeIdx > 0 && signIdx > beforeIdx, true);
+  assertEquals(
+    disclosureTsx.includes("<Show when={!props.hideChevron}>"),
+    true,
+  );
+  assertEquals(
+    disclosureCss.includes(".otk-fold-card-surface.no-chevron"),
+    true,
+  );
+
+  // Structural CSS anchors footsteps left of the spine gutter without moving column 1,
+  // and switches to an in-flow inline fallback on narrow viewports so it never clips.
+  assertEquals(turnPathCss.includes(".otk-turn-path-fold-before"), true);
+  assertEquals(turnPathCss.includes("inset-inline-end: 100%"), true);
+  assertEquals(
+    turnPathCss.includes("@container session-view (inline-size < 54em)"),
+    true,
+  );
+  assertEquals(
+    foldCss.includes("@container session-view (inline-size < 54em)"),
+    true,
+  );
+
+  // TurnPathFold omits the right caret, places FootstepsIcon+count in TurnPathFoldPin before slot,
+  // places FoldBadges directly in labelContent right of +, and wires OTK TooltipHost bindings.
+  assertEquals(foldTsx.includes("hideChevron"), true);
+  assertEquals(foldTsx.includes("before={hasStepsLead()"), true);
+  assertEquals(
+    foldTsx.includes('class="otk-turn-path-fold-steps"'),
+    true,
+  );
+  assertEquals(foldTsx.includes("{...tooltip(durationTooltip())}"), true);
+  assertEquals(foldTsx.includes("{...tooltip(badge().tooltip)}"), true);
+  assertEquals(foldTsx.includes("title={badge().label}"), false);
+  assertEquals(foldCss.includes(".otk-turn-path-fold-steps"), true);
+
+  // TurnPathFoldPin accepts and spreads tooltip() onto the + pin element.
+  assertEquals(turnPathTsx.includes("{...tooltip(props.tooltip)}"), true);
 });

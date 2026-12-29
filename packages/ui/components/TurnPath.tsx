@@ -45,6 +45,7 @@ import FailureContent from "./FailureContent.tsx";
 import ResponseProgress from "./ResponseProgress.tsx";
 import ScrollRegion from "./ScrollRegion.tsx";
 import { useRecordKindsRegion } from "./RecordKinds.tsx";
+import { tooltip } from "./tooltip.ts";
 import { ContentWindow } from "./VirtualList.tsx";
 import NativeSource from "./parts/NativeSource.tsx";
 import { RecordDetails, recordFailure } from "./parts/RecordDetails.tsx";
@@ -114,6 +115,8 @@ export function TurnPathFoldPin(props: {
   open: boolean;
   connectAbove: boolean;
   connectBelow: boolean;
+  tooltip?: string;
+  before?: () => Element;
 }): Element {
   return (
     <span
@@ -123,7 +126,13 @@ export function TurnPathFoldPin(props: {
         "is-open": props.open,
         "is-large": props.large,
       }]}
+      {...tooltip(props.tooltip)}
     >
+      <Show when={props.before}>
+        <span class="otk-turn-path-fold-before">
+          {props.before?.()}
+        </span>
+      </Show>
       <svg
         class="otk-turn-path-fold-sign"
         viewBox="0 0 18 18"

@@ -10,7 +10,7 @@ export default function ReplyRunStatus(props: {
 }) {
   return (
     <Show when={runStatusFeedback(props.status, props.openWork)}>
-      {(feedback) => <FeedbackStatus feedback={feedback()} compact />}
+      {(feedback) => <FeedbackStatus feedback={feedback()} fullReason />}
     </Show>
   );
 }
