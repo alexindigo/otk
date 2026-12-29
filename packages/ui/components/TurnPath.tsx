@@ -14,6 +14,7 @@ import {
 import {
   type CodeBlockSource,
   helperOpenLabel,
+  isToolTurnPathKind,
   metaList,
   toolStopDetails,
   type TurnPathToolDetail,
@@ -21,10 +22,19 @@ import {
 import type { Preferences } from "@otk/protocol";
 import ActionButton from "./ActionButton.tsx";
 import {
+  DelegateIcon,
+  FetchIcon,
+  FileIcon,
+  PencilIcon,
+  QuestionIcon,
+  SearchIcon,
   ShieldAlertIcon,
   ShieldCheckIcon,
   ShieldXIcon,
   SkillIcon,
+  TasksIcon,
+  TerminalIcon,
+  ToolIcon,
 } from "./ChromeIcons.tsx";
 import { clockText, useClockDay } from "./Clock.tsx";
 import { BoundDisclosure, useDisclosure } from "./Disclosure.tsx";
@@ -62,6 +72,33 @@ import {
 function StopGlyph(props: { kind: TurnPathKind }): Element {
   return (
     <Switch>
+      <Match when={props.kind === "tool-shell"}>
+        <TerminalIcon />
+      </Match>
+      <Match when={props.kind === "tool-read"}>
+        <FileIcon />
+      </Match>
+      <Match when={props.kind === "tool-edit"}>
+        <PencilIcon />
+      </Match>
+      <Match when={props.kind === "tool-search"}>
+        <SearchIcon />
+      </Match>
+      <Match when={props.kind === "tool-fetch"}>
+        <FetchIcon />
+      </Match>
+      <Match when={props.kind === "tool-delegate"}>
+        <DelegateIcon />
+      </Match>
+      <Match when={props.kind === "tool-todo"}>
+        <TasksIcon />
+      </Match>
+      <Match when={props.kind === "tool-question"}>
+        <QuestionIcon />
+      </Match>
+      <Match when={props.kind === "tool"}>
+        <ToolIcon />
+      </Match>
       <Match when={props.kind === "skill"}>
         <SkillIcon />
       </Match>
@@ -100,6 +137,7 @@ export function TurnPathMark(props: {
     <span
       class={["otk-turn-path-mark", `is-${props.kind}`, {
         "is-inline": props.inline,
+        "is-tool-icon": isToolTurnPathKind(props.kind),
       }]}
       role={props.statusLabel ? "img" : undefined}
       aria-label={props.statusLabel}
@@ -116,6 +154,7 @@ export function TurnPathFoldPin(props: {
   connectAbove: boolean;
   connectBelow: boolean;
   tooltip?: string;
+  hoverTiming?: string;
   before?: () => Element;
 }): Element {
   return (
@@ -128,8 +167,15 @@ export function TurnPathFoldPin(props: {
       }]}
       {...tooltip(props.tooltip)}
     >
-      <Show when={props.before}>
+      <Show when={props.before || props.hoverTiming}>
         <span class="otk-turn-path-fold-before">
+          <Show when={props.hoverTiming}>
+            {(text) => (
+              <span class="otk-turn-path-fold-hover-time" aria-hidden="true">
+                {text()}
+              </span>
+            )}
+          </Show>
           {props.before?.()}
         </span>
       </Show>

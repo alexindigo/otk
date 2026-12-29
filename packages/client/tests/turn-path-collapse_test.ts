@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertStrictEquals } from "@std/assert";
-import type { AssistantMessage, ToolCall } from "@otk/protocol";
+import type { AssistantMessage, Part, ToolCall } from "@otk/protocol";
 import {
   aggregateTurnPathBadges,
   collectTurnPathBadgeDetails,
@@ -8,9 +8,388 @@ import {
   formatTurnPathBadgeTooltip,
   isCollapsibleSilentTurn,
   overlayTurnPathCollapse,
+  projectTurnPathCollapse,
+  summarizeReplyCollapseFacts,
+  summarizeTurnStepTiming,
   sumTurnStepDuration,
 } from "../turn-path-collapse.ts";
 import { createTranscriptProjection } from "../transcript-projection.ts";
+import {
+  isToolTurnPathKind,
+  toolCallTurnPathKind,
+  type TurnPathKind,
+  turnPathRunStop,
+  workRunTurnPathKind,
+} from "../turn-path.ts";
+
+function toolIconCalls(): ToolCall[] {
+  const base = { callID: "call", status: "completed", time: {} } as const;
+  return [
+    { ...base, tool: "bash", command: "git status", output: "" },
+    { ...base, tool: "read", path: "alpha.ts", loaded: [] },
+    { ...base, tool: "edit", path: "beta.ts", files: [], diagnostics: [] },
+    {
+      ...base,
+      tool: "write",
+      path: "gamma.ts",
+      content: "",
+      diagnostics: [],
+    },
+    { ...base, tool: "patch", files: [] },
+    { ...base, tool: "search", mode: "grep", pattern: "hello" },
+    { ...base, tool: "websearch", query: "documentation" },
+    { ...base, tool: "fetch", url: "https://example.com" },
+    { ...base, tool: "task", description: "Review source" },
+    { ...base, tool: "todo", items: [] },
+    { ...base, tool: "question", questions: [] },
+    { ...base, tool: "skill", name: "otk-vm" },
+    // Native names must not override the neutral external category.
+    { ...base, tool: "external", name: "bash", summary: "native operation" },
+  ];
+}
+
+Deno.test("2.417: toolCallTurnPathKind maps every neutral category and keeps unknown tools generic", () => {
+  const calls = toolIconCalls();
+  assertEquals(calls.map(toolCallTurnPathKind), [
+    "tool-shell",
+    "tool-read",
+    "tool-edit",
+    "tool-edit",
+    "tool-edit",
+    "tool-search",
+    "tool-search",
+    "tool-fetch",
+    "tool-delegate",
+    "tool-todo",
+    "tool-question",
+    "skill",
+    "tool",
+  ]);
+  assertEquals(
+    toolCallTurnPathKind(
+      { tool: "future" } as unknown as Pick<ToolCall, "tool">,
+    ),
+    "tool",
+  );
+});
+
+Deno.test("2.417: isToolTurnPathKind admits tools but not other spine kinds", () => {
+  for (const kind of toolIconCalls().map(toolCallTurnPathKind)) {
+    assertEquals(isToolTurnPathKind(kind), kind !== "skill", kind);
+  }
+  for (
+    const kind of [
+      "reply",
+      "skill",
+      "permission-allowed",
+      "permission-rejected",
+      "permission-pending",
+      "error",
+      "finish",
+      "event",
+      "end",
+    ] satisfies TurnPathKind[]
+  ) {
+    assertEquals(isToolTurnPathKind(kind), false, kind);
+  }
+});
+
+Deno.test("2.417: workRunTurnPathKind resolves homogeneous runs, delegation and missing or mixed parts", () => {
+  const parts = new Map<string, Part>(
+    toolIconCalls().map((call) => [
+      call.tool,
+      { id: call.tool, kind: "tool", call },
+    ]),
+  );
+  parts.set("text", { id: "text", kind: "text", blocks: [], synthetic: false });
+  const run = { lane: "action", partIDs: [] } as const;
+  assertEquals(workRunTurnPathKind(run), "tool");
+  assertEquals(
+    workRunTurnPathKind({ ...run, partIDs: ["missing", "text"] }, parts),
+    "tool",
+  );
+  assertEquals(
+    workRunTurnPathKind({ ...run, partIDs: ["bash"] }),
+    "tool",
+  );
+  for (const call of toolIconCalls()) {
+    const member = { ...run, partIDs: ["missing", "text", call.tool] };
+    assertEquals(
+      workRunTurnPathKind(member, parts),
+      toolCallTurnPathKind(call),
+    );
+    assertEquals(
+      turnPathRunStop("reply", {
+        ...member,
+        key: "run",
+        label: call.tool,
+        failed: false,
+        partIDs: [call.tool],
+      }, parts).kind,
+      toolCallTurnPathKind(call),
+    );
+  }
+  assertEquals(
+    workRunTurnPathKind({ ...run, partIDs: ["edit", "write", "patch"] }, parts),
+    "tool-edit",
+  );
+  assertEquals(
+    workRunTurnPathKind({ ...run, partIDs: ["search", "websearch"] }, parts),
+    "tool-search",
+  );
+  assertEquals(
+    workRunTurnPathKind({ ...run, partIDs: ["bash", "read"] }, parts),
+    "tool",
+  );
+  assertEquals(
+    workRunTurnPathKind({ ...run, partIDs: ["skill", "read"] }, parts),
+    "tool",
+  );
+  assertEquals(
+    workRunTurnPathKind(
+      { ...run, lane: "delegation", partIDs: ["read"] },
+      parts,
+    ),
+    "tool-delegate",
+  );
+  assertEquals(
+    workRunTurnPathKind({ ...run, child: "child", partIDs: ["bash"] }, parts),
+    "tool-delegate",
+  );
+});
+
+Deno.test("2.417: specific categories preserve rich details, durations and multi-turn badge tooltips", () => {
+  const parts: Part[] = toolIconCalls().map((call) => ({
+    id: call.tool,
+    kind: "tool",
+    call,
+  }));
+  const facts = summarizeReplyCollapseFacts([{ messageID: "m", parts }]);
+  const badges = aggregateTurnPathBadges(facts.stops);
+  assertEquals(badges.map(({ kind, count, label }) => [kind, count, label]), [
+    ["skill", 1, "1 skill load"],
+    ["tool-shell", 1, "1 shell command"],
+    ["tool-edit", 3, "3 file edits"],
+    ["tool-read", 1, "1 file read"],
+    ["tool-search", 2, "2 searches"],
+    ["tool-fetch", 1, "1 web fetch"],
+    ["tool-delegate", 1, "1 subagent"],
+    ["tool-todo", 1, "1 task update"],
+    ["tool-question", 1, "1 question"],
+    ["tool", 1, "1 tool call"],
+  ]);
+  assertEquals(badges.map(({ details }) => details), [
+    ["otk-vm"],
+    ["Run git status"],
+    ["Edit beta.ts", "Write gamma.ts", "Patch"],
+    ["Read alpha.ts"],
+    ["Search hello", "Web search documentation"],
+    ["Fetch https://example.com"],
+    ["Review source"],
+    ["0 tasks"],
+    ["Question"],
+    ["bash native operation"],
+  ]);
+  for (const badge of badges) {
+    assertEquals(
+      badge.tooltip,
+      [badge.label, ...badge.details.map((detail) => `- ${detail}`)].join("\n"),
+    );
+    if (!isToolTurnPathKind(badge.kind)) continue;
+    assertEquals(
+      collectTurnPathBadgeDetails({
+        kind: badge.kind,
+        toolDetails: [
+          { id: "a", heading: "First operation" },
+          { id: "b", input: { label: "Input", text: "Second operation" } },
+        ],
+      }),
+      ["First operation", "Second operation"],
+    );
+    assertEquals(
+      sumTurnStepDuration([
+        { kind: badge.kind, durationMs: 100 },
+        { kind: "permission-allowed" },
+        { kind: badge.kind, durationMs: 200 },
+      ]),
+      300,
+    );
+    assertEquals(
+      sumTurnStepDuration([
+        { kind: badge.kind, durationMs: 100 },
+        { kind: badge.kind },
+      ]),
+      undefined,
+    );
+  }
+});
+
+Deno.test("2.416: unknown zero creation times never extend collapsed timing to the Unix epoch", () => {
+  const start = Date.parse("2026-12-29T13:29:00-08:00");
+  const records = [
+    {
+      messageID: "unknown",
+      time: 0,
+      part: { kind: "meta" as const, id: "unknown" },
+    },
+    {
+      messageID: "first",
+      time: start,
+      part: { kind: "meta" as const, id: "first" },
+    },
+    {
+      messageID: "last",
+      time: start + 4000,
+      part: { kind: "meta" as const, id: "last" },
+    },
+  ];
+  assertEquals(
+    summarizeTurnStepTiming([{ kind: "event", records }]),
+    { startedAt: start, durationMs: 4000 },
+  );
+  assertEquals(
+    summarizeTurnStepTiming([{
+      kind: "event",
+      startedAt: 0,
+      records: records.slice(1),
+    }]),
+    { startedAt: start, durationMs: 4000 },
+  );
+  assertEquals(
+    summarizeTurnStepTiming([{
+      kind: "event",
+      startedAt: 0,
+      records: [records[0]],
+    }]),
+    { startedAt: undefined, durationMs: undefined },
+  );
+  assertEquals(
+    summarizeTurnStepTiming([{ kind: "tool", startedAt: 0, durationMs: 500 }]),
+    { startedAt: undefined, durationMs: 500 },
+  );
+});
+
+Deno.test("2.416: collapsed timing includes all coalesced event record timestamps", () => {
+  const records = [
+    {
+      messageID: "first",
+      time: 1000,
+      part: { kind: "meta" as const, id: "first" },
+    },
+    {
+      messageID: "last",
+      time: 5000,
+      part: { kind: "meta" as const, id: "last" },
+    },
+  ];
+  for (const startedAt of [undefined, 1000]) {
+    assertEquals(
+      summarizeTurnStepTiming([{ kind: "event", startedAt, records }]),
+      { startedAt: 1000, durationMs: 4000 },
+    );
+  }
+  assertEquals(
+    summarizeTurnStepTiming([{ kind: "event", records, completion: true }]),
+    { startedAt: undefined, durationMs: undefined },
+  );
+});
+
+Deno.test("2.416: collapsed timing spans model gaps and untimed failures without counting completions", () => {
+  assertEquals(
+    summarizeTurnStepTiming([
+      { kind: "tool", startedAt: 1000, durationMs: 400 },
+      { kind: "error", startedAt: 3000 },
+      { kind: "permission-allowed", startedAt: 4000 },
+      { kind: "tool", startedAt: 5000, durationMs: 1000 },
+      { kind: "event", startedAt: 10000, durationMs: 9999, completion: true },
+    ]),
+    { startedAt: 1000, durationMs: 5000 },
+  );
+});
+
+Deno.test("2.416: collapsed timing measures parallel stops by wall clock rather than duration sum", () => {
+  assertEquals(
+    summarizeTurnStepTiming([
+      { kind: "tool", startedAt: 1000, durationMs: 2000 },
+      { kind: "tool", startedAt: 1500, durationMs: 2000 },
+    ]),
+    { startedAt: 1000, durationMs: 2500 },
+  );
+  assertEquals(
+    summarizeTurnStepTiming([
+      { kind: "tool", startedAt: 1000, durationMs: 1800 },
+    ]),
+    { startedAt: 1000, durationMs: 1800 },
+  );
+});
+
+Deno.test("2.416: collapsed timing uses known durations only when timestamps are absent", () => {
+  assertEquals(
+    summarizeTurnStepTiming([
+      { kind: "tool", durationMs: 400 },
+      { kind: "error" },
+      { kind: "permission-allowed" },
+      { kind: "tool", durationMs: 600 },
+    ]),
+    { startedAt: undefined, durationMs: 1000 },
+  );
+  assertEquals(summarizeTurnStepTiming([]), {
+    startedAt: undefined,
+    durationMs: undefined,
+  });
+  assertEquals(
+    summarizeTurnStepTiming([
+      { kind: "tool", startedAt: NaN, durationMs: -1 },
+      { kind: "error", startedAt: Infinity, durationMs: Infinity },
+    ]),
+    { startedAt: undefined, durationMs: undefined },
+  );
+});
+
+Deno.test("2.416: collapsed timing distinguishes unmeasured instants from known zero duration", () => {
+  assertEquals(
+    summarizeTurnStepTiming([
+      { kind: "event", startedAt: 1000 },
+      { kind: "error", startedAt: 1000 },
+    ]),
+    { startedAt: 1000, durationMs: undefined },
+  );
+  assertEquals(
+    summarizeTurnStepTiming([
+      { kind: "event", startedAt: 1000 },
+      { kind: "error", startedAt: 2000 },
+    ]),
+    { startedAt: 1000, durationMs: 1000 },
+  );
+  assertEquals(
+    summarizeTurnStepTiming([
+      { kind: "tool", startedAt: 1000, durationMs: 0 },
+    ]),
+    { startedAt: 1000, durationMs: 0 },
+  );
+});
+
+Deno.test("2.416: fold duration tooltip shares the inline timing and preserves legacy fallback", () => {
+  assertEquals(
+    formatFoldDurationTooltip("4 steps", 104100, "1:29 PM · 1m 44.1s"),
+    "4 steps - 1:29 PM · 1m 44.1s",
+  );
+  assertEquals(
+    formatFoldDurationTooltip("4 steps", 104100),
+    "4 steps - 1m 44.1s",
+  );
+});
+
+Deno.test("2.416: silent folds expose the earliest finite turn start regardless of row order", () => {
+  const projection = createTranscriptProjection();
+  projection.reset([assistant("a", 3000), assistant("b", 1000)]);
+  const fold = projectTurnPathCollapse({
+    keys: ["reply:a", "reply:b"],
+    groups: {},
+    replies: projection.state.repliesByID,
+  }).folds.get("silent-turns:reply:a");
+  assertEquals(fold?.startedAt, 1000);
+});
 
 function assistant(
   id: string,
@@ -338,16 +717,16 @@ Deno.test("2.412: multi-turn silent folds populate detailed tooltips on summary 
     "silent-turns:reply:alpha.ts",
   )!;
   assertEquals(fold.badges, [{
-    kind: "tool",
+    kind: "tool-read",
     count: 2,
-    label: "2 tool stops",
+    label: "2 file reads",
     details: ["Read alpha.ts", "Read beta.ts"],
-    tooltip: "2 tool stops\n- Read alpha.ts\n- Read beta.ts",
+    tooltip: "2 file reads\n- Read alpha.ts\n- Read beta.ts",
   }]);
   const aggregated = aggregateTurnPathBadges([
     { kind: "tool", label: "Read alpha.ts" },
     { kind: "tool", label: "Read alpha.ts" },
   ]);
   assertEquals(aggregated[0].details, ["Read alpha.ts (2)"]);
-  assertEquals(aggregated[0].tooltip, "2 tool stops\n- Read alpha.ts (2)");
+  assertEquals(aggregated[0].tooltip, "2 tool calls\n- Read alpha.ts (2)");
 });
