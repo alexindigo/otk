@@ -310,6 +310,46 @@ Deno.test("turnPathRunStop and turnPathErrorStop carry real timing and skip fail
   assertEquals(timed.startedAt, 1000);
   assertEquals(timed.durationMs, 1800);
 
+  // When WorkRun omits start/end, turnPathRunStop derives timing from underlying tool call timestamps.
+  const toolPartA: Part = {
+    kind: "tool",
+    id: "p-timed-a",
+    call: {
+      tool: "read",
+      callID: "c-timed-a",
+      status: "completed",
+      path: "a.ts",
+      loaded: [],
+      time: { start: 2000, end: 2450 },
+    },
+  };
+  const toolPartB: Part = {
+    kind: "tool",
+    id: "p-timed-b",
+    call: {
+      tool: "read",
+      callID: "c-timed-b",
+      status: "completed",
+      path: "b.ts",
+      loaded: [],
+      time: { start: 2500, end: 3100 },
+    },
+  };
+  const derivedFromParts = turnPathRunStop(
+    "reply:u1",
+    run({
+      key: "r-derived",
+      label: "Read 2 files",
+      partIDs: ["p-timed-a", "p-timed-b"],
+    }),
+    new Map([
+      [toolPartA.id, toolPartA],
+      [toolPartB.id, toolPartB],
+    ]),
+  );
+  assertEquals(derivedFromParts.startedAt, 2000);
+  assertEquals(derivedFromParts.durationMs, 1100);
+
   const failedRun = run({
     key: "r-fail",
     label: "Run checks",

@@ -2,8 +2,13 @@
 import { assertEquals, assertStrictEquals } from "@std/assert";
 import type { AssistantMessage, ToolCall } from "@otk/protocol";
 import {
+  aggregateTurnPathBadges,
+  collectTurnPathBadgeDetails,
+  formatFoldDurationTooltip,
+  formatTurnPathBadgeTooltip,
   isCollapsibleSilentTurn,
   overlayTurnPathCollapse,
+  sumTurnStepDuration,
 } from "../turn-path-collapse.ts";
 import { createTranscriptProjection } from "../transcript-projection.ts";
 
@@ -135,4 +140,198 @@ Deno.test("turn-path overlay reuses its base unless an override protects a folde
     }).keys,
     ["silent-turns:reply:a", "revert:x", "reply:c"],
   );
+});
+
+Deno.test("2.412: collectTurnPathBadgeDetails extracts concise labels across skills, tools, permissions, events, and errors", () => {
+  assertEquals(
+    collectTurnPathBadgeDetails({
+      kind: "skill",
+      skills: [
+        { name: "otk-vm", text: "", status: "completed" },
+        { name: "git-commit-hygiene", text: "", status: "completed" },
+      ],
+    }),
+    ["otk-vm", "git-commit-hygiene"],
+  );
+  assertEquals(
+    collectTurnPathBadgeDetails({
+      kind: "tool",
+      label: "Read 2 files (2)",
+      toolDetails: [
+        { id: "c1", input: { label: "Path", text: "packages/ui/a.ts" } },
+        { id: "c2", input: { label: "Path", text: "packages/ui/b.ts" } },
+      ],
+    }),
+    ["packages/ui/a.ts", "packages/ui/b.ts"],
+  );
+  assertEquals(
+    collectTurnPathBadgeDetails({
+      kind: "tool",
+      label: "Run deno test",
+    }),
+    ["Run deno test"],
+  );
+  assertEquals(
+    collectTurnPathBadgeDetails({
+      kind: "permission-allowed",
+      records: [{
+        messageID: "p1",
+        time: 100,
+        part: {
+          kind: "external",
+          id: "p1:rec",
+          name: "fixture/permission",
+          activity: {
+            kindLabel: "Permission",
+            summary: {
+              kind: "permission",
+              noun: "permission",
+              plural: "permissions",
+            },
+            title: "Permission once",
+            detail: "external_directory",
+            layout: "row",
+            category: "record",
+            tone: "normal",
+            parameters: [{
+              key: "patterns",
+              label: "patterns",
+              value: "/home/user/Documents/otk/*",
+            }],
+          },
+        },
+      }],
+    }),
+    ["external_directory: /home/user/Documents/otk/*"],
+  );
+  assertEquals(
+    collectTurnPathBadgeDetails({
+      kind: "error",
+      label: "Run checks",
+      detail: "Run checks - Exited with code 7",
+    }),
+    ["Run checks - Exited with code 7"],
+  );
+  assertEquals(
+    collectTurnPathBadgeDetails({
+      kind: "event",
+      label: "System · Instructions updated",
+    }),
+    ["System · Instructions updated"],
+  );
+  assertEquals(
+    collectTurnPathBadgeDetails({
+      kind: "finish",
+      label: "General finished",
+      preview: "General finished - Audited tests",
+    }),
+    ["General finished - Audited tests"],
+  );
+  assertEquals(
+    collectTurnPathBadgeDetails({
+      kind: "event",
+      label: "Completion footer",
+      completion: true,
+    }),
+    [],
+  );
+});
+
+Deno.test("2.412: formatTurnPathBadgeTooltip deduplicates repeated items, bounds output, and falls back cleanly", () => {
+  assertEquals(formatTurnPathBadgeTooltip("2 tool stops", []), "2 tool stops");
+  assertEquals(
+    formatTurnPathBadgeTooltip("3 tool stops", [
+      "Read notes.txt",
+      "Run git status",
+      "Read notes.txt",
+    ]),
+    "3 tool stops\n- Read notes.txt (2)\n- Run git status",
+  );
+  assertEquals(
+    formatTurnPathBadgeTooltip(
+      "10 tool stops",
+      Array.from({ length: 10 }, (_, i) => `Step ${i + 1}`),
+      3,
+    ),
+    "10 tool stops\n- Step 1\n- Step 2\n- Step 3\n+7 more",
+  );
+});
+
+Deno.test("2.412: formatFoldDurationTooltip formats known elapsed durations and unknown fallback", () => {
+  assertEquals(formatFoldDurationTooltip("4 steps", 0), "4 steps - 0s");
+  assertEquals(formatFoldDurationTooltip("4 steps", 1800), "4 steps - 1.8s");
+  assertEquals(
+    formatFoldDurationTooltip("3 silent turns", 65_000),
+    "3 silent turns - 1m 5s",
+  );
+  assertEquals(
+    formatFoldDurationTooltip("2 steps", undefined),
+    "2 steps - Time unknown",
+  );
+  assertEquals(
+    formatFoldDurationTooltip("2 steps", Number.NaN),
+    "2 steps - Time unknown",
+  );
+});
+
+Deno.test("2.412: sumTurnStepDuration keeps real combined tool duration across mid-turn permissions and events", () => {
+  assertEquals(
+    sumTurnStepDuration([
+      { kind: "tool", durationMs: 400 },
+      { kind: "permission-allowed" },
+      { kind: "event" },
+      { kind: "skill", durationMs: 250 },
+      { kind: "tool", durationMs: 350 },
+      { kind: "event", durationMs: 9999, completion: true },
+    ]),
+    1000,
+  );
+  // Missing duration on a timed tool/skill/error step stays honest (unknown).
+  assertEquals(
+    sumTurnStepDuration([
+      { kind: "tool", durationMs: 400 },
+      { kind: "tool" },
+    ]),
+    undefined,
+  );
+  // Coalesced permission with measured span contributes when present.
+  assertEquals(
+    sumTurnStepDuration([
+      { kind: "permission-allowed", durationMs: 1500 },
+      { kind: "event" },
+    ]),
+    1500,
+  );
+  // Purely instantaneous stops with no measured duration stay unknown.
+  assertEquals(
+    sumTurnStepDuration([
+      { kind: "permission-allowed" },
+      { kind: "event" },
+    ]),
+    undefined,
+  );
+});
+
+Deno.test("2.412: multi-turn silent folds populate detailed tooltips on summary badges", () => {
+  const projection = createTranscriptProjection();
+  projection.reset([
+    assistant("alpha.ts", 1),
+    assistant("beta.ts", 100),
+  ]);
+  const fold = projection.state.turnPathCollapse.folds.get(
+    "silent-turns:reply:alpha.ts",
+  )!;
+  assertEquals(fold.badges, [{
+    kind: "tool",
+    count: 2,
+    label: "2 tool stops",
+    details: ["Read alpha.ts", "Read beta.ts"],
+    tooltip: "2 tool stops\n- Read alpha.ts\n- Read beta.ts",
+  }]);
+  const aggregated = aggregateTurnPathBadges([
+    { kind: "tool", label: "Read alpha.ts" },
+    { kind: "tool", label: "Read alpha.ts" },
+  ]);
+  assertEquals(aggregated[0].details, ["Read alpha.ts (2)"]);
+  assertEquals(aggregated[0].tooltip, "2 tool stops\n- Read alpha.ts (2)");
 });
