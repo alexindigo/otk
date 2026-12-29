@@ -39,6 +39,14 @@ export type TurnPathExecutionState = "live" | "completed" | "failed";
 export type TurnPathKind =
   | "reply"
   | "tool"
+  | "tool-shell"
+  | "tool-read"
+  | "tool-edit"
+  | "tool-search"
+  | "tool-fetch"
+  | "tool-delegate"
+  | "tool-todo"
+  | "tool-question"
   | "skill"
   | "permission-allowed"
   | "permission-rejected"
@@ -47,6 +55,59 @@ export type TurnPathKind =
   | "finish"
   | "event"
   | "end";
+
+/** Classify only the neutral protocol vocabulary, never native tool names. */
+export function toolCallTurnPathKind(
+  call: Pick<ToolCall, "tool">,
+): TurnPathKind {
+  switch (call.tool) {
+    case "bash":
+      return "tool-shell";
+    case "read":
+      return "tool-read";
+    case "edit":
+    case "write":
+    case "patch":
+      return "tool-edit";
+    case "search":
+    case "websearch":
+      return "tool-search";
+    case "fetch":
+      return "tool-fetch";
+    case "task":
+      return "tool-delegate";
+    case "todo":
+      return "tool-todo";
+    case "question":
+      return "tool-question";
+    case "skill":
+      return "skill";
+    default:
+      return "tool";
+  }
+}
+
+/** Delegations take priority; mixed coalesced categories retain a generic bead. */
+export function workRunTurnPathKind(
+  run: Pick<WorkRun, "lane" | "child" | "partIDs">,
+  partsByID?: ReadonlyMap<string, Part>,
+): TurnPathKind {
+  if (run.lane === "delegation" || run.child) return "tool-delegate";
+  let kind: TurnPathKind | undefined;
+  for (const id of run.partIDs) {
+    const part = partsByID?.get(id);
+    if (part?.kind !== "tool") continue;
+    const next = toolCallTurnPathKind(part.call);
+    if (kind !== undefined && kind !== next) return "tool";
+    kind = next;
+  }
+  return kind ?? "tool";
+}
+
+/** Shared family check for tool summary details and duration accounting. */
+export function isToolTurnPathKind(kind: TurnPathKind): boolean {
+  return kind === "tool" || kind.startsWith("tool-");
+}
 
 export interface TurnPathSkill {
   name: string;
@@ -496,7 +557,7 @@ export function turnPathRunStop(
     : undefined;
   return {
     id: `${ownerID}:run:${run.key}`,
-    kind: "tool",
+    kind: workRunTurnPathKind(run, partsByID),
     label: chipLabel,
     preview,
     ...(note ? { detail: note } : {}),

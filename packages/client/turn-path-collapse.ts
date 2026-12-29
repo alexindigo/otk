@@ -14,9 +14,11 @@ import { toolFailure } from "./tool-failure.ts";
 import type { TranscriptAnchor } from "./transcript-interaction.ts";
 import type { TranscriptReply } from "./transcript-projection.ts";
 import {
+  isToolTurnPathKind,
   permissionStopKind,
   permissionStopTargets,
   projectIntervalStops,
+  toolCallTurnPathKind,
   type TurnPathKind,
   type TurnPathStop,
 } from "./turn-path.ts";
@@ -24,10 +26,18 @@ import type { WindowAnchor } from "./window.ts";
 
 const badgeKinds = [
   ["skill", "skill load"],
+  ["tool-shell", "shell command"],
+  ["tool-edit", "file edit"],
+  ["tool-read", "file read"],
+  ["tool-search", "search"],
+  ["tool-fetch", "web fetch"],
+  ["tool-delegate", "subagent"],
+  ["tool-todo", "task update"],
+  ["tool-question", "question"],
+  ["tool", "tool call"],
   ["permission-allowed", "allowed permission"],
   ["permission-rejected", "rejected permission"],
   ["permission-pending", "pending permission"],
-  ["tool", "tool stop"],
   ["error", "error"],
   ["finish", "milestone"],
   ["event", "event"],
@@ -147,7 +157,7 @@ export function collectTurnPathBadgeDetails(stop: StopFact): string[] {
       : [cleanBadgeDetail(stop.label)];
     return names.filter((name): name is string => !!name);
   }
-  if (stop.kind === "tool") {
+  if (isToolTurnPathKind(stop.kind)) {
     if (stop.toolDetails && stop.toolDetails.length > 1) {
       const items = stop.toolDetails
         .map((detail) =>
@@ -332,7 +342,8 @@ export function sumTurnStepDuration(
       total += duration;
       hasKnown = true;
     } else if (
-      stop.kind === "tool" || stop.kind === "skill" || stop.kind === "error"
+      isToolTurnPathKind(stop.kind) || stop.kind === "skill" ||
+      stop.kind === "error"
     ) {
       return undefined;
     }
@@ -604,7 +615,11 @@ export function aggregateTurnPathBadges(
   return badgeKinds.flatMap(([kind, noun]) => {
     const count = counts.get(kind);
     if (!count) return [];
-    const label = countLabel(count, noun);
+    const label = countLabel(
+      count,
+      noun,
+      kind === "tool-search" ? "searches" : `${noun}s`,
+    );
     const details = dedupeBadgeDetails(rawDetails.get(kind) ?? []);
     return [{
       kind,
@@ -652,11 +667,7 @@ export function summarizeReplyCollapseFacts(
         if (failed) facts.errors++;
         const label = summarizeToolCallLabel(part.call);
         facts.stops.push({
-          kind: failed
-            ? "error"
-            : part.call.tool === "skill"
-            ? "skill"
-            : "tool",
+          kind: failed ? "error" : toolCallTurnPathKind(part.call),
           label,
           ...(failed ? { detail: `${label} - ${failure}` } : {}),
         });

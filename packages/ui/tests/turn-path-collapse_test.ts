@@ -75,6 +75,90 @@ const action: Part = {
     time: { start: 0, end: 1 },
   },
 };
+
+Deno.test("2.417: shell, delegation and todo yield three distinct badges in single-turn and multi-turn folds", async () => {
+  const { summarizeTurnStepStops } = await import(
+    "../components/turn-path-collapse.ts"
+  );
+  const parts: Part[] = [
+    {
+      id: "bash",
+      kind: "tool",
+      call: {
+        tool: "bash",
+        callID: "bash",
+        status: "completed",
+        command: "git status",
+        output: "",
+        time: { start: 1000, end: 1010 },
+      },
+    },
+    {
+      id: "task",
+      kind: "tool",
+      call: {
+        tool: "task",
+        callID: "task",
+        status: "completed",
+        description: "Review source",
+        time: { start: 1010, end: 1020 },
+      },
+    },
+    {
+      id: "todo",
+      kind: "tool",
+      call: {
+        tool: "todo",
+        callID: "todo",
+        status: "completed",
+        items: [],
+        time: { start: 1020, end: 1030 },
+      },
+    },
+  ];
+  const path = projectReplyTurnPath({
+    ownerID: "a",
+    segments: [{ messageID: "a", parts }],
+    runs: parts.map((part) => ({
+      key: part.id,
+      lane: "action" as const,
+      label: part.id,
+      partIDs: [part.id],
+      failed: false,
+    })),
+  });
+  const stepSummary = summarizeTurnStepStops(path.before);
+  assertEquals(stepSummary.count, 3);
+  assertEquals(stepSummary.durationMs, 30);
+  assertEquals(
+    stepSummary.badges.map((
+      { kind, count, details },
+    ) => [kind, count, details]),
+    [
+      ["tool-shell", 1, ["bash"]],
+      ["tool-delegate", 1, ["task"]],
+      ["tool-todo", 1, ["todo"]],
+    ],
+  );
+  const collapse = projectTurnPathCollapse({
+    keys: ["a", "b"],
+    replies: {
+      a: reply("a", parts.slice(0, 2)),
+      b: reply("b", parts.slice(2)),
+    },
+    groups: {},
+  });
+  const fold = collapse.folds.get("silent-turns:a")!;
+  assertEquals(
+    fold.badges.map(({ kind, count }) => [kind, count]),
+    stepSummary.badges.map(({ kind, count }) => [kind, count]),
+  );
+  assertEquals(fold.badges.map(({ tooltip }) => tooltip), [
+    "1 shell command\n- Run git status",
+    "1 subagent\n- Review source",
+    "1 task update\n- 0 tasks",
+  ]);
+});
 const text: Part = {
   id: "text",
   kind: "text",
@@ -368,8 +452,8 @@ Deno.test("fold projection preserves chronology and singleton rows while folding
   assertEquals(projection.members.get("allow")?.turn.key, "a");
   assertEquals(first.actions, 2);
   assertEquals(first.badges.map(({ kind, count }) => [kind, count]), [
+    ["tool-read", 2],
     ["permission-allowed", 1],
-    ["tool", 2],
   ]);
   assertEquals(
     projectTurnPathCollapse({ ...input, keys: ["allow", "a"] }).keys,
@@ -424,11 +508,11 @@ Deno.test("settled mixed intervals with an event and a skill join silent folds",
       tooltip: "1 skill load\n- skill",
     },
     {
-      kind: "tool",
+      kind: "tool-read",
       count: 2,
-      label: "2 tool stops",
+      label: "2 file reads",
       details: ["Read notes.txt (2)"],
-      tooltip: "2 tool stops\n- Read notes.txt (2)",
+      tooltip: "2 file reads\n- Read notes.txt (2)",
     },
     {
       kind: "event",
@@ -560,10 +644,10 @@ Deno.test("stop badges count by kind in semantic order regardless of population"
     ]).map(({ kind, count, label }) => [kind, count, !!label]),
     [
       ["skill", 1, true],
+      ["tool", 400, true],
       ["permission-allowed", 1, true],
       ["permission-rejected", 1, true],
       ["permission-pending", 1, true],
-      ["tool", 400, true],
       ["error", 1, true],
       ["finish", 1, true],
     ],
@@ -611,9 +695,9 @@ Deno.test("prose step summary counts projected stops, totals their own duration 
       {
         kind: "tool",
         count: 3,
-        label: "3 tool stops",
+        label: "3 tool calls",
         details: [],
-        tooltip: "3 tool stops",
+        tooltip: "3 tool calls",
       },
     ],
   });
@@ -626,9 +710,9 @@ Deno.test("prose step summary counts projected stops, totals their own duration 
       {
         kind: "tool",
         count: 4,
-        label: "4 tool stops",
+        label: "4 tool calls",
         details: [],
-        tooltip: "4 tool stops",
+        tooltip: "4 tool calls",
       },
     ],
   });
@@ -696,9 +780,9 @@ Deno.test("coalesced skill rows count each skill toward the fold threshold and b
         {
           kind: "tool",
           count: 3,
-          label: "3 tool stops",
+          label: "3 tool calls",
           details: [],
-          tooltip: "3 tool stops",
+          tooltip: "3 tool calls",
         },
       ],
     },
@@ -1220,7 +1304,7 @@ Deno.test("2.412: summarizeTurnStepStops preserves combined duration across mid-
     },
     {
       id: "s-read",
-      kind: "tool",
+      kind: "tool-read",
       label: "Read TurnPathFold.tsx",
       preview: "Read TurnPathFold.tsx",
       durationMs: 700,
@@ -1233,7 +1317,7 @@ Deno.test("2.412: summarizeTurnStepStops preserves combined duration across mid-
     },
     {
       id: "s-bash",
-      kind: "tool",
+      kind: "tool-shell",
       label: "Run deno test",
       preview: "Run deno test",
       durationMs: 1500,
@@ -1251,6 +1335,20 @@ Deno.test("2.412: summarizeTurnStepStops preserves combined duration across mid-
       tooltip: "1 skill load\n- otk-vm",
     },
     {
+      kind: "tool-shell",
+      count: 1,
+      label: "1 shell command",
+      details: ["Run deno test"],
+      tooltip: "1 shell command\n- Run deno test",
+    },
+    {
+      kind: "tool-read",
+      count: 1,
+      label: "1 file read",
+      details: ["Read TurnPathFold.tsx"],
+      tooltip: "1 file read\n- Read TurnPathFold.tsx",
+    },
+    {
       kind: "permission-allowed",
       count: 1,
       label: "1 allowed permission",
@@ -1259,13 +1357,6 @@ Deno.test("2.412: summarizeTurnStepStops preserves combined duration across mid-
       ],
       tooltip:
         "1 allowed permission\n- Permission once · external_directory - /home/user/Documents/otk/*",
-    },
-    {
-      kind: "tool",
-      count: 2,
-      label: "2 tool stops",
-      details: ["Read TurnPathFold.tsx", "Run deno test"],
-      tooltip: "2 tool stops\n- Read TurnPathFold.tsx\n- Run deno test",
     },
     {
       kind: "event",

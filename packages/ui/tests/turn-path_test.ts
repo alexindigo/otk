@@ -242,6 +242,7 @@ Deno.test("turnPathRunStop formats action, repeated count, delegation agent, and
     }),
   );
   assertEquals(delegation.preview, "General - Run Real-Load Staging R15");
+  assertEquals(delegation.kind, "tool-delegate");
   assertEquals(delegation.childSessionID, "tstv1-ses_child");
 });
 
@@ -1682,7 +1683,7 @@ Deno.test("skillStopPayload, turnPathRunStop, and projectReplyTurnPath classify 
   assertEquals(skillStopPayload(failedSkillRun, partsByID), undefined);
   assertEquals(turnPathErrorStop("reply:u1", failedSkillRun).kind, "error");
 
-  // Non-skill and multi-part runs stay generic "tool" stops.
+  // Non-skill and multi-part runs do not carry a single skill payload.
   assertEquals(
     skillStopPayload(run({ key: "r-read", partIDs: ["p-read"] }), partsByID),
     undefined,
@@ -1722,7 +1723,7 @@ Deno.test("skillStopPayload, turnPathRunStop, and projectReplyTurnPath classify 
   });
   assertEquals(path.before.map((s) => [s.kind, s.label]), [
     ["skill", "git-commit-hygiene"],
-    ["tool", "Read README.md"],
+    ["tool-read", "Read README.md"],
   ]);
   assertEquals(path.after.map((s) => [s.kind, s.label]), [
     ["skill", "plan-fidelity"],
@@ -2180,7 +2181,7 @@ Deno.test("2.408: projectReplyTurnPath and turnPathRunStops project in-turn syst
     showWorkStrip: true,
   });
   assertEquals(path.before.map((s) => [s.kind, s.label]), [
-    ["tool", "Read README.md"],
+    ["tool-read", "Read README.md"],
     ["event", "System · Instructions updated"],
     ["permission-allowed", "Permission once · external_directory (2)"],
     ["permission-rejected", "Permission reject · external_directory"],
