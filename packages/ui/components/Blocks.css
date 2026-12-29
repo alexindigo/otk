@@ -2,21 +2,25 @@
 .otk-text {
   font: 400 var(--text-prose)/var(--line-prose) var(--font-ui);
 }
+.otk-prose-block {
+  /* Match ContentWindow's flow-root even before a live row enters its window. */
+  display: flow-root;
+}
 .otk-prose-heading {
   font-weight: 600;
   font-size: var(--text-heading);
   line-height: var(--line-heading);
   margin: var(--space-2) 0;
 }
-:is(.otk-prose-paragraph, .otk-prose-pending) {
+.otk-prose-paragraph {
   margin: 0 0 var(--space-3);
 }
-.otk-prose-compact :is(.otk-prose-paragraph, .otk-prose-pending) {
+.otk-prose-compact .otk-prose-paragraph {
   margin: 0;
   white-space: break-spaces;
   overflow-wrap: normal;
 }
-.otk-prose-compact :is(.otk-prose-paragraph, .otk-prose-pending)::after {
+.otk-prose-compact .otk-prose-paragraph::after {
   /* Give a final empty source line a line box, without adding copyable text. */
   content: "\200b";
 }
@@ -129,4 +133,27 @@
 }
 .otk-prose-list .otk-prose-list {
   margin-block: var(--space-1) 0;
+}
+.otk-prose-live-edge {
+  /* No extra box/margin between the live rows and ContentWindow's settled rows. */
+  display: contents;
+}
+.otk-prose-live-edge[hidden] {
+  display: none;
+}
+.otk-prose-live-edge.is-revealing .otk-prose-block.is-live-ink {
+  animation: otk-live-ink 120ms ease-out;
+}
+@keyframes otk-live-ink {
+  from {
+    opacity: 0.85;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .otk-prose-live-edge.is-revealing .otk-prose-block.is-live-ink {
+    animation: none;
+  }
 }
