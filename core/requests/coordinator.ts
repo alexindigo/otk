@@ -157,6 +157,12 @@ export interface OperationTarget {
   kind: "session" | "directory";
   id: string;
 }
+export interface AdmittedRequestInfo {
+  method: string;
+  sessionID?: string;
+  resource?: string;
+  intentKey: string;
+}
 const bytes = (value: unknown) =>
   new TextEncoder().encode(JSON.stringify(value) ?? "null").byteLength;
 
@@ -207,6 +213,7 @@ export class RequestCoordinator {
   #operationListeners = new Set<
     (principal: string, target: OperationTarget) => void
   >();
+  #admittedListeners = new Set<(info: AdmittedRequestInfo) => void>();
   #metadata = createRequestMetadata();
   #shutdown = new AbortController();
   #transcripts = new TranscriptAdmission<ReadLane>({
@@ -936,6 +943,7 @@ export class RequestCoordinator {
           }
         } else {
           this.#attach(entry, recipient, { ref, view, replayed: true });
+          if (!terminal(entry.record)) this.#notifyAdmitted(entry.record);
           if (
             !entry.work &&
             (!terminal(entry.record) ||
@@ -1099,6 +1107,7 @@ export class RequestCoordinator {
       const admitted = this.options.receipts.admit(record);
       if (this.#stopped) return;
       const entry = this.#entry(admitted.record, ref, prepared.execution, lane);
+      if (!terminal(entry.record)) this.#notifyAdmitted(entry.record);
       if (entry.policy.kind === "native" && !terminal(entry.record)) {
         if (entry.record.dispatched_at === null) entry.prepared ??= prepared;
       } else if (
@@ -1190,6 +1199,22 @@ export class RequestCoordinator {
   ): () => void {
     this.#sessionEffectListeners.add(listener);
     return () => this.#sessionEffectListeners.delete(listener);
+  }
+  listenRequestAdmitted(
+    listener: (info: AdmittedRequestInfo) => void,
+  ): () => void {
+    this.#admittedListeners.add(listener);
+    return () => this.#admittedListeners.delete(listener);
+  }
+  #notifyAdmitted(record: RequestRecord): void {
+    if (!this.#admittedListeners.size) return;
+    const info: AdmittedRequestInfo = {
+      method: record.method,
+      sessionID: record.scope_session ?? undefined,
+      resource: record.scope_resource ?? undefined,
+      intentKey: record.intent_key,
+    };
+    for (const listener of this.#admittedListeners) listener(info);
   }
   #settleSessionEffect(
     key: string,

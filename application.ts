@@ -33,6 +33,7 @@ import {
 } from "@otk/store";
 import { openApplicationStore } from "./core/application-store.ts";
 import {
+  CollapsedPartCache,
   type CoreServer,
   type DiagnosticSink,
   FormsFeature,
@@ -595,6 +596,7 @@ export async function startApplication(
     sources.push(
       registerFrecency(rpc, backend, frecency),
     );
+    const collapsedParts = new CollapsedPartCache();
     registerSessions(
       rpc,
       backend,
@@ -605,6 +607,7 @@ export async function startApplication(
         index.upsertCatalog(roots.filter(({ id }) => !index.getMetadata(id))),
       heldTranscripts,
       helperStartLabels,
+      collapsedParts,
     );
     registerSessionActions(
       rpc,
@@ -880,6 +883,8 @@ export async function startApplication(
       requestHandles,
       heldTranscripts,
       helperStartLabels,
+      collapsedParts,
+      hasPendingPrompt: (id) => promptLedger.hasPending(id),
       bindRequestEffects: (coordinator, principal) =>
         promptLedger.start(coordinator, principal),
       wakeRequestEffects: (harnessID, generation) =>

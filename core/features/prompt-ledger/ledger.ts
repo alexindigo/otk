@@ -1574,6 +1574,11 @@ export class PromptLedger implements FrameSource {
         const current = this.#store.get(id, row.messageID)!;
         if (!sameBranchAdmission(before, current)) return;
         if (!this.#apply(current, { type: "handoff" })) return;
+        this.rpc.notifySessionActivity(
+          "session.outbox.enqueue",
+          id,
+          row.messageID,
+        );
         // Cleared by fresh evidence: a new deferral records a new blocker.
         const key = blockKey(id, row.messageID);
         this.#blockers.delete(key);
