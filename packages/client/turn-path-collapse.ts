@@ -199,8 +199,12 @@ export function collectTurnPathBadgeDetails(stop: StopFact): string[] {
     return detail ? [detail] : [];
   }
   if (stop.kind === "error") {
-    const primary = cleanBadgeDetail(stop.detail) ??
-      cleanBadgeDetail(stop.label) ??
+    const label = stop.label?.trim();
+    const detail = stop.detail?.trim();
+    const reason = label && detail && !detail.startsWith(label)
+      ? `${label} - ${detail}`
+      : detail || label;
+    const primary = cleanBadgeDetail(reason) ??
       cleanBadgeDetail(stop.preview);
     return primary ? [primary] : [];
   }
@@ -315,7 +319,7 @@ export function isStopFoldBreakout(
     return true;
   }
   if (
-    stop.kind === "error" ||
+    stop.kind === "error" && stop.executionState !== "completed" ||
     stop.kind === "permission-pending" ||
     stop.kind === "permission-rejected"
   ) {

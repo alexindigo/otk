@@ -68,6 +68,11 @@ export function InlineWorkFailureGroup(props: {
             {trigger()}
             {props.action}
           </FailureSignal>
+          <FeedbackStatus
+            feedback={workFailureFeedback(props.run)}
+            fullReason
+            signal={false}
+          />
           {region()}
         </div>
       )}
@@ -77,7 +82,7 @@ export function InlineWorkFailureGroup(props: {
           {(failure) => (
             <FeedbackStatus
               feedback={workFailureFeedback(failure())}
-              summaryOnly
+              fullReason
             />
           )}
         </For>

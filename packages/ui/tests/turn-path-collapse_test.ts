@@ -740,7 +740,15 @@ Deno.test("2.408: isStopFoldBreakout and partitionProgressiveTurnSteps fold fini
   assertEquals(isStopFoldBreakout(stop("s1", "tool", "completed")), false);
   assertEquals(isStopFoldBreakout(stop("s2", "tool", "live")), true);
   assertEquals(isStopFoldBreakout(stop("s3", "tool", "failed")), true);
-  assertEquals(isStopFoldBreakout(stop("s4", "error", "completed")), true);
+  assertEquals(isStopFoldBreakout(stop("s4", "error", "completed")), false);
+  assertEquals(isStopFoldBreakout(stop("fatal", "error", "failed")), true);
+  assertEquals(
+    isStopFoldBreakout({
+      ...stop("unknown", "error"),
+      executionState: undefined,
+    }),
+    true,
+  );
   assertEquals(
     isStopFoldBreakout(stop("s5", "permission-pending", "live")),
     true,

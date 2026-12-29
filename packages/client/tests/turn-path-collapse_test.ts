@@ -214,6 +214,22 @@ Deno.test("2.412: collectTurnPathBadgeDetails extracts concise labels across ski
   );
   assertEquals(
     collectTurnPathBadgeDetails({
+      kind: "error",
+      label: "Run grep",
+      detail: "Exit code 1: no matches\nFull diagnostic output.",
+    }),
+    ["Run grep - Exit code 1: no matches Full diagnostic output."],
+  );
+  assertEquals(
+    collectTurnPathBadgeDetails({ kind: "error", label: "Run checks" }),
+    ["Run checks"],
+  );
+  assertEquals(
+    collectTurnPathBadgeDetails({ kind: "error", preview: "Failure preview" }),
+    ["Failure preview"],
+  );
+  assertEquals(
+    collectTurnPathBadgeDetails({
       kind: "event",
       label: "System · Instructions updated",
     }),
