@@ -34,6 +34,7 @@ export {
 } from "./provider.ts";
 export type { SshProcess, SshSpawner } from "@otk/target-ssh-core";
 export {
+  buildVirshUndefineArgs,
   createHypervisorCommandRunner,
   createHypervisorVirshRunner,
   defaultLocalCommandRunner,
@@ -43,7 +44,10 @@ export {
   type HypervisorCommandRunner,
   hypervisorKnownHostsKey,
   isDomainNotFoundError,
+  isUndefineCheckpointsError,
+  isUndefineManagedSaveError,
   isUndefineNvramError,
+  isUndefineSnapshotsError,
   OTK_METADATA_KEY,
   OTK_METADATA_URI,
   type OtkManagedMetadata,
@@ -55,8 +59,10 @@ export {
   parseOtkManagedMetadata,
   parseSnapshotListOutput,
   runHypervisorCommandOverSsh,
+  undefineRetryFlagsForError,
   virshEnv,
   type VirshOutput,
   type VirshRunner,
   virshUndefineDomain,
+  type VirshUndefineFlag,
 } from "./virsh.ts";
