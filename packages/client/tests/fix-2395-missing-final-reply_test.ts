@@ -123,6 +123,43 @@ function permRecord(
   };
 }
 
+function milestoneRecord(
+  id: string,
+  order: number,
+  created: number,
+  sessionID = "pilot",
+): ContextMessage {
+  return {
+    id,
+    sessionID,
+    role: "context",
+    sourceOrder: order,
+    time: { created },
+    parts: [{
+      id: `${id}:milestone`,
+      kind: "external",
+      name: "fixture/synthetic",
+      activity: {
+        kindLabel: "Subagent result",
+        summary: {
+          kind: "subagent",
+          noun: "helper finished",
+          plural: "helpers finished",
+        },
+        title: "finished",
+        layout: "row",
+        category: "delegation",
+        tone: "normal",
+        state: {
+          key: "completed",
+          label: "completed",
+          facts: { active: false, terminal: true },
+        },
+      },
+    }],
+  };
+}
+
 function assistantMsg(
   id: string,
   replyTo: string,
@@ -403,20 +440,14 @@ Deno.test("repeated superseded recovery read on populated transcript schedules b
 
     assertEquals(tr.state.continuity, "ready");
     assert(tr.state.messagesByID["msg_a5"], "final reply must be present");
-    const permGroupKey = tr.state.records.owners["request:per_0"];
     const keys = tr.state.turnPathCollapse.keys;
-    const permLinks = turnPathRowConnectionsByKey({
-      keys,
-      rowKey: permGroupKey,
-      groups: tr.state.records.groups,
-      replies: tr.state.repliesByID,
-    });
-    assertEquals(
-      permLinks.connectBelow,
-      true,
-      "permission interval must connect down to the following reply runs",
-    );
-    assertEquals(keys.at(-1), "reply:msg_u1:2");
+    assertEquals(keys.at(-1), "reply:msg_u1");
+    const unified = tr.state.repliesByID["reply:msg_u1"];
+    assert(unified, "single reply run must own the turn");
+    assert(unified.messageIDs.includes("request:per_0"));
+    assert(unified.messageIDs.includes("request:per_11"));
+    assert(unified.messageIDs.includes("request:per_12"));
+    assertEquals(unified.messageIDs.at(-1), "msg_a5");
   } finally {
     f.stop();
   }
@@ -671,27 +702,27 @@ Deno.test("promoted background prefetch settling behind unchanged head triggers 
 Deno.test("prepending older pages of the same split turn never leaks error/interrupted across shifted reply keys and preserves final reply", () => {
   const prompt = userMsg("u1", 4144, 100);
   const a1 = assistantMsg("a1", "u1", 4145, 110);
-  const p1 = permRecord("per1", 4149.5, 120);
+  const p1 = milestoneRecord("mil1", 4149.5, 120);
   const a2 = assistantMsg("a2", "u1", 4157, 130, { text: "Scenery catalogue" });
-  const p2 = permRecord("per2", 4163.5, 140);
+  const p2 = milestoneRecord("mil2", 4163.5, 140);
   const a3 = assistantMsg("a3", "u1", 4167, 150);
-  const p3 = permRecord("per3", 4174.5, 160);
+  const p3 = milestoneRecord("mil3", 4174.5, 160);
   const a4 = assistantMsg("a4", "u1", 4177, 170, { text: "Storyboard" });
-  const perms12 = Array.from(
+  const milestones12 = Array.from(
     { length: 12 },
-    (_, i) => permRecord(`per_mid_${i}`, 4185.5 + i * 4, 180 + i),
+    (_, i) => milestoneRecord(`mil_mid_${i}`, 4185.5 + i * 4, 180 + i),
   );
   const a5 = assistantMsg("a5", "u1", 4233, 300, {
     error: { kind: "tool", message: "transient tool notice" },
     interrupted: true,
   });
-  const pLast = permRecord("per_last", 4239.5, 310);
+  const pLast = milestoneRecord("mil_last", 4239.5, 310);
   const a6 = assistantMsg("a6", "u1", 4243, 320, {
     text: "You already had the first episode.",
   });
 
-  const page1: Message[] = [...perms12.slice(6), a5, pLast, a6];
-  const page2: Message[] = [p2, a3, p3, a4, ...perms12.slice(0, 6)];
+  const page1: Message[] = [...milestones12.slice(6), a5, pLast, a6];
+  const page2: Message[] = [p2, a3, p3, a4, ...milestones12.slice(0, 6)];
   const page3: Message[] = [prompt, a1, p1, a2];
 
   const projection = createTranscriptProjection();
@@ -702,6 +733,7 @@ Deno.test("prepending older pages of the same split turn never leaks error/inter
   // Earlier prepended runs that took over reply:u1 and reply:u1:1 must NOT inherit a5's error/interrupted.
   const firstRun = projection.state.repliesByID["reply:u1"];
   assertEquals(firstRun.messageIDs, ["a1"]);
+  assertEquals(firstRun.isTailRun, false);
   assertEquals(
     firstRun.message.role === "assistant" && firstRun.message.error,
     undefined,
@@ -711,15 +743,16 @@ Deno.test("prepending older pages of the same split turn never leaks error/inter
     false,
   );
 
-  // Final run a6 remains intact at the end and the 12-permission interval connects below it.
+  // Final run a6 remains intact at the end and the 12-milestone interval connects below it.
   const keys = projection.state.turnPathCollapse.keys;
   assertEquals(keys.at(-1), "reply:u1:5");
   assertEquals(projection.state.repliesByID["reply:u1:5"].messageIDs, ["a6"]);
-  const permKey = projection.state.records.owners["per_mid_0"];
-  assertEquals(projection.state.records.groups[permKey].members.length, 12);
+  assertEquals(projection.state.repliesByID["reply:u1:5"].isTailRun, true);
+  const milKey = projection.state.records.owners["mil_mid_0"];
+  assertEquals(projection.state.records.groups[milKey].members.length, 12);
   const conn = turnPathRowConnectionsByKey({
     keys,
-    rowKey: permKey,
+    rowKey: milKey,
     groups: projection.state.records.groups,
     replies: projection.state.repliesByID,
   });

@@ -19,7 +19,7 @@ import {
 import type { CoverageGap } from "./acquired-range.ts";
 import type { SessionRevertState } from "./session-revert.ts";
 import type { PendingSend } from "./pending-send.ts";
-import { isRunAttemptRecord } from "./record-folds.ts";
+import { isRunAttemptRecord, workLogBookkeeping } from "./record-folds.ts";
 import {
   createRecordProjection,
   type RecordProjection,
@@ -43,8 +43,11 @@ export interface TranscriptReply {
     agent?: string;
     model?: AssistantMessage["model"];
     time?: AssistantMessage["time"];
+    created?: number;
   }[];
   message: Message;
+  /** True for the sole run or the chronologically final slice of a split turn. */
+  isTailRun?: boolean;
   runStatus?: RunStatus;
   retryEvidence?: readonly RetryEvidence[];
   pending?: boolean;
@@ -111,8 +114,69 @@ export function sameReplyRun(
   return ids.some((id) => prev.has(id));
 }
 
+const IN_TURN_ACTIVITY_KINDS = new Set([
+  "system",
+  "permission",
+  "context",
+]);
+
+/** Routine non-boundary, non-outgoing, non-milestone, non-error/non-pending
+ * context rows (mid-turn `system` instruction updates, settled routine
+ * `permission` outcomes, generic non-outgoing `context`) belong inside their
+ * enclosing `reply:<turnID>` run rather than shattering one turn into separate
+ * replies. Never absorbs `question`, `form`, `subagent`/`shell` delegation
+ * milestones, `outgoing` user actions, boundaries, or pending/failed breakouts. */
+export function isInTurnActivityRecord(message: Message): boolean {
+  if (message.role !== "context" || !message.parts.length) return false;
+  if (message.replyTo === message.id) return false;
+  if (sessionBoundary(message)) return false;
+  return message.parts.every((part) => {
+    if (part.kind !== "external" || part.failure) return false;
+    if (isRunAttemptRecord(part)) return false;
+    if (workLogBookkeeping(part) === "completion") return false;
+    const activity = part.activity;
+    if (!activity || activity.layout !== "row") return false;
+    if (activity.direction === "outgoing" || activity.category === "outgoing") {
+      return false;
+    }
+    if (activity.tone === "error") return false;
+    if (activity.category === "delegation") return false;
+    const summaryKind = activity.summary?.kind;
+    if (!summaryKind || !IN_TURN_ACTIVITY_KINDS.has(summaryKind)) {
+      return false;
+    }
+    if (activity.state) {
+      if (
+        activity.state.facts.active || activity.state.facts.terminal !== true
+      ) {
+        return false;
+      }
+    }
+    return true;
+  });
+}
+
+/** Whole-turn run status and retry evidence belong exclusively to the tail
+ * slice of a turn so earlier slices preceding a genuine boundary (such as
+ * mid-turn compaction) stay settled and never show duplicate footers or
+ * live `counting...` chrome. */
+export function replyRunFactsForSlice(
+  facts: {
+    runStatus?: RunStatus;
+    retryEvidence?: readonly RetryEvidence[];
+  },
+  isTailRun: boolean,
+): {
+  runStatus?: RunStatus;
+  retryEvidence?: readonly RetryEvidence[];
+} {
+  return isTailRun ? facts : { runStatus: undefined, retryEvidence: undefined };
+}
+
 /** Partition one logical `reply:<turnID>` bucket into contiguous runs so a
- * single reply group never spans an intervening chronological context row. */
+ * single reply group never spans an intervening boundary/milestone context row,
+ * while absorbing routine in-turn activity records (e.g. mid-turn `system` and
+ * settled `permission` rows) chronologically between turn members. */
 export function partitionReplyRuns(
   baseKey: string,
   orderedIDs: readonly string[],
@@ -121,18 +185,36 @@ export function partitionReplyRuns(
 ): { key: string; ids: string[] }[] {
   const runs: string[][] = [];
   let current: string[] = [];
+  let pendingAbsorb: string[] = [];
   for (const id of orderedIDs) {
     const message = read(id);
     if (!message) continue;
-    if (keyOf(message) === baseKey) {
+    const messageKey = keyOf(message);
+    if (messageKey === baseKey) {
+      if (pendingAbsorb.length) {
+        current.push(...pendingAbsorb);
+        pendingAbsorb = [];
+      }
       current.push(id);
     } else if (
-      message.role === "context" &&
-      !isSameTurnContinuationContext(message) &&
-      current.length
+      current.length > 0 &&
+      !messageKey.startsWith("reply:") &&
+      isInTurnActivityRecord(message)
     ) {
-      runs.push(current);
-      current = [];
+      pendingAbsorb.push(id);
+    } else if (
+      message.role === "context" &&
+      isSameTurnContinuationContext(message)
+    ) {
+      continue;
+    } else if (message.role === "context") {
+      pendingAbsorb = [];
+      if (current.length) {
+        runs.push(current);
+        current = [];
+      }
+    } else {
+      pendingAbsorb = [];
     }
   }
   if (current.length) runs.push(current);
@@ -483,6 +565,8 @@ export function createTranscriptProjection(): TranscriptProjection {
   const assistantHeaders = new Map<string, AssistantMessage>();
   const turnMembers = new Map<string, string[]>();
   const turnRunKeys = new Map<string, string[]>();
+  const absorbedBy = new Map<string, string>();
+  const baseAbsorbed = new Map<string, Set<string>>();
   type Observation = { status: RunStatus; evidence: RetryEvidence[] };
   const runObservations = new Map<string, Map<string, Observation>>();
   let collapseDirty = false;
@@ -492,6 +576,14 @@ export function createTranscriptProjection(): TranscriptProjection {
       runStatus: latestRunStatus(facts.map(({ status }) => status)),
       retryEvidence: facts.flatMap(({ evidence }) => evidence),
     };
+  };
+  const sameRetryEvidence = (
+    a: readonly RetryEvidence[] | undefined,
+    b: readonly RetryEvidence[] | undefined,
+  ): boolean => {
+    const left = a ?? [], right = b ?? [];
+    return left.length === right.length &&
+      left.every((item, index) => item.part === right[index].part);
   };
   const updateRun = (
     previous: Message | undefined,
@@ -520,12 +612,22 @@ export function createTranscriptProjection(): TranscriptProjection {
       if (!turn) continue;
       const keys = turnRunKeys.get(`reply:${turn}`) ??
         [state.repliesByID[`reply:${turn}`] ? `reply:${turn}` : turn];
-      for (const key of keys) {
+      const facts = runFacts(turn);
+      for (let i = 0; i < keys.length; i++) {
+        const key = keys[i];
         const reply = state.repliesByID[key];
         if (!reply || reply.message.role === "user") continue;
+        const isTailRun = i === keys.length - 1;
+        const sliceFacts = replyRunFactsForSlice(facts, isTailRun);
+        if (
+          reply.isTailRun === isTailRun &&
+          reply.runStatus === sliceFacts.runStatus &&
+          sameRetryEvidence(reply.retryEvidence, sliceFacts.retryEvidence)
+        ) continue;
         state.repliesByID[key] = {
           ...reply,
-          ...runFacts(turn),
+          isTailRun,
+          ...sliceFacts,
           revision: reply.revision + 1,
         };
         collapseDirty = true;
@@ -681,6 +783,7 @@ export function createTranscriptProjection(): TranscriptProjection {
     ids: string[],
     changed?: Message,
     reordered = false,
+    isTailRun?: boolean,
   ) => {
     collapseDirty = true;
     const previous = state.repliesByID[key];
@@ -789,6 +892,9 @@ export function createTranscriptProjection(): TranscriptProjection {
         message.role === "context" && message.replyTo !== undefined
       ? (message.replyTo ?? first.id)
       : first.id;
+    const keysForTurn = turnRunKeys.get(`reply:${logicalTurn}`);
+    const tail = isTailRun ??
+      (!keysForTurn?.length || keysForTurn.at(-1) === key);
     const splitRun = key !== `reply:${logicalTurn}` &&
       key.startsWith("reply:");
     const boundary = !splitRun && message.role === "assistant"
@@ -804,13 +910,14 @@ export function createTranscriptProjection(): TranscriptProjection {
       messageIDs: ids,
       segments,
       message,
+      isTailRun: tail,
       ...(message.role !== "user"
-        ? priorRun
+        ? priorRun && priorRun.isTailRun === tail
           ? {
             runStatus: priorRun.runStatus,
             retryEvidence: priorRun.retryEvidence,
           }
-          : runFacts(logicalTurn)
+          : replyRunFactsForSlice(runFacts(logicalTurn), tail)
         : {}),
       pending: priorRun?.pending,
       send: sends.get(first.id),
@@ -928,11 +1035,33 @@ export function createTranscriptProjection(): TranscriptProjection {
       i += step
     ) {
       const neighbor = read(state.messageIDs[i]);
-      if (!neighbor || isSameTurnContinuationContext(neighbor)) continue;
+      if (
+        !neighbor ||
+        isSameTurnContinuationContext(neighbor) ||
+        isInTurnActivityRecord(neighbor)
+      ) continue;
       const base = entryKey(neighbor);
       return base.startsWith("reply:") ? base : undefined;
     }
     return undefined;
+  };
+  const releaseAbsorbed = (
+    baseKey: string,
+    nextAbsorbed?: ReadonlySet<string>,
+  ) => {
+    const prev = baseAbsorbed.get(baseKey);
+    if (!prev?.size) return;
+    for (const id of prev) {
+      if (nextAbsorbed?.has(id)) continue;
+      if (absorbedBy.get(id) === baseKey) absorbedBy.delete(id);
+      const message = read(id);
+      if (!message || parked.has(id)) continue;
+      const standaloneKey = entryKey(message);
+      if (!standaloneKey.startsWith("reply:") && !absorbedBy.has(id)) {
+        group(standaloneKey, [id], message, false, true);
+        recordsDirty = true;
+      }
+    }
   };
   const syncReplyRuns = (
     baseKey: string,
@@ -944,6 +1073,8 @@ export function createTranscriptProjection(): TranscriptProjection {
     if (!members.length) {
       for (const oldKey of oldKeys) group(oldKey, []);
       turnRunKeys.delete(baseKey);
+      releaseAbsorbed(baseKey);
+      baseAbsorbed.delete(baseKey);
       return;
     }
     const firstIdx = indexInOrder(members[0]);
@@ -952,21 +1083,55 @@ export function createTranscriptProjection(): TranscriptProjection {
       ? state.messageIDs.slice(firstIdx, lastIdx + 1)
       : members;
     const runs = partitionReplyRuns(baseKey, span, read, entryKey);
+    const nextAbsorbed = new Set<string>();
+    for (const run of runs) {
+      for (const id of run.ids) {
+        const message = read(id);
+        if (message && entryKey(message) !== baseKey) {
+          nextAbsorbed.add(id);
+        }
+      }
+    }
+    const prevAbsorbed = baseAbsorbed.get(baseKey);
+    for (const id of nextAbsorbed) {
+      if (!prevAbsorbed?.has(id)) {
+        const standalone = read(id);
+        const standaloneKey = standalone ? entryKey(standalone) : id;
+        if (state.repliesByID[standaloneKey]) {
+          group(standaloneKey, []);
+          recordsDirty = true;
+        }
+        absorbedBy.set(id, baseKey);
+      }
+    }
+    releaseAbsorbed(baseKey, nextAbsorbed);
+    if (nextAbsorbed.size) baseAbsorbed.set(baseKey, nextAbsorbed);
+    else baseAbsorbed.delete(baseKey);
     const nextKeys = runs.map((run) => run.key);
     const kept = new Set(nextKeys);
     for (const oldKey of oldKeys) {
       if (!kept.has(oldKey)) group(oldKey, []);
     }
     turnRunKeys.set(baseKey, nextKeys);
-    for (const run of runs) {
-      const existing = state.repliesByID[run.key]?.messageIDs;
+    for (let index = 0; index < runs.length; index++) {
+      const run = runs[index];
+      const isTailRun = index === runs.length - 1;
+      const existingReply = state.repliesByID[run.key];
+      const existing = existingReply?.messageIDs;
       const sameIDs = !!existing && existing.length === run.ids.length &&
         existing.every((id, i) => id === run.ids[i]);
       const memberChanged = changed && run.ids.includes(changed.id)
         ? changed
         : undefined;
-      if (sameIDs && !memberChanged && !reordered) continue;
-      group(run.key, sameIDs ? existing : run.ids, memberChanged, reordered);
+      const tailChanged = existingReply?.isTailRun !== isTailRun;
+      if (sameIDs && !memberChanged && !reordered && !tailChanged) continue;
+      group(
+        run.key,
+        sameIDs ? existing : run.ids,
+        memberChanged,
+        reordered,
+        isTailRun,
+      );
     }
   };
   const indexParts = (message: Message) => {
@@ -1035,16 +1200,22 @@ export function createTranscriptProjection(): TranscriptProjection {
     }
     const wasReply = !!oldKey?.startsWith("reply:");
     const isReply = key.startsWith("reply:");
+    const ownerBase = absorbedBy.get(message.id);
+    const wasInTurnActivity = !!previous && !wasReply &&
+      isInTurnActivityRecord(previous);
+    const isInTurnActivity = !isReply && isInTurnActivityRecord(message);
     const wasContextBoundary = !!previous && previous.role === "context" &&
-      !wasReply && !isSameTurnContinuationContext(previous);
+      !wasReply && !isSameTurnContinuationContext(previous) &&
+      !wasInTurnActivity;
     const isContextBoundary = message.role === "context" && !isReply &&
-      !isSameTurnContinuationContext(message);
-    const boundaryChanged = wasContextBoundary !== isContextBoundary;
+      !isSameTurnContinuationContext(message) && !isInTurnActivity;
+    const boundaryChanged = wasContextBoundary !== isContextBoundary ||
+      wasInTurnActivity !== isInTurnActivity;
     const reordered = promoted || !previous ||
       previous.sourceOrder !== message.sourceOrder ||
       inboxRank(previous) !== inboxRank(message) ||
       compare(previous, message) !== 0;
-    const oldIndex = previous && wasContextBoundary &&
+    const oldIndex = previous && (wasContextBoundary || wasInTurnActivity) &&
         (reordered || boundaryChanged)
       ? indexInOrder(message.id)
       : -1;
@@ -1059,13 +1230,14 @@ export function createTranscriptProjection(): TranscriptProjection {
     const agent = message.role === "assistant" ? message.agent : undefined;
     const model = message.role === "assistant" ? message.model : undefined;
     const time = message.role === "assistant" ? message.time : undefined;
+    const created = message.time.created;
     const turnID = message.role === "assistant"
       ? message.replyTo ?? message.id
       : undefined;
     if (
       segment?.parts !== message.parts || segment?.agent !== agent ||
       segment?.time !== time || segment?.model !== model ||
-      segment?.turnID !== turnID
+      segment?.turnID !== turnID || segment?.created !== created
     ) {
       segmentByID.set(message.id, {
         messageID: message.id,
@@ -1074,12 +1246,14 @@ export function createTranscriptProjection(): TranscriptProjection {
         agent,
         model,
         time,
+        created,
       });
     }
     if (previous && !reordered && oldKey === key && !boundaryChanged) {
       const activeKey = locations.get(message.id)?.key ?? key;
-      const ids = state.repliesByID[activeKey]?.messageIDs ?? [];
-      group(activeKey, ids, message, false);
+      const activeReply = state.repliesByID[activeKey];
+      const ids = activeReply?.messageIDs ?? [];
+      group(activeKey, ids, message, false, activeReply?.isTailRun);
       updateRun(previous, message);
       detached = undefined;
       return;
@@ -1094,6 +1268,7 @@ export function createTranscriptProjection(): TranscriptProjection {
       );
     }
     const affectedBases = new Set<string>();
+    if (ownerBase) affectedBases.add(ownerBase);
     if (wasReply && (oldKey !== key || reordered)) {
       const filtered = (turnMembers.get(oldKey!) ?? []).filter((id) =>
         id !== message.id
@@ -1119,7 +1294,7 @@ export function createTranscriptProjection(): TranscriptProjection {
     if (oldLeft && oldLeft === oldRight && (reordered || boundaryChanged)) {
       affectedBases.add(oldLeft);
     }
-    if (isContextBoundary) {
+    if (isContextBoundary || isInTurnActivity) {
       const newIndex = indexInOrder(message.id);
       const newLeft = newIndex >= 0
         ? neighborReplyBase(newIndex, -1)
@@ -1129,7 +1304,7 @@ export function createTranscriptProjection(): TranscriptProjection {
         : undefined;
       if (newLeft && newLeft === newRight) affectedBases.add(newLeft);
     }
-    if (!wasReply && oldKey && oldKey !== key) {
+    if (!wasReply && oldKey && oldKey !== key && state.repliesByID[oldKey]) {
       group(
         oldKey,
         state.repliesByID[oldKey].messageIDs.filter((id) => id !== message.id),
@@ -1147,7 +1322,16 @@ export function createTranscriptProjection(): TranscriptProjection {
       const removed = new Set(causalKeys);
       state.replyIDs = state.replyIDs.filter((id) => !removed.has(id));
     }
-    if (!isReply) {
+    for (const base of affectedBases) {
+      syncReplyRuns(
+        base,
+        base === key || absorbedBy.get(message.id) === base
+          ? message
+          : undefined,
+        reordered,
+      );
+    }
+    if (!isReply && !absorbedBy.has(message.id)) {
       const ids = state.repliesByID[key]?.messageIDs ?? [];
       const location = locations.get(message.id);
       group(
@@ -1157,10 +1341,8 @@ export function createTranscriptProjection(): TranscriptProjection {
           : insert(ids.filter((id) => id !== message.id), message.id, read),
         message,
         reordered,
+        true,
       );
-    }
-    for (const base of affectedBases) {
-      syncReplyRuns(base, base === key ? message : undefined, reordered);
     }
     updateRun(previous, message);
     // An earlier failure may already refer to this still-queued prompt. Only
@@ -1184,8 +1366,10 @@ export function createTranscriptProjection(): TranscriptProjection {
     header(previous, undefined, false);
     const key = entryKey(previous);
     const isReply = key.startsWith("reply:");
+    const ownerBase = absorbedBy.get(id);
     const isContextBoundary = previous.role === "context" && !isReply &&
-      !isSameTurnContinuationContext(previous);
+      !isSameTurnContinuationContext(previous) &&
+      !isInTurnActivityRecord(previous);
     const oldIndex = isContextBoundary ? indexInOrder(id) : -1;
     const left = oldIndex >= 0 ? neighborReplyBase(oldIndex, -1) : undefined;
     const right = oldIndex >= 0 ? neighborReplyBase(oldIndex, 1) : undefined;
@@ -1196,6 +1380,10 @@ export function createTranscriptProjection(): TranscriptProjection {
     if (causalKeys.length) {
       const removed = new Set(causalKeys);
       state.replyIDs = state.replyIDs.filter((k) => !removed.has(k));
+    }
+    if (ownerBase) {
+      absorbedBy.delete(id);
+      baseAbsorbed.get(ownerBase)?.delete(id);
     }
     delete state.messagesByID[id];
     parts.delete(id);
@@ -1208,8 +1396,12 @@ export function createTranscriptProjection(): TranscriptProjection {
       if (filtered.length) turnMembers.set(key, filtered);
       else turnMembers.delete(key);
       syncReplyRuns(key);
+    } else if (ownerBase) {
+      syncReplyRuns(ownerBase);
     } else {
-      group(key, state.repliesByID[key].messageIDs.filter((k) => k !== id));
+      if (state.repliesByID[key]) {
+        group(key, state.repliesByID[key].messageIDs.filter((k) => k !== id));
+      }
       if (left && left === right) syncReplyRuns(left);
     }
     updateRun(previous, undefined);
@@ -1377,6 +1569,8 @@ export function createTranscriptProjection(): TranscriptProjection {
       assistantHeaders.clear();
       turnMembers.clear();
       turnRunKeys.clear();
+      absorbedBy.clear();
+      baseAbsorbed.clear();
       segmentByID.clear();
       locations.clear();
       partReads.clear();

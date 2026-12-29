@@ -577,6 +577,31 @@ function TurnPathRecordDetails(props: {
   );
 }
 
+/** Shared unfolded record-detail + NativeSource renderer for context stops
+ * (both standalone intervals and absorbed in-turn context records). */
+export function TurnPathRecordList(props: {
+  stopID: string;
+  records: readonly TurnPathRecord[];
+  identity: ContentIdentity;
+  prefs: Preferences;
+}): Element {
+  return (
+    <ContentWindow
+      items={props.records}
+      key={({ messageID, part }) => `${messageID}:${part.id}`}
+      label="Record details"
+      scope={props.stopID}
+      render={(record) => (
+        <TurnPathRecordDetails
+          record={record()}
+          identity={props.identity}
+          prefs={props.prefs}
+        />
+      )}
+    />
+  );
+}
+
 /** Interval stops share the exact spine column and controls used by replies. */
 export function TurnPathInterval(props: {
   stops: readonly TurnPathStop[];
@@ -650,18 +675,11 @@ export function TurnPathInterval(props: {
                   progress={props.progressID !== undefined &&
                     stop().memberIDs?.includes(props.progressID)}
                   renderRecords={() => (
-                    <ContentWindow
-                      items={stop().records ?? []}
-                      key={({ messageID, part }) => `${messageID}:${part.id}`}
-                      label="Record details"
-                      scope={stop().id}
-                      render={(record) => (
-                        <TurnPathRecordDetails
-                          record={record()}
-                          identity={props.identity}
-                          prefs={props.prefs}
-                        />
-                      )}
+                    <TurnPathRecordList
+                      stopID={stop().id}
+                      records={stop().records ?? []}
+                      identity={props.identity}
+                      prefs={props.prefs}
                     />
                   )}
                 />

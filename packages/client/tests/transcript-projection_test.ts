@@ -4,14 +4,21 @@ import {
   assertNotStrictEquals,
   assertStrictEquals,
 } from "@std/assert";
-import type { AssistantMessage, Message, UserMessage } from "@otk/protocol";
+import type {
+  AssistantMessage,
+  ContextMessage,
+  Message,
+  UserMessage,
+} from "@otk/protocol";
 import { pendingMessage } from "../pending-send.ts";
 import {
   createTranscriptProjection,
   insertOrderedKey,
+  isInTurnActivityRecord,
   isSameTurnContinuationContext,
   partitionReplyRuns,
   replyKey,
+  replyRunFactsForSlice,
   shouldDemoteProvisional,
 } from "../transcript-projection.ts";
 import { createTranscript } from "../transcript.ts";
@@ -1285,4 +1292,278 @@ Deno.test("2.393: insertOrderedKey keeps sourceOrder monotonic across a sourceOr
   projection.reconcile([byID.p3, byID.p0]);
   assertEquals(projection.state.messageIDs, ["p0", "p1", "u", "p2", "p3"]);
   assertEquals(projection.state.replyIDs, ["p0", "p1", "send_u", "p2", "p3"]);
+});
+
+Deno.test("2.408: isInTurnActivityRecord, replyRunFactsForSlice, and projection absorb mid-turn system/permission rows and keep live runStatus/isTailRun on tail slice only", () => {
+  const prompt: Message = {
+    id: "p1",
+    sessionID: "tstv1-s",
+    role: "user",
+    time: { created: 1 },
+    parts: [],
+  };
+  const systemRow = (id: string, created: number): ContextMessage => ({
+    id,
+    sessionID: "tstv1-s",
+    role: "context",
+    time: { created },
+    parts: [{
+      kind: "external",
+      id: `${id}:record`,
+      name: "fixture/system",
+      activity: {
+        kindLabel: "System",
+        summary: {
+          kind: "system",
+          noun: "system update",
+          plural: "system updates",
+        },
+        title: "System",
+        detail: "Instructions updated",
+        layout: "row",
+        category: "system",
+        tone: "normal",
+      },
+    }],
+  });
+  const permissionRow = (
+    id: string,
+    created: number,
+    active = false,
+  ): Message => ({
+    id,
+    sessionID: "tstv1-s",
+    role: "context",
+    time: { created },
+    parts: [{
+      kind: "external",
+      id: `${id}:outcome`,
+      name: "fixture/request-outcome",
+      activity: {
+        kindLabel: "Permission",
+        summary: {
+          kind: "permission",
+          noun: "permission",
+          plural: "permissions",
+        },
+        title: active ? "Permission pending" : "Permission once",
+        detail: "external_directory",
+        layout: "row",
+        category: "record",
+        tone: "normal",
+        state: {
+          key: active ? "pending" : "once",
+          label: active ? "pending" : "once",
+          facts: { active, terminal: !active },
+        },
+      },
+    }],
+  });
+  const outgoingShell: Message = {
+    id: "out_shell",
+    sessionID: "tstv1-s",
+    role: "context",
+    time: { created: 15 },
+    parts: [{
+      kind: "external",
+      id: "out_shell:record",
+      name: "fixture/shell",
+      activity: {
+        kindLabel: "User shell",
+        summary: {
+          kind: "shell",
+          noun: "shell command",
+          plural: "shell commands",
+        },
+        title: "You ran shell",
+        layout: "row",
+        direction: "outgoing",
+        category: "outgoing",
+        tone: "normal",
+      },
+    }],
+  };
+  const compaction: Message = {
+    id: "cmp1",
+    sessionID: "tstv1-s",
+    role: "context",
+    time: { created: 50 },
+    parts: [{
+      kind: "external",
+      id: "cmp1:record",
+      name: "fixture/compaction",
+      activity: {
+        kindLabel: "Compaction",
+        title: "Context compacted",
+        layout: "boundary",
+        category: "compaction",
+        tone: "normal",
+      },
+    }],
+  };
+  const subagent: Message = {
+    id: "sub1",
+    sessionID: "tstv1-s",
+    role: "context",
+    time: { created: 55 },
+    parts: [{
+      kind: "external",
+      id: "sub1:record",
+      name: "fixture/synthetic",
+      activity: {
+        kindLabel: "Subagent result",
+        summary: {
+          kind: "subagent",
+          noun: "helper finished",
+          plural: "helpers finished",
+        },
+        title: "finished",
+        layout: "row",
+        category: "delegation",
+        tone: "normal",
+      },
+    }],
+  };
+
+  const questionOutcome: Message = {
+    id: "q_out",
+    sessionID: "tstv1-s",
+    role: "context",
+    time: { created: 56 },
+    parts: [{
+      kind: "external",
+      id: "q_out:outcome",
+      name: "fixture/request-outcome",
+      activity: {
+        kindLabel: "Question",
+        summary: { kind: "question", noun: "question", plural: "questions" },
+        title: "Question answered",
+        layout: "row",
+        category: "record",
+        tone: "normal",
+        state: {
+          key: "answered",
+          label: "answered",
+          facts: { active: false, terminal: true },
+        },
+      },
+    }],
+  };
+  const formOutcome: Message = {
+    id: "f_out",
+    sessionID: "tstv1-s",
+    role: "context",
+    time: { created: 57 },
+    parts: [{
+      kind: "external",
+      id: "f_out:outcome",
+      name: "fixture/request-outcome",
+      activity: {
+        kindLabel: "Form",
+        summary: { kind: "form", noun: "form", plural: "forms" },
+        title: "Form answered",
+        layout: "row",
+        category: "record",
+        tone: "normal",
+        state: {
+          key: "answered",
+          label: "answered",
+          facts: { active: false, terminal: true },
+        },
+      },
+    }],
+  };
+
+  assertEquals(isInTurnActivityRecord(systemRow("s1", 2)), true);
+  assertEquals(isInTurnActivityRecord(permissionRow("perm1", 3, false)), true);
+  assertEquals(isInTurnActivityRecord(permissionRow("perm_p", 3, true)), false);
+  assertEquals(isInTurnActivityRecord(outgoingShell), false);
+  assertEquals(isInTurnActivityRecord(compaction), false);
+  assertEquals(isInTurnActivityRecord(subagent), false);
+  assertEquals(isInTurnActivityRecord(questionOutcome), false);
+  assertEquals(isInTurnActivityRecord(formOutcome), false);
+  assertEquals(
+    isInTurnActivityRecord({
+      ...systemRow("s_anchor", 4),
+      replyTo: "s_anchor",
+    }),
+    false,
+  );
+
+  // replyRunFactsForSlice restricts whole-turn runStatus/retryEvidence to tail.
+  const liveFacts = {
+    runStatus: { turnID: "p1", at: 100, state: "running" as const },
+    retryEvidence: [],
+  };
+  assertEquals(replyRunFactsForSlice(liveFacts, true), liveFacts);
+  assertEquals(replyRunFactsForSlice(liveFacts, false), {
+    runStatus: undefined,
+    retryEvidence: undefined,
+  });
+
+  // Historical rows lacking replyTo: pre-prompt & post-turn stay outside;
+  // mid-turn system + settled permission rows are absorbed into one reply run.
+  const preSys = systemRow("sys_pre", 0);
+  const midSys = systemRow("sys_mid", 25);
+  const midPerm = permissionRow("perm_mid", 35, false);
+  const postSys = systemRow("sys_post", 90);
+  const a1 = step("a1", "p1", 10);
+  const a2 = step("a2", "p1", 30);
+  const a3: AssistantMessage = {
+    ...step("a3", "p1", 40),
+    time: { created: 40 },
+    runStatus: { turnID: "p1", at: 40, state: "running" },
+  };
+  const proj = createTranscriptProjection();
+  proj.reset([preSys, prompt, a1, midSys, a2, midPerm, a3, postSys]);
+  assertEquals(proj.state.replyIDs, ["sys_pre", "p1", "reply:p1", "sys_post"]);
+  assertEquals(proj.state.repliesByID["sys_mid"], undefined);
+  assertEquals(proj.state.repliesByID["perm_mid"], undefined);
+  assertEquals(proj.state.repliesByID["reply:p1"].messageIDs, [
+    "a1",
+    "sys_mid",
+    "a2",
+    "perm_mid",
+    "a3",
+  ]);
+  assertEquals(proj.state.repliesByID["reply:p1"].isTailRun, true);
+  assertEquals(proj.state.repliesByID["reply:p1"].runStatus?.state, "running");
+
+  // Removing an absorbed record updates the reply cleanly without crashing.
+  proj.apply({ op: "message.remove", messageID: "sys_mid" });
+  assertEquals(proj.state.repliesByID["reply:p1"].messageIDs, [
+    "a1",
+    "a2",
+    "perm_mid",
+    "a3",
+  ]);
+
+  // Removing trailing assistant releases trailing absorbed record back to standalone.
+  proj.apply({ op: "message.remove", messageID: "a3" });
+  assertEquals(proj.state.repliesByID["reply:p1"].messageIDs, ["a1", "a2"]);
+  assertEquals(proj.state.repliesByID["perm_mid"]?.messageIDs, ["perm_mid"]);
+
+  // Genuine mid-turn compaction splits into 2 slices: only tail slice owns
+  // isTailRun=true and live runStatus; earlier slice stays settled.
+  const split = createTranscriptProjection();
+  const aBefore = step("a_before", "p1", 10);
+  const aAfter: AssistantMessage = {
+    ...step("a_after", "p1", 60),
+    time: { created: 60 },
+    runStatus: { turnID: "p1", at: 60, state: "running" },
+  };
+  split.reset([prompt, aBefore, compaction, aAfter]);
+  assertEquals(split.state.records.keys, [
+    "p1",
+    "reply:p1",
+    "cmp1",
+    "reply:p1:1",
+  ]);
+  assertEquals(split.state.repliesByID["reply:p1"].isTailRun, false);
+  assertEquals(split.state.repliesByID["reply:p1"].runStatus, undefined);
+  assertEquals(split.state.repliesByID["reply:p1:1"].isTailRun, true);
+  assertEquals(
+    split.state.repliesByID["reply:p1:1"].runStatus?.state,
+    "running",
+  );
 });

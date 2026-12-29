@@ -65,6 +65,7 @@ import { usePathSemantics } from "./PathProvider.tsx";
 import TurnPath, {
   TurnPathChipStop,
   TurnPathEmpty,
+  TurnPathRecordList,
   TurnPathRow,
   TurnPathSkillStop,
 } from "./TurnPath.tsx";
@@ -152,6 +153,8 @@ export default function Message(
     runStatus?: import("@otk/protocol").RunStatus;
     openRunWork?(): void;
     lastID?: string;
+    /** True for the sole run or the chronologically final slice of a split turn. */
+    isTailRun?: boolean;
     pending?: boolean;
     settledSteps?: boolean;
     /** Level 2 already discloses this turn's steps. */
@@ -441,8 +444,11 @@ export default function Message(
       })
       : undefined
   );
+  const isTailRun = () => props.isTailRun !== false;
   const hasFailedRuns = () =>
     !!(props.work?.runs.showStrip && props.work.runs.failed.length);
+  const hasSliceEndRow = () =>
+    isTailRun() || !!(props.work?.runs.showStrip && props.work);
   const readToolDetail = useToolDetail();
   const openSkill = (skill: TurnPathSkill) => {
     void commands.run("dialog.open", {
@@ -489,6 +495,16 @@ export default function Message(
                     first={first()}
                     last={last()}
                     onOpenChild={props.onOpenChild}
+                    renderRecords={stop().records?.length
+                      ? () => (
+                        <TurnPathRecordList
+                          stopID={stop().id}
+                          records={stop().records ?? []}
+                          identity={identity()}
+                          prefs={props.prefs}
+                        />
+                      )
+                      : undefined}
                   />
                 }
               >
@@ -691,7 +707,8 @@ export default function Message(
                 stops={path().before}
                 connectAbove={!!props.connectAbove}
                 connectBelow={showReplyRow() || path().after.length > 0 ||
-                  !!props.connectBelow || hasFailedRuns() || !!path().end}
+                  !!props.connectBelow || hasFailedRuns() ||
+                  (hasSliceEndRow() && !!path().end)}
               />
               <Show when={showReplyRow()}>
                 <TurnPathRow
@@ -699,7 +716,7 @@ export default function Message(
                   stop={path().reply}
                   first={!props.connectAbove && path().before.length === 0}
                   last={!props.connectBelow && path().after.length === 0 &&
-                    !hasFailedRuns() && !path().end}
+                    !hasFailedRuns() && !(hasSliceEndRow() && !!path().end)}
                 >
                   <MessageBody />
                   <Show when={showEmptyProsePlaceholder()}>
@@ -713,7 +730,7 @@ export default function Message(
                 connectAbove={showReplyRow() || path().before.length > 0 ||
                   !!props.connectAbove}
                 connectBelow={!!props.connectBelow || hasFailedRuns() ||
-                  !!path().end}
+                  (hasSliceEndRow() && !!path().end)}
               />
             </TurnPath>
           )}
@@ -739,9 +756,11 @@ export default function Message(
           )}
         </Show>
         <Show
-          when={assistant()}
+          when={assistant() && (hasSliceEndRow() || hasFailedRuns())
+            ? assistant()
+            : undefined}
           fallback={
-            <Show when={props.runStatus?.state === "failed"}>
+            <Show when={isTailRun() && props.runStatus?.state === "failed"}>
               <div class="otk-reply-end">{runLine()}</div>
             </Show>
           }
@@ -782,7 +801,8 @@ export default function Message(
                                   props.ownerID ?? props.message.id,
                                   run(),
                                 )}
-                                last={!props.connectBelow && !turnPath()?.end &&
+                                last={!props.connectBelow &&
+                                  !(hasSliceEndRow() && turnPath()?.end) &&
                                   index() === work().runs.failed.length - 1}
                                 onBeadClick={show}
                               >
@@ -824,111 +844,146 @@ export default function Message(
                         </For>
                       )}
                     </Show>
-                    <TurnPathRow
-                      kind="end"
-                      stop={turnPath()?.end}
-                      last={!props.connectBelow}
-                      rail={props.connectBelow}
-                      tailGap={props.connectBelow ? "message" : undefined}
-                      onBeadClick={props.openRunWork}
-                    >
-                      {runLine()}
-                      <MessageFooter
-                        whole
-                        completion={props.completion}
-                        leading={
-                          <Show when={agents().leading}>
-                            {replySource}
-                          </Show>
-                        }
-                        ref={sourceRegion(() =>
-                          props.lastID ?? props.message.id
-                        )}
-                        at={outcomeAt()}
-                        actions={!props.readOnly
-                          ? { kind: "reply", target: target() }
-                          : undefined}
-                        duration={
-                          <Show
-                            when={presentation().time?.timing ||
-                              presentation().time?.fallback}
-                          >
-                            <TimeValue
-                              class="otk-turn-time"
-                              value={messageTimeValue(presentation().time)}
-                            />
-                          </Show>
-                        }
-                        work={
-                          <Show
-                            when={props.work?.runs.showStrip && props.work}
-                          >
-                            {(work) => (
-                              <MetaItem rank={3} required compactInPlace>
+                    <Show
+                      when={isTailRun()}
+                      fallback={
+                        <Show when={props.work?.runs.showStrip && props.work}>
+                          {(work) => (
+                            <TurnPathRow
+                              kind="end"
+                              stop={turnPath()?.end}
+                              last={!props.connectBelow}
+                              rail={props.connectBelow}
+                              tailGap={props.connectBelow
+                                ? "message"
+                                : undefined}
+                              onBeadClick={props.openRunWork}
+                            >
+                              <span
+                                ref={sourceRegion(() =>
+                                  props.lastID ?? props.message.id
+                                )}
+                              >
                                 <WorkStrip
                                   inline
                                   runs={work().runs}
                                   shown={work().shown}
-                                  action={(run) =>
-                                    work().action(run)}
+                                  action={(run) => work().action(run)}
                                   onFeedback={(outcome) =>
                                     work().onFeedback(outcome)}
+                                />
+                              </span>
+                            </TurnPathRow>
+                          )}
+                        </Show>
+                      }
+                    >
+                      <TurnPathRow
+                        kind="end"
+                        stop={turnPath()?.end}
+                        last={!props.connectBelow}
+                        rail={props.connectBelow}
+                        tailGap={props.connectBelow ? "message" : undefined}
+                        onBeadClick={props.openRunWork}
+                      >
+                        {runLine()}
+                        <MessageFooter
+                          whole
+                          completion={props.completion}
+                          leading={
+                            <Show when={agents().leading}>
+                              {replySource}
+                            </Show>
+                          }
+                          ref={sourceRegion(() =>
+                            props.lastID ?? props.message.id
+                          )}
+                          at={outcomeAt()}
+                          actions={!props.readOnly
+                            ? { kind: "reply", target: target() }
+                            : undefined}
+                          duration={
+                            <Show
+                              when={presentation().time?.timing ||
+                                presentation().time?.fallback}
+                            >
+                              <TimeValue
+                                class="otk-turn-time"
+                                value={messageTimeValue(presentation().time)}
+                              />
+                            </Show>
+                          }
+                          work={
+                            <Show
+                              when={props.work?.runs.showStrip && props.work}
+                            >
+                              {(work) => (
+                                <MetaItem rank={3} required compactInPlace>
+                                  <WorkStrip
+                                    inline
+                                    runs={work().runs}
+                                    shown={work().shown}
+                                    action={(run) =>
+                                      work().action(run)}
+                                    onFeedback={(outcome) =>
+                                      work().onFeedback(outcome)}
+                                  />
+                                </MetaItem>
+                              )}
+                            </Show>
+                          }
+                        >
+                          <span>
+                            {message().model.provider}/{message().model.model}
+                          </span>
+                          <Show when={presentation().usage}>
+                            {(usage) => (
+                              <MetaItem
+                                rank={2}
+                                compactInPlace
+                                required={!!props.openUsage}
+                              >
+                                <TurnUsage
+                                  usage={usage()}
+                                  detail={() => props.usage}
+                                  error={props.usageError}
+                                  open={props.openUsage}
+                                  control={(control) => {
+                                    usageControl = control;
+                                  }}
+                                  showCost={props.prefs.showCost}
                                 />
                               </MetaItem>
                             )}
                           </Show>
-                        }
-                      >
-                        <span>
-                          {message().model.provider}/{message().model.model}
-                        </span>
-                        <Show when={presentation().usage}>
-                          {(usage) => (
-                            <MetaItem
-                              rank={2}
-                              compactInPlace
-                              required={!!props.openUsage}
-                            >
-                              <TurnUsage
-                                usage={usage()}
-                                detail={() => props.usage}
-                                error={props.usageError}
-                                open={props.openUsage}
-                                control={(control) => {
-                                  usageControl = control;
-                                }}
-                                showCost={props.prefs.showCost}
-                              />
-                            </MetaItem>
-                          )}
-                        </Show>
-                        <For each={presentation().facts} keyed={false}>
-                          {(fact) => (
-                            <Show
-                              when={metaTextToken(fact())}
-                              fallback={<span>{metaTextString(fact())}</span>}
-                            >
-                              {(count) => (
-                                <UsageTokenCount
-                                  count={count()}
-                                  reserveLabelSpace
-                                />
-                              )}
-                            </Show>
-                          )}
-                        </For>
-                        <Show when={message().interrupted}>
-                          <span>interrupted</span>
-                        </Show>
-                        {/* Fit turn-level metadata before the other agent facts. */}
-                        <For
-                          each={agents().additional}
-                          keyed={(source) => source.agent}
-                        >
-                          {replySource}
-                        </For>
-                      </MessageFooter>
-                    </TurnPathRow>
+                          <For each={presentation().facts} keyed={false}>
+                            {(fact) => (
+                              <Show
+                                when={metaTextToken(fact())}
+                                fallback={<span>{metaTextString(fact())}</span>}
+                              >
+                                {(count) => (
+                                  <UsageTokenCount
+                                    count={count()}
+                                    reserveLabelSpace
+                                  />
+                                )}
+                              </Show>
+                            )}
+                          </For>
+                          <Show when={message().interrupted}>
+                            <span>interrupted</span>
+                          </Show>
+                          {/* Fit turn-level metadata before the other agent facts. */}
+                          <For
+                            each={agents().additional}
+                            keyed={(source) => source.agent}
+                          >
+                            {replySource}
+                          </For>
+                        </MessageFooter>
+                      </TurnPathRow>
+                    </Show>
                   </div>
                 )}
               />

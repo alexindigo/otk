@@ -12,6 +12,7 @@ import { toolFailure } from "./tool-failure.ts";
 import type { TranscriptAnchor } from "./transcript-interaction.ts";
 import type { TranscriptReply } from "./transcript-projection.ts";
 import {
+  permissionStopKind,
   projectIntervalStops,
   type TurnPathKind,
   type TurnPathStop,
@@ -108,7 +109,18 @@ export function summarizeReplyCollapseFacts(
         facts.live ||= !!state && (state.active || !state.terminal);
         facts.actions++;
         if (failed) facts.errors++;
-        facts.stops.push({ kind: failed ? "error" : "tool" });
+        const summaryKind = activity?.summary?.kind;
+        facts.stops.push({
+          kind: failed
+            ? "error"
+            : summaryKind === "permission" && activity
+            ? permissionStopKind(activity)
+            : summaryKind === "skill"
+            ? "skill"
+            : summaryKind === "subagent" || summaryKind === "shell"
+            ? "finish"
+            : "event",
+        });
       }
     }
   }

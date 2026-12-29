@@ -75,6 +75,8 @@ type UsageMessage = Omit<UsageCallFact, "cost" | "timing" | "model"> & {
 export interface NativeTranscriptMetadata {
   prompt?: LatestPrompt;
   turnAnchor?: string;
+  /** Currently open turn ID at the end of history (undefined when idle or at a boundary). */
+  openTurn?: string;
   boundaries: ReplyRangeFact[];
   questionTurns?: readonly ReturnType<typeof questionTurnBoundaries>[number][];
   cutoffCreated?: number;
@@ -252,6 +254,48 @@ function parseModelRecord(raw: unknown): MessageContext["model"] {
     : undefined;
 }
 
+const TURN_CLOSING_TYPES = new Set<string>([
+  "idle",
+  "compaction",
+  "agent-switched",
+  "model-switched",
+  "location-switched",
+]);
+
+/** Advance the open-turn tracker across chronological native messages. */
+export function advanceOpenTurn(
+  openTurn: string | undefined,
+  row: {
+    id: string;
+    type: string;
+    syntheticSource?: unknown;
+    metadata?: unknown;
+  },
+  turnAnchor: string | undefined,
+): string | undefined {
+  if (isTurnAnchorMessage(row)) return row.id;
+  if (row.type === "assistant") return turnAnchor ?? row.id;
+  if (TURN_CLOSING_TYPES.has(row.type)) return undefined;
+  return openTurn;
+}
+
+/** Resolve `replyTo` for a native row: assistant/idle always attach to the
+ * latest turn anchor, while `system` attaches only when a turn is open
+ * (leaving pre-prompt, post-idle, and post-boundary rows unattached). */
+export function resolveMidTurnReplyTo(input: {
+  type: NativeMessage["type"] | string;
+  turnAnchor?: string;
+  openTurn?: string;
+}): string | undefined {
+  if (input.type === "assistant" || input.type === "idle") {
+    return input.turnAnchor;
+  }
+  if (input.type === "system") {
+    return input.openTurn;
+  }
+  return undefined;
+}
+
 export function factsFrom(
   rows: readonly ScalarMessage[],
   wanted: readonly string[],
@@ -261,6 +305,7 @@ export function factsFrom(
   const contexts: TranscriptFacts["contexts"] = {},
     cutoffOrder = rows.find((r) => r.id === cutoff)?.seq;
   let replyTo: string | undefined,
+    openTurn: string | undefined,
     agent: string | undefined,
     model: MessageContext["model"],
     prompt: LatestPrompt | undefined,
@@ -297,9 +342,11 @@ export function factsFrom(
           ? { terminal: true }
           : {}),
         order: row.seq,
-        replyTo: row.type === "assistant" || row.type === "idle"
-          ? replyTo
-          : undefined,
+        replyTo: resolveMidTurnReplyTo({
+          type: row.type,
+          turnAnchor: replyTo,
+          openTurn,
+        }),
         agent,
         model,
       };
@@ -321,6 +368,7 @@ export function factsFrom(
         complete: true,
       });
     }
+    openTurn = advanceOpenTurn(openTurn, row, replyTo);
   }
   if (prompt && latestContext) contexts[prompt.id] ??= latestContext;
   // Prefer the actual assistant turn's selection over an older switch row; fall
@@ -407,6 +455,7 @@ export function factsFrom(
     metadata: {
       prompt,
       ...(replyTo ? { turnAnchor: replyTo } : {}),
+      ...(openTurn ? { openTurn } : {}),
       ...(questionTurns.length ? { questionTurns } : {}),
       boundaries: [...boundaries.values()].filter((b) =>
         wanted.some((id) =>
@@ -841,6 +890,19 @@ export class TranscriptReads {
         turnAnchorSQL("m")
       } AND m.seq<? ORDER BY m.seq DESC LIMIT 1`,
     ).get(sid, end);
+    const latestOpenTurnRow = sql.prepare(
+      `SELECT CASE WHEN ${
+        turnAnchorSQL("s")
+      } OR s.type='assistant' THEN COALESCE((SELECT u.id FROM session_message u WHERE u.session_id=s.session_id AND ${
+        turnAnchorSQL("u")
+      } AND u.seq<=s.seq ORDER BY u.seq DESC LIMIT 1), s.id) ELSE NULL END AS open_turn
+      FROM session_message s
+      WHERE s.session_id=? AND s.seq<? AND (${
+        turnAnchorSQL("s")
+      } OR s.type IN ('assistant','idle','compaction','agent-switched','model-switched','location-switched'))
+      ORDER BY s.seq DESC LIMIT 1`,
+    ).get(sid, end);
+    const latestOpenTurn = text(latestOpenTurnRow?.open_turn);
     const wanted = [
       ...new Set([...input.messages, ...(latest ? [String(latest.id)] : [])]),
     ];
@@ -852,6 +914,18 @@ export class TranscriptReads {
       (SELECT u.id FROM session_message u WHERE u.session_id=m.session_id AND ${
       turnAnchorSQL("u")
     } AND u.seq<=m.seq ORDER BY u.seq DESC LIMIT 1) AS turn_id,
+      CASE WHEN m.type='system' THEN (
+        SELECT CASE WHEN ${
+      turnAnchorSQL("s")
+    } OR s.type='assistant' THEN COALESCE((SELECT u.id FROM session_message u WHERE u.session_id=m.session_id AND ${
+      turnAnchorSQL("u")
+    } AND u.seq<=s.seq ORDER BY u.seq DESC LIMIT 1), s.id) ELSE NULL END
+        FROM session_message s
+        WHERE s.session_id=m.session_id AND s.seq<m.seq AND (${
+      turnAnchorSQL("s")
+    } OR s.type IN ('assistant','idle','compaction','agent-switched','model-switched','location-switched'))
+        ORDER BY s.seq DESC LIMIT 1
+      ) ELSE NULL END AS open_turn,
       (SELECT json_extract(CASE WHEN json_valid(a.data) THEN a.data ELSE '{}' END,'$.agent') FROM session_message a WHERE a.session_id=m.session_id AND a.type='agent-switched' AND a.seq<=m.seq ORDER BY a.seq DESC LIMIT 1) AS agent,
       (SELECT json_extract(CASE WHEN json_valid(a.data) THEN a.data ELSE '{}' END,'$.model') FROM session_message a WHERE a.session_id=m.session_id AND a.type='model-switched' AND a.seq<=m.seq ORDER BY a.seq DESC LIMIT 1) AS model,
       (SELECT json_object('agent',json_extract(a.data,'$.agent'),'model',json_extract(a.data,'$.model')) FROM session_message a WHERE a.session_id=m.session_id AND a.type='assistant' AND a.seq>m.seq AND a.seq<? AND a.seq<COALESCE((SELECT MIN(u.seq) FROM session_message u WHERE u.session_id=m.session_id AND u.type='user' AND u.seq>m.seq),9223372036854775807) AND json_valid(a.data) ORDER BY a.seq LIMIT 1) AS following
@@ -880,16 +954,19 @@ export class TranscriptReads {
         }
         : undefined;
       const resolved = resolveTurnSelection(switched, following);
+      const turnAnchor = row.type === "idle" && row.outcome === "failed"
+        ? this.#pendingInput(sql, sid, Number(row.seq)) ?? text(row.turn_id)
+        : text(row.turn_id);
       contexts[String(row.id)] = {
         ...(row.type === "assistant" && row.completed == null && row.migrated
           ? { terminal: true }
           : {}),
         order: Number(row.seq),
-        replyTo: row.type === "assistant" || row.type === "idle"
-          ? (row.type === "idle" && row.outcome === "failed"
-            ? this.#pendingInput(sql, sid, Number(row.seq))
-            : undefined) ?? text(row.turn_id)
-          : undefined,
+        replyTo: resolveMidTurnReplyTo({
+          type: String(row.type),
+          turnAnchor,
+          openTurn: text(row.open_turn),
+        }),
         agent: resolved.agent,
         model: resolved.model,
       };
@@ -987,6 +1064,7 @@ export class TranscriptReads {
           }
           : undefined,
         ...(latestAnchor?.id ? { turnAnchor: String(latestAnchor.id) } : {}),
+        ...(latestOpenTurn ? { openTurn: latestOpenTurn } : {}),
         boundaries,
         cutoffCreated: cutoff ? Number(cutoff.time_created) : undefined,
       },
