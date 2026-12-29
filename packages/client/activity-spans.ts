@@ -66,6 +66,24 @@ function foldable(reply: TranscriptReply): boolean {
     !value.state?.facts.active &&
     (!value.state || value.state.facts.terminal === true);
 }
+/** Only settled incoming footer records can belong to an assistant outcome. */
+export function isReplyCompletionRecord(reply: TranscriptReply): boolean {
+  return reply.message.role === "context" && !isOutgoingContextReply(reply) &&
+    foldable(reply) && reply.message.parts.length === 1 &&
+    workLogBookkeeping(reply.message.parts[0]) === "completion";
+}
+/** Adjacency alone cannot transfer a completion across a turn or session. */
+export function completionMatchesReply(
+  completion: TranscriptReply,
+  assistant: TranscriptReply,
+): boolean {
+  return assistant.message.role === "assistant" &&
+    completion.message.sessionID === assistant.message.sessionID &&
+    (completion.message.role !== "context" ||
+      completion.message.runStatus?.turnID === undefined ||
+      completion.message.runStatus.turnID ===
+        (assistant.message.replyTo ?? assistant.message.id));
+}
 // Source references and complete facts define equality, never the display title.
 function signature(reply: TranscriptReply): string {
   const { id: _id, ...facts } = reply.message.parts[0];
@@ -244,6 +262,15 @@ export function createRecordProjection(): {
           next.owners[id] = id;
           continue;
         }
+        const completion = isReplyCompletionRecord(reply);
+        if (
+          interval?.completionOf &&
+          (!completion ||
+            !completionMatchesReply(reply, replies[interval.completionOf]))
+        ) {
+          interval = undefined;
+          conversation = undefined;
+        }
         if (!interval) {
           // Paging an older member must not replace the already minted frame.
           let assigned = assignment.get(id);
@@ -272,8 +299,8 @@ export function createRecordProjection(): {
           };
           next.keys.push(key);
           if (
-            !outgoing && conversation &&
-            replies[conversation].message.role === "assistant"
+            completion && conversation &&
+            completionMatchesReply(reply, replies[conversation])
           ) {
             interval.completionOf = conversation;
             next.completions[conversation] = key;

@@ -313,11 +313,36 @@ function runEvidence(message: Message, status: RunStatus): RetryEvidence[] {
   });
 }
 
+/** A duplicate success is not recovery without intervening assistant work. */
+export function shouldPreserveFailedRunStatus(
+  previous: RunStatus | undefined,
+  next: RunStatus,
+  assistantWork: readonly Message[] = [],
+): boolean {
+  return previous?.state === "failed" && next.state === "done" &&
+    previous.turnID === next.turnID &&
+    !assistantWork.some((message) =>
+      message.role === "assistant" &&
+      (message.replyTo ?? message.id) === next.turnID &&
+      [message.time.created, message.time.lastOutput].some((at) =>
+        at !== undefined && at > previous.at && at <= next.at
+      )
+    );
+}
+
 /** A settled execution cannot be reopened by a retained attempt observation. */
-function latestRunStatus(statuses: Iterable<RunStatus>): RunStatus | undefined {
+function latestRunStatus(
+  statuses: Iterable<RunStatus>,
+  assistantWork: readonly Message[],
+): RunStatus | undefined {
   const rank = { running: 0, retrying: 1, done: 2, failed: 3 };
   let latest: RunStatus | undefined;
-  for (const status of statuses) {
+  for (
+    const status of [...statuses].sort((a, b) =>
+      a.at - b.at || rank[a.state] - rank[b.state]
+    )
+  ) {
+    if (shouldPreserveFailedRunStatus(latest, status, assistantWork)) continue;
     const settled = rank[status.state] >= 2;
     const previousSettled = latest && rank[latest.state] >= 2;
     if (
@@ -573,7 +598,12 @@ export function createTranscriptProjection(): TranscriptProjection {
   const runFacts = (turn: string) => {
     const facts = [...(runObservations.get(turn)?.values() ?? [])];
     return {
-      runStatus: latestRunStatus(facts.map(({ status }) => status)),
+      runStatus: latestRunStatus(
+        facts.map(({ status }) => status),
+        (turnMembers.get(`reply:${turn}`) ?? []).map((id) =>
+          state.messagesByID[id]
+        ),
+      ),
       retryEvidence: facts.flatMap(({ evidence }) => evidence),
     };
   };

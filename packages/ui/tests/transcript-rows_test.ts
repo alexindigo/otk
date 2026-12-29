@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertStrictEquals } from "@std/assert";
-import { createTranscriptInteraction, projectTranscript } from "@otk/client";
+import {
+  createTranscriptInteraction,
+  projectIntervalStops,
+  projectTranscript,
+} from "@otk/client";
 import { type Activity, DEFAULT_PREFS, type Message } from "@otk/protocol";
 import { PartRegistry } from "../registries/renderers.ts";
 import {
@@ -219,6 +223,40 @@ Deno.test("D113: a visible compaction remains the only row before a silent compl
   assertEquals(value.boundaries.get("compacted")?.compaction, true);
   assertEquals(value.boundaries.get("compacted")?.phase, "done");
   assertEquals(source.messageIDs, ["compacted", "idle"]);
+});
+
+Deno.test("2.414: mixed completion and helper context keep only the helper on the spine", () => {
+  const completion = record("completed", 3, {
+    title: "Execution succeeded",
+    summary: { kind: "execution", noun: "run", plural: "runs" },
+    completion: { placement: "footer" },
+  });
+  for (const title of ["General finished", "System"]) {
+    const context = record("context", 4, {
+      title,
+      summary: { kind: "subagent", noun: "helper", plural: "helpers" },
+    });
+    const next = { ...footer, id: "next", time: { created: 5, completed: 6 } };
+    const { rows, source } = fixture([footer, completion, context, next]);
+    const value = rows();
+    assertEquals(value.keys, [
+      "reply:answer",
+      "activity:context",
+      "reply:next",
+    ]);
+    assertEquals(value.completions.get("reply:answer")?.members, ["completed"]);
+    assertEquals(source.records.groups["activity:context"].members, [
+      "context",
+    ]);
+    assertEquals(
+      projectIntervalStops(
+        source.records.groups["activity:context"],
+        source.repliesByID,
+      ).map((stop) => stop.label),
+      [title],
+    );
+    assertEquals(source.messagesByID.completed.parts, completion.parts);
+  }
 });
 
 Deno.test("2.306: several gaps behind one reply give one marker that carries the run", () => {

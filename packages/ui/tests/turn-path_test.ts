@@ -37,6 +37,128 @@ function run(overrides: Partial<WorkRun> = {}): WorkRun {
   };
 }
 
+Deno.test("2.414: standalone execution labels clarify success and retain native outcomes and sources", async () => {
+  const { createTranscriptProjection } = await import("@otk/client");
+  for (const outcome of ["succeeded", "interrupted", "failed"] as const) {
+    const title = `Execution ${outcome}`;
+    const source = {
+      kind: "event" as const,
+      payload: JSON.stringify({ outcome }),
+    };
+    const completion = outcome === "succeeded";
+    const message: Message = {
+      id: "execution",
+      sessionID: "session",
+      role: "context",
+      time: { created: 1 },
+      parts: [{
+        id: "execution-part",
+        kind: "external",
+        name: "native/idle",
+        source,
+        activity: {
+          title,
+          kindLabel: "Execution",
+          summary: { kind: "execution", noun: "run", plural: "runs" },
+          layout: "row",
+          category: "record",
+          tone: outcome === "failed" ? "error" : "normal",
+          detail: outcome === "failed"
+            ? "ECONNRESET"
+            : outcome === "interrupted"
+            ? "Stopped by user"
+            : undefined,
+          ...(completion
+            ? { completion: { placement: "footer" as const } }
+            : {}),
+        },
+      }],
+    };
+    // A later system record makes an otherwise silent unowned completion visible.
+    const system: Message = {
+      ...message,
+      id: "system",
+      time: { created: 2 },
+      parts: [{
+        id: "system-part",
+        kind: "text",
+        blocks: [],
+        synthetic: true,
+      }],
+    };
+    const p = createTranscriptProjection();
+    p.reset([message, system]);
+    const group = p.state.records.groups[p.state.records.owners.execution];
+    const [stop] = projectIntervalStops(group, p.state.repliesByID);
+    assertEquals(
+      stop.label,
+      completion
+        ? "Run completed (no reply)"
+        : `${title} · ${
+          outcome === "failed" ? "ECONNRESET" : "Stopped by user"
+        }`,
+    );
+    assertEquals(
+      stop.executionState,
+      outcome === "failed" ? "failed" : "completed",
+    );
+    assertEquals(stop.records?.[0].part, message.parts[0]);
+    assertEquals(
+      stop.records?.[0].part.kind === "external" &&
+        stop.records[0].part.activity?.title,
+      title,
+    );
+    assertEquals(
+      stop.records?.[0].part.kind === "external" && stop.records[0].part.source,
+      source,
+    );
+  }
+});
+
+Deno.test("2.414: standaloneExecutionStopLabel only changes a successful execution completion", async () => {
+  const {
+    standaloneExecutionStopLabel,
+    projectContextRecordStop,
+    createTranscriptProjection,
+  } = await import("@otk/client");
+  const p = createTranscriptProjection();
+  p.reset([{
+    id: "success",
+    sessionID: "session",
+    role: "context",
+    time: { created: 1 },
+    parts: [{
+      id: "part",
+      kind: "external",
+      name: "idle",
+      activity: {
+        title: "Execution succeeded",
+        kindLabel: "Execution",
+        layout: "row",
+        tone: "normal",
+        category: "record",
+        summary: { kind: "execution", noun: "run", plural: "runs" },
+        completion: { placement: "footer" },
+      },
+    }],
+  }]);
+  const native = projectContextRecordStop(
+    "success",
+    p.state.repliesByID.success,
+    "group",
+  );
+  assertEquals(native.label, "Execution succeeded");
+  assertEquals(standaloneExecutionStopLabel(native), "Execution succeeded");
+  assertEquals(
+    standaloneExecutionStopLabel({ ...native, completion: true }),
+    "Run completed (no reply)",
+  );
+  assertEquals(
+    standaloneExecutionStopLabel({ ...native, completion: true, records: [] }),
+    "Execution succeeded",
+  );
+});
+
 Deno.test("turnPathRunStop formats action, repeated count, delegation agent, and failure reason", () => {
   const action = turnPathRunStop("reply:u1", run());
   assertEquals(action, {
