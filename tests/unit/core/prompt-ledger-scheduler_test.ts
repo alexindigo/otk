@@ -7,6 +7,7 @@ import type {
 } from "@otk/protocol";
 import {
   activityEvidence,
+  BLOCKER_RECHECK_DELAYS_MS,
   blockerCleared,
   decideDelivery,
   handedAtOnce,
@@ -14,6 +15,9 @@ import {
   inFlightReason,
   inherited,
   nativeIdle,
+  nextBlockerRecheckDelay,
+  normalizedActivityForEvidence,
+  promptSelectionIdle,
   type SchedulingRecord,
 } from "../../../core/features/prompt-ledger/scheduler.ts";
 
@@ -246,17 +250,111 @@ Deno.test("a later prompt inherits a session-wide reason, otherwise waits for th
   assertEquals(inherited({ phase: "admitted" }), "earlier-prompt");
 });
 
-Deno.test("V1's qualified idle ignores nothing native and nothing of OTK's own", () => {
+Deno.test("nativeIdle stays conservative for recovery while promptSelectionIdle ignores background jobs in completion.pending", () => {
   assertEquals(nativeIdle(metadata("idle")), true);
   assertEquals(nativeIdle(metadata("busy")), false);
   assertEquals(nativeIdle(helpers), false);
+  const idleWithBg = metadata("idle", {
+    activity: {
+      completion: {
+        pending: ["result:bg-shell-1", "unconfirmed-result:bg-subagent-2"],
+      },
+    },
+  } as Partial<IndexMetadata>);
+  assertEquals(nativeIdle(idleWithBg), false);
+  assertEquals(promptSelectionIdle(idleWithBg), true);
+  const idleWithContinuation = metadata("idle", {
+    activity: { completion: { pending: [], continuation: ["c"] } },
+  } as Partial<IndexMetadata>);
+  assertEquals(nativeIdle(idleWithContinuation), false);
+  assertEquals(promptSelectionIdle(idleWithContinuation), false);
+  assertEquals(nativeIdle(undefined), false);
+  assertEquals(promptSelectionIdle(undefined), false);
+});
+
+Deno.test("2.407: background jobs in completion.pending do not hold blockerCleared or idle delivery", () => {
+  const idleWithBackground = metadata("idle", {
+    activity: {
+      completion: {
+        pending: ["result:bg-1", "unconfirmed-result:bg-2"],
+        continuation: [],
+      },
+    },
+  });
+  const idleWithContinuation = metadata("idle", {
+    activity: {
+      completion: {
+        pending: ["native-admission"],
+        continuation: ["native-admission"],
+      },
+    },
+  });
+  const block = { reason: "selection-change" as const, since: 2 };
   assertEquals(
-    nativeIdle(metadata("idle", {
-      activity: { completion: { pending: [], continuation: ["c"] } },
-    } as Partial<IndexMetadata>)),
+    blockerCleared(block, {
+      metadata: idleWithBackground,
+      activityRevision: 3,
+    }),
+    true,
+  );
+  assertEquals(
+    blockerCleared(block, {
+      metadata: idleWithContinuation,
+      activityRevision: 3,
+    }),
     false,
   );
-  assertEquals(nativeIdle(undefined), false);
+  const blocked: SchedulingRecord = {
+    ...record("a", { phase: "waiting", reason: "selection-change" }),
+    blocker: block,
+  };
+  assertEquals(
+    decideDelivery(blocked, [], v2, {
+      ...facts(idleWithBackground),
+      activityRevision: 3,
+    }),
+    { kind: "hand", mode: "queue" },
+  );
+  assertEquals(
+    decideDelivery(record("a"), [], v1, facts(idleWithBackground)),
+    { kind: "hand", mode: "idle" },
+  );
+});
+
+Deno.test("2.407 nextBlockerRecheckDelay schedules bounded rechecks only when turn-idle and not yet cleared", () => {
+  const block = { reason: "selection-change" as const, since: 2 };
+  assertEquals(
+    nextBlockerRecheckDelay(
+      block,
+      { metadata: metadata("busy"), activityRevision: 2 },
+      0,
+    ),
+    undefined,
+  );
+  assertEquals(
+    nextBlockerRecheckDelay(
+      block,
+      { metadata: metadata("idle"), activityRevision: 3 },
+      0,
+    ),
+    undefined,
+  );
+  assertEquals(
+    nextBlockerRecheckDelay(
+      block,
+      { metadata: metadata("idle"), activityRevision: 2 },
+      0,
+    ),
+    BLOCKER_RECHECK_DELAYS_MS[0],
+  );
+  assertEquals(
+    nextBlockerRecheckDelay(
+      block,
+      { metadata: metadata("idle"), activityRevision: 2 },
+      BLOCKER_RECHECK_DELAYS_MS.length,
+    ),
+    undefined,
+  );
 });
 
 Deno.test("a command or shell record is handed at once, past a reply, the queue and a question", () => {
@@ -422,12 +520,59 @@ Deno.test("heldBlocker restores a selection wait without memory as needing only 
   );
 });
 
-Deno.test("activity evidence ignores attention, titles and timestamps", () => {
+Deno.test("activity evidence ignores attention, titles, timestamps and completion.pending bookkeeping, and tracks continuations and native agent changes", () => {
   const busy = metadata("busy");
   assertEquals(activityEvidence(asking("busy")), activityEvidence(busy));
   assertEquals(
     activityEvidence({ ...busy, title: "Renamed", timeUpdated: 99 }),
     activityEvidence(busy),
+  );
+  assertEquals(
+    activityEvidence({
+      ...busy,
+      activity: {
+        completion: {
+          pending: ["start:uuid-1", "native-confirmation", "result:bg-1"],
+          continuation: [],
+          confirmed: 42,
+        },
+      },
+    }),
+    activityEvidence(busy),
+  );
+  assertEquals(
+    normalizedActivityForEvidence({
+      terminal: 100,
+      completion: {
+        pending: ["start:uuid-1", "native-confirmation", "result:bg-1"],
+        continuation: ["native-admission"],
+        confirmed: 100,
+      },
+    }),
+    {
+      terminal: 100,
+      completion: { continuation: ["native-admission"] },
+    },
+  );
+  assertEquals(
+    normalizedActivityForEvidence({
+      completion: {
+        pending: ["start:uuid-1", "native-confirmation"],
+        continuation: [],
+        confirmed: 100,
+      },
+    }),
+    null,
+  );
+  assertEquals(
+    activityEvidence(
+      metadata("idle", {
+        activity: {
+          completion: { pending: [], continuation: ["native-admission"] },
+        },
+      }),
+    ) === activityEvidence(metadata("idle")),
+    false,
   );
   assertEquals(
     activityEvidence(busy) === activityEvidence(metadata("idle")),
@@ -436,6 +581,11 @@ Deno.test("activity evidence ignores attention, titles and timestamps", () => {
   assertEquals(
     activityEvidence(busy) ===
       activityEvidence({ ...busy, activityAuthority: "stale" }),
+    false,
+  );
+  assertEquals(
+    activityEvidence({ ...busy, agent: "build" }) ===
+      activityEvidence({ ...busy, agent: "plan" }),
     false,
   );
   assertEquals(activityEvidence(undefined), "null");
