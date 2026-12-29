@@ -131,6 +131,50 @@ type Command = ToWorker extends infer T
 /** An intentional lifecycle change, distinct from a caller abort or worker failure. */
 class ReaderGenerationEnded extends StoppedError {}
 
+/** Race a shared readiness wait against caller cancellation without aborting it. */
+export function awaitWithSignal<T>(
+  work: Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (!signal) return work;
+  if (signal.aborted) {
+    void work.catch(() => {});
+    return Promise.reject(signal.reason);
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      reject(signal.reason);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    void work.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+        if (signal.aborted) reject(signal.reason);
+        else resolve(value);
+      },
+      (error) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+        reject(signal.aborted ? signal.reason : error);
+      },
+    );
+  });
+}
+
+/** An intentional reader replacement must not trigger a competing #retire(). */
+export function shouldRetireWorkerFailure(
+  error: unknown,
+  replacing: boolean,
+): boolean {
+  return !replacing && !(error instanceof StoppedError);
+}
+
 /** Serving-isolate transport only. All native and derived SQLite stays in the worker. */
 export class DigestBridge implements DigestPort {
   readonly reportsAdmission = true;
@@ -274,10 +318,22 @@ export class DigestBridge implements DigestPort {
   }
   #retire(worker: Worker, error: Error): void {
     if (worker !== this.#worker) return;
+    if (this.#replacement) {
+      // Replacement already owns retiring this worker and opening its successor.
+      // Terminating on an unexpected error during replacement must settle the
+      // stop join without clearing #start or allowing a concurrent #open().
+      this.#worker = undefined;
+      this.#running = false;
+      this.#opening?.abort(error);
+      worker.terminate();
+      this.#fail(error);
+      return;
+    }
     const identities = [...this.#sequences.keys()];
     this.#sequences.clear();
     this.#worker = undefined;
     this.#running = false;
+    this.#opening?.abort(error);
     this.#start = undefined;
     // The failed worker may have missed native events after its last ready
     // publication. Reconcile those same known identities, not a catalog scan.
@@ -319,6 +375,9 @@ export class DigestBridge implements DigestPort {
     this.#retry = undefined;
     return this.#start ??= this.#open();
   }
+  #awaitStart(signal: AbortSignal): Promise<void> {
+    return awaitWithSignal(this.start(), signal);
+  }
 
   #replaceReader(worker: Worker): void {
     if (this.#stop || this.#replacement || worker !== this.#worker) return;
@@ -342,20 +401,26 @@ export class DigestBridge implements DigestPort {
       },
       reject: gate.reject,
     });
-    this.#replacement = joinReaderWorker(gate.promise, worker).then(
+    const replacement = this.#replacement = joinReaderWorker(
+      gate.promise,
+      worker,
+    ).then(
       function closed() {},
       this.options.diagnostic,
     ).finally(() => {
       this.#pending.delete(id);
       if (this.#worker === worker) this.#worker = undefined;
       this.#sequences.clear();
-      this.#replacement = undefined;
+      if (this.#replacement === replacement) this.#replacement = undefined;
     });
-    this.#start = this.#replacement.then(() => {
-      if (this.#stop) return;
-      return this.#open();
-    });
-    void this.#start.catch(this.options.diagnostic);
+    const start: Promise<void> = this.#start = replacement.then(
+      (): Promise<void> | void => {
+        if (this.#stop) return;
+        if (this.#start !== start) return this.#start;
+        return this.#open();
+      },
+    );
+    void start.catch(this.options.diagnostic);
   }
 
   /** The host starts native authority with the matching report stream. */
@@ -391,7 +456,11 @@ export class DigestBridge implements DigestPort {
       },
       { signal: opening.signal },
     ) as DigestNativeConfig;
-    this.#opening = undefined;
+    if (this.#opening === opening) this.#opening = undefined;
+    if (this.#stop || opening.signal.aborted) {
+      throw new ReaderGenerationEnded("Digest bridge stopped");
+    }
+    this.#worker?.terminate();
     this.options.admission?.();
     this.#run = crypto.randomUUID();
     const worker = this.#worker = new Worker(
@@ -657,16 +726,24 @@ export class DigestBridge implements DigestPort {
       }
     };
     const cancel = () => {
+      if (!worker || worker !== this.#worker) return;
       if (command.t === "read") {
-        this.#worker?.postMessage(
-          { t: "read.cancel", run: this.#run, id } satisfies ToWorker,
+        worker.postMessage(
+          { t: "read.cancel", run, id } satisfies ToWorker,
         );
-      } else this.#post({ t: "cancel", request: id });
+      } else {
+        worker.postMessage(
+          { t: "cancel", run, id: ++this.#id, request: id } satisfies ToWorker,
+        );
+      }
     };
     const abort = () => {
       if (this.#pending.delete(id)) {
-        cancel();
-        gate.reject(signal.reason);
+        try {
+          cancel();
+        } finally {
+          gate.reject(signal.reason);
+        }
       }
     };
     signal.addEventListener("abort", abort, { once: true });
@@ -723,7 +800,11 @@ export class DigestBridge implements DigestPort {
     signal: AbortSignal,
     lane: import("@otk/harness").NativeReadLane,
   ): Promise<() => void> {
-    await this.start();
+    await this.#awaitStart(signal);
+    signal.throwIfAborted();
+    if (this.#stop || this.#replacement || !this.#worker) {
+      throw new ReaderGenerationEnded("Reader generation replaced");
+    }
     const worker = this.#worker, run = this.#run;
     const request = this.#id + 1;
     await this.#request(
@@ -746,7 +827,7 @@ export class DigestBridge implements DigestPort {
     signal: AbortSignal,
     retained = false,
   ): Promise<void> {
-    await this.start();
+    await this.#awaitStart(signal);
     await this.#lease(
       `hydrate:${retained}:${JSON.stringify([...new Set(ids)].sort())}`,
       signal,
@@ -764,7 +845,7 @@ export class DigestBridge implements DigestPort {
     input: import("@otk/harness").ProjectEvidenceRequest,
     signal: AbortSignal,
   ): Promise<import("@otk/harness").ProjectEvidence> {
-    await this.start();
+    await this.#awaitStart(signal);
     return await this.#request(
       { t: "projects.evidence", input },
       signal,
@@ -782,7 +863,7 @@ export class DigestBridge implements DigestPort {
   ): Promise<
     { projects: import("@otk/harness").ProjectSeed[]; hints?: string[] }
   > {
-    await this.start();
+    await this.#awaitStart(signal);
     this.#connect(connection);
     return await this.#lease(
       `projects:${connection}:${directory ?? ""}`,
@@ -839,7 +920,7 @@ export class DigestBridge implements DigestPort {
     { entries: SessionMetadata[]; authoritative: boolean; hints?: string[] }
   > {
     this.#catalogRequested = true;
-    await this.start();
+    await this.#awaitStart(signal);
     this.#connect(connection);
     return await this.#lease(`catalog:${connection}`, signal, (owned) => {
       const entries: SessionMetadata[] = [], hints: string[] = [];
@@ -890,7 +971,7 @@ export class DigestBridge implements DigestPort {
     turnID: string,
     signal: AbortSignal,
   ): Promise<TurnUsageSnapshot> {
-    await this.start();
+    await this.#awaitStart(signal);
     return await this.#lease(
       `detail:${JSON.stringify([sessionID, turnID])}`,
       signal,
@@ -945,7 +1026,7 @@ export class DigestBridge implements DigestPort {
     signal: AbortSignal,
   ): Promise<SessionMetadata[]> {
     signal.throwIfAborted();
-    await this.start();
+    await this.#awaitStart(signal);
     return await this.#request(
       { t: "retained.list", input },
       signal,
@@ -1130,7 +1211,7 @@ export class DigestBridge implements DigestPort {
       : controller.signal;
     try {
       signal.throwIfAborted();
-      await this.start();
+      await this.#awaitStart(signal);
       signal.throwIfAborted();
       const codec = (kind === "reader.foreground"
         ? readerReadCodec
@@ -1198,7 +1279,7 @@ export class DigestBridge implements DigestPort {
     _boundary?: import("@otk/harness").DigestBoundary,
     foreground?: boolean,
   ): Promise<import("@otk/harness").TranscriptMetadata> {
-    await this.start();
+    await this.#awaitStart(signal);
     return await this.#lease(
       `transcript:${JSON.stringify([sessionID, turns, cutoff, foreground])}`,
       signal,
@@ -1312,7 +1393,10 @@ export class DigestBridge implements DigestPort {
             } else this.#deletions.set(value.sessionID, value);
           }
         }
-        if (worker && worker === this.#worker && !this.#stop) {
+        if (
+          worker && worker === this.#worker && !this.#stop &&
+          shouldRetireWorkerFailure(error, !!this.#replacement)
+        ) {
           this.#retire(
             worker,
             error instanceof Error ? error : new Error(String(error)),
@@ -1340,7 +1424,10 @@ export class DigestBridge implements DigestPort {
         ? this.catalog(this.#connection, signal)
         : this.projects(this.#connection, signal)).catch(
           (error) => {
-            if (worker && worker === this.#worker && !this.#stop) {
+            if (
+              worker && worker === this.#worker && !this.#stop &&
+              shouldRetireWorkerFailure(error, !!this.#replacement)
+            ) {
               this.#retire(
                 worker,
                 error instanceof Error ? error : new Error(String(error)),
