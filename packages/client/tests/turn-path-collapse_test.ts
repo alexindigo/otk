@@ -14,6 +14,51 @@ import {
 } from "../turn-path-collapse.ts";
 import { createTranscriptProjection } from "../transcript-projection.ts";
 
+Deno.test("2.416: unknown zero creation times never extend collapsed timing to the Unix epoch", () => {
+  const start = Date.parse("2026-12-29T13:29:00-08:00");
+  const records = [
+    {
+      messageID: "unknown",
+      time: 0,
+      part: { kind: "meta" as const, id: "unknown" },
+    },
+    {
+      messageID: "first",
+      time: start,
+      part: { kind: "meta" as const, id: "first" },
+    },
+    {
+      messageID: "last",
+      time: start + 4000,
+      part: { kind: "meta" as const, id: "last" },
+    },
+  ];
+  assertEquals(
+    summarizeTurnStepTiming([{ kind: "event", records }]),
+    { startedAt: start, durationMs: 4000 },
+  );
+  assertEquals(
+    summarizeTurnStepTiming([{
+      kind: "event",
+      startedAt: 0,
+      records: records.slice(1),
+    }]),
+    { startedAt: start, durationMs: 4000 },
+  );
+  assertEquals(
+    summarizeTurnStepTiming([{
+      kind: "event",
+      startedAt: 0,
+      records: [records[0]],
+    }]),
+    { startedAt: undefined, durationMs: undefined },
+  );
+  assertEquals(
+    summarizeTurnStepTiming([{ kind: "tool", startedAt: 0, durationMs: 500 }]),
+    { startedAt: undefined, durationMs: 500 },
+  );
+});
+
 Deno.test("2.416: collapsed timing includes all coalesced event record timestamps", () => {
   const records = [
     {

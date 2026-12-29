@@ -289,7 +289,10 @@ export function summarizeTurnStepTiming(
       knownDurationSum += duration;
       hasKnownDuration = true;
     }
-    if (stop.startedAt !== undefined && Number.isFinite(stop.startedAt)) {
+    if (
+      stop.startedAt !== undefined && Number.isFinite(stop.startedAt) &&
+      stop.startedAt > 0
+    ) {
       minStart = Math.min(minStart, stop.startedAt);
       maxEnd = Math.max(
         maxEnd,
@@ -297,7 +300,7 @@ export function summarizeTurnStepTiming(
       );
     }
     for (const record of stop.records ?? []) {
-      if (!Number.isFinite(record.time)) continue;
+      if (!Number.isFinite(record.time) || record.time <= 0) continue;
       minStart = Math.min(minStart, record.time);
       maxEnd = Math.max(maxEnd, record.time);
     }
