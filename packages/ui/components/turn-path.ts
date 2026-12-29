@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 export {
   coalesceSkillStops,
+  coalesceTurnPathStops,
   equalTurnPathConnections,
   formatTurnPathTiming,
   intervalRecordCategory,
@@ -20,12 +21,14 @@ export {
   skillStopPayload,
   type TurnPathCollapsedPart,
   turnPathErrorStop,
+  type TurnPathExecutionState,
   type TurnPathKind,
   type TurnPathRecord,
   type TurnPathRowConnections,
   turnPathRowConnections,
   turnPathRowConnectionsByKey,
   turnPathRunStop,
+  turnPathRunStops,
   type TurnPathSkill,
   type TurnPathStop,
   turnPathStopAction,

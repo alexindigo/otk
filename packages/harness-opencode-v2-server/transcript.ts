@@ -130,6 +130,12 @@ interface Baseline {
   /** Latest causal turn anchor (real user prompt or turn-triggering synthetic),
    * separate from `prompt` (real user prompt for Timeline/composer/Undo). */
   turnAnchor?: string;
+  /** Currently open turn ID for live mid-turn system/permission attachment. */
+  openTurn?: string;
+  /** Incremented whenever a live event mutates `openTurn`, fencing async
+   * snapshot/facts reads so stale pre-await `metadata.openTurn` cannot
+   * overwrite a newer live execution-end or turn-opening event. */
+  openTurnRevision?: number;
   contexts: Map<string, MessageContext>;
   questionWatch?: QuestionTurnWatch;
   /** Monotone API presentation frontier; events never scan acquired history. */
@@ -143,6 +149,30 @@ interface CursorPrefetch {
   session: string;
   controller: AbortController;
   promise: Promise<PrefetchPage | undefined>;
+}
+
+/** Whether an async facts/page snapshot's `metadata.openTurn` may still be
+ * applied to the baseline (true only when no live event mutated `openTurn`
+ * since the snapshot read began). */
+export function shouldApplyOpenTurnSnapshot(
+  beforeRevision: number,
+  currentRevision: number,
+): boolean {
+  return beforeRevision === currentRevision;
+}
+
+/** Resolve the open turn ID for a live mid-turn observation (permission
+ * settlement, retry schedule, or instructions update); returns undefined when
+ * no turn is active so pre-prompt / post-idle records stay unattached. */
+export function resolveActiveTurnReplyTo(input: {
+  existingReplyTo?: string;
+  liveReplyTo?: string;
+  assistantReplyTo?: string;
+  eventParentID?: string;
+  openTurn?: string;
+}): string | undefined {
+  return input.existingReplyTo ?? input.liveReplyTo ??
+    input.assistantReplyTo ?? input.eventParentID ?? input.openTurn;
 }
 
 /** Compute monotonic live sourceOrder when a native event lacks a durable
@@ -752,6 +782,7 @@ export class Transcript {
             return true;
           };
           const publish = async (rows: NativeMessage[]) => {
+            const openTurnRevision = baseline.openTurnRevision ?? 0;
             const facts = await this.#facts({
               sessionID: id,
               messages: rows.map((r) => r.id),
@@ -759,7 +790,7 @@ export class Transcript {
               purpose: "history",
             }, signal);
             signal.throwIfAborted();
-            this.#acceptFacts(baseline, facts);
+            this.#acceptFacts(baseline, facts, openTurnRevision);
             for (const raw of rows) {
               // Fine replacement owns its missing source, including failed
               // checkpoints. History discovery cannot become an implicit Retry.
@@ -1200,6 +1231,26 @@ export class Transcript {
     if (!view) throw sourceFailure("item");
     return view;
   }
+  #activeTurnReplyTo(
+    id: string,
+    event: V2Event,
+    assistant: string | undefined,
+    existingReplyTo?: string,
+  ): string | undefined {
+    const live = assistant
+      ? this.#live.get(assistant)
+      : [...this.#live.values()].findLast((entry) => entry.session === id);
+    const baseline = this.#baselines.get(id);
+    return resolveActiveTurnReplyTo({
+      existingReplyTo,
+      liveReplyTo: live?.context.replyTo ?? live?.raw.id,
+      assistantReplyTo: assistant
+        ? baseline?.contexts.get(assistant)?.replyTo
+        : undefined,
+      eventParentID: text(record(event.metadata).parentID),
+      openTurn: baseline?.openTurn,
+    });
+  }
   #assistantContext(
     id: string,
     messageID: string,
@@ -1359,7 +1410,19 @@ export class Transcript {
     baseline.contexts.set(id, context);
     baseline.order = Math.max(baseline.order ?? 0, context.order);
   }
-  #acceptFacts(baseline: Baseline, facts: TranscriptFacts): void {
+  #setLiveOpenTurn(
+    baseline: Baseline | undefined,
+    openTurn: string | undefined,
+  ): void {
+    if (!baseline) return;
+    baseline.openTurn = openTurn;
+    baseline.openTurnRevision = (baseline.openTurnRevision ?? 0) + 1;
+  }
+  #acceptFacts(
+    baseline: Baseline,
+    facts: TranscriptFacts,
+    openTurnRevision?: number,
+  ): void {
     if (baseline.source && baseline.source !== facts.source) {
       this.invalidate(ids.encode(baseline.raw.id));
       throw new HarnessError(
@@ -1382,6 +1445,15 @@ export class Transcript {
     // A live step can have arrived while this first capture was still reading.
     baseline.prompt = currentPrompt(baseline.raw, facts.metadata.prompt);
     baseline.turnAnchor = facts.metadata.turnAnchor ?? baseline.prompt?.id;
+    if (
+      openTurnRevision === undefined ||
+      shouldApplyOpenTurnSnapshot(
+        openTurnRevision,
+        baseline.openTurnRevision ?? 0,
+      )
+    ) {
+      baseline.openTurn = facts.metadata.openTurn;
+    }
     for (const [id, context] of Object.entries(facts.contexts)) {
       const live = this.#live.get(id);
       const nativeParent = baseline.contexts.get(id)?.nativeParent ??
@@ -2411,6 +2483,7 @@ export class Transcript {
         }
         : await this.#baseline(id, signal);
       const owner = baseline;
+      const openTurnRevision = owner.openTurnRevision ?? 0;
       signal = AbortSignal.any([
         signal,
         owner.controller.signal,
@@ -2468,7 +2541,7 @@ export class Transcript {
             "History source changed during archive capture",
           );
         }
-      } else this.#acceptFacts(owner, facts);
+      } else this.#acceptFacts(owner, facts, openTurnRevision);
       // Normalize native failures once for both read-only archives and live
       // materialization. Only the live owner may retain or announce the result.
       const failures = new Map<string, Message>();
@@ -2858,6 +2931,14 @@ export class Transcript {
         const prompt = currentPrompt(owner.raw, facts.metadata.prompt);
         owner.prompt = prompt;
         owner.turnAnchor = facts.metadata.turnAnchor ?? prompt?.id;
+        if (
+          shouldApplyOpenTurnSnapshot(
+            openTurnRevision,
+            owner.openTurnRevision ?? 0,
+          )
+        ) {
+          owner.openTurn = facts.metadata.openTurn;
+        }
         if (contract && questionTurns?.length) {
           (owner.questionWatch ??= new QuestionTurnWatch()).seed(
             prompt?.id,
@@ -2923,6 +3004,7 @@ export class Transcript {
       let latestPrompt = facts.metadata.prompt;
       let latestTurnAnchor = facts.metadata.turnAnchor ??
         facts.metadata.prompt?.id;
+      let latestOpenTurn = facts.metadata.openTurn;
       for (const { event } of catchup) {
         items = overlay(items, event);
         if (event.op === "message.upsert" && isRealPrompt(event.message)) {
@@ -2933,6 +3015,12 @@ export class Transcript {
             variant: event.message.variant,
           };
           latestTurnAnchor = event.message.id;
+          latestOpenTurn = event.message.id;
+        } else if (
+          event.op === "message.upsert" &&
+          event.message.role === "assistant"
+        ) {
+          latestOpenTurn = event.message.replyTo ?? event.message.id;
         } else if (
           event.op === "message.upsert" &&
           event.message.role === "context" &&
@@ -2945,6 +3033,17 @@ export class Transcript {
           )
         ) {
           latestTurnAnchor = event.message.id;
+          latestOpenTurn = event.message.id;
+        } else if (
+          event.op === "message.upsert" &&
+          event.message.role === "context" &&
+          (event.message.source?.kind === "opencode-v2/idle" ||
+            event.message.source?.kind === "opencode-v2/compaction" ||
+            event.message.source?.kind === "opencode-v2/agent-switched" ||
+            event.message.source?.kind === "opencode-v2/model-switched" ||
+            event.message.source?.kind === "opencode-v2/location-switched")
+        ) {
+          latestOpenTurn = undefined;
         }
         if (
           !cutoff && event.op === "session.selection" &&
@@ -2996,6 +3095,7 @@ export class Transcript {
       // Live selection events may update the baseline, never a published page.
       owner.prompt = result.prompt && { ...result.prompt };
       owner.turnAnchor = latestTurnAnchor ?? owner.prompt?.id;
+      owner.openTurn = latestOpenTurn;
       if (questionTurns?.length) {
         (owner.questionWatch ??= new QuestionTurnWatch()).seed(
           result.prompt?.id,
@@ -3842,10 +3942,20 @@ export class Transcript {
           event.type,
         )
       ) {
+        const replyTo = event.type === "permission.replied"
+          ? this.#activeTurnReplyTo(
+            id,
+            event,
+            assistant,
+            previous?.outcome?.role === "context"
+              ? previous.outcome.replyTo
+              : undefined,
+          )
+          : undefined;
         await this.#observe(
           id,
           requestID,
-          requestOutcome(event, id, requestID, previous?.request),
+          requestOutcome(event, id, requestID, previous?.request, replyTo),
           previous,
           undefined,
           signal,
@@ -3862,14 +3972,14 @@ export class Transcript {
       const outcome = lifecycleRecord(
         event,
         id,
-        (previous?.outcome?.role === "context"
-          ? previous.outcome.runStatus?.turnID
-          : undefined) ??
-          live?.context.replyTo ??
-          (assistant
-            ? this.#baselines.get(id)?.contexts.get(assistant)?.replyTo
-            : undefined) ??
-          text(record(event.metadata).parentID),
+        this.#activeTurnReplyTo(
+          id,
+          event,
+          assistant,
+          previous?.outcome?.role === "context"
+            ? previous.outcome.runStatus?.turnID
+            : undefined,
+        ),
       );
       await this.#observe(
         id,
@@ -3901,6 +4011,7 @@ export class Transcript {
     if (
       /^session\.execution\.(succeeded|failed|interrupted)$/.test(event.type)
     ) {
+      this.#setLiveOpenTurn(this.#baselines.get(id), undefined);
       this.#clearRetry(id);
     }
     if (
@@ -4026,10 +4137,19 @@ export class Transcript {
       const baseline = this.#baselines.get(id);
       if (baseline && isTurnAnchorMessage(raw)) {
         baseline.turnAnchor = raw.id;
+        this.#setLiveOpenTurn(baseline, raw.id);
       }
+      const baseContext = contextFor(raw.id);
+      const context = raw.type === "system"
+        ? {
+          ...baseContext,
+          replyTo: this.#activeTurnReplyTo(id, event, assistant),
+        }
+        : baseContext;
+      if (raw.type === "system") this.#context(baseline, raw.id, context);
       this.#publish(id, {
         op: "message.upsert",
-        message: mapMessage(raw, id, contextFor(raw.id))!,
+        message: mapMessage(raw, id, context)!,
       });
       this.changed(id);
       return;
@@ -4101,6 +4221,7 @@ export class Transcript {
         time: previous?.time ?? { created: event.created ?? Date.now() },
       } as Extract<NativeMessage, { type: "compaction" }>;
       this.#compactions.set(id, structuredClone(raw));
+      this.#setLiveOpenTurn(this.#baselines.get(id), undefined);
       const message = this.#map(
         raw,
         id,
@@ -4120,6 +4241,7 @@ export class Transcript {
         });
       }
       if (baseline) {
+        this.#setLiveOpenTurn(baseline, undefined);
         // Update even offscreen. Replacing raw also fences an in-flight
         // presentation built before the native switch.
         replaceBaselineSession(
@@ -4172,6 +4294,7 @@ export class Transcript {
         });
       }
       if (baseline) {
+        this.#setLiveOpenTurn(baseline, undefined);
         baseline.raw.location = d.location as NativeSession["location"];
         baseline.raw.projectID = d.projectID as NativeSession["projectID"];
         baseline.raw.subpath = d.subpath as NativeSession["subpath"];
@@ -4267,6 +4390,7 @@ export class Transcript {
           terminal: undefined,
         };
       this.#context(baseline, messageID, context);
+      this.#setLiveOpenTurn(baseline, context.replyTo ?? messageID);
       const endedParts = existing?.endedParts ?? new Set<string>();
       this.#live.set(messageID, { session: id, raw, context, endedParts });
       if (this.#reports) {
@@ -4641,6 +4765,7 @@ export class Transcript {
     }
     const baseline = await this.#baseline(id, signal);
     signal.throwIfAborted();
+    const openTurnRevision = baseline.openTurnRevision ?? 0;
     const facts = await this.#facts({
       sessionID: id,
       messages: [raw.id],
@@ -4649,7 +4774,7 @@ export class Transcript {
     signal.throwIfAborted();
     const context = facts.contexts[raw.id];
     if (context) {
-      this.#acceptFacts(baseline, facts);
+      this.#acceptFacts(baseline, facts, openTurnRevision);
       const message = await this.#mapWithHelperEdges(raw, id, context, signal);
       if (message) this.#publish(id, { op: "message.upsert", message });
     }

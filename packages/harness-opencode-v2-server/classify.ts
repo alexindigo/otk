@@ -587,6 +587,7 @@ function deriveMessage(
     return {
       ...common,
       role: "context",
+      ...(context.replyTo ? { replyTo: context.replyTo } : {}),
       parts: [activityPart(raw, {
         kindLabel: "System",
         summary: {
@@ -1099,6 +1100,7 @@ export function requestOutcome(
   sessionID: string,
   requestID: string,
   request: Record<string, unknown> | undefined,
+  replyTo?: string,
 ): Message {
   const cancelled = event.type === "form.cancelled",
     permission = event.type === "permission.replied",
@@ -1120,6 +1122,7 @@ export function requestOutcome(
     id: `request:${requestID}`,
     sessionID,
     role: "context",
+    ...(permission && replyTo ? { replyTo } : {}),
     time: { created: event.created ?? Date.now() },
     source,
     parts: [{

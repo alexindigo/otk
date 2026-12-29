@@ -23,12 +23,15 @@ interface WorkRun {
   partIDs: readonly string[];
   start?: number;
   end?: number;
+  live?: boolean;
   failed: boolean;
   failureReason?: string;
   repeatedFailure?: { readonly caption: string };
   child?: string;
   agent?: string;
 }
+
+export type TurnPathExecutionState = "live" | "completed" | "failed";
 
 export type TurnPathKind =
   | "reply"
@@ -84,6 +87,10 @@ export interface TurnPathStop {
   skill?: TurnPathSkill;
   /** Skill payloads in chronological order for a coalesced `"skill"` stop. */
   skills?: readonly TurnPathSkill[];
+  /** Explicit neutral execution state carried from WorkRun or context Activity. */
+  executionState?: TurnPathExecutionState;
+  /** Explicit underlying occurrence count (tool parts, records, or skills). */
+  occurrenceCount?: number;
   /** Real start timestamp (epoch ms) when known. */
   startedAt?: number;
   /** Real elapsed duration in ms when known. */
@@ -153,25 +160,29 @@ function partOrdinals(
   ordinals: Map<string, number>;
   partsByID: Map<string, Part>;
   messageIDs: Map<string, string>;
+  partTimes: Map<string, number>;
   firstProse: number;
 } {
   const ordinals = new Map<string, number>();
   const partsByID = new Map<string, Part>();
   const messageIDs = new Map<string, string>();
+  const partTimes = new Map<string, number>();
   let index = 0;
   let firstProse = Infinity;
   for (const segment of segments) {
+    const created = segment.created ?? segment.time?.created;
     for (const part of segment.parts) {
       ordinals.set(part.id, index);
       partsByID.set(part.id, part);
       messageIDs.set(part.id, segment.messageID);
+      if (created !== undefined) partTimes.set(part.id, created);
       if (part.kind === "text" && firstProse === Infinity) {
         firstProse = index;
       }
       index++;
     }
   }
-  return { ordinals, partsByID, messageIDs, firstProse };
+  return { ordinals, partsByID, messageIDs, partTimes, firstProse };
 }
 
 function runPosition(
@@ -239,15 +250,112 @@ export function skillStopPayload(
   };
 }
 
+function projectExternalRunStops(
+  ownerID: string,
+  run: WorkRun,
+  partsByID?: ReadonlyMap<string, Part>,
+  messageIDs?: ReadonlyMap<string, string>,
+  partTimes?: ReadonlyMap<string, number>,
+): TurnPathStop[] | undefined {
+  if (!partsByID || !run.partIDs.length) return undefined;
+  const matched = run.partIDs.flatMap((id) => {
+    const part = partsByID.get(id);
+    return part ? [{ id, part }] : [];
+  });
+  if (
+    !matched.length || !matched.every(({ part }) => part.kind === "external")
+  ) {
+    return undefined;
+  }
+  return matched.map(({ id, part }) => {
+    const messageID = messageIDs?.get(id) ?? ownerID;
+    const created = partTimes?.get(id) ?? run.start;
+    const stop = projectContextPartsStop({
+      id: messageID,
+      stopID: `${ownerID}:part:${part.id}`,
+      parts: [part],
+      created,
+      source: part.kind === "external" ? part.source : undefined,
+    });
+    return { ...stop, runKey: run.key };
+  });
+}
+
+/** Project in-turn external context parts (such as absorbed mid-turn `system`
+ * and settled `permission` records) through the same context-record classifier
+ * and adjacent coalescing used by standalone intervals. */
+export function turnPathRunStops(
+  ownerID: string,
+  run: WorkRun,
+  partsByID?: ReadonlyMap<string, Part>,
+  messageIDs?: ReadonlyMap<string, string>,
+  partTimes?: ReadonlyMap<string, number>,
+): TurnPathStop[] {
+  const external = projectExternalRunStops(
+    ownerID,
+    run,
+    partsByID,
+    messageIDs,
+    partTimes,
+  );
+  if (external) return coalesceTurnPathStops(external);
+  return [turnPathRunStop(ownerID, run, partsByID, messageIDs, partTimes)];
+}
+
+function aggregateExecutionState(
+  stops: readonly Pick<TurnPathStop, "executionState">[],
+): TurnPathExecutionState {
+  if (stops.some((stop) => stop.executionState === "failed")) return "failed";
+  if (stops.some((stop) => stop.executionState === "live")) return "live";
+  return "completed";
+}
+
+function workRunExecutionState(
+  run: Pick<WorkRun, "failed" | "live" | "partIDs">,
+  partsByID?: ReadonlyMap<string, Part>,
+): TurnPathExecutionState {
+  if (run.failed) return "failed";
+  if (run.live) return "live";
+  if (partsByID) {
+    for (const id of run.partIDs) {
+      const part = partsByID.get(id);
+      if (part?.kind === "tool") {
+        const status: string = part.call.status;
+        if (
+          status === "running" || status === "pending" || status === "streaming"
+        ) {
+          return "live";
+        }
+      }
+    }
+  }
+  return "completed";
+}
+
 /** Convert non-thinking WorkRuns into concise Variant C tool/delegation/skill stops. */
 export function turnPathRunStop(
   ownerID: string,
   run: WorkRun,
   partsByID?: ReadonlyMap<string, Part>,
   messageIDs?: ReadonlyMap<string, string>,
+  partTimes?: ReadonlyMap<string, number>,
 ): TurnPathStop {
+  const external = projectExternalRunStops(
+    ownerID,
+    run,
+    partsByID,
+    messageIDs,
+    partTimes,
+  );
+  if (external) return coalesceTurnPathStops(external)[0];
+  const occurrenceCount = Math.max(1, run.partIDs.length);
   const skill = skillStopPayload(run, partsByID, messageIDs);
   if (skill) {
+    const executionState: TurnPathExecutionState = run.failed
+      ? "failed"
+      : run.live || skill.status === "running" || skill.status === "pending"
+      ? "live"
+      : "completed";
     return {
       id: `${ownerID}:run:${run.key}`,
       kind: "skill",
@@ -255,6 +363,8 @@ export function turnPathRunStop(
       preview: `Load skill ${skill.name}`,
       runKey: run.key,
       skill,
+      executionState,
+      occurrenceCount,
       ...timingFields(run.start, runDuration(run)),
     };
   }
@@ -296,6 +406,8 @@ export function turnPathRunStop(
     ...(collapsedParts.length ? { collapsedParts } : {}),
     runKey: run.key,
     childSessionID: run.child,
+    executionState: workRunExecutionState(run, partsByID),
+    occurrenceCount,
     ...timingFields(run.start, runDuration(run)),
   };
 }
@@ -315,6 +427,8 @@ export function turnPathErrorStop(
     detail,
     runKey: run.key,
     childSessionID: run.child,
+    executionState: "failed",
+    occurrenceCount: Math.max(1, run.partIDs.length),
     ...timingFields(run.start, runDuration(run)),
   };
 }
@@ -350,6 +464,8 @@ export function coalesceSkillStops(
         skills,
         label,
         preview: `Load skills ${label}`,
+        executionState: aggregateExecutionState(run),
+        occurrenceCount: skills.length,
         ...timingFields(startedAt, durationMs),
       });
     }
@@ -371,16 +487,24 @@ export function projectReplyTurnPath(input: {
   replyStartedAt?: number;
   replyDurationMs?: number;
 }): ReplyTurnPath {
-  const { ordinals, partsByID, messageIDs, firstProse } = partOrdinals(
-    input.segments,
-  );
+  const { ordinals, partsByID, messageIDs, partTimes, firstProse } =
+    partOrdinals(
+      input.segments,
+    );
   const before: TurnPathStop[] = [];
   const after: TurnPathStop[] = [];
   for (const run of input.runs ?? []) {
     if (run.lane === "thinking" || run.failed) continue;
-    const stop = turnPathRunStop(input.ownerID, run, partsByID, messageIDs);
-    if (runPosition(run, ordinals) < firstProse) before.push(stop);
-    else after.push(stop);
+    const stops = projectExternalRunStops(
+      input.ownerID,
+      run,
+      partsByID,
+      messageIDs,
+      partTimes,
+    ) ??
+      [turnPathRunStop(input.ownerID, run, partsByID, messageIDs, partTimes)];
+    if (runPosition(run, ordinals) < firstProse) before.push(...stops);
+    else after.push(...stops);
   }
   const snippet = input.replyPreview?.trim().split(/\r?\n/)[0]?.slice(0, 120);
   const replyTiming = timingFields(input.replyStartedAt, input.replyDurationMs);
@@ -405,9 +529,9 @@ export function projectReplyTurnPath(input: {
     }
     : undefined;
   return {
-    before: coalesceSkillStops(before),
+    before: coalesceTurnPathStops(before),
     reply,
-    after: coalesceSkillStops(after),
+    after: coalesceTurnPathStops(after),
     end,
   };
 }
@@ -712,23 +836,49 @@ function contextPermissionEntry(
   }
 }
 
-/** Project one admitted context member; unknown native content is still a stop. */
-export function projectContextRecordStop(
-  id: string,
-  reply: TranscriptReply,
-  groupKey: string,
-): TurnPathStop {
-  const { parts, time } = reply.message;
+function permissionEntriesFromRecords(
+  records: readonly TurnPathRecord[] | undefined,
+  fallbackSource?: NativeSource,
+): PermissionStopEntry[] {
+  const entries: PermissionStopEntry[] = [];
+  for (const item of records ?? []) {
+    if (
+      item.part.kind !== "external" ||
+      item.part.activity?.summary?.kind !== "permission"
+    ) {
+      continue;
+    }
+    entries.push({
+      activity: item.part.activity,
+      source: item.part.source ?? fallbackSource,
+      created: item.time,
+    });
+  }
+  return entries;
+}
+
+/** Shared context-record stop projection used by both standalone intervals and
+ * absorbed in-turn context parts so every record preserves full `records` and
+ * `NativeSource` parity. */
+function projectContextPartsStop(input: {
+  id: string;
+  stopID: string;
+  parts: readonly Part[];
+  created?: number;
+  pending?: boolean;
+  source?: NativeSource;
+}): TurnPathStop {
+  const { id, stopID, parts, created, pending, source } = input;
   const external = parts.filter((part) => part.kind === "external");
   const part = external.find((part) => part.failure) ??
     external.find((part) => part.activity) ?? external[0];
   const activity = part?.activity;
   const kind = activity?.summary?.kind;
-  const timing = timingFields(time.created);
-  const stopID = `${groupKey}:${id}`;
+  const timing = timingFields(created);
+  const recordTime = created ?? 0;
   const records = parts.map((part) => ({
     messageID: id,
-    time: time.created,
+    time: recordTime,
     part,
   }));
   if (kind === "permission" && !part?.failure && activity) {
@@ -737,33 +887,45 @@ export function projectContextRecordStop(
       activity.detail?.trim(),
     ]);
     const decision = permissionStopKind(activity);
+    const effectiveKind = decision === "permission-allowed" && pending
+      ? "permission-pending"
+      : decision;
     const detail = permissionStopDetail([{
       activity,
-      source: part?.source ?? reply.message.source,
-      created: time.created,
+      source: part?.source ?? source,
+      created,
     }]);
     return {
       id: stopID,
-      kind: decision === "permission-allowed" && reply.pending
-        ? "permission-pending"
-        : decision,
+      kind: effectiveKind,
       label,
       preview: detail !== label ? `${label} - ${detail}` : label,
       detail,
       records,
+      executionState: effectiveKind === "permission-pending"
+        ? "live"
+        : effectiveKind === "permission-rejected"
+        ? "failed"
+        : "completed",
+      occurrenceCount: Math.max(1, records.length),
       ...timing,
     };
   }
   const error = !!(part?.failure || activity?.tone === "error" ||
     kind === "subagent-failure" || kind === "error");
-  const active = reply.pending || activity?.state?.facts.active ||
+  const active = pending || activity?.state?.facts.active ||
     activity?.state && activity.state.facts.terminal !== true;
   if (
     !error && !active && activity &&
     (kind === "subagent" || kind === "shell" ||
       activity.category === "delegation" && !!activity.child)
   ) {
-    return { ...milestoneStop(stopID, activity, time.created), records };
+    return {
+      ...milestoneStop(stopID, activity, recordTime),
+      records,
+      executionState: "completed",
+      occurrenceCount: Math.max(1, records.length),
+    };
   }
   if (!error && activity && kind === "skill") {
     const name = activity.parameters?.find(({ key }) => key === "name")
@@ -780,6 +942,8 @@ export function projectContextRecordStop(
       label: name,
       preview: `Load skill ${name}`,
       skill,
+      executionState: active ? "live" : "completed",
+      occurrenceCount: 1,
       ...timing,
     };
   }
@@ -807,8 +971,85 @@ export function projectContextRecordStop(
     detail,
     records,
     childSessionID,
+    executionState: error ? "failed" : active ? "live" : "completed",
+    occurrenceCount: Math.max(1, records.length),
     ...timing,
   };
+}
+
+/** Project one admitted context member; unknown native content is still a stop. */
+export function projectContextRecordStop(
+  id: string,
+  reply: TranscriptReply,
+  groupKey: string,
+): TurnPathStop {
+  return projectContextPartsStop({
+    id,
+    stopID: `${groupKey}:${id}`,
+    parts: reply.message.parts,
+    created: reply.message.time.created,
+    pending: reply.pending,
+    source: reply.message.source,
+  });
+}
+
+/** Coalesce adjacent matching stops (skills, events, permissions) while
+ * preserving every underlying `records` entry and timing span. */
+export function coalesceTurnPathStops(
+  stops: readonly TurnPathStop[],
+): TurnPathStop[] {
+  const result: TurnPathStop[] = [];
+  for (let start = 0; start < stops.length;) {
+    const first = stops[start];
+    let end = start + 1;
+    while (end < stops.length && sameIntervalStop(first, stops[end])) end++;
+    if (end === start + 1) {
+      result.push(first);
+    } else {
+      const run = stops.slice(start, end);
+      if (first.kind === "skill") {
+        result.push(...coalesceSkillStops(run));
+      } else {
+        const records = run.flatMap((stop) => stop.records ?? []);
+        const count = run.reduce(
+          (sum, stop) =>
+            sum + (stop.occurrenceCount ?? stop.records?.length ?? 1),
+          0,
+        );
+        const executionState = aggregateExecutionState(run);
+        const label = `${first.label} (${count})`;
+        if (first.kind === "event") {
+          const detail = [
+            ...new Set(run.map((stop) => stop.detail).filter(Boolean)),
+          ].join("\n\n");
+          result.push({
+            ...first,
+            label,
+            preview: label,
+            detail,
+            records,
+            executionState,
+            occurrenceCount: count,
+          });
+        } else {
+          const entries = permissionEntriesFromRecords(records);
+          const detail = permissionStopDetail(entries);
+          result.push({
+            ...first,
+            label,
+            preview: detail !== label ? `${label} - ${detail}` : label,
+            detail,
+            records,
+            executionState,
+            occurrenceCount: count,
+            ...permissionRunTiming(entries),
+          });
+        }
+      }
+    }
+    start = end;
+  }
+  return result;
 }
 
 function sameIntervalStop(previous: TurnPathStop, next: TurnPathStop): boolean {
@@ -874,6 +1115,11 @@ export function projectIntervalStops(
     }
     const label = `${first.label} (${stops.length})`;
     const records = stops.flatMap((stop) => stop.records ?? []);
+    const executionState = aggregateExecutionState(stops);
+    const occurrenceCount = stops.reduce(
+      (sum, stop) => sum + (stop.occurrenceCount ?? stop.records?.length ?? 1),
+      0,
+    );
     if (first.kind === "event") {
       const detail = [
         ...new Set(stops.map((stop) => stop.detail).filter(Boolean)),
@@ -886,6 +1132,8 @@ export function projectIntervalStops(
         preview: label,
         detail,
         records,
+        executionState,
+        occurrenceCount,
       };
     }
     const entries = members.map((member) =>
@@ -900,6 +1148,8 @@ export function projectIntervalStops(
       preview: detail !== label ? `${label} - ${detail}` : label,
       detail,
       records,
+      executionState,
+      occurrenceCount,
       ...permissionRunTiming(entries),
     };
   });

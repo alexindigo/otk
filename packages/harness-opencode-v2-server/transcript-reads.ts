@@ -75,6 +75,8 @@ type UsageMessage = Omit<UsageCallFact, "cost" | "timing" | "model"> & {
 export interface NativeTranscriptMetadata {
   prompt?: LatestPrompt;
   turnAnchor?: string;
+  /** Currently open turn ID at the end of history (undefined when idle or at a boundary). */
+  openTurn?: string;
   boundaries: ReplyRangeFact[];
   questionTurns?: readonly ReturnType<typeof questionTurnBoundaries>[number][];
   cutoffCreated?: number;
@@ -84,6 +86,8 @@ export interface ScalarMessage {
   images?: DigestImageFact[];
   id: string;
   type: NativeMessage["type"];
+  /** Explicit native parent turn ID (`metadata.parentID`) on assistant rows. */
+  parentID?: string;
   syntheticSource?: TurnAnchorSyntheticSource;
   seq: number;
   created: number;
@@ -146,6 +150,9 @@ export function scalarMessage(
   replyTo?: string,
 ): ScalarMessage {
   const model = "model" in raw && raw.model ? raw.model : undefined;
+  const parentID = raw.type === "assistant"
+    ? text(record(raw.metadata).parentID)
+    : undefined;
   const syntheticSource = raw.type === "synthetic"
     ? syntheticSourceFromMetadata(raw.metadata)
     : undefined;
@@ -153,6 +160,7 @@ export function scalarMessage(
     images: nativeImageFacts(raw),
     id: raw.id,
     type: raw.type,
+    ...(parentID ? { parentID } : {}),
     ...(syntheticSource ? { syntheticSource } : {}),
     seq,
     created: millis(raw.time.created),
@@ -252,6 +260,62 @@ function parseModelRecord(raw: unknown): MessageContext["model"] {
     : undefined;
 }
 
+const TURN_CLOSING_TYPES = new Set<string>([
+  "idle",
+  "compaction",
+  "agent-switched",
+  "model-switched",
+  "location-switched",
+]);
+
+/** Advance the open-turn tracker across chronological native messages,
+ * honoring explicit native `parentID` provenance on assistant rows. */
+export function advanceOpenTurn(
+  openTurn: string | undefined,
+  row: {
+    id: string;
+    type: string;
+    parentID?: string;
+    syntheticSource?: unknown;
+    metadata?: unknown;
+  },
+  turnAnchor: string | undefined,
+): string | undefined {
+  if (isTurnAnchorMessage(row)) return row.id;
+  if (row.type === "assistant") {
+    return row.parentID ?? text(record(row.metadata).parentID) ?? turnAnchor ??
+      row.id;
+  }
+  if (TURN_CLOSING_TYPES.has(row.type)) return undefined;
+  return openTurn;
+}
+
+/** SQL expression matching `advanceOpenTurn` for the latest state-bearing row `alias`. */
+function openTurnExprSQL(alias: string): string {
+  return `CASE WHEN ${
+    turnAnchorSQL(alias)
+  } THEN ${alias}.id WHEN ${alias}.type='assistant' THEN COALESCE(CASE WHEN json_valid(${alias}.data) AND json_type(${alias}.data,'$.metadata.parentID')='text' THEN json_extract(${alias}.data,'$.metadata.parentID') ELSE NULL END,(SELECT u.id FROM session_message u WHERE u.session_id=${alias}.session_id AND ${
+    turnAnchorSQL("u")
+  } AND u.seq<=${alias}.seq ORDER BY u.seq DESC LIMIT 1),${alias}.id) ELSE NULL END`;
+}
+
+/** Resolve `replyTo` for a native row: assistant/idle always attach to the
+ * latest turn anchor, while `system` attaches only when a turn is open
+ * (leaving pre-prompt, post-idle, and post-boundary rows unattached). */
+export function resolveMidTurnReplyTo(input: {
+  type: NativeMessage["type"] | string;
+  turnAnchor?: string;
+  openTurn?: string;
+}): string | undefined {
+  if (input.type === "assistant" || input.type === "idle") {
+    return input.turnAnchor;
+  }
+  if (input.type === "system") {
+    return input.openTurn;
+  }
+  return undefined;
+}
+
 export function factsFrom(
   rows: readonly ScalarMessage[],
   wanted: readonly string[],
@@ -261,6 +325,7 @@ export function factsFrom(
   const contexts: TranscriptFacts["contexts"] = {},
     cutoffOrder = rows.find((r) => r.id === cutoff)?.seq;
   let replyTo: string | undefined,
+    openTurn: string | undefined,
     agent: string | undefined,
     model: MessageContext["model"],
     prompt: LatestPrompt | undefined,
@@ -297,9 +362,11 @@ export function factsFrom(
           ? { terminal: true }
           : {}),
         order: row.seq,
-        replyTo: row.type === "assistant" || row.type === "idle"
-          ? replyTo
-          : undefined,
+        replyTo: resolveMidTurnReplyTo({
+          type: row.type,
+          turnAnchor: replyTo,
+          openTurn,
+        }),
         agent,
         model,
       };
@@ -321,6 +388,7 @@ export function factsFrom(
         complete: true,
       });
     }
+    openTurn = advanceOpenTurn(openTurn, row, replyTo);
   }
   if (prompt && latestContext) contexts[prompt.id] ??= latestContext;
   // Prefer the actual assistant turn's selection over an older switch row; fall
@@ -407,6 +475,7 @@ export function factsFrom(
     metadata: {
       prompt,
       ...(replyTo ? { turnAnchor: replyTo } : {}),
+      ...(openTurn ? { openTurn } : {}),
       ...(questionTurns.length ? { questionTurns } : {}),
       boundaries: [...boundaries.values()].filter((b) =>
         wanted.some((id) =>
@@ -575,6 +644,7 @@ export class TranscriptReads {
       json_extract(CASE WHEN json_valid(data) THEN data ELSE '{}' END,'$.model') AS model,
       json_extract(CASE WHEN json_valid(data) THEN data ELSE '{}' END,'$.cost') AS cost,
       json_extract(CASE WHEN json_valid(data) THEN data ELSE '{}' END,'$.tokens') AS tokens,
+      CASE WHEN m.type='assistant' AND json_valid(data) AND json_type(data,'$.metadata.parentID')='text' THEN json_extract(data,'$.metadata.parentID') ELSE NULL END AS parent_id,
       CASE WHEN m.type='synthetic' AND json_valid(data) THEN json_extract(data,'$.metadata.source') ELSE NULL END AS synthetic_source,
       (SELECT u.id FROM session_message u WHERE u.session_id=m.session_id AND ${
       turnAnchorSQL("u")
@@ -593,6 +663,7 @@ export class TranscriptReads {
     const images = sqlImageFacts(sql, sessionID, rows.map((r) => String(r.id)));
     return rows.map((r) => {
       const model = r.model ? record(parseJson(String(r.model))) : {};
+      const parentID = text(r.parent_id);
       const syntheticSource = isSyntheticTurnAnchorSource(r.synthetic_source)
         ? r.synthetic_source
         : undefined;
@@ -600,6 +671,7 @@ export class TranscriptReads {
         images: images.get(String(r.id)),
         id: String(r.id),
         type: r.type as NativeMessage["type"],
+        ...(parentID ? { parentID } : {}),
         ...(syntheticSource ? { syntheticSource } : {}),
         seq: Number(r.seq),
         created: r.native_created == null
@@ -841,6 +913,15 @@ export class TranscriptReads {
         turnAnchorSQL("m")
       } AND m.seq<? ORDER BY m.seq DESC LIMIT 1`,
     ).get(sid, end);
+    const latestOpenTurnRow = sql.prepare(
+      `SELECT ${openTurnExprSQL("s")} AS open_turn
+      FROM session_message s
+      WHERE s.session_id=? AND s.seq<? AND (${
+        turnAnchorSQL("s")
+      } OR s.type IN ('assistant','idle','compaction','agent-switched','model-switched','location-switched'))
+      ORDER BY s.seq DESC LIMIT 1`,
+    ).get(sid, end);
+    const latestOpenTurn = text(latestOpenTurnRow?.open_turn);
     const wanted = [
       ...new Set([...input.messages, ...(latest ? [String(latest.id)] : [])]),
     ];
@@ -852,6 +933,14 @@ export class TranscriptReads {
       (SELECT u.id FROM session_message u WHERE u.session_id=m.session_id AND ${
       turnAnchorSQL("u")
     } AND u.seq<=m.seq ORDER BY u.seq DESC LIMIT 1) AS turn_id,
+      CASE WHEN m.type='system' THEN (
+        SELECT ${openTurnExprSQL("s")}
+        FROM session_message s
+        WHERE s.session_id=m.session_id AND s.seq<m.seq AND (${
+      turnAnchorSQL("s")
+    } OR s.type IN ('assistant','idle','compaction','agent-switched','model-switched','location-switched'))
+        ORDER BY s.seq DESC LIMIT 1
+      ) ELSE NULL END AS open_turn,
       (SELECT json_extract(CASE WHEN json_valid(a.data) THEN a.data ELSE '{}' END,'$.agent') FROM session_message a WHERE a.session_id=m.session_id AND a.type='agent-switched' AND a.seq<=m.seq ORDER BY a.seq DESC LIMIT 1) AS agent,
       (SELECT json_extract(CASE WHEN json_valid(a.data) THEN a.data ELSE '{}' END,'$.model') FROM session_message a WHERE a.session_id=m.session_id AND a.type='model-switched' AND a.seq<=m.seq ORDER BY a.seq DESC LIMIT 1) AS model,
       (SELECT json_object('agent',json_extract(a.data,'$.agent'),'model',json_extract(a.data,'$.model')) FROM session_message a WHERE a.session_id=m.session_id AND a.type='assistant' AND a.seq>m.seq AND a.seq<? AND a.seq<COALESCE((SELECT MIN(u.seq) FROM session_message u WHERE u.session_id=m.session_id AND u.type='user' AND u.seq>m.seq),9223372036854775807) AND json_valid(a.data) ORDER BY a.seq LIMIT 1) AS following
@@ -880,16 +969,19 @@ export class TranscriptReads {
         }
         : undefined;
       const resolved = resolveTurnSelection(switched, following);
+      const turnAnchor = row.type === "idle" && row.outcome === "failed"
+        ? this.#pendingInput(sql, sid, Number(row.seq)) ?? text(row.turn_id)
+        : text(row.turn_id);
       contexts[String(row.id)] = {
         ...(row.type === "assistant" && row.completed == null && row.migrated
           ? { terminal: true }
           : {}),
         order: Number(row.seq),
-        replyTo: row.type === "assistant" || row.type === "idle"
-          ? (row.type === "idle" && row.outcome === "failed"
-            ? this.#pendingInput(sql, sid, Number(row.seq))
-            : undefined) ?? text(row.turn_id)
-          : undefined,
+        replyTo: resolveMidTurnReplyTo({
+          type: String(row.type),
+          turnAnchor,
+          openTurn: text(row.open_turn),
+        }),
         agent: resolved.agent,
         model: resolved.model,
       };
@@ -987,6 +1079,7 @@ export class TranscriptReads {
           }
           : undefined,
         ...(latestAnchor?.id ? { turnAnchor: String(latestAnchor.id) } : {}),
+        ...(latestOpenTurn ? { openTurn: latestOpenTurn } : {}),
         boundaries,
         cutoffCreated: cutoff ? Number(cutoff.time_created) : undefined,
       },
