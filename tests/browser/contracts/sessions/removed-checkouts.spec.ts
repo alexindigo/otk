@@ -65,8 +65,11 @@ test("sessions.removed-checkouts-retain-repo-policy-and-mandatory-activity", {
     )
       .toHaveText("removed");
     const time = row(directory).locator(".otk-project-visit time");
-    if (live) await expect(time).toHaveCount(0);
-    else await expect(time).not.toBeEmpty();
+    await expect(time).not.toBeEmpty();
+    await expect(time).toHaveAttribute(
+      "data-tone",
+      live ? "muted" : "default",
+    );
     await expect(row(directory).locator(".otk-project-open"))
       .toHaveAccessibleName(/, removed$/);
     await expect(row(directory).locator(".otk-project-open"))

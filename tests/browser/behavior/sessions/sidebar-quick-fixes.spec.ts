@@ -57,23 +57,28 @@ test("sessions.sidebar-a2-no-jump-on-reload", tags, async ({
     rightCollapsed: true,
   });
 
-  // Use two unvisited projects from the fixture (one per text size) so the timer-appearance check is required.
+  // Use two empty projects (one per text size) so the timer-appearance check starts without a timer.
   const order = listen(page);
   await page.goto(state.url);
   await expect(page.locator(".otk-project-inbox")).toHaveCSS("width", "360px");
   await expect.poll(() => order().length).toBeGreaterThanOrEqual(3);
-  const unvisitedDirs = [
-    order()[0].directories[0],
-    order()[1].directories[0],
+  const parentDir = dirname(order()[0].directories[0]);
+  const emptyDirs = [
+    join(parentDir, "a2-empty-100"),
+    join(parentDir, "a2-empty-150"),
   ];
-  await expect(project(page, unvisitedDirs[0])).toBeVisible();
-  await expect(project(page, unvisitedDirs[1])).toBeVisible();
+  for (const directory of emptyDirs) {
+    await mkdir(directory, { recursive: true });
+    await state.product("projects.add", { directory });
+  }
+  await expect(project(page, emptyDirs[0])).toBeVisible();
+  await expect(project(page, emptyDirs[1])).toBeVisible();
 
   // Measure row label width before and after a project timer appears (100% and 150%).
   for (
     const [textScale, targetDir] of [
-      ["100", unvisitedDirs[0]],
-      ["150", unvisitedDirs[1]],
+      ["100", emptyDirs[0]],
+      ["150", emptyDirs[1]],
     ] as const
   ) {
     await setTextSize(state, page, textScale);
@@ -96,11 +101,16 @@ test("sessions.sidebar-a2-no-jump-on-reload", tags, async ({
     }));
     expect(
       before.timer,
-      `seeded project at ${textScale}% must start without a timer`,
+      `empty project at ${textScale}% must start without a timer`,
     ).toBe("");
-    await state.product("projects.visit", {
+    const created = await state.product("session.create", {
       directory: targetDir,
-      active: true,
+      title: `A2 status timer ${textScale}`,
+    });
+    await state.controller.call("scenario", {
+      lease: state.lease.lease,
+      action: "hold",
+      sessionID: created.id,
     });
     await expect(
       project(page, targetDir).locator(".otk-project-visit time"),
@@ -129,7 +139,7 @@ test("sessions.sidebar-a2-no-jump-on-reload", tags, async ({
   }
 
   // Also check a long time ("8d 14h") on reload: row name must have its final width from the first painted frame.
-  const longTimerDir = unvisitedDirs[0];
+  const longTimerDir = emptyDirs[0];
   const eightDaysFourteenHoursAgo = Date.now() - (8 * 24 + 14) * 3600_000;
   await setTextSize(state, page, "100");
   await state.product("layout.patch", { leftWidth: 360 });
@@ -197,17 +207,22 @@ test("sessions.sidebar-a2-no-jump-on-reload", tags, async ({
   let prefsHeld = false;
   await page.routeWebSocket("**/ws", (browser) => {
     const serving = browser.connectToServer();
+    const key = `project:${longTimerDir}`;
     const transform = transformFixtureInbox((bulk) =>
       bulk.t === "inbox.snapshot"
         ? {
           ...bulk,
           inbox: {
             ...bulk.inbox,
-            projects: bulk.inbox.projects.map((p) =>
-              p.directory === longTimerDir
-                ? { ...p, lastVisit: eightDaysFourteenHoursAgo }
-                : p
-            ),
+            entities: bulk.inbox.entities?.[key]
+              ? {
+                ...bulk.inbox.entities,
+                [key]: {
+                  ...bulk.inbox.entities[key],
+                  stateSince: eightDaysFourteenHoursAgo,
+                },
+              }
+              : bulk.inbox.entities,
           },
         }
         : bulk

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { TranscriptOwner } from "@otk/client";
+import type { NewerMessagesState, TranscriptOwner } from "@otk/client";
 
 export interface TranscriptActivity {
   loading?: boolean;
@@ -14,22 +14,51 @@ export interface TranscriptActivity {
   };
 }
 
-export interface TailNewerLoadingInput {
-  behind: boolean;
-  loadingNewer: boolean;
+export type TailNewerPresentation = "none" | "loading" | "failed";
+
+export interface TailNewerPresentationInput {
+  newerMessages: NewerMessagesState | undefined;
   messageCount: number;
   liveStreaming: boolean;
-  hasError?: boolean;
+  /** An existing page error already owns the failure notice; never show both. */
+  hasPageError?: boolean;
 }
 
-/** Show the tail catch-up indicator below a populated transcript whenever
- * the server has newer messages or a catch-up read is in flight, unless a
- * live streaming reply already owns the tail progress indicator or the
- * catch-up read stopped with an error. */
-export function showTailNewerLoading(input: TailNewerLoadingInput): boolean {
-  if (input.messageCount <= 0 || input.liveStreaming) return false;
-  if (input.loadingNewer) return true;
-  return input.behind && !input.hasError;
+/** Project the transcript's single newer-message state owner into the tail
+ * slot, without deriving anything from `behind`.
+ * - "loading" or waiting on retry / lane / resume -> "loading"
+ * - waiting on connection / policy -> "none" (disconnected state is already
+ *   shown by ConnectionBadge in ProjectInbox/Sidebar and outage toasts)
+ * - "failed" -> "failed" unless an existing page error is already displayed
+ * - "idle", empty transcript, or active live streaming -> "none" */
+export function tailNewerPresentation(
+  input: TailNewerPresentationInput,
+): TailNewerPresentation {
+  if (input.messageCount <= 0 || input.liveStreaming || !input.newerMessages) {
+    return "none";
+  }
+  switch (input.newerMessages.kind) {
+    case "idle":
+      return "none";
+    case "loading":
+      return "loading";
+    case "waiting":
+      return input.newerMessages.reason === "retry" ||
+          input.newerMessages.reason === "lane" ||
+          input.newerMessages.reason === "resume"
+        ? "loading"
+        : "none";
+    case "failed":
+      return input.hasPageError ? "none" : "failed";
+  }
+}
+
+/** Opt in to intrinsic action width on TranscriptGap so a single Retry stays
+ * visible on narrow screens without changing earlier-messages gap layout. */
+export function transcriptGapIntrinsic(
+  props: { intrinsic?: boolean },
+): boolean | undefined {
+  return props.intrinsic ? true : undefined;
 }
 
 /** ARIA busy reflects only foreground initial or earlier-page reads, never

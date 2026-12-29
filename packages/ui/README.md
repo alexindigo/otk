@@ -278,20 +278,29 @@ indicators; their state definitions name shapes rather than font glyphs.
 
 SessionView never renders acquisition status inside its message flow. Shell
 routes the published transcript readout to PaneHero on initial acquisition or to
-its reserved header slot while paging and refreshing. Shell's digest readout
-uses the viewed project directory, borrowing server-wide progress only during
-enumeration before a directory record arrives. PaneHero also owns the welcome
-and project landing presentations. An unselected project with items uses the
-client's rest copy and, when offered, the guarded Open Discovered action in the
-hero's action slot. Known items keep the hero hidden during a pending default
-lookup. The grid reserves the context track without mounting a paragraph unless
-context exists. A known empty session uses equal transcript and spacer tracks
-around the same composer dock. A read failure notifies separately from the
-neutral pane state. Permission scope and failure Details use the same
-`Disclosure`, which owns its tracks, gap and inline padding. Tree guides end at
-the junction cell; no box/artwork paints a background mask. Folded interval meta
-borrows ChromeMeta's shared metaList join, also used by tool/footer meta. All
-metadata stays plain muted; failure breakouts own the signal.
+its reserved header slot while paging and refreshing. Tail newer-message status
+projects strictly from `transcript.state.newerMessages` via
+`tailNewerPresentation`: `loading` and `waiting` (`retry`, `lane`, `resume`)
+show `Loading newer messages...`, `waiting` (`connection`, `policy`) renders
+nothing because `ConnectionBadge` (`ProjectInbox`/`Sidebar`) and outage toasts
+already own disconnected status, and `failed` renders "Newer messages didn't
+load" with Retry via `TranscriptGap` unless an existing page error is already
+shown.
+
+Shell's digest readout uses the viewed project directory, borrowing server-wide
+progress only during enumeration before a directory record arrives. PaneHero
+also owns the welcome and project landing presentations. An unselected project
+with items uses the client's rest copy and, when offered, the guarded Open
+Discovered action in the hero's action slot. Known items keep the hero hidden
+during a pending default lookup. The grid reserves the context track without
+mounting a paragraph unless context exists. A known empty session uses equal
+transcript and spacer tracks around the same composer dock. A read failure
+notifies separately from the neutral pane state. Permission scope and failure
+Details use the same `Disclosure`, which owns its tracks, gap and inline
+padding. Tree guides end at the junction cell; no box/artwork paints a
+background mask. Folded interval meta borrows ChromeMeta's shared metaList join,
+also used by tool/footer meta. All metadata stays plain muted; failure breakouts
+own the signal.
 
 FailureContent also renders FP1's short retained-record reference without
 repeating the full facts. The session composer injects the existing transcript

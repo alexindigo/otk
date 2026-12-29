@@ -55,7 +55,7 @@ test("composer.shells.terminate-one-native-job", {
   const project = page.locator(
     `.otk-project-row[data-project=${JSON.stringify(state.directory)}]`,
   );
-  const run = project.getByTitle(/Time since the oldest active run/);
+  const run = project.getByTitle(/^Working(?:, just started| for .+)$/);
   async function lamps(working: boolean) {
     for (const surface of [tab, sidebar, project]) {
       const lamp = surface.locator(".otk-status-light");

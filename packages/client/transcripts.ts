@@ -13,7 +13,11 @@ import type { SidecarConnection } from "./connection.ts";
 import { entityWorking, sessionRunning } from "./entity-state.ts";
 import { sessionKey } from "./index.ts";
 import type { IndexChanges } from "./index.ts";
-import { createTranscript, type TranscriptOwner } from "./transcript.ts";
+import {
+  createTranscript,
+  isNewerReadInProgress,
+  type TranscriptOwner,
+} from "./transcript.ts";
 import { createSessionVerdicts } from "./session-verdicts.ts";
 import { createState, type StateFactory } from "./state.ts";
 import type { LocalCache } from "./local-cache.ts";
@@ -316,7 +320,7 @@ export function createTranscripts(o: {
       if (
         selectedOwner &&
         (selectedOwner.state.loading || selectedOwner.state.paging ||
-          selectedOwner.state.loadingNewer)
+          isNewerReadInProgress(selectedOwner.state.newerMessages))
       ) return true;
       const serverEntities = o.entities?.(server);
       if (serverEntities) {
@@ -338,7 +342,8 @@ export function createTranscripts(o: {
       if (value.target.sidecarId !== server) continue;
       const st = value.owner.state;
       if (
-        st.temperature !== "warm" || !st.behind || st.loadingNewer ||
+        st.temperature !== "warm" || !st.behind ||
+        isNewerReadInProgress(st.newerMessages) ||
         st.loading || st.pageError !== undefined ||
         verdicts.refused(value.target) !== undefined ||
         o.entry(server, value.target.sessionID)?.deleted
@@ -535,6 +540,10 @@ export function createTranscripts(o: {
           o.localCache?.(target.sidecarId),
           o.onSessionOwner,
           environment,
+          () => {
+            pump();
+            scheduleIdlePrefetch(target.sidecarId);
+          },
         ),
       };
       resources.set(key(target), value);

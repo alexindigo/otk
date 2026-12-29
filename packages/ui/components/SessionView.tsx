@@ -139,11 +139,11 @@ import {
 } from "./transcript-rows.ts";
 import { transcriptOpeningReady } from "./transcript-opening.ts";
 import {
-  showTailNewerLoading,
+  tailNewerPresentation,
   transcriptAriaBusy,
 } from "./transcript-status.ts";
 import ProgressStatus from "./ProgressStatus.tsx";
-export { showTailNewerLoading } from "./transcript-status.ts";
+export { tailNewerPresentation } from "./transcript-status.ts";
 import {
   createTranscriptPaintReporter,
   intersectsViewport,
@@ -286,6 +286,14 @@ export default function SessionView(props: {
   // One in-flow progress per active turn: an unfinished reply owns it;
   // otherwise the turn's newest active native record does.
   const progressRecord = createMemo(() => activeProgressRecord(projection()));
+  const tailNewer = createMemo(() =>
+    tailNewerPresentation({
+      newerMessages: props.transcript?.state.newerMessages,
+      messageCount: count(),
+      liveStreaming: progressRecord() !== undefined,
+      hasPageError: !!(failures().emptyPage || failures().earlierPage),
+    })
+  );
   const recovery = (
     reply: TranscriptReply,
   ): "recovering" | "unavailable" | undefined => {
@@ -1801,16 +1809,7 @@ export default function SessionView(props: {
                               </Show>
                               <Show
                                 when={!paintFailure() &&
-                                  showTailNewerLoading({
-                                    behind: !!props.transcript?.state.behind,
-                                    loadingNewer: !!props.transcript?.state
-                                      .loadingNewer,
-                                    hasError: !!props.transcript?.state
-                                      .pageError,
-                                    messageCount: count(),
-                                    liveStreaming:
-                                      progressRecord() !== undefined,
-                                  })}
+                                  tailNewer() === "loading"}
                               >
                                 <div
                                   class="otk-transcript-tail-loading"
@@ -1819,6 +1818,29 @@ export default function SessionView(props: {
                                 >
                                   <ProgressStatus text="Loading newer messages..." />
                                 </div>
+                              </Show>
+                              <Show
+                                when={!paintFailure() &&
+                                  tailNewer() === "failed"}
+                              >
+                                <TranscriptGap
+                                  intrinsic
+                                  gap={() => ({
+                                    state: "failed" as const,
+                                    retry: () => {
+                                      const current = props.transcript?.state
+                                        .newerMessages;
+                                      return current?.kind === "failed"
+                                        ? current.retry()
+                                        : retry();
+                                    },
+                                  })}
+                                  labels={{
+                                    failed: "Newer messages didn't load",
+                                  }}
+                                  retryTitle="Retry loading newer messages"
+                                  onLoad={() => void retry()}
+                                />
                               </Show>
                               <Show when={inlineTakeovers().length}>
                                 <div ref={(element) => inlineTail = element}>

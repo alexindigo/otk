@@ -138,15 +138,32 @@ export * from "./send-outcome.ts";
 export { projectGroup } from "./inbox.ts";
 export {
   applyAuthoritativeHeldPreview,
+  boundaryReadReplacementOutcome,
   createTranscript,
+  decideScreenWake,
   isClockNewer,
+  isNewerReadInProgress,
+  isPagingRetired,
+  isPagingWaitingForNewest,
   isServerHeadNewer,
   isTranscriptBehind,
+  isTranscriptRetryDelayCapped,
+  type NewerMessagesState,
+  type NewerMessagesWaitReason,
   newestCommittedWindow,
-  reconcileServerHead,
+  nextOlderPageFailureError,
+  type PagingOperationLike,
+  type ReconciledNewerOutcome,
+  reconcileNewerPage,
+  type ReconcileNewerPageInput,
+  type ScreenWakeAction,
   shouldDeferBackgroundResumeMiss,
+  shouldDeferPagingForNewest,
   shouldFollowUpCatchup,
   shouldJoinNewestRead,
+  shouldResetReadRetry,
+  TRANSCRIPT_READ_DEADLINE_MS,
+  TRANSCRIPT_RETRY_CAP_MS,
   type TranscriptOwner,
   type TranscriptServerHead,
   type TranscriptState,
@@ -264,7 +281,11 @@ export * from "./inbox.ts";
 export * from "./local-cache.ts";
 export * from "./metadata-hydrator.ts";
 export { createLiveClock, observeLiveSeconds, observeTime } from "./clock.ts";
-export { sidebarTimer, type SidebarTiming } from "./sidebar-timer.ts";
+export {
+  projectStatusTimer,
+  sidebarTimer,
+  type SidebarTiming,
+} from "./sidebar-timer.ts";
 export * from "./tabs.ts";
 export {
   publishedTaskGroups,

@@ -402,9 +402,9 @@ export function inboxProjects(
         unread: (stateFor(project.directory)?.counts.unseen ?? 0) > 0,
         timer: sidebarTimer(
           status,
-          stateFor(project.directory)?.runStartedAt,
+          stateFor(project.directory)?.stateSince,
           now,
-          project,
+          "project",
         ),
       };
     },
@@ -438,8 +438,9 @@ export function inboxProjects(
       status: statusFor(directory),
       timer: sidebarTimer(
         statusFor(directory),
-        stateFor(directory)?.runStartedAt,
+        stateFor(directory)?.stateSince,
         now,
+        "project",
       ),
       unread: (stateFor(directory)?.counts.unseen ?? 0) > 0,
     };

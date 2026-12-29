@@ -14,15 +14,13 @@ export default function SidebarTimer(
         <MetaItem rank={2}>
           <ChromeMeta
             class={props.class}
-            title={timer().kind === "run"
-              ? "Time since the oldest active run was first recorded, not time spent working"
-              : "Time since last visit"}
+            title={timer().title ?? timer().time.spoken}
           >
             {/* A timer can have an accessible name; an implicit time cannot. */}
             <TimeText
               time={timer().time}
               tone={timer().tone}
-              role={timer().kind === "run" ? "timer" : undefined}
+              role="timer"
             />
           </ChromeMeta>
         </MetaItem>

@@ -88,6 +88,11 @@ export {
   projectsMigrations,
 } from "./features/projects.ts";
 export {
+  projectStatusMigrations,
+  ProjectStatusStore,
+  type StoredProjectStatus,
+} from "./features/project-status.ts";
+export {
   bumpTaskVersion,
   readTaskVersions,
   type TaskChange,

@@ -79,6 +79,15 @@
   /* Long action labels must not take the preview's share of the row. */
   max-inline-size: max(var(--control-size), 34cqi);
 }
+.otk-record-row.keep-actions > .otk-record-row-grid > .otk-record-row-main {
+  grid-template: "label status" / minmax(0, 1fr) minmax(0, max-content);
+}
+.otk-record-row.keep-actions > .otk-record-row-grid > .otk-record-row-main > .otk-record-row-label {
+  min-inline-size: 0;
+}
+.otk-record-row.keep-actions > .otk-record-row-grid > .otk-record-row-actions {
+  max-inline-size: none;
+}
 @container record-row (inline-size < 22em) {
   .otk-record-row-actions {
     max-inline-size: var(--control-size);

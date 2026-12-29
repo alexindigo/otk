@@ -125,6 +125,8 @@ export interface EntityState {
   liveWork?: true;
   /** Oldest proven start among the aggregate's live member executions or shells. */
   runStartedAt?: number;
+  /** Wall-clock ms when this project's published lamp state last changed. */
+  stateSince?: number;
   terminal?: number;
   /** Stable record identity for a native helper run, separate from its clock. */
   runID?: string;

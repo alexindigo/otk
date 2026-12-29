@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { createSignal } from "solid-js";
-import { age, createDisclosures } from "@otk/client";
+import { createDisclosures, projectStatusTimer } from "@otk/client";
 import { solidState } from "../../state/binding.ts";
 import { DEFAULT_PREFS, projectLayoutKey } from "@otk/protocol";
 import ProjectInbox, {
@@ -10,7 +10,7 @@ import "./sidebar-rows.css" with { type: "text" };
 
 const fixtureTimer = (
   now: number,
-) => ({ kind: "attention", tone: "default", time: age(0, now) } as const);
+) => projectStatusTimer("finished", 0, now)!;
 const project = (
   name: string,
   extra: Partial<ProjectRow> = {},

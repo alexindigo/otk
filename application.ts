@@ -19,6 +19,7 @@ import {
   ProfileInstancesStore,
   ProgramStore,
   Projects,
+  ProjectStatusStore,
   ProjectTemplates,
   ProviderSignIns,
   readRetiredPreference,
@@ -337,6 +338,7 @@ export async function startApplication(
     const inbox = new InboxFeature(
       {
         projects: new Projects(store),
+        projectStatus: new ProjectStatusStore(store),
         programs: new ProgramStore(store, signing),
         signing: holder,
         signingPeers,

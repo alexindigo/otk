@@ -2,7 +2,7 @@
 import { assertEquals } from "@std/assert";
 import type { LoadCoverage } from "@otk/protocol";
 import {
-  showTailNewerLoading,
+  tailNewerPresentation,
   transcriptAriaBusy,
   transcriptStatus,
 } from "../components/transcript-status.ts";
@@ -138,91 +138,99 @@ Deno.test("painted rows surface only explicit paging or post-paint history progr
   assertEquals(transcriptStatus(postPaintHistory), "Loading history");
 });
 
-Deno.test("showTailNewerLoading renders only on populated non-streaming transcripts that are behind or catching up", () => {
+Deno.test("tailNewerPresentation projects newerMessages owner states without deriving from behind", () => {
+  const retry = () => Promise.resolve();
   assertEquals(
-    showTailNewerLoading({
-      behind: true,
-      loadingNewer: false,
+    tailNewerPresentation({
+      newerMessages: { kind: "idle" },
       messageCount: 5,
       liveStreaming: false,
     }),
-    true,
+    "none",
   );
   assertEquals(
-    showTailNewerLoading({
-      behind: false,
-      loadingNewer: true,
+    tailNewerPresentation({
+      newerMessages: undefined,
       messageCount: 5,
       liveStreaming: false,
     }),
-    true,
+    "none",
   );
   assertEquals(
-    showTailNewerLoading({
-      behind: true,
-      loadingNewer: true,
+    tailNewerPresentation({
+      newerMessages: { kind: "loading" },
       messageCount: 5,
       liveStreaming: false,
     }),
-    true,
+    "loading",
   );
+  for (const reason of ["retry", "lane", "resume"] as const) {
+    assertEquals(
+      tailNewerPresentation({
+        newerMessages: { kind: "waiting", reason },
+        messageCount: 5,
+        liveStreaming: false,
+      }),
+      "loading",
+      `waiting(${reason}) shows tail loading`,
+    );
+  }
+  // Disconnected/policy waits render nothing here because ConnectionBadge
+  // (ProjectInbox/Sidebar) and outage toasts already show disconnected status.
+  for (const reason of ["connection", "policy"] as const) {
+    assertEquals(
+      tailNewerPresentation({
+        newerMessages: { kind: "waiting", reason },
+        messageCount: 5,
+        liveStreaming: false,
+      }),
+      "none",
+      `waiting(${reason}) hides tail loading`,
+    );
+  }
+  // Empty transcript or active live streaming suppresses the tail indicator.
   assertEquals(
-    showTailNewerLoading({
-      behind: false,
-      loadingNewer: false,
-      messageCount: 5,
-      liveStreaming: false,
-    }),
-    false,
-  );
-  assertEquals(
-    showTailNewerLoading({
-      behind: true,
-      loadingNewer: true,
+    tailNewerPresentation({
+      newerMessages: { kind: "loading" },
       messageCount: 0,
       liveStreaming: false,
     }),
-    false,
+    "none",
   );
   assertEquals(
-    showTailNewerLoading({
-      behind: true,
-      loadingNewer: true,
+    tailNewerPresentation({
+      newerMessages: { kind: "loading" },
       messageCount: 5,
       liveStreaming: true,
     }),
-    false,
-  );
-  // Failed catch-up (pageError set, loadingNewer cleared) hides the loading
-  // indicator instead of spinning forever; starting a retry shows it again.
-  assertEquals(
-    showTailNewerLoading({
-      behind: true,
-      loadingNewer: false,
-      hasError: true,
-      messageCount: 5,
-      liveStreaming: false,
-    }),
-    false,
+    "none",
   );
   assertEquals(
-    showTailNewerLoading({
-      behind: true,
-      loadingNewer: true,
-      hasError: true,
+    tailNewerPresentation({
+      newerMessages: { kind: "failed", retry },
+      messageCount: 5,
+      liveStreaming: true,
+    }),
+    "none",
+  );
+  // Failed state shows "Newer messages didn't load" with Retry unless an
+  // existing page error already owns the error surface (never both).
+  assertEquals(
+    tailNewerPresentation({
+      newerMessages: { kind: "failed", retry },
       messageCount: 5,
       liveStreaming: false,
+      hasPageError: false,
     }),
-    true,
+    "failed",
   );
   assertEquals(
-    showTailNewerLoading({
-      behind: true,
-      loadingNewer: false,
-      hasError: false,
+    tailNewerPresentation({
+      newerMessages: { kind: "failed", retry },
       messageCount: 5,
       liveStreaming: false,
+      hasPageError: true,
     }),
-    true,
+    "none",
   );
 });

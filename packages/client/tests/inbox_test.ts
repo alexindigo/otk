@@ -333,7 +333,7 @@ Deno.test("visit labels use the injected clock and the stored ageing preference 
     ]]
   ) assertEquals(isPreference("projectAgeing", invalid), false);
 });
-Deno.test("project projections keep stored order, freeze inactive visits and expose every activity including new unread completion", () => {
+Deno.test("project projections keep stored order, use stateSince for inactive rows and expose every activity including new unread completion", () => {
   const inbox = snapshot();
   inbox.projects[0] = {
     ...inbox.projects[0],
@@ -348,7 +348,19 @@ Deno.test("project projections keep stored order, freeze inactive visits and exp
   });
   const idle = entry("s");
   // Empty non-template directories retain policy metadata but no longer qualify as rows.
-  const rows = inboxProjects([idle], inbox, 120_000);
+  const rows = inboxProjects([idle], {
+    ...inbox,
+    entities: {
+      [entityKey("project", "/p")]: {
+        kind: "project",
+        id: "/p",
+        state: "none",
+        previous: "none",
+        counts: { blocked: 0, working: 0, finished: 0, unseen: 0 },
+        stateSince: 60_000,
+      },
+    },
+  }, 120_000);
   assertEquals(rows.map((p) => p.directory), ["/p"]);
   assertEquals(rows[0].timer?.time.text, "1m");
   assert(
