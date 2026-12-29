@@ -589,3 +589,57 @@ Deno.test("2.407: non-transient upsert replacing a legacy transient row with the
     Deno.removeSync(path, { recursive: true });
   }
 });
+
+Deno.test("2.407: incremental append evicts legacy transient inbox rows before counting against the 50-row durable window", async () => {
+  const path = Deno.makeTempDirSync();
+  const db = new OtkDb(path, [heldTranscriptsMigrations], { busyms: 1000 });
+  try {
+    const store = new HeldTranscripts(db);
+    const window = new HeldTranscriptWindow(store);
+    const key = { instanceID: "native", sessionID: "transient-window" };
+    const generation = window.directory.generation(key)!;
+
+    // Seed 49 durable rows plus 1 legacy transient inbox row (50 rows total).
+    const durable49: UserMessage[] = Array.from({ length: 49 }, (_, i) => ({
+      ...user(i + 1, i + 1),
+      id: `msg_durable_${String(i + 1).padStart(2, "0")}`,
+      sessionID: key.sessionID,
+    }));
+    const legacyTransient: UserMessage = {
+      ...user(50, 50),
+      id: "msg_legacy_transient",
+      sessionID: key.sessionID,
+      inbox: { delivery: "queue" },
+      source: { kind: "harness/inbox" },
+    };
+    store.replace(
+      key,
+      [...durable49, legacyTransient].map((record) => ({
+        id: record.id,
+        body: JSON.stringify(record),
+        inProgress: false,
+      })),
+      50,
+      generation,
+    );
+
+    // Appending the 50th durable message must evict the legacy transient row
+    // and retain all 50 durable rows.
+    const durable50: UserMessage = {
+      ...user(51, 51),
+      id: "msg_durable_50",
+      sessionID: key.sessionID,
+    };
+    window.content(
+      key,
+      rawHeldContent({ op: "message.upsert", message: durable50 })!,
+    );
+
+    const expected = [...durable49.map((m) => m.id), "msg_durable_50"];
+    assertEquals(store.read(key).map((r) => r.id), expected);
+    assertEquals(window.messages(key).map((m) => m.id), expected);
+  } finally {
+    await db.close();
+    Deno.removeSync(path, { recursive: true });
+  }
+});

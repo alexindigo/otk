@@ -513,9 +513,19 @@ export class PromptLedger implements FrameSource {
   #activityChanged(id: string, external = false): void {
     this.#activity.set(id, (this.#activity.get(id) ?? 0) + 1);
     if (external) {
-      for (const key of this.#recheckAttempts.keys()) {
-        if (key.startsWith(`${id}\n`)) this.#recheckAttempts.delete(key);
+      let cancelled = false;
+      for (
+        const key of new Set([
+          ...this.#rechecks.keys(),
+          ...this.#recheckAttempts.keys(),
+        ])
+      ) {
+        if (key.startsWith(`${id}\n`)) {
+          if (this.#rechecks.has(key)) cancelled = true;
+          this.#cancelRecheck(key, true);
+        }
       }
+      if (cancelled && this.#sessions.has(id)) this.#pulse(id);
     }
   }
 

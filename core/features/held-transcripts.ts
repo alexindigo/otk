@@ -79,20 +79,30 @@ export function isHeldRowInActiveTurn(
       pendingAnchors.has(record.replyTo));
 }
 
-/** Select the IDs outside the newest `limit` window that are safe to evict
- * without dropping any row belonging to an in-progress turn family. */
+/** Select IDs to evict on trim: always evict any legacy transient inbox rows
+ * first, then evict durable rows outside the newest `limit` durable window
+ * that do not belong to an in-progress turn family. */
 export function selectEvictableHeldIds(
   rows: readonly HeldTranscriptBody[],
   limit: number,
 ): string[] {
-  const first = Math.max(0, rows.length - limit);
-  if (first === 0) return [];
-  const messages = rows.map(({ body }) => decodeHeld(body));
-  const pending = activeHeldTurnAnchors(messages);
+  if (rows.length <= limit) return [];
   const evicted: string[] = [];
+  const durable: { id: string; message: Message }[] = [];
+  for (const row of rows) {
+    const message = decodeHeld(row.body);
+    if (isTransientInboxMessage(message)) {
+      evicted.push(row.id);
+    } else {
+      durable.push({ id: row.id, message });
+    }
+  }
+  const first = Math.max(0, durable.length - limit);
+  if (first === 0) return evicted;
+  const pending = activeHeldTurnAnchors(durable.map(({ message }) => message));
   for (let index = 0; index < first; index++) {
-    if (!isHeldRowInActiveTurn(messages[index], pending)) {
-      evicted.push(rows[index].id);
+    if (!isHeldRowInActiveTurn(durable[index].message, pending)) {
+      evicted.push(durable[index].id);
     }
   }
   return evicted;

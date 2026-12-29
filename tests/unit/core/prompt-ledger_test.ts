@@ -1401,3 +1401,84 @@ test("2.407: clearing a blocker cancels its pending recheck timer so a replaceme
     await db.close();
   }
 });
+
+test("2.407: external activity reset cancels pending recheck timer and grants 3 fresh timed rechecks", async () => {
+  const db = new OtkDb(await fixture(), [
+    sessionOwnersMigrations,
+    promptLedgerMigrations,
+  ], { busyms: 5000 });
+  let handoffs = 0;
+  const native = stub({
+    prompt: {
+      delivery: v2,
+      prompt: async (input) => {
+        handoffs++;
+        await new Promise((resolve) => setTimeout(resolve, 2));
+        return {
+          state: "blocked",
+          messageID: input.messageID!,
+          blocker: "selection-needs-idle",
+        } as unknown as PromptReceipt;
+      },
+      abort: () => Promise.resolve(),
+    },
+  });
+  const instances = new InstanceRegistry({ id: "host", kind: "stub" }, native);
+  instances.default.connectionState = "connected";
+  const ownership = new OwnershipMap(new SessionOwners(db), () => {});
+  const rpc = new RpcRegistry(native, db);
+  const index = new IndexStore();
+  index.bindProjectOwners(ownership, "host");
+  // Delay[0]=15ms, Delay[1]=60ms (armed when external activity arrives), Delay[2]=20ms.
+  const ledger = new PromptLedger(rpc, index, console.error, undefined, [
+    15,
+    60,
+    20,
+  ]);
+  rpc.bindSessions(instances, ownership);
+  const lane = {
+    listenSessionEffectSettled: () => () => {},
+    sessionEffectPending: () => false,
+    sessionEffect: (
+      _p: string,
+      _id: string,
+      _s: AbortSignal,
+      run: (wait: <R>(ready: Promise<R>) => Promise<R>) => Promise<unknown>,
+    ) => run((ready) => ready),
+  } as unknown as RequestCoordinator;
+  const store = new PromptLedgerStore<LedgerState>(db);
+  try {
+    const sid = "tstv1-2407rst";
+    const mid = "msg_2407rst2407rst2407rs";
+    index.upsertMetadata({ ...metadata(sid, "idle"), agent: "build" });
+    await rpc.prepare("session.outbox.enqueue", {
+      sessionID: sid,
+      messageID: mid,
+      mode: "normal",
+      variant: "low",
+      selectionEdits: ["variant"],
+      parts: [{ kind: "text", text: "reset recheck budget" }],
+    }).run();
+    ledger.start(lane, "local");
+    // Handoff #1 (initial) + Handoff #2 (after 15ms timer #1) -> timer #2 (60ms) is now armed.
+    await until(() => handoffs, (n) => n >= 2);
+    await until(
+      () => store.get(sid, mid)?.state.phase,
+      (phase) => phase === "waiting",
+    );
+    // External activity resets attempts and cancels pending 60ms timer #2 -> triggers handoff #3.
+    index.upsertMetadata({ ...metadata(sid, "idle"), agent: "plan" });
+    await until(() => handoffs, (n) => n >= 3);
+    // After handoff #3, must run 3 fresh timed rechecks (handoffs #4, #5, #6), then stop.
+    await until(() => handoffs, (n) => n >= 6);
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    assertEquals(handoffs, 6);
+    assertEquals(store.get(sid, mid)?.state, {
+      phase: "waiting",
+      reason: "selection-change",
+    });
+  } finally {
+    ledger.close();
+    await db.close();
+  }
+});
