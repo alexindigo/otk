@@ -6,6 +6,7 @@ import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
 import { questions, seed, tool } from "../../pages/attention.ts";
 import { setTextSize } from "../../pages/text-size.ts";
+import { parseWsTestFrame } from "../../../support/ws-frame.ts";
 
 test(
   "attention.sidebar-status-time-tracks-state-change-not-visit-and-survives-restart",
@@ -17,8 +18,7 @@ test(
     page.on("websocket", (socket) => {
       if (!new URL(socket.url()).pathname.endsWith("/api/ws")) return;
       socket.on("framereceived", ({ payload }) => {
-        if (typeof payload !== "string") return;
-        const frame = JSON.parse(payload);
+        const frame = parseWsTestFrame(payload);
         if (frame.t === "welcome") welcomes.push(frame.sidecar);
       });
     });

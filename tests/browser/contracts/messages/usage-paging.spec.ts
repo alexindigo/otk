@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
+import { parseWsTestFrame } from "../../../support/ws-frame.ts";
 test.use({ profile: "contract-messages-usage-paging" });
 test("messages.complete-usage-pages-duplicates-held-reload", {
   tag: ["@messages", "@contracts"],
@@ -21,7 +22,7 @@ test("messages.complete-usage-pages-duplicates-held-reload", {
     const calls: { before?: string }[] = [];
     documents.push(calls);
     socket.on("framesent", ({ payload }) => {
-      const frame = JSON.parse(payload.toString());
+      const frame = parseWsTestFrame(payload);
       if (frame.t === "request" && frame.method === "session.messages") {
         calls.push(
           frame.params.before === undefined

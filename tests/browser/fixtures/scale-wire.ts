@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Page } from "@playwright/test";
+import { parseWsTestFrame } from "../../support/ws-frame.ts";
 
 export interface ScaleFrame {
   socket: number;
@@ -27,6 +28,7 @@ export function scaleWire(page: Page, observe?: (frame: ScaleFrame) => void) {
   const frames: ScaleFrame[] = [];
   let next = 0;
   page.on("websocket", (socket) => {
+    if (!new URL(socket.url()).pathname.endsWith("/ws")) return;
     const id = ++next;
     const record = (
       direction: ScaleFrame["direction"],
@@ -36,7 +38,7 @@ export function scaleWire(page: Page, observe?: (frame: ScaleFrame) => void) {
         socket: id,
         direction,
         at: performance.now(),
-        frame: JSON.parse(payload.toString()),
+        frame: parseWsTestFrame<ScaleFrame["frame"]>(payload),
       };
       frames.push(event);
       observe?.(event);
@@ -70,7 +72,7 @@ export async function forwardedScaleWire(page: Page) {
         socket,
         direction,
         at: performance.now(),
-        frame: JSON.parse(payload.toString()),
+        frame: parseWsTestFrame<ScaleFrame["frame"]>(payload),
       });
     };
     const close = () => {

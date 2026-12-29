@@ -8,6 +8,7 @@ import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import type { Frame } from "../../fixtures/wire.ts";
 import type { Page } from "@playwright/test";
+import { parseWsTestFrame } from "../../../support/ws-frame.ts";
 import { clipboard, contextMenu, copied, pick } from "../../pages/menus.ts";
 import {
   clickSignInLink,
@@ -53,7 +54,7 @@ async function fixture(page: Page, externalTools = false) {
     changed = () => socket.send(JSON.stringify({ t: "providers.changed" }));
     const server = socket.connectToServer();
     server.onMessage((message) => {
-      const frame = JSON.parse(message.toString());
+      const frame = parseWsTestFrame(message);
       if (frame.t === "welcome") {
         frame.roster = { default: "host", instances: [target] };
         socket.send(JSON.stringify(frame));
@@ -62,7 +63,7 @@ async function fixture(page: Page, externalTools = false) {
       } else socket.send(message);
     });
     socket.onMessage((message) => {
-      const frame = JSON.parse(message.toString()) as Frame;
+      const frame = parseWsTestFrame<Frame>(message);
       if (frame.t !== "request" || !frame.method?.startsWith("providers.")) {
         server.send(message);
         return;

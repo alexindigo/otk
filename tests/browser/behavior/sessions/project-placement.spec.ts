@@ -7,6 +7,7 @@
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import type { ClientFrame, ServerFrame } from "@otk/protocol";
+import { parseWsTestFrame } from "../../../support/ws-frame.ts";
 
 test.use({ profile: "contract-sessions-sidebar" });
 
@@ -31,7 +32,7 @@ test("sessions.mark-project-with-quiet-archives-inactive-and-back", {
   await page.routeWebSocket("**/api/ws", (socket) => {
     const server = socket.connectToServer();
     socket.onMessage((message) => {
-      const frame: ClientFrame = JSON.parse(message.toString());
+      const frame = parseWsTestFrame<ClientFrame>(message);
       if (frame.t === "request" && frame.method === "projects.inactive") {
         held++;
         releaseMark = () => server.send(message);

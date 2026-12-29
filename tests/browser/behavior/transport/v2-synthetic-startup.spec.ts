@@ -6,6 +6,7 @@ import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { throughDuration, wire } from "../../fixtures/wire.ts";
 import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import type { SyntheticV2Seed } from "../../../support/fixture-control.ts";
+import { parseWsTestFrame } from "../../../support/ws-frame.ts";
 
 interface SyntheticObservation {
   syntheticV2: SyntheticV2Seed;
@@ -530,7 +531,7 @@ test.describe("synthetic V2 upgrade startup gate", () => {
       await page.routeWebSocket("**/ws", (socket) => {
         const server = socket.connectToServer();
         socket.onMessage((message) => {
-          const frame = JSON.parse(String(message));
+          const frame = parseWsTestFrame(message);
           if (
             frame.t === "request" &&
             frame.method === "session.outbox.enqueue" &&
@@ -541,7 +542,7 @@ test.describe("synthetic V2 upgrade startup gate", () => {
           server.send(message);
         });
         server.onMessage((message) => {
-          const frame = JSON.parse(String(message)) as ServerFrame;
+          const frame = parseWsTestFrame<ServerFrame>(message);
           if (
             frame.t === "request.result" && frame.ref?.key &&
             enqueueKeys.has(frame.ref.key)

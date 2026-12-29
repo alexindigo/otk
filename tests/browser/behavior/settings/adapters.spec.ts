@@ -4,6 +4,7 @@ import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import type { Frame } from "../../fixtures/wire.ts";
 import type { Locator, Page } from "@playwright/test";
 import type { AdapterSet, AdapterSetting, PublicFailure } from "@otk/protocol";
+import { parseWsTestFrame } from "../../../support/ws-frame.ts";
 
 test.use({ profile: "contract-core" });
 
@@ -36,13 +37,13 @@ async function routeAdapterSettings(
       socket.send(JSON.stringify({ t: "adapters", items: [item] }));
     }
     server.onMessage(function fromServer(message) {
-      const frame = JSON.parse(message.toString()) as Frame;
+      const frame = parseWsTestFrame<Frame>(message);
       if (frame.t === "adapters") return;
       socket.send(message);
       if (frame.t === "welcome") publish();
     });
     socket.onMessage(function fromBrowser(message) {
-      const frame = JSON.parse(message.toString()) as Frame;
+      const frame = parseWsTestFrame<Frame>(message);
       if (frame.t !== "request" || frame.method !== "adapters.set") {
         server.send(message);
         return;

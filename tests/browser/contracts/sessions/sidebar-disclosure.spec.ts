@@ -5,6 +5,7 @@ import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { wire } from "../../fixtures/wire.ts";
 import { activity } from "../../pages/sessions.ts";
 import { disclosureArrows } from "../disclosure-contract.ts";
+import { parseWsTestFrame } from "../../../support/ws-frame.ts";
 
 /** The outgoing paint of a list header that has no program above it. */
 function standaloneStem(button: Element) {
@@ -112,7 +113,7 @@ test.describe("sidebar disclosure intent", () => {
     await page.routeWebSocket("**/ws", (socket) => {
       const server = socket.connectToServer();
       socket.onMessage((message) => {
-        const frame = JSON.parse(message.toString());
+        const frame = parseWsTestFrame(message);
         if (frame.t === "request" && frame.method === "layout.project") {
           saves++;
           if (refuse) {
@@ -123,7 +124,7 @@ test.describe("sidebar disclosure intent", () => {
         server.send(JSON.stringify(frame));
       });
       server.onMessage((message) => {
-        const frame = JSON.parse(message.toString());
+        const frame = parseWsTestFrame(message);
         if (refusals.has(frame.ref?.key)) {
           const failure = frame.t === "request.rejected"
             ? frame.error

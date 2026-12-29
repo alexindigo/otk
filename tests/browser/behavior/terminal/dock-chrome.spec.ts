@@ -8,6 +8,7 @@ import type {
 import { expect, test } from "../../fixtures/evidence.ts";
 import { patchHarnessCapabilities } from "../../fixtures/harness-roster.ts";
 import { expectOtkNotice } from "../../pages/otk-notice.ts";
+import { parseWsTestFrame } from "../../../support/ws-frame.ts";
 import { type Frame, openSession } from "../../fixtures/wire.ts";
 import {
   cleanup,
@@ -42,7 +43,7 @@ for (const held of ["submission", "receipt"] as const) {
     await page.routeWebSocket("**/api/ws", (socket) => {
       const server = socket.connectToServer();
       socket.onMessage((message) => {
-        const request = JSON.parse(message.toString());
+        const request = parseWsTestFrame(message);
         if (request.t === "request" && request.method === "terminal.create") {
           creates.push(request.ref.key);
           if (!original) {
@@ -60,7 +61,7 @@ for (const held of ["submission", "receipt"] as const) {
         server.send(message);
       });
       server.onMessage((message) => {
-        const result = JSON.parse(message.toString()) as ServerFrame;
+        const result = parseWsTestFrame<ServerFrame>(message);
         if (
           !restarting && held === "receipt" && result.t === "request.result" &&
           result.ref.key === original?.key && result.outcome.ok
@@ -245,7 +246,7 @@ test(
     await page.routeWebSocket("**/api/ws", (socket) => {
       const server = socket.connectToServer();
       socket.onMessage((message) => {
-        const frame = JSON.parse(message.toString());
+        const frame = parseWsTestFrame(message);
         if (
           frame.t === "request" && frame.method === "terminal.create" &&
           frame.params.target === "container"
@@ -256,7 +257,7 @@ test(
         } else server.send(message);
       });
       server.onMessage((message) => {
-        const frame = JSON.parse(message.toString()) as ServerFrame;
+        const frame = parseWsTestFrame<ServerFrame>(message);
         if (frame.t === "welcome" || frame.t === "harness") {
           const publish = () =>
             socket.send(JSON.stringify(
@@ -353,7 +354,7 @@ test("terminal.dock-chrome.zero-error-keeps-chrome", {
   await page.routeWebSocket("**/api/ws", (socket) => {
     const server = socket.connectToServer();
     socket.onMessage((message) => {
-      const request = JSON.parse(message.toString()) as Frame;
+      const request = parseWsTestFrame<Frame>(message);
       if (
         !rejectCreate || request.t !== "request" ||
         request.method !== "terminal.create"

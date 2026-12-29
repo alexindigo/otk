@@ -8,6 +8,7 @@ import type { TestState } from "../../fixtures/test-state.ts";
 import { type Frame, openSession } from "../../fixtures/wire.ts";
 import { cleanup, observe, tabs, viewport } from "../../pages/terminal.ts";
 import { expandTool, prompt, runNativeTool } from "../../pages/transcript.ts";
+import { parseWsTestFrame } from "../../../support/ws-frame.ts";
 
 isolatedTest.use({ profile: "revert-native" });
 
@@ -221,14 +222,14 @@ test("terminal.run-code-unavailable-is-quiet-and-disabled", {
     const server = socket.connectToServer();
     const keys = new Set<string>();
     socket.onMessage((message) => {
-      const frame = JSON.parse(message.toString()) as Frame;
+      const frame = parseWsTestFrame<Frame>(message);
       if (
         frame.t === "request" && frame.method === "terminal.create" && frame.ref
       ) keys.add(frame.ref.key);
       server.send(message);
     });
     server.onMessage((message) => {
-      const frame = JSON.parse(message.toString()) as Frame;
+      const frame = parseWsTestFrame<Frame>(message);
       if (frame.t !== "request.result" || !keys.has(frame.ref?.key ?? "")) {
         return socket.send(message);
       }

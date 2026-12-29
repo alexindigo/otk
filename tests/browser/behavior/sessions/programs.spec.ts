@@ -8,6 +8,7 @@ import type {
   ServerFrame,
 } from "@otk/protocol";
 import { rewriteFixtureInbox } from "../../../support/inbox-bulk.ts";
+import { parseWsTestFrame } from "../../../support/ws-frame.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import type { TestState } from "../../fixtures/test-state.ts";
@@ -28,8 +29,9 @@ const project = (page: Page, directory: string) =>
 function listen(page: Page) {
   let order: ProjectOrderFrame | undefined;
   page.on("websocket", (socket) => {
+    if (!new URL(socket.url()).pathname.endsWith("/ws")) return;
     socket.on("framereceived", ({ payload }) => {
-      const frame = JSON.parse(String(payload)) as ServerFrame;
+      const frame = parseWsTestFrame<ServerFrame>(payload);
       if (frame.t === "projects.order") order = frame;
     });
   });
@@ -483,14 +485,14 @@ test.describe("D84 and D129 receipt projection", () => {
       await page.routeWebSocket("**/ws", (browser) => {
         const serving = browser.connectToServer();
         browser.onMessage((message) => {
-          const request = JSON.parse(String(message));
+          const request = parseWsTestFrame(message);
           if (request.t === "request" && request.method === "programs.delete") {
             heldKey = request.ref.key;
             release = () => serving.send(message);
           } else serving.send(message);
         });
         serving.onMessage((message) => {
-          const frame = JSON.parse(String(message)) as ServerFrame;
+          const frame = parseWsTestFrame<ServerFrame>(message);
           if (frame.t === "programs") {
             if (heldKey) return; // Receipt alone must paint the new projects.
             programsFrame = frame;
@@ -787,14 +789,14 @@ test("sessions.programs-drag", tags, async ({ page, isolatedState: state }) => {
   await page.routeWebSocket("**/ws", (browser) => {
     const serving = browser.connectToServer();
     browser.onMessage((message) => {
-      const request = JSON.parse(String(message));
+      const request = parseWsTestFrame(message);
       if (request.t === "request" && request.method === "programs.assign") {
         assignKey ??= request.ref.key;
       }
       serving.send(message);
     });
     serving.onMessage((message) => {
-      const frame = JSON.parse(String(message)) as ServerFrame;
+      const frame = parseWsTestFrame<ServerFrame>(message);
       if (frame.t === "request.result" && frame.ref.key === assignKey) {
         releaseAssignment = () => browser.send(message);
       } else browser.send(message);
@@ -1059,7 +1061,7 @@ test(
         entities,
       });
       serving.onMessage((message) => {
-        const frame = JSON.parse(String(message)) as ServerFrame;
+        const frame = parseWsTestFrame<ServerFrame>(message);
         const send = (value: unknown) => browser.send(JSON.stringify(value));
         if (frame.t === "projects.order") {
           send({

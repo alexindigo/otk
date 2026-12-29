@@ -10,6 +10,7 @@ import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import type { TestState } from "../../fixtures/test-state.ts";
 import { openSession } from "../../fixtures/wire.ts";
 import { prompt, reply } from "../../pages/composer.ts";
+import { parseWsTestFrame } from "../../../support/ws-frame.ts";
 
 test.use({ profile: "isolated" });
 
@@ -43,7 +44,7 @@ async function custodyRoute(page: Page) {
   await page.routeWebSocket("**/api/ws", (client) => {
     const server = client.connectToServer();
     client.onMessage((message) => {
-      const frame = JSON.parse(message.toString()) as Frame;
+      const frame = parseWsTestFrame<Frame>(message);
       if (frame.t === "request" && frame.ref) {
         methods.set(frame.ref.key, frame.method ?? "");
       }
@@ -57,7 +58,7 @@ async function custodyRoute(page: Page) {
       server.send(message);
     });
     server.onMessage((message) => {
-      const frame = JSON.parse(message.toString()) as Frame;
+      const frame = parseWsTestFrame<Frame>(message);
       if (frame.t === "welcome" && route.next && frame.sidecar) {
         frame.sidecar.build = nextBuild;
         return client.send(JSON.stringify(frame));

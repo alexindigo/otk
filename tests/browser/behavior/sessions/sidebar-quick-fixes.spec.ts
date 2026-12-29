@@ -8,6 +8,10 @@ import type {
   ServerFrame,
 } from "@otk/protocol";
 import { transformFixtureInbox } from "../../../support/inbox-bulk.ts";
+import {
+  decodeWsTestPayload,
+  parseWsTestFrame,
+} from "../../../support/ws-frame.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import type { TestState } from "../../fixtures/test-state.ts";
@@ -27,7 +31,7 @@ function listen(page: Page) {
   let programs: ProgramsFrame | undefined;
   page.on("websocket", (socket) => {
     socket.on("framereceived", ({ payload }) => {
-      const frame = JSON.parse(String(payload)) as ServerFrame;
+      const frame = parseWsTestFrame<ServerFrame>(payload);
       if (frame.t === "projects.order") order = frame;
       if (frame.t === "programs") programs = frame;
     });
@@ -229,7 +233,7 @@ test("sessions.sidebar-a2-no-jump-on-reload", tags, async ({
     );
     browser.onMessage((message) => serving.send(message));
     serving.onMessage((message) => {
-      const raw = String(message);
+      const raw = decodeWsTestPayload(message);
       const frame = JSON.parse(raw) as ServerFrame;
       if (frame.t === "prefs") {
         prefsHeld = true;

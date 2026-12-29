@@ -4,6 +4,7 @@ import { expect, test } from "../fixtures/evidence.ts";
 import { catalogDeliveryPart } from "../fixtures/catalog-delivery.ts";
 import { receivedPrompt } from "../fixtures/provider.ts";
 import type { Page } from "@playwright/test";
+import { parseWsTestFrame } from "../../support/ws-frame.ts";
 
 /** Delay actual wire frames, never manufacture product outcomes. */
 async function holdReadiness(page: Page, sessionID?: string) {
@@ -13,7 +14,7 @@ async function holdReadiness(page: Page, sessionID?: string) {
   await page.routeWebSocket("**/ws", (socket) => {
     const server = socket.connectToServer();
     socket.onMessage((message) => {
-      const frame = JSON.parse(message.toString());
+      const frame = parseWsTestFrame(message);
       if (frame.t === "request") {
         reads.set(frame.ref.key, {
           method: frame.method,
@@ -23,7 +24,7 @@ async function holdReadiness(page: Page, sessionID?: string) {
       server.send(message);
     });
     server.onMessage((message) => {
-      const frame = JSON.parse(message.toString());
+      const frame = parseWsTestFrame(message);
       // Q5 can deliver the atomic page before its terminal request result.
       const read = reads.get(frame.ref?.key ?? frame.request?.key);
       const kind = frame.t.startsWith("inbox.")

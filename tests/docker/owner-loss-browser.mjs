@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
+import { parseWsTestFrame } from "../support/ws-frame.ts";
 
 const { chromium, expect } = createRequire(
   new URL("../browser/package.json", import.meta.url),
@@ -14,7 +15,7 @@ function observeMessageLoads(page) {
   page.on("websocket", (socket) => {
     if (new URL(socket.url()).pathname !== "/api/ws") return;
     socket.on("framesent", ({ payload }) => {
-      const frame = JSON.parse(String(payload));
+      const frame = parseWsTestFrame(payload);
       if (
         frame.t === "request" && frame.method === "session.messages" &&
         frame.params.sessionID === sessionID &&
@@ -22,7 +23,7 @@ function observeMessageLoads(page) {
       ) requests.add(frame.ref.key);
     });
     socket.on("framereceived", ({ payload }) => {
-      const frame = JSON.parse(String(payload));
+      const frame = parseWsTestFrame(payload);
       if (
         frame.t === "load.chunk" && requests.has(frame.request.key) &&
         frame.load.scope.kind === "session-messages" &&

@@ -2,6 +2,7 @@
 import { isolatedTest as test } from "../fixtures/isolated.ts";
 import { expect } from "../fixtures/evidence.ts";
 import type { Page } from "@playwright/test";
+import { browserWsDecodeHelperSource } from "../../support/ws-frame.ts";
 
 test.use({ profile: "contract-scale-core" });
 test(
@@ -17,7 +18,7 @@ test(
           page = await context.newPage();
         context.on("weberror", (event) => errors.push(String(event.error())));
         await page.addInitScript(
-          `globalThis.paFrames=[];globalThis.WebSocket=class extends WebSocket{constructor(...args){super(...args);this.addEventListener('message',e=>{const f=JSON.parse(e.data);if(f.t==='harness')paFrames.push(f.state)})}}`,
+          `(()=>{${browserWsDecodeHelperSource()}\nglobalThis.paFrames=[];globalThis.WebSocket=class extends WebSocket{constructor(...args){super(...args);if(!new URL(this.url).pathname.endsWith('/ws'))return;listenWsMessages(this,raw=>{const f=JSON.parse(raw);if(f.t==='harness')paFrames.push(f.state)})}}})()`,
         );
         await page.goto(state.url);
         pages.push(page);

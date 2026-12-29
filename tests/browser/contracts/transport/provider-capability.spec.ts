@@ -3,6 +3,7 @@ import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { wire } from "../../fixtures/wire.ts";
 import type { ExecutionProfile, HarnessInstance } from "@otk/protocol";
+import { parseWsTestFrame } from "../../../support/ws-frame.ts";
 
 test.use({ profile: "contract-core" });
 test("transport.providers-absent", {
@@ -65,7 +66,7 @@ for (const many of [false, true]) {
       await page.routeWebSocket("**/api/ws", (socket) => {
         const server = socket.connectToServer();
         server.onMessage((message) => {
-          const frame = JSON.parse(message.toString());
+          const frame = parseWsTestFrame(message);
           if (frame.t === "welcome" || frame.t === "harness") {
             if (frame.t === "welcome") {
               frame.roster = {
@@ -81,7 +82,7 @@ for (const many of [false, true]) {
           } else socket.send(message);
         });
         socket.onMessage((message) => {
-          const frame = JSON.parse(message.toString());
+          const frame = parseWsTestFrame(message);
           if (frame.t === "request" && frame.method?.startsWith("providers.")) {
             if (frame.method === "providers.list") {
               lists.push(frame.params.instance);
