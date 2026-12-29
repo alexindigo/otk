@@ -152,7 +152,10 @@ const publicationOrder = new DigestPublicationOrder(
   () => scheduler?.reconsider(),
 );
 const publishedRevisions = new Map<string, number>();
-const nativeReadsGate = new DigestReadGate(undefined, 1, { activity: 8 });
+const nativeReadsGate = new DigestReadGate(undefined, 1, {
+  activity: 8,
+  control: 4,
+});
 const servingReads = new Map<
   number,
   { controller: AbortController; release?: () => void }

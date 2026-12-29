@@ -202,6 +202,21 @@ export function isInventoryInvalidationEvent(type: string): boolean {
 }
 
 /** Managed-service connection, native identity and capability composition. */
+/** Map V2 session read purposes onto dedicated admission lanes so background
+ * metadata refreshes never contend with prompt-send control reads. */
+export function sessionReadLane(
+  purpose: "send" | "metadata" | "interactive",
+): "control" | "activity" | "interactive" {
+  switch (purpose) {
+    case "send":
+      return "control";
+    case "metadata":
+      return "activity";
+    case "interactive":
+      return "interactive";
+  }
+}
+
 export class OpencodeV2ServerAdapter implements Adapter {
   readonly start: Instance["start"] = async (input, call) => {
     await this.#start(
@@ -1115,7 +1130,9 @@ export class OpencodeV2ServerAdapter implements Adapter {
       client,
       native,
       signal,
-      send ? "control" : "interactive",
+      sessionReadLane(send ? "send" : "interactive") as
+        | "control"
+        | "interactive",
     );
     const raw = send
       ? scalar
@@ -2510,7 +2527,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
     let raw: SessionFacts = proven ?? await client.read(
       (api) => api.session.get({ sessionID: sid }, { signal }),
       signal,
-      "control",
+      sessionReadLane("metadata"),
     );
     signal.throwIfAborted();
     const live = () =>
@@ -2523,7 +2540,12 @@ export class OpencodeV2ServerAdapter implements Adapter {
       !proven &&
       needsQualifyingIdleCheck(raw, prevTerminal, this.#workObserved.has(sid))
     ) {
-      raw = await withSessionActivity(client, raw, signal, "control");
+      raw = await withSessionActivity(
+        client,
+        raw,
+        signal,
+        sessionReadLane("metadata"),
+      );
       signal.throwIfAborted();
       if (!live()) return;
     }
