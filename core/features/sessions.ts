@@ -103,6 +103,7 @@ export function register(
   admitDiscovered?: (roots: readonly SessionMetadata[]) => void,
   held?: HeldTranscriptWindow,
   helperStartLabels?: HelperStartLabels,
+  collapsedParts: CollapsedPartCache = new CollapsedPartCache(),
 ): void {
   const generation = crypto.randomUUID();
   const begin = (
@@ -132,7 +133,6 @@ export function register(
     return load;
   };
   const lists = new Map<string, SessionListPage>();
-  const collapsedParts = new CollapsedPartCache();
   const parseList = (p: Record<string, unknown>): SessionListInput => {
     if (
       Object.keys(p).some((key) =>

@@ -128,11 +128,31 @@ export class RpcRegistry {
   readonly capabilities = new Set<CapabilityName>();
   readonly migrating: MigratingSessions;
   #resourceSessions = new Set<(resource: string) => string | undefined>();
+  #activityListeners = new Set<
+    (info: { method: string; sessionID: string; resourceID?: string }) => void
+  >();
   attentionKinds: (
     sessionID: string,
     watermark?: number,
   ) => ("permission" | "question" | "form" | "finished")[] = () => [];
   observeTranscriptMarks: (changed: () => void) => () => void = () => () => {};
+  observeSessionActivity(
+    listener: (
+      info: { method: string; sessionID: string; resourceID?: string },
+    ) => void,
+  ): () => void {
+    this.#activityListeners.add(listener);
+    return () => this.#activityListeners.delete(listener);
+  }
+  notifySessionActivity(
+    method: string,
+    sessionID: string,
+    resourceID?: string,
+  ): void {
+    for (const listener of this.#activityListeners) {
+      listener({ method, sessionID, resourceID });
+    }
+  }
   /** Classify without opening a provider or manufacturing an owner. */
   fetchIdentity(
     id: string,

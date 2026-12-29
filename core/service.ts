@@ -41,6 +41,7 @@ import type { RequestHandles } from "./features/request-handles.ts";
 import type { PageSeed } from "./http/static.ts";
 import type { HeldTranscriptWindow } from "./features/held-transcripts.ts";
 import type { HelperStartLabels } from "./features/helper-start-labels.ts";
+import type { CollapsedPartCache } from "./features/message-bodies.ts";
 import type { WebSocketPeerTransport } from "./peers/websocket.ts";
 import type { StartupPhase } from "./startup-phases.ts";
 import { publishAfterJoin } from "./ready-join.ts";
@@ -88,6 +89,8 @@ export interface CoreOptions {
   requestHandles?: RequestHandles;
   heldTranscripts?: HeldTranscriptWindow;
   helperStartLabels?: HelperStartLabels;
+  collapsedParts?: CollapsedPartCache;
+  hasPendingPrompt?: (sessionID: string) => boolean;
   bindRequestEffects?(coordinator: RequestCoordinator, principal: string): void;
   wakeRequestEffects?(harnessID: string, generation: string): void;
   requestStorageRecovered?(): void;
@@ -596,6 +599,8 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       sources,
       options.diagnostics,
       options.helperStartLabels,
+      options.collapsedParts,
+      options.hasPendingPrompt,
     );
     const stopTransfer = ownership.observeTransfer(
       (ids, fromInstance, toInstance) => {

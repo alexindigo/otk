@@ -21,14 +21,33 @@ export {
 } from "./ws/registry.ts";
 export { Connections, type FrameSource } from "./ws/connections.ts";
 export {
+  type ArmPromptOptions,
   BackgroundContentPolicy,
+  classifyContentDelivery,
   classifyResumeDelivery,
+  type CollapsedPartSink,
+  collapseLiveContentEvent,
   type ContentDeliveryTier,
   contentEventMessageID,
+  invalidateStaleCollapsedParts,
+  isFallbackTerminalAssistantOp,
   isPromptAdmissionMethod,
+  isPromptContinuationMethod,
+  isTurnSettlementContentOp,
   lastDeltaMessageID,
+  PromptResponseRegistry,
+  type PromptResponseRegistryOptions,
+  type PromptResponseWindow,
   type ResumeDeliveryDecision,
+  selectGapBridgeEvents,
+  SessionContentJournal,
+  type SessionRunState,
+  type SettledResponseWatermark,
+  shouldHoldArmedSubscription,
+  shouldResumeSettledResponse,
+  shouldRetireArmedWindowOnIdle,
 } from "./ws/content-delivery.ts";
+export { CollapsedPartCache } from "./features/message-bodies.ts";
 export { IndexStore } from "./index/store.ts";
 export * from "./config/loader.ts";
 export * from "./config/schema.ts";

@@ -37,6 +37,7 @@ import type {
   RequestRef,
   ServerFrame,
   TranscriptInvalidation,
+  TranscriptVersion,
   ViewLease,
 } from "@otk/protocol";
 import { type Harness, type HarnessCore, HarnessError } from "@otk/harness";
@@ -56,13 +57,21 @@ import type { InstanceRuntime } from "../instances.ts";
 import type { SessionAdmission } from "../index/ownership.ts";
 import { layoutCommits } from "../features/layout-commits.ts";
 import type { HelperStartLabels } from "../features/helper-start-labels.ts";
+import type { CollapsedPartCache } from "../features/message-bodies.ts";
 import { ConnectionOutbox } from "./outbox.ts";
 import { InboxDelivery, type InboxWire } from "./inbox-delivery.ts";
 import {
-  BackgroundContentPolicy,
+  classifyContentDelivery,
   classifyResumeDelivery,
+  collapseLiveContentEvent,
   contentEventMessageID,
+  invalidateStaleCollapsedParts,
   isPromptAdmissionMethod,
+  isPromptContinuationMethod,
+  PromptResponseRegistry,
+  selectGapBridgeEvents,
+  SessionContentJournal,
+  shouldHoldArmedSubscription,
 } from "./content-delivery.ts";
 
 const wireTextEncoder = new TextEncoder();
@@ -83,6 +92,12 @@ export function encodeWirePacket(
   return new Uint8Array(buffer, byteOffset, byteLength);
 }
 
+interface ConnectionSessionCursor {
+  lastFullClock?: ContentClock;
+  version?: TranscriptVersion;
+  omitted: boolean;
+}
+
 interface Connection {
   open(): boolean;
   disconnect(code: number, reason: string): void;
@@ -93,10 +108,10 @@ interface Connection {
   transcriptResume?: true;
   contentHead?: true;
   compressGzip?: true;
-  contentPolicy: BackgroundContentPolicy;
   orderRevision?: number;
   programsRevision?: number;
   sessions: Set<string>;
+  sessionCursors: Map<string, ConnectionSessionCursor>;
   view: ViewLease;
   index: IndexView;
   sources: readonly FrameSource[];
@@ -178,8 +193,11 @@ export function shouldRunInboxSnapshot(
 /** Socket recipients own delivery and leases, never action execution. */
 export class Connections {
   readonly contentDelivery = new ContentDeliveryDiagnostics("fanout");
+  readonly promptResponses: PromptResponseRegistry;
   #connections = new Set<Connection>();
   #counts = new Map<string, number>();
+  #armedLeases = new Set<string>();
+  #journal: SessionContentJournal;
   #bound = new Map<
     string,
     Pick<HarnessCore, "subscriptions" | "resumeTranscript"> & {
@@ -207,19 +225,65 @@ export class Connections {
     readonly sources: readonly FrameSource[] = [],
     readonly diagnostics?: SectionObserver,
     readonly helperStartLabels?: HelperStartLabels,
+    readonly collapsedParts?: CollapsedPartCache,
+    readonly hasPendingPrompt?: (sessionID: string) => boolean,
   ) {
+    this.#journal = new SessionContentJournal({
+      maxOps: messages.replayops,
+      maxBytes: messages.replaybytes,
+    });
+    this.promptResponses = new PromptResponseRegistry({
+      hasPendingPrompt,
+      isSessionBusy: (id) => {
+        const status = this.index.getMetadata(id)?.status;
+        return status === "busy" || status === "retry";
+      },
+      onRetire: (id, settled) => this.#releaseArmedLease(id, settled),
+    });
     try {
       const ownership = rpc.context.sessionReads.ownership;
       if (ownership) {
         this.#stops.push(ownership.observeAdmission((id) => {
-          if (this.#counts.has(id)) this.#bindAdmittedSubscription(id);
+          if (this.#effectiveCount(id) > 0) this.#bindAdmittedSubscription(id);
         }));
       }
       this.#stops.push(index.observe((entry, previous) => {
-        if (!previous && this.#counts.has(entry.id)) {
+        if (!previous && this.#effectiveCount(entry.id) > 0) {
           this.#bindAdmittedSubscription(entry.id);
         }
+        if (entry.deleted) {
+          this.#journal.clear(entry.id);
+          this.collapsedParts?.deleteSession(entry.id);
+          for (const c of this.#connections) c.sessionCursors.delete(entry.id);
+        }
+        this.promptResponses.observeIndex(entry, previous);
       }));
+      if (this.requests.coordinator.listenRequestAdmitted) {
+        this.#stops.push(
+          this.requests.coordinator.listenRequestAdmitted((info) => {
+            if (!isPromptContinuationMethod(info.method)) return;
+            const targetSessionID = info.sessionID ??
+              this.rpc.resolveSessionID({ resource: info.resource });
+            if (!targetSessionID) return;
+            this.notePromptActivity(info.method, targetSessionID, {
+              promptMessageID: isPromptAdmissionMethod(info.method)
+                ? info.resource
+                : undefined,
+              intentKey: info.intentKey,
+            });
+          }),
+        );
+      }
+      if (this.rpc.observeSessionActivity) {
+        this.#stops.push(this.rpc.observeSessionActivity((info) => {
+          if (!isPromptContinuationMethod(info.method)) return;
+          this.notePromptActivity(info.method, info.sessionID, {
+            promptMessageID: isPromptAdmissionMethod(info.method)
+              ? info.resourceID
+              : undefined,
+          });
+        }));
+      }
       this.#stops.push(index.listen((frame) => {
         this.requests.coordinator.transcriptFactsChanged();
         for (const c of this.#connections) {
@@ -373,10 +437,13 @@ export class Connections {
     value: TranscriptInvalidation,
   ): void {
     const demanded = value.sessionID === undefined
-      ? this.#counts.keys()
+      ? new Set([...this.#counts.keys(), ...this.#armedLeases])
       : [value.sessionID];
     for (const sessionID of demanded) {
       if (!admission.owns(sessionID)) continue;
+      this.#journal.clear(sessionID);
+      this.collapsedParts?.deleteSession(sessionID);
+      for (const c of this.#connections) c.sessionCursors.delete(sessionID);
       this.#fanout({
         t: "transcript.invalidated",
         instanceID: admission.instanceID,
@@ -408,8 +475,11 @@ export class Connections {
     // Deliver the in-place index.patch upsert BEFORE transcript.invalidated.
     this.index.flush();
     for (const id of unique) {
+      this.#journal.clear(id);
+      this.collapsedParts?.deleteSession(id);
+      for (const c of this.#connections) c.sessionCursors.delete(id);
       const bound = this.#bound.get(id);
-      const count = this.#counts.get(id) ?? 0;
+      const count = this.#effectiveCount(id);
       const inHandover = this.#handovers.has(id);
       if (bound && (bound === fromCore || bound.instanceID === fromInstance)) {
         this.#bound.delete(id);
@@ -582,72 +652,315 @@ export class Connections {
       directory: this.index.getMetadata(id)?.directory,
     };
   }
+  #effectiveCount(id: string): number {
+    return (this.#counts.get(id) ?? 0) + (this.#armedLeases.has(id) ? 1 : 0);
+  }
+  #acquireArmedLease(id: string): void {
+    if (this.#closed || this.#armedLeases.has(id)) return;
+    if (!shouldHoldArmedSubscription(this.promptResponses.isArmed(id))) return;
+    this.#armedLeases.add(id);
+    if (this.#handovers.has(id)) {
+      clearTimeout(this.#handovers.get(id));
+      this.#handovers.delete(id);
+      return;
+    }
+    try {
+      this.#updateSubscription(id, this.#effectiveCount(id));
+    } catch (cause) {
+      this.#subscriptionFailure(cause);
+    }
+  }
+  #releaseArmedLease(id: string, settled: boolean): void {
+    if (!this.#armedLeases.delete(id) || this.#closed) return;
+    const clients = this.#counts.get(id) ?? 0;
+    if (clients > 0) {
+      try {
+        this.#updateSubscription(id, clients);
+      } catch (cause) {
+        this.#subscriptionFailure(cause);
+      }
+      return;
+    }
+    if (settled && this.#bound.get(id)?.resumeTranscript) {
+      if (!this.#handovers.has(id)) {
+        const expiry = setTimeout(() => {
+          this.#handovers.delete(id);
+          if (this.#effectiveCount(id) > 0) return;
+          try {
+            this.#updateSubscription(id, 0);
+          } catch (cause) {
+            this.#subscriptionFailure(cause);
+          }
+        }, this.requests.policy.silencems);
+        this.#handovers.set(id, expiry);
+      }
+      return;
+    }
+    try {
+      this.#updateSubscription(id, 0);
+    } catch (cause) {
+      this.#subscriptionFailure(cause);
+    }
+  }
+  #bridgeConnectionGap(
+    sessionID: string,
+    cursor: ConnectionSessionCursor,
+    currentClock: ContentClock,
+  ): readonly import("@otk/protocol").ClockedContent[] | undefined {
+    if (!cursor.lastFullClock) return undefined;
+    const journalSlice = this.#journal.sliceContiguous(
+      sessionID,
+      cursor.lastFullClock,
+      currentClock,
+    );
+    if (journalSlice !== undefined) return journalSlice;
+    if (!cursor.version) return undefined;
+    const delta = this.#bound.get(sessionID)?.resumeTranscript?.(sessionID, {
+      clock: cursor.lastFullClock,
+      version: cursor.version,
+    });
+    if (!delta) return undefined;
+    const labeled = this.helperStartLabels && delta.events.length
+      ? this.helperStartLabels.events(this.#labelScope(sessionID), delta.events)
+      : delta.events;
+    return selectGapBridgeEvents({
+      lastFullClock: cursor.lastFullClock,
+      currentClock,
+      candidates: labeled,
+    });
+  }
+  notePromptActivity(
+    method: string,
+    sessionID: string,
+    options?: { promptMessageID?: string; intentKey?: string },
+  ): void {
+    if (!isPromptContinuationMethod(method)) return;
+    const status = this.index.getMetadata(sessionID)?.status;
+    this.promptResponses.arm(sessionID, {
+      promptMessageID: options?.promptMessageID,
+      intentKey: options?.intentKey,
+      continuation: !isPromptAdmissionMethod(method),
+      sessionBusy: status === "busy" || status === "retry",
+    });
+    this.#acquireArmedLease(sessionID);
+  }
   content(sessionID: string, event: ContentOp, clock?: ContentClock): void {
     // Attention routed to an ancestor depends on the child's metadata. Publish
     // that authority before the event, including newly acquired scoped entries.
-    if (isAttentionOp(event)) this.index.flush();
-    const recipients = isAttentionOp(event)
+    const attention = isAttentionOp(event);
+    if (attention) this.index.flush();
+    const recipients = attention
       ? [sessionID, ...this.index.ancestors(sessionID)]
       : [sessionID];
+    const armed = this.promptResponses.isArmed(sessionID);
+    let labeledEvent: ContentOp | undefined;
+    const resolveLabeled = (): ContentOp =>
+      labeledEvent ??= this.helperStartLabels?.event(
+        () => this.#labelScope(sessionID),
+        event,
+      ) ?? event;
+    invalidateStaleCollapsedParts(sessionID, event, this.collapsedParts);
     let fullFrame: Extract<ServerFrame, { t: "content" }> | undefined;
     let serializedFull: string | undefined;
+    let collapsedFrame: Extract<ServerFrame, { t: "content" }> | undefined;
+    let serializedCollapsed: string | undefined;
     let headFrame: ContentHeadFrame | undefined;
     let serializedHead: string | undefined;
     const headKey = `content.head:${sessionID}`;
+    const orderedKey = `content:${sessionID}`;
+    const ensureHead = (c: Connection): string => {
+      if (!headFrame) {
+        const messageID = contentEventMessageID(event);
+        headFrame = {
+          t: "content.head",
+          sessionID,
+          ...(clock ? { clock } : {}),
+          ...(messageID ? { messageID } : {}),
+          updatedAt: Date.now(),
+        };
+      }
+      this.#beforeFrame(c, headFrame);
+      if (serializedHead === undefined) {
+        const start = performance.now();
+        serializedHead = JSON.stringify(headFrame);
+        this.diagnostics?.(
+          "serialize:content.head",
+          performance.now() - start,
+        );
+      }
+      return serializedHead;
+    };
+    const ensureCollapsed = (c: Connection): string => {
+      if (!collapsedFrame) {
+        collapsedFrame = {
+          t: "content",
+          sessionID,
+          event: collapseLiveContentEvent(
+            sessionID,
+            resolveLabeled(),
+            this.collapsedParts,
+          ),
+          ...(clock ? { clock } : {}),
+        };
+      }
+      this.#beforeFrame(c, collapsedFrame);
+      if (serializedCollapsed === undefined) {
+        const start = performance.now();
+        serializedCollapsed = JSON.stringify(collapsedFrame);
+        this.diagnostics?.("serialize:content", performance.now() - start);
+      }
+      return serializedCollapsed;
+    };
+    const markHead = (c: Connection) => {
+      if (clock) {
+        const prev = c.sessionCursors.get(sessionID);
+        c.sessionCursors.set(sessionID, {
+          lastFullClock: prev?.lastFullClock,
+          version: prev?.version,
+          omitted: true,
+        });
+      }
+      c.outbox.coalesced(headKey, ensureHead(c));
+    };
     let delivered = 0;
     for (const c of this.#connections) {
       if (
         !c.welcomed || !c.open() ||
         !recipients.some((id) => c.sessions.has(id))
       ) continue;
+      const selected = sessionID === c.view.selected;
       const tier = c.contentHead
-        ? c.contentPolicy.classify(sessionID, c.view.selected, event, clock)
+        ? classifyContentDelivery({
+          sessionID,
+          selectedSessionID: c.view.selected,
+          armed,
+          event,
+        })
         : "full";
       if (tier === "drop") continue;
       if (tier === "full") {
-        if (!fullFrame) {
-          fullFrame = {
-            t: "content",
-            sessionID,
-            event: this.helperStartLabels?.event(
-              () => this.#labelScope(sessionID),
-              event,
-            ) ?? event,
-            ...(clock ? { clock } : {}),
-          };
+        const urgentFull = !c.contentHead || selected || attention;
+        if (urgentFull) {
+          // Preserve one ordered per-session sequence across background -> selected transitions.
+          if (!attention) c.outbox.promoteOrdered(orderedKey);
+          const prev = clock && !attention
+            ? c.sessionCursors.get(sessionID)
+            : undefined;
+          if (prev?.omitted && selected && clock) {
+            const bridge = this.#bridgeConnectionGap(sessionID, prev, clock);
+            if (bridge !== undefined) {
+              for (const missed of bridge) {
+                const bridgeFrame: Extract<ServerFrame, { t: "content" }> = {
+                  t: "content",
+                  sessionID,
+                  event: missed.event,
+                  clock: missed.clock,
+                };
+                this.#beforeFrame(c, bridgeFrame);
+                c.outbox.immediate(JSON.stringify(bridgeFrame));
+              }
+              c.outbox.cancelCoalesced(headKey);
+              c.sessionCursors.set(sessionID, {
+                lastFullClock: { ...clock },
+                version: prev.version,
+                omitted: false,
+              });
+            }
+          }
+          if (!fullFrame) {
+            fullFrame = {
+              t: "content",
+              sessionID,
+              event: resolveLabeled(),
+              ...(clock ? { clock } : {}),
+            };
+          }
+          this.#beforeFrame(c, fullFrame);
+          if (serializedFull === undefined) {
+            const start = performance.now();
+            serializedFull = JSON.stringify(fullFrame);
+            this.diagnostics?.("serialize:content", performance.now() - start);
+          }
+          c.outbox.immediate(serializedFull);
+          if (clock && !attention) {
+            const current = c.sessionCursors.get(sessionID);
+            if (!current?.omitted) {
+              c.sessionCursors.set(sessionID, {
+                lastFullClock: { ...clock },
+                version: current?.version,
+                omitted: false,
+              });
+            }
+          }
+        } else {
+          const cursor = c.sessionCursors.get(sessionID);
+          if (cursor?.omitted) {
+            const bridge = clock
+              ? this.#bridgeConnectionGap(sessionID, cursor, clock)
+              : undefined;
+            if (bridge === undefined) {
+              markHead(c);
+              delivered++;
+              continue;
+            }
+            const batch: string[] = [];
+            for (const missed of bridge) {
+              const bridgeFrame: Extract<ServerFrame, { t: "content" }> = {
+                t: "content",
+                sessionID,
+                event: collapseLiveContentEvent(
+                  sessionID,
+                  missed.event,
+                  this.collapsedParts,
+                ),
+                clock: missed.clock,
+              };
+              this.#beforeFrame(c, bridgeFrame);
+              batch.push(JSON.stringify(bridgeFrame));
+            }
+            batch.push(ensureCollapsed(c));
+            if (!c.outbox.orderedBatch(orderedKey, batch)) {
+              markHead(c);
+              delivered++;
+              continue;
+            }
+            c.outbox.cancelCoalesced(headKey);
+            c.sessionCursors.set(sessionID, {
+              lastFullClock: clock ? { ...clock } : cursor.lastFullClock,
+              version: cursor.version,
+              omitted: false,
+            });
+          } else {
+            const serialized = ensureCollapsed(c);
+            if (!c.outbox.ordered(orderedKey, serialized)) {
+              markHead(c);
+              delivered++;
+              continue;
+            }
+            if (clock) {
+              c.sessionCursors.set(sessionID, {
+                lastFullClock: { ...clock },
+                version: cursor?.version,
+                omitted: false,
+              });
+            }
+          }
         }
-        this.#beforeFrame(c, fullFrame);
-        if (serializedFull === undefined) {
-          const start = performance.now();
-          serializedFull = JSON.stringify(fullFrame);
-          this.diagnostics?.("serialize:content", performance.now() - start);
-        }
-        c.outbox.immediate(serializedFull);
         delivered++;
       } else {
-        if (!headFrame) {
-          const messageID = contentEventMessageID(event);
-          headFrame = {
-            t: "content.head",
-            sessionID,
-            ...(clock ? { clock } : {}),
-            ...(messageID ? { messageID } : {}),
-            updatedAt: Date.now(),
-          };
-        }
-        this.#beforeFrame(c, headFrame);
-        if (serializedHead === undefined) {
-          const start = performance.now();
-          serializedHead = JSON.stringify(headFrame);
-          this.diagnostics?.(
-            "serialize:content.head",
-            performance.now() - start,
-          );
-        }
-        c.outbox.coalesced(headKey, serializedHead);
+        markHead(c);
         delivered++;
       }
     }
+    if (clock && !attention) {
+      this.#journal.record(sessionID, clock, resolveLabeled());
+    }
+    this.promptResponses.observeContent(
+      sessionID,
+      event,
+      this.index.getMetadata(sessionID)?.status,
+      clock,
+    );
     this.contentDelivery.record({
       sessionID,
       operation: event.op,
@@ -667,23 +980,28 @@ export class Connections {
     if (enabled) c.sessions.add(id);
     else {
       c.sessions.delete(id);
-      c.contentPolicy.noteUnsubscribe(id);
+      c.sessionCursors.delete(id);
+      c.outbox.cancelOrdered(`content:${id}`);
       c.outbox.cancelCoalesced(`transcript.resume:${id}`);
       c.outbox.cancelCoalesced(`content.head:${id}`);
     }
     if (enabled && this.#handovers.has(id)) {
       clearTimeout(this.#handovers.get(id));
       this.#handovers.delete(id);
+      const prev = this.#counts.get(id) ?? 0;
+      this.#counts.set(id, prev || 1);
       return; // transfer the existing native subscription without retiring its epoch
     }
-    const count = (this.#counts.get(id) ?? 0) + (enabled ? 1 : -1);
+    const count = Math.max(0, (this.#counts.get(id) ?? 0) + (enabled ? 1 : -1));
     if (
-      count === 0 && options?.detached && !this.#closed && c.transcriptResume &&
+      count === 0 && !this.#armedLeases.has(id) && options?.detached &&
+      !this.#closed && c.transcriptResume &&
       this.#bound.get(id)?.resumeTranscript
     ) {
       const expiry = setTimeout(() => {
         this.#handovers.delete(id);
         this.#counts.delete(id);
+        if (this.#effectiveCount(id) > 0) return;
         try {
           this.#updateSubscription(id, 0);
         } catch (cause) {
@@ -696,7 +1014,7 @@ export class Connections {
     if (count) this.#counts.set(id, count);
     else this.#counts.delete(id);
     try {
-      this.#updateSubscription(id, count, options?.resumed);
+      this.#updateSubscription(id, this.#effectiveCount(id), options?.resumed);
     } catch (cause) {
       this.#subscriptionFailure(cause);
       throw cause;
@@ -723,7 +1041,7 @@ export class Connections {
   #bindAdmittedSubscription(id: string): void {
     // A subscription can publish synchronously. Let the row settle first.
     queueMicrotask(() => {
-      const count = this.#counts.get(id);
+      const count = this.#effectiveCount(id);
       if (this.#closed || !count || this.#bound.has(id)) return;
       try {
         this.#updateSubscription(id, count);
@@ -772,6 +1090,8 @@ export class Connections {
         open,
         bufferedAmount: () => ws.bufferedAmount,
         bufferedBulkLimit: INBOX_PACKET_BYTES,
+        maxOrderedOps: this.messages.replayops,
+        maxOrderedBytes: this.messages.replaybytes,
         send: (packet) =>
           ws.send(encodeWirePacket(packet, c.compressGzip === true)),
         nextBulk: () => inbox.pull(),
@@ -782,8 +1102,8 @@ export class Connections {
       }),
       welcomed: false,
       principal: "",
-      contentPolicy: new BackgroundContentPolicy(),
       sessions: new Set(),
+      sessionCursors: new Map(),
       view: { epoch: 0, crumbs: [], rows: [] },
       index: undefined as unknown as IndexView,
       sources: [],
@@ -945,7 +1265,6 @@ export class Connections {
     };
     const dispose = () => {
       if (!this.#connections.delete(c)) return;
-      c.contentPolicy.clear();
       inbox.close();
       c.outbox.close();
       clearTimeout(helloDeadline);
@@ -1031,7 +1350,6 @@ export class Connections {
           if (frame.transcriptResume === true) c.transcriptResume = true;
           if (frame.contentHead === true) c.contentHead = true;
           if (frame.compress === "gzip") c.compressGzip = true;
-          c.contentPolicy.noteSelection(c.view.selected);
           inbox.credited = frame.inboxFlow === true;
           principal = c.principal = this.requests.identity();
           const identity = await requestFingerprint(`principal:${principal}`);
@@ -1122,7 +1440,10 @@ export class Connections {
           }
           if (
             frame.epoch === c.view.epoch && frame.sessionID === c.view.selected
-          ) settle();
+          ) {
+            c.sessionCursors.delete(frame.sessionID);
+            settle();
+          }
           return;
         }
         if (frame.t === "index.applied") {
@@ -1143,8 +1464,8 @@ export class Connections {
           if (next.selected !== c.view.selected) {
             selectionGeneration++;
             this.requests.coordinator.cancelTranscriptResume(recipient);
-            c.contentPolicy.noteSelection(next.selected);
             if (next.selected) {
+              c.outbox.promoteOrdered(`content:${next.selected}`);
               c.outbox.promoteCoalesced(`transcript.resume:${next.selected}`);
               c.outbox.promoteCoalesced(`content.head:${next.selected}`);
             }
@@ -1181,11 +1502,30 @@ export class Connections {
               sessionID: id,
               selectedSessionID: c.view.selected,
               contentHead: c.contentHead === true,
-              armed: c.contentPolicy.isArmed(id),
+              armed: this.promptResponses.isArmed(id) ||
+                this.promptResponses.shouldResumeAfterSettlement(
+                  id,
+                  from?.clock,
+                ),
               delta,
             });
             resumed = decision.kind === "resume" &&
               decision.delta !== undefined;
+            if (decision.kind === "head-miss") {
+              c.sessionCursors.set(id, {
+                lastFullClock: from?.clock ? { ...from.clock } : undefined,
+                version: from?.version,
+                omitted: true,
+              });
+            } else if (resumed && decision.delta) {
+              c.sessionCursors.set(id, {
+                lastFullClock: { ...decision.delta.clock },
+                version: from?.version,
+                omitted: false,
+              });
+            } else {
+              c.sessionCursors.delete(id);
+            }
             if (resumed) {
               this.requests.coordinator.cancelTranscriptResume(recipient, id);
             } else if (from && id === c.view.selected && !c.view.pageSettled) {
@@ -1212,19 +1552,34 @@ export class Connections {
             } else {
               // Use one synchronous cut for urgent resumes: no newer
               // publication can overtake this acknowledgement on the socket.
+              let resumeDelta = decision.delta;
+              if (resumeDelta && resumeDelta.events.length) {
+                let events = this.helperStartLabels
+                  ? this.helperStartLabels.events(
+                    this.#labelScope(id),
+                    resumeDelta.events,
+                  )
+                  : resumeDelta.events;
+                if (c.contentHead && id !== c.view.selected) {
+                  events = events.map((item) => {
+                    const collapsed = collapseLiveContentEvent(
+                      id,
+                      item.event,
+                      this.collapsedParts,
+                    );
+                    return collapsed === item.event
+                      ? item
+                      : { ...item, event: collapsed };
+                  });
+                }
+                if (events !== resumeDelta.events) {
+                  resumeDelta = { ...resumeDelta, events };
+                }
+              }
               const resumeFrame: ServerFrame = {
                 t: "transcript.resume",
                 sessionID: id,
-                delta: decision.delta && decision.delta.events.length &&
-                    this.helperStartLabels
-                  ? {
-                    ...decision.delta,
-                    events: this.helperStartLabels.events(
-                      this.#labelScope(id),
-                      decision.delta.events,
-                    ),
-                  }
-                  : decision.delta,
+                delta: resumeDelta,
               };
               if (decision.urgent) {
                 this.#send(c, resumeFrame);
@@ -1247,22 +1602,26 @@ export class Connections {
                 throw new HarnessError("frame", "Invalid request method");
               }
               if (
-                isPromptAdmissionMethod(raw.method) &&
+                isPromptContinuationMethod(raw.method) &&
                 raw.params !== null &&
                 typeof raw.params === "object" &&
                 !Array.isArray(raw.params)
               ) {
                 const params = raw.params as Record<string, unknown>;
-                if (
-                  typeof params.sessionID === "string" &&
-                  isSessionID(params.sessionID)
-                ) {
-                  c.contentPolicy.notePromptSent(
-                    params.sessionID,
-                    typeof params.messageID === "string"
+                const targetSessionID = typeof params.sessionID === "string" &&
+                    isSessionID(params.sessionID)
+                  ? params.sessionID
+                  : typeof params.requestID === "string"
+                  ? this.rpc.resolveSessionID({ resource: params.requestID })
+                  : undefined;
+                if (targetSessionID) {
+                  this.notePromptActivity(raw.method, targetSessionID, {
+                    promptMessageID: isPromptAdmissionMethod(raw.method) &&
+                        typeof params.messageID === "string"
                       ? params.messageID
                       : undefined,
-                  );
+                    intentKey: ref?.key,
+                  });
                 }
               }
             } else {
@@ -1314,6 +1673,9 @@ export class Connections {
     const pending: Promise<unknown>[] = [];
     if (this.#closed) return { errors, pending };
     this.#closed = true;
+    this.#armedLeases.clear();
+    this.#journal.clear();
+    this.promptResponses.clear();
     const attempt = (release: () => unknown) => {
       try {
         const result = release();
