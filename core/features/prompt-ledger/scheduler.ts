@@ -42,8 +42,9 @@ export type Decision =
   | { kind: "hold"; reason: WaitReason }
   | { kind: "none" };
 
-/** V1 hands a Queue prompt only into a qualified idle session. Terminal
- * processes are OTK's own and are not native activity. */
+/** Conservative idle check for legacy unknown-outcome recovery and started-row
+ * settlement: requires no pending work or continuations. Terminal processes
+ * are OTK's own and are not native activity. */
 export function nativeIdle(row: IndexMetadata | undefined): boolean {
   return !!row && !row.deleted && row.activityAuthority !== "stale" &&
     row.activityAuthority !== "unknown" && row.status === "idle" &&
@@ -51,16 +52,66 @@ export function nativeIdle(row: IndexMetadata | undefined): boolean {
     !row.activity?.completion?.continuation?.length;
 }
 
-/** The facts that can clear a native blocker: activity, never attention,
- * titles or a repeated notification. */
+/** Turn-level idle readiness for prompt scheduling and blocker clearance.
+ * Background jobs tracked in `completion.pending` (subagents, shells and
+ * confirmation reads) keep UI completion lamps and recovery conservative
+ * without blocking prompt admission; own turn continuations
+ * (`completion.continuation`) still hold admission. */
+export function promptSelectionIdle(row: IndexMetadata | undefined): boolean {
+  return !!row && !row.deleted && row.activityAuthority !== "stale" &&
+    row.activityAuthority !== "unknown" && row.status === "idle" &&
+    !row.activity?.completion?.continuation?.length;
+}
+
+/** Strip transient V2 `start:<uuid>` admission keys from activity evidence so
+ * a refused handoff cannot manufacture its own activity revision bump and spin
+ * in a self-retry loop. */
+export function normalizedActivityForEvidence(
+  activity: IndexMetadata["activity"],
+): IndexMetadata["activity"] | null {
+  if (!activity) return null;
+  const { completion, ...rest } = activity;
+  let normalizedCompletion:
+    | NonNullable<IndexMetadata["activity"]>["completion"]
+    | undefined;
+  if (completion) {
+    const pending = completion.pending.filter((key) =>
+      !key.startsWith("start:")
+    );
+    const continuation = completion.continuation?.length
+      ? completion.continuation
+      : undefined;
+    if (
+      pending.length || continuation || completion.confirmed !== undefined
+    ) {
+      normalizedCompletion = {
+        pending,
+        ...(continuation ? { continuation } : {}),
+        ...(completion.confirmed !== undefined
+          ? { confirmed: completion.confirmed }
+          : {}),
+      };
+    }
+  }
+  const result = {
+    ...rest,
+    ...(normalizedCompletion ? { completion: normalizedCompletion } : {}),
+  };
+  return Object.keys(result).length ? result : null;
+}
+
+/** The facts that can clear a native blocker: activity and native selection
+ * changes, never attention, titles, transient `start:` admissions, or a
+ * repeated notification. */
 export function activityEvidence(row: IndexMetadata | undefined): string {
   return JSON.stringify(
     row
       ? [
         row.status,
         row.activityAuthority ?? null,
-        row.activity ?? null,
+        normalizedActivityForEvidence(row.activity),
         row.retry ?? null,
+        row.agent ?? null,
         !!row.deleted,
       ]
       : null,
@@ -80,14 +131,36 @@ export function heldBlocker(
 }
 
 /** A blocker clears only on fresh evidence: native activity changed since
- * the deferral and the session is now idle. Unchanged facts, attention or a
- * new admission never clear it. */
+ * the deferral and the session is now turn-idle. Unchanged facts, attention
+ * or a new admission never clear it. */
 export function blockerCleared(
   block: HandoffBlock,
   facts: Pick<SessionFacts, "metadata" | "activityRevision">,
 ): boolean {
-  return nativeIdle(facts.metadata) &&
+  return promptSelectionIdle(facts.metadata) &&
     (facts.activityRevision ?? 0) > block.since;
+}
+
+export const BLOCKER_RECHECK_DELAYS_MS: readonly number[] = [
+  1000,
+  3000,
+  8000,
+];
+
+/** Bounded backoff delay for re-checking a blocker when the index already
+ * reports the session turn-idle (e.g. transient inbox-unavailable read or
+ * native active-roster lag where no further activity event may arrive).
+ * Returns `undefined` when busy, already cleared, or retries are exhausted. */
+export function nextBlockerRecheckDelay(
+  block: HandoffBlock,
+  facts: Pick<SessionFacts, "metadata" | "activityRevision">,
+  attempts: number,
+  delays: readonly number[] = BLOCKER_RECHECK_DELAYS_MS,
+): number | undefined {
+  if (!promptSelectionIdle(facts.metadata)) return undefined;
+  if (blockerCleared(block, facts)) return undefined;
+  if (attempts < 0 || attempts >= delays.length) return undefined;
+  return delays[attempts];
 }
 
 function waitsForUser(row: IndexMetadata | undefined): boolean {
@@ -181,7 +254,7 @@ export function decideDelivery(
   if (!activityKnown(facts.metadata)) {
     return { kind: "hold", reason: "activity-unknown" };
   }
-  return nativeIdle(facts.metadata)
+  return promptSelectionIdle(facts.metadata)
     ? { kind: "hand", mode: "idle" }
     : { kind: "hold", reason: "current-reply" };
 }

@@ -529,6 +529,7 @@ const activityEvents = new Set([
   "status",
   "activityAuthority",
   "retry",
+  "agent",
   "message.upsert",
   "message.remove",
 ]);
