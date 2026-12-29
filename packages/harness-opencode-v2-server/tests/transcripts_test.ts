@@ -2600,3 +2600,135 @@ Deno.test("2.345: the latest unanswered prompt runs with the live selection, not
     variant: undefined,
   });
 });
+
+Deno.test("2.408: live execution-end during async listFacts fences stale metadata.openTurn so post-idle system and permission rows stay unattached", async () => {
+  const id = "opcv2-ses_open_turn_race";
+  const rows: NativeMessage[] = [
+    { id: "msg_u1", type: "user", text: "Run", time: { created: 1 } },
+    {
+      id: "msg_a1",
+      type: "assistant",
+      agent: "build",
+      model: { providerID: "p", id: "m" },
+      content: [],
+      time: { created: 2, completed: 3 },
+    },
+  ];
+  const api = {
+    session: {
+      inbox: { list: () => Promise.resolve([]) },
+      get: () =>
+        Promise.resolve({
+          id: "ses_open_turn_race",
+          projectID: "p",
+          location: { directory: "/project" },
+          time: { created: 1, updated: 4 },
+        }),
+    },
+    message: {
+      list: () => Promise.resolve({ data: [...rows].reverse(), cursor: {} }),
+    },
+  };
+  const client = {
+    service: { version: "2.2.6" },
+    failureFacts: requestFailureFacts,
+    read: <T>(run: (api: unknown) => Promise<T>) => run(api),
+  } as unknown as V2Client;
+  const factsGate = Promise.withResolvers<void>();
+  const factsStarted = Promise.withResolvers<void>();
+  const updates: ContentOp[] = [];
+  const t = legacyTranscriptFixture({
+    publication: testPublication(),
+    client: () => client,
+    policy: { ...policy, prefetchbytes: 0 },
+    diagnostic() {},
+    content(_id, op) {
+      updates.push(op);
+    },
+    invalidated() {},
+    facts: async () => {
+      factsStarted.resolve();
+      await factsGate.promise;
+      return {
+        source: "sql:fixture",
+        contexts: {
+          msg_u1: { order: 1 },
+          msg_a1: { order: 2, replyTo: "msg_u1" },
+        },
+        metadata: {
+          prompt: { id: "msg_u1" },
+          turnAnchor: "msg_u1",
+          openTurn: "msg_u1",
+          boundaries: [{
+            turnID: "msg_u1",
+            firstID: "msg_a1",
+            lastID: "msg_a1",
+            complete: true,
+          }],
+        },
+      };
+    },
+  });
+  t.subscriptions(id, 1);
+  try {
+    t.start();
+    const listPromise = t.listFacts(
+      id,
+      undefined,
+      new AbortController().signal,
+    );
+    await factsStarted.promise;
+    // Turn ends live while listFacts() is awaiting facts.
+    await t.event({
+      type: "session.execution.succeeded",
+      created: 10,
+      data: { sessionID: "ses_open_turn_race" },
+    });
+    factsGate.resolve();
+    await listPromise;
+
+    // Post-idle system update and permission settlement must NOT attach to stale msg_u1.
+    await t.event({
+      id: "evt_sys_post",
+      type: "session.instructions.updated",
+      created: 20,
+      data: {
+        sessionID: "ses_open_turn_race",
+        description: "Instructions updated",
+        text: "Post-idle instructions",
+      },
+    });
+    await t.event({
+      type: "permission.replied",
+      created: 21,
+      data: {
+        sessionID: "ses_open_turn_race",
+        requestID: "per_post",
+        reply: "once",
+      },
+    });
+    const sysUpsert = updates.find(
+      (op) => op.op === "message.upsert" && op.message.id === "msg_sys_post",
+    );
+    assert(sysUpsert && sysUpsert.op === "message.upsert");
+    assertEquals(
+      sysUpsert.message.role === "context"
+        ? sysUpsert.message.replyTo
+        : undefined,
+      undefined,
+    );
+    const permUpsert = updates.find(
+      (op) =>
+        op.op === "message.upsert" && op.message.id === "request:per_post",
+    );
+    assert(permUpsert && permUpsert.op === "message.upsert");
+    assertEquals(
+      permUpsert.message.role === "context"
+        ? permUpsert.message.replyTo
+        : undefined,
+      undefined,
+    );
+  } finally {
+    await t.stop();
+  }
+});

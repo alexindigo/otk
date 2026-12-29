@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { parseWsTestFrame } from "../../../support/ws-frame.ts";
 import type { Page, TestInfo } from "@playwright/test";
 import type {
   AssistantMessage,
@@ -100,7 +101,7 @@ async function replay(
       }
     };
     server.onMessage((data) => {
-      const packet = JSON.parse(data.toString()) as ServerFrame;
+      const packet = parseWsTestFrame<ServerFrame>(data);
       const frame = projectDirectory ? nameInboxProject(packet) : packet;
       if (frame.t === "content" && frame.event.op === "message.upsert") {
         frame.event.message = frameMessage(frame.event.message);

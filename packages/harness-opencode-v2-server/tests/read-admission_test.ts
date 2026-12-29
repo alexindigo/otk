@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
 import { test } from "../../../tests/support/resources.ts";
+import { sessionReadLane } from "../adapter.ts";
+import { pendingReconcileLane } from "../pending.ts";
 import { ReadAdmission } from "../read-admission.ts";
 
 test("spare native I/O capacity admits an urgent read without retiring its peer", async () => {
@@ -45,4 +47,11 @@ test("the shared native scheduler admits identity while a history page holds its
   } finally {
     release();
   }
+});
+
+test("2.407 sessionReadLane and pendingReconcileLane isolate background metadata/inventory reconciliation from control sends", () => {
+  assertEquals(sessionReadLane("send"), "control");
+  assertEquals(sessionReadLane("metadata"), "activity");
+  assertEquals(sessionReadLane("interactive"), "interactive");
+  assertEquals(pendingReconcileLane(), "activity");
 });

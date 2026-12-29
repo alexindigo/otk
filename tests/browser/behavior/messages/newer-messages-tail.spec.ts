@@ -1,19 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { gunzipSync } from "node:zlib";
 import type { Page, WebSocketRoute } from "@playwright/test";
+import { decodeWsTestPayload } from "../../../support/ws-frame.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
 import { prompt, settledNativeReply } from "../../pages/transcript.ts";
-
-function decodeMessage(message: string | Buffer): string {
-  if (typeof message === "string") return message;
-  // Gzip magic bytes 1f 8b when #636 binary gzip WebSocket framing is active.
-  if (message.length >= 2 && message[0] === 0x1f && message[1] === 0x8b) {
-    return gunzipSync(message).toString("utf8");
-  }
-  return message.toString("utf8");
-}
 
 interface WireFrame {
   t: string;
@@ -58,7 +49,7 @@ async function interceptNewer(page: Page, retryms = 50) {
     sockets.push(socket);
     const server = socket.connectToServer();
     socket.onMessage((message) => {
-      const text = decodeMessage(message);
+      const text = decodeWsTestPayload(message);
       const frame = JSON.parse(text) as WireFrame;
       if (frame.t === "request" && frame.ref?.key) {
         requests.set(frame.ref.key, frame);
@@ -70,7 +61,7 @@ async function interceptNewer(page: Page, retryms = 50) {
       server.send(text);
     });
     server.onMessage((message) => {
-      const raw = decodeMessage(message);
+      const raw = decodeWsTestPayload(message);
       const frame = JSON.parse(raw) as WireFrame;
       let out = raw;
       if (frame.t === "welcome" && frame.messages) {

@@ -2,6 +2,7 @@
 import { isolatedTest as test } from "../fixtures/isolated.ts";
 import { expect } from "../fixtures/evidence.ts";
 import type { WebSocketRoute } from "@playwright/test";
+import { parseWsTestFrame } from "../../support/ws-frame.ts";
 
 test.use({ profile: "isolated" });
 test("demand.session-pages-loading-search-and-window-anchor", {
@@ -33,12 +34,12 @@ test("demand.session-pages-loading-search-and-window-anchor", {
   await page.routeWebSocket("**/api/ws", (socket) => {
     const server = socket.connectToServer();
     socket.onMessage((message) => {
-      const frame = JSON.parse(String(message));
+      const frame = parseWsTestFrame(message);
       if (frame.t === "request") methods.set(frame.ref.key, frame);
       server.send(message);
     });
     server.onMessage((message) => {
-      const frame = JSON.parse(String(message));
+      const frame = parseWsTestFrame(message);
       // Atomic list chunks paint before the scalar result. Hold the owning
       // delivery too, otherwise the list can page through the held results.
       if (

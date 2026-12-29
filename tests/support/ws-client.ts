@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { Buffer } from "node:buffer";
 // @deno-types="npm:@types/ws@8.18.1"
 import WebSocket from "ws";
 import type { ServerFrame, ViewLease } from "@otk/protocol";
@@ -8,6 +9,7 @@ import { type ClientIndex, createIndex, RequestFailure } from "@otk/client";
 import type { RequestEvent } from "@otk/protocol";
 import { waitFor } from "./opencode.ts";
 import { resources } from "./resources.ts";
+import { parseWsTestFrame } from "./ws-frame.ts";
 export function ownSocket(socket: WebSocket): () => Promise<void> {
   return resources().defer("WebSocket client", async () => {
     if (socket.readyState === WebSocket.CLOSED) {
@@ -45,7 +47,9 @@ export class WsClient {
       headers: { Origin: origin, ...(cookie ? { Cookie: cookie } : {}) },
     });
     this.ws.on("message", (data) => {
-      const frame: ServerFrame = JSON.parse(data.toString());
+      const frame = parseWsTestFrame<ServerFrame>(
+        Array.isArray(data) ? Buffer.concat(data) : data,
+      );
       if (frame.epoch !== undefined && frame.epoch < this.#view.epoch) return;
       if (frame.t === "welcome") this.#welcome = frame;
       this.frames.push(frame);

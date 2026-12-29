@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { type BrowserContext, expect, test } from "@playwright/test";
 import { runInNewContext } from "node:vm";
+import { gzipSync } from "node:zlib";
 import type {
   IntentIdentity,
   LoadCoverage,
@@ -209,4 +210,90 @@ test("harness.transcript-publication-one-body", {
     JSON.stringify(globals.transcriptPublication.get(olderID)?.parts),
     "independent unstreamed result publishes its body",
   ).toBe(JSON.stringify([olderPart]));
+});
+
+test("harness.transcript-publication-gzip-binary-frames", {
+  tag: "@harness",
+}, async () => {
+  const sessionID = "ses_gzip";
+  const messageID = "msg_gzip";
+  const partID = "prt_gzip";
+  const header: Message = {
+    id: messageID,
+    sessionID,
+    role: "assistant",
+    agent: "build",
+    model: { provider: "fixture", model: "scripted" },
+    tokens: {
+      input: null,
+      output: null,
+      reasoning: null,
+      cache: { read: null, write: null },
+    },
+    cost: null,
+    interrupted: false,
+    time: { created: 1 },
+    parts: [],
+  };
+  const part: Part = {
+    kind: "text",
+    id: partID,
+    blocks: [{
+      b: "paragraph",
+      inline: [{ i: "text", text: "gzipped ".repeat(200) }],
+    }],
+    synthetic: false,
+  };
+  class Socket extends EventTarget {
+    constructor(readonly url: string) {
+      super();
+    }
+  }
+  const globals = {
+    WebSocket: Socket,
+    URL,
+    Blob,
+    Response,
+    DecompressionStream,
+    TextDecoder,
+    location: new URL("http://publication.test/"),
+    transcriptPublication: new Map<string, Message>(),
+  };
+  await observeTranscript({
+    addInitScript(script: () => void) {
+      runInNewContext(`(${script.toString()})()`, globals);
+    },
+  } as unknown as BrowserContext);
+  const socket = new globals.WebSocket("ws://publication.test/api/ws");
+  const upsert: ServerFrame = {
+    t: "content",
+    sessionID,
+    clock: { epoch: "e1", seq: 1 },
+    event: { op: "message.upsert", message: header },
+  };
+  const partFrame: ServerFrame = {
+    t: "content",
+    sessionID,
+    clock: { epoch: "e1", seq: 2 },
+    event: { op: "part.upsert", messageID, part },
+  };
+  const gzipped = new Uint8Array(
+    gzipSync(new TextEncoder().encode(JSON.stringify(upsert))),
+  );
+  const gzipBuffer = gzipped.buffer.slice(
+    gzipped.byteOffset,
+    gzipped.byteOffset + gzipped.byteLength,
+  );
+  // Binary gzip message followed immediately by plain-text part update must
+  // process in FIFO order so part.upsert sees the message created by upsert.
+  socket.dispatchEvent(new MessageEvent("message", { data: gzipBuffer }));
+  socket.dispatchEvent(
+    new MessageEvent("message", { data: JSON.stringify(partFrame) }),
+  );
+  await expect.poll(() =>
+    globals.transcriptPublication.get(messageID)?.parts.length ?? 0
+  ).toBe(1);
+  expect(globals.transcriptPublication.get(messageID)?.parts[0]?.id).toBe(
+    partID,
+  );
 });

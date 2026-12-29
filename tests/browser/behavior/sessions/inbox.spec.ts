@@ -6,6 +6,7 @@ import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
 import { prompt } from "../../pages/transcript.ts";
 import { activity } from "../../pages/sessions.ts";
+import { parseWsTestFrame } from "../../../support/ws-frame.ts";
 
 async function clearLocalCache(page: Page): Promise<void> {
   await page.evaluate(async () => {
@@ -358,7 +359,7 @@ test.describe("server merge", () => {
         const server = socket.connectToServer();
         socket.onMessage((message) => server.send(message));
         server.onMessage((message) => {
-          const { t } = JSON.parse(message.toString()) as { t: string };
+          const { t } = parseWsTestFrame<{ t: string }>(message);
           if (/^(index|inbox)\./.test(t)) {
             void answered.then(() => socket.send(message));
           } else socket.send(message);

@@ -4,6 +4,7 @@ import type { CatalogChunk, ServerFrame } from "@otk/protocol";
 import { expect, test } from "../../fixtures/evidence.ts";
 import type { TestState } from "../../fixtures/test-state.ts";
 import { openSession } from "../../fixtures/wire.ts";
+import { parseWsTestFrame } from "../../../support/ws-frame.ts";
 import {
   clipboard,
   contextMenu,
@@ -45,7 +46,7 @@ async function extendModelCatalog(page: Page) {
   await page.routeWebSocket("**/api/ws", (socket) => {
     const server = socket.connectToServer();
     server.onMessage((message) => {
-      const frame = JSON.parse(message.toString()) as ServerFrame;
+      const frame = parseWsTestFrame<ServerFrame>(message);
       if (
         frame.t !== "catalog.chunk" || frame.kind !== "models" || !frame.last
       ) {

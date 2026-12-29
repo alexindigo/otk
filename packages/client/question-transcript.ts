@@ -41,18 +41,39 @@ function questionAnswer(
   }];
 }
 
+/** Whether every message in `ids[from..to)` is an absorbed context record
+ * rather than a missing assistant step. */
+export function isContextOnlySpan(
+  ids: readonly string[],
+  from: number,
+  to: number,
+  messages: Readonly<Record<string, Message>>,
+): boolean {
+  for (let i = from; i < to; i++) {
+    if (messages[ids[i]]?.role !== "context") return false;
+  }
+  return true;
+}
+
 /** A boundary belongs to the run containing its closing native step.
  * Undefined means disjoint; null means the local slice would leave a gap. */
 export function matchBoundaryInReply(
   reply: Pick<TranscriptReply, "messageIDs">,
   boundary: QuestionTurnBoundary,
   next: number,
+  messages?: Readonly<Record<string, Message>>,
 ): { first: number; last: number } | undefined | null {
   const last = reply.messageIDs.indexOf(boundary.lastID);
   if (last < 0) return undefined;
   const start = reply.messageIDs.indexOf(boundary.firstID);
-  // A permission row or page edge can remove the start of the first slice.
-  const first = start < 0 ? 0 : start;
+  // A boundary split or page edge can remove the start of the first slice.
+  let first = start < 0 ? 0 : start;
+  if (
+    first > next && messages &&
+    isContextOnlySpan(reply.messageIDs, next, first, messages)
+  ) {
+    first = next;
+  }
   if (first !== next || last < first) return null;
   return { first, last };
 }
@@ -69,7 +90,7 @@ export function projectQuestionTranscript(
   let next = 0;
   for (const boundary of boundaries) {
     if (boundary.turnID !== turnID) continue;
-    const slice = matchBoundaryInReply(reply, boundary, next);
+    const slice = matchBoundaryInReply(reply, boundary, next, messages);
     if (slice === undefined) continue;
     if (slice === null) return [];
     const { first, last } = slice;
@@ -111,6 +132,19 @@ export function projectQuestionTranscript(
         questionAnswer(call, header.sessionID, boundary.lastID)
       ),
     });
+  }
+  if (
+    result.length > 0 && next < reply.segments.length &&
+    isContextOnlySpan(reply.messageIDs, next, reply.segments.length, messages)
+  ) {
+    const trailing = reply.segments.slice(next);
+    const tail = result.at(-1)!;
+    tail.segments = [...tail.segments, ...trailing];
+    tail.message = {
+      ...tail.message,
+      parts: tail.segments.flatMap((s) => s.parts),
+    };
+    next = reply.segments.length;
   }
   return next === reply.segments.length ? result : [];
 }

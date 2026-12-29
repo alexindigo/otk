@@ -10,6 +10,7 @@ import type {
 import type { Page } from "@playwright/test";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
+import { parseWsTestFrame } from "../../support/ws-frame.ts";
 import { chmod, realpath } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -174,7 +175,7 @@ test("settings.program-account-identity", { tag: ["@menus"] }, async ({
   await page.routeWebSocket("**/api/ws", (socket) => {
     const server = socket.connectToServer();
     server.onMessage((message) => {
-      const frame = JSON.parse(message.toString()) as ServerFrame;
+      const frame = parseWsTestFrame<ServerFrame>(message);
       if (frame.t === "welcome") {
         socket.send(JSON.stringify({
           ...frame,
@@ -231,7 +232,7 @@ test("settings.program-account-identity", { tag: ["@menus"] }, async ({
       } else if (frame.t !== "harness") socket.send(message);
     });
     socket.onMessage((message) => {
-      const frame = JSON.parse(message.toString()) as Frame;
+      const frame = parseWsTestFrame<Frame>(message);
       if (frame.t !== "request" || !frame.method?.startsWith("providers.")) {
         server.send(message);
         return;

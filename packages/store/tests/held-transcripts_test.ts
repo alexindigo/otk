@@ -6,6 +6,8 @@ import {
   heldTranscriptsMigrations,
   MAX_HELD_SESSIONS,
   OtkDb,
+  shouldDrainLegacyHeldRows,
+  trimHeldWindow,
 } from "../mod.ts";
 
 Deno.test("directory rejects pre-delete generations after authoritative resurrection", async () => {
@@ -169,6 +171,105 @@ Deno.test("HeldTranscripts enforces cross-session LRU cap and drains legacy untr
     ).run();
     assertEquals(evictExcessHeldSessions(db.connection, 2, 4), 1);
     assertEquals(held.read({ instanceID: "host", sessionID: "legacy" }), []);
+  } finally {
+    await db.close();
+    Deno.removeSync(path, { recursive: true });
+  }
+});
+
+Deno.test("2.407 shouldDrainLegacyHeldRows and evictExcessHeldSessions stop scanning once legacy rows are drained", async () => {
+  assertEquals(shouldDrainLegacyHeldRows(2, 2, 16, false), true);
+  assertEquals(shouldDrainLegacyHeldRows(1, 2, 16, false), false);
+  assertEquals(shouldDrainLegacyHeldRows(2, 2, 0, false), false);
+  assertEquals(shouldDrainLegacyHeldRows(2, 2, 16, true), false);
+
+  const path = Deno.makeTempDirSync();
+  const db = new OtkDb(path, [heldTranscriptsMigrations], { busyms: 1000 });
+  try {
+    const held = new HeldTranscripts(db, undefined, 2);
+    const k1 = { instanceID: "host", sessionID: "s1" };
+    const k2 = { instanceID: "host", sessionID: "s2" };
+    held.replace(k1, [{ id: "m1", body: "{}", inProgress: false }], 10);
+    held.replace(k2, [{ id: "m2", body: "{}", inProgress: false }], 10);
+    for (const legacy of ["l1", "l2", "l3"]) {
+      db.connection.prepare(
+        `INSERT INTO held_transcript_messages
+           (instance_id, session_id, message_id, ordinal, generation, body)
+         VALUES ('host', ?, 'ml', 0, 0, '{}')`,
+      ).run(legacy);
+    }
+    const state = { legacyDrained: false };
+    // Full batch of 2 -> more legacy rows may remain, so stay undrained.
+    assertEquals(evictExcessHeldSessions(db.connection, 2, 2, state), 2);
+    assertEquals(state.legacyDrained, false);
+    // Partial batch of 1 (< limit 2) -> drains final row and marks drained.
+    assertEquals(evictExcessHeldSessions(db.connection, 2, 2, state), 1);
+    assertEquals(state.legacyDrained, true);
+    // Once marked drained, later calls skip the legacy scan completely.
+    db.connection.prepare(
+      `INSERT INTO held_transcript_messages
+         (instance_id, session_id, message_id, ordinal, generation, body)
+       VALUES ('host', 'sentinel', 'ms', 0, 0, '{}')`,
+    ).run();
+    assertEquals(evictExcessHeldSessions(db.connection, 2, 2, state), 0);
+    assertEquals(
+      held.read({ instanceID: "host", sessionID: "sentinel" }).map((r) => r.id),
+      ["ms"],
+    );
+  } finally {
+    await db.close();
+    Deno.removeSync(path, { recursive: true });
+  }
+});
+
+Deno.test("2.407 HeldTranscripts upsertMessage, trimHeldWindow, and removeMessage update rows incrementally", async () => {
+  const path = Deno.makeTempDirSync();
+  const db = new OtkDb(path, [heldTranscriptsMigrations], { busyms: 1000 });
+  try {
+    const held = new HeldTranscripts(db, undefined, 4);
+    const key = { instanceID: "host", sessionID: "inc" };
+    held.upsertMessage(key, { id: "m1", body: '{"v":1}', ordinal: 0 }, 2);
+    held.upsertMessage(key, { id: "m2", body: '{"v":2}', ordinal: 1 }, 2);
+    assertEquals(held.readOne(key, "m1"), {
+      id: "m1",
+      body: '{"v":1}',
+      ordinal: 0,
+      generation: 0,
+    });
+    assertEquals(held.tail(key), {
+      id: "m2",
+      body: '{"v":2}',
+      ordinal: 1,
+      generation: 0,
+    });
+    // In-place update keeps ordinal and does not evict anything.
+    held.upsertMessage(key, { id: "m1", body: '{"v":10}', ordinal: 0 }, 2);
+    assertEquals(held.read(key), [
+      { id: "m1", body: '{"v":10}' },
+      { id: "m2", body: '{"v":2}' },
+    ]);
+    // Appending beyond limit trims oldest row unless excluded by selectEvictions.
+    held.upsertMessage(
+      key,
+      { id: "m3", body: '{"v":3}', ordinal: 2 },
+      2,
+      0,
+      (rows, limit) =>
+        rows.slice(0, Math.max(0, rows.length - limit))
+          .filter((row) => row.id !== "m1")
+          .map((row) => row.id),
+    );
+    assertEquals(held.read(key).map((r) => r.id), ["m1", "m2", "m3"]);
+    assertEquals(trimHeldWindow(db.connection, key, 2), 1);
+    assertEquals(held.read(key).map((r) => r.id), ["m2", "m3"]);
+    // Removing remaining rows cleans up held_transcript_sessions too.
+    held.removeMessage(key, "m2");
+    held.removeMessage(key, "m3");
+    assertEquals(held.read(key), []);
+    const tracked = db.connection.prepare(
+      "SELECT COUNT(*) AS c FROM held_transcript_sessions WHERE session_id = ?",
+    ).get("inc") as { c: number };
+    assertEquals(tracked.c, 0);
   } finally {
     await db.close();
     Deno.removeSync(path, { recursive: true });

@@ -154,6 +154,12 @@ function withoutOwnerSession(
 
 /** One canonical pending-request owner; routing location stays private to this adapter.
  * Every request it admits, from a live event or an inventory, is reported. */
+/** Background permission inventory reconciliation uses the activity lane so it
+ * never contends with user prompt sends or user permission replies on control. */
+export function pendingReconcileLane(): "activity" {
+  return "activity";
+}
+
 export class V2Pending {
   #locations?: ReadonlySet<string>;
   #stalePermissions = new Set<string>();
@@ -1088,7 +1094,7 @@ export class V2Pending {
         rows: (await client.read(
           (api) => api.permission.request.list({ location }, { signal }),
           signal,
-          "control",
+          pendingReconcileLane(),
         )).data,
       })),
     );

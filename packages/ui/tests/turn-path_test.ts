@@ -4,6 +4,7 @@ import type { ActivityGroup, TranscriptReply } from "@otk/client";
 import type { Message, Part, ToolCall } from "@otk/protocol";
 import type { WorkRun } from "../components/work-log.ts";
 import {
+  coalesceTurnPathStops,
   equalTurnPathConnections,
   formatTurnPathTiming,
   isOutgoingActivityGroup,
@@ -20,6 +21,7 @@ import {
   turnPathRowConnections,
   turnPathRowConnectionsByKey,
   turnPathRunStop,
+  turnPathRunStops,
   turnPathStopAction,
 } from "../components/turn-path.ts";
 
@@ -45,6 +47,8 @@ Deno.test("turnPathRunStop formats action, repeated count, delegation agent, and
     detail: "Used 1 Shell",
     runKey: "r1",
     childSessionID: undefined,
+    executionState: "completed",
+    occurrenceCount: 1,
   });
 
   const repeated = turnPathRunStop(
@@ -58,6 +62,15 @@ Deno.test("turnPathRunStop formats action, repeated count, delegation agent, and
   );
   assertEquals(repeated.label, "Read file (3)");
   assertEquals(repeated.detail, "Read file - ENOENT");
+  assertEquals(repeated.occurrenceCount, 3);
+  assertEquals(repeated.executionState, "completed");
+
+  const liveRun = turnPathRunStop(
+    "reply:u1",
+    run({ key: "r-live", live: true, partIDs: ["p-live"] }),
+  );
+  assertEquals(liveRun.executionState, "live");
+  assertEquals(liveRun.occurrenceCount, 1);
 
   const delegation = turnPathRunStop(
     "reply:u1",
@@ -315,6 +328,8 @@ Deno.test("turnPathRunStop and turnPathErrorStop carry real timing and skip fail
     detail: "Run checks - Exited with code 7",
     runKey: "r-fail",
     childSessionID: undefined,
+    executionState: "failed",
+    occurrenceCount: 1,
     startedAt: 3000,
     durationMs: 800,
   });
@@ -1090,6 +1105,8 @@ Deno.test("projectIntervalStops collapses consecutive identical permission stops
       time: message.time.created,
       part: message.parts[0],
     })),
+    executionState: "completed",
+    occurrenceCount: 3,
     startedAt: 1000,
     durationMs: 2000,
   }]);
@@ -1171,6 +1188,8 @@ Deno.test("projectIntervalStops collapses consecutive identical permission stops
       time: message.time.created,
       part: message.parts[0],
     })),
+    executionState: "completed",
+    occurrenceCount: 3,
     startedAt: 5000,
   }]);
 
@@ -1402,6 +1421,8 @@ Deno.test("skillStopPayload, turnPathRunStop, and projectReplyTurnPath classify 
       paths: ["/repo/skills/git-commit-hygiene/SKILL.md"],
       status: "completed",
     },
+    executionState: "completed",
+    occurrenceCount: 1,
     startedAt: 1000,
     durationMs: 200,
   });
@@ -1565,6 +1586,8 @@ Deno.test("projectReplyTurnPath coalesces consecutive skills on either side of p
       text: `Instructions for ${name}.`,
       status: "completed" as const,
     })),
+    executionState: "completed",
+    occurrenceCount: 3,
     startedAt: 20,
     durationMs: 11,
   }]);
@@ -1856,4 +1879,142 @@ Deno.test("outgoing user-sent intervals never project onto the assistant turn-pa
     }),
     { connectAbove: true, connectBelow: true },
   );
+});
+
+Deno.test("2.408: projectReplyTurnPath and turnPathRunStops project in-turn system and permission records with shields, event dot, (N) coalescing, and full NativeSource records", () => {
+  const sysPart: Part = {
+    kind: "external",
+    id: "sys1:record",
+    name: "fixture/system",
+    source: {
+      kind: "fixture/system",
+      preview: "Instructions updated body",
+    },
+    activity: {
+      kindLabel: "System",
+      summary: {
+        kind: "system",
+        noun: "system update",
+        plural: "system updates",
+      },
+      title: "System",
+      detail: "Instructions updated",
+      layout: "row",
+      category: "system",
+      tone: "normal",
+    },
+  };
+  const permPart = (id: string, pattern: string, outcome = "once"): Part => ({
+    kind: "external",
+    id: `${id}:outcome`,
+    name: "fixture/request-outcome",
+    source: {
+      kind: "fixture/request-outcome",
+      payload: JSON.stringify({
+        event: { data: { reply: outcome, actor: "user" } },
+        request: { action: "external_directory", patterns: [pattern] },
+      }),
+    },
+    activity: {
+      kindLabel: "Permission",
+      summary: {
+        kind: "permission",
+        noun: "permission",
+        plural: "permissions",
+      },
+      title: `Permission ${outcome}`,
+      detail: "external_directory",
+      layout: "row",
+      category: "record",
+      tone: "normal",
+      state: {
+        key: outcome,
+        label: outcome,
+        facts: { active: false, terminal: true },
+      },
+      parameters: [
+        { key: "actor", label: "actor", value: "user" },
+        { key: "outcome", label: "outcome", value: outcome },
+        { key: "patterns", label: "patterns", value: pattern },
+      ],
+    },
+  });
+  const p1 = permPart("per1", "/docs/a");
+  const p2 = permPart("per2", "/docs/b");
+  const pReject = permPart("per3", "/etc/secret", "reject");
+  const toolPart: Part = {
+    kind: "tool",
+    id: "t1",
+    call: {
+      tool: "read",
+      callID: "t1",
+      status: "completed",
+      path: "README.md",
+      loaded: [],
+      time: { start: 100, end: 110 },
+    },
+  };
+  const path = projectReplyTurnPath({
+    ownerID: "reply:u1",
+    segments: [
+      { messageID: "a1", created: 100, parts: [toolPart] },
+      { messageID: "sys1", created: 120, parts: [sysPart] },
+      { messageID: "per1", created: 130, parts: [p1] },
+      { messageID: "per2", created: 140, parts: [p2] },
+      { messageID: "per3", created: 150, parts: [pReject] },
+    ],
+    runs: [
+      run({ key: "t1", label: "Read README.md", partIDs: ["t1"] }),
+      run({ key: "sys1:record", label: "System", partIDs: ["sys1:record"] }),
+      run({
+        key: "per1:outcome",
+        label: "Permission 3 permissions",
+        partIDs: ["per1:outcome", "per2:outcome", "per3:outcome"],
+      }),
+    ],
+    showWorkStrip: true,
+  });
+  assertEquals(path.before.map((s) => [s.kind, s.label]), [
+    ["tool", "Read README.md"],
+    ["event", "System · Instructions updated"],
+    ["permission-allowed", "Permission once · external_directory (2)"],
+    ["permission-rejected", "Permission reject · external_directory"],
+  ]);
+  // Full NativeSource records are preserved on every absorbed stop (Directive 1).
+  assertEquals(path.before[1].records?.length, 1);
+  assertEquals(path.before[1].records?.[0].messageID, "sys1");
+  assertEquals(
+    path.before[1].records?.[0].part.kind === "external" &&
+      path.before[1].records?.[0].part.source?.preview,
+    "Instructions updated body",
+  );
+  assertEquals(path.before[2].records?.map((r) => r.messageID), [
+    "per1",
+    "per2",
+  ]);
+  assertEquals(
+    path.before[2].detail,
+    "2 grants · /docs/a, /docs/b · actor: user · outcome: once",
+  );
+  assertEquals(path.before[3].records?.map((r) => r.messageID), ["per3"]);
+
+  // Direct turnPathRunStops and coalesceTurnPathStops match.
+  const partsByID = new Map<string, Part>([
+    ["per1:outcome", p1],
+    ["per2:outcome", p2],
+  ]);
+  const msgIDs = new Map([
+    ["per1:outcome", "per1"],
+    ["per2:outcome", "per2"],
+  ]);
+  const stops = turnPathRunStops(
+    "reply:u1",
+    run({ key: "per1:outcome", partIDs: ["per1:outcome", "per2:outcome"] }),
+    partsByID,
+    msgIDs,
+  );
+  assertEquals(stops.length, 1);
+  assertEquals(stops[0].kind, "permission-allowed");
+  assertEquals(stops[0].label, "Permission once · external_directory (2)");
+  assertEquals(coalesceTurnPathStops(stops), stops);
 });

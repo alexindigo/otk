@@ -24,7 +24,11 @@ import {
   createMemoryCacheStorage,
   LocalCache,
 } from "../local-cache.ts";
-import { newestCommittedWindow } from "../transcript.ts";
+import {
+  newestCommittedWindow,
+  shouldFlushCacheNow,
+  shouldScheduleCacheSave,
+} from "../transcript.ts";
 import { createTranscriptProjection } from "../transcript-projection.ts";
 import {
   canAdmitTranscriptJob,
@@ -1737,5 +1741,302 @@ Deno.test("createTranscripts bounds 500 historical finished sessions in supervis
     owner.stop();
     connection.rpc.close();
     entities.stop();
+  }
+});
+
+Deno.test("shouldScheduleCacheSave and shouldFlushCacheNow cover trailing parts, clock mutations, and confirmed terminal cuts", () => {
+  const committed = (id: string) => id !== "provisional";
+  const assistant = (
+    id: string,
+    extra: Partial<AssistantMessage> = {},
+  ): AssistantMessage => ({
+    id,
+    sessionID: "a",
+    role: "assistant",
+    agent: "build",
+    model: { provider: "p", model: "m" },
+    tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+    cost: 0,
+    interrupted: false,
+    time: { created: 10 },
+    parts: [],
+    ...extra,
+  });
+
+  // Committed user prompt schedules save; inbox item does not.
+  assertEquals(
+    shouldScheduleCacheSave(
+      { op: "message.upsert", message: msg("a", "u1", 1) },
+      true,
+      committed,
+    ),
+    true,
+  );
+  assertEquals(
+    shouldScheduleCacheSave(
+      {
+        op: "message.upsert",
+        message: { ...msg("a", "u2", 2), inbox: { delivery: "queue" } },
+      },
+      true,
+      committed,
+    ),
+    false,
+  );
+
+  // Terminal context runStatus schedules AND immediately flushes.
+  const ctxDone = {
+    op: "message.upsert" as const,
+    message: {
+      id: "ctx-done",
+      sessionID: "a",
+      role: "context" as const,
+      time: { created: 50 },
+      parts: [],
+      runStatus: { turnID: "u1", at: 50, state: "done" as const },
+    },
+  };
+  assertEquals(shouldScheduleCacheSave(ctxDone, true, committed), true);
+  assertEquals(shouldFlushCacheNow(ctxDone, committed), true);
+
+  const ctxFailed = {
+    op: "message.upsert" as const,
+    message: {
+      id: "ctx-fail",
+      sessionID: "a",
+      role: "context" as const,
+      time: { created: 51 },
+      parts: [],
+      runStatus: {
+        turnID: "u1",
+        at: 51,
+        state: "failed" as const,
+        cause: "boom",
+      },
+    },
+  };
+  assertEquals(shouldScheduleCacheSave(ctxFailed, true, committed), true);
+  assertEquals(shouldFlushCacheNow(ctxFailed, committed), true);
+
+  // Assistant with runStatus done flushes; running assistant does not.
+  const assistantDone = {
+    op: "message.upsert" as const,
+    message: assistant("a1", {
+      time: { created: 10, completed: 20 },
+      runStatus: { turnID: "u1", at: 20, state: "done" },
+    }),
+  };
+  const assistantRunning = {
+    op: "message.upsert" as const,
+    message: assistant("a2", {
+      runStatus: { turnID: "u1", at: 15, state: "running" },
+    }),
+  };
+  assertEquals(shouldFlushCacheNow(assistantDone, committed), true);
+  assertEquals(
+    shouldScheduleCacheSave(assistantRunning, true, committed),
+    false,
+  );
+  assertEquals(shouldFlushCacheNow(assistantRunning, committed), false);
+
+  // Real session.error flushes; cleared-diagnostic session.error does not.
+  assertEquals(
+    shouldFlushCacheNow({ op: "session.error", error: "failed" }, committed),
+    true,
+  );
+  assertEquals(shouldFlushCacheNow({ op: "session.error" }, committed), false);
+
+  // Committed part.upsert / part.blocks / part.remove / message.clock schedule when unsaved.
+  const partOps = [
+    {
+      op: "part.upsert" as const,
+      messageID: "a1",
+      part: {
+        kind: "text" as const,
+        id: "p1",
+        synthetic: false,
+        blocks: [{
+          b: "paragraph" as const,
+          inline: [{ i: "text" as const, text: "tail" }],
+        }],
+      },
+    },
+    {
+      op: "part.blocks" as const,
+      messageID: "a1",
+      partID: "p1",
+      from: 0,
+      blocks: [],
+      stream: {
+        epoch: "e1",
+        generation: 1,
+        version: 1,
+        mode: "appendable" as const,
+      },
+      baseVersion: 0,
+    },
+    { op: "part.remove" as const, messageID: "a1", partID: "p1" },
+    { op: "message.clock" as const, messageID: "a1", lastOutput: 99 },
+  ];
+  for (const op of partOps) {
+    assertEquals(shouldScheduleCacheSave(op, true, committed), true, op.op);
+    assertEquals(shouldScheduleCacheSave(op, false, committed), false, op.op);
+    assertEquals(shouldFlushCacheNow(op, committed), false, op.op);
+  }
+  assertEquals(
+    shouldScheduleCacheSave(
+      { ...partOps[0], messageID: "provisional" },
+      true,
+      committed,
+    ),
+    false,
+  );
+});
+
+Deno.test("LocalCache persists trailing part.upsert and immediately flushes confirmed terminal cut with matching clock", async () => {
+  const env = manualEnvironment();
+  const f = fixture({
+    policy: fixtureMessagePolicy,
+    principal: "alice",
+    environment: env,
+  });
+  try {
+    const aTarget = { sidecarId: "server", sessionID: "a" };
+    const bTarget = { sidecarId: "server", sessionID: "b" };
+    f.owner.setDemand({
+      scope: { sidecarId: "server", directory: "/a" },
+      sessions: [aTarget],
+      selected: aTarget,
+    });
+    const req = f.requests.shift()!;
+    const page = fixturePage("a", [msg("a", "u1", 1)], undefined, undefined, {
+      epoch: "e1",
+      seq: 1,
+    });
+    replyRequest(f.connection.rpc, req, page);
+    await flush();
+
+    // Switch to B so A is warm in the background.
+    f.owner.setDemand({
+      scope: { sidecarId: "server", directory: "/b" },
+      sessions: [bTarget],
+      selected: bTarget,
+    });
+
+    const assistantMsg: AssistantMessage = {
+      id: "a1",
+      sessionID: "a",
+      role: "assistant",
+      agent: "build",
+      model: { provider: "p", model: "m" },
+      tokens: {
+        input: 1,
+        output: 1,
+        reasoning: 0,
+        cache: { read: 0, write: 0 },
+      },
+      cost: 0,
+      interrupted: false,
+      time: { created: 10 },
+      parts: [],
+    };
+    // Background session receives assistant upsert + streaming part.blocks + terminal context done.
+    f.owner.receive("server", {
+      t: "content",
+      sessionID: "a",
+      clock: { epoch: "e1", seq: 2 },
+      event: { op: "message.upsert", message: assistantMsg },
+    }, true);
+    f.owner.receive("server", {
+      t: "content",
+      sessionID: "a",
+      clock: { epoch: "e1", seq: 3 },
+      event: {
+        op: "part.upsert",
+        messageID: "a1",
+        part: {
+          kind: "text",
+          id: "a1-p1",
+          synthetic: false,
+          blocks: [{
+            b: "paragraph",
+            inline: [{ i: "text", text: "full bg answer" }],
+          }],
+        },
+      },
+    }, true);
+    // Confirmed terminal cut flushes immediately (0ms debounce wait) with exact matching clock seq 4!
+    f.owner.receive("server", {
+      t: "content",
+      sessionID: "a",
+      clock: { epoch: "e1", seq: 4 },
+      event: {
+        op: "message.upsert",
+        message: {
+          id: "ctx-done",
+          sessionID: "a",
+          role: "context",
+          replyTo: "u1",
+          time: { created: 20 },
+          parts: [],
+          runStatus: { turnID: "u1", at: 20, state: "done" },
+        },
+      },
+    }, true);
+    await flush();
+
+    const afterTerminal = f.cache.transcript("a");
+    assert(
+      afterTerminal,
+      "confirmed terminal cut must flush LocalCache immediately",
+    );
+    assertEquals(afterTerminal.resume?.position?.clock, {
+      epoch: "e1",
+      seq: 4,
+    });
+    assertEquals(afterTerminal.items.map((m) => m.id), [
+      "u1",
+      "a1",
+      "ctx-done",
+    ]);
+    const savedA1 = afterTerminal.items.find((m) => m.id === "a1");
+    assertEquals(savedA1?.parts.length, 1);
+
+    // Trailing part.upsert after terminal cut schedules 500ms debounced save and persists seq 5!
+    f.owner.receive("server", {
+      t: "content",
+      sessionID: "a",
+      clock: { epoch: "e1", seq: 5 },
+      event: {
+        op: "part.upsert",
+        messageID: "a1",
+        part: {
+          kind: "text",
+          id: "a1-p2",
+          synthetic: false,
+          blocks: [{
+            b: "paragraph",
+            inline: [{ i: "text", text: "trailing part" }],
+          }],
+        },
+      },
+    }, true);
+    await flush();
+    // Not flushed yet before 500ms debounce.
+    assertEquals(f.cache.transcript("a")?.resume?.position?.clock, {
+      epoch: "e1",
+      seq: 4,
+    });
+    env.advance(500);
+    await flush();
+    const afterTrailing = f.cache.transcript("a");
+    assertEquals(afterTrailing?.resume?.position?.clock, {
+      epoch: "e1",
+      seq: 5,
+    });
+    const updatedA1 = afterTrailing?.items.find((m) => m.id === "a1");
+    assertEquals(updatedA1?.parts.map((p) => p.id), ["a1-p1", "a1-p2"]);
+  } finally {
+    f.stop();
   }
 });

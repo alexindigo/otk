@@ -3,6 +3,7 @@ import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
 import { openLatestWork, prompt } from "../../pages/transcript.ts";
+import { parseWsTestFrame } from "../../../support/ws-frame.ts";
 
 test.use({ profile: "sessions-tasks" });
 
@@ -17,8 +18,7 @@ test("sessions.running-helper-recovers-after-sidecar-restart", {
   page.on("websocket", (socket) => {
     if (!new URL(socket.url()).pathname.endsWith("/api/ws")) return;
     socket.on("framereceived", ({ payload }) => {
-      if (typeof payload !== "string") return;
-      const frame = JSON.parse(payload);
+      const frame = parseWsTestFrame(payload);
       if (frame.t === "welcome") welcomes.push(frame.sidecar);
     });
   });

@@ -5,6 +5,7 @@ import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { type Frame, openSession, wire } from "../../fixtures/wire.ts";
 import { expectCollapsedRightRail } from "../../pages/right-rail.ts";
 import { controlledRegion, disclosureArrows } from "../disclosure-contract.ts";
+import { parseWsTestFrame } from "../../../support/ws-frame.ts";
 
 test.use({ profile: "contract-sessions-panel" });
 for (const kind of ["rail", "tab"] as const) {
@@ -84,7 +85,7 @@ for (const competing of [false, true]) {
       await page.routeWebSocket("**/ws", (socket) => {
         const server = socket.connectToServer();
         socket.onMessage((message) => {
-          const frame = JSON.parse(message.toString()) as Frame;
+          const frame = parseWsTestFrame<Frame>(message);
           if (
             frame.t === "request" && frame.method === "layout.patch" &&
             frame.params?.rightCollapsed === true
@@ -96,7 +97,7 @@ for (const competing of [false, true]) {
           server.send(message);
         });
         server.onMessage((message) => {
-          const frame = JSON.parse(message.toString()) as Frame;
+          const frame = parseWsTestFrame<Frame>(message);
           if (
             frame.t === "request.result" &&
             frame.ref?.key === attempts[0]?.ref?.key
@@ -217,7 +218,7 @@ function registerPanelRestartCase(competing: boolean) {
         let gated = false;
         let browserClosed = false;
         socket.onMessage((message) => {
-          const frame = JSON.parse(message.toString()) as Frame;
+          const frame = parseWsTestFrame<Frame>(message);
           if (
             frame.t === "request" && frame.method === "layout.patch" &&
             frame.params?.rightView !== undefined
@@ -237,7 +238,7 @@ function registerPanelRestartCase(competing: boolean) {
           server.send(message);
         });
         server.onMessage((message) => {
-          const frame = JSON.parse(message.toString()) as Frame;
+          const frame = parseWsTestFrame<Frame>(message);
           received.push(frame);
           if (gateReplacement && (gated ||= frame.t === "welcome")) {
             held.push({ frame, deliver: () => socket.send(message) });
@@ -450,7 +451,7 @@ test("sessions.panel-save-rejection-keeps-choice-and-offers-retry", {
   await page.routeWebSocket("**/ws", (socket) => {
     const server = socket.connectToServer();
     socket.onMessage((message) => {
-      const frame = JSON.parse(message.toString()) as Frame;
+      const frame = parseWsTestFrame<Frame>(message);
       if (
         !refused && frame.t === "request" && frame.method === "layout.patch" &&
         frame.params?.rightCollapsed === true

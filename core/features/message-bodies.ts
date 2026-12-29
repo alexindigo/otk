@@ -105,6 +105,32 @@ export class CollapsedPartCache {
     return entry.part;
   }
 
+  deletePart(sessionID: string, messageID: string, partID: string): void {
+    const key = this.#key(sessionID, messageID, partID);
+    const existing = this.#entries.get(key);
+    if (!existing) return;
+    this.#entries.delete(key);
+    this.#bytes -= existing.bytes;
+  }
+
+  deleteMessage(sessionID: string, messageID: string): void {
+    const prefix = `${sessionID}\0${messageID}\0`;
+    for (const [key, entry] of this.#entries) {
+      if (!key.startsWith(prefix)) continue;
+      this.#entries.delete(key);
+      this.#bytes -= entry.bytes;
+    }
+  }
+
+  deleteSession(sessionID: string): void {
+    const prefix = `${sessionID}\0`;
+    for (const [key, entry] of this.#entries) {
+      if (!key.startsWith(prefix)) continue;
+      this.#entries.delete(key);
+      this.#bytes -= entry.bytes;
+    }
+  }
+
   clear(): void {
     this.#entries.clear();
     this.#bytes = 0;

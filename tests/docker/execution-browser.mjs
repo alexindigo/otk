@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { join } from "node:path";
+import { parseWsTestFrame } from "../support/ws-frame.ts";
 
 const { chromium, expect } = createRequire(
   new URL("../browser/package.json", import.meta.url),
@@ -32,7 +33,7 @@ try {
   await page.routeWebSocket("**/ws", (client) => {
     const server = client.connectToServer();
     client.onMessage((message) => {
-      const frame = JSON.parse(String(message));
+      const frame = parseWsTestFrame(message);
       if (frame.t === "request" && frame.method === "tasks.createSession") {
         assert.equal(ref, undefined, "The browser must send one fenced create");
         assert.deepEqual(frame.params, {
@@ -48,7 +49,7 @@ try {
       server.send(message);
     });
     server.onMessage((message) => {
-      const frame = JSON.parse(String(message));
+      const frame = parseWsTestFrame(message);
       if (frame.t === "request.result" && frame.ref.key === ref) {
         result = frame;
         release = () => client.send(message);

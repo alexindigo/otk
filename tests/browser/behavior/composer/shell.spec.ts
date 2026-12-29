@@ -10,6 +10,10 @@ import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import type { TestState } from "../../fixtures/test-state.ts";
 import { type Frame, openSession, wire } from "../../fixtures/wire.ts";
 import {
+  createBrowserWsScript,
+  parseWsTestFrame,
+} from "../../../support/ws-frame.ts";
+import {
   messages,
   pasteText,
   prompt,
@@ -214,33 +218,45 @@ async function observeReplyFrames(
 ) {
   let resolve!: () => void;
   const received = new Promise<void>((done) => resolve = done);
-  function record(payload: string) {
-    if (matchesBody(JSON.parse(payload))) resolve();
+  function record(payload: string | Buffer) {
+    if (matchesBody(parseWsTestFrame<Frame>(payload))) resolve();
   }
   if (holdLaterFrames) {
     // With routeWebSocket, framereceived observes the upstream socket, not
     // delivery past the fence. Observe the routed message in the document.
-    await page.exposeFunction("recordRoutedReply", record);
-    await page.addInitScript(function observeRoutedSocket() {
-      const dispatch = EventTarget.prototype.dispatchEvent;
-      EventTarget.prototype.dispatchEvent = function dispatchRoutedMessage(
-        event,
-      ) {
-        const result = dispatch.call(this, event);
-        if (
-          event.type === "message" && event instanceof MessageEvent &&
-          typeof event.data === "string" && this instanceof WebSocket &&
-          new URL(this.url).pathname.endsWith("/ws")
+    await page.exposeFunction(
+      "recordRoutedReply",
+      (raw: string) => record(raw),
+    );
+    await page.addInitScript(
+      createBrowserWsScript((_listen, decode) => {
+        const dispatch = EventTarget.prototype.dispatchEvent;
+        EventTarget.prototype.dispatchEvent = function dispatchRoutedMessage(
+          event,
         ) {
-          void Reflect.get(globalThis, "recordRoutedReply")(event.data);
-        }
-        return result;
-      };
-    });
+          const result = dispatch.call(this, event);
+          if (
+            event.type === "message" && event instanceof MessageEvent &&
+            this instanceof WebSocket &&
+            new URL(this.url).pathname.endsWith("/ws")
+          ) {
+            const decoded = decode(event.data);
+            if (typeof decoded === "string") {
+              void Reflect.get(globalThis, "recordRoutedReply")(decoded);
+            } else {
+              void decoded.then((raw) =>
+                Reflect.get(globalThis, "recordRoutedReply")(raw)
+              );
+            }
+          }
+          return result;
+        };
+      }),
+    );
   } else {
     page.on("websocket", function observeSocket(socket) {
       if (!new URL(socket.url()).pathname.endsWith("/ws")) return;
-      socket.on("framereceived", ({ payload }) => record(payload.toString()));
+      socket.on("framereceived", ({ payload }) => record(payload));
     });
   }
   return { received };

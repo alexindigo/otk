@@ -3,6 +3,7 @@ import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 import { wheelViewport } from "../../pages/transcript.ts";
+import { parseWsTestFrame } from "../../../support/ws-frame.ts";
 test.use({ profile: "contract-sessions-progress" });
 test("progress.count-rate-eta-and-stalled-wait", {
   tag: ["@load", "@sessions", "@messages", "@transport", "@visual"],
@@ -148,11 +149,11 @@ test(
     const wire: unknown[] = [];
     page.on("websocket", (socket) => {
       socket.on("framereceived", (frame) => {
-        const value = JSON.parse(String(frame.payload));
+        const value = parseWsTestFrame(frame.payload);
         if (value.t === "load.chunk") wire.push(value);
       });
       socket.on("framesent", (frame) => {
-        const value = JSON.parse(String(frame.payload));
+        const value = parseWsTestFrame(frame.payload);
         if (
           value.t === "view" ||
           value.t === "request" && value.method === "session.messages"

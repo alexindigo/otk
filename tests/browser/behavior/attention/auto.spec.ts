@@ -6,6 +6,7 @@ import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { notificationTest as hiddenTest } from "../../fixtures/notifications.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
+import { parseWsTestFrame } from "../../../support/ws-frame.ts";
 import {
   file,
   prompt,
@@ -42,7 +43,7 @@ test("attention.auto-choice-is-visible-before-wire-and-survives-reload", {
   await page.routeWebSocket("**/api/ws", (socket) => {
     const server = socket.connectToServer();
     socket.onMessage((message) => {
-      const frame: ClientFrame = JSON.parse(message.toString());
+      const frame = parseWsTestFrame<ClientFrame>(message);
       if (frame.t === "request" && frame.method === "permission.auto") {
         const { key, clientID, window } = frame.ref;
         sent.push({ key, clientID, window, params: frame.params });
@@ -94,7 +95,7 @@ test(
     await page.routeWebSocket("**/api/ws", (socket) => {
       const server = socket.connectToServer();
       socket.onMessage((message) => {
-        const frame: ClientFrame = JSON.parse(message.toString());
+        const frame = parseWsTestFrame<ClientFrame>(message);
         if (frame.t !== "request" || frame.method !== "permission.auto") {
           server.send(message);
           return;

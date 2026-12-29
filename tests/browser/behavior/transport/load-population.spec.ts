@@ -6,6 +6,7 @@ import { finishState, TestState } from "../../fixtures/test-state.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import type { TestLease } from "../../../support/fixture-control.ts";
 import { reassembleInbox } from "../../../support/inbox-bulk.ts";
+import { parseWsTestFrame } from "../../../support/ws-frame.ts";
 import type { ServerFrame } from "@otk/protocol";
 
 interface NativeObservation {
@@ -104,10 +105,11 @@ test("transport.load-requests-do-not-scale-with-unseen-population", {
         // Passive capture keeps the socket's own frame order: holding a subset
         // of frames would reorder inbox epochs against RPC results.
         page.on("websocket", (socket) => {
+          if (!new URL(socket.url()).pathname.endsWith("/ws")) return;
           const readInbox = reassembleInbox();
           let fragmentBytes = 0;
           socket.on("framesent", ({ payload }) => {
-            const frame = JSON.parse(payload.toString()) as IndexFrame;
+            const frame = parseWsTestFrame<IndexFrame>(payload);
             if (frame.t !== "request") return;
             rpc.push({ at: Date.now(), value: frame.method! });
             if (frame.method === "sessions.seen") {
@@ -137,7 +139,7 @@ test("transport.load-requests-do-not-scale-with-unseen-population", {
             }
           });
           socket.on("framereceived", ({ payload }) => {
-            const packet = JSON.parse(payload.toString()) as ServerFrame;
+            const packet = parseWsTestFrame<ServerFrame>(payload);
             let bytes = Buffer.byteLength(payload);
             let frame: ServerFrame = packet;
             if (packet.t === "inbox.fragment") {

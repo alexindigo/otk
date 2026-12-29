@@ -1594,13 +1594,17 @@ export default function SessionView(props: {
                                                       )();
                                                     }
                                                   }
+                                                  const isTailRun = () =>
+                                                    reply().isTailRun !== false;
                                                   // These controls address the native reply, not a visual subturn.
                                                   const replyFooter = {
                                                     get work() {
                                                       return work();
                                                     },
                                                     get runStatus() {
-                                                      return reply().runStatus;
+                                                      return isTailRun()
+                                                        ? reply().runStatus
+                                                        : undefined;
                                                     },
                                                     get openRunWork() {
                                                       return work()
@@ -1608,20 +1612,25 @@ export default function SessionView(props: {
                                                         : undefined;
                                                     },
                                                     get usage() {
-                                                      return props.usageOwner
-                                                        ?.priced(
-                                                          target(),
-                                                          props.catalog,
-                                                        );
+                                                      return isTailRun()
+                                                        ? props.usageOwner
+                                                          ?.priced(
+                                                            target(),
+                                                            props.catalog,
+                                                          )
+                                                        : undefined;
                                                     },
                                                     get summary() {
-                                                      return sessionResult(
-                                                        props.entry,
-                                                        message(),
-                                                      );
+                                                      return isTailRun()
+                                                        ? sessionResult(
+                                                          props.entry,
+                                                          message(),
+                                                        )
+                                                        : undefined;
                                                     },
                                                     get openUsage() {
-                                                      return props.openUsage
+                                                      return isTailRun() &&
+                                                          props.openUsage
                                                         ? () =>
                                                           props.openUsage!(
                                                             turnID(),
@@ -1629,9 +1638,11 @@ export default function SessionView(props: {
                                                         : undefined;
                                                     },
                                                     usageError: () =>
-                                                      props.usageError?.(
-                                                        turnID(),
-                                                      ),
+                                                      isTailRun()
+                                                        ? props.usageError?.(
+                                                          turnID(),
+                                                        )
+                                                        : undefined,
                                                   };
                                                   const links = createMemo(
                                                     () => rowConnections(key),
@@ -1686,6 +1697,7 @@ export default function SessionView(props: {
                                                             }}
                                                             lastID={reply()
                                                               .lastID}
+                                                            isTailRun={isTailRun()}
                                                             pending={reply()
                                                               .pending}
                                                             settledSteps={turnPathCollapse()
@@ -1693,10 +1705,12 @@ export default function SessionView(props: {
                                                               .has(reply().key)}
                                                             inSilentFold={turnPathCollapse()
                                                               .members.has(key)}
-                                                            completion={completionPort(
-                                                              key,
-                                                              renderReply,
-                                                            )}
+                                                            completion={isTailRun()
+                                                              ? completionPort(
+                                                                key,
+                                                                renderReply,
+                                                              )
+                                                              : undefined}
                                                             recovery={recovery(
                                                               reply(),
                                                             )}

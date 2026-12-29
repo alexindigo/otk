@@ -7,6 +7,7 @@ import type {
   QuestionTurnBoundary,
 } from "@otk/protocol";
 import {
+  isContextOnlySpan,
   matchBoundaryInReply,
   projectQuestionTranscript,
 } from "../question-transcript.ts";
@@ -116,21 +117,53 @@ Deno.test("boundary matching accepts a split tail and rejects a gap", () => {
   );
 });
 
-Deno.test("question boundaries project only their owning permission-split tail", () => {
+function milestone(after: number): ContextMessage {
+  const id = `milestone:${after}`;
+  return {
+    id,
+    role: "context",
+    sessionID: "s",
+    time: { created: after * 10 + 6 },
+    parts: [{
+      id: `${id}:part`,
+      kind: "external",
+      name: "fixture/synthetic",
+      activity: {
+        kindLabel: "Subagent result",
+        summary: {
+          kind: "subagent",
+          noun: "helper finished",
+          plural: "helpers finished",
+        },
+        title: "finished",
+        layout: "row",
+        category: "delegation",
+        tone: "normal",
+        state: {
+          key: "completed",
+          label: "completed",
+          facts: { active: false, terminal: true },
+        },
+      },
+    }],
+  };
+}
+
+Deno.test("question boundaries project only their owning milestone-split tail", () => {
   for (const keepTailStep of [false, true]) {
     const projection = createTranscriptProjection();
     projection.reset([
       step(1),
-      permission(1),
+      milestone(1),
       step(2),
       step(3),
       step(4),
       step(5),
-      permission(5),
+      milestone(5),
       step(6),
-      ...keepTailStep ? [] : [permission(6)],
+      ...keepTailStep ? [] : [milestone(6)],
       step(7, question),
-      permission(7),
+      milestone(7),
       step(8, prose),
     ]);
     const { repliesByID, messagesByID } = projection.state;
@@ -160,6 +193,44 @@ Deno.test("question boundaries project only their owning permission-split tail",
     assertEquals(turn.segments.at(-1)?.parts, []);
     assertEquals(projected.at(-1)?.[0].message.parts, [prose]);
   }
+});
+
+Deno.test("2.408: absorbed mid-turn permissions keep one reply while preserving question boundary splits", () => {
+  const projection = createTranscriptProjection();
+  projection.reset([
+    step(1),
+    permission(1),
+    step(2),
+    step(3),
+    step(4),
+    step(5),
+    permission(5),
+    step(6),
+    permission(6),
+    step(7, question),
+    permission(7),
+    step(8, prose),
+  ]);
+  const { repliesByID, messagesByID } = projection.state;
+  const reply = repliesByID["reply:turn"];
+  assertEquals(Object.keys(repliesByID), ["reply:turn"]);
+  assertEquals(
+    isContextOnlySpan(reply.messageIDs, 10, 11, messagesByID),
+    true,
+  );
+  assertEquals(
+    isContextOnlySpan(reply.messageIDs, 0, 2, messagesByID),
+    false,
+  );
+  const projected = projectQuestionTranscript(reply, boundaries, messagesByID);
+  assertEquals(projected.length, 2);
+  assertEquals(projected[0].questions.map(({ callID }) => callID), ["q1"]);
+  assertEquals(projected[0].answers.map(({ id }) => id), ["m7:answer:q1"]);
+  assertEquals(
+    projected[1].segments.map(({ messageID }) => messageID),
+    ["request:per_7", "m8"],
+  );
+  assertEquals(projected[1].message.parts.at(-1), prose);
 });
 
 Deno.test("question boundaries still partition a contiguous reply and reject incomplete calls", () => {

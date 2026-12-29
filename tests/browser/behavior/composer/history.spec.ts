@@ -5,6 +5,7 @@ import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { type Frame, openSession, wire } from "../../fixtures/wire.ts";
 import { chips, prompt } from "../../pages/composer.ts";
 import type { Json } from "../../../support/fixture-control.ts";
+import { parseWsTestFrame } from "../../../support/ws-frame.ts";
 import type { Page } from "@playwright/test";
 
 test.use({ profile: "composer-history" });
@@ -200,7 +201,7 @@ test(
       (socket) => {
         const server = socket.connectToServer();
         socket.onMessage((message) => {
-          const frame = JSON.parse(message.toString()) as Frame;
+          const frame = parseWsTestFrame<Frame>(message);
           siblingSent.push(frame);
           server.send(JSON.stringify(frame));
         });

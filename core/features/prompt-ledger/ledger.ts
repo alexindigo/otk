@@ -68,9 +68,12 @@ import {
 } from "./branch.ts";
 import {
   activityEvidence,
+  BLOCKER_RECHECK_DELAYS_MS,
   decideDelivery,
   type HandoffBlock,
   nativeIdle,
+  nextBlockerRecheckDelay,
+  promptSelectionIdle,
 } from "./scheduler.ts";
 import { commandInput } from "../commands.ts";
 import { shellInput } from "../shell.ts";
@@ -295,6 +298,18 @@ export function remembersBlocker(fact: LedgerFact): fact is {
     (fact.reason === "selection-change" || fact.reason === "current-reply");
 }
 
+/** Build the remembered native blocker using the activity revision sampled
+ * before `handOver()` started, so an idle edge arriving while the deferred
+ * handoff was in flight still clears the blocker immediately. */
+export function handoffBlocker(
+  fact: LedgerFact,
+  activityBeforeHandoff: number,
+): HandoffBlock | undefined {
+  return remembersBlocker(fact)
+    ? { reason: fact.reason, since: activityBeforeHandoff }
+    : undefined;
+}
+
 /** Native content that can clear an inbox ahead of a held record: an item
  * left the inbox, or one was promoted into history. */
 export function inboxCleared(event: ContentOp): boolean {
@@ -454,6 +469,9 @@ export class PromptLedger implements FrameSource {
   readonly #hydrated = new Map<string, string>();
   /** Native blockers of held records, apart from their displayed reason. */
   readonly #blockers = new Map<string, HandoffBlock>();
+  /** Bounded recheck timers when an already-idle session returned blocked. */
+  readonly #rechecks = new Map<string, ReturnType<typeof setTimeout>>();
+  readonly #recheckAttempts = new Map<string, number>();
   /** Per session: how often its native activity evidence changed. */
   readonly #activity = new Map<string, number>();
   /** Prompts shown as Started until their session's run settles. */
@@ -467,6 +485,7 @@ export class PromptLedger implements FrameSource {
     readonly index: IndexStore,
     readonly diagnostic: (cause: unknown) => void = console.error,
     readonly preserveBranch?: PreservePromptBranch,
+    readonly recheckDelays: readonly number[] = BLOCKER_RECHECK_DELAYS_MS,
   ) {
     this.#store = new PromptLedgerStore<LedgerState>(rpc.context.directStore());
     this.#store.recoverInterrupted();
@@ -474,7 +493,7 @@ export class PromptLedger implements FrameSource {
     // Level-triggered: every session fact re-runs the decision.
     this.#unlisten.push(index.observe((entry, previous, delta) => {
       if (activityEvidence(entry) !== activityEvidence(previous)) {
-        this.#activityChanged(entry.id);
+        this.#activityChanged(entry.id, true);
       }
       if (delta || entry === previous) return;
       if (this.#sessions.has(entry.id)) this.#pulse(entry.id);
@@ -491,8 +510,23 @@ export class PromptLedger implements FrameSource {
     this.register();
   }
 
-  #activityChanged(id: string): void {
+  #activityChanged(id: string, external = false): void {
     this.#activity.set(id, (this.#activity.get(id) ?? 0) + 1);
+    if (external) {
+      let cancelled = false;
+      for (
+        const key of new Set([
+          ...this.#rechecks.keys(),
+          ...this.#recheckAttempts.keys(),
+        ])
+      ) {
+        if (key.startsWith(`${id}\n`)) {
+          if (this.#rechecks.has(key)) cancelled = true;
+          this.#cancelRecheck(key, true);
+        }
+      }
+      if (cancelled && this.#sessions.has(id)) this.#pulse(id);
+    }
   }
 
   /** The one decision for a record, from the session's current facts and its
@@ -518,18 +552,79 @@ export class PromptLedger implements FrameSource {
     );
   }
 
-  /** Forget blockers of records no longer held here. */
+  /** Forget blockers of records no longer held here; preserve recheck attempt
+   * counts while a record stays live in `rows` (including while `handed`) so
+   * the bounded recheck budget is enforced across `waiting -> handed -> waiting`
+   * cycles. */
   #forgetBlockers(id: string, rows: readonly Row[]): void {
     const held = new Set(
       rows.filter(({ state }) => ledgerLocal(state)).map(({ messageID }) =>
         blockKey(id, messageID)
       ),
     );
+    const live = new Set(
+      rows.map(({ messageID }) => blockKey(id, messageID)),
+    );
     for (const key of this.#blockers.keys()) {
       if (key.startsWith(`${id}\n`) && !held.has(key)) {
         this.#blockers.delete(key);
+        this.#cancelRecheck(key, !live.has(key));
       }
     }
+    for (const key of this.#rechecks.keys()) {
+      if (key.startsWith(`${id}\n`) && !held.has(key)) {
+        this.#cancelRecheck(key, !live.has(key));
+      }
+    }
+    for (const key of this.#recheckAttempts.keys()) {
+      if (key.startsWith(`${id}\n`) && !live.has(key)) {
+        this.#cancelRecheck(key, true);
+      }
+    }
+  }
+
+  #cancelRecheck(key: string, resetAttempts = false): void {
+    const timer = this.#rechecks.get(key);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      this.#rechecks.delete(key);
+    }
+    if (resetAttempts) this.#recheckAttempts.delete(key);
+  }
+
+  #scheduleBlockerRecheck(
+    id: string,
+    messageID: string,
+    block: HandoffBlock,
+  ): void {
+    if (this.#stop.signal.aborted) return;
+    const key = blockKey(id, messageID);
+    const facts = {
+      metadata: this.index.getMetadata(id),
+      activityRevision: this.#activity.get(id) ?? 0,
+    };
+    const attempts = this.#recheckAttempts.get(key) ?? 0;
+    const delay = nextBlockerRecheckDelay(
+      block,
+      facts,
+      attempts,
+      this.recheckDelays,
+    );
+    if (delay === undefined) {
+      this.#cancelRecheck(key);
+      return;
+    }
+    if (this.#rechecks.has(key)) return;
+    const timer = setTimeout(() => {
+      this.#rechecks.delete(key);
+      if (this.#stop.signal.aborted) return;
+      if (this.#blockers.get(key) !== block) return;
+      if (!promptSelectionIdle(this.index.getMetadata(id))) return;
+      this.#recheckAttempts.set(key, attempts + 1);
+      this.#activityChanged(id);
+      this.#pulse(id);
+    }, delay);
+    this.#rechecks.set(key, timer);
   }
 
   retained(): string[] {
@@ -570,6 +665,9 @@ export class PromptLedger implements FrameSource {
 
   close(): void {
     this.#stop.abort();
+    for (const timer of this.#rechecks.values()) clearTimeout(timer);
+    this.#rechecks.clear();
+    this.#recheckAttempts.clear();
     for (const stop of this.#unlisten) stop();
     this.#listeners.clear();
     this.#settlementListeners.clear();
@@ -588,7 +686,7 @@ export class PromptLedger implements FrameSource {
       event.op === "message.upsert" && event.message.role === "user";
     // Only a native inbox can hold work ahead of a selection change.
     if (delivery.queue === "native" && inboxCleared(event)) {
-      this.#activityChanged(sessionID);
+      this.#activityChanged(sessionID, true);
     }
     if (inboxChanged) this.#pulse(sessionID);
   }
@@ -1376,6 +1474,13 @@ export class PromptLedger implements FrameSource {
       );
       if (decision.kind === "hold") {
         this.#apply(row, { type: "hold", reason: decision.reason });
+        const block = this.#blockers.get(blockKey(id, row.messageID));
+        if (
+          block && connected && target && target.available !== false &&
+          decision.reason === block.reason
+        ) {
+          this.#scheduleBlockerRecheck(id, row.messageID, block);
+        }
       } else if (decision.kind === "hand" && target) {
         // Waiting is not work: behind the session's operation in flight (a
         // compaction, a revert) hold with that reason; the next session fact
@@ -1469,8 +1574,15 @@ export class PromptLedger implements FrameSource {
         const current = this.#store.get(id, row.messageID)!;
         if (!sameBranchAdmission(before, current)) return;
         if (!this.#apply(current, { type: "handoff" })) return;
+        this.rpc.notifySessionActivity(
+          "session.outbox.enqueue",
+          id,
+          row.messageID,
+        );
         // Cleared by fresh evidence: a new deferral records a new blocker.
-        this.#blockers.delete(blockKey(id, row.messageID));
+        const key = blockKey(id, row.messageID);
+        this.#blockers.delete(key);
+        this.#cancelRecheck(key);
         const handed = this.#store.get(id, row.messageID)!;
         let attempted = false;
         function observePrompt(progress: { code?: string }): void {
@@ -1483,6 +1595,7 @@ export class PromptLedger implements FrameSource {
             signal,
           );
         }
+        const activityBeforeHandoff = this.#activity.get(id) ?? 0;
         let fact: LedgerFact;
         let rejection: PublicFailure | undefined;
         try {
@@ -1525,11 +1638,9 @@ export class PromptLedger implements FrameSource {
           }
         }
         const latest = this.#store.get(id, row.messageID);
-        if (remembersBlocker(fact)) {
-          this.#blockers.set(blockKey(id, row.messageID), {
-            reason: fact.reason,
-            since: this.#activity.get(id) ?? 0,
-          });
+        const blocker = handoffBlocker(fact, activityBeforeHandoff);
+        if (blocker) {
+          this.#blockers.set(blockKey(id, row.messageID), blocker);
         }
         if (latest) this.#apply(latest, fact, rejection);
         if (fact.type === "lost" || fact.type === "deferred") this.#pulse(id);

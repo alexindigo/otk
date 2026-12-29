@@ -3,6 +3,7 @@ import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
+import { parseWsTestFrame } from "../../../support/ws-frame.ts";
 import {
   expandTool,
   openLatestWork,
@@ -163,14 +164,14 @@ test("attention.question-answer-survives-session-switch", {
     const server = browser.connectToServer();
     let key: string | undefined;
     browser.onMessage((message) => {
-      const frame = JSON.parse(message.toString());
+      const frame = parseWsTestFrame(message);
       if (frame.t === "request" && frame.method === "question.reply") {
         key = frame.ref.key;
         forward = () => server.send(message);
       } else server.send(message);
     });
     server.onMessage((message) => {
-      const frame = JSON.parse(message.toString());
+      const frame = parseWsTestFrame(message);
       if (key && frame.t === "request.result" && frame.ref.key === key) {
         releaseResult = () => browser.send(message);
       } else browser.send(message);
