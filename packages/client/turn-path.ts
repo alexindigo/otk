@@ -1073,6 +1073,16 @@ export function intervalRecordCategory(
     : undefined;
 }
 
+/** Clarify only spine-only success; native record and Work log text stay intact. */
+export function standaloneExecutionStopLabel(stop: TurnPathStop): string {
+  return stop.completion &&
+      stop.records?.some(({ part }) =>
+        part.kind === "external" && part.activity?.summary?.kind === "execution"
+      )
+    ? "Run completed (no reply)"
+    : stop.label;
+}
+
 /** Project all visible interval members in source order, including breakouts. */
 export function projectIntervalStops(
   group: ActivityGroup,
@@ -1087,10 +1097,14 @@ export function projectIntervalStops(
     const reply = replies[id];
     if (!reply) continue;
     const part = reply.message.parts[0];
-    const stop = {
+    let stop = {
       ...projectContextRecordStop(id, reply, group.key),
       completion: !!part && workLogBookkeeping(part) === "completion",
     };
+    if (!group.completionOf) {
+      const label = standaloneExecutionStopLabel(stop);
+      if (label !== stop.label) stop = { ...stop, label, preview: label };
+    }
     const previous = runs.at(-1);
     if (previous && sameIntervalStop(previous.stops[0], stop)) {
       previous.members.push(id);

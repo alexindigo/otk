@@ -253,7 +253,15 @@ Deno.test("success-only interval is silent, retains source and borrows the prece
   assertEquals(p.state.records.parents.r2, [key]);
   assertEquals(p.state.repliesByID.r2.message.parts.length, 1);
   p.apply({ op: "message.upsert", message: record(3) });
-  assertEquals(p.state.records.groups[key].silent, false);
+  assertEquals(p.state.records.groups[key].silent, true);
+  assertEquals(p.state.records.groups[key].members, ["r2"]);
+  assertEquals(p.state.records.completions["reply:reply"], key);
+  const contextKey = p.state.records.owners.r3;
+  assertEquals(p.state.records.keys, ["reply:reply", key, contextKey]);
+  assertEquals(p.state.records.groups[contextKey].members, ["r3"]);
+  assertEquals(p.state.records.groups[contextKey].silent, false);
+  assertEquals(p.state.records.groups[contextKey].completionOf, undefined);
+  assertEquals(p.state.repliesByID.r3.message.parts.length, 1);
 });
 Deno.test("older page and ordinary updates preserve interval and measurement revisions", () => {
   const p = createTranscriptProjection();
