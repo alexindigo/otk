@@ -9,6 +9,8 @@ import {
   elapsed,
   LOCAL_SIDECAR,
   type SidecarState,
+  storageUsagePresentation,
+  type StorageUsageView,
   unavailableHarnesses,
 } from "@otk/client";
 import {
@@ -23,7 +25,8 @@ import Login from "./Login.tsx";
 import Setup from "./Setup.tsx";
 import ConnectionBadge from "./ConnectionBadge.tsx";
 import ServerIdentity from "./ServerIdentity.tsx";
-import { ownedAction } from "../keyboard/context.tsx";
+import { ownedAction, useCommandPorts } from "../keyboard/context.tsx";
+import ActionButton from "./ActionButton.tsx";
 export default function Settings(props: {
   sidecars: SidecarState[];
   discovery?: DiscoveryState;
@@ -51,10 +54,21 @@ export default function Settings(props: {
   signing?: import("solid-js").Element;
   targets?: import("solid-js").Element;
   adapters?: import("solid-js").Element;
+  storageUsage?: (id: string) => StorageUsageView | undefined;
+  onRefreshStorage?: (id: string) => void;
 }): import("solid-js").Element {
   const defaults = () =>
     props.sidecars.find((item) => item.id === LOCAL_SIDECAR)?.defaults;
   const close = ownedAction("settings.close", () => props.onClose());
+  const { commands } = useCommandPorts();
+  const refreshStorage = ownedAction(
+    "storage.refresh",
+    (id: string) => props.onRefreshStorage?.(id),
+    {
+      arguments: { type: "string" },
+      description: "Storage usage - check this server's database sizes again.",
+    },
+  );
   const remove = ownedAction(
     "sidecar.remove",
     (id: string) => props.onRemove(id),
@@ -172,6 +186,35 @@ export default function Settings(props: {
                 <ConnectionBadge sidecar={sidecar()} label={false} />
                 <Show when={unavailableHarnesses(sidecar())}>
                   {(notice) => <p>{notice()}</p>}
+                </Show>
+                <Show
+                  when={storageUsagePresentation(
+                    props.storageUsage?.(sidecar().id),
+                  )}
+                >
+                  {(value) => (
+                    <p>
+                      Storage: {value().text}{" "}
+                      <Show when={value().action}>
+                        <ActionButton
+                          action={commands.control(
+                            refreshStorage.commandId,
+                            sidecar().id,
+                            {
+                              target: { label: sidecar().label },
+                              shown: () => true,
+                              unshown: "Storage check did not start.",
+                              recovery: "Try checking storage again.",
+                            },
+                          )}
+                          busy={value().busy}
+                          tooltip="Storage usage - check this server's database sizes again."
+                        >
+                          {value().action}
+                        </ActionButton>
+                      </Show>
+                    </p>
+                  )}
                 </Show>
                 <Show when={sidecar().status === "login required"}>
                   <div class="otk-sidecar-auth">

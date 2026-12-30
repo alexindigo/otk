@@ -305,6 +305,7 @@ test("single harness application RPC methods and welcome wire", async () => {
       "signing.state",
       "signing.volunteer",
       "storage.reconcile",
+      "storage.usage",
       "targets.discover",
       "targets.fork.destroy",
       "targets.grant",

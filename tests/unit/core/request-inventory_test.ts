@@ -67,6 +67,8 @@ import { TerminalHost } from "../../../core/terminals/host.ts";
 import { registerTaskImages } from "../../../core/features/task-images.ts";
 import { registerRag } from "../../../core/features/rag.ts";
 import { TargetsFeature } from "../../../core/features/targets.ts";
+import { registerStorageUsage } from "../../../core/features/storage-usage.ts";
+import { InstanceRegistry } from "../../../core/instances.ts";
 import { SigningPeers } from "../../../core/peers/pool.ts";
 import { WebSocketPeerTransport } from "../../../core/peers/websocket.ts";
 import {
@@ -399,6 +401,10 @@ test("the shipped registry inventory matches all feature conformance rows and ev
   const rpc = new RpcRegistry(harness, f.db), index = new IndexStore();
   const outbox = new Core.PromptLedger(rpc, index);
   Core.registerStorageReconciliation(rpc, outbox.storageEvidence);
+  registerStorageUsage(rpc, {
+    store: f.db,
+    instances: InstanceRegistry.standalone(harness),
+  });
   const approvals = new PermissionFeature(
     new PermissionStore(f.db),
     index,
@@ -470,6 +476,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
   targets.register(rpc);
   const rows = [
     "storage.reconcile",
+    "storage.usage",
     "tasks.create",
     "tasks.createSession",
     "tasks.promote",
@@ -683,7 +690,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
       }
     }
     assertEquals(counts, {
-      read: 64,
+      read: 65,
       native: 34,
       local: 49,
       "prepared-local": 13,

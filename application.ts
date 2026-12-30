@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { registerStorageUsage } from "./core/features/storage-usage.ts";
 import { RequestHandles } from "./core/features/request-handles.ts";
 import { directoryCatalogSnapshots } from "./core/reports/catalog-snapshots.ts";
 import { registerTaskImages } from "./core/features/task-images.ts";
@@ -660,6 +661,7 @@ export async function startApplication(
     registerAgents(rpc);
     registerModels(rpc);
     registerUsage(rpc);
+    registerStorageUsage(rpc, { store, instances });
     registerSource(rpc);
     registerDigests(rpc, backend);
     const catalogs = registerCatalogs(
