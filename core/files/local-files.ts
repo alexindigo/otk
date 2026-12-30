@@ -40,6 +40,10 @@ const SNIFF_BYTES = 1024;
 const STAT_MS = 1000;
 const HEADER_BYTES = 256 * 1024;
 export type ImageLimits = { maxbytes: number; maxpixels: number };
+const MAX_PDF_BYTES = 25 * 1024 * 1024;
+export type LocalFileBytes =
+  | { bytes: Uint8Array<ArrayBuffer>; mime: string; name: string; etag: string }
+  | { reason: "outside" | "denied" | "missing" | "too-large" | "binary" };
 
 function inspectImage(bytes: Uint8Array, limits: ImageLimits) {
   let mime = rasterType(bytes);
@@ -635,6 +639,77 @@ export class LocalFiles {
     } catch {
       signal?.throwIfAborted();
       return unavailable("missing");
+    }
+  }
+
+  /** Complete, bounded reads for browser tabs, through the preview boundary. */
+  async fileBytes(
+    directory: string,
+    path: string,
+    limits: ImageLimits,
+    signal?: AbortSignal,
+  ): Promise<LocalFileBytes> {
+    validateLocalPath(path);
+    signal?.throwIfAborted();
+    try {
+      const allowed = await this.#allowedTarget(
+        this.options.roots.roots(directory),
+        directory,
+        path,
+        false,
+        signal,
+      );
+      if (typeof allowed === "string") return { reason: allowed };
+      const { target, scope } = allowed;
+      if (!target.info.isFile) return { reason: "missing" };
+      const cap = Math.max(
+        MAX_PDF_BYTES,
+        MAX_PREVIEW_TEXT_BYTES,
+        limits.maxbytes,
+      );
+      if (target.info.size > cap) return { reason: "too-large" };
+      const opened = await read(
+        target,
+        scope,
+        Math.min(cap + 1, target.info.size + 1),
+        signal,
+      );
+      if (!opened) return { reason: "missing" };
+      const { bytes, size } = opened;
+      if (size > cap || bytes.length > cap) return { reason: "too-large" };
+      if (size !== target.info.size || bytes.length !== size) {
+        return { reason: "missing" };
+      }
+      const image = inspectImage(bytes, limits);
+      let mime: string;
+      if (image.reason === "too-many-pixels") return { reason: "too-large" };
+      if (!image.reason) {
+        if (size > limits.maxbytes) return { reason: "too-large" };
+        mime = image.mime;
+      } else if (
+        extname(target.real).toLowerCase() === ".pdf" &&
+        bytes.subarray(0, 5).every((byte, i) =>
+          byte === "%PDF-".charCodeAt(i)
+        ) &&
+        bytes.length >= 5
+      ) {
+        if (size > MAX_PDF_BYTES) return { reason: "too-large" };
+        mime = "application/pdf";
+      } else {
+        if (asText(bytes) === undefined) return { reason: "binary" };
+        if (size > MAX_PREVIEW_TEXT_BYTES) return { reason: "too-large" };
+        // HTML, scripts and markdown are data, never application-origin code.
+        mime = "text/plain; charset=utf-8";
+      }
+      const hash = await crypto.subtle.digest("SHA-256", bytes);
+      const etag = `"${
+        Array.from(new Uint8Array(hash), (b) => b.toString(16).padStart(2, "0"))
+          .join("")
+      }"`;
+      return { bytes, mime, name: basename(target.lexical), etag };
+    } catch {
+      signal?.throwIfAborted();
+      return { reason: "missing" };
     }
   }
 

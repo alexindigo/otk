@@ -1535,16 +1535,18 @@ kind through their public client context metadata; the owner resolves the
 composed path innermost first. Target registrations release their callbacks at
 the binding owner's cleanup, even when a native DOM reference outlives the view.
 The client groups available actions, and the UI separates target groups and
-trailing destructive actions. At most two non-area target groups are shown, then
-the nearest enclosing area group. Areas declare `area: true` through the same
-binding. App actions follow on empty area space or no target, but never when a
-non-area target was hit, even when that target has no available actions. Shared
-area/app actions appear once. Built-in selection outside fields and image
-targets require no binding. `Link` declares the shared link target for
-recognized URLs; native navigation controls still contribute their anchor
-destination. The provider sign-in terminal contributes the same target from the
-painted URL at the captured pointer; it does not add a second listener or URL
-recognizer.
+trailing destructive actions. At most two non-area target groups are shown. The
+nearest enclosing area is a fallback only when no concrete target produced
+actions, so file, link, image and message menus omit session-management tails.
+Areas declare `area: true` through the same binding. Session tabs and rows
+retain their full concrete session actions. App actions follow on empty area
+space or no target, but never when a non-area target was hit, even when that
+target has no available actions. Shared area/app actions appear once. Built-in
+selection outside fields and image targets require no binding. `Link` declares
+the shared link target for recognized URLs; native navigation controls still
+contribute their anchor destination. The provider sign-in terminal contributes
+the same target from the painted URL at the captured pointer; it does not add a
+second listener or URL recognizer.
 
 Menu owns role/menuitem semantics, roving focus with arrows/Home/End, type-ahead
 and Enter/Space activation for all consumers. Tab reaches an optional title
@@ -1607,6 +1609,14 @@ a containing Dialog; isolated consumers without a keyboard dispatcher use the
 same close owner. Dismissal, owner teardown and removal of the active Portal
 host release captured references and command-menu state. Preview lifetime
 includes both the trigger and the portalled panel.
+
+File context actions place `Open in new tab` next to `Open preview`, using the
+owning sidecar's authenticated local-file endpoint for images, text and PDFs.
+File preview footers borrow the same command. A local image dialog uses that
+footer action instead of duplicating ImageView's standalone open-tab control.
+Both file and image previews use the full-height editor-sized dialog. Their
+content-owned scroll regions fill the body; image fit, zoom and pan no longer
+have a separate 650px viewport cap.
 
 Session tabs, breadcrumb chips (including folded chips) and Sessions rows
 declare one `session` kind with captured sidecar/session/directory/title data.

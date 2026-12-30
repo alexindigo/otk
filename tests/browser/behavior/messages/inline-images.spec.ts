@@ -141,6 +141,9 @@ test(
     await expect(dialog.getByRole("button", { name: "Copy path" }))
       .toBeVisible();
     await expect(
+      dialog.getByRole("button", { name: "Open in new tab", exact: true }),
+    ).toHaveCount(1);
+    await expect(
       dialog.getByRole("button", { name: "Open folder in terminal" }),
     ).toBeVisible();
     await page.keyboard.press("Escape");
@@ -285,6 +288,7 @@ test(
     for (
       const name of [
         "Open preview",
+        "Open in new tab",
         "Copy path",
         "Open folder in terminal",
         "Copy reply",
@@ -299,6 +303,10 @@ test(
       page.getByRole("menuitem", { name: /(Send to|Run in) terminal/ }),
     )
       .toHaveCount(0);
+    for (const name of ["Rename", "Delete", "Archive", "Close session"]) {
+      await expect(page.getByRole("menuitem", { name, exact: true }))
+        .toHaveCount(0);
+    }
   },
 );
 test("messages.sent-image-uses-stored-bytes-after-reload-and-in-second-tab", {

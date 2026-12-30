@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { createState, type StateFactory } from "@otk/client";
+import { acquireViewport, type ViewportPosition } from "./viewport.ts";
 import type {
   ScrollRegionControl,
   ScrollRegionGeometry,
@@ -12,6 +13,24 @@ type PreviewState = {
   tabUrl?: string;
   drag?: { id: number; x: number; y: number; left: number; top: number };
 };
+/** Zoom changes content extents, not the fixed viewport's box. Observe both
+ * through the same scroll owner so geometry and pan admission stay current. */
+export function observeImagePreview(
+  viewport: HTMLDivElement,
+  image: HTMLImageElement,
+  acquire: (viewport: HTMLDivElement) => {
+    owner: Pick<ViewportPosition, "observe">;
+    release(): void;
+  } = acquireViewport,
+): () => void {
+  const lease = acquire(viewport);
+  const release = lease.owner.observe(image);
+  return () => {
+    release();
+    lease.release();
+  };
+}
+
 /** Image-local geometry and browser lifetime; the view binds facts and forwards intents. */
 export function createImagePreview(options: {
   image(): HTMLImageElement;

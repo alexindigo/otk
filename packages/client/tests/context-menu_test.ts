@@ -188,7 +188,7 @@ Deno.test("context invocation: released or replaced command owners cannot consum
   assertEquals(received, "");
 });
 
-Deno.test("context areas: inner groups precede their area, app follows only area-only hits, unavailable things never become app space", async () => {
+Deno.test("context areas: concrete actions suppress area tails, unavailable things fall back to area but never app", async () => {
   const commands = new CommandHub();
   for (
     const kind of [
@@ -221,14 +221,14 @@ Deno.test("context areas: inner groups precede their area, app follows only area
   }
   assertEquals(ids([{ kind: "project", data: {} }, area("projects")]), [[
     "project",
-  ], ["projects"]]);
+  ]]);
   assertEquals(
     ids([
       { kind: "code", data: {} },
       { kind: "reply", data: {} },
       area("session"),
     ]),
-    [["code"], ["reply"], ["session"]],
+    [["code"], ["reply"]],
   );
   assertEquals(ids([{ kind: "missing", data: {} }, area("projects")]), [[
     "projects",

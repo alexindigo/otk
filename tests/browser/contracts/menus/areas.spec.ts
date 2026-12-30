@@ -29,7 +29,6 @@ test("menus.current-session-omits-noops-background-open-and-task-promotion", {
   await openSession(state, page, "tstv1-otk");
   for (
     const selector of [
-      ".otk-user-bubble",
       ".otk-messages",
       '[data-crumb="tstv1-otk"]',
       '[data-session="tstv1-otk"]',
@@ -50,7 +49,7 @@ test("menus.current-session-omits-noops-background-open-and-task-promotion", {
     await dismiss(page);
   }
   await rightClick(page, ".otk-user-bubble");
-  expect(await groups(page)).toEqual([["Copy prompt"], sessionActions]);
+  expect(await groups(page)).toEqual([["Copy prompt"]]);
   await dismiss(page);
   await rightClick(page, ".otk-messages", true);
   await pick(page, "Add to task...");
@@ -155,7 +154,6 @@ test(
     );
     expect(await groups(page)).toEqual([
       ["Move up", "Move down", "Move to program...", "Mark inactive"],
-      projects,
     ]);
     const projectMenu = contextMenu(page);
     await expect(projectMenu.getByRole("menuitem", { name: "Move up" }))
@@ -227,9 +225,14 @@ test(
     await pick(page, "New session");
     await expect(page).not.toHaveURL(/\/tstv1-otk$/);
     await expect(promptBox(page)).toBeVisible();
-    const created =
-      (await state.observe<{ entries: { id: string }[] }>()).entries;
-    expect(created).toHaveLength(before + 1);
+    await expect(page.getByRole("region", { name: "New session", exact: true }))
+      .toBeVisible();
+    await expect(
+      page.getByRole("region", { name: "Message destination", exact: true })
+        .getByRole("button", { name: "Discard", exact: true }),
+    ).toBeVisible();
+    expect((await state.observe<{ entries: unknown[] }>()).entries)
+      .toHaveLength(before);
     const tasksBeforeAdd = await state.product("tasks.list", {
       directory: state.directory,
     });
@@ -239,7 +242,7 @@ test(
     await pick(page, "Copy session title");
     await copied(page, "Execution");
     await rightClick(page, ".otk-user-bubble");
-    expect(await groups(page)).toEqual([["Copy prompt"], sessionActions]);
+    expect(await groups(page)).toEqual([["Copy prompt"]]);
     await pick(page, "Copy prompt");
     await copied(page, "Transcript for otk");
     const prompt = promptBox(page);
@@ -270,7 +273,7 @@ test(
       ),
     ).toBeVisible();
     await expect(page.locator(".otk-prompt-pill")).not.toContainText("reading");
-    await openSession(state, page, created.at(-1)!.id);
+    await openSession(state, page, "tstv1-second");
     await rightClick(page, '[data-session="tstv1-otk"]');
     await pick(page, "Open");
     await expect(page).toHaveURL(/\/tstv1-otk$/);

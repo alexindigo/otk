@@ -1,0 +1,14 @@
+/* SPDX-License-Identifier: LGPL-3.0-only */
+.otk-file-preview {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-block-size: 0;
+  gap: var(--space-3);
+}
+.otk-file-preview-code {
+  flex: 1;
+  min-block-size: 0;
+  background: var(--otk-bg-code);
+  border-radius: var(--radius-card);
+}

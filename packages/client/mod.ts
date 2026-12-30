@@ -377,6 +377,7 @@ export * from "./terminals.ts";
 export * from "./file-paths.ts";
 export * from "./file-facts.ts";
 export * from "./inline-images.ts";
+export * from "./local-files.ts";
 export * from "./collection-state.ts";
 export {
   operationFailure,

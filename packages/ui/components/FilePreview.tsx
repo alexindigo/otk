@@ -6,6 +6,8 @@ import type { FileTarget } from "../features/file-paths.tsx";
 import type { DialogRegistry } from "../registries/shell.ts";
 import { ContentIdentityProvider } from "../features/transcript-context.tsx";
 import CodeBlock from "./CodeBlock.tsx";
+import ScrollRegion from "./ScrollRegion.tsx";
+import "./FilePreview.css" with { type: "text" };
 import { FileDialogActions, FileDialogFacts } from "./FileDialogParts.tsx";
 
 type Input = {
@@ -25,27 +27,31 @@ function FilePreviewView(props: { input: Input }): Element {
   };
   return (
     <ContentIdentityProvider value={props.input.target}>
-      <FileDialogFacts
-        path={preview().resolved}
-        facts={metaList([
-          "Text",
-          preview().truncated
-            ? `first ${formatBytes(MAX_PREVIEW_TEXT_BYTES)} of ${
-              formatBytes(preview().size)
-            }`
-            : formatBytes(preview().size),
-          marked(),
-        ])}
-      />
-      <CodeBlock
-        source={{
-          kind: "file",
-          text: preview().text,
-          lang: preview().lang,
-          startLine: 1,
-        }}
-        mark={props.input.line}
-      />
+      <div class="otk-file-preview">
+        <FileDialogFacts
+          path={preview().resolved}
+          facts={metaList([
+            "Text",
+            preview().truncated
+              ? `first ${formatBytes(MAX_PREVIEW_TEXT_BYTES)} of ${
+                formatBytes(preview().size)
+              }`
+              : formatBytes(preview().size),
+            marked(),
+          ])}
+        />
+        <ScrollRegion class="otk-file-preview-code">
+          <CodeBlock
+            source={{
+              kind: "file",
+              text: preview().text,
+              lang: preview().lang,
+              startLine: 1,
+            }}
+            mark={props.input.line}
+          />
+        </ScrollRegion>
+      </div>
     </ContentIdentityProvider>
   );
 }
@@ -53,7 +59,8 @@ function FilePreviewView(props: { input: Input }): Element {
 export function registerFilePreviewDialog(dialogs: DialogRegistry): void {
   dialogs.register<Input>({
     id: "file-preview",
-    size: "standard",
+    size: "editor",
+    contentScroll: true,
     focusReturn: "origin",
     title: (input) => input.preview.name,
     component: (props) => <FilePreviewView input={props.input} />,

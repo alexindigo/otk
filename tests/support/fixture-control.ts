@@ -34,6 +34,7 @@ export const profiles = {
   "contract-visual-provider-ports": "neutral",
   "contract-visual-native-events": "neutral",
   "contract-menus-inbox": "neutral",
+  "contract-menus-files": "neutral",
   "contract-menus-content": "neutral",
   "contract-menus-work-reveal": "neutral",
   "contract-menus-session-actions": "neutral",

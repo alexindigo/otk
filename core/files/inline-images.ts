@@ -51,13 +51,15 @@ export class InlineImages {
       files: Pick<LocalFiles, "imageFacts" | "imageBytes">;
       limits: ImageLimits;
       concurrency: number;
+      reads?: ReadAdmission;
       directory(sessionID: string, signal: AbortSignal): Promise<string>;
       attachment?: NonNullable<Capabilities["images"]>["attachment"];
     },
   ) {
     // All image GETs use the same lane/priority: the existing admission queue
     // is FIFO in that case, and removes requests when their signal aborts.
-    this.#reads = new ReadAdmission(undefined, options.concurrency);
+    this.#reads = options.reads ??
+      new ReadAdmission(undefined, options.concurrency);
   }
 
   async facts(

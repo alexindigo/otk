@@ -1,6 +1,37 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
-import { createImagePreview } from "../components/image-preview.ts";
+import {
+  createImagePreview,
+  observeImagePreview,
+} from "../components/image-preview.ts";
+
+Deno.test("image preview observes zoomed image extents through the existing viewport owner and releases both leases", () => {
+  const viewport = {} as HTMLDivElement;
+  const image = {} as HTMLImageElement;
+  const calls: unknown[] = [];
+  const release = observeImagePreview(viewport, image, (element) => {
+    calls.push(element);
+    return {
+      owner: {
+        observe(content) {
+          calls.push(content);
+          return () => calls.push("content released");
+        },
+      },
+      release() {
+        calls.push("viewport released");
+      },
+    };
+  });
+  assertEquals(calls, [viewport, image]);
+  release();
+  assertEquals(calls, [
+    viewport,
+    image,
+    "content released",
+    "viewport released",
+  ]);
+});
 
 Deno.test("image preview owns fit, actual size, zoom, panning and source retirement", () => {
   const image = {

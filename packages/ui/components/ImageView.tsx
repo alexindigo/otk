@@ -1,19 +1,20 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import "./ImageView.css" with { type: "text" };
-import { createEffect, Show } from "solid-js";
+import { createEffect, onSettled, Show } from "solid-js";
 import { solidState } from "../state/binding.ts";
 import Link from "./Link.tsx";
 import ImageAction, { ImageSegment } from "./ImageAction.tsx";
 import ScrollRegion from "./ScrollRegion.tsx";
 import { imageFactsLine, type ImageRead } from "@otk/client";
 import ImageThumbnail from "./ImageThumbnail.tsx";
-import { createImagePreview } from "./image-preview.ts";
+import { createImagePreview, observeImagePreview } from "./image-preview.ts";
 export default function ImageView(
   props: {
     src: string;
     name: string;
     credentialed?: boolean;
     read: ImageRead;
+    openTab?: boolean;
     metadata?: { mime: string; size?: number };
   },
 ) {
@@ -82,29 +83,31 @@ export default function ImageView(
         >
           Actual size
         </ImageSegment>
-        <Show
-          when={zoom.state.tabUrl}
-          fallback={
-            <ImageAction
-              label="Open in new tab"
-              class="otk-image-open-tab"
-              description="Open in new tab - show this image in a browser tab."
-              run={zoom.openTab}
-            >
-              Open in new tab
-            </ImageAction>
-          }
-        >
-          {(url) => (
-            <Link
-              class="otk-image-open-tab"
-              href={url()}
-              newTab
-              description="Open in new tab - show this image in a browser tab."
-            >
-              Open in new tab
-            </Link>
-          )}
+        <Show when={props.openTab !== false}>
+          <Show
+            when={zoom.state.tabUrl}
+            fallback={
+              <ImageAction
+                label="Open in new tab"
+                class="otk-image-open-tab"
+                description="Open in new tab - show this image in a browser tab."
+                run={zoom.openTab}
+              >
+                Open in new tab
+              </ImageAction>
+            }
+          >
+            {(url) => (
+              <Link
+                class="otk-image-open-tab"
+                href={url()}
+                newTab
+                description="Open in new tab - show this image in a browser tab."
+              >
+                Open in new tab
+              </Link>
+            )}
+          </Show>
         </Show>
       </div>
       <ScrollRegion
@@ -120,7 +123,10 @@ export default function ImageView(
         onLostPointerCapture={zoom.endPan}
       >
         <ImageThumbnail
-          ref={(node) => image = node}
+          ref={(node) => {
+            image = node;
+            onSettled(() => observeImagePreview(viewport, node));
+          }}
           state={props.read.state}
           alt={props.name}
           draggable={false}
