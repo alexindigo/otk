@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import { type FileFactFound, isSessionID } from "@otk/protocol";
+
+/** Use the owning connection's API base, including its sidecar path prefix. */
+export function localFileUrl(target: {
+  api: URL;
+  sessionID: string;
+  path: string;
+}): string {
+  const url = new URL("local-file", target.api);
+  url.searchParams.set("session", target.sessionID);
+  url.searchParams.set("path", target.path);
+  return url.href;
+}
+
+/** Tab serving also supports PDFs, which have no in-app preview renderer. */
+export function canOpenLocalFileInNewTab(target?: {
+  sessionID: string;
+  fact?: FileFactFound;
+}): boolean {
+  return !!target && isSessionID(target.sessionID) &&
+    target.fact?.status === "file";
+}

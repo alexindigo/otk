@@ -6,6 +6,7 @@ import type { Harness } from "@otk/harness";
 import type { BootstrapRequests } from "./bootstrap.ts";
 import type { TerminalSockets } from "../terminals/mux.ts";
 import type { InlineImages } from "../files/inline-images.ts";
+import type { LocalFileHttp } from "../files/local-file-http.ts";
 import type { PageSeed } from "./static.ts";
 import type { WebSocketPeerTransport } from "../peers/websocket.ts";
 declare module "@pathfinder/pathfinder" {
@@ -22,6 +23,7 @@ declare module "@pathfinder/pathfinder" {
     operationDiagnostic?(operation: string, id: string, cause: unknown): void;
     terminals?: TerminalSockets;
     inlineImages?: InlineImages;
+    localFiles?: LocalFileHttp;
     peerTransport?: WebSocketPeerTransport;
   }
 }

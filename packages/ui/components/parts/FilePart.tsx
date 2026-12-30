@@ -51,6 +51,8 @@ export interface ImageDialogInput {
 export function registerImageDialog(dialogs: DialogRegistry): void {
   dialogs.register<ImageDialogInput>({
     id: "image",
+    size: "editor",
+    contentScroll: true,
     focusReturn: "origin",
     title: (input) => input.name,
     ended: (input) => input.ended?.(),
@@ -69,7 +71,7 @@ function ImageDialogBody(props: { input: ImageDialogInput }) {
       credentialed: props.input.credentialed ?? !!props.input.target?.image,
     });
   return (
-    <>
+    <div class="otk-image-dialog-body">
       <Show
         when={props.input.path}
         fallback={props.input.facts && (
@@ -84,6 +86,7 @@ function ImageDialogBody(props: { input: ImageDialogInput }) {
         name={props.input.name}
         credentialed={props.input.credentialed ?? !!props.input.target?.image}
         read={read()}
+        openTab={!props.input.target}
       />
       <Show when={props.input.context}>
         {(context) => (
@@ -105,7 +108,7 @@ function ImageDialogBody(props: { input: ImageDialogInput }) {
           </div>
         )}
       </Show>
-    </>
+    </div>
   );
 }
 

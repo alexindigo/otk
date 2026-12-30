@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 /** OTK application core: backend-neutral services and feature adapters. */
+export { ReadAdmission } from "@otk/harness";
 export {
   type DiagnosticSink,
   isCancellation,
