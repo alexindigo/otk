@@ -390,6 +390,15 @@ export interface Activity {
   child?: ChildRef;
   icon?: { name: string; label?: string };
 }
+
+/** Read producer-declared work identity without interpreting native metadata,
+ * display wording, direction or lifecycle state. */
+export function activityWorkKind(
+  activity: Activity | undefined,
+): NonNullable<Activity["work"]>["kind"] | undefined {
+  return activity?.work?.kind;
+}
+
 /** Unrecognized harness parts retain their name and bounded data preview. */
 export interface ExternalPart {
   kind: "external";

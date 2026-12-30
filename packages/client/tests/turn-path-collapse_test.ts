@@ -502,15 +502,20 @@ Deno.test("settled turn-path collapse is published with transcript records befor
     op: "message.upsert",
     message: assistant("second", 100, "running"),
   });
-  assertEquals(projectedKeys(), ["reply:first", "reply:second"]);
+  // 2.427: completed leading work joins a live follow-up instead of a bare row.
+  assertEquals(projectedKeys(), ["reply:second"]);
+  assertEquals(
+    projection.state.turnPathCollapse.leadingWork.get("reply:second")?.rowKeys,
+    ["reply:first"],
+  );
 
   projection.apply({ op: "message.upsert", message: second });
   assertEquals(projectedKeys(), ["silent-turns:reply:first"]);
   projection.apply({ op: "message.remove", messageID: first.id });
-  assertEquals(projectedKeys(), ["reply:second"]);
+  assertEquals(projectedKeys(), ["silent-turns:reply:second"]);
 });
 
-Deno.test("settled questions stay visible after a fold of silent tool turns", () => {
+Deno.test("2.427: settled questions stay visible while preceding silent work joins their pre-reply fold", () => {
   const projection = createTranscriptProjection();
   const question = assistant("question", 400);
   question.parts = [{
@@ -534,13 +539,10 @@ Deno.test("settled questions stay visible after a fold of silent tool turns", ()
   const { repliesByID, turnPathCollapse } = projection.state;
   assertEquals(isCollapsibleSilentTurn(repliesByID["reply:question"]), false);
   assertEquals(turnPathCollapse.keys, [
-    "silent-turns:reply:a",
     "reply:question",
   ]);
   assertEquals(
-    turnPathCollapse.folds.get("silent-turns:reply:a")?.turns.map(({ key }) =>
-      key
-    ),
+    turnPathCollapse.leadingWork.get("reply:question")?.rowKeys,
     ["reply:a", "reply:b", "reply:c"],
   );
 });
@@ -570,7 +572,12 @@ Deno.test("turn-path overlay reuses its base unless an override protects a folde
     ]
   ) {
     const shown = overlayTurnPathCollapse(base, overrides);
-    assertEquals(shown.keys, ["reply:a", "reply:b", "reply:c"]);
+    // 2.427: singleton stretches on either side still fold.
+    assertEquals(shown.keys, [
+      "silent-turns:reply:a",
+      "reply:b",
+      "silent-turns:reply:c",
+    ]);
     assertEquals(shown.settledReplies.has("reply:b"), false);
     assertEquals(base.keys, ["silent-turns:reply:a"]);
   }
@@ -579,7 +586,7 @@ Deno.test("turn-path overlay reuses its base unless an override protects a folde
       revertKey: "revert:x",
       revertKeys: ["reply:a", "reply:b", "revert:x", "reply:c"],
     }).keys,
-    ["silent-turns:reply:a", "revert:x", "reply:c"],
+    ["silent-turns:reply:a", "revert:x", "silent-turns:reply:c"],
   );
 });
 

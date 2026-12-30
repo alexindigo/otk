@@ -743,15 +743,20 @@ Deno.test("prepending older pages of the same split turn never leaks error/inter
     false,
   );
 
-  // Final run a6 remains intact at the end and the 12-milestone interval connects below it.
+  // Final run a6 remains intact. In 2.427 the milestone interval belongs to the
+  // following reply's pre-reply fold; its disclosed rows retain native topology.
   const keys = projection.state.turnPathCollapse.keys;
   assertEquals(keys.at(-1), "reply:u1:5");
   assertEquals(projection.state.repliesByID["reply:u1:5"].messageIDs, ["a6"]);
   assertEquals(projection.state.repliesByID["reply:u1:5"].isTailRun, true);
   const milKey = projection.state.records.owners["mil_mid_0"];
   assertEquals(projection.state.records.groups[milKey].members.length, 12);
+  assertEquals(
+    projection.state.turnPathCollapse.leadingOwners.get(milKey),
+    "reply:u1:4",
+  );
   const conn = turnPathRowConnectionsByKey({
-    keys,
+    keys: projection.state.records.keys,
     rowKey: milKey,
     groups: projection.state.records.groups,
     replies: projection.state.repliesByID,

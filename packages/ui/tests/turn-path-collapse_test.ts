@@ -336,7 +336,7 @@ Deno.test("2.420: altay.handover overlapping shells fold 1 + live + 3, then 5 un
   }
 });
 
-Deno.test("2.420: a standalone singleton milestone stays outside step folds", () => {
+Deno.test("2.427: a standalone singleton milestone uses the shared one-step fold", () => {
   const milestone = contextRecord("subagent");
   const group = { ...interval, members: ["subagent"] };
   const projection = projectTurnPathCollapse({
@@ -345,7 +345,7 @@ Deno.test("2.420: a standalone singleton milestone stays outside step folds", ()
     replies: { subagent: milestone },
   });
   assertEquals(projection.keys, ["interval"]);
-  assertEquals(projection.compactedIntervals.size, 0);
+  assertEquals(projection.compactedIntervals.size, 1);
   assertEquals(projection.folds.size, 0);
 });
 
@@ -465,7 +465,9 @@ Deno.test("failed terminal turns settle for step compaction while staying outsid
     });
     assertEquals(projection.settledReplies.has(failed.key), true, failed.key);
     assertEquals(projection.members.has(failed.key), false, failed.key);
-    assertEquals(projection.keys, ["silent-turns:s1", failed.key], failed.key);
+    // 2.427: only prior work is absorbed; the stopping reply remains visible.
+    assertEquals(projection.keys, [failed.key], failed.key);
+    assertEquals(projection.leadingWork.get(failed.key)?.rowKeys, ["s1", "s2"]);
   }
 
   const liveStatuses: NonNullable<TranscriptReply["runStatus"]>[] = [
@@ -504,7 +506,7 @@ Deno.test("failed terminal turns settle for step compaction while staying outsid
   }
 });
 
-Deno.test("only settled allowed-permission and milestone intervals can be absorbed", () => {
+Deno.test("2.427: interval admission uses settled work rather than group child classification", () => {
   const p = permission("p", "once");
   assertEquals(isFoldableIntervalRow(interval, { p }), true);
   assertEquals(
@@ -539,7 +541,7 @@ Deno.test("only settled allowed-permission and milestone intervals can be absorb
   );
   assertEquals(
     isFoldableIntervalRow({ ...interval, breakouts: ["p"] }, { p }),
-    false,
+    true,
   );
   assertEquals(
     isFoldableIntervalRow(interval, { p: { ...p, pending: true } }),
@@ -554,7 +556,7 @@ Deno.test("only settled allowed-permission and milestone intervals can be absorb
   assertEquals(isFoldableIntervalRow(interval, {}), false);
 });
 
-Deno.test("fold projection preserves chronology and singleton rows while folding the settled tail", () => {
+Deno.test("2.427: fold projection absorbs leading work and folds standalone singletons", () => {
   const input = {
     keys: ["allow", "a", "b", "prose", "c", "pending", "d", "e", "tail"],
     groups: {
@@ -574,33 +576,33 @@ Deno.test("fold projection preserves chronology and singleton rows while folding
   };
   const projection = projectTurnPathCollapse(input);
   assertEquals(projection.keys, [
-    "silent-turns:a",
     "prose",
-    "c",
+    "silent-turns:c",
     "pending",
     "silent-turns:d",
   ]);
-  const first = projection.folds.get("silent-turns:a")!;
-  assertEquals(first.turns.map((turn) => turn.rowKeys), [["allow", "a"], [
-    "b",
-  ]]);
-  assertEquals(silentTurnFoldRowKeys(first), ["allow", "a", "b"]);
-  assertEquals(projection.members.get("allow")?.turn.key, "a");
-  assertEquals(first.actions, 2);
-  assertEquals(first.badges.map(({ kind, count }) => [kind, count]), [
-    ["tool-read", 2],
-    ["permission-allowed", 1],
-  ]);
+  const first = projection.leadingWork.get("prose")!;
+  assertEquals(first.rowKeys, ["allow", "a", "b"]);
+  assertEquals(projection.leadingOwners.get("allow"), "prose");
+  assertEquals(
+    aggregateTurnPathBadges(first.stops).map((
+      { kind, count },
+    ) => [kind, count]),
+    [
+      ["tool-read", 2],
+      ["permission-allowed", 1],
+    ],
+  );
   assertEquals(
     projectTurnPathCollapse({ ...input, keys: ["allow", "a"] }).keys,
-    ["allow", "a"],
+    ["silent-turns:a"],
   );
   assertEquals(
     projectTurnPathCollapse({
       ...input,
       keys: ["a", "b", "allow"],
     }).keys,
-    ["silent-turns:a", "allow"],
+    ["silent-turns:a"],
   );
   assertEquals(
     projection.folds.get("silent-turns:d")?.turns.map((turn) => turn.key),
@@ -628,7 +630,11 @@ Deno.test("settled mixed intervals with an event and a skill join silent folds",
     groups: { interval: group },
     replies,
   });
-  assertEquals(standalone.compactedIntervals, new Set(["interval"]));
+  assertEquals(standalone.compactedIntervals.size, 0);
+  assertEquals(standalone.folds.get("silent-turns:a")?.rowKeys, [
+    "interval",
+    "a",
+  ]);
   assertEquals(
     overlayTurnPathCollapse(standalone, {
       confirmationID: "skill",
@@ -752,6 +758,7 @@ Deno.test("fold anchor resolves to the first real row and its message", () => {
   const rowMessageIDs = (key: string) =>
     key === "interval" ? ["p"] : keys.includes(key) ? [key] : [];
   const fold = projection.folds.get("silent-turns:a");
+  assertEquals(silentTurnFoldRowKeys(fold!), keys);
   const anchor = { key: "silent-turns:a", offset: 12 };
   assertEquals(resolveTranscriptAnchor(anchor, fold, rowMessageIDs), {
     key: "interval",

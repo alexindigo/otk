@@ -6,7 +6,7 @@ import {
   elapsed,
   formatFoldDurationTooltip,
   type SilentTurnFold,
-  silentTurnFoldLabel,
+  silentTurnFoldRowKeys,
   stepFoldLabel,
   type TurnPathBadge,
   UNKNOWN_TIME,
@@ -272,12 +272,13 @@ export default function TurnPathFold(props: {
   showCost: boolean;
   renderRow(rowKey: string): Element;
 }): Element {
+  const summary = createMemo(() => summarizeTurnStepStops(props.fold.stops));
   return (
     <TurnPathFoldDisclosure
       kind="turnPathFold"
       owner={props.fold.key}
-      title={silentTurnFoldLabel(props.fold.turns.length)}
-      stepsCount={props.fold.turns.length}
+      title={stepFoldLabel(summary().count)}
+      stepsCount={summary().count}
       messageIDs={props.messageIDs}
       startedAt={props.fold.startedAt}
       errors={props.fold.errors}
@@ -288,28 +289,8 @@ export default function TurnPathFold(props: {
       connectBelow={props.connectBelow}
     >
       {() => (
-        <For each={props.fold.turns} keyed={(turn) => turn.key}>
-          {(turn, index) => (
-            <TurnPathFoldDisclosure
-              kind="turnPathTurn"
-              owner={turn().key}
-              title={`Turn ${index() + 1}`}
-              startedAt={turn().startedAt}
-              errors={turn().errors}
-              durationMs={turn().durationMs}
-              showDuration
-              badges={turn().badges}
-              connectAbove
-              connectBelow={props.connectBelow ||
-                index() + 1 < props.fold.turns.length}
-            >
-              {() => (
-                <For each={turn().rowKeys}>
-                  {(key) => props.renderRow(key)}
-                </For>
-              )}
-            </TurnPathFoldDisclosure>
-          )}
+        <For each={silentTurnFoldRowKeys(props.fold)}>
+          {(key) => props.renderRow(key)}
         </For>
       )}
     </TurnPathFoldDisclosure>

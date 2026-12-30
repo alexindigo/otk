@@ -18,6 +18,14 @@ export {
   turnPathStopCount,
 };
 
+/** The reply and its leading native rows share one chronological step run. */
+export function preReplyTurnPathStops(
+  leading: readonly TurnPathStop[] = [],
+  own: readonly TurnPathStop[] = [],
+): readonly TurnPathStop[] {
+  return leading.length ? [...leading, ...own] : own;
+}
+
 export function summarizeTurnStepStops(
   stops: readonly (
     & Pick<
