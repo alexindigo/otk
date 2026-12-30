@@ -20,6 +20,7 @@ import {
 } from "@otk/client";
 import type { DisclosureCategory } from "@otk/protocol";
 import { copyText } from "../clipboard.ts";
+import { copyToolOutput } from "../components/tools/copy-output.ts";
 import {
   contentActionKey,
   type ContentIdentity,
@@ -247,8 +248,12 @@ export function TranscriptActions(props: { children: Element }): Element {
       category: "Transcript",
       arguments: { type: "object" },
       context: { kind: "tool" },
-      enabled: (_ctx, target?: ContentTarget) => !!target?.[source],
-      run: (_ctx, target: ContentTarget) => copyContent(target[source]!),
+      enabled: (_ctx, target?: ContentTarget) =>
+        !!target?.[source] || source === "output" && !!target?.loadOutput,
+      run: (_ctx, target: ContentTarget) =>
+        source === "output"
+          ? copyToolOutput(target, copyContent)
+          : copyContent(target[source]!),
     });
   }
   ownedCommand(ports, {

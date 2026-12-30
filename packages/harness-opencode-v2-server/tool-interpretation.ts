@@ -5,6 +5,7 @@ import type {
   QuestionOptionFact,
   TodoFact,
   ToolCallFact,
+  ToolResultFact,
   ToolResultItemFact,
 } from "@otk/contract";
 import { parseJsonRecord } from "@otk/json";
@@ -33,6 +34,28 @@ const millis = (v: unknown): number =>
   typeof v === "number" ? v : typeof v === "string" ? Date.parse(v) || 0 : 0;
 const preview = (v: unknown): string =>
   (typeof v === "string" ? v : JSON.stringify(v) ?? "").slice(0, 16384);
+/** The displayed full text and its truncation notice must describe one result. */
+export function resolveExternalToolOutput<T extends ToolResultFact | undefined>(
+  output: string | undefined,
+  outputContent: T,
+): {
+  output?: string;
+  outputTruncated: boolean;
+  outputContent?: T;
+} {
+  if (outputContent?.kind === "text" && outputContent.text !== undefined) {
+    return {
+      output: outputContent.text,
+      outputTruncated: false,
+      outputContent,
+    };
+  }
+  return {
+    output: output === undefined ? undefined : preview(output),
+    outputTruncated: (output?.length ?? 0) > 16384,
+    outputContent,
+  };
+}
 type Tool = Extract<NativeMessage, { type: "assistant" }>["content"][number] & {
   type: "tool";
 };
@@ -462,9 +485,7 @@ export function mapTool(tool: Tool, messageID?: string): NativeToolCall {
         summary: base.title ?? "",
         input: preview(state.input),
         metadata: preview(meta),
-        output: output === undefined ? undefined : preview(output),
-        outputTruncated: (output?.length ?? 0) > 16384,
-        outputContent: base.outputContent,
+        ...resolveExternalToolOutput(output, base.outputContent),
       };
   }
 }

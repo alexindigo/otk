@@ -20,6 +20,7 @@ import {
 import TimeText from "../TimeText.tsx";
 import { BoundDisclosure, useDisclosure } from "../Disclosure.tsx";
 import { contextTarget } from "../context-target.ts";
+import { loadToolOutput, toolOutputCopyText } from "./copy-output.ts";
 import {
   ContentIdentityProvider,
   contentOwner,
@@ -69,6 +70,8 @@ export default function ToolFrame(props: {
     const current = detailState();
     return current?.state === "ready" ? current.call : props.call;
   };
+  const loadOutput = () =>
+    loadToolOutput(readDetail!(parent.messageID, parent.partID!));
   const toggle = () => {
     if (hasContent()) void state.set(!open());
   };
@@ -88,7 +91,10 @@ export default function ToolFrame(props: {
             ...identity(),
             placement,
             ...props.presentation?.copy,
-            output: resolvedCall().output,
+            output: toolOutputCopyText(resolvedCall()),
+            loadOutput: lazy() && detailState()?.state !== "ready"
+              ? loadOutput
+              : undefined,
           },
         }))}
         class={["otk-tool-line", {

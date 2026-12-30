@@ -37,6 +37,7 @@ export interface ContentTarget extends ContentIdentity {
   path?: string;
   paths?: string;
   output?: string;
+  loadOutput?(): Promise<string | undefined>;
   placement?: RecordPlacement;
 }
 
