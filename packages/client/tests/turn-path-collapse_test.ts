@@ -5,6 +5,7 @@ import {
   aggregateTurnPathBadges,
   collectTurnPathBadgeDetails,
   formatFoldDurationTooltip,
+  formatFoldHoverDuration,
   formatTurnPathBadgeTooltip,
   isCollapsibleSilentTurn,
   overlayTurnPathCollapse,
@@ -431,15 +432,23 @@ Deno.test("2.416: collapsed timing distinguishes unmeasured instants from known 
   );
 });
 
-Deno.test("2.416: fold duration tooltip shares the inline timing and preserves legacy fallback", () => {
+Deno.test("2.423: fold duration tooltip shares duration-only hover timing", () => {
   assertEquals(
-    formatFoldDurationTooltip("4 steps", 104100, "1:29 PM · 1m 44.1s"),
-    "4 steps - 1:29 PM · 1m 44.1s",
+    formatFoldHoverDuration(125200),
+    "2m 5.2s",
   );
   assertEquals(
     formatFoldDurationTooltip("4 steps", 104100),
     "4 steps - 1m 44.1s",
   );
+  assertEquals(formatFoldHoverDuration(0), "0s");
+  for (const duration of [undefined, -1, NaN, Infinity, -Infinity]) {
+    assertEquals(formatFoldHoverDuration(duration), undefined);
+    assertEquals(
+      formatFoldDurationTooltip("4 steps", duration),
+      "4 steps - Time unknown",
+    );
+  }
 });
 
 Deno.test("2.416: silent folds expose the earliest finite turn start regardless of row order", () => {

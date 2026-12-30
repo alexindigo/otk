@@ -3,6 +3,7 @@ import { assertEquals } from "@std/assert";
 import {
   chooseHelpSide,
   placeHelp,
+  placeHelpWithFallback,
   popoverGutter,
 } from "../components/surface/help-placement.ts";
 
@@ -26,6 +27,50 @@ Deno.test("help accepts a clear side and rejects fully blocked placements", () =
     chooseHelpSide(viewport, [blocked], () => measurement(blocked)),
     undefined,
   );
+});
+
+Deno.test("2.424: dense controls retain the least-overlapping safe side and bind its geometry", () => {
+  const anchorRect = { left: 45, right: 55, top: 45, bottom: 55 };
+  const faces = {
+    after: { left: 60, right: 80, top: 40, bottom: 60 },
+    before: { left: 20, right: 40, top: 40, bottom: 60 },
+    above: { left: 40, right: 60, top: 20, bottom: 40 },
+    below: { left: 40, right: 60, top: 60, bottom: 80 },
+  };
+  const controls = [
+    faces.after,
+    faces.before,
+    { ...faces.above, right: 41 },
+    faces.below,
+  ].map((rect) => ({
+    checkVisibility: () => true,
+    contains: () => false,
+    getClientRects: () => [rect],
+  }));
+  const anchor = {
+    ownerDocument: {
+      documentElement: { clientWidth: 100, clientHeight: 100 },
+      querySelectorAll: () => controls,
+    },
+    getBoundingClientRect: () => anchorRect,
+    contains: () => false,
+  };
+  const panel = {
+    dataset: { helpSide: "" },
+    contains: () => false,
+    getBoundingClientRect: () =>
+      faces[panel.dataset.helpSide as keyof typeof faces],
+  };
+  const face = { getBoundingClientRect: panel.getBoundingClientRect };
+  assertEquals(
+    placeHelp(
+      panel as unknown as HTMLElement,
+      anchor as unknown as HTMLElement,
+      face as unknown as HTMLElement,
+    ),
+    true,
+  );
+  assertEquals(panel.dataset.helpSide, "above");
 });
 
 Deno.test("help prefers viable inline sides before trying block sides", () => {
@@ -59,6 +104,41 @@ Deno.test("help prefers viable inline sides before trying block sides", () => {
       [blocked, faces.above, faces.below],
       (side) => measurement(faces[side]),
     ),
+    undefined,
+  );
+});
+
+Deno.test("2.424: fallback preserves clear-side priority and rejects unsafe geometry", () => {
+  const anchor = { left: 45, right: 55, top: 45, bottom: 55 };
+  const above = { left: 30, right: 60, top: 10, bottom: 20 };
+  const below = { left: 30, right: 60, top: 70, bottom: 80 };
+  assertEquals(
+    placeHelpWithFallback(
+      viewport,
+      anchor,
+      [anchor, clear],
+      (side) => measurement(side === "above" ? above : clear),
+    ),
+    "above",
+  );
+  assertEquals(
+    placeHelpWithFallback(viewport, anchor, [anchor, above, below], (side) => {
+      if (side === "after") return measurement({ ...above, right: 101 });
+      if (side === "before") return measurement(anchor);
+      return measurement(side === "above" ? above : below);
+    }),
+    "above",
+  );
+  assertEquals(
+    placeHelpWithFallback(viewport, anchor, [anchor, above], (side) => {
+      if (side === "above") {
+        return { panel: { ...above, top: -1 }, face: above };
+      }
+      if (side === "after" || side === "before") {
+        return { panel: { ...above, right: 31 }, face: above };
+      }
+      return measurement(anchor);
+    }),
     undefined,
   );
 });

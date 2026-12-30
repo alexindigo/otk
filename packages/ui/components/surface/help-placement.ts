@@ -36,6 +36,45 @@ export function chooseHelpSide(
 const interactive =
   "button, a[href], input, textarea, select, summary, [role='button'], [role='menuitem'], [role='tab'], [role='checkbox'], [role='slider'], [role='switch'], [role='scrollbar'], [role='textbox']";
 
+function overlapArea(a: Bounds, b: Bounds): number {
+  return Math.max(0, Math.min(a.right, b.right) - Math.max(a.left, b.left)) *
+    Math.max(0, Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top));
+}
+
+/** Passive help can cover unrelated controls, but never its anchor or viewport. */
+export function placeHelpWithFallback(
+  viewport: Bounds,
+  anchorRect: Bounds,
+  protectedControls: readonly Bounds[],
+  measure: (side: Side) => { panel: Bounds; face: Bounds },
+): Side | undefined {
+  const clear = chooseHelpSide(viewport, protectedControls, measure);
+  if (clear) return clear;
+  let best: Side | undefined;
+  let leastOverlap = Infinity;
+  for (const side of HELP_SIDES) {
+    const { panel, face } = measure(side);
+    const outer = unionBounds(panel, face);
+    const fitsInline = (side !== "after" && side !== "before") ||
+      face.right - face.left <= panel.right - panel.left;
+    if (
+      !fitsInline ||
+      outer.left < viewport.left || outer.right > viewport.right ||
+      outer.top < viewport.top || outer.bottom > viewport.bottom ||
+      overlapArea(face, anchorRect) > 0
+    ) continue;
+    const overlap = protectedControls.reduce(
+      (total, control) => total + overlapArea(face, control),
+      0,
+    );
+    if (overlap < leastOverlap) {
+      best = side;
+      leastOverlap = overlap;
+    }
+  }
+  return best;
+}
+
 /** Resolve the tooltip panel's computed --popover-gutter in CSS pixels. */
 export function popoverGutter(
   panel: HTMLElement,
@@ -59,7 +98,8 @@ export function placeHelp(
   const { ownerDocument } = anchor;
   const viewport = ownerDocument.documentElement;
   const gutter = popoverGutter(panel, ownerDocument.defaultView);
-  const protectedControls = [anchor.getBoundingClientRect()];
+  const anchorRect = anchor.getBoundingClientRect();
+  const protectedControls = [anchorRect];
   for (const element of ownerDocument.querySelectorAll(interactive)) {
     if (
       element === anchor || element.contains(anchor) ||
@@ -72,13 +112,14 @@ export function placeHelp(
     ) continue;
     protectedControls.push(...element.getClientRects());
   }
-  return chooseHelpSide(
+  const side = placeHelpWithFallback(
     {
       left: gutter,
       top: gutter,
       right: Math.max(gutter, viewport.clientWidth - gutter),
       bottom: Math.max(gutter, viewport.clientHeight - gutter),
     },
+    anchorRect,
     protectedControls,
     (side) => {
       panel.dataset.helpSide = side;
@@ -87,5 +128,8 @@ export function placeHelp(
         face: face.getBoundingClientRect(),
       };
     },
-  ) !== undefined;
+  );
+  if (!side) return false;
+  panel.dataset.helpSide = side;
+  return true;
 }
