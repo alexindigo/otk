@@ -420,6 +420,22 @@ export class SavedBranches {
     }, tx);
   }
 
+  reclaimOneRetired(): boolean {
+    const row = this.db.connection.prepare(
+      `SELECT principal, profile, id FROM saved_branches b
+      WHERE b.kind = 2 AND (
+        EXISTS (SELECT 1 FROM saved_branch_chunks c WHERE c.principal = b.principal AND c.profile = b.profile AND c.id = b.id)
+        OR EXISTS (SELECT 1 FROM saved_branch_records r WHERE r.principal = b.principal AND r.profile = b.profile AND r.id = b.id)
+      )
+      LIMIT 1`,
+    ).get();
+    if (!row) return false;
+    return this.reclaim(
+      { principal: String(row.principal), profile: String(row.profile) },
+      String(row.id),
+    );
+  }
+
   reclaim(scope: BranchScope, id: string): boolean {
     return this.db.write(() => {
       if (this.#row(scope, id)?.kind !== 2) return false;

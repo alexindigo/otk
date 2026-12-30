@@ -136,6 +136,82 @@ test("normal startup records the harness resource as attempted then started", as
   }
 });
 
+test("service maintenance reclaims once per tick and isolates each owner's failures", async () => {
+  const root = await fixture(), settings = cfg();
+  settings.state.path = root;
+  settings.server.port = 0;
+  settings.auth.type = "none";
+  settings.requests.livenessms = 10;
+  const backend = harness();
+  const store = new OtkDb(root, [
+    prefsMigrations,
+    requestsMigrations,
+    sessionOwnersMigrations,
+  ], { busyms: 0 });
+  const errors = {
+    request: new Error("request maintenance failed"),
+    connection: new Error("connection maintenance failed"),
+    reclaim: new Error("saved-branch reclaim failed"),
+  };
+  const events: string[] = [];
+  const warnings: unknown[][] = [];
+  const maintained = Promise.withResolvers<void>();
+  let tracking = false, ticks = 0, reclaimed = 0;
+  const service = await startCore({
+    cfg: settings,
+    instances: InstanceRegistry.standalone(backend),
+    store,
+    prefs: new Prefs(store, prefsOptions),
+    rpc: new RpcRegistry(backend, store),
+    staticRoot: root,
+    savedBranches: {
+      reclaimOneRetired() {
+        if (!tracking) return false;
+        events.push("reclaim");
+        reclaimed++;
+        if (ticks === 3) throw errors.reclaim;
+        if (ticks === 4) maintained.resolve();
+        return true;
+      },
+    },
+    diagnostic(level, message, error) {
+      if (tracking) warnings.push([level, message, error]);
+    },
+  });
+  try {
+    service.requests.maintenance = function maintainRequests() {
+      events.push("request");
+      ticks++;
+      if (ticks === 1) throw errors.request;
+      return 0;
+    };
+    service.connections.maintenance = function maintainConnections() {
+      events.push("connection");
+      if (ticks === 2) throw errors.connection;
+    };
+    tracking = true;
+    await bounded("four isolated maintenance ticks", maintained.promise);
+    assertEquals(ticks, 4);
+    assertEquals(reclaimed, 4);
+    assertEquals(
+      events,
+      Array(4).fill(["request", "connection", "reclaim"]).flat(),
+    );
+    assertEquals(warnings, [
+      ["warn", "request maintenance", errors.request],
+      ["warn", "connection maintenance", errors.connection],
+      ["warn", "saved-branch reclaim", errors.reclaim],
+    ]);
+  } finally {
+    await service.stop();
+  }
+  const stopped = reclaimed;
+  await new Promise((resolve) =>
+    setTimeout(resolve, settings.requests.livenessms * 2)
+  );
+  assertEquals(reclaimed, stopped, "Maintenance survived service shutdown");
+});
+
 test("single harness application RPC methods and welcome wire", async () => {
   const root = await fixture(), settings = cfg();
   settings.state.path = root;

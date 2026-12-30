@@ -630,10 +630,11 @@ export async function startApplication(
       },
       inbox.taskCreation.forkTaskProjection,
     );
+    const savedBranches = new SavedBranches(store);
     const preservePromptBranch = registerSavedBranches(
       rpc,
       backend,
-      new SavedBranches(store),
+      savedBranches,
     );
     const promptLedger = new PromptLedger(
       rpc,
@@ -887,6 +888,7 @@ export async function startApplication(
       sources,
       requestHandles,
       heldTranscripts,
+      savedBranches,
       helperStartLabels,
       collapsedParts,
       hasPendingPrompt: (id) => promptLedger.hasPending(id),

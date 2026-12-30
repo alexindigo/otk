@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals, assertExists, assertThrows } from "@std/assert";
+import { assert, assertEquals, assertExists, assertThrows } from "@std/assert";
 import * as store from "../mod.ts";
 
 for (const first of ["outbox", "browser"] as const) {
@@ -236,6 +236,134 @@ Deno.test("saved branches hide provisional bytes and retire exact scoped identit
         witness: "stage",
       })
     );
+  } finally {
+    await db.close();
+    Deno.removeSync(path, { recursive: true });
+  }
+});
+
+Deno.test("retired branch maintenance resumes after restart in scoped 32-row steps", async () => {
+  const path = Deno.makeTempDirSync({ prefix: "saved-branch-reclaim-" });
+  const open = () =>
+    new store.OtkDb(path, [store.savedBranchesMigrations], { busyms: 0 });
+  const retired = [
+    { principal: "alice", profile: "retired" },
+    { principal: "bob", profile: "retired" },
+  ];
+  const staging = { principal: "alice", profile: "staging" };
+  const published = { principal: "bob", profile: "published" };
+  const id = "same-id";
+  let db = open();
+  function snapshot(scope: store.BranchScope) {
+    const bind = [scope.principal, scope.profile, id];
+    return {
+      manifest: db.connection.prepare(
+        "SELECT * FROM saved_branches WHERE principal=? AND profile=? AND id=?",
+      ).get(...bind),
+      chunks: db.connection.prepare(
+        "SELECT * FROM saved_branch_chunks WHERE principal=? AND profile=? AND id=? ORDER BY ordinal,offset",
+      ).all(...bind),
+      records: db.connection.prepare(
+        "SELECT * FROM saved_branch_records WHERE principal=? AND profile=? AND id=? ORDER BY ordinal",
+      ).all(...bind),
+    };
+  }
+  try {
+    let saved = new store.SavedBranches(db);
+    // An already-drained retired manifest must not hide later payloads.
+    const empty = { principal: "0-empty", profile: "retired" };
+    saved.begin(empty, {
+      id,
+      session: "session",
+      boundary: "boundary",
+      created: 1,
+      pending: true,
+      witness: "empty-witness",
+    });
+    saved.retire(empty, id, false);
+    assertEquals(saved.reclaimOneRetired(), false);
+    for (const scope of [...retired, staging, published]) {
+      saved.begin(scope, {
+        id,
+        session: "session",
+        boundary: "boundary",
+        created: 10,
+        pending: true,
+        witness: JSON.stringify({ boundary: "boundary", stage: "stage" }),
+      });
+      for (let ordinal = 0; ordinal < 70; ordinal++) {
+        saved.append(
+          scope,
+          id,
+          ordinal,
+          "message",
+          0,
+          new Uint8Array([ordinal]),
+          false,
+        );
+        saved.append(
+          scope,
+          id,
+          ordinal,
+          "message",
+          1,
+          new Uint8Array([ordinal + 1]),
+          true,
+        );
+      }
+      if (scope !== staging) saved.finalize(scope, id, 70);
+      if (retired.includes(scope)) saved.retire(scope, id, true);
+    }
+    // Simulate cancellation after the request managed only one bounded step.
+    assertEquals(saved.reclaim(retired[0], id), true);
+    const retained = [empty, ...retired, staging, published].map(snapshot);
+    await db.close();
+    db = open();
+    saved = new store.SavedBranches(db);
+    let steps = 0;
+    for (;;) {
+      const before = retired.map(snapshot);
+      const reclaimed = saved.reclaimOneRetired();
+      const after = retired.map(snapshot);
+      let changed = 0;
+      for (let i = 0; i < retired.length; i++) {
+        const chunks = before[i].chunks.length - after[i].chunks.length;
+        const records = before[i].records.length - after[i].records.length;
+        if (!chunks && !records) continue;
+        changed++;
+        if (before[i].chunks.length) {
+          assertEquals(chunks, Math.min(32, before[i].chunks.length));
+          assertEquals(records, 0);
+        } else {
+          assertEquals(chunks, 0);
+          assertEquals(records, Math.min(32, before[i].records.length));
+        }
+        assert(chunks + records > 0 && chunks + records <= 32);
+      }
+      assertEquals(changed, reclaimed ? 1 : 0);
+      for (
+        const [i, scope] of [empty, ...retired, staging, published].entries()
+      ) {
+        const current = snapshot(scope);
+        assertEquals(current.manifest, retained[i].manifest);
+        if (scope === staging || scope === published || scope === empty) {
+          assertEquals(current, retained[i]);
+        }
+      }
+      if (!reclaimed) {
+        assertEquals(
+          after.map(({ chunks, records }) => [
+            chunks.length,
+            records.length,
+          ]),
+          [[0, 0], [0, 0]],
+        );
+        break;
+      }
+      steps++;
+    }
+    assertEquals(steps, 15);
+    assertEquals(saved.reclaimOneRetired(), false);
   } finally {
     await db.close();
     Deno.removeSync(path, { recursive: true });

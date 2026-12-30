@@ -4,6 +4,7 @@ import {
   type OtkDb,
   type Prefs,
   Requests,
+  type SavedBranches,
   SessionOwners,
   StorageFailure,
 } from "@otk/store";
@@ -88,6 +89,7 @@ export interface CoreOptions {
   sources?: readonly FrameSource[];
   requestHandles?: RequestHandles;
   heldTranscripts?: HeldTranscriptWindow;
+  savedBranches?: Pick<SavedBranches, "reclaimOneRetired">;
   helperStartLabels?: HelperStartLabels;
   collapsedParts?: CollapsedPartCache;
   hasPendingPrompt?: (sessionID: string) => boolean;
@@ -731,7 +733,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
     await bootstrap.start();
     options.phase?.("auth-bootstrap-complete");
     check();
-    maintenance = setInterval(() => {
+    maintenance = setInterval(function maintainService() {
       try {
         coordinator.maintenance();
       } catch (error) {
@@ -741,6 +743,11 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
         transport.maintenance();
       } catch (error) {
         diagnostic("warn", "connection maintenance", error);
+      }
+      try {
+        options.savedBranches?.reclaimOneRetired();
+      } catch (error) {
+        diagnostic("warn", "saved-branch reclaim", error);
       }
     }, cfg.requests.livenessms);
     await listener.handle({
