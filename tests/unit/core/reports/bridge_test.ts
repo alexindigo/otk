@@ -18,9 +18,11 @@ import {
   sessionFactToMetadata,
   settledReplyFact,
   shouldRecordUnsubscribedReceipt,
+  shouldShowToolFileUri,
   snapshotRange,
   snapshotRemovals,
   staleCheckpointParts,
+  toolImageInlineSrc,
 } from "../../../../core/reports/bridge.ts";
 import { buildMessagePage } from "../../../../core/reports/message-page.ts";
 import { TranscriptPublication } from "../../../../core/transcript-publication.ts";
@@ -1969,6 +1971,175 @@ Deno.test("mixed tool result items render in source order", function testOrdered
         inline: [{ i: "image", src: uri, alt: "Preview", picture }],
       },
     ],
+  });
+});
+
+Deno.test("shouldShowToolFileUri hides only data URI prefixes", function testShouldShowToolFileUri() {
+  for (
+    const uri of ["data:", "data:image/png;base64,AAAA", "data:text/plain,x"]
+  ) {
+    assertEquals(shouldShowToolFileUri(uri), false);
+  }
+  for (
+    const uri of [
+      "",
+      "file:///result.png",
+      "https://example.test/result.png",
+      `media:${"a".repeat(64)}`,
+      "metadata:result",
+      "https://example.test/data:result",
+    ]
+  ) {
+    assertEquals(shouldShowToolFileUri(uri), true);
+  }
+});
+
+Deno.test("toolImageInlineSrc drops data bytes only with a picture reference", function testToolImageInlineSrc() {
+  const picture = { messageID: "message", partID: "tool:1:0" };
+  const data = "data:image/png;base64,AAAA";
+  assertEquals(toolImageInlineSrc(data, picture), "");
+  assertEquals(toolImageInlineSrc(data), data);
+  for (
+    const uri of [
+      "",
+      "file:///result.png",
+      "https://example.test/result.png",
+      `media:${"a".repeat(64)}`,
+    ]
+  ) {
+    assertEquals(toolImageInlineSrc(uri, picture), uri);
+    assertEquals(toolImageInlineSrc(uri), uri);
+  }
+});
+
+Deno.test("tool image links preserve non-data URI labels and sources", function testToolImageLinks() {
+  const picture = { messageID: "message", partID: "tool:1:0" };
+  for (
+    const uri of [
+      "file:///result.png",
+      "https://example.test/result.png",
+      `media:${"a".repeat(64)}`,
+    ]
+  ) {
+    const part = partFactToPart({
+      id: "part",
+      kind: "tool",
+      call: {
+        callID: "call",
+        kind: "external",
+        status: "completed",
+        time: {},
+        outputContent: {
+          kind: "blocks",
+          items: [{
+            kind: "file",
+            uri,
+            name: "Preview",
+            mime: "image/png",
+            picture,
+          }],
+        },
+      },
+    });
+    assert(part.kind === "tool");
+    assertEquals(part.call.outputContent, {
+      kind: "blocks",
+      blocks: [
+        {
+          b: "paragraph",
+          inline: [
+            { i: "text", text: "Preview (image/png) " },
+            { i: "code", text: uri },
+          ],
+        },
+        {
+          b: "paragraph",
+          inline: [{ i: "image", src: uri, alt: "Preview", picture }],
+        },
+      ],
+    });
+  }
+});
+
+for (
+  const picture of [{ messageID: "message", partID: "tool:1:0" }, undefined]
+) {
+  Deno.test(
+    `tool data image omits inline URI code ${
+      picture ? "with" : "without"
+    } picture reference`,
+    function testToolDataImage() {
+      const uri = "data:image/png;base64,AAAA";
+      const part = partFactToPart({
+        id: "part",
+        kind: "tool",
+        call: {
+          callID: "call",
+          kind: "external",
+          status: "completed",
+          time: {},
+          outputContent: {
+            kind: "blocks",
+            items: [{
+              kind: "file",
+              uri,
+              name: "Preview",
+              mime: "image/png",
+              ...(picture && { picture }),
+            }],
+          },
+        },
+      });
+      assert(part.kind === "tool");
+      assertEquals(part.call.outputContent, {
+        kind: "blocks",
+        blocks: [
+          {
+            b: "paragraph",
+            inline: [{ i: "text", text: "Preview (image/png)" }],
+          },
+          {
+            b: "paragraph",
+            inline: [{
+              i: "image",
+              src: picture ? "" : uri,
+              alt: "Preview",
+              ...(picture && { picture }),
+            }],
+          },
+        ],
+      });
+    },
+  );
+}
+
+Deno.test("non-image tool data file omits inline URI code and image", function testToolDataFile() {
+  const part = partFactToPart({
+    id: "part",
+    kind: "tool",
+    call: {
+      callID: "call",
+      kind: "external",
+      status: "completed",
+      time: {},
+      outputContent: {
+        kind: "blocks",
+        items: [{
+          kind: "file",
+          uri: "data:text/plain;base64,SGVsbG8=",
+          name: "Result",
+          mime: "text/plain",
+        }],
+      },
+    },
+  });
+  assert(part.kind === "tool");
+  assertEquals(part.call.outputContent, {
+    kind: "blocks",
+    blocks: [{
+      b: "paragraph",
+      inline: [{ i: "text", text: "Result (text/plain)" }],
+    }],
   });
 });
 
