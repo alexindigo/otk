@@ -30,9 +30,11 @@ export type PopoverOpenReason = "pointer" | "keyboard";
 export interface PopoverControl {
   expanded(): boolean;
   open(
-    anchor?: PointAnchor | ElementCornerAnchor,
+    anchor?: PopoverAnchor,
     reason?: PopoverOpenReason,
   ): void;
+  /** Transfer an open passive surface without toggling the native popover. */
+  update(anchor?: PopoverAnchor): boolean;
   close(restore?: false | (() => void), reason?: PopoverOpenReason): void;
   contains(target: Node): boolean;
   /** Notify the retained origin that its captured action was activated. */
@@ -51,10 +53,25 @@ export interface PointAnchor {
   returnTo?: HTMLElement | null;
   focus?(): void;
 }
+export type PopoverAnchor = PointAnchor | ElementCornerAnchor;
 
 /** Snapshot a native element once for element-anchored menus. */
 export function anchorBounds(origin: HTMLElement): DOMRect {
   return origin.getBoundingClientRect();
+}
+
+function resolvePopoverAnchor(anchor?: PopoverAnchor): PointAnchor | undefined {
+  if (!anchor || "x" in anchor) return anchor;
+  const rightAligned = "bottomRight" in anchor;
+  const { left, right, bottom } = anchorBounds(
+    rightAligned ? anchor.bottomRight : anchor.bottomLeft,
+  );
+  return {
+    x: rightAligned ? right : left,
+    y: bottom,
+    origin: anchor.origin,
+    returnTo: anchor.returnTo,
+  };
 }
 
 export const POPOVER_BOUNDS = "otk-popover-bounds";
@@ -205,6 +222,7 @@ export default function Popover(props: {
   let releaseHoverPanel: (() => void) | undefined;
   let releaseLayer: (() => void) | undefined;
   let stopWatching: (() => void) | undefined;
+  let currentOrigin: HTMLElement | undefined;
   let releaseOrigin: (() => void)[] = [];
   let activateOrigin: (() => void)[] = [];
   const ports = useCommandPorts(), closeId = `${anchor}.close`;
@@ -217,6 +235,7 @@ export default function Popover(props: {
     releaseHoverPanel = undefined;
     stopWatching?.();
     stopWatching = undefined;
+    currentOrigin = undefined;
     const notify = active;
     active = false;
     pinned = false;
@@ -284,27 +303,38 @@ export default function Popover(props: {
     }
     show(undefined, reason);
   };
+  function update(anchor?: PopoverAnchor): boolean {
+    if (
+      !props.tooltipOnly || !active || !panel?.isConnected ||
+      !panel.matches(":popover-open")
+    ) return false;
+    const at = resolvePopoverAnchor(anchor);
+    const origin = at?.origin ?? trigger;
+    const nextHost = origin?.closest<HTMLDialogElement>("dialog:modal") ??
+      root();
+    if (!origin?.isConnected || nextHost !== host()) return false;
+    const current = ++invocation;
+    setPoint(at);
+    setRequest({ host: nextHost!, origin });
+    currentOrigin = origin;
+    onSettled(() => {
+      if (current !== invocation) return;
+      if (
+        !panel.isConnected || !origin.isConnected ||
+        (props.helpPlacement && !placeHelp(panel, origin, face))
+      ) dismiss(false);
+    });
+    return true;
+  }
   const show = (
-    anchor?: PointAnchor | ElementCornerAnchor,
+    anchor?: PopoverAnchor,
     reason: PopoverOpenReason = "keyboard",
   ) => {
-    const at = anchor && !("x" in anchor)
-      ? (() => {
-        const rightAligned = "bottomRight" in anchor;
-        const { left, right, bottom } = anchorBounds(
-          rightAligned ? anchor.bottomRight : anchor.bottomLeft,
-        );
-        return {
-          x: rightAligned ? right : left,
-          y: bottom,
-          origin: anchor.origin,
-          returnTo: anchor.returnTo,
-        };
-      })()
-      : anchor;
+    const at = resolvePopoverAnchor(anchor);
     hover?.cancel();
     openedBy = reason;
     const origin = at?.origin ?? trigger;
+    currentOrigin = origin;
     for (const release of releaseOrigin) release();
     releaseOrigin = [];
     activateOrigin = [];
@@ -352,7 +382,7 @@ export default function Popover(props: {
       const detached = new MutationObserver(() => {
         if (element !== panel) return;
         if (!element.isConnected) release();
-        else if (origin && !origin.isConnected) dismiss(false);
+        else if (currentOrigin && !currentOrigin.isConnected) dismiss(false);
       });
       detached.observe(document, { childList: true, subtree: true });
       // The optional application dispatcher owns Escape when injected. Isolated
@@ -403,6 +433,7 @@ export default function Popover(props: {
   props.control?.({
     expanded: open,
     open: show,
+    update,
     close: dismiss,
     activateOrigin: () => {
       const callbacks = activateOrigin;
