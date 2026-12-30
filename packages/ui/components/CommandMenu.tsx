@@ -176,6 +176,7 @@ export default function CommandMenu(props: {
         menu = control;
         props.control?.({
           expanded: control.expanded,
+          update: control.update,
           open: (anchor, reason) => {
             if (capture()) control.open(anchor, reason);
             else clear();
