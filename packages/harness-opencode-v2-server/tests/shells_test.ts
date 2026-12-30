@@ -31,6 +31,28 @@ function info(id: string, sessionID = "ses_owner") {
     time: { started: 1 },
   };
 }
+Deno.test("generic shell exits and deletions retire work without session completion evidence", () => {
+  for (const type of ["shell.exited", "shell.deleted"]) {
+    const owner = new V2Shells();
+    owner.event({
+      type: "shell.created",
+      location: { directory: "/repo" },
+      data: { info: info("sh_automation") },
+    });
+    assertEquals(owner.busy("ses_owner"), true);
+    assertEquals(
+      owner.event({
+        type,
+        created: 1798585276831,
+        data: { id: "sh_automation" },
+      }),
+      { sessionID: "ses_owner" },
+    );
+    assertEquals(owner.busy("ses_owner"), false);
+    assertEquals(owner.terminals("ses_owner"), ["sh_automation"]);
+  }
+});
+
 Deno.test("V2 shell activity is per running identity, deduplicated and independent of transcript leases", () => {
   const owner = new V2Shells(), location = { directory: "/repo" };
   owner.event({

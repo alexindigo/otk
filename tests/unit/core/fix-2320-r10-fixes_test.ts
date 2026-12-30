@@ -22,6 +22,8 @@ import {
 import { InboxFeature } from "../../../core/features/inbox.ts";
 import { IndexStore } from "../../../core/index/store.ts";
 import { SessionSupervision } from "../../../core/index/supervision.ts";
+import { sessionFactToMetadata } from "../../../core/reports/bridge.ts";
+import type { SessionID } from "@otk/contract";
 import { fixture } from "../../support/config.ts";
 import { ManualClock } from "../../support/manual-clock.ts";
 import { test } from "../../support/resources.ts";
@@ -349,3 +351,66 @@ test("2.320-r10: authoritative native qualifying-idle terminal beats stale highe
     await reopened.db.close();
   }
 });
+
+for (const seen of [false, true]) {
+  for (const opened of [false, true]) {
+    test(`2.418: historical native root corrects bogus shell finish without changing Seen/opened (${seen}/${opened})`, async () => {
+      const path = await fixture();
+      const id = "tstv1-root";
+      const nativeTerminal = 1798585000000;
+      const first = openInbox(path);
+      try {
+        first.stores.finishes.observe(id, 1798585276831);
+        if (seen) first.stores.seen.acknowledge("alice", id, nativeTerminal);
+        first.stores.seen.setOpened("alice", id, opened);
+        const marks = first.db.connection.prepare(
+          "SELECT * FROM session_seen ORDER BY user,session",
+        ).all();
+        const native = sessionFactToMetadata({
+          id: id as SessionID,
+          workspace: { kind: "directory", path: "/repo" },
+          updated: nativeTerminal,
+          activity: {
+            session: id as SessionID,
+            state: "idle",
+            terminal: { terminal: nativeTerminal, origin: "historical" },
+          },
+        });
+        first.index.reset([native]);
+        await settle();
+        assertEquals(first.stores.finishes.tokens()[id], nativeTerminal);
+        assertEquals(
+          first.feature.states.get(entityKey("session", id))?.state,
+          seen ? "none" : "finished",
+        );
+        assertEquals(
+          first.db.connection.prepare(
+            "SELECT * FROM session_seen ORDER BY user,session",
+          ).all(),
+          marks,
+          "Native correction must not acknowledge a genuine unseen finish or close a user-opened session",
+        );
+      } finally {
+        first.feature.close();
+        await first.db.close();
+      }
+      const reopened = openInbox(path);
+      try {
+        assertEquals(reopened.stores.finishes.tokens()[id], nativeTerminal);
+        assertEquals(
+          reopened.stores.seen.openedAmong("alice", [id]),
+          opened ? [id] : [],
+        );
+        assertEquals(
+          reopened.stores.seen.tokens().find((mark) =>
+            mark.user === "alice" && mark.session === id
+          )?.time ?? 0,
+          seen ? nativeTerminal : 0,
+        );
+      } finally {
+        reopened.feature.close();
+        await reopened.db.close();
+      }
+    });
+  }
+}
