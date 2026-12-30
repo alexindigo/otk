@@ -12,6 +12,8 @@ import {
   TerminalSocket,
 } from "@otk/client";
 import type { TerminalInfo } from "@otk/protocol";
+import { shouldProbeTerminalMux, TERMINAL_PROBE_MS } from "../terminals.ts";
+import { manualEnvironment } from "../../../tests/support/manual-environment.ts";
 
 class Clock implements TerminalClock {
   time = 0;
@@ -99,29 +101,40 @@ function frame(ch: number, bytes: Uint8Array): Uint8Array {
 }
 Deno.test("control recovery joins a terminal mux already restored by its own socket", () => {
   const sockets = [new Socket(), new Socket()], clock = new Clock();
+  const environment = manualEnvironment(), target = sink();
   let next = 0;
   let recovered!: Parameters<SidecarConnection["onRecovered"]>[0];
   const terminal = new TerminalSocket({
     base: new URL("http://otk.test/api/"),
-    options: { socket: () => sockets[next++] as unknown as WebSocket },
+    options: {
+      environment,
+      socket: () => sockets[next++] as unknown as WebSocket,
+    },
     onRecovered(listener) {
       recovered = listener;
       return () => {};
     },
   }, clock);
   try {
-    const lease = terminal.attach("session", "pty", sink());
+    const lease = terminal.attach("session", "pty", target);
     sockets[0].open();
     sockets[0].snapshot(1);
     sockets[0].fail();
     clock.tick(1000);
     sockets[1].open();
     sockets[1].snapshot(1);
+    const events = target.events.slice(), metas = target.metas.slice();
     recovered({ instance: "replacement", replaced: true });
+    assertEquals(sockets[1].controls("ping"), [{ t: "ping" }]);
+    sockets[1].message({ t: "pong" });
+    clock.tick(TERMINAL_PROBE_MS);
     lease.input(new TextEncoder().encode("\r"));
     assertEquals(next, 2);
     assertEquals(sockets[1].closed, 0);
     assertEquals(sockets[1].sent.at(-1), frame(1, new Uint8Array([13])));
+    assertEquals(target.events, events);
+    assertEquals(target.metas, metas);
+    assertEquals(sockets[1].controls("attach").length, 1);
   } finally {
     terminal.stop();
   }
@@ -157,6 +170,8 @@ const info = (id: string): TerminalInfo => ({
 });
 function fixture(base = "http://otk.test/mount/api/") {
   const sockets: Socket[] = [], urls: string[] = [], clock = new Clock();
+  const environment = manualEnvironment();
+  const recovery = new Set<Parameters<SidecarConnection["onRecovered"]>[0]>();
   const calls: { method: string; params: unknown; signal?: AbortSignal }[] = [];
   let list = Array.from({ length: 6 }, (_, i) => info(String(i + 1)));
   let read: ((signal?: AbortSignal) => Promise<TerminalInfo[]>) | undefined;
@@ -164,6 +179,7 @@ function fixture(base = "http://otk.test/mount/api/") {
   const conn = {
     base: new URL(base),
     options: {
+      environment,
       socket(url: URL) {
         urls.push(url.href);
         const s = new Socket();
@@ -191,7 +207,14 @@ function fixture(base = "http://otk.test/mount/api/") {
         return Promise.resolve(null);
       },
     } as unknown as Rpc,
-  } satisfies Pick<SidecarConnection, "base" | "options" | "rpc">;
+    onRecovered(listener: Parameters<SidecarConnection["onRecovered"]>[0]) {
+      recovery.add(listener);
+      return () => void recovery.delete(listener);
+    },
+  } satisfies Pick<
+    SidecarConnection,
+    "base" | "options" | "rpc" | "onRecovered"
+  >;
   const socket = new TerminalSocket(conn, clock);
   return {
     conn,
@@ -199,6 +222,12 @@ function fixture(base = "http://otk.test/mount/api/") {
     sockets,
     urls,
     clock,
+    environment,
+    recovered() {
+      for (const listener of [...recovery]) {
+        listener({ instance: "replacement", replaced: true });
+      }
+    },
     calls,
     setList: (v: TerminalInfo[]) => {
       list = v;
@@ -214,6 +243,324 @@ function fixture(base = "http://otk.test/mount/api/") {
 const flush = async () => {
   for (let i = 0; i < 8; i++) await Promise.resolve();
 };
+
+Deno.test("shouldProbeTerminalMux requires an active visible open mux without a pending probe", () => {
+  const ready = {
+    stopped: false,
+    socketOpen: true,
+    hasActiveChannel: true,
+    probePending: false,
+    hidden: false,
+  };
+  assertEquals(TERMINAL_PROBE_MS, 5_000);
+  assert(shouldProbeTerminalMux(ready));
+  assert(!shouldProbeTerminalMux({ ...ready, stopped: true }));
+  assert(!shouldProbeTerminalMux({ ...ready, socketOpen: false }));
+  assert(!shouldProbeTerminalMux({ ...ready, hasActiveChannel: false }));
+  assert(!shouldProbeTerminalMux({ ...ready, probePending: true }));
+  assert(!shouldProbeTerminalMux({ ...ready, hidden: true }));
+});
+
+for (const signal of ["online", "control"] as const) {
+  Deno.test(`terminal mux probes a half-open socket on ${signal} and reconnects without replaying input`, () => {
+    const f = fixture(), target = sink();
+    try {
+      const lease = f.socket.attach("session", "pty", target);
+      const first = f.sockets[0];
+      first.open();
+      first.snapshot(1);
+      lease.input(new Uint8Array([13]));
+      if (signal === "online") f.environment.goOnline();
+      else f.recovered();
+      assertEquals(first.controls("ping"), [{ t: "ping" }]);
+      assertEquals(first.closed, 0);
+      assertEquals(target.metas.at(-2), { connected: true });
+      f.clock.tick(1_000);
+      // Bursts join the existing probe rather than postponing its deadline.
+      f.environment.goOnline();
+      f.recovered();
+      assertEquals(first.controls("ping"), [{ t: "ping" }]);
+      f.clock.tick(TERMINAL_PROBE_MS - 1_001);
+      assertEquals(first.closed, 0);
+      f.clock.tick(1);
+      assertEquals(first.closed, 1);
+      assertEquals(target.metas.at(-1), { connected: false });
+      lease.input(new Uint8Array([27]));
+      f.clock.tick(1_000);
+      const replacement = f.sockets[1];
+      replacement.open();
+      replacement.snapshot(1);
+      assertEquals(replacement.controls("attach"), [{
+        t: "attach",
+        ch: 1,
+        session: "session",
+        terminal: "pty",
+      }]);
+      assertEquals(replacement.sent.filter((v) => v instanceof Uint8Array), []);
+      lease.input(new Uint8Array([65]));
+      assertEquals(replacement.sent.at(-1), frame(1, new Uint8Array([65])));
+      assertEquals(target.metas.at(-2), { connected: true });
+    } finally {
+      f.socket.stop();
+    }
+  });
+}
+
+Deno.test("terminal mux probe send failure retires immediately and leaves one retry", () => {
+  const f = fixture(), target = sink();
+  try {
+    f.socket.attach("session", "pty", target);
+    const first = f.sockets[0];
+    first.open();
+    first.snapshot(1);
+    first.send = () => {
+      throw new Error("transport lost");
+    };
+    f.environment.goOnline();
+    assertEquals(first.closed, 1);
+    assertEquals(target.metas.at(-1), { connected: false });
+    assertEquals(f.clock.jobs.size, 1);
+    f.clock.tick(1_000);
+    assertEquals(f.sockets.length, 2);
+    f.sockets[1].open();
+    f.sockets[1].snapshot(1);
+    f.clock.tick(TERMINAL_PROBE_MS);
+    assertEquals(f.sockets[1].closed, 0);
+  } finally {
+    f.socket.stop();
+  }
+});
+
+Deno.test("a synchronous terminal probe reply releases its deadline", () => {
+  const f = fixture();
+  try {
+    f.socket.attach("session", "pty", sink());
+    const socket = f.sockets[0];
+    socket.open();
+    socket.snapshot(1);
+    const send = socket.send.bind(socket);
+    socket.send = (data) => {
+      send(data);
+      if (data === JSON.stringify({ t: "ping" })) socket.message({ t: "pong" });
+    };
+    f.environment.goOnline();
+    assertEquals(socket.controls("ping").length, 1);
+    assertEquals(f.clock.jobs.size, 1);
+    f.clock.tick(TERMINAL_PROBE_MS);
+    assertEquals(socket.closed, 0);
+  } finally {
+    f.socket.stop();
+  }
+});
+
+for (const retire of ["hidden", "closed", "stopped"] as const) {
+  Deno.test(`terminal mux probe cancellation fences a queued timeout when ${retire}`, () => {
+    const f = fixture();
+    try {
+      const lease = f.socket.attach("session", "pty", sink());
+      const socket = f.sockets[0];
+      socket.open();
+      socket.snapshot(1);
+      f.environment.goOnline();
+      const timeout = [...f.clock.jobs.values()].find((job) =>
+        job.at === TERMINAL_PROBE_MS
+      );
+      assert(timeout);
+      if (retire === "hidden") {
+        f.environment.setVisibility("hidden");
+        f.environment.setVisibility("visible");
+        assertEquals(socket.controls("ping").length, 2);
+      } else if (retire === "closed") {
+        lease.close();
+      } else {
+        f.socket.stop();
+      }
+      const jobs = f.clock.jobs.size, closed = socket.closed;
+      timeout.run();
+      assertEquals(f.clock.jobs.size, jobs);
+      assertEquals(socket.closed, closed);
+      if (retire === "hidden") {
+        // The stale timeout must not cancel the fresh probe on the same socket.
+        f.clock.tick(TERMINAL_PROBE_MS);
+        assertEquals(socket.closed, 1);
+      } else {
+        assertEquals(jobs, retire === "closed" ? 1 : 0);
+      }
+    } finally {
+      f.socket.stop();
+    }
+  });
+}
+
+Deno.test("retired mux frames and probe deadlines cannot affect a replacement probe", () => {
+  const f = fixture();
+  try {
+    f.socket.attach("session", "pty", sink());
+    const first = f.sockets[0];
+    first.open();
+    first.snapshot(1);
+    f.environment.goOnline();
+    const message = first.onmessage!;
+    const timeout = [...f.clock.jobs.values()].find((job) =>
+      job.at === TERMINAL_PROBE_MS
+    );
+    assert(timeout);
+    first.fail();
+    assertEquals(f.clock.jobs.size, 1);
+    f.environment.goOnline();
+    const replacement = f.sockets[1];
+    replacement.open();
+    replacement.snapshot(1);
+    f.environment.goOnline();
+    message({ data: JSON.stringify({ t: "pong" }) });
+    timeout.run();
+    assertEquals(replacement.closed, 0);
+    assertEquals(f.clock.jobs.size, 2);
+    f.clock.tick(TERMINAL_PROBE_MS);
+    assertEquals(replacement.closed, 1);
+  } finally {
+    f.socket.stop();
+  }
+});
+
+Deno.test("terminal mux stop releases every network-return and visibility subscription", () => {
+  const environment = manualEnvironment();
+  const listeners = new Set<() => void>();
+  const listen = (listener: () => void) => {
+    listeners.add(listener);
+    return () => void listeners.delete(listener);
+  };
+  const terminal = new TerminalSocket({
+    base: new URL("http://otk.test/api/"),
+    options: {
+      environment: {
+        ...environment,
+        lifecycle: {
+          ...environment.lifecycle,
+          onOnline: listen,
+          onVisibilityChange: listen,
+          onNetworkChange: listen,
+          onPageShow: (listener) => listen(() => listener(true)),
+        },
+      },
+    },
+  }, new Clock());
+  try {
+    assertEquals(listeners.size, 5);
+    terminal.stop();
+    assertEquals(listeners.size, 0);
+  } finally {
+    terminal.stop();
+  }
+});
+
+for (const incoming of ["pong", "ping", "meta", "bytes"] as const) {
+  Deno.test(`terminal mux ${incoming} traffic clears the transition probe`, () => {
+    const f = fixture();
+    try {
+      f.socket.attach("session", "pty", sink());
+      const socket = f.sockets[0];
+      socket.open();
+      socket.snapshot(1);
+      f.environment.goOnline();
+      assertEquals(socket.controls("ping").length, 1);
+      f.clock.tick(1_000);
+      if (incoming === "bytes") socket.bytes(1, "live");
+      else socket.message({ t: incoming, ch: 1 });
+      assertEquals(f.clock.jobs.size, 1);
+      f.clock.tick(TERMINAL_PROBE_MS);
+      assertEquals(socket.closed, 0);
+      f.environment.goOnline();
+      assertEquals(socket.controls("ping").length, 2);
+    } finally {
+      f.socket.stop();
+      assertEquals(f.clock.jobs.size, 0);
+    }
+  });
+}
+
+Deno.test("online wakes terminal mux backoff immediately and joins an opening socket", () => {
+  const f = fixture();
+  try {
+    f.socket.attach("session", "pty", sink());
+    f.sockets[0].open();
+    f.sockets[0].fail();
+    f.environment.goOnline();
+    assertEquals(f.sockets.length, 2);
+    f.environment.goOnline();
+    f.recovered();
+    assertEquals(f.sockets.length, 2);
+    assertEquals(f.sockets[1].controls("ping"), []);
+    f.sockets[1].open();
+    f.sockets[1].snapshot(1);
+    f.clock.tick(1_000);
+    assertEquals(f.sockets.length, 2);
+    assertEquals(f.sockets[1].closed, 0);
+  } finally {
+    f.socket.stop();
+  }
+});
+
+Deno.test("terminal mux stops probing when hidden and probes afresh on visibility return", () => {
+  const f = fixture();
+  try {
+    f.socket.attach("session", "pty", sink());
+    const socket = f.sockets[0];
+    socket.open();
+    socket.snapshot(1);
+    f.environment.goOnline();
+    assertEquals(socket.controls("ping").length, 1);
+    f.clock.tick(1_000);
+    f.environment.setVisibility("hidden");
+    assertEquals(f.clock.jobs.size, 1);
+    f.environment.goOnline();
+    f.recovered();
+    assertEquals(socket.controls("ping").length, 1);
+    f.clock.tick(TERMINAL_PROBE_MS);
+    assertEquals(socket.closed, 0);
+    f.environment.setVisibility("visible");
+    assertEquals(socket.controls("ping").length, 2);
+    socket.message({ t: "pong" });
+    f.clock.tick(TERMINAL_PROBE_MS);
+    assertEquals(socket.closed, 0);
+  } finally {
+    f.socket.stop();
+  }
+});
+
+Deno.test("idle, all-blocked and stopped terminal muxes ignore network return", () => {
+  const f = fixture();
+  try {
+    f.environment.goOnline();
+    f.recovered();
+    assertEquals(f.sockets.length, 0);
+    f.socket.attach("session", "pty", sink());
+    const socket = f.sockets[0];
+    socket.open();
+    socket.snapshot(1);
+    socket.message({ t: "detached", ch: 1, reason: "lagging" });
+    socket.snapshot(2);
+    socket.message({ t: "detached", ch: 2, reason: "lagging" });
+    const sent = socket.sent.slice();
+    f.environment.goOnline();
+    f.recovered();
+    assertEquals(socket.sent, sent);
+    assertEquals(f.clock.jobs.size, 1);
+    socket.fail();
+    f.environment.goOnline();
+    f.recovered();
+    assertEquals(f.sockets.length, 1);
+    f.socket.stop();
+    f.environment.goOnline();
+    f.environment.setVisibility("hidden");
+    f.environment.setVisibility("visible");
+    f.recovered();
+    assertEquals(f.sockets.length, 1);
+    assertEquals(f.clock.jobs.size, 0);
+  } finally {
+    f.socket.stop();
+  }
+});
 
 Deno.test("latest desired size survives delayed open and disconnected resize without extra reset", () => {
   const f = fixture(), target = sink();
