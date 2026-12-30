@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { promptBox } from "../support/prompt.ts";
+import { editorBox, promptBox } from "../support/prompt.ts";
 import type { CDPSession, Page } from "@playwright/test";
 import { expect, test } from "@playwright/test";
 import type { TestState } from "../fixtures/test-state.ts";
@@ -822,12 +822,11 @@ export async function surfaces(
                   page.locator("html"),
                   "--overlay-gutter",
                 );
-                const bounds = await page.locator("dialog[open]").evaluate(
+                const bounds = await editorBox(page).evaluate(
                   (el, g) => {
-                    const d = el.getBoundingClientRect(),
-                      t = el.querySelector("textarea[name=editor]")!
-                        .getBoundingClientRect(),
-                      f = el.querySelector(".otk-editor footer")!
+                    const d = el.closest("dialog")!.getBoundingClientRect(),
+                      t = el.getBoundingClientRect(),
+                      f = el.closest(".otk-editor")!.querySelector("footer")!
                         .getBoundingClientRect();
                     return [
                       d.left - g,

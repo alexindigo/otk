@@ -1632,8 +1632,10 @@ export default function Shell(
                               };
                               const currentDraft = () =>
                                 drafts.get(activeKey());
+                              const captureDraftWriter = () =>
+                                drafts.writer(activeKey());
                               const writeDraft = (change: DraftChange): Draft =>
-                                drafts.writer(activeKey())(change);
+                                captureDraftWriter()(change);
                               const composer = createMemo(() => {
                                 const t = liveTarget();
                                 return t ? navigation.composer(t) : undefined;
@@ -2160,6 +2162,7 @@ export default function Shell(
                                       onOlder={() =>
                                         commands.run("session.older")}
                                       onDraft={writeDraft}
+                                      captureDraftWriter={captureDraftWriter}
                                       captureSend={(value) =>
                                         drafts.captureSend(activeKey(), value)}
                                       onPrompt={async (

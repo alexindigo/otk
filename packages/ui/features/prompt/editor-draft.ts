@@ -78,7 +78,7 @@ export function createEditorDialogResume(
 
 /** Adapt the shared editor operations without exposing staged writes to the composer. */
 export function createEditorDraftBindings(
-  ctx: Pick<ComposerBindings, "change" | "settleDraft" | "fail">,
+  ctx: Pick<ComposerBindings, "change" | "captureDraftWriter" | "fail">,
   selection: () => DraftSelection,
   select: (range: DraftSelection) => void,
   pasteSummary: () => boolean,
@@ -104,7 +104,13 @@ export function createEditorDraftBindings(
   function drop(files: File[]) {
     return dropAttachmentsInto({
       change,
-      settleDraft: ctx.settleDraft,
+      captureDraftWriter() {
+        const settle = ctx.captureDraftWriter();
+        return (update) => {
+          edits.settle(update);
+          return settle(update);
+        };
+      },
       selection,
       fail: ctx.fail,
     }, files);

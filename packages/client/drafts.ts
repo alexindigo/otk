@@ -296,6 +296,14 @@ function mergeRecalledDraft(current: Draft, recalled: Draft): Draft {
   const recovered = recalled.chips.map((chip) =>
     ids.has(chip.id) ? { ...chip, id: randomID() } : chip
   );
+  const staged = current.editor && !current.editor.chipID
+    ? mergeRecalledDraft({
+      ...current,
+      input: current.editor.text,
+      chips: current.editor.chips ?? current.chips,
+      editor: undefined,
+    }, recalled)
+    : undefined;
   return {
     ...current,
     input: prefix + current.input,
@@ -309,12 +317,11 @@ function mergeRecalledDraft(current: Draft, recalled: Draft): Draft {
         }
       ),
     ],
-    ...(current.editor && !current.editor.chipID
+    ...(staged
       ? {
         editor: {
-          text: recalled.input +
-            (recalled.input && current.editor.text ? "\n\n" : "") +
-            current.editor.text,
+          text: staged.input,
+          chips: staged.chips,
         },
       }
       : {}),
@@ -558,7 +565,9 @@ export function createDrafts(
     if (!database || restoringFiles) return;
     const live = new Set<string>();
     const retain = (key: string, draft?: Draft) => {
-      for (const chip of draft?.chips ?? []) {
+      for (
+        const chip of [...draft?.chips ?? [], ...draft?.editor?.chips ?? []]
+      ) {
         const p = chip.part;
         if (
           p.kind !== "file" || p.source !== "upload" || chip.pending ||
@@ -780,7 +789,7 @@ export function createDrafts(
       ...current,
       input: append(current.input),
       ...(current.editor && !current.editor.chipID
-        ? { editor: { text: append(current.editor.text) } }
+        ? { editor: { ...current.editor, text: append(current.editor.text) } }
         : {}),
     }));
   }

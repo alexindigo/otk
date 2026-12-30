@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { expectPrompt } from "../../support/prompt.ts";
+import { editorBox, expectEditor, expectPrompt } from "../../support/prompt.ts";
 import { send } from "../../pages/primary-action.ts";
 import { expect, test } from "../../fixtures/evidence.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
@@ -30,7 +30,10 @@ test(
     await pasteText(page, source);
     await expect(chips(page)).toContainText("Pasted 200 lines");
     await chips(page).locator("button").first().click();
-    const editor = page.locator("textarea[name=editor]");
+    const editor = page.getByRole("dialog", {
+      name: "Edit pasted text",
+      exact: true,
+    }).locator("textarea[name=editor]");
     await expect(editor).toHaveValue(source);
     await editor.fill(source + "\nedited line");
     await page.locator(".otk-editor footer button").last().click();
@@ -73,15 +76,15 @@ test(
     await reply(state, page, session.id, "Expanded paste received.");
     // Friendly and exact registry spellings share the owner's verbatim text schema.
     const verbatim = '"quoted"  first line\nsecond [Pasted ~201 lines]';
-    const wholeEditor = page.locator("#otk-editor-input");
+    const wholeEditor = editorBox(page);
     await prompt(page).fill(`/prompt.editor ${verbatim}`);
     await prompt(page).press("Enter");
-    await expectPrompt(wholeEditor, verbatim);
+    await expectEditor(page, verbatim);
     await page.keyboard.press("Escape");
     await expectPrompt(prompt(page), verbatim);
     await prompt(page).fill("/editor surrounding [Pasted ~201 lines]");
     await prompt(page).press("Enter");
-    await expectPrompt(wholeEditor, "surrounding [Pasted ~201 lines]");
+    await expectEditor(page, "surrounding [Pasted ~201 lines]");
     await wholeEditor.fill("edited whole prompt");
     await page.locator(".otk-editor footer button").last().click();
     await expectPrompt(prompt(page), "edited whole prompt");
@@ -135,7 +138,7 @@ test(
       .toBe(1);
     await page.getByRole("button", { name: "Edit prompt", exact: true })
       .click();
-    const editor = page.locator("#otk-editor-input");
+    const editor = editorBox(page);
     await editor.press("Control+Home");
     await editor.pressSequentially("editor before ");
     await editor.press("Control+End");

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import {
+  createDrafts,
   draftCaret,
   type DraftSelection,
   editorDraftView,
@@ -28,7 +29,7 @@ function editor(initial = emptyDraft(), summary = true) {
   const bindings = createEditorDraftBindings(
     {
       change,
-      settleDraft: change,
+      captureDraftWriter: () => change,
       fail(error) {
         throw error;
       },
@@ -171,6 +172,89 @@ Deno.test("Cancel and removal during fullscreen uploads never resurrect discarde
     await work;
     assertEquals(f.draft().chips, []);
     assertEquals(f.draft().editor, undefined);
+  }
+});
+
+Deno.test("fullscreen undo and redo restore settled uploads removed while pending", async () => {
+  for (const undoInsertion of [false, true]) {
+    const f = editor();
+    const work = f.bindings.drop([
+      new File(["late"], "image.png", { type: "image/png" }),
+    ]);
+    const chip = f.view().chips[0];
+    assertEquals(chip.pending, true);
+    f.bindings.edit(
+      undoInsertion ? { kind: "undo" } : { kind: "remove", id: chip.id },
+      f.range(),
+    );
+    assertEquals(f.view().chips, []);
+    await work;
+    assertEquals(f.view().chips, [], "Settlement must not resurrect a chip");
+    f.bindings.edit(
+      { kind: undoInsertion ? "redo" : "undo" },
+      f.range(),
+    );
+    const restored = f.view().chips[0];
+    assertEquals(restored.id, chip.id);
+    assertEquals(restored.start, chip.start);
+    assertEquals(restored.end, chip.end);
+    assertEquals(restored.pending, false);
+    assertEquals(restored.part, {
+      kind: "file",
+      source: "upload",
+      name: "pasted-image-1.png",
+      mime: "image/png",
+      dataBase64: "bGF0ZQ==",
+    });
+    f.save();
+    assertEquals(f.draft().chips[0], restored);
+  }
+});
+
+Deno.test("fullscreen upload settlement stays with its initiating editor or saved draft after navigation", async () => {
+  for (const save of [false, true]) {
+    const drafts = createDrafts();
+    let key = "local/one";
+    drafts.writer(key)(editorOpenDraft(emptyDraft()));
+    const change: ComposerBindings["change"] = (update) =>
+      drafts.writer(key)(update);
+    const ctx = {
+      change,
+      settleDraft: change,
+      captureDraftWriter: () => drafts.writer(key),
+      fail(error: unknown) {
+        throw error;
+      },
+    };
+    const bindings = createEditorDraftBindings(
+      ctx,
+      () => draftCaret(0),
+      () => {},
+      () => true,
+    );
+    const work = bindings.drop([
+      new File(["owned"], "image.png", { type: "image/png" }),
+    ]);
+    const pending = editorDraftView(drafts.current(key)).chips[0];
+    if (save) drafts.writer(key)(editorSave);
+    key = "local/two";
+    const other = drafts.writer(key)(
+      editorOpenDraft({ ...emptyDraft(), input: "Other editor" }),
+    );
+    await work;
+    assertEquals(drafts.current(key), other);
+    const origin = drafts.current("local/one");
+    assertEquals(origin.editor === undefined, save);
+    const chip = editorDraftView(origin).chips[0];
+    assertEquals(chip.id, pending.id);
+    assertEquals(chip.pending, false);
+    assertEquals(chip.part, {
+      kind: "file",
+      source: "upload",
+      name: "pasted-image-1.png",
+      mime: "image/png",
+      dataBase64: "b3duZWQ=",
+    });
   }
 });
 

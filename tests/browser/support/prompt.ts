@@ -7,6 +7,15 @@ export const promptBox = (page: Page) =>
     includeHidden: true,
   });
 
+/** Full-prompt editing shares PromptText; pasted-text editing stays a textarea. */
+export const editorBox = (page: Page) =>
+  page.getByRole("dialog", { name: "Edit prompt", exact: true })
+    .getByRole("textbox", { name: "Editor text", exact: true });
+
+export function expectEditor(page: Page, text: string | RegExp) {
+  return expectPrompt(editorBox(page), text);
+}
+
 /** Read authored whitespace, not the browser's accessible-name normalization. */
 export function promptValue(box: Locator): Promise<string> {
   return box.evaluate((element) => {

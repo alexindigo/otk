@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { inlineChip, removeChip, replaceDraftRange } from "./draft-content.ts";
-import type { Draft, DraftChange } from "./drafts.ts";
+import { type Draft, type DraftChange, emptyDraft } from "./drafts.ts";
 
 export type DraftSelection = { start: number; end: number };
 export type DraftEdit =
@@ -28,6 +28,7 @@ function sameContent(left: Content, right: Content): boolean {
 /** In-memory edit journal; the writer remains the only live draft authority. */
 export function createDraftEdits(write: (change: DraftChange) => Draft): {
   record(current: Draft, next: Draft, before: DraftSelection): void;
+  settle(update: DraftChange): void;
   apply(edit: DraftEdit, before: DraftSelection): DraftSelection;
 } {
   const past: EditPoint[] = [], future: EditPoint[] = [];
@@ -50,6 +51,33 @@ export function createDraftEdits(write: (change: DraftChange) => Draft): {
   };
   return {
     record,
+    /** Async chip facts also belong to atoms currently held only by undo/redo.
+     * Never replay text, removals or coordinates into a historical edit point. */
+    settle(update) {
+      function reconcile(content: Content): Content {
+        const draft = { ...emptyDraft(), ...content };
+        const next = typeof update === "function" ? update(draft) : update;
+        const live = new Map(next.chips.map((chip) => [chip.id, chip]));
+        return {
+          ...content,
+          chips: content.chips.map((chip) => {
+            const latest = live.get(chip.id);
+            return latest
+              ? {
+                ...latest,
+                label: chip.label,
+                start: chip.start,
+                end: chip.end,
+              }
+              : chip;
+          }),
+        };
+      }
+      if (head) head = reconcile(head);
+      for (const point of [...past, ...future]) {
+        point.content = reconcile(point.content);
+      }
+    },
     apply(edit: DraftEdit, before: DraftSelection): DraftSelection {
       let after = before;
       write((current) => {

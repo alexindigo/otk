@@ -11,7 +11,13 @@ import {
   removeChip,
   serialize,
 } from "../draft-content.ts";
-import { type Draft, draftEditorDirty, emptyDraft } from "../drafts.ts";
+import {
+  createDrafts,
+  type Draft,
+  draftEditorDirty,
+  emptyDraft,
+} from "../drafts.ts";
+import { appendPrompt } from "../prompt-record.ts";
 
 function image(draft = emptyDraft(), name = "photo.png"): Draft {
   return insertChip(draft, 0, 0, `@${name}`, {
@@ -165,4 +171,70 @@ Deno.test("Cancel discards staged image additions and removals without changing 
     ...draft,
     editor: undefined,
   });
+});
+
+Deno.test("appendPrompt relocates incoming chips against each buffer and preserves staged chips", () => {
+  const original = image();
+  const staged = applyEditorDraftChange(
+    editorOpenDraft(original),
+    () =>
+      image({ ...emptyDraft(), input: "longer staged text " }, "staged.png"),
+  );
+  const incoming = image();
+  const merged = appendPrompt(staged, incoming);
+  assertEquals(merged.chips.length, 2);
+  assertEquals(merged.editor!.chips!.length, 2);
+  assertEquals(merged.editor!.chips![0], staged.editor!.chips![0]);
+  for (const view of [merged, editorDraftView(merged)]) {
+    const chip = view.chips[1];
+    assertEquals(view.input.slice(chip.start, chip.end), chip.label);
+    assertEquals(new Set(view.chips.map(({ id }) => id)).size, 2);
+  }
+  assertEquals(editorSave(merged).chips, merged.editor!.chips);
+});
+
+Deno.test("appendText preserves staged editor chips and a pasted-text editor stays unchanged", () => {
+  const drafts = createDrafts();
+  const staged = applyEditorDraftChange(editorOpenDraft(emptyDraft()), image);
+  drafts.writer("editor")(staged);
+  drafts.appendText("editor", ["incoming", "more"]);
+  const appended = drafts.current("editor");
+  assertEquals(appended.editor, {
+    ...staged.editor,
+    text: staged.editor!.text + "\n\nincoming\n\nmore",
+  });
+  const pasted = { ...image(), editor: { chipID: "paste", text: "raw" } };
+  drafts.writer("paste")(pasted);
+  drafts.appendText("paste", ["incoming"]);
+  assertEquals(drafts.current("paste").editor, pasted.editor);
+});
+
+Deno.test("legacy recall prepends chips to both buffers without losing staged ranges", async () => {
+  const drafts = createDrafts();
+  const staged = applyEditorDraftChange(
+    editorOpenDraft(image()),
+    () => image({ ...emptyDraft(), input: "staged tail " }, "staged.png"),
+  );
+  drafts.writer("editor")(staged);
+  const recalled = image(emptyDraft(), "recalled.png");
+  await drafts.recall(
+    "editor",
+    [{
+      sessionID: "session",
+      messageID: "message",
+      mode: "normal",
+      parts: serialize(recalled),
+    }],
+    new Set(),
+    () => Promise.resolve(),
+    () => Promise.resolve(true),
+  );
+  const merged = drafts.current("editor");
+  assertEquals(merged.editor!.chips!.length, 2);
+  assertEquals(merged.editor!.chips![1].id, staged.editor!.chips![0].id);
+  for (const view of [merged, editorDraftView(merged)]) {
+    for (const chip of view.chips) {
+      assertEquals(view.input.slice(chip.start, chip.end), chip.label);
+    }
+  }
 });

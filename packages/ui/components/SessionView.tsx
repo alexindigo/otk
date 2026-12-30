@@ -195,6 +195,7 @@ export default function SessionView(props: {
   busy: boolean;
   onOlder(): Promise<void>;
   onDraft(value: DraftChange): Draft;
+  captureDraftWriter?: PromptProps["captureDraftWriter"];
   captureSend?: PromptProps["captureSend"];
   draftRecoveries?: readonly import("@otk/client").DraftRecovery[];
   draftRecoveryDestination?: string;
@@ -1935,6 +1936,7 @@ export default function SessionView(props: {
                       value={props.draft}
                       connected={props.connected}
                       onChange={writeDraft}
+                      captureDraftWriter={props.captureDraftWriter}
                       captureSend={props.captureSend}
                       onSubmit={props.onPrompt}
                       onStop={props.onStop}

@@ -57,10 +57,14 @@ export async function openAttachmentChip(
 
 /** One insertion/upload path for the composer and staged full-screen editor. */
 export async function dropAttachmentsInto(
-  ctx: Pick<ComposerBindings, "change" | "settleDraft" | "selection" | "fail">,
+  ctx: Pick<
+    ComposerBindings,
+    "change" | "captureDraftWriter" | "selection" | "fail"
+  >,
   items: File[],
 ): Promise<void> {
   if (!items.length) return;
+  const settle = ctx.captureDraftWriter();
   const uploads: { file: File; id: string; name: string }[] = [];
   let { start: caret } = ctx.selection();
   const { end } = ctx.selection();
@@ -117,7 +121,7 @@ export async function dropAttachmentsInto(
   }, () => caret);
   for (const { file, id, name } of uploads) {
     const patch = (value: Partial<Chip>) =>
-      ctx.settleDraft((current) => patchDraftOrEditorChip(current, id, value));
+      settle((current) => patchDraftOrEditorChip(current, id, value));
     try {
       const part = await upload(file, name);
       patch({ part, pending: false });
@@ -149,6 +153,7 @@ export function registerAttachmentsPrompt(prompt: PromptRegistry): void {
       "collapsed",
       "change",
       "settleDraft",
+      "captureDraftWriter",
       "focus",
       "selection",
       "fail",

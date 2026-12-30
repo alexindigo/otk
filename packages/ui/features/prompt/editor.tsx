@@ -56,7 +56,7 @@ export function registerEditorPrompt(prompt: PromptRegistry): void {
       "collapsed",
       "props",
       "change",
-      "settleDraft",
+      "captureDraftWriter",
       "prefs",
       "focus",
       "fail",
