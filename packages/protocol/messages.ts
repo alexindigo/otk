@@ -98,6 +98,7 @@ export type ClientFrame =
     socketHeartbeat?: true;
     inboxFlow?: true;
     contentHead?: true;
+    clientPing?: true;
     compress?: "gzip";
     attentionWatermark?: number;
   }
@@ -109,6 +110,7 @@ export type ClientFrame =
   }
   | { t: "index.applied"; epoch: number; rev: number }
   | { t: "inbox.applied"; credit: number }
+  | { t: "ping"; id: number }
   | { t: "pong" }
   | { t: "subscribe"; sessionID: string; from?: TranscriptPosition }
   | { t: "unsubscribe"; sessionID: string }
@@ -141,6 +143,7 @@ type ServerMessage =
     transcriptBodyDigests?: true;
     inboxFlow?: true;
     contentHead?: true;
+    clientPing?: true;
     messages: MessagePolicy;
     hydrationSettings?: import("./settings.ts").HydrationSettings;
     attachments?: AttachmentPolicy & { uploadbytes: number };
@@ -174,6 +177,7 @@ type ServerMessage =
   | { t: "storage"; state: StorageState }
   | { t: "digest.progress"; values: import("./progress.ts").ProgressFacts[] }
   | { t: "ping" }
+  | { t: "pong"; id: number }
   /** No delta means the producer cannot prove continuity at the supplied position. */
   | { t: "transcript.resume"; sessionID: string; delta?: TranscriptDelta }
   | { t: "prefs"; prefs: Preferences; layoutCommits?: ShellLayoutCommits }

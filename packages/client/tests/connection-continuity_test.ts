@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { standardPermissionOptions } from "../../../tests/fixtures/permission-options.ts";
 import { assert, assertEquals } from "@std/assert";
-import { PROTOCOL_VERSION, type ServerFrame } from "@otk/protocol";
+import {
+  type ClientFrame,
+  PROTOCOL_VERSION,
+  type ServerFrame,
+} from "@otk/protocol";
 import { ManualClock } from "../../../tests/support/manual-clock.ts";
 import { manualEnvironment } from "../../../tests/support/manual-environment.ts";
 import { fixtureMessagePolicy } from "../../../tests/support/message-pages.ts";
@@ -12,6 +16,7 @@ import {
 } from "../../../tests/support/request-wire.ts";
 import {
   orderedReconnectSubscriptions,
+  probeTimeoutMs,
   reachedContinuity,
   shouldDropStaleEpochFrame,
   shouldWakePendingRetry,
@@ -467,6 +472,405 @@ Deno.test("network return leaves retries alone while a reload checkpoint is acti
     assertEquals(page.counts.session, 2);
   } finally {
     reload.resolve();
+    page.connection.stop();
+    assertEquals(page.environment.clock.pending, 0);
+  }
+});
+
+class ProbeSocket {
+  readyState: number = WebSocket.OPEN;
+  closes = 0;
+  sent: ClientFrame[] = [];
+  onopen?: (() => void) | null;
+  onmessage?: ((event: { data: string }) => void) | null;
+  onclose?: (() => void) | null;
+  send(data: string): void {
+    this.sent.push(JSON.parse(data));
+  }
+  close(): void {
+    this.closes++;
+    this.readyState = WebSocket.CLOSED;
+  }
+  receive(frame: ServerFrame): void {
+    this.onmessage?.({ data: JSON.stringify(frame) });
+  }
+  probes(): Extract<ClientFrame, { t: "ping" }>[] {
+    return this.sent.filter((frame) => frame.t === "ping");
+  }
+}
+
+/** A welcomed socket whose responses and network hints the test drives. */
+function probePage(clientPing = true, graceMs?: number) {
+  const environment = networkReturnEnvironment();
+  const sockets: ProbeSocket[] = [];
+  const statuses: string[] = [];
+  const states: ServerContinuity[] = [];
+  const frames: ServerFrame[] = [];
+  const bootstrap = bootstrapFetch();
+  let holdSession = false;
+  const connection = new SidecarConnection("http://example.test", {
+    status: (state) => statuses.push(state),
+    continuity: (state) => states.push(state),
+    frame(frame) {
+      frames.push(frame);
+    },
+  }, {
+    environment,
+    graceMs,
+    policy: fixtureRequestPolicy,
+    fetcher(input, init) {
+      if (!holdSession || !String(input).endsWith("/session")) {
+        return bootstrap(input, init);
+      }
+      const signal = init?.signal;
+      assert(signal);
+      return new Promise<Response>((_resolve, reject) => {
+        if (signal.aborted) reject(signal.reason);
+        else {
+          signal.addEventListener("abort", () => reject(signal.reason), {
+            once: true,
+          });
+        }
+      });
+    },
+    socket() {
+      const socket = new ProbeSocket();
+      sockets.push(socket);
+      return socket as unknown as WebSocket;
+    },
+  });
+  const attempts: ReturnType<SidecarConnection["connect"]>[] = [];
+  const connect = connection.connect.bind(connection);
+  connection.connect = (discovered) => {
+    const attempt = connect(discovered);
+    attempts.push(attempt);
+    return attempt;
+  };
+  const welcome = (socket: ProbeSocket) => {
+    socket.onopen!();
+    socket.receive({
+      t: "welcome",
+      protocol: PROTOCOL_VERSION,
+      ...(clientPing ? { clientPing: true } : {}),
+      inboxFlow: true,
+      messages: fixtureMessagePolicy,
+      requests: fixtureRequests(),
+      sidecar: {
+        build: "test",
+        instance: "boot",
+        version: "test",
+        harness: { kind: "test", version: "1", url: "" },
+      },
+    });
+  };
+  return {
+    environment,
+    connection,
+    sockets,
+    statuses,
+    states,
+    frames,
+    attempts,
+    welcome,
+    holdBootstrap() {
+      holdSession = true;
+    },
+  };
+}
+
+Deno.test("probeTimeoutMs borrows one quarter of silence with integer 1-5 second bounds", () => {
+  assertEquals(probeTimeoutMs(), 5000);
+  for (
+    const [silencems, expected] of [
+      [1, 1000],
+      [3999, 1000],
+      [4000, 1000],
+      [7999, 1999],
+      [12_000, 3000],
+      [20_000, 5000],
+      [60_000, 5000],
+    ]
+  ) {
+    assertEquals(
+      probeTimeoutMs({ ...fixtureRequestPolicy, silencems }),
+      expected,
+    );
+  }
+});
+
+Deno.test("healthy negotiated socket answers each transition probe without status or continuity churn", async () => {
+  const page = probePage();
+  using _timers = page.environment.clock.install();
+  try {
+    await page.connection.connect();
+    const socket = page.sockets[0];
+    page.welcome(socket);
+    const hello = socket.sent.find((frame) => frame.t === "hello");
+    assert(hello?.t === "hello");
+    assertEquals(hello.clientPing, true);
+    assert(page.connection.connected);
+    const statuses = [...page.statuses], states = [...page.states];
+    const frames = [...page.frames];
+    const signals = [
+      () => page.environment.goOnline(),
+      () => page.environment.changeNetwork(),
+      () => page.environment.showPage(true),
+      () => {
+        page.environment.setVisibility("hidden");
+        page.environment.setVisibility("visible");
+      },
+    ];
+    for (const [index, signal] of signals.entries()) {
+      signal();
+      assertEquals(socket.probes().at(-1), { t: "ping", id: index + 1 });
+      assert(page.connection.connected);
+      socket.receive({ t: "pong", id: index + 1 });
+      page.environment.advance(probeTimeoutMs(fixtureRequestPolicy));
+      assertEquals(socket.closes, 0);
+      assertEquals(page.sockets.length, 1);
+      assertEquals(page.statuses, statuses);
+      assertEquals(page.states, states);
+      assertEquals(page.frames, frames, "pong is transport-only");
+    }
+  } finally {
+    page.connection.stop();
+    assertEquals(page.environment.clock.pending, 0);
+  }
+});
+
+Deno.test("wrong pong ID neither clears nor extends the active probe", async () => {
+  const page = probePage();
+  using _timers = page.environment.clock.install();
+  try {
+    await page.connection.connect();
+    const socket = page.sockets[0];
+    page.welcome(socket);
+    page.environment.goOnline();
+    page.environment.advance(1000);
+    socket.receive({ t: "pong", id: 99 });
+    page.environment.advance(3999);
+    assertEquals(socket.closes, 0);
+    page.environment.advance(1);
+    assertEquals(socket.closes, 1);
+    assertEquals(page.attempts.length, 2);
+    await page.attempts.at(-1);
+  } finally {
+    page.connection.stop();
+    assertEquals(page.environment.clock.pending, 0);
+  }
+});
+
+Deno.test("half-open socket coalesces network bursts and reconnects at the original probe deadline", async () => {
+  const page = probePage();
+  using _timers = page.environment.clock.install();
+  try {
+    await page.connection.connect();
+    const socket = page.sockets[0];
+    page.welcome(socket);
+    const statuses = [...page.statuses], states = [...page.states];
+    page.environment.goOnline();
+    page.environment.advance(1000);
+    page.environment.changeNetwork();
+    page.environment.showPage(true);
+    page.environment.goOnline();
+    page.environment.advance(3999);
+    page.environment.goOnline();
+    assertEquals(socket.probes(), [{ t: "ping", id: 1 }]);
+    assertEquals(socket.closes, 0);
+    assertEquals(page.statuses, statuses);
+    assertEquals(page.states, states);
+    page.environment.advance(1);
+    assertEquals(socket.closes, 1);
+    assertEquals(page.attempts.length, 2, "no reconnect backoff");
+    assert(!page.connection.connected);
+    await page.attempts.at(-1);
+    const replacement = page.sockets[1];
+    page.welcome(replacement);
+    assert(page.connection.connected);
+    assertEquals(replacement.closes, 0);
+  } finally {
+    page.connection.stop();
+    assertEquals(page.environment.clock.pending, 0);
+  }
+});
+
+for (const failure of ["send failure", "timeout"] as const) {
+  Deno.test(`probe ${failure} publishes loss and starts grace while immediate reconnect is held`, async () => {
+    const graceMs = 2000;
+    const page = probePage(true, graceMs);
+    using _timers = page.environment.clock.install();
+    try {
+      await page.connection.connect();
+      const socket = page.sockets[0];
+      page.welcome(socket);
+      assertEquals(page.states.at(-1), { kind: "live" });
+      page.environment.advance(123);
+      page.holdBootstrap();
+      if (failure === "send failure") {
+        socket.send = () => {
+          throw new Error("Broken socket send");
+        };
+      }
+      page.environment.goOnline();
+      if (failure === "timeout") {
+        page.environment.advance(probeTimeoutMs(fixtureRequestPolicy));
+      }
+      const since = page.environment.now();
+      assertEquals(socket.closes, 1);
+      assert(!page.connection.connected);
+      assertEquals(page.states.at(-1), { kind: "away", since });
+      assertEquals(page.statuses, ["connecting", "connected", "reconnecting"]);
+      assertEquals(page.attempts.length, 2, "reconnect starts without backoff");
+      assertEquals(page.sockets.length, 1, "replacement bootstrap is held");
+      page.environment.goOnline();
+      assertEquals(page.attempts.length, 2, "hints do not replace the attempt");
+      page.environment.advance(graceMs - 1);
+      assertEquals(page.states.at(-1), { kind: "away", since });
+      page.environment.advance(1);
+      assertEquals(page.states.at(-1)?.kind, "unreachable");
+      assertEquals(page.states.at(-1)?.outage?.since, since);
+      assertEquals(page.states.at(-1)?.outage?.check.kind, "waiting");
+      assertEquals(page.attempts.length, 2);
+      assertEquals(page.sockets.length, 1);
+      assertEquals(page.statuses.at(-1), "reconnecting");
+    } finally {
+      page.connection.stop();
+      await page.attempts.at(-1);
+      assertEquals(page.environment.clock.pending, 0);
+    }
+  });
+}
+
+for (const traffic of ["heartbeat", "stale epoch", "Inbox fragment"] as const) {
+  Deno.test(`${traffic} extends the probe deadline but cannot clear it without matching pong`, async () => {
+    const page = probePage();
+    using _timers = page.environment.clock.install();
+    try {
+      await page.connection.connect();
+      const socket = page.sockets[0];
+      page.welcome(socket);
+      page.environment.goOnline();
+      page.environment.advance(4000);
+      if (traffic === "heartbeat") socket.receive({ t: "ping" });
+      else if (traffic === "stale epoch") {
+        page.connection.view({ selected: "tstv1-new", crumbs: [], rows: [] });
+        socket.receive({ t: "harness", state: "connected", epoch: 0 });
+      } else {
+        socket.receive({
+          t: "inbox.fragment",
+          inboxCredit: 1,
+          data: '{"t":"inbox.snapshot",',
+          last: false,
+        });
+      }
+      page.environment.advance(4999);
+      assertEquals(socket.closes, 0);
+      assertEquals(page.attempts.length, 1);
+      assertEquals(socket.probes(), [{ t: "ping", id: 1 }]);
+      page.environment.advance(1);
+      assertEquals(socket.closes, 1, "only matching pong can clear a probe");
+      assertEquals(page.attempts.length, 2);
+      await page.attempts.at(-1);
+    } finally {
+      page.connection.stop();
+      assertEquals(page.environment.clock.pending, 0);
+    }
+  });
+}
+
+Deno.test("hiding the page clears its probe and visibility return starts a fresh identity", async () => {
+  const page = probePage();
+  using _timers = page.environment.clock.install();
+  try {
+    await page.connection.connect();
+    const socket = page.sockets[0];
+    page.welcome(socket);
+    page.environment.goOnline();
+    page.environment.advance(1000);
+    page.environment.setVisibility("hidden");
+    assertEquals(page.environment.clock.pending, 0);
+    page.environment.goOnline();
+    page.environment.changeNetwork();
+    page.environment.showPage(true);
+    page.environment.advance(60_000);
+    assertEquals(socket.probes(), [{ t: "ping", id: 1 }]);
+    assertEquals(socket.closes, 0);
+    page.environment.setVisibility("visible");
+    assertEquals(socket.probes().at(-1), { t: "ping", id: 2 });
+    socket.receive({ t: "pong", id: 1 });
+    assertEquals(page.environment.clock.pending, 2);
+    socket.receive({ t: "pong", id: 2 });
+    assertEquals(
+      page.environment.clock.pending,
+      1,
+      "only silence watch remains",
+    );
+    page.environment.advance(5000);
+    assertEquals(socket.closes, 0);
+    assertEquals(page.statuses, ["connecting", "connected"]);
+  } finally {
+    page.connection.stop();
+    assertEquals(page.environment.clock.pending, 0);
+  }
+});
+
+Deno.test("retired attachment timers and stale socket pongs cannot affect a replacement probe", async () => {
+  const page = probePage();
+  using _timers = page.environment.clock.install();
+  try {
+    await page.connection.connect();
+    const first = page.sockets[0];
+    page.welcome(first);
+    let staleTimer: (() => void) | undefined;
+    const schedule = page.environment.setTimeout;
+    page.environment.setTimeout = (run, ms) => {
+      if (ms === probeTimeoutMs(fixtureRequestPolicy)) staleTimer = run;
+      return schedule(run, ms);
+    };
+    page.environment.goOnline();
+    const retiredTimeout = staleTimer!;
+    const retiredMessage = first.onmessage!;
+    await page.connection.connect();
+    assertEquals(first.closes, 1);
+    const second = page.sockets[1];
+    page.welcome(second);
+    page.environment.goOnline();
+    assertEquals(second.probes(), [{ t: "ping", id: 2 }]);
+    retiredTimeout();
+    retiredMessage({ data: JSON.stringify({ t: "pong", id: 2 }) });
+    assertEquals(second.closes, 0);
+    assertEquals(page.attempts.length, 2);
+    page.environment.advance(5000);
+    assertEquals(second.closes, 1);
+    assertEquals(page.attempts.length, 3);
+    await page.attempts.at(-1);
+  } finally {
+    page.connection.stop();
+    assertEquals(page.environment.clock.pending, 0);
+  }
+});
+
+Deno.test("older server skips transition probes and retains the ordinary silence watch", async () => {
+  const page = probePage(false);
+  using _timers = page.environment.clock.install();
+  try {
+    await page.connection.connect();
+    const socket = page.sockets[0];
+    page.welcome(socket);
+    page.environment.goOnline();
+    page.environment.changeNetwork();
+    page.environment.showPage(true);
+    page.environment.setVisibility("hidden");
+    page.environment.setVisibility("visible");
+    page.environment.advance(5000);
+    assertEquals(socket.probes(), []);
+    assertEquals(socket.closes, 0);
+    assertEquals(page.statuses, ["connecting", "connected"]);
+    assertEquals(page.environment.clock.pending, 1);
+    page.environment.advance(fixtureRequestPolicy.silencems - 5000);
+    assertEquals(socket.closes, 1, "legacy silence recovery remains active");
+    assertEquals(page.statuses.at(-1), "reconnecting");
+  } finally {
     page.connection.stop();
     assertEquals(page.environment.clock.pending, 0);
   }

@@ -107,6 +107,7 @@ interface Connection {
   principal: string;
   transcriptResume?: true;
   contentHead?: true;
+  clientPing?: true;
   compressGzip?: true;
   orderRevision?: number;
   programsRevision?: number;
@@ -381,7 +382,8 @@ export class Connections {
   }
   #beforeFrame(connection: Connection, frame: ServerFrame): void {
     if (
-      frame.t !== "welcome" && frame.t !== "ping" && frame.t !== "error" &&
+      frame.t !== "welcome" && frame.t !== "ping" && frame.t !== "pong" &&
+      frame.t !== "error" &&
       frame.t !== "projects.order" && frame.t !== "programs"
     ) {
       this.#flushProjectFrames(connection);
@@ -1352,6 +1354,7 @@ export class Connections {
           if (socketHeartbeat) clearTimeout(silenceDeadline);
           if (frame.transcriptResume === true) c.transcriptResume = true;
           if (frame.contentHead === true) c.contentHead = true;
+          if (frame.clientPing === true) c.clientPing = true;
           if (frame.compress === "gzip") c.compressGzip = true;
           inbox.credited = frame.inboxFlow === true;
           principal = c.principal = this.requests.identity();
@@ -1373,6 +1376,7 @@ export class Connections {
             ...(inbox.credited ? { inboxFlow: true } : {}),
             ...(c.transcriptResume ? { transcriptResume: true } : {}),
             ...(c.contentHead ? { contentHead: true } : {}),
+            ...(c.clientPing ? { clientPing: true } : {}),
             messages: this.messages,
             ...(this.requests.hydrationSettings
               ? { hydrationSettings: this.requests.hydrationSettings }
@@ -1411,6 +1415,13 @@ export class Connections {
           c.index.snapshot();
           this.#send(c, this.#prefsFrame());
           await snapshots();
+          return;
+        }
+        if (
+          frame.t === "ping" && typeof frame.id === "number" &&
+          Number.isSafeInteger(frame.id)
+        ) {
+          this.#send(c, { t: "pong", id: frame.id });
           return;
         }
         if (frame.t === "pong") return;
