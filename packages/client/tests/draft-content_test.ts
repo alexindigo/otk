@@ -9,6 +9,7 @@ import {
   recalledChip,
   reconcileInput,
   removeChip,
+  safeChipInsertionOffset,
   serialize,
 } from "../draft-content.ts";
 import { emptyDraft } from "../drafts.ts";
@@ -228,4 +229,75 @@ Deno.test("metadata-only image Recall restores matching mentions and keeps tag-f
     assertEquals(tray.chips[0].start, undefined);
     assertEquals(serialize(tray), [{ kind: "text", text: "Review" }, part]);
   }
+});
+
+Deno.test("Recall finds an earlier agent without duplicating it when image file parts arrive first", () => {
+  const input = "@helper @photo.png";
+  const image = {
+    kind: "file",
+    source: "history",
+    name: "photo.png",
+    mime: "image/png",
+    size: 1,
+    messageID: "message",
+    partID: "file:0",
+    mention: { start: 8, end: 18, text: "@photo.png" },
+  } as const;
+  const draft = historyDraft({
+    input,
+    mode: "normal",
+    time: 1,
+    parts: [image, { kind: "agent", name: "helper" }],
+  });
+  assertEquals(draft.input, input);
+  assertEquals(draft.chips.map((chip) => [chip.label, chip.start, chip.end]), [
+    ["@photo.png", 8, 18],
+    ["@helper", 0, 7],
+  ]);
+  assertEquals(serialize(draft), [
+    { kind: "text", text: input },
+    image,
+    {
+      kind: "agent",
+      name: "helper",
+      mention: { start: 0, end: 7, text: "@helper" },
+    },
+  ]);
+});
+
+Deno.test("safe chip insertion offsets move only strict interiors to the atom's end", () => {
+  const first = insertChip(
+    { ...emptyDraft(), input: "before " },
+    7,
+    7,
+    "first",
+    {
+      kind: "text",
+      text: "first bytes",
+    },
+  );
+  const both = insertChip(
+    first,
+    first.input.length,
+    first.input.length,
+    "second",
+    {
+      kind: "text",
+      text: "second bytes",
+    },
+  );
+  const draft = attachChip(both, "helper", { kind: "agent", name: "helper" });
+  for (const chip of both.chips) {
+    assertEquals(safeChipInsertionOffset(draft.chips, chip.start!), chip.start);
+    assertEquals(safeChipInsertionOffset(draft.chips, chip.end!), chip.end);
+    assertEquals(
+      safeChipInsertionOffset(draft.chips, chip.start! + 1),
+      chip.end,
+    );
+    assertEquals(safeChipInsertionOffset(draft.chips, chip.end! - 1), chip.end);
+  }
+  for (const offset of [0, 6, first.input.length, draft.input.length]) {
+    assertEquals(safeChipInsertionOffset(draft.chips, offset), offset);
+  }
+  assertEquals(safeChipInsertionOffset([], 3), 3);
 });

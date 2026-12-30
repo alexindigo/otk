@@ -67,7 +67,6 @@ export function historyDraft(entry: HistoryEntry): Draft {
       const chip = recalledChip(part, draft.input, 0);
       if (inlineChip(chip)) {
         draft.chips.push(chip);
-        cursor = chip.end;
       } else {
         draft.chips.push({ ...chip, label: `Image ${count}` });
       }

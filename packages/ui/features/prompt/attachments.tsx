@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { attachmentFailure, RequestFailure } from "@otk/client";
-import { nextImageAttachmentName } from "@otk/client";
+import { nextImageAttachmentName, safeChipInsertionOffset } from "@otk/client";
 import type {
   ComposerBindings,
   PromptRegistry,
@@ -105,7 +105,7 @@ export function registerAttachmentsPrompt(prompt: PromptRegistry): void {
                   file.name,
                   file.type || "image/png",
                 )
-                : file.name;
+                : file.name || "attachment";
               const before = new Set(draft.chips.map((chip) =>
                 chip.id
               ));
@@ -116,7 +116,10 @@ export function registerAttachmentsPrompt(prompt: PromptRegistry): void {
                 mime: file.type || "application/octet-stream",
                 dataBase64: "",
               } as const;
-              const insertAt = Math.max(caret, index ? caret : end);
+              const insertAt = safeChipInsertionOffset(
+                draft.chips,
+                Math.max(caret, index ? caret : end),
+              );
               draft = label === "Image"
                 ? insertChip(draft, insertAt, insertAt, `@${name}`, part)
                 : insertChip(

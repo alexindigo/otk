@@ -1,12 +1,23 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals } from "@std/assert";
-import { type Draft, emptyDraft, removeChip, serialize } from "@otk/client";
+import {
+  type Draft,
+  emptyDraft,
+  insertChip,
+  removeChip,
+  serialize,
+} from "@otk/client";
 import { upload } from "../components/prompt/attachments.ts";
 import { type ComposerBindings, PromptRegistry } from "../registries/prompt.ts";
 import { registerAttachmentsPrompt } from "../features/prompt/attachments.tsx";
 
-function composer(input: string, start: number, end: number) {
-  let draft = { ...emptyDraft(), input };
+function composer(
+  input: string,
+  start: number,
+  end: number,
+  chips: Draft["chips"] = [],
+) {
+  let draft = { ...emptyDraft(), input, chips };
   let caret: number | undefined;
   const change: ComposerBindings["change"] = (update, position) => {
     draft = typeof update === "function" ? update(draft) : update;
@@ -117,4 +128,53 @@ Deno.test("non-image drops keep their existing selection replacement behavior", 
   ]);
   assertEquals(f.draft().input, "keep [PDF 1]  tail");
   assertEquals(f.draft().chips[0].part.kind, "file");
+});
+
+Deno.test("nameless non-image drops retain the attachment fallback before and after upload", async () => {
+  const f = composer("", 0, 0);
+  const work = f.feature.drop!([
+    new File(["text"], "", { type: "text/plain" }),
+  ]);
+  assertEquals(f.draft().chips[0].part, {
+    kind: "file",
+    source: "upload",
+    name: "attachment",
+    mime: "text/plain",
+    dataBase64: "",
+  });
+  await work;
+  assertEquals(f.draft().chips[0].part, {
+    kind: "file",
+    source: "upload",
+    name: "attachment",
+    mime: "text/plain",
+    dataBase64: "dGV4dA==",
+  });
+});
+
+Deno.test("an image drop with a stale caret inside an image chip preserves both attachments", async () => {
+  const part = {
+    kind: "file",
+    source: "upload",
+    name: "photo.png",
+    mime: "image/png",
+    dataBase64: "b2xk",
+  } as const;
+  const initial = insertChip(emptyDraft(), 0, 0, "@photo.png", part);
+  const f = composer(initial.input, 3, 3, initial.chips);
+  await f.feature.drop!([new File(["new"], "new.png", { type: "image/png" })]);
+  assertEquals(f.draft().chips.length, 2);
+  assertEquals(f.draft().chips[0], initial.chips[0]);
+  assertEquals(serialize(f.draft()), [
+    { kind: "text", text: "@photo.png@new.png  " },
+    { ...part, mention: { start: 0, end: 10, text: "@photo.png" } },
+    {
+      kind: "file",
+      source: "upload",
+      name: "new.png",
+      mime: "image/png",
+      dataBase64: "bmV3",
+      mention: { start: 10, end: 18, text: "@new.png" },
+    },
+  ]);
 });

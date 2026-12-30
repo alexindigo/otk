@@ -10,6 +10,20 @@ export function inlineChip(
 ): chip is Chip & { start: number; end: number } {
   return chip.start !== undefined && chip.end !== undefined;
 }
+
+/** Insertion intents must not split an existing atom when their caret is stale. */
+export function safeChipInsertionOffset(
+  chips: readonly Chip[],
+  offset: number,
+): number {
+  for (const chip of chips) {
+    if (inlineChip(chip) && chip.start < offset && offset < chip.end) {
+      return chip.end;
+    }
+  }
+  return offset;
+}
+
 type InlineChip = Chip & { start: number; end: number };
 type ChipRange = Pick<InlineChip, "start" | "end">;
 type DraftSegment = { kind: "text"; text: string } | {
