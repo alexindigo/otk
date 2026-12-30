@@ -10,6 +10,8 @@ export function hoverIntent(element: HTMLElement, options: {
   open(reason: "pointer" | "keyboard"): void;
   close(): void;
   closeOn?: "anchor-leave" | "preview-leave";
+  /** A delegated session supplies targets and boundaries, without target listeners. */
+  delegated?: boolean;
 }) {
   const style = getComputedStyle(element);
   const delay = (token: string) => {
@@ -21,6 +23,7 @@ export function hoverIntent(element: HTMLElement, options: {
   let opening: ReturnType<typeof setTimeout> | undefined;
   let closing: ReturnType<typeof setTimeout> | undefined;
   let disposed = false;
+  let anchor = element;
   const regions = new Set([element]);
   const releases = new Set<() => void>();
   const cancelOpen = () => clearTimeout(opening);
@@ -39,7 +42,7 @@ export function hoverIntent(element: HTMLElement, options: {
       if (disposed) return;
       const remaining = deadline - performance.now();
       if (remaining > 0) opening = setTimeout(tick, remaining);
-      else if (element.isConnected && element.matches(":hover")) {
+      else if (anchor.isConnected && anchor.matches(":hover")) {
         options.open("pointer");
       }
     };
@@ -79,12 +82,18 @@ export function hoverIntent(element: HTMLElement, options: {
     return true;
   }
   function closeAtAnchorBoundary(event: FocusEvent | MouseEvent): boolean {
+    return leaveAnchor(
+      event.type === "mouseleave" ? "pointerleave" : event.type,
+      event.relatedTarget instanceof Node &&
+        element.contains(event.relatedTarget),
+    );
+  }
+  function leaveAnchor(event: string, staysInAnchor: boolean): boolean {
     if (
       closesOnAnchorLeave(
         options.closeOn,
-        event.type === "mouseleave" ? "pointerleave" : event.type,
-        event.relatedTarget instanceof Node &&
-          element.contains(event.relatedTarget),
+        event,
+        staysInAnchor,
       )
     ) {
       cancel();
@@ -131,9 +140,17 @@ export function hoverIntent(element: HTMLElement, options: {
     releases.add(release);
     return release;
   };
-  bind(element, true);
+  function retarget(next: HTMLElement) {
+    if (anchor === next) return;
+    cancel();
+    anchor = next;
+  }
+  if (!options.delegated) bind(element, true);
   return {
     cancel,
+    retarget,
+    rest,
+    leaveAnchor,
     retain: (region: HTMLElement) => bind(region, false),
     dispose() {
       disposed = true;

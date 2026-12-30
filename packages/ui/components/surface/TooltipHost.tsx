@@ -1,45 +1,26 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { createSignal, type Element, onSettled, Show } from "solid-js";
 import { hoverIntent } from "../hover-intent.ts";
-import type { HelpFacts } from "../tooltip.ts";
-import { retainsHelpPointer, TRANSIENT_HELP } from "./help-pointer.ts";
+import { TRANSIENT_HELP } from "./help-pointer.ts";
 import Popover, {
   cancelHelpOnOpen,
   canShowHelp,
   type PopoverControl,
 } from "./Popover.tsx";
+import {
+  createTooltipSession,
+  TOOLTIP_HELP_ATTRIBUTES,
+  type TooltipHelp,
+} from "./tooltip-session.ts";
 
-type Help = { text: string } | HelpFacts;
-const helpAttributes = [
-  "data-otk-tooltip",
-  "aria-description",
-  "data-otk-help-name",
-  "data-otk-help-details",
-  "data-otk-help-source",
-];
-const passive = (control: HTMLElement) =>
-  control.dataset.otkTooltip === "action" ||
-  control.dataset.otkTooltip === "facts";
-
-function readHelp(control: HTMLElement): Help | undefined {
-  if (control.dataset.otkTooltip === "facts") {
-    const { otkHelpName, otkHelpDetails, otkHelpSource } = control.dataset;
-    if (otkHelpName) {
-      return {
-        name: otkHelpName,
-        details: otkHelpDetails ?? "",
-        source: otkHelpSource ?? "",
-      };
-    }
-  } else if (control.dataset.otkTooltip === "action") {
-    const text = control.getAttribute("aria-description");
-    if (text) return { text };
-  }
+function tooltipAnchor(origin: HTMLElement) {
+  const { x, y, width, height } = origin.getBoundingClientRect();
+  return { origin, x, y, width, height };
 }
 
 /** One passive Popover for plain action help and read-only facts. */
 export default function TooltipHost(): Element {
-  const [help, setHelp] = createSignal<Help>({ text: "" });
+  const [help, setHelp] = createSignal<TooltipHelp>({ text: "" });
   const facts = () => {
     const content = help();
     return "name" in content ? content : undefined;
@@ -48,97 +29,100 @@ export default function TooltipHost(): Element {
     const content = help();
     return "text" in content ? content.text : "";
   };
-  let visible = false;
-  const closed = () => {
-    visible = false;
-  };
+  let session: ReturnType<typeof createTooltipSession> | undefined;
+  function closed() {
+    session?.closed();
+  }
   let surface!: PopoverControl;
   onSettled(() => {
     const listeners = new AbortController();
     const options = { capture: true, signal: listeners.signal };
-    let intent: ReturnType<typeof hoverIntent> | undefined;
-    let candidate: HTMLElement | undefined;
-    const updates = new MutationObserver(() => {
-      if (!visible) return;
-      const content = candidate && readHelp(candidate);
-      if (content) setHelp(content);
-      else hide();
+    const intent = hoverIntent(document.documentElement, {
+      delegated: true,
+      closeOn: TRANSIENT_HELP.closeOn,
+      open: () => session?.rested(),
+      close: () => session?.dismiss(),
     });
-    const hide = () => {
-      intent?.cancel();
-      if (!visible) return;
-      closed();
-      surface.close(false);
-    };
-    const switchTo = (next?: HTMLElement) => {
-      if (candidate === next) return;
-      hide();
-      intent?.dispose();
-      updates.disconnect();
-      candidate = next;
-      intent = next && hoverIntent(next, {
-        closeOn: TRANSIENT_HELP.closeOn,
-        open: (reason) => {
-          if (
-            !canShowHelp(next) || visible ||
-            (reason === "keyboard" && !next.matches(":focus-visible"))
-          ) return;
-          const content = readHelp(next);
-          if (!content) return;
-          visible = true;
-          setHelp(content);
-          const { x, y, width, height } = next.getBoundingClientRect();
-          surface.open({ origin: next, x, y, width, height }, reason);
+    session = createTooltipSession({
+      canShow: canShowHelp,
+      intent: {
+        rest: (element) => {
+          intent.retarget(element);
+          intent.rest();
         },
-        close: hide,
-      });
-      if (next) {
-        updates.observe(next, {
+        cancel: intent.cancel,
+        leave: (event) => {
+          intent.leaveAnchor(event, false);
+        },
+      },
+      hitTest: ({ x, y }) => document.elementFromPoint(x, y),
+      watch: (element, changed) => {
+        const updates = new MutationObserver(changed);
+        updates.observe(element, {
           attributes: true,
-          attributeFilter: helpAttributes,
+          attributeFilter: TOOLTIP_HELP_ATTRIBUTES,
         });
-      }
-    };
-    const target = (event: Event) => {
-      const el = event.target;
-      if (
-        retainsHelpPointer(
-          event.type,
-          el instanceof Node && surface.contains(el),
-        )
-      ) return;
-      if (event.type === "pointerdown") {
-        hide();
-        return;
-      }
-      const control = el instanceof globalThis.Element
-        ? el.closest<HTMLElement>("[data-otk-tooltip]")
-        : null;
-      switchTo(
-        control && passive(control) && canShowHelp(control)
-          ? control
-          : undefined,
+        return () => updates.disconnect();
+      },
+      onOpen: (element, content, reason) => {
+        setHelp(content);
+        surface.open(tooltipAnchor(element), reason);
+      },
+      onUpdate: (element, content, reason) => {
+        setHelp(content);
+        const anchor = tooltipAnchor(element);
+        if (!surface.update(anchor)) surface.open(anchor, reason);
+      },
+      onClose: () => surface.close(false),
+    });
+    const owner = session;
+    function pointer(event: PointerEvent) {
+      owner.pointer(
+        event.target,
+        { x: event.clientX, y: event.clientY },
+        event.type === "pointermove",
       );
-    };
-    const releaseAdmission = cancelHelpOnOpen(document, () => switchTo());
-    document.addEventListener("pointerover", target, options);
-    // Capture focus before focusin reaches the per-anchor hover/focus owner.
-    document.addEventListener("focus", target, options);
-    document.addEventListener("pointerdown", target, options);
-    document.addEventListener("click", hide, options);
-    document.addEventListener("scroll", hide, options);
-    globalThis.addEventListener("resize", hide, options);
-    document.addEventListener("keydown", (event) => {
+    }
+    function keydown(event: KeyboardEvent) {
       if (
         event.key === "Escape" || event.key === "Enter" || event.key === " "
-      ) hide();
-    }, options);
-    globalThis.addEventListener("blur", hide, options);
+      ) owner.dismiss();
+    }
+    const releaseAdmission = cancelHelpOnOpen(document, owner.dismiss);
+    document.addEventListener("pointerover", pointer, options);
+    document.addEventListener("pointermove", pointer, options);
+    document.addEventListener(
+      "pointerout",
+      (event) => owner.pointerOut(event.relatedTarget),
+      options,
+    );
+    document.addEventListener(
+      "focus",
+      (event) => owner.focus(event.target),
+      options,
+    );
+    document.addEventListener(
+      "blur",
+      (event) => owner.blur(event.target),
+      options,
+    );
+    document.addEventListener("pointerdown", owner.dismiss, options);
+    document.addEventListener("click", owner.dismiss, options);
+    document.addEventListener(
+      "scroll",
+      (event) => owner.scroll(event.target),
+      options,
+    );
+    document.addEventListener("keydown", keydown, options);
+    globalThis.addEventListener("resize", owner.dismiss, options);
+    globalThis.addEventListener("blur", owner.dismiss);
     return () => {
       listeners.abort();
       releaseAdmission();
-      updates.disconnect();
-      intent?.dispose();
+      globalThis.removeEventListener("blur", owner.dismiss);
+      owner.dispose();
+      intent.dispose();
+      session = undefined;
     };
   });
   return (

@@ -73,6 +73,60 @@ function run(overrides: Partial<WorkRun> = {}): WorkRun {
   };
 }
 
+Deno.test("2.420: a single completed shell after prose folds as one inspectable step", async () => {
+  const { partitionProgressiveTurnSteps } = await import("@otk/client");
+  const { summarizeTurnStepStops } = await import(
+    "../components/turn-path-collapse.ts"
+  );
+  const shell: Part = {
+    kind: "tool",
+    id: "fioqml-shell",
+    call: {
+      tool: "bash",
+      callID: "fioqml-shell",
+      status: "completed",
+      command: "git status",
+      output: "working tree clean",
+      time: { start: 1000, end: 1200 },
+    },
+  };
+  const path = projectReplyTurnPath({
+    ownerID: "reply:fioqml",
+    segments: [{
+      messageID: "fioqml",
+      parts: [
+        { kind: "text", id: "prose", synthetic: false, blocks: [] },
+        shell,
+      ],
+    }],
+    runs: [run({
+      key: "fioqml-shell",
+      label: "Run git status",
+      partIDs: [shell.id],
+    })],
+  });
+  assertEquals(path.before, []);
+  const result = partitionProgressiveTurnSteps(
+    path.after,
+    true,
+    "reply:fioqml:after",
+  );
+  assertEquals(result.segments, [{
+    kind: "fold",
+    key: "reply:fioqml:after",
+    stops: path.after,
+  }]);
+  assertEquals(summarizeTurnStepStops(result.completedPrefix).count, 1);
+  assertEquals(
+    result.completedPrefix[0].toolDetails?.[0].input?.text,
+    "git status",
+  );
+  assertEquals(
+    result.completedPrefix[0].toolDetails?.[0].output?.text,
+    "working tree clean",
+  );
+});
+
 Deno.test("2.414: standalone execution labels clarify success and retain native outcomes and sources", async () => {
   const { createTranscriptProjection } = await import("@otk/client");
   for (const outcome of ["succeeded", "interrupted", "failed"] as const) {
