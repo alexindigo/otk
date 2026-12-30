@@ -213,6 +213,142 @@ const interval: ActivityGroup = {
   revision: 1,
 };
 
+Deno.test("2.420: altay.handover overlapping shells fold 1 + live + 3, then 5 under the same owner", async () => {
+  const { summarizeTurnStepStops } = await import(
+    "../components/turn-path-collapse.ts"
+  );
+  const owner = "reply:altay.handover:before";
+  const shells: Part[] = [0, 1, 2].map((index) => ({
+    id: `shell-${index}`,
+    kind: "tool",
+    call: {
+      tool: "bash",
+      callID: `shell-${index}`,
+      status: index === 1 ? "running" : "completed",
+      command: `echo shell-${index}`,
+      output: "",
+      time: {
+        start: 1000 + index * 100,
+        ...(index === 1 ? {} : { end: 1050 + index * 100 }),
+      },
+    },
+  }));
+  const segments = [
+    { messageID: "shells", parts: shells },
+    ...["permission-1", "permission-2"].map((id) =>
+      permission(id, "once").segments[0]
+    ),
+  ];
+  const runs = [
+    ...shells.map((part, index) => ({
+      key: part.id,
+      lane: "action" as const,
+      label: `Shell #${index}`,
+      partIDs: [part.id],
+      live: index === 1,
+      failed: false,
+    })),
+    ...segments.slice(1).map((segment) => ({
+      key: segment.messageID,
+      lane: "action" as const,
+      label: "Permission once",
+      partIDs: segment.parts.map((part) => part.id),
+      live: false,
+      failed: false,
+    })),
+  ];
+  const path = projectReplyTurnPath({
+    ownerID: "reply:altay.handover",
+    segments,
+    runs,
+  });
+  assertEquals(
+    path.before.map(({ kind, executionState, occurrenceCount }) => [
+      kind,
+      executionState,
+      occurrenceCount,
+    ]),
+    [
+      ["tool-shell", "completed", 1],
+      ["tool-shell", "live", 1],
+      ["tool-shell", "completed", 1],
+      ["permission-allowed", "completed", 2],
+    ],
+  );
+  const live = partitionProgressiveTurnSteps(path.before, false, owner);
+  assertEquals(
+    live.segments.map((segment) =>
+      segment.kind === "fold"
+        ? ["fold", segment.key, summarizeTurnStepStops(segment.stops).count]
+        : ["visible", segment.stops.map((stop) => stop.label)]
+    ),
+    [
+      ["fold", owner, 1],
+      ["visible", ["Shell #1"]],
+      ["fold", `${owner}:after:${path.before[1].id}`, 3],
+    ],
+  );
+  const finishedShells = shells.map((part): Part =>
+    part.kind === "tool"
+      ? {
+        ...part,
+        call: {
+          ...part.call,
+          status: "completed",
+          time: { ...part.call.time, end: 1400 },
+        },
+      }
+      : part
+  );
+  const finished = projectReplyTurnPath({
+    ownerID: "reply:altay.handover",
+    segments: [
+      { messageID: "shells", parts: finishedShells },
+      ...segments.slice(1),
+    ],
+    runs: runs.map((run) => ({ ...run, live: false })),
+  });
+  // Finishing the overlapping shell merges the stretches even before the turn settles.
+  for (const settled of [false, true]) {
+    const result = partitionProgressiveTurnSteps(
+      finished.before,
+      settled,
+      owner,
+    );
+    assertEquals(result.segments, [{
+      kind: "fold",
+      key: owner,
+      stops: finished.before,
+    }]);
+    assertEquals(summarizeTurnStepStops(result.completedPrefix).count, 5);
+    assertEquals(
+      result.completedPrefix.flatMap((stop) =>
+        stop.toolDetails?.map((d) => d.id) ?? []
+      ),
+      ["shell-0", "shell-1", "shell-2"],
+    );
+    assertEquals(
+      result.completedPrefix.flatMap((stop) =>
+        stop.records?.map((r) => r.messageID) ?? []
+      ),
+      ["permission-1", "permission-2"],
+    );
+  }
+});
+
+Deno.test("2.420: a standalone singleton milestone stays outside step folds", () => {
+  const milestone = contextRecord("subagent");
+  const group = { ...interval, members: ["subagent"] };
+  const projection = projectTurnPathCollapse({
+    keys: ["interval"],
+    groups: { interval: group },
+    replies: { subagent: milestone },
+  });
+  assertEquals(projection.keys, ["interval"]);
+  assertEquals(projection.compactedIntervals.size, 0);
+  assertEquals(projection.folds.size, 0);
+});
+
 Deno.test("silent fold keys join the existing spine on both sides", () => {
   assertEquals(
     turnPathRowConnectionsByKey({
@@ -654,17 +790,21 @@ Deno.test("stop badges count by kind in semantic order regardless of population"
   );
 });
 
-Deno.test("prose turn steps compact only when settled with at least two stops", () => {
+Deno.test("prose turn steps compact when settled with any non-completion stop", () => {
   const stops = [{ kind: "tool" }, { kind: "skill" }] as const;
   assertEquals(shouldCompactTurnSteps(true, stops), true);
   assertEquals(shouldCompactTurnSteps(false, stops), false);
   assertEquals(shouldCompactTurnSteps(true, []), false);
-  assertEquals(shouldCompactTurnSteps(true, stops.slice(0, 1)), false);
+  assertEquals(shouldCompactTurnSteps(true, stops.slice(0, 1)), true);
   assertEquals(
     shouldCompactTurnSteps(true, [stops[0], {
       kind: "event",
       completion: true,
     }]),
+    true,
+  );
+  assertEquals(
+    shouldCompactTurnSteps(true, [{ kind: "event", completion: true }]),
     false,
   );
 });
@@ -828,7 +968,7 @@ Deno.test("2.408: turnPathStopCount counts underlying occurrences across coalesc
     }),
     3,
   );
-  // Single coalesced stop (e.g. Read 2 files (2)) meets the >= 2 fold threshold.
+  // Coalesced stops retain their underlying item count when folded.
   assertEquals(
     shouldCompactTurnSteps(true, [{ kind: "tool", occurrenceCount: 2 }]),
     true,
@@ -911,14 +1051,18 @@ Deno.test("2.408: isStopFoldBreakout and partitionProgressiveTurnSteps fold fini
     ],
   );
 
-  // Between model calls (no live stop yet): keep the single most-recent stop visible.
+  // Between model calls, every completed stop folds without a stranded tail.
   const betweenCalls = partitionProgressiveTurnSteps(
     [s1, s2, s3Done],
     false,
     "reply:u1:before",
   );
-  assertEquals(betweenCalls.completedPrefix.map((s) => s.id), ["s1", "s2"]);
-  assertEquals(betweenCalls.liveTail.map((s) => s.id), ["s3"]);
+  assertEquals(betweenCalls.completedPrefix.map((s) => s.id), [
+    "s1",
+    "s2",
+    "s3",
+  ]);
+  assertEquals(betweenCalls.liveTail, []);
 
   // Early breakout: fold finished stretches BOTH before and after the breakout with stable keys.
   const breakout = stop("brk", "permission-rejected", "failed");
@@ -993,7 +1137,7 @@ Deno.test("2.408: shouldShowEmptyProsePlaceholder and shouldShowReplyRow never s
     shouldShowEmptyProsePlaceholder({ ...base, isTailRun: false }),
     false,
   );
-  // Settled tail with 1 non-folded tool -> shows placeholder and reply row.
+  // The placeholder candidate is suppressed by the singleton's folded reply row.
   assertEquals(shouldShowEmptyProsePlaceholder(base), true);
   assertEquals(
     shouldShowReplyRow({
@@ -1003,10 +1147,10 @@ Deno.test("2.408: shouldShowEmptyProsePlaceholder and shouldShowReplyRow never s
       progress: false,
       hasRecovery: false,
       showEmptyProsePlaceholder: true,
-      hasFoldedSteps: false,
+      hasFoldedSteps: shouldCompactTurnSteps(true, [{ kind: "tool-shell" }]),
       hasAnySteps: true,
     }),
-    true,
+    false,
   );
   // Settled tail with folded steps -> suppresses empty reply row so fold meets footer.
   assertEquals(
