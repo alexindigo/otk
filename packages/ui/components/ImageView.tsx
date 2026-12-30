@@ -25,6 +25,7 @@ export default function ImageView(
     factory: solidState,
   });
   createEffect(() => props.src, zoom.source);
+  createEffect(() => props.read, (read) => read.retain());
   return (
     <div class="otk-image-view">
       <Show when={props.metadata}>

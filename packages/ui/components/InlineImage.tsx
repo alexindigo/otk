@@ -96,6 +96,7 @@ function Picture(props: {
   const id = `inline-image-${createUniqueId()}`;
   const bind = props.target &&
     contextTarget(() => ({ kind: "file", data: props.target! }));
+  createEffect(() => props.read, (read) => read.retain());
   return (
     <ImageThumbnail
       state={props.read.state}
