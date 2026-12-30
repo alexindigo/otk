@@ -17,6 +17,7 @@ import {
 } from "./recency.ts";
 import { recordedCheckout } from "./project-topology.ts";
 import { terminalFailure } from "./request-failure.ts";
+import { completedShellPredicateSql } from "./completion-provenance.ts";
 
 export { isQualifyingIdleMessage, qualifyingIdlePredicateSql };
 
@@ -227,7 +228,7 @@ export class V2NativeDb {
         sessionRecencySql(this.columns, this.messageClocks)
       } AS activity_time,${optionalCols} FROM ${fromWhereOrderLimit}`;
     const shellTerminal = this.messageClocks
-      ? "CASE WHEN r.parent_id IS NULL THEN coalesce((SELECT json_extract(m.data,'$.time.completed') FROM session_message m WHERE m.session_id=r.id AND m.type='shell' AND json_valid(m.data) AND json_extract(m.data,'$.time.completed')>0 ORDER BY m.seq DESC LIMIT 1),0) ELSE 0 END"
+      ? `CASE WHEN r.parent_id IS NULL THEN coalesce((SELECT json_extract(m.data,'$.time.completed') FROM session_message m WHERE m.session_id=r.id AND ${completedShellPredicateSql()} ORDER BY m.seq DESC LIMIT 1),0) ELSE 0 END`
       : "0";
     const busyCol = includeTimeBusy ? "r.time_busy," : "";
     if (!idleRecords) {
@@ -390,13 +391,13 @@ export class V2NativeDb {
       eventSequences: this.eventSequences,
     });
     const shellQualified = this.messageClocks
-      ? `(${shellCandidate} AND EXISTS(SELECT 1 FROM session_message m WHERE m.session_id=s.id AND m.type='shell' AND json_valid(m.data) AND json_extract(m.data,'$.time.completed')>0))`
+      ? `(${shellCandidate} AND EXISTS(SELECT 1 FROM session_message m WHERE m.session_id=s.id AND ${completedShellPredicateSql()}))`
       : "0";
     const whereClause = keyset
       ? `WHERE ${keyset} AND (${idleQualified} OR ${shellQualified})`
       : `WHERE (${idleQualified} OR ${shellQualified})`;
     const terminalExpr = this.messageClocks
-      ? `CASE WHEN s.parent_id IS NULL THEN coalesce((SELECT json_extract(m.data,'$.time.completed') FROM session_message m WHERE m.session_id=s.id AND m.type='shell' AND json_valid(m.data) AND json_extract(m.data,'$.time.completed')>0 ORDER BY m.seq DESC LIMIT 1),0) ELSE 0 END`
+      ? `CASE WHEN s.parent_id IS NULL THEN coalesce((SELECT json_extract(m.data,'$.time.completed') FROM session_message m WHERE m.session_id=s.id AND ${completedShellPredicateSql()} ORDER BY m.seq DESC LIMIT 1),0) ELSE 0 END`
       : "0";
     const idleRecords = this.messageClocks && hasIdle;
     const optionalCols = [

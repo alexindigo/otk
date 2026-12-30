@@ -188,7 +188,7 @@ export class V2Shells {
         : info.command,
     };
   }
-  event(event: V2Event): { sessionID: string; ended?: number } | undefined {
+  event(event: V2Event): { sessionID: string } | undefined {
     const info = event.type === "shell.created"
       ? event.data.info
       : event.data.shell;
@@ -220,12 +220,12 @@ export class V2Shells {
           typeof event.data.sessionID === "string"
         ? event.data.sessionID
         : undefined);
-    // A session-scoped terminal is positive evidence in its own right. A lost
-    // start (including bootstrap/reconnect) must not discard that endpoint.
+    // A session-scoped terminal can retire work even after a lost start.
+    // Roster retirement is not evidence that a session exchange completed.
     if (!sessionID || sessionID === "global") return;
     this.#observeEnd(sessionID, id);
     this.#remove(id);
-    return { sessionID, ended: event.created };
+    return { sessionID };
   }
   /** Stock V2 shells do not move with the session. Its current directory is a
    * candidate for a positive match, but a miss there is not negative evidence. */

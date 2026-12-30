@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { isOpencodeV2Version } from "./native-compatibility.ts";
+import { sessionShellTerminal } from "./completion-provenance.ts";
 import type { NativeMetadata } from "./native-metadata.ts";
 import type { PublicFailureFact as PublicFailure } from "@otk/contract";
 import type { NativeSessionView } from "./session-view.ts";
@@ -2307,7 +2308,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
         signal,
         generation,
         executionFailure,
-        shell.ended,
+        sessionShellTerminal(event),
       );
       return;
     }
@@ -2324,6 +2325,18 @@ export class OpencodeV2ServerAdapter implements Adapter {
       return;
     }
     if (typeof sid !== "string" || sid === "global") return;
+    const shellEnd = sessionShellTerminal(event);
+    if (shellEnd) {
+      this.#queueMetadata(
+        event,
+        client,
+        signal,
+        generation,
+        undefined,
+        shellEnd,
+      );
+      return;
+    }
     if (
       event.type === "session.step.started" ||
       (/^message\./.test(event.type) &&
@@ -2592,7 +2605,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
         previous?.timeUpdated ?? 0,
         activityEvent ? value.event.created ?? 0 : 0,
       ),
-      terminal: value.shellEnd,
+      terminal: value.shellEnd ?? raw.terminal,
     }, this.#running.has(sid));
     if (
       previous?.activity?.terminal === entry.activity?.terminal &&

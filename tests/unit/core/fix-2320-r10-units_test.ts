@@ -13,6 +13,7 @@ import { projectTaskEntityChanges } from "../../../core/features/inbox-view.ts";
 import { ProjectSummaries } from "../../../core/index/project-summaries.ts";
 import {
   resolveSessionTerminal,
+  shouldReconcileStalePersistedFinish,
   staleRetainedFinish,
 } from "../../../core/index/supervision.ts";
 import { tempDir, test } from "../../support/resources.ts";
@@ -281,6 +282,29 @@ Deno.test("staleRetainedFinish reconciles only authoritative historical or deliv
       115,
     ),
     undefined,
+  );
+});
+
+Deno.test("shouldReconcileStalePersistedFinish distinguishes native history from live-ahead evidence", () => {
+  assertEquals(
+    shouldReconcileStalePersistedFinish(
+      meta({ activity: { terminal: 100, terminalOrigin: "historical" } }),
+      1798585276831,
+    ),
+    true,
+  );
+  for (const origin of ["live", undefined] as const) {
+    assertEquals(
+      shouldReconcileStalePersistedFinish(
+        meta({ activity: { terminal: 100, terminalOrigin: origin } }),
+        200,
+      ),
+      false,
+    );
+  }
+  assertEquals(
+    shouldReconcileStalePersistedFinish(meta(), 200),
+    false,
   );
 });
 

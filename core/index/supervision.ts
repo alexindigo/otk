@@ -71,29 +71,40 @@ export function resolveSessionTerminal(
   return nativeTerminal > 0 ? nativeTerminal : retainedTerminal;
 }
 
-/** Return the authoritative native terminal when hydrated native evidence
- * proves an existing retained finish token is stale and higher (e.g. a
- * pre-2.315 trailing non-qualifying double-idle timestamp). */
-export function staleRetainedFinish(
+/** Native history can lower a retained token from an earlier process (including
+ * generic shell exits and trailing empty idles). Live-ahead terminals remain
+ * protected by the adapter/report terminal merge before reaching this boundary. */
+export function shouldReconcileStalePersistedFinish(
   entry: IndexMetadata,
   retainedTerminal: number | undefined,
   delivery?: PersistedDeliveryReceipt,
-): number | undefined {
+): boolean {
   const evidence = entry.activity;
   const terminal = evidence?.terminal;
   if (
     entry.deleted || !terminal || !Number.isSafeInteger(terminal) ||
     terminal <= 0 || !retainedTerminal || terminal >= retainedTerminal
   ) {
-    return undefined;
+    return false;
   }
   if (
     evidence.terminalOrigin === "historical" ||
     deliveredTerminal(entry, terminal, evidence, delivery)
   ) {
-    return terminal;
+    return true;
   }
-  return undefined;
+  return false;
+}
+
+/** Keep reconciliation at the native evidence boundary, never in Seen/opened. */
+export function staleRetainedFinish(
+  entry: IndexMetadata,
+  retainedTerminal: number | undefined,
+  delivery?: PersistedDeliveryReceipt,
+): number | undefined {
+  return shouldReconcileStalePersistedFinish(entry, retainedTerminal, delivery)
+    ? entry.activity!.terminal
+    : undefined;
 }
 /** Fresh positive evidence as the interpreter counts it; absence is zero. */
 type NativeWorkItem = NonNullable<EvidenceInventory["items"]>[number];
