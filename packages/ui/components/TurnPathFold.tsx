@@ -121,14 +121,10 @@ function TurnPathFoldDisclosure(props: {
           open={binding.open()}
           connectAbove={props.connectAbove}
           connectBelow={props.connectBelow || binding.open()}
-          tooltip={durationTooltip()}
           hoverTiming={hoverTiming()}
           before={hasStepsLead()
             ? () => (
-              <span
-                class="otk-turn-path-fold-steps"
-                {...tooltip(durationTooltip())}
-              >
+              <span class="otk-turn-path-fold-steps">
                 <FootstepsIcon class="otk-turn-path-fold-icon" />
                 <span>{props.stepsCount}</span>
               </span>
@@ -143,7 +139,6 @@ function TurnPathFoldDisclosure(props: {
               <span
                 class="otk-turn-path-fold-steps is-inline"
                 aria-hidden="true"
-                {...tooltip(durationTooltip())}
               >
                 <FootstepsIcon class="otk-turn-path-fold-icon" />
                 <span>{props.stepsCount}</span>

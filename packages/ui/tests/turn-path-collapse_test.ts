@@ -1556,7 +1556,8 @@ Deno.test("2.412: fold row places footsteps+count left of +, summary badges righ
     foldTsx.includes('class="otk-turn-path-fold-steps"'),
     true,
   );
-  assertEquals(foldTsx.includes("{...tooltip(durationTooltip())}"), true);
+  assertEquals(foldTsx.match(/tooltip=\{durationTooltip\(\)\}/g)?.length, 1);
+  assertEquals(foldTsx.includes("{...tooltip(durationTooltip())}"), false);
   assertEquals(foldTsx.includes("{...tooltip(badge().tooltip)}"), true);
   assertEquals(foldTsx.includes("title={badge().label}"), false);
   assertEquals(foldCss.includes(".otk-turn-path-fold-steps"), true);
