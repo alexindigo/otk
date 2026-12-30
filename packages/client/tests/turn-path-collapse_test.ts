@@ -8,7 +8,9 @@ import {
   formatTurnPathBadgeTooltip,
   isCollapsibleSilentTurn,
   overlayTurnPathCollapse,
+  partitionProgressiveTurnSteps,
   projectTurnPathCollapse,
+  shouldFoldCompletedStretch,
   summarizeReplyCollapseFacts,
   summarizeTurnStepTiming,
   sumTurnStepDuration,
@@ -21,6 +23,66 @@ import {
   turnPathRunStop,
   workRunTurnPathKind,
 } from "../turn-path.ts";
+
+Deno.test("2.420: shouldFoldCompletedStretch includes singleton work but excludes completion-only stretches", () => {
+  assertEquals(shouldFoldCompletedStretch([]), false);
+  assertEquals(
+    shouldFoldCompletedStretch([{ kind: "event", completion: true }]),
+    false,
+  );
+  assertEquals(shouldFoldCompletedStretch([{ kind: "tool-shell" }]), true);
+  assertEquals(
+    shouldFoldCompletedStretch([
+      { kind: "tool-shell" },
+      { kind: "event", completion: true },
+    ]),
+    true,
+  );
+  assertEquals(
+    shouldFoldCompletedStretch([{ kind: "tool-shell", occurrenceCount: 3 }]),
+    true,
+  );
+});
+
+Deno.test("2.420: completed singleton stretches fold between calls and around every live breakout", () => {
+  const completed = { id: "done", kind: "tool-shell" as const };
+  assertEquals(
+    partitionProgressiveTurnSteps([completed], false, "owner").segments,
+    [{ kind: "fold", key: "owner", stops: [completed] }],
+  );
+  for (
+    const breakout of [
+      { id: "live", kind: "tool-shell", executionState: "live" },
+      { id: "failed", kind: "tool-shell", executionState: "failed" },
+      { id: "error", kind: "error" },
+      { id: "pending", kind: "permission-pending" },
+      { id: "rejected", kind: "permission-rejected" },
+      {
+        id: "skill",
+        kind: "skill",
+        skill: { name: "skill", status: "pending", text: "" },
+      },
+    ] as const
+  ) {
+    const trailing = { ...completed, id: "trailing" };
+    assertEquals(
+      partitionProgressiveTurnSteps(
+        [completed, breakout, trailing],
+        false,
+        "owner",
+      ).segments,
+      [
+        { kind: "fold", key: "owner", stops: [completed] },
+        { kind: "visible", stops: [breakout] },
+        {
+          kind: "fold",
+          key: `owner:after:${breakout.id}`,
+          stops: [trailing],
+        },
+      ],
+    );
+  }
+});
 
 function toolIconCalls(): ToolCall[] {
   const base = { callID: "call", status: "completed", time: {} } as const;

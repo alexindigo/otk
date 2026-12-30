@@ -377,21 +377,12 @@ export function turnPathStopCount(
 export function isStopFoldBreakout(
   stop: Pick<TurnPathStop, "kind" | "executionState" | "skill" | "skills">,
 ): boolean {
-  if (stop.executionState === "live" || stop.executionState === "failed") {
+  if (isLiveActiveStop(stop) || stop.executionState === "failed") {
     return true;
   }
   if (
     stop.kind === "error" && stop.executionState !== "completed" ||
-    stop.kind === "permission-pending" ||
     stop.kind === "permission-rejected"
-  ) {
-    return true;
-  }
-  if (stop.skill?.status === "running" || stop.skill?.status === "pending") {
-    return true;
-  }
-  if (
-    stop.skills?.some((s) => s.status === "running" || s.status === "pending")
   ) {
     return true;
   }
@@ -417,13 +408,19 @@ function countNonCompletionStops(stops: readonly StopFact[]): number {
   );
 }
 
+/** A completed stretch needs work, not an arbitrary minimum number of steps. */
+export function shouldFoldCompletedStretch(
+  stretch: readonly StopFact[],
+): boolean {
+  return countNonCompletionStops(stretch) >= 1;
+}
+
 /** Partition a turn's stops into folded finished stretches and visible active /
- * breakout stops. When settled, folds the whole run under `owner` once the
- * underlying item count reaches >= 2. While running, folds every finished
- * stretch (>= 2 underlying items) around breakouts with stable disclosure keys
+ * breakout stops. When settled, folds the whole run under `owner` if it has any
+ * non-completion items. While running, folds every finished stretch around
+ * breakouts with stable disclosure keys
  * (`owner` for the leading stretch, `${owner}:after:${breakoutID}` after a
- * breakout) while keeping active/pending/error stops (or the single most-recent
- * stop between model calls) visible. */
+ * breakout) while keeping active/pending/error stops visible. */
 export function partitionProgressiveTurnSteps<
   T extends ProgressiveStopFact,
 >(
@@ -450,11 +447,6 @@ export function partitionProgressiveTurnSteps<
       liveTail: all,
     };
   }
-  const hasLiveStop = stops.some(isLiveActiveStop);
-  const foldableLimit = !hasLiveStop &&
-      !isStopFoldBreakout(stops[stops.length - 1])
-    ? stops.length - 1
-    : stops.length;
   const segments: ProgressiveStepSegment<T>[] = [];
   const pushVisible = (items: readonly T[]) => {
     const previous = segments.at(-1);
@@ -462,13 +454,13 @@ export function partitionProgressiveTurnSteps<
     else segments.push({ kind: "visible", stops: [...items] });
   };
   for (let index = 0; index < stops.length;) {
-    if (index < foldableLimit && !isStopFoldBreakout(stops[index])) {
+    if (!isStopFoldBreakout(stops[index])) {
       const start = index;
-      while (index < foldableLimit && !isStopFoldBreakout(stops[index])) {
+      while (index < stops.length && !isStopFoldBreakout(stops[index])) {
         index++;
       }
       const stretch = stops.slice(start, index);
-      if (countNonCompletionStops(stretch) >= 2) {
+      if (shouldFoldCompletedStretch(stretch)) {
         const key = start === 0
           ? owner
           : `${owner}:after:${stops[start - 1].id ?? start}`;
@@ -747,11 +739,7 @@ export function shouldCompactTurnSteps(
   settled: boolean,
   stops: readonly StopFact[],
 ): boolean {
-  return settled && stops.reduce(
-        (count, stop) =>
-          count + (stop.completion ? 0 : turnPathStopCount(stop)),
-        0,
-      ) >= 2;
+  return settled && shouldFoldCompletedStretch(stops);
 }
 
 export function isFoldableIntervalRow(
