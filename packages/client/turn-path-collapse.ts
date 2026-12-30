@@ -265,17 +265,22 @@ export function formatTurnPathBadgeTooltip(
   return lines.join("\n");
 }
 
+/** Fold hover labels describe elapsed work, not its start time of day. */
+export function formatFoldHoverDuration(
+  durationMs: number | undefined,
+): string | undefined {
+  return durationMs !== undefined && Number.isFinite(durationMs) &&
+      durationMs >= 0
+    ? elapsed(durationMs).text
+    : undefined;
+}
+
 /** Format combined elapsed duration hover tooltip for fold pin and footsteps count. */
 export function formatFoldDurationTooltip(
   title: string,
   durationMs: number | undefined,
-  timing?: string,
 ): string {
-  const duration = durationMs !== undefined && Number.isFinite(durationMs) &&
-      durationMs >= 0
-    ? elapsed(durationMs).text
-    : UNKNOWN_TIME;
-  return `${title} - ${timing || duration}`;
+  return `${title} - ${formatFoldHoverDuration(durationMs) ?? UNKNOWN_TIME}`;
 }
 
 /** Overall wall-clock span, including gaps and untimed intermediate stops.

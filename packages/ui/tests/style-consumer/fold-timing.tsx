@@ -8,9 +8,9 @@ const start = Date.parse("2026-12-29T13:29:00-08:00");
 const stops: TurnPathStop[] = [
   {
     id: "a",
-    kind: "tool",
-    label: "Read",
-    preview: "Read",
+    kind: "tool-search",
+    label: "Search",
+    preview: "Search",
     startedAt: start,
     durationMs: 1000,
   },

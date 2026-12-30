@@ -75,6 +75,15 @@ export function shouldAcceptFocusTooltip(
 type Point = { x: number; y: number };
 type Reason = "pointer" | "keyboard";
 
+export function movedBeyondDwellJitter(
+  origin: Point | undefined,
+  next: Point,
+  thresholdPx = 2,
+): boolean {
+  return !origin ||
+    Math.hypot(next.x - origin.x, next.y - origin.y) > thresholdPx;
+}
+
 /** Delegated arbitration, with scheduling/DOM observation injected at the edge. */
 export function createTooltipSession(options: {
   canShow(element: HTMLElement): boolean;
@@ -91,6 +100,7 @@ export function createTooltipSession(options: {
 }) {
   let pointerTarget: HTMLElement | undefined;
   let pointerPos: Point | undefined;
+  let dwellOrigin: Point | undefined;
   let focusTarget: HTMLElement | undefined;
   let activeTarget: HTMLElement | undefined;
   let activeHelp: TooltipHelp | undefined;
@@ -100,6 +110,7 @@ export function createTooltipSession(options: {
   let disposed = false;
 
   function cancelOpen() {
+    dwellOrigin = undefined;
     options.intent.cancel();
   }
   function closed() {
@@ -165,6 +176,7 @@ export function createTooltipSession(options: {
   }
   function rest(target: HTMLElement) {
     cancelOpen();
+    dwellOrigin = pointerPos;
     options.intent.rest(target);
   }
   function rested() {
@@ -186,7 +198,9 @@ export function createTooltipSession(options: {
       if (next) present(next, "pointer");
       else options.intent.leave("pointerleave");
     } else if (!next) cancelOpen();
-    else if (changed || moving) rest(next);
+    else if (changed || moving && movedBeyondDwellJitter(dwellOrigin, point)) {
+      rest(next);
+    }
   }
   function pointerOut(relatedTarget: EventTarget | null) {
     if (relatedTarget) return;
@@ -210,10 +224,11 @@ export function createTooltipSession(options: {
   function scroll(target: EventTarget | null) {
     if (!isRelevantScrollTarget(target, activeTarget ?? pointerTarget)) return;
     if (pointerPos && (openedBy === "pointer" || !visible)) {
+      const previous = pointerTarget;
       pointerTarget = resolve(options.hitTest(pointerPos));
       if (visible) present(pointerTarget, "pointer", true);
-      else if (pointerTarget) rest(pointerTarget);
-      else cancelOpen();
+      else if (!pointerTarget) cancelOpen();
+      else if (pointerTarget !== previous) rest(pointerTarget);
     } else hide();
   }
   function dispose() {

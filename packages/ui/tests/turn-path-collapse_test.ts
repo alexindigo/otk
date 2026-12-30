@@ -4,6 +4,8 @@ import {
   type ActivityGroup,
   aggregateTurnPathBadges,
   createTranscriptProjection,
+  formatFoldDurationTooltip,
+  formatFoldHoverDuration,
   isCollapsibleSilentTurn,
   isFoldableIntervalRow,
   isReplyTurnSettled,
@@ -75,6 +77,25 @@ const action: Part = {
     time: { start: 0, end: 1 },
   },
 };
+
+Deno.test("2.423: fold summaries expose elapsed-only hover labels", async () => {
+  const { summarizeTurnStepStops } = await import(
+    "../components/turn-path-collapse.ts"
+  );
+  const summary = summarizeTurnStepStops([
+    {
+      kind: "tool-search",
+      label: "Search",
+      startedAt: 1_700_000_000_000,
+      durationMs: 125200,
+    },
+  ]);
+  assertEquals(formatFoldHoverDuration(summary.durationMs), "2m 5.2s");
+  assertEquals(
+    formatFoldDurationTooltip(stepFoldLabel(summary.count), summary.durationMs),
+    "1 step - 2m 5.2s",
+  );
+});
 
 Deno.test("2.417: shell, delegation and todo yield three distinct badges in single-turn and multi-turn folds", async () => {
   const { summarizeTurnStepStops } = await import(
