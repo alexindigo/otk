@@ -6,6 +6,7 @@ import {
   type ToolDetailOwner,
   type ToolDetailState,
 } from "@otk/client";
+import { formatToolPaths } from "./paths.ts";
 
 /** Copy the same authoritative result the tool body displays, not its preview. */
 export function toolOutputCopyText(call: ToolCall): string | undefined {
@@ -16,7 +17,7 @@ export function toolOutputCopyText(call: ToolCall): string | undefined {
     case "skill":
       return result.text || undefined;
     case "paths":
-      return result.paths.join("\n") || undefined;
+      return formatToolPaths(result.paths) || undefined;
     default:
       return call.output || undefined;
   }

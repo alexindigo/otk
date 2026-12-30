@@ -13,6 +13,7 @@ import {
   loadToolOutput,
   toolOutputCopyText,
 } from "../components/tools/copy-output.ts";
+import { formatToolPaths } from "../components/tools/paths.ts";
 
 function call(output?: string, outputContent?: ToolResult): ToolCall {
   return {
@@ -26,6 +27,20 @@ function call(output?: string, outputContent?: ToolResult): ToolCall {
     outputContent,
   };
 }
+
+Deno.test("formatToolPaths preserves empty, single and ordered path lists", () => {
+  assertEquals(formatToolPaths([]), "");
+  assertEquals(formatToolPaths(["/a.ts"]), "/a.ts");
+  const paths = [
+    "/project/a b.ts",
+    "C:\\project\\b.ts",
+    "/project/a b.ts",
+  ] as const;
+  assertEquals(
+    formatToolPaths(paths),
+    "/project/a b.ts\nC:\\project\\b.ts\n/project/a b.ts",
+  );
+});
 
 Deno.test("toolOutputCopyText selects the displayed result instead of a raw preview", () => {
   const long = "x".repeat(20000);
