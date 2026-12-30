@@ -31,6 +31,9 @@ export type PromptTextControl = {
 };
 
 type Props = {
+  id?: string;
+  autofocus?: boolean;
+  layout?: "fill";
   value: Draft;
   editable: boolean;
   labelID: string;
@@ -309,7 +312,8 @@ export default function PromptText(props: Props): View {
       {(_key) => (
         <ScrollRegion
           as="div"
-          id="otk-prompt-input"
+          id={props.id ?? "otk-prompt-input"}
+          autofocus={props.autofocus}
           axis="y"
           class="otk-prompt-input"
           role="textbox"
@@ -371,7 +375,9 @@ export default function PromptText(props: Props): View {
   );
   return (
     <EditorPlaceholder
-      class="otk-prompt-text"
+      class={props.layout === "fill"
+        ? "otk-prompt-text is-expanded"
+        : "otk-prompt-text"}
       text={props.placeholder}
       empty={props.value.input === "" && !preedit()}
     >

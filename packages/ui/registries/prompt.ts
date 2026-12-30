@@ -34,6 +34,8 @@ export interface PromptProps {
   onJoin?(): void;
   context?: PromptSelectionContext["context"];
   onChange(value: DraftChange): Draft;
+  /** Capture the shown draft for work that may finish after navigation. */
+  captureDraftWriter?(): PromptProps["onChange"];
   captureSend?(draft: Draft): DraftSendCapture;
   onSubmit(
     parts: PromptPart[],
@@ -68,6 +70,7 @@ export interface ComposerBindings extends SessionPorts {
   ): Draft;
   /** Finish already admitted work against its retained, session-bound draft. */
   settleDraft: ComposerBindings["change"];
+  captureDraftWriter(): PromptProps["onChange"];
   selection(): { start: number; end: number };
   caret(): number;
   focus(event: import("../keyboard/focus.ts").ComposerFocusEvent): void;

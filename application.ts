@@ -46,6 +46,7 @@ import {
   prefsOptions,
   PromptLedger,
   protectedConfigPaths,
+  ReadAdmission,
   registerAgents,
   registerCommands,
   registerFiles,
@@ -103,6 +104,7 @@ import { WebSocketPeerTransport } from "./core/peers/websocket.ts";
 import { TerminalHost } from "./core/terminals/host.ts";
 import { TerminalMux } from "./core/terminals/mux.ts";
 import { InlineImages } from "./core/files/inline-images.ts";
+import { LocalFileHttp } from "./core/files/local-file-http.ts";
 import { ImageRoots } from "./core/files/image-roots.ts";
 import { terminalDataDirectory } from "./core/terminals/env.ts";
 import {
@@ -784,12 +786,21 @@ export async function startApplication(
           owner.descriptor.protectedLocalPaths ?? []
         ),
     });
+    const fileReads = new ReadAdmission(undefined, cfg.images.concurrency);
+    const fileDirectory = async (id: string, signal: AbortSignal) =>
+      (await rpc.context.sessionDirectories([id], signal))[id];
+    const localFiles = new LocalFileHttp({
+      files,
+      limits: cfg.images,
+      reads: fileReads,
+      directory: fileDirectory,
+    });
     const inlineImages = new InlineImages({
       files,
       limits: cfg.images,
       concurrency: cfg.images.concurrency,
-      directory: async (id, signal) =>
-        (await rpc.context.sessionDirectories([id], signal))[id],
+      reads: fileReads,
+      directory: fileDirectory,
       attachment: (input, signal) => {
         const target = rpc.context.sessionTarget(input.sessionID);
         if (target.available === false) {
@@ -908,6 +919,7 @@ export async function startApplication(
       requested: digests.requested,
       terminals: terminalSockets,
       inlineImages,
+      localFiles,
       peerTransport,
       bindInstanceLifecycle: containers?.configured() || adapterSettings?.live
         ? (lifecycle) => {

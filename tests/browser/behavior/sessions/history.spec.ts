@@ -4,6 +4,7 @@ import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import type { TestState } from "../../fixtures/test-state.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
+import { editorBox, expectEditor } from "../../support/prompt.ts";
 
 type Session = { id: string; directory: string };
 async function sessions(state: TestState) {
@@ -347,7 +348,7 @@ test("sessions.history-guard", tags, async ({ isolatedState: state, page }) => {
   await selected(page, a);
   await openProject(page, b);
   await page.getByRole("button", { name: "Edit prompt", exact: true }).click();
-  const editor = page.locator("textarea[name=editor]");
+  const editor = editorBox(page);
   await editor.fill("Keep this unsaved editor text");
   // The modal deliberately makes the real toolbar inert; dispatch activation
   // straight to its button to exercise the same binding with the editor live.
@@ -363,7 +364,7 @@ test("sessions.history-guard", tags, async ({ isolatedState: state, page }) => {
   await expect(toolbar(page).forward).toBeEnabled();
   await toolbar(page).forward.click();
   await selected(page, b);
-  await expect(editor).toHaveValue("Keep this unsaved editor text");
+  await expectEditor(page, "Keep this unsaved editor text");
   expect(dialogs).toEqual([]);
 });
 

@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { expectPrompt, promptBox } from "../../support/prompt.ts";
+import {
+  editorBox,
+  expectEditor,
+  expectPrompt,
+  promptBox,
+} from "../../support/prompt.ts";
 import { send } from "../../pages/primary-action.ts";
 import { expect, test } from "../../fixtures/evidence.ts";
 import { isolatedTest } from "../../fixtures/isolated.ts";
@@ -164,7 +169,7 @@ test(
     await expectPrompt(input, "Unsent work");
     await page.getByRole("button", { name: "Edit prompt", exact: true })
       .click();
-    const editor = page.locator("textarea[name=editor]");
+    const editor = editorBox(page);
     await editor.fill("Unsaved editor bytes");
     // 2.159 (D54): history keeps the session's editor without a native prompt.
     const dialogs: string[] = [];
@@ -178,7 +183,7 @@ test(
     await expectPrompt(input, "");
     await page.goForward();
     await expect(page).toHaveURL(new RegExp(`${b.id}$`));
-    await expect(editor).toHaveValue("Unsaved editor bytes");
+    await expectEditor(page, "Unsaved editor bytes");
     await page.locator(".otk-editor").getByRole("button", {
       name: "Save",
       exact: true,

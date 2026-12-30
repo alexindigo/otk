@@ -1,6 +1,130 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
-import { createImagePreview } from "../components/image-preview.ts";
+import { createRoot, createSignal, flush } from "solid-js";
+import {
+  createImagePreview,
+  observeImagePreview,
+  useImagePreviewObservation,
+} from "../components/image-preview.ts";
+
+function verifyImageObservationLifetime(): void {
+  const viewport = {} as HTMLDivElement;
+  const first = {} as HTMLImageElement;
+  const second = {} as HTMLImageElement;
+  const calls: unknown[] = [];
+  let observations = 0, leases = 0;
+  const mounted = createRoot((dispose) => {
+    const [image, setImage] = createSignal<HTMLImageElement>();
+    useImagePreviewObservation(
+      () => viewport,
+      image,
+      (element, node) =>
+        observeImagePreview(element, node, (target) => {
+          assertEquals(target, viewport);
+          leases++;
+          return {
+            owner: {
+              observe(content) {
+                observations++;
+                calls.push(content);
+                return () => {
+                  observations--;
+                  calls.push(["unobserve", content]);
+                };
+              },
+            },
+            release() {
+              leases--;
+              calls.push("release viewport");
+            },
+          };
+        }),
+    );
+    return { dispose, setImage };
+  });
+  try {
+    flush();
+    assertEquals([observations, leases], [0, 0]);
+    // Like a DOM ref, the signal setter runs without a reactive owner.
+    mounted.setImage(first);
+    flush();
+    assertEquals([observations, leases], [1, 1]);
+    mounted.setImage(second);
+    flush();
+    assertEquals([observations, leases], [1, 1]);
+    assertEquals(calls, [
+      first,
+      ["unobserve", first],
+      "release viewport",
+      second,
+    ]);
+    mounted.setImage(undefined);
+    flush();
+    assertEquals([observations, leases], [0, 0]);
+    mounted.setImage(first);
+    flush();
+    assertEquals([observations, leases], [1, 1]);
+  } finally {
+    mounted.dispose();
+  }
+  assertEquals([observations, leases], [0, 0]);
+  assertEquals(calls, [
+    first,
+    ["unobserve", first],
+    "release viewport",
+    second,
+    ["unobserve", second],
+    "release viewport",
+    first,
+    ["unobserve", first],
+    "release viewport",
+  ]);
+}
+
+if (import.meta.main) {
+  verifyImageObservationLifetime();
+} else {
+  Deno.test("image preview replacement and unmount release observations and viewport leases", async () => {
+    // Select Solid's reactive runtime without a browser, DOM shim or JSX renderer.
+    const result = await new Deno.Command(Deno.execPath(), {
+      args: [
+        "run",
+        "--allow-env=COMPANION_CENSUS",
+        "--conditions=browser",
+        import.meta.filename!,
+      ],
+    }).output();
+    assertEquals(result.code, 0, new TextDecoder().decode(result.stderr));
+  });
+}
+
+Deno.test("image preview observes zoomed image extents through the existing viewport owner and releases both leases", () => {
+  const viewport = {} as HTMLDivElement;
+  const image = {} as HTMLImageElement;
+  const calls: unknown[] = [];
+  const release = observeImagePreview(viewport, image, (element) => {
+    calls.push(element);
+    return {
+      owner: {
+        observe(content) {
+          calls.push(content);
+          return () => calls.push("content released");
+        },
+      },
+      release() {
+        calls.push("viewport released");
+      },
+    };
+  });
+  assertEquals(calls, [viewport, image]);
+  release();
+  assertEquals(calls, [
+    viewport,
+    image,
+    "content released",
+    "viewport released",
+  ]);
+});
 
 Deno.test("image preview owns fit, actual size, zoom, panning and source retirement", () => {
   const image = {

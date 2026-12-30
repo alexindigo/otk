@@ -15,6 +15,7 @@ import { inboxBrowserFixture } from "./inbox-browser.ts";
 import { consumerAssets } from "./consumer-builds.ts";
 import { publicUiScenario } from "./public-ui-scenario.ts";
 import { menusMessages } from "./menus-data.ts";
+import { filePreviewMessages } from "./file-preview-messages.ts";
 import { nativeBinary, nativeVersion } from "./native.ts";
 import { resources } from "./resources.ts";
 import { WsClient } from "./ws-client.ts";
@@ -158,8 +159,10 @@ export async function menusScenario(profile: Profile) {
     : await inboxBrowserFixture(
       root,
       [],
-      profile === "contract-menus-content" ||
-        profile === "contract-menus-work-reveal"
+      profile === "contract-menus-files"
+        ? { "tstv1-otk": await filePreviewMessages(root) }
+        : profile === "contract-menus-content" ||
+            profile === "contract-menus-work-reveal"
         ? { "tstv1-otk": menusMessages }
         : {},
       profile === "contract-menus-context"

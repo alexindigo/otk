@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { expect, type Page } from "@playwright/test";
+import { expect, type Locator, type Page } from "@playwright/test";
 import type { TestState } from "../fixtures/test-state.ts";
 import { openSession } from "../fixtures/wire.ts";
 import { prompt } from "./transcript.ts";
@@ -63,4 +63,11 @@ export async function imagePreview(state: TestState, page: Page) {
   const dialog = page.getByRole("dialog", { name: "a.svg", exact: true });
   await expect(dialog).toBeVisible();
   return dialog;
+}
+
+export async function previewFrame(dialog: Locator) {
+  await expect(dialog).toHaveAttribute("data-size", "editor");
+  const surface = dialog.locator(".otk-surface.is-dialog");
+  await expect(surface).toHaveClass(/is-full-height/);
+  return (await surface.boundingBox())!;
 }

@@ -64,6 +64,7 @@ import {
   composerReveal,
   observeComposerVisibility,
 } from "./prompt/focus-visibility.ts";
+import { captureDraftSettlement } from "./prompt/draft-settlement.ts";
 
 const JOIN_LABEL = "Join the conversation";
 const joinAction = {
@@ -93,8 +94,7 @@ export default function Composer(
     [armed, setArmed] = createSignal(false),
     [caret, setCaret] = createSignal(0);
   let active = true, text: PromptTextControl | undefined;
-  // Capture the session-bound writer: a late send/upload must never edit a
-  // replacement session, and must still finish updating its retained draft.
+  // Live edits follow the shown draft; async operations capture their writer.
   const write = props.onChange;
   const edits = createDraftEdits(write);
   const ports = useCommandPorts();
@@ -146,7 +146,7 @@ export default function Composer(
   const releases: (() => void)[] = [];
   const selection = () =>
     text?.selection() ?? draftCaret(props.value.input.length);
-  const settleDraft = (
+  const writeDraft = (
     update: DraftChange,
     caret?: number | ((draft: Draft) => number | undefined),
   ) => {
@@ -163,8 +163,13 @@ export default function Composer(
     }
     return draft;
   };
+  const settleDraft: ComposerBindings["settleDraft"] = (update, caret) => {
+    edits.settle(update);
+    return writeDraft(update, caret);
+  };
+  const captureDraftWriter = () => captureDraftSettlement(props, edits.settle);
   const change: ComposerBindings["change"] = (update, caret) =>
-    props.suspended ? write((draft) => draft) : settleDraft(update, caret);
+    props.suspended ? write((draft) => draft) : writeDraft(update, caret);
   const apply = (edit: DraftEdit, before: DraftSelection) => {
     if (!editable()) return before;
     primary.input(edit.kind === "replace" ? edit.text : null);
@@ -182,6 +187,7 @@ export default function Composer(
       onSubmit: props.onSubmit,
       change,
       settleDraft,
+      captureDraftWriter,
       caret,
       active: () => active,
       collapsed,

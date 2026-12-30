@@ -1,19 +1,27 @@
 /* SPDX-License-Identifier: LGPL-3.0-only */
 .otk-image-view {
-  display: grid;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
   min-inline-size: 0;
+  min-block-size: 0;
   gap: var(--space-2);
 }
 .otk-image-viewport {
-  max-block-size: min(62vh, 650px);
+  min-block-size: 0;
   border-radius: var(--radius-row);
   background: var(--otk-bg);
+}
+.otk-image-viewport:not([data-zoomed]) {
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  align-items: center;
 }
 .otk-image-viewport:not([data-zoomed]) img {
   display: block;
   margin-inline: auto;
   max-width: 100%;
-  max-height: min(62vh, 650px);
+  max-height: 100%;
   object-fit: contain;
 }
 .otk-image-viewport[data-zoomed] {
@@ -26,6 +34,14 @@
 .otk-image-viewport img {
   display: block;
   user-select: none;
+}
+.otk-image-scroll {
+  flex: 1;
+  min-block-size: 0;
+}
+.otk-image-controls,
+.otk-image-facts {
+  flex: none;
 }
 .otk-image-viewport[data-zoomed] img {
   max-inline-size: none;

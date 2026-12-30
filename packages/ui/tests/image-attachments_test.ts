@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals } from "@std/assert";
 import {
+  createDrafts,
   type Draft,
   emptyDraft,
   insertChip,
@@ -10,6 +11,7 @@ import {
 import { upload } from "../components/prompt/attachments.ts";
 import { type ComposerBindings, PromptRegistry } from "../registries/prompt.ts";
 import { registerAttachmentsPrompt } from "../features/prompt/attachments.tsx";
+import { dropAttachmentsInto } from "../features/prompt/attachments.tsx";
 
 function composer(
   input: string,
@@ -36,6 +38,7 @@ function composer(
     },
     change,
     settleDraft: change,
+    captureDraftWriter: () => change,
     selection: () => ({ start, end }),
     fail(error: unknown) {
       throw error;
@@ -177,4 +180,44 @@ Deno.test("an image drop with a stale caret inside an image chip preserves both 
       mention: { start: 10, end: 18, text: "@new.png" },
     },
   ]);
+});
+
+Deno.test("upload settlement uses the initiating draft even when the live composer changes sessions", async () => {
+  const drafts = createDrafts();
+  let key = "local/one";
+  const change: ComposerBindings["change"] = (update) =>
+    drafts.writer(key)(update);
+  const ctx = {
+    change,
+    settleDraft: change,
+    captureDraftWriter: () => drafts.writer(key),
+    selection: () => ({ start: 0, end: 0 }),
+    fail(error: unknown) {
+      throw error;
+    },
+  };
+  const work = dropAttachmentsInto(ctx, [
+    new File(["first"], "one.png", { type: "image/png" }),
+    new File(["second"], "two.png", { type: "image/png" }),
+  ]);
+  const inserted = drafts.current(key);
+  assert(inserted.chips.every((chip) => chip.pending));
+  key = "local/two";
+  const other = drafts.writer(key)({
+    ...emptyDraft(),
+    input: "Keep this draft",
+  });
+  await work;
+  assertEquals(drafts.current(key), other);
+  const settled = drafts.current("local/one");
+  assertEquals(settled.input, inserted.input);
+  assertEquals(settled.chips.map((chip) => chip.pending), [false, false]);
+  assertEquals(
+    settled.chips.map((chip) =>
+      chip.part.kind === "file" && chip.part.source === "upload"
+        ? chip.part.dataBase64
+        : undefined
+    ),
+    ["Zmlyc3Q=", "c2Vjb25k"],
+  );
 });

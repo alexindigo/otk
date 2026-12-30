@@ -635,7 +635,7 @@ export interface ContextAction {
   confirm?: string;
   unsettled?: true;
 }
-/** Two innermost thing groups, then the nearest area; app only without a thing. */
+/** Two innermost thing groups; area is a fallback, app only without a thing. */
 export function contextGroups(
   commands: CommandHub,
   targets: readonly ContextTarget[],
@@ -649,7 +649,9 @@ export function contextGroups(
   )
     .filter((actions) => actions.length).slice(0, 2);
   const area = targets.find((target) => target.area);
-  if (area) groups.push(commands.contextActions(area, false, context));
+  if (!groups.length && area) {
+    groups.push(commands.contextActions(area, false, context));
+  }
   if (!concrete.length) {
     groups.push(
       commands.contextActions({ kind: "app", data: undefined }, false, context),

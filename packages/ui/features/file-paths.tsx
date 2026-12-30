@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
+  canOpenLocalFileInNewTab,
   type CommandHub,
   type FileFacts,
   folderCommand,
   imageReason,
+  localFileUrl,
   type PathMention,
   RequestFailure,
   type SidecarConnection,
@@ -101,6 +103,28 @@ export function registerFileCommands(
       }
     },
   });
+  const openTab = commands.register({
+    id: "file.openTab",
+    title: "Open in new tab",
+    description: "File - open this file safely in a browser tab.",
+    category: "Transcript",
+    arguments: { type: "object" },
+    context: { kind: "file", order: 15 },
+    availability: (_context, target?: FileTarget) =>
+      canOpenLocalFileInNewTab(target) ? { available: true } : {
+        available: false,
+        hidden: true,
+        reason: "No file selected",
+      },
+    run(_context, target: FileTarget) {
+      const url = localFileUrl({
+        api: connection(target.sidecarId).base,
+        sessionID: target.sessionID,
+        path: target.mention.path,
+      });
+      globalThis.open(url, "_blank", "noopener,noreferrer");
+    },
+  });
   const copy = commands.register({
     id: "file.copyPath",
     title: "Copy path",
@@ -136,6 +160,7 @@ export function registerFileCommands(
   return () => {
     folder();
     copy();
+    openTab();
     open();
   };
 }

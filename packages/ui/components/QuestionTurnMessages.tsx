@@ -5,10 +5,14 @@ import type { QuestionTranscriptTurn } from "@otk/client";
 import Message from "./Message.tsx";
 import { QuestionCallRecord } from "./QuestionAnswers.tsx";
 import { isSettledQuestion } from "./question-answers.ts";
+import { questionTurnLeadingWork } from "./turn-path-collapse.ts";
 import "./QuestionTurnMessages.css" with { type: "text" };
 
 export default function QuestionTurnMessages(props: {
   turns: readonly QuestionTranscriptTurn[];
+  leadingOwner?: string;
+  leadingStops?: ComponentProps<typeof Message>["leadingStops"];
+  renderLeadingRows?: ComponentProps<typeof Message>["renderLeadingRows"];
   messageProps: Pick<
     ComponentProps<typeof Message>,
     | "sidecarId"
@@ -41,7 +45,11 @@ export default function QuestionTurnMessages(props: {
           <Message
             {...props.messageProps}
             {...(index() === props.turns.length - 1 ? props.replyFooter : {})}
-            ownerID={`question-turn:${turn().boundary.firstID}`}
+            {...questionTurnLeadingWork(
+              index(),
+              props,
+              `question-turn:${turn().boundary.firstID}`,
+            )}
             message={turn().message}
             segments={turn().segments}
             lastID={turn().boundary.lastID}

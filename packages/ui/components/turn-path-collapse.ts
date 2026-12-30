@@ -18,6 +18,48 @@ export {
   turnPathStopCount,
 };
 
+/** The reply and its leading native rows share one chronological step run. */
+export function preReplyTurnPathStops(
+  leading: readonly TurnPathStop[] = [],
+  own: readonly TurnPathStop[] = [],
+): readonly TurnPathStop[] {
+  return leading.length ? [...leading, ...own] : own;
+}
+
+/** A native reply's leading work belongs only to its first question slice. */
+export function questionTurnLeadingWork<Row>(
+  index: number,
+  input: {
+    leadingOwner?: string;
+    leadingStops?: readonly TurnPathStop[];
+    renderLeadingRows?(): Row;
+  },
+  sliceOwner: string,
+): {
+  ownerID: string;
+  leadingStops?: readonly TurnPathStop[];
+  renderLeadingRows?(): Row;
+} {
+  return index === 0
+    ? {
+      ownerID: input.leadingOwner ?? sliceOwner,
+      leadingStops: input.leadingStops,
+      renderLeadingRows: input.renderLeadingRows,
+    }
+    : { ownerID: sliceOwner };
+}
+
+/** Whole leading rows render once even when a breakout splits their stops. */
+export function firstLeadingTurnPathSegment(
+  segments: readonly { stops: readonly Pick<TurnPathStop, "id">[] }[],
+  leading: readonly Pick<TurnPathStop, "id">[] = [],
+): number {
+  const ids = new Set(leading.map((stop) => stop.id));
+  return segments.findIndex((segment) =>
+    segment.stops.some((stop) => ids.has(stop.id))
+  );
+}
+
 export function summarizeTurnStepStops(
   stops: readonly (
     & Pick<

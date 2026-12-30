@@ -8,7 +8,7 @@ const inlineText = (items: Inline[]): string =>
     return "\n";
   }).join("");
 /** Source-owned plain text for message copying, independent of rendered DOM. */
-export const blocksText = (blocks: Block[]): string =>
+export const blocksText = (blocks: readonly Block[]): string =>
   blocks.map((block): string => {
     if ("inline" in block) return inlineText(block.inline);
     if (block.b === "code") return block.text;
@@ -23,3 +23,8 @@ export const blocksText = (blocks: Block[]): string =>
     }
     return "";
   }).join("\n\n");
+
+/** Copy the visible quote prose without outer blank whitespace or Markdown. */
+export function blockquoteCopyText(blocks: readonly Block[]): string {
+  return blocksText(blocks).trim();
+}

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
-import { insertChip } from "../draft-content.ts";
+import { insertChip, patchDraftOrEditorChip } from "../draft-content.ts";
 import { createDraftEdits, draftCaret } from "../draft-edits.ts";
 import { createDrafts, emptyDraft } from "../drafts.ts";
 
@@ -44,4 +44,41 @@ Deno.test("an IME commit can't replace a newer draft or rewind a recall", () => 
   }, draftCaret(1));
   edits.apply({ kind: "undo" }, draftCaret(recall.input.length));
   assertEquals(write((current) => current), recall);
+});
+
+Deno.test("draft settlement reconciles past and future chip facts without replaying text or ranges", () => {
+  for (const redo of [false, true]) {
+    const write = createDrafts().writer("edit");
+    const inserted = insertChip(emptyDraft(), 0, 0, "@f", {
+      kind: "file",
+      source: "upload",
+      name: "f",
+      mime: "image/png",
+      dataBase64: "",
+    });
+    const chip = { ...inserted.chips[0], pending: true };
+    const original = { ...inserted, chips: [chip] };
+    write(redo ? emptyDraft() : original);
+    const edits = createDraftEdits(write);
+    if (redo) {
+      edits.record(emptyDraft(), original, draftCaret(0));
+      write(original);
+      edits.apply({ kind: "undo" }, draftCaret(original.input.length));
+    } else edits.apply({ kind: "remove", id: chip.id }, draftCaret(0));
+    const settle = (draft: import("../drafts.ts").Draft) =>
+      patchDraftOrEditorChip(draft, chip.id, {
+        pending: false,
+        validation: "upload-size",
+      });
+    edits.settle(settle);
+    write(settle);
+    assertEquals(write((draft) => draft).chips, []);
+    edits.apply({ kind: redo ? "redo" : "undo" }, draftCaret(0));
+    assertEquals(write((draft) => draft).chips, [{
+      ...chip,
+      pending: false,
+      validation: "upload-size",
+    }]);
+    assertEquals(write((draft) => draft).input, original.input);
+  }
 });

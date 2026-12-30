@@ -5,8 +5,9 @@ import {
   countLabel,
   elapsed,
   formatFoldDurationTooltip,
+  formatFoldHoverDuration,
   type SilentTurnFold,
-  silentTurnFoldLabel,
+  silentTurnFoldRowKeys,
   stepFoldLabel,
   type TurnPathBadge,
   UNKNOWN_TIME,
@@ -17,14 +18,14 @@ import {
   transcriptDisclosureIdentity,
 } from "../features/transcript-context.tsx";
 import { FootstepsIcon } from "./ChromeIcons.tsx";
-import Clock, { clockText, useClockDay } from "./Clock.tsx";
+import Clock from "./Clock.tsx";
 import { isKnownClockInstant } from "./clock-day.ts";
 import { BoundDisclosure, useDisclosure } from "./Disclosure.tsx";
 import TimeText from "./TimeText.tsx";
 import { tooltip } from "./tooltip.ts";
 import { TurnPathFoldPin, TurnPathMark } from "./TurnPath.tsx";
 import { summarizeTurnStepStops } from "./turn-path-collapse.ts";
-import { formatTurnPathTiming, type TurnPathStop } from "./turn-path.ts";
+import type { TurnPathStop } from "./turn-path.ts";
 
 function FoldBadges(props: {
   badges: readonly TurnPathBadge[];
@@ -78,15 +79,9 @@ function TurnPathFoldDisclosure(props: {
   const firstSource = sourceRegion(() => props.messageIDs?.[0] ?? "");
   const lastSource = sourceRegion(() => props.messageIDs?.at(-1) ?? "");
   const hasStepsLead = () => props.stepsCount !== undefined;
-  const today = useClockDay();
-  const hoverTiming = () =>
-    formatTurnPathTiming(
-      props.startedAt,
-      props.durationMs,
-      (at) => clockText(at, false, today?.()),
-    );
+  const hoverTiming = () => formatFoldHoverDuration(props.durationMs);
   const durationTooltip = () =>
-    formatFoldDurationTooltip(props.title, props.durationMs, hoverTiming());
+    formatFoldDurationTooltip(props.title, props.durationMs);
   const hasTrailingFacts = () =>
     Boolean(props.errors) || props.cost !== undefined;
   let button: HTMLButtonElement | undefined;
@@ -272,12 +267,13 @@ export default function TurnPathFold(props: {
   showCost: boolean;
   renderRow(rowKey: string): Element;
 }): Element {
+  const summary = createMemo(() => summarizeTurnStepStops(props.fold.stops));
   return (
     <TurnPathFoldDisclosure
       kind="turnPathFold"
       owner={props.fold.key}
-      title={silentTurnFoldLabel(props.fold.turns.length)}
-      stepsCount={props.fold.turns.length}
+      title={stepFoldLabel(summary().count)}
+      stepsCount={summary().count}
       messageIDs={props.messageIDs}
       startedAt={props.fold.startedAt}
       errors={props.fold.errors}
@@ -288,28 +284,8 @@ export default function TurnPathFold(props: {
       connectBelow={props.connectBelow}
     >
       {() => (
-        <For each={props.fold.turns} keyed={(turn) => turn.key}>
-          {(turn, index) => (
-            <TurnPathFoldDisclosure
-              kind="turnPathTurn"
-              owner={turn().key}
-              title={`Turn ${index() + 1}`}
-              startedAt={turn().startedAt}
-              errors={turn().errors}
-              durationMs={turn().durationMs}
-              showDuration
-              badges={turn().badges}
-              connectAbove
-              connectBelow={props.connectBelow ||
-                index() + 1 < props.fold.turns.length}
-            >
-              {() => (
-                <For each={turn().rowKeys}>
-                  {(key) => props.renderRow(key)}
-                </For>
-              )}
-            </TurnPathFoldDisclosure>
-          )}
+        <For each={silentTurnFoldRowKeys(props.fold)}>
+          {(key) => props.renderRow(key)}
         </For>
       )}
     </TurnPathFoldDisclosure>

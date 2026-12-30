@@ -136,7 +136,7 @@ export interface Draft {
   model?: ModelRef;
   /** Missing means inherit; an own undefined value means explicitly Default. */
   variant?: string;
-  editor?: { text: string; chipID?: string };
+  editor?: { text: string; chipID?: string; chips?: Chip[] };
 }
 type DraftSelection = Pick<Draft, "agent" | "model" | "variant" | "slot">;
 type ChoiceField = keyof DraftSelection;
@@ -216,7 +216,11 @@ export function draftEditorDirty(
 ): boolean {
   const editor = draft.editor;
   if (!editor) return false;
-  if (!editor.chipID) return editor.text !== draft.input;
+  if (!editor.chipID) {
+    return editor.text !== draft.input ||
+      editor.chips !== undefined &&
+        JSON.stringify(editor.chips) !== JSON.stringify(draft.chips);
+  }
   const part = draft.chips.find((chip) => chip.id === editor.chipID)?.part;
   return part?.kind !== "text" || editor.text !== part.text;
 }
@@ -292,6 +296,14 @@ function mergeRecalledDraft(current: Draft, recalled: Draft): Draft {
   const recovered = recalled.chips.map((chip) =>
     ids.has(chip.id) ? { ...chip, id: randomID() } : chip
   );
+  const staged = current.editor && !current.editor.chipID
+    ? mergeRecalledDraft({
+      ...current,
+      input: current.editor.text,
+      chips: current.editor.chips ?? current.chips,
+      editor: undefined,
+    }, recalled)
+    : undefined;
   return {
     ...current,
     input: prefix + current.input,
@@ -305,12 +317,11 @@ function mergeRecalledDraft(current: Draft, recalled: Draft): Draft {
         }
       ),
     ],
-    ...(current.editor && !current.editor.chipID
+    ...(staged
       ? {
         editor: {
-          text: recalled.input +
-            (recalled.input && current.editor.text ? "\n\n" : "") +
-            current.editor.text,
+          text: staged.input,
+          chips: staged.chips,
         },
       }
       : {}),
@@ -554,7 +565,9 @@ export function createDrafts(
     if (!database || restoringFiles) return;
     const live = new Set<string>();
     const retain = (key: string, draft?: Draft) => {
-      for (const chip of draft?.chips ?? []) {
+      for (
+        const chip of [...draft?.chips ?? [], ...draft?.editor?.chips ?? []]
+      ) {
         const p = chip.part;
         if (
           p.kind !== "file" || p.source !== "upload" || chip.pending ||
@@ -776,7 +789,7 @@ export function createDrafts(
       ...current,
       input: append(current.input),
       ...(current.editor && !current.editor.chipID
-        ? { editor: { text: append(current.editor.text) } }
+        ? { editor: { ...current.editor, text: append(current.editor.text) } }
         : {}),
     }));
   }

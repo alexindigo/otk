@@ -12,7 +12,7 @@ export default function EditorPlaceholder(props: {
   const id = createUniqueId();
   return (
     <div class={["otk-editor-placeholder", props.class]}>
-      {props.children(id)}
+      <div class="otk-editor-placeholder-content">{props.children(id)}</div>
       <span
         id={id}
         class="otk-editor-placeholder-hint"

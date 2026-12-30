@@ -267,6 +267,56 @@ export function recalledChip(
       : {}),
   };
 }
+/** Opening arbitrary replacement text cannot retain the old inline ranges. */
+export function editorOpenDraft(draft: Draft, initialText?: string): Draft {
+  return {
+    ...draft,
+    editor: {
+      text: initialText ?? draft.input,
+      chips: initialText !== undefined && initialText !== draft.input
+        ? draft.chips.filter((chip) => !inlineChip(chip))
+        : [...draft.chips],
+    },
+  };
+}
+
+export function editorDraftView(draft: Draft): Draft {
+  return {
+    ...draft,
+    input: draft.editor?.text ?? draft.input,
+    chips: draft.editor?.chips ?? draft.chips,
+  };
+}
+
+export function applyEditorDraftChange(
+  draft: Draft,
+  update: (view: Draft) => Draft,
+): Draft {
+  if (!draft.editor || draft.editor.chipID) return draft;
+  const next = update(editorDraftView(draft));
+  return { ...draft, editor: { text: next.input, chips: next.chips } };
+}
+
+/** Uploads keep their identity across Save; removed/cancelled chips stay gone. */
+export function patchDraftOrEditorChip(
+  draft: Draft,
+  id: string,
+  value: Partial<Chip>,
+): Draft {
+  const patch = (chips: Chip[]) =>
+    chips.map((chip) => chip.id === id ? { ...chip, ...value } : chip);
+  const committed = draft.chips.some((chip) => chip.id === id);
+  const staged = draft.editor?.chips?.some((chip) => chip.id === id);
+  if (!committed && !staged) return draft;
+  return {
+    ...draft,
+    ...(committed ? { chips: patch(draft.chips) } : {}),
+    ...(staged
+      ? { editor: { ...draft.editor!, chips: patch(draft.editor!.chips!) } }
+      : {}),
+  };
+}
+
 export function editorSave(draft: Draft): Draft {
   const editor = draft.editor;
   if (!editor) return draft;
@@ -287,6 +337,13 @@ export function editorSave(draft: Draft): Draft {
         part: { kind: "text" as const, text: editor.text },
       }].sort(inDraftOrder),
     };
+  }
+  if (editor.chips !== undefined) {
+    return replaceDraftContent(draft, {
+      input: editor.text,
+      mode: draft.mode,
+      chips: editor.chips,
+    });
   }
   let cursor = 0;
   const chips = draft.chips.flatMap((chip) => {

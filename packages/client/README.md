@@ -1917,6 +1917,15 @@ consumer. The plain Deno consumer in `tests/reuse/commands_test.ts` uses this
 public entry to update independent selected counters, resolve aliases and
 release ownership.
 
+`localFileUrl({api, sessionID, path})` builds `/api/local-file` from the owning
+sidecar connection's API base, preserving its prefix and encoding the file path.
+`canOpenLocalFileInNewTab` admits existing files, including PDFs with no in-app
+preview, but not directories. The authenticated endpoint applies the same
+LocalFiles boundary and shared read admission as previews and inline images.
+Images retain their safe image MIME; PDFs use `application/pdf`; all UTF-8 text,
+including HTML and scripts, is served as sandboxed `text/plain`, never
+executable app-origin content. Unknown binary files are rejected.
+
 Commands may contribute
 `context: {kind, title?, items?, arguments?, order?, destructive?, confirm?}`.
 The kind is feature-owned (a string or a list of shared kinds for one action),
@@ -1928,14 +1937,15 @@ the target data for a single action). `contextActions({kind, data})` exposes
 data-only available actions without exposing callbacks. Targets may declare
 `area: true` for an enclosing application region, through the same target
 contract and kinds. `contextGroups(hub, targets)` keeps the first two nonempty
-innermost non-area groups, followed by the nearest area's group. The app group
-follows only when no non-area target was hit, including on area-only empty
-space. An unavailable non-area target still suppresses app actions. Empty groups
-are omitted. Shared action keys appear only in their most specific group, so an
-action available both in an area and the app (such as New session) is listed
-once. Destructive actions sort last; numeric order breaks ties inside each
-section. `runContext(action)` binds invocation to the exact registration that
-projected the action, then reprojects the current choices and rechecks
+innermost non-area groups. The nearest area's group is a fallback only when no
+concrete target produced actions; it never trails file/link/message actions. The
+app group follows only when no non-area target was hit, including on area-only
+empty space. An unavailable non-area target still suppresses app actions. Empty
+groups are omitted. Shared action keys appear only in their most specific group,
+so an action available both in an area and the app (such as New session) is
+listed once. Destructive actions sort last; numeric order breaks ties inside
+each section. `runContext(action)` binds invocation to the exact registration
+that projected the action, then reprojects the current choices and rechecks
 availability before ordinary execution. A released owner cannot invoke a
 replacement with the same command ID. Subscribe and reproject captured targets
 while a menu is open; data and availability can change independently of a
