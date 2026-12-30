@@ -20,6 +20,10 @@ export interface ClientLifecycle {
     options?: { signal?: AbortSignal },
   ): () => void;
   onOnline(listener: () => void): () => void;
+  /** The browser's underlying network changed, when supported. */
+  onNetworkChange?(listener: () => void): () => void;
+  /** The page was shown, including restoration from the back-forward cache. */
+  onPageShow?(listener: (persisted: boolean) => void): () => void;
   /** The page is hidden or navigated away (`pagehide`). */
   onPageHide?(listener: () => void): () => void;
   /** The page is about to unload (`beforeunload`). */
@@ -57,9 +61,42 @@ const pageLifecycle: ClientLifecycle = {
       options?.signal,
     ),
   onOnline: (listener) => onGlobal(globalThis, "online", listener),
+  onNetworkChange: (listener) =>
+    onGlobal(
+      (globalThis.navigator as { connection?: EventTarget } | undefined)
+        ?.connection,
+      "change",
+      listener,
+    ),
+  onPageShow: (listener) =>
+    onGlobal(
+      globalThis,
+      "pageshow",
+      (event) => listener(Boolean((event as PageTransitionEvent).persisted)),
+    ),
   onPageHide: (listener) => onGlobal(globalThis, "pagehide", listener),
   onPageExit: (listener) => onGlobal(globalThis, "beforeunload", listener),
 };
+
+/** Network-return hints share one owner lifetime, independent of outage phase. */
+export function observeNetworkReturn(
+  lifecycle: ClientLifecycle,
+  onReturn: (reason: "online" | "visible" | "network" | "pageshow") => void,
+): () => void {
+  const releases = [
+    lifecycle.onOnline(() => onReturn("online")),
+    lifecycle.onVisibilityChange(() => {
+      if (lifecycle.visibility() === "visible") onReturn("visible");
+    }),
+    lifecycle.onNetworkChange?.(() => onReturn("network")),
+    lifecycle.onPageShow?.((persisted) => {
+      if (persisted) onReturn("pageshow");
+    }),
+  ];
+  return () => {
+    for (const release of releases) release?.();
+  };
+}
 
 /** The page itself. Globals are resolved at each use, exactly as owners did
  * before, so one instance serves the whole page. */

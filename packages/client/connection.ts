@@ -46,6 +46,7 @@ import {
   browserEnvironment,
   type ClientEnvironment,
   type EnvironmentTimer,
+  observeNetworkReturn,
 } from "./environment.ts";
 import {
   autoUpgradeKey,
@@ -351,12 +352,13 @@ export class SidecarConnection {
   #controller?: AbortController;
   readonly #environment: ClientEnvironment;
   #retry?: EnvironmentTimer;
+  #retryNotBefore = 0;
   #silence?: EnvironmentTimer;
   #cancelAttachment?: () => void;
   #grace?: () => void;
   #cancelCheck?: () => void;
   #checking?: AbortController;
-  #stopCheckEvents?: () => void;
+  readonly #stopNetworkEvents: () => void;
   #continuity: ServerContinuity;
   #memory: ContinuityMemory;
   /** The automatic upgrade target this page already attempted. */
@@ -638,6 +640,10 @@ export class SidecarConnection {
       fetcher: options.fetcher,
       policy: this.#policy,
     });
+    this.#stopNetworkEvents = observeNetworkReturn(
+      environment.lifecycle,
+      () => this.#onNetworkReturn(),
+    );
     this.sink.continuity?.(this.#continuity);
     this.#startGrace();
   }
@@ -933,6 +939,7 @@ export class SidecarConnection {
           attachment.confirmsViews = frame.viewAcknowledgements;
           if (!current()) return;
           this.#welcomed = true;
+          this.#retryNotBefore = 0;
           this.#cancelAttachment?.();
           this.#cancelAttachment = undefined;
           if (
@@ -1067,6 +1074,11 @@ export class SidecarConnection {
   }
   #schedule(retryAfter = 0, feedback?: Feedback): void {
     if (this.#stopped) return;
+    const now = this.#environment.now();
+    this.#retryNotBefore = Math.max(
+      this.#retryNotBefore,
+      retryAfter > 0 ? now + retryAfter : 0,
+    );
     this.#publish(lost(this.#continuity, this.#environment.now()));
     this.#startGrace();
     const attempt = this.#attempt++;
@@ -1074,7 +1086,7 @@ export class SidecarConnection {
       this.#retry = this.#environment.setTimeout(
         () => void this.connect(),
         Math.max(
-          retryAfter,
+          this.#retryNotBefore - now,
           Math.min(
             this.#policy.retrybase * 2 ** Math.min(attempt, 30),
             this.#policy.retrymax,
@@ -1105,21 +1117,29 @@ export class SidecarConnection {
         this.#grace = undefined;
         const next = graceElapsed(this.#continuity);
         if (next.kind !== "unreachable") return;
-        const { lifecycle } = this.#environment;
-        const online = () => void this.#checkNow();
-        const visible = () => {
-          if (lifecycle.visibility() === "visible") online();
-        };
-        const stopOnline = lifecycle.onOnline(online);
-        const stopVisible = lifecycle.onVisibilityChange(visible);
-        this.#stopCheckEvents = () => {
-          stopOnline();
-          stopVisible();
-        };
         this.#scheduleCheck(next, next.since);
       },
       this.#environment,
     );
+  }
+  #onNetworkReturn(): void {
+    if (this.#stopped || this.#reloading) return;
+    const { outage } = this.#continuity;
+    if (outage && outage.check.kind !== "back") void this.#checkNow();
+    if (
+      !shouldWakePendingRetry({
+        stopped: this.#stopped,
+        reloading: this.#reloading,
+        welcomed: this.#welcomed,
+        connecting: this.#controller !== undefined,
+        retryPending: this.#retry !== undefined,
+        now: this.#environment.now(),
+        retryNotBefore: this.#retryNotBefore,
+      })
+    ) return;
+    this.#environment.clearTimeout(this.#retry);
+    this.#retry = undefined;
+    void this.connect();
   }
   #scheduleCheck(state: ServerContinuity, since: number, attempts = 0): void {
     const delay = Math.min(
@@ -1175,6 +1195,7 @@ export class SidecarConnection {
   }
   #wakeReconnect(): void {
     if (
+      this.#environment.now() < this.#retryNotBefore ||
       !shouldWakeReconnect({
         reloading: this.#reloading,
         stopped: this.#stopped,
@@ -1194,8 +1215,6 @@ export class SidecarConnection {
     this.#cancelCheck = undefined;
     this.#checking?.abort();
     this.#checking = undefined;
-    this.#stopCheckEvents?.();
-    this.#stopCheckEvents = undefined;
   }
   #publishReached(next: ServerContinuity): void {
     this.#stopChecks();
@@ -1226,6 +1245,9 @@ export class SidecarConnection {
     this.#environment.clearTimeout(this.#retry);
     this.#environment.clearTimeout(this.#silence);
     this.#retry = undefined;
+    if (this.#stopped || this.#environment.now() >= this.#retryNotBefore) {
+      this.#retryNotBefore = 0;
+    }
     this.#welcomed = false;
     this.attention.resetPermissionScopes();
     this.requests.disconnect();
@@ -1303,6 +1325,7 @@ export class SidecarConnection {
   }
   stop(): void {
     this.#stopped = true;
+    this.#stopNetworkEvents();
     this.#stopChecks();
     this.#clearGrace();
     this.#retire();
@@ -1313,6 +1336,21 @@ export class SidecarConnection {
     this.requests.stop();
     void this.http.stop();
   }
+}
+
+/** A network hint may bypass local backoff, never the server's retry floor. */
+export function shouldWakePendingRetry(input: {
+  stopped: boolean;
+  reloading: boolean;
+  welcomed: boolean;
+  connecting: boolean;
+  retryPending: boolean;
+  now: number;
+  retryNotBefore: number;
+}): boolean {
+  return !input.stopped && !input.reloading && !input.welcomed &&
+    !input.connecting && input.retryPending &&
+    input.now >= input.retryNotBefore;
 }
 
 /** Decide whether a reachable health probe should cancel backoff and wake WS connect immediately. */

@@ -3,6 +3,7 @@ import { standardPermissionOptions } from "../../../tests/fixtures/permission-op
 import { assert, assertEquals } from "@std/assert";
 import { PROTOCOL_VERSION, type ServerFrame } from "@otk/protocol";
 import { ManualClock } from "../../../tests/support/manual-clock.ts";
+import { manualEnvironment } from "../../../tests/support/manual-environment.ts";
 import { fixtureMessagePolicy } from "../../../tests/support/message-pages.ts";
 import {
   bootstrapFetch,
@@ -13,11 +14,463 @@ import {
   orderedReconnectSubscriptions,
   reachedContinuity,
   shouldDropStaleEpochFrame,
+  shouldWakePendingRetry,
   shouldWakeReconnect,
   SidecarConnection,
 } from "../connection.ts";
+import { browserEnvironment, observeNetworkReturn } from "../environment.ts";
 import { createReload, ReloadRefused } from "../reload.ts";
 import type { ServerContinuity } from "../server-continuity.ts";
+
+/** Optional browser signals without changing the legacy manual lifecycle. */
+function networkReturnEnvironment() {
+  const environment = manualEnvironment();
+  const network = new Set<() => void>();
+  const pageshow = new Set<(persisted: boolean) => void>();
+  return {
+    ...environment,
+    lifecycle: {
+      ...environment.lifecycle,
+      onNetworkChange(listener: () => void) {
+        network.add(listener);
+        return () => void network.delete(listener);
+      },
+      onPageShow(listener: (persisted: boolean) => void) {
+        pageshow.add(listener);
+        return () => void pageshow.delete(listener);
+      },
+    },
+    changeNetwork() {
+      for (const listener of [...network]) listener();
+    },
+    showPage(persisted: boolean) {
+      for (const listener of [...pageshow]) listener(persisted);
+    },
+    get optionalListeners() {
+      return network.size + pageshow.size;
+    },
+  };
+}
+
+/** Real bootstrap failures with explicitly driven reconnect and health results. */
+function retryWakePage(options: {
+  retrybase?: number;
+  reload?(): Promise<void>;
+} = {}) {
+  const environment = networkReturnEnvironment();
+  const counts = { session: 0, health: 0, socket: 0 };
+  const states: ServerContinuity[] = [];
+  const statuses: string[] = [];
+  let retryAfter = 0, healthReachable = false;
+  let auth: "failed" | "ready" | "login required" | "setup required" = "failed";
+  const bootstraps = new Map(
+    (["ready", "login required", "setup required"] as const).map((state) => [
+      state,
+      bootstrapFetch({
+        authenticated: state !== "login required",
+        setupRequired: state === "setup required",
+        authType: "password",
+        principal: "fixture",
+        requests: fixtureRequests(),
+      }),
+    ]),
+  );
+  let back = Promise.withResolvers<void>();
+  const sockets: {
+    readyState: number;
+    onopen?(): void;
+    onmessage?(event: { data: string }): void;
+    onclose?(): void;
+    close(): void;
+    send(): void;
+  }[] = [];
+  const connection = new SidecarConnection("http://example.test", {
+    status(value) {
+      statuses.push(value);
+    },
+    continuity(value) {
+      states.push(value);
+      if (value.outage?.check.kind === "back") back.resolve();
+    },
+    frame() {},
+  }, {
+    environment,
+    policy: {
+      ...fixtureRequestPolicy,
+      retrybase: options.retrybase ?? 30_000,
+    },
+    reload: options.reload,
+    fetcher(input, init) {
+      if (String(input).endsWith("/health")) {
+        counts.health++;
+        return Promise.resolve(
+          new Response(null, { status: healthReachable ? 200 : 503 }),
+        );
+      }
+      if (String(input).endsWith("/session")) counts.session++;
+      if (auth === "failed") {
+        return Promise.resolve(
+          new Response(null, {
+            status: 503,
+            headers: retryAfter > 0
+              ? { "Retry-After": String(retryAfter / 1000) }
+              : undefined,
+          }),
+        );
+      }
+      return bootstraps.get(auth)!(input, init);
+    },
+    socket() {
+      counts.socket++;
+      const socket = {
+        readyState: WebSocket.OPEN,
+        close() {},
+        send() {},
+      };
+      sockets.push(socket);
+      return socket as unknown as WebSocket;
+    },
+  });
+  const attempts: ReturnType<SidecarConnection["connect"]>[] = [];
+  const connect = connection.connect.bind(connection);
+  connection.connect = (discovered) => {
+    const attempt = connect(discovered);
+    attempts.push(attempt);
+    return attempt;
+  };
+  return {
+    environment,
+    connection,
+    counts,
+    states,
+    statuses,
+    sockets,
+    attempts,
+    setAuth(value: typeof auth) {
+      auth = value;
+    },
+    setRetryAfter(ms: number) {
+      retryAfter = ms;
+    },
+    setHealthReachable() {
+      healthReachable = true;
+    },
+    nextBack() {
+      back = Promise.withResolvers<void>();
+      return back.promise;
+    },
+  };
+}
+
+Deno.test("observeNetworkReturn filters visibility and restoration and releases every signal", () => {
+  const environment = networkReturnEnvironment();
+  const reasons: string[] = [];
+  const release = observeNetworkReturn(
+    environment.lifecycle,
+    (reason) => reasons.push(reason),
+  );
+  assertEquals(environment.optionalListeners, 2);
+  environment.goOnline();
+  environment.setVisibility("hidden");
+  environment.setVisibility("visible");
+  environment.changeNetwork();
+  environment.showPage(false);
+  environment.showPage(true);
+  assertEquals(reasons, ["online", "visible", "network", "pageshow"]);
+  release();
+  release();
+  assertEquals(environment.optionalListeners, 0);
+  environment.goOnline();
+  environment.setVisibility("hidden");
+  environment.setVisibility("visible");
+  environment.changeNetwork();
+  environment.showPage(true);
+  assertEquals(reasons, ["online", "visible", "network", "pageshow"]);
+  assertEquals(environment.clock.pending, 0);
+});
+
+Deno.test("observeNetworkReturn accepts lifecycles without optional browser signals", () => {
+  const environment = manualEnvironment();
+  const reasons: string[] = [];
+  const release = observeNetworkReturn(
+    environment.lifecycle,
+    (reason) => reasons.push(reason),
+  );
+  environment.goOnline();
+  environment.setVisibility("hidden");
+  environment.setVisibility("visible");
+  release();
+  environment.goOnline();
+  assertEquals(reasons, ["online", "visible"]);
+  assertEquals(environment.clock.pending, 0);
+});
+
+Deno.test("browser network and pageshow subscriptions resolve optional globals and release listeners", () => {
+  const lifecycle = browserEnvironment().lifecycle;
+  const navigator = globalThis.navigator;
+  const original = Object.getOwnPropertyDescriptor(navigator, "connection");
+  const network = new EventTarget();
+  const seen: (string | boolean)[] = [];
+  let releaseNetwork: (() => void) | undefined;
+  let releasePage: (() => void) | undefined;
+  try {
+    Object.defineProperty(navigator, "connection", {
+      configurable: true,
+      value: undefined,
+    });
+    lifecycle.onNetworkChange!(() => seen.push("unsupported"))();
+    Object.defineProperty(navigator, "connection", { value: network });
+    releaseNetwork = lifecycle.onNetworkChange!(() => seen.push("network"));
+    releasePage = lifecycle.onPageShow!((persisted) => seen.push(persisted));
+    network.dispatchEvent(new Event("change"));
+    for (const persisted of [false, true]) {
+      globalThis.dispatchEvent(
+        Object.assign(new Event("pageshow"), { persisted }),
+      );
+    }
+    globalThis.dispatchEvent(new Event("pageshow"));
+    assertEquals(seen, ["network", false, true, false]);
+    releaseNetwork();
+    releasePage();
+    network.dispatchEvent(new Event("change"));
+    globalThis.dispatchEvent(
+      Object.assign(new Event("pageshow"), { persisted: true }),
+    );
+    assertEquals(seen, ["network", false, true, false]);
+  } finally {
+    releaseNetwork?.();
+    releasePage?.();
+    if (original) Object.defineProperty(navigator, "connection", original);
+    else Reflect.deleteProperty(navigator, "connection");
+  }
+});
+
+Deno.test("shouldWakePendingRetry requires a pending idle retry at or beyond the server floor", () => {
+  const eligible = {
+    stopped: false,
+    reloading: false,
+    welcomed: false,
+    connecting: false,
+    retryPending: true,
+    now: 100,
+    retryNotBefore: 100,
+  };
+  assert(shouldWakePendingRetry(eligible));
+  assert(shouldWakePendingRetry({ ...eligible, retryNotBefore: 0 }));
+  assert(!shouldWakePendingRetry({ ...eligible, now: 99 }));
+  for (const state of ["stopped", "reloading", "welcomed", "connecting"]) {
+    assert(!shouldWakePendingRetry({ ...eligible, [state]: true }), state);
+  }
+  assert(!shouldWakePendingRetry({ ...eligible, retryPending: false }));
+});
+
+Deno.test("network return wakes pre-grace retry without waiting for the backoff deadline", async () => {
+  const page = retryWakePage();
+  using _timers = page.environment.clock.install();
+  try {
+    await page.connection.connect();
+    assertEquals(page.counts.session, 1);
+    assertEquals(page.states.at(-1)?.kind, "away");
+    page.environment.goOnline();
+    assertEquals(page.attempts.length, 2);
+    await page.attempts.at(-1);
+    assertEquals(page.counts.session, 2);
+    assertEquals(page.counts.health, 0);
+    assertEquals(page.environment.now(), 0);
+  } finally {
+    page.connection.stop();
+    assertEquals(page.environment.clock.pending, 0);
+  }
+});
+
+Deno.test("network and health returns respect Retry-After then wake at its floor", async () => {
+  const page = retryWakePage();
+  using _timers = page.environment.clock.install();
+  try {
+    page.setRetryAfter(20_000);
+    await page.connection.connect();
+    page.environment.advance(1000);
+    page.environment.goOnline();
+    assertEquals(page.counts, { session: 1, health: 0, socket: 0 });
+    page.environment.advance(9000);
+    page.setHealthReachable();
+    const back = page.nextBack();
+    page.environment.goOnline();
+    await back;
+    assertEquals(page.states.at(-1)?.outage?.check.kind, "back");
+    assertEquals(page.counts, { session: 1, health: 1, socket: 0 });
+    page.environment.advance(9999);
+    page.environment.goOnline();
+    assertEquals(page.counts.session, 1);
+    page.setRetryAfter(0);
+    page.environment.advance(1);
+    page.environment.goOnline();
+    assertEquals(page.attempts.length, 2);
+    await page.attempts.at(-1);
+    assertEquals(page.counts.session, 2);
+    // The expired floor is not renewed when the next failure has no header.
+    page.environment.goOnline();
+    await page.attempts.at(-1);
+    assertEquals(page.counts.session, 3);
+  } finally {
+    page.connection.stop();
+    assertEquals(page.environment.clock.pending, 0);
+  }
+});
+
+Deno.test("failed rapid attempts preserve an unexpired Retry-After floor for signals and timers", async () => {
+  const page = retryWakePage({ retrybase: 1000 });
+  using _timers = page.environment.clock.install();
+  try {
+    page.setRetryAfter(20_000);
+    await page.connection.connect();
+    page.environment.advance(1000);
+    page.setRetryAfter(0);
+    await page.connection.connect();
+    page.environment.goOnline();
+    assertEquals(page.counts.session, 2);
+    page.environment.advance(18_999);
+    assertEquals(page.counts.session, 2);
+    page.environment.advance(1);
+    assertEquals(page.attempts.length, 3);
+    await page.attempts.at(-1);
+    assertEquals(page.counts.session, 3);
+  } finally {
+    page.connection.stop();
+    assertEquals(page.environment.clock.pending, 0);
+  }
+});
+
+Deno.test("online and visible wake failed connects after health reported back and stopped checks", async () => {
+  const page = retryWakePage();
+  using _timers = page.environment.clock.install();
+  try {
+    await page.connection.connect();
+    page.environment.advance(10_000);
+    page.setHealthReachable();
+    await page.connection.reload();
+    await page.attempts.at(-1);
+    assertEquals(page.states.at(-1)?.outage?.check.kind, "back");
+    assertEquals(page.counts, { session: 2, health: 1, socket: 0 });
+    page.environment.goOnline();
+    await page.attempts.at(-1);
+    assertEquals(page.counts.session, 3);
+    page.environment.setVisibility("hidden");
+    assertEquals(page.counts.session, 3);
+    page.environment.setVisibility("visible");
+    await page.attempts.at(-1);
+    assertEquals(page.counts.session, 4);
+    assertEquals(page.counts.health, 1);
+    assertEquals(page.environment.now(), 10_000);
+  } finally {
+    page.connection.stop();
+    assertEquals(page.environment.clock.pending, 0);
+  }
+});
+
+Deno.test("network changes and persisted pageshow wake pending retries and coalesce during connect", async () => {
+  const page = retryWakePage();
+  using _timers = page.environment.clock.install();
+  try {
+    await page.connection.connect();
+    page.environment.showPage(false);
+    assertEquals(page.counts.session, 1);
+    page.environment.changeNetwork();
+    assertEquals(page.attempts.length, 2);
+    page.environment.goOnline();
+    page.environment.showPage(true);
+    assertEquals(
+      page.attempts.length,
+      2,
+      "an active connect is never replaced",
+    );
+    await page.attempts.at(-1);
+    page.environment.showPage(false);
+    assertEquals(page.counts.session, 2);
+    page.environment.showPage(true);
+    await page.attempts.at(-1);
+    assertEquals(page.counts.session, 3);
+  } finally {
+    page.connection.stop();
+    assertEquals(page.environment.clock.pending, 0);
+    assertEquals(page.environment.optionalListeners, 0);
+  }
+});
+
+for (const state of ["stopped", "login required", "setup required"] as const) {
+  Deno.test(`network return never wakes ${state} connections or adds idle timers`, async () => {
+    const page = retryWakePage();
+    using _timers = page.environment.clock.install();
+    try {
+      if (state !== "stopped") page.setAuth(state);
+      await page.connection.connect();
+      if (state === "stopped") page.connection.stop();
+      else assertEquals(page.statuses.at(-1), state);
+      assertEquals(page.environment.clock.pending, 0);
+      page.environment.goOnline();
+      page.environment.setVisibility("hidden");
+      page.environment.setVisibility("visible");
+      page.environment.changeNetwork();
+      page.environment.showPage(false);
+      page.environment.showPage(true);
+      page.environment.advance(60_000);
+      assertEquals(page.counts, { session: 1, health: 0, socket: 0 });
+      assertEquals(page.environment.clock.pending, 0);
+    } finally {
+      page.connection.stop();
+      assertEquals(page.environment.optionalListeners, 0);
+    }
+  });
+}
+
+Deno.test("network return never wakes a client-outdated connection", async () => {
+  const page = retryWakePage();
+  using _timers = page.environment.clock.install();
+  try {
+    page.setAuth("ready");
+    await page.connection.connect();
+    const socket = page.sockets.at(-1)!;
+    socket.onopen!();
+    socket.onmessage!({
+      data: JSON.stringify({ t: "welcome", protocol: PROTOCOL_VERSION + 1 }),
+    });
+    assertEquals(page.statuses.at(-1), "client outdated");
+    page.environment.goOnline();
+    page.environment.changeNetwork();
+    page.environment.setVisibility("hidden");
+    page.environment.setVisibility("visible");
+    page.environment.showPage(true);
+    assertEquals(page.counts, { session: 1, health: 0, socket: 1 });
+    assertEquals(page.environment.clock.pending, 0);
+  } finally {
+    page.connection.stop();
+  }
+});
+
+Deno.test("network return leaves retries alone while a reload checkpoint is active", async () => {
+  const reload = Promise.withResolvers<void>();
+  const page = retryWakePage({ reload: () => reload.promise });
+  using _timers = page.environment.clock.install();
+  try {
+    await page.connection.connect();
+    const reloading = page.connection.reload();
+    page.environment.goOnline();
+    page.environment.changeNetwork();
+    page.environment.setVisibility("hidden");
+    page.environment.setVisibility("visible");
+    page.environment.showPage(true);
+    assertEquals(page.counts.session, 1);
+    reload.resolve();
+    await reloading;
+    page.environment.goOnline();
+    await page.attempts.at(-1);
+    assertEquals(page.counts.session, 2);
+  } finally {
+    reload.resolve();
+    page.connection.stop();
+    assertEquals(page.environment.clock.pending, 0);
+  }
+});
 
 Deno.test("target capability and readiness survive a sibling reconnect", async () => {
   let send!: (value: unknown) => void;
