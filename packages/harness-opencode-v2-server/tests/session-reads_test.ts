@@ -329,6 +329,59 @@ Deno.test("V2 session get preserves activity, selection, staged revert and pendi
   }
 });
 
+Deno.test("V2 revert reconstructs inline image mentions and leaves old image files tag-free", async () => {
+  const mention = { start: 7, end: 26, text: "@pasted-image-1.png" };
+  const file = { name: "pasted-image-1.png", mime: "image/png", data: "eA==" };
+  const { adapter, signal, close } = fixture(function respond(url) {
+    if (url.pathname.endsWith("/message")) {
+      return page([{
+        id: "msg_base",
+        type: "user",
+        text: `Review ${mention.text}`,
+        time: { created: 8 },
+        files: [{ ...file, mention }, { ...file, name: "old.png" }],
+      }]);
+    }
+    return Response.json({
+      data: {
+        ...raw("ses_root"),
+        revert: { messageID: "msg_base", files: [] },
+      },
+    });
+  });
+  try {
+    const session =
+      (await adapter.sessions.get({ id: parent, purpose: "future" }, {
+        signal,
+      })).session;
+    assertEquals(session.revert?.prompt?.input, `Review ${mention.text}`);
+    assertEquals(session.revert?.prompt?.parts, [
+      { kind: "text", text: `Review ${mention.text}` },
+      {
+        kind: "file",
+        source: "history",
+        name: file.name,
+        mime: file.mime,
+        size: 1,
+        messageID: "msg_base",
+        partID: "file:0",
+        mention,
+      },
+      {
+        kind: "file",
+        source: "history",
+        name: "old.png",
+        mime: file.mime,
+        size: 1,
+        messageID: "msg_base",
+        partID: "file:1",
+      },
+    ]);
+  } finally {
+    await close();
+  }
+});
+
 Deno.test("V2 session list shares paging and cache with legacy callers, without dropping roots-only scope", async function list() {
   const queries: Record<string, string>[] = [];
   const { adapter, core, signal, close } = fixture(function respond(url) {

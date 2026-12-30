@@ -278,3 +278,48 @@ Deno.test("V2 global recall yields between bounded header chunks even when real 
     f.db.close();
   }
 });
+
+Deno.test("V2 history list and entry retain inline file mentions without adding tags to older prompts", async () => {
+  const f = fixture();
+  try {
+    const mention = { start: 7, end: 26, text: "@pasted-image-1.png" };
+    const file = {
+      name: "pasted-image-1.png",
+      mime: "image/png",
+      data: "eA==",
+    };
+    f.insert("image-inline", "user", 20, {
+      text: `Review ${mention.text}`,
+      files: [{ ...file, mention }],
+    });
+    f.insert("image-old", "user", 19, { text: "Review", files: [file] });
+    f.insert("image-malformed", "user", 18, {
+      text: "Review",
+      files: [{ ...file, mention: { start: -1, end: 3, text: "bad" } }],
+    });
+    const entries = await f.reader.list();
+    assertEquals(entries[0].parts[0], {
+      kind: "file",
+      source: "history",
+      messageID: "image-inline",
+      partID: "file:0",
+      name: file.name,
+      mime: file.mime,
+      size: 1,
+      mention,
+    });
+    assertEquals(
+      f.reader.entries([{
+        sessionID: ids.encode("one"),
+        messageID: "image-inline",
+      }])[0],
+      entries[0],
+    );
+    assertEquals(entries[1].input, "Review");
+    assertEquals(entries[1].parts[0].kind, "file");
+    assertEquals("mention" in entries[1].parts[0], false);
+    assertEquals("mention" in entries[2].parts[0], false);
+  } finally {
+    f.db.close();
+  }
+});

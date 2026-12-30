@@ -4,6 +4,7 @@ import { MAX_UPLOAD_BYTES, type PromptPart } from "@otk/protocol";
 import { RequestFailure } from "@otk/client";
 export async function upload(
   file: File,
+  name = file.name || "attachment",
 ): Promise<Extract<PromptPart, { source: "upload" }>> {
   if (file.size > MAX_UPLOAD_BYTES) {
     throw new RequestFailure({
@@ -20,7 +21,7 @@ export async function upload(
   return {
     kind: "file",
     source: "upload",
-    name: file.name || "attachment",
+    name,
     mime: file.type || "application/octet-stream",
     dataBase64: btoa(binary),
   };

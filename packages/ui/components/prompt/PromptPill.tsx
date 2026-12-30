@@ -7,9 +7,11 @@ import {
   ClipboardIcon,
   CloseIcon,
   FileIcon,
+  ImagesIcon,
   PersonIcon,
 } from "../ChromeIcons.tsx";
 import { tooltip } from "../tooltip.ts";
+import { inlineImageChip } from "@otk/client";
 import { type Chip, draftImageSource } from "./model.ts";
 import { forwardPillClick } from "./pill-click.ts";
 
@@ -76,7 +78,7 @@ export default function PromptPill(
         forwardPillClick(
           event.target instanceof Element ? event.target : undefined,
           openControl,
-          !!props.focusable && !!thumbnail(),
+          !!thumbnail(),
         )}
     >
       <span
@@ -84,11 +86,13 @@ export default function PromptPill(
         aria-hidden="true"
       >
         <Show
-          when={thumbnail()}
+          when={!inlineImageChip(props.chip) && thumbnail()}
           fallback={part().kind === "text"
             ? <ClipboardIcon />
             : part().kind === "agent"
             ? <PersonIcon />
+            : inlineImageChip(props.chip)
+            ? <ImagesIcon />
             : <FileIcon />}
         >
           {(source) => <img src={source()} alt="" />}

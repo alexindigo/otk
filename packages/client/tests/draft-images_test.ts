@@ -5,7 +5,9 @@ import {
   createDraftImages,
   type DraftImage,
   draftImageSource,
+  inlineImageChip,
 } from "../draft-images.ts";
+import { inlineChip, removeChip, serialize } from "../draft-content.ts";
 
 const part = {
   kind: "file",
@@ -84,6 +86,8 @@ Deno.test("image admission borrows the selected draft and publishes before readi
   });
   const accepted = dialog.run();
   assert(drafts.current(key).chips[0]?.pending);
+  assertEquals(drafts.current(key).input, "@review.png ");
+  assertEquals(drafts.current(key).chips[0].imageSourceKey, source.key);
   assert(closed);
   assertEquals((await accepted).kind, "shown");
   assert(focused);
@@ -135,18 +139,118 @@ Deno.test("retry replaces only the failed source chip and refuses another attemp
     assertEquals((await action.run()).kind, "shown");
     const [pending, other] = drafts.current(key).chips;
     assert(pending.pending);
-    assertEquals(pending.label, "Image 1");
+    assertEquals(pending.label, "@review-2.png");
+    assertEquals(drafts.current(key).input, "@review-2.png ");
     assertEquals(other.id, "other");
     assertEquals(drafts.current(key).chips.length, 2);
     assertEquals((await action.run()).kind, "refused");
     retry.resolve(part);
     await retry.promise;
     const [settled] = drafts.current(key).chips;
-    assertEquals(settled.part, part);
+    assertEquals(settled.part, { ...part, name: "review-2.png" });
     assertEquals(settled.validation, undefined);
     assertEquals(settled.pending, false);
     assert(!action.availability().available);
   } finally {
     dispose();
   }
+});
+
+Deno.test("inline image icon projection distinguishes pending, recalled, and tray attachments", () => {
+  const chip = { id: "image", label: "@review.png", part };
+  assertEquals(inlineImageChip(chip), false);
+  const inline = { ...chip, start: 0, end: chip.label.length };
+  assertEquals(inlineImageChip(inline), true);
+  assertEquals(
+    inlineImageChip({ ...inline, part: { ...part, dataBase64: "" } }),
+    true,
+  );
+  assertEquals(
+    inlineImageChip({
+      ...inline,
+      part: {
+        kind: "file",
+        source: "history",
+        name: part.name,
+        mime: part.mime,
+        size: 1,
+        messageID: "m",
+        partID: "p",
+      },
+    }),
+    true,
+  );
+  assertEquals(
+    inlineImageChip({ ...inline, part: { ...part, mime: "application/pdf" } }),
+    false,
+  );
+  assertEquals(
+    inlineImageChip({ ...inline, part: { kind: "text", text: "paste" } }),
+    false,
+  );
+});
+
+Deno.test("task images insert named inline tags and preserve names through byte resolution and retries", async () => {
+  const drafts = createDrafts(),
+    key = "local/images",
+    write = drafts.writer(key);
+  const images = createDraftImages(() => key);
+  images.mount(key, {
+    title: () => key,
+    draft: () => drafts.current(key),
+    collapsed: () => false,
+    suspended: () => false,
+    change: write,
+    settle: write,
+    focus() {},
+  });
+  write((draft) => ({ ...draft, input: "Review " }));
+  const first = Promise.withResolvers<typeof part>();
+  const second = Promise.withResolvers<typeof part>();
+  const action = (source: string, bytes: Promise<typeof part>) =>
+    images.action(() => ({
+      key: source,
+      name: "image.png",
+      mime: "image/png",
+      read: () => bytes,
+    }));
+  await action("first", first.promise).run();
+  await action("second", second.promise).run();
+  const admitted = drafts.current(key);
+  assertEquals(
+    admitted.input,
+    "Review @pasted-image-1.png @pasted-image-2.png ",
+  );
+  assert(admitted.chips.every(inlineChip));
+  first.resolve(part);
+  second.resolve(part);
+  await Promise.all([first.promise, second.promise]);
+  assertEquals(serialize(drafts.current(key))[2], {
+    ...part,
+    name: "pasted-image-2.png",
+    mention: { start: 27, end: 46, text: "@pasted-image-2.png" },
+  });
+  const failed = drafts.current(key).chips[0];
+  write((draft) => ({
+    ...draft,
+    chips: draft.chips.map((chip) =>
+      chip === failed ? { ...chip, validation: "upload-size" as const } : chip
+    ),
+  }));
+  const retry = Promise.withResolvers<typeof part>();
+  await action("first", retry.promise).run();
+  assertEquals(drafts.current(key).input, admitted.input);
+  assertEquals(drafts.current(key).chips[0].start, failed.start);
+  retry.resolve(part);
+  await retry.promise;
+  assertEquals(drafts.current(key).chips[0].part, {
+    ...part,
+    name: "pasted-image-1.png",
+  });
+  write((draft) => removeChip(draft, draft.chips[0].id));
+  const third = Promise.withResolvers<typeof part>();
+  await action("third", third.promise).run();
+  third.resolve(part);
+  await third.promise;
+  assertEquals(drafts.current(key).chips.at(-1)?.label, "@pasted-image-1.png");
 });
