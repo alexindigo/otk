@@ -54,8 +54,20 @@ function evictUnleasedImageCells(
     if (key === touched || cell.leases > 0) continue;
     cells.delete(key);
     cache.bytes -= cell.bytes;
+    cell.bytes = 0;
     onEvict?.(cell.src);
   }
+}
+
+function restoreLeasedImageCell(
+  cells: Map<string, ImageReadCell>,
+  key: string,
+  read: ImageReadCell,
+  updateBytes: () => void,
+): void {
+  if (read.leases !== 1 || cells.has(key)) return;
+  cells.set(key, read);
+  updateBytes();
 }
 
 /** Track browser image results without fetching the URL through a different policy. */
@@ -96,6 +108,9 @@ export function createImageReads(
     function isCurrent() {
       return cells.get(key) === read;
     }
+    function isActive() {
+      return isCurrent() || read.leases > 0;
+    }
     function updateBytes() {
       if (!isCurrent()) return;
       // These strings can alias each other, but stored fallback and acquired
@@ -109,7 +124,7 @@ export function createImageReads(
       evict(key);
     }
     function publish(next: ImageRead["state"]) {
-      if (!isCurrent()) return;
+      if (!isActive()) return;
       current = next;
       updateBytes();
       binding.update((s) => s.revision++);
@@ -120,19 +135,20 @@ export function createImageReads(
       publish({ tag: "loading", value: attempt });
     }
     function acquireEquivalent() {
+      if (!isActive()) return;
       usedEquivalent = true;
       attempt = { ...source, revision: attempt.revision + 1 };
       const captured = attempt;
       publish({ tag: "loading" });
       void acquire(source).then((src) => {
-        if (!isCurrent() || captured !== attempt) return;
+        if (!isActive() || captured !== attempt) return;
         if (src === null) return fail(captured, !stored);
         attempt = { src, revision: captured.revision };
         publish({ tag: "ready", value: attempt });
       }, () => fail(captured));
     }
     function fail(value: ImageReadAttempt, missing = false) {
-      if (!isCurrent() || attempt !== value || current.tag === "failed") return;
+      if (!isActive() || attempt !== value || current.tag === "failed") return;
       publish({
         tag: "failed",
         cause: source.attachment
@@ -168,6 +184,7 @@ export function createImageReads(
       },
       retain() {
         read.leases++;
+        restoreLeasedImageCell(cells, key, read, updateBytes);
         let released = false;
         return function release() {
           if (released) return;
@@ -182,7 +199,7 @@ export function createImageReads(
         else updateBytes();
       },
       start() {
-        if (!isCurrent() || started || current.tag !== "loading") return;
+        if (!isActive() || started || current.tag !== "loading") return;
         started = true;
         if (stored) presentStored(stored);
         else if (source.key) acquireEquivalent();
@@ -196,7 +213,7 @@ export function createImageReads(
         }
       },
       failed(value) {
-        if (!isCurrent() || attempt !== value || current.tag === "failed") {
+        if (!isActive() || attempt !== value || current.tag === "failed") {
           return;
         }
         if (stored && value.src !== stored && !usedStored) {

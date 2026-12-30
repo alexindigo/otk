@@ -185,6 +185,104 @@ Deno.test("image cache release can evict the just released oldest cell instead o
   assertEquals(evicted, ["aa"]);
 });
 
+Deno.test("image cache restores render-batch evictions on retain and budgets every later release", async () => {
+  const sources = ["aaa", "bbb", "ccc"].map((src) => ({ key: src, src }));
+  const pending = sources.map(() => Promise.withResolvers<string>());
+  const requested: string[] = [], evicted: string[] = [];
+  const reads = createImageReads(
+    (source) => {
+      requested.push(source.src);
+      return pending[sources.findIndex(({ src }) => src === source.src)]
+        .promise;
+    },
+    undefined,
+    {
+      maxBytes: 12,
+      onEvict: (src) => evicted.push(src),
+    },
+  );
+  // Construct all reads before any mount effect can retain them.
+  const batch = sources.map(reads);
+  assertEquals(evicted, ["aaa"]);
+  const releases = batch.map((read) => read.retain());
+  for (const read of batch) read.start();
+  assertEquals(requested, ["aaa", "bbb", "ccc"]);
+  assertEquals(evicted, ["aaa", "bbb", "ccc"]);
+  for (const [index, request] of pending.entries()) {
+    request.resolve(["AAAA", "BBBB", "CCCC"][index]);
+  }
+  await Promise.all(pending.map((request) => request.promise));
+  for (const [index, read] of batch.entries()) {
+    assertEquals(read.state.tag, "ready");
+    assertEquals(read.state.value?.src, ["AAAA", "BBBB", "CCCC"][index]);
+    assertStrictEquals(reads(sources[index]), read);
+  }
+  // Each leased cell holds 6 source bytes and 8 acquired bytes, over budget
+  // even by itself. Every final release must remove its entire 14 bytes.
+  for (const [index, release] of releases.entries()) {
+    release();
+    release();
+    assertEquals(
+      evicted,
+      ["aaa", "bbb", "ccc", ...["AAAA", "BBBB", "CCCC"].slice(0, index + 1)],
+    );
+  }
+  reads({ src: "dd" });
+  reads({ src: "eeee" });
+  assertEquals(evicted, ["aaa", "bbb", "ccc", "AAAA", "BBBB", "CCCC"]);
+  reads({ src: "f" });
+  assertEquals(evicted, ["aaa", "bbb", "ccc", "AAAA", "BBBB", "CCCC", "dd"]);
+});
+
+Deno.test("a retained evicted image can load beside its replacement without leaking cached bytes", async () => {
+  const pending = Promise.withResolvers<string>();
+  const requested: string[] = [], evicted: string[] = [];
+  const reads = createImageReads(
+    (source) => {
+      requested.push(source.src);
+      return pending.promise;
+    },
+    undefined,
+    {
+      maxBytes: 8,
+      onEvict: (src) => evicted.push(src),
+    },
+  );
+  const source = { key: "shared", src: "aa" };
+  const first = reads(source);
+  reads({ src: "bbb" });
+  const replacement = reads(source);
+  assertNotStrictEquals(replacement, first);
+  assertEquals(evicted, ["aa", "bbb"]);
+  const releaseReplacement = replacement.retain();
+  const releaseFirst = first.retain();
+  first.start();
+  assertEquals(requested, ["aa"]);
+  pending.resolve("AAAAAA");
+  await pending.promise;
+  assertEquals(first.state.tag, "ready");
+  assertEquals(first.state.value?.src, "AAAAAA");
+  assertStrictEquals(reads(source), replacement);
+  assertEquals(replacement.state, { tag: "loading" });
+  // Only the replacement's 4 bytes count, not the detached read's 16.
+  reads({ src: "bb" });
+  assertEquals(evicted, ["aa", "bbb"]);
+  reads({ src: "c" });
+  assertEquals(evicted, ["aa", "bbb", "bb"]);
+  first.failed(first.state.value!);
+  assertEquals(first.state.tag, "failed");
+  assertEquals(replacement.state, { tag: "loading" });
+  releaseFirst();
+  releaseFirst();
+  releaseReplacement();
+  assertEquals(evicted, ["aa", "bbb", "bb"]);
+  assertStrictEquals(reads(source), replacement);
+  reads({ src: "d" });
+  assertEquals(evicted, ["aa", "bbb", "bb"]);
+  reads({ src: "e" });
+  assertEquals(evicted, ["aa", "bbb", "bb", "c"]);
+});
+
 Deno.test("evicted image acquisition cannot publish stale bytes or resurrect its cache cell", async () => {
   const pending = Promise.withResolvers<string>();
   const evicted: string[] = [];
