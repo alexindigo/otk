@@ -591,6 +591,11 @@ export async function startApplication(
                 undefined;
         },
         taskDestination: (id) => inbox.taskDestination(id),
+        projectTasks: (directory) => inbox.activeProjectTasks(directory),
+        openedSessions: (directory, taskID) =>
+          inbox.openedSessionsForProject(directory, taskID),
+        taskSessions: (taskID, opened) =>
+          inbox.taskSessionStructures(taskID, opened),
       }),
     );
     sources.push(

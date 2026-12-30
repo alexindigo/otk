@@ -67,6 +67,7 @@ import {
   patchCachedProject,
   selectCachedProjectPreview,
   selectCachedSessionPreview,
+  selectWarmProjectDirectories,
 } from "./local-cache.ts";
 import {
   deliveredProjectTasks,
@@ -668,6 +669,70 @@ export function selectEagerCacheDirectories(input: {
   return best ? [best] : [];
 }
 
+/** Extract live opened session marks (`sessionID -> openedAt`) belonging to one
+ * project so `LocalCache` can restore all active task sessions on switch/reload. */
+export function projectOpenedSessions(input: {
+  scopes: ReadonlySet<string>;
+  tasks: readonly import("@otk/protocol").TaskRecord[];
+  entities:
+    | Readonly<Record<string, import("@otk/protocol").EntityState>>
+    | undefined;
+  entry(id: string):
+    | {
+      directory?: string;
+      parentID?: string;
+      hierarchy?: { rootID?: string };
+    }
+    | undefined;
+  record?(id: string): { directory?: string; parentID?: string } | undefined;
+}): Record<string, number | null> {
+  const result: Record<string, number | null> = {};
+  if (!input.entities) return result;
+  const openRoots = new Set<string>();
+  const closedRoots = new Set<string>();
+  for (const task of input.tasks) {
+    const bucket = task.closed ? closedRoots : openRoots;
+    for (const id of task.sessions) bucket.add(id);
+    if (task.reopenSession) bucket.add(task.reopenSession);
+  }
+  const rootOf = (id: string): string | undefined => {
+    const indexed = input.entry(id)?.hierarchy?.rootID;
+    if (indexed) return indexed;
+    let cur: string | undefined = id;
+    const seen = new Set<string>();
+    let last: string | undefined;
+    while (cur && !seen.has(cur)) {
+      seen.add(cur);
+      last = cur;
+      if (openRoots.has(cur) || closedRoots.has(cur)) return cur;
+      cur = input.entry(cur)?.parentID ?? input.record?.(cur)?.parentID;
+    }
+    return last;
+  };
+  for (const entity of Object.values(input.entities)) {
+    if (entity.kind !== "session" || !entity.opened) continue;
+    const root = rootOf(entity.id);
+    if (root && closedRoots.has(root)) continue;
+    const inTask = openRoots.has(entity.id) || (!!root && openRoots.has(root));
+    const directory = input.entry(entity.id)?.directory ??
+      input.record?.(entity.id)?.directory;
+    if (inTask || (directory !== undefined && input.scopes.has(directory))) {
+      result[entity.id] = entity.openedAt ?? null;
+    }
+  }
+  return result;
+}
+
+/** Global opened marks are not project membership. Admit scoped facts and
+ * explicit task members, including members in a different native checkout. */
+export function sessionBelongsToProjectPreview(
+  fact: Pick<SessionRecord, "id" | "directory">,
+  scopes: ReadonlySet<string>,
+  taskSessionIDs: ReadonlySet<string>,
+): boolean {
+  return scopes.has(fact.directory) || taskSessionIDs.has(fact.id);
+}
+
 /** Connection-local resources and projections; consumers observe frames after reduction. */
 export function createServerResources(o: {
   sidecars(
@@ -919,6 +984,11 @@ export function createServerResources(o: {
       if (cached.sessionOwners) {
         rememberSessionOwners(id, Object.entries(cached.sessionOwners), false);
       }
+      const rows = [
+        ...cached.recentSessions,
+        ...Object.values(cached.taskSessions ?? {}).flat(),
+      ];
+      if (rows.length) learnSessions(id, rows.map(listedSession), "saved");
     }
     const model = inbox(id);
     if (!model.state.ready) {
@@ -927,17 +997,32 @@ export function createServerResources(o: {
           projects.map((cached) => ({
             directory: cached.directory,
             tasks: cached.tasks,
+            ...(cached.openedSessions
+              ? { openedSessions: cached.openedSessions }
+              : {}),
           })),
         );
       } else {
         for (const cached of projects) {
           model.seedProjectTasks?.(cached.directory, cached.tasks);
+          if (cached.openedSessions) {
+            model.mergeProjectOpenedMarks?.(
+              cached.directory,
+              cached.openedSessions,
+            );
+          }
         }
       }
     } else {
       for (const cached of projects) {
         if (model.projectTasks(cached.directory) === undefined) {
           model.mergeProjectTasks?.(cached.directory, cached.tasks);
+        }
+        if (cached.openedSessions) {
+          model.mergeProjectOpenedMarks?.(
+            cached.directory,
+            cached.openedSessions,
+          );
         }
       }
     }
@@ -1076,8 +1161,29 @@ export function createServerResources(o: {
   };
   const foregroundReleases = new Map<string, () => void>();
   /** Background work follows the selected session, in this order. */
+  const warmProjects = (id: string) => {
+    const cache = localCaches.get(id);
+    const expected = cache?.principal;
+    if (!cache || !expected || !cache.roster) return;
+    const conn = sidecars.connection(id);
+    const state = cacheAttemptState(id, expected);
+    const directories = selectWarmProjectDirectories(
+      cache.roster,
+      state.attempted,
+    );
+    if (!directories.length) return;
+    void cache.warmProjects(
+      directories,
+      () => !stopped && !conn.foregroundBusy,
+      (cached) => {
+        state.attempted.add(cached.directory);
+        applyCachedProjects(id, expected, [cached]);
+      },
+    );
+  };
   const warmTranscripts = (id: string) => {
     const conn = sidecars.connection(id);
+    warmProjects(id);
     void localCaches.get(id)?.warmTranscripts(() =>
       !stopped && !conn.foregroundBusy
     );
@@ -1169,6 +1275,46 @@ export function createServerResources(o: {
       hydrators.get(id)?.setHistoryPending(active);
     }
     if (previous && !isHistoryPending(id)) scheduleProjectRetention(id, "all");
+  };
+  const persistProjectOpenedSessions = (id: string, directory: string) => {
+    const model = inboxes.get(id);
+    if (!model?.state.ready) return;
+    const cache = localCaches.get(id);
+    const expected = cache?.principal;
+    if (stopped || !cache || !expected) return;
+    const owner = projectOwner(id);
+    const resolved = owner.resolve(directory);
+    const scopes = new Set([directory, resolved, ...owner.scopes(resolved)]);
+    const tasks = (model.projectTasks(resolved) ?? model.state.inbox.tasks)
+      .filter((task) => scopes.has(task.directory));
+    const openedSessions = projectOpenedSessions({
+      scopes,
+      tasks,
+      entities: model.state.inbox.entities,
+      entry: (sessionID) => o.index.getMetadata(id, sessionID),
+      record: (sessionID) => sessionFacts.get(id, sessionID),
+    });
+    const current = cache.project(resolved)?.openedSessions;
+    if (
+      current &&
+      Object.keys(current).length === Object.keys(openedSessions).length &&
+      Object.entries(openedSessions).every(([key, value]) =>
+        current[key] === value
+      )
+    ) return;
+    const summary = model.state.inbox.summaries?.[resolved];
+    void cache.loadProject(resolved).then((loaded) => {
+      if (stopped || cache.principal !== expected) return;
+      const existing = cache.project(resolved) ?? loaded;
+      return cache.saveProject(
+        patchCachedProject(
+          resolved,
+          existing,
+          { openedSessions },
+          summary ? projectScopesKey(summary) : resolved,
+        ),
+      );
+    }).catch(() => {});
   };
   const persistRoster = (id: string) => {
     const model = inboxes.get(id);
@@ -1669,6 +1815,7 @@ export function createServerResources(o: {
         (tasks) => {
           if (stopped || !Array.isArray(tasks)) return;
           inbox(id).mergeProjectTasks?.(resolved, tasks);
+          notifyCache(id, "hydrated");
           const cache = localCaches.get(id);
           const expected = cache?.principal;
           if (!cache || !expected) return;
@@ -2009,12 +2156,20 @@ export function createServerResources(o: {
             invalidateTabContext(cache);
           }
         }
-        const owner = projections.get(id);
-        if (!owner) return;
         const prefix = entityKey("session", "");
         const entitySessions = changes.entities?.filter((key) =>
           key.startsWith(prefix)
         ).map((key) => key.slice(prefix.length)) ?? [];
+        if (
+          visible?.project.sidecarId === id &&
+          (entitySessions.length > 0 || (changes.openedEchoes?.length ?? 0) > 0)
+        ) {
+          persistProjectOpenedSessions(id, visible.project.directory);
+        }
+        const owner = projections.get(id);
+        if (!owner) {
+          return;
+        }
         owner.update(entitySessions, changes.baseline, changes.admitted);
         if (changes.settlements) {
           owner.settled(changes.settlements);
@@ -2157,7 +2312,7 @@ export function createServerResources(o: {
       };
       model = createTabs(inbox(p.sidecarId).promote, factory, {
         input: () => tabInput(p),
-        opened: inbox(p.sidecarId).openedMarks,
+        opened: () => inbox(p.sidecarId).openedMarks(p.directory),
         ...(taskNavigation && {
           navigation: route,
           taskNavigation: (path) => route() && taskNavigation?.current(path),
@@ -2341,8 +2496,12 @@ export function createServerResources(o: {
       frame.t === "projects.order" || frame.t === "programs"
     ) {
       persistRoster(id);
-      if (frame.t === "inbox.snapshot") syncHydrator(id, frame);
-      else if (frame.t === "inbox.summaries") syncHydrator(id);
+      if (frame.t === "inbox.snapshot") {
+        if (visible?.project.sidecarId === id) {
+          persistProjectOpenedSessions(id, visible.project.directory);
+        }
+        syncHydrator(id, frame);
+      } else if (frame.t === "inbox.summaries") syncHydrator(id);
     }
     if (o.approvalStorage !== undefined) settingChoices(id).receive(frame);
     if (frame.t === "digest.progress") {
@@ -2776,12 +2935,36 @@ export function createServerResources(o: {
     },
     async projectSession(project, preferred, attention, includeDestination) {
       const connection = sidecars.connection(project.sidecarId);
-      return await connection.rpc.call("navigation.default", {
+      const result = await connection.rpc.call("navigation.default", {
         directory: project.directory,
         preferred,
         ...(attention ? { attention: true } : {}),
         ...(includeDestination ? { includeDestination: true } : {}),
       });
+      if (!stopped && result) {
+        const resolved = projectOwner(project.sidecarId).resolve(
+          project.directory,
+        );
+        const model = inbox(project.sidecarId);
+        if (
+          result.projectTasks?.length &&
+          (model.projectTasks(resolved) === undefined ||
+            model.tasksRevalidating?.(resolved))
+        ) {
+          model.mergeProjectTasks?.(resolved, result.projectTasks);
+        }
+        if (result.openedSessions) {
+          model.mergeProjectOpenedMarks?.(resolved, result.openedSessions);
+        }
+        if (result.taskSessions?.length) {
+          learnSessions(
+            project.sidecarId,
+            result.taskSessions.map(listedSession),
+            "live",
+          );
+        }
+      }
+      return result;
     },
     cachedProjectPreview(project, preferred) {
       const cache = localCaches.get(project.sidecarId);
@@ -2809,12 +2992,45 @@ export function createServerResources(o: {
       );
       const liveRows = listOwners.get(project.sidecarId)?.peek([...scopes]) ??
         [];
+      const extraOpened = new Set(
+        inboxModel?.openedMarks(resolved).keys() ?? [],
+      );
+      const factRows: import("@otk/protocol").SessionStructure[] = [];
+      const knownRowIDs = new Set(liveRows.map((row) => row.id));
+      const taskSessionIDs = new Set(
+        liveTasks.flatMap((task) => [
+          ...task.sessions,
+          ...(task.reopenSession ? [task.reopenSession] : []),
+        ]),
+      );
+      const candidateIDs = new Set<string>([
+        ...(preferred ? [preferred] : []),
+        ...extraOpened,
+        ...taskSessionIDs,
+      ]);
+      for (const sessionID of candidateIDs) {
+        if (knownRowIDs.has(sessionID)) continue;
+        const fact = sessionFacts.get(project.sidecarId, sessionID);
+        if (
+          !fact || fact.deleted ||
+          !sessionBelongsToProjectPreview(fact, scopes, taskSessionIDs)
+        ) continue;
+        knownRowIDs.add(sessionID);
+        factRows.push({
+          id: fact.id,
+          directory: fact.directory,
+          ...(fact.parentID ? { parentID: fact.parentID } : {}),
+          title: fact.title,
+          timeCreated: fact.time?.created ?? 0,
+        });
+      }
       if (!cached && !liveTasks.length && !liveRows.length) return undefined;
       const preview = selectCachedProjectPreview(
         cached,
         preferred,
         liveTasks,
-        liveRows,
+        factRows.length ? [...liveRows, ...factRows] : liveRows,
+        extraOpened,
       );
       if (!preview) return undefined;
       return {

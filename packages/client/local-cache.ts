@@ -49,6 +49,40 @@ const SESSION = "session";
 /** Size and age of each transcript, readable without its messages. */
 const TRANSCRIPT_USE = "transcript-use";
 
+/** Cache I/O scheduling only, never the visible project/tab order. Warm visited
+ * projects by recent activity after foreground synchronization finishes. */
+export function selectWarmProjectDirectories(
+  roster: Pick<CachedRoster, "projects" | "summaries"> | undefined,
+  loaded?: ReadonlySet<string>,
+): string[] {
+  if (!roster) return [];
+  const summaries = roster.summaries ?? {};
+  const visits = new Map(
+    roster.projects.map((project) => [
+      project.directory,
+      project.lastVisit ?? -1,
+    ]),
+  );
+  const dirs = new Set<string>([
+    ...roster.projects.map((project) => project.directory),
+    ...Object.keys(summaries),
+  ]);
+  return [...dirs]
+    .filter((directory) => !loaded?.has(directory))
+    .sort((a, b) => {
+      const scoreA = Math.max(
+        summaries[a]?.lastActivity ?? -1,
+        visits.get(a) ?? -1,
+      );
+      const scoreB = Math.max(
+        summaries[b]?.lastActivity ?? -1,
+        visits.get(b) ?? -1,
+      );
+      if (scoreA !== scoreB) return scoreB - scoreA;
+      return a < b ? -1 : a > b ? 1 : 0;
+    });
+}
+
 export interface CachedServerCapabilities {
   capabilities: readonly CapabilityName[];
   defaultInstance?: string;
@@ -90,6 +124,7 @@ export interface CachedProject {
   tasks: TaskRecord[];
   recentSessions: SessionStructure[];
   taskSessions?: Record<string, SessionStructure[]>;
+  openedSessions?: Record<string, number | null>;
   sessionOwners?: Record<string, string>;
   taskVersion: number;
   tasksPageSize: number;
@@ -113,6 +148,7 @@ export function selectCachedProjectPreview(
   preferred?: string,
   extraTasks: readonly TaskRecord[] = [],
   extraSessions: readonly SessionStructure[] = [],
+  extraOpened?: ReadonlySet<string>,
 ): CachedProjectPreview | undefined {
   if (!cached && !extraTasks.length && !extraSessions.length) return undefined;
   const directory = cached?.directory ?? extraTasks[0]?.directory ??
@@ -132,6 +168,10 @@ export function selectCachedProjectPreview(
     }
   }
   for (const row of extraSessions) allSessions.set(row.id, row);
+  const opened = new Set<string>([
+    ...Object.keys(cached?.openedSessions ?? {}),
+    ...(extraOpened ?? []),
+  ]);
   const ownerTask = (sessionID: string): TaskRecord | undefined =>
     openTasks.find((task) =>
       task.sessions.includes(sessionID) || task.reopenSession === sessionID ||
@@ -191,6 +231,19 @@ export function selectCachedProjectPreview(
     .filter((row) => !row.parentID && !seenRoots.has(row.id))
     .sort((a, b) => b.timeCreated - a.timeCreated || b.id.localeCompare(a.id));
   orderedRoots.push(...extraRoots);
+  if (opened.size > 0) {
+    for (const row of orderedRoots) {
+      if (!opened.has(row.id)) continue;
+      const task = ownerTask(row.id);
+      if (task) return build(row.id, task);
+    }
+    for (const task of openTasks) {
+      const candidate = [task.reopenSession, ...task.sessions].find((id) =>
+        id !== undefined && opened.has(id)
+      );
+      if (candidate) return build(candidate, task);
+    }
+  }
   for (const row of orderedRoots) {
     const task = ownerTask(row.id);
     if (task) return build(row.id, task);
@@ -272,6 +325,9 @@ export function patchCachedProject(
     tasks: existing?.tasks ?? [],
     recentSessions: existing?.recentSessions ?? [],
     ...(existing?.taskSessions ? { taskSessions: existing.taskSessions } : {}),
+    ...(existing?.openedSessions
+      ? { openedSessions: existing.openedSessions }
+      : {}),
     taskVersion: existing?.taskVersion ?? -1,
     tasksPageSize: existing?.tasksPageSize ?? 0,
     tasksComplete: existing?.tasksComplete ?? false,
@@ -428,6 +484,9 @@ export function mergeUpsertOnlyProject(
   const taskSessions = existing.taskSessions || incoming.taskSessions
     ? { ...existing.taskSessions, ...incoming.taskSessions }
     : undefined;
+  const openedSessions = existing.openedSessions || incoming.openedSessions
+    ? { ...existing.openedSessions, ...incoming.openedSessions }
+    : undefined;
   const sessionOwners = existing.sessionOwners || incoming.sessionOwners
     ? { ...existing.sessionOwners, ...incoming.sessionOwners }
     : undefined;
@@ -438,6 +497,7 @@ export function mergeUpsertOnlyProject(
     ),
     recentSessions: [...sessions.values()],
     ...(taskSessions ? { taskSessions } : {}),
+    ...(openedSessions ? { openedSessions } : {}),
     ...(sessionOwners ? { sessionOwners } : {}),
   };
 }
@@ -1172,6 +1232,25 @@ export class LocalCache {
       reads.set(sessionID, reading);
     }
     return await reading;
+  }
+
+  /** Bring cached project metadata into memory one at a time once foreground
+   * sync is idle, so switching to any visited project paints tasks and active
+   * task sessions immediately without waiting on IndexedDB. */
+  async warmProjects(
+    directories: readonly string[],
+    idle: () => boolean,
+    onProject?: (project: CachedProject) => void,
+  ): Promise<void> {
+    const principal = this.#principal;
+    if (!principal || !idle()) return;
+    for (const directory of directories) {
+      if (this.#principal !== principal || !idle()) return;
+      if (this.#projects.has(directory)) continue;
+      const loaded = await this.loadProject(directory);
+      if (this.#principal !== principal) return;
+      if (loaded) onProject?.(loaded);
+    }
   }
 
   /** Bring recent transcripts into memory one at a time, so switching to one

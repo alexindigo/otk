@@ -626,9 +626,10 @@ export function createShellNavigation(o: {
     o.factory,
     {
       entry: (p, id) => resources.entry(p.sidecarId, id),
+      record: (p, id) => resources.sessionRecord?.(p.sidecarId, id),
       title: (p, id) => resources.sessionTitle?.(p.sidecarId, id),
       entities: (p) => resources.entities(p.sidecarId),
-      opened: (p) => resources.inbox(p.sidecarId).openedMarks(),
+      opened: (p) => resources.inbox(p.sidecarId).openedMarks(p.directory),
     },
   );
   resources.bindTaskNavigation?.(taskNavigation);
@@ -780,6 +781,7 @@ export function createShellNavigation(o: {
         pendingRoute?.target.sidecarId === id &&
         sessionIDs.includes(pendingRoute.target.sessionID)
       ) previewCachedSessionRoute(pendingRoute);
+      previewPendingProject(id);
     },
     cache(id, kind) {
       if (kind === "cleared") {
@@ -814,7 +816,7 @@ export function createShellNavigation(o: {
       if (pendingRoute?.target.sidecarId === id) {
         previewCachedSessionRoute(pendingRoute);
       }
-      resolveProject();
+      if (!previewPendingProject(id)) resolveProject();
     },
     frame(id, frame, accepted) {
       if (
@@ -887,6 +889,8 @@ export function createShellNavigation(o: {
             resolution.previewed = actions.family(remembered);
           }
           finishDestination();
+        } else {
+          previewPendingProject(id);
         }
       }
     },
@@ -1000,6 +1004,30 @@ export function createShellNavigation(o: {
     publishSession(
       attempt.target,
       previewPlace(attempt.target, { directory: record.directory }),
+      false,
+    );
+    return true;
+  }
+  function previewPendingProject(id: string): boolean {
+    if (
+      !resolution || resolution.at !== revision ||
+      resolution.outcome !== "pending" || resolution.previewed ||
+      projectIntent?.attention || store.state.settings
+    ) return false;
+    const value = projectIntent?.at === revision
+      ? projectIntent.target
+      : pendingProject();
+    if (!value || value.sidecarId !== id) return false;
+    const target = { sidecarId: value.sidecarId, directory: value.directory };
+    const preferred = lastLocation(target)?.sessionID;
+    const cached = resources.cachedProjectPreview?.(target, preferred);
+    if (!cached) return false;
+    const previewSelection = actions.family(cached.selection);
+    resolution.previewed = previewSelection;
+    store.update((draft) => draft.pendingSelection = previewSelection);
+    publishSession(
+      previewSelection,
+      previewPlace(previewSelection, cached.destination),
       false,
     );
     return true;
@@ -1129,7 +1157,7 @@ export function createShellNavigation(o: {
     if (task?.closed) return;
     const { sidecarId } = target;
     const tabs = resources.tabs(target);
-    const opened = resources.inbox(sidecarId).openedMarks();
+    const opened = resources.inbox(sidecarId).openedMarks(target.directory);
     // While tab membership is loading, the cache can confirm an exact opened
     // member from the task record even if the tabs cannot yet place it.
     const sessionID = tabs.sessionFor(taskID) ??
@@ -1142,7 +1170,8 @@ export function createShellNavigation(o: {
     if (entry?.deleted) return;
     const destination = entry?.hierarchy?.ancestry === "complete"
       ? undefined
-      : resources.cachedSessionPreview?.(selection)?.destination;
+      : (resources.cachedSessionPreview?.(selection)?.destination ??
+        resources.cachedProjectPreview?.(target, sessionID)?.destination);
     if (!destination && entry?.hierarchy?.ancestry !== "complete") return;
     const resolved = sessionDestination(selection, destination);
     if (

@@ -7,7 +7,9 @@ import {
   type RememberedOutcome,
   type SessionHierarchyNode,
   type SessionMetadata,
+  type SessionStructure,
   type TaskDestination,
+  type TaskRecord,
   urgentStatus,
 } from "@otk/protocol";
 import type { SessionHierarchy } from "../index/session-hierarchy.ts";
@@ -15,20 +17,42 @@ import type { SessionHierarchy } from "../index/session-hierarchy.ts";
 type OwnerState = "ready" | "pending" | "unavailable";
 type OpenMark = "open" | "closed" | "notOpened";
 
-/** Build the navigation.default result, attaching TaskDestination when available
- * so project switches resolve in one RPC hop without a serial tasks.destination call. */
+/** Build the navigation.default result, attaching TaskDestination and lightweight
+ * project task/session context when available so project switches render active
+ * tasks and selected-task sessions in one RPC hop without waiting on bulk inbox. */
 export function projectDefaultResult(
   destination: string | null,
   remembered: RememberedOutcome | undefined,
   resolveDestination?: (id: string) => TaskDestination | null | undefined,
+  projectContext?: {
+    tasks?: readonly TaskRecord[];
+    openedSessions?: Readonly<Record<string, number | null>>;
+    taskSessions?: readonly SessionStructure[];
+  },
 ): ProjectDefault {
   const taskDestination = destination && resolveDestination
     ? resolveDestination(destination) ?? undefined
+    : undefined;
+  const projectTasks = projectContext?.tasks?.length
+    ? projectContext.tasks.map((task) => ({
+      ...task,
+      sessions: [...task.sessions],
+    }))
+    : undefined;
+  const openedSessions = projectContext?.openedSessions &&
+      Object.keys(projectContext.openedSessions).length
+    ? { ...projectContext.openedSessions }
+    : undefined;
+  const taskSessions = projectContext?.taskSessions?.length
+    ? [...projectContext.taskSessions]
     : undefined;
   return {
     destination,
     ...(remembered ? { remembered } : {}),
     ...(taskDestination ? { taskDestination } : {}),
+    ...(projectTasks ? { projectTasks } : {}),
+    ...(openedSessions ? { openedSessions } : {}),
+    ...(taskSessions ? { taskSessions } : {}),
   };
 }
 
@@ -61,6 +85,15 @@ export class NavigationDefault {
       owner?(id: string): OwnerState;
       deleted?(id: string): boolean;
       taskDestination?(id: string): TaskDestination | null | undefined;
+      projectTasks?(directory: string): readonly TaskRecord[];
+      openedSessions?(
+        directory: string,
+        taskID?: string,
+      ): Record<string, number | null>;
+      taskSessions?(
+        taskID: string,
+        opened?: Readonly<Record<string, number | null>>,
+      ): SessionStructure[];
     },
   ) {}
   async resolve(
@@ -135,12 +168,29 @@ export class NavigationDefault {
     };
     signal?.throwIfAborted();
     let remembered: RememberedOutcome | undefined;
-    const result = (destination: string | null): ProjectDefault =>
-      projectDefaultResult(
+    const result = (destination: string | null): ProjectDefault => {
+      if (!input.includeDestination) {
+        return projectDefaultResult(destination, remembered);
+      }
+      const taskDest = destination
+        ? this.source.taskDestination?.(destination) ?? undefined
+        : undefined;
+      const taskID = taskDest?.task?.id ??
+        (taskDest?.hierarchy.membership?.kind === "assigned"
+          ? taskDest.hierarchy.membership.taskID
+          : undefined);
+      const tasks = this.source.projectTasks?.(directory);
+      const openedSessions = this.source.openedSessions?.(directory, taskID);
+      const taskSessions = taskID
+        ? this.source.taskSessions?.(taskID, openedSessions)
+        : undefined;
+      return projectDefaultResult(
         destination,
         remembered,
-        input.includeDestination ? this.source.taskDestination : undefined,
+        taskDest ? () => taskDest : undefined,
+        { tasks, openedSessions, taskSessions },
       );
+    };
     // Remember the exact selection only while it is still open.
     if (input.preferred && !input.attention) {
       const id = input.preferred;

@@ -63,6 +63,14 @@ type DiscoveredTab = Extract<InboxTab, { kind: "discovered" }>;
 type PendingTaskTab = TaskTab & { unsettled?: boolean; placeholder?: boolean };
 export type ProjectStripTab = PendingTaskTab | DiscoveredTab;
 
+/** Show known project tabs immediately rather than hiding them behind a loading spinner. */
+export function shouldShowProjectTabs(
+  membershipPending: boolean,
+  tabCount: number,
+): boolean {
+  return !membershipPending || tabCount > 0;
+}
+
 /** Apply the existing task preview without letting it reorder Discovered. */
 export function projectTabStrip(
   items: readonly InboxTab[],
