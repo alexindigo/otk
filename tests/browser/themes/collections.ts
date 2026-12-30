@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { caretGeometry, expectPrompt, promptBox } from "../support/prompt.ts";
+import {
+  caretGeometry,
+  editorBox,
+  expectPrompt,
+  promptBox,
+} from "../support/prompt.ts";
 import type { CDPSession, Locator, Page } from "@playwright/test";
 import { expect, test } from "@playwright/test";
 import type { TestState } from "../fixtures/test-state.ts";
@@ -536,7 +541,7 @@ export async function collections456(input: Inputs) {
         expect((await nativeInput(page)).height).toBe(wide.height);
         await page.getByRole("button", { name: "Edit prompt", exact: true })
           .click();
-        await page.locator("textarea[name=editor]").fill(lines(4));
+        await editorBox(page).fill(lines(4));
         await shot(`composer-editor-${theme.id}-1280`);
         await page.locator(".otk-editor footer button:last-child").click();
         await expectPrompt(prompt, lines(4));

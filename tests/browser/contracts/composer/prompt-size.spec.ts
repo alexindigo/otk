@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
   caretGeometry,
+  editorBox,
   expectPrompt,
   promptValue,
 } from "../../support/prompt.ts";
@@ -137,7 +138,7 @@ test("composer.native-grow-cap-caret-shrink-wrap-editor-send-and-takeover", {
   await page.setViewportSize({ width: 1280, height: 800 });
   await expect.poll(async () => (await measure(page)).height).toBe(wide.height);
   await page.getByRole("button", { name: "Edit prompt", exact: true }).click();
-  await page.locator("textarea[name=editor]").fill(lines(4));
+  await editorBox(page).fill(lines(4));
   await page.locator(".otk-editor footer button").last().click();
   await expect(page.locator("dialog[open]")).toHaveCount(0);
   await expectPrompt(prompt(page), lines(4));

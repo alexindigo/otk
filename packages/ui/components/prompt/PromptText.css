@@ -16,3 +16,15 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+.otk-prompt-text.is-expanded {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+.otk-prompt-text.is-expanded .otk-prompt-input {
+  --prompt-input-min-height: 0;
+  --prompt-input-max-height: none;
+  padding: var(--space-3);
+  background: var(--bg);
+  border: 1px solid var(--muted);
+  border-radius: var(--radius-control);
+}

@@ -4,6 +4,7 @@ import {
   createTooltipSession,
   isPassiveTooltipElement,
   isRelevantScrollTarget,
+  movedBeyondDwellJitter,
   readTooltipHelp,
   resolveTooltipTarget,
   sameTooltipHelp,
@@ -88,9 +89,13 @@ function fixture() {
       calls.push({ kind: "update", target, help, reason }),
     onClose: () => calls.push({ kind: "close" }),
   });
-  function move(target: Target | null, moving = false) {
+  function move(
+    target: Target | null,
+    moving = false,
+    point = { x: 10, y: 20 },
+  ) {
     hit = target;
-    session.pointer(target, { x: 10, y: 20 }, moving);
+    session.pointer(target, point, moving);
   }
   function settle() {
     const pending = [...timers.keys()];
@@ -215,7 +220,7 @@ Deno.test("tooltip session waits for pointer rest and does not restart for desce
   assertEquals([...f.timers.values()], [500]);
   f.move(target);
   assertEquals([...f.timers.keys()], [first]);
-  f.move(target, true);
+  f.move(target, true, { x: 13, y: 20 });
   assertEquals(f.timers.has(first), false);
   assertEquals(f.timers.size, 1);
   assertEquals(f.kinds(), []);
@@ -324,6 +329,49 @@ Deno.test("tooltip session scroll reconciles pending dwell without reopening aft
   f.settle();
   assertEquals(f.kinds(), ["open"]);
   f.session.dispose();
+});
+
+Deno.test("2.424: same-target scroll preserves pending dwell and transfers restart it", () => {
+  const f = fixture(), a = new Target("a"), b = new Target("b");
+  f.move(a);
+  const first = [...f.timers.keys()][0];
+  for (let repeat = 0; repeat < 4; repeat++) f.session.scroll(document);
+  assertEquals([...f.timers.keys()], [first]);
+  f.pointAt(b);
+  f.session.scroll(document);
+  assertEquals(f.timers.has(first), false);
+  const second = [...f.timers.keys()][0];
+  f.session.scroll(document);
+  assertEquals([...f.timers.keys()], [second]);
+  f.settle();
+  assertEquals(f.calls[0].target, b.element);
+  f.session.dispose();
+});
+
+Deno.test("2.424: same-target micro-jitter preserves dwell from its original point", () => {
+  const f = fixture(), target = new Target();
+  f.move(target);
+  const first = [...f.timers.keys()][0];
+  for (const x of [11, 10, 12]) {
+    f.session.pointer(target, { x, y: 20 }, true);
+    assertEquals([...f.timers.keys()], [first]);
+  }
+  f.session.pointer(target, { x: 13, y: 20 }, true);
+  assertEquals(f.timers.has(first), false);
+  f.settle();
+  assertEquals(f.kinds(), ["open"]);
+  f.session.dispose();
+});
+
+Deno.test("2.424: dwell jitter uses radial distance and includes the threshold", () => {
+  const origin = { x: 10, y: 20 };
+  assertEquals(movedBeyondDwellJitter(undefined, origin), true);
+  assertEquals(movedBeyondDwellJitter(origin, origin), false);
+  assertEquals(movedBeyondDwellJitter(origin, { x: 12, y: 20 }), false);
+  assertEquals(movedBeyondDwellJitter(origin, { x: 10, y: 18 }), false);
+  assertEquals(movedBeyondDwellJitter(origin, { x: 12, y: 22 }), true);
+  assertEquals(movedBeyondDwellJitter(origin, { x: 13, y: 20 }), true);
+  assertEquals(movedBeyondDwellJitter(origin, { x: 13, y: 20 }, 3), false);
 });
 
 Deno.test("tooltip session ignores programmatic focus and blur while pointer help is active", () => {

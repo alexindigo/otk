@@ -46,15 +46,19 @@ test(
     );
     await chips(page).filter({ hasText: "200 lines" }).locator("button").first()
       .click();
-    await expect(page.locator("textarea[name=editor]")).toBeVisible();
+    // This chip opens the raw pasted-text editor, not the full prompt editor.
+    const editor = page.getByRole("dialog", {
+      name: "Edit pasted text",
+      exact: true,
+    }).locator("textarea[name=editor]");
+    await expect(editor).toBeVisible();
     await page.evaluate(() => document.fonts.ready);
     await expect.poll(() =>
-      page.evaluate(() => {
-        const d = document.querySelector(".otk-dialog .otk-surface.is-dialog")!
+      editor.evaluate((element) => {
+        const d = element.closest(".otk-surface.is-dialog")!
             .getBoundingClientRect(),
-          t = document.querySelector(".otk-editor textarea")!
-            .getBoundingClientRect(),
-          f = document.querySelector(".otk-editor footer")!
+          t = element.getBoundingClientRect(),
+          f = element.closest(".otk-editor")!.querySelector("footer")!
             .getBoundingClientRect();
         return t.height > innerHeight * .6 && f.top >= t.bottom &&
           d.bottom - f.bottom < 24 && Math.abs(d.top - 16) <= .5 &&

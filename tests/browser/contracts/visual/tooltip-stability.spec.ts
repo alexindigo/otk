@@ -99,6 +99,105 @@ async function moveToButtonGap(fold: Locator, page: Page) {
 }
 
 test(
+  "visual.tooltip-dense-search-badge-falls-back-without-covering-its-anchor",
+  { tag: ["@visual", "@isolated", "@messages"] },
+  async ({ isolatedState: state, page }) => {
+    await page.setViewportSize({ width: 1800, height: 1000 });
+    await page.goto(`${state.url}/?scene=fold-timing`);
+    await expect(page.locator("html")).toHaveAttribute("data-ready", "true");
+    // Pick the search badge by its accessible summary, not its icon markup.
+    const search = page.locator("#steps .otk-turn-path-fold-badge")
+      .filter({ hasText: "x 1" }).and(
+        page.getByRole("img", { name: "1 search", exact: true }),
+      );
+    await expect(search).toHaveCount(1);
+    await search.evaluate((element) => {
+      const rect = element.getBoundingClientRect();
+      const regions = [
+        [0, 0, innerWidth, rect.top - 1],
+        [0, rect.bottom + 1, innerWidth, innerHeight - rect.bottom - 1],
+        [0, rect.top - 1, rect.left - 1, rect.height + 2],
+        [
+          rect.right + 1,
+          rect.top - 1,
+          innerWidth - rect.right - 1,
+          rect.height + 2,
+        ],
+      ];
+      for (const [left, top, width, height] of regions) {
+        const control = document.createElement("button");
+        control.className = "dense-transcript-control";
+        control.textContent = "Unrelated transcript action";
+        Object.assign(control.style, {
+          position: "fixed",
+          left: `${left}px`,
+          top: `${top}px`,
+          width: `${width}px`,
+          height: `${height}px`,
+          pointerEvents: "none",
+        });
+        document.body.append(control);
+      }
+    });
+    await showHelp(search, page);
+    const geometry = await search.evaluate((element) => {
+      const panel = document.querySelector<HTMLElement>("[role=tooltip]")!;
+      const face = panel.querySelector(".otk-surface")!;
+      const anchor = element.getBoundingClientRect();
+      const rect = face.getBoundingClientRect();
+      return {
+        side: panel.dataset.helpSide,
+        fits: rect.left >= 0 && rect.top >= 0 &&
+          rect.right <= innerWidth && rect.bottom <= innerHeight,
+        clearsAnchor: rect.right <= anchor.left || rect.left >= anchor.right ||
+          rect.bottom <= anchor.top || rect.top >= anchor.bottom,
+        passive: getComputedStyle(panel).pointerEvents === "none",
+      };
+    });
+    expect(geometry.side).toMatch(/^(after|before|above|below)$/);
+    expect(geometry.fits).toBe(true);
+    expect(geometry.clearsAnchor).toBe(true);
+    expect(geometry.passive).toBe(true);
+  },
+);
+
+test(
+  "visual.tooltip-pending-dwell-survives-scroll-and-pointer-micro-jitter",
+  { tag: ["@visual", "@isolated", "@messages"] },
+  async ({ isolatedState: state, page }) => {
+    await page.setViewportSize({ width: 1800, height: 1000 });
+    await page.goto(`${state.url}/?scene=fold-timing`);
+    await expect(page.locator("html")).toHaveAttribute("data-ready", "true");
+    await page.clock.install({ time: 0 });
+    await page.clock.pauseAt(1000);
+    const badge = page.locator("#steps .otk-turn-path-fold-badge").first();
+    const delay = await page.evaluate(() => {
+      const value = getComputedStyle(document.documentElement)
+        .getPropertyValue("--hover-open-delay").trim();
+      return parseFloat(value) * (value.endsWith("ms") ? 1 : 1000);
+    });
+    expect(delay).toBeGreaterThan(0);
+    await badge.hover();
+    await expect(page.getByRole("tooltip")).toHaveCount(0);
+    const rect = (await badge.boundingBox())!;
+    for (const offset of [1, -1, 2]) {
+      await page.clock.runFor(delay / 4);
+      await page.mouse.move(
+        rect.x + rect.width / 2 + offset,
+        rect.y + rect.height / 2,
+      );
+      await page.evaluate(() => document.dispatchEvent(new Event("scroll")));
+      await expect(page.getByRole("tooltip")).toHaveCount(0);
+    }
+    // Advance the original deadline, not a new deadline after the final event.
+    await page.clock.runFor(delay / 4 + 1);
+    await expect(page.getByRole("tooltip")).toHaveText(
+      (await badge.getAttribute("aria-description"))!,
+    );
+  },
+);
+
+test(
   "visual.tooltip-transfers-badge-button-sibling-without-native-toggle-churn",
   {
     tag: ["@visual", "@isolated", "@messages"],

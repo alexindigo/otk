@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { promptBox } from "../../support/prompt.ts";
-import { expect, test as nativeTest } from "../../fixtures/evidence.ts";
+import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
-import { replyPaths } from "../../pages/file-paths.ts";
+import { filePreviewLink } from "../../../fixtures/file-previews.ts";
 import {
   appActions,
   bounded,
@@ -17,30 +17,29 @@ import {
 } from "../../pages/menus.ts";
 test.use({ profile: "contract-menus-inbox" });
 
-nativeTest("menus.markdown-links-use-the-same-destination-actions", {
-  tag: "@menus",
-}, async ({ state, page }) => {
-  const url = `${state.url}/api/health?next=%2Fsettings&flow=fixture`;
-  await replyPaths(
-    state,
-    page,
-    `[Status page](${url}) and [\`status\`](${url}).`,
-  );
-  await clipboard(page);
-  for (const label of ["Status page", "status"]) {
-    await rightClick(
-      page,
-      page.getByRole("link", { name: label, exact: true }),
-    );
-    const labels = await menuLabels(page);
-    expect(labels.filter((item) => item === "Open link in new tab"))
-      .toHaveLength(1);
-    expect(labels.filter((item) => item === "Copy link address"))
-      .toHaveLength(1);
-    expect(labels).not.toContain("Open command palette");
-    await pick(page, "Copy link address");
-    await copied(page, url);
-  }
+test.describe("fixture markdown links", () => {
+  test.use({ profile: "contract-menus-files" });
+  test("menus.markdown-links-use-the-same-destination-actions", {
+    tag: "@menus",
+  }, async ({ isolatedState: state, page }) => {
+    const url = filePreviewLink;
+    await openSession(state, page, "tstv1-otk");
+    await clipboard(page);
+    for (const label of ["Status page", "status"]) {
+      await rightClick(
+        page,
+        page.getByRole("link", { name: label, exact: true }),
+      );
+      const labels = await menuLabels(page);
+      expect(labels.filter((item) => item === "Open link in new tab"))
+        .toHaveLength(1);
+      expect(labels.filter((item) => item === "Copy link address"))
+        .toHaveLength(1);
+      expect(labels).not.toContain("Open command palette");
+      await pick(page, "Copy link address");
+      await copied(page, url);
+    }
+  });
 });
 
 test("menus.trusted-context-keyboard-fallback-escape-corners-and-create", {
@@ -142,10 +141,17 @@ test("menus.trusted-context-keyboard-fallback-escape-corners-and-create", {
   await pick(page, "New session");
   await expect(page).not.toHaveURL(previous);
   await expect(promptBox(page)).toBeVisible();
+  // New session opens the existing unsent-draft destination. Native creation
+  // belongs to its first Send, not to this menu command.
+  await expect(page.getByRole("region", { name: "New session", exact: true }))
+    .toBeVisible();
+  await expect(
+    page.getByRole("region", { name: "Message destination", exact: true })
+      .getByRole("button", { name: "Discard", exact: true }),
+  ).toBeVisible();
   const entries =
     (await state.observe<{ entries: { id: string }[] }>()).entries;
-  expect(entries).toHaveLength(before + 1);
-  await expect(page).toHaveURL(new RegExp(entries.at(-1)!.id + "$"));
+  expect(entries).toHaveLength(before);
 });
 
 test("menus.semantic-links-images-selection-real-clipboard-and-popup", {
@@ -169,12 +175,10 @@ test("menus.semantic-links-images-selection-real-clipboard-and-popup", {
     p.append(image);
     host.prepend(p);
   });
-  const tail = ["Add to task...", "Copy session title", "Close session"];
   await rightClick(page, "#context-probe a");
   expect(await menuLabels(page)).toEqual([
     "Open link in new tab",
     "Copy link address",
-    ...tail,
   ]);
   await pick(page, "Copy link address");
   await copied(page, state.url + "/api/health");
@@ -189,7 +193,6 @@ test("menus.semantic-links-images-selection-real-clipboard-and-popup", {
   expect(await menuLabels(page)).toEqual([
     "Open image",
     "Copy image address",
-    ...tail,
   ]);
   await pick(page, "Copy image address");
   await expect.poll(() => page.evaluate(() => navigator.clipboard.readText()))
@@ -215,7 +218,6 @@ test("menus.semantic-links-images-selection-real-clipboard-and-popup", {
     "Copy image address",
     "Open link in new tab",
     "Copy link address",
-    ...tail,
   ]);
   await dismiss(page);
   await page.locator("#context-probe a").evaluate((el) => {
@@ -229,7 +231,6 @@ test("menus.semantic-links-images-selection-real-clipboard-and-popup", {
     "Copy",
     "Open link in new tab",
     "Copy link address",
-    ...tail,
   ]);
   await pick(page, "Copy");
   await copied(page, "Context link");

@@ -52,7 +52,9 @@ test(
     expect(
       await dialog.locator(".otk-code-numbers .is-marked").allTextContents(),
     ).toEqual(["2", "3"]);
-    for (const label of ["Copy path", "Open folder in terminal"]) {
+    for (
+      const label of ["Open in new tab", "Copy path", "Open folder in terminal"]
+    ) {
       await expect(
         dialog.getByRole("button", { name: label }),
       ).toBeVisible();
@@ -128,9 +130,9 @@ test(
     await link.click();
     const menu = page.getByRole("menu", { name: "Context menu" });
     await expect(menu.getByRole("menuitem").nth(0)).toHaveAccessibleName(
-      "Copy path",
+      "Open in new tab",
     );
-    await expect(menu.getByRole("menuitem").nth(1)).toHaveAccessibleName(
+    await expect(menu.getByRole("menuitem").nth(2)).toHaveAccessibleName(
       "Open folder in terminal",
     );
     await expect(menu.getByRole("menuitem", { name: "Open preview" }))

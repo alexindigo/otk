@@ -31,7 +31,7 @@ test("visual.fold-hover-timing-preserves-footsteps-and-spine", {
   const fold = page.locator("#steps .otk-turn-path-fold-toggle");
   const pin = fold.locator(".otk-turn-path-pin");
   const time = pin.locator(".otk-turn-path-fold-hover-time");
-  await expect(time).toHaveText("1:29 PM · 1m 44.1s");
+  await expect(time).toHaveText("1m 44.1s");
   await expect(time).toHaveCSS("visibility", "hidden");
   const before = await foldGeometry(fold);
   for (const target of [pin, pin.locator(".otk-turn-path-fold-steps")]) {
@@ -39,7 +39,7 @@ test("visual.fold-hover-timing-preserves-footsteps-and-spine", {
     await expect(time).toHaveCSS("visibility", "visible");
     await expect(time).toHaveCSS("opacity", "1");
     expect(await foldGeometry(fold)).toEqual(before);
-    await expect(help).toHaveText("4 steps - 1:29 PM · 1m 44.1s");
+    await expect(help).toHaveText("4 steps - 1m 44.1s");
     const aligned = await time.evaluate((element) => {
       const timing = element.getBoundingClientRect();
       const steps = element.parentElement!
@@ -56,17 +56,17 @@ test("visual.fold-hover-timing-preserves-footsteps-and-spine", {
   await fold.focus();
   await expect(time).toHaveCSS("visibility", "visible");
   expect(await foldGeometry(fold)).toEqual(before);
-  await expect(help).toHaveText("4 steps - 1:29 PM · 1m 44.1s");
+  await expect(help).toHaveText("4 steps - 1m 44.1s");
   await fold.evaluate((element) => (element as HTMLElement).blur());
   await fold.locator(".otk-turn-path-fold-badge").first().hover();
   await expect(time).toHaveCSS("visibility", "hidden");
   const outer = page.locator("#turns .otk-turn-path-fold-toggle").first();
   await outer.locator(".otk-turn-path-fold-sign").hover();
   await expect(outer.locator(".otk-turn-path-fold-hover-time"))
-    .toHaveText("1:29 PM · 6s");
+    .toHaveText("6s");
   await expect(outer.locator(".otk-turn-path-fold-hover-time"))
     .toHaveCSS("visibility", "visible");
-  await expect(help).toHaveText("2 silent turns - 1:29 PM · 6s");
+  await expect(help).toHaveText("2 silent turns - 6s");
   await page.emulateMedia({ reducedMotion: "reduce" });
   await expect(time).toHaveCSS("transition-duration", "0s");
   for (const width of [800, 600]) {
@@ -81,6 +81,6 @@ test("visual.fold-hover-timing-preserves-footsteps-and-spine", {
       ? pin.locator(".otk-turn-path-fold-sign")
       : fold.locator(".otk-turn-path-fold-steps.is-inline");
     await target.hover();
-    await expect(help).toHaveText("4 steps - 1:29 PM · 1m 44.1s");
+    await expect(help).toHaveText("4 steps - 1m 44.1s");
   }
 });

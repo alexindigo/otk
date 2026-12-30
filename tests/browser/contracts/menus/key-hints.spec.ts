@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { expectPrompt } from "../../support/prompt.ts";
+import { editorBox, expectEditor, expectPrompt } from "../../support/prompt.ts";
 import { expectPrimaryBlocked, send } from "../../pages/primary-action.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
@@ -140,8 +140,8 @@ test.describe("live hints", () => {
     await prompt(page).fill("Keep this prompt");
     const edit = page.getByRole("button", { name: "Edit prompt", exact: true });
     await edit.click();
-    const editor = page.locator("textarea[name=editor]");
-    await expect(editor).toHaveValue("Keep this prompt");
+    const editor = editorBox(page);
+    await expectEditor(page, "Keep this prompt");
     const close = page.locator("dialog[open] .otk-surface-title").getByRole(
       "button",
       { name: "Close Edit prompt", exact: true },

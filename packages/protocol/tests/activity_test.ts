@@ -8,7 +8,7 @@ import type {
   ToolCall,
   ToolResult,
 } from "@otk/protocol";
-import { isRealPrompt } from "@otk/protocol";
+import { activityWorkKind, isRealPrompt } from "@otk/protocol";
 
 const activity: Activity = {
   kindLabel: "Flux",
@@ -36,6 +36,38 @@ const activity: Activity = {
   child: { sessionID: "acmv1-child", label: "Child" },
   icon: { name: "flux", label: "Flux" },
 };
+
+Deno.test("activityWorkKind reads only declared neutral work identity", () => {
+  assertEquals(activityWorkKind(undefined), undefined);
+  assertEquals(activityWorkKind(activity), undefined);
+  assertEquals(
+    activityWorkKind({
+      ...activity,
+      title: "Shell finished",
+      summary: { kind: "shell", noun: "shell", plural: "shells" },
+    }),
+    undefined,
+  );
+  const declared: Activity = {
+    ...activity,
+    work: { kind: "shell" },
+  };
+  const before = JSON.stringify(declared);
+  assertEquals(activityWorkKind(declared), "shell");
+  assertEquals(
+    activityWorkKind({
+      ...declared,
+      tone: "error",
+      state: {
+        key: "active",
+        label: "Active",
+        facts: { active: true, terminal: false },
+      },
+    }),
+    "shell",
+  );
+  assertEquals(JSON.stringify(declared), before);
+});
 
 Deno.test("neutral activity survives the content-operation JSON wire with unknown facts and exact source", () => {
   const message: ContextMessage = {

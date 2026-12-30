@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { tryParseJson } from "@otk/json";
+import { activityWorkKind } from "@otk/protocol";
 import type {
   Activity,
   ExternalPart,
@@ -1092,7 +1093,7 @@ function projectContextPartsStop(input: {
   const active = pending || activity?.state?.facts.active ||
     activity?.state && activity.state.facts.terminal !== true;
   if (
-    !error && !active && activity &&
+    !error && !active && activity && !activityWorkKind(activity) &&
     (kind === "subagent" || kind === "shell" ||
       activity.category === "delegation" && !!activity.child)
   ) {
@@ -1118,6 +1119,7 @@ function projectContextPartsStop(input: {
       label: name,
       preview: `Load skill ${name}`,
       skill,
+      records,
       executionState: active ? "live" : "completed",
       occurrenceCount: 1,
       ...timing,
@@ -1141,7 +1143,11 @@ function projectContextPartsStop(input: {
   ]);
   return {
     id: stopID,
-    kind: error ? "error" : "event",
+    kind: error
+      ? "error"
+      : activityWorkKind(activity) === "shell"
+      ? "tool-shell"
+      : "event",
     label,
     preview: label,
     detail,

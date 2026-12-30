@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { expectPrompt } from "../../support/prompt.ts";
+import { editorBox, expectPrompt } from "../../support/prompt.ts";
 import {
   expectPrimaryBlocked,
   send as composerSend,
@@ -590,7 +590,7 @@ test.describe("history choices", () => {
           .toHaveText(variant ? "High" : "Default");
         await page.getByRole("button", { name: "Edit prompt", exact: true })
           .click();
-        await page.locator("textarea[name=editor]").fill(
+        await editorBox(page).fill(
           "edited recalled history content",
         );
         await page.locator(".otk-editor footer button").last().click();

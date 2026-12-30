@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: LGPL-3.0-only */
 .otk-file-preview-facts {
+  flex: none;
   color: var(--otk-fg-2);
   font-size: var(--text-meta);
 }

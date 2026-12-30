@@ -74,6 +74,10 @@ import TurnPath, {
   TurnPathSkillStop,
 } from "./TurnPath.tsx";
 import { TurnPathStepFold } from "./TurnPathFold.tsx";
+import {
+  firstLeadingTurnPathSegment,
+  preReplyTurnPathStops,
+} from "./turn-path-collapse.ts";
 import { QuestionCallRecord } from "./QuestionAnswers.tsx";
 import { settledQuestionCalls } from "./question-answers.ts";
 import {
@@ -163,6 +167,9 @@ export default function Message(
     settledSteps?: boolean;
     /** Level 2 already discloses this turn's steps. */
     inSilentFold?: boolean;
+    /** Settled native rows owned by this reply's single pre-prose fold. */
+    leadingStops?: readonly TurnPathStop[];
+    renderLeadingRows?(): Element;
     send?: import("@otk/client").TranscriptReply["send"];
     /** The session's Prompt Ledger projection, for this prompt's bubble. */
     prompt?: Pick<import("@otk/client").PromptLedgerView, "view" | "run">;
@@ -450,6 +457,9 @@ export default function Message(
       : undefined
   );
   const isTailRun = () => props.isTailRun !== false;
+  const beforeStops = createMemo(() =>
+    preReplyTurnPathStops(props.leadingStops, turnPath()?.before)
+  );
   const endFailedRuns = createMemo(function visibleEndFailedRuns() {
     return selectExecutionStoppingFailures(props.work?.runs.failed ?? [], {
       runStatus: props.runStatus,
@@ -502,49 +512,65 @@ export default function Message(
         owner(),
       ).segments;
     });
+    const leadingSegment = createMemo(() =>
+      firstLeadingTurnPathSegment(segments(), props.leadingStops)
+    );
     function stepRows(
       stops: () => readonly TurnPathStop[],
       connectAbove: () => boolean,
       connectBelow: () => boolean,
+      renderLeading: () => boolean,
     ): Element {
+      const leadingIDs = () =>
+        new Set(props.leadingStops?.map((stop) => stop.id));
+      const ownStops = () =>
+        props.renderLeadingRows
+          ? stops().filter((stop) => !leadingIDs().has(stop.id))
+          : stops();
+      const hasLeadingRows = () =>
+        stops().some((stop) => leadingIDs().has(stop.id));
       return (
-        <For each={stops()} keyed={(stop) => stop.id}>
-          {(stop, index) => {
-            const first = () => !connectAbove() && index() === 0;
-            const last = () =>
-              !connectBelow() && index() === stops().length - 1;
-            return (
-              <Show
-                when={stop().kind === "skill"}
-                fallback={
-                  <TurnPathChipStop
+        <>
+          <Show when={renderLeading()}>{props.renderLeadingRows?.()}</Show>
+          <For each={ownStops()} keyed={(stop) => stop.id}>
+            {(stop, index) => {
+              const first = () =>
+                !connectAbove() && !hasLeadingRows() && index() === 0;
+              const last = () =>
+                !connectBelow() && index() === ownStops().length - 1;
+              return (
+                <Show
+                  when={stop().kind === "skill"}
+                  fallback={
+                    <TurnPathChipStop
+                      stop={stop()}
+                      first={first()}
+                      last={last()}
+                      onOpenChild={props.onOpenChild}
+                      renderRecords={stop().records?.length
+                        ? () => (
+                          <TurnPathRecordList
+                            stopID={stop().id}
+                            records={stop().records ?? []}
+                            identity={identity()}
+                            prefs={props.prefs}
+                          />
+                        )
+                        : undefined}
+                    />
+                  }
+                >
+                  <TurnPathSkillStop
                     stop={stop()}
                     first={first()}
                     last={last()}
-                    onOpenChild={props.onOpenChild}
-                    renderRecords={stop().records?.length
-                      ? () => (
-                        <TurnPathRecordList
-                          stopID={stop().id}
-                          records={stop().records ?? []}
-                          identity={identity()}
-                          prefs={props.prefs}
-                        />
-                      )
-                      : undefined}
+                    onOpenSkill={openSkill}
                   />
-                }
-              >
-                <TurnPathSkillStop
-                  stop={stop()}
-                  first={first()}
-                  last={last()}
-                  onOpenSkill={openSkill}
-                />
-              </Show>
-            );
-          }}
-        </For>
+                </Show>
+              );
+            }}
+          </For>
+        </>
       );
     }
     return (
@@ -559,6 +585,7 @@ export default function Message(
           const above = () => run.connectAbove || index() > 0;
           const below = () =>
             run.connectBelow || index() < segments().length - 1;
+          const renderLeading = () => index() === leadingSegment();
           const foldSegment = () => {
             const current = segment();
             return current.kind === "fold" ? current : undefined;
@@ -566,7 +593,12 @@ export default function Message(
           return (
             <Show
               when={foldSegment()}
-              fallback={stepRows(() => segment().stops, above, below)}
+              fallback={stepRows(
+                () => segment().stops,
+                above,
+                below,
+                renderLeading,
+              )}
             >
               {(fold) => (
                 <TurnPathStepFold
@@ -575,7 +607,13 @@ export default function Message(
                   connectAbove={above()}
                   connectBelow={below()}
                 >
-                  {() => stepRows(() => fold().stops, () => true, below)}
+                  {() =>
+                    stepRows(
+                      () => fold().stops,
+                      () => true,
+                      below,
+                      renderLeading,
+                    )}
                 </TurnPathStepFold>
               )}
             </Show>
@@ -613,9 +651,9 @@ export default function Message(
       hasRecovery: !!props.recovery,
       showEmptyProsePlaceholder: showEmptyProsePlaceholder(),
       hasFoldedSteps: !!path &&
-        (canCompactSteps(path.before) || canCompactSteps(path.after)),
+        (canCompactSteps(beforeStops()) || canCompactSteps(path.after)),
       hasAnySteps: !!path &&
-        (path.before.length > 0 || path.after.length > 0),
+        (beforeStops().length > 0 || path.after.length > 0),
     });
   }
   function MessageBody(): Element {
@@ -760,7 +798,7 @@ export default function Message(
             <TurnPath>
               <StepRun
                 position="before"
-                stops={path().before}
+                stops={beforeStops()}
                 connectAbove={!!props.connectAbove}
                 connectBelow={showReplyRow() || path().after.length > 0 ||
                   !!props.connectBelow || hasFailedRuns() ||
@@ -770,7 +808,7 @@ export default function Message(
                 <TurnPathRow
                   kind="reply"
                   stop={path().reply}
-                  first={!props.connectAbove && path().before.length === 0}
+                  first={!props.connectAbove && beforeStops().length === 0}
                   last={!props.connectBelow && path().after.length === 0 &&
                     !hasFailedRuns() && !(hasSliceEndRow() && !!path().end)}
                 >
@@ -783,7 +821,7 @@ export default function Message(
               <StepRun
                 position="after"
                 stops={path().after}
-                connectAbove={showReplyRow() || path().before.length > 0 ||
+                connectAbove={showReplyRow() || beforeStops().length > 0 ||
                   !!props.connectAbove}
                 connectBelow={!!props.connectBelow || hasFailedRuns() ||
                   (hasSliceEndRow() && !!path().end)}
