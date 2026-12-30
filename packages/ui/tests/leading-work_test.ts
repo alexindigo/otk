@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertMatch, assertStrictEquals } from "@std/assert";
+import { fromFileUrl, join, toFileUrl } from "@std/path";
 import type { ContextMessage, Message, Part } from "@otk/protocol";
 import {
   createTranscriptProjection,
@@ -591,7 +592,7 @@ Deno.test("2.427: leading work renders once before question slices under its rev
   );
 });
 
-Deno.test("2.427: rejected permission in settled leading work renders each row once before a live reply", () => {
+Deno.test("2.427: rejected silent rows stay on the spine while following clean intervals still absorb", () => {
   const silent = assistant("silent", 2, false);
   const rejection = context("rejected", "Permission rejected", {
     summary: { kind: "permission", noun: "permission", plural: "permissions" },
@@ -605,14 +606,23 @@ Deno.test("2.427: rejected permission in settled leading work renders each row o
   const state = project([
     context("lead", "Leading"),
     silent,
+    context("clean", "Clean"),
     assistant("live", 1, false, true),
   ]);
   assertEquals(
     isCollapsibleSilentTurn(state.repliesByID["reply:silent"]),
     true,
   );
+  assertEquals(state.turnPathCollapse.keys, [
+    "activity:lead",
+    "reply:silent",
+    "reply:live",
+  ]);
+  assertEquals(state.turnPathCollapse.folds.size, 0);
+  assertEquals(state.turnPathCollapse.members.has("reply:silent"), false);
+  assertEquals(state.turnPathCollapse.leadingOwners.has("reply:silent"), false);
   const leading = state.turnPathCollapse.leadingWork.get("reply:live")!;
-  assertEquals(leading.rowKeys, ["activity:lead", "reply:silent"]);
+  assertEquals(leading.rowKeys, ["activity:clean"]);
   const segments = partitionProgressiveTurnSteps(
     beforeSteps(state, "reply:live"),
     false,
@@ -621,13 +631,7 @@ Deno.test("2.427: rejected permission in settled leading work renders each row o
   assertEquals(segments.map((segment) => segment.kind), [
     "fold",
     "visible",
-    "fold",
-    "visible",
   ]);
-  assertEquals(
-    segments[1].stops.some((stop) => stop.kind === "permission-rejected"),
-    true,
-  );
   const first = firstLeadingTurnPathSegment(segments, leading.stops);
   const rendered: string[] = [];
   let calls = 0;
@@ -639,7 +643,7 @@ Deno.test("2.427: rejected permission in settled leading work renders each row o
     if (index === first) renderLeadingRows();
   });
   assertEquals(calls, 1);
-  assertEquals(rendered, ["activity:lead", "reply:silent"]);
+  assertEquals(rendered, ["activity:clean"]);
   assertEquals(firstLeadingTurnPathSegment(segments), -1);
   assertEquals(firstLeadingTurnPathSegment([], leading.stops), -1);
   assertEquals(
@@ -649,4 +653,134 @@ Deno.test("2.427: rejected permission in settled leading work renders each row o
     ),
     1,
   );
+});
+
+Deno.test("2.427: closed real Message folds keep rejected permissions visible and preserve every record once", async () => {
+  const root = fromFileUrl(new URL("../../../", import.meta.url));
+  const temp = await Deno.makeTempDir({ prefix: "leading-work-render-" });
+  const documentDescriptor = Object.getOwnPropertyDescriptor(
+    globalThis,
+    "document",
+  );
+  // Popover cleanup reads focus after SSR disposal; no DOM is used to render.
+  Object.defineProperty(globalThis, "document", {
+    configurable: true,
+    value: { activeElement: null },
+  });
+  try {
+    await Deno.writeTextFile(
+      join(temp, "vite.config.ts"),
+      `import config from ${JSON.stringify(join(root, "web/vite.config.ts"))};
+import solid from "@solidjs/vite-plugin";
+export default { ...config, plugins: [solid({ compiler: "native", ssr: true,
+  hot: false, solid: { delegateEvents: false } })], logLevel: "error", build: {
+  ssr: ${
+        JSON.stringify(
+          join(root, "packages/ui/tests/fixtures/leading-work-render.tsx"),
+        )
+      },
+  outDir: ${JSON.stringify(join(temp, "dist"))},
+  minify: false, rollupOptions: { output: { entryFileNames: "proof.mjs" } }
+} };`,
+    );
+    const build = await new Deno.Command(Deno.execPath(), {
+      cwd: root,
+      args: [
+        "run",
+        "-A",
+        "npm:vite@8.2.0",
+        "build",
+        "--config",
+        join(temp, "vite.config.ts"),
+      ],
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    assertEquals(build.code, 0, new TextDecoder().decode(build.stderr));
+    const { renderLeadingWorkProof } = await import(
+      toFileUrl(join(temp, "dist/proof.mjs")).href
+    ) as {
+      renderLeadingWorkProof(
+        messages: Message[],
+        foldsOpen: boolean,
+        detailsOpen?: boolean,
+      ): Promise<string>;
+    };
+    for (
+      const tail of [[], [assistant("live", 1, false, true)], [
+        context("clean", "Clean"),
+        assistant("settled", 1),
+      ]]
+    ) {
+      const silent = assistant("silent", 1, false);
+      const rejection = context("rejected", "Permission rejected", {
+        detail: "Protected permission detail",
+        body: [{
+          b: "paragraph",
+          inline: [{ i: "text", text: "Original rejection body" }],
+        }],
+        summary: {
+          kind: "permission",
+          noun: "permission",
+          plural: "permissions",
+        },
+        state: {
+          key: "rejected",
+          label: "Rejected",
+          facts: { active: false, terminal: true },
+        },
+      }).parts[0];
+      silent.parts.push(rejection);
+      const messages = [silent, ...tail];
+      const closed = await renderLeadingWorkProof(messages, false);
+      assertMatch(closed, /aria-expanded="false"/);
+      assertEquals(
+        closed.match(/data-turn-path-kind="permission-rejected"/g)?.length,
+        1,
+        "The rejection must render outside the closed work fold",
+      );
+      assertEquals(
+        closed.includes('data-turn-path-kind="tool-shell"'),
+        tail.some((message) =>
+          message.role === "assistant" && !message.time.completed
+        ),
+        "Only a live tool, never eligible completed work, may remain visible",
+      );
+      const detail = await renderLeadingWorkProof(messages, false, true);
+      assertMatch(detail, /otk-turn-path-record-details/);
+      assertEquals(detail.match(/Original rejection body/g)?.length, 1);
+      const expanded = await renderLeadingWorkProof(messages, true, true);
+      const ids = [...expanded.matchAll(
+        /data-turn-path-kind="([^"]+)" data-turn-path-stop="([^"]+)"/g,
+      )].filter((match) => match[1] !== "reply" && match[1] !== "end")
+        .map((match) => match[2]);
+      const expected = [
+        ...beforeSteps(project(messages), "reply:silent"),
+        ...tail.flatMap((message) =>
+          message.role === "assistant"
+            ? beforeSteps(project(messages), `reply:${message.id}`)
+            : []
+        ),
+      ].map((stop) => stop.id);
+      assertEquals(
+        expected.length,
+        messages.flatMap((message) =>
+          message.parts.filter((part) =>
+            part.kind === "tool" || part.kind === "external"
+          )
+        ).length,
+        "Every source work record must have a rendered stop",
+      );
+      assertEquals(ids.toSorted(), expected.toSorted());
+      assertEquals(new Set(ids).size, ids.length, "Each record renders once");
+      assertEquals(expanded.match(/Original rejection body/g)?.length, 1);
+    }
+  } finally {
+    if (documentDescriptor) {
+      Object.defineProperty(globalThis, "document", documentDescriptor);
+    } else {
+      Reflect.deleteProperty(globalThis, "document");
+    }
+    await Deno.remove(temp, { recursive: true });
+  }
 });

@@ -1095,17 +1095,23 @@ Deno.test("2.408: isStopFoldBreakout and partitionProgressiveTurnSteps fold fini
     ],
   );
 
-  // When the turn settles, all steps fold under the same leading key "reply:u1:before".
+  // Settling cannot hide a rejected permission; both stretch keys stay stable.
   const settledAll = partitionProgressiveTurnSteps(
     [s1, s2, breakout, s5, s6, stop("s7", "tool", "completed")],
     true,
     "reply:u1:before",
   );
-  assertEquals(settledAll.segments.length, 1);
-  assertEquals(settledAll.segments[0].kind, "fold");
   assertEquals(
-    settledAll.segments[0].kind === "fold" ? settledAll.segments[0].key : "",
-    "reply:u1:before",
+    settledAll.segments.map((segment) =>
+      segment.kind === "fold"
+        ? [segment.kind, segment.key, segment.stops.map((stop) => stop.id)]
+        : [segment.kind, segment.stops.map((stop) => stop.id)]
+    ),
+    [
+      ["fold", "reply:u1:before", ["s1", "s2"]],
+      ["visible", ["brk"]],
+      ["fold", "reply:u1:before:after:brk", ["s5", "s6", "s7"]],
+    ],
   );
 });
 

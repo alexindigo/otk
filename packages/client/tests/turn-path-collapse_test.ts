@@ -44,7 +44,7 @@ Deno.test("2.420: shouldFoldCompletedStretch includes singleton work but exclude
   );
 });
 
-Deno.test("2.420: completed singleton stretches fold between calls and around every live breakout", () => {
+Deno.test("2.427: completed singleton stretches fold around breakouts in live and settled turns", () => {
   const completed = { id: "done", kind: "tool-shell" as const };
   assertEquals(
     partitionProgressiveTurnSteps([completed], false, "owner").segments,
@@ -65,22 +65,24 @@ Deno.test("2.420: completed singleton stretches fold between calls and around ev
     ] as const
   ) {
     const trailing = { ...completed, id: "trailing" };
-    assertEquals(
-      partitionProgressiveTurnSteps(
-        [completed, breakout, trailing],
-        false,
-        "owner",
-      ).segments,
-      [
-        { kind: "fold", key: "owner", stops: [completed] },
-        { kind: "visible", stops: [breakout] },
-        {
-          kind: "fold",
-          key: `owner:after:${breakout.id}`,
-          stops: [trailing],
-        },
-      ],
-    );
+    for (const settled of [false, true]) {
+      assertEquals(
+        partitionProgressiveTurnSteps(
+          [completed, breakout, trailing],
+          settled,
+          "owner",
+        ).segments,
+        [
+          { kind: "fold", key: "owner", stops: [completed] },
+          { kind: "visible", stops: [breakout] },
+          {
+            kind: "fold",
+            key: `owner:after:${breakout.id}`,
+            stops: [trailing],
+          },
+        ],
+      );
+    }
   }
 });
 

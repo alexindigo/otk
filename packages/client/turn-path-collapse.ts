@@ -381,7 +381,7 @@ export function turnPathStopCount(
 }
 
 /** Whether a stop is active/pending or a failure/rejection breakout that must
- * remain visible outside progressive live folds. */
+ * remain visible outside work folds, even after the turn settles. */
 export function isStopFoldBreakout(
   stop: Pick<TurnPathStop, "kind" | "executionState" | "skill" | "skills">,
 ): boolean {
@@ -424,8 +424,8 @@ export function shouldFoldCompletedStretch(
 }
 
 /** Partition a turn's stops into folded finished stretches and visible active /
- * breakout stops. When settled, folds the whole run under `owner` if it has any
- * non-completion items. While running, folds every finished stretch around
+ * breakout stops. A settled run without breakouts folds under `owner` if it has
+ * any non-completion items. Otherwise, folds every finished stretch around
  * breakouts with stable disclosure keys
  * (`owner` for the leading stretch, `${owner}:after:${breakoutID}` after a
  * breakout) while keeping active/pending/error stops visible. */
@@ -439,7 +439,7 @@ export function partitionProgressiveTurnSteps<
   if (!stops.length) {
     return { segments: [], completedPrefix: [], liveTail: [] };
   }
-  if (settled) {
+  if (settled && !stops.some(isStopFoldBreakout)) {
     if (shouldCompactTurnSteps(true, stops)) {
       const all = [...stops];
       return {
@@ -1150,6 +1150,13 @@ export function projectTurnPathCollapse(
             hasContinuingAssistantAfter(sourceKeys, index, input, overrides),
         })
       ) {
+        // Whole-row folds cannot expose a stop nested inside their closed body.
+        // Keep breakout rows on the spine so Message partitions their own steps.
+        if (facts.stops.some(isStopFoldBreakout)) {
+          flush();
+          keys.push(key);
+          continue;
+        }
         const stops = [...intervalStops, ...facts.stops];
         turns.push({
           key,
