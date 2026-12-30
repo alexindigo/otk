@@ -73,15 +73,16 @@ test(
     await reply(state, page, session.id, "Expanded paste received.");
     // Friendly and exact registry spellings share the owner's verbatim text schema.
     const verbatim = '"quoted"  first line\nsecond [Pasted ~201 lines]';
+    const wholeEditor = page.locator("#otk-editor-input");
     await prompt(page).fill(`/prompt.editor ${verbatim}`);
     await prompt(page).press("Enter");
-    await expect(editor).toHaveValue(verbatim);
+    await expectPrompt(wholeEditor, verbatim);
     await page.keyboard.press("Escape");
     await expectPrompt(prompt(page), verbatim);
     await prompt(page).fill("/editor surrounding [Pasted ~201 lines]");
     await prompt(page).press("Enter");
-    await expect(editor).toHaveValue("surrounding [Pasted ~201 lines]");
-    await editor.fill("edited whole prompt");
+    await expectPrompt(wholeEditor, "surrounding [Pasted ~201 lines]");
+    await wholeEditor.fill("edited whole prompt");
     await page.locator(".otk-editor footer button").last().click();
     await expectPrompt(prompt(page), "edited whole prompt");
     await expect(page.locator("dialog[open]")).toHaveCount(0);
@@ -134,11 +135,14 @@ test(
       .toBe(1);
     await page.getByRole("button", { name: "Edit prompt", exact: true })
       .click();
-    const editor = page.locator("textarea[name=editor]");
-    await editor.fill("editor before [File 1] editor after");
+    const editor = page.locator("#otk-editor-input");
+    await editor.press("Control+Home");
+    await editor.pressSequentially("editor before ");
+    await editor.press("Control+End");
+    await editor.pressSequentially("editor after");
     await completeUpload(page, 0);
-    await expect(pendingChips(page)).toHaveCount(0);
-    await expect(editor).toHaveValue("editor before [File 1] editor after");
+    await expect(editor.locator("[aria-busy=true]")).toHaveCount(0);
+    await expectPrompt(editor, "editor before [File 1] editor after");
     await page.locator(".otk-editor footer button").last().click();
     await expectPrompt(prompt(page), "editor before [File 1] editor after");
     await state.queue(["Editor attachment received."]);

@@ -46,12 +46,14 @@ export interface ImageDialogInput {
   showMessage?(): Promise<void>;
   addToPrompt?(close: () => void): ReturnType<DraftImages["action"]>;
   removeFromPrompt?(close: () => void): void;
+  ended?(): void;
 }
 export function registerImageDialog(dialogs: DialogRegistry): void {
   dialogs.register<ImageDialogInput>({
     id: "image",
     focusReturn: "origin",
     title: (input) => input.name,
+    ended: (input) => input.ended?.(),
     component: (props) => <ImageDialogBody input={props.input} />,
     actions: (props) => (
       <ImageDialogActions input={props.input} close={props.close} />

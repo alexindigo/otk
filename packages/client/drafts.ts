@@ -136,7 +136,7 @@ export interface Draft {
   model?: ModelRef;
   /** Missing means inherit; an own undefined value means explicitly Default. */
   variant?: string;
-  editor?: { text: string; chipID?: string };
+  editor?: { text: string; chipID?: string; chips?: Chip[] };
 }
 type DraftSelection = Pick<Draft, "agent" | "model" | "variant" | "slot">;
 type ChoiceField = keyof DraftSelection;
@@ -216,7 +216,11 @@ export function draftEditorDirty(
 ): boolean {
   const editor = draft.editor;
   if (!editor) return false;
-  if (!editor.chipID) return editor.text !== draft.input;
+  if (!editor.chipID) {
+    return editor.text !== draft.input ||
+      editor.chips !== undefined &&
+        JSON.stringify(editor.chips) !== JSON.stringify(draft.chips);
+  }
   const part = draft.chips.find((chip) => chip.id === editor.chipID)?.part;
   return part?.kind !== "text" || editor.text !== part.text;
 }
