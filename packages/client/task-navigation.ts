@@ -345,6 +345,14 @@ export function resolveTaskAnchors(input: {
   return { activeRoot, anchors };
 }
 
+/** Fallback session metadata when the index has not leased the project yet. */
+export interface TaskSessionFallback {
+  readonly title?: string;
+  readonly parentID?: string;
+  readonly directory?: string;
+  readonly rootID?: string;
+}
+
 export function createTaskNavigation(
   tasks: (project: ProjectSelection, id: string) => TaskRecord | undefined,
   factory: StateFactory = createState,
@@ -357,6 +365,11 @@ export function createTaskNavigation(
         hierarchy?: Pick<SessionHierarchyNode, "rootID">;
       }
       | undefined;
+    /** Cached or session-fact fallback before the index leases this project. */
+    record?(
+      project: ProjectSelection,
+      id: string,
+    ): TaskSessionFallback | undefined;
     /** Names a session that has no metadata entry yet. */
     title?(project: ProjectSelection, id: string): string | undefined;
     entities(project: ProjectSelection): EntityStateStore;
@@ -433,12 +446,14 @@ export function createTaskNavigation(
       return published;
     }
     const entry = (id: string) => sources?.entry(location, id);
+    const record = (id: string) => sources?.record?.(location, id);
     const entities = sources?.entities(location);
     const stale = entities?.isStale;
     const routeID = location.member;
-    const parentOfMetadata = (id: string) => entry(id)?.parentID;
+    const parentOfMetadata = (id: string) =>
+      entry(id)?.parentID ?? record(id)?.parentID;
     const rootOf = (id: string) =>
-      entry(id)?.hierarchy?.rootID ??
+      entry(id)?.hierarchy?.rootID ?? record(id)?.rootID ??
         sessionAncestors(
           id,
           (key) => ({ parentID: parentOfMetadata(key) }),
@@ -450,7 +465,7 @@ export function createTaskNavigation(
         entryRootID: routeID ? rootOf(routeID) : undefined,
       })
       : {
-        activeRoot: routeID && entry(routeID)?.hierarchy?.rootID,
+        activeRoot: routeID && rootOf(routeID),
         anchors: undefined,
       };
     const rooted = new Map<string, (OpenedMark & { id: string })[]>(
@@ -497,7 +512,8 @@ export function createTaskNavigation(
         id,
         title: sessionTitle(
           id,
-          entry(id)?.title ?? sources?.title?.(location, id),
+          entry(id)?.title ?? record(id)?.title ??
+            sources?.title?.(location, id),
         ),
         lamp: working ? { state, working: true } : { state },
         dependencies: stale ? undefined : entity?.dependencies,
@@ -507,9 +523,11 @@ export function createTaskNavigation(
     const parents = new Map<string, string | undefined>();
     const session = (id: string, pathItem?: TrailCrumb): UnlinkedCrumb => {
       const metadata = entry(id);
+      const fallback = record(id);
+      const parentID = metadata?.parentID ?? fallback?.parentID;
       const key = entityKey("session", id);
       const { title, lamp, dependencies, required } = member(id);
-      parents.set(id, metadata?.parentID);
+      parents.set(id, parentID);
       return {
         key: id,
         sessionID: id,
@@ -519,14 +537,16 @@ export function createTaskNavigation(
         required: !!pathItem || required,
         current: id === routeID && !selected,
         depth: pathItem?.depth ??
-          sessionAncestors(id, (key) => ({ parentID: entry(key)?.parentID }))
-            .length,
-        helper: pathItem?.helper ?? !!metadata?.parentID,
-        kind: pathItem?.kind ?? (metadata?.parentID ? "helper" : "member"),
+          sessionAncestors(id, (key) => ({
+            parentID: entry(key)?.parentID ?? record(key)?.parentID,
+          })).length,
+        helper: pathItem?.helper ?? !!parentID,
+        kind: pathItem?.kind ?? (parentID ? "helper" : "member"),
         activePath: !!pathItem,
         actions: {
           sidecarId: location.sidecarId,
-          directory: metadata?.directory ?? location.directory,
+          directory: metadata?.directory ?? fallback?.directory ??
+            location.directory,
           retry: entities && sessionEvidence(entities, key)?.retry,
         },
       };

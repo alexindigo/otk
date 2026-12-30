@@ -531,12 +531,21 @@ export interface InboxModel {
   seedProjectTasks?(directory: string, tasks: readonly TaskRecord[]): void;
   /** Seed multiple frame-0 cached project task lists in a single reactive flush. */
   seedProjects?(
-    entries: readonly { directory: string; tasks: readonly TaskRecord[] }[],
+    entries: readonly {
+      directory: string;
+      tasks: readonly TaskRecord[];
+      openedSessions?: Readonly<Record<string, number | null>>;
+    }[],
   ): void;
   /** Clear pre-live cached seed (e.g., on principal switch before live baseline). */
   clearSeed?(): void;
   /** Merge background-hydrated project tasks without overwriting fenced live rows. */
   mergeProjectTasks?(directory: string, tasks: readonly TaskRecord[]): void;
+  /** Merge cached or fast-path opened session marks for a project before its live inbox.snapshot lands. */
+  mergeProjectOpenedMarks?(
+    directory: string,
+    opened: Readonly<Record<string, number | null>>,
+  ): void;
   taskProjection(
     facts: import("@otk/protocol").TaskProjectionReceipt["inbox"],
   ): boolean;
@@ -546,7 +555,7 @@ export interface InboxModel {
   subscribe(listener: (state: InboxState) => void): () => void;
   observeChanges(listener: (changes: InboxChanges) => void): () => void;
   receive(frame: ServerFrame): void;
-  openedMarks(): ReadonlyMap<string, OpenedMark>;
+  openedMarks(directory?: string): ReadonlyMap<string, OpenedMark>;
   setOpened(
     sessionID: string,
     opened: boolean,
@@ -598,6 +607,62 @@ export function unseenSessionFinish(
 export interface OpenedMark {
   openedAt?: number;
   pendingOrder?: number;
+}
+
+/** Collect opened session marks from a live entity snapshot (`sessionID -> openedAt`). */
+export function collectOpenedSessionMarks(
+  entities: Readonly<Record<string, EntityState>> | undefined,
+): Record<string, number | null> {
+  const result: Record<string, number | null> = {};
+  if (!entities) return result;
+  for (const value of Object.values(entities)) {
+    if (value.kind === "session" && value.opened) {
+      result[value.id] = value.openedAt ?? null;
+    }
+  }
+  return result;
+}
+
+/** Convert persisted/wire `sessionID -> openedAt | null` records to an `OpenedMark` map. */
+export function openedMarkMap(
+  record: Readonly<Record<string, number | null>> | undefined,
+): Map<string, OpenedMark> {
+  const map = new Map<string, OpenedMark>();
+  if (!record) return map;
+  for (const [id, openedAt] of Object.entries(record)) {
+    map.set(id, openedAt === null ? {} : { openedAt });
+  }
+  return map;
+}
+
+/** Seed an opened-marks map from retained/cached per-project marks for projects
+ * whose live `inbox.snapshot` has not yet replaced them, respecting any live
+ * entity that explicitly reports `opened !== true`. */
+export function mergeRetainedOpenedMarks(input: {
+  retained: ReadonlyMap<string, ReadonlyMap<string, OpenedMark>>;
+  liveScope: string | undefined;
+  targetLeaf?: string;
+  entities: Readonly<Record<string, EntityState>> | undefined;
+}): Map<string, OpenedMark> {
+  const marks = new Map<string, OpenedMark>();
+  const addScope = (
+    scope: string,
+    entries: ReadonlyMap<string, OpenedMark>,
+  ) => {
+    if (input.liveScope !== undefined && scope === input.liveScope) return;
+    for (const [id, mark] of entries) {
+      const live = input.entities?.[entityKey("session", id)];
+      if (live && !live.opened) continue;
+      marks.set(id, mark);
+    }
+  };
+  if (input.targetLeaf !== undefined) {
+    const entries = input.retained.get(input.targetLeaf);
+    if (entries) addScope(input.targetLeaf, entries);
+  } else {
+    for (const [scope, entries] of input.retained) addScope(scope, entries);
+  }
+  return marks;
 }
 /** Demote live per-directory task answers into stale-while-revalidate storage
  * across reconnects without evicting previously cached sibling directories. */
@@ -651,6 +716,7 @@ export function createInbox(
   };
   const clock = factory({ revision: 0 });
   const retainedTaskAnswers = new Map<string, TaskRecord[]>();
+  const retainedOpenedMarks = new Map<string, Map<string, OpenedMark>>();
   const taskAnswers = new Map<string, TaskRecord[]>();
   const liveProjectTasks = new Map<string, TaskRecord[]>();
   const projectTasks = new Map<string, TaskRecord[]>();
@@ -726,9 +792,20 @@ export function createInbox(
       if (!marks.has(id)) marks.set(id, { pendingOrder: choice.order });
     } else if (openedEntity(id) === choice.base) marks.delete(id);
   }
-  const openedMarks = (): ReadonlyMap<string, OpenedMark> => {
+  const openedMarks = (directory?: string): ReadonlyMap<string, OpenedMark> => {
     void clock.state.revision;
-    const marks = new Map<string, OpenedMark>();
+    const liveScope = current.ready && taskScope
+      ? resolveDirectory(taskScope)
+      : undefined;
+    const targetLeaf = directory !== undefined
+      ? resolveDirectory(directory)
+      : undefined;
+    const marks = mergeRetainedOpenedMarks({
+      retained: retainedOpenedMarks,
+      liveScope,
+      targetLeaf,
+      entities: current.inbox.entities,
+    });
     for (const entity of entityStates.values()) {
       if (entity.kind === "session" && entity.opened) {
         marks.set(entity.id, { openedAt: entity.openedAt });
@@ -837,10 +914,37 @@ export function createInbox(
   const entityVersions = new Map<string, number>();
   let baselineEntityVersion = -1;
   let entityReceiptGeneration: string | undefined;
+  const recordScopeOpened = (scope: string) => {
+    const leaf = resolveDirectory(scope);
+    const marks = openedMarkMap(
+      collectOpenedSessionMarks(current.inbox.entities),
+    );
+    retainedOpenedMarks.set(leaf, marks);
+  };
+  const syncRetainedSessionOpened = (
+    value: NonNullable<InboxSnapshot["entities"]>[string],
+  ) => {
+    if (value.kind !== "session") return;
+    if (value.opened) {
+      if (!taskScope) return;
+      const leaf = resolveDirectory(taskScope);
+      let map = retainedOpenedMarks.get(leaf);
+      if (!map) retainedOpenedMarks.set(leaf, map = new Map());
+      map.set(
+        value.id,
+        value.openedAt === undefined ? {} : {
+          openedAt: value.openedAt,
+        },
+      );
+    } else {
+      for (const map of retainedOpenedMarks.values()) map.delete(value.id);
+    }
+  };
   function paintEntity(
     key: string,
     value: NonNullable<InboxSnapshot["entities"]>[string] | null,
   ) {
+    if (value) syncRetainedSessionOpened(value);
     if (equalRecordContent(current.inbox.entities?.[key], value ?? undefined)) {
       return false;
     }
@@ -961,8 +1065,10 @@ export function createInbox(
     if (equal) current.inbox = previous;
     if (value.epoch !== undefined && value.epoch >= (currentEpoch?.() ?? 0)) {
       taskScope = currentScope?.();
-      if (taskScope) answerTasks(taskScope);
-      else resolveTasks();
+      if (taskScope) {
+        answerTasks(taskScope);
+        recordScopeOpened(taskScope);
+      } else resolveTasks();
     } else resolveTasks();
     current.ready = true;
     if (ready && equal && scope === taskScope && !entityStates.isStale) return;
@@ -1049,6 +1155,15 @@ export function createInbox(
         );
         break;
       case "task.upsert": {
+        if (op.task.closed) {
+          const map = retainedOpenedMarks.get(
+            resolveDirectory(op.task.directory),
+          );
+          if (map) {
+            for (const id of op.task.sessions) map.delete(id);
+            if (op.task.reopenSession) map.delete(op.task.reopenSession);
+          }
+        }
         const at = draft.tasks.findIndex((t) => t.id === op.task.id);
         if (equalRecordContent(draft.tasks[at], op.task)) return false;
         if (at < 0) draft.tasks.push(op.task);
@@ -1300,6 +1415,9 @@ export function createInbox(
           a.order - b.order || a.id.localeCompare(b.id)
         );
         byLeaf.set(leaf, sorted);
+        if (entry.openedSessions) {
+          retainedOpenedMarks.set(leaf, openedMarkMap(entry.openedSessions));
+        }
       }
       const kept = current.inbox.tasks.filter((existing) =>
         !byLeaf.has(index.resolve(existing.directory))
@@ -1335,6 +1453,7 @@ export function createInbox(
     clearSeed() {
       if (current.ready || generation !== undefined) return;
       retainedTaskAnswers.clear();
+      retainedOpenedMarks.clear();
       taskAnswers.clear();
       taskScope = undefined;
       projectTasks.clear();
@@ -1411,6 +1530,19 @@ export function createInbox(
         discovery: false,
       });
     },
+    mergeProjectOpenedMarks(directory, opened) {
+      const leaf = resolveDirectory(directory);
+      const next = openedMarkMap(opened);
+      const previous = retainedOpenedMarks.get(leaf);
+      if (
+        previous && previous.size === next.size &&
+        [...next].every(([id, mark]) =>
+          previous.has(id) && previous.get(id)?.openedAt === mark.openedAt
+        )
+      ) return;
+      retainedOpenedMarks.set(leaf, next);
+      advance();
+    },
     invalidateProjectTasks,
     stop() {
       alive = false;
@@ -1446,7 +1578,14 @@ export function createInbox(
           // A stale positive intent has no publication to wait for. Recovered
           // receipts take the same path as live results.
           if (opened && result === false) settle(sessionID, intent, false);
-          else choice.saved = true;
+          else {
+            choice.saved = true;
+            if (!opened) {
+              for (const map of retainedOpenedMarks.values()) {
+                map.delete(sessionID);
+              }
+            }
+          }
           advance();
           return result;
         } catch (error) {

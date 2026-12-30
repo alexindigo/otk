@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { RequestMetadata } from "../request-metadata.ts";
 import type { IntentIdentity } from "../requests.ts";
-import type { TaskDestination } from "../inbox.ts";
+import type { TaskDestination, TaskRecord } from "../inbox.ts";
+import type { SessionStructure } from "../session-list.ts";
 export const layoutRequestMetadata: Readonly<Record<string, RequestMetadata>> =
   {
     "navigation.default": { kind: "read", pending: "Opening project" },
@@ -130,6 +131,12 @@ export interface ProjectDefault {
   destination: string | null;
   remembered?: RememberedOutcome;
   taskDestination?: TaskDestination;
+  /** Active tasks for the project, delivered immediately on project switch. */
+  projectTasks?: TaskRecord[];
+  /** Opened session marks for the project's active tasks (`sessionID -> openedAt`). */
+  openedSessions?: Record<string, number | null>;
+  /** Lightweight metadata for sessions in the selected task. */
+  taskSessions?: SessionStructure[];
 }
 export interface LayoutRpcMethods {
   "navigation.default": {

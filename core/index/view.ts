@@ -8,6 +8,34 @@ import type {
 } from "@otk/protocol";
 import type { IndexStore } from "./store.ts";
 
+/** Order index.patch operations so the selected session, its ancestors, and
+ * the viewed project's active task sessions arrive in the first chunk ahead of
+ * evictions from the previous project or unrelated rows. */
+export function orderIndexPatchOps(
+  ops: ReadonlyMap<string, IndexOp>,
+  priorityIDs: Iterable<string>,
+  retains: (id: string) => boolean,
+): [string, IndexOp][] {
+  const ordered: [string, IndexOp][] = [];
+  const seen = new Set<string>();
+  for (const id of priorityIDs) {
+    if (seen.has(id)) continue;
+    const op = ops.get(id);
+    if (!op || !retains(id)) continue;
+    seen.add(id);
+    ordered.push([id, op]);
+  }
+  const evictions: [string, IndexOp][] = [];
+  for (const [id, op] of ops) {
+    if (seen.has(id)) continue;
+    seen.add(id);
+    if (!retains(id)) evictions.push([id, op]);
+    else ordered.push([id, op]);
+  }
+  ordered.push(...evictions);
+  return ordered;
+}
+
 /** Publication revisions belong to the recipient, not the global population. */
 export class IndexView {
   #ids = new Set<string>();
@@ -87,17 +115,32 @@ export class IndexView {
     this.#flight = undefined;
     this.refresh();
   }
-  #wanted(): Set<string> {
+  #wanted(): { ids: Set<string>; priority: string[] } {
     const view = this.view();
-    const ids = new Set([...view.crumbs, ...view.rows, ...this.keys(view)]);
-    if (view.selected) ids.add(view.selected);
+    const viewKeys = this.keys(view);
+    const priority: string[] = [];
+    if (view.selected) {
+      priority.push(view.selected);
+      for (const parent of this.index.ancestors(view.selected)) {
+        priority.push(parent);
+      }
+    }
+    for (const id of view.crumbs) priority.push(id);
+    for (const id of viewKeys) priority.push(id);
+    for (const id of view.rows) priority.push(id);
+    const ids = new Set([
+      ...(view.selected ? [view.selected] : []),
+      ...view.crumbs,
+      ...viewKeys,
+      ...view.rows,
+    ]);
     for (const id of [...ids]) {
       for (const parent of this.index.ancestors(id)) ids.add(parent);
     }
     // Asking for a label neither opens the session nor expands its family.
     for (const id of view.historyNeighbors ?? []) ids.add(id);
     for (const id of view.references ?? []) ids.add(id);
-    return ids;
+    return { ids, priority };
   }
   #entry(id: string): IndexEntry | undefined {
     const entry = this.index.snapshotEntry(id);
@@ -124,7 +167,9 @@ export class IndexView {
   snapshot(): void {
     this.#leaseTurns();
     this.index.flush();
-    const entries = [...this.#wanted()].flatMap((id) => this.#entry(id) ?? []);
+    const entries = [...this.#wanted().ids].flatMap((id) =>
+      this.#entry(id) ?? []
+    );
     this.#ids = new Set(entries.map((entry) => entry.id));
     this.#selected = this.view().selected;
     this.#pending.clear();
@@ -162,7 +207,8 @@ export class IndexView {
       this.#epoch = epoch;
     }
     if (this.#flight) return;
-    const wanted = this.#wanted(), ops = new Map<string, IndexOp>();
+    const { ids: wanted, priority } = this.#wanted(),
+      ops = new Map<string, IndexOp>();
     // Derived hierarchy and foreign attention can change without a native row
     // write. Compare only the bounded lease.
     for (const id of wanted) {
@@ -224,7 +270,10 @@ export class IndexView {
       if (!this.#pending.has(id)) this.#pending.set(id, undefined);
     }
     let bytes = 0;
-    for (const [id, op] of ops) {
+    // Classify from the authoritative lease, never by reducing wire operations.
+    const retains = (id: string) =>
+      wanted.has(id) && !!this.index.snapshotEntry(id);
+    for (const [id, op] of orderIndexPatchOps(ops, priority, retains)) {
       const size = new TextEncoder().encode(JSON.stringify(op)).byteLength;
       if (chunk.length && (chunk.length >= 128 || bytes + size > 256 * 1024)) {
         break;
@@ -234,7 +283,7 @@ export class IndexView {
       bytes += size;
       this.#pending.delete(id);
       const leased = this.#ids.has(id);
-      if (wanted.has(id) && this.index.snapshotEntry(id)) this.#ids.add(id);
+      if (retains(id)) this.#ids.add(id);
       else this.#ids.delete(id);
       if (
         leased !== this.#ids.has(id) ||
