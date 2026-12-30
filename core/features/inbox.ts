@@ -22,6 +22,7 @@ import {
   type ProjectRecord,
   type ProjectStatus,
   type ServerFrame,
+  type SessionStructure,
   taskEntityID,
   type TaskOpenWitness,
   type TaskRecord,
@@ -341,6 +342,40 @@ interface OperationTarget {
   id: string;
 }
 
+/** Order a project view's session keys so the selected session's visible
+ * descendants and the selected task's active sessions arrive first, ahead of
+ * other open tasks and background project rows. */
+export function prioritizeViewTaskKeys(input: {
+  selectedDescendants?: Iterable<string>;
+  selectedTaskID?: string;
+  selectedTaskMembers?: Iterable<string>;
+  tasks: readonly TaskRecord[];
+  extras?: Iterable<string>;
+}): string[] {
+  const ids = new Set<string>();
+  const addTask = (task: TaskRecord) => {
+    if (task.closed) return;
+    for (const id of task.sessions) ids.add(id);
+    if (task.reopenSession) ids.add(task.reopenSession);
+  };
+  for (const id of input.selectedDescendants ?? []) ids.add(id);
+  const selectedTask = input.selectedTaskID
+    ? input.tasks.find((task) =>
+      !task.closed && task.id === input.selectedTaskID
+    )
+    : undefined;
+  if (selectedTask) {
+    addTask(selectedTask);
+    for (const id of input.selectedTaskMembers ?? []) ids.add(id);
+  }
+  const orderedTasks = [...input.tasks]
+    .filter((task) => !task.closed && task.id !== selectedTask?.id)
+    .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
+  for (const task of orderedTasks) addTask(task);
+  for (const id of input.extras ?? []) ids.add(id);
+  return [...ids];
+}
+
 /** Application-owned metadata only; the index remains the sole session owner. */
 export class InboxFeature implements FrameSource {
   readonly taskCreation: ReturnType<typeof taskCreate>;
@@ -413,6 +448,88 @@ export class InboxFeature implements FrameSource {
     id: string,
   ): import("@otk/protocol").TaskDestination | null {
     return projectTaskDestination(this.index, this.#tasks, id);
+  }
+  /** Active (non-closed) tasks belonging to a project directory, ordered for immediate delivery. */
+  activeProjectTasks(directory: string): TaskRecord[] {
+    const resolved = this.summaries.leaf(directory);
+    return this.#projectTasks(resolved)
+      .filter((task) => !task.closed)
+      .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id))
+      .map((task) => ({ ...task, sessions: [...task.sessions] }));
+  }
+  /** Opened session marks for a project's active tasks (and selected task) from in-memory state. */
+  openedSessionsForProject(
+    directory: string,
+    taskID?: string,
+  ): Record<string, number | null> {
+    this.#identity();
+    const opened = this.#opened.get(this.user);
+    if (!opened?.size) return {};
+    const resolved = this.summaries.leaf(directory);
+    const scopes = new Set(
+      this.summaries.values.get(resolved)?.scopes ?? [resolved],
+    );
+    const tasks = this.activeProjectTasks(resolved);
+    const taskIDs = new Set(tasks.map((task) => task.id));
+    if (taskID && !this.#tasks.get(taskID)?.closed) taskIDs.add(taskID);
+    const taskRoots = new Set<string>();
+    for (const task of tasks) {
+      for (const id of task.sessions) taskRoots.add(id);
+      if (task.reopenSession) taskRoots.add(task.reopenSession);
+    }
+    if (taskID) {
+      const selected = this.#tasks.get(taskID);
+      if (selected && !selected.closed) {
+        for (const id of selected.sessions) taskRoots.add(id);
+        if (selected.reopenSession) taskRoots.add(selected.reopenSession);
+      }
+    }
+    const result: Record<string, number | null> = {};
+    for (const [id, openedAt] of opened) {
+      if (this.index.getMetadata(id)?.deleted) continue;
+      const node = this.index.hierarchy.node(id);
+      if (node?.taskID && this.#tasks.get(node.taskID)?.closed) continue;
+      const inTask = taskRoots.has(id) ||
+        (!!node?.taskID && taskIDs.has(node.taskID)) ||
+        (!!node?.rootID && taskRoots.has(node.rootID));
+      const inScope = scopes.has(
+        this.index.getMetadata(id)?.directory ?? node?.projectDirectory ?? "",
+      );
+      if (inTask || inScope) result[id] = openedAt;
+    }
+    return result;
+  }
+  /** Lightweight metadata for a task's known sessions from in-memory index (no harness I/O). */
+  taskSessionStructures(
+    taskID: string,
+    opened?: Readonly<Record<string, number | null>>,
+  ): SessionStructure[] {
+    const task = this.#tasks.get(taskID);
+    if (!task || task.closed) return [];
+    const ids = new Set<string>(task.sessions);
+    if (task.reopenSession) ids.add(task.reopenSession);
+    for (const id of this.index.hierarchy.members(taskID)) ids.add(id);
+    for (const id of Object.keys(opened ?? {})) {
+      const node = this.index.hierarchy.node(id);
+      if (
+        node?.taskID === taskID ||
+        (node?.rootID && task.sessions.includes(node.rootID))
+      ) ids.add(id);
+    }
+    const result: SessionStructure[] = [];
+    for (const id of ids) {
+      const indexed = this.index.getMetadata(id);
+      if (!indexed || indexed.deleted) continue;
+      result.push({
+        id: indexed.id,
+        directory: indexed.directory,
+        ...(indexed.parentID ? { parentID: indexed.parentID } : {}),
+        title: indexed.title,
+        hierarchy: this.index.hierarchy.node(indexed.id),
+        timeCreated: indexed.timeCreated,
+      });
+    }
+    return result;
   }
   retained(): readonly string[] {
     const user = this.user;
@@ -544,7 +661,7 @@ export class InboxFeature implements FrameSource {
   keys(view: ViewLease): string[] {
     const directory = this.#directory(view);
     if (!directory) return [];
-    const ids = new Set<string>();
+    const selectedDescendants: string[] = [];
     // Mandatory family attention follows native ancestry across checkout scopes,
     // independently of checkout-local task membership. These are scalar leases.
     if (view.selected) {
@@ -553,32 +670,53 @@ export class InboxFeature implements FrameSource {
         if (
           id !== view.selected && !entry?.deleted &&
           entityRetainsVisibility(this.states.get(entityKey("session", id)))
-        ) ids.add(id);
+        ) selectedDescendants.push(id);
       }
     }
-    for (
-      const task of this.#projectTasks(
-        directory,
-        view.selected ? [view.selected] : [],
-      )
-    ) {
-      if (task.closed) continue;
-      for (const id of task.sessions) ids.add(id);
-      if (task.reopenSession) ids.add(task.reopenSession);
+    const tasks = this.#projectTasks(
+      directory,
+      view.selected ? [view.selected] : [],
+    );
+    const selectedTaskID = view.selected
+      ? (this.index.hierarchy.node(view.selected)?.taskID ??
+        this.stores.tasks.owner(view.selected) ??
+        tasks.find((task) =>
+          !task.closed && (task.sessions.includes(view.selected!) ||
+            task.reopenSession === view.selected)
+        )?.id)
+      : undefined;
+    const selectedTaskMembers: string[] = [];
+    if (selectedTaskID) {
+      for (const id of this.index.hierarchy.members(selectedTaskID)) {
+        const entry = this.index.getMetadata(id);
+        if (
+          !entry?.deleted &&
+          entityRetainsVisibility(this.states.get(entityKey("session", id)))
+        ) selectedTaskMembers.push(id);
+      }
     }
     const scopes = new Set(
       this.summaries.values.get(directory)?.scopes ?? [directory],
     );
+    const extras: string[] = [];
     for (const scope of scopes) {
       for (const id of this.#terminalSource?.owners(scope) ?? []) {
-        if (!this.index.getMetadata(id)?.deleted) ids.add(id);
+        if (!this.index.getMetadata(id)?.deleted) extras.push(id);
       }
     }
     for (const id of this.#visibleSessions) {
       const entry = this.index.getMetadata(id);
-      if (entry && !entry.deleted && scopes.has(entry.directory)) ids.add(id);
+      if (entry && !entry.deleted && scopes.has(entry.directory)) {
+        extras.push(id);
+      }
     }
-    return [...ids];
+    return prioritizeViewTaskKeys({
+      selectedDescendants,
+      selectedTaskID,
+      selectedTaskMembers,
+      tasks,
+      extras,
+    });
   }
   project(entry: IndexEntry, _view: ViewLease): IndexEntry {
     return {

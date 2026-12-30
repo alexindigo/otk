@@ -38,10 +38,10 @@ export async function hydrateInboxViewMetadata(
   signal?: AbortSignal,
 ): Promise<void> {
   const keys = new Set([
-    ...o.keys ?? [],
-    ...view.crumbs,
-    ...view.rows,
     ...(view.selected ? [view.selected] : []),
+    ...view.crumbs,
+    ...o.keys ?? [],
+    ...view.rows,
   ]);
   // A new epoch projects existing rows again; only missing metadata needs I/O.
   const missing = new Set<string>();

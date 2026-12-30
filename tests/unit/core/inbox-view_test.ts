@@ -57,10 +57,10 @@ Deno.test("Inbox view metadata acquires only missing keys and demanded ancestry"
     labels: ["warm-label", "cold-label", "cold-label", "cold-row"],
   }, signal);
   assertEquals(calls, [[
+    "cold-selected",
+    "cold-crumb",
     "extra-key",
     "cold-row",
-    "cold-crumb",
-    "cold-selected",
     "cold-ancestor",
     "cold-label",
   ]]);

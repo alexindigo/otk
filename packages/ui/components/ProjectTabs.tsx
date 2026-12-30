@@ -47,6 +47,7 @@ import {
   type ProjectStripTab,
   projectTabStrip,
   type SessionRename,
+  shouldShowProjectTabs,
   summaryMeter,
   tabFace,
   type TaskActions,
@@ -618,7 +619,10 @@ export default function ProjectTabs(props: {
           />
         )}
         <Show
-          when={!props.model.membershipPending()}
+          when={shouldShowProjectTabs(
+            props.model.membershipPending(),
+            tabs().length,
+          )}
           fallback={<ProgressStatus text="Loading tasks..." />}
         >
           <ScrollRegion
