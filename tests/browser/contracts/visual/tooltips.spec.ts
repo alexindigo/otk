@@ -6,6 +6,7 @@ import { openSession, throughDuration, wire } from "../../fixtures/wire.ts";
 import { seed } from "../../pages/attention.ts";
 import { cssLength } from "../../pages/css-length.ts";
 import { focusNotifications } from "../../pages/notifications.ts";
+import { editorBox } from "../../support/prompt.ts";
 
 test.use({ profile: "contract-visual-inbox" });
 
@@ -117,7 +118,7 @@ test("visual.tooltips-cover-visible-actions", {
   await expect(page.locator(".otk-session-row").first()).toBeVisible();
   await assertHelp(page, "session tree");
   await page.getByRole("button", { name: "Edit prompt", exact: true }).click();
-  await expect(page.locator('textarea[name="editor"]')).toBeVisible();
+  await expect(editorBox(page)).toBeVisible();
   await assertHelp(page, "prompt editor");
   await page.keyboard.press("Escape");
   await state.product("prefs.set", {

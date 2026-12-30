@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { expectPrompt, promptBox } from "../../support/prompt.ts";
+import {
+  editorBox,
+  expectEditor,
+  expectPrompt,
+  promptBox,
+} from "../../support/prompt.ts";
 import type { Locator, Page, WebSocketRoute } from "@playwright/test";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
@@ -168,10 +173,11 @@ test("transport.reload restores the unsaved prompt editor buffer", {
   await openSession(state, page, session.id);
   await promptBox(page).fill("Original prompt");
   await page.getByRole("button", { name: "Edit prompt", exact: true }).click();
-  const editor = page.getByRole("dialog").locator("textarea");
+  const editor = editorBox(page);
   await editor.fill("Unsaved editor bytes, not yet applied to the prompt");
   await page.reload();
-  await expect(editor).toHaveValue(
+  await expectEditor(
+    page,
     "Unsaved editor bytes, not yet applied to the prompt",
   );
 });

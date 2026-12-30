@@ -10,6 +10,13 @@ import { createTranscriptProjection } from "../transcript-projection.ts";
 import { pendingMessage } from "../pending-send.ts";
 import { fixtureRequests } from "../../../tests/support/request-wire.ts";
 import { RequestFailure } from "../failures.ts";
+import {
+  applyEditorDraftChange,
+  editorOpenDraft,
+  editorSave,
+  insertChip,
+} from "../draft-content.ts";
+import { emptyDraft } from "../drafts.ts";
 
 function attachmentDB() {
   const rows = new Map<string, string>();
@@ -102,6 +109,75 @@ Deno.test("pendingChoiceBytes preserves each keyed part until explicitly dropped
   assertEquals(await bytes.read("save", "requested"), undefined);
   assertEquals(await bytes.read("save", "previous"), "old image");
   assertEquals(await bytes.read("other", "requested"), "another image");
+});
+
+Deno.test("reload retains both committed and staged editor upload bytes across checkpoints", async () => {
+  for (const canonical of [false, true]) {
+    const data = new Map<string, string>();
+    const storage = {
+      get length() {
+        return data.size;
+      },
+      getItem: (key: string) => data.get(key) ?? null,
+      key: (index: number) => [...data.keys()][index] ?? null,
+      setItem: (key: string, value: string) => data.set(key, value),
+    };
+    const db = attachmentDB();
+    const unavailable: string[] = [];
+    const open = function open() {
+      const drafts = createDrafts(undefined, {
+        scope: db,
+        unavailable: (file) => unavailable.push(file.name),
+        ...(canonical
+          ? {
+            savePrompts(
+              records: readonly import("../prompt-record.ts").PromptRecord[],
+            ) {
+              reload.writeInput("prompts", records);
+            },
+          }
+          : {}),
+      });
+      const reload = createReload({
+        storage,
+        files: drafts.reloadFiles,
+        navigate() {},
+        owners: {
+          drafts,
+          ...(canonical ? { prompts: drafts.promptReload! } : {}),
+        },
+      });
+      return { drafts, reload };
+    };
+    const key = "local/editor";
+    const image = function image(name: string, bytes: string) {
+      return insertChip(emptyDraft(), 0, 0, `@${name}`, {
+        kind: "file",
+        source: "upload",
+        name,
+        mime: "image/png",
+        dataBase64: bytes,
+      });
+    };
+    const original = image("original.png", "b3JpZ2luYWw=");
+    const staged = applyEditorDraftChange(
+      editorOpenDraft(original),
+      () => image("staged.png", "c3RhZ2Vk"),
+    );
+    let current = open();
+    await current.reload.ready;
+    current.drafts.writer(key)(staged);
+    for (let checkpoint = 0; checkpoint < 2; checkpoint++) {
+      await current.reload.persist();
+      assertEquals(db.rows.size, 2);
+      current = open();
+      await current.reload.ready;
+      assertEquals(current.drafts.current(key), staged);
+      assertEquals(unavailable, []);
+    }
+    current.drafts.writer(key)(editorSave);
+    assertEquals(current.drafts.current(key).chips, staged.editor!.chips);
+  }
 });
 
 function steppedReload(steps: string[]) {

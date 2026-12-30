@@ -302,15 +302,23 @@ export function appendPrompt(open: Draft, incoming: Draft): Draft {
         : {}),
     };
   }
+  const staged = open.editor && !open.editor.chipID
+    ? appendPrompt({
+      ...open,
+      input: open.editor.text,
+      chips: open.editor.chips ?? open.chips,
+      editor: undefined,
+    }, incoming)
+    : undefined;
   return {
     ...open,
     input: prefix + incoming.input,
     chips: [...open.chips, ...incoming.chips.map(relocate)],
-    ...(open.editor && !open.editor.chipID
+    ...(staged
       ? {
         editor: {
-          text: open.editor.text +
-            (open.editor.text && incoming.input ? "\n\n" : "") + incoming.input,
+          text: staged.input,
+          chips: staged.chips,
         },
       }
       : {}),

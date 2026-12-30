@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { expectPrompt, promptBox } from "../../support/prompt.ts";
+import { expectEditor, expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
@@ -250,9 +250,7 @@ test(
       appActions,
     ]);
     await pick(page, "Edit prompt");
-    await expect(page.locator("dialog[open] textarea")).toHaveValue(
-      "Keep this prompt",
-    );
+    await expectEditor(page, "Keep this prompt");
     await page.keyboard.press("Escape");
     await expect(page.locator("dialog[open]")).toHaveCount(0);
     await expectPrompt(prompt, "Keep this prompt");
