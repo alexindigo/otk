@@ -12,7 +12,12 @@ import {
   emptyDraft,
   replaceDraftContent,
 } from "./drafts.ts";
-import { hasDraftContent, serialize } from "./draft-content.ts";
+import {
+  hasDraftContent,
+  inlineChip,
+  recalledChip,
+  serialize,
+} from "./draft-content.ts";
 function label(part: PromptPart, count: number): string {
   if (part.kind === "agent") return `@${part.name}`;
   if (part.kind === "text") return part.text;
@@ -52,14 +57,20 @@ export function historyDraft(entry: HistoryEntry): Draft {
     const count = (counts.get(category) || 0) + 1;
     counts.set(category, count);
     const token = label(part, count);
-    // History is metadata-only: images remain independent without fetching bytes
-    // or manufacturing a text token that was not in the user's prompt.
+    // Recover authored tags without fetching bytes or manufacturing text for
+    // historical images that have no matching mention.
     if (
       part.kind === "file" &&
       (part.source === "upload" || part.source === "history") &&
       part.mime.startsWith("image/")
     ) {
-      draft.chips.push({ id: randomID(), label: `Image ${count}`, part });
+      const chip = recalledChip(part, draft.input, 0);
+      if (inlineChip(chip)) {
+        draft.chips.push(chip);
+        cursor = chip.end;
+      } else {
+        draft.chips.push({ ...chip, label: `Image ${count}` });
+      }
       continue;
     }
     let start = draft.input.indexOf(token, cursor);

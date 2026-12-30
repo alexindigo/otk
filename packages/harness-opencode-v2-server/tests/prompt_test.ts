@@ -901,6 +901,29 @@ Deno.test("V2 prepared upload and agent mentions preserve offsets and exact byte
   );
 });
 
+Deno.test("V2 inline image payload matches OpenCode's literal tag, filename and UTF-16 mention", async () => {
+  const name = "pasted-image-1.png", tag = `@${name}`;
+  const mention = { start: 3, end: 3 + tag.length, text: tag };
+  const result = await preparePrompt([
+    { kind: "text", text: `😀 ${tag} ` },
+    {
+      kind: "file",
+      source: "upload",
+      name,
+      mime: "image/png",
+      dataBase64: "eA==",
+      mention,
+    },
+  ], "/repo");
+  assertEquals(result.text, `😀 ${tag} `);
+  assertEquals(result.files, [{
+    uri: "data:image/png;base64,eA==",
+    name,
+    source: { type: "inline" },
+    mention,
+  }]);
+});
+
 Deno.test("V2 prompt and action keep the applied variant and switch only on an explicit change (2.62)", async () => {
   const applied = { provider: "fake", model: "scripted" };
   for (

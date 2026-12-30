@@ -5,6 +5,7 @@ import {
   CommandHub,
   createDrafts,
   emptyDraft,
+  insertChip,
   removeChip,
 } from "@otk/client";
 import type { ImageDialogInput } from "../components/parts/FilePart.tsx";
@@ -81,4 +82,44 @@ Deno.test("the draft opens the shared image dialog with a removal bound to its o
   });
   assert(closed);
   assertEquals(drafts.current(key).input, "Keep");
+});
+
+Deno.test("an inline image opens preview and removal preserves surrounding text", async () => {
+  let draft = insertChip(
+    { ...emptyDraft(), input: "Keep " },
+    5,
+    5,
+    "@photo.png",
+    {
+      kind: "file",
+      source: "upload",
+      name: "photo.png",
+      mime: "image/png",
+      dataBase64: "eA==",
+    },
+  );
+  const chip = draft.chips[0];
+  const commands = new CommandHub();
+  let preview: ImageDialogInput | undefined;
+  commands.register({
+    id: "dialog.open",
+    arguments: { type: "object" },
+    title: "Open dialog",
+    category: "Dialogs",
+    run: (_ctx, args: { input: ImageDialogInput }) => {
+      preview = args.input;
+    },
+  });
+  const change = (update: import("@otk/client").DraftChange) => {
+    draft = typeof update === "function" ? update(draft) : update;
+    return draft;
+  };
+  await openAttachmentChip({ commands, change, focus() {} }, chip, () => {
+    change((current) => removeChip(current, chip.id));
+  });
+  assertEquals(preview?.name, "photo.png");
+  assert(preview?.removeFromPrompt);
+  preview.removeFromPrompt(() => {});
+  assertEquals(draft.input, "Keep  ");
+  assertEquals(draft.chips, []);
 });

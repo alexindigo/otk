@@ -4,6 +4,7 @@ import {
   attachChip,
   draftSegments,
   editDraft,
+  editorSave,
   insertChip,
   recalledChip,
   reconcileInput,
@@ -11,6 +12,7 @@ import {
   serialize,
 } from "../draft-content.ts";
 import { emptyDraft } from "../drafts.ts";
+import { historyDraft } from "../prompt-history.ts";
 
 Deno.test("Recall uses the original wire mention text and offsets, and leaves unmatched data independent", () => {
   const input = "Review @file.txt";
@@ -124,4 +126,106 @@ Deno.test("the editable projection keeps empty runs at the edges and between adj
     { ...both.chips[1], start: 5, end: 6 },
     draft.chips[2],
   ]);
+});
+
+Deno.test("inline image mentions rebase past long text pastes and survive Recall and editor relocation", () => {
+  const paste = "one\n".repeat(200);
+  const pasted = insertChip(emptyDraft(), 0, 0, "Pasted 201 lines", {
+    kind: "text",
+    text: paste,
+  });
+  const name = "pasted-image-1.png", label = `@${name}`;
+  const part = {
+    kind: "file",
+    source: "upload",
+    name,
+    mime: "image/png",
+    dataBase64: "eA==",
+  } as const;
+  const draft = insertChip(
+    pasted,
+    pasted.input.length,
+    pasted.input.length,
+    label,
+    part,
+  );
+  const parts = serialize(draft);
+  const input = `${paste} ${label} `;
+  assertEquals(parts, [
+    { kind: "text", text: input },
+    {
+      ...part,
+      mention: {
+        start: paste.length + 1,
+        end: paste.length + 1 + label.length,
+        text: label,
+      },
+    },
+  ]);
+  const recalled = historyDraft({ input, parts, mode: "normal", time: 1 });
+  assertEquals(recalled.chips[0].label, label);
+  assertEquals(serialize(recalled), parts);
+  const edited = editorSave({
+    ...recalled,
+    editor: { text: "Earlier " + input },
+  });
+  assertEquals(serialize(edited)[1], {
+    ...part,
+    mention: {
+      start: paste.length + 9,
+      end: paste.length + 9 + label.length,
+      text: label,
+    },
+  });
+});
+
+Deno.test("metadata-only image Recall restores matching mentions and keeps tag-free or stale images in the tray", () => {
+  const name = "pasted-image-1.png", tag = `@${name}`;
+  const part = {
+    kind: "file",
+    source: "history",
+    name,
+    mime: "image/png",
+    size: 1,
+    messageID: "message",
+    partID: "file:0",
+  } as const;
+  const mention = { start: 7, end: 7 + tag.length, text: tag };
+  const input = `Review ${tag}`;
+  const recalled = historyDraft({
+    input,
+    mode: "normal",
+    time: 1,
+    parts: [{ ...part, mention }],
+  });
+  assertEquals([
+    recalled.chips[0].label,
+    recalled.chips[0].start,
+    recalled.chips[0].end,
+  ], [
+    tag,
+    mention.start,
+    mention.end,
+  ]);
+  assertEquals(serialize(recalled), [{ kind: "text", text: input }, {
+    ...part,
+    mention,
+  }]);
+  for (
+    const file of [part, {
+      ...part,
+      mention: { ...mention, text: "@other.png" },
+    }]
+  ) {
+    const tray = historyDraft({
+      input: "Review",
+      mode: "normal",
+      time: 1,
+      parts: [file],
+    });
+    assertEquals(tray.input, "Review");
+    assertEquals(tray.chips[0].label, "Image 1");
+    assertEquals(tray.chips[0].start, undefined);
+    assertEquals(serialize(tray), [{ kind: "text", text: "Review" }, part]);
+  }
 });

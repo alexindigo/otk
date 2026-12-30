@@ -2,6 +2,11 @@
 import { randomID } from "@otk/protocol";
 import type { ActionControl, CommandAvailability } from "./commands.ts";
 import type { Chip, Draft, DraftChange } from "./drafts.ts";
+import {
+  inlineChip,
+  insertChip,
+  nextImageAttachmentName,
+} from "./draft-content.ts";
 import { attachmentFailure, errorFeedback } from "./failure-features.ts";
 import { RequestFailure } from "./failures.ts";
 import { createState, type StateFactory } from "./state.ts";
@@ -19,6 +24,12 @@ export function draftImageSource(
       url: `data:${part.mime};base64,${part.dataBase64}`,
     };
   }
+}
+
+/** Inline image pills use a crisp icon; historical tray pills keep thumbnails. */
+export function inlineImageChip(chip: Chip): boolean {
+  return inlineChip(chip) && chip.part.kind === "file" &&
+    "mime" in chip.part && chip.part.mime.startsWith("image/");
 }
 
 export interface DraftImage {
@@ -140,34 +151,64 @@ export function createDraftImages(
             };
           }
           const id = randomID();
+          let name = source.name;
           let added = false;
-          target.change((current) => {
+          target.change(function insertImage(current) {
             if (blocksImage(current, source.key)) return current;
             const failed = current.chips.find((chip) =>
               chip.imageSourceKey === source.key && retryableImage(chip)
             );
-            const count = current.chips.filter((chip) =>
-              /^\[?Image /.test(chip.label)
-            ).length + 1;
+            const chips = current.chips.filter((chip) => chip !== failed);
+            name = failed && inlineChip(failed) && "name" in failed.part
+              ? failed.part.name
+              : nextImageAttachmentName(chips, source.name, source.mime);
             added = true;
-            const chip: Chip = {
+            const part = {
+              kind: "file",
+              source: "upload",
+              name,
+              mime: source.mime,
+              dataBase64: "",
+            } as const;
+            if (failed && inlineChip(failed)) {
+              return {
+                ...current,
+                chips: current.chips.map((chip) =>
+                  chip === failed
+                    ? {
+                      id,
+                      label: failed.label,
+                      start: failed.start,
+                      end: failed.end,
+                      part,
+                      imageSourceKey: source.key,
+                      pending: true,
+                    }
+                    : chip
+                ),
+              };
+            }
+            const next = insertChip(
+              { ...current, chips },
+              current.input.length,
+              current.input.length,
+              `@${name}`,
+              part,
+            );
+            const chip = next.chips.find((chip) =>
+              chip.start === current.input.length && chip.label === `@${name}`
+            )!;
+            const pending: Chip = {
+              ...chip,
               id,
-              label: failed?.label ?? `Image ${count}`,
-              part: {
-                kind: "file",
-                source: "upload",
-                name: source.name,
-                mime: source.mime,
-                dataBase64: "",
-              },
               imageSourceKey: source.key,
               pending: true,
             };
             return {
-              ...current,
-              chips: failed
-                ? current.chips.map((value) => value === failed ? chip : value)
-                : [...current.chips, chip],
+              ...next,
+              chips: next.chips.map((value) =>
+                value === chip ? pending : value
+              ),
             };
           }, (draft) => added ? draft.input.length : undefined);
           if (!added) return { kind: "shown" };
@@ -185,7 +226,7 @@ export function createDraftImages(
           // Bytes are a follow-up, after the session-bound write has published.
           void (async () => {
             try {
-              patch({ part: await source.read(), pending: false });
+              patch({ part: { ...await source.read(), name }, pending: false });
             } catch (cause) {
               patch(
                 cause instanceof RequestFailure &&
