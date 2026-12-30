@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { createState, type StateFactory } from "@otk/client";
+import { createEffect, createRoot, onCleanup } from "solid-js";
 import { acquireViewport, type ViewportPosition } from "./viewport.ts";
 import type {
   ScrollRegionControl,
@@ -29,6 +30,22 @@ export function observeImagePreview(
     release();
     lease.release();
   };
+}
+
+/** Bind each image's observation to an owned effect, never its unowned DOM ref. */
+export function useImagePreviewObservation(
+  viewport: () => HTMLDivElement,
+  image: () => HTMLImageElement | undefined,
+  observe = observeImagePreview,
+): void {
+  createEffect(image, (node) => {
+    if (!node) return;
+    // Solid 2's apply phase returns per-run cleanup; onCleanup needs an owner.
+    return createRoot((dispose) => {
+      onCleanup(observe(viewport(), node));
+      return dispose;
+    });
+  });
 }
 
 /** Image-local geometry and browser lifetime; the view binds facts and forwards intents. */

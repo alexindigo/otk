@@ -5,7 +5,7 @@ import { HarnessError, ReadAdmission } from "@otk/harness";
 import { MAX_PREVIEW_TEXT_BYTES } from "@otk/protocol";
 import { cfg } from "../../tests/unit/core/support.ts";
 import { LocalFiles } from "./local-files.ts";
-import { LocalFileHttp } from "./local-file-http.ts";
+import { LocalFileHttp, matchesIfNoneMatch } from "./local-file-http.ts";
 import { InlineImages } from "./inline-images.ts";
 
 const limits = { maxbytes: 1024, maxpixels: 1000 };
@@ -15,6 +15,42 @@ const png = Uint8Array.from(
   ),
   (c) => c.charCodeAt(0),
 );
+
+Deno.test("If-None-Match matches wildcard, validator lists and weak tags without splitting quoted commas", () => {
+  const cases: [string | null, string, boolean][] = [
+    [null, '"current"', false],
+    ["", '"current"', false],
+    [" \t ", '"current"', false],
+    ["*", '"current"', true],
+    [" \t* \t", '"current"', true],
+    ['"current"', '"current"', true],
+    ['"other"', '"current"', false],
+    ['"CURRENT"', '"current"', false],
+    ['"other", "current", "last"', '"current"', true],
+    ['"other", "last"', '"current"', false],
+    ['W/"current"', '"current"', true],
+    ['"current"', 'W/"current"', true],
+    ['W/"current"', 'W/"current"', true],
+    ['"other",\tW/"current" ', '"current"', true],
+    ['"other", W/"current,revision", "last"', '"current,revision"', true],
+    ['"current,revision"', '"current"', false],
+    ['"current,revision"', '"revision"', false],
+    ['W/"a,b", "last"', 'W/"a,b"', true],
+    ['""', 'W/""', true],
+    [', , "current",,', '"current"', true],
+    ['"a\\b"', 'W/"a\\b"', true],
+    ['"current", broken', '"current"', false],
+    ['"current" "other"', '"current"', false],
+    ['"unterminated', '"unterminated"', false],
+    ['w/"current"', '"current"', false],
+    ['W/ "current"', '"current"', false],
+    ['*, "current"', '"current"', false],
+    ['"current"', "current", false],
+  ];
+  for (const [header, etag, expected] of cases) {
+    assertEquals(matchesIfNoneMatch(header, etag), expected, String(header));
+  }
+});
 
 async function fixture(
   run: (f: {
@@ -111,10 +147,14 @@ Deno.test("local file HTTP serves images, PDF and UTF-8 data with safe headers a
       assertEquals(await response.bytes(), bytes);
       const etag = response.headers.get("ETag")!;
       assert(etag);
-      const cached = await get(path, { "If-None-Match": etag });
-      assertEquals(cached.status, 304);
-      assertEquals(cached.headers.get("ETag"), etag);
-      assertEquals(await cached.text(), "");
+      for (
+        const validator of [etag, "*", `"unrelated", ${etag}`, `W/${etag}`]
+      ) {
+        const cached = await get(path, { "If-None-Match": validator });
+        assertEquals(cached.status, 304, validator);
+        assertEquals(cached.headers.get("ETag"), etag);
+        assertEquals(await cached.text(), "");
+      }
       await Deno.writeTextFile(join(work, path), "new bytes");
       const changed = await get(path, { "If-None-Match": etag });
       assertEquals(changed.status, 200);

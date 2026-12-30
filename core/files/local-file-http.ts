@@ -20,6 +20,31 @@ function rejection(status: number, code: string): Response {
     : Response.json({ code }, { status, headers: ERROR_HEADERS });
 }
 
+/** RFC 9110 If-None-Match uses weak comparison, including for strong validators. */
+export function matchesIfNoneMatch(
+  header: string | null,
+  etag: string,
+): boolean {
+  if (header === null) return false;
+  const value = header.trim();
+  if (value === "*") return true;
+  const current = /^(?:W\/)?("[\x21\x23-\x7e\x80-\xff]*")$/.exec(etag)?.[1];
+  if (current === undefined) return false;
+  // A comma inside an opaque tag is data, not a list delimiter. Empty list
+  // elements are tolerated, but malformed validators cannot yield a match.
+  const validator =
+    /[ \t]*(?:(?:W\/)?("[\x21\x23-\x7e\x80-\xff]*"))?[ \t]*(?:,|$)/y;
+  let offset = 0, matched = false;
+  while (offset < value.length) {
+    validator.lastIndex = offset;
+    const parsed = validator.exec(value);
+    if (!parsed || validator.lastIndex === offset) return false;
+    matched ||= parsed[1] === current;
+    offset = validator.lastIndex;
+  }
+  return matched;
+}
+
 /** Auth is supplied by the API middleware, before session or file lookup. */
 export class LocalFileHttp {
   constructor(
@@ -103,7 +128,7 @@ export class LocalFileHttp {
         "Cache-Control": "private, no-cache",
         ETag: file.etag,
       };
-      if (request.headers.get("if-none-match") === file.etag) {
+      if (matchesIfNoneMatch(request.headers.get("if-none-match"), file.etag)) {
         return new Response(null, { status: 304, headers });
       }
       return new Response(file.bytes, {

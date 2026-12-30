@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import "./ImageView.css" with { type: "text" };
-import { createEffect, onSettled, Show } from "solid-js";
+import { createEffect, createSignal, Show } from "solid-js";
 import { solidState } from "../state/binding.ts";
 import Link from "./Link.tsx";
 import ImageAction, { ImageSegment } from "./ImageAction.tsx";
 import ScrollRegion from "./ScrollRegion.tsx";
 import { imageFactsLine, type ImageRead } from "@otk/client";
 import ImageThumbnail from "./ImageThumbnail.tsx";
-import { createImagePreview, observeImagePreview } from "./image-preview.ts";
+import {
+  createImagePreview,
+  useImagePreviewObservation,
+} from "./image-preview.ts";
 export default function ImageView(
   props: {
     src: string;
@@ -18,14 +21,16 @@ export default function ImageView(
     metadata?: { mime: string; size?: number };
   },
 ) {
-  let viewport!: HTMLDivElement, image!: HTMLImageElement;
+  let viewport!: HTMLDivElement;
+  const [image, setImage] = createSignal<HTMLImageElement>();
   const zoom = createImagePreview({
-    image: () => image,
+    image: () => image()!,
     viewport: () => viewport,
     name: () => props.name,
     factory: solidState,
   });
   createEffect(() => props.src, zoom.source);
+  useImagePreviewObservation(() => viewport, image);
   return (
     <div class="otk-image-view">
       <Show when={props.metadata}>
@@ -123,10 +128,7 @@ export default function ImageView(
         onLostPointerCapture={zoom.endPan}
       >
         <ImageThumbnail
-          ref={(node) => {
-            image = node;
-            onSettled(() => observeImagePreview(viewport, node));
-          }}
+          ref={setImage}
           state={props.read.state}
           alt={props.name}
           draggable={false}
