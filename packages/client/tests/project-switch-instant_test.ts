@@ -36,6 +36,7 @@ import {
   createState,
   projectOpenedSessions,
   selectWarmProjectDirectories,
+  sessionBelongsToProjectPreview,
   shouldShowProjectTabs,
   SidecarConnection,
   type SidecarState,
@@ -887,5 +888,121 @@ Deno.test("2.379 closing a session removes its retained opened mark so switching
     assertEquals(model.openedMarks("/b").has("s2"), false);
   } finally {
     model.stop();
+  }
+});
+
+Deno.test("2.379 preview membership accepts project scopes or explicit task sessions only", () => {
+  const scopes = new Set(["/beta", "/beta-worktree"]);
+  const taskSessionIDs = new Set(["beta-member", "beta-reopen"]);
+  assertEquals(
+    sessionBelongsToProjectPreview(
+      { id: "unrelated", directory: "/alpha" },
+      scopes,
+      taskSessionIDs,
+    ),
+    false,
+  );
+  for (const directory of scopes) {
+    assertEquals(
+      sessionBelongsToProjectPreview(
+        { id: "scoped", directory },
+        scopes,
+        taskSessionIDs,
+      ),
+      true,
+    );
+  }
+  for (const id of taskSessionIDs) {
+    assertEquals(
+      sessionBelongsToProjectPreview(
+        { id, directory: "/another-checkout" },
+        scopes,
+        taskSessionIDs,
+      ),
+      true,
+    );
+  }
+});
+
+Deno.test("2.379 project previews reject foreign opened sessions but retain cross-checkout task members", async () => {
+  const f = makeNavFixture({
+    localCacheOptions: () => ({
+      storage: createMemoryCacheStorage(),
+      principalStore: {
+        getItem: () => "user-1",
+        setItem() {},
+      },
+    }),
+  });
+  const projectA = { sidecarId: "local", directory: "/alpha" };
+  const projectB = { sidecarId: "local", directory: "/empty-beta" };
+  const rowA = namedEntry("tstv1-foreign-a", "/alpha", "Alpha live session");
+  const taskA = shellTask("task-alpha", [rowA.id], projectA.directory);
+  const heldDefault = Promise.withResolvers<never>();
+  try {
+    await settled();
+    f.resources.receive("local", { t: "prefs", prefs: DEFAULT_PREFS });
+    f.resources.scope(projectA);
+    f.resources.receive("local", {
+      t: "inbox.snapshot",
+      epoch: f.connection.viewEpoch,
+      generation: "g-preview-membership",
+      revision: 1,
+      inbox: {
+        ...f.resources.inbox("local").state.inbox,
+        tasks: [taskA],
+        entities: {
+          [entityKey("session", rowA.id)]: sessionEntity(rowA.id, true, 10),
+        },
+      },
+    });
+    f.entries("local", [rowA]);
+    const cache = f.resources.localCache?.("local");
+    assert(cache);
+    await cache.saveProject({
+      directory: projectB.directory,
+      tasks: [],
+      recentSessions: [],
+      taskVersion: 1,
+      tasksPageSize: 50,
+      tasksComplete: true,
+      tasksCursor: null,
+      lastActivity: 0,
+      sessionCount: 0,
+      scopesKey: projectB.directory,
+      recentLimit: 10,
+    });
+    // The sidecar's live marks include A even when asking for B. Preview
+    // admission must independently establish membership in B.
+    assert(
+      f.resources.inbox("local").openedMarks(projectB.directory).has(rowA.id),
+    );
+    assertEquals(f.resources.cachedProjectPreview?.(projectB), undefined);
+    f.resources.projectSession = () => heldDefault.promise;
+    f.navigation.openProject(projectB);
+    await settled();
+    assertEquals(f.session.state.selection, undefined);
+    assertEquals(f.navigation.state.project?.directory, projectB.directory);
+
+    const member = namedEntry(
+      "tstv1-beta-checkout",
+      "/another-checkout",
+      "Beta task member",
+    );
+    const taskB = shellTask("task-beta", [member.id], projectB.directory);
+    f.entries("local", [member]);
+    const model = f.resources.inbox("local");
+    model.mergeProjectTasks?.(projectB.directory, [taskB]);
+    model.mergeProjectOpenedMarks?.(projectB.directory, { [member.id]: 20 });
+    const preview = f.resources.cachedProjectPreview?.(projectB);
+    assertEquals(preview?.selection.sessionID, member.id);
+    assertEquals(preview?.destination.directory, projectB.directory);
+    assertEquals(preview?.destination.task?.id, taskB.id);
+    f.navigation.openProject(projectB);
+    await settled();
+    assertEquals(f.session.state.selection?.sessionID, member.id);
+    assertEquals(f.navigation.state.project?.directory, projectB.directory);
+  } finally {
+    f.stop();
   }
 });

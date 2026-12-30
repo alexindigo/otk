@@ -723,6 +723,16 @@ export function projectOpenedSessions(input: {
   return result;
 }
 
+/** Global opened marks are not project membership. Admit scoped facts and
+ * explicit task members, including members in a different native checkout. */
+export function sessionBelongsToProjectPreview(
+  fact: Pick<SessionRecord, "id" | "directory">,
+  scopes: ReadonlySet<string>,
+  taskSessionIDs: ReadonlySet<string>,
+): boolean {
+  return scopes.has(fact.directory) || taskSessionIDs.has(fact.id);
+}
+
 /** Connection-local resources and projections; consumers observe frames after reduction. */
 export function createServerResources(o: {
   sidecars(
@@ -2987,18 +2997,24 @@ export function createServerResources(o: {
       );
       const factRows: import("@otk/protocol").SessionStructure[] = [];
       const knownRowIDs = new Set(liveRows.map((row) => row.id));
-      const candidateIDs = new Set<string>([
-        ...(preferred ? [preferred] : []),
-        ...extraOpened,
-        ...liveTasks.flatMap((task) => [
+      const taskSessionIDs = new Set(
+        liveTasks.flatMap((task) => [
           ...task.sessions,
           ...(task.reopenSession ? [task.reopenSession] : []),
         ]),
+      );
+      const candidateIDs = new Set<string>([
+        ...(preferred ? [preferred] : []),
+        ...extraOpened,
+        ...taskSessionIDs,
       ]);
       for (const sessionID of candidateIDs) {
         if (knownRowIDs.has(sessionID)) continue;
         const fact = sessionFacts.get(project.sidecarId, sessionID);
-        if (!fact || fact.deleted) continue;
+        if (
+          !fact || fact.deleted ||
+          !sessionBelongsToProjectPreview(fact, scopes, taskSessionIDs)
+        ) continue;
         knownRowIDs.add(sessionID);
         factRows.push({
           id: fact.id,
