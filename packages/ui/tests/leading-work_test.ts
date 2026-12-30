@@ -1,20 +1,24 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals, assertStrictEquals } from "@std/assert";
+import { assertEquals, assertMatch, assertStrictEquals } from "@std/assert";
 import type { ContextMessage, Message, Part } from "@otk/protocol";
 import {
   createTranscriptProjection,
   hasContinuingAssistantAfter,
+  isCollapsibleSilentTurn,
   isFoldableIntervalRow,
   overlayTurnPathCollapse,
   partitionProgressiveTurnSteps,
   projectIntervalStops,
+  projectQuestionTranscript,
   projectReplyTurnPath,
   projectTurnPathCollapse,
   turnPathRevealOwner,
   visibleTurnPathKeys,
 } from "@otk/client";
 import {
+  firstLeadingTurnPathSegment,
   preReplyTurnPathStops,
+  questionTurnLeadingWork,
   summarizeTurnStepStops,
 } from "../components/turn-path-collapse.ts";
 import { workRuns } from "../components/work-log.ts";
@@ -492,5 +496,157 @@ Deno.test("2.427: a question or failed reply stays visible without stranding an 
   assertEquals(
     stopped.turnPathCollapse.leadingWork.get("reply:failed")?.rowKeys,
     ["activity:lead"],
+  );
+});
+
+Deno.test("2.427: question slices receive leading rows and the reply reveal owner", async () => {
+  const session = await Deno.readTextFile(
+    new URL("../components/SessionView.tsx", import.meta.url),
+  );
+  const question = await Deno.readTextFile(
+    new URL("../components/QuestionTurnMessages.tsx", import.meta.url),
+  );
+  const branch = session.slice(session.indexOf("<QuestionTurnMessages"));
+  assertMatch(branch, /leadingOwner=\{reply\(\)\s*\.key\}/);
+  assertMatch(branch, /leadingStops=\{/);
+  assertMatch(branch, /renderLeadingRows=\{/);
+  assertMatch(question, /questionTurnLeadingWork\(\s*index\(\)/);
+});
+
+Deno.test("2.427: StepRun assigns leading rows to one segment, not every matching segment", async () => {
+  const message = await Deno.readTextFile(
+    new URL("../components/Message.tsx", import.meta.url),
+  );
+  assertMatch(
+    message,
+    /firstLeadingTurnPathSegment\(segments\(\), props\.leadingStops\)/,
+  );
+  assertMatch(message, /index\(\) === leadingSegment\(\)/);
+});
+
+Deno.test("2.427: leading work renders once before question slices under its reveal owner", () => {
+  const question = assistant("question", 1, false);
+  const continuation = assistant("continuation", 0);
+  if (question.role !== "assistant" || continuation.role !== "assistant") {
+    throw new Error("Expected assistants");
+  }
+  question.replyTo = continuation.replyTo = "turn";
+  question.parts.push({
+    id: "question:call",
+    kind: "tool",
+    call: {
+      tool: "question",
+      callID: "q",
+      status: "completed",
+      time: { start: 3000, end: 4000 },
+      questions: [{ text: "Continue?", options: [], answer: ["Yes"] }],
+    },
+  });
+  const state = project([context("lead", "Leading"), question, continuation]);
+  const owner = "reply:turn";
+  const leading = state.turnPathCollapse.leadingWork.get(owner)!;
+  const turns = projectQuestionTranscript(
+    state.repliesByID[owner],
+    [
+      { turnID: "turn", firstID: "question", lastID: "question", calls: ["q"] },
+      {
+        turnID: "turn",
+        firstID: "continuation",
+        lastID: "continuation",
+        calls: [],
+      },
+    ],
+    state.messagesByID,
+  );
+  assertEquals(turns.length, 2);
+  const rendered: string[] = [];
+  const renderLeadingRows = () => rendered.push(...leading.rowKeys);
+  const slices = turns.map((turn, index) => {
+    const props = questionTurnLeadingWork(index, {
+      leadingOwner: owner,
+      leadingStops: leading.stops,
+      renderLeadingRows,
+    }, `question-turn:${turn.boundary.firstID}`);
+    props.renderLeadingRows?.();
+    rendered.push(...turn.questions.map((call) => call.callID));
+    return props;
+  });
+  assertEquals(rendered, ["activity:lead", "q"]);
+  assertEquals(slices[1].leadingStops, undefined);
+  assertEquals(slices[1].renderLeadingRows, undefined);
+  const fold = partitionProgressiveTurnSteps(
+    preReplyTurnPathStops(slices[0].leadingStops),
+    true,
+    `${slices[0].ownerID}:before`,
+  ).segments[0];
+  assertEquals(fold.kind === "fold" && fold.key, `${owner}:before`);
+  assertEquals(
+    turnPathRevealOwner(state.turnPathCollapse, "activity:lead"),
+    owner,
+  );
+  assertEquals(fold.stops[0].records?.[0].messageID, "lead");
+  assertEquals(
+    questionTurnLeadingWork(0, {}, "question-turn:fallback").ownerID,
+    "question-turn:fallback",
+  );
+});
+
+Deno.test("2.427: rejected permission in settled leading work renders each row once before a live reply", () => {
+  const silent = assistant("silent", 2, false);
+  const rejection = context("rejected", "Permission rejected", {
+    summary: { kind: "permission", noun: "permission", plural: "permissions" },
+    state: {
+      key: "rejected",
+      label: "Rejected",
+      facts: { active: false, terminal: true },
+    },
+  }).parts[0];
+  silent.parts.splice(1, 0, rejection);
+  const state = project([
+    context("lead", "Leading"),
+    silent,
+    assistant("live", 1, false, true),
+  ]);
+  assertEquals(
+    isCollapsibleSilentTurn(state.repliesByID["reply:silent"]),
+    true,
+  );
+  const leading = state.turnPathCollapse.leadingWork.get("reply:live")!;
+  assertEquals(leading.rowKeys, ["activity:lead", "reply:silent"]);
+  const segments = partitionProgressiveTurnSteps(
+    beforeSteps(state, "reply:live"),
+    false,
+    "reply:live:before",
+  ).segments;
+  assertEquals(segments.map((segment) => segment.kind), [
+    "fold",
+    "visible",
+    "fold",
+    "visible",
+  ]);
+  assertEquals(
+    segments[1].stops.some((stop) => stop.kind === "permission-rejected"),
+    true,
+  );
+  const first = firstLeadingTurnPathSegment(segments, leading.stops);
+  const rendered: string[] = [];
+  let calls = 0;
+  function renderLeadingRows() {
+    calls++;
+    rendered.push(...leading.rowKeys);
+  }
+  segments.forEach((_, index) => {
+    if (index === first) renderLeadingRows();
+  });
+  assertEquals(calls, 1);
+  assertEquals(rendered, ["activity:lead", "reply:silent"]);
+  assertEquals(firstLeadingTurnPathSegment(segments), -1);
+  assertEquals(firstLeadingTurnPathSegment([], leading.stops), -1);
+  assertEquals(
+    firstLeadingTurnPathSegment(
+      [{ stops: [{ id: "own" }] }, ...segments],
+      leading.stops,
+    ),
+    1,
   );
 });

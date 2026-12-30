@@ -1821,6 +1821,27 @@ export default function SessionView(props: {
                                                       >
                                                         <QuestionTurnMessages
                                                           turns={questionTurns()}
+                                                          leadingOwner={reply()
+                                                            .key}
+                                                          leadingStops={turnPathCollapse()
+                                                            .leadingWork.get(
+                                                              key,
+                                                            )
+                                                            ?.stops}
+                                                          renderLeadingRows={() => (
+                                                            <For
+                                                              each={turnPathCollapse()
+                                                                .leadingWork
+                                                                .get(key)
+                                                                ?.rowKeys ?? []}
+                                                            >
+                                                              {(rowKey) =>
+                                                                renderGroup(
+                                                                  rowKey,
+                                                                  renderReply,
+                                                                )}
+                                                            </For>
+                                                          )}
                                                           replyFooter={replyFooter}
                                                           bindControl={bindMessageControls}
                                                           messageProps={{

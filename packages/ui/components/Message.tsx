@@ -74,7 +74,10 @@ import TurnPath, {
   TurnPathSkillStop,
 } from "./TurnPath.tsx";
 import { TurnPathStepFold } from "./TurnPathFold.tsx";
-import { preReplyTurnPathStops } from "./turn-path-collapse.ts";
+import {
+  firstLeadingTurnPathSegment,
+  preReplyTurnPathStops,
+} from "./turn-path-collapse.ts";
 import { QuestionCallRecord } from "./QuestionAnswers.tsx";
 import { settledQuestionCalls } from "./question-answers.ts";
 import {
@@ -509,10 +512,14 @@ export default function Message(
         owner(),
       ).segments;
     });
+    const leadingSegment = createMemo(() =>
+      firstLeadingTurnPathSegment(segments(), props.leadingStops)
+    );
     function stepRows(
       stops: () => readonly TurnPathStop[],
       connectAbove: () => boolean,
       connectBelow: () => boolean,
+      renderLeading: () => boolean,
     ): Element {
       const leadingIDs = () =>
         new Set(props.leadingStops?.map((stop) => stop.id));
@@ -524,7 +531,7 @@ export default function Message(
         stops().some((stop) => leadingIDs().has(stop.id));
       return (
         <>
-          <Show when={hasLeadingRows()}>{props.renderLeadingRows?.()}</Show>
+          <Show when={renderLeading()}>{props.renderLeadingRows?.()}</Show>
           <For each={ownStops()} keyed={(stop) => stop.id}>
             {(stop, index) => {
               const first = () =>
@@ -578,6 +585,7 @@ export default function Message(
           const above = () => run.connectAbove || index() > 0;
           const below = () =>
             run.connectBelow || index() < segments().length - 1;
+          const renderLeading = () => index() === leadingSegment();
           const foldSegment = () => {
             const current = segment();
             return current.kind === "fold" ? current : undefined;
@@ -585,7 +593,12 @@ export default function Message(
           return (
             <Show
               when={foldSegment()}
-              fallback={stepRows(() => segment().stops, above, below)}
+              fallback={stepRows(
+                () => segment().stops,
+                above,
+                below,
+                renderLeading,
+              )}
             >
               {(fold) => (
                 <TurnPathStepFold
@@ -594,7 +607,13 @@ export default function Message(
                   connectAbove={above()}
                   connectBelow={below()}
                 >
-                  {() => stepRows(() => fold().stops, () => true, below)}
+                  {() =>
+                    stepRows(
+                      () => fold().stops,
+                      () => true,
+                      below,
+                      renderLeading,
+                    )}
                 </TurnPathStepFold>
               )}
             </Show>
