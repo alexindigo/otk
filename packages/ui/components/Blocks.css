@@ -31,10 +31,45 @@
   border-radius: var(--radius-inline-code);
 }
 .otk-prose-quote {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  column-gap: var(--space-1);
+  align-items: start;
   border-left: 2px solid var(--muted);
   margin: var(--space-3) 0;
   padding-left: var(--space-3);
   color: var(--secondary);
+}
+.otk-prose-quote-body {
+  min-width: 0;
+}
+.otk-prose-quote-actions {
+  --control-size: var(--space-6);
+  --control-color: var(--otk-fg-3);
+  display: grid;
+  grid-template-rows: var(--line-prose);
+  align-items: center;
+}
+.otk-prose-quote-copy {
+  opacity: 0;
+}
+.otk-prose-quote-copy.is-done {
+  color: var(--otk-action-text);
+}
+.otk-prose-quote:is(:hover, :focus-within) > .otk-prose-quote-actions > .otk-prose-quote-copy {
+  opacity: 1;
+}
+.otk-prose-quote-confirmation {
+  position: absolute;
+  clip-path: inset(50%);
+  width: 1px;
+  height: 1px;
+  white-space: nowrap;
+}
+@media (hover: none) {
+  .otk-prose-quote-copy {
+    opacity: 1;
+  }
 }
 .otk-prose-task-item {
   display: grid;

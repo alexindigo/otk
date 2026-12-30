@@ -6,6 +6,7 @@ import {
   createEffect,
   createMemo,
   createSignal,
+  createUniqueId,
   For,
   Match,
   onCleanup,
@@ -16,11 +17,21 @@ import {
 } from "solid-js";
 import { dynamic } from "@solidjs/web";
 import type { Block, Inline, PendingMarkdown } from "@otk/protocol";
-import { hrefPath, pathSegments, textRuns } from "@otk/client";
+import {
+  blockquoteCopyText,
+  hrefPath,
+  pathSegments,
+  textRuns,
+} from "@otk/client";
 import CodeBlock from "./CodeBlock.tsx";
 import InlineImage from "./InlineImage.tsx";
 import Link from "./Link.tsx";
 import TaskMarker from "./TaskMarker.tsx";
+import ActionButton from "./ActionButton.tsx";
+import { CheckIcon, CopyIcon } from "./ChromeIcons.tsx";
+import { copyConfirmation } from "../clipboard.ts";
+import { ownedCommand, useCommandPorts } from "../keyboard/context.tsx";
+import { copyBlockquote, showBlockquoteCopy } from "./blockquote-copy.ts";
 import { ContentWindow } from "./VirtualList.tsx";
 import PathLink, { PathContext } from "./PathLink.tsx";
 import { usePathSemantics } from "./PathProvider.tsx";
@@ -314,10 +325,77 @@ function List(props: { block: Block & { b: "list" }; conceal?: boolean }) {
     </Tag>
   );
 }
+const InQuote = createContext(false);
+function QuoteCopy(props: { text: string }) {
+  const ports = useCommandPorts();
+  const [copied, setCopied] = createSignal("");
+  const confirmation = copyConfirmation(setCopied);
+  let active = true;
+  onCleanup(() => {
+    active = false;
+    confirmation.stop();
+  });
+  function copyQuote() {
+    const text = props.text;
+    return copyBlockquote(text, () => {
+      if (active) confirmation.copied(text);
+    });
+  }
+  const instance = createUniqueId();
+  const copy = ownedCommand(ports, {
+    id: `blockquote.copy@${instance}`,
+    name: "blockquote.copy",
+    instance,
+    title: "Copy quote",
+    category: "Controls",
+    scope: "control",
+    run: copyQuote,
+  });
+  const control = ports.commands.control(
+    copy.commandId,
+    undefined,
+    {
+      target: { label: "Quoted passage" },
+      shown: () => true,
+      unshown: "The quoted passage was not copied.",
+      recovery: "Select the quoted text and copy it manually.",
+    },
+  );
+  return (
+    <span class="otk-prose-quote-actions">
+      <ActionButton
+        class={`otk-icon-button otk-prose-quote-copy${
+          copied() === props.text ? " is-done" : ""
+        }`}
+        action={control}
+        label="Copy quote"
+        tooltip="Copy quote"
+      >
+        <Show when={copied() === props.text} fallback={<CopyIcon />}>
+          <CheckIcon />
+        </Show>
+      </ActionButton>
+      <span class="otk-prose-quote-confirmation" role="status">
+        {copied() === props.text ? "Copied" : ""}
+      </span>
+    </span>
+  );
+}
 function Quote(props: { block: Block & { b: "quote" }; conceal?: boolean }) {
+  const nested = useContext(InQuote);
+  const paths = useContext(PathContext);
+  const text = createMemo(() => blockquoteCopyText(props.block.blocks));
+  const copyable = () => showBlockquoteCopy(text(), nested, !!paths?.prompt);
   return (
     <blockquote class="otk-prose-quote">
-      <BlockList blocks={props.block.blocks} conceal={props.conceal} />
+      <div class="otk-prose-quote-body">
+        <InQuote value>
+          <BlockList blocks={props.block.blocks} conceal={props.conceal} />
+        </InQuote>
+      </div>
+      <Show when={copyable()}>
+        <QuoteCopy text={text()} />
+      </Show>
     </blockquote>
   );
 }
