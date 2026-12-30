@@ -43,6 +43,7 @@ import {
   overlayTurnPathCollapse,
   resolveTranscriptAnchor,
   silentTurnFoldRowKeys,
+  turnPathRevealOwner,
   visibleTurnPathKeys,
 } from "@otk/client";
 import RecordList from "./RecordList.tsx";
@@ -453,8 +454,9 @@ export default function SessionView(props: {
   );
   function rowConnections(key: string) {
     const member = turnPathCollapse().members.get(key);
+    const leadingOwner = turnPathCollapse().leadingOwners.get(key);
     const links = turnPathRowConnectionsByKey({
-      keys: member ? renderableRows().keys : displayKeys(),
+      keys: member || leadingOwner ? renderableRows().keys : displayKeys(),
       rowKey: key,
       isGap: gapKey,
       revertKey: revertKey(),
@@ -464,14 +466,20 @@ export default function SessionView(props: {
     });
     // The first original row in a disclosed turn follows its toggle, even if
     // that turn originally opened the chain below a user message.
-    return member ? { ...links, connectAbove: true } : links;
+    return member || leadingOwner ? { ...links, connectAbove: true } : links;
   }
   function rowMessageIDs(key: string): readonly string[] {
     const records = recordGroups();
-    return (records.boundaries[key] ?? records.groups[key]?.members ??
-      [key, ...(footerCompletion(key)?.members ?? [])]).flatMap((member) =>
-        projection().repliesByID[member]?.messageIDs ?? []
-      );
+    const rowKeys = [
+      ...(turnPathCollapse().leadingWork.get(key)?.rowKeys ?? []),
+      key,
+    ];
+    return rowKeys.flatMap((rowKey) =>
+      (records.boundaries[rowKey] ?? records.groups[rowKey]?.members ??
+        [rowKey, ...(footerCompletion(rowKey)?.members ?? [])]).flatMap((
+          member,
+        ) => projection().repliesByID[member]?.messageIDs ?? [])
+    );
   }
   function pinRows(keys: readonly string[]) {
     // The virtual fold key can stay the same while another turn joins it.
@@ -975,6 +983,18 @@ export default function SessionView(props: {
       const folded = turnPathCollapse().members.get(
         completionOf ?? recordOwner ?? key,
       );
+      const leadingOwner = turnPathCollapse().leadingOwners.get(
+        completionOf ?? recordOwner ?? key,
+      );
+      const displayOwner = turnPathRevealOwner(
+        turnPathCollapse(),
+        completionOf ?? recordOwner ?? key,
+      );
+      if (leadingOwner) {
+        interaction.disclosures.reveal("turnPathTurn", [
+          interaction.identify(`${leadingOwner}:before`),
+        ]);
+      }
       if (folded) {
         interaction.disclosures.reveal("turnPathFold", [
           interaction.identify(folded.fold.key),
@@ -988,7 +1008,7 @@ export default function SessionView(props: {
         ? runs?.runOf(target.partID)
         : message.parts.map((part) => runs?.runOf(part.id)).find(Boolean);
       if (run && reply) {
-        await virtualWindow()?.reveal(folded?.fold.key ?? key, {
+        await virtualWindow()?.reveal(displayOwner, {
           align: "nearest",
           intent: "user",
         });
@@ -1037,12 +1057,12 @@ export default function SessionView(props: {
           });
         }
         control.reveal();
-        if (folded) {
+        if (folded || leadingOwner) {
           document.activeElement?.scrollIntoView({ block: "nearest" });
         }
       };
       await virtualWindow()?.reveal(
-        folded?.fold.key ?? completionOf ?? recordOwner ?? key,
+        displayOwner,
         {
           align: "center",
           intent: "user",
@@ -1210,8 +1230,7 @@ export default function SessionView(props: {
       const storedAnchor = props.transcript?.interaction.anchor();
       const anchor = storedAnchor && {
         ...storedAnchor,
-        key: turnPathCollapse().members.get(storedAnchor.key)?.fold.key ??
-          storedAnchor.key,
+        key: turnPathRevealOwner(turnPathCollapse(), storedAnchor.key),
       };
       const retained = anchor && !gapKey(anchor.key) &&
         displayKeys().includes(anchor.key) &&
@@ -1705,7 +1724,31 @@ export default function SessionView(props: {
                                                               .settledReplies
                                                               .has(reply().key)}
                                                             inSilentFold={turnPathCollapse()
-                                                              .members.has(key)}
+                                                              .members.has(
+                                                                key,
+                                                              ) ||
+                                                              turnPathCollapse()
+                                                                .leadingOwners
+                                                                .has(key)}
+                                                            leadingStops={turnPathCollapse()
+                                                              .leadingWork.get(
+                                                                key,
+                                                              )?.stops}
+                                                            renderLeadingRows={() => (
+                                                              <For
+                                                                each={turnPathCollapse()
+                                                                  .leadingWork
+                                                                  .get(key)
+                                                                  ?.rowKeys ??
+                                                                  []}
+                                                              >
+                                                                {(rowKey) =>
+                                                                  renderGroup(
+                                                                    rowKey,
+                                                                    renderReply,
+                                                                  )}
+                                                              </For>
+                                                            )}
                                                             completion={isTailRun()
                                                               ? completionPort(
                                                                 key,
@@ -1779,6 +1822,27 @@ export default function SessionView(props: {
                                                       >
                                                         <QuestionTurnMessages
                                                           turns={questionTurns()}
+                                                          leadingOwner={reply()
+                                                            .key}
+                                                          leadingStops={turnPathCollapse()
+                                                            .leadingWork.get(
+                                                              key,
+                                                            )
+                                                            ?.stops}
+                                                          renderLeadingRows={() => (
+                                                            <For
+                                                              each={turnPathCollapse()
+                                                                .leadingWork
+                                                                .get(key)
+                                                                ?.rowKeys ?? []}
+                                                            >
+                                                              {(rowKey) =>
+                                                                renderGroup(
+                                                                  rowKey,
+                                                                  renderReply,
+                                                                )}
+                                                            </For>
+                                                          )}
                                                           replyFooter={replyFooter}
                                                           bindControl={bindMessageControls}
                                                           messageProps={{

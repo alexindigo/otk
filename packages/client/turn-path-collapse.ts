@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { isAssistantTerminal, type ToolCall } from "@otk/protocol";
+import {
+  activityWorkKind,
+  isAssistantTerminal,
+  type ToolCall,
+} from "@otk/protocol";
 import type { ActivityGroup } from "./activity-spans.ts";
+import { sessionBoundary } from "./boundaries.ts";
 import { countLabel } from "./count.ts";
 import { externalToolTarget } from "./external-tool.ts";
 import { elapsed, metaList, segmentDuration } from "./format.ts";
@@ -14,12 +19,15 @@ import { toolFailure } from "./tool-failure.ts";
 import type { TranscriptAnchor } from "./transcript-interaction.ts";
 import type { TranscriptReply } from "./transcript-projection.ts";
 import {
+  isOutgoingActivityGroup,
   isToolTurnPathKind,
   permissionStopKind,
   permissionStopTargets,
   projectIntervalStops,
+  selectExecutionStoppingFailures,
   toolCallTurnPathKind,
   type TurnPathKind,
+  turnPathRunStop,
   type TurnPathStop,
 } from "./turn-path.ts";
 import type { WindowAnchor } from "./window.ts";
@@ -378,7 +386,7 @@ export function turnPathStopCount(
 }
 
 /** Whether a stop is active/pending or a failure/rejection breakout that must
- * remain visible outside progressive live folds. */
+ * remain visible outside work folds, even after the turn settles. */
 export function isStopFoldBreakout(
   stop: Pick<TurnPathStop, "kind" | "executionState" | "skill" | "skills">,
 ): boolean {
@@ -421,8 +429,8 @@ export function shouldFoldCompletedStretch(
 }
 
 /** Partition a turn's stops into folded finished stretches and visible active /
- * breakout stops. When settled, folds the whole run under `owner` if it has any
- * non-completion items. While running, folds every finished stretch around
+ * breakout stops. A settled run without breakouts folds under `owner` if it has
+ * any non-completion items. Otherwise, folds every finished stretch around
  * breakouts with stable disclosure keys
  * (`owner` for the leading stretch, `${owner}:after:${breakoutID}` after a
  * breakout) while keeping active/pending/error stops visible. */
@@ -436,7 +444,7 @@ export function partitionProgressiveTurnSteps<
   if (!stops.length) {
     return { segments: [], completedPrefix: [], liveTail: [] };
   }
-  if (settled) {
+  if (settled && !stops.some(isStopFoldBreakout)) {
     if (shouldCompactTurnSteps(true, stops)) {
       const all = [...stops];
       return {
@@ -634,7 +642,7 @@ interface ReplyCollapseFacts {
   live: boolean;
   hasProse: boolean;
   hasQuestion: boolean;
-  stops: StopFact[];
+  stops: TurnPathStop[];
 }
 
 /** Read native work facts without a view, work panel, or presentation settings. */
@@ -663,9 +671,23 @@ export function summarizeReplyCollapseFacts(
         facts.actions++;
         if (failed) facts.errors++;
         const label = summarizeToolCallLabel(part.call);
+        const stop = turnPathRunStop(
+          messageID,
+          {
+            key: part.id,
+            lane: "action",
+            label,
+            partIDs: [part.id],
+            failed,
+          },
+          new Map([[part.id, part]]),
+          new Map([[part.id, messageID]]),
+        );
         facts.stops.push({
+          ...stop,
           kind: failed ? "error" : toolCallTurnPathKind(part.call),
           label,
+          executionState: failed ? "completed" : stop.executionState,
           ...(failed ? { detail: `${label} - ${failure}` } : {}),
         });
       } else if (part.kind === "external") {
@@ -679,6 +701,8 @@ export function summarizeReplyCollapseFacts(
         const summaryKind = activity?.summary?.kind;
         const kind: TurnPathKind = failed
           ? "error"
+          : activityWorkKind(activity) === "shell"
+          ? "tool-shell"
           : summaryKind === "permission" && activity
           ? permissionStopKind(activity)
           : summaryKind === "skill"
@@ -697,9 +721,15 @@ export function summarizeReplyCollapseFacts(
         const detail = part.failure?.facts?.reason?.trim() ||
           activity?.detail?.trim();
         facts.stops.push({
+          id: `${messageID}:${part.id}`,
           kind,
           label: skillName ??
             metaList([title, detail && detail !== title ? detail : undefined]),
+          preview: title,
+          executionState: state?.active || state && !state.terminal
+            ? "live"
+            : "completed",
+          startedAt: time?.created,
           ...(detail ? { detail } : {}),
           records: [{
             messageID,
@@ -735,9 +765,32 @@ export function isReplyTurnSettled(
 export function isCollapsibleSilentTurn(
   reply: TranscriptReply,
   facts: ReplyCollapseFacts = summarizeReplyCollapseFacts(reply.segments),
+  options?: { recoveredByFollowUp?: boolean },
 ): boolean {
   return isReplyTurnSettled(reply, facts.live) && !isFailedRun(reply) &&
-    facts.actions > 0 && !facts.hasProse && !facts.hasQuestion;
+    facts.actions > 0 && !facts.hasProse && !facts.hasQuestion &&
+    (options?.recoveredByFollowUp === true ||
+      !hasExecutionStoppingReplyRecord(reply));
+}
+
+/** Borrow the same terminal-failure contract as Message's visible error footer.
+ * A singleton silent fold must not hide a retained execution failure. */
+function hasExecutionStoppingReplyRecord(reply: TranscriptReply): boolean {
+  const failures = reply.segments.flatMap(({ parts }) =>
+    parts.flatMap((part) =>
+      part.kind === "external" && part.failure
+        ? [{
+          key: part.id,
+          lane: "action" as const,
+          label: part.activity?.title ?? part.name,
+          partIDs: [part.id],
+          failed: true,
+          failure: part.failure,
+        }]
+        : []
+    )
+  );
+  return selectExecutionStoppingFailures(failures, reply).length > 0;
 }
 
 export function shouldCompactTurnSteps(
@@ -751,20 +804,31 @@ export function isFoldableIntervalRow(
   group: ActivityGroup,
   replies: Readonly<Record<string, TranscriptReply>>,
   stops: readonly TurnPathStop[] = projectIntervalStops(group, replies),
+  options?: { recoveredByFollowUp?: boolean },
 ): boolean {
-  return !!group.interval && !group.silent && !group.breakouts?.length &&
-    stops.length > 0 &&
-    stops.every(({ kind, completion }) =>
-      completion || kind === "permission-allowed" || kind === "finish" ||
-      kind === "skill" || kind === "event"
+  return !!group.interval && !group.silent &&
+    !isOutgoingActivityGroup(group, replies) && stops.length > 0 &&
+    stops.every((stop) =>
+      !isStopFoldBreakout(stop) ||
+      options?.recoveredByFollowUp === true && stop.kind === "error" &&
+        stop.executionState !== "live"
     ) &&
     group.members.every((key) => {
       const reply = replies[key];
       return reply && !reply.pending && !isLiveRun(reply.runStatus) &&
-        (reply.message.role !== "assistant" ||
-          isAssistantTerminal(reply.message)) &&
+        reply.message.role === "context" && !sessionBoundary(reply.message) &&
         !reply.segments.some(({ parts }) =>
           parts.some((part) => {
+            if (part.kind === "tool") {
+              return part.call.status !== "completed" &&
+                part.call.status !== "error";
+            }
+            if (
+              part.kind === "external" &&
+              part.activity?.direction === "outgoing"
+            ) {
+              return true;
+            }
             const state = part.kind === "external" && part.activity?.state;
             return state && (state.facts.active || !state.facts.terminal);
           })
@@ -816,6 +880,14 @@ export interface SilentTurnFold extends UsageFacts {
   actions: number;
   errors: number;
   badges: readonly TurnPathBadge[];
+  /** Full chronological work, including trailing intervals. */
+  stops: readonly TurnPathStop[];
+  rowKeys: readonly string[];
+}
+
+export interface LeadingTurnWork {
+  rowKeys: readonly string[];
+  stops: readonly TurnPathStop[];
 }
 
 export interface FoldMember {
@@ -829,10 +901,12 @@ export interface TurnPathCollapseState {
   members: ReadonlyMap<string, FoldMember>;
   compactedIntervals: ReadonlySet<string>;
   settledReplies: ReadonlySet<string>;
+  leadingWork: ReadonlyMap<string, LeadingTurnWork>;
+  leadingOwners: ReadonlyMap<string, string>;
 }
 
 export function silentTurnFoldRowKeys(fold: SilentTurnFold): string[] {
-  return fold.turns.flatMap(({ rowKeys }) => rowKeys);
+  return [...fold.rowKeys];
 }
 
 export function resolveTranscriptAnchor(
@@ -919,6 +993,49 @@ function protectedRow(
     : protectedReply(input.replies[key], overrides);
 }
 
+/** Recovery requires the next conversation row in this session, not merely
+ * some later reply beyond a user action, boundary or protected record. */
+export function hasContinuingAssistantAfter(
+  keys: readonly string[],
+  startIndex: number,
+  input: CollapseInput,
+  overrides?: CollapseOverrides,
+): boolean {
+  const first = input.groups[keys[startIndex]];
+  const sessionID = input.replies[first?.members[0] ?? keys[startIndex]]
+    ?.message.sessionID;
+  for (let index = startIndex + 1; index < keys.length; index++) {
+    const key = keys[index];
+    if (overrides && protectedRow(input, key, overrides)) return false;
+    const group = input.groups[key];
+    if (group?.interval) {
+      if (footerFor(group)) continue;
+      if (
+        !isFoldableIntervalRow(group, input.replies, undefined, {
+          recoveredByFollowUp: true,
+        }) ||
+        group.members.some((id) =>
+          input.replies[id]?.message.sessionID !== sessionID
+        )
+      ) return false;
+      continue;
+    }
+    const reply = input.replies[key];
+    return reply?.message.role === "assistant" && !isFailedRun(reply) &&
+      reply.message.sessionID === sessionID;
+  }
+  return false;
+}
+
+/** One destination for virtual scrolling, Work log and retained-source reveal. */
+export function turnPathRevealOwner(
+  collapse: TurnPathCollapseState,
+  rowKey: string,
+): string {
+  return collapse.leadingOwners.get(rowKey) ??
+    collapse.members.get(rowKey)?.fold.key ?? rowKey;
+}
+
 /** Replace display keys only. Native replies keep their canonical identities. */
 export function projectTurnPathCollapse(
   input: CollapseInput,
@@ -929,53 +1046,102 @@ export function projectTurnPathCollapse(
   const members = new Map<string, FoldMember>();
   const compactedIntervals = new Set<string>();
   const settledReplies = new Set<string>();
+  const leadingWork = new Map<string, LeadingTurnWork>();
+  const leadingOwners = new Map<string, string>();
   const { replies } = input;
   let turns: SilentTurn[] = [];
-  let runStops: StopFact[] = [];
   let intervals: string[] = [];
-  let intervalStops: StopFact[] = [];
+  let intervalStops: TurnPathStop[] = [];
+  let rows: { key: string; stops: readonly TurnPathStop[] }[] = [];
+
+  function takeLeadingWork(): LeadingTurnWork {
+    const work = {
+      rowKeys: rows.map(({ key }) => key),
+      stops: rows.flatMap(({ stops }) => stops),
+    };
+    turns = [];
+    intervals = [];
+    intervalStops = [];
+    rows = [];
+    return work;
+  }
 
   function flush() {
     if (!turns.length && !intervals.length) return;
-    if (turns.length >= 2) {
+    const savedTurns = turns;
+    const work = takeLeadingWork();
+    const stops = work.stops;
+    if (
+      (savedTurns.length >= 1 || work.rowKeys.length > 1) &&
+      shouldFoldCompletedStretch(stops)
+    ) {
+      const firstKey = savedTurns[0]?.key ?? work.rowKeys[0];
       const fold: SilentTurnFold = {
-        key: `silent-turns:${turns[0].key}`,
-        startedAt: summarizeTurnStepTiming(turns).startedAt,
-        turns,
-        actions: turns.reduce((sum, turn) => sum + turn.actions, 0),
-        errors: turns.reduce((sum, turn) => sum + turn.errors, 0),
-        durationMs: sumKnown(turns.map((turn) => turn.durationMs)),
-        cost: sumKnown(turns.map((turn) => turn.cost)),
-        badges: aggregateTurnPathBadges(runStops),
+        key: `silent-turns:${firstKey}`,
+        startedAt:
+          summarizeTurnStepTiming(savedTurns.length ? savedTurns : stops)
+            .startedAt,
+        turns: savedTurns,
+        actions: countNonCompletionStops(stops),
+        errors: stops.filter((stop) => stop.kind === "error").length,
+        durationMs: savedTurns.length
+          ? sumKnown(savedTurns.map((turn) => turn.durationMs))
+          : summarizeTurnStepTiming(stops).durationMs,
+        cost: savedTurns.length
+          ? sumKnown(savedTurns.map((turn) => turn.cost))
+          : undefined,
+        badges: aggregateTurnPathBadges(stops),
+        stops,
+        rowKeys: work.rowKeys,
       };
       keys.push(fold.key);
       folds.set(fold.key, fold);
-      for (const turn of turns) {
-        for (const key of turn.rowKeys) {
-          members.set(key, { fold, turn });
-          compactedIntervals.delete(key);
-        }
+      for (const key of work.rowKeys) {
+        const turn = savedTurns.find((turn) => turn.rowKeys.includes(key)) ??
+          savedTurns.at(-1) ?? {
+          key: firstKey,
+          rowKeys: work.rowKeys,
+          startedAt: fold.startedAt ?? 0,
+          actions: fold.actions,
+          errors: fold.errors,
+          badges: fold.badges,
+        };
+        members.set(key, { fold, turn });
       }
-    } else if (turns.length) keys.push(...turns[0].rowKeys);
-    keys.push(...intervals);
-    turns = [];
-    runStops = [];
-    intervals = [];
-    intervalStops = [];
+    } else {
+      keys.push(...work.rowKeys);
+      if (shouldFoldCompletedStretch(stops)) {
+        for (const key of work.rowKeys) compactedIntervals.add(key);
+      }
+    }
   }
 
-  for (const key of overrides?.revertKeys ?? input.keys) {
+  const sourceKeys = overrides?.revertKeys ?? input.keys;
+  for (const [index, key] of sourceKeys.entries()) {
     const group = input.groups[key];
     if (footerFor(group)) continue;
     const protectedKey = overrides && protectedRow(input, key, overrides);
     if (group?.interval && !protectedKey) {
       const stops = projectIntervalStops(group, replies);
-      if (isFoldableIntervalRow(group, replies, stops)) {
+      const recoveredByFollowUp = hasContinuingAssistantAfter(
+        sourceKeys,
+        index,
+        input,
+        overrides,
+      );
+      if (
+        isFoldableIntervalRow(group, replies, stops, { recoveredByFollowUp })
+      ) {
+        const settledStops = recoveredByFollowUp
+          ? stops.map((stop) =>
+            stop.kind === "error"
+              ? { ...stop, executionState: "completed" as const }
+              : stop
+          )
+          : stops;
         intervals.push(key);
-        intervalStops.push(...stops);
-        if (stops.filter((stop) => !stop.completion).length >= 2) {
-          compactedIntervals.add(key);
-        }
+        intervalStops.push(...settledStops);
+        rows.push({ key, stops: settledStops });
         continue;
       }
     }
@@ -983,7 +1149,19 @@ export function projectTurnPathCollapse(
     if (reply?.message.role === "assistant" && !protectedKey) {
       const facts = collapseFacts(reply);
       if (isReplyTurnSettled(reply, facts.live)) settledReplies.add(key);
-      if (isCollapsibleSilentTurn(reply, facts)) {
+      if (
+        isCollapsibleSilentTurn(reply, facts, {
+          recoveredByFollowUp: facts.errors > 0 &&
+            hasContinuingAssistantAfter(sourceKeys, index, input, overrides),
+        })
+      ) {
+        // Whole-row folds cannot expose a stop nested inside their closed body.
+        // Keep breakout rows on the spine so Message partitions their own steps.
+        if (facts.stops.some(isStopFoldBreakout)) {
+          flush();
+          keys.push(key);
+          continue;
+        }
         const stops = [...intervalStops, ...facts.stops];
         turns.push({
           key,
@@ -997,17 +1175,30 @@ export function projectTurnPathCollapse(
           badges: aggregateTurnPathBadges(stops),
           ...silentTurnOwnUsage(reply),
         });
-        runStops.push(...stops);
+        rows.push({ key, stops: facts.stops });
         intervals = [];
         intervalStops = [];
         continue;
+      }
+      if (rows.length) {
+        const work = takeLeadingWork();
+        leadingWork.set(key, work);
+        for (const rowKey of work.rowKeys) leadingOwners.set(rowKey, key);
       }
     }
     flush();
     keys.push(key);
   }
   flush();
-  const output = { keys, folds, members, compactedIntervals, settledReplies };
+  const output = {
+    keys,
+    folds,
+    members,
+    compactedIntervals,
+    settledReplies,
+    leadingWork,
+    leadingOwners,
+  };
   inputs.set(output, input);
   return output;
 }
@@ -1040,9 +1231,18 @@ export function overlayTurnPathCollapse(
   if (!input) return base;
   if (
     revertKey && revertKeys &&
-    revertSplitsFold(base, input, revertKey, revertKeys)
+    (base.leadingWork.size > 0 ||
+      revertSplitsFold(base, input, revertKey, revertKeys))
   ) {
     return projectTurnPathCollapse(input, overrides);
+  }
+  for (const [key, owner] of base.leadingOwners) {
+    if (
+      protectedRow(input, key, overrides) ||
+      protectedRow(input, owner, overrides)
+    ) {
+      return projectTurnPathCollapse(input, overrides);
+    }
   }
   for (const key of base.members.keys()) {
     if (protectedRow(input, key, overrides)) {
@@ -1057,7 +1257,7 @@ export function overlayTurnPathCollapse(
   for (const key of base.settledReplies) {
     if (
       protectedRow(input, key, overrides) &&
-      collapseFacts(input.replies[key]).actions >= 2
+      shouldFoldCompletedStretch(collapseFacts(input.replies[key]).stops)
     ) {
       return projectTurnPathCollapse(input, overrides);
     }
@@ -1070,10 +1270,11 @@ export function visibleTurnPathKeys(
   collapse: TurnPathCollapseState,
   renderable: readonly string[],
 ): readonly string[] {
-  if (!collapse.folds.size) return renderable;
+  if (!collapse.folds.size && !collapse.leadingOwners.size) return renderable;
   const emitted = new Set<string>();
   const keys: string[] = [];
   for (const key of renderable) {
+    if (collapse.leadingOwners.has(key)) continue;
     const fold = collapse.members.get(key)?.fold.key;
     if (!fold) keys.push(key);
     else if (!emitted.has(fold)) {
