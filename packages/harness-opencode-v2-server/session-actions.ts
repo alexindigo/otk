@@ -18,6 +18,7 @@ import {
 import { mapSession, millis } from "./map.ts";
 import { opencodeV2SessionID as ids } from "./ids.ts";
 import { readSessionActivity } from "./recency.ts";
+import { readNativeFileMention } from "./native-file-mention.ts";
 import {
   applySelection,
   deliberateSelection,
@@ -148,16 +149,20 @@ async function resolveRevert(
       time: millis(boundary.time.created),
       parts: [
         { kind: "text", text: boundary.text },
-        ...(boundary.files ?? []).map((f, index) => ({
-          kind: "file" as const,
-          source: "history" as const,
-          name: f.name ?? "file",
-          mime: f.mime,
-          size: Math.floor(f.data.length * 3 / 4) -
-            (f.data.endsWith("==") ? 2 : f.data.endsWith("=") ? 1 : 0),
-          messageID: boundary!.id,
-          partID: `file:${index}`,
-        })),
+        ...(boundary.files ?? []).map(function revertFile(f, index) {
+          const mention = readNativeFileMention(f);
+          return {
+            kind: "file" as const,
+            source: "history" as const,
+            name: f.name ?? "file",
+            mime: f.mime,
+            size: Math.floor(f.data.length * 3 / 4) -
+              (f.data.endsWith("==") ? 2 : f.data.endsWith("=") ? 1 : 0),
+            messageID: boundary!.id,
+            partID: `file:${index}`,
+            ...(mention ? { mention } : {}),
+          };
+        }),
       ],
     };
   }

@@ -10,6 +10,20 @@ export function inlineChip(
 ): chip is Chip & { start: number; end: number } {
   return chip.start !== undefined && chip.end !== undefined;
 }
+
+/** Insertion intents must not split an existing atom when their caret is stale. */
+export function safeChipInsertionOffset(
+  chips: readonly Chip[],
+  offset: number,
+): number {
+  for (const chip of chips) {
+    if (inlineChip(chip) && chip.start < offset && offset < chip.end) {
+      return chip.end;
+    }
+  }
+  return offset;
+}
+
 type InlineChip = Chip & { start: number; end: number };
 type ChipRange = Pick<InlineChip, "start" | "end">;
 type DraftSegment = { kind: "text"; text: string } | {
@@ -65,6 +79,61 @@ export function attachChip(
     chips: [...draft.chips, { id: randomID(), label, part }],
   };
 }
+
+export function imageFileExtension(mime: string, rawName = ""): string {
+  const extension = rawName.trim().match(/\.(png|jpe?g|webp|gif|svg|avif)$/i);
+  if (extension) return extension[1].toLowerCase();
+  switch (mime.toLowerCase()) {
+    case "image/jpeg":
+      return "jpg";
+    case "image/webp":
+      return "webp";
+    case "image/gif":
+      return "gif";
+    case "image/svg+xml":
+      return "svg";
+    case "image/avif":
+      return "avif";
+    default:
+      return "png";
+  }
+}
+
+export function isGenericClipboardImageName(rawName: string): boolean {
+  const name = rawName.trim();
+  return !name || /^image(?:\.[a-z0-9]+)?$/i.test(name);
+}
+
+export function nextImageAttachmentName(
+  chips: readonly Pick<Chip, "label" | "part">[],
+  rawName: string,
+  mime: string,
+): string {
+  const used = new Set<string>();
+  for (const chip of chips) {
+    if (chip.part.kind !== "file") continue;
+    if ("name" in chip.part) used.add(chip.part.name.toLowerCase());
+    if (chip.label.startsWith("@")) {
+      used.add(chip.label.slice(1).toLowerCase());
+    }
+  }
+  const name = rawName.trim().split(/[\\/]/).at(-1) ?? "";
+  const extension = imageFileExtension(mime, name);
+  if (isGenericClipboardImageName(name)) {
+    let number = 1;
+    while (used.has(`pasted-image-${number}.${extension}`)) number++;
+    return `pasted-image-${number}.${extension}`;
+  }
+  const match = name.match(/^(.+)(\.[^.]+)$/);
+  const stem = match ? match[1] : name;
+  const suffix = match ? match[2] : `.${extension}`;
+  let candidate = stem + suffix, number = 2;
+  while (used.has(candidate.toLowerCase())) {
+    candidate = `${stem}-${number++}${suffix}`;
+  }
+  return candidate;
+}
+
 export function removeChip(draft: Draft, id: string): Draft {
   const chip = draft.chips.find((chip) => chip.id === id);
   if (!chip) return draft;

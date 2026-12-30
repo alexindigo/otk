@@ -12,6 +12,7 @@ import { V2OperationFailure as OperationFailure } from "./native-failures.ts";
 import type { AttachmentPolicy } from "./native-policies.ts";
 import { MAX_UPLOAD_BYTES, uploadSize } from "./native-upload.ts";
 import { opencodeV2SessionID as ids } from "./ids.ts";
+import { readNativeFileMention } from "./native-file-mention.ts";
 import {
   nativeFileIdentity,
   type NativeTranscriptSource,
@@ -30,6 +31,7 @@ type HistoryFile =
   & Required<
     Pick<PromptPartFact, "name" | "mime" | "size" | "messageID" | "partID">
   >
+  & Pick<PromptPartFact, "mention">
   & { kind: "file"; source: "history" };
 type HistoryAgent = Required<Pick<PromptPartFact, "name">> & { kind: "agent" };
 type HistoryEntry = Pick<PromptHistoryFact, "input" | "time"> & {
@@ -208,7 +210,8 @@ export class HistoryReader {
       .all(input);
     const blobs = HistoryReader.#blobs(db);
     const files = db.prepare(`SELECT m.id, f.key AS ordinal,
-      json_extract(${fileJson},'$.name') AS name,json_extract(${fileJson},'$.mime') AS mime,
+       json_extract(${fileJson},'$.name') AS name,json_extract(${fileJson},'$.mime') AS mime,
+       CASE WHEN json_type(${fileJson},'$.mention')='object' THEN json_extract(${fileJson},'$.mention') END AS mention,
       CASE WHEN ${encoded} IS NOT NULL THEN ${inlineBytes} ${
       blobs ? "ELSE b.bytes" : ""
     } END AS size
@@ -235,19 +238,27 @@ export class HistoryReader {
       ) return [];
       const parts: HistoryEntry["parts"] = row.type === "shell"
         ? []
-        : selectedFiles.map((file) => ({
-          kind: "file",
-          source: "history",
-          messageID: String(row.id),
-          partID: `file:${file.ordinal}`,
-          name: typeof file.name === "string" && file.name
-            ? file.name
-            : "attachment",
-          mime: typeof file.mime === "string" && file.mime
-            ? file.mime
-            : "application/octet-stream",
-          size: Number(file.size),
-        }));
+        : selectedFiles.map(function historyFile(file) {
+          const mention = readNativeFileMention({
+            mention: typeof file.mention === "string"
+              ? parseJson(file.mention)
+              : undefined,
+          });
+          return {
+            kind: "file" as const,
+            source: "history" as const,
+            messageID: String(row.id),
+            partID: `file:${file.ordinal}`,
+            name: typeof file.name === "string" && file.name
+              ? file.name
+              : "attachment",
+            mime: typeof file.mime === "string" && file.mime
+              ? file.mime
+              : "application/octet-stream",
+            size: Number(file.size),
+            ...(mention ? { mention } : {}),
+          };
+        });
       if (row.type === "user" && typeof row.agents === "string") {
         const agents: unknown = parseJson(row.agents);
         if (Array.isArray(agents)) {
