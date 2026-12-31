@@ -112,6 +112,24 @@ export function deliveryLabel(
   return ledgerLabel(state, intent);
 }
 
+/** Delivery paint ends when the ledger says the prompt started or came back. */
+function ledgerSendState(state: LedgerState): "pending" | "failed" | undefined {
+  switch (state.phase) {
+    case "unknown":
+      return "failed";
+    case "settled":
+      return state.result === "failed" ? "failed" : undefined;
+    case "started":
+    case "withdrawn":
+      return undefined;
+    case "admitted":
+    case "waiting":
+    case "handed":
+    case "accepted":
+      return "pending";
+  }
+}
+
 function ledgerView(source: PromptViewSource, item: OutboxItem): PromptView {
   const { state } = item;
   const acting = !!source.acting;
@@ -154,7 +172,7 @@ function ledgerView(source: PromptViewSource, item: OutboxItem): PromptView {
     unsettled: acting || state.phase === "handed",
     ...(waitsForTurn(state) && !acting && !notice ? { waiting: true } : {}),
     ...(notice ? { notice } : {}),
-    sendState: failed || state.phase === "unknown" ? "failed" : "pending",
+    sendState: ledgerSendState(state),
     actions: {
       copy: copy(source.text),
       recall,
