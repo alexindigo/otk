@@ -9,6 +9,16 @@ export function ContainerIcon() {
     </Icon>
   );
 }
+export function BabyIcon() {
+  return (
+    <Icon>
+      <path d="M9 3a3 3 0 0 0 3 3 2 2 0 0 0 2-2" />
+      <path d="M5 8a8 8 0 0 1 14 0 2 2 0 0 1 0 4 7 7 0 0 1-14 0 2 2 0 0 1 0-4Z" />
+      <path d="M9 11h.01M15 11h.01M9 15a4 4 0 0 0 6 0" />
+    </Icon>
+  );
+}
+export const pluginIcons = { baby: BabyIcon };
 
 export function ServerIcon() {
   return (

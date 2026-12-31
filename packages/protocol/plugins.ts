@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import type { RequestMetadata } from "./request-metadata.ts";
+
+export type PluginSource = "builtin" | "user";
+export type PluginStatus = "ready" | "starting" | "degraded" | "failed";
+export interface PluginsCapabilities {
+  /** OTK-owned catalog and declarative controls, not a native adapter. */
+  plugins: Record<string, never>;
+}
+export interface PluginControlDecl {
+  id: string;
+  kind: "toggle";
+  slot: "composer.settings";
+  after: "owner";
+  icon: "baby";
+  label: string;
+  rootOnly: boolean;
+  requiresSettlement: boolean;
+}
+export interface PluginSummary {
+  source: PluginSource;
+  pluginId: string;
+  name: string;
+  version?: string;
+  description?: string;
+  enabled: boolean;
+  revision: number;
+  paused: boolean;
+  overridesBuiltin: boolean;
+  approvalExpired: boolean;
+  capabilities: { network: false; sendPrompt: boolean };
+  controls: PluginControlDecl[];
+  status: PluginStatus;
+  lastError?: string;
+}
+export interface PluginCatalogSnapshot {
+  revision: number;
+  userPluginsAllowed: boolean;
+  userPluginsNotice?: string;
+  plugins: PluginSummary[];
+}
+export interface PluginControlState {
+  source: PluginSource;
+  pluginId: string;
+  controlId: string;
+  revision: number;
+  on: boolean;
+  visible: boolean;
+  status: PluginStatus;
+  lastPingAt?: number;
+}
+export type PluginsFrame =
+  | ({ t: "plugins.snapshot" } & PluginCatalogSnapshot)
+  | {
+    t: "plugins.controls";
+    sessionID: string | null;
+    catalogRevision: number;
+    controls: PluginControlState[];
+  };
+export interface PluginPolicyReceipt {
+  source: PluginSource;
+  pluginId: string;
+  enabled: boolean;
+  revision: number;
+}
+export interface PluginControlReceipt {
+  source: PluginSource;
+  pluginId: string;
+  controlId: string;
+  sessionID: string;
+  on: boolean;
+  revision: number;
+}
+export interface PluginsRpcMethods {
+  "plugins.list": {
+    params: Record<string, never>;
+    result: PluginCatalogSnapshot;
+  };
+  "plugins.setEnabled": {
+    params: Omit<PluginPolicyReceipt, "revision">;
+    result: PluginPolicyReceipt;
+  };
+  "plugins.control.set": {
+    params: Omit<PluginControlReceipt, "revision"> & {
+      expectedRevision?: number;
+    };
+    result: PluginControlReceipt;
+  };
+}
+export interface PluginsRequestReceipts {
+  "plugin-policy": PluginPolicyReceipt;
+  "plugin-control": PluginControlReceipt;
+}
+export const pluginsRequestMetadata: Readonly<
+  Record<keyof PluginsRpcMethods, RequestMetadata>
+> = {
+  "plugins.list": { kind: "read", pending: "Loading plugins" },
+  "plugins.setEnabled": {
+    kind: "mutation",
+    pending: "Saving plugin setting",
+    presentation: "feature-owned",
+    choiceCustody: true,
+    suppressLamp: true,
+  },
+  "plugins.control.set": {
+    kind: "mutation",
+    pending: "Saving plugin control",
+    presentation: "feature-owned",
+    choiceCustody: true,
+    suppressLamp: true,
+  },
+};

@@ -1005,6 +1005,22 @@ async function eventMatrix(
       forks: [],
     };
   });
+  add("plugins.snapshot", function pluginCatalog(i) {
+    return {
+      t: "plugins.snapshot",
+      revision: i + 1,
+      userPluginsAllowed: false,
+      plugins: [],
+    };
+  });
+  add("plugins.controls", function pluginControls(i) {
+    return {
+      t: "plugins.controls",
+      sessionID: null,
+      catalogRevision: i + 1,
+      controls: [],
+    };
+  });
   add(
     "execution.conflict",
     (i) => ({
@@ -1318,6 +1334,8 @@ async function eventMatrix(
     "signing": true,
     "signing.conflict": true,
     "targets": true,
+    "plugins.snapshot": true,
+    "plugins.controls": true,
     "storage": true,
     "catalog.snapshot": true,
     "catalog.chunk": true,

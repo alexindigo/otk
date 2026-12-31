@@ -1,0 +1,13 @@
+/* SPDX-License-Identifier: LGPL-3.0-only */
+.otk-plugin-control {
+  display: inline-flex;
+  flex-shrink: 0;
+  position: relative;
+}
+.otk-plugin-control-status {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-end: 0;
+  font-size: var(--text-meta);
+  color: var(--otk-fg-2);
+}

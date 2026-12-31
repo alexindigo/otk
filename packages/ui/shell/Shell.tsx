@@ -195,6 +195,7 @@ import SessionView from "../components/SessionView.tsx";
 import { transcriptStatus } from "../components/transcript-status.ts";
 import { WaitingExecutionNotice } from "../components/ExecutionNotice.tsx";
 import Settings from "../components/Settings.tsx";
+import PluginsSettings from "../features/settings/PluginsSettings.tsx";
 import AdapterSettings, {
   type AdapterUnprovenInput,
 } from "../features/adapter-settings.tsx";
@@ -2275,6 +2276,14 @@ export default function Shell(
                     }
                   >
                     <Settings
+                      plugins={
+                        <PluginsSettings
+                          owner={resources.plugins(
+                            selectedSidecar()?.id ?? LOCAL_SIDECAR,
+                          )}
+                          server={selectedSidecar()?.label ?? "Local server"}
+                        />
+                      }
                       adapters={
                         <Show when={resources.adapterSettings(LOCAL_SIDECAR)}>
                           {(items) => (

@@ -1,0 +1,277 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import { assert, assertEquals } from "@std/assert";
+import type {
+  PluginCatalogSnapshot,
+  PluginControlReceipt,
+  PluginsFrame,
+  ServerFrame,
+} from "@otk/protocol";
+import {
+  createPlugins,
+  joinPluginControls,
+  pluginChoiceKey,
+} from "../plugins.ts";
+import type { SidecarConnection } from "../connection.ts";
+import { promptView } from "../prompt-view.ts";
+import { fixtureRequests } from "../../../tests/support/request-wire.ts";
+import { fixtureMessagePolicy as messagePolicy } from "../../../tests/support/message-pages.ts";
+
+const sessionID = "tstv1-parent";
+const catalog: PluginCatalogSnapshot = {
+  revision: 1,
+  userPluginsAllowed: true,
+  plugins: [{
+    source: "builtin",
+    pluginId: "example",
+    name: "Example",
+    enabled: true,
+    revision: 0,
+    paused: false,
+    overridesBuiltin: false,
+    approvalExpired: false,
+    status: "ready",
+    capabilities: { network: false, sendPrompt: true },
+    controls: [{
+      id: "watch",
+      kind: "toggle",
+      slot: "composer.settings",
+      after: "owner",
+      icon: "baby",
+      label: "Watch",
+      rootOnly: true,
+      requiresSettlement: true,
+    }],
+  }],
+};
+function controls(
+  revision = 0,
+  on = false,
+): Extract<PluginsFrame, { t: "plugins.controls" }> {
+  return {
+    t: "plugins.controls",
+    sessionID,
+    catalogRevision: 1,
+    controls: [{
+      source: "builtin",
+      pluginId: "example",
+      controlId: "watch",
+      on,
+      revision,
+      visible: true,
+      status: "ready",
+    }],
+  };
+}
+function welcome(supported = true, principal = "local"): ServerFrame {
+  return {
+    t: "welcome",
+    protocol: 13,
+    requests: { ...fixtureRequests(), principal },
+    messages: messagePolicy,
+    sidecar: {
+      version: "test",
+      build: "test",
+      instance: "test",
+      harness: {
+        kind: "test",
+        version: "1",
+        url: "http://test",
+        capabilities: supported ? ["plugins"] : [],
+      },
+    },
+  };
+}
+function storage() {
+  const data = new Map<string, string>();
+  return {
+    data,
+    getItem: (key: string) => data.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      data.set(key, value);
+    },
+    removeItem: (key: string) => {
+      data.delete(key);
+    },
+  } as Storage & { data: Map<string, string> };
+}
+function fixture(base = "http://one/", journal = storage()) {
+  let sequence = 0;
+  const calls: {
+    method: string;
+    params: unknown;
+    resolve(value: unknown): void;
+    reject(error: unknown): void;
+  }[] = [];
+  const connection = {
+    base: new URL(base),
+    connected: true,
+    requests: { clientID: "client" },
+    rpc: {
+      intent: () => ({ clientID: "client", key: `key-${++sequence}` }),
+      call(method: string, params: unknown) {
+        return new Promise((resolve, reject) =>
+          calls.push({ method, params, resolve, reject })
+        );
+      },
+    },
+  } as unknown as SidecarConnection;
+  const errors: unknown[] = [];
+  const model = createPlugins({
+    connection,
+    storage: journal,
+    failed: (error) => errors.push(error),
+  });
+  function ready() {
+    model.receive(welcome());
+    model.receive({ t: "plugins.snapshot", ...structuredClone(catalog) });
+    model.receive(controls());
+    calls.shift()!.resolve(structuredClone(catalog));
+  }
+  return { model, calls, journal, ready, errors };
+}
+const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+function choice(on: boolean) {
+  return {
+    source: "builtin" as const,
+    pluginId: "example",
+    controlId: "watch",
+    sessionID,
+    on,
+  };
+}
+
+Deno.test("plugin declarations join only exact selected session and catalog revision", () => {
+  const frame = controls();
+  assertEquals(joinPluginControls(catalog, frame, sessionID).length, 1);
+  assertEquals(joinPluginControls(catalog, frame, "draft-placeholder"), []);
+  assertEquals(joinPluginControls(catalog, frame, "tstv1-child"), []);
+  assertEquals(
+    joinPluginControls({ ...catalog, revision: 2 }, frame, sessionID),
+    [],
+  );
+  assertEquals(
+    joinPluginControls(catalog, {
+      ...frame,
+      controls: [{ ...frame.controls[0], visible: false }],
+    }, sessionID),
+    [],
+  );
+  assert(
+    pluginChoiceKey({ method: "plugins.control.set", params: choice(true) })
+      .includes(sessionID),
+  );
+});
+Deno.test("older sidecars are unsupported without requesting a plugin method", () => {
+  const f = fixture();
+  f.model.receive(welcome(false));
+  assertEquals(f.model.catalog.tag, "unsupported");
+  assertEquals(f.calls, []);
+  f.model.stop();
+  const unsupported = createPlugins({ connection: {} as SidecarConnection });
+  unsupported.receive({ t: "welcome" } as ServerFrame);
+  assertEquals(unsupported.catalog.tag, "unsupported");
+  unsupported.stop();
+});
+Deno.test("plugin catalog distinguishes loading, failed, ready and ignores stale reads", async () => {
+  const f = fixture();
+  assertEquals(f.model.catalog.tag, "loading");
+  f.model.receive(welcome());
+  f.calls.shift()!.reject(new Error("offline"));
+  await tick();
+  assertEquals(f.model.catalog.tag, "failed");
+  const retry = f.model.refresh();
+  f.model.receive({ t: "plugins.snapshot", ...catalog, revision: 4 });
+  f.calls.shift()!.resolve(catalog);
+  await retry;
+  assert(f.model.catalog.tag === "ready");
+  assertEquals(f.model.catalog.value.revision, 4);
+  f.model.stop();
+});
+Deno.test("instant plugin intent survives stale frame and out-of-order reply", async () => {
+  const f = fixture();
+  f.ready();
+  f.model.chooseControl(choice(true));
+  assertEquals(f.model.controls(sessionID)[0].requested, true);
+  assertEquals(f.model.controls(sessionID)[0].on, false);
+  await tick();
+  const request = f.calls.shift()!;
+  assertEquals(request.method, "plugins.control.set");
+  f.model.receive(controls(2, false));
+  request.resolve(
+    { ...choice(true), revision: 1 } satisfies PluginControlReceipt,
+  );
+  await tick();
+  assertEquals(f.model.controls(sessionID)[0].on, false);
+  assertEquals(f.model.controls(sessionID)[0].revision, 2);
+  assertEquals(f.model.controls(sessionID)[0].requested, undefined);
+  f.model.receive(controls(1, true));
+  assertEquals(f.model.controls(sessionID)[0].on, false);
+  f.model.stop();
+});
+Deno.test("latest queued absolute toggle wins and receipt updates before unsettled retires", async () => {
+  const f = fixture();
+  f.ready();
+  f.model.chooseControl(choice(true));
+  await tick();
+  f.model.chooseControl(choice(false));
+  assertEquals(f.model.controls(sessionID)[0].requested, false);
+  f.calls.shift()!.resolve({ ...choice(true), revision: 1 });
+  await tick();
+  assertEquals(f.model.controls(sessionID)[0].on, true);
+  assertEquals(f.model.controls(sessionID)[0].requested, false);
+  f.calls.shift()!.resolve({ ...choice(false), revision: 2 });
+  await tick();
+  assertEquals(f.model.controls(sessionID)[0].on, false);
+  assertEquals(f.model.controls(sessionID)[0].requested, undefined);
+  f.model.stop();
+});
+Deno.test("catalog and control frames install a matched pair without transiently removing controls", async () => {
+  const f = fixture();
+  f.ready();
+  await tick();
+  f.model.receive({ t: "plugins.snapshot", ...catalog, revision: 2 });
+  assertEquals(f.model.controls(sessionID).length, 1);
+  f.model.receive({ ...controls(), catalogRevision: 2 });
+  assertEquals(f.model.controls(sessionID).length, 1);
+  f.model.receive({ ...controls(2, true), catalogRevision: 3 });
+  assertEquals(f.model.controls(sessionID)[0].on, false);
+  f.model.receive({ t: "plugins.snapshot", ...catalog, revision: 3 });
+  assertEquals(f.model.controls(sessionID)[0].on, true);
+  assertEquals(f.model.controls(sessionID).length, 1);
+  f.model.stop();
+});
+Deno.test("plugin custody reloads only in same server and principal scope", async () => {
+  const f = fixture();
+  f.ready();
+  f.model.chooseControl(choice(true));
+  await tick();
+  assert(f.journal.data.size > 0);
+  f.model.stop();
+  const other = fixture("http://two/", f.journal);
+  other.ready();
+  assertEquals(other.model.controls(sessionID)[0].requested, undefined);
+  const restored = fixture("http://one/", f.journal);
+  restored.ready();
+  assertEquals(restored.model.controls(sessionID)[0].requested, true);
+  restored.model.receive(welcome(true, "someone-else"));
+  assertEquals(restored.model.catalog.tag, "loading");
+  other.model.stop();
+  restored.model.stop();
+});
+Deno.test("plugin source labels are projected by promptView for ledger and historical prompts", () => {
+  const origin = {
+    kind: "plugin",
+    source: "builtin",
+    pluginId: "example",
+    label: "Babysitter",
+  } as const;
+  assertEquals(
+    promptView({ text: "Why did you stop?", origin }).origin,
+    "Babysitter",
+  );
+  assertEquals(
+    promptView({ text: "ordinary", origin: "shell" }).origin,
+    undefined,
+  );
+  assertEquals(promptView({ text: "ordinary" }).origin, undefined);
+});

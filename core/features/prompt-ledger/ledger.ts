@@ -578,7 +578,14 @@ export class PromptLedger implements FrameSource {
     ) return false;
     const policy = new PluginPolicyStore(this.#store.db);
     const current = policy.policy(automation.source, automation.pluginId);
-    if (
+    if (this.#automation?.policyRevision) {
+      if (
+        this.#automation.policyRevision(
+          automation.source,
+          automation.pluginId,
+        ) !== automation.policyRevision
+      ) return false;
+    } else if (
       !(current?.enabled ?? automation.source === "builtin") ||
       (current?.revision ?? 0) !== automation.policyRevision ||
       automation.source === "builtin" &&

@@ -42,6 +42,9 @@ export default function PromptBubble(props: {
         }}
       >
         {props.metadata}
+        <Show when={props.view.origin}>
+          {(origin) => <ChromeMeta>{origin()}</ChromeMeta>}
+        </Show>
         <Show when={props.view.label}>
           <ChromeMeta
             class={props.view.waiting

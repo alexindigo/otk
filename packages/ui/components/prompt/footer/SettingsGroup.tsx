@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { type ComponentProps, Show } from "solid-js";
+import { type ComponentProps, For, Show } from "solid-js";
+import PluginControlButton from "../../PluginControlButton.tsx";
+import {
+  inlinePluginControls,
+  type SessionPluginControl,
+} from "../../plugin-control.ts";
 import PermissionsToggle from "../../../features/prompt/approvals.tsx";
 import OwnerIndicator from "../../OwnerIndicator.tsx";
 import AgentPicker from "./AgentPicker.tsx";
@@ -15,6 +20,7 @@ export default function SettingsGroup(props: {
   effort?: ComponentProps<typeof EffortControl>;
   owner?: ComponentProps<typeof OwnerIndicator>["owner"];
   onOpenDrain?: ComponentProps<typeof OwnerIndicator>["onOpenDrain"];
+  pluginControls?: readonly SessionPluginControl[];
 }) {
   return (
     <div
@@ -39,6 +45,16 @@ export default function SettingsGroup(props: {
           <OwnerIndicator owner={owner()} onOpenDrain={props.onOpenDrain} />
         )}
       </Show>
+      <For
+        each={inlinePluginControls(props.pluginControls ?? [])}
+        keyed={(item) => `${item.source}:${item.pluginId}:${item.controlId}`}
+      >
+        {(control) => (
+          <span class="otk-composer-plugin-slot">
+            <PluginControlButton control={control()} />
+          </span>
+        )}
+      </For>
     </div>
   );
 }

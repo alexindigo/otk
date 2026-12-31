@@ -53,6 +53,7 @@ export default function Settings(props: {
   };
   signing?: import("solid-js").Element;
   targets?: import("solid-js").Element;
+  plugins?: import("solid-js").Element;
   adapters?: import("solid-js").Element;
   storageUsage?: (id: string) => StorageUsageView | undefined;
   onRefreshStorage?: (id: string) => void;
@@ -333,6 +334,7 @@ export default function Settings(props: {
             </Show>
           </Form>
           {props.targets}
+          {props.plugins}
           {props.signing}
         </div>
       </ScrollRegion>

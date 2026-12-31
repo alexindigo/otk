@@ -1,0 +1,328 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import {
+  isSessionID,
+  type PluginCatalogSnapshot,
+  type PluginControlDecl,
+  type PluginControlReceipt,
+  type PluginControlState,
+  type PluginPolicyReceipt,
+  type PluginsFrame,
+  type PluginSource,
+  type PluginSummary,
+  type ServerFrame,
+} from "@otk/protocol";
+import type { SidecarConnection } from "./connection.ts";
+import { durableChoices } from "./publish-intent.ts";
+import { createState, type StateFactory } from "./state.ts";
+
+export type PluginCatalogState =
+  | { tag: "unsupported" | "loading" }
+  | { tag: "failed"; error: unknown }
+  | { tag: "ready"; value: PluginCatalogSnapshot };
+export interface PluginControlView extends PluginControlState {
+  declaration: PluginControlDecl;
+  requested?: boolean;
+}
+export type PluginSettingView = PluginSummary & { requested?: boolean };
+type Choice =
+  | {
+    method: "plugins.setEnabled";
+    params: Omit<PluginPolicyReceipt, "revision">;
+  }
+  | {
+    method: "plugins.control.set";
+    params: Omit<PluginControlReceipt, "revision">;
+  };
+export interface Plugins {
+  readonly catalog: PluginCatalogState;
+  settings(): readonly PluginSettingView[];
+  controls(sessionID: string): readonly PluginControlView[];
+  chooseControl(input: Omit<PluginControlReceipt, "revision">): void;
+  setEnabled(source: PluginSource, pluginId: string, enabled: boolean): void;
+  receive(frame: ServerFrame): void;
+  refresh(): Promise<void>;
+  stop(): void;
+}
+export function pluginChoiceKey(choice: Choice): string {
+  return JSON.stringify([
+    choice.method,
+    choice.method === "plugins.control.set" ? choice.params.sessionID : null,
+    choice.params.source,
+    choice.params.pluginId,
+    choice.method === "plugins.control.set" ? choice.params.controlId : null,
+  ]);
+}
+export function joinPluginControls(
+  catalog: PluginCatalogSnapshot,
+  frame: Extract<PluginsFrame, { t: "plugins.controls" }> | undefined,
+  sessionID: string,
+): PluginControlView[] {
+  if (
+    !isSessionID(sessionID) || frame?.sessionID !== sessionID ||
+    frame.catalogRevision !== catalog.revision
+  ) return [];
+  return frame.controls.flatMap((control) => {
+    const plugin = catalog.plugins.find((item) =>
+      item.source === control.source && item.pluginId === control.pluginId
+    );
+    const declaration = plugin?.controls.find((item) =>
+      item.id === control.controlId
+    );
+    return plugin?.enabled && !plugin.paused && declaration && control.visible
+      ? [{ ...control, declaration }]
+      : [];
+  });
+}
+
+/** One sidecar/account owner. Controls borrow catalog declarations at its revision. */
+export function createPlugins(o: {
+  connection: SidecarConnection;
+  factory?: StateFactory;
+  storage?: Storage | null;
+  failed?(error: unknown): void;
+}): Plugins {
+  const { connection } = o;
+  const state = (o.factory ?? createState)({
+    catalog: { tag: "loading" } as PluginCatalogState,
+    controls: undefined as
+      | Extract<PluginsFrame, { t: "plugins.controls" }>
+      | undefined,
+    controlCatalog: undefined as PluginCatalogSnapshot | undefined,
+    pendingControls: undefined as
+      | Extract<PluginsFrame, { t: "plugins.controls" }>
+      | undefined,
+    revision: 0,
+  });
+  let epoch = 0, supported = false, stopped = false;
+  const publish = () => state.update((draft) => draft.revision++);
+  const choices = durableChoices<Choice>({
+    storage: o.storage,
+    storageKey: (principal) =>
+      JSON.stringify([
+        "otk.plugins.v1",
+        connection.base.href,
+        connection.requests.clientID,
+        principal,
+      ]),
+    intent: () => connection.rpc.intent(),
+    ready: () =>
+      !stopped && supported && connection.connected &&
+      state.state.catalog.tag === "ready",
+    publish,
+    restore(key, choice) {
+      if (
+        !choice ||
+        !["plugins.setEnabled", "plugins.control.set"].includes(
+          choice.method,
+        ) ||
+        !["builtin", "user"].includes(choice.params.source) ||
+        typeof choice.params.pluginId !== "string" ||
+        choice.method === "plugins.control.set" &&
+          (!isSessionID(choice.params.sessionID) ||
+            typeof choice.params.on !== "boolean" ||
+            typeof choice.params.controlId !== "string") ||
+        choice.method === "plugins.setEnabled" &&
+          typeof choice.params.enabled !== "boolean" ||
+        pluginChoiceKey(choice) !== key
+      ) throw new TypeError("Invalid retained plugin choice");
+      return choice;
+    },
+    async run(_key, choice, options) {
+      const current = epoch;
+      if (choice.method === "plugins.control.set") {
+        const receipt = await connection.rpc.call(
+          choice.method,
+          choice.params,
+          options,
+        );
+        if (current !== epoch || stopped) return;
+        settleChoices(receipt);
+      } else {
+        const receipt = await connection.rpc.call(
+          choice.method,
+          choice.params,
+          options,
+        );
+        if (current !== epoch || stopped) return;
+        state.update((draft) => {
+          if (draft.catalog.tag !== "ready") return;
+          const item = draft.catalog.value.plugins.find((item) =>
+            item.source === receipt.source && item.pluginId === receipt.pluginId
+          );
+          if (item && item.revision <= receipt.revision) {
+            Object.assign(item, receipt);
+          }
+        });
+        await refresh();
+      }
+    },
+    failed: (_key, cause) => o.failed?.(cause),
+  });
+  function settleChoices(receipt: PluginControlReceipt): void {
+    state.update((draft) => {
+      for (const frame of [draft.controls, draft.pendingControls]) {
+        if (frame?.sessionID !== receipt.sessionID) continue;
+        const item = frame.controls.find((item) =>
+          item.source === receipt.source &&
+          item.pluginId === receipt.pluginId &&
+          item.controlId === receipt.controlId
+        );
+        if (item && item.revision <= receipt.revision) {
+          item.on = receipt.on;
+          item.revision = receipt.revision;
+        }
+      }
+    });
+  }
+  function catalog(snapshot: PluginCatalogSnapshot): void {
+    const before = state.state.catalog;
+    if (before.tag === "ready" && before.value.revision > snapshot.revision) {
+      return;
+    }
+    state.update((draft) => {
+      draft.catalog = { tag: "ready", value: snapshot };
+      if (draft.pendingControls?.catalogRevision === snapshot.revision) {
+        draft.controls = draft.pendingControls;
+        draft.controlCatalog = snapshot;
+        draft.pendingControls = undefined;
+      } else if (draft.controls?.catalogRevision === snapshot.revision) {
+        draft.controlCatalog = snapshot;
+      }
+    });
+    choices.pump();
+  }
+  async function refresh(): Promise<void> {
+    if (!supported || stopped) return;
+    const current = epoch;
+    try {
+      const snapshot = await connection.rpc.call("plugins.list", {}, {
+        presentation: "feature-owned",
+      });
+      if (current === epoch && !stopped) catalog(snapshot);
+    } catch (error) {
+      if (
+        current === epoch && !stopped && state.state.catalog.tag !== "ready"
+      ) {
+        state.update((draft) => {
+          draft.catalog = { tag: "failed", error };
+        });
+      }
+    }
+  }
+  return {
+    get catalog() {
+      return state.state.catalog;
+    },
+    settings() {
+      void state.state.revision;
+      const current = state.state.catalog;
+      return current.tag !== "ready"
+        ? []
+        : current.value.plugins.map((plugin) => {
+          const choice = choices.requested(
+            pluginChoiceKey({ method: "plugins.setEnabled", params: plugin }),
+          );
+          return {
+            ...plugin,
+            requested: choice?.method === "plugins.setEnabled"
+              ? choice.params.enabled
+              : undefined,
+          };
+        });
+    },
+    controls(id) {
+      void state.state.revision;
+      const current = state.state.catalog;
+      return current.tag !== "ready" || !state.state.controlCatalog
+        ? []
+        : joinPluginControls(
+          state.state.controlCatalog,
+          state.state.controls,
+          id,
+        ).map((control) => {
+          const choice = choices.requested(
+            pluginChoiceKey({
+              method: "plugins.control.set",
+              params: { ...control, sessionID: id },
+            }),
+          );
+          return {
+            ...control,
+            requested: choice?.method === "plugins.control.set"
+              ? choice.params.on
+              : undefined,
+          };
+        });
+    },
+    chooseControl(params) {
+      if (!isSessionID(params.sessionID)) return;
+      const choice: Choice = { method: "plugins.control.set", params };
+      choices.choose(pluginChoiceKey(choice), choice);
+    },
+    setEnabled(source, pluginId, enabled) {
+      const choice: Choice = {
+        method: "plugins.setEnabled",
+        params: { source, pluginId, enabled },
+      };
+      choices.choose(pluginChoiceKey(choice), choice);
+    },
+    receive(frame) {
+      if (stopped) return;
+      if (frame.t === "welcome") {
+        epoch++;
+        supported =
+          frame.sidecar?.harness?.capabilities?.includes("plugins") === true;
+        state.update((draft) => {
+          draft.catalog = { tag: supported ? "loading" : "unsupported" };
+          draft.controls = undefined;
+          draft.controlCatalog = undefined;
+          draft.pendingControls = undefined;
+        });
+        if (supported) {
+          choices.attach(
+            connection.requests.clientID,
+            frame.requests.principal,
+          );
+        }
+        void refresh();
+      } else if (frame.t === "plugins.snapshot") catalog(frame);
+      else if (frame.t === "plugins.controls") {
+        state.update((draft) => {
+          const previous = draft.pendingControls ?? draft.controls;
+          if (
+            previous?.sessionID === frame.sessionID &&
+            previous.catalogRevision > frame.catalogRevision
+          ) return;
+          const next = {
+            ...frame,
+            controls: frame.controls.map((item) => {
+              const old = previous?.sessionID === frame.sessionID &&
+                previous.controls.find((row) =>
+                  row.source === item.source &&
+                  row.pluginId === item.pluginId &&
+                  row.controlId === item.controlId
+                );
+              return old && old.revision > item.revision
+                ? { ...item, revision: old.revision, on: old.on }
+                : item;
+            }),
+          };
+          if (
+            draft.catalog.tag === "ready" &&
+            draft.catalog.value.revision === frame.catalogRevision
+          ) {
+            draft.controls = next;
+            draft.controlCatalog = draft.catalog.value;
+            draft.pendingControls = undefined;
+          } else draft.pendingControls = next;
+        });
+      }
+    },
+    refresh,
+    stop() {
+      stopped = true;
+      epoch++;
+      choices.stop();
+    },
+  };
+}

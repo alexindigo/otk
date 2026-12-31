@@ -56,6 +56,8 @@ export interface SupervisionBridgeOptions {
     sessionID: string,
   ): Promise<void>;
   now?(): number;
+  /** The composed host resolves approved overrides and live runtime policy. */
+  policyRevision?(source: PluginSource, pluginId: string): number | undefined;
   /** The ledger integration supplies durable effect reconciliation facts. */
   pendingEffect?(
     source: PluginSource,
@@ -331,6 +333,9 @@ export class SupervisionBridge {
     }
   }
   #policy(source: PluginSource, pluginId: string): number | undefined {
+    if (this.options.policyRevision) {
+      return this.options.policyRevision(source, pluginId);
+    }
     const row = this.options.policy.policy(source, pluginId);
     if (!(row?.enabled ?? source === "builtin")) return;
     if (
@@ -346,6 +351,17 @@ export class SupervisionBridge {
       watch.emittedRunEnded.has(value.terminal ?? 0) &&
       !watch.retiredTerminals.has(value.terminal ?? 0) &&
       settledOccurrence(value);
+  }
+  occurrence(
+    token: string,
+    authority: PluginAuthority,
+  ): OccurrenceFence | undefined {
+    const current = this.#tokens.get(token);
+    if (
+      current?.authority !== authority ||
+      !this.validateOccurrence(token, current.fence)
+    ) return;
+    return { ...current.fence };
   }
   validateOccurrence(token: string, expected: OccurrenceFence): boolean {
     const current = this.#tokens.get(token);

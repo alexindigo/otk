@@ -36,6 +36,11 @@ export interface AutomationSettlement {
   at: number;
 }
 export interface AutomationHooks {
+  /** The composed host owns approval/override and live-Worker authorization. */
+  policyRevision?(
+    source: PluginPromptAutomation["source"],
+    pluginId: string,
+  ): number | undefined;
   /** Synchronous current authoritative evidence, never a Worker call. */
   snapshot(sessionID: string): AutomationSnapshot | undefined;
   onAutomationSettled?(event: AutomationSettlement): void;

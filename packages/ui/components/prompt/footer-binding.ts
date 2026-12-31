@@ -311,6 +311,9 @@ export function bindComposerFooter(
     selection,
     pending: () => owner?.state.pending ?? false,
     settings: {
+      get pluginControls() {
+        return ctx.pluginControls?.();
+      },
       get permissions() {
         if (registry.composerHas("permissions") && permissionPolicy()) {
           return permissions;

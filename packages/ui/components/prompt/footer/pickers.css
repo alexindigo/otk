@@ -41,7 +41,7 @@
 .otk-composer-mode-slot,
 .otk-composer-agent-slot {
   display: grid;
-  min-inline-size: var(--control-size);
+  min-inline-size: 0;
 }
 .otk-composer-mode-slot {
   flex: 1 1 max-content;

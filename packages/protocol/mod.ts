@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 export * from "./storage-usage.ts";
+export * from "./plugins.ts";
 export { instanceLabel } from "./instance-label.ts";
 export * from "./peers.ts";
 export * from "./catalogs.ts";

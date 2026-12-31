@@ -172,6 +172,21 @@ export function sessionPorts(o: {
       };
     },
     feedback: connection.rpc.feedback(target.sessionID),
+    pluginControls: () =>
+      resources.plugins(target.sidecarId).controls(target.sessionID).map((
+        control,
+      ) => ({
+        ...control,
+        available: resources.connected(target.sidecarId),
+        onChoose: (on: boolean) =>
+          resources.plugins(target.sidecarId).chooseControl({
+            source: control.source,
+            pluginId: control.pluginId,
+            controlId: control.controlId,
+            sessionID: target.sessionID,
+            on,
+          }),
+      })),
     sessionID: () => target.sessionID,
     mountDraftImageComposer: o.mountDraftImageComposer,
     composerTarget: () => {

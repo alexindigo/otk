@@ -247,6 +247,9 @@ export function createConversationPorts(o: {
         },
       };
     },
+    pluginControls() {
+      return livePorts()?.pluginControls?.() ?? [];
+    },
     get feedback() {
       return livePorts()?.feedback;
     },

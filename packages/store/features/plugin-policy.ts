@@ -186,6 +186,16 @@ export class PluginPolicyStore {
       )!;
     }, tx);
   }
+  latestEffect(
+    source: PluginSource,
+    pluginId: string,
+    sessionID: string,
+  ): PluginEffect | undefined {
+    const row = this.db.connection.prepare(
+      "SELECT * FROM plugin_effects WHERE source=? AND plugin_id=? AND session_id=? ORDER BY created_at DESC, message_id DESC LIMIT 1",
+    ).get(source, pluginId, sessionID);
+    return row && effectRow(row);
+  }
   settleEffect(
     messageID: string,
     state: Exclude<PluginEffect["state"], "admitted">,
