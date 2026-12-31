@@ -14,13 +14,18 @@ import {
 } from "@otk/protocol";
 import { OtkDb, Prefs, prefsMigrations, requestsMigrations } from "@otk/store";
 import {
+  ARMED_ORDERED_MIN_BYTES,
+  ARMED_ORDERED_MIN_OPS,
+  armedDeliveryLimits,
   BackgroundContentPolicy,
+  canCompactUnclockedOrdered,
   classifyContentDelivery,
   classifyResumeDelivery,
   CollapsedPartCache,
   collapseLiveContentEvent,
   Connections,
   contentEventMessageID,
+  DEFAULT_SETTLED_WATERMARK_TTL_MS,
   IndexStore,
   invalidateStaleCollapsedParts,
   isFallbackTerminalAssistantOp,
@@ -31,6 +36,9 @@ import {
   prefsOptions,
   PromptResponseRegistry,
   registerSessions,
+  resolveDeliveryTier,
+  resolveOrderedLaneBytes,
+  resolveOrderedLaneOps,
   RpcRegistry,
   selectGapBridgeEvents,
   SessionContentJournal,
@@ -38,7 +46,10 @@ import {
   shouldResumeSettledResponse,
   shouldRetireArmedWindowOnIdle,
 } from "../../../core/mod.ts";
-import { ConnectionOutbox } from "../../../core/ws/outbox.ts";
+import {
+  ConnectionOutbox,
+  findCompactOrderedIndex,
+} from "../../../core/ws/outbox.ts";
 import { requestServices } from "../../support/core-request-services.ts";
 import {
   fixtureMessagePolicy,
@@ -2743,6 +2754,368 @@ test("Connections CodeRabbit fixes: disconnect->handover->arm->settle retires le
     );
   } finally {
     connections.close();
+    await requests.coordinator.stop();
+    await db.close();
+  }
+});
+
+Deno.test("2.453a pure helpers: armedDeliveryLimits, resolveOrderedLaneOps/Bytes, unclocked compaction, tier receipt, and 30m watermark TTL", async () => {
+  // Production replayops=128 scales up to >= 2048; small test policies stay exact.
+  assertEquals(
+    resolveOrderedLaneOps(128),
+    Math.max(128 * 16, ARMED_ORDERED_MIN_OPS),
+  );
+  assertEquals(resolveOrderedLaneOps(256), 4096);
+  assertEquals(resolveOrderedLaneOps(10), 10);
+  assertEquals(resolveOrderedLaneOps(64), 64);
+  assertEquals(resolveOrderedLaneOps(128, 42), 42);
+
+  // Production replaybytes >= 4 MiB scales up to >= 8 MiB; small test policies stay exact.
+  assertEquals(
+    resolveOrderedLaneBytes(4 * 1024 * 1024),
+    ARMED_ORDERED_MIN_BYTES,
+  );
+  assertEquals(resolveOrderedLaneBytes(6 * 1024 * 1024), 12 * 1024 * 1024);
+  assertEquals(resolveOrderedLaneBytes(64 * 1024), 64 * 1024);
+  assertEquals(resolveOrderedLaneBytes(4 * 1024 * 1024, 1024), 1024);
+
+  assertEquals(
+    armedDeliveryLimits({ replayops: 128, replaybytes: 4 * 1024 * 1024 }),
+    {
+      maxOrderedOps: 2048,
+      maxOrderedBytes: 8 * 1024 * 1024,
+      journalMaxOps: 2048,
+      journalMaxBytes: 8 * 1024 * 1024,
+    },
+  );
+  assertEquals(
+    armedDeliveryLimits({ replayops: 10, replaybytes: 64 * 1024 }),
+    {
+      maxOrderedOps: 10,
+      maxOrderedBytes: 64 * 1024,
+      journalMaxOps: 10,
+      journalMaxBytes: 64 * 1024,
+    },
+  );
+
+  // Honest delivery tier helper.
+  assertEquals(resolveDeliveryTier(0, 0), undefined);
+  assertEquals(resolveDeliveryTier(1, 0), "full");
+  assertEquals(resolveDeliveryTier(1, 2), "full");
+  assertEquals(resolveDeliveryTier(0, 2), "head");
+
+  // 30-minute default settled watermark TTL.
+  assertEquals(DEFAULT_SETTLED_WATERMARK_TTL_MS, 30 * 60 * 1000);
+  const watermark = {
+    sessionID: "s1",
+    settledAt: 1_000,
+    clock: { epoch: "e1", seq: 10 },
+  };
+  assertEquals(
+    shouldResumeSettledResponse(
+      watermark,
+      { epoch: "e1", seq: 9 },
+      1_000 + 25 * 60 * 1000,
+    ),
+    true,
+  );
+  assertEquals(
+    shouldResumeSettledResponse(
+      watermark,
+      { epoch: "e1", seq: 9 },
+      1_000 + 31 * 60 * 1000,
+    ),
+    false,
+  );
+
+  // Unclocked compaction keys and ConnectionOutbox in-place replacement.
+  assertEquals(
+    canCompactUnclockedOrdered({
+      op: "part.upsert",
+      messageID: "m1",
+      part: { kind: "text", id: "p1", blocks: [], synthetic: false },
+    }),
+    "part.upsert:m1:p1",
+  );
+  assertEquals(
+    canCompactUnclockedOrdered({
+      op: "message.upsert",
+      message: assistantMessage("a1"),
+    }),
+    "message.upsert:a1",
+  );
+  assertEquals(
+    canCompactUnclockedOrdered({
+      op: "message.upsert",
+      message: assistantMessage("a1"),
+      restart: true,
+    }),
+    undefined,
+  );
+  assertEquals(
+    canCompactUnclockedOrdered(partBlocks("a1", "chunk")),
+    undefined,
+  );
+
+  assertEquals(
+    findCompactOrderedIndex(
+      [
+        { key: "k1", compactKey: "part.upsert:m1:p1" },
+        { key: "k1" },
+        { key: "k2", compactKey: "part.upsert:m1:p1" },
+      ],
+      "k1",
+      "part.upsert:m1:p1",
+    ),
+    0,
+  );
+  assertEquals(
+    findCompactOrderedIndex([{ key: "k1" }], "k1", "part.upsert:m1:p1"),
+    -1,
+  );
+
+  const sent: string[] = [];
+  let buffered = 10_000;
+  const deferred: (() => void)[] = [];
+  const outbox = new ConnectionOutbox({
+    open: () => true,
+    bufferedAmount: () => buffered,
+    bufferedBulkLimit: 1024,
+    maxOrderedOps: 3,
+    maxOrderedBytes: 1024,
+    send: (p) => sent.push(p),
+    nextBulk: () => undefined,
+    defer: (run) => {
+      deferred.push(run);
+      return () => {};
+    },
+  });
+  // Clocked frames (no compactKey) stay distinct; unclocked frames compact in place.
+  assertEquals(outbox.ordered("content:s1", "clock-1"), true);
+  assertEquals(
+    outbox.ordered("content:s1", "unclocked-v1", "part.upsert:m1:p1"),
+    true,
+  );
+  assertEquals(outbox.ordered("content:s1", "clock-2"), true);
+  assertEquals(outbox.orderedCount, 3);
+  // Queue is at maxOrderedOps=3, yet compacting the existing unclocked key succeeds in place!
+  assertEquals(
+    outbox.ordered("content:s1", "unclocked-v2", "part.upsert:m1:p1"),
+    true,
+  );
+  assertEquals(outbox.orderedCount, 3);
+  await Promise.resolve();
+  buffered = 0;
+  deferred.shift()?.();
+  assertEquals(sent, ["clock-1", "unclocked-v2", "clock-2"]);
+  outbox.close();
+});
+
+test("Connections delivers 750-op armed background turn contiguously as tier:full and logs honest tier:head on unarmed/overflow", async () => {
+  const db = new OtkDb(await fixture(), [prefsMigrations, requestsMigrations], {
+    busyms: 5000,
+  });
+  const backend: Harness = {
+    core: {
+      kind: "test",
+      version: "1",
+      start: () => Promise.resolve(),
+      stop: () => Promise.resolve(),
+      subscriptions() {},
+      identities: () => Promise.resolve([]),
+      getSession: () => Promise.reject(new Error("not requested")),
+      createSession: () => Promise.reject(new Error("not requested")),
+      listChildren: () => Promise.resolve([]),
+      listSessions: () =>
+        Promise.resolve({ items: [], older: null, generation: "fixture" }),
+      listMessages: (id) => Promise.resolve(fixturePage(id)),
+    },
+    capabilities: {},
+  };
+  const rpc = new RpcRegistry(backend, db);
+  const collapsedParts = new CollapsedPartCache();
+  const requests = await requestServices(rpc, db);
+  const prodConnections = new Connections(
+    backend,
+    new IndexStore(),
+    "test",
+    new Prefs(db, prefsOptions),
+    rpc,
+    { ...fixtureMessagePolicy, replayops: 128, replaybytes: 4 * 1024 * 1024 },
+    { ...requests, server: { build: "test", instance: "test" } },
+    [],
+    undefined,
+    undefined,
+    collapsedParts,
+  );
+  const smallConnections = new Connections(
+    backend,
+    new IndexStore(),
+    "test",
+    new Prefs(db, prefsOptions),
+    rpc,
+    { ...fixtureMessagePolicy, replayops: 4, replaybytes: 64 * 1024 },
+    { ...requests, server: { build: "test", instance: "test" } },
+  );
+
+  const openClient = async (conn: Connections, selected: string) => {
+    const frames: ServerFrame[] = [];
+    let readyState: number = WebSocket.OPEN;
+    const socket = {
+      get readyState() {
+        return readyState;
+      },
+      bufferedAmount: 0,
+      close() {
+        readyState = WebSocket.CLOSED;
+      },
+      send(data: string) {
+        frames.push(JSON.parse(data));
+      },
+      onmessage: null,
+      onclose: null,
+    } as unknown as WebSocket;
+    conn.accept(socket);
+    const sendClient = async (frame: unknown) => {
+      await socket.onmessage!.call(
+        socket,
+        new MessageEvent("message", { data: JSON.stringify(frame) }),
+      );
+    };
+    await sendClient({
+      t: "hello",
+      protocol: PROTOCOL_VERSION,
+      view: { epoch: 1, selected, crumbs: [], rows: [] },
+      transcriptResume: true,
+      contentHead: true,
+    });
+    return { frames, socket, sendClient };
+  };
+
+  try {
+    // 1. 750-op armed background turn (including bulky completed tool outputs) under
+    //    production policy (replayops=128) queues and delivers contiguously without
+    //    overflowing to content.head, logging honest tier: "full".
+    const bgClient = await openClient(prodConnections, "tstv1-b");
+    await bgClient.sendClient({ t: "subscribe", sessionID: "tstv1-a" });
+    await bgClient.sendClient({ t: "subscribe", sessionID: "tstv1-b" });
+    prodConnections.notePromptActivity("session.prompt", "tstv1-a", {
+      promptMessageID: "u-750",
+    });
+    bgClient.frames.length = 0;
+
+    // Hold backpressure during the entire 750-op burst so all 750 frames sit in the ordered lane!
+    (bgClient.socket as unknown as { bufferedAmount: number }).bufferedAmount =
+      10_000_000;
+    const bulkyOutput = "tool line payload\n".repeat(400);
+    for (let seq = 1; seq <= 749; seq++) {
+      const event: ContentOp = seq % 50 === 0
+        ? {
+          op: "part.upsert",
+          messageID: `a-${seq}`,
+          part: bulkyBashToolPart(`tool-${seq}`, bulkyOutput, "completed"),
+        }
+        : partBlocks("a-1", `chunk-${seq}`);
+      prodConnections.content("tstv1-a", event, { epoch: "e750", seq });
+    }
+    prodConnections.content(
+      "tstv1-a",
+      {
+        op: "message.upsert",
+        message: contextDoneMessage("ctx-750", "u-750", "done", "tstv1-a"),
+      },
+      { epoch: "e750", seq: 750 },
+    );
+
+    const lastReceipt = prodConnections.contentDelivery.get("tstv1-a").last;
+    assertEquals(lastReceipt?.tier, "full");
+    assertEquals(lastReceipt?.recipients, 1);
+    assertEquals(lastReceipt?.fullRecipients, 1);
+    assertEquals(lastReceipt?.headRecipients, 0);
+
+    // Release backpressure and wait for deferred outbox drain.
+    (bgClient.socket as unknown as { bufferedAmount: number }).bufferedAmount =
+      0;
+    await new Promise((r) => setTimeout(r, 30));
+
+    const contentFrames = bgClient.frames.filter((f) =>
+      f.t === "content" && f.sessionID === "tstv1-a"
+    );
+    const headFrames = bgClient.frames.filter((f) =>
+      f.t === "content.head" && f.sessionID === "tstv1-a"
+    );
+    assertEquals(
+      headFrames.length,
+      0,
+      "750-op armed turn must never downgrade to content.head",
+    );
+    assertEquals(contentFrames.length, 750);
+    assertEquals(
+      contentFrames.map((f) => f.t === "content" ? f.clock?.seq : -1),
+      Array.from({ length: 750 }, (_, i) => i + 1),
+      "all 750 clocked frames must arrive strictly contiguous",
+    );
+    // Bulky tool outputs were collapsed and cached in shared CollapsedPartCache.
+    assert(collapsedParts.get("tstv1-a", "a-50", "tool-50"));
+
+    // 2. Unarmed background session logs honest tier: "head".
+    const unarmedClient = await openClient(prodConnections, "tstv1-b");
+    await unarmedClient.sendClient({ t: "subscribe", sessionID: "tstv1-c" });
+    prodConnections.content(
+      "tstv1-c",
+      {
+        op: "message.upsert",
+        message: assistantMessage("a-unarmed", { sessionID: "tstv1-c" }),
+      },
+      { epoch: "ec", seq: 1 },
+    );
+    const headReceipt = prodConnections.contentDelivery.get("tstv1-c").last;
+    assertEquals(headReceipt?.tier, "head");
+    assertEquals(headReceipt?.recipients, 1);
+    assertEquals(headReceipt?.fullRecipients, 0);
+    assertEquals(headReceipt?.headRecipients, 1);
+
+    // 3. Mixed recipients (1 selected + 1 unarmed background) logs full=1, head=1, tier="full".
+    const selectedClient = await openClient(prodConnections, "tstv1-c");
+    await selectedClient.sendClient({ t: "subscribe", sessionID: "tstv1-c" });
+    prodConnections.content(
+      "tstv1-c",
+      {
+        op: "message.upsert",
+        message: assistantMessage("a-mixed", { sessionID: "tstv1-c" }),
+      },
+      { epoch: "ec", seq: 2 },
+    );
+    const mixedReceipt = prodConnections.contentDelivery.get("tstv1-c").last;
+    assertEquals(mixedReceipt?.tier, "full");
+    assertEquals(mixedReceipt?.recipients, 2);
+    assertEquals(mixedReceipt?.fullRecipients, 1);
+    assertEquals(mixedReceipt?.headRecipients, 1);
+
+    // 4. Genuine small-policy outbox overflow logs honest tier: "head" (never "full").
+    const overflowClient = await openClient(smallConnections, "tstv1-b");
+    await overflowClient.sendClient({ t: "subscribe", sessionID: "tstv1-a" });
+    smallConnections.notePromptActivity("session.prompt", "tstv1-a", {
+      promptMessageID: "u-ov",
+    });
+    (overflowClient.socket as unknown as { bufferedAmount: number })
+      .bufferedAmount = 10_000_000;
+    for (let seq = 1; seq <= 5; seq++) {
+      smallConnections.content(
+        "tstv1-a",
+        partBlocks("a-ov", `ov-${seq}`),
+        { epoch: "eov", seq },
+      );
+    }
+    const overflowReceipt =
+      smallConnections.contentDelivery.get("tstv1-a").last;
+    assertEquals(overflowReceipt?.tier, "head");
+    assertEquals(overflowReceipt?.recipients, 1);
+    assertEquals(overflowReceipt?.fullRecipients, 0);
+    assertEquals(overflowReceipt?.headRecipients, 1);
+  } finally {
+    prodConnections.close();
+    smallConnections.close();
     await requests.coordinator.stop();
     await db.close();
   }

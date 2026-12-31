@@ -61,6 +61,8 @@ import type { CollapsedPartCache } from "../features/message-bodies.ts";
 import { ConnectionOutbox } from "./outbox.ts";
 import { InboxDelivery, type InboxWire } from "./inbox-delivery.ts";
 import {
+  armedDeliveryLimits,
+  canCompactUnclockedOrdered,
   classifyContentDelivery,
   classifyResumeDelivery,
   collapseLiveContentEvent,
@@ -69,6 +71,7 @@ import {
   isPromptAdmissionMethod,
   isPromptContinuationMethod,
   PromptResponseRegistry,
+  resolveDeliveryTier,
   selectGapBridgeEvents,
   SessionContentJournal,
   shouldHoldArmedSubscription,
@@ -229,9 +232,10 @@ export class Connections {
     readonly collapsedParts?: CollapsedPartCache,
     readonly hasPendingPrompt?: (sessionID: string) => boolean,
   ) {
+    const deliveryLimits = armedDeliveryLimits(messages);
     this.#journal = new SessionContentJournal({
-      maxOps: messages.replayops,
-      maxBytes: messages.replaybytes,
+      maxOps: deliveryLimits.journalMaxOps,
+      maxBytes: deliveryLimits.journalMaxBytes,
     });
     this.promptResponses = new PromptResponseRegistry({
       hasPendingPrompt,
@@ -768,6 +772,13 @@ export class Connections {
         event,
       ) ?? event;
     invalidateStaleCollapsedParts(sessionID, event, this.collapsedParts);
+    let collapsedEvent: ContentOp | undefined;
+    const resolveCollapsed = (): ContentOp =>
+      collapsedEvent ??= collapseLiveContentEvent(
+        sessionID,
+        resolveLabeled(),
+        this.collapsedParts,
+      );
     let fullFrame: Extract<ServerFrame, { t: "content" }> | undefined;
     let serializedFull: string | undefined;
     let collapsedFrame: Extract<ServerFrame, { t: "content" }> | undefined;
@@ -803,11 +814,7 @@ export class Connections {
         collapsedFrame = {
           t: "content",
           sessionID,
-          event: collapseLiveContentEvent(
-            sessionID,
-            resolveLabeled(),
-            this.collapsedParts,
-          ),
+          event: resolveCollapsed(),
           ...(clock ? { clock } : {}),
         };
       }
@@ -830,7 +837,8 @@ export class Connections {
       }
       c.outbox.coalesced(headKey, ensureHead(c));
     };
-    let delivered = 0;
+    let fullDelivered = 0;
+    let headDelivered = 0;
     for (const c of this.#connections) {
       if (
         !c.welcomed || !c.open() ||
@@ -861,7 +869,11 @@ export class Connections {
                 const bridgeFrame: Extract<ServerFrame, { t: "content" }> = {
                   t: "content",
                   sessionID,
-                  event: missed.event,
+                  event: collapseLiveContentEvent(
+                    sessionID,
+                    missed.event,
+                    this.collapsedParts,
+                  ),
                   clock: missed.clock,
                 };
                 this.#beforeFrame(c, bridgeFrame);
@@ -900,6 +912,7 @@ export class Connections {
               });
             }
           }
+          fullDelivered++;
         } else {
           const cursor = c.sessionCursors.get(sessionID);
           if (cursor?.omitted) {
@@ -908,7 +921,7 @@ export class Connections {
               : undefined;
             if (bridge === undefined) {
               markHead(c);
-              delivered++;
+              headDelivered++;
               continue;
             }
             const batch: string[] = [];
@@ -916,7 +929,11 @@ export class Connections {
               const bridgeFrame: Extract<ServerFrame, { t: "content" }> = {
                 t: "content",
                 sessionID,
-                event: collapseLiveContentEvent(sessionID, missed.event),
+                event: collapseLiveContentEvent(
+                  sessionID,
+                  missed.event,
+                  this.collapsedParts,
+                ),
                 clock: missed.clock,
               };
               this.#beforeFrame(c, bridgeFrame);
@@ -925,7 +942,7 @@ export class Connections {
             batch.push(ensureCollapsed(c));
             if (!c.outbox.orderedBatch(orderedKey, batch)) {
               markHead(c);
-              delivered++;
+              headDelivered++;
               continue;
             }
             c.outbox.cancelCoalesced(headKey);
@@ -934,11 +951,15 @@ export class Connections {
               version: cursor.version,
               omitted: false,
             });
+            fullDelivered++;
           } else {
             const serialized = ensureCollapsed(c);
-            if (!c.outbox.ordered(orderedKey, serialized)) {
+            const compactKey = clock
+              ? undefined
+              : canCompactUnclockedOrdered(event);
+            if (!c.outbox.ordered(orderedKey, serialized, compactKey)) {
               markHead(c);
-              delivered++;
+              headDelivered++;
               continue;
             }
             if (clock) {
@@ -948,16 +969,16 @@ export class Connections {
                 omitted: false,
               });
             }
+            fullDelivered++;
           }
         }
-        delivered++;
       } else {
         markHead(c);
-        delivered++;
+        headDelivered++;
       }
     }
     if (clock && !attention) {
-      this.#journal.record(sessionID, clock, resolveLabeled());
+      this.#journal.record(sessionID, clock, resolveCollapsed());
     }
     this.promptResponses.observeContent(
       sessionID,
@@ -965,12 +986,17 @@ export class Connections {
       this.index.getMetadata(sessionID)?.status,
       clock,
     );
+    const totalDelivered = fullDelivered + headDelivered;
+    const deliveredTier = resolveDeliveryTier(fullDelivered, headDelivered);
     this.contentDelivery.record({
       sessionID,
       operation: event.op,
       clock,
       state: "sent",
-      recipients: delivered,
+      recipients: totalDelivered,
+      ...(deliveredTier ? { tier: deliveredTier } : {}),
+      fullRecipients: fullDelivered,
+      headRecipients: headDelivered,
       ...(event.op === "message.upsert" ? { messageID: event.message.id } : {}),
     });
   }
@@ -1087,6 +1113,7 @@ export class Connections {
         return () => clearTimeout(timer);
       },
     });
+    const deliveryLimits = armedDeliveryLimits(this.messages);
     const c: Connection = {
       open,
       inbox,
@@ -1095,8 +1122,8 @@ export class Connections {
         open,
         bufferedAmount: () => ws.bufferedAmount,
         bufferedBulkLimit: INBOX_PACKET_BYTES,
-        maxOrderedOps: this.messages.replayops,
-        maxOrderedBytes: this.messages.replaybytes,
+        maxOrderedOps: deliveryLimits.maxOrderedOps,
+        maxOrderedBytes: deliveryLimits.maxOrderedBytes,
         send: (packet) =>
           ws.send(encodeWirePacket(packet, c.compressGzip === true)),
         nextBulk: () => inbox.pull(),
