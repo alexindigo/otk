@@ -1139,9 +1139,7 @@ function projectContextPartsStop(input: {
   const firstLine = (detail || blocksText(activity?.body ?? []))
     .split(/\r?\n/).find((line) => line.trim())?.trim();
   const label = metaList([
-    activity?.entity?.label && error
-      ? `${activity.entity.label} ${title}`
-      : title,
+    activity?.entity?.label ? `${activity.entity.label} ${title}` : title,
     firstLine !== title ? firstLine : undefined,
   ]);
   return {

@@ -628,11 +628,7 @@ function deriveMessage(
         childID = text(meta.childID),
         sessionID = optionalSessionID(childID),
         child = sessionID ? { sessionID, label: "Open helper" } : undefined;
-      const outcome = state === "error"
-        ? "failed"
-        : state === "cancelled"
-        ? "cancelled"
-        : "finished";
+      const outcome = subagentOutcomeLabel(state);
       const result = subagentBody(raw.text, childID, state, raw.description);
       const body = result ?? raw.text;
       const failure = state === "error"
@@ -953,9 +949,23 @@ export function lifecycleRecord(
     }],
   };
 }
+export function subagentOutcomeLabel(state: string): string {
+  return state === "running"
+    ? "update"
+    : state === "error"
+    ? "failed"
+    : state === "cancelled"
+    ? "cancelled"
+    : "finished";
+}
+
 function resultState(key: string): ActivityState {
   const terminal = [
     "completed",
+    "idle",
+    "done",
+    "finished",
+    "stopped",
     "error",
     "cancelled",
     "exited",
