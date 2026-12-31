@@ -8,6 +8,7 @@ import {
   formatFoldHoverDuration,
   formatTurnPathBadgeTooltip,
   isCollapsibleSilentTurn,
+  isStandaloneSingleEvent,
   overlayTurnPathCollapse,
   partitionProgressiveTurnSteps,
   projectTurnPathCollapse,
@@ -43,6 +44,56 @@ Deno.test("2.420: shouldFoldCompletedStretch includes singleton work but exclude
     shouldFoldCompletedStretch([{ kind: "tool-shell", occurrenceCount: 3 }]),
     true,
   );
+});
+
+Deno.test("2.431: only one ungrouped finish or event skips the completed work fold", () => {
+  assertEquals(isStandaloneSingleEvent([]), false);
+  assertEquals(
+    isStandaloneSingleEvent([{ kind: "event", completion: true }]),
+    false,
+  );
+  assertEquals(isStandaloneSingleEvent([{ kind: "tool-shell" }]), false);
+  for (const kind of ["finish", "event"] as const) {
+    const event = { id: "event", kind };
+    assertEquals(isStandaloneSingleEvent([event]), true);
+    assertEquals(
+      isStandaloneSingleEvent([event, { kind: "end", completion: true }]),
+      true,
+    );
+    assertEquals(shouldFoldCompletedStretch([event]), false);
+    for (const settled of [false, true]) {
+      assertEquals(
+        partitionProgressiveTurnSteps([event], settled).segments,
+        [{ kind: "visible", stops: [event] }],
+      );
+    }
+    for (
+      const stretch of [
+        [event, { kind: "tool-shell" as const }],
+        [event, { kind: "finish" as const }],
+        [event, { kind: "event" as const }],
+        [{ ...event, occurrenceCount: 2 }],
+        [{
+          ...event,
+          records: [
+            {
+              messageID: "a",
+              time: 0,
+              part: { id: "a", kind: "unknown" as const, label: "A" },
+            },
+            {
+              messageID: "b",
+              time: 1,
+              part: { id: "b", kind: "unknown" as const, label: "B" },
+            },
+          ],
+        }],
+      ]
+    ) {
+      assertEquals(isStandaloneSingleEvent(stretch), false);
+      assertEquals(shouldFoldCompletedStretch(stretch), true);
+    }
+  }
 });
 
 Deno.test("2.427: completed singleton stretches fold around breakouts in live and settled turns", () => {

@@ -421,11 +421,21 @@ function countNonCompletionStops(stops: readonly StopFact[]): number {
   );
 }
 
-/** A completed stretch needs work, not an arbitrary minimum number of steps. */
+/** One context event is already a complete, readable spine row. */
+export function isStandaloneSingleEvent(
+  stretch: readonly StopFact[],
+): boolean {
+  const active = stretch.filter((stop) => !stop.completion);
+  return active.length === 1 && turnPathStopCount(active[0]) === 1 &&
+    (active[0].kind === "finish" || active[0].kind === "event");
+}
+
+/** Completed work folds even a single tool, but never wraps one context event. */
 export function shouldFoldCompletedStretch(
   stretch: readonly StopFact[],
 ): boolean {
-  return countNonCompletionStops(stretch) >= 1;
+  return countNonCompletionStops(stretch) >= 1 &&
+    !isStandaloneSingleEvent(stretch);
 }
 
 /** Partition a turn's stops into folded finished stretches and visible active /
