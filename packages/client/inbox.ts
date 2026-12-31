@@ -127,6 +127,14 @@ export function awaitAcknowledged(
   });
 }
 
+/** Only the opened projection can supersede a provisional tab choice. */
+export function sameOpenedProjection(
+  a: Pick<EntityState, "opened" | "openedAt"> | undefined,
+  b: Pick<EntityState, "opened" | "openedAt"> | undefined,
+): boolean {
+  return !!a?.opened === !!b?.opened && a?.openedAt === b?.openedAt;
+}
+
 export type InboxStatus = ProjectStatus;
 export interface OperationAttention {
   operationStatus?: InboxStatus;
@@ -774,8 +782,11 @@ export function createInbox(
     intent: ClientIntent;
     opened: boolean;
     order: number;
+    epoch: number;
     /** The accepted server row before this provisional change. */
     base: NonNullable<InboxSnapshot["entities"]>[string] | undefined;
+    /** Earlier own Opens whose publications must not supersede this Close. */
+    afterOpen?: Choice[];
     saved?: true;
   };
   const choices = new Map<string, Choice[]>();
@@ -783,6 +794,9 @@ export function createInbox(
   let openQueue: Promise<unknown> = Promise.resolve();
   const openedEntity = (id: string) =>
     current.inbox.entities?.[entityKey("session", id)];
+  function pendingOwnOpen(choice: Choice): boolean {
+    return choice.afterOpen?.some((before) => before.epoch === epoch) ?? false;
+  }
   function projectOpenedChoice(
     marks: Map<string, OpenedMark>,
     id: string,
@@ -790,7 +804,10 @@ export function createInbox(
   ) {
     if (choice.opened) {
       if (!marks.has(id)) marks.set(id, { pendingOrder: choice.order });
-    } else if (openedEntity(id) === choice.base) marks.delete(id);
+    } else if (
+      pendingOwnOpen(choice) ||
+      sameOpenedProjection(openedEntity(id), choice.base)
+    ) marks.delete(id);
   }
   const openedMarks = (directory?: string): ReadonlyMap<string, OpenedMark> => {
     void clock.state.revision;
@@ -827,6 +844,18 @@ export function createInbox(
       intent.clientID === tag.clientID && intent.key === tag.key
     );
     if (at < 0) return false;
+    const settled = changes[at];
+    for (const later of changes.slice(at + 1)) {
+      const predecessors = later.afterOpen;
+      if (!predecessors || !pendingOwnOpen(later)) continue;
+      if (applied && settled.opened && settled.epoch === epoch) {
+        later.base = openedEntity(id);
+      }
+      later.afterOpen = predecessors.filter((before) =>
+        applied ? before.order > settled.order : before !== settled
+      );
+      if (!later.afterOpen.length) delete later.afterOpen;
+    }
     // An applied write supersedes earlier choices. A no-op only retires itself.
     if (applied) changes.splice(0, at + 1);
     else changes.splice(at, 1);
@@ -837,11 +866,22 @@ export function createInbox(
     for (const [id, changes] of choices) {
       const accepted = openedEntity(id);
       for (const choice of [...changes]) {
+        // A receipt can precede its new openedAt, and another Open's patch
+        // cannot identify this write. Its exact echo rebases the later Close.
+        // Reconnect retires this same-connection dependency.
+        if (
+          pendingOwnOpen(choice) ||
+          (choice.opened &&
+            changes.some((later) =>
+              later.afterOpen?.includes(choice) && pendingOwnOpen(later)
+            ))
+        ) continue;
         // A receipt can precede the replica. Keep the provisional projection
-        // only until the replica agrees or replaces the original row.
+        // only until the replica agrees or replaces its opened projection.
         if (
           choice.saved &&
-          (!!accepted?.opened === choice.opened || accepted !== choice.base)
+          (!!accepted?.opened === choice.opened ||
+            !sameOpenedProjection(accepted, choice.base))
         ) {
           settle(id, choice.intent);
         }
@@ -1560,11 +1600,18 @@ export function createInbox(
       const intent = rpc.intent?.();
       const params = { sessionID, opened, ...(opened && task && { task }) };
       if (!intent) return rpc.call("sessions.opened", params);
+      const existing = choices.get(sessionID) ?? [];
       const choice: Choice = {
         intent,
         opened,
         order: ++openOrder,
+        epoch,
         base: openedEntity(sessionID),
+        ...(!opened && {
+          afterOpen: existing.filter((choice) =>
+            choice.opened && choice.epoch === epoch
+          ),
+        }),
       };
       const saved = openQueue.then(async () => {
         try {
@@ -1589,12 +1636,11 @@ export function createInbox(
           advance();
           return result;
         } catch (error) {
-          if (settle(sessionID, intent)) advance();
+          if (settle(sessionID, intent, false)) advance();
           throw error;
         }
       });
       openQueue = saved.then(() => {}, () => {});
-      const existing = choices.get(sessionID) ?? [];
       choices.set(sessionID, [...existing, choice]);
       advance();
       return saved;
