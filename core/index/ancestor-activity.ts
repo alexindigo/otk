@@ -4,9 +4,14 @@ import type { EntityCounts, SessionEvidence } from "@otk/protocol";
 export type LiveWork = NonNullable<SessionEvidence["liveWork"]>;
 export type LiveWorkItem = LiveWork[number];
 export const emptyLiveWork: LiveWork = [];
+export interface DescendantInputs {
+  activeWork: number;
+  pendingInputs: number;
+}
+const emptyInputs: DescendantInputs = { activeWork: 0, pendingInputs: 0 };
 
 interface Activity {
-  counts: EntityCounts;
+  counts: EntityCounts & DescendantInputs;
   helpers: LiveWork;
   /** Observed rows that reach this ID, even if the ID itself has no state. */
   members: Set<string>;
@@ -92,6 +97,7 @@ export class AncestorActivity {
   #parents = new Map<string, string>();
   #path = new Map<string, ReadonlySet<string>>();
   #helpers = new Map<string, LiveWorkItem>();
+  #inputs = new Map<string, DescendantInputs>();
   #ancestors = new Map<string, Activity>();
 
   constructor(
@@ -104,11 +110,15 @@ export class AncestorActivity {
     this.#parents.clear();
     this.#path.clear();
     this.#helpers.clear();
+    this.#inputs.clear();
     this.#ancestors.clear();
   }
 
-  counts(id: string): EntityCounts {
-    return { ...(this.#ancestors.get(id)?.counts ?? this.emptyCounts) };
+  counts(id: string): EntityCounts & DescendantInputs {
+    return {
+      ...emptyInputs,
+      ...(this.#ancestors.get(id)?.counts ?? this.emptyCounts),
+    };
   }
 
   helpers(id: string): LiveWork {
@@ -121,10 +131,14 @@ export class AncestorActivity {
     before: EntityCounts,
     after: EntityCounts | undefined,
     helper?: LiveWorkItem,
+    inputs: DescendantInputs = emptyInputs,
   ): ReadonlySet<string> {
     const dirty = new Set<string>();
     const work = new Map<string, Map<string, WorkChange>>();
     const oldHelper = this.#helpers.get(id);
+    const oldInputs = this.#inputs.get(id) ?? emptyInputs;
+    if (after) this.#inputs.set(id, inputs);
+    else this.#inputs.delete(id);
     if (sameHelper(oldHelper, helper)) helper = oldHelper;
     if (helper) this.#helpers.set(id, helper);
     else this.#helpers.delete(id);
@@ -136,10 +150,31 @@ export class AncestorActivity {
       for (const member of [...(this.#ancestors.get(id)?.members ?? [])]) {
         const counts = this.own(member)!;
         const item = this.#helpers.get(member);
-        this.#apply(member, counts, counts, item, item, dirty, work);
+        const facts = this.#inputs.get(member) ?? emptyInputs;
+        this.#apply(
+          member,
+          counts,
+          counts,
+          item,
+          item,
+          facts,
+          facts,
+          dirty,
+          work,
+        );
       }
     }
-    this.#apply(id, before, after, oldHelper, helper, dirty, work);
+    this.#apply(
+      id,
+      before,
+      after,
+      oldHelper,
+      helper,
+      oldInputs,
+      inputs,
+      dirty,
+      work,
+    );
     for (const [ancestor, changes] of work) {
       const target = this.#ancestors.get(ancestor);
       if (target) target.helpers = mergeWork(target.helpers, changes);
@@ -153,6 +188,8 @@ export class AncestorActivity {
     after: EntityCounts | undefined,
     oldHelper: LiveWorkItem | undefined,
     newHelper: LiveWorkItem | undefined,
+    oldInputs: DescendantInputs,
+    newInputs: DescendantInputs,
     dirty: Set<string>,
     work: Map<string, Map<string, WorkChange>>,
   ): void {
@@ -168,7 +205,7 @@ export class AncestorActivity {
       let target = this.#ancestors.get(ancestor);
       if (!target) {
         target = {
-          counts: { ...this.emptyCounts },
+          counts: { ...this.emptyCounts, ...emptyInputs },
           helpers: emptyLiveWork,
           members: new Set(),
         };
@@ -183,6 +220,17 @@ export class AncestorActivity {
         target.counts.working += b.working - a.working;
         target.counts.finished += b.finished - a.finished;
         target.counts.unseen += b.unseen - a.unseen;
+        dirty.add(ancestor);
+      }
+      const oldFacts = was ? oldInputs : emptyInputs;
+      const newFacts = is ? newInputs : emptyInputs;
+      if (
+        oldFacts.activeWork !== newFacts.activeWork ||
+        oldFacts.pendingInputs !== newFacts.pendingInputs
+      ) {
+        target.counts.activeWork += newFacts.activeWork - oldFacts.activeWork;
+        target.counts.pendingInputs += newFacts.pendingInputs -
+          oldFacts.pendingInputs;
         dirty.add(ancestor);
       }
       const previousHelper = was ? oldHelper : undefined;

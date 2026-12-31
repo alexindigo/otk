@@ -896,6 +896,12 @@ export class EntityStates {
           state: verdict.status,
         }
         : undefined,
+      {
+        activeWork: Number(inputs.work),
+        pendingInputs: Number(
+          inputs.nativePendingPermissions > 0 || inputs.questions > 0,
+        ),
+      },
     );
     if (!counts) {
       this.#retire(entry.id, removals);
@@ -1960,6 +1966,9 @@ export class EntityStates {
     const liveWork = this.#work(id);
     if (
       equalCounts(descendants, current.evidence.descendants) &&
+      descendants.activeWork === current.evidence.descendants.activeWork &&
+      descendants.pendingInputs ===
+        current.evidence.descendants.pendingInputs &&
       liveWork === (current.evidence.liveWork ?? emptyLiveWork)
     ) return;
     const { liveWork: _previousWork, ...evidence } = current.evidence;
@@ -2050,6 +2059,7 @@ export class EntityStates {
         ? { nativeRun: true as const }
         : {}),
       permissions: inputs.permissions.length,
+      nativePendingPermissions: inputs.nativePendingPermissions,
       questions: inputs.questions,
       descendants: this.#ancestorActivity.counts(entry.id),
       ...(this.#permissions.get(entry.id)?.slot?.kind === "holding"
@@ -2099,6 +2109,9 @@ export class EntityStates {
       ...(verdict.terminalOrigin
         ? { terminalOrigin: verdict.terminalOrigin }
         : {}),
+      ...(verdict.terminalObservedLive === undefined
+        ? {}
+        : { terminalObservedLive: verdict.terminalObservedLive }),
       evidence,
       shells: shellTransition(shells),
     };

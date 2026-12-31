@@ -117,6 +117,16 @@ import { createdReceipt, requireSessionSource } from "./session-receipts.ts";
 import type { ContentSession } from "@otk/protocol";
 import { SigningFeature } from "./signing.ts";
 
+export interface SessionEntityRemoval {
+  id: string;
+  /** Native tombstone/removal, never cache eviction or owner transfer. */
+  permanent: boolean;
+}
+export type SessionEntityListener = (
+  upserts: readonly EntityState[],
+  removals: readonly SessionEntityRemoval[],
+) => void;
+
 const orderMoveReceipt = metadataReceipt(
   "project-order-move",
   function parseOrderMove(value) {
@@ -993,6 +1003,27 @@ export class InboxFeature implements FrameSource {
       : "none";
   }
   #entityPublication = new Set<string>();
+  #entityListeners = new Set<SessionEntityListener>();
+  /** Synchronous committed session evidence, independent of browser leases. */
+  observeEntities(listener: SessionEntityListener): () => void {
+    this.#entityListeners.add(listener);
+    return () => this.#entityListeners.delete(listener);
+  }
+  #notifyEntities(
+    upserts: readonly EntityState[],
+    removals: readonly SessionEntityRemoval[],
+  ): void {
+    if (!upserts.length && !removals.length) return;
+    this.stores.finishes.db.afterCurrentWrite(() => {
+      for (const listener of this.#entityListeners) {
+        try {
+          listener(upserts, removals);
+        } catch (error) {
+          this.stores.finishes.db.observerError(error);
+        }
+      }
+    });
+  }
   #visibleSessions = new Set<string>();
   #attentionSummary?: (watermark?: number) => readonly AttentionEntry[];
   attentionSource(
@@ -1045,6 +1076,13 @@ export class InboxFeature implements FrameSource {
         key.startsWith(session) ? { sessionID: key.slice(session.length) } : {},
       );
     }
+    this.#notifyEntities(
+      upserts.filter((value) => value.kind === "session"),
+      removals.filter((key) => key.startsWith(session)).map((key) => {
+        const id = key.slice(session.length);
+        return { id, permanent: !!this.index.getMetadata(id)?.deleted };
+      }),
+    );
   }
   #user = "";
   readonly states: EntityStates;
@@ -1355,6 +1393,10 @@ export class InboxFeature implements FrameSource {
           JSON.stringify(entry.deleted) === JSON.stringify(previous?.deleted)
         ) return;
         this.#observe(entry, previous);
+        // A tombstone need not have had a resident EntityState to clean up.
+        if (entry.deleted) {
+          this.#notifyEntities([], [{ id: entry.id, permanent: true }]);
+        }
         const { digest: _digest, ...metadata } = entry;
         for (const affected of this.summaries.entry(metadata)) {
           // The same activity now belongs to its revised checkout projection.
@@ -1364,6 +1406,9 @@ export class InboxFeature implements FrameSource {
           this.summaries.refresh();
         }
       }),
+      index.observeRemoval((id) =>
+        this.#notifyEntities([], [{ id, permanent: true }])
+      ),
       index.observeDeparture((id) => {
         this.supervision.forget(id);
         this.summaries.remove(id);
@@ -2185,6 +2230,7 @@ export class InboxFeature implements FrameSource {
     if (this.#closed) return;
     this.#closed = true;
     this.#transcriptMarkListeners.clear();
+    this.#entityListeners.clear();
     clearTimeout(this.#rankRetry);
     const cancelled = { error: new DOMException("Inbox closed", "AbortError") };
     for (const waiters of this.#projectRankWaiters.values()) {

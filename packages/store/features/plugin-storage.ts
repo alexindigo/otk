@@ -74,6 +74,15 @@ export class PluginStore {
       );
     }, tx);
   }
+  /** Native deletion cleans every OTK plugin, including disabled/uninstalled ones. */
+  deleteSessionInTx(sessionID: string, tx: StoreWrite): void {
+    this.db.write(() => {
+      const prefix = `session:${sessionID}:`;
+      this.db.connection.prepare(
+        "DELETE FROM plugin_storage WHERE namespace>=? AND namespace<? AND key>=? AND key<?",
+      ).run("otk-plugin:", "otk-plugin;", prefix, prefixUpper(prefix)!);
+    }, tx);
+  }
   /** One envelope per session. Revision zero means the record does not exist. */
   setSessionRecordInTx(
     namespace: string,
