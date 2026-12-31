@@ -50,6 +50,12 @@ export interface PromptView {
   actions: PromptActions;
 }
 
+/** Uncommitted paint follows the prompt's existing delivery projection (D116). */
+export function isUncommittedPromptView(view: PromptView | undefined): boolean {
+  return !!view &&
+    (view.unsettled || !!view.waiting || view.sendState !== undefined);
+}
+
 const on = (label: string): PromptAction => ({ enabled: true, label });
 const off = (label: string, reason: string): PromptAction => ({
   enabled: false,
