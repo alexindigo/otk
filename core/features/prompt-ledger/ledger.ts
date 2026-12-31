@@ -1183,7 +1183,9 @@ export class PromptLedger implements FrameSource {
       execution: readExecution(scope),
       handler: (_, target) => {
         const row = this.#store.get(target.sessionID, target.messageID);
-        return row && this.#recallable(row) ? this.#unpack(row) : null;
+        return row?.payloadRef && this.#recallable(row)
+          ? this.#unpack(row)
+          : null;
       },
     });
     rpc.register("session.outbox.status", {
@@ -1575,7 +1577,7 @@ export class PromptLedger implements FrameSource {
       this.#observing.delete(key);
       if (!dirty || this.#stop.signal.aborted) return;
       const next = this.#store.get(row.sessionID, row.messageID);
-      if (next?.payloadRef) this.#observe(next, target);
+      if (next) this.#observe(next, target);
     });
   }
 

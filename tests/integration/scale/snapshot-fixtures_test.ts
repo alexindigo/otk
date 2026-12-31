@@ -305,6 +305,7 @@ v1Test(
       ...env,
       Deno.execPath(),
       "run",
+      "--unstable-worker-options",
       "-A",
       "tests/support/fixture-controller.ts",
     ], {

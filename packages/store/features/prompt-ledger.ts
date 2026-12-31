@@ -81,6 +81,8 @@ const columns = `
   branch_scope AS branchScope, blocked_boundary AS blockedBoundary,
   consent_boundary AS consentBoundary, linked_to AS linkedTo,
   origin_json AS originJson, automation_json AS automationJson`;
+const live =
+  "(payload IS NOT NULL OR (automation_json IS NOT NULL AND phase = 'accepted'))";
 
 function decode<S extends StoredLedgerState>(
   row: Record<string, unknown> | undefined,
@@ -108,11 +110,11 @@ export class PromptLedgerStore<
     this.#files = new PromptLedgerFiles(db.statePath);
   }
 
-  /** Records that still hold input, in admission order. */
+  /** Input custody and native-accepted automation awaiting promotion, in order. */
   live(sessionID: string): LedgerRow<S>[] {
     return this.db.connection.prepare(`
       SELECT ${columns} FROM prompt_ledger
-      WHERE session_id=? AND payload IS NOT NULL ORDER BY position
+      WHERE session_id=? AND ${live} ORDER BY position
     `).all(sessionID).map((row) => decode<S>(row)!);
   }
 
@@ -172,7 +174,7 @@ export class PromptLedgerStore<
 
   sessions(): string[] {
     return this.db.connection.prepare(
-      "SELECT DISTINCT session_id FROM prompt_ledger WHERE payload IS NOT NULL",
+      `SELECT DISTINCT session_id FROM prompt_ledger WHERE ${live}`,
     ).all().map((row) => String(row.session_id));
   }
 

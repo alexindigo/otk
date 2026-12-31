@@ -1078,8 +1078,17 @@ test("payload-free unknown automation accepts a queued native receipt without re
     state: "present" as const,
     receipt: { messageID: input.messageID, state: "queued" as const },
   };
-  app.native.capabilities.prompt!.checkSubmission = () =>
-    Promise.resolve(evidence);
+  const observing = Promise.withResolvers<void>();
+  const queued = Promise.withResolvers<typeof evidence>();
+  let checked = false;
+  app.native.capabilities.prompt!.checkSubmission = () => {
+    if (!checked) {
+      checked = true;
+      return Promise.resolve(evidence);
+    }
+    observing.resolve();
+    return queued.promise;
+  };
   assertEquals(
     await app.rpc.dispatch("session.outbox.check", {
       sessionID,
@@ -1103,6 +1112,30 @@ test("payload-free unknown automation accepts a queued native receipt without re
     )?.state,
     "delivered",
   );
+  assert(app.ledger.hasPending(sessionID));
+  assertEquals(app.store.sessions(), [sessionID]);
+  assertEquals(
+    app.store.live(sessionID).map(({ messageID }) => messageID),
+    [input.messageID],
+  );
+  assertEquals(app.ledger.frame(sessionID).items[0].state.phase, "accepted");
+  app.ledger.storageRecovered();
+  await observing.promise;
+  app.native.capabilities.prompt!.checkSubmission = () =>
+    Promise.resolve({
+      state: "present",
+      receipt: { messageID: input.messageID, state: "started" },
+    });
+  app.ledger.storageRecovered();
+  // Let the pulse enter #advance and resume its hydration await while the
+  // prior observation is held. Its completion must re-observe the dirty row.
+  await Promise.resolve();
+  await Promise.resolve();
+  queued.resolve(evidence);
+  await until(() => app.row(input.messageID).state.phase === "started");
+  assertEquals(app.row(input.messageID).payloadRef, null);
+  assertEquals(app.store.sessions(), []);
+  assertEquals(app.ledger.hasPending(sessionID), false);
   assertEquals(app.errors, []);
 });
 

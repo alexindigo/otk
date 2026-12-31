@@ -737,6 +737,94 @@ test("same-owner notifications arriving in the drain completion gap are reschedu
   }
 });
 
+test("unavailable plugins retain Off and resolution notifications after the final control is disabled", async () => {
+  const f = await fixture();
+  const other = owner(1, "builtin", "other");
+  try {
+    f.control("s", { pluginId: "other" });
+    f.bridge.refreshControls();
+    f.bridge.controlChanged(f.control("s", { enabled: false }));
+    f.bridge.promptResolved("builtin", "example", {
+      sessionID: "s",
+      terminal: 10,
+      occurrenceKey: "queued",
+      state: "withdrawn",
+      at: 124,
+    });
+    f.bridge.controlChanged(
+      f.control("s", { pluginId: "other", enabled: false }),
+    );
+    assertEquals(f.bridge.retained(), []);
+    assertEquals(f.sent, []);
+    f.start();
+    f.bridge.reconcile(other.authority);
+    await f.bridge.idle();
+    assertEquals(
+      f.events("control.changed").map(({ authority, payload }) => [
+        authority.pluginId,
+        payload.on,
+      ]).sort(),
+      [["example", false], ["other", false]],
+    );
+    assertEquals(
+      f.events("prompt.resolved").map(({ payload }) => payload.occurrenceKey),
+      ["queued"],
+    );
+    assertEquals(f.events("session.reconcile"), []);
+    assertEquals(f.diagnostics, []);
+  } finally {
+    other.abort();
+    await f.close();
+  }
+});
+
+test("permanent removal during reconciliation prevents dispatch from its captured watch", async () => {
+  const f = await fixture();
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  try {
+    f.dispatch((event) => {
+      if (event.hook === "session.reconcile") {
+        entered.resolve();
+        return release.promise;
+      }
+      return Promise.resolve();
+    });
+    f.emit(state());
+    f.start();
+    await entered.promise;
+    f.remove("s");
+    release.resolve();
+    await f.bridge.idle();
+    assertEquals(f.events("session.runEnded"), []);
+    assertEquals(f.events("session.settled"), []);
+    assertEquals(f.diagnostics, []);
+  } finally {
+    release.resolve();
+    await f.close();
+  }
+});
+
+test("permanent removal guard survives bridge recovery without retaining deleted watches", async () => {
+  const f = await fixture();
+  try {
+    f.remove("s", false);
+    assertEquals(f.bridge.removed("s"), false);
+    f.remove("s");
+    await f.bridge.close();
+    const recovered = new SupervisionBridge(f.bridge.options);
+    try {
+      assertEquals(recovered.retained(), []);
+      assertEquals(recovered.removed("s"), true);
+      assertEquals(recovered.removed("unknown"), false);
+    } finally {
+      await recovered.close();
+    }
+  } finally {
+    await f.close();
+  }
+});
+
 test("a terminal arriving during a slow runEnded is dispatched before its own settled event", async () => {
   const f = await fixture(),
     gate = Promise.withResolvers<void>(),

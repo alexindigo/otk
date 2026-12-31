@@ -16,6 +16,7 @@ import {
 } from "./supervision-events.ts";
 
 const HISTORY_LIMIT = 16;
+const REMOVED_SESSIONS = "otk-host:removed-plugin-sessions";
 interface Watch {
   value?: EntityState;
   emittedRunEnded: Set<number>;
@@ -147,7 +148,10 @@ export class SupervisionBridge {
       this.invalidate(id, "control");
       this.#watches.delete(id);
       for (const [key, lane] of this.#lanes) {
-        if (lane.sessionID === id && !lane.running) this.#lanes.delete(key);
+        if (
+          lane.sessionID === id && !lane.running && !lane.controls.size &&
+          !lane.resolved.size
+        ) this.#lanes.delete(key);
       }
     }
     for (const id of ids) {
@@ -327,11 +331,18 @@ export class SupervisionBridge {
     this.options.policy.db.write((tx) => {
       this.options.policy.deleteSession(sessionID, tx);
       this.options.storage.deleteSessionInTx(sessionID, tx);
+      this.options.storage.setInTx(REMOVED_SESSIONS, sessionID, "1", tx);
     });
     this.#watches.delete(sessionID);
     for (const [key, lane] of this.#lanes) {
       if (lane.sessionID === sessionID) this.#lanes.delete(key);
     }
+  }
+  /** One host-owned marker per permanent deletion, with no resident ID history.
+   * Checked within the same synchronous write as any Worker session-data edit. */
+  removed(sessionID: string): boolean {
+    return !!this.options.index.getMetadata(sessionID)?.deleted ||
+      this.options.storage.scope(REMOVED_SESSIONS).get(sessionID) !== undefined;
   }
   #policy(source: PluginSource, pluginId: string): number | undefined {
     if (this.options.policyRevision) {
@@ -474,6 +485,7 @@ export class SupervisionBridge {
         });
         lane.reconcile = false;
       }
+      if (this.#watches.get(lane.sessionID) !== watch) continue;
       for (const occurrence of watch.recentOccurrences.slice()) {
         if (occurrence.terminal <= lane.through) continue;
         await this.#send(lane, authority, "session.runEnded", {

@@ -45,7 +45,12 @@ export interface WorkerActionsOptions {
 
 /** All Worker effects use the host slot identity and re-fence after native reads. */
 export class PluginWorkerActions {
+  readonly #selectionReads = new Map<string, Set<object>>();
   constructor(readonly options: WorkerActionsOptions) {}
+  /** Invalidate only reads in flight, including before a session is cached. */
+  selectionChanged(sessionID: string): void {
+    this.#selectionReads.delete(sessionID);
+  }
   record(authority: PluginAuthority, sessionID: string): SessionRecord | null {
     const raw = this.options.storage.scope(pluginNamespace(authority)).get(
       `session:${sessionID}:record`,
@@ -82,15 +87,18 @@ export class PluginWorkerActions {
           unknown,
           { expectedRevision?: number } | undefined,
         ];
-        return this.options.policy.db.write((tx) =>
-          this.options.storage.setSessionRecordInTx(
+        return this.options.policy.db.write((tx) => {
+          if (this.options.bridge.removed(id)) {
+            return { ok: false, code: "conflict" };
+          }
+          return this.options.storage.setSessionRecordInTx(
             pluginNamespace(authority),
             id,
             JSON.stringify(value),
             options?.expectedRevision,
             tx,
-          )
-        );
+          );
+        });
       }
       case "controls.setTooltipMeta": {
         const [control, id, meta] = args as [
@@ -107,11 +115,45 @@ export class PluginWorkerActions {
         return;
     }
   }
+  async #readSession(
+    sessionID: string,
+    authority: PluginAuthority,
+  ): Promise<ContentSession> {
+    const { sessionReads } = this.options.rpc.context;
+    let session = await sessionReads.getSession(
+      sessionID,
+      authority.signal,
+      "send",
+    );
+    if (!session.selection?.agent || !session.selection.model) {
+      const page = await sessionReads.listMessages(
+        sessionID,
+        {},
+        authority.signal,
+      );
+      const latest = [...page.items].reverse().find((message) =>
+        message.role === "user"
+      );
+      for (const fallback of [page.prompt, latest]) {
+        if (!fallback) continue;
+        const current = session.selection;
+        session = {
+          ...session,
+          selection: {
+            agent: current?.agent ?? fallback.agent,
+            model: current?.model ?? fallback.model,
+            variant: current?.model ? current.variant : fallback.variant,
+          },
+        };
+      }
+    }
+    return session;
+  }
   async commit(
     input: StopDecision,
     authority: PluginAuthority,
   ): Promise<DecisionResult> {
-    const { policy, bridge, storage, ledger, rpc } = this.options;
+    const { policy, bridge, storage, ledger } = this.options;
     const entry = this.options.entry(authority);
     if (
       !authority.current() || !entry?.enabled || entry.paused || !entry.manifest
@@ -139,33 +181,29 @@ export class PluginWorkerActions {
     }
     let session: ContentSession | undefined;
     if (input.prompt) {
-      session = await rpc.context.sessionReads.getSession(
-        input.sessionID,
-        authority.signal,
-        "send",
-      );
-      if (!session.selection?.agent || !session.selection.model) {
-        const page = await rpc.context.sessionReads.listMessages(
-          input.sessionID,
-          {},
-          authority.signal,
-        );
-        const latest = [...page.items].reverse().find((message) =>
-          message.role === "user"
-        );
-        if (latest?.role === "user") {
-          const current = session.selection;
-          session = {
-            ...session,
-            selection: {
-              agent: current?.agent ?? latest.agent,
-              model: current?.model ?? latest.model,
-              variant: current?.model ? current.variant : latest.variant,
-            },
+      const reads = this.#selectionReads.get(input.sessionID) ??
+        new Set<object>();
+      const read = {};
+      reads.add(read);
+      this.#selectionReads.set(input.sessionID, reads);
+      try {
+        session = await this.#readSession(input.sessionID, authority);
+        if (this.#selectionReads.get(input.sessionID) !== reads) {
+          return {
+            ok: false,
+            code: "stale",
+            message: "The session selection changed.",
           };
         }
+        this.options.session(input.sessionID, session);
+      } finally {
+        reads.delete(read);
+        if (
+          !reads.size && this.#selectionReads.get(input.sessionID) === reads
+        ) {
+          this.#selectionReads.delete(input.sessionID);
+        }
       }
-      this.options.session(input.sessionID, session);
     }
     try {
       return policy.db.write((tx): DecisionResult => {

@@ -14,6 +14,7 @@ import {
   type EntityState,
   type IndexMetadata,
   type LedgerState,
+  type MessagePage,
   type PluginControlReceipt,
   type ReceiptData,
   type ServerFrame,
@@ -282,6 +283,9 @@ async function fixture(user = false, autoStart = true) {
       session = value;
     },
     getSession: () => session,
+    remove(permanent = true) {
+      listener?.([], [{ id: sessionID, permanent }]);
+    },
     toggle,
     settle,
     state,
@@ -556,6 +560,173 @@ test("failed admission rolls back state CAS and effect; control Off fences token
     f.authority(),
   );
   assertEquals(stale.ok ? undefined : stale.code, "stale");
+});
+
+test("partial selections prefer out-of-page prompt context before item history", async () => {
+  for (
+    const selection of [{}, { agent: "current" }, {
+      model: { provider: "current", model: "current" },
+      variant: "current-variant",
+    }]
+  ) {
+    await using f = await fixture();
+    const prompt = {
+      id: "outside-page",
+      agent: "prompt-agent",
+      model: { provider: "prompt", model: "prompt" },
+      variant: "prompt-variant",
+    };
+    f.session({ ...f.getSession(), selection });
+    f.native.core.listMessages = () =>
+      Promise.resolve({
+        ...fixturePage(sessionID, [{
+          id: "older",
+          sessionID,
+          role: "user",
+          parts: [],
+          time: { created: 1 },
+          agent: "old-agent",
+          model: { provider: "old", model: "old" },
+          variant: "old-variant",
+        }]),
+        prompt,
+      });
+    await f.toggle(true);
+    const occurrenceToken = await f.settle();
+    const result = await f.feature.actions.commit({
+      sessionID,
+      occurrenceToken,
+      statePatch: {},
+      expectedRevision: 0,
+      prompt: { text: "Continue" },
+    }, f.authority());
+    assert(result.ok && result.messageID);
+    const payload = parseJson<Record<string, unknown>>(
+      f.store.readPayload(f.store.get(sessionID, result.messageID)!),
+    );
+    assertEquals(payload.agent, selection.agent ?? prompt.agent);
+    assertEquals(payload.model, selection.model ?? prompt.model);
+    assertEquals(
+      payload.variant,
+      selection.model ? selection.variant : prompt.variant,
+    );
+  }
+});
+
+for (
+  const stage of ["uncached-session", "cached-session", "messages"] as const
+) {
+  test(`selection arriving during ${stage} read refuses the stale decision without replacing the cache`, async () => {
+    await using f = await fixture();
+    await f.toggle(true);
+    const occurrenceToken = await f.settle();
+    if (stage !== "uncached-session") {
+      f.feature.actions.options.session(sessionID, { ...f.getSession() });
+    }
+    let replaced = false;
+    const cache = f.feature.actions.options.session;
+    f.feature.actions.options.session = (id, session) => {
+      replaced = true;
+      cache(id, session);
+    };
+    const entered = Promise.withResolvers<void>();
+    const sessionRead = Promise.withResolvers<ContentSession>();
+    const pageRead = Promise.withResolvers<MessagePage>();
+    if (stage === "messages") {
+      f.session({ ...f.getSession(), selection: {} });
+      f.native.core.listMessages = () => {
+        entered.resolve();
+        return pageRead.promise;
+      };
+    } else {
+      f.native.core.getSession = () => {
+        entered.resolve();
+        return sessionRead.promise;
+      };
+    }
+    const committing = f.feature.actions.commit({
+      sessionID,
+      occurrenceToken,
+      statePatch: {},
+      expectedRevision: 0,
+      prompt: { text: "Continue" },
+    }, f.authority());
+    try {
+      await bounded("selection read entered", entered.promise);
+      f.feature.content(sessionID, {
+        op: "session.selection",
+        selection: {
+          agent: "newer",
+          model: { provider: "newer", model: "newer" },
+        },
+      });
+    } finally {
+      sessionRead.resolve(f.getSession());
+      pageRead.resolve(fixturePage(sessionID, []));
+    }
+    const result = await committing;
+    assertEquals(result.ok ? undefined : result.code, "stale");
+    assertEquals(f.feature.actions.record(f.authority(), sessionID), null);
+    assertEquals(f.store.live(sessionID), []);
+    assertEquals(replaced, false);
+  });
+}
+
+test("in-flight reconciliation cannot recreate session data after permanent removal", async () => {
+  await using f = await fixture();
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const authority = f.authority();
+  const dispatch = f.feature.bridge.options.dispatch;
+  let write: unknown;
+  f.feature.bridge.options.dispatch = async (owner, hook, payload, id) => {
+    if (hook === "session.reconcile") {
+      entered.resolve();
+      await release.promise;
+      assertEquals(
+        await f.feature.actions.call("sessionData.get", [id], owner),
+        null,
+      );
+      write = await f.feature.actions.call(
+        "sessionData.set",
+        [id, { recreated: true }, { expectedRevision: 0 }],
+        owner,
+      );
+    } else await dispatch(owner, hook, payload, id);
+  };
+  await f.feature.actions.call(
+    "sessionData.set",
+    [sessionID, { before: true }, { expectedRevision: 0 }],
+    authority,
+  );
+  f.remove(false);
+  assertEquals(
+    await f.feature.actions.call(
+      "sessionData.set",
+      [sessionID, { evicted: true }, { expectedRevision: 1 }],
+      authority,
+    ),
+    { ok: true, revision: 2 },
+  );
+  try {
+    await f.toggle(true);
+    await bounded("reconciliation entered", entered.promise);
+    f.remove();
+  } finally {
+    release.resolve();
+  }
+  await f.feature.bridge.idle();
+  assertEquals(write, { ok: false, code: "conflict" });
+  assertEquals(f.feature.actions.record(authority, sessionID), null);
+  assertEquals(f.feature.policy.controls(sessionID), []);
+  assertEquals(
+    await f.feature.actions.call(
+      "sessionData.set",
+      [sessionID, {}, { expectedRevision: 0 }],
+      authority,
+    ),
+    { ok: false, code: "conflict" },
+  );
 });
 test("record-only decisions and worker sessionData stay in source-specific namespace with CAS", async () => {
   await using f = await fixture();

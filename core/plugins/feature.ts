@@ -543,6 +543,7 @@ export class PluginFeature implements FrameSource {
     return () => {};
   }
   content(id: string, event: ContentOp): void {
+    if (event.op === "session.selection") this.actions.selectionChanged(id);
     const session = this.#sessions.get(id);
     if (!session) return;
     if (event.op === "session.selection") session.selection = event.selection;
