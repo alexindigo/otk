@@ -163,23 +163,31 @@ Deno.test("2.427: automation + 30 reply steps has one 31-step fold in exact sour
   assertEquals(summarizeTurnStepStops(stops).durationMs, 3950);
 });
 
-Deno.test("2.427: future records and junior milestones need no kind registration or own reply steps", () => {
+Deno.test("2.431: lone events stay visible before prose; accompanying tools still form one fold", () => {
   for (
     const record of [
       context("future-event", "Future event"),
       context("junior", "Junior finished", {
         summary: { kind: "subagent", noun: "helper", plural: "helpers" },
+        detail: "Review source",
       }),
     ]
   ) {
-    const state = project([record, assistant("a", 0)]);
-    assertEquals(state.turnPathCollapse.keys, ["reply:a"]);
-    assertEquals(
-      summarizeTurnStepStops(beforeSteps(state, "reply:a")).count,
-      1,
-    );
-    const group = state.records.groups[state.records.keys[0]];
-    assertEquals(isFoldableIntervalRow(group, state.repliesByID), true);
+    for (const count of [0, 1, 4, 30]) {
+      const state = project([record, assistant("a", count)]);
+      assertEquals(state.turnPathCollapse.keys, ["reply:a"]);
+      const stops = beforeSteps(state, "reply:a");
+      const segments = partitionProgressiveTurnSteps(stops, true).segments;
+      assertEquals(segments.length, 1);
+      assertEquals(segments[0].kind, count === 0 ? "visible" : "fold");
+      assertEquals(summarizeTurnStepStops(stops).count, count + 1);
+      const group = state.records.groups[state.records.keys[0]];
+      assertEquals(isFoldableIntervalRow(group, state.repliesByID), true);
+      if (record.id === "junior") {
+        assertEquals(stops[0].label, "Junior finished - Review source");
+        assertEquals(stops[0].preview, stops[0].label);
+      }
+    }
   }
 });
 
@@ -281,9 +289,11 @@ Deno.test("2.427: user, outgoing, pending, active and session boundaries fence l
   }
 });
 
-Deno.test("2.427: singleton intervals and silent turns fold standalone; adjacent intervals use one fold", () => {
+Deno.test("2.431: singleton tool intervals and silent turns still fold; adjacent events use one fold", () => {
   for (
-    const messages of [[context("one", "One")], [assistant("a", 1, false)]]
+    const messages of [[context("one", "One", { work: { kind: "shell" } })], [
+      assistant("a", 1, false),
+    ]]
   ) {
     const state = project(messages);
     assertEquals(state.turnPathCollapse.keys.length, 1);
@@ -311,6 +321,54 @@ Deno.test("2.427: singleton intervals and silent turns fold standalone; adjacent
       s.records?.map((r) => r.messageID) ?? []
     ),
     ["one", "two"],
+  );
+});
+
+Deno.test("2.431: lone finish and event intervals stay unwrapped at a tail or user fence", () => {
+  for (
+    const record of [
+      context("automation", 'Automation "nightly"'),
+      context("junior", "Junior finished", {
+        summary: { kind: "subagent", noun: "helper", plural: "helpers" },
+      }),
+    ]
+  ) {
+    for (
+      const tail of [[], [{
+        id: "u",
+        role: "user" as const,
+        sessionID: "s",
+        time: { created: 7000 },
+        parts: [],
+      }]]
+    ) {
+      const state = project([record, ...tail]);
+      const collapse = state.turnPathCollapse;
+      assertEquals(collapse.keys[0], `activity:${record.id}`);
+      assertEquals(collapse.compactedIntervals.size, 0);
+      assertEquals(collapse.folds.size, 0);
+    }
+  }
+});
+
+Deno.test("2.431: two grouped milestones still compact into a two-step fold", () => {
+  const state = project(
+    ["one", "two"].map((id) =>
+      context(id, "Junior finished", {
+        summary: { kind: "subagent", noun: "helper", plural: "helpers" },
+      })
+    ),
+  );
+  const collapse = state.turnPathCollapse;
+  assertEquals(collapse.folds.size + collapse.compactedIntervals.size, 1);
+  const stops = projectIntervalStops(
+    state.records.groups[state.records.keys[0]],
+    state.repliesByID,
+  );
+  assertEquals(summarizeTurnStepStops(stops).count, 2);
+  assertEquals(
+    partitionProgressiveTurnSteps(stops, true).segments[0].kind,
+    "fold",
   );
 });
 
@@ -580,7 +638,7 @@ Deno.test("2.427: leading work renders once before question slices under its rev
     true,
     `${slices[0].ownerID}:before`,
   ).segments[0];
-  assertEquals(fold.kind === "fold" && fold.key, `${owner}:before`);
+  assertEquals(fold.kind, "visible");
   assertEquals(
     turnPathRevealOwner(state.turnPathCollapse, "activity:lead"),
     owner,
@@ -629,7 +687,6 @@ Deno.test("2.427: rejected silent rows stay on the spine while following clean i
     "reply:live:before",
   ).segments;
   assertEquals(segments.map((segment) => segment.kind), [
-    "fold",
     "visible",
   ]);
   const first = firstLeadingTurnPathSegment(segments, leading.stops);

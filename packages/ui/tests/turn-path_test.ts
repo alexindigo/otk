@@ -25,6 +25,33 @@ import {
   turnPathStopAction,
 } from "../components/turn-path.ts";
 
+Deno.test("2.431: finish and event chips share quiet resting, hover and open paint", async () => {
+  const css = await Deno.readTextFile(
+    new URL("../components/TurnPath.css", import.meta.url),
+  );
+  const row = ".otk-turn-path-row:is(.is-event, .is-finish)";
+  const chip = `${row} .otk-turn-path-chip`;
+  assertEquals(css.includes(`${chip} {\n  background: transparent;`), true);
+  assertEquals(
+    css.includes(
+      `${chip}:hover,\n${row}.is-open .otk-turn-path-chip {\n  background: var(--otk-surface-2);`,
+    ),
+    true,
+  );
+  assertEquals(
+    css.includes(
+      `${row} .otk-turn-path-chip-text {\n  color: var(--otk-fg-3);\n  font-weight: 400;`,
+    ),
+    true,
+  );
+  assertEquals(
+    /\.otk-turn-path-mark\.is-finish\s*\{[^}]*background: var\(--otk-fg-3\);[^}]*outline: 1px solid var\(--otk-fg-3\);/
+      .test(css),
+    true,
+  );
+  assertEquals(css.includes(".otk-turn-path-chip-text.is-finish"), false);
+});
+
 Deno.test("2.416: fold timing shares bead styling and stays out of the footsteps layout", async () => {
   const css = await Deno.readTextFile(
     new URL("../components/TurnPath.css", import.meta.url),
@@ -481,12 +508,45 @@ Deno.test("projectMilestoneStop selects pure single subagent/shell completions a
   assertEquals(stop, {
     id: "activity:syn1",
     kind: "finish",
-    label: "General finished",
+    label: "General finished - Execute 2.323 R14 fixes",
     preview: "General finished - Execute 2.323 R14 fixes",
     detail: "Execute 2.323 R14 fixes",
     childSessionID: "tstv1-child",
     startedAt: 10,
   });
+
+  const external = subagentMessage.parts[0];
+  if (external.kind !== "external" || !external.activity) {
+    throw new Error("Expected milestone activity");
+  }
+  for (
+    const detail of [
+      undefined,
+      "finished",
+      "General finished",
+      "Execute 2.323 R14 fixes",
+    ]
+  ) {
+    const title = detail === "Execute 2.323 R14 fixes"
+      ? "finished - Execute 2.323 R14 fixes"
+      : "finished";
+    const message = {
+      ...subagentMessage,
+      parts: [{
+        ...external,
+        activity: { ...external.activity, title, detail },
+      }],
+    };
+    const projected = projectMilestoneStop(group, {
+      syn1: {
+        ...reply,
+        message,
+        segments: [{ messageID: "syn1", parts: message.parts }],
+      },
+    });
+    assertEquals(projected?.label, `General ${title}`);
+    assertEquals(projected?.preview, projected?.label);
+  }
 
   // Mixed multi-member group stays on standard ActivityGroup.
   assertEquals(

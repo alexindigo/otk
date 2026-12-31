@@ -935,13 +935,16 @@ function milestoneStop(
   fallbackDetail?: string,
 ): TurnPathStop {
   const entity = activity.entity?.label?.trim();
-  const label = entity ? `${entity} ${activity.title}` : activity.title;
-  const detail = activity.detail?.trim() || fallbackDetail?.trim() || label;
+  const title = entity
+    ? `${entity} ${activity.title.trim()}`
+    : activity.title.trim();
+  const detail = activity.detail?.trim() || fallbackDetail?.trim() || title;
+  const label = title.includes(detail) ? title : `${title} - ${detail}`;
   return {
     id,
     kind: "finish",
     label,
-    preview: detail !== label ? `${label} - ${detail}` : label,
+    preview: label,
     detail,
     childSessionID: activity.child?.sessionID ?? activity.entity?.sessionID,
     ...timingFields(created),
