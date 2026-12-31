@@ -9,6 +9,8 @@ import {
   Frecency,
   frecencyMigrations,
   OtkDb,
+  pluginPolicyMigrations,
+  pluginStorageMigrations,
   Prefs,
   prefsMigrations,
   programsMigrations,
@@ -67,6 +69,7 @@ import { TerminalHost } from "../../../core/terminals/host.ts";
 import { registerTaskImages } from "../../../core/features/task-images.ts";
 import { registerRag } from "../../../core/features/rag.ts";
 import { TargetsFeature } from "../../../core/features/targets.ts";
+import { PluginFeature } from "../../../core/plugins/feature.ts";
 import { registerStorageUsage } from "../../../core/features/storage-usage.ts";
 import { InstanceRegistry } from "../../../core/instances.ts";
 import { SigningPeers } from "../../../core/peers/pool.ts";
@@ -119,6 +122,8 @@ async function composition(withContainerLifecycle = false) {
     prefsMigrations,
     frecencyMigrations,
     permissionMigrations,
+    pluginPolicyMigrations,
+    pluginStorageMigrations,
     computeTargetsMigrations,
   ], { busyms: 5000 });
   let now = 100;
@@ -474,6 +479,13 @@ test("the shipped registry inventory matches all feature conformance rows and ev
   registerRag(rpc, undefined);
   const targets = new TargetsFeature(new ComputeTargetsStore(f.db));
   targets.register(rpc);
+  const plugins = new PluginFeature({
+    statePath: terminalRoot,
+    rpc,
+    index,
+    inbox: f.inbox,
+    ledger: outbox,
+  });
   const rows = [
     "storage.reconcile",
     "storage.usage",
@@ -626,6 +638,9 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     "rag.search",
     "rag.read",
     "rag.ask",
+    "plugins.list",
+    "plugins.setEnabled",
+    "plugins.control.set",
   ];
   // These are speculative/acquisition-only, not the result of a user control.
   const background = new Set([
@@ -636,6 +651,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     "providers.watch",
     "sessions.finishes",
     "digests.scope",
+    "plugins.list",
   ]);
   const selectedOnly = new Set(["session.children", "session.messages"]);
   try {
@@ -690,13 +706,14 @@ test("the shipped registry inventory matches all feature conformance rows and ev
       }
     }
     assertEquals(counts, {
-      read: 65,
+      read: 66,
       native: 34,
-      local: 49,
+      local: 51,
       "prepared-local": 13,
       lease: 3,
     });
   } finally {
+    await plugins.close();
     targets.close();
     await terminals.stop();
     approvals.close();
