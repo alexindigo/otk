@@ -139,6 +139,8 @@ export function MessageBodyFrame(props: {
           "otk-created-trigger": props.created,
           "is-uncommitted": props.user && !props.transcript &&
             props.uncommitted,
+          "otk-surface-glimmer": props.user && !props.transcript &&
+            !!props.uncommitted,
         },
       ]}
       ref={(element) => props.ref?.(element)}
