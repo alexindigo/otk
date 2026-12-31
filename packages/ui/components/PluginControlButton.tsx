@@ -37,8 +37,8 @@ export default function PluginControlButton(
         attributes={{ "data-plugin-status": props.control.status }}
       >
         <span class={paint()?.class} style={paint()?.style}>
-          <Show when={props.control.declaration.icon === "baby"}>
-            <pluginIcons.baby />
+          <Show when={pluginIcons[props.control.declaration.icon]}>
+            {(icon) => icon()()}
           </Show>
         </span>
         <Show when={face().degraded}>

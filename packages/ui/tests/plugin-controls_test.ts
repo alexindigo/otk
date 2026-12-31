@@ -48,8 +48,8 @@ Deno.test("plugin control toggle changes immediately while saved state remains h
     assertEquals(mark.class.split(" ").includes("is-on"), on);
   }
 });
-Deno.test("failed and restarting plugins preserve On and explain unavailable automation", () => {
-  for (const status of ["starting", "degraded", "failed"] as const) {
+Deno.test("stopped, failed and restarting plugins preserve On and explain unavailable automation", () => {
+  for (const status of ["starting", "degraded", "failed", "stopped"] as const) {
     const face = pluginControlPresentation({
       ...control(true),
       status,
@@ -105,6 +105,12 @@ Deno.test("composer binding uses the exact session and shared action, toggle and
   assert(control.includes("toggle({"));
   assert(!control.includes('kind: "pressed"'));
   assert(control.includes("approvalPaint"));
+  assert(
+    control.includes("when={pluginIcons[props.control.declaration.icon]}"),
+  );
+  assert(control.includes("icon()()"));
+  assert(!control.includes('=== "baby"'));
+  assert(!control.includes("<pluginIcons.baby"));
   assert(!styles.includes("is-selected"));
   const ownerIndex = footer.indexOf("<OwnerIndicator");
   const controlIndex = footer.indexOf("<PluginControlButton");

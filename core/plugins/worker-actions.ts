@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { parseJson } from "@otk/json";
-import { ascendingID, type ContentSession } from "@otk/protocol";
+import { ascendingID, type ContentSession, isRealPrompt } from "@otk/protocol";
 import type { PluginPolicyStore, PluginStore } from "@otk/store";
 import type { PromptLedger } from "../features/prompt-ledger/ledger.ts";
 import type { RpcRegistry } from "../ws/registry.ts";
 import type { PluginEntry } from "./catalog.ts";
-import type { PluginAuthority } from "./host.ts";
+import { type PluginAuthority, redactDiagnostic } from "./host.ts";
 import {
   type DecisionResult,
   type SessionRecord,
@@ -112,6 +112,11 @@ export class PluginWorkerActions {
       case "actions.commitStopDecision":
         return await this.commit(args[0] as StopDecision, authority);
       case "diagnostics.warn":
+        this.options.diagnostic(
+          `[${authority.source}:${authority.pluginId}] ${
+            redactDiagnostic(String(args[0]))
+          }`,
+        );
         return;
     }
   }
@@ -131,10 +136,11 @@ export class PluginWorkerActions {
         {},
         authority.signal,
       );
-      const latest = [...page.items].reverse().find((message) =>
-        message.role === "user"
-      );
-      for (const fallback of [page.prompt, latest]) {
+      const fallbacks = [
+        page.prompt,
+        ...[...page.items].reverse().filter(isRealPrompt),
+      ];
+      for (const fallback of fallbacks) {
         if (!fallback) continue;
         const current = session.selection;
         session = {
@@ -145,6 +151,7 @@ export class PluginWorkerActions {
             variant: current?.model ? current.variant : fallback.variant,
           },
         };
+        if (session.selection?.agent && session.selection.model) break;
       }
     }
     return session;
@@ -225,9 +232,40 @@ export class PluginWorkerActions {
           occurrenceKey,
         );
         if (existing && input.prompt) {
+          if (existing.state === "withdrawn" || existing.state === "failed") {
+            return {
+              ok: false,
+              code: "rejected",
+              message:
+                "The prompt for this occurrence already expired or failed.",
+            };
+          }
+          const revision = this.record(authority, input.sessionID)?.revision ??
+            0;
+          if (revision === input.expectedRevision) {
+            const state = storage.setSessionRecordInTx(
+              pluginNamespace(authority),
+              input.sessionID,
+              JSON.stringify(input.statePatch),
+              input.expectedRevision,
+              tx,
+            );
+            if (!state.ok) {
+              return {
+                ok: false,
+                code: "conflict",
+                message: "Plugin state changed.",
+              };
+            }
+            return {
+              ok: true,
+              revision: state.revision,
+              messageID: existing.messageID,
+            };
+          }
           return {
             ok: true,
-            revision: this.record(authority, input.sessionID)?.revision ?? 0,
+            revision,
             messageID: existing.messageID,
           };
         }

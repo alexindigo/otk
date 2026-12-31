@@ -2,7 +2,12 @@
 import type { RequestMetadata } from "./request-metadata.ts";
 
 export type PluginSource = "builtin" | "user";
-export type PluginStatus = "ready" | "starting" | "degraded" | "failed";
+export type PluginStatus =
+  | "ready"
+  | "starting"
+  | "degraded"
+  | "failed"
+  | "stopped";
 export interface PluginsCapabilities {
   /** OTK-owned catalog and declarative controls, not a native adapter. */
   plugins: Record<string, never>;

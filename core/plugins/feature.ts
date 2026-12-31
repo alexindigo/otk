@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { HarnessError } from "@otk/harness";
+import { parseJson } from "@otk/json";
 import {
   type ContentOp,
   type ContentSession,
   entityKey,
+  mergePromptSelection,
   type PluginCatalogSnapshot,
   type PluginControlReceipt,
   type PluginPolicyReceipt,
@@ -179,6 +181,7 @@ export class PluginFeature implements FrameSource {
       rpc: (method, args, authority) =>
         this.actions.call(method, args, authority),
       changed: () => this.#publish(),
+      diagnostic: (message) => options.diagnostic?.(message),
       reconcile: (authority) => this.bridge.reconcile(authority),
     });
     this.#stops.push(ledger.bindAutomation({
@@ -203,22 +206,42 @@ export class PluginFeature implements FrameSource {
         }
       },
     }));
-    this.#stops.push(rpc.observeSessionActivity(({ method, sessionID }) => {
-      if (method === "session.abort") {
-        this.bridge.invalidate(sessionID, "abort");
-      } else if (
-        method === "session.prompt" || method === "session.outbox.enqueue"
-      ) this.bridge.invalidate(sessionID, "prompt");
-    }));
     this.#stops.push(
-      index.observe(() =>
-        this.policy.db.afterCurrentWrite(() => this.controlSource.publish())
+      rpc.observeSessionActivity(({ method, sessionID, resourceID }) => {
+        if (method === "session.abort") {
+          this.bridge.invalidate(sessionID, "abort");
+        } else if (
+          (method === "session.prompt" ||
+            method === "session.outbox.enqueue") &&
+          !(resourceID && ledger.isAutomationPrompt(sessionID, resourceID))
+        ) this.bridge.invalidate(sessionID, "prompt");
+      }),
+    );
+    this.#stops.push(
+      inbox.observeEntities((_upserts, removals) => {
+        for (const removal of removals) {
+          if (!removal.permanent) continue;
+          this.#forgetSession(removal.id);
+          this.controlSource.publish();
+        }
+      }),
+      index.observe((entry) =>
+        this.policy.db.afterCurrentWrite(() => {
+          if (entry.deleted) this.#forgetSession(entry.id);
+          this.controlSource.publish();
+        })
       ),
     );
     this.#register(rpc);
   }
   #now(): number {
     return this.options.now?.() ?? Date.now();
+  }
+  #forgetSession(id: string): void {
+    this.#sessions.delete(id);
+    for (const key of this.#meta.keys()) {
+      if (parseJson<string[]>(key)[3] === id) this.#meta.delete(key);
+    }
   }
   #entry(source: PluginSource, id: string): PluginEntry | undefined {
     return this.#entries.find((entry) =>
@@ -311,6 +334,8 @@ export class PluginFeature implements FrameSource {
           controls: entry.manifest?.ui.composerControls ?? [],
           status: entry.error || entry.approvalExpired
             ? "failed"
+            : !entry.enabled || entry.paused
+            ? "stopped"
             : status?.status ?? "starting",
           lastError: entry.error ??
             (entry.approvalExpired
@@ -484,17 +509,18 @@ export class PluginFeature implements FrameSource {
             metadata.deleted || metadata.archived ||
             control.rootOnly && metadata.parentID ||
             control.requiresSettlement &&
-              ctx.sessionTarget(input.sessionID).harness.core
-                  .supportsSettlement !== true
+              !this.#supportsSettlement(input.sessionID)
           ) {
             throw new HarnessError(
               "params",
               "Control is unavailable for this session",
             );
           }
-          const terminal =
+          const terminal = Math.max(
             this.options.inbox.states.get(entityKey("session", input.sessionID))
-              ?.terminal ?? metadata.activity?.terminal ?? 0;
+              ?.terminal ?? 0,
+            metadata.activity?.terminal ?? 0,
+          );
           const row = this.policy.setControl(
             {
               source: input.source,
@@ -543,10 +569,16 @@ export class PluginFeature implements FrameSource {
     return () => {};
   }
   content(id: string, event: ContentOp): void {
-    if (event.op === "session.selection") this.actions.selectionChanged(id);
-    const session = this.#sessions.get(id);
-    if (!session) return;
-    if (event.op === "session.selection") session.selection = event.selection;
+    if (event.op === "session.selection") {
+      this.actions.selectionChanged(id);
+      const session = this.#sessions.get(id);
+      if (session) {
+        session.selection = mergePromptSelection(
+          session.selection ?? {},
+          event.selection,
+        );
+      }
+    }
     if (event.op === "session.revert") {
       this.#sessions.delete(id);
       this.bridge.invalidate(id, "prompt");

@@ -56,6 +56,7 @@ export interface PluginHostOptions {
     authority: PluginAuthority,
   ): unknown | Promise<unknown>;
   changed?(status: PluginStatus): void;
+  diagnostic?(message: string): void;
   /** Re-seed opted-in sessions after every activation, including recovery. */
   reconcile?(authority: PluginAuthority): void | Promise<void>;
   clock?: PluginClock;
@@ -377,8 +378,12 @@ export class PluginHost {
       validateRpc(message.operation, message.args, slot.entry.manifest!);
       if (!generation.authority.current()) return;
       if (message.operation === "diagnostics.warn") {
-        this.diagnostics.push(redactDiagnostic(String(message.args[0])));
+        const text = redactDiagnostic(String(message.args[0]));
+        this.diagnostics.push(text);
         if (this.diagnostics.length > 32) this.diagnostics.shift();
+        this.options.diagnostic?.(
+          `[${slot.entry.source}:${slot.entry.id}] ${text}`,
+        );
       } else {value = await this.options.rpc(
           message.operation,
           message.args,

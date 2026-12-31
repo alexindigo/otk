@@ -263,6 +263,32 @@ Deno.test("catalog and control frames install a matched pair without transiently
   assertEquals(f.model.controls(sessionID).length, 1);
   f.model.stop();
 });
+Deno.test("stale controls cannot park over newer pending controls from another session", async () => {
+  for (const staleSession of [sessionID, null]) {
+    const f = fixture();
+    f.ready();
+    await tick();
+    f.model.receive({ t: "plugins.snapshot", ...catalog, revision: 3 });
+    const nextSession = "tstv1-next";
+    f.model.receive({
+      ...controls(2, true),
+      sessionID: nextSession,
+      catalogRevision: 4,
+    });
+    f.model.receive({
+      ...controls(1, false),
+      sessionID: staleSession,
+      catalogRevision: 2,
+    });
+    assertEquals(f.model.controls(sessionID)[0].on, false);
+    f.model.receive({ t: "plugins.snapshot", ...catalog, revision: 4 });
+    assertEquals(f.model.controls(nextSession)[0]?.on, true);
+    assertEquals(f.model.controls(nextSession)[0]?.revision, 2);
+    assertEquals(f.model.controls(sessionID), []);
+    f.model.stop();
+  }
+});
+
 Deno.test("plugin custody reloads only in same server and principal scope", async () => {
   const f = fixture();
   f.ready();
