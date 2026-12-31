@@ -54,6 +54,13 @@ import {
 } from "./transcript-receipt-queue.ts";
 import { claimPendingReply } from "./pending-reply-fence.ts";
 import {
+  abandonedInputFailure,
+  type AbandonedInputReason,
+  canSupersedeRestartedInputWait,
+  isAbandonedWindowExpired,
+  isUndispatchedInputWait,
+} from "./abandoned-input.ts";
+import {
   contractCheckpointKind,
   decodeContractCheckpoint,
 } from "../reports/checkpoint.ts";
@@ -570,7 +577,9 @@ export class RequestCoordinator {
         } else if (
           record.dispatched_at !== null || policy.recoverOnStart?.(record)
         ) this.#schedule(entry, true);
-        else {
+        else if (this.#windowExpired(entry.record)) {
+          this.#settleAbandonedInput(entry, "expired");
+        } else {
           await this.#transition(entry, {
             owner_run: null,
             state: "waiting",
@@ -609,7 +618,9 @@ export class RequestCoordinator {
       };
       this.#entries.set(id, entry);
       // Admission (including startup replay) is in durable receipt order.
-      // Keep this claim even when an earlier write lacks input or storage.
+      // Keep this claim while an earlier write's window is live and no newer
+      // post-restart intent has superseded it; abandoned undispatched waits
+      // settle with a no-effect proof and release the claim.
       if (
         !terminal(record) && policy.priority !== "interrupt" &&
         policy.ordering === "target" &&
@@ -942,6 +953,12 @@ export class RequestCoordinator {
             this.#retire(entry);
           }
         } else {
+          if (
+            this.#isAbandonedInputWait(entry) &&
+            this.#windowExpired(entry.record)
+          ) {
+            this.#settleAbandonedInput(entry, "expired", { retire: false });
+          }
           this.#attach(entry, recipient, { ref, view, replayed: true });
           if (!terminal(entry.record)) this.#notifyAdmitted(entry.record);
           if (
@@ -1107,13 +1124,21 @@ export class RequestCoordinator {
       const admitted = this.options.receipts.admit(record);
       if (this.#stopped) return;
       const entry = this.#entry(admitted.record, ref, prepared.execution, lane);
+      const expiredReplay = !admitted.inserted &&
+        isUndispatchedInputWait(entry, false) &&
+        this.#windowExpired(entry.record, now);
+      if (expiredReplay) {
+        this.#settleAbandonedInput(entry, "expired", { retire: false });
+      }
       if (!terminal(entry.record)) this.#notifyAdmitted(entry.record);
-      if (entry.policy.kind === "native" && !terminal(entry.record)) {
-        if (entry.record.dispatched_at === null) entry.prepared ??= prepared;
-      } else if (
-        entry.record.dispatched_at === null || entry.policy.kind === "read" ||
-        terminal(entry.record)
-      ) entry.prepared = prepared;
+      if (!expiredReplay && entry.record.state !== "failed") {
+        if (entry.policy.kind === "native" && !terminal(entry.record)) {
+          if (entry.record.dispatched_at === null) entry.prepared ??= prepared;
+        } else if (
+          entry.record.dispatched_at === null || entry.policy.kind === "read" ||
+          terminal(entry.record)
+        ) entry.prepared = prepared;
+      }
       if (!recipient.lease.signal.aborted) {
         if (
           receiptTicket && !releaseAdmission && targetSession !== undefined &&
@@ -1135,9 +1160,17 @@ export class RequestCoordinator {
           releaseAdmission,
         });
         releaseAdmission = undefined;
+      } else {
+        this.#retire(entry);
       }
       if (
-        !entry.work &&
+        admitted.inserted && entry.target && entry.prepared &&
+        !terminal(entry.record)
+      ) {
+        this.#supersedeAbandonedTargets(entry);
+      }
+      if (
+        !expiredReplay && !entry.work &&
         (!terminal(entry.record) ||
           entry.record.state === "succeeded" && !entry.result &&
             entry.recipients.has(recipient))
@@ -1564,10 +1597,9 @@ export class RequestCoordinator {
     ) return;
     if (entry.parked?.native && !afterWake) return;
     if (entry.target && !terminal(entry.record)) {
-      if (
-        (!entry.prepared && !recover) ||
-        this.#targetHead(entry.target) !== entry
-      ) {
+      if (!entry.prepared && !recover) return;
+      this.#releaseExpiredTargetHeads(entry.target, entry);
+      if (this.#targetHead(entry.target) !== entry) {
         return;
       }
     }
@@ -1925,10 +1957,102 @@ export class RequestCoordinator {
         outcome: { ok: false, error: published },
       }));
   }
+  #isAbandonedInputWait(entry: Entry): boolean {
+    return isUndispatchedInputWait(entry, this.#storagePending.has(entry));
+  }
+  #windowExpired(record: RequestRecord, now = this.#now()): boolean {
+    return isAbandonedWindowExpired(
+      record,
+      this.options.receipts.windowInfo(record.window_id),
+      now,
+    );
+  }
+  #settleAbandonedInput(
+    entry: Entry,
+    reason: AbandonedInputReason,
+    options: { retire?: boolean; scheduleNext?: boolean } = {},
+  ): boolean {
+    const { retire = true, scheduleNext = true } = options;
+    if (!this.#isAbandonedInputWait(entry)) return false;
+    try {
+      this.#fail(entry, abandonedInputFailure(reason));
+    } catch (error) {
+      if (error instanceof ReceiptRace) {
+        this.#refresh(entry);
+        if (!terminal(entry.record)) return false;
+      } else if (storageProblem(error)) {
+        this.#writeProblem(entry, error);
+        return false;
+      } else {
+        throw error;
+      }
+    }
+    entry.prepared = undefined;
+    this.#releaseTarget(entry, scheduleNext);
+    if (retire) this.#retire(entry);
+    return true;
+  }
+  #releaseExpiredTargetHeads(target: string, caller?: Entry): void {
+    const now = this.#now();
+    let released = false;
+    for (;;) {
+      const head = this.#targetHead(target);
+      if (
+        !head || head === caller ||
+        !this.#isAbandonedInputWait(head) ||
+        !this.#windowExpired(head.record, now)
+      ) break;
+      if (
+        !this.#settleAbandonedInput(head, "expired", { scheduleNext: false })
+      ) {
+        break;
+      }
+      released = true;
+    }
+    if (released) {
+      const next = this.#targetHead(target);
+      if (next && next !== caller) this.#schedule(next, false);
+    }
+  }
+  #supersedeAbandonedTargets(entry: Entry, scheduleCaller = false): void {
+    const target = entry.target;
+    if (
+      !target || entry.restarted || !entry.prepared || terminal(entry.record)
+    ) return;
+    const queue = this.#targets.get(target);
+    if (!queue) return;
+    const priors: Entry[] = [];
+    for (const prior of queue) {
+      if (prior === entry) break;
+      if (
+        canSupersedeRestartedInputWait(prior, this.#storagePending.has(prior))
+      ) {
+        priors.push(prior);
+      }
+    }
+    if (!priors.length) return;
+    const now = this.#now();
+    let released = false;
+    for (const prior of priors) {
+      const reason: AbandonedInputReason =
+        this.#windowExpired(prior.record, now) ? "expired" : "superseded";
+      if (
+        this.#settleAbandonedInput(prior, reason, { scheduleNext: false })
+      ) {
+        released = true;
+      }
+    }
+    if (released) {
+      const head = this.#targetHead(target);
+      if (head && (scheduleCaller || head !== entry)) {
+        this.#schedule(head, false);
+      }
+    }
+  }
   #targetHead(target: string): Entry | undefined {
     return this.#targets.get(target)?.values().next().value;
   }
-  #releaseTarget(entry: Entry): void {
+  #releaseTarget(entry: Entry, scheduleNext = true): void {
     const target = entry.target;
     if (!target || !terminal(entry.record)) return;
     const queue = this.#targets.get(target)!;
@@ -1936,6 +2060,7 @@ export class RequestCoordinator {
     queue.delete(entry);
     entry.target = undefined;
     if (!queue.size) this.#targets.delete(target);
+    if (!scheduleNext) return;
     const next = wasFirst ? this.#targetHead(target) : undefined;
     if (next) this.#schedule(next, false);
   }
@@ -2078,6 +2203,37 @@ export class RequestCoordinator {
         continue;
       }
       this.#storagePending.delete(entry);
+      if (
+        this.#isAbandonedInputWait(entry) &&
+        this.#windowExpired(entry.record)
+      ) {
+        this.#settleAbandonedInput(entry, "expired");
+        continue;
+      }
+      if (entry.target) {
+        if (entry.prepared && !entry.restarted && !terminal(entry.record)) {
+          this.#supersedeAbandonedTargets(entry);
+        } else if (canSupersedeRestartedInputWait(entry)) {
+          const queue = this.#targets.get(entry.target);
+          if (queue) {
+            let after = false;
+            for (const follower of queue) {
+              if (follower === entry) {
+                after = true;
+                continue;
+              }
+              if (
+                after && !follower.restarted && follower.prepared &&
+                !terminal(follower.record)
+              ) {
+                this.#supersedeAbandonedTargets(follower, true);
+                break;
+              }
+            }
+          }
+          if (terminal(entry.record)) continue;
+        }
+      }
       this.#releaseTarget(entry);
       if (
         !terminal(entry.record) ||
@@ -2108,6 +2264,12 @@ export class RequestCoordinator {
         break;
       }
       const entry = next.value;
+      if (
+        this.#isAbandonedInputWait(entry) &&
+        this.#windowExpired(entry.record, now)
+      ) {
+        this.#settleAbandonedInput(entry, "expired");
+      }
       if (terminal(entry.record) && entry.record.retention_until <= now) {
         this.#dropResult(entry);
         entry.recipients.clear();
