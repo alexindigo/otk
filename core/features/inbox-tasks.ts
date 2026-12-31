@@ -318,6 +318,7 @@ export function registerInboxTasks(
             directory: indexed.directory,
             ...(indexed.parentID ? { parentID: indexed.parentID } : {}),
             title: indexed.title,
+            archived: indexed.archived,
             hierarchy: o.index.hierarchy.node(indexed.id),
             timeCreated: indexed.timeCreated,
           });
@@ -327,10 +328,12 @@ export function registerInboxTasks(
         if (!identity) continue;
         let title = "";
         let timeCreated = 0;
+        let archived: boolean | undefined;
         try {
           const full = await ctx.sessionReads.getSession(id, signal);
           title = full.title;
           timeCreated = full.time.created;
+          archived = full.archived;
         } catch (error) {
           signal?.throwIfAborted();
           if (
@@ -338,12 +341,14 @@ export function registerInboxTasks(
             !(error instanceof ExecutionFailure &&
               error.failure.code === "session.missing")
           ) throw error;
+          continue;
         }
         result.push({
           id: identity.id,
           directory: identity.directory,
           ...(identity.parentID ? { parentID: identity.parentID } : {}),
           title,
+          archived,
           hierarchy: o.index.hierarchy.node(identity.id),
           timeCreated,
         });

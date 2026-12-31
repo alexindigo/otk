@@ -84,7 +84,7 @@ const model = () =>
     throw Error("No promotion");
   });
 
-Deno.test("the task preview keeps pending and renamed tasks before Discovered", () => {
+Deno.test("the task preview contains only tasks while Discovered keeps its independent rollup", () => {
   const tabs = model();
   tabs.update({
     directory: "/p",
@@ -106,7 +106,8 @@ Deno.test("the task preview keeps pending and renamed tasks before Discovered", 
   assertEquals(result.tasks.map((row) => row.id), ["existing", "pending"]);
   assertEquals(result.tasks[0].title, "Requested name");
   assertEquals(result.tasks[1].placeholder, true);
-  assertEquals(result.tabs, [...result.tasks, discovered]);
+  assertEquals(result.tabs, result.tasks);
+  assertEquals(tabs.discovered(), discovered);
   assertEquals(projectTabStrip(result.tasks).tabs, result.tasks);
 });
 

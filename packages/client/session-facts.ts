@@ -55,8 +55,15 @@ export function indexedSession(entry: IndexMetadata): SessionRecord {
   };
 }
 export function listedSession(row: SessionStructure): SessionRecord {
-  const { id, title, directory, parentID, timeCreated } = row;
-  return { id, title, directory, parentID, time: { created: timeCreated } };
+  const { id, title, directory, parentID, timeCreated, archived } = row;
+  return {
+    id,
+    title,
+    directory,
+    parentID,
+    ...(archived !== undefined ? { archived } : {}),
+    time: { created: timeCreated },
+  };
 }
 
 export function isSessionRecord(value: unknown): value is SessionRecord {

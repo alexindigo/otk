@@ -123,8 +123,14 @@ def probe(executable, root, fd, relative_path):
     return 'unavailable'
 
 def models(executable, root, fd, relative_path):
-    code, stdout, _stderr, _cred = capture(executable, ['models'], 'models', root, fd, relative_path)
+    code, stdout, stderr, _cred = capture(executable, ['models'], 'models', root, fd, relative_path)
     if code != 0:
+        # Never expose native output: it can include credentials or private paths.
+        detail = stderr.decode('utf-8', errors='replace').lower()
+        reason = ('authentication required' if any(word in detail for word in ('sign in', 'sign-in', 'unauthenticated', 'unauthorized'))
+                  else 'network request failed' if any(word in detail for word in ('network', 'connect', 'timeout', 'timed out'))
+                  else 'native command failed')
+        print('Antigravity models probe failed (exit ' + str(code) + '): ' + reason + '.', file=sys.stderr)
         return 1
     sys.stdout.buffer.write(stdout)
     return 0
@@ -179,6 +185,14 @@ export function acpArgv(home: string): readonly [string, ...string[]] {
 
 export function modelsArgv(home: string): readonly [string, ...string[]] {
   return agyArgv("models", home);
+}
+
+/** Accept only the profile helper's allowlisted diagnostic, never raw stderr. */
+export function modelsProbeFailure(stderr: string): string {
+  const safe =
+    /^Antigravity models probe failed \(exit -?\d+\): (?:authentication required|network request failed|native command failed)\.$/m
+      .exec(stderr)?.[0];
+  return safe ?? "Antigravity models probe returned no usable model choices.";
 }
 
 export async function checkDependencies(

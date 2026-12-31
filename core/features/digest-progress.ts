@@ -8,7 +8,7 @@ type ProgressPort = Pick<
   "progress" | "observeProgress" | "scope" | "release"
 >;
 
-function combine(values: ProgressFacts[]): ProgressFacts {
+export function combineDigestProgress(values: ProgressFacts[]): ProgressFacts {
   if (values.length === 1) return values[0];
   const sum = (
     key: "completed" | "queued" | "chunks" | "messages" | "activeMs",
@@ -17,11 +17,21 @@ function combine(values: ProgressFacts[]): ProgressFacts {
   const eligible = values.some((value) => value.eligible === null)
     ? null
     : values.reduce((total, value) => total + value.eligible!, 0);
+  const discovery = values.every((value) => value.discovery === "complete")
+    ? "complete"
+    : values.some((value) =>
+        value.discovery === "enumerating" || value.eligible === null
+      )
+    ? "enumerating"
+    : values.some((value) => value.discovery !== undefined)
+    ? "summaries"
+    : undefined;
   return {
     directory: values[0].directory,
     generation: JSON.stringify(values.map((value) => value.generation)),
     phase: queued ? "summaries" : eligible === null ? "enumerating" : "ready",
     eligible,
+    ...(discovery ? { discovery } : {}),
     queued,
     completed: sum("completed"),
     chunks: sum("chunks"),
@@ -72,7 +82,7 @@ export function digestProgressSource(
         }
         return {
           t: "digest.progress" as const,
-          values: [...scopes.values()].map(combine),
+          values: [...scopes.values()].map(combineDigestProgress),
         };
       };
       let pending: string | undefined;

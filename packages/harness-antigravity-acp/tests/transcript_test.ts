@@ -142,6 +142,21 @@ function transcriptFixture(live = true, baseOrder?: number) {
   };
 }
 
+Deno.test("ACP leaves unreported assistant models absent instead of inventing empty attribution", () => {
+  for (const model of [undefined, { provider: "antigravity", model: "   " }]) {
+    const { turn, close } = transcriptFixture();
+    try {
+      turn.begin("prompt", [], {}, 1);
+      turn.update(updateText("agent_message_chunk", "Reply"), { model }, 2);
+      turn.end(3);
+      const assistant = turn.snapshot()[1];
+      assertEquals("model" in assistant, false);
+    } finally {
+      close();
+    }
+  }
+});
+
 Deno.test("ACP publishes and settles live messages after the known history", () => {
   const { turn, reports, close } = transcriptFixture(true, 42);
   try {

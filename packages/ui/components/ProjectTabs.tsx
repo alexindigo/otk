@@ -62,7 +62,8 @@ import UsageCost from "./UsageCost.tsx";
 import UsageTokenCount from "./UsageTokenCount.tsx";
 import { tokenCount } from "@otk/client";
 import ScalarMeter from "./ScalarMeter.tsx";
-import { ChevronIcon, PlusIcon } from "./ChromeIcons.tsx";
+import { ChevronIcon, MapIcon, PlusIcon } from "./ChromeIcons.tsx";
+import { sessionMapControl } from "./session-map-control.ts";
 import {
   commandHints,
   ownedAction,
@@ -204,6 +205,7 @@ export default function ProjectTabs(props: {
   onEmpty(): boolean;
   onSelectTask(id: TaskRecord["id"]): Promise<void>;
   onSelectDiscovered?(page?: boolean): Promise<boolean>;
+  mapOpen?: boolean;
   onFollow?(target: import("@otk/client").Selection): Promise<boolean>;
   taskEdit?(
     target: import("@otk/client").Selection,
@@ -488,10 +490,7 @@ export default function ProjectTabs(props: {
         sessions: [],
       },
     }));
-    const discIndex = base.findIndex((item) => item.kind === "discovered");
-    return discIndex < 0
-      ? [...base, ...draftItems]
-      : [...base.slice(0, discIndex), ...draftItems, ...base.slice(discIndex)];
+    return [...base, ...draftItems];
   });
   const discoveredSelected = () =>
     !props.selectedDraftID &&
@@ -502,6 +501,24 @@ export default function ProjectTabs(props: {
       ? discoveredSelected()
       : active()?.id === item.id;
   }
+  const mapControl = () =>
+    sessionMapControl({
+      active: !!props.mapOpen,
+      discovered: discovered()?.lamp,
+      onOpen: () => props.onSelectDiscovered?.(true),
+    });
+  const openMap = ownedCommand(ports, {
+    id: "project.session-map",
+    title: "Open Session Map",
+    category: "Session",
+    run: () => mapControl().open(),
+  });
+  const mapAction = commands.control(openMap.commandId, undefined, {
+    target: props.project,
+    shown: () => true,
+    unshown: "Session map did not open.",
+    recovery: "Try opening the Session map again.",
+  });
   const separateTitle = createMemo(() => {
     const model = props.model, id = model.state.sessionID;
     const current = id
@@ -604,7 +621,7 @@ export default function ProjectTabs(props: {
       <div
         class="otk-task-strip"
         role="tablist"
-        aria-label="Tasks and discovered sessions"
+        aria-label="Tasks"
       >
         {props.projectChip ?? (
           <ProjectChip
@@ -670,9 +687,7 @@ export default function ProjectTabs(props: {
                   <Tab
                     item={tab}
                     selected={selected()}
-                    description={tab().kind === "task"
-                      ? `Task ${tab().title} - switch to this task and open its session.`
-                      : "Discovered - sessions OTK found that aren't in a task."}
+                    description={`Task ${tab().title} - switch to this task and open its session.`}
                     openSession={tab().kind === "task" && !separateTitle() &&
                         selected()
                       ? props.model.state.sessionID
@@ -692,13 +707,11 @@ export default function ProjectTabs(props: {
                     onFocus={(home) => selectionFocus("tab", selected, home)}
                     onSelect={() => {
                       const item = tab();
-                      if (item.kind === "discovered") {
-                        run(select(item), "Opening Discovered sessions");
-                      } else {run(
-                          select(item),
-                          "Changing session tabs",
-                          item.id,
-                        );}
+                      run(
+                        select(item),
+                        "Changing session tabs",
+                        item.id,
+                      );
                     }}
                   />
                 );
@@ -718,6 +731,26 @@ export default function ProjectTabs(props: {
             </span>
           )}
         </Show>
+        <ActionButton
+          selection={mapControl().attributes}
+          label="Session map"
+          tooltip={mapControl().tooltip}
+          action={mapAction}
+        >
+          <MapIcon />
+          <Show when={discovered()}>
+            {(row) => (
+              <Show when={mapControl().lamp}>
+                <StatusLight
+                  small
+                  state={lamp(row().lamp)}
+                  running={lampRunning(row().lamp)}
+                  dependencies={row().dependencies}
+                />
+              </Show>
+            )}
+          </Show>
+        </ActionButton>
         <Show when={props.ready}>
           <button
             type="button"
@@ -796,13 +829,13 @@ export default function ProjectTabs(props: {
                   ref={discoveredPageLocation.ref}
                   {...discoveredPageLocation.attributes}
                 >
-                  Discovered sessions
+                  Session map
                 </span>
               }
             >
               <ActionButton
                 class="otk-discovered-crumb"
-                tooltip="Discovered sessions - return to the session list."
+                tooltip="Session map - return to opened tasks, sessions, and discovered sessions."
                 action={action(() =>
                   run(
                     Promise.resolve(props.onSelectDiscovered?.(true)),
@@ -810,7 +843,7 @@ export default function ProjectTabs(props: {
                   )
                 )}
               >
-                Discovered sessions
+                Session map
               </ActionButton>
               <ChevronIcon />
             </Show>

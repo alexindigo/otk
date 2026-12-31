@@ -26,6 +26,9 @@ export class DigestProgress {
   >();
   #scopes = new Map<string | undefined, ProgressFacts>();
   #complete = false;
+  // Initial readiness is monotone; the live queue can requeue ready rows.
+  #initialPending = new Map<string, string>();
+  #settled = new Set<string | undefined>();
   constructor(readonly generation: string, readonly now = Date.now) {
     this.#scope(undefined);
   }
@@ -47,6 +50,7 @@ export class DigestProgress {
         advanced: now,
       };
       this.#scopes.set(directory, value);
+      if (this.#settled.has(undefined)) this.#settled.add(directory);
     }
     return value;
   }
@@ -57,9 +61,14 @@ export class DigestProgress {
       previous.messages === messages
     ) return;
     if (previous) this.#contribute(previous, -1);
+    if (ready) this.#initialPending.delete(id);
+    else if (
+      !previous && !this.#complete || this.#initialPending.has(id)
+    ) this.#initialPending.set(id, directory);
     const next = { directory, ready, messages };
     this.#rows.set(id, next);
     this.#contribute(next, 1);
+    this.#settle();
   }
   update(
     id: string,
@@ -73,7 +82,9 @@ export class DigestProgress {
     const row = this.#rows.get(id);
     if (row) {
       this.#rows.delete(id);
+      this.#initialPending.delete(id);
       this.#contribute(row, -1);
+      this.#settle();
     }
   }
   #contribute(
@@ -91,9 +102,21 @@ export class DigestProgress {
   }
   complete(): void {
     this.#complete = true;
+    this.#settle();
+  }
+  #settle(): void {
+    if (!this.#complete) return;
+    const pending = new Set(this.#initialPending.values());
+    for (const key of this.#scopes.keys()) {
+      if (key === undefined ? !pending.size : !pending.has(key)) {
+        this.#settled.add(key);
+      }
+    }
   }
   enumerate(): void {
-    this.#complete = false;
+    // Refresh scans are not a new initial-discovery lifetime. Only a new
+    // DigestProgress owner/generation starts with an unknown total.
+    if (!this.#complete) this.#scope(undefined);
   }
   chunk(directory: string | undefined, activeMs: number): void {
     for (
@@ -108,15 +131,23 @@ export class DigestProgress {
     }
   }
   values(wait?: string): ProgressFacts[] {
-    return [...this.#scopes.values()].map((scope) => ({
-      ...scope,
-      eligible: this.#complete ? scope.eligible ?? 0 : null,
-      phase: !this.#complete && !scope.queued
-        ? "enumerating"
-        : scope.queued
+    return [...this.#scopes.values()].map((scope) => {
+      const discovery = this.#settled.has(scope.directory)
+        ? "complete"
+        : this.#complete
         ? "summaries"
-        : "ready",
-      wait: scope.queued || !this.#complete ? wait : undefined,
-    }));
+        : "enumerating";
+      return {
+        ...scope,
+        discovery,
+        eligible: this.#complete ? scope.eligible ?? 0 : null,
+        phase: !this.#complete && !scope.queued
+          ? "enumerating"
+          : scope.queued
+          ? "summaries"
+          : "ready",
+        wait: scope.queued || !this.#complete ? wait : undefined,
+      };
+    });
   }
 }

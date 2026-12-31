@@ -15,14 +15,25 @@ export function turnFailure(
 ): TurnFailure | undefined {
   if (stopReason === "refusal") return quotaFailure;
   if (stopReason !== "end_turn" || !lastText) return;
+  return classifyAntigravityFailureText(lastText);
+}
+
+/** Only native failure banners, not quoted errors inside ordinary prose. */
+export function classifyAntigravityFailureText(
+  text: string,
+): TurnFailure | undefined {
+  const lastText = text.trim();
   if (
     /^QUOTA_EXHAUSTED\b/.test(lastText) ||
     /^Error:\s*(?:QUOTA_EXHAUSTED|Quota exhausted)\b/i.test(lastText)
   ) return quotaFailure;
-  if (/^Antigravity (?:error|request failed):/i.test(lastText)) {
+  if (
+    /^(?:Antigravity (?:error|request failed):|(?:Error:\s*)?failed to construct [^:\n]+:)/i
+      .test(lastText)
+  ) {
     return {
       kind: "native",
-      message: "Antigravity reported a request failure.",
+      message: lastText.split("\n", 1)[0],
     };
   }
 }

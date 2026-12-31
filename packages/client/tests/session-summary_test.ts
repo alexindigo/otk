@@ -197,3 +197,35 @@ Deno.test("deleted facts share display money and exact accessibility, and cost o
     false,
   );
 });
+
+Deno.test("deleted session metadata omits legacy empty model labels", () => {
+  const entry = shellEntry("tstv1-one");
+  entry.digest.last = knownDerived(
+    {
+      callID: null,
+      model: { provider: "provider", model: "" },
+    },
+    "session",
+    1,
+  );
+  assertEquals(
+    deletedFacts(entry, false, String).some((fact) =>
+      fact.label === "Last model"
+    ),
+    false,
+  );
+  entry.digest.last = knownDerived(
+    {
+      callID: "reported",
+      model: { provider: "provider", model: "reported" },
+    },
+    "session",
+    2,
+  );
+  assertEquals(
+    deletedFacts(entry, false, String).find((fact) =>
+      fact.label === "Last model"
+    )?.value,
+    "provider/reported",
+  );
+});

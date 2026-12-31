@@ -39,8 +39,8 @@
   --connection-light-disconnected: var(--otk-connection-disconnected);
   --connection-light-error: var(--otk-connection-error);
   --toast-system-width: calc(360 * var(--otk-unit));
-  --font-ui: "IBM Plex Sans", sans-serif;
-  --font-mono: "IBM Plex Mono", monospace;
+  --font-ui: "IBM Plex Sans", "IBM Plex Sans JP", "Noto Sans CJK JP", "Noto Sans CJK SC", "Noto Sans CJK KR", "Hiragino Sans", sans-serif;
+  --font-mono: "IBM Plex Mono", "IBM Plex Sans JP", "Noto Sans Mono CJK JP", "Noto Sans CJK JP", "Noto Sans CJK SC", "Noto Sans CJK KR", "Hiragino Sans", monospace;
   --radius-control: calc(8 * var(--otk-unit));
   --radius-row: calc(8 * var(--otk-unit));
   --radius-inline-code: calc(5 * var(--otk-unit));
