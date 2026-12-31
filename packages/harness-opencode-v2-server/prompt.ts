@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { RequestOrigin } from "./native-operation.ts";
-import type { PromptDeliveryFact } from "@otk/contract";
+import type { PromptDeliveryFact, SessionFact } from "@otk/contract";
 import { promptPost } from "./native-operation.ts";
 import { MAX_UPLOAD_BYTES, uploadSize } from "./native-upload.ts";
 import {
@@ -25,8 +25,40 @@ import { opencodeV2SessionID as ids } from "./ids.ts";
 import { interrupt } from "./interrupt.ts";
 import { Messages } from "./messages.ts";
 import { applySelection } from "./selection.ts";
+import type { NativeSession } from "./metadata.ts";
 type NativeInput = Parameters<OpenCodeClient["session"]["prompt"]>[0];
 type Prepared = Pick<NativeInput, "text" | "files" | "agents">;
+
+/** Scalar metadata only: staged previews are still resolved by the read owner. */
+export function promptPreflightSnapshot(raw: NativeSession): SessionFact {
+  return {
+    id: ids.encode(raw.id) as SessionFact["id"],
+    workspace: { kind: "directory", path: raw.location.directory },
+    title: raw.title ?? "",
+    created: raw.time?.created ?? 0,
+    updated: raw.time?.updated ?? 0,
+    ...(raw.revert
+      ? {
+        revert: { boundaryID: raw.revert.messageID, messageIDs: [], files: [] },
+      }
+      : {}),
+  };
+}
+
+/** Timing observes work and failures; it never changes readiness or admission. */
+export async function measureHandoffStage<T>(
+  operation: ActionOperation | undefined,
+  stage: Parameters<NonNullable<ActionOperation["handoffTiming"]>>[0],
+  work: () => Promise<T>,
+  now: () => number = () => performance.now(),
+): Promise<T> {
+  const start = now();
+  try {
+    return await work();
+  } finally {
+    operation?.handoffTiming?.(stage, Math.max(0, now() - start));
+  }
+}
 
 /** Bound best-effort post-admission work to the client's finite request budget. */
 export function postAdmissionBudget(
@@ -380,65 +412,119 @@ export class V2Prompt {
   ): Promise<PromptReceipt | PromptBlocked> {
     const native = ids.decode(input.sessionID),
       client = this.client();
+    const started = performance.now();
     const work = client.sequence(native, async () => {
       client.signal.throwIfAborted();
       operation?.signal.throwIfAborted();
-      const session = await client.read(
-        (api) => api.session.get({ sessionID: native }),
-        operation?.signal,
-        "control",
-      );
-      const prepared = await preparePrompt(
-        input.parts,
-        session.location.directory,
-        this.policy,
-        operation?.signal,
-      );
+      operation?.handoffTiming?.("preflightMs", performance.now() - started);
+      const readScalar = () =>
+        measureHandoffStage(operation, "preflightMs", () =>
+          client.read(
+            (api) => api.session.get({ sessionID: native }),
+            operation?.signal,
+            "control",
+          ));
+      // Only path attachments need a location before preparation. Text, inline
+      // bytes and mentions prepare before the one fresh final scalar read.
+      const location = input.parts.some((part) =>
+          part.kind === "file" && part.source === "path"
+        )
+        ? await readScalar()
+        : undefined;
+      const prepared = await measureHandoffStage(operation, "preflightMs", () =>
+        preparePrompt(
+          input.parts,
+          location?.location.directory ?? "",
+          this.policy,
+          operation?.signal,
+        ));
+      const origin = operation?.key?.origin;
+      if (this.submitted && origin) {
+        await measureHandoffStage(operation, "provenanceMs", () =>
+          this.submitted!(input.sessionID, input.messageID, origin));
+      }
+      const session = await readScalar();
+      let snapshot: NativeSession | undefined = session;
+      const invalidateSnapshot = () => {
+        snapshot = undefined;
+      };
+      const fenced = operation?.promptSnapshot
+        ? {
+          ...operation,
+          async beforeEffect() {
+            const current = snapshot ?? await readScalar();
+            snapshot = undefined;
+            await operation.promptSnapshot!(promptPreflightSnapshot(current));
+            await operation.beforeEffect();
+          },
+        }
+        : operation;
       // An interrupted V2 turn can retain its busy timestamp indefinitely.
       // Only the live roster can fence a selection change or choose delivery.
-      const busy = async () =>
-        Object.hasOwn(
+      const busy = async () => {
+        invalidateSnapshot();
+        return Object.hasOwn(
           await client.read(
-            (api) => api.session.active({ signal: operation?.signal }),
+            (api) =>
+              api.session.active({ signal: operation?.signal }),
             operation?.signal,
             "control",
           ),
           native,
         );
+      };
       // A drain is an immediate handoff when idle, not a second FIFO. A native
       // run racing it may accept a same-selection prompt in its own inbox.
       const effective = input.delivery === "idle" ? undefined : input.delivery;
       const id = input.messageID;
       try {
-        await this.#select(input, session, operation, busy);
+        await measureHandoffStage(operation, "selectionMs", () =>
+          this.#select(input, session, fenced, busy, invalidateSnapshot));
       } catch (cause) {
         // A real selection change waits for a quiet session. Nothing was
         // posted: this is a proven no-admission outcome, returned so that no
         // wrapper can record it as a failure (addendum 4).
-        if (!selectionRefusedBusy(cause)) throw cause;
+        if (!selectionRefusedBusy(cause)) {
+          throw cause;
+        }
         return {
           state: "blocked",
           messageID: id,
           blocker: "selection-needs-idle",
         } satisfies PromptBlocked;
       }
-      const origin = operation?.key?.origin;
-      if (this.submitted && origin) {
-        await this.submitted(input.sessionID, id, origin);
-      }
       const delivery = input.delivery === "idle" && await busy()
         ? "queue"
         : effective;
-      const admitted = await client.effect(
-        (api) =>
-          api.session.prompt({
-            sessionID: native,
-            id,
-            ...prepared,
-            ...(delivery ? { delivery } : {}),
-          }),
-        promptPost(operation),
-      );
+      const post = promptPost(fenced);
+      let postStarted: number | undefined;
+      const postOperation = post && {
+        ...post,
+        async beforeEffect() {
+          await post.beforeEffect();
+          postStarted = performance.now();
+        },
+      };
+      let admitted: Awaited<ReturnType<OpenCodeClient["session"]["prompt"]>>;
+      try {
+        if (!postOperation) {
+          postStarted = performance.now();
+        }
+        admitted = await client.effect(
+          (api) =>
+            api.session.prompt({
+              sessionID: native,
+              id,
+              ...prepared,
+              ...(delivery ? { delivery } : {}),
+            }),
+          postOperation,
+        );
+      } finally {
+        if (postStarted !== undefined) {
+          operation?.handoffTiming?.("postMs", performance.now() - postStarted);
+        }
+      }
       if (delivery === "steer" && admitted?.delivery === "steer") {
         await this.#backgroundBlockingWork(client, native, operation);
       }
@@ -487,6 +573,7 @@ export class V2Prompt {
     session: Parameters<typeof applySelection>[1],
     operation: ActionOperation | undefined,
     busy: () => Promise<boolean>,
+    invalidateSnapshot: () => void,
   ): Promise<void> {
     const client = this.client();
     await applySelection(
@@ -514,9 +601,12 @@ export class V2Prompt {
       },
       input.delivery === "idle" || input.delivery === "queue"
         ? async () => {
+          invalidateSnapshot();
           const inbox = await this.reader.inbox(
             input.sessionID,
             operation?.signal ?? client.signal,
+            undefined,
+            "send",
           );
           if (
             inbox.state !== "available" ||
@@ -525,6 +615,8 @@ export class V2Prompt {
           ) throw new SelectionBlocked();
         }
         : undefined,
+      "send",
+      invalidateSnapshot,
     );
   }
   abort(id: string, operation?: ActionOperation): Promise<void> {

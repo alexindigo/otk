@@ -10,7 +10,7 @@ import type { ProjectEditRequestReceipts } from "./project-edit.ts";
 import type { TerminalRequestReceipts } from "./terminals.ts";
 import type { TargetsRequestReceipts } from "./targets.ts";
 import { isSessionID } from "./session-id.ts";
-import type { ModelRef } from "./content.ts";
+import type { ContentSession, ModelRef } from "./content.ts";
 /** Additive request services. Wire composition selects these at activation. */
 export interface RequestWindow {
   id: string;
@@ -244,7 +244,12 @@ export interface OperationContext {
   progress(value: RequestProgress): void;
   beforeEffect(): Promise<void>;
   /** A prompt-only fence, after preparation and immediately before admission. */
-  beforePrompt?(): Promise<void>;
+  beforePrompt?(session?: ContentSession): Promise<void>;
+  /** Volatile adapter handoff measurements, never receipt or prompt content. */
+  handoffTiming?(
+    stage: "preflightMs" | "selectionMs" | "provenanceMs" | "postMs",
+    ms: number,
+  ): void;
   checkpoint(kind: string, receipt: ReceiptData): Promise<void>;
   /** Yield execution/interactive pressure, then re-queue when readiness/I/O settles. */
   wait?<T>(readiness: Promise<T>): Promise<T>;
