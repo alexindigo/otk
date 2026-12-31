@@ -14,6 +14,33 @@ type Kind = "permission" | "question" | "form";
 const prefix = "otk-request:";
 type Witness = Pick<InstancePublication, "instanceID" | "generation">;
 
+/** Decode the native request target from a persisted admitted handle.
+ * Used only during recovery of already-dispatched receipts after restart,
+ * when the ephemeral HMAC key and instance generation have rotated. */
+export function admittedHandleTarget(
+  kind: Kind,
+  handle: string,
+): { id: string; instance?: string } | undefined {
+  if (!handle) return undefined;
+  if (!handle.startsWith(prefix)) return { id: handle };
+  const sep = handle.indexOf(":", prefix.length);
+  if (sep < 0) return undefined;
+  try {
+    const tuple = parseJson(handle.slice(sep + 1));
+    if (!Array.isArray(tuple) || tuple.length !== 4) return undefined;
+    const [instance, generation, scope, id] = tuple;
+    if (
+      typeof instance !== "string" || !instance ||
+      typeof generation !== "number" ||
+      scope !== kind ||
+      typeof id !== "string" || !id
+    ) return undefined;
+    return { id, instance };
+  } catch {
+    return undefined;
+  }
+}
+
 /** Opaque to clients; an instance generation pins the native target. Native
  * adapters remain authoritative about whether the exact input is still pending.
  * The existing singleton IDs remain byte-for-byte unchanged. */
