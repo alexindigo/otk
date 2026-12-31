@@ -1107,7 +1107,7 @@ Deno.test("ACP catalogs.directory serves cached configOptions from storage witho
     );
     await catalogs.refresh(directory, controller.signal, ["models"]);
     assertEquals(peer.methods.includes("session/new"), false);
-    assertEquals(initial.values.models?.state, "unavailable");
+    assertEquals(initial.values.models?.state, "digesting");
     assertEquals(initial.values.models?.value, undefined);
     assertEquals(initial.values.agents?.state, "ready");
     assertEquals(initial.values.agents?.value, []);

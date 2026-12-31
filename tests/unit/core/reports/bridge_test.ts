@@ -36,12 +36,12 @@ import { UsageLedger } from "@otk/protocol";
 const session = "tstv1-a" as SessionID;
 const other = "tstv1-b" as SessionID;
 
-Deno.test("hosted usage emits only attributed calls while normalizing legacy empty models", () => {
+Deno.test("hosted usage preserves totals while normalizing missing and legacy empty models", () => {
   const call = {
     id: "reply",
     turnID: "prompt",
-    tokens: { input: 2, output: 3, reasoning: 0, cache: { read: 0, write: 0 } },
-    cost: null,
+    tokens: { input: 2, output: 3, reasoning: 1, cache: { read: 4, write: 5 } },
+    cost: 0.5,
     completed: true,
   };
   const model = { provider: "provider", model: "reported" };
@@ -51,16 +51,31 @@ Deno.test("hosted usage emits only attributed calls while normalizing legacy emp
     { ...call, id: "known", model },
   ]).detail("prompt");
   const facts = usageReadFacts(detail);
-  assertEquals(facts.calls.map(({ id }) => id), ["known"]);
-  assertEquals(facts.calls[0].model, model);
+  assertEquals(facts.calls.map(({ id }) => id), ["empty", "known", "reply"]);
+  assertEquals(facts.calls[0].model, { model: "" });
+  assertEquals(facts.calls[1].model, model);
+  assertEquals(facts.calls[2].model, { model: "" });
   const restored = usageSnapshot(session, "prompt", facts, 1);
-  assertEquals(restored.calls[0].model, model);
-  assertEquals(restored.summary.tokens, call.tokens);
+  assertEquals(restored.calls.map(({ model }) => model), [
+    undefined,
+    model,
+    undefined,
+  ]);
+  assertEquals(restored.summary.calls, 3);
+  assertEquals(restored.summary.tokens, {
+    input: 6,
+    output: 9,
+    reasoning: 3,
+    cache: { read: 12, write: 15 },
+  });
+  assertEquals(restored.summary.cost, 1.5);
+  assertEquals(restored.summary, detail.summary);
   const legacy = usageSnapshot(session, "prompt", {
     calls: [{ ...facts.calls[0], model: { provider: "backend", model: "" } }],
   }, 2);
   assertEquals(legacy.calls[0].model, undefined);
   assertEquals(legacy.summary.tokens, call.tokens);
+  assertEquals(legacy.summary.cost, 0.5);
 });
 
 Deno.test("assistant projection omits missing and legacy empty models", () => {

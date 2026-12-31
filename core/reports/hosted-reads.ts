@@ -34,13 +34,17 @@ export function usageReadFacts(
   { calls, aggregation, summary }: TurnUsageSnapshot,
 ): UsageReadResult {
   return omitUndefined({
-    calls: calls.flatMap(function fact(
+    calls: calls.map(function fact(
       { turnID: _turnID, cost, ...call },
-    ): UsageCallFact[] {
-      // The adapter contract requires attribution; unknown protocol calls stay
-      // in the protocol ledger, not fabricated as attributed native usage.
-      if (!call.model?.model.trim()) return [];
-      return [{ ...call, model: call.model, cost: cost ?? undefined }];
+    ): UsageCallFact {
+      // The frozen contract requires a model field. Use its legacy blank
+      // representation for absent attribution, decoded by usageCall below,
+      // rather than dropping measured usage or inventing a model identity.
+      return {
+        ...call,
+        model: call.model?.model.trim() ? call.model : { model: "" },
+        cost: cost ?? undefined,
+      };
     }),
     aggregation,
     timing: summary.timing,

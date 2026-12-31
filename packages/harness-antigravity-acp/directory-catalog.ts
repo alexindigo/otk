@@ -100,7 +100,7 @@ export class DirectoryCatalog {
     this.#catalogs(catalog);
     if (!catalog.model && !catalog.mode && !catalog.thoughtLevel) return;
     const merged = directoryChoices(
-      mergeConfigCatalog(this.#cachedConfig, catalog),
+      mergeConfigCatalog(this.#cachedConfig, directoryChoices(catalog)),
     );
     const recovered = !!catalog.model?.values.length && !!this.#modelFailure;
     if (catalog.model?.values.length) this.#modelFailure = undefined;
@@ -179,9 +179,13 @@ export class DirectoryCatalog {
       paths: { style: "posix" },
       values: {
         models: {
-          state: this.#modelFailure || !this.#cachedConfig?.model?.values.length
+          state: this.#modelFailure
             ? "unavailable"
-            : "ready",
+            : this.#cachedConfig?.model?.values.length
+            ? "ready"
+            : this.#cliModelsRun
+            ? "refreshing"
+            : "unavailable",
           ...(this.#cachedConfig?.model?.values.length
             ? { value: modelCatalog(this.#cachedConfig) }
             : {}),

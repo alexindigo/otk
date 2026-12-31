@@ -456,22 +456,28 @@ export function serializeConfigCatalog(config: ConfigCatalog): {
   };
 }
 
-/** Directory discovery owns choices, never any session's active selections. */
+/** Directory discovery owns nonempty choices, never session-only selections. */
 export function directoryChoices(config: ConfigCatalog): ConfigCatalog {
   return {
     ...config,
-    model: config.model && {
-      configId: config.model.configId,
-      values: config.model.values,
-    },
-    mode: config.mode && {
-      configId: config.mode.configId,
-      values: config.mode.values,
-    },
-    thoughtLevel: config.thoughtLevel && {
-      configId: config.thoughtLevel.configId,
-      values: config.thoughtLevel.values,
-    },
+    model: config.model?.values.length
+      ? {
+        configId: config.model.configId,
+        values: config.model.values,
+      }
+      : undefined,
+    mode: config.mode?.values.length
+      ? {
+        configId: config.mode.configId,
+        values: config.mode.values,
+      }
+      : undefined,
+    thoughtLevel: config.thoughtLevel?.values.length
+      ? {
+        configId: config.thoughtLevel.configId,
+        values: config.thoughtLevel.values,
+      }
+      : undefined,
   };
 }
 

@@ -8,6 +8,7 @@ function directoryFixture() {
   let stdout = "";
   let stderr = "";
   let throws = false;
+  let probeGate: Promise<void> | undefined;
   const logs: string[] = [];
   const persisted = new Map<string, unknown>();
   const context: Context = {
@@ -67,11 +68,13 @@ function directoryFixture() {
           if (throws) throw new Error("private failure token");
           return Promise.resolve({ handle: "probe" });
         },
-        output: () =>
-          Promise.resolve({
+        output: async () => {
+          await probeGate;
+          return {
             stdout: new Response(stdout).body!,
             stderr: new Response(stderr).body!,
-          }),
+          };
+        },
       },
     },
   };
@@ -88,6 +91,11 @@ function directoryFixture() {
     logs,
     persisted,
     signal: life.signal,
+    deferProbe() {
+      const gate = Promise.withResolvers<void>();
+      probeGate = gate.promise;
+      return gate.resolve;
+    },
     output(value: string, diagnostic = "", failed = false) {
       stdout = value;
       stderr = diagnostic;
@@ -177,4 +185,59 @@ Deno.test("directory persistence and hydration never publish another session's s
     (await f.catalog.watch(f.signal)).values.models?.value?.items[0].ref.model,
     "supported",
   );
+});
+
+Deno.test("selection-only observations preserve cached directory choices without publishing selections", async () => {
+  const f = directoryFixture();
+  f.catalog.observe({
+    model: {
+      configId: "model",
+      values: [{ id: "supported", name: "Supported" }],
+    },
+    mode: { configId: "mode", values: [{ id: "agent", name: "Agent" }] },
+    thoughtLevel: {
+      configId: "thought_level",
+      values: [{ id: "high", name: "High" }],
+    },
+  });
+  const before = await f.catalog.watch(f.signal);
+  f.catalog.observe({
+    model: { configId: "model", selected: "retired", values: [] },
+    mode: { configId: "mode", selected: "other", values: [] },
+    thoughtLevel: { configId: "thought_level", selected: "low", values: [] },
+  });
+  const after = await f.catalog.watch(f.signal);
+  assertEquals(after.values.models?.state, "ready");
+  assertEquals(after, before);
+  const stored = f.persisted.get("catalogs.directory.config");
+  assertEquals(JSON.stringify(stored).includes("selected"), false);
+  f.catalog.reset();
+  await f.catalog.ensureCached(f.signal);
+  assertEquals(await f.catalog.watch(f.signal), before);
+});
+
+Deno.test("initial model probes report refreshing until discovery succeeds or fails", async () => {
+  for (const output of ["supported\tSupported", ""]) {
+    const f = directoryFixture();
+    f.output(output);
+    const release = f.deferProbe();
+    try {
+      for (let watch = 0; watch < 2; watch++) {
+        const models = (await f.catalog.watch(f.signal)).values.models;
+        assertEquals(models, { state: "refreshing" });
+      }
+    } finally {
+      release();
+      await f.catalog.fetchCliModels(f.signal);
+    }
+    const models = (await f.catalog.watch(f.signal)).values.models;
+    assertEquals(models?.state, output ? "ready" : "unavailable");
+    if (output) {
+      assertEquals(models?.value?.items[0].ref.model, "supported");
+      assertEquals(models?.failure, undefined);
+    } else {
+      assertEquals(models?.value, undefined);
+      assertEquals(models?.failure?.code, "native.unavailable");
+    }
+  }
 });
