@@ -2,6 +2,16 @@
 const exact = new Intl.NumberFormat("en-US");
 /** Exact audit counts; compact labels remain the usage formatter's concern. */
 export const exactCount = (value: number): string => exact.format(value);
+/** Unknown attribution (including legacy empty models) has no model label. */
+export function formatAssistantModelLabel(
+  ref?: { provider?: string; model?: string },
+): string | undefined {
+  const model = ref?.model?.trim();
+  if (!model) return;
+  const provider = ref?.provider?.trim();
+  return provider ? `${provider}/${model}` : model;
+}
+
 export function formatBytes(bytes: number): string {
   const units = ["B", "KB", "MB", "GB"];
   let index = 0;

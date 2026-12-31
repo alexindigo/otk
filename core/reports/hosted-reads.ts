@@ -34,8 +34,13 @@ export function usageReadFacts(
   { calls, aggregation, summary }: TurnUsageSnapshot,
 ): UsageReadResult {
   return omitUndefined({
-    calls: calls.map(function fact({ turnID: _turnID, cost, ...call }) {
-      return { ...call, cost: cost ?? undefined };
+    calls: calls.flatMap(function fact(
+      { turnID: _turnID, cost, ...call },
+    ): UsageCallFact[] {
+      // The adapter contract requires attribution; unknown protocol calls stay
+      // in the protocol ledger, not fabricated as attributed native usage.
+      if (!call.model?.model.trim()) return [];
+      return [{ ...call, model: call.model, cost: cost ?? undefined }];
     }),
     aggregation,
     timing: summary.timing,
@@ -91,7 +96,9 @@ function usageCall(turnID: string, fact: UsageCallFact): UsageCallDetail {
     id: fact.id,
     sourceOrder: fact.sourceOrder,
     turnID,
-    model: { provider: fact.model.provider ?? "", model: fact.model.model },
+    model: fact.model.model.trim()
+      ? { provider: fact.model.provider ?? "", model: fact.model.model }
+      : undefined,
     tokens: fact.tokens,
     cost: fact.cost ?? null,
     completed: fact.completed,

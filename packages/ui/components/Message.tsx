@@ -4,6 +4,7 @@ import { useOptionalSessionPorts } from "../registries/session.tsx";
 import { scopedEntityFacts } from "../entity-facts.ts";
 import "./Message.css" with { type: "text" };
 import {
+  formatAssistantModelLabel,
   isReplyTurnSettled,
   messageOutcomeAt,
   messageTimeValue,
@@ -1027,9 +1028,11 @@ export default function Message(
                             </Show>
                           }
                         >
-                          <span>
-                            {message().model.provider}/{message().model.model}
-                          </span>
+                          <Show
+                            when={formatAssistantModelLabel(message().model)}
+                          >
+                            {(label) => <span>{label()}</span>}
+                          </Show>
                           <Show when={presentation().usage}>
                             {(usage) => (
                               <MetaItem

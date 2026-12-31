@@ -1,6 +1,31 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
-import { failureState, nextRevision, turnFailure } from "../outcome.ts";
+import {
+  classifyAntigravityFailureText,
+  failureState,
+  nextRevision,
+  turnFailure,
+} from "../outcome.ts";
+
+Deno.test("ACP native executor construction failures retain the reason and fail the turn", () => {
+  const reason =
+    "failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found";
+  assertEquals(turnFailure("end_turn", reason), {
+    kind: "native",
+    message: reason,
+  });
+  assertEquals(
+    turnFailure("end_turn", "failed to construct planner: unavailable")?.kind,
+    "native",
+  );
+  assertEquals(turnFailure("end_turn", `The log said ${reason}`), undefined);
+  assertEquals(turnFailure("end_turn", `Example:\n${reason}`), undefined);
+  assertEquals(turnFailure("cancelled", reason), undefined);
+  assertEquals(classifyAntigravityFailureText(` \n${reason}\nprivate stack`), {
+    kind: "native",
+    message: reason,
+  });
+});
 
 Deno.test("ACP refusal reports quota while cancellation and ordinary replies do not fail", () => {
   assertEquals(turnFailure("refusal", undefined), {

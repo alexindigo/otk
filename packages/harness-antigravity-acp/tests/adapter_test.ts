@@ -85,6 +85,56 @@ function cliProcess(stdout: () => string | Promise<string>) {
   return { process, calls };
 }
 
+Deno.test("ACP executor model errors reach the terminal message, failure fact and failed activity", async () => {
+  const reason =
+    "failed to construct executor: unknown model key retired-model: model not found";
+  const peer = fake(false, {
+    promptOutcome: "succeeded",
+    promptWithoutReply: true,
+    beforeRequest: async (method, params, server) => {
+      if (method === "session/prompt") {
+        await server.notify({
+          sessionId: params.sessionId,
+          update: updateText("agent_message_chunk", reason),
+        });
+      }
+    },
+  });
+  peer.publishPromptUpdate.resolve();
+  peer.finishPrompt.resolve();
+  const f = fixture(peer);
+  await f.adapter.core.start(f.sink);
+  try {
+    await f.adapter.core.createSession({ directory });
+    f.adapter.core.subscriptions(id, 1);
+    await f.adapter.capabilities.prompt!.prompt({
+      sessionID: id,
+      messageID: "executor-error",
+      mode: "normal",
+      parts: [{ kind: "text", text: "Try the model" }],
+    });
+    const terminal = f.reports.flatMap((report) =>
+      report.upsert?.messages ?? []
+    )
+      .findLast((message) =>
+        message.id === "executor-error:assistant" && message.terminal
+      );
+    assertEquals(terminal?.error, { kind: "native", message: reason });
+    assertEquals(terminal?.interrupted, false);
+    const failure = f.reports.findLast((report) =>
+      report.state?.failure?.observations.length
+    )?.state?.failure;
+    assertEquals(failure?.observations[0].message, reason);
+    const activity = f.sessionReports.flatMap((report) => report.activity ?? [])
+      .findLast((activity) => activity.state === "ended");
+    assertEquals(activity?.outcome, "error");
+    assertEquals(activity?.terminal?.outcome, "failed");
+    assertEquals(activity?.cause, reason);
+  } finally {
+    await f.adapter.core.stop();
+  }
+});
+
 for (
   const [outcome, promptWithoutReply] of [
     ["succeeded", false],
@@ -577,6 +627,9 @@ Deno.test("ACP history overlays the second live turn onto persisted replay", asy
     });
     const replayed = (await core.listMessages(id, {})).items;
     assertEquals(replayed.length, 2);
+    const historicalReply = replayed[1];
+    assert(historicalReply.role === "assistant");
+    assertEquals(historicalReply.model, undefined);
 
     const pending = prompt.prompt({
       sessionID: id,
@@ -609,6 +662,10 @@ Deno.test("ACP history overlays the second live turn onto persisted replay", asy
     assert(live.items.at(-2)!.time.created > 0);
     const reply = live.items.at(-1);
     assert(reply?.role === "assistant");
+    assertEquals(reply.model, {
+      provider: "antigravity",
+      model: "fixture-base",
+    });
     assertEquals(reply.replyTo, "second-turn");
     assertEquals(live.items.map(({ sourceOrder }) => sourceOrder), [
       0,
@@ -629,6 +686,53 @@ Deno.test("ACP history overlays the second live turn onto persisted replay", asy
     assertEquals(f.invalidations, []);
   } finally {
     await core.stop();
+  }
+});
+
+Deno.test("ACP replay before catalog arrival stays unattributed on repeated reads and stale selections allow explicit replacement", async () => {
+  const peer = fake(false, {
+    initialModel: "retired-model",
+    extraSessions: [{ sessionId: ids.decode(id), cwd: directory }],
+    beforeRequest: async (method, params, server) => {
+      if (method !== "session/load") return;
+      await server.notify({
+        sessionId: params.sessionId,
+        update: updateText("agent_message_chunk", "Historical reply"),
+      });
+    },
+  });
+  const f = fixture(peer);
+  await f.adapter.core.start(f.sink);
+  try {
+    for (let read = 0; read < 2; read++) {
+      const page = await f.adapter.core.listMessages(id, {});
+      const reply = page.items[0];
+      assert(reply.role === "assistant");
+      assertEquals(reply.model, undefined);
+    }
+    const session = await f.adapter.core.getSession(id);
+    assertEquals(session.selection?.model, {
+      provider: "antigravity",
+      model: "retired-model",
+    });
+    await f.adapter.capabilities.prompt!.prompt({
+      sessionID: id,
+      messageID: "replacement-turn",
+      mode: "normal",
+      model: { provider: "antigravity", model: "fixture-base" },
+      selectionEdits: ["model"],
+      parts: [{ kind: "text", text: "No tool" }],
+    });
+    assertEquals(peer.configCalls, [{
+      configId: "selected-model",
+      value: "fixture-base",
+    }]);
+    assertEquals((await f.adapter.core.getSession(id)).selection?.model, {
+      provider: "antigravity",
+      model: "fixture-base",
+    });
+  } finally {
+    await f.adapter.core.stop();
   }
 });
 
@@ -949,13 +1053,13 @@ Deno.test("ACP CLI model parser trims TSV, skips malformed rows, and keeps the f
     mode: undefined,
   });
   assertEquals(parseCliModels(stdout, undefined, "missing"), {
-    model: { configId: "model", values },
+    model: { configId: "model", selected: "missing", values },
     mode: undefined,
   });
   assertEquals(parseCliModels("\nNot signed in\r\n\t\n"), undefined);
 });
 
-Deno.test("ACP CLI model merge preserves native controls and only retains a selection that is still offered", () => {
+Deno.test("ACP CLI model merge preserves native controls and unavailable selections", () => {
   const previous = configCatalog({ configOptions: nativeConfig });
   const fresh = parseCliModels(
     "fixture-base\tRenamed model\nnew\tNew model\n",
@@ -974,6 +1078,7 @@ Deno.test("ACP CLI model merge preserves native controls and only retains a sele
   assertEquals(mergeCliModels(previous, replacement), {
     model: {
       configId: "selected-model",
+      selected: "fixture-base",
       values: replacement.model!.values,
     },
     mode: previous.mode,
@@ -1002,8 +1107,8 @@ Deno.test("ACP catalogs.directory serves cached configOptions from storage witho
     );
     await catalogs.refresh(directory, controller.signal, ["models"]);
     assertEquals(peer.methods.includes("session/new"), false);
-    assertEquals(initial.values.models?.state, "ready");
-    assertEquals(initial.values.models?.value?.providers, []);
+    assertEquals(initial.values.models?.state, "unavailable");
+    assertEquals(initial.values.models?.value, undefined);
     assertEquals(initial.values.agents?.state, "ready");
     assertEquals(initial.values.agents?.value, []);
 
@@ -1027,7 +1132,8 @@ Deno.test("ACP catalogs.directory serves cached configOptions from storage witho
       () => {},
       controller.signal,
     );
-    assertEquals(afterCreate.values.models?.state, "ready");
+    // A failed refresh keeps cached choices, but is not a successful probe.
+    assertEquals(afterCreate.values.models?.state, "unavailable");
     assertEquals(
       afterCreate.values.models?.value?.providers[0]?.models.map((m) => m.id),
       ["fixture-base"],
@@ -1216,13 +1322,11 @@ Deno.test("ACP refresh replaces cached free-tier models and publishes all 14 Tea
     assertEquals(store.entries.get(key), {
       model: {
         configId: "selected-model",
-        selected: "gemini-4-hydrogen",
         values: expectedFolded,
       },
-      mode,
+      mode: { configId: mode.configId, values: mode.values },
       thoughtLevel: {
         configId: "thought_level",
-        selected: "high",
         values: [{ id: "high", name: "high" }],
       },
       variantsByModel: {
@@ -1579,7 +1683,7 @@ Deno.test("ACP adapter normalizes stale cached flat combined model IDs on startu
         ?.variants,
       [],
     );
-    assertEquals(watched.values.models?.value?.defaultVariant, "high");
+    assertEquals(watched.values.models?.value?.defaultVariant, undefined);
   } finally {
     controller.abort();
     await f.adapter.core.stop();

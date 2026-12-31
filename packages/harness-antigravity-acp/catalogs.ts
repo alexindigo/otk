@@ -114,8 +114,8 @@ function parseSelect(raw: unknown): Select | undefined {
     const parsed = parseChoice(item);
     return parsed ? [parsed] : [];
   });
-  if (!values.length) return undefined;
   const selected = text(row.selected);
+  if (!values.length && !selected) return undefined;
   return selected === undefined
     ? { configId, values }
     : { configId, selected, values };
@@ -157,8 +157,8 @@ export function configCatalog(
     const option = object(row), configId = text(option?.id);
     if (!configId || option?.type !== "select") continue;
     const values = choices(option.options);
-    if (!values.length) continue;
     const selected = text(option.currentValue);
+    if (!values.length && !selected) continue;
     const select: Select = selected === undefined
       ? { configId, values }
       : { configId, selected, values };
@@ -258,7 +258,7 @@ export function parseCliModels(
   }
   const hasVariants = Object.keys(variantsByModel).length > 0;
 
-  let resolvedSelected: string | undefined;
+  let resolvedSelected = selected;
   let selectedVariant: string | undefined;
   if (selected) {
     if (baseMap.has(selected)) {
@@ -302,7 +302,7 @@ export function mergeCliModels(
   const configId = previous.model?.configId ?? cli.model.configId;
 
   const prevSelected = previous.model?.selected;
-  let selected: string | undefined;
+  let selected = prevSelected;
   let legacySelectedVariant: string | undefined;
   if (prevSelected) {
     if (offeredIds.has(prevSelected)) {
@@ -398,7 +398,7 @@ export function normalizeLegacyFlatCatalog(
     if (sorted.length) variantsByModel[modelId] = sorted;
   }
 
-  let selected: string | undefined;
+  let selected = catalog.model.selected;
   let selectedVariant: string | undefined;
   if (catalog.model.selected) {
     if (baseMap.has(catalog.model.selected)) {
@@ -453,6 +453,25 @@ export function serializeConfigCatalog(config: ConfigCatalog): {
     ...(config.mode ? { mode: config.mode } : {}),
     ...(config.thoughtLevel ? { thoughtLevel: config.thoughtLevel } : {}),
     ...(variantsByModel ? { variantsByModel } : {}),
+  };
+}
+
+/** Directory discovery owns choices, never any session's active selections. */
+export function directoryChoices(config: ConfigCatalog): ConfigCatalog {
+  return {
+    ...config,
+    model: config.model && {
+      configId: config.model.configId,
+      values: config.model.values,
+    },
+    mode: config.mode && {
+      configId: config.mode.configId,
+      values: config.mode.values,
+    },
+    thoughtLevel: config.thoughtLevel && {
+      configId: config.thoughtLevel.configId,
+      values: config.thoughtLevel.values,
+    },
   };
 }
 
