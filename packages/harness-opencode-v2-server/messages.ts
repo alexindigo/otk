@@ -220,6 +220,7 @@ function exactMissingMessage(cause: unknown, sessionID: string, id: string) {
 export class Messages {
   /** Capability absence belongs to one endpoint generation, not one page. */
   #unsupportedInbox = new WeakMap<V2Client, OperationFailure>();
+  #supportedInbox = new WeakSet<V2Client>();
   #inboxProbe = new WeakMap<V2Client, Promise<void>>();
   #anchoredPaging = new WeakMap<V2Client, boolean>();
   constructor(readonly client: () => V2Client) {}
@@ -237,12 +238,15 @@ export class Messages {
     id: string,
     signal: AbortSignal,
     imageBudget?: number,
+    purpose?: "send",
   ): Promise<InboxRead> {
     ids.decode(id);
     signal.throwIfAborted();
     const client = this.client();
     // Concurrent session acquisitions share capability discovery, never bodies.
-    const pending = this.#inboxProbe.get(client);
+    const pending = !this.#supportedInbox.has(client)
+      ? this.#inboxProbe.get(client)
+      : undefined;
     if (pending) {
       let abort!: () => void;
       const waiting = new Promise<void>((resolve, reject) => {
@@ -263,7 +267,8 @@ export class Messages {
       client.signal.throwIfAborted();
       return { state: "unsupported", diagnosticID: unsupported.diagnosticID };
     }
-    const reading = this.#inbox(id, signal, client, imageBudget);
+    const reading = this.#inbox(id, signal, client, imageBudget, purpose);
+    if (this.#supportedInbox.has(client)) return await reading;
     const probe = reading.then(() => {}, () => {});
     this.#inboxProbe.set(client, probe);
     try {
@@ -279,18 +284,24 @@ export class Messages {
     signal: AbortSignal,
     client: V2Client,
     imageBudget?: number,
+    purpose?: "send",
   ): Promise<InboxRead> {
     try {
       const items = await client.read(
         (api) =>
           api.session.inbox.list({ sessionID: ids.decode(id) }, { signal }),
         signal,
-        imageBudget === undefined ? "interactive" : "bulk",
+        purpose === "send"
+          ? "control"
+          : imageBudget === undefined
+          ? "interactive"
+          : "bulk",
         imageBudget === undefined
           ? undefined
           : (response) =>
             boundImageResponse(response, imageEncodedLimit(imageBudget)),
       );
+      this.#supportedInbox.add(client);
       return { state: "available", items };
     } catch (cause) {
       // Native missing-session tags are classified separately by V2Client. Only

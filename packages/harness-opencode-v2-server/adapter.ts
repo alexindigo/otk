@@ -1402,6 +1402,12 @@ export class OpencodeV2ServerAdapter implements Adapter {
     try {
       return await run();
     } catch (cause) {
+      // The core's pre-POST consent/admission check retained custody and
+      // deliberately performed no effect. It is not a native failure record.
+      if (
+        kind === "prompt" && cause instanceof OperationFailure &&
+        cause.code === "prompt.branch-held"
+      ) throw cause;
       let error =
         cause instanceof HarnessError && cause.code === "authentication"
           ? new OperationFailure("rejected", cause.code, cause, cause.facts)

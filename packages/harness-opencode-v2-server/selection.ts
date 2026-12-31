@@ -71,13 +71,16 @@ async function nativeAgents(
   client: V2Client,
   session: NativeSession,
   signal?: AbortSignal,
+  purpose?: "send",
+  onRead?: () => void,
 ) {
+  onRead?.();
   return (await readWithLocationFallback(
     (location) =>
       client.read(
         (api) => api.agent.list(location ? { location } : {}, { signal }),
         signal,
-        "interactive",
+        purpose === "send" ? "control" : "interactive",
       ),
     session.location?.directory,
   )).data ?? [];
@@ -91,12 +94,14 @@ export async function nativeApplied(
   client: V2Client,
   session: NativeSession,
   operation?: ActionOperation,
+  purpose?: "send",
+  onRead?: () => void,
 ): Promise<AppliedSelection> {
   const applied = appliedSelection(session);
   if (applied.model) return applied;
   const signal = operation?.signal;
   const configured = runningAgent(
-    await nativeAgents(client, session, signal),
+    await nativeAgents(client, session, signal, purpose, onRead),
     session.agent,
   )?.model;
   const model = configured ?? (await readWithLocationFallback(
@@ -104,7 +109,7 @@ export async function nativeApplied(
       client.read(
         (api) => api.model.default(location ? { location } : {}, { signal }),
         signal,
-        "interactive",
+        purpose === "send" ? "control" : "interactive",
       ),
     session.location?.directory,
   )).data;
@@ -128,6 +133,8 @@ export async function selectionModel(
   plan: SelectionPlan,
   operation: ActionOperation | undefined,
   applied: AppliedSelection,
+  purpose?: "send",
+  onRead?: () => void,
 ): Promise<NativeSession["model"] | undefined> {
   if (plan.variant.kind === "keep" && !plan.model) return undefined;
   const model = plan.model ??
@@ -143,7 +150,7 @@ export async function selectionModel(
     return { ...identity, variant: plan.variant.value };
   }
   const configured = runningAgent(
-    await nativeAgents(client, session, operation?.signal),
+    await nativeAgents(client, session, operation?.signal, purpose, onRead),
     plan.defaultsFrom ?? session.agent,
   )?.model;
   const variant = sameModel(configured, identity)
@@ -159,6 +166,8 @@ export async function selectionChanges(
   raw: NativeSession,
   input: SelectionRequest,
   operation: ActionOperation | undefined,
+  purpose?: "send",
+  onRead?: () => void,
 ): Promise<{ agent?: string; model?: NativeSession["model"] }> {
   const modelEdited = selectionFieldEdited(input, "model");
   // An omitted edit mask allows legacy choices, but only an explicit variant
@@ -179,12 +188,22 @@ export async function selectionChanges(
           client,
           targetAgent === raw.agent ? raw : { ...raw, agent: targetAgent },
           operation,
+          purpose,
+          onRead,
         ),
         agent: raw.agent,
       }
       : appliedSelection(raw);
   const plan = planSelection(applied, input);
-  const model = await selectionModel(client, raw, plan, operation, applied);
+  const model = await selectionModel(
+    client,
+    raw,
+    plan,
+    operation,
+    applied,
+    purpose,
+    onRead,
+  );
   if (!raw.model && model && applied.model) {
     const same = model.providerID === applied.model.provider &&
       model.id === applied.model.model &&
@@ -213,12 +232,16 @@ export async function applySelection(
     change: "agent" | "model",
   ) => Promise<void>,
   beforeChange?: () => Promise<void>,
+  purpose?: "send",
+  onRead?: () => void,
 ): Promise<NativeSession> {
   const { agent, model } = await selectionChanges(
     client,
     raw,
     input,
     operation,
+    purpose,
+    onRead,
   );
   if ((agent !== undefined || model) && beforeChange) await beforeChange();
   if (agent !== undefined) {

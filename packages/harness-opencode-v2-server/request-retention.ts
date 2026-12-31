@@ -3,6 +3,7 @@ import { parseJson } from "@otk/json";
 import type { Storage, StorageWrite } from "@otk/contract";
 import type { mapMessage } from "./classify.ts";
 import { putRecord, Records } from "./records.ts";
+import type { RequestOrigin } from "./native-operation.ts";
 
 type RetainedMessage = ReturnType<typeof mapMessage>;
 
@@ -49,6 +50,15 @@ export interface RequestRetention {
   /** Existing index positions replaced since initial insertion, per session. */
   revision(sessionID: string): Promise<number>;
   get(sessionID: string, id: string): Promise<RetainedRequest | undefined>;
+  submission(
+    sessionID: string,
+    messageID: string,
+    origin: RequestOrigin,
+  ): Promise<void>;
+  submittedOrigin(
+    sessionID: string,
+    messageID: string,
+  ): Promise<RequestOrigin | undefined>;
   put(
     value: RetainedRequest & { position: RequestPosition },
   ): Promise<RequestPosition>;
@@ -155,6 +165,8 @@ function sequenceAfter(order: number): string | null | undefined {
 }
 export class V2RequestRetention implements RequestRetention {
   readonly #records: Records;
+  /** Submission provenance has no timeline indexes or background maintenance. */
+  readonly #submissions: Records;
   constructor(
     storage?: () => Storage | undefined,
     readonly maxSettled = MAX_SETTLED_REQUESTS,
@@ -163,17 +175,60 @@ export class V2RequestRetention implements RequestRetention {
       throw new TypeError("Invalid settled request retention cap");
     }
     this.#records = new Records(storage);
+    this.#submissions = new Records(storage);
   }
   initialize(): Promise<void> {
-    return this.#records.ordered(async () => {
-      if (!this.#records.storage()) return;
-      const key = "requests/schema";
-      const previous = await this.#records.get(key);
-      if (previous !== undefined && previous !== "1") {
-        throw new Error("Unsupported V2 request schema");
-      }
-      await this.#records.persistStaged([putRecord(key, "1")]);
-    });
+    return Promise.all([
+      this.#records.ordered(async () => {
+        if (!this.#records.storage()) return;
+        const key = "requests/schema";
+        const previous = await this.#records.get(key);
+        if (previous !== undefined && previous !== "1") {
+          throw new Error("Unsupported V2 request schema");
+        }
+        await this.#records.persistStaged([putRecord(key, "1")]);
+      }),
+      this.#submissions.ordered(() =>
+        this.#submissions.storage()
+          ? this.#submissions.persistStaged([])
+          : Promise.resolve()
+      ),
+    ]).then(() => {});
+  }
+  /** Await the small durable provenance commit, never the retained-history tail. */
+  submission(
+    sessionID: string,
+    messageID: string,
+    origin: RequestOrigin,
+  ): Promise<void> {
+    return this.#submissions.ordered(() =>
+      this.#submissions.batch([
+        putRecord(
+          prefix(sessionID, "submission") + encodeURIComponent(messageID),
+          origin,
+        ),
+      ])
+    );
+  }
+  async submittedOrigin(
+    sessionID: string,
+    messageID: string,
+  ): Promise<RequestOrigin | undefined> {
+    const origin = await this.#submissions.ordered(() =>
+      this.#submissions.get(
+        prefix(sessionID, "submission") + encodeURIComponent(messageID),
+      )
+    );
+    if (origin === "composer" || origin === "palette" || origin === "api") {
+      return origin;
+    }
+    if (origin !== undefined) throw new Error("Invalid V2 submission origin");
+    // Existing installs retain the old exact-message provenance until removal.
+    const legacy = (await this.get(sessionID, `submission:${messageID}`))
+      ?.request?.origin;
+    return legacy === "composer" || legacy === "palette" || legacy === "api"
+      ? legacy
+      : undefined;
   }
   get(sessionID: string, id: string): Promise<RetainedRequest | undefined> {
     return this.#records.ordered(() => this.#read(sessionID, id));
@@ -481,52 +536,66 @@ export class V2RequestRetention implements RequestRetention {
     });
   }
   remove(sessionID: string): Promise<void> {
-    return this.#records.ordered(async () => {
-      for (
-        const kind of [
-          "identity",
-          "timeline",
-          "sequence",
-          "unanchored",
-          "cutoff",
-          "placement",
-        ]
-      ) {
+    return Promise.all([
+      this.#submissions.ordered(async () => {
         for (;;) {
-          const scope = prefix(sessionID, kind);
-          if (kind === "cutoff" || kind === "placement") {
-            const key = scope.slice(0, -1);
-            if (await this.#records.get(key) !== undefined) {
-              await this.#records.batch([{ kind: "delete", key }]);
-            }
-            break;
-          }
-          const rows = await this.#records.scan(scope, 100);
+          const rows = await this.#submissions.scan(
+            prefix(sessionID, "submission"),
+            100,
+          );
           if (!rows.length) break;
-          const writes: StorageWrite[] = [];
-          let removedSettled = 0;
-          for (const row of rows) {
-            if (kind === "identity") {
-              try {
-                const record = parseJson(row.value) as RetainedRequest;
-                const key = this.#settledKeyOf(record);
-                if (key && await this.#records.get(key) !== undefined) {
-                  writes.push({ kind: "delete", key });
-                  removedSettled++;
-                }
-              } catch { /* ignore malformed legacy row during removal */ }
-            }
-            writes.push({ kind: "delete", key: row.key });
-          }
-          if (removedSettled) {
-            await this.#adjustSettledCount(writes, -removedSettled);
-          }
-          await this.#records.batch(writes);
+          await this.#submissions.batch(
+            rows.map(({ key }) => ({ kind: "delete" as const, key })),
+          );
         }
-      }
-    });
+      }),
+      this.#records.ordered(async () => {
+        for (
+          const kind of [
+            "identity",
+            "timeline",
+            "sequence",
+            "unanchored",
+            "cutoff",
+            "placement",
+          ]
+        ) {
+          for (;;) {
+            const scope = prefix(sessionID, kind);
+            if (kind === "cutoff" || kind === "placement") {
+              const key = scope.slice(0, -1);
+              if (await this.#records.get(key) !== undefined) {
+                await this.#records.batch([{ kind: "delete", key }]);
+              }
+              break;
+            }
+            const rows = await this.#records.scan(scope, 100);
+            if (!rows.length) break;
+            const writes: StorageWrite[] = [];
+            let removedSettled = 0;
+            for (const row of rows) {
+              if (kind === "identity") {
+                try {
+                  const record = parseJson(row.value) as RetainedRequest;
+                  const key = this.#settledKeyOf(record);
+                  if (key && await this.#records.get(key) !== undefined) {
+                    writes.push({ kind: "delete", key });
+                    removedSettled++;
+                  }
+                } catch { /* ignore malformed legacy row during removal */ }
+              }
+              writes.push({ kind: "delete", key: row.key });
+            }
+            if (removedSettled) {
+              await this.#adjustSettledCount(writes, -removedSettled);
+            }
+            await this.#records.batch(writes);
+          }
+        }
+      }),
+    ]).then(() => {});
   }
-  close(): Promise<void> {
-    return this.#records.close();
+  async close(): Promise<void> {
+    await Promise.all([this.#records.close(), this.#submissions.close()]);
   }
 }
