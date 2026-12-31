@@ -64,6 +64,26 @@ export function normalizeFormEffectError(
   throw new OperationFailure("unknown", "native.unknown", cause);
 }
 
+/** Decide whether a failed or handoff-interrupted form recovery read should
+ * park on the owner's readiness edge or terminate as an unknown outcome. */
+export type FormRecoveryOwner = Pick<
+  InstanceRuntime,
+  "nativeReady" | "providerGeneration" | "nativeUnavailable"
+>;
+
+export function classifyFormRecoveryRead(
+  owner: FormRecoveryOwner | undefined,
+  beforeGeneration: string | undefined,
+  cause?: unknown,
+): "ok" | "park" | "unknown" {
+  if (!owner) return cause === undefined ? "ok" : "unknown";
+  if (owner.nativeUnavailable()) return "unknown";
+  if (!owner.nativeReady || owner.providerGeneration !== beforeGeneration) {
+    return "park";
+  }
+  return cause === undefined ? "ok" : "unknown";
+}
+
 function unknownFormOutcome(): never {
   throw new ExecutionFailure({
     code: "native.unknown",
@@ -139,26 +159,26 @@ function formExecution<P extends { requestID: string }>(
         );
       } catch (cause) {
         execution.signal.throwIfAborted();
-        if (isCancellation(cause)) throw cause;
-        if (
-          runtime && cause instanceof OperationFailure &&
-          cause.outcome === "unavailable"
-        ) {
-          throw cause;
+        if (classifyFormRecoveryRead(runtime, generation, cause) === "park") {
+          throw cause instanceof RoutedHarnessFailure &&
+              cause.outcome === "unavailable"
+            ? cause
+            : new RoutedHarnessFailure(
+              runtime!.descriptor.id,
+              new OperationFailure("unavailable", "native.unavailable", cause),
+            );
         }
         unknownFormOutcome();
       }
       execution.signal.throwIfAborted();
-      if (
-        runtime &&
-        (!runtime.nativeReady || runtime.providerGeneration !== generation)
-      ) {
-        if (runtime.nativeUnavailable()) unknownFormOutcome();
+      const readState = classifyFormRecoveryRead(runtime, generation);
+      if (readState === "park") {
         throw new RoutedHarnessFailure(
-          runtime.descriptor.id,
+          runtime!.descriptor.id,
           new OperationFailure("unavailable", "native.unavailable", undefined),
         );
       }
+      if (readState === "unknown") unknownFormOutcome();
       const state = reconcileFormInventory(rows, parsed.id);
       if (state === "absent") {
         return { state: "complete", result: null };

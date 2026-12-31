@@ -16,6 +16,7 @@ import {
   sessionOwnersMigrations,
 } from "@otk/store";
 import {
+  classifyFormRecoveryRead,
   FormsFeature,
   normalizeFormEffectError,
   reconcileFormInventory,
@@ -783,6 +784,221 @@ test("qualified multi-instance form reply reconciles against its pinned owner ac
         await run2.coordinator.stop();
         for (const runtime of run2.instances.values()) await runtime.stop();
       }
+      await db.close();
+    }
+  }
+});
+
+test("classifyFormRecoveryRead distinguishes handoff parks from same-generation and permanent failures", () => {
+  const unavailable = new OperationFailure(
+    "unavailable",
+    "native.unavailable",
+    undefined,
+  );
+  const detached = new DOMException("detached", "AbortError");
+  const permanent = new OperationFailure(
+    "rejected",
+    "instance.unavailable",
+    undefined,
+  );
+
+  assertEquals(classifyFormRecoveryRead(undefined, undefined), "ok");
+  assertEquals(
+    classifyFormRecoveryRead(undefined, undefined, unavailable),
+    "unknown",
+  );
+
+  const steady = {
+    nativeReady: true,
+    providerGeneration: "gen-1",
+    nativeUnavailable: () => undefined,
+  };
+  assertEquals(classifyFormRecoveryRead(steady, "gen-1"), "ok");
+  assertEquals(
+    classifyFormRecoveryRead(steady, "gen-1", unavailable),
+    "unknown",
+  );
+  assertEquals(classifyFormRecoveryRead(steady, "gen-1", detached), "unknown");
+  assertEquals(classifyFormRecoveryRead(steady, "gen-0"), "park");
+  assertEquals(classifyFormRecoveryRead(steady, "gen-0", detached), "park");
+
+  const reconnecting = {
+    nativeReady: false,
+    providerGeneration: "gen-1",
+    nativeUnavailable: () => undefined,
+  };
+  assertEquals(classifyFormRecoveryRead(reconnecting, "gen-1"), "park");
+  assertEquals(
+    classifyFormRecoveryRead(reconnecting, "gen-1", detached),
+    "park",
+  );
+
+  const retired = {
+    nativeReady: false,
+    providerGeneration: "gen-1",
+    nativeUnavailable: () => permanent,
+  };
+  assertEquals(classifyFormRecoveryRead(retired, "gen-1"), "unknown");
+  assertEquals(
+    classifyFormRecoveryRead(retired, "gen-1", unavailable),
+    "unknown",
+  );
+  assertEquals(
+    classifyFormRecoveryRead(retired, "gen-1", detached),
+    "unknown",
+  );
+});
+
+test("form recovery guards harness-detach AbortError and same-generation unavailable inventory reads", async () => {
+  for (
+    const scenario of [
+      "detach-handoff",
+      "detach-steady",
+      "detach-permanent",
+      "unavailable-same-generation",
+    ] as const
+  ) {
+    const db = new OtkDb(await fixture(), [
+      requestsMigrations,
+      sessionOwnersMigrations,
+    ], { busyms: 5000 });
+    const receipts = new Requests(db);
+    let sink!: HarnessSink;
+    let listAttempts = 0;
+    const ownerRef: { runtime?: InstanceRegistry["default"] } = {};
+
+    const harness = {
+      core: {
+        kind: "test",
+        start: (value: HarnessSink) => {
+          sink = value;
+          sink.connection("connected");
+          return Promise.resolve();
+        },
+        stop: () => Promise.resolve(),
+      },
+      capabilities: {
+        forms: {
+          list: async () => {
+            listAttempts++;
+            if (scenario === "detach-handoff" && listAttempts === 1) {
+              sink.connection("reconnecting");
+              throw new DOMException("harness detached", "AbortError");
+            }
+            if (scenario === "detach-steady") {
+              throw new DOMException("harness detached", "AbortError");
+            }
+            if (scenario === "detach-permanent") {
+              await ownerRef.runtime?.stop();
+              throw new DOMException("harness detached", "AbortError");
+            }
+            if (scenario === "unavailable-same-generation") {
+              throw new OperationFailure(
+                "unavailable",
+                "native.unavailable",
+                new Error("read failed on steady ready owner"),
+              );
+            }
+            return [];
+          },
+          watch: () => () => {},
+          reply: () =>
+            Promise.reject(
+              new OperationFailure(
+                "unknown",
+                "native.unknown",
+                new Error("lost"),
+              ),
+            ),
+          cancel: () => Promise.resolve(),
+        },
+      },
+    } as unknown as Harness;
+
+    const instances = new InstanceRegistry(
+      { id: "host", kind: "test" },
+      harness,
+    );
+    const runtime = instances.default;
+    ownerRef.runtime = runtime;
+    const index = new IndexStore();
+    const owners = new OwnershipMap(new SessionOwners(db), () => {});
+    index.bindProjectOwners(owners, "host");
+    const rpc = new RpcRegistry(harness, db);
+    rpc.bindSessions(instances, owners);
+    const handles = new RequestHandles(instances);
+    register(rpc, harness, handles);
+    const coordinator = new RequestCoordinator({
+      registry: rpc,
+      receipts,
+      policy: cfg().requests,
+    });
+    const connections = {
+      broadcast() {},
+      transcriptInvalidated() {},
+      content() {},
+      publishHarness() {},
+      connection() {},
+      instanceConnection() {},
+    };
+
+    try {
+      await startInstance(
+        runtime,
+        index,
+        owners,
+        connections,
+        [],
+        false,
+        handles,
+      );
+      await coordinator.start();
+      const ref = {
+        id: crypto.randomUUID(),
+        clientID: crypto.randomUUID(),
+        key: crypto.randomUUID(),
+        window: coordinator.window().id,
+      };
+      const events: RequestEvent[] = [];
+      await coordinator.accept(
+        "local",
+        {
+          t: "request",
+          ref,
+          method: "form.reply",
+          params: { requestID: "form", answer: { ready: true } },
+        },
+        makeRecipient(events),
+      );
+      await coordinator.idle();
+
+      if (scenario === "detach-handoff") {
+        assertEquals(listAttempts, 1);
+        assertEquals(
+          receipts.get({
+            principal: "local",
+            client_id: ref.clientID,
+            intent_key: ref.key,
+          })?.state,
+          "waiting",
+        );
+        sink.connection("connected");
+        coordinator.wake("host", runtime.providerGeneration);
+        await coordinator.idle();
+        assertEquals(listAttempts, 2);
+        const result = events.at(-1);
+        assert(result?.t === "request.result" && result.outcome.ok, scenario);
+        assertEquals(result.outcome.result, null);
+      } else {
+        assertEquals(listAttempts, 1, scenario);
+        const result = events.at(-1);
+        assert(result?.t === "request.result" && !result.outcome.ok, scenario);
+        assertEquals(result.outcome.error.code, "native.unknown", scenario);
+        assertEquals(result.outcome.error.retry, "none", scenario);
+      }
+    } finally {
+      await coordinator.stop();
+      await runtime.stop();
       await db.close();
     }
   }
