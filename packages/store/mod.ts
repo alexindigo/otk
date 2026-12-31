@@ -125,6 +125,7 @@ export {
 } from "./features/finishes.ts";
 export {
   type PermissionChange,
+  type PermissionJournalState,
   permissionMigrations,
   type PermissionRecord,
   PermissionStore,

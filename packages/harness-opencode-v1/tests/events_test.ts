@@ -12,6 +12,7 @@ import { fromFileUrl, join } from "@std/path";
 import { loadServiceConfig } from "../../../core/config/loader.ts";
 import { IndexStore } from "../../../core/index/store.ts";
 import { registration } from "../registration.ts";
+import { mapIndex, mergeSessionMetadataUpdate } from "../map.ts";
 import type { Envelope } from "../types.ts";
 import { cfg, fixture } from "../../../tests/support/config.ts";
 
@@ -460,6 +461,150 @@ test("adapter replays bootstrap events and invalidates streaming ownership on in
     );
   } finally {
     release(Response.json([]));
+    await adapter.core.stop();
+  }
+});
+
+test("mergeSessionMetadataUpdate preserves observed activity authority and clones attention", () => {
+  const base = mapIndex({
+    id: "ses_meta",
+    projectID: "global",
+    directory: "/project",
+    title: "Before",
+    time: { created: 1, updated: 2 },
+  });
+  base.status = "idle";
+  base.activityAuthority = "current";
+  base.attention.permissions = 1;
+  const fresh = mapIndex({
+    id: "ses_meta",
+    projectID: "global",
+    directory: "/project",
+    title: "After",
+    time: { created: 1, updated: 3 },
+  });
+  const merged = mergeSessionMetadataUpdate(fresh, base);
+  assertEquals(merged.title, "After");
+  assertEquals(merged.timeUpdated, 3);
+  assertEquals(merged.status, "idle");
+  assertEquals(merged.activityAuthority, "current");
+  assertEquals(merged.attention, base.attention);
+  merged.attention.permissions = 0;
+  assertEquals(base.attention.permissions, 1);
+  assertEquals(mergeSessionMetadataUpdate(fresh, undefined), fresh);
+});
+
+test("session.updated after session.idle preserves current activityAuthority", async () => {
+  const settings = cfg();
+  settings.harness.db = join(await fixture(), "missing.db");
+  const session = {
+    id: "ses_authority",
+    projectID: "global",
+    directory: "/project",
+    title: "Before turn",
+    time: { created: 1, updated: 1 },
+  };
+  const event = (
+    type: string,
+    properties: Record<string, unknown>,
+  ): Envelope => ({ directory: "/project", payload: { type, properties } });
+  let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
+  const send = (type: string, properties: Record<string, unknown>) =>
+    streamController?.enqueue(
+      new TextEncoder().encode(
+        `data: ${JSON.stringify(event(type, properties))}\n\n`,
+      ),
+    );
+  const fetcher: typeof fetch = (input, options) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/global/health") {
+      return Promise.resolve(Response.json({ version: "1.18.34" }));
+    }
+    if (url.pathname === "/session/status") {
+      return Promise.resolve(Response.json({}));
+    }
+    if (url.pathname === "/experimental/session") {
+      return Promise.resolve(Response.json([session]));
+    }
+    if (
+      url.pathname === "/agent" ||
+      url.pathname === "/permission" || url.pathname === "/question"
+    ) {
+      return Promise.resolve(Response.json([]));
+    }
+    assertEquals(url.pathname, "/global/event");
+    return Promise.resolve(
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            streamController = controller;
+            send("server.connected", {});
+            options?.signal?.addEventListener(
+              "abort",
+              () => controller.close(),
+              { once: true },
+            );
+          },
+        }),
+        { headers: { "content-type": "text/event-stream" } },
+      ),
+    );
+  };
+  const adapter = hostedRegistration(
+    registration(settings, fetcher),
+    settings.messages,
+    testPublication(settings.messages),
+  );
+  const index = new IndexStore();
+  const observed: IndexEntry[] = [];
+  const stopObserving = index.observe((entry) => {
+    observed.push(structuredClone(entry));
+  });
+  let bootstrapped = false;
+  adapter.core.subscriptions(opencodeV1SessionID.encode(session.id), 1);
+  try {
+    await adapter.core.start({
+      index,
+      connection: () => {},
+      indexReset: index.resetMetadata.bind(index),
+      indexUpsert: index.upsertMetadata.bind(index),
+      indexRemove: index.remove.bind(index),
+      content: () => {},
+      bootstrapComplete() {
+        bootstrapped = true;
+      },
+      invalidate() {},
+    });
+    const bootstrapDeadline = Date.now() + 2000;
+    while (!bootstrapped && Date.now() < bootstrapDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert(bootstrapped, "Expected bootstrap completion");
+    send("session.status", {
+      sessionID: session.id,
+      status: { type: "busy" },
+    });
+    send("session.idle", { sessionID: session.id });
+    send("session.updated", {
+      info: {
+        ...session,
+        title: "After turn",
+        time: { created: 1, updated: 5 },
+      },
+    });
+    const deadline = Date.now() + 2000;
+    while (
+      !observed.some((entry) => entry.title === "After turn") &&
+      Date.now() < deadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    const updated = observed.findLast((entry) => entry.title === "After turn");
+    assert(updated, "Expected session.updated publication");
+    assertEquals(updated.status, "idle");
+    assertEquals(updated.activityAuthority, "current");
+  } finally {
+    stopObserving();
     await adapter.core.stop();
   }
 });

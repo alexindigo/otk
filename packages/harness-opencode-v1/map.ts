@@ -70,6 +70,22 @@ export function mapIndex(session: Session): SessionMetadata {
     },
   };
 }
+/** Preserve observed runtime activity and authority across metadata updates. */
+export function mergeSessionMetadataUpdate(
+  mapped: SessionMetadata,
+  previous?: SessionMetadata,
+): SessionMetadata {
+  if (!previous) return mapped;
+  return {
+    ...mapped,
+    status: previous.status,
+    retry: previous.retry,
+    attention: { ...previous.attention },
+    ...(previous.activityAuthority === undefined
+      ? {}
+      : { activityAuthority: previous.activityAuthority }),
+  };
+}
 import { reportedNumber, reportedTokens } from "./usage-values.ts";
 /** Native termination evidence is separate from endpoint availability. */
 export function assistantSettled(
