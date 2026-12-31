@@ -7,6 +7,95 @@ import manifest from "./fixtures/compiled-smoke/manifest.json" with {
   type: "json",
 };
 import { activate } from "./fixtures/compiled-smoke/service.js";
+import type { SessionRecord, StopDecision } from "../../../core/plugins/rpc.ts";
+
+async function builtinSmoke(state: string): Promise<void> {
+  const catalog = new PluginCatalog(state);
+  const ready = Promise.withResolvers<void>();
+  const timer = setTimeout(
+    () => ready.reject(new Error("Built-in babysitter startup deadline")),
+    15_000,
+  );
+  let stored: SessionRecord | null = null;
+  let text: string | undefined, lastPingAt: number | undefined;
+  const host = new PluginHost({
+    catalog,
+    changed(status) {
+      if (status.status === "ready") ready.resolve();
+      if (status.status === "failed" || status.status === "degraded") {
+        ready.reject(new Error(status.lastError));
+      }
+    },
+    rpc(operation, args, authority) {
+      if (!authority.current() || authority.pluginId !== "session-babysitter") {
+        throw new Error("Unexpected built-in authority");
+      }
+      if (operation === "sessionData.get") return stored;
+      if (operation === "sessionData.set") {
+        stored = { value: args[1], revision: (stored?.revision ?? 0) + 1 };
+        return { ok: true, revision: stored.revision };
+      }
+      if (operation === "actions.commitStopDecision") {
+        const decision = args[0] as StopDecision;
+        if (decision.expectedRevision !== stored?.revision) {
+          throw new Error("Built-in state CAS mismatch");
+        }
+        text = decision.prompt?.text;
+        stored = { value: decision.statePatch, revision: stored.revision + 1 };
+        return { ok: true, revision: stored.revision, messageID: "msg_probe" };
+      }
+      if (operation === "controls.setTooltipMeta") {
+        lastPingAt = (args[2] as { lastPingAt?: number } | null)?.lastPingAt;
+        return;
+      }
+      throw new Error("Unexpected built-in RPC");
+    },
+  });
+  try {
+    const entry = (await catalog.discover()).find((entry) =>
+      entry.source === "builtin" && entry.id === "session-babysitter"
+    );
+    if (!entry || entry.error) throw new Error("Missing built-in babysitter");
+    await host.start(entry);
+    await ready.promise;
+    await host.dispatch("builtin", entry.id, "control.changed", {
+      controlID: "babysit",
+      sessionID: "smoke",
+      on: true,
+      controlRevision: 1,
+      baselineTerminal: 10,
+      at: 100,
+    }, "smoke");
+    await host.dispatch("builtin", entry.id, "session.settled", {
+      sessionID: "smoke",
+      terminal: 11,
+      outcome: "succeeded",
+      at: 200,
+      occurrenceToken: "smoke",
+      controlOn: true,
+      controlRevision: 1,
+      baselineTerminal: 10,
+    }, "smoke");
+    if (text !== "Why did you stop?") throw new Error("Built-in did not ping");
+    await host.dispatch("builtin", entry.id, "prompt.resolved", {
+      sessionID: "smoke",
+      terminal: 11,
+      occurrenceKey: "babysit:11",
+      state: "delivered",
+      at: 300,
+    }, "smoke");
+    if (lastPingAt !== 300) throw new Error("Built-in did not promote tooltip");
+    console.log(
+      JSON.stringify({
+        builtinBabysitter: "pinged-and-promoted",
+        cwd: Deno.cwd(),
+      }),
+    );
+  } finally {
+    clearTimeout(timer);
+    await host.close();
+  }
+}
 
 async function compiledSmoke(): Promise<void> {
   if (typeof activate !== "function" || manifest.id !== "compiled-smoke") {
@@ -64,6 +153,7 @@ async function compiledSmoke(): Promise<void> {
     await host.start(entry);
     await ready;
     if (!observed) throw new Error("No embedded Worker result");
+    await builtinSmoke(state);
     const probe = await sandboxProbe(state);
     if (probe.allowed !== (probe.positive && probe.denied)) {
       throw new Error("Dishonest probe result");
