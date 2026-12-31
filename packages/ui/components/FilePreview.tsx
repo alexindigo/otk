@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { Element } from "solid-js";
+import { createSignal, type Element, Show } from "solid-js";
 import { formatBytes, metaList, type PathMention } from "@otk/client";
 import { type FilePreview, MAX_PREVIEW_TEXT_BYTES } from "@otk/protocol";
 import type { FileTarget } from "../features/file-paths.tsx";
@@ -9,15 +9,26 @@ import CodeBlock from "./CodeBlock.tsx";
 import ScrollRegion from "./ScrollRegion.tsx";
 import "./FilePreview.css" with { type: "text" };
 import { FileDialogActions, FileDialogFacts } from "./FileDialogParts.tsx";
+import { PreferenceSegments } from "./PreferenceControls.tsx";
+import { canPreviewHtml, initialFilePreviewMode } from "./file-preview-mode.ts";
+export { isHtmlPreviewFile } from "./file-preview-mode.ts";
 
 type Input = {
   preview: Extract<FilePreview, { kind: "text" }>;
   line?: PathMention["line"];
   target: FileTarget;
+  url: string;
 };
 
 function FilePreviewView(props: { input: Input }): Element {
   const preview = () => props.input.preview;
+  const [mode, setMode] = createSignal(
+    initialFilePreviewMode(
+      preview().name,
+      props.input.line,
+      preview().size,
+    ),
+  );
   const marked = () => {
     const line = props.input.line;
     return line &&
@@ -28,29 +39,63 @@ function FilePreviewView(props: { input: Input }): Element {
   return (
     <ContentIdentityProvider value={props.input.target}>
       <div class="otk-file-preview">
-        <FileDialogFacts
-          path={preview().resolved}
-          facts={metaList([
-            "Text",
-            preview().truncated
-              ? `first ${formatBytes(MAX_PREVIEW_TEXT_BYTES)} of ${
-                formatBytes(preview().size)
-              }`
-              : formatBytes(preview().size),
-            marked(),
-          ])}
-        />
-        <ScrollRegion class="otk-file-preview-code">
-          <CodeBlock
-            source={{
-              kind: "file",
-              text: preview().text,
-              lang: preview().lang,
-              startLine: 1,
-            }}
-            mark={props.input.line}
+        <div class="otk-file-preview-header">
+          <div class="otk-file-preview-details">
+            <FileDialogFacts
+              path={preview().resolved}
+              facts={metaList([
+                "Text",
+                preview().truncated
+                  ? `first ${formatBytes(MAX_PREVIEW_TEXT_BYTES)} of ${
+                    formatBytes(preview().size)
+                  }`
+                  : formatBytes(preview().size),
+                marked(),
+              ])}
+            />
+          </div>
+          <Show
+            when={canPreviewHtml(
+              preview().name,
+              preview().size,
+              props.input.line,
+            )}
+          >
+            <div class="otk-file-preview-modes">
+              <PreferenceSegments
+                label="HTML view"
+                value={mode()}
+                options={[
+                  { value: "preview", label: "Preview" },
+                  { value: "source", label: "Source" },
+                ]}
+                onValue={setMode}
+              />
+            </div>
+          </Show>
+        </div>
+        <Show
+          when={mode() === "preview"}
+          fallback={
+            <ScrollRegion class="otk-file-preview-code">
+              <CodeBlock
+                source={{
+                  kind: "file",
+                  text: preview().text,
+                  lang: preview().lang,
+                  startLine: 1,
+                }}
+                mark={props.input.line}
+              />
+            </ScrollRegion>
+          }
+        >
+          <iframe
+            class="otk-file-preview-frame"
+            src={props.input.url}
+            title={preview().name}
           />
-        </ScrollRegion>
+        </Show>
       </div>
     </ContentIdentityProvider>
   );

@@ -4,6 +4,7 @@ import type { RequestMetadata } from "./request-metadata.ts";
 export const MAX_STAT_PATHS = 64;
 export const MAX_PATH_CHARS = 4096;
 export const MAX_PREVIEW_TEXT_BYTES = 256 * 1024;
+export const MAX_LOCAL_FILE_BYTES = 50 * 1024 * 1024;
 export const MAX_PREVIEW_IMAGE_BYTES = 10 * 1024 * 1024;
 export const INLINE_IMAGE_ROUTE = "inline-image";
 export const INLINE_IMAGE_TYPES = [

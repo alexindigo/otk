@@ -17,6 +17,7 @@ import {
   type FilePreview,
   type InlineImageFact,
   type InlineImageReason,
+  MAX_LOCAL_FILE_BYTES,
   MAX_PATH_CHARS,
   MAX_PREVIEW_IMAGE_BYTES,
   MAX_PREVIEW_TEXT_BYTES,
@@ -40,9 +41,14 @@ const SNIFF_BYTES = 1024;
 const STAT_MS = 1000;
 const HEADER_BYTES = 256 * 1024;
 export type ImageLimits = { maxbytes: number; maxpixels: number };
-const MAX_PDF_BYTES = 25 * 1024 * 1024;
 export type LocalFileBytes =
-  | { bytes: Uint8Array<ArrayBuffer>; mime: string; name: string; etag: string }
+  | {
+    bytes: Uint8Array<ArrayBuffer>;
+    mime: string;
+    name: string;
+    resolved: string;
+    etag: string;
+  }
   | { reason: "outside" | "denied" | "missing" | "too-large" | "binary" };
 
 function inspectImage(bytes: Uint8Array, limits: ImageLimits) {
@@ -288,6 +294,35 @@ function asText(bytes: Uint8Array, partial = false) {
   } catch {
     return;
   }
+}
+
+/** Web MIME selection never changes the shared read or filesystem boundary. */
+function webAssetMime(
+  extension: string,
+  bytes: Uint8Array,
+): string | undefined {
+  const fonts: Record<string, [string, readonly number[]]> = {
+    ".woff2": ["font/woff2", [0x77, 0x4f, 0x46, 0x32]],
+    ".woff": ["font/woff", [0x77, 0x4f, 0x46, 0x46]],
+    ".ttf": ["font/ttf", [0, 1, 0, 0]],
+    ".otf": ["font/otf", [0x4f, 0x54, 0x54, 0x4f]],
+  };
+  const font = fonts[extension];
+  if (font) {
+    return font[1].every((byte, index) => bytes[index] === byte)
+      ? font[0]
+      : undefined;
+  }
+  if (asText(bytes) === undefined) return;
+  const types: Record<string, string> = {
+    ".html": "text/html",
+    ".htm": "text/html",
+    ".css": "text/css",
+    ".js": "text/javascript",
+    ".mjs": "text/javascript",
+    ".json": "application/json",
+  };
+  return types[extension] && types[extension] + "; charset=utf-8";
 }
 
 function imageMime(bytes: Uint8Array, real: string): string | undefined {
@@ -646,8 +681,9 @@ export class LocalFiles {
   async fileBytes(
     directory: string,
     path: string,
-    limits: ImageLimits,
+    _limits: ImageLimits,
     signal?: AbortSignal,
+    raw = false,
   ): Promise<LocalFileBytes> {
     validateLocalPath(path);
     signal?.throwIfAborted();
@@ -662,11 +698,7 @@ export class LocalFiles {
       if (typeof allowed === "string") return { reason: allowed };
       const { target, scope } = allowed;
       if (!target.info.isFile) return { reason: "missing" };
-      const cap = Math.max(
-        MAX_PDF_BYTES,
-        MAX_PREVIEW_TEXT_BYTES,
-        limits.maxbytes,
-      );
+      const cap = MAX_LOCAL_FILE_BYTES;
       if (target.info.size > cap) return { reason: "too-large" };
       const opened = await read(
         target,
@@ -680,12 +712,12 @@ export class LocalFiles {
       if (size !== target.info.size || bytes.length !== size) {
         return { reason: "missing" };
       }
-      const image = inspectImage(bytes, limits);
+      const extension = extname(target.real).toLowerCase();
+      const image = imageMime(bytes, target.real);
+      const webMime = webAssetMime(extension, bytes);
       let mime: string;
-      if (image.reason === "too-many-pixels") return { reason: "too-large" };
-      if (!image.reason) {
-        if (size > limits.maxbytes) return { reason: "too-large" };
-        mime = image.mime;
+      if (image) {
+        mime = image;
       } else if (
         extname(target.real).toLowerCase() === ".pdf" &&
         bytes.subarray(0, 5).every((byte, i) =>
@@ -693,12 +725,12 @@ export class LocalFiles {
         ) &&
         bytes.length >= 5
       ) {
-        if (size > MAX_PDF_BYTES) return { reason: "too-large" };
         mime = "application/pdf";
+      } else if (webMime) {
+        mime = webMime;
       } else {
         if (asText(bytes) === undefined) return { reason: "binary" };
-        if (size > MAX_PREVIEW_TEXT_BYTES) return { reason: "too-large" };
-        // HTML, scripts and markdown are data, never application-origin code.
+        // Unrecognized text remains data, never application-origin code.
         mime = "text/plain; charset=utf-8";
       }
       const hash = await crypto.subtle.digest("SHA-256", bytes);
@@ -706,7 +738,13 @@ export class LocalFiles {
         Array.from(new Uint8Array(hash), (b) => b.toString(16).padStart(2, "0"))
           .join("")
       }"`;
-      return { bytes, mime, name: basename(target.lexical), etag };
+      return {
+        bytes,
+        mime: raw ? "text/plain; charset=utf-8" : mime,
+        name: basename(target.lexical),
+        resolved: target.real,
+        etag,
+      };
     } catch {
       signal?.throwIfAborted();
       return { reason: "missing" };

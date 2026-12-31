@@ -78,7 +78,16 @@ export function registerFileCommands(
       } else if (preview.kind === "text") {
         await commands.run("dialog.open", {
           id: "file-preview",
-          input: { preview, line: mention.line, target },
+          input: {
+            preview,
+            line: mention.line,
+            target,
+            url: localFileUrl({
+              api: connection(sidecarId).base,
+              sessionID,
+              path: mention.path,
+            }),
+          },
         });
       } else if (preview.kind === "unavailable") {
         throw new RequestFailure({
