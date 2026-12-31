@@ -95,6 +95,14 @@ export const PlusIcon = () => (
     <path d="M5 12h14M12 5v14" />
   </Icon>
 );
+export const MapIcon = () => (
+  <Icon>
+    <path
+      stroke-linejoin="round"
+      d="m3 5 6-2 6 2 6-2v16l-6 2-6-2-6 2V5Zm6-2v16m6-14v16"
+    />
+  </Icon>
+);
 export const ReloadIcon = () => (
   <Icon>
     <path d="M20 5v5h-5m5 0a8 8 0 1 0-.9 7" />

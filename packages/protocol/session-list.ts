@@ -72,10 +72,12 @@ export interface LoadChunk {
   };
 }
 /** Current-project row discovery has no status, marks, digests or history. */
-export type SessionStructure = Pick<
-  IndexMetadata,
-  "id" | "directory" | "parentID" | "title" | "hierarchy" | "timeCreated"
->;
+export type SessionStructure =
+  & Pick<
+    IndexMetadata,
+    "id" | "directory" | "parentID" | "title" | "hierarchy" | "timeCreated"
+  >
+  & { archived?: boolean };
 export type SessionListRow =
   | {
     key: string;

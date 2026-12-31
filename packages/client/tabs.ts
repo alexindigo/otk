@@ -4,6 +4,7 @@ import type {
   IndexEntry,
   IndexMetadata,
   SessionListRow,
+  SessionStructure,
   TaskRecord,
 } from "@otk/protocol";
 import {
@@ -39,6 +40,7 @@ import {
   type TaskLocation,
   type TaskNavigationView,
 } from "./task-navigation.ts";
+import { createSessionTree } from "./session-tree.ts";
 export type TabSelection = { kind: "task"; id: TaskRecord["id"] } | {
   kind: "discovered";
   sessionID?: string;
@@ -61,7 +63,7 @@ export type InboxTab =
 type TaskTab = Extract<InboxTab, { kind: "task" }>;
 type DiscoveredTab = Extract<InboxTab, { kind: "discovered" }>;
 type PendingTaskTab = TaskTab & { unsettled?: boolean; placeholder?: boolean };
-export type ProjectStripTab = PendingTaskTab | DiscoveredTab;
+export type ProjectStripTab = PendingTaskTab;
 
 /** Show known project tabs immediately rather than hiding them behind a loading spinner. */
 export function shouldShowProjectTabs(
@@ -71,18 +73,131 @@ export function shouldShowProjectTabs(
   return !membershipPending || tabCount > 0;
 }
 
-/** Apply the existing task preview without letting it reorder Discovered. */
+/** The scrollable strip contains tasks only; the Session Map has a fixed home. */
 export function projectTabStrip(
   items: readonly InboxTab[],
   preview?: (rows: readonly TaskTab[]) => readonly PendingTaskTab[],
 ): { tasks: readonly PendingTaskTab[]; tabs: readonly ProjectStripTab[] } {
   const rows = items.filter((item) => item.kind === "task");
   const tasks: readonly PendingTaskTab[] = preview?.(rows) ?? rows;
-  const tabs: readonly ProjectStripTab[] = [
-    ...tasks,
-    ...items.filter((item) => item.kind === "discovered"),
+  return { tasks, tabs: tasks };
+}
+
+export type SessionMapSession = SessionStructure & {
+  opened?: boolean;
+  archived?: boolean;
+  deleted?: unknown;
+};
+export interface ProjectSessionMap {
+  openedTasks: { task: TaskRecord; sessions: SessionMapSession[] }[];
+  tasklessOpened: SessionMapSession[];
+  discovered: SessionMapSession[];
+}
+
+/** Partition owner-current metadata and opened marks, never infer activity from
+ * a title, archive flag or the presence of a session in a native list. */
+export function projectSessionMap(
+  project: { directory: string; directories?: readonly string[] },
+  tasks: readonly TaskRecord[],
+  sessions: readonly SessionMapSession[],
+): ProjectSessionMap {
+  const scopes = new Set([project.directory, ...project.directories ?? []]);
+  const groups = publishedTaskGroups(sessions, tasks);
+  const openedTasks = tasks.filter((task) =>
+    !task.closed && scopes.has(task.directory)
+  ).toSorted((a, b) => a.order - b.order).map((task) => ({
+    task,
+    sessions: [] as SessionMapSession[],
+  }));
+  const byTask = new Map(openedTasks.map((group) => [group.task.id, group]));
+  const tasklessOpened: SessionMapSession[] = [],
+    discovered: SessionMapSession[] = [];
+  for (const session of sessions) {
+    if (session.deleted) continue;
+    const owner = groups.owners.get(session.id);
+    if (owner?.kind === "task") {
+      if (session.opened) byTask.get(owner.id)?.sessions.push(session);
+      continue;
+    }
+    if (
+      session.hierarchy?.membership?.kind !== "unassigned" ||
+      !scopes.has(session.hierarchy.rootDirectory ?? session.directory)
+    ) continue;
+    (session.opened ? tasklessOpened : discovered).push(session);
+  }
+  return { openedTasks, tasklessOpened, discovered };
+}
+
+/** Reuse the canonical tree projection for each partition. Only headings and
+ * group identities differ; session rows keep the shared row template. */
+export function sessionMapRows(
+  project: { directory: string; directories?: readonly string[] },
+  map: ProjectSessionMap,
+  query = "",
+): SessionListRow[] {
+  const tree = createSessionTree();
+  const needle = query.trim().toLocaleLowerCase();
+  const heading = (
+    group: string,
+    title: string,
+    count: number,
+  ): SessionListRow => ({
+    key: `heading:${group}`,
+    kind: "heading",
+    group,
+    title,
+    count,
+  });
+  function rows(
+    sessions: readonly SessionMapSession[],
+    tasks: readonly TaskRecord[],
+    group?: string,
+  ): SessionListRow[] {
+    const titles = new Map(
+      sessions.map((session) => [session.id, session.title]),
+    );
+    return tree.rows(
+      sessions,
+      tasks,
+      project.directory,
+      query,
+      [project.directory, ...project.directories ?? []],
+    ).map((row) =>
+      row.kind === "session"
+        ? { ...row, title: titles.get(row.id) ?? row.title }
+        : row
+    ).flatMap((row) =>
+      group ? row.kind === "session" ? [{ ...row, group }] : [] : [row]
+    );
+  }
+  const tasks = map.openedTasks.filter(({ task, sessions }) =>
+    !needle || task.name.toLocaleLowerCase().includes(needle) ||
+    sessions.some((session) =>
+      session.title.toLocaleLowerCase().includes(needle)
+    )
+  );
+  const opened = tasks.flatMap(({ task, sessions }) =>
+    sessions.length ? rows(sessions, [task]) : [heading(task.id, task.name, 0)]
+  );
+  const taskless = rows(map.tasklessOpened, [], "map-taskless");
+  const discovered = rows(map.discovered, [], "discovered");
+  return [
+    heading(
+      "map-opened-tasks",
+      "Opened tasks & their opened sessions",
+      tasks.length,
+    ),
+    ...opened,
+    heading("map-taskless", "Opened sessions (no task)", taskless.length),
+    ...taskless,
+    heading(
+      "discovered",
+      "Discovered / unassigned sessions",
+      discovered.filter((row) => row.kind === "session" && row.depth === 0)
+        .length,
+    ),
+    ...discovered,
   ];
-  return { tasks, tabs };
 }
 
 export function tabFace(

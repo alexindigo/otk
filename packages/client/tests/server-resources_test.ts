@@ -1841,6 +1841,198 @@ Deno.test("Discovered shows every published root before the session page answers
   }
 });
 
+Deno.test("Project Map shows roster-only discovery alongside opened task and taskless sessions before native paging", () => {
+  const f = fixture(), project = { sidecarId: "local", directory: "/p" };
+  const aggregate = taskEntityID("discovered", "/p");
+  const task = metadata().tasks[0];
+  const entries = [entry("session"), entry("loose")];
+  const hierarchy = projectSessionHierarchy(entries, [task]);
+  try {
+    f.resources.scope(project);
+    const epoch = f.connections.get("local")!.viewEpoch;
+    f.receive("local", {
+      t: "index.snapshot",
+      rev: 0,
+      epoch,
+      entries: entries.map((entry) => ({
+        ...entry,
+        hierarchy: hierarchy.get(entry.id),
+      })),
+    });
+    f.receive("local", {
+      t: "inbox.snapshot",
+      epoch,
+      generation: "map",
+      revision: 0,
+      inbox: {
+        ...metadata(),
+        entities: {
+          [entityKey("session", "session")]: {
+            ...sessionEntity("session", { state: "none", terminal: 0 }),
+            opened: true,
+          },
+          [entityKey("session", "loose")]: {
+            ...sessionEntity("loose", { state: "none", terminal: 0 }),
+            opened: true,
+          },
+          [entityKey("task", aggregate)]: {
+            ...presentedEntity("task", aggregate, "none"),
+            discovered: {
+              roots: 2,
+              members: 2,
+              roster: ["loose", "not-indexed"].map((id) =>
+                discoveredRoot(entry(id))
+              ),
+            },
+          },
+        },
+      },
+    });
+    const read = f.resources.projectSessionMapCollection(project);
+    assertEquals(
+      read.value?.filter((row) => row.kind === "session").map((
+        row,
+      ) => [row.key, row.group]),
+      [
+        ["session", task.id],
+        ["loose", "map-taskless"],
+        ["not-indexed", "discovered"],
+      ],
+    );
+    assertEquals(
+      f.resources.projectSessionMapCollection(project, "not-indexed").value
+        ?.filter((row) => row.kind === "session").map((row) => row.key),
+      ["not-indexed"],
+    );
+  } finally {
+    f.resources.stop();
+  }
+});
+
+for (const source of ["task", "project"] as const) {
+  Deno.test(`Project Map includes opened sessions from the ${source} list before index metadata arrives`, async () => {
+    const f = fixture(), project = { sidecarId: "local", directory: "/p" };
+    const task = metadata().tasks[0];
+    const root = { ...entry("session"), title: "Listed session" };
+    const listed = {
+      ...root,
+      hierarchy: projectSessionHierarchy([root], [task]).get(root.id),
+    };
+    const connection = f.connections.get("local")!;
+    const previous = connection.rpc.call;
+    connection.rpc.call = ((method, params, options) =>
+      method === "tasks.sessionsList"
+        ? Promise.resolve([listed]) as never
+        : previous(method, params, options)) as typeof previous;
+    try {
+      f.resources.scope(project);
+      f.receive("local", {
+        t: "inbox.snapshot",
+        epoch: connection.viewEpoch,
+        generation: "map",
+        revision: 0,
+        inbox: {
+          ...metadata(),
+          entities: {
+            ...metadata().entities,
+            [entityKey("session", root.id)]: {
+              ...sessionEntity(root.id, { state: "none", terminal: 0 }),
+              opened: true,
+            },
+          },
+        },
+      });
+      if (source === "task") {
+        await f.resources.taskSessionMap(project, task.id).settle();
+      } else {
+        f.resources.sessionCollection(project);
+        const read = f.listReads[0];
+        read.resolve({
+          items: [listed],
+          older: null,
+          load: {
+            id: read.intent!.key,
+            scope: { kind: "project-sessions", directory: "/p" },
+            boundary: { kind: "page", limit: 20 },
+            generation: "source",
+            revision: 1,
+            state: "complete",
+          },
+        });
+        await new Promise((resolve) =>
+          setTimeout(resolve, 0)
+        );
+        assertEquals(
+          f.resources.sessionCollection(project).rows.filter((row) =>
+            row.kind === "session"
+          ).map((row) => row.key),
+          [root.id],
+        );
+      }
+      assertEquals(f.index.getMetadata("local", root.id), undefined);
+      assertEquals(
+        f.resources.projectSessionMapCollection(project).value?.filter((row) =>
+          row.kind === "session"
+        ).map((row) => [row.key, row.group, row.title]),
+        [[root.id, task.id, root.title]],
+      );
+      assertEquals(
+        f.resources.projectSessionMapCollection(project, "Listed").value
+          ?.filter(
+            (row) => row.kind === "session",
+          ).map((row) => row.key),
+        [root.id],
+      );
+    } finally {
+      f.resources.stop();
+    }
+  });
+}
+
+Deno.test("Task Map resource shares acquisition, learns archive metadata and exposes failed reads for exact retry", async () => {
+  const f = fixture(), project = { sidecarId: "local", directory: "/p" };
+  const task = metadata().tasks[0];
+  const root = { ...entry("session"), archived: true };
+  let reads = 0, fail = false;
+  const connection = f.connections.get("local")!;
+  const previous = connection.rpc.call;
+  connection.rpc.call = ((method, params, options) => {
+    if (method !== "tasks.sessionsList") {
+      return previous(method, params, options);
+    }
+    reads++;
+    if (fail) return Promise.reject(new Error("Task list unavailable"));
+    return Promise.resolve([{
+      ...root,
+      hierarchy: projectSessionHierarchy([root], [task]).get(root.id),
+    }]) as never;
+  }) as typeof previous;
+  try {
+    f.receive("local", {
+      t: "inbox.snapshot",
+      generation: "map",
+      revision: 0,
+      inbox: metadata(),
+    });
+    const owner = f.resources.taskSessionMap(project, task.id);
+    assertStrictEquals(f.resources.taskSessionMap(project, task.id), owner);
+    assertEquals(owner.state.tag, "first-loading");
+    await owner.settle();
+    assertEquals(owner.state.value?.[0].archived, true);
+    assertEquals(f.resources.sessionRecord?.("local", root.id)?.archived, true);
+    assertEquals(reads, 1);
+    fail = true;
+    await owner.refresh();
+    assertEquals(owner.state.tag, "failed");
+    fail = false;
+    await owner.refresh();
+    assertEquals(owner.state.tag, "ready");
+    assertEquals(reads, 3);
+  } finally {
+    f.resources.stop();
+  }
+});
+
 Deno.test("D81 / 2.191: known Discovered titles are searchable without acquiring native history", () => {
   const f = fixture(), project = { sidecarId: "local", directory: "/p" };
   const roster = Array.from(

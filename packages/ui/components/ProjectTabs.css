@@ -145,3 +145,12 @@
   block-size: var(--icon-compact);
   flex: none;
 }
+.otk-session-map-button {
+  flex: none;
+  display: inline-grid;
+  grid-template-columns: max-content var(--status-light-size);
+  align-items: center;
+  gap: var(--space-1);
+  padding-inline: var(--space-1);
+  inline-size: auto;
+}

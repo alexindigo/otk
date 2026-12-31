@@ -120,6 +120,57 @@ Deno.test("progress gives bursty rates a range and resets on generation replacem
     "Indexing sessions: 22 found",
   );
 });
+Deno.test("completed discovery silences ongoing summaries and a new owner restarts finite indexing", () => {
+  const owner = new ProgressEstimate();
+  owner.update({
+    ...facts(12),
+    eligible: 13,
+    phase: "summaries",
+    discovery: "complete",
+  });
+  assertEquals(owner.display("Indexing sessions", 60000), {
+    busy: false,
+    text: "",
+  });
+  owner.update({
+    ...facts(1),
+    generation: "replacement",
+    eligible: null,
+    phase: "enumerating",
+    discovery: "enumerating",
+  });
+  assertEquals(
+    owner.display("Indexing sessions", 1000).text,
+    "Indexing sessions: 1 found",
+  );
+});
+
+Deno.test("progress snapshots retire scopes when their source owner disappears", () => {
+  const clock = new ManualClock();
+  using _timers = clock.install();
+  const owner = createProgress();
+  try {
+    owner.snapshot([{ ...facts(12), directory: "/old", phase: "enumerating" }]);
+    assertEquals(owner.has("/old"), true);
+    owner.snapshot([{
+      ...facts(12),
+      phase: "summaries",
+      discovery: "complete",
+    }]);
+    assertEquals(owner.has("/old"), false);
+    assertEquals(owner.display("", "Indexing sessions"), {
+      busy: false,
+      text: "",
+    });
+    clock.runNext();
+    assertEquals(clock.pending, 0);
+    owner.snapshot([]);
+    clock.runNext();
+    assertEquals(owner.has(""), false);
+  } finally {
+    owner.stop();
+  }
+});
 Deno.test("progress coalesces burst publication and retires its clock when work is ready", () => {
   const clock = new ManualClock();
   using _timers = clock.install();

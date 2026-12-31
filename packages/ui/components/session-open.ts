@@ -1,11 +1,33 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
   type ActionControl,
+  type ActionOutcome,
   type CommandHub,
   errorFeedback,
   failureValue,
   type Selection,
 } from "@otk/client";
+
+const unshownSessionOpen =
+  "The requested view did not open. Your current view and input were kept.";
+const sessionOpenRecovery =
+  "Open Sessions and choose the session after resolving any unsaved input";
+
+/** Map admission must reach the control without turning a refusal into success. */
+export function sessionMapOpenOutcome(
+  opened: unknown,
+  target: Selection,
+  label: string,
+): ActionOutcome {
+  return opened === true ? { kind: "shown" } : {
+    kind: "refused",
+    feedback: errorFeedback(unshownSessionOpen, {
+      actionLabel: "Open session",
+      target: { ...target, label },
+      recovery: sessionOpenRecovery,
+    })!,
+  };
+}
 
 function observedOpen(
   commands: CommandHub,
@@ -19,10 +41,8 @@ function observedOpen(
   return commands.control(command, args, {
     target: { ...target, label },
     active,
-    unshown:
-      "The requested view did not open. Your current view and input were kept.",
-    recovery:
-      "Open Sessions and choose the session after resolving any unsaved input",
+    unshown: unshownSessionOpen,
+    recovery: sessionOpenRecovery,
     ...observation,
   });
 }
