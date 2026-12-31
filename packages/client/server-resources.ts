@@ -144,6 +144,7 @@ import {
   type DisclosureLayoutField,
   disclosureLayoutField,
   entityKey,
+  entityRequiresVisibility,
 } from "@otk/protocol";
 import type { DirectoryCatalogLease } from "./directory-catalogs.ts";
 import type { FrecencyCatalogLease } from "./frecency-catalogs.ts";
@@ -463,7 +464,10 @@ export interface ServerResources {
   projectSessionMapCollection(
     project: ProjectSelection,
     query?: string,
-  ): ReadState<SessionListRow[]>;
+    filters?: import("./tabs.ts").SessionMapFilters,
+  ): ReadState<SessionListRow[]> & {
+    filterCounts: import("./tabs.ts").SessionMapFilterCounts;
+  };
   projectContents(project: ProjectSelection): CollectionState;
   sessionCollection(project: ProjectSelection, query?: string): {
     state: ReadState<SessionListRow[]>;
@@ -3214,9 +3218,11 @@ export function createServerResources(o: {
     approvals,
     forms: (id) => requests(id).forms(),
     tabs,
-    projectSessionMapCollection(project, query = "") {
+    projectSessionMapCollection(project, query = "", filters) {
       const input = tabInput(project);
-      const base = sessionCollection(project, query);
+      // Search is applied once, after map visibility. Reuse the unfiltered
+      // collection demand so hidden helper matches cannot create a second list.
+      const base = sessionCollection(project);
       const entities = input.entities ?? tabs(project).entities();
       const directories = [
         ...new Set([input.directory, ...input.directories ?? []]),
@@ -3257,8 +3263,17 @@ export function createServerResources(o: {
       const sessions = [...known.values()].map((session) => ({
         ...session,
         opened: opened.has(session.id),
+        active: !entities.isStale &&
+          entityRequiresVisibility(
+            entities.get(entityKey("session", session.id)),
+          ),
       }));
-      const map = projectSessionMap(input, input.inbox.tasks, sessions);
+      const map = projectSessionMap(
+        input,
+        input.inbox.tasks,
+        sessions,
+        filters,
+      );
       const value = sessionMapRows(input, map, query);
       const read = base.state;
       return read.tag === "ready" || read.tag === "empty"
@@ -3270,10 +3285,11 @@ export function createServerResources(o: {
             ? "ready"
             : "empty",
           value,
+          filterCounts: map.filterCounts,
         }
         : read.tag === "unsupported"
-        ? read
-        : { ...read, value };
+        ? { ...read, filterCounts: map.filterCounts }
+        : { ...read, value, filterCounts: map.filterCounts };
     },
     taskSessionMap(project, taskID) {
       const { sidecarId } = project;

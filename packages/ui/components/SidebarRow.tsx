@@ -75,6 +75,7 @@ export function SidebarLampAction(props: {
 
 /** Tree owns disclosure, depth and the lamp. SidebarRow owns row content. */
 export default function SidebarRow(props: {
+  layout?: "map";
   artwork?: boolean;
   avatar?: { name: string; color?: string };
   title?: {
@@ -153,6 +154,7 @@ export default function SidebarRow(props: {
         "is-flat": props.flat,
         "has-no-artwork": props.artwork === false,
         "has-meta-reserve": props.metaReserve,
+        "is-map": props.layout === "map",
       }]}
     >
       <span class="otk-sidebar-row-grid">
@@ -177,7 +179,10 @@ export default function SidebarRow(props: {
             <Main />
           </button>
         </Show>
-        <span class="otk-sidebar-slot otk-sidebar-meta">
+        <span
+          class="otk-sidebar-slot otk-sidebar-meta"
+          data-control-layout={props.layout}
+        >
           <MetaRow whole intrinsic class="otk-sidebar-meta-track">
             {props.meta}
           </MetaRow>

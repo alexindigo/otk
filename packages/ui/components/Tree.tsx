@@ -165,6 +165,7 @@ export function TreeItem(props: {
 /** One in-flow grid owns the junction, child axis and ancestor continuation.
  * Open state and all actions are borrowed from the caller's existing owner. */
 export function TreeNode(props: {
+  layout?: "map";
   class?: string;
   ref?(element: HTMLElement): void;
   bodyVisible?: boolean;
@@ -290,6 +291,7 @@ export function TreeNode(props: {
         "is-compact": props.compact,
         "has-selection-slot": props.selected !== undefined,
         "has-selection": props.selected,
+        "is-map": props.layout === "map",
       }]}
       data-tree-node=""
       data-depth={path().length}

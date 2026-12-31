@@ -1896,14 +1896,17 @@ Deno.test("Project Map shows roster-only discovery alongside opened task and tas
       [
         ["session", task.id],
         ["loose", "map-taskless"],
-        ["not-indexed", "discovered"],
       ],
     );
     assertEquals(
-      f.resources.projectSessionMapCollection(project, "not-indexed").value
+      f.resources.projectSessionMapCollection(project, "not-indexed", {
+        showClosed: true,
+        showSubsessions: false,
+      }).value
         ?.filter((row) => row.kind === "session").map((row) => row.key),
       ["not-indexed"],
     );
+    assertEquals(read.filterCounts.closedCount, 1);
   } finally {
     f.resources.stop();
   }

@@ -127,8 +127,8 @@
 .otk-sidebar-control:has([data-open=true]) {
   opacity: 1;
 }
-:is(.otk-sidebar-frame, .otk-sidebar-row):is(:hover, :has(:focus-visible)) .otk-sidebar-meta:has(.otk-sidebar-control) > .otk-sidebar-meta-track,
-.otk-sidebar-meta:has(.otk-sidebar-control [data-open=true]) > .otk-sidebar-meta-track {
+:is(.otk-sidebar-frame, .otk-sidebar-row):is(:hover, :has(:focus-visible)) .otk-sidebar-meta:not([data-control-layout="map"]):has(.otk-sidebar-control) > .otk-sidebar-meta-track,
+.otk-sidebar-meta:not([data-control-layout="map"]):has(.otk-sidebar-control [data-open=true]) > .otk-sidebar-meta-track {
   opacity: 0;
   visibility: hidden;
 }
@@ -162,4 +162,49 @@
   outline: 2px solid var(--control-focus);
   outline-offset: var(--focus-ring-offset);
   border-radius: var(--radius-row);
+}
+/* The map borrows the same row template, with in-flow controls and metadata. */
+.otk-sidebar-row.is-map > .otk-sidebar-row-grid {
+  grid-template-columns: [art-start title-start] minmax(0, 1fr) [meta-start]
+    max-content [meta-end];
+  grid-template-rows: [line] auto;
+  min-block-size: calc(40 * var(--otk-unit));
+  gap: var(--space-3);
+}
+.otk-sidebar-row.is-map .otk-sidebar-label {
+  grid-column: 1;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  min-inline-size: 0;
+}
+.otk-sidebar-row.is-map .otk-sidebar-row-main {
+  grid-column: title-start;
+}
+.otk-sidebar-meta[data-control-layout="map"] {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+.otk-sidebar-row.is-map .otk-sidebar-meta > .otk-sidebar-meta-track {
+  max-inline-size: none;
+}
+.otk-sidebar-meta[data-control-layout="map"] .otk-sidebar-control {
+  display: flex;
+  gap: var(--space-1);
+  opacity: 1;
+}
+@media (max-width: 680px) {
+  .otk-sidebar-row.is-map > .otk-sidebar-row-grid {
+    grid-template-columns: [art-start title-start meta-start] minmax(0, 1fr)
+      [meta-end];
+    grid-template-rows: [line] auto [actions] auto;
+    gap: var(--space-1);
+    padding-block: var(--space-1);
+  }
+  .otk-sidebar-meta[data-control-layout="map"] {
+    grid-row: actions;
+    justify-content: end;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+  }
 }
