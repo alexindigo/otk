@@ -36,11 +36,13 @@ type SessionListProps =
   >
   & {
     entities?: ProjectSessionsProps["entities"];
+    discoveredLamp?: ProjectSessionsProps["discoveredLamp"];
     rows?(query: string): SessionListRow[];
     interaction?: ListInteraction;
     collection?(
       query: string,
     ): ReturnType<ServerResources["sessionCollection"]>;
+    readout?(query: string): ReadState<SessionListRow[]>;
   };
 export type { SessionListProps };
 
@@ -75,6 +77,7 @@ export function SessionList(
   const hierarchy = props.collection ? undefined : createSessionTree();
   const collection = createMemo(() => props.collection?.(query()));
   const readout = createMemo((): ReadState<SessionListRow[]> => {
+    if (props.readout) return props.readout(query());
     const answer = collection();
     if (answer) return props.page ? answer.discovered.state : answer.state;
     const project = props.project;
@@ -100,7 +103,7 @@ export function SessionList(
       position={props.interaction}
       onPosition={(position) => props.interaction?.position(position)}
       loadingText={collection()?.progress.text}
-      discoveredLamp={collection()?.discoveredLamp}
+      discoveredLamp={props.discoveredLamp ?? collection()?.discoveredLamp}
       entities={(id) => props.entities?.(id) ?? standalone!}
     />
   );

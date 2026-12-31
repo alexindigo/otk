@@ -110,7 +110,13 @@ import {
   type ProgressDisplay,
   scopedProgressDisplay,
 } from "./progress.ts";
-import { type ClientTabs, createTabs, type TabInput } from "./tabs.ts";
+import {
+  type ClientTabs,
+  createTabs,
+  projectSessionMap,
+  sessionMapRows,
+  type TabInput,
+} from "./tabs.ts";
 import {
   createTaskActions,
   createTaskIntents,
@@ -119,7 +125,12 @@ import {
 } from "./task-actions.ts";
 import { createProjectNameWrites } from "./project-name-writes.ts";
 import type { SessionListRow } from "./session-tree.ts";
+import { projectSessionHierarchy } from "@otk/protocol";
 import { createServerSessionRows } from "./server-session-rows.ts";
+import {
+  discoveredMembership,
+  discoveredScopes,
+} from "./discovered-membership.ts";
 import {
   createSessionFacts,
   deliveredSession,
@@ -442,6 +453,14 @@ export interface ServerResources {
     sessionID: string,
   ): SessionRecord | undefined;
   sessionRows(project: ProjectSelection, query?: string): SessionListRow[];
+  taskSessionMap(
+    project: ProjectSelection,
+    taskID: string,
+  ): CatalogOwner<readonly import("./tabs.ts").SessionMapSession[]>;
+  projectSessionMapCollection(
+    project: ProjectSelection,
+    query?: string,
+  ): ReadState<SessionListRow[]>;
   projectContents(project: ProjectSelection): CollectionState;
   sessionCollection(project: ProjectSelection, query?: string): {
     state: ReadState<SessionListRow[]>;
@@ -1539,6 +1558,13 @@ export function createServerResources(o: {
     });
   };
   const progressOwners = new Map<string, ReturnType<typeof createProgress>>();
+  const taskMapOwners = new Map<
+    string,
+    {
+      sidecarId: string;
+      resource: CatalogOwner<readonly import("./tabs.ts").SessionMapSession[]>;
+    }
+  >();
   const progressOwner = (id: string) => {
     let owner = progressOwners.get(id);
     if (!owner) progressOwners.set(id, owner = createProgress(factory));
@@ -2537,9 +2563,7 @@ export function createServerResources(o: {
     }
     if (o.approvalStorage !== undefined) settingChoices(id).receive(frame);
     if (frame.t === "digest.progress") {
-      for (const facts of frame.values) {
-        progressOwner(id).receive(facts.directory ?? "", facts);
-      }
+      progressOwner(id).snapshot(frame.values);
     }
     catalogs.receive(id, frame);
     if (frame.t === "sessions.changed") {
@@ -3187,6 +3211,84 @@ export function createServerResources(o: {
     approvals,
     forms: (id) => requests(id).forms(),
     tabs,
+    projectSessionMapCollection(project, query = "") {
+      const input = tabInput(project);
+      const base = sessionCollection(project, query);
+      const entities = input.entities ?? tabs(project).entities();
+      const roots = discoveredMembership(
+        entities,
+        discoveredScopes(input.directory, input.directories),
+      );
+      const known = new Map<string, import("./tabs.ts").SessionMapSession>(
+        (input.context ?? input.entries).map((
+          session,
+        ) => [session.id, session]),
+      );
+      const rootHierarchy = projectSessionHierarchy([...roots.values()], []);
+      for (const root of roots.values()) {
+        known.set(root.id, {
+          ...known.get(root.id),
+          ...root,
+          hierarchy: rootHierarchy.get(root.id),
+        });
+      }
+      const opened = inbox(project.sidecarId).openedMarks(project.directory);
+      const sessions = [...known.values()].map((session) => ({
+        ...session,
+        opened: opened.has(session.id),
+      }));
+      const map = projectSessionMap(input, input.inbox.tasks, sessions);
+      const value = sessionMapRows(input, map, query);
+      const read = base.state;
+      return read.tag === "ready" || read.tag === "empty"
+        ? {
+          tag: value.some((row) =>
+              row.kind === "session" ||
+              row.kind === "heading" && (row.count ?? 0) > 0
+            )
+            ? "ready"
+            : "empty",
+          value,
+        }
+        : read.tag === "unsupported"
+        ? read
+        : { ...read, value };
+    },
+    taskSessionMap(project, taskID) {
+      const { sidecarId } = project;
+      const key = JSON.stringify([sidecarId, taskID]);
+      let owner = taskMapOwners.get(key);
+      if (!owner) {
+        const resource = createCatalogResource<
+          readonly import("./tabs.ts").SessionMapSession[]
+        >({
+          factory,
+          connection() {
+            const task = inbox(sidecarId).state.inbox.tasks.find((task) =>
+              task.id === taskID
+            );
+            return {
+              key: JSON.stringify([server(sidecarId)?.connectionVersion, task]),
+              connected: connected(sidecarId),
+              available: true,
+            };
+          },
+          async load(signal) {
+            const sessions = await sidecars.connection(sidecarId).rpc.call(
+              "tasks.sessionsList",
+              { taskID },
+              { signal, presentation: "background" },
+            );
+            signal.throwIfAborted();
+            learnSessions(sidecarId, sessions.map(listedSession), "live");
+            return sessions;
+          },
+        });
+        taskMapOwners.set(key, owner = { sidecarId, resource });
+      }
+      owner.resource.connect();
+      return owner.resource;
+    },
     holdTaskOrder(p) {
       const model = tabs(p);
       model.update(tabInput(p));
@@ -3532,6 +3634,11 @@ export function createServerResources(o: {
       listOwners.delete(id);
       progressOwners.get(id)?.stop();
       progressOwners.delete(id);
+      for (const [key, owner] of taskMapOwners) {
+        if (owner.sidecarId !== id) continue;
+        owner.resource.dispose();
+        taskMapOwners.delete(key);
+      }
       for (const release of projectReleases.get(id) ?? []) release();
       projectReleases.delete(id);
       for (const label of projectLabels.get(id)?.values() ?? []) {
@@ -3730,6 +3837,8 @@ export function createServerResources(o: {
       listOwners.clear();
       for (const owner of progressOwners.values()) owner.stop();
       progressOwners.clear();
+      for (const owner of taskMapOwners.values()) owner.resource.dispose();
+      taskMapOwners.clear();
       stopLinks();
       for (const releases of projectReleases.values()) {
         for (const release of releases) {

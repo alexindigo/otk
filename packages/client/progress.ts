@@ -16,6 +16,10 @@ export interface ProgressDisplay {
   rate?: number;
   eta?: [number, number];
 }
+/** Routine summaries retain their facts, but no longer claim initial indexing. */
+export function progressBusy(facts: ProgressFacts): boolean {
+  return facts.phase !== "ready" && facts.discovery !== "complete";
+}
 function waiting(reason: string | undefined, page: boolean): string {
   if (reason === nativePermitWait) return nativePermitWait;
   if (reason === "queued behind current work") {
@@ -81,7 +85,7 @@ export class ProgressEstimate {
   display(label: string, now: number): ProgressDisplay {
     const facts = this.#last;
     if (!facts) return { busy: false, text: "" };
-    const busy = facts.phase !== "ready";
+    const busy = progressBusy(facts);
     if (!busy) return { busy: false, text: "" };
     const elapsedMs = Math.max(0, now - facts.started),
       elapsedText = elapsed(elapsedMs).text;
@@ -140,6 +144,7 @@ export interface ProgressOwner {
   subscribe(listener: () => void): () => void;
   reset(key: string): void;
   receive(key: string, facts: ProgressFacts): void;
+  snapshot(facts: readonly ProgressFacts[]): void;
   has(directory: string): boolean;
   phase(directory: string): ProgressFacts["phase"] | undefined;
   display(key: string, label: string, at?: number): ProgressDisplay;
@@ -203,6 +208,14 @@ export function createProgress(
     void state.state.keys[directory];
     return estimates.get(directory)?.phase;
   }
+  function receive(key: string, facts: ProgressFacts) {
+    let estimate = estimates.get(key);
+    if (!estimate) estimates.set(key, estimate = new ProgressEstimate());
+    estimate.update(facts);
+    if (progressBusy(facts)) active.add(key);
+    else active.delete(key);
+    timer ??= environment.setInterval(tick, 1000);
+  }
   return {
     subscribe: state.subscribe,
     reset(key: string) {
@@ -210,12 +223,15 @@ export function createProgress(
       active.delete(key);
       if (published.has(key)) timer ??= environment.setInterval(tick, 1000);
     },
-    receive(key: string, facts: ProgressFacts) {
-      let estimate = estimates.get(key);
-      if (!estimate) estimates.set(key, estimate = new ProgressEstimate());
-      estimate.update(facts);
-      if (facts.phase === "ready") active.delete(key);
-      else active.add(key);
+    receive,
+    snapshot(facts) {
+      const keys = new Set(facts.map((value) => value.directory ?? ""));
+      for (const key of estimates.keys()) {
+        if (keys.has(key)) continue;
+        estimates.delete(key);
+        active.delete(key);
+      }
+      for (const value of facts) receive(value.directory ?? "", value);
       timer ??= environment.setInterval(tick, 1000);
     },
     has: (directory) => phase(directory) !== undefined,
