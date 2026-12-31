@@ -841,17 +841,31 @@ Deno.test("editing a digitalocean pool with redacted apiTokenRef bumps maxInstan
 Deno.test("targetPresetResourceKey derives canonical resource identities and deduplicates presets while exposing selectedPresetDetail", async () => {
   assertEquals(
     targetPresetResourceKey("proxmox-lxc", "static", {
+      managementHost: "agora.home",
       node: "Agora",
       ctid: 201,
     }),
-    "proxmox-lxc:static:node=agora:ctid=201",
+    "proxmox-lxc:static:mgmt=ssh:agora.home:22:node=agora:ctid=201",
+  );
+  assert(
+    targetPresetResourceKey("proxmox-lxc", "static", {
+      managementHost: "agora-a.home",
+      node: "pve",
+      ctid: 201,
+    }) !==
+      targetPresetResourceKey("proxmox-lxc", "static", {
+        managementHost: "agora-b.home",
+        node: "pve",
+        ctid: 201,
+      }),
   );
   assertEquals(
     targetPresetResourceKey("proxmox-lxc", "pool", {
+      apiUrl: "https://agora.home:8006/",
       node: "agora",
       templateCtid: 9000,
     }),
-    "proxmox-lxc:pool:node=agora:templateCtid=9000",
+    "proxmox-lxc:pool:mgmt=api:https://agora.home:8006:node=agora:templateCtid=9000",
   );
   assertEquals(
     targetPresetResourceKey("ssh-target", "static", {
@@ -871,14 +885,39 @@ Deno.test("targetPresetResourceKey derives canonical resource identities and ded
       uri: "qemu:///session",
       domain: "arch-niri",
     }),
-    "libvirt-local:static:uri=qemu:///session:domain=arch-niri",
+    "libvirt-local:static:hv=local:uri=qemu:///session:domain=arch-niri",
+  );
+  assert(
+    targetPresetResourceKey("libvirt-local", "static", {
+      uri: "qemu:///session",
+      domain: "arch-niri",
+    }) !==
+      targetPresetResourceKey("libvirt-local", "static", {
+        hypervisorHost: "ark.home",
+        hypervisorSshUser: "user",
+        uri: "qemu:///session",
+        domain: "arch-niri",
+      }),
   );
   assertEquals(
     targetPresetResourceKey("libvirt-local", "pool", {
       uri: "qemu:///session",
       baseDomain: "/home/user/vms/base",
     }),
-    "libvirt-local:pool:uri=qemu:///session:baseDomain=/home/user/vms/base",
+    "libvirt-local:pool:hv=local:uri=qemu:///session:baseDomain=/home/user/vms/base",
+  );
+  assert(
+    targetPresetResourceKey("libvirt-local", "pool", {
+      uri: "qemu:///session",
+      baseDomain: "/home/user/vms/base",
+    }) !==
+      targetPresetResourceKey("libvirt-local", "pool", {
+        hypervisorHost: "ark.home",
+        hypervisorPort: 2222,
+        hypervisorSshUser: "user",
+        uri: "qemu:///session",
+        baseDomain: "/home/user/vms/base",
+      }),
   );
   assertEquals(
     targetPresetResourceKey("fake-alpha", "static", { name: "box" }),
@@ -897,6 +936,7 @@ Deno.test("targetPresetResourceKey derives canonical resource identities and ded
   };
 
   let discoverCount = 0;
+  let failNextDiscover = false;
   let currentPresets: TargetPresetView[] = [
     {
       id: "already-host-by-new-id",
@@ -921,6 +961,10 @@ Deno.test("targetPresetResourceKey derives canonical resource identities and ded
     scopes: () => [],
     discover(provider) {
       discoverCount++;
+      if (failNextDiscover) {
+        failNextDiscover = false;
+        return Promise.reject(new Error("Agora unreachable"));
+      }
       return Promise.resolve({ provider, presets: currentPresets });
     },
   });
@@ -965,7 +1009,18 @@ Deno.test("targetPresetResourceKey derives canonical resource identities and ded
   );
   assertEquals(owner.settings?.showFields, false);
 
-  // Refresh re-queries provider and switches selection cleanly if previous preset disappears.
+  // Failed refresh preserves the selected preset draft instead of clearing it.
+  failNextDiscover = true;
+  owner.refreshDiscovery();
+  await Promise.resolve();
+  await Promise.resolve();
+  assertEquals(discoverCount, 2);
+  assertEquals(owner.settings?.discoveryFailed, true);
+  assertEquals(owner.settings?.draft.id, "windows-test-815");
+  assertEquals(owner.settings?.draft.label, "windows-test (VM 815)");
+  assertEquals(owner.settings?.fieldValues.host, "10.4.10.165");
+
+  // Successful refresh re-queries provider and switches selection cleanly if previous preset disappears.
   currentPresets = [
     {
       id: "linux-build-820",
@@ -979,7 +1034,7 @@ Deno.test("targetPresetResourceKey derives canonical resource identities and ded
   owner.refreshDiscovery();
   await Promise.resolve();
   await Promise.resolve();
-  assertEquals(discoverCount, 2);
+  assertEquals(discoverCount, 3);
   assertEquals(owner.settings?.selectedPresetID, "linux-build-820");
   assertEquals(
     owner.settings?.selectedPresetDetail,

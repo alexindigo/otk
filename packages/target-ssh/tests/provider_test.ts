@@ -575,6 +575,7 @@ Deno.test("SshTargetProvider supports Windows platform status probe (cmd.exe /c 
       const match = /\$otk_nonce = '([a-f0-9]+)'/.exec(decoded);
       assert(match, "expected Windows exec nonce");
       assert(decoded.includes("$otk_cmd = 'cmd.exe'"));
+      assert(decoded.includes("$psi.Arguments = '/c exit 0'"));
       assert(decoded.includes("'/c', 'exit', '0'"));
       return {
         stdin: new WritableStream(),

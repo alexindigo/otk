@@ -10,6 +10,7 @@ import {
   parsePctConfigOutput,
   type PctRunner,
   type PveHttpClient,
+  resolveDiscoveredLxcWorkspace,
 } from "../mod.ts";
 
 function makeTarget(
@@ -114,6 +115,22 @@ Deno.test("extractProxmoxLxcEndpoints deduplicates SSH and API endpoints and par
   );
   assertEquals(isProxmoxTemplateConfig(parsed), false);
   assertEquals(extractRootfsStorage(parsed.raw?.rootfs), "local-zfs");
+
+  // Workspace resolution never assigns /root/work to non-root guest SSH users.
+  assertEquals(resolveDiscoveredLxcWorkspace("pct-exec"), "/root/work");
+  assertEquals(resolveDiscoveredLxcWorkspace("ssh", "root"), "/root/work");
+  assertEquals(
+    resolveDiscoveredLxcWorkspace("ssh", "tester", "/root/work"),
+    "/home/tester/work",
+  );
+  assertEquals(
+    resolveDiscoveredLxcWorkspace("ssh", "tester", "/srv/builds"),
+    "/srv/builds",
+  );
+  assertEquals(
+    resolveDiscoveredLxcWorkspace("ssh", "builder"),
+    "/home/builder/work",
+  );
 });
 
 Deno.test("ProxmoxLxcProvider.discover lists static LXC containers and template pools via SSH, skipping ephemeral forks", async () => {
@@ -127,6 +144,9 @@ Deno.test("ProxmoxLxcProvider.discover lists static LXC containers and template 
           "9000       stopped                 debian13-base",
           "9001       running                 otk-f-abcdef12",
           "9002       running                 tagged-fork",
+          "9003       stopped                 privileged-tpl",
+          "9004       running                 vanished-ct",
+          "9005       running                 broken-config-ct",
         ].join("\n"),
         stderr: "",
       });
@@ -155,6 +175,24 @@ Deno.test("ProxmoxLxcProvider.discover lists static LXC containers and template 
           stdout: "#otk-managed%3Dtrue\nunprivileged: 1\n",
           stderr: "",
         });
+      }
+      if (ctid === "9003") {
+        return Promise.resolve({
+          code: 0,
+          stdout: "arch: amd64\ntemplate: 1\nunprivileged: 0\n",
+          stderr: "",
+        });
+      }
+      if (ctid === "9004") {
+        return Promise.resolve({
+          code: 2,
+          stdout: "",
+          stderr:
+            "Configuration file 'nodes/agora/lxc/9004.conf' does not exist",
+        });
+      }
+      if (ctid === "9005") {
+        return Promise.reject(new Error("transient pct config failure"));
       }
     }
     return Promise.resolve({ code: 1, stdout: "", stderr: "unexpected" });
@@ -297,9 +335,14 @@ Deno.test("ProxmoxLxcProvider.discover supports HTTPS API management without lea
     assertEquals(preset.config.apiUrl, "https://agora.home:8006");
     assertEquals(preset.config.guestTransport, "ssh");
     assertEquals(preset.config.guestSshKeyPath, "/home/user/.ssh/id_vm-agent");
+    assertEquals(preset.config.workspace, "/home/tester/work");
   }
   assertEquals(presets[0].mode, "pool");
   assertEquals(presets[0].config.storage, "ceph-pool");
   assertEquals(presets[1].mode, "static");
   assertEquals(presets[1].config.ctid, 301);
+  assertEquals(
+    presets[1].detail,
+    "running - CT 301 on agora - /home/tester/work",
+  );
 });

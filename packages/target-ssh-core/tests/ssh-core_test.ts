@@ -20,6 +20,7 @@ import {
   KnownHostsStore,
   parseExitTrailer,
   psQuote,
+  quoteWindowsCommandLineArg,
   readBoundedStderr,
   resolveGuestSubdir,
   shellQuote,
@@ -35,6 +36,7 @@ import {
   validateSshHost,
   validateSshUser,
   validateWorkspacePath,
+  WINDOWS_SSH_MAX_COMMAND_CHARS,
 } from "../mod.ts";
 
 const enc = new TextEncoder();
@@ -776,7 +778,8 @@ Deno.test("Windows workspace path validation, subdir containment, HostKeyAlias, 
     })
   );
 
-  // psQuote + UTF-16LE roundtrip + ceiling.
+  // psQuote + UTF-16LE roundtrip + Windows OpenSSH cmd.exe 8,000-char ceiling.
+  assertEquals(WINDOWS_SSH_MAX_COMMAND_CHARS, 8_000);
   assertEquals(
     psQuote("it's \u2019quoted\u2019"),
     "'it''s \u2019\u2019quoted\u2019\u2019'",
@@ -788,7 +791,22 @@ Deno.test("Windows workspace path validation, subdir containment, HostKeyAlias, 
     ),
   );
   assertEquals(decodeRemotePowerShellScript(encoded), "Write-Output 'hello'");
-  assertThrows(() => encodeRemotePowerShellScript("x".repeat(20_000)));
+  assertThrows(
+    () => encodeRemotePowerShellScript("x".repeat(3_500)),
+    Error,
+    "8000",
+  );
+
+  // quoteWindowsCommandLineArg preserves empty args, JSON quotes, spaces, and backslashes per CommandLineToArgvW.
+  assertEquals(quoteWindowsCommandLineArg(""), '""');
+  assertEquals(quoteWindowsCommandLineArg("plain"), "plain");
+  assertEquals(quoteWindowsCommandLineArg('{"a":"b"}'), '"{\\"a\\":\\"b\\"}"');
+  assertEquals(quoteWindowsCommandLineArg("C:\\a b\\"), '"C:\\a b\\\\"');
+  assertEquals(quoteWindowsCommandLineArg('a\\"b'), '"a\\\\\\"b"');
+  assertEquals(
+    quoteWindowsCommandLineArg("C:\\Program Files\\App\\"),
+    '"C:\\Program Files\\App\\\\"',
+  );
 });
 
 Deno.test("sshExec, sshSync, and sshPull support platform: 'windows' with PowerShell UTF-16LE and HostKeyAlias", async () => {
@@ -802,11 +820,11 @@ Deno.test("sshExec, sshSync, and sshPull support platform: 'windows' with PowerS
     platform: "windows" as const,
   };
 
-  // Direct script builders sanity checks.
+  // Direct script builders sanity checks: native ProcessStartInfo escaping + cmdlet $? handling.
   const execScript = buildRemoteWindowsExecScript(
     conn.workspace,
     {
-      argv: ["cargo", "test", "--lib"],
+      argv: ["cargo", "test", "", '{"a":"b"}', "C:\\a b\\"],
       cwd: "C:/Users/tester/work/airgraph",
       env: { RUST_LOG: "info" },
     },
@@ -821,7 +839,26 @@ Deno.test("sshExec, sshSync, and sshPull support platform: 'windows' with PowerS
       "Set-Location -LiteralPath 'C:/Users/tester/work/airgraph'",
     ),
   );
+  assert(execScript.includes("$otk_ci.CommandType -eq 'Application'"));
+  assert(
+    execScript.includes(
+      `$psi.Arguments = 'test "" "{\\"a\\":\\"b\\"}" "C:\\a b\\\\"'`,
+    ),
+  );
+  assert(!execScript.includes("RedirectStandardOutput"));
+  assert(!execScript.includes("RedirectStandardError"));
   assert(execScript.includes("OTK-EXIT:${otk_nonce}:${otk_emit_rc}:"));
+
+  // Cmdlet failure path clears $global:LASTEXITCODE = $null and checks $? so Write-Error produces rc=1.
+  const cmdletScript = buildRemoteWindowsExecScript(
+    conn.workspace,
+    { argv: ["Write-Error", "failed"] },
+    "0123456789abcdef",
+  );
+  assert(cmdletScript.includes("$global:LASTEXITCODE = $null"));
+  assert(!cmdletScript.includes("$global:LASTEXITCODE = 0"));
+  assert(cmdletScript.includes("$otk_ok = $?"));
+  assert(cmdletScript.includes("if (-not $otk_ok)"));
 
   const syncScript = buildRemoteWindowsSyncScript(
     conn.workspace,

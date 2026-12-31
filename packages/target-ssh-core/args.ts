@@ -6,8 +6,11 @@ import { createJobNonce } from "./trailer.ts";
 
 /** Hard ceiling for encoded remote command payloads (128 KiB). */
 export const SSH_MAX_COMMAND_BYTES = 128 * 1024;
-/** Hard ceiling for Windows CreateProcess / PowerShell -EncodedCommand strings. */
-export const WINDOWS_MAX_COMMAND_CHARS = 30_000;
+/** Safe ceiling for Windows OpenSSH `-EncodedCommand` lines.
+ *  Windows OpenSSH defaults to `cmd.exe`, whose command-line ceiling is 8,191 characters.
+ *  Enforcing 8,000 chars keeps every encoded command safely runnable under the default
+ *  shell without requiring a custom PowerShell DefaultShell override on the target. */
+export const WINDOWS_SSH_MAX_COMMAND_CHARS = 8_000;
 
 export type SshPlatform = "linux" | "macos" | "windows";
 export type HostKeyPolicy = "strict" | "accept-new";
@@ -119,6 +122,36 @@ export function shellQuote(value: string): string {
 /** PowerShell single-quote escaping (doubles ASCII and Unicode single-quote delimiters). */
 export function psQuote(value: string): string {
   return `'${value.replace(/['\u2018\u2019\u201a\u201b]/g, "$&$&")}'`;
+}
+
+/** Escape a single native Windows argument per Microsoft `CommandLineToArgvW` /
+ *  MSVC CRT parsing rules, preserving empty strings, whitespace, backslashes,
+ *  and embedded double quotes without PowerShell 5.1 splat mangling. */
+export function quoteWindowsCommandLineArg(arg: string): string {
+  if (arg.length === 0) return '""';
+  if (!/[ \t\n\v"]/.test(arg)) return arg;
+  let out = '"';
+  let backslashes = 0;
+  for (let i = 0; i < arg.length; i++) {
+    const ch = arg[i];
+    if (ch === "\\") {
+      backslashes++;
+    } else if (ch === '"') {
+      out += "\\".repeat(backslashes * 2 + 1) + '"';
+      backslashes = 0;
+    } else {
+      if (backslashes > 0) {
+        out += "\\".repeat(backslashes);
+        backslashes = 0;
+      }
+      out += ch;
+    }
+  }
+  if (backslashes > 0) {
+    out += "\\".repeat(backslashes * 2);
+  }
+  out += '"';
+  return out;
 }
 
 /** Resolve a sync subdirectory bounded strictly inside `workspace`. */
@@ -320,7 +353,9 @@ export function decodeRemotePosixScript(wrapped: string): string | undefined {
   return textDecoder.decode(decodeBase64(match[1]));
 }
 
-/** Encode a PowerShell 5.1 script as UTF-16LE `-EncodedCommand`, enforcing the Windows ceiling. */
+/** Encode a PowerShell 5.1 script as UTF-16LE `-EncodedCommand`, enforcing
+ *  `WINDOWS_SSH_MAX_COMMAND_CHARS` (8,000 chars, under Windows OpenSSH's default
+ *  `cmd.exe` 8,191-char command-line limit). */
 export function encodeRemotePowerShellScript(script: string): string {
   const bytes = new Uint8Array(script.length * 2);
   for (let i = 0; i < script.length; i++) {
@@ -331,9 +366,9 @@ export function encodeRemotePowerShellScript(script: string): string {
   const b64 = encodeBase64(bytes);
   const wrapped =
     `powershell.exe -NoProfile -NonInteractive -EncodedCommand ${b64}`;
-  if (wrapped.length > WINDOWS_MAX_COMMAND_CHARS) {
+  if (wrapped.length > WINDOWS_SSH_MAX_COMMAND_CHARS) {
     throw new Error(
-      `Encoded PowerShell command length (${wrapped.length} chars) exceeds ${WINDOWS_MAX_COMMAND_CHARS} char limit`,
+      `Encoded PowerShell command length (${wrapped.length} chars) exceeds ${WINDOWS_SSH_MAX_COMMAND_CHARS} char Windows OpenSSH cmd.exe limit`,
     );
   }
   return wrapped;
@@ -535,6 +570,7 @@ export function buildRemoteWindowsExecScript(
     : [];
   const [cmd, ...restArgs] = input.argv;
   const quotedArgs = restArgs.map(psQuote).join(", ");
+  const nativeArgsLine = restArgs.map(quoteWindowsCommandLineArg).join(" ");
 
   return [
     "$ErrorActionPreference = 'Stop'",
@@ -545,16 +581,33 @@ export function buildRemoteWindowsExecScript(
     ...envLines,
     ...cwdLines,
     `  $otk_cmd = ${psQuote(cmd)}`,
-    `  $otk_args = @(${quotedArgs})`,
-    "  $ErrorActionPreference = 'Continue'",
-    "  $global:LASTEXITCODE = 0",
-    "  & $otk_cmd @otk_args",
-    "  if ($null -ne $global:LASTEXITCODE) {",
-    "    $otk_rc = [int]$global:LASTEXITCODE",
-    "  } elseif (-not $?) {",
-    "    $otk_rc = 1",
+    "  $otk_ci = Get-Command -Name $otk_cmd -ErrorAction SilentlyContinue | Select-Object -First 1",
+    "  if ($otk_ci -and $otk_ci.CommandType -eq 'Application') {",
+    "    $psi = New-Object System.Diagnostics.ProcessStartInfo",
+    "    $psi.FileName = $otk_ci.Source",
+    `    $psi.Arguments = ${psQuote(nativeArgsLine)}`,
+    "    $psi.WorkingDirectory = (Get-Location).ProviderPath",
+    "    $psi.UseShellExecute = $false",
+    "    $p = [System.Diagnostics.Process]::Start($psi)",
+    "    $p.WaitForExit()",
+    "    $otk_rc = $p.ExitCode",
     "  } else {",
-    "    $otk_rc = 0",
+    `    $otk_args = @(${quotedArgs})`,
+    "    $ErrorActionPreference = 'Continue'",
+    "    $global:LASTEXITCODE = $null",
+    "    & $otk_cmd @otk_args",
+    "    $otk_ok = $?",
+    "    if (-not $otk_ok) {",
+    "      if ($null -ne $global:LASTEXITCODE -and [int]$global:LASTEXITCODE -ne 0) {",
+    "        $otk_rc = [int]$global:LASTEXITCODE",
+    "      } else {",
+    "        $otk_rc = 1",
+    "      }",
+    "    } elseif ($null -ne $global:LASTEXITCODE) {",
+    "      $otk_rc = [int]$global:LASTEXITCODE",
+    "    } else {",
+    "      $otk_rc = 0",
+    "    }",
     "  }",
     "} catch {",
     "  [Console]::Error.WriteLine($_.Exception.Message)",

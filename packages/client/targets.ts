@@ -444,6 +444,31 @@ function configInteger(
   return Number.isInteger(num) ? num : undefined;
 }
 
+function managementEndpointNamespace(
+  config: Readonly<Record<string, unknown>>,
+): string | undefined {
+  const managementHost = nonEmptyConfigString(config, "managementHost");
+  if (managementHost) {
+    const port = configInteger(config, "managementPort") ?? 22;
+    return `ssh:${managementHost.toLowerCase()}:${port}`;
+  }
+  const apiUrl = nonEmptyConfigString(config, "apiUrl");
+  if (apiUrl) {
+    return `api:${apiUrl.replace(/\/+$/, "").toLowerCase()}`;
+  }
+  return undefined;
+}
+
+function hypervisorNamespace(
+  config: Readonly<Record<string, unknown>>,
+): string {
+  const host = nonEmptyConfigString(config, "hypervisorHost");
+  if (!host) return "local";
+  const port = configInteger(config, "hypervisorPort") ?? 22;
+  const user = nonEmptyConfigString(config, "hypervisorSshUser") ?? "";
+  return `remote:${host.toLowerCase()}:${port}:${user}`;
+}
+
 /** Derive a provider-agnostic canonical resource identity for deduplicating presets against configured targets. */
 export function targetPresetResourceKey(
   provider: string,
@@ -453,15 +478,18 @@ export function targetPresetResourceKey(
   const kind = provider.trim();
   if (!kind) return undefined;
   const node = nonEmptyConfigString(config, "node");
+  const mgmt = managementEndpointNamespace(config);
+  const mgmtPart = mgmt ? `mgmt=${mgmt}:` : "";
   if (mode === "static") {
     const ctid = configInteger(config, "ctid");
     if (node && ctid !== undefined) {
-      return `${kind}:static:node=${node.toLowerCase()}:ctid=${ctid}`;
+      return `${kind}:static:${mgmtPart}node=${node.toLowerCase()}:ctid=${ctid}`;
     }
     const domain = nonEmptyConfigString(config, "domain");
     if (domain) {
+      const hv = hypervisorNamespace(config);
       const uri = (nonEmptyConfigString(config, "uri") ?? "").toLowerCase();
-      return `${kind}:static:uri=${uri}:domain=${domain}`;
+      return `${kind}:static:hv=${hv}:uri=${uri}:domain=${domain}`;
     }
     const host = nonEmptyConfigString(config, "host");
     if (host) {
@@ -472,12 +500,13 @@ export function targetPresetResourceKey(
   }
   const templateCtid = configInteger(config, "templateCtid");
   if (node && templateCtid !== undefined) {
-    return `${kind}:pool:node=${node.toLowerCase()}:templateCtid=${templateCtid}`;
+    return `${kind}:pool:${mgmtPart}node=${node.toLowerCase()}:templateCtid=${templateCtid}`;
   }
   const baseDomain = nonEmptyConfigString(config, "baseDomain");
   if (baseDomain) {
+    const hv = hypervisorNamespace(config);
     const uri = (nonEmptyConfigString(config, "uri") ?? "").toLowerCase();
-    return `${kind}:pool:uri=${uri}:baseDomain=${baseDomain}`;
+    return `${kind}:pool:hv=${hv}:uri=${uri}:baseDomain=${baseDomain}`;
   }
   const host = nonEmptyConfigString(config, "host");
   if (host) {
@@ -797,7 +826,7 @@ export function createTargets(ports: TargetsPorts): Targets {
       provider.kind,
     );
     if (form.presetID) {
-      if (discovery.phase === "loading") return;
+      if (discovery.phase !== "ready") return;
       if (presets.some((preset) => preset.id === form.presetID)) return;
       draft.draft = presets[0]
         ? applyPreset(provider, presets[0])

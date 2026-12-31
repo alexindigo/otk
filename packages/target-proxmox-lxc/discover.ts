@@ -4,6 +4,7 @@ import type {
   TargetPreset,
   TargetRecord,
 } from "@otk/target-contract";
+import { validateWorkspacePath } from "@otk/target-ssh-core";
 import {
   extractManagementConfig,
   parseOtkDescription,
@@ -32,11 +33,46 @@ export interface ProxmoxLxcDiscoveryEndpoint {
   readonly key: string;
   readonly node: string;
   readonly management: ProxmoxManagementConfig;
+  readonly workspace?: string;
   readonly guestSsh?: {
     readonly guestPort?: number;
     readonly guestSshUser: string;
     readonly guestSshKeyPath: string;
   };
+}
+
+function optionalWorkspace(
+  config: Readonly<Record<string, unknown>>,
+): string | undefined {
+  const raw = typeof config.workspace === "string"
+    ? config.workspace.trim()
+    : "";
+  if (!raw) return undefined;
+  try {
+    return validateWorkspacePath(raw);
+  } catch {
+    return undefined;
+  }
+}
+
+function isRootOwnedPath(path: string): boolean {
+  return path === "/root" || path.startsWith("/root/");
+}
+
+/** Choose a writable default workspace for a discovered LXC preset based on transport and guest SSH user. */
+export function resolveDiscoveredLxcWorkspace(
+  guestTransport: "pct-exec" | "ssh",
+  guestSshUser?: string,
+  existingWorkspace?: string,
+): string {
+  if (guestTransport === "pct-exec" || guestSshUser === "root") {
+    return DEFAULT_LXC_WORKSPACE;
+  }
+  if (existingWorkspace && !isRootOwnedPath(existingWorkspace)) {
+    return existingWorkspace;
+  }
+  const user = guestSshUser?.trim() || "tester";
+  return `/home/${user}/work`;
 }
 
 function optionalGuestSsh(
@@ -93,16 +129,34 @@ export function extractProxmoxLxcEndpoints(
       : `api:${node.toLowerCase()}:${management.apiUrl.toLowerCase()}`;
 
     const guestSsh = optionalGuestSsh(target.config);
+    const workspace = optionalWorkspace(target.config);
     const existing = byKey.get(key);
     if (!existing) {
       byKey.set(key, {
         key,
         node,
         management,
+        ...(workspace ? { workspace } : {}),
         ...(guestSsh ? { guestSsh } : {}),
       });
-    } else if (!existing.guestSsh && guestSsh) {
-      byKey.set(key, { ...existing, guestSsh });
+    } else {
+      const nextGuestSsh = existing.guestSsh ?? guestSsh;
+      const nextWorkspace = existing.workspace &&
+          !isRootOwnedPath(existing.workspace)
+        ? existing.workspace
+        : workspace && !isRootOwnedPath(workspace)
+        ? workspace
+        : existing.workspace ?? workspace;
+      if (
+        nextGuestSsh !== existing.guestSsh ||
+        nextWorkspace !== existing.workspace
+      ) {
+        byKey.set(key, {
+          ...existing,
+          ...(nextWorkspace ? { workspace: nextWorkspace } : {}),
+          ...(nextGuestSsh ? { guestSsh: nextGuestSsh } : {}),
+        });
+      }
     }
   }
 
@@ -187,8 +241,8 @@ async function runBounded<T, R>(
 function buildPresetForContainer(
   endpoint: ProxmoxLxcDiscoveryEndpoint,
   summary: ProxmoxContainerSummary,
-  config?: ProxmoxContainerConfig,
-): TargetPreset {
+  config: ProxmoxContainerConfig,
+): TargetPreset | undefined {
   // Never propagate secrets such as apiTokenRef into discovery preset configs.
   const publicMgmt = publicProxmoxLxcConfig(
     endpoint.management as unknown as Record<string, unknown>,
@@ -196,9 +250,17 @@ function buildPresetForContainer(
   const guestTransport = endpoint.management.managementTransport === "ssh"
     ? "pct-exec"
     : "ssh";
+  const guestSshUser = guestTransport === "ssh"
+    ? endpoint.guestSsh?.guestSshUser ?? "tester"
+    : undefined;
+  const workspace = resolveDiscoveredLxcWorkspace(
+    guestTransport,
+    guestSshUser,
+    endpoint.workspace,
+  );
   const guestFields = guestTransport === "ssh"
     ? {
-      guestSshUser: endpoint.guestSsh?.guestSshUser ?? "tester",
+      guestSshUser: guestSshUser!,
       ...(endpoint.guestSsh?.guestSshKeyPath
         ? { guestSshKeyPath: endpoint.guestSsh.guestSshKeyPath }
         : {}),
@@ -214,13 +276,15 @@ function buildPresetForContainer(
   const displayName = summary.name?.trim() || `ct-${summary.ctid}`;
 
   if (isProxmoxTemplateConfig(config)) {
+    // Match pool.fork's strict unprivileged requirement: never offer privileged templates as pools.
+    if (!config.unprivileged) return undefined;
     const id = sanitizePresetId(
       summary.name
         ? `ct-${summary.ctid}-${summary.name}-pool`
         : `ct-${summary.ctid}-pool`,
       `ct-${summary.ctid}-pool`,
     );
-    const storage = extractRootfsStorage(config?.raw?.rootfs);
+    const storage = extractRootfsStorage(config.raw?.rootfs);
     return {
       id,
       label: summary.name
@@ -232,7 +296,7 @@ function buildPresetForContainer(
         node: endpoint.node,
         ...publicMgmt,
         guestTransport,
-        workspace: DEFAULT_LXC_WORKSPACE,
+        workspace,
         templateCtid: summary.ctid,
         ctidMin: DEFAULT_POOL_CTID_MIN,
         ctidMax: DEFAULT_POOL_CTID_MAX,
@@ -256,13 +320,13 @@ function buildPresetForContainer(
       ? `${displayName} (CT ${summary.ctid})`
       : `CT ${summary.ctid}`,
     detail:
-      `${summary.status} - CT ${summary.ctid} on ${endpoint.node} - ${DEFAULT_LXC_WORKSPACE}`,
+      `${summary.status} - CT ${summary.ctid} on ${endpoint.node} - ${workspace}`,
     mode: "static",
     config: {
       node: endpoint.node,
       ...publicMgmt,
       guestTransport,
-      workspace: DEFAULT_LXC_WORKSPACE,
+      workspace,
       ctid: summary.ctid,
       ...guestFields,
     },
@@ -313,12 +377,14 @@ export async function discoverProxmoxLxcPresets(
           if (summary.name && /^otk-f-/i.test(summary.name.trim())) {
             return undefined;
           }
-          let config: ProxmoxContainerConfig | undefined;
+          let config: ProxmoxContainerConfig;
           try {
             const lookup = await manager.getConfig(summary.ctid, activeSignal);
-            if (!lookup.notFound) config = lookup.config;
+            if (lookup.notFound || !lookup.config) return undefined;
+            config = lookup.config;
           } catch {
             signal?.throwIfAborted();
+            return undefined;
           }
           if (isEphemeralOtkContainer(summary, config)) return undefined;
           return buildPresetForContainer(endpoint, summary, config);

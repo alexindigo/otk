@@ -15,6 +15,7 @@ export {
   type HardenedSshArgsOptions,
   type HostKeyPolicy,
   psQuote,
+  quoteWindowsCommandLineArg,
   resolveGuestSubdir,
   shellQuote,
   SSH_MAX_COMMAND_BYTES,
@@ -23,7 +24,7 @@ export {
   validateSshHost,
   validateSshUser,
   validateWorkspacePath,
-  WINDOWS_MAX_COMMAND_CHARS,
+  WINDOWS_SSH_MAX_COMMAND_CHARS,
 } from "./args.ts";
 export {
   type KnownHostsLease,

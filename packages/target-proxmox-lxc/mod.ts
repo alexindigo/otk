@@ -91,6 +91,7 @@ export {
   isEphemeralOtkContainer,
   isProxmoxTemplateConfig,
   type ProxmoxLxcDiscoveryEndpoint,
+  resolveDiscoveredLxcWorkspace,
 } from "./discover.ts";
 export {
   createProxmoxLxcProvider,
