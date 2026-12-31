@@ -1124,14 +1124,14 @@ export class RequestCoordinator {
       const admitted = this.options.receipts.admit(record);
       if (this.#stopped) return;
       const entry = this.#entry(admitted.record, ref, prepared.execution, lane);
-      if (
-        !admitted.inserted && this.#isAbandonedInputWait(entry) &&
-        this.#windowExpired(entry.record, now)
-      ) {
+      const expiredReplay = !admitted.inserted &&
+        isUndispatchedInputWait(entry, false) &&
+        this.#windowExpired(entry.record, now);
+      if (expiredReplay) {
         this.#settleAbandonedInput(entry, "expired", { retire: false });
       }
       if (!terminal(entry.record)) this.#notifyAdmitted(entry.record);
-      if (entry.record.state !== "failed") {
+      if (!expiredReplay && entry.record.state !== "failed") {
         if (entry.policy.kind === "native" && !terminal(entry.record)) {
           if (entry.record.dispatched_at === null) entry.prepared ??= prepared;
         } else if (
@@ -1170,7 +1170,7 @@ export class RequestCoordinator {
         this.#supersedeAbandonedTargets(entry);
       }
       if (
-        !entry.work &&
+        !expiredReplay && !entry.work &&
         (!terminal(entry.record) ||
           entry.record.state === "succeeded" && !entry.result &&
             entry.recipients.has(recipient))
@@ -2014,7 +2014,7 @@ export class RequestCoordinator {
       if (next && next !== caller) this.#schedule(next, false);
     }
   }
-  #supersedeAbandonedTargets(entry: Entry): void {
+  #supersedeAbandonedTargets(entry: Entry, scheduleCaller = false): void {
     const target = entry.target;
     if (
       !target || entry.restarted || !entry.prepared || terminal(entry.record)
@@ -2044,7 +2044,9 @@ export class RequestCoordinator {
     }
     if (released) {
       const head = this.#targetHead(target);
-      if (head && head !== entry) this.#schedule(head, false);
+      if (head && (scheduleCaller || head !== entry)) {
+        this.#schedule(head, false);
+      }
     }
   }
   #targetHead(target: string): Entry | undefined {
@@ -2207,6 +2209,30 @@ export class RequestCoordinator {
       ) {
         this.#settleAbandonedInput(entry, "expired");
         continue;
+      }
+      if (entry.target) {
+        if (entry.prepared && !entry.restarted && !terminal(entry.record)) {
+          this.#supersedeAbandonedTargets(entry);
+        } else if (canSupersedeRestartedInputWait(entry)) {
+          const queue = this.#targets.get(entry.target);
+          if (queue) {
+            let after = false;
+            for (const follower of queue) {
+              if (follower === entry) {
+                after = true;
+                continue;
+              }
+              if (
+                after && !follower.restarted && follower.prepared &&
+                !terminal(follower.record)
+              ) {
+                this.#supersedeAbandonedTargets(follower, true);
+                break;
+              }
+            }
+          }
+          if (terminal(entry.record)) continue;
+        }
       }
       this.#releaseTarget(entry);
       if (

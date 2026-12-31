@@ -276,10 +276,17 @@ async function setup(initialNow = 10_000) {
     send: (event: RequestEvent) => events.push(event),
     lease: { id: "socket", signal: new AbortController().signal, defer() {} },
   };
-  const make = (windowms = 10_000, retentionms = 20_000) =>
-    new RequestCoordinator({
+  let failTransitions = false;
+  const make = (windowms = 10_000, retentionms = 20_000) => {
+    const receipts = new StorageRequests(durable);
+    const originalTransition = receipts.transition.bind(receipts);
+    receipts.transition = (...args) => {
+      if (failTransitions) throw fault;
+      return originalTransition(...args);
+    };
+    return new RequestCoordinator({
       registry,
-      receipts: new StorageRequests(durable),
+      receipts,
       clock: () => now,
       policy: {
         ...cfg().requests,
@@ -288,6 +295,7 @@ async function setup(initialNow = 10_000) {
         sweepbatch: 32,
       },
     });
+  };
   const send = async (
     coordinator: RequestCoordinator,
     target: string,
@@ -326,6 +334,12 @@ async function setup(initialNow = 10_000) {
     },
     set now(value: number) {
       now = value;
+    },
+    get failTransitions() {
+      return failTransitions;
+    },
+    set failTransitions(value: boolean) {
+      failTransitions = value;
     },
     get nativeCalls() {
       return nativeCalls;
@@ -871,5 +885,149 @@ test("settling an abandoned permission.auto receipt clears its blocked operation
     await original.stop();
     await restarted?.stop();
     await db.close();
+  }
+});
+
+test("expired replay that hits a storage fault keeps prepared unset and settles as expired on storageRecovered without executing", async () => {
+  const f = await setup();
+  const original = f.make(5_000, 20_000);
+  let restarted: RequestCoordinator | undefined;
+  try {
+    await original.start();
+    f.blocked.add("stale");
+    const stale = await f.send(original, "same", "stale");
+    await original.idle();
+    await original.stop();
+    f.blocked.clear();
+
+    // Restart while window is still live (expires at 15_000).
+    f.now = 12_000;
+    restarted = f.make(5_000, 20_000);
+    await restarted.start();
+
+    // Advance past window expiry and inject a storage fault on transition().
+    f.now = 16_000;
+    f.events.length = 0;
+    f.failTransitions = true;
+
+    // Replay twice while storage is faulted; neither replay may assign prepared or execute.
+    await f.send(restarted, "same", "stale", stale);
+    await f.send(restarted, "same", "stale", stale);
+    await restarted.idle();
+
+    assertEquals(f.commits, []);
+    assertEquals(
+      f.durable.get({
+        principal: "local",
+        client_id: stale.clientID,
+        intent_key: stale.key,
+      })?.state,
+      "waiting",
+    );
+
+    // Storage recovers: coordinator settles as request.expired and NEVER runs the handler.
+    f.failTransitions = false;
+    restarted.storageRecovered();
+    await restarted.idle();
+
+    assertEquals(f.commits, []);
+    assertEquals(f.rowValue("same"), undefined);
+    const settled = f.durable.get({
+      principal: "local",
+      client_id: stale.clientID,
+      intent_key: stale.key,
+    })!;
+    assertEquals(settled.state, "failed");
+    assertEquals(settled.dispatched_at, null);
+    assertEquals(settled.error_code, "request.expired");
+    assertEquals(settled.error_retry, "none");
+    assertEquals(JSON.parse(settled.error_facts!).outcome, "rejected");
+
+    const result = f.events.find((e) =>
+      e.t === "request.result" && e.ref.key === stale.key
+    );
+    assert(result?.t === "request.result" && !result.outcome.ok);
+    assertEquals(result.outcome.error.code, "request.expired");
+    assertEquals(result.outcome.error.facts?.outcome, "rejected");
+  } finally {
+    f.failTransitions = false;
+    await original.stop();
+    await restarted?.stop();
+    await f.db.close();
+  }
+});
+
+test("storage-failed supersession of a live-window pre-restart input-wait retries and commits on storageRecovered", async () => {
+  const f = await setup();
+  const dayMs = 86_400_000;
+  const original = f.make(dayMs, dayMs);
+  let restarted: RequestCoordinator | undefined;
+  try {
+    await original.start();
+    f.blocked.add("abandoned");
+    const abandoned = await f.send(original, "plugin-policy", "abandoned");
+    await original.idle();
+    await original.stop();
+    f.blocked.clear();
+
+    // Restart with ~24h left on abandoned's admission window.
+    f.now = 15_000;
+    restarted = f.make(dayMs, dayMs);
+    await restarted.start();
+
+    // Inject a storage fault on transition() so fresh admits, but superseding abandoned fails.
+    f.failTransitions = true;
+    const fresh = await f.send(restarted, "plugin-policy", "fresh");
+    await restarted.idle();
+
+    assertEquals(f.commits, []);
+    assertEquals(
+      f.durable.get({
+        principal: "local",
+        client_id: abandoned.clientID,
+        intent_key: abandoned.key,
+      })?.state,
+      "waiting",
+    );
+    assertEquals(
+      f.durable.get({
+        principal: "local",
+        client_id: fresh.clientID,
+        intent_key: fresh.key,
+      })?.state,
+      "queued",
+    );
+
+    // Storage recovers: supersession retries automatically and fresh commits.
+    f.failTransitions = false;
+    restarted.storageRecovered();
+    await restarted.idle();
+
+    assertEquals(f.commits, ["fresh"]);
+    assertEquals(f.rowValue("plugin-policy"), "fresh");
+    assertEquals(f.durable.hasUnsettledForSession("tstv1-abandoned"), false);
+
+    const oldRow = f.durable.get({
+      principal: "local",
+      client_id: abandoned.clientID,
+      intent_key: abandoned.key,
+    })!;
+    assertEquals(oldRow.state, "failed");
+    assertEquals(oldRow.dispatched_at, null);
+    assertEquals(oldRow.error_code, "request.superseded");
+    assertEquals(oldRow.error_retry, "none");
+    assertEquals(JSON.parse(oldRow.error_facts!).outcome, "rejected");
+
+    const freshRow = f.durable.get({
+      principal: "local",
+      client_id: fresh.clientID,
+      intent_key: fresh.key,
+    })!;
+    assertEquals(freshRow.state, "succeeded");
+  } finally {
+    f.failTransitions = false;
+    await original.stop();
+    await restarted?.stop();
+    await f.db.close();
   }
 });
