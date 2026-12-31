@@ -6,6 +6,7 @@ export {
   buildRemotePullCommand,
   buildRemoteSyncScript,
   buildRemoteWindowsExecScript,
+  buildRemoteWindowsStdinBootstrapCommand,
   buildRemoteWindowsSyncScript,
   buildSshEnv,
   decodeRemotePosixScript,

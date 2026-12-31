@@ -571,22 +571,44 @@ Deno.test("SshTargetProvider supports Windows platform status probe (cmd.exe /c 
   const provider = createSshTargetProvider({
     ssh(args): SshProcess {
       seenArgs.push([...args]);
-      const decoded = decodeRemotePowerShellScript(args.at(-1) ?? "") ?? "";
-      const match = /\$otk_nonce = '([a-f0-9]+)'/.exec(decoded);
-      assert(match, "expected Windows exec nonce");
-      assert(decoded.includes("$otk_cmd = 'cmd.exe'"));
-      assert(decoded.includes("$otk_native_args = '/c exit 0'"));
-      assert(decoded.includes("'/c', 'exit', '0'"));
+      const bootstrap = decodeRemotePowerShellScript(args.at(-1) ?? "") ?? "";
+      assert(bootstrap.includes("[Console]::In.ReadLine()"));
+      assert((args.at(-1) ?? "").length < 2_000);
+      const chunks: Uint8Array[] = [];
+      let errCtrl!: ReadableStreamDefaultController<Uint8Array>;
+      const status = Promise.withResolvers<{ code: number }>();
       return {
-        stdin: new WritableStream(),
+        stdin: new WritableStream<Uint8Array>({
+          write(chunk) {
+            chunks.push(new Uint8Array(chunk));
+          },
+          close() {
+            const total = chunks.reduce((s, c) => s + c.byteLength, 0);
+            const merged = new Uint8Array(total);
+            let off = 0;
+            for (const c of chunks) {
+              merged.set(c, off);
+              off += c.byteLength;
+            }
+            const decoded = dec.decode(
+              decodeBase64(dec.decode(merged).trim()),
+            );
+            const match = /\$otk_nonce='([a-f0-9]+)'/.exec(decoded);
+            assert(match, "expected Windows exec nonce");
+            assert(decoded.includes("$otk_cmd='cmd.exe'"));
+            assert(decoded.includes("$otk_args=@('/c', 'exit', '0')"));
+            errCtrl.enqueue(enc.encode(`\nOTK-EXIT:${match[1]}:0:\n`));
+            errCtrl.close();
+            status.resolve({ code: 0 });
+          },
+        }),
         stdout: new ReadableStream({ start: (c) => c.close() }),
         stderr: new ReadableStream({
           start(c) {
-            c.enqueue(enc.encode(`\nOTK-EXIT:${match[1]}:0:\n`));
-            c.close();
+            errCtrl = c;
           },
         }),
-        status: Promise.resolve({ code: 0 }),
+        status: status.promise,
         kill() {},
       };
     },

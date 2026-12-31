@@ -431,6 +431,20 @@ export function decodeRemotePowerShellScript(
   return new TextDecoder("utf-16le").decode(decodeBase64(match[1]));
 }
 
+/** Build a constant-size PowerShell `-EncodedCommand` bootstrap (~510 chars)
+ *  that reads one UTF-8 base64 script line from stdin and executes it, allowing
+ *  Windows `sshExec` to transport the full 128 KiB `SSH_MAX_COMMAND_BYTES`
+ *  payload without hitting Windows OpenSSH's default `cmd.exe` 8,191-char limit. */
+export function buildRemoteWindowsStdinBootstrapCommand(): string {
+  const script = [
+    "$l = [Console]::In.ReadLine()",
+    "if ($null -eq $l) { exit 1 }",
+    "$s = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($l))",
+    "& ([scriptblock]::Create($s))",
+  ].join("\n");
+  return encodeRemotePowerShellScript(script);
+}
+
 /** Build the portable POSIX `set -m` remote supervisor script with stdin-EOF
  *  process-group watchdog and out-of-band `OTK-EXIT:<nonce>:<code>:<signal>` trailer. */
 export function buildRemoteExecScript(
@@ -604,88 +618,44 @@ export function buildRemoteWindowsExecScript(
   const tmpDir = base.endsWith("/") ? `${base}tmp` : `${base}/tmp`;
   const workspaceTmpLines = prepareWorkspaceTmp
     ? [
-      `  $otk_tmp = ${psQuote(tmpDir)}`,
-      "  New-Item -ItemType Directory -Force -Path $otk_tmp | Out-Null",
-      "  $env:TMP = $otk_tmp",
-      "  $env:TEMP = $otk_tmp",
-      "  $env:TMPDIR = $otk_tmp",
+      `$t=${
+        psQuote(tmpDir)
+      };[IO.Directory]::CreateDirectory($t)|Out-Null;$env:TMP=$t;$env:TEMP=$t;$env:TMPDIR=$t`,
     ]
     : [];
   const cwdLines = input.cwd
-    ? [`  Set-Location -LiteralPath ${psQuote(input.cwd)}`]
+    ? [`Set-Location -LiteralPath ${psQuote(input.cwd)}`]
     : [];
   const [cmd, ...restArgs] = input.argv;
   const quotedArgs = restArgs.map(psQuote).join(", ");
-  const nativeArgsLine = restArgs.map(quoteWindowsCommandLineArg).join(" ");
-  const batchArgs = formatWindowsBatchArgs(restArgs);
-  const batchBranchLines = batchArgs.ok
-    ? [`      $otk_native_args = ${psQuote(batchArgs.line)}`]
-    : [
-      `      [Console]::Error.WriteLine(${psQuote(batchArgs.error)})`,
-      "      $otk_rc = 126",
-    ];
+  const batchUnsafeError = 'Unsafe .cmd/.bat arg (NUL/CR/LF/%/")';
 
   return [
-    "$ErrorActionPreference = 'Stop'",
-    `$otk_nonce = ${psQuote(nonce)}`,
-    "$otk_rc = 0",
-    "try {",
+    "$ErrorActionPreference='Stop'",
+    `$otk_nonce=${psQuote(nonce)}`,
+    "$otk_rc=0;$ce=[Console]::Error",
+    "function otk_qexe([string]$x){if(!$x.Length){return '\"\"'};if($x -notmatch '[ \\t\\n\\v\"]'){return $x};'\"'+[regex]::Replace([regex]::Replace($x,'(\\\\*)\\\"','$1$1\\\"'),'(\\\\+)$','$1$1')+'\"'}",
+    "function otk_qbat([string]$x){if($x -match '[\\0\\r\\n%\"]'){return $null};if(!$x.Length){return '\"\"'};if($x -match '[ \\t\\v&|<>^();,=!'']'){return '\"'+$x+'\"'};$x}",
+    "try{",
     ...workspaceTmpLines,
     ...envLines,
     ...cwdLines,
-    `  $otk_cmd = ${psQuote(cmd)}`,
-    "  $otk_ci = Get-Command -Name $otk_cmd -ErrorAction SilentlyContinue | Select-Object -First 1",
-    "  if ($otk_ci -and $otk_ci.CommandType -eq 'Application') {",
-    "    $otk_native_args = $null",
-    "    if ($otk_ci.Source -match '\\.(cmd|bat)$') {",
-    ...batchBranchLines,
-    "    } else {",
-    `      $otk_native_args = ${psQuote(nativeArgsLine)}`,
-    "    }",
-    "    if ($null -ne $otk_native_args) {",
-    "      $psi = New-Object System.Diagnostics.ProcessStartInfo",
-    "      $psi.FileName = $otk_ci.Source",
-    "      $psi.Arguments = $otk_native_args",
-    "      $psi.WorkingDirectory = (Get-Location).ProviderPath",
-    "      $psi.UseShellExecute = $false",
-    "      $p = [System.Diagnostics.Process]::Start($psi)",
-    "      $p.WaitForExit()",
-    "      $otk_rc = $p.ExitCode",
-    "    }",
-    "  } else {",
-    `    $otk_args = @(${quotedArgs})`,
-    "    $ErrorActionPreference = 'Continue'",
-    "    $global:LASTEXITCODE = $null",
-    "    & $otk_cmd @otk_args",
-    "    $otk_ok = $?",
-    "    if (-not $otk_ok) {",
-    "      if ($null -ne $global:LASTEXITCODE -and [int]$global:LASTEXITCODE -ne 0) {",
-    "        $otk_rc = [int]$global:LASTEXITCODE",
-    "      } else {",
-    "        $otk_rc = 1",
-    "      }",
-    "    } elseif ($null -ne $global:LASTEXITCODE) {",
-    "      $otk_rc = [int]$global:LASTEXITCODE",
-    "    } else {",
-    "      $otk_rc = 0",
-    "    }",
-    "  }",
-    "} catch {",
-    "  [Console]::Error.WriteLine($_.Exception.Message)",
-    "  if ($null -ne $global:LASTEXITCODE -and [int]$global:LASTEXITCODE -ne 0) {",
-    "    $otk_rc = [int]$global:LASTEXITCODE",
-    "  } else {",
-    "    $otk_rc = 1",
-    "  }",
-    "} finally {",
-    "  $otk_emit_rc = $otk_rc",
-    "  if ($otk_emit_rc -lt 0 -or $otk_emit_rc -gt 255) {",
-    "    $otk_emit_rc = ($otk_rc -band 255)",
-    "    if ($otk_rc -ne 0 -and $otk_emit_rc -eq 0) { $otk_emit_rc = 1 }",
-    "  }",
-    '  [Console]::Error.Write("`nOTK-EXIT:${otk_nonce}:${otk_emit_rc}:`n")',
-    "  [Console]::Error.Flush()",
+    `$otk_cmd=${psQuote(cmd)}`,
+    `$otk_args=@(${quotedArgs})`,
+    "$ci=Get-Command $otk_cmd -EA 0|Select-Object -First 1",
+    "if($ci -and $ci.CommandType -eq 'Application'){",
+    "$q=@();$bad=$false",
+    "if($ci.Source -match '\\.(cmd|bat)$'){",
+    "foreach($a in $otk_args){$v=otk_qbat $a;if($null -eq $v){$bad=$true;break};$q+=$v}",
+    `if($bad){$ce.WriteLine(${psQuote(batchUnsafeError)});$otk_rc=126}`,
+    "}else{foreach($a in $otk_args){$q+=otk_qexe $a}}",
+    "if(!$bad){$psi=[Diagnostics.ProcessStartInfo]::new($ci.Source,($q -join ' '));$psi.WorkingDirectory=(Get-Location).ProviderPath;$psi.UseShellExecute=$false;$p=[Diagnostics.Process]::Start($psi);$p.WaitForExit();$otk_rc=$p.ExitCode}",
+    "}else{",
+    "$ErrorActionPreference='Continue';$global:LASTEXITCODE=$null",
+    "& $otk_cmd @otk_args;$otk_ok=$?;$l=$global:LASTEXITCODE",
+    "$otk_rc=if(!$otk_ok){if($null -ne $l -and [int]$l -ne 0){[int]$l}else{1}}elseif($null -ne $l){[int]$l}else{0}",
     "}",
+    '}catch{$ce.WriteLine($_.Exception.Message);$l=$global:LASTEXITCODE;$otk_rc=if($null -ne $l -and [int]$l -ne 0){[int]$l}else{1}}finally{$e=$otk_rc;if($e -lt 0 -or $e -gt 255){$e=$otk_rc -band 255;if($otk_rc -ne 0 -and $e -eq 0){$e=1}};$ce.Write("`nOTK-EXIT:${otk_nonce}:${e}:`n");$ce.Flush()}',
     "exit $otk_rc",
   ].join("\n");
 }

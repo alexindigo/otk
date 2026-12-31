@@ -10,6 +10,7 @@ import {
   buildRemotePullCommand,
   buildRemoteSyncScript,
   buildRemoteWindowsExecScript,
+  buildRemoteWindowsStdinBootstrapCommand,
   buildRemoteWindowsSyncScript,
   buildSshEnv,
   createJobNonce,
@@ -842,76 +843,87 @@ Deno.test("sshExec, sshSync, and sshPull support platform: 'windows' with PowerS
     platform: "windows" as const,
   };
 
-  // Direct script builders sanity checks: native ProcessStartInfo escaping + cmdlet $? handling.
+  // Direct script builders sanity checks: single-copy argv, runtime .exe/.cmd quoting, and cmdlet $? handling.
+  const uniqueArg = "UNIQUE_PAYLOAD_MARKER_98765";
   const execScript = buildRemoteWindowsExecScript(
     conn.workspace,
     {
-      argv: ["cargo", "test", "", '{"a":"b"}', "C:\\a b\\"],
+      argv: ["cargo", "test", uniqueArg, "", '{"a":"b"}', "C:\\a b\\"],
       cwd: "C:/Users/tester/work/airgraph",
       env: { RUST_LOG: "info" },
     },
     "0123456789abcdef",
   );
-  assert(execScript.includes("$env:TMP = $otk_tmp"));
-  assert(execScript.includes("$env:TEMP = $otk_tmp"));
-  assert(execScript.includes("$env:TMPDIR = $otk_tmp"));
+  assert(execScript.includes("$env:TMP=$t"));
+  assert(execScript.includes("$env:TEMP=$t"));
+  assert(execScript.includes("$env:TMPDIR=$t"));
   assert(execScript.includes("$env:RUST_LOG = 'info'"));
   assert(
     execScript.includes(
       "Set-Location -LiteralPath 'C:/Users/tester/work/airgraph'",
     ),
   );
-  assert(execScript.includes("$otk_ci.CommandType -eq 'Application'"));
-  assert(execScript.includes("$otk_ci.Source -match '\\.(cmd|bat)$'"));
-  assert(
-    execScript.includes(
-      `$otk_native_args = 'test "" "{\\"a\\":\\"b\\"}" "C:\\a b\\\\"'`,
-    ),
-  );
-  // Unsafe cmd.exe breakout chars (embedded quotes in JSON) fail closed with rc=126 ONLY in the .cmd/.bat branch.
-  assert(execScript.includes("$otk_rc = 126"));
+  // argv must be embedded strictly ONCE (no 3x duplication across cmdlet/.exe/.cmd branches).
+  assertEquals(execScript.split(uniqueArg).length - 1, 1);
+  assert(execScript.includes("$ci.CommandType -eq 'Application'"));
+  assert(execScript.includes("$ci.Source -match '\\.(cmd|bat)$'"));
+  assert(execScript.includes("function otk_qexe([string]$x)"));
+  assert(execScript.includes("function otk_qbat([string]$x)"));
+  assert(execScript.includes("$otk_rc=126"));
   assert(!execScript.includes("RedirectStandardOutput"));
   assert(!execScript.includes("RedirectStandardError"));
-  assert(execScript.includes("OTK-EXIT:${otk_nonce}:${otk_emit_rc}:"));
+  assert(execScript.includes("OTK-EXIT:${otk_nonce}:${e}:"));
 
-  // Safe batch-target arguments containing cmd.exe metacharacters (&, =) get quoted in the .cmd/.bat branch
-  // while leaving .exe quoting untouched (no spurious carets).
-  const batchSafeScript = buildRemoteWindowsExecScript(
+  // Direct buildRemoteExecCommand(..., { platform: "windows" }) comfortably fits 400-char and 1,200-char args under 8,000 chars.
+  const arg400 = "a".repeat(400);
+  const direct400 = buildRemoteExecCommand(
     conn.workspace,
-    { argv: ["npm", "a&ver", "https://host/x?a=1&b=2"] },
-    "0123456789abcdef",
+    { argv: ["node", "-e", arg400] },
+    { platform: "windows", nonce: "0123456789abcdef" },
   );
-  assert(
-    batchSafeScript.includes(
-      `$otk_native_args = '"a&ver" "https://host/x?a=1&b=2"'`,
-    ),
-  );
-  assert(
-    batchSafeScript.includes(
-      `$otk_native_args = 'a&ver https://host/x?a=1&b=2'`,
-    ),
-  );
-  assert(!batchSafeScript.includes("$otk_rc = 126"));
+  assert(direct400.command.length <= WINDOWS_SSH_MAX_COMMAND_CHARS);
+  const decoded400 = decodeRemotePowerShellScript(direct400.command) ?? "";
+  assertEquals(decoded400.split(arg400).length - 1, 1);
 
-  // Unsafe %VAR% and newline arguments fail closed in the .cmd/.bat branch while staying intact for .exe.
-  const batchUnsafePctScript = buildRemoteWindowsExecScript(
+  const arg1200 = "b".repeat(1200);
+  const direct1200 = buildRemoteExecCommand(
     conn.workspace,
-    { argv: ["tool", "%PATH%", "a\nb"] },
-    "0123456789abcdef",
+    { argv: ["node", "-e", arg1200] },
+    { platform: "windows", nonce: "0123456789abcdef" },
   );
-  assert(batchUnsafePctScript.includes("$otk_rc = 126"));
-  assert(batchUnsafePctScript.includes(`$otk_native_args = '%PATH% "a\nb"'`));
+  assert(direct1200.command.length <= WINDOWS_SSH_MAX_COMMAND_CHARS);
+  const decoded1200 = decodeRemotePowerShellScript(direct1200.command) ?? "";
+  assertEquals(decoded1200.split(arg1200).length - 1, 1);
 
-  // Cmdlet failure path clears $global:LASTEXITCODE = $null and checks $? so Write-Error produces rc=1.
+  // Oversized direct -EncodedCommand still fails cleanly at validation time.
+  assertThrows(
+    () =>
+      buildRemoteExecCommand(
+        conn.workspace,
+        { argv: ["node", "-e", "z".repeat(4_000)] },
+        { platform: "windows", nonce: "0123456789abcdef" },
+      ),
+    Error,
+    "8000",
+  );
+
+  // Constant-size Windows stdin bootstrap stays well under 2,000 chars.
+  const bootstrap = buildRemoteWindowsStdinBootstrapCommand();
+  assert(bootstrap.length < 2_000);
+  const decodedBootstrap = decodeRemotePowerShellScript(bootstrap) ?? "";
+  assert(decodedBootstrap.includes("[Console]::In.ReadLine()"));
+  assert(decodedBootstrap.includes("[scriptblock]::Create($s)"));
+
+  // Cmdlet failure path clears $global:LASTEXITCODE=$null and checks $? so Write-Error produces rc=1.
   const cmdletScript = buildRemoteWindowsExecScript(
     conn.workspace,
     { argv: ["Write-Error", "failed"] },
     "0123456789abcdef",
   );
-  assert(cmdletScript.includes("$global:LASTEXITCODE = $null"));
-  assert(!cmdletScript.includes("$global:LASTEXITCODE = 0"));
-  assert(cmdletScript.includes("$otk_ok = $?"));
-  assert(cmdletScript.includes("if (-not $otk_ok)"));
+  assert(cmdletScript.includes("$global:LASTEXITCODE=$null"));
+  assert(!cmdletScript.includes("$global:LASTEXITCODE=0"));
+  assert(cmdletScript.includes("$otk_ok=$?"));
+  assert(cmdletScript.includes("if(!$otk_ok)"));
 
   const syncScript = buildRemoteWindowsSyncScript(
     conn.workspace,
@@ -930,8 +942,9 @@ Deno.test("sshExec, sshSync, and sshPull support platform: 'windows' with PowerS
   assert(decodedPull?.includes("[System.IO.File]::OpenRead($otk_path)"));
   assert(decodedPull?.includes("[Console]::OpenStandardOutput()"));
 
-  // End-to-end sshExec, sshSync, sshPull over fake SshSpawner.
+  // End-to-end sshExec (stdin bootstrap, including 20,000-char payload), sshSync, sshPull over fake SshSpawner.
   const seenArgs: string[][] = [];
+  const capturedExecScripts: string[] = [];
   let capturedSyncBytes = new Uint8Array();
   const pullBytes = new Uint8Array([0x00, 0x4d, 0x5a, 0xff, 0x10, 0x20]);
 
@@ -940,24 +953,47 @@ Deno.test("sshExec, sshSync, and sshPull support platform: 'windows' with PowerS
     const cmd = args.at(-1) ?? "";
     const decoded = decodeRemotePowerShellScript(cmd) ?? "";
 
-    if (decoded.includes("OTK-EXIT:")) {
-      const m = /\$otk_nonce = '([a-f0-9]+)'/.exec(decoded);
-      assert(m, "expected nonce in Windows exec script");
+    if (decoded.includes("[Console]::In.ReadLine()")) {
+      const stdinChunks: Uint8Array[] = [];
+      let outCtrl!: ReadableStreamDefaultController<Uint8Array>;
+      let errCtrl!: ReadableStreamDefaultController<Uint8Array>;
+      const status = Promise.withResolvers<{ code: number }>();
       return {
-        stdin: new WritableStream(),
+        stdin: new WritableStream<Uint8Array>({
+          write(chunk) {
+            stdinChunks.push(new Uint8Array(chunk));
+          },
+          close() {
+            const total = stdinChunks.reduce((s, c) => s + c.byteLength, 0);
+            const merged = new Uint8Array(total);
+            let off = 0;
+            for (const c of stdinChunks) {
+              merged.set(c, off);
+              off += c.byteLength;
+            }
+            const b64Line = dec.decode(merged).trim();
+            const script = dec.decode(decodeBase64(b64Line));
+            capturedExecScripts.push(script);
+            const m = /\$otk_nonce='([a-f0-9]+)'/.exec(script);
+            assert(m, "expected nonce in Windows stdin-bootstrapped script");
+            outCtrl.enqueue(enc.encode("win-ok\r\n"));
+            outCtrl.close();
+            errCtrl.enqueue(enc.encode(`warn\nOTK-EXIT:${m[1]}:0:\n`));
+            errCtrl.close();
+            status.resolve({ code: 0 });
+          },
+        }),
         stdout: new ReadableStream({
           start(c) {
-            c.enqueue(enc.encode("win-ok\r\n"));
-            c.close();
+            outCtrl = c;
           },
         }),
         stderr: new ReadableStream({
           start(c) {
-            c.enqueue(enc.encode(`warn\nOTK-EXIT:${m[1]}:0:\n`));
-            c.close();
+            errCtrl = c;
           },
         }),
-        status: Promise.resolve({ code: 0 }),
+        status: status.promise,
         kill() {},
       };
     }
@@ -1004,7 +1040,7 @@ Deno.test("sshExec, sshSync, and sshPull support platform: 'windows' with PowerS
     throw new Error(`Unexpected command: ${cmd}`);
   };
 
-  // 1. Exec
+  // 1a. Normal Windows exec via constant-size stdin bootstrap
   const execEvents = [];
   for await (
     const ev of sshExec(spawner, conn, {
@@ -1014,12 +1050,28 @@ Deno.test("sshExec, sshSync, and sshPull support platform: 'windows' with PowerS
     execEvents.push(ev);
   }
   assert(seenArgs[0].includes("HostKeyAlias=windows-test-815"));
+  assert((seenArgs[0].at(-1) ?? "").length < 2_000);
   assertEquals(execEvents.at(-1), { t: "exit", code: 0 });
   const stderrOut = execEvents
     .filter((e) => e.t === "stderr")
     .map((e) => dec.decode(decodeBase64(e.d)))
     .join("");
   assertEquals(stderrOut, "warn");
+
+  // 1b. 20,000-char argument succeeds cleanly over stdin bootstrap (command line stays < 2,000 chars)
+  const hugeArg = "x".repeat(20_000);
+  const hugeEvents = [];
+  for await (
+    const ev of sshExec(spawner, conn, {
+      argv: ["node", "-e", hugeArg],
+    })
+  ) {
+    hugeEvents.push(ev);
+  }
+  assert((seenArgs[1].at(-1) ?? "").length < 2_000);
+  assertEquals(hugeEvents.at(-1), { t: "exit", code: 0 });
+  assert(capturedExecScripts[1].includes(hugeArg));
+  assertEquals(capturedExecScripts[1].split(hugeArg).length - 1, 1);
 
   // 2. Sync
   const tarPayload = new Uint8Array([0x1f, 0x8b, 0x08, 0x00, 0xaa, 0xbb]);
