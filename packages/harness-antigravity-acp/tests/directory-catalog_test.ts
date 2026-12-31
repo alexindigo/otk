@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals } from "@std/assert";
 import type { Context, EnvironmentView, InstanceID } from "@otk/contract";
-import { DirectoryCatalog } from "../directory-catalog.ts";
+import {
+  DirectoryCatalog,
+  directoryModelsEntry,
+} from "../directory-catalog.ts";
 import { configCatalog, selection } from "../catalogs.ts";
 
 function directoryFixture() {
@@ -10,6 +13,7 @@ function directoryFixture() {
   let throws = false;
   let probeGate: Promise<void> | undefined;
   const logs: string[] = [];
+  const changes: string[][] = [];
   const persisted = new Map<string, unknown>();
   const context: Context = {
     instanceID: "test" as InstanceID,
@@ -18,7 +22,9 @@ function directoryFixture() {
         throw new Error("No stream expected");
       },
       close() {},
-      status() {},
+      status(value) {
+        if (value.changed) changes.push([...value.changed]);
+      },
       sessions() {},
       transcript() {},
       requests() {},
@@ -88,6 +94,7 @@ function directoryFixture() {
   );
   return {
     catalog,
+    changes,
     logs,
     persisted,
     signal: life.signal,
@@ -240,4 +247,87 @@ Deno.test("initial model probes report refreshing until discovery succeeds or fa
       assertEquals(models?.failure?.code, "native.unavailable");
     }
   }
+});
+
+Deno.test("directoryModelsEntry prioritizes active refresh over prior failure and preserves cached values", () => {
+  const cached = {
+    model: {
+      configId: "model",
+      values: [{ id: "supported", name: "Supported" }],
+    },
+  };
+  const failure = {
+    code: "native.unavailable" as const,
+    retry: "same-intent" as const,
+    diagnosticID: "antigravity-models-probe",
+    facts: { reason: "no available models returned before timeout" },
+  };
+  assertEquals(directoryModelsEntry(undefined, failure, true), {
+    state: "refreshing",
+  });
+  const refreshingWithCache = directoryModelsEntry(cached, failure, true);
+  assertEquals(refreshingWithCache.state, "refreshing");
+  assertEquals(refreshingWithCache.value?.items[0].ref.model, "supported");
+  assertEquals(refreshingWithCache.failure, undefined);
+
+  const failedWithCache = directoryModelsEntry(cached, failure, false);
+  assertEquals(failedWithCache.state, "unavailable");
+  assertEquals(failedWithCache.value?.items[0].ref.model, "supported");
+  assertEquals(failedWithCache.failure, failure);
+
+  assertEquals(directoryModelsEntry(undefined, undefined, false), {
+    state: "unavailable",
+  });
+  const ready = directoryModelsEntry(cached, undefined, false);
+  assertEquals(ready.state, "ready");
+  assertEquals(ready.value?.items[0].ref.model, "supported");
+});
+
+Deno.test("retry after failure transitions unavailable -> refreshing -> settled, and identical refresh exits refreshing", async () => {
+  const f = directoryFixture();
+  f.output(
+    "",
+    "Antigravity models probe failed (exit 1): no available models returned before timeout.",
+  );
+  await f.catalog.refresh(f.signal);
+  const failed = (await f.catalog.watch(f.signal)).values.models;
+  assertEquals(failed?.state, "unavailable");
+  assertEquals(
+    failed?.failure?.facts?.reason,
+    "Antigravity models probe failed (exit 1): no available models returned before timeout.",
+  );
+
+  // Retry while failing: must notify and report refreshing while in flight.
+  f.changes.length = 0;
+  f.output("supported\tSupported");
+  const releaseRetry = f.deferProbe();
+  const retryRun = f.catalog.refresh(f.signal);
+  await Promise.resolve();
+  assertEquals(f.changes, [["catalogs.directory"]]);
+  const retrying = (await f.catalog.watch(f.signal)).values.models;
+  assertEquals(retrying, { state: "refreshing" });
+  releaseRetry();
+  await retryRun;
+  assertEquals(f.changes.length, 2);
+  const recovered = (await f.catalog.watch(f.signal)).values.models;
+  assertEquals(recovered?.state, "ready");
+  assertEquals(recovered?.value?.items[0].ref.model, "supported");
+  assertEquals(recovered?.failure, undefined);
+
+  // Refresh with identical model list: enters refreshing with cached value, then notifies back to ready.
+  f.changes.length = 0;
+  const releaseSame = f.deferProbe();
+  const sameRun = f.catalog.refresh(f.signal);
+  await Promise.resolve();
+  assertEquals(f.changes, [["catalogs.directory"]]);
+  const refreshingCached = (await f.catalog.watch(f.signal)).values.models;
+  assertEquals(refreshingCached?.state, "refreshing");
+  assertEquals(refreshingCached?.value?.items[0].ref.model, "supported");
+  assertEquals(refreshingCached?.failure, undefined);
+  releaseSame();
+  await sameRun;
+  assertEquals(f.changes.length, 2);
+  const settledCached = (await f.catalog.watch(f.signal)).values.models;
+  assertEquals(settledCached?.state, "ready");
+  assertEquals(settledCached?.value?.items[0].ref.model, "supported");
 });

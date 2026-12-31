@@ -9,7 +9,13 @@ import {
   hostedRegistration,
 } from "../support/hosted-registration.ts";
 import { OtkDb, permissionMigrations, PermissionStore } from "@otk/store";
-import { entityKey, type PermissionActivityPage } from "@otk/protocol";
+import {
+  ascendingID,
+  entityKey,
+  type OutboxStatus,
+  type PermissionActivityPage,
+  type PermissionRequest,
+} from "@otk/protocol";
 import { startApplication } from "../../application.ts";
 import { InboxFeature } from "../../core/features/inbox.ts";
 import { RequestAttention } from "../../core/features/request-attention.ts";
@@ -23,6 +29,145 @@ import { waitFor } from "../support/opencode.ts";
 import { resources, test } from "../support/resources.ts";
 import { testPublication } from "../support/transcript-publication.ts";
 import { WsClient } from "../support/ws-client.ts";
+import { standardPermissionOptions } from "../fixtures/permission-options.ts";
+
+test("@attention @transport startup recovers an orphaned automatic start and releases follow-up ledger delivery", async () => {
+  const stack = await nativeFixture({ "*": "ask" });
+  const { oc, fake } = stack;
+  let client: WsClient | undefined;
+  try {
+    const session = await oc.createSession(
+      "Recover orphaned automatic permission",
+    );
+    const command = "printf fix2445-recovered-output";
+    fake.queue({
+      tool: {
+        name: "bash",
+        input: { command, description: "Orphan recovery probe" },
+      },
+    }, { chunks: ["Orphan recovery completed"] });
+    await oc.prompt(session.id, "Run the orphan recovery probe");
+    const [pending] = await waitFor(
+      () => oc.listPermissions(session.id),
+      (rows) => rows.length === 1,
+    );
+    const request: PermissionRequest = {
+      id: pending.id,
+      sessionID: session.id,
+      kind: "bash",
+      title: "Orphan recovery probe",
+      patterns: [command],
+      alwaysPatterns: [],
+      options: standardPermissionOptions,
+      time: Date.now(),
+      detail: { kind: "bash", command },
+    };
+    const historicalID = "per_historical_absent";
+    const state = join(oc.root, "orphaned-auto-state");
+    const db = new OtkDb(state, [permissionMigrations], { busyms: 5000 });
+    try {
+      const store = new PermissionStore(db);
+      store.setAuto(session.id, true);
+      for (const id of [pending.id, historicalID]) {
+        store.start({
+          session: session.id,
+          requestID: id,
+          request: JSON.stringify({ ...request, id }),
+          reply: "once",
+          source: "auto",
+          owner: session.id,
+        });
+      }
+    } finally {
+      await db.close();
+    }
+    const server = await stack.sidecar({ state: { path: state } });
+    client = new WsClient(server.url);
+    await client.connect(oc.directory, session.id);
+    await waitFor(() => oc.listPermissions(session.id), (rows) => !rows.length);
+    const activity = await waitFor(
+      () =>
+        client!.rpc<PermissionActivityPage>("permission.activity", {
+          sessionID: session.id,
+        }),
+      (page) => page.entries.some((row) => row.outcome === "confirmed"),
+    );
+    const recovered = activity.entries.filter((row) =>
+      row.request.id === pending.id
+    );
+    assertEquals(recovered.map((row) => [row.source, row.outcome]), [
+      ["auto", "confirmed"],
+      ["auto", "failed"],
+    ]);
+    assertEquals(recovered[1].failure?.code, "permission.interrupted");
+    assertEquals(
+      activity.entries.filter((row) => row.request.id === historicalID)
+        .map((row) => row.outcome),
+      ["started"],
+    );
+    await waitFor(
+      () =>
+        oc.request<{
+          info: { role: string };
+          parts: { text?: string; state?: { output?: string } }[];
+        }[]>(`/session/${session.id}/message`),
+      (messages) => {
+        const executed = messages.some((message) =>
+          message.parts.some((part) =>
+            part.state?.output === "fix2445-recovered-output"
+          )
+        );
+        const completed = messages.some((message) =>
+          message.info.role === "assistant" &&
+          message.parts.some((part) =>
+            part.text === "Orphan recovery completed"
+          )
+        );
+        return executed && completed;
+      },
+    );
+    // A normal selected view loads and accepts its first page before sending.
+    // This releases the view's optional-activity acquisition barrier as well.
+    await client.rpc("session.messages", { sessionID: session.id });
+    const messageID = ascendingID("msg");
+    fake.queue({
+      forPrompt: "Status? TLDR",
+      chunks: ["Recovered follow-up completed"],
+    });
+    await client.rpc("session.outbox.enqueue", {
+      sessionID: session.id,
+      messageID,
+      mode: "normal",
+      parts: [{ kind: "text", text: "Status? TLDR" }],
+      model: { provider: "fake", model: "scripted" },
+    });
+    const status = await waitFor(
+      () =>
+        client!.rpc<OutboxStatus | null>("session.outbox.status", {
+          sessionID: session.id,
+          messageID,
+        }),
+      (value) => value?.state.phase === "started",
+    );
+    assertEquals(status?.state.phase, "started");
+    await waitFor(
+      () => oc.readMessages(session.id),
+      (messages) => {
+        const history = JSON.stringify(messages);
+        return history.includes(messageID) &&
+          history.includes("Recovered follow-up completed");
+      },
+    );
+    assertEquals(
+      server.log.includes("permission auto reply:"),
+      false,
+      server.log,
+    );
+  } finally {
+    await client?.close();
+    await stack.stop();
+  }
+});
 
 test("@attention @transport pending startup permission is auto-approved once after native bootstrap", async () => {
   const stack = await nativeFixture({ "*": "ask" });

@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Context, PromptSendInput, SessionID } from "@otk/contract";
-import { AdapterFailure, object, text } from "./acp.ts";
+import {
+  AdapterFailure,
+  decodeStorageRecord,
+  encodeStorageRecord,
+  object,
+  text,
+} from "./acp.ts";
 import {
   type ConfigCatalog,
   configCatalog,
@@ -98,7 +104,7 @@ export class SelectionStore {
       signal,
     });
     signal.throwIfAborted();
-    const row = object(result.value);
+    const row = object(decodeStorageRecord(result.value));
     if (!row) return;
     const mode = text(row.mode),
       model = text(row.model),
@@ -124,7 +130,12 @@ export class SelectionStore {
     const queued = (this.#writes.get(id) ?? Promise.resolve()).then(
       async () => {
         if (empty) await storage.delete({ key }, { signal });
-        else await storage.put({ key, value: selected }, { signal });
+        else {
+          await storage.put(
+            { key, value: encodeStorageRecord(selected) },
+            { signal },
+          );
+        }
       },
     ).catch(() => {
       if (!signal.aborted) {

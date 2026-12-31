@@ -43,6 +43,12 @@ export interface PermissionRecord {
   /** Application-owned public failure JSON, never inferred from old diagnostics. */
   failure?: string;
 }
+export type PermissionJournalState =
+  | "started"
+  | "confirmed"
+  | "orphaned-auto"
+  | undefined;
+
 export type PermissionChange = {
   kind: "policy";
   scope: "session";
@@ -235,6 +241,18 @@ export class PermissionStore extends MetadataChanges<PermissionChange> {
       "SELECT 1 FROM permission_activity WHERE session=? AND request_id=? AND outcome='started' LIMIT 1",
     ).get(key(session), key(requestID));
   }
+  /** Highest persisted activity ID, using SQLite's primary-key MAX lookup. */
+  latestActivityID(): number {
+    const row = this.db.connection.prepare(
+      "SELECT COALESCE(MAX(id), 0) AS id FROM permission_activity",
+    ).get();
+    return Number(row?.id ?? 0);
+  }
+  unconfirmedManual(session: string, requestID: string): boolean {
+    return !!this.db.connection.prepare(
+      "SELECT 1 FROM permission_activity WHERE session=? AND request_id=? AND outcome='started' AND source='manual' LIMIT 1",
+    ).get(key(session), key(requestID));
+  }
   /** An interrupted manual dispatch can only rejoin its own journal row. */
   manualStart(
     session: string,
@@ -251,22 +269,74 @@ export class PermissionStore extends MetadataChanges<PermissionChange> {
       ? Number(row.id)
       : undefined;
   }
-  /** One scalar set read for newly encountered requests; no request bodies. */
+  /** One scalar set read for newly encountered requests; no request bodies.
+   * A positive watermark distinguishes solely pre-boot automatic starts. */
   states(
     requests: readonly { session: string; requestID: string }[],
-  ): Record<string, "started" | "confirmed" | undefined> {
+    bootWatermark = 0,
+  ): Record<string, PermissionJournalState> {
     if (!requests.length) return {};
     const rows = this.db.connection.prepare(
-      "SELECT a.session,a.request_id,MAX(a.outcome='confirmed') AS confirmed FROM permission_activity a JOIN json_each(?) wanted ON a.session=json_extract(wanted.value,'$.session') AND a.request_id=json_extract(wanted.value,'$.requestID') WHERE a.outcome IN ('started','confirmed') GROUP BY a.session,a.request_id",
-    ).all(JSON.stringify(requests));
+      "SELECT a.session,a.request_id,MAX(a.outcome='confirmed') AS confirmed,MAX(a.outcome='started' AND (a.source<>'auto' OR a.id>?)) AS blocking_started,MAX(a.outcome='started' AND a.source='auto' AND a.id<=?) AS orphaned_auto FROM permission_activity a JOIN json_each(?) wanted ON a.session=json_extract(wanted.value,'$.session') AND a.request_id=json_extract(wanted.value,'$.requestID') WHERE a.outcome IN ('started','confirmed') GROUP BY a.session,a.request_id",
+    ).all(bootWatermark, bootWatermark, JSON.stringify(requests));
     return Object.fromEntries(
       rows.map((
         row,
       ) => [
         JSON.stringify([row.session, row.request_id]),
-        Number(row.confirmed) ? "confirmed" : "started",
+        Number(row.confirmed)
+          ? "confirmed"
+          : Number(row.blocking_started)
+          ? "started"
+          : Number(row.orphaned_auto)
+          ? "orphaned-auto"
+          : undefined,
       ]),
     );
+  }
+  /** Retire automatic starts, optionally bounded by the caller's boot watermark. */
+  retireAutoStarts(
+    session: string,
+    requestID: string,
+    result: { error: string; failure?: string; maxID?: number },
+    tx?: StoreWrite,
+  ): number {
+    return this.db.write((scope) => {
+      const s = key(session), r = key(requestID);
+      const rows = result.maxID === undefined
+        ? this.db.connection.prepare(
+          "SELECT id FROM permission_activity WHERE session=? AND request_id=? AND source='auto' AND outcome='started' ORDER BY id",
+        ).all(s, r)
+        : this.db.connection.prepare(
+          "SELECT id FROM permission_activity WHERE session=? AND request_id=? AND source='auto' AND outcome='started' AND id<=? ORDER BY id",
+        ).all(s, r, result.maxID);
+      if (!rows.length) return 0;
+      const update = this.db.connection.prepare(
+        "UPDATE permission_activity SET outcome='failed',error=?,failure=? WHERE id=? AND source='auto' AND outcome='started'",
+      );
+      const familyStmt = this.db.connection.prepare(
+        "SELECT session FROM permission_activity_family WHERE activity=? ORDER BY session",
+      );
+      const sessions = new Set<string>();
+      let retired = 0;
+      for (const row of rows) {
+        const id = Number(row.id);
+        const changed = update.run(result.error, result.failure ?? null, id);
+        if (!changed.changes) continue;
+        retired++;
+        for (const member of familyStmt.all(id)) {
+          sessions.add(String(member.session));
+        }
+      }
+      if (retired) {
+        this.changed({
+          kind: "activity",
+          sessions: [...sessions].sort(),
+          requests: [{ session: s, requestID: r, outcome: "failed" }],
+        }, scope);
+      }
+      return retired;
+    }, tx);
   }
   start(
     input: Omit<

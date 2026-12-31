@@ -13,6 +13,16 @@
   background-size: 300% 100%;
   animation: otk-response-glimmer 2s linear infinite;
 }
+.otk-surface-glimmer {
+  background-image: linear-gradient(
+    110deg,
+    transparent 30%,
+    color-mix(in srgb, var(--otk-fg-3) 14%, transparent) 50%,
+    transparent 70%
+  );
+  background-size: 260% 100%;
+  animation: otk-response-glimmer 2.4s linear infinite;
+}
 @keyframes otk-response-glimmer {
   from {
     background-position: 100% 0;
@@ -40,11 +50,19 @@
 :root[data-otk-animations-off] .otk-response-progress-text {
   display: flex;
 }
+:root[data-otk-animations-off] .otk-surface-glimmer {
+  animation: none;
+  background-image: none;
+}
 @media (prefers-reduced-motion: reduce) {
   .otk-response-glimmer {
     display: none;
   }
   .otk-response-progress-text {
     display: flex;
+  }
+  .otk-surface-glimmer {
+    animation: none;
+    background-image: none;
   }
 }
