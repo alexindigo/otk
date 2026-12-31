@@ -2,6 +2,7 @@
 import {
   activityWorkKind,
   isAssistantTerminal,
+  type Part,
   type ToolCall,
 } from "@otk/protocol";
 import type { ActivityGroup } from "./activity-spans.ts";
@@ -810,6 +811,51 @@ export function shouldCompactTurnSteps(
   return settled && shouldFoldCompletedStretch(stops);
 }
 
+/** Context records are delivered snapshots, not streaming calls. A continuing
+ * assistant can settle interim/unknown reports, but never a queued item or an
+ * unanswered decision. Callers still enforce context role and reply lifecycle. */
+export function isHistoricalContextStateSettled(
+  part: Part,
+  recoveredByFollowUp: boolean,
+): boolean {
+  if (part.kind === "tool") {
+    return part.call.status === "completed" || part.call.status === "error";
+  }
+  if (part.kind !== "external") return true;
+  const activity = part.activity;
+  if (activity?.direction === "outgoing") return false;
+  const state = activity?.state;
+  const category: string | undefined = activity?.category;
+  if (
+    category === "decision" && state?.facts.terminal !== true ||
+    activity?.summary?.kind === "permission" &&
+      permissionStopKind(activity) === "permission-pending" ||
+    activity?.summary?.kind === "question" && state?.facts.terminal !== true
+  ) return false;
+  if (!state) return true;
+  if (!state.facts.active && state.facts.terminal === true) return true;
+  if (state.facts.active === false && state.facts.terminal === false) {
+    return false;
+  }
+  return recoveredByFollowUp &&
+    (state.facts.active === true || state.facts.terminal === null);
+}
+
+function settleHistoricalContextStop(
+  stop: TurnPathStop,
+  recoveredByFollowUp: boolean,
+): TurnPathStop {
+  return recoveredByFollowUp && stop.executionState === "live" &&
+      (stop.kind === "event" || stop.kind === "finish" ||
+        stop.kind === "tool-shell" || stop.kind === "error") &&
+      !!stop.records?.length &&
+      stop.records.every(({ part }) =>
+        isHistoricalContextStateSettled(part, recoveredByFollowUp)
+      )
+    ? { ...stop, executionState: "completed" }
+    : stop;
+}
+
 export function isFoldableIntervalRow(
   group: ActivityGroup,
   replies: Readonly<Record<string, TranscriptReply>>,
@@ -819,7 +865,12 @@ export function isFoldableIntervalRow(
   return !!group.interval && !group.silent &&
     !isOutgoingActivityGroup(group, replies) && stops.length > 0 &&
     stops.every((stop) =>
-      !isStopFoldBreakout(stop) ||
+      !isStopFoldBreakout(
+        settleHistoricalContextStop(
+          stop,
+          options?.recoveredByFollowUp === true,
+        ),
+      ) ||
       options?.recoveredByFollowUp === true && stop.kind === "error" &&
         stop.executionState !== "live"
     ) &&
@@ -828,20 +879,12 @@ export function isFoldableIntervalRow(
       return reply && !reply.pending && !isLiveRun(reply.runStatus) &&
         reply.message.role === "context" && !sessionBoundary(reply.message) &&
         !reply.segments.some(({ parts }) =>
-          parts.some((part) => {
-            if (part.kind === "tool") {
-              return part.call.status !== "completed" &&
-                part.call.status !== "error";
-            }
-            if (
-              part.kind === "external" &&
-              part.activity?.direction === "outgoing"
-            ) {
-              return true;
-            }
-            const state = part.kind === "external" && part.activity?.state;
-            return state && (state.facts.active || !state.facts.terminal);
-          })
+          parts.some((part) =>
+            !isHistoricalContextStateSettled(
+              part,
+              options?.recoveredByFollowUp === true,
+            )
+          )
         );
     });
 }
@@ -1146,7 +1189,7 @@ export function projectTurnPathCollapse(
           ? stops.map((stop) =>
             stop.kind === "error"
               ? { ...stop, executionState: "completed" as const }
-              : stop
+              : settleHistoricalContextStop(stop, recoveredByFollowUp)
           )
           : stops;
         intervals.push(key);

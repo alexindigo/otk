@@ -129,6 +129,7 @@ export interface TargetSettingsView {
   readonly discoveryFailed: boolean;
   readonly presetOptions: readonly TargetOptionView[];
   readonly selectedPresetID: string;
+  readonly selectedPresetDetail?: string;
   readonly showFields: boolean;
 }
 
@@ -423,12 +424,119 @@ function applyPreset(
   };
 }
 
+function nonEmptyConfigString(
+  config: Readonly<Record<string, unknown>>,
+  key: string,
+): string | undefined {
+  const value = config[key];
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed || undefined;
+}
+
+function configInteger(
+  config: Readonly<Record<string, unknown>>,
+  key: string,
+): number | undefined {
+  const value = config[key];
+  if (value === undefined || value === null || value === "") return undefined;
+  const num = typeof value === "number" ? value : Number(value);
+  return Number.isInteger(num) ? num : undefined;
+}
+
+function managementEndpointNamespace(
+  config: Readonly<Record<string, unknown>>,
+): string | undefined {
+  const managementHost = nonEmptyConfigString(config, "managementHost");
+  if (managementHost) {
+    const port = configInteger(config, "managementPort") ?? 22;
+    return `ssh:${managementHost.toLowerCase()}:${port}`;
+  }
+  const apiUrl = nonEmptyConfigString(config, "apiUrl");
+  if (apiUrl) {
+    return `api:${apiUrl.replace(/\/+$/, "").toLowerCase()}`;
+  }
+  return undefined;
+}
+
+function hypervisorNamespace(
+  config: Readonly<Record<string, unknown>>,
+): string {
+  const host = nonEmptyConfigString(config, "hypervisorHost");
+  if (!host) return "local";
+  const port = configInteger(config, "hypervisorPort") ?? 22;
+  const user = nonEmptyConfigString(config, "hypervisorSshUser") ?? "";
+  return `remote:${host.toLowerCase()}:${port}:${user}`;
+}
+
+/** Derive a provider-agnostic canonical resource identity for deduplicating presets against configured targets. */
+export function targetPresetResourceKey(
+  provider: string,
+  mode: TargetMode,
+  config: Readonly<Record<string, unknown>>,
+): string | undefined {
+  const kind = provider.trim();
+  if (!kind) return undefined;
+  const node = nonEmptyConfigString(config, "node");
+  const mgmt = managementEndpointNamespace(config);
+  const mgmtPart = mgmt ? `mgmt=${mgmt}:` : "";
+  if (mode === "static") {
+    const ctid = configInteger(config, "ctid");
+    if (node && ctid !== undefined) {
+      return `${kind}:static:${mgmtPart}node=${node.toLowerCase()}:ctid=${ctid}`;
+    }
+    const domain = nonEmptyConfigString(config, "domain");
+    if (domain) {
+      const hv = hypervisorNamespace(config);
+      const uri = (nonEmptyConfigString(config, "uri") ?? "").toLowerCase();
+      return `${kind}:static:hv=${hv}:uri=${uri}:domain=${domain}`;
+    }
+    const host = nonEmptyConfigString(config, "host");
+    if (host) {
+      const port = configInteger(config, "port") ?? 22;
+      return `${kind}:static:host=${host.toLowerCase()}:port=${port}`;
+    }
+    return undefined;
+  }
+  const templateCtid = configInteger(config, "templateCtid");
+  if (node && templateCtid !== undefined) {
+    return `${kind}:pool:${mgmtPart}node=${node.toLowerCase()}:templateCtid=${templateCtid}`;
+  }
+  const baseDomain = nonEmptyConfigString(config, "baseDomain");
+  if (baseDomain) {
+    const hv = hypervisorNamespace(config);
+    const uri = (nonEmptyConfigString(config, "uri") ?? "").toLowerCase();
+    return `${kind}:pool:hv=${hv}:uri=${uri}:baseDomain=${baseDomain}`;
+  }
+  const host = nonEmptyConfigString(config, "host");
+  if (host) {
+    const port = configInteger(config, "port") ?? 22;
+    return `${kind}:pool:host=${host.toLowerCase()}:port=${port}`;
+  }
+  return undefined;
+}
+
 function availablePresets(
   discovery: TargetDiscoveryState,
   targets: readonly ComputeTargetSummary[],
+  provider: string,
 ): readonly TargetPresetView[] {
   const existingIDs = new Set(targets.map((target) => target.id));
-  return discovery.presets.filter((preset) => !existingIDs.has(preset.id));
+  const existingKeys = new Set<string>();
+  for (const target of targets) {
+    const key = targetPresetResourceKey(
+      target.provider,
+      target.mode === "pool" ? "pool" : "static",
+      target.config,
+    );
+    if (key) existingKeys.add(key);
+  }
+  return discovery.presets.filter((preset) => {
+    if (existingIDs.has(preset.id)) return false;
+    const key = targetPresetResourceKey(provider, preset.mode, preset.config);
+    if (key && existingKeys.has(key)) return false;
+    return true;
+  });
 }
 
 function showsManualFields(
@@ -706,15 +814,27 @@ export function createTargets(ports: TargetsPorts): Targets {
   function suggestPreset(draft: typeof state): void {
     const form = draft.draft;
     if (
-      form.editingID || form.custom || form.id || form.label ||
+      form.editingID || form.custom ||
       Object.values(form.fieldDrafts).some((field) => field.touched)
     ) return;
     const provider = findProvider(form.provider, draft.frame?.providers ?? []);
     if (!provider) return;
-    const first = availablePresets(
-      draft.discovery[provider.kind] ?? idleDiscovery,
+    const discovery = draft.discovery[provider.kind] ?? idleDiscovery;
+    const presets = availablePresets(
+      discovery,
       draft.frame?.targets ?? [],
-    )[0];
+      provider.kind,
+    );
+    if (form.presetID) {
+      if (discovery.phase !== "ready") return;
+      if (presets.some((preset) => preset.id === form.presetID)) return;
+      draft.draft = presets[0]
+        ? applyPreset(provider, presets[0])
+        : emptyTargetDraft(provider);
+      return;
+    }
+    if (form.id || form.label) return;
+    const first = presets[0];
     if (first) draft.draft = applyPreset(provider, first);
   }
 
@@ -898,6 +1018,7 @@ export function createTargets(ports: TargetsPorts): Targets {
     const preset = availablePresets(
       state.discovery[provider.kind] ?? idleDiscovery,
       state.frame?.targets ?? [],
+      provider.kind,
     ).find((item) => item.id === id);
     if (!preset) return;
     update(function usePreset(draft) {
@@ -1038,7 +1159,11 @@ export function createTargets(ports: TargetsPorts): Targets {
     const derived = deriveFieldProjection(state.draft, descriptor);
     const input = buildUpsertInput(state.draft, descriptor);
     const discovery = state.discovery[state.draft.provider] ?? idleDiscovery;
-    const presets = availablePresets(discovery, state.frame?.targets ?? []);
+    const presets = availablePresets(
+      discovery,
+      state.frame?.targets ?? [],
+      state.draft.provider,
+    );
     if (
       !input.id || !input.label || !input.provider ||
       Object.keys(derived.issues).length > 0
@@ -1082,7 +1207,12 @@ export function createTargets(ports: TargetsPorts): Targets {
     const providerMap = new Map(providers.map((p) => [p.kind, p]));
     const activeProvider = providerMap.get(state.draft.provider);
     const discovery = state.discovery[state.draft.provider] ?? idleDiscovery;
-    const presets = availablePresets(discovery, frame.targets);
+    const presets = availablePresets(
+      discovery,
+      frame.targets,
+      state.draft.provider,
+    );
+    const selectedPreset = presets.find((p) => p.id === state.draft.presetID);
     const discovering = discovery.phase === "loading";
     const derived = deriveFieldProjection(state.draft, activeProvider);
     const scopes = ports.scopes();
@@ -1105,9 +1235,10 @@ export function createTargets(ports: TargetsPorts): Targets {
         label: preset.label,
         detail: preset.detail,
       })),
-      selectedPresetID: presets.some((p) => p.id === state.draft.presetID)
-        ? state.draft.presetID
-        : "",
+      selectedPresetID: selectedPreset ? selectedPreset.id : "",
+      ...(selectedPreset?.detail
+        ? { selectedPresetDetail: selectedPreset.detail }
+        : {}),
       showFields: showsManualFields(state.draft, discovering, presets),
       providers,
       providerOptions: providers.map((provider) => ({

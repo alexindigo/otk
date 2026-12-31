@@ -334,6 +334,7 @@ export interface TargetPreset {
 
 export interface TargetDiscoverOptions {
   readonly signal?: AbortSignal;
+  readonly existingTargets?: readonly TargetRecord[];
 }
 
 export interface TargetProvider {

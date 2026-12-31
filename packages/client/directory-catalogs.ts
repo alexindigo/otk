@@ -50,6 +50,41 @@ export interface ClientDirectoryCatalogs {
 }
 type Kind = keyof DirectoryCatalogKinds & keyof CatalogChunkKinds;
 
+const MAX_RETAINED_CATALOGS = 64;
+
+/** Retained values are display data, not an authoritative capability list. */
+export function isRetainedStaleCatalog(
+  catalog: DirectoryCatalog | undefined,
+): boolean {
+  return !!catalog && catalog.generation === "";
+}
+
+/** Last-known choices may paint while a new watch loads, but cannot certify
+ * its generation or retain failures, transfers or independently leased files. */
+export function staleCatalogValuesForRefresh(
+  catalog: DirectoryCatalog | undefined,
+): DirectoryCatalog | undefined {
+  if (!catalog) return undefined;
+  const values: Record<string, CatalogValue<unknown>> = {};
+  for (const kind of Object.keys(catalog.values) as Kind[]) {
+    const previous = catalog.values[kind];
+    if (kind === "files" || !previous) continue;
+    values[kind] = {
+      state: "digesting",
+      revision: 0,
+      ...(previous.value === undefined ? {} : { value: previous.value }),
+    };
+  }
+  if (!Object.keys(values).length) return undefined;
+  return {
+    directory: catalog.directory,
+    generation: "",
+    revision: 0,
+    paths: catalog.paths,
+    values: values as DirectoryCatalog["values"],
+  };
+}
+
 function completeCatalogValue(
   value: CatalogValue<unknown> | undefined,
   revision: number,
@@ -358,6 +393,7 @@ export function createDirectoryCatalogs(o: {
   ): void;
 }): ClientDirectoryCatalogs {
   const resources = new Map<string, Resource>();
+  const retainedCatalogs = new Map<string, DirectoryCatalog>();
   let stopped = false;
   const readFailure = catalogReadFailure;
   const refresh = (r: Resource, kinds?: (keyof DirectoryCatalogKinds)[]) => {
@@ -561,9 +597,13 @@ export function createDirectoryCatalogs(o: {
       joined: Promise<void>[] = [];
     const reservations = new Map<keyof DirectoryCatalogKinds, DemandRecord>();
     for (const kind of kinds) {
-      const value = r.current.catalog?.values[kind];
+      const catalog = r.current.catalog;
+      const value = catalog?.values[kind];
       // Only harness-advertised kinds can be requested.
-      if (!value && (r.current.catalog || !o.supportsChoice)) continue;
+      if (
+        !value && !((!catalog || isRetainedStaleCatalog(catalog)) &&
+          o.supportsChoice?.(kind))
+      ) continue;
       if (r.readFailures.has(kind)) continue; // Only explicit Retry re-admits it.
       const previous = r.demands.get(kind);
       // Until this watch or an answer speaks, a kept value is the last watch's.
@@ -773,6 +813,14 @@ export function createDirectoryCatalogs(o: {
     }
   };
   const retire = (r: Resource) => {
+    if (!stopped) {
+      const retained = staleCatalogValuesForRefresh(r.current.catalog);
+      retainedCatalogs.delete(r.directory);
+      if (retained) retainedCatalogs.set(r.directory, retained);
+      if (retainedCatalogs.size > MAX_RETAINED_CATALOGS) {
+        retainedCatalogs.delete(retainedCatalogs.keys().next().value!);
+      }
+    }
     r.alive = false;
     r.version++;
     r.controller.abort();
@@ -851,7 +899,10 @@ export function createDirectoryCatalogs(o: {
       let r = resources.get(directory);
       if (!r) {
         const store = (o.factory ?? createState)({ revision: 0 });
-        const current: DirectoryCatalogState = {};
+        const current: DirectoryCatalogState = {
+          catalog: retainedCatalogs.get(directory),
+        };
+        retainedCatalogs.delete(directory);
         const state: DirectoryCatalogState = {
           get catalog() {
             void store.state.revision;
@@ -1055,8 +1106,9 @@ export function createDirectoryCatalogs(o: {
                 ? undefined
                 : lease.state.watchFailure;
             const rejected = resource.readFailures.get(kind)?.failure;
-            const supported = current !== undefined || (!catalog &&
-              o.supportsChoice?.(kind));
+            const supported = current !== undefined ||
+              ((!catalog || isRetainedStaleCatalog(catalog)) &&
+                o.supportsChoice?.(kind));
             if (!supported) return { tag: "unsupported" };
             if (!current && !watchFailure && !rejected) {
               return { tag: "first-loading" };
@@ -1138,7 +1190,7 @@ export function createDirectoryCatalogs(o: {
       if (frame.t === "welcome") {
         for (const r of resources.values()) {
           r.retired.clear();
-          r.current.catalog = undefined;
+          r.current.catalog = staleCatalogValuesForRefresh(r.current.catalog);
           watch(r);
           r.notify();
         }
@@ -1166,6 +1218,7 @@ export function createDirectoryCatalogs(o: {
     },
     stop() {
       stopped = true;
+      retainedCatalogs.clear();
       for (const r of resources.values()) retire(r);
     },
   };

@@ -444,6 +444,7 @@ test("targets.discover filters preset IDs and exposes only provider public confi
   });
   const provider = fakeProvider("fake-vm", { start: true });
   const signal = new AbortController().signal;
+  let seenExistingIDs: string[] = [];
   const preset = {
     id: "vm-1",
     label: "Build VM",
@@ -452,12 +453,22 @@ test("targets.discover filters preset IDs and exposes only provider public confi
     config: { workspace: "/work", privateKey: "secret" },
     capabilities: { lifecycle: { start: true, stop: true } },
   };
-  const feature = new TargetsFeature(new ComputeTargetsStore(db), [
+  const store = new ComputeTargetsStore(db);
+  store.upsert({
+    id: "existing-host",
+    label: "Existing Host",
+    provider: "manual",
+    mode: "static",
+    config: { workspace: "/srv/existing", apiTokenRef: "env:SECRET_REF" },
+    capabilities: {},
+  });
+  const feature = new TargetsFeature(store, [
     {
       ...provider,
       stop: () => Promise.resolve(),
       discover(options) {
         assertEquals(options?.signal, signal);
+        seenExistingIDs = (options?.existingTargets ?? []).map((t) => t.id);
         return Promise.resolve([
           preset,
           { ...preset, id: "f-12345678" },
@@ -486,6 +497,7 @@ test("targets.discover filters preset IDs and exposes only provider public confi
         }],
       },
     );
+    assertEquals(seenExistingIDs, ["existing-host"]);
     assertEquals(
       await rpc.dispatch("targets.discover", { provider: "manual" }),
       {

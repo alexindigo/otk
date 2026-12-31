@@ -163,6 +163,75 @@ Deno.test("2.427: automation + 30 reply steps has one 31-step fold in exact sour
   assertEquals(summarizeTurnStepStops(stops).durationMs, 3950);
 });
 
+Deno.test("2.439: historical interim and final subagent reports join five reply steps in one seven-step fold", () => {
+  for (const key of ["running", "unknown"]) {
+    const interim = context("interim", "update", {
+      summary: { kind: "subagent", noun: "helper", plural: "helpers" },
+      entity: { label: "Junior", sessionID: "child" },
+      detail: "Menu, then join for the package",
+      state: {
+        key,
+        label: key,
+        facts: key === "running"
+          ? { active: true, terminal: false }
+          : { active: null, terminal: null },
+      },
+    });
+    const final = context("final", "finished", {
+      summary: { kind: "subagent", noun: "helper", plural: "helpers" },
+      entity: { label: "General", sessionID: "other-child" },
+      detail: "Review source",
+      state: {
+        key: "completed",
+        label: "completed",
+        facts: { active: false, terminal: true },
+      },
+    });
+    const state = project([interim, final, assistant("a", 5)]);
+    const collapse = state.turnPathCollapse;
+    assertEquals(collapse.keys, ["reply:a"], key);
+    assertEquals(visibleTurnPathKeys(collapse, state.records.keys), [
+      "reply:a",
+    ]);
+    const stops = beforeSteps(state, "reply:a");
+    assertEquals(stops.slice(0, 2).map((s) => s.executionState), [
+      "completed",
+      "completed",
+    ]);
+    assertEquals(
+      stops.slice(0, 2).flatMap((s) =>
+        s.records?.map((r) => r.messageID) ?? []
+      ),
+      [
+        "interim",
+        "final",
+      ],
+    );
+    const segments =
+      partitionProgressiveTurnSteps(stops, true, "reply:a:before").segments;
+    assertEquals(
+      segments.map((s) => [s.kind, summarizeTurnStepStops(s.stops).count]),
+      [["fold", 7]],
+    );
+    assertEquals(collapse.folds.size, 0);
+    assertEquals(collapse.compactedIntervals.size, 0);
+    assertEquals(collapse.leadingOwners.get("activity:interim"), "reply:a");
+
+    const tail = project([interim, final]);
+    assertEquals(tail.turnPathCollapse.keys, ["activity:interim"]);
+    assertEquals(tail.turnPathCollapse.leadingWork.size, 0);
+    assertEquals(tail.turnPathCollapse.compactedIntervals.size, 0);
+    assertEquals(tail.turnPathCollapse.folds.size, 0);
+    assertEquals(
+      projectIntervalStops(
+        tail.records.groups["activity:interim"],
+        tail.repliesByID,
+      )[0].executionState,
+      "live",
+    );
+  }
+});
+
 Deno.test("2.431: lone events stay visible before prose; accompanying tools still form one fold", () => {
   for (
     const record of [
@@ -229,7 +298,7 @@ Deno.test("2.427: recovered interval failures fold with a failure badge, stoppin
   }
 });
 
-Deno.test("2.427: user, outgoing, pending, active and session boundaries fence leading work", () => {
+Deno.test("2.427: user, outgoing, pending, waiting and session boundaries fence leading work", () => {
   const user: Message = {
     id: "u",
     role: "user",
@@ -262,11 +331,11 @@ Deno.test("2.427: user, outgoing, pending, active and session boundaries fence l
         facts: { active: false, terminal: false },
       },
     }),
-    context("active", "Working", {
+    context("waiting", "Waiting", {
       state: {
-        key: "active",
-        label: "Active",
-        facts: { active: true, terminal: false },
+        key: "future-waiting",
+        label: "Waiting",
+        facts: { active: false, terminal: false },
       },
     }),
     context("boundary", "Compaction", {

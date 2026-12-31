@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertStrictEquals } from "@std/assert";
-import type { AssistantMessage, Part, ToolCall } from "@otk/protocol";
+import type {
+  AssistantMessage,
+  ContextMessage,
+  Part,
+  ToolCall,
+} from "@otk/protocol";
 import {
   aggregateTurnPathBadges,
   collectTurnPathBadgeDetails,
@@ -8,6 +13,8 @@ import {
   formatFoldHoverDuration,
   formatTurnPathBadgeTooltip,
   isCollapsibleSilentTurn,
+  isFoldableIntervalRow,
+  isHistoricalContextStateSettled,
   isStandaloneSingleEvent,
   overlayTurnPathCollapse,
   partitionProgressiveTurnSteps,
@@ -20,11 +27,228 @@ import {
 import { createTranscriptProjection } from "../transcript-projection.ts";
 import {
   isToolTurnPathKind,
+  projectIntervalStops,
   toolCallTurnPathKind,
   type TurnPathKind,
   turnPathRunStop,
   workRunTurnPathKind,
 } from "../turn-path.ts";
+
+function historicalContext(key: string, kind = "subagent"): ContextMessage {
+  return {
+    id: "report",
+    role: "context",
+    sessionID: "s",
+    time: { created: 0 },
+    parts: [{
+      id: "report:part",
+      kind: "external",
+      name: "fixture/report",
+      activity: {
+        kindLabel: "Report",
+        title: "Update",
+        category: "record",
+        layout: "row",
+        tone: "normal",
+        summary: { kind, noun: "report", plural: "reports" },
+        state: {
+          key,
+          label: key,
+          facts: key === "running"
+            ? { active: true, terminal: false }
+            : key === "queued" || key === "pending"
+            ? { active: false, terminal: false }
+            : { active: null, terminal: null },
+        },
+      },
+    }],
+  };
+}
+
+Deno.test("2.439: historical state settlement requires follow-up for snapshots and preserves decision and tool fences", () => {
+  for (const recovered of [false, true]) {
+    for (const key of ["running", "unknown", "pending", "queued"]) {
+      const part = historicalContext(key).parts[0];
+      assertEquals(
+        isHistoricalContextStateSettled(part, recovered),
+        recovered && (key === "running" || key === "unknown"),
+        key,
+      );
+      for (const kind of ["permission", "question"]) {
+        assertEquals(
+          isHistoricalContextStateSettled(
+            historicalContext(key, kind).parts[0],
+            recovered,
+          ),
+          false,
+        );
+      }
+      if (part.kind !== "external" || !part.activity?.state) {
+        throw new Error("Expected state");
+      }
+      part.activity.state.facts = { active: false, terminal: true };
+      assertEquals(
+        isHistoricalContextStateSettled(part, recovered),
+        true,
+        key,
+      );
+    }
+    for (
+      const status of [
+        "completed",
+        "error",
+        "pending",
+        "running",
+        "denied",
+      ] as const
+    ) {
+      const part = assistant("tool", 1, status).parts[0];
+      assertEquals(
+        isHistoricalContextStateSettled(part, recovered),
+        status === "completed" || status === "error",
+        status,
+      );
+    }
+  }
+});
+
+Deno.test("2.439: opaque state keys never change neutral settlement or waiting and decision fences", () => {
+  for (
+    const key of [
+      "running",
+      "unknown",
+      "queued",
+      "pending",
+      "future-native-key",
+    ]
+  ) {
+    const part = historicalContext(key).parts[0];
+    if (part.kind !== "external" || !part.activity?.state) {
+      throw new Error("Expected state");
+    }
+    for (const recovered of [false, true]) {
+      for (
+        const [facts, settled] of [
+          [{ active: true, terminal: false }, recovered],
+          [{ active: true, terminal: null }, recovered],
+          [{ active: null, terminal: null }, recovered],
+          [{ active: false, terminal: null }, recovered],
+          [{ active: false, terminal: false }, false],
+          [{ active: false, terminal: true }, true],
+        ] as const
+      ) {
+        part.activity.state.facts = facts;
+        assertEquals(
+          isHistoricalContextStateSettled(part, recovered),
+          settled,
+          key,
+        );
+      }
+      // Forward-compatible external category, outside today's presentation union.
+      const decision = {
+        ...part,
+        activity: {
+          ...part.activity,
+          category: "decision",
+          state: { key, label: key, facts: { active: true, terminal: false } },
+        },
+      } as unknown as Part;
+      assertEquals(
+        isHistoricalContextStateSettled(decision, recovered),
+        false,
+        key,
+      );
+    }
+  }
+});
+
+Deno.test("2.439: follow-up settles only delivered historical snapshots, never pending, queued or outgoing records", () => {
+  for (const key of ["running", "unknown"]) {
+    const report = historicalContext(key);
+    const following = assistant("a", 100);
+    following.parts.push({
+      id: "a:text",
+      kind: "text",
+      synthetic: false,
+      blocks: [{ b: "paragraph", inline: [{ i: "text", text: "Continue" }] }],
+    });
+    const projection = createTranscriptProjection();
+    projection.reset([report, following]);
+    const state = projection.state;
+    const group = state.records.groups["activity:report"];
+    assertEquals(isFoldableIntervalRow(group, state.repliesByID), false);
+    assertEquals(
+      isFoldableIntervalRow(group, state.repliesByID, undefined, {
+        recoveredByFollowUp: true,
+      }),
+      true,
+    );
+    assertEquals(state.turnPathCollapse.keys, ["reply:a"]);
+    const stops = state.turnPathCollapse.leadingWork.get("reply:a")!.stops;
+    assertEquals(stops[0].executionState, "completed");
+    assertEquals(
+      projectIntervalStops(group, state.repliesByID)[0].executionState,
+      "live",
+    );
+
+    for (
+      const fence of [
+        "pending",
+        "queued",
+        "permission",
+        "question",
+        "outgoing",
+        "reply-pending",
+        "run-running",
+        "run-retrying",
+      ]
+    ) {
+      const message = historicalContext(
+        fence === "pending" || fence === "queued" ? fence : key,
+        fence === "permission" || fence === "question" ? fence : "subagent",
+      );
+      if (fence === "outgoing") {
+        const part = message.parts[0];
+        if (part.kind !== "external" || !part.activity) {
+          throw new Error("Expected activity");
+        }
+        part.activity.direction = "outgoing";
+      }
+      const fenced = createTranscriptProjection();
+      fenced.reset([message, following]);
+      const replies = { ...fenced.state.repliesByID };
+      if (fence === "reply-pending") {
+        replies.report = { ...replies.report, pending: true };
+      }
+      if (fence.startsWith("run-")) {
+        replies.report = {
+          ...replies.report,
+          runStatus: fence === "run-running"
+            ? { turnID: "turn", at: 1, state: "running" }
+            : {
+              turnID: "turn",
+              at: 1,
+              state: "retrying",
+              attempt: 1,
+              cause: "Retry",
+            },
+        };
+      }
+      const collapse = projectTurnPathCollapse({
+        keys: fenced.state.records.keys,
+        groups: fenced.state.records.groups,
+        replies,
+      });
+      assertEquals(collapse.leadingWork.size, 0, `${key}:${fence}`);
+      assertEquals(collapse.folds.size, 0, `${key}:${fence}`);
+      assertEquals(
+        collapse.keys.includes("activity:report"),
+        true,
+        `${key}:${fence}`,
+      );
+    }
+  }
+});
 
 Deno.test("2.420: shouldFoldCompletedStretch includes singleton work but excludes completion-only stretches", () => {
   assertEquals(shouldFoldCompletedStretch([]), false);

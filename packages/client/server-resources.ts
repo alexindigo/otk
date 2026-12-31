@@ -2400,6 +2400,10 @@ export function createServerResources(o: {
       model = createTabs(inbox(p.sidecarId).promote, factory, {
         input: () => tabInput(p),
         opened: () => inbox(p.sidecarId).openedMarks(p.directory),
+        rememberedStorage: {
+          storage: o.layoutStorage?.chrome?.area ?? null,
+          key: `otk:task-remembered:v1:${p.sidecarId}:${p.directory}`,
+        },
         ...(taskNavigation && {
           navigation: route,
           taskNavigation: (path) => route() && taskNavigation?.current(path),

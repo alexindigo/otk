@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals, assertMatch } from "@std/assert";
+import { assert, assertEquals, assertMatch, assertThrows } from "@std/assert";
 import type { SQLInputValue } from "node:sqlite";
 import {
   OtkDb,
@@ -20,7 +20,7 @@ const migrations = [
   sessionOwnersMigrations,
   requestsMigrations,
 ];
-const priorVersions = [5, 2, 4];
+const priorVersions = [5, 2, 5];
 
 function storedRows(db: OtkDb): unknown[] {
   return [
@@ -74,10 +74,16 @@ async function indexedFixture(upgrade: boolean) {
     for (
       const state of ["queued", "running", "waiting", "reconciling"] as const
     ) {
-      const input = { ...record(window.id, state), scope_session: state };
-      requests.admit(input);
-      if (state !== "queued") {
-        requests.transition(input, 1, { state, updated_at: 11 });
+      for (const execution of ["read", "local", "native", "lease"] as const) {
+        const input = {
+          ...record(window.id, `${state}-${execution}`),
+          scope_session: state,
+          execution,
+        };
+        requests.admit(input);
+        if (state !== "queued") {
+          requests.transition(input, 1, { state, updated_at: 11 });
+        }
       }
     }
     const settled = {
@@ -86,6 +92,12 @@ async function indexedFixture(upgrade: boolean) {
     };
     requests.admit(settled);
     requests.transition(settled, 1, { state: "succeeded", updated_at: 11 });
+    for (const state of ["failed", "released"] as const) {
+      const input = { ...record(window.id, state), scope_session: "settled" };
+      requests.admit(input);
+      requests.transition(input, 1, { state, updated_at: 11 });
+    }
+    requests.admit({ ...record(window.id, "foreign"), principal: "other" });
     if (upgrade) {
       const before = storedRows(db);
       await db.close();
@@ -97,7 +109,7 @@ async function indexedFixture(upgrade: boolean) {
             "SELECT MAX(version) AS version FROM otk_migrations WHERE feature=?",
           ).get(feature)!.version
         ),
-        [6, 3, 5],
+        [6, 3, 6],
       );
     }
     return { db, activity, window };
@@ -115,7 +127,8 @@ function assertIndexedQuery(
   index: string,
   params: SQLInputValue[],
   run: () => void,
-): void {
+  expected?: RegExp,
+): string {
   const prepare = db.connection.prepare;
   const queries: string[] = [];
   db.connection.prepare = function (sql) {
@@ -139,10 +152,194 @@ function assertIndexedQuery(
     new RegExp(`^SEARCH ${table} USING (?:COVERING )?INDEX ${index}\\b`),
   );
   assert(!accesses.some((line) => /\bSCAN\b/.test(line)), details.join("\n"));
+  if (expected) assertMatch(accesses[0], expected);
+  return queries[0];
+}
+
+/** Partial indexes may omit the COVERING label despite never reading the table. */
+function assertNoTableReads(
+  db: OtkDb,
+  sql: string,
+  table: string,
+  params: SQLInputValue[],
+): void {
+  const root = db.connection.prepare(
+    "SELECT rootpage FROM sqlite_schema WHERE type='table' AND name=?",
+  ).get(table);
+  assert(root, `Missing table ${table}`);
+  const bytecode = db.connection.prepare(`EXPLAIN ${sql}`).all(...params);
+  const cursors = new Set(
+    bytecode.filter((op) =>
+      op.opcode === "OpenRead" && op.p2 === root.rootpage && op.p3 === 0
+    ).map((op) => op.p1),
+  );
+  // OpenRead and DeferredSeek only open/defer the table cursor. These opcodes
+  // would actually seek, traverse or read it (including forcing a deferred seek).
+  const reads = bytecode.filter((op) =>
+    cursors.has(op.p1) &&
+    /^(?:Column|RowData|Rowid|Count|Rewind|Last|Next|Prev|Seek.*|NotExists|FinishSeek|Offset)$/
+      .test(String(op.opcode))
+  );
+  assertEquals(
+    reads,
+    [],
+    `${table} must not be read: ${JSON.stringify(reads)}`,
+  );
 }
 
 for (const upgrade of [false, true]) {
   const mode = upgrade ? "upgraded" : "fresh";
+  test(`${mode} permission list bounds distinct multi-session pages in the family index`, async () => {
+    const { db, activity } = await indexedFixture(upgrade);
+    try {
+      const permissions = new PermissionStore(db);
+      const ids = [activity];
+      for (let i = 0; i < 9; i++) {
+        const session = i % 2 === 0 ? "child" : "a-parent";
+        ids.push(permissions.start({
+          session,
+          requestID: `page-${i}`,
+          request: JSON.stringify({ i }),
+          reply: "once",
+          source: "manual",
+        }, ["a-parent", "child"]));
+        permissions.start({
+          session: "unrelated",
+          requestID: `unrelated-${i}`,
+          request: "{}",
+          reply: "once",
+          source: "manual",
+        });
+      }
+      const sessions = ["child", "a-parent", "child"];
+      const expected = ids.toReversed();
+      // Each activity is shared by both selected sessions; LIMIT must count it once.
+      const first = permissions.list(sessions, undefined, 3);
+      assertEquals(first.map(({ id }) => id), expected.slice(0, 3));
+      const before = first.at(-1)!.id;
+      const second = expected.slice(3, 6).map((id) =>
+        permissions.list(["child"], id + 1, 1)[0]
+      );
+      assertIndexedQuery(
+        db,
+        "SELECT a.* FROM permission_activity a",
+        "permission_activity_family",
+        "sqlite_autoindex_permission_activity_family_1",
+        [JSON.stringify(sessions), before, 3],
+        () =>
+          assertEquals(
+            permissions.list(sessions, before, 3),
+            second,
+          ),
+        /^SEARCH permission_activity_family USING COVERING INDEX \S+ \(session=\? AND activity<\?\)$/,
+      );
+      const paged = first.map(({ id }) => id);
+      while (true) {
+        const page = permissions.list(sessions, paged.at(-1), 3);
+        if (!page.length) break;
+        paged.push(...page.map(({ id }) => id));
+      }
+      assertEquals(paged, expected);
+      assertEquals(permissions.list([], undefined, 3), []);
+      assertEquals(permissions.list(sessions, activity, 3), []);
+      assertEquals(
+        permissions.list(sessions, undefined, 100).map(({ id }) => id),
+        expected,
+      );
+    } finally {
+      await db.close();
+    }
+  });
+
+  test(`${mode} active request counts use the partial covering principal index`, async () => {
+    const { db } = await indexedFixture(upgrade);
+    try {
+      const requests = new Requests(db);
+      for (const principal of ["u", "other", "missing"]) {
+        for (const durableOnly of [false, true]) {
+          const sql = assertIndexedQuery(
+            db,
+            "SELECT COUNT(*) AS count FROM request_receipts WHERE principal=",
+            "request_receipts",
+            "request_receipts_active_principal",
+            [principal],
+            () =>
+              assertEquals(
+                requests.activeCount(principal, durableOnly),
+                principal === "u"
+                  ? (durableOnly ? 8 : 16)
+                  : principal === "other"
+                  ? 1
+                  : 0,
+              ),
+            /^SEARCH request_receipts USING (?:COVERING )?INDEX request_receipts_active_principal\b/,
+          );
+          assertNoTableReads(db, sql, "request_receipts", [principal]);
+          assertThrows(
+            () =>
+              assertNoTableReads(
+                db,
+                sql.replace("COUNT(*)", "COUNT(receipt_json)"),
+                "request_receipts",
+                [principal],
+              ),
+            Error,
+            "request_receipts must not be read",
+          );
+        }
+      }
+    } finally {
+      await db.close();
+    }
+  });
+
+  test(`${mode} superseded requests seek the scope conflict index`, async () => {
+    const { db, window } = await indexedFixture(upgrade);
+    try {
+      const requests = new Requests(db);
+      for (const scope of [null, "target"]) {
+        const older = {
+          ...record(window.id, `older-${scope}`),
+          scope_session: scope,
+          scope_resource: scope,
+          scope_instance: scope,
+        };
+        requests.admit(older);
+        requests.admit({
+          ...older,
+          intent_key: `foreign-${scope}`,
+          principal: "foreign",
+        });
+        assertEquals(requests.superseded(older), false);
+        const newer = { ...older, intent_key: `newer-${scope}` };
+        requests.admit(newer);
+        assertIndexedQuery(
+          db,
+          "SELECT 1 FROM request_receipts r WHERE principal=",
+          "r",
+          "request_receipts_scope_conflict",
+          [
+            older.principal,
+            scope,
+            scope,
+            scope,
+            scope,
+            older.principal,
+            older.client_id,
+            older.intent_key,
+          ],
+          () => assertEquals(requests.superseded(older), true),
+          /^SEARCH r USING INDEX request_receipts_scope_conflict \(principal=\? AND scope_session=\? AND scope_resource=\?/,
+        );
+        assertEquals(requests.superseded(newer), false);
+        requests.transition(newer, 1, { state: "succeeded", updated_at: 11 });
+        assertEquals(requests.superseded(older), true);
+      }
+    } finally {
+      await db.close();
+    }
+  });
+
   test(`${mode} permission finish seeks activity family and emits sorted sessions`, async () => {
     const { db, activity } = await indexedFixture(upgrade);
     try {
