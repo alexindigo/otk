@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { test } from "../../support/resources.ts";
-import { assertEquals, assertStrictEquals } from "@std/assert";
+import { assertEquals, assertStrictEquals, assertThrows } from "@std/assert";
 import {
   Finishes,
   finishesMigrations,
@@ -15,6 +15,7 @@ import {
   tasksMigrations,
 } from "@otk/store";
 import {
+  enrichHistoricalTerminal,
   entityKey,
   type EntityState,
   type IndexEntry,
@@ -27,7 +28,10 @@ import {
   EntityStates,
   sessionTerminals,
 } from "../../../core/index/entity-states.ts";
-import { SessionSupervision } from "../../../core/index/supervision.ts";
+import {
+  SessionSupervision,
+  supportsSettlement,
+} from "../../../core/index/supervision.ts";
 import { InboxFeature } from "../../../core/features/inbox.ts";
 import { ProjectSummaries } from "../../../core/index/project-summaries.ts";
 import { IndexStore } from "../../../core/index/store.ts";
@@ -51,6 +55,170 @@ const base: IndexMetadata = {
   },
 };
 const keys = (...values: string[]) => ({ keys: values, fresh: true });
+
+test("settlement support borrows the declared adapter fact and fails closed when absent", () => {
+  assertEquals(supportsSettlement({ supportsSettlement: true }), true);
+  assertEquals(supportsSettlement({ supportsSettlement: false }), false);
+  assertEquals(supportsSettlement({}), false);
+  assertEquals(supportsSettlement(undefined), false);
+});
+
+test("the session entity retains live terminal provenance through historical enrichment", () => {
+  const o = owner();
+  const activity = enrichHistoricalTerminal(
+    { terminal: 10, terminalOrigin: "live" },
+    { terminal: 10, outcome: "succeeded", terminalOrigin: "historical" },
+  );
+  o.put({ ...base, activity });
+  assertEquals(o.get("s")?.terminalOrigin, "historical");
+  assertEquals(o.get("s")?.terminalObservedLive, true);
+  assertEquals(o.get("s")?.outcome, "succeeded");
+  o.put({ ...base, activity: { terminal: 20, terminalOrigin: "historical" } });
+  assertEquals(o.get("s")?.terminalObservedLive, undefined);
+  // The committed-terminal cache carries the same provenance, not just outcome.
+  const supervision = new SessionSupervision(() => "", () => 10);
+  assertEquals(
+    supervision.session({ ...base, activity }, 0).terminalObservedLive,
+    true,
+  );
+  assertEquals(supervision.session(base, 0).terminalObservedLive, true);
+});
+
+test("native descendant work and input counts follow ancestry independently of lamp and PTYs", () => {
+  const o = owner();
+  o.put({ ...base, id: "a" });
+  o.put({ ...base, id: "b" });
+  const middle = { ...base, id: "middle", parentID: "a" };
+  o.put(middle);
+  const child: IndexMetadata = {
+    ...base,
+    id: "child",
+    parentID: "middle",
+    activity: {
+      terminal: 10,
+      outcome: "failed",
+      work: keys("run"),
+      inputs: keys("q"),
+      permissions: keys("p"),
+    },
+  };
+  o.supervision.permissions(() => []);
+  o.put(child);
+  const facts = (id: string) => {
+    const value = o.get(id)!.evidence!.descendants;
+    return [value.activeWork, value.pendingInputs];
+  };
+  assertEquals(o.get("child")?.counts.working, 0);
+  assertEquals(o.get("child")?.evidence?.nativePendingPermissions, 1);
+  assertEquals(o.get("child")?.evidence?.permissions, 0);
+  assertEquals(facts("a"), [1, 1]);
+  assertEquals(facts("middle"), [1, 1]);
+  o.put({ ...middle, parentID: "b" });
+  assertEquals(facts("a"), [0, 0]);
+  assertEquals(facts("b"), [1, 1]);
+  o.put({ ...child, activity: { terminal: 10, outcome: "failed" } });
+  assertEquals(o.get("b")?.evidence?.descendants.blocked, 1);
+  assertEquals(facts("b"), [0, 0]);
+  o.states.terminalOwners({
+    counts: {
+      sessions: new Map([["child", 1]]),
+      ownedSessions: new Map(),
+      checkouts: new Map(),
+    },
+    runningIDs: () => [1],
+  });
+  o.put({ ...child, activity: {} });
+  assertEquals(o.get("child")?.dependencies, 1);
+  assertEquals(facts("b"), [0, 0]);
+  o.put(child);
+  assertEquals(facts("b"), [1, 1]);
+  o.put({ ...child, deleted: { at: 1, how: "provider" } });
+  assertEquals(facts("b"), [0, 0]);
+  o.put(child);
+  o.states.remove("child");
+  assertEquals(facts("b"), [0, 0]);
+});
+
+test("Inbox entity observers are synchronous, committed, session-only and distinguish permanent removal", async () => {
+  const db = new OtkDb(await fixture(), [
+    projectsMigrations,
+    tasksMigrations,
+    seenMigrations,
+    finishesMigrations,
+    projectTemplatesMigrations,
+  ], { busyms: 5000 });
+  const index = new IndexStore();
+  const inbox = new InboxFeature(
+    {
+      projects: new Projects(db),
+      tasks: new Tasks(db),
+      seen: new Seen(db),
+      finishes: new Finishes(db),
+      templates: new ProjectTemplates(db),
+    },
+    index,
+    "alice",
+    () => Promise.resolve([]),
+  );
+  const observed: {
+    ids: string[];
+    removals: readonly { id: string; permanent: boolean }[];
+  }[] = [];
+  index.upsert(base);
+  const stop = inbox.observeEntities((upserts, removals) => {
+    assertEquals(db.inWrite, false);
+    assertEquals(upserts.every((value) => value.kind === "session"), true);
+    observed.push({ ids: upserts.map((value) => value.id), removals });
+  });
+  try {
+    db.write(() => {
+      inbox.states.session({ ...base, activity: { work: keys("run") } }, 0);
+      assertEquals(observed, []);
+    });
+    assertEquals(observed.some((event) => event.ids.includes(base.id)), true);
+    observed.length = 0;
+    assertThrows(() =>
+      db.write(() => {
+        inbox.states.session({ ...base, id: "rollback" }, 0);
+        throw new Error("rollback");
+      })
+    );
+    assertEquals(observed, []);
+    inbox.states.remove(base.id);
+    assertEquals(observed.at(-1)?.removals, [{
+      id: base.id,
+      permanent: false,
+    }]);
+    observed.length = 0;
+    index.applyDigest({
+      id: base.id,
+      revision: 1,
+      summary: { state: "ready", revision: 1 },
+      turns: { upsert: {}, remove: [] },
+      deleted: { at: 1, how: "provider" },
+    });
+    assertEquals(
+      observed.some((event) =>
+        event.removals.some((row) => row.id === base.id && row.permanent)
+      ),
+      true,
+    );
+    observed.length = 0;
+    index.remove("not-resident");
+    assertEquals(observed.at(-1)?.removals, [{
+      id: "not-resident",
+      permanent: true,
+    }]);
+    stop();
+    observed.length = 0;
+    index.upsert({ ...base, id: "unsubscribed" });
+    assertEquals(observed, []);
+  } finally {
+    stop();
+    inbox.close();
+    await db.close();
+  }
+});
 
 test("affected entity keys keep explicit targets and omit untracked rollups", () => {
   const session = entityKey("session", "session");
@@ -776,6 +944,7 @@ test("auto-approved permissions do not block and carry no request identities", (
   });
   assertEquals(o.get("s")?.state, "working");
   assertEquals(o.get("s")?.evidence?.permissions, 0);
+  assertEquals(o.get("s")?.evidence?.nativePendingPermissions, 1);
   assertEquals(o.get("s")?.evidence?.requests?.permissions, []);
 });
 

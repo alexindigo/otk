@@ -43,7 +43,11 @@ import type { HeldTranscriptWindow } from "./held-transcripts.ts";
 import { rawHeldPage } from "../held-transcript-input.ts";
 import { sessionMissing } from "../index/session-reads.ts";
 import type { HelperStartLabels } from "./helper-start-labels.ts";
-import { CollapsedPartCache, deliverBodies } from "./message-bodies.ts";
+import {
+  CollapsedPartCache,
+  deliverBodies,
+  type DeliverBodiesOptions,
+} from "./message-bodies.ts";
 
 declare module "@otk/protocol" {
   interface RequestReceipts {
@@ -104,6 +108,7 @@ export function register(
   held?: HeldTranscriptWindow,
   helperStartLabels?: HelperStartLabels,
   collapsedParts: CollapsedPartCache = new CollapsedPartCache(),
+  originsByMessageIDs?: DeliverBodiesOptions["originsByMessageIDs"],
 ): void {
   const generation = crypto.randomUUID();
   const begin = (
@@ -497,6 +502,7 @@ export function register(
         const collapseTools = p.collapsedTools !== false;
         const deliver = <T extends { items: Message[] }>(value: T): T =>
           deliverBodies(value, p.known, {
+            originsByMessageIDs,
             collapseTools,
             onCollapsed: (messageID, part) =>
               collapsedParts.set(p.sessionID, messageID, part),

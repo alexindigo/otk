@@ -3,6 +3,7 @@ import type { PromptPart } from "./rpc.ts";
 /** Global intent-triggered recall window, before adjacent deduplication. */
 export const PROMPT_HISTORY_LIMIT = 50;
 export interface HistoryEntry {
+  messageID?: string;
   input: string;
   mode: "normal" | "shell";
   parts: PromptPart[];

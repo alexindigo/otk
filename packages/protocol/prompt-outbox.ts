@@ -78,6 +78,7 @@ export type OutboxID = Pick<OutboxInput, "sessionID" | "messageID">;
 /** One Prompt Ledger record as the browser sees it. The state is the fact;
  * the flags are what the ledger would accept now, so the bubble never guesses. */
 export interface OutboxItem {
+  origin?: import("./content.ts").PromptOrigin;
   messageID: string;
   createdAt: number;
   parts: (PromptPart | {

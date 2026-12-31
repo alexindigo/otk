@@ -200,6 +200,8 @@ export interface SessionIdentity {
 export type SessionIdentityPriority = "user" | "background";
 export interface HarnessCore {
   readonly kind: string;
+  /** Absent means the adapter has not declared live settlement support. */
+  readonly supportsSettlement?: boolean;
   readonly version: string;
   /** Reserve a qualified native identity when the backend accepts one on create. */
   reserveSessionID?(): string;

@@ -71,7 +71,9 @@ test("recall materializes a whole candidate batch with two set queries and no up
       "echo history-shell",
       "inspect @explore [Image 1]",
       "history first",
+      "history first",
     ]);
+    assert(rows.at(-1)!.messageID !== rows.at(-2)!.messageID);
     assertEquals(JSON.stringify(rows).includes("dataBase64"), false);
     const materialization = statements.filter((sql) =>
       /FROM part|JOIN part/.test(sql)

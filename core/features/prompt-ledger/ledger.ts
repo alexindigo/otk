@@ -40,6 +40,8 @@ import {
   type BranchScope,
   type LedgerRow,
   type OtkDb,
+  PluginPolicyStore,
+  type PluginPromptAutomation,
   PromptLedgerStore,
   type SessionDirectory,
   type StoreWrite,
@@ -87,6 +89,18 @@ import {
   type ProjectionFacts,
   stoppedBeforeStart,
 } from "./projection.ts";
+import {
+  activeAutomationCompetitor,
+  automationEvidenceValid,
+  type AutomationHooks,
+  automationMatches,
+  automationReleasesPayload,
+  type AutomationSettlement,
+  automationSettlementState,
+  type PluginPrompt,
+  type PluginPromptAdmission,
+  pluginPromptPayload,
+} from "./automation.ts";
 
 type Row = LedgerRow<LedgerState>;
 type LedgerChanges = Pick<OutboxFrame, "settled" | "rejection">;
@@ -272,7 +286,7 @@ export function contentFact(
       fact: { type: "started", evidence: "native-reply" },
     };
   }
-  if (message.role !== "user" || message.origin) return;
+  if (message.role !== "user" || typeof message.origin === "string") return;
   if (message.inbox) {
     return {
       messageID: message.id,
@@ -507,6 +521,9 @@ export class PromptLedger implements FrameSource {
   /** Prompts shown as Started until their session's run settles. */
   readonly #started = new Map<string, Set<string>>();
   readonly #unlisten: (() => void)[] = [];
+  #automation?: AutomationHooks;
+  readonly #invalidAutomation = new Set<string>();
+  readonly #pendingAutomationSettlements: AutomationSettlement[] = [];
   #lane?: RequestCoordinator;
   #principal = "local";
 
@@ -518,7 +535,13 @@ export class PromptLedger implements FrameSource {
     readonly recheckDelays: readonly number[] = BLOCKER_RECHECK_DELAYS_MS,
   ) {
     this.#store = new PromptLedgerStore<LedgerState>(rpc.context.directStore());
-    this.#store.recoverInterrupted();
+    this.#store.db.write((tx) => {
+      const expired = this.#store.withdrawExpiredAutomationOnStartup(tx);
+      const uncertain = this.#store.recoverInterrupted(tx);
+      for (const row of [...expired, ...uncertain]) {
+        this.#automationSettled(row, row.state, tx);
+      }
+    });
     for (const id of this.#store.sessions()) this.#sessions.add(id);
     // Level-triggered: every session fact re-runs the decision.
     this.#unlisten.push(index.observe((entry, previous, delta) => {
@@ -537,7 +560,207 @@ export class PromptLedger implements FrameSource {
         if (this.#sessions.has(id)) this.#pulse(id);
       }
     }));
+    this.#unlisten.push(
+      rpc.observeSessionActivity(({ method, sessionID, resourceID }) => {
+        if (method === "session.abort") this.withdrawAutomation(sessionID);
+        else if (
+          method === "session.prompt" || method === "session.outbox.enqueue"
+        ) {
+          const row = resourceID && this.#store.get(sessionID, resourceID);
+          if (!row || !row.automation) this.withdrawAutomation(sessionID);
+        }
+      }),
+    );
     this.register();
+  }
+
+  /** The plugin feature supplies authoritative synchronous evidence, never a
+   * Worker promise. Admission is fail-closed until this port is bound. */
+  bindAutomation(hooks: AutomationHooks): () => void {
+    this.#automation = hooks;
+    for (const event of this.#pendingAutomationSettlements.splice(0)) {
+      hooks.onAutomationSettled?.(event);
+    }
+    return () => {
+      if (this.#automation === hooks) this.#automation = undefined;
+    };
+  }
+
+  #validAutomation(
+    row: Pick<Row, "sessionID" | "messageID" | "automation">,
+    initial: boolean,
+  ): boolean {
+    const automation = row.automation;
+    if (
+      !automation || this.#stop.signal.aborted ||
+      this.#invalidAutomation.has(blockKey(row.sessionID, row.messageID)) ||
+      this.rpc.migrating.isMigrating(row.sessionID) ||
+      !this.rpc.harnessConnected(this.index.projectInstance(row.sessionID))
+    ) return false;
+    let target: SessionTarget;
+    try {
+      target = this.rpc.context.sessionTarget(row.sessionID);
+    } catch {
+      return false;
+    }
+    if (
+      target.available === false || target.sessionAdmission?.active() === false
+    ) return false;
+    const policy = new PluginPolicyStore(this.#store.db);
+    const current = policy.policy(automation.source, automation.pluginId);
+    if (this.#automation?.policyRevision) {
+      if (
+        this.#automation.policyRevision(
+          automation.source,
+          automation.pluginId,
+        ) !== automation.policyRevision
+      ) return false;
+    } else if (
+      !(current?.enabled ?? automation.source === "builtin") ||
+      (current?.revision ?? 0) !== automation.policyRevision ||
+      automation.source === "builtin" &&
+        policy.policy("user", automation.pluginId)?.enabled
+    ) return false;
+    const control = policy.controls(row.sessionID).find((control) =>
+      control.source === automation.source &&
+      control.pluginId === automation.pluginId &&
+      control.controlId === automation.controlId
+    );
+    if (!control?.enabled || control.revision !== automation.controlRevision) {
+      return false;
+    }
+    if (
+      this.#store.live(row.sessionID).some((other) =>
+        other.messageID !== row.messageID &&
+        activeAutomationCompetitor(other.state)
+      )
+    ) return false;
+    return automationEvidenceValid(
+      this.#automation?.snapshot(row.sessionID),
+      this.index.getMetadata(row.sessionID),
+      automation.settledTerminal,
+      initial ? undefined : row.messageID,
+    );
+  }
+
+  /** Joins plugin state CAS + effect identity + ledger custody in the caller's
+   * ONE synchronous SQLite transaction. Only the trusted host calls this. */
+  admitPluginPromptInTx(
+    input: PluginPrompt,
+    tx: StoreWrite,
+  ): PluginPromptAdmission {
+    return this.#store.db.write(() => {
+      if (
+        !/^msg_[a-zA-Z0-9]{20,40}$/.test(input.messageID) ||
+        !input.text.trim() || input.origin.source !== input.automation.source ||
+        input.origin.pluginId !== input.automation.pluginId ||
+        !this.#validAutomation(input, true)
+      ) {
+        return {
+          ok: false,
+          code: "rejected",
+          message: "The settled occurrence is no longer deliverable.",
+        };
+      }
+      if (
+        this.#delivery(input.sessionID).queue === "after-idle" &&
+        (!input.selection.agent || !input.selection.model)
+      ) {
+        return {
+          ok: false,
+          code: "selection-unknown",
+          message: "The session's current native selection is unknown.",
+        };
+      }
+      const body = pluginPromptPayload(input);
+      const state = this.#store.admit({
+        sessionID: input.sessionID,
+        messageID: input.messageID,
+        intent: "queue",
+        kind: "prompt",
+        createdAt: Date.now(),
+        ...body,
+        origin: input.origin,
+        automation: input.automation,
+      }, tx);
+      if (!state) {
+        return {
+          ok: false,
+          code: "rejected",
+          message: "Prompt identity conflict.",
+        };
+      }
+      this.#after(tx, input.sessionID);
+      return { ok: true, messageID: input.messageID, state };
+    }, tx);
+  }
+
+  /** Off and Stop expire only undelivered automation, never human drafts.
+   * A handed row is fenced, not falsely described as natively cancelled. */
+  withdrawAutomation(
+    sessionID: string,
+    filter: Partial<
+      Pick<PluginPromptAutomation, "source" | "pluginId" | "controlId">
+    > = {},
+    tx?: StoreWrite,
+  ): void {
+    this.#store.db.write((scope) => {
+      for (const row of this.#store.live(sessionID)) {
+        if (!automationMatches(row, filter)) continue;
+        if (
+          row.state.phase === "handed" && row.state.evidence === "in-flight"
+        ) {
+          this.#store.db.afterCommit(scope, () => {
+            this.#invalidAutomation.add(blockKey(sessionID, row.messageID));
+          });
+        } else if (ledgerLocal(row.state)) {
+          this.#write(row, { type: "withdrawn", by: "expired" }, scope);
+        }
+      }
+      this.#after(scope, sessionID);
+    }, tx);
+  }
+
+  #automationSettled(row: Row, next: LedgerState, tx: StoreWrite): void {
+    const state = row.automation && automationSettlementState(next);
+    if (!state || !row.automation) return;
+    const at = Date.now();
+    new PluginPolicyStore(this.#store.db).settleEffect(
+      row.messageID,
+      state,
+      at,
+      tx,
+    );
+    const event: AutomationSettlement = {
+      source: row.automation.source,
+      pluginId: row.automation.pluginId,
+      occurrenceKey: row.automation.occurrenceKey,
+      sessionID: row.sessionID,
+      messageID: row.messageID,
+      state,
+      at,
+    };
+    this.#store.db.afterCommit(tx, () => {
+      if (this.#automation) this.#automation.onAutomationSettled?.(event);
+      else this.#pendingAutomationSettlements.push(event);
+    });
+  }
+
+  /** A proven no-effect deferral must precede expiry of a handed row. */
+  #expireAutomation(row: Row, deferred = false): void {
+    this.#store.db.write((tx) => {
+      if (deferred) {
+        this.#write(row, { type: "deferred", reason: "session-operation" }, tx);
+      }
+      const current = this.#store.get(row.sessionID, row.messageID);
+      if (current && ledgerLocal(current.state)) {
+        this.#write(current, { type: "withdrawn", by: "expired" }, tx);
+        this.#after(tx, row.sessionID, [{
+          messageID: row.messageID,
+          state: { phase: "withdrawn", by: "expired" },
+        }]);
+      }
+    });
   }
 
   #activityChanged(id: string, external = false): void {
@@ -701,6 +924,9 @@ export class PromptLedger implements FrameSource {
     for (const stop of this.#unlisten) stop();
     this.#listeners.clear();
     this.#settlementListeners.clear();
+    this.#automation = undefined;
+    this.#pendingAutomationSettlements.length = 0;
+    this.#invalidAutomation.clear();
   }
   listen(_listener: (frame: ServerFrame) => void): () => void {
     return () => {};
@@ -912,6 +1138,16 @@ export class PromptLedger implements FrameSource {
               "That prompt identity already has different input.",
             );
           }
+          this.withdrawAutomation(input.sessionID, {}, tx);
+          db.afterCommit(
+            tx,
+            () =>
+              rpc.notifySessionActivity(
+                "session.outbox.enqueue",
+                input.sessionID,
+                input.messageID,
+              ),
+          );
           this.#after(tx, input.sessionID);
           return { messageID: input.messageID, state };
         }, enqueued);
@@ -1081,6 +1317,7 @@ export class PromptLedger implements FrameSource {
    * input stays for the normal durable Recall handoff. Runs inside the
    * session's own native effect, so it does not take the ledger lane. */
   async stopPending(id: string): Promise<void> {
+    this.withdrawAutomation(id);
     const stop = { type: "stopped", reason: stoppedBeforeStart } as const;
     this.#store.db.write((tx) => {
       for (const row of this.#store.live(id)) {
@@ -1101,14 +1338,15 @@ export class PromptLedger implements FrameSource {
   /** An explicit Send again is offered only where delivery stays unknown
    * without an exact native check, and only once. */
   #resendable(row: Row): boolean {
-    return ledgerResendable(
+    return !row.automation && ledgerResendable(
       row.state,
       this.#facts(row.sessionID),
       this.#store.successor(row.sessionID, row.messageID),
     );
   }
   #recallable(row: Row): boolean {
-    return ledgerRecallable(row.state, this.#facts(row.sessionID));
+    return !row.automation &&
+      ledgerRecallable(row.state, this.#facts(row.sessionID));
   }
 
   /** Cancel an exact native pending input in the session's own lane, after
@@ -1172,9 +1410,21 @@ export class PromptLedger implements FrameSource {
   ): boolean {
     const next = ledgerTransition(row.state, fact);
     if (same(next, row.state) && !boundary?.bind) return false;
-    return this.#store.apply(row, next, {
-      release: ledgerFinal(next),
-      ...boundary,
+    return this.#store.db.write((scope) => {
+      const changed = this.#store.apply(row, next, {
+        // Native acceptance never reacquires an automation payload released
+        // during uncertainty; its attribution and receipt remain durable.
+        release: row.payloadRef === null || ledgerFinal(next) ||
+          !!row.automation && automationReleasesPayload(next),
+        ...boundary,
+      }, scope);
+      if (
+        changed &&
+        automationSettlementState(next) !== automationSettlementState(row.state)
+      ) {
+        this.#automationSettled(row, next, scope);
+      }
+      return changed;
     }, tx);
   }
 
@@ -1505,6 +1755,13 @@ export class PromptLedger implements FrameSource {
         position,
         !!target && target.available !== false,
       );
+      if (
+        row.automation && ledgerLocal(row.state) &&
+        (decision.kind !== "hand" || !this.#validAutomation(row, true))
+      ) {
+        this.#expireAutomation(row);
+        continue;
+      }
       if (decision.kind === "hold") {
         this.#apply(row, { type: "hold", reason: decision.reason });
         const block = this.#blockers.get(blockKey(id, row.messageID));
@@ -1526,13 +1783,19 @@ export class PromptLedger implements FrameSource {
           this.rpc.migrating.isMigrating(id) ||
           this.#lane?.sessionEffectPending(this.#principal, id)
         ) {
-          this.#apply(row, { type: "hold", reason: "session-operation" });
+          if (row.automation) this.#expireAutomation(row);
+          else this.#apply(row, { type: "hold", reason: "session-operation" });
           continue;
         }
         this.#handing.add(id);
         void this.#handoff(row, decision.mode, target, delivery, hydrateMs)
           .catch(
             (cause) => {
+              const latest = row.automation &&
+                this.#store.get(id, row.messageID);
+              if (latest && ledgerLocal(latest.state)) {
+                this.#expireAutomation(latest);
+              }
               if (!this.#stop.signal.aborted) this.diagnostic(cause);
             },
           ).finally(() => {
@@ -1575,7 +1838,8 @@ export class PromptLedger implements FrameSource {
       if (!this.rpc.migrating.isMigrating(id)) return false;
       const latest = this.#store.get(id, row.messageID);
       if (latest) {
-        this.#apply(latest, { type: "hold", reason: "session-operation" });
+        if (latest.automation) this.#expireAutomation(latest);
+        else this.#apply(latest, { type: "hold", reason: "session-operation" });
       }
       return true;
     };
@@ -1604,20 +1868,49 @@ export class PromptLedger implements FrameSource {
           timings.effectWaitMs = performance.now() - started;
           if (holdForMigration()) return;
           let resolved = resolveTarget();
-          if (!resolved || decide(resolved.target).kind !== "hand") return;
+          if (
+            !resolved || decide(resolved.target).kind !== "hand" ||
+            row.automation && !this.#validAutomation(row, true)
+          ) {
+            if (row.automation) this.#expireAutomation(row);
+            return;
+          }
           const before = this.#store.get(id, row.messageID);
           if (!before || !sameBranchAdmission(row, before)) return;
-          const deferredPreflight = before.kind === "prompt" &&
+          const readAutomationBranch = async (
+            reads: ReturnType<RpcRegistry["context"]["sessionReads"]["for"]>,
+            snapshot?: ContentSession,
+          ) => {
+            const session = snapshot ??
+              await reads.getSession(id, signal, "send");
+            return session.revert !== undefined || session.archived ||
+                session.parentID
+              ? undefined
+              : { boundary: null };
+          };
+          const deferredPreflight = !before.automation &&
+            before.kind === "prompt" &&
             capability(resolved.target, "prompt").fencedPreflight === true;
-          let checked = before.kind === "prompt" && !deferredPreflight
+          let checked = before.automation
+            ? await wait(readAutomationBranch(resolved.reads))
+            : before.kind === "prompt" && !deferredPreflight
             ? await this.#checkBranch(before, resolved.target, wait, signal)
             : undefined;
-          if (before.kind === "prompt" && !deferredPreflight && !checked) {
+          if (
+            (before.automation ||
+              (before.kind === "prompt" && !deferredPreflight)) &&
+            !checked
+          ) {
+            if (before.automation) this.#expireAutomation(before);
             return;
           }
           if (holdForMigration()) return;
           resolved = resolveTarget();
-          if (!resolved || decide(resolved.target).kind !== "hand") {
+          if (
+            !resolved || decide(resolved.target).kind !== "hand" ||
+            row.automation && !this.#validAutomation(row, true)
+          ) {
+            if (row.automation) this.#expireAutomation(row);
             return;
           }
           const { target, delivery, reads } = resolved;
@@ -1653,6 +1946,18 @@ export class PromptLedger implements FrameSource {
           function observePrompt(progress: { code?: string }): void {
             if (progress.code === "prompt-attempted") attempted = true;
           }
+          const checkAutomation = () => {
+            if (row.automation && !this.#validAutomation(row, false)) {
+              throw new OperationFailure(
+                "unavailable",
+                "automation.expired",
+                undefined,
+                {
+                  reason: "The settled occurrence expired before delivery.",
+                },
+              );
+            }
+          };
           const checkAtPost = async (
             snapshot?: ContentSession,
           ): Promise<void> => {
@@ -1665,6 +1970,20 @@ export class PromptLedger implements FrameSource {
             }
             const start = performance.now();
             try {
+              if (row.automation) {
+                checkAutomation();
+                if (!await readAutomationBranch(reads, snapshot)) {
+                  throw new OperationFailure(
+                    "unavailable",
+                    "automation.expired",
+                    undefined,
+                  );
+                }
+                // The async native read is itself a race window.
+                checkAutomation();
+                markHanded();
+                return;
+              }
               if (!checked) {
                 checked = await this.#checkBranch(
                   before,
@@ -1705,7 +2024,7 @@ export class PromptLedger implements FrameSource {
           let rejection: PublicFailure | undefined;
           try {
             const receipt = await wait(
-              handOver(target, this.#unpack(before), mode, {
+              handOver(target, this.#unpack(handed ?? before), mode, {
                 signal,
                 key: {
                   key: row.messageID,
@@ -1719,6 +2038,7 @@ export class PromptLedger implements FrameSource {
                 },
                 beforeEffect: () => {
                   signal.throwIfAborted();
+                  checkAutomation();
                   if (this.rpc.migrating.isMigrating(id)) {
                     throw new OperationFailure(
                       "unavailable",
@@ -1730,7 +2050,7 @@ export class PromptLedger implements FrameSource {
                       },
                     );
                   }
-                  return Promise.resolve();
+                  return row.automation ? checkAtPost() : Promise.resolve();
                 },
                 beforePrompt: checkAtPost,
                 checkpoint: () => Promise.resolve(),
@@ -1746,17 +2066,26 @@ export class PromptLedger implements FrameSource {
               cause.code === "prompt.branch-held"
             ) return;
             if (!handed) markHanded();
-            fact = failureFact(cause, attempted, delivery);
+            fact = row.automation && cause instanceof OperationFailure &&
+                cause.code === "automation.expired"
+              ? { type: "deferred", reason: "session-operation" }
+              : failureFact(cause, attempted, delivery);
             if (fact.type === "refused" && cause instanceof OperationFailure) {
               rejection = retainedOutboxRejection(cause);
             }
           }
           const latest = this.#store.get(id, row.messageID);
+          if (latest?.automation && fact.type === "deferred") {
+            this.#expireAutomation(latest, true);
+            this.#invalidAutomation.delete(blockKey(id, row.messageID));
+            return;
+          }
           const blocker = handoffBlocker(fact, activityBeforeHandoff);
           if (blocker) {
             this.#blockers.set(blockKey(id, row.messageID), blocker);
           }
           if (latest) this.#apply(latest, fact, rejection);
+          this.#invalidAutomation.delete(blockKey(id, row.messageID));
           if (fact.type === "lost" || fact.type === "deferred") this.#pulse(id);
         },
       );

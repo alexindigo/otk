@@ -34,7 +34,7 @@ type HistoryFile =
   & Pick<PromptPartFact, "mention">
   & { kind: "file"; source: "history" };
 type HistoryAgent = Required<Pick<PromptPartFact, "name">> & { kind: "agent" };
-type HistoryEntry = Pick<PromptHistoryFact, "input" | "time"> & {
+type HistoryEntry = Pick<PromptHistoryFact, "input" | "time" | "messageID"> & {
   mode: "normal" | "shell";
   parts: (HistoryFile | HistoryAgent)[];
 };
@@ -87,7 +87,8 @@ export function sameHistory(
   previous: HistoryEntry | undefined,
   current: HistoryEntry,
 ): boolean {
-  return previous !== undefined && previous.input === current.input &&
+  return previous !== undefined && previous.messageID === current.messageID &&
+    previous.input === current.input &&
     previous.mode === current.mode &&
     previous.parts.length === current.parts.length &&
     previous.parts.every(function samePart(part, index) {
@@ -271,6 +272,7 @@ export class HistoryReader {
         }
       }
       return [{
+        messageID: String(row.id),
         input,
         parts,
         mode: row.type === "shell" ? "shell" : "normal",

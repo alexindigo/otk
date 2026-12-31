@@ -120,7 +120,7 @@ export interface ContractHostOptions {
   adapter(report: ReportPort, ports: HostedContextPorts): Adapter;
   registration: Pick<
     Registration,
-    "kind" | "check" | "reader" | "sessionCodes"
+    "kind" | "check" | "reader" | "sessionCodes" | "supportsSettlement"
   >;
   environment: EnvironmentView | (() => EnvironmentView | undefined);
   settings: Settings;
@@ -1483,6 +1483,7 @@ export function hostContractAdapter(
 
   const core: HarnessCore = {
     kind: registration.kind,
+    supportsSettlement: registration.supportsSettlement === true,
     get version() {
       return runtimeVersion;
     },

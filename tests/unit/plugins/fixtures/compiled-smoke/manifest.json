@@ -1,0 +1,9 @@
+{
+  "manifestVersion": 1,
+  "id": "compiled-smoke",
+  "name": "Compiled smoke fixture",
+  "version": "1.0.0",
+  "runtime": { "server": "service.js" },
+  "hooks": [],
+  "capabilities": { "network": false }
+}

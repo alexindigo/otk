@@ -104,6 +104,11 @@ export function register(
       return input;
     },
     handler: async (ctx, input) => {
+      rpc.notifySessionActivity(
+        "session.prompt",
+        input.sessionID,
+        input.messageID,
+      );
       const target = ctx.prepareSessionTarget
         ? await ctx.prepareSessionTarget(input.sessionID, ctx.execution)
         : ctx.sessionTarget(input.sessionID);
@@ -132,6 +137,7 @@ export function register(
       recoverOutbox: p.recoverOutbox === true,
     }),
     handler: (ctx, { sessionID: id, recoverOutbox }) => {
+      rpc.notifySessionActivity("session.abort", id);
       const target = ctx.sessionTarget(id);
       const port = capability(target, "prompt");
       return sessionEffect(ctx, target, id, async (operation) => {

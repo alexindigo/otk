@@ -213,6 +213,7 @@ test("revert evidence joins a proven session's staged IDs and prompt without exp
     assertEquals(evidence(session), {
       messageIDs: ["a", "b"],
       prompt: {
+        messageID: "a",
         input: "",
         mode: "normal",
         parts: [{

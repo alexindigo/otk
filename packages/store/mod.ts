@@ -24,6 +24,8 @@ export {
 export {
   type LedgerInput,
   type LedgerRow,
+  type PluginPromptAutomation,
+  type PluginPromptOrigin,
   promptLedgerMigrations,
   PromptLedgerStore,
   type StoredLedgerState,
@@ -46,6 +48,14 @@ export {
   pluginStorageMigrations,
   PluginStore,
 } from "./features/plugin-storage.ts";
+export {
+  type PluginControl,
+  type PluginEffect,
+  type PluginPolicy,
+  pluginPolicyMigrations,
+  PluginPolicyStore,
+  type PluginSource,
+} from "./features/plugin-policy.ts";
 export {
   type KeyPolicy,
   MAX_METADATA_KEY,

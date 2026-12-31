@@ -46,6 +46,7 @@ const root = join(Deno.cwd(), ".test-state/runs", run);
 await Deno.mkdir(root, { recursive: true });
 const args = [
   "test",
+  "--unstable-worker-options",
   "--parallel",
   "--allow-net",
   "--allow-read",

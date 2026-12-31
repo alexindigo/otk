@@ -55,6 +55,7 @@ const instance = (
 
 function fixture() {
   const events: string[] = [];
+  const pluginReads: string[] = [];
   let resolved = 0, borrowed = 0;
   const [roster, setRoster] = createSignal([instance("a"), instance("b")]);
   const [draft, setDraft] = createSignal<Draft>(emptyDraft());
@@ -96,6 +97,14 @@ function fixture() {
     }) as unknown as DirectoryCatalogLease;
   const resources = {
     ...real,
+    plugins(sidecar: string) {
+      return {
+        controls(id: string) {
+          pluginReads.push(`${sidecar}:${id}`);
+          return [];
+        },
+      };
+    },
     server: () => ({ roster: { instances: roster() } }),
     projectExecutionTarget: () => undefined,
     programs: (id: string) =>
@@ -184,6 +193,7 @@ function fixture() {
   return {
     conversation,
     ports,
+    pluginReads,
     dispose,
     stop: () => real.stop(),
     setRoster,
@@ -210,6 +220,23 @@ function fixture() {
 }
 
 const quiet = { place: 0, models: false, events: [] as string[] };
+
+function verifyPluginPorts(): void {
+  const f = fixture();
+  try {
+    assertEquals(f.ports.pluginControls?.(), []);
+    assertEquals(f.pluginReads, []);
+    f.after(() => f.setLive({ sidecarId: "local", sessionID: "tstv1-child" }));
+    assertEquals(f.ports.pluginControls?.(), []);
+    assertEquals(f.pluginReads, ["local:tstv1-child"]);
+    f.after(() => f.setLive(undefined));
+    assertEquals(f.ports.pluginControls?.(), []);
+    assertEquals(f.pluginReads, ["local:tstv1-child"]);
+  } finally {
+    f.dispose();
+    f.stop();
+  }
+}
 
 function verifyDraftMemos(): void {
   const f = fixture();
@@ -312,6 +339,7 @@ function verifyDraftMemos(): void {
 
 if (import.meta.main) {
   verifyDraftMemos();
+  verifyPluginPorts();
 } else {
   Deno.test("draft ports re-run only for the facts they used in Solid", async () => {
     // Solid's memos are reactive only in its browser build.

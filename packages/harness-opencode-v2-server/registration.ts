@@ -25,6 +25,7 @@ export function registration(
     core: 1,
     kind: "opencode-v2-server",
     displayName: "OpenCode",
+    supportsSettlement: true,
     sessionCodes: { mint: "opcv2", accept: ["opcv2"] },
     create(context: Context): OpencodeV2ServerAdapter {
       return new OpencodeV2ServerAdapter(

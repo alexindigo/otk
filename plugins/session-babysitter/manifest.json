@@ -1,0 +1,31 @@
+{
+  "manifestVersion": 1,
+  "id": "session-babysitter",
+  "name": "Session Babysitter",
+  "version": "1.0.0",
+  "description": "Pings top-level sessions that stop without active subsessions.",
+  "license": "LGPL-3.0-only",
+  "runtime": { "server": "service.js" },
+  "hooks": [
+    "session.runEnded",
+    "session.settled",
+    "control.changed",
+    "prompt.resolved",
+    "session.reconcile"
+  ],
+  "capabilities": { "network": false, "sendPrompt": true },
+  "ui": {
+    "composerControls": [
+      {
+        "id": "babysit",
+        "kind": "toggle",
+        "slot": "composer.settings",
+        "after": "owner",
+        "icon": "baby",
+        "label": "Babysit session",
+        "rootOnly": true,
+        "requiresSettlement": true
+      }
+    ]
+  }
+}

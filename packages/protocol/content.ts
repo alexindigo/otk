@@ -420,6 +420,13 @@ export interface ExternalPart {
   content?: boolean;
 }
 export type Part = PartKinds[keyof PartKinds] | ExternalPart;
+/** Host attribution, independent of the harness's synthetic context kinds. */
+export interface PromptOrigin {
+  kind: "plugin";
+  source: "builtin" | "user";
+  pluginId: string;
+  label: string;
+}
 export interface UserMessage {
   id: string;
   sessionID: string;
@@ -429,14 +436,15 @@ export interface UserMessage {
   inbox?: { delivery: import("./rpc.ts").PromptDelivery };
   /** Provider chronology; IDs and copied timestamps need not be ordered. */
   sourceOrder?: number;
-  /** Context is visible, but never a user prompt or composer-selection anchor. */
+  /** String kinds are context, not prompts. Plugin attribution is a real prompt. */
   origin?:
     | "synthetic"
     | "system"
     | "skill"
     | "shell"
     | "compaction"
-    | "external";
+    | "external"
+    | PromptOrigin;
   time: { created: number };
   agent?: string;
   agentColor?: AgentColor;
@@ -503,7 +511,7 @@ export function isAssistantTerminal(message: Message): boolean {
     (message.terminal === true || message.time.completed !== undefined);
 }
 export function isRealPrompt(message: Message): message is UserMessage {
-  return message.role === "user" && message.origin === undefined;
+  return message.role === "user" && typeof message.origin !== "string";
 }
 export function compareMessages(a: Message, b: Message): number {
   return a.sourceOrder !== undefined && b.sourceOrder !== undefined

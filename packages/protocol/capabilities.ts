@@ -38,6 +38,7 @@ import type { ProvidersCapabilities } from "./providers.ts";
 import type { CallbacksCapabilities } from "./callbacks.ts";
 import type { TerminalCapabilities } from "./terminals.ts";
 import type { ImagesCapabilities } from "./task-images.ts";
+import type { PluginsCapabilities } from "./plugins.ts";
 import {
   legacyResourcesCapabilities,
   type ResourcesCapabilities,
@@ -82,7 +83,8 @@ export interface CapabilityContracts
     CallbacksCapabilities,
     TerminalCapabilities,
     ImagesCapabilities,
-    SessionTransferCapabilities {}
+    SessionTransferCapabilities,
+    PluginsCapabilities {}
 export type CapabilityName = Extract<keyof CapabilityContracts, string>;
 export type Capabilities = Partial<CapabilityContracts>;
 

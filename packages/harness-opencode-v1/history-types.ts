@@ -30,7 +30,7 @@ export type HistoryPart =
   & Pick<PromptPartFact, "mention">;
 
 export interface HistoryEntry
-  extends Pick<PromptHistoryFact, "input" | "time"> {
+  extends Pick<PromptHistoryFact, "input" | "time" | "messageID"> {
   mode: "normal" | "shell";
   parts: HistoryPart[];
 }

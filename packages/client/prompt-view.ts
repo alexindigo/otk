@@ -2,7 +2,12 @@
 /** One prompt's bubble, derived from its single owner: the browser's unsent
  * intent before the ledger acknowledges it, the ledger record after. The
  * label and every action come from here, so no surface can disagree. */
-import { ledgerLabel, type LedgerState, type OutboxItem } from "@otk/protocol";
+import {
+  ledgerLabel,
+  type LedgerState,
+  type OutboxItem,
+  type UserMessage,
+} from "@otk/protocol";
 import type { LocalPromptRecord } from "./prompt-record.ts";
 
 export interface PromptAction {
@@ -22,6 +27,7 @@ export type PromptActionKey =
 export type PromptActions = Readonly<Record<PromptActionKey, PromptAction>>;
 
 export interface PromptViewSource {
+  origin?: UserMessage["origin"];
   /** The browser's own unacknowledged intent, if the ledger lacks it. */
   local?: Pick<LocalPromptRecord, "phase" | "reason">;
   ledger?: OutboxItem;
@@ -36,6 +42,7 @@ export interface PromptViewSource {
 }
 
 export interface PromptView {
+  origin?: string;
   label?: string;
   /** The delivery state in words, for the bubble's accessible description,
    * also when no label is shown. */
@@ -205,6 +212,14 @@ function copy(text: string): PromptAction {
 /** The bubble for one prompt. A prompt already in native history (neither
  * local nor in the ledger) only offers its history actions. */
 export function promptView(source: PromptViewSource): PromptView {
+  const origin = source.ledger?.origin ?? source.origin;
+  return {
+    ...promptDeliveryView(source),
+    ...(typeof origin === "object" ? { origin: origin.label } : {}),
+  };
+}
+
+function promptDeliveryView(source: PromptViewSource): PromptView {
   const local = source.local;
   // This tab's own unacknowledged Send or Recall is in flight: its record
   // speaks until the ledger's answer arrives.
