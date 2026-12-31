@@ -25,12 +25,6 @@
   border-radius: var(--radius-bubble);
   padding: var(--space-3) var(--space-4);
 }
-.otk-user-bubble.is-uncommitted {
-  background: color-mix(in srgb, var(--otk-bubble) 86%, var(--otk-accent));
-  outline: 1px solid color-mix(in srgb, var(--otk-border) 72%,
-    var(--otk-accent));
-  outline-offset: -1px;
-}
 .otk-transcript-frame {
   grid-column: 1 / -1;
   justify-self: stretch;

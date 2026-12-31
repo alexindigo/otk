@@ -21,6 +21,7 @@ import {
 import { workRuns } from "../components/work-log.ts";
 import { createTranscriptProjection } from "@otk/client";
 import { recoveredRetryMessages } from "../../../tests/support/visual-recovered-retry.ts";
+import { rules } from "../../../tests/arch/styles.ts";
 
 /** Evaluate the real frame's JSX attributes without importing a DOM runtime. */
 async function messageBodyFrameAttributes() {
@@ -62,12 +63,14 @@ Deno.test("MessageBodyFrame marks only uncommitted user bubbles and clears commi
     const [base, flags] = props.class as [string, Record<string, boolean>];
     assertEquals(base, "otk-user-bubble");
     assertEquals(!!flags["is-uncommitted"], !!uncommitted);
+    assertEquals(flags["otk-surface-glimmer"], !!uncommitted);
     assertEquals(props["data-uncommitted"], uncommitted ? "true" : undefined);
   }
   for (const props of [{}, { user: true, transcript: true }]) {
     const attributes = frame({ ...props, uncommitted: true, children: "Body" });
     const [, flags] = attributes.class as [string, Record<string, boolean>];
     assertEquals(!!flags["is-uncommitted"], false);
+    assertEquals(!!flags["otk-surface-glimmer"], false);
     assertEquals(attributes["data-uncommitted"], undefined);
   }
 });
@@ -82,24 +85,68 @@ Deno.test("Message binds uncommitted bubble paint to its single prompt projectio
   const css = await Deno.readTextFile(
     new URL("../components/Message.css", import.meta.url),
   );
-  const tint = css.match(/\.otk-user-bubble\.is-uncommitted\s*\{([^}]+)\}/)
-    ?.[1];
-  assertExists(tint);
+  const selector = ".otk-surface-glimmer";
   assert(
-    tint.includes(
-      "background: color-mix(in srgb, var(--otk-bubble) 86%, var(--otk-accent))",
+    !css.includes(".otk-user-bubble.is-uncommitted"),
+    "Message.css must not override bubble paint",
+  );
+  assertEquals(
+    rules(css).find((rule) => rule.selector === ".otk-user-bubble")
+      ?.declarations.get("background"),
+    "var(--otk-bubble)",
+  );
+  assert(
+    source.includes('import ResponseProgress from "./ResponseProgress.tsx"'),
+  );
+  const progress = await Deno.readTextFile(
+    new URL("../components/ResponseProgress.tsx", import.meta.url),
+  );
+  assert(progress.includes('import "./ResponseProgress.css"'));
+  const motion = rules(
+    await Deno.readTextFile(
+      new URL("../components/ResponseProgress.css", import.meta.url),
     ),
   );
-  assert(
-    /outline:\s*1px solid color-mix\(in srgb, var\(--otk-border\) 72%,\s*var\(--otk-accent\)\)/
-      .test(tint),
+  const glimmer = motion.find((rule) =>
+    rule.selector === selector && !rule.condition
   );
-  assert(/outline-offset:\s*-1px/.test(tint));
+  assertExists(glimmer);
   assertEquals(
-    [...tint.matchAll(/([\w-]+)\s*:/g)].map((match) => match[1]),
-    ["background", "outline", "outline-offset"],
-    "Uncommitted paint must not change bubble layout",
+    Object.fromEntries(glimmer.declarations),
+    {
+      "background-image":
+        "linear-gradient(110deg,transparent 30%,color-mix(in srgb,var(--otk-fg-3) 14%,transparent) 50%,transparent 70%)",
+      "background-size": "260% 100%",
+      "animation": "otk-response-glimmer 2.4s linear infinite",
+    },
+    "Uncommitted glimmer must change paint only, never bubble layout",
   );
+  for (
+    const rule of motion.filter((rule) =>
+      rule.condition === "@keyframes otk-response-glimmer"
+    )
+  ) {
+    assertEquals([...rule.declarations.keys()], ["background-position"]);
+  }
+  assert(
+    motion.some((rule) => rule.condition === "@keyframes otk-response-glimmer"),
+  );
+  for (
+    const [target, condition] of [
+      [`:root[data-otk-animations-off] ${selector}`, ""],
+      [selector, "@media (prefers-reduced-motion:reduce)"],
+    ]
+  ) {
+    const suppressed = motion.find((rule) =>
+      rule.selector === target && rule.condition === condition
+    );
+    assertExists(suppressed, `${target} ${condition}`);
+    assertEquals(
+      Object.fromEntries(suppressed.declarations),
+      { animation: "none", "background-image": "none" },
+      "Motion suppression must remove the glimmer without hiding or resizing the bubble",
+    );
+  }
 });
 
 Deno.test("retry evidence stays acquired without becoming transcript records or failed Work strip segments", () => {

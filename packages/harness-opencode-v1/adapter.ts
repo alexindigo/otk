@@ -80,6 +80,7 @@ import {
   mapPart,
   mapSession,
   mapStreamingShell,
+  mergeSessionMetadataUpdate,
 } from "./map.ts";
 import { MessageClocks } from "./message-clocks.ts";
 import {
@@ -3040,8 +3041,8 @@ export class OpencodeV1Adapter implements Adapter {
         throw new Error(`Malformed ${type}: session id missing`);
       }
       const session = p.info as Session,
-        mapped = mapIndex(session),
-        old = this.#cache.row(mapped.id);
+        old = this.#cache.row(ids.encode(session.id)),
+        mapped = mergeSessionMetadataUpdate(mapIndex(session), old);
       this.#retired.delete(mapped.id);
       const previousCutoff = this.#reverts.get(mapped.id);
       if (session.revert && previousCutoff !== session.revert.messageID) {
@@ -3051,11 +3052,6 @@ export class OpencodeV1Adapter implements Adapter {
       }
       this.#transcript.observe(session);
       this.#errors.register(mapped.id);
-      if (old) {
-        mapped.status = old.status;
-        mapped.retry = old.retry;
-        mapped.attention = old.attention;
-      }
       this.#errorEntry(mapped);
       this.#sink.session(mapped);
       if (type === "session.created" && this.#usesBackgroundIndex) {

@@ -55,19 +55,23 @@ Deno.test("shared CTA label and glyph stroke retain the reference colors in ever
     assertEquals(colors["cta-stroke"], "#4b5563", theme.id);
   }
 });
-Deno.test("uncommitted bubble tint stays distinct and preserves prose contrast in every theme", () => {
+Deno.test("uncommitted bubble preserves prose contrast at base and peak glimmer in every theme", () => {
   const themes = new ThemeRegistry();
   registerOtkThemes(themes);
   for (const theme of themes.list()) {
     const colors = themes.resolve(theme.id, theme.mode).colors;
     const base = rgb(colors.bubble);
-    const accent = rgb(colors.accent);
-    const tinted = base.map((c, i) => c * .86 + accent[i] * .14) as Rgb;
-    assert(tinted.some((c, i) => c !== base[i]), theme.id);
-    assert(
-      contrast(rgb(colors.fg), tinted) >= 4.5,
-      `${theme.id}: prose must remain readable on uncommitted bubbles`,
-    );
+    const neutral = rgb(colors["fg-3"]);
+    const peak = base.map((c, i) => c * .86 + neutral[i] * .14) as Rgb;
+    for (const background of [base, peak]) {
+      const ratio = contrast(rgb(colors.fg), background);
+      assert(
+        ratio >= 4.5,
+        `${theme.id}: uncommitted bubble prose contrast ${
+          ratio.toFixed(3)
+        } < 4.5`,
+      );
+    }
   }
 });
 Deno.test("every theme text, CTA and focus pair meets its contrast contract on every surface, hover and selection", () => {
