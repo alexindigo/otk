@@ -1,5 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals, assertStrictEquals } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertExists,
+  assertStrictEquals,
+} from "@std/assert";
+import ts from "typescript";
+import type { MessageBodyFrame } from "../components/Message.tsx";
 import { DEFAULT_PREFS, type Part, type UserMessage } from "@otk/protocol";
 import { PartRegistry } from "../registries/renderers.ts";
 import {
@@ -14,6 +21,86 @@ import {
 import { workRuns } from "../components/work-log.ts";
 import { createTranscriptProjection } from "@otk/client";
 import { recoveredRetryMessages } from "../../../tests/support/visual-recovered-retry.ts";
+
+/** Evaluate the real frame's JSX attributes without importing a DOM runtime. */
+async function messageBodyFrameAttributes() {
+  const source = await Deno.readTextFile(
+    new URL("../components/Message.tsx", import.meta.url),
+  );
+  const file = ts.createSourceFile(
+    "Message.tsx",
+    source,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TSX,
+  );
+  const frame = file.statements.find((node) =>
+    ts.isFunctionDeclaration(node) && node.name?.text === "MessageBodyFrame"
+  );
+  assertExists(frame);
+  const { outputText } = ts.transpileModule(
+    frame.getText(file).replace("export ", ""),
+    {
+      compilerOptions: {
+        target: ts.ScriptTarget.ESNext,
+        jsx: ts.JsxEmit.React,
+        jsxFactory: "capture",
+      },
+    },
+  );
+  return new Function("capture", `${outputText}\nreturn MessageBodyFrame;`)(
+    (_tag: string, props: Record<string, unknown>) => props,
+  ) as (
+    props: Parameters<typeof MessageBodyFrame>[0],
+  ) => Record<string, unknown>;
+}
+
+Deno.test("MessageBodyFrame marks only uncommitted user bubbles and clears committed paint", async () => {
+  const frame = await messageBodyFrameAttributes();
+  for (const uncommitted of [true, false, undefined, true, false]) {
+    const props = frame({ user: true, uncommitted, children: "Prompt" });
+    const [base, flags] = props.class as [string, Record<string, boolean>];
+    assertEquals(base, "otk-user-bubble");
+    assertEquals(!!flags["is-uncommitted"], !!uncommitted);
+    assertEquals(props["data-uncommitted"], uncommitted ? "true" : undefined);
+  }
+  for (const props of [{}, { user: true, transcript: true }]) {
+    const attributes = frame({ ...props, uncommitted: true, children: "Body" });
+    const [, flags] = attributes.class as [string, Record<string, boolean>];
+    assertEquals(!!flags["is-uncommitted"], false);
+    assertEquals(attributes["data-uncommitted"], undefined);
+  }
+});
+
+Deno.test("Message binds uncommitted bubble paint to its single prompt projection", async () => {
+  const source = await Deno.readTextFile(
+    new URL("../components/Message.tsx", import.meta.url),
+  );
+  assert(
+    source.includes("uncommitted={isUncommittedPromptView(promptBubble())}"),
+  );
+  const css = await Deno.readTextFile(
+    new URL("../components/Message.css", import.meta.url),
+  );
+  const tint = css.match(/\.otk-user-bubble\.is-uncommitted\s*\{([^}]+)\}/)
+    ?.[1];
+  assertExists(tint);
+  assert(
+    tint.includes(
+      "background: color-mix(in srgb, var(--otk-bubble) 86%, var(--otk-accent))",
+    ),
+  );
+  assert(
+    /outline:\s*1px solid color-mix\(in srgb, var\(--otk-border\) 72%,\s*var\(--otk-accent\)\)/
+      .test(tint),
+  );
+  assert(/outline-offset:\s*-1px/.test(tint));
+  assertEquals(
+    [...tint.matchAll(/([\w-]+)\s*:/g)].map((match) => match[1]),
+    ["background", "outline", "outline-offset"],
+    "Uncommitted paint must not change bubble layout",
+  );
+});
 
 Deno.test("retry evidence stays acquired without becoming transcript records or failed Work strip segments", () => {
   const projection = createTranscriptProjection();

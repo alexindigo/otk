@@ -41,6 +41,7 @@ import {
   type TaskNavigationView,
 } from "./task-navigation.ts";
 import { createSessionTree } from "./session-tree.ts";
+import type { DisclosureState } from "./disclosure.ts";
 export type TabSelection = { kind: "task"; id: TaskRecord["id"] } | {
   kind: "discovered";
   sessionID?: string;
@@ -85,13 +86,145 @@ export function projectTabStrip(
 
 export type SessionMapSession = SessionStructure & {
   opened?: boolean;
+  /** Owner-published attention keeps unopened discoveries active. */
+  active?: boolean;
   archived?: boolean;
   deleted?: unknown;
 };
+export interface SessionMapFilters {
+  showClosed: boolean;
+  showSubsessions: boolean;
+}
+export const DEFAULT_SESSION_MAP_FILTERS: SessionMapFilters = {
+  showClosed: false,
+  showSubsessions: false,
+};
+export interface SessionMapFilterCounts {
+  closedCount: number;
+  subsessionCount: number;
+  hiddenSubCounts: Map<string, number>;
+}
+/** Archived roots and idle roots explicitly lacking an open mark (opened: false)
+ * live under Closed (N); active attention keeps unarchived roots visible. */
+export function sessionMapClosed(
+  session: Pick<SessionMapSession, "archived" | "opened" | "active">,
+): boolean {
+  return !!session.archived || session.opened === false && !session.active;
+}
+type MapBranch = {
+  root: SessionMapSession;
+  task?: TaskRecord;
+  sessions: SessionMapSession[];
+};
+/** Borrow published ownership once and keep descendants with their root. */
+function sessionMapBranches(
+  project: { directory: string; directories?: readonly string[] },
+  tasks: readonly TaskRecord[],
+  sessions: readonly SessionMapSession[],
+): MapBranch[] {
+  const scopes = new Set([project.directory, ...project.directories ?? []]);
+  const owners = publishedTaskGroups(sessions, tasks).owners;
+  const byTask = new Map(tasks.map((task) => [task.id, task]));
+  const roots = new Map<string, MapBranch>();
+  for (const root of sessions) {
+    if (root.parentID || root.deleted) continue;
+    const owner = owners.get(root.id);
+    const task = owner?.kind === "task" ? byTask.get(owner.id) : undefined;
+    if (
+      task ? !scopes.has(task.directory) : (
+        root.hierarchy?.membership?.kind !== "unassigned" ||
+        !scopes.has(root.hierarchy.rootDirectory ?? root.directory)
+      )
+    ) continue;
+    roots.set(root.id, { root, task, sessions: [] });
+  }
+  for (const session of sessions) {
+    if (session.deleted) continue;
+    const root = session.hierarchy?.rootID ?? session.id;
+    roots.get(root)?.sessions.push(session);
+  }
+  return [...roots.values()];
+}
+function branchFilterCounts(
+  branches: readonly MapBranch[],
+  filters: SessionMapFilters,
+): SessionMapFilterCounts {
+  const hiddenSubCounts = new Map<string, number>();
+  let closedCount = 0, subsessionCount = 0;
+  for (const branch of branches) {
+    const closed = sessionMapClosed(branch.root);
+    if (closed) closedCount++;
+    if (closed && !filters.showClosed) continue;
+    const count = branch.sessions.length - 1;
+    subsessionCount += count;
+    if (!filters.showSubsessions && count) {
+      hiddenSubCounts.set(branch.root.id, count);
+    }
+  }
+  return { closedCount, subsessionCount, hiddenSubCounts };
+}
+/** Toolbar totals precede search, excluding branches hidden by Closed. */
+export function sessionMapFilterCounts(
+  project: { directory: string; directories?: readonly string[] },
+  tasks: readonly TaskRecord[],
+  sessions: readonly SessionMapSession[],
+  filters: SessionMapFilters = DEFAULT_SESSION_MAP_FILTERS,
+): SessionMapFilterCounts {
+  return branchFilterCounts(
+    sessionMapBranches(project, tasks, sessions),
+    filters,
+  );
+}
+/** Local choices persist independently for each project/task map scope. */
+export function createSessionMapPreferences(
+  factory: StateFactory = createState,
+) {
+  const store = factory<
+    { choices: Record<string, Partial<SessionMapFilters>> }
+  >({ choices: {} });
+  return {
+    filters(
+      scope: string,
+      emptyTask = false,
+      closedCount = 0,
+    ): SessionMapFilters {
+      const choice = store.state.choices[scope];
+      return {
+        showClosed: choice?.showClosed ?? (emptyTask && closedCount > 0),
+        showSubsessions: choice?.showSubsessions ?? false,
+      };
+    },
+    toggle(
+      scope: string,
+      name: keyof SessionMapFilters,
+      current: SessionMapFilters,
+    ) {
+      store.update((draft) => {
+        draft.choices[scope] = {
+          ...draft.choices[scope],
+          [name]: !current[name],
+        };
+      });
+    },
+  };
+}
+/** Searching reveals branches without overwriting the user's durable fold. */
+export function sessionMapDisclosure(
+  binding: DisclosureState,
+  searching: () => boolean,
+): DisclosureState {
+  return {
+    ...binding,
+    open: () => searching() || binding.open(),
+    set: (open) => searching() ? Promise.resolve() : binding.set(open),
+  };
+}
 export interface ProjectSessionMap {
   openedTasks: { task: TaskRecord; sessions: SessionMapSession[] }[];
   tasklessOpened: SessionMapSession[];
   discovered: SessionMapSession[];
+  taskHistory: { task: TaskRecord; sessions: SessionMapSession[] }[];
+  filterCounts: SessionMapFilterCounts;
 }
 
 /** Partition owner-current metadata and opened marks, never infer activity from
@@ -100,32 +233,40 @@ export function projectSessionMap(
   project: { directory: string; directories?: readonly string[] },
   tasks: readonly TaskRecord[],
   sessions: readonly SessionMapSession[],
+  filters: SessionMapFilters = DEFAULT_SESSION_MAP_FILTERS,
 ): ProjectSessionMap {
-  const scopes = new Set([project.directory, ...project.directories ?? []]);
-  const groups = publishedTaskGroups(sessions, tasks);
-  const openedTasks = tasks.filter((task) =>
-    !task.closed && scopes.has(task.directory)
-  ).toSorted((a, b) => a.order - b.order).map((task) => ({
-    task,
-    sessions: [] as SessionMapSession[],
-  }));
-  const byTask = new Map(openedTasks.map((group) => [group.task.id, group]));
+  const branches = sessionMapBranches(project, tasks, sessions);
+  const filterCounts = branchFilterCounts(branches, filters);
+  const opened = new Map<string, ProjectSessionMap["openedTasks"][number]>();
+  const history = new Map<string, ProjectSessionMap["taskHistory"][number]>();
   const tasklessOpened: SessionMapSession[] = [],
     discovered: SessionMapSession[] = [];
-  for (const session of sessions) {
-    if (session.deleted) continue;
-    const owner = groups.owners.get(session.id);
-    if (owner?.kind === "task") {
-      if (session.opened) byTask.get(owner.id)?.sessions.push(session);
-      continue;
+  for (const branch of branches) {
+    const closed = sessionMapClosed(branch.root);
+    if (closed && !filters.showClosed) continue;
+    const members = filters.showSubsessions ? branch.sessions : [branch.root];
+    if (branch.task) {
+      const bucket = closed || branch.task.closed ? history : opened;
+      let group = bucket.get(branch.task.id);
+      if (!group) {
+        bucket.set(branch.task.id, group = { task: branch.task, sessions: [] });
+      }
+      group.sessions.push(...members);
+    } else {
+      (branch.root.opened && !closed ? tasklessOpened : discovered).push(
+        ...members,
+      );
     }
-    if (
-      session.hierarchy?.membership?.kind !== "unassigned" ||
-      !scopes.has(session.hierarchy.rootDirectory ?? session.directory)
-    ) continue;
-    (session.opened ? tasklessOpened : discovered).push(session);
   }
-  return { openedTasks, tasklessOpened, discovered };
+  const order = (a: { task: TaskRecord }, b: { task: TaskRecord }) =>
+    a.task.order - b.task.order;
+  return {
+    openedTasks: [...opened.values()].sort(order),
+    tasklessOpened,
+    discovered,
+    taskHistory: [...history.values()].sort(order),
+    filterCounts,
+  };
 }
 
 /** Reuse the canonical tree projection for each partition. Only headings and
@@ -144,6 +285,7 @@ export function sessionMapRows(
   ): SessionListRow => ({
     key: `heading:${group}`,
     kind: "heading",
+    role: "section",
     group,
     title,
     count,
@@ -156,47 +298,64 @@ export function sessionMapRows(
     const titles = new Map(
       sessions.map((session) => [session.id, session.title]),
     );
-    return tree.rows(
+    const projected = tree.rows(
       sessions,
       tasks,
       project.directory,
-      query,
+      tasks.some((task) =>
+          needle && task.name.toLocaleLowerCase().includes(needle)
+        )
+        ? ""
+        : query,
       [project.directory, ...project.directories ?? []],
-    ).map((row) =>
+    );
+    return projected.map((row) =>
       row.kind === "session"
-        ? { ...row, title: titles.get(row.id) ?? row.title }
-        : row
+        ? {
+          ...row,
+          role: "session" as const,
+          title: titles.get(row.id) ?? row.title,
+          hiddenSubs: map.filterCounts.hiddenSubCounts.get(row.id),
+          taskTitle: tasks[0]?.name,
+        }
+        : {
+          ...row,
+          role: "task" as const,
+          count: projected.filter((item) =>
+            item.kind === "session" && item.depth === 0 &&
+            item.group === row.group
+          ).length,
+        }
     ).flatMap((row) =>
       group ? row.kind === "session" ? [{ ...row, group }] : [] : [row]
     );
   }
-  const tasks = map.openedTasks.filter(({ task, sessions }) =>
-    !needle || task.name.toLocaleLowerCase().includes(needle) ||
-    sessions.some((session) =>
-      session.title.toLocaleLowerCase().includes(needle)
-    )
-  );
-  const opened = tasks.flatMap(({ task, sessions }) =>
-    sessions.length ? rows(sessions, [task]) : [heading(task.id, task.name, 0)]
+  const opened = map.openedTasks.flatMap(({ task, sessions }) =>
+    rows(sessions, [task])
   );
   const taskless = rows(map.tasklessOpened, [], "map-taskless");
   const discovered = rows(map.discovered, [], "discovered");
+  const history = map.taskHistory.flatMap(({ task, sessions }) =>
+    rows(sessions, [task], "map-history")
+  );
+  const section = (
+    group: string,
+    title: string,
+    content: SessionListRow[],
+    count: number,
+  ) => content.length ? [heading(group, title, count), ...content] : [];
+  const roots = (content: SessionListRow[]) =>
+    content.filter((row) => row.kind === "session" && row.depth === 0).length;
   return [
-    heading(
+    ...section(
       "map-opened-tasks",
-      "Opened tasks & their opened sessions",
-      tasks.length,
+      "Opened tasks",
+      opened,
+      opened.filter((row) => row.role === "task").length,
     ),
-    ...opened,
-    heading("map-taskless", "Opened sessions (no task)", taskless.length),
-    ...taskless,
-    heading(
-      "discovered",
-      "Discovered / unassigned sessions",
-      discovered.filter((row) => row.kind === "session" && row.depth === 0)
-        .length,
-    ),
-    ...discovered,
+    ...section("map-taskless", "Opened sessions", taskless, roots(taskless)),
+    ...section("discovered", "Discovered", discovered, roots(discovered)),
+    ...section("map-history", "Task history", history, roots(history)),
   ];
 }
 

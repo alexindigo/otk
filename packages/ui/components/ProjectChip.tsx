@@ -57,8 +57,8 @@ export function ProjectAvatar(
     </Show>
   );
 }
-const FolderIcon = () => (
-  <Icon>
+export const FolderIcon = (props: { class?: string } = {}) => (
+  <Icon class={props.class}>
     <path d="M3 7V5a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z" />
   </Icon>
 );

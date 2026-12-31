@@ -12,8 +12,7 @@ import {
   observeLiveSeconds,
 } from "@otk/client";
 import "./ProjectTabs.css" with { type: "text" };
-import { location, selection } from "./selection.ts";
-import { nativeAttributes } from "./native-attributes.ts";
+import { selection } from "./selection.ts";
 import SelectionContent from "./SelectionContent.tsx";
 import {
   createEffect,
@@ -64,6 +63,7 @@ import { tokenCount } from "@otk/client";
 import ScalarMeter from "./ScalarMeter.tsx";
 import { ChevronIcon, MapIcon, PlusIcon } from "./ChromeIcons.tsx";
 import { sessionMapControl } from "./session-map-control.ts";
+import { showSessionMapCrumb } from "./session-map-presentation.ts";
 import {
   commandHints,
   ownedAction,
@@ -206,6 +206,7 @@ export default function ProjectTabs(props: {
   onSelectTask(id: TaskRecord["id"]): Promise<void>;
   onSelectDiscovered?(page?: boolean): Promise<boolean>;
   mapOpen?: boolean;
+  mapHome?: boolean;
   onFollow?(target: import("@otk/client").Selection): Promise<boolean>;
   taskEdit?(
     target: import("@otk/client").Selection,
@@ -229,9 +230,6 @@ export default function ProjectTabs(props: {
   const { commands } = ports;
   const report = useOperationReporter();
   const hints = commandHints(ports);
-  const discoveredPageLocation = nativeAttributes(() =>
-    location({ class: "otk-discovered-crumb", current: true })
-  );
   const orderInput = orderInteraction(
     () => props.model.holdOrder(),
     () => props.model,
@@ -620,6 +618,7 @@ export default function ProjectTabs(props: {
     >
       <div
         class="otk-task-strip"
+        ref={(node) => pickerAnchor = node}
         role="tablist"
         aria-label="Tasks"
       >
@@ -767,71 +766,66 @@ export default function ProjectTabs(props: {
         <div class="otk-topbar-end">{props.displayMenu}</div>
         {props.trailing}
       </div>
-      <div
-        class="otk-breadcrumb-row"
-        data-trail-kind={discoveredSelected() ? "discovered" : "task"}
-        ref={(node) => pickerAnchor = node}
-      >
-        <div class="otk-crumb-primary">
-          <Show when={!discoveredSelected() && props.openAdapterSettings}>
-            {(control) => (
-              <Menu
-                label="New session"
-                title="New session"
-                triggerLabel="New session"
-                triggerClass="otk-icon-button otk-new-session"
-                trigger={<PlusIcon />}
-                dismissOnAction
-              >
-                <MenuItem
-                  kind="plain"
-                  label="Turn on an adapter in Settings"
-                  action={control()}
-                />
-              </Menu>
-            )}
-          </Show>
-          <Show when={!discoveredSelected() && props.createOffer()}>
-            {(offer) => (
-              <ActionButton
-                class="otk-icon-button otk-new-session"
-                label={offer().label}
-                tooltip={hints.title("session.new", offer().label)}
-                action={action(() => props.onCreateSession(offer().intent))}
-                onFeedback={taskNavigation().pending
-                  ? (outcome) => report(outcome.feedback)
-                  : undefined}
-              >
-                <PlusIcon />
-              </ActionButton>
-            )}
-          </Show>
-          <Show
-            when={props.ready && discoveredSelected() &&
-              edit(currentTarget())?.kind === "add"}
-          >
-            <ActionButton
-              class="otk-crumb-add"
-              tooltip="Add to task - move this session and its helpers into a task."
-              ref={(element) => addAnchor = element}
-              action={action(() => startPicker(currentTarget()!, addAnchor))}
-            >
-              <AddToTaskIcon /> {ADD_TO_TASK}
-            </ActionButton>
-          </Show>
-        </div>
-        <nav class="otk-task-crumbs" aria-label="Task sessions">
-          <Show when={discoveredSelected()}>
-            <Show
-              when={props.model.state.sessionID}
-              fallback={
-                <span
-                  ref={discoveredPageLocation.ref}
-                  {...discoveredPageLocation.attributes}
+      <Show when={!props.mapOpen && !props.mapHome}>
+        <div
+          class="otk-breadcrumb-row"
+          data-trail-kind={discoveredSelected() ? "discovered" : "task"}
+        >
+          <div class="otk-crumb-primary">
+            <Show when={!discoveredSelected() && props.openAdapterSettings}>
+              {(control) => (
+                <Menu
+                  label="New session"
+                  title="New session"
+                  triggerLabel="New session"
+                  triggerClass="otk-icon-button otk-new-session"
+                  trigger={<PlusIcon />}
+                  dismissOnAction
                 >
-                  Session map
-                </span>
-              }
+                  <MenuItem
+                    kind="plain"
+                    label="Turn on an adapter in Settings"
+                    action={control()}
+                  />
+                </Menu>
+              )}
+            </Show>
+            <Show when={!discoveredSelected() && props.createOffer()}>
+              {(offer) => (
+                <ActionButton
+                  class="otk-icon-button otk-new-session"
+                  label={offer().label}
+                  tooltip={hints.title("session.new", offer().label)}
+                  action={action(() => props.onCreateSession(offer().intent))}
+                  onFeedback={taskNavigation().pending
+                    ? (outcome) => report(outcome.feedback)
+                    : undefined}
+                >
+                  <PlusIcon />
+                </ActionButton>
+              )}
+            </Show>
+            <Show
+              when={props.ready && discoveredSelected() &&
+                edit(currentTarget())?.kind === "add"}
+            >
+              <ActionButton
+                class="otk-crumb-add"
+                tooltip="Add to task - move this session and its helpers into a task."
+                ref={(element) => addAnchor = element}
+                action={action(() => startPicker(currentTarget()!, addAnchor))}
+              >
+                <AddToTaskIcon /> {ADD_TO_TASK}
+              </ActionButton>
+            </Show>
+          </div>
+          <nav class="otk-task-crumbs" aria-label="Task sessions">
+            <Show
+              when={discoveredSelected() &&
+                showSessionMapCrumb(
+                  !!props.mapOpen,
+                  props.model.state.sessionID,
+                )}
             >
               <ActionButton
                 class="otk-discovered-crumb"
@@ -847,69 +841,71 @@ export default function ProjectTabs(props: {
               </ActionButton>
               <ChevronIcon />
             </Show>
-          </Show>
-          <CrumbRow
-            items={crumbItems()}
-            actions={crumbActions}
-            task={taskNavigation().task?.name ?? "this project"}
-            feedbackID={crumbFeedbackID}
-          />
-        </nav>
-        <Show when={meter().tokens !== undefined || shownCost() !== undefined}>
-          <MetaRow whole intrinsic class="otk-context-fit">
-            <MetaItem rank={1}>
-              <output
-                class="otk-context-meter"
-                aria-label={meter().tokens === undefined
-                  ? "Session cost"
-                  : props.showCost === false
-                  ? "Session context"
-                  : "Session context and cost"}
-                title={meter().tokens === undefined
-                  ? "Session cost"
-                  : `Session context; ${tokenCount(meter().tokens!).label}; ${
-                    meter().phase === "pending"
-                      ? "limit pending"
-                      : meter().limit === undefined
-                      ? "context window unavailable"
-                      : `${contextRange()}, ${
-                        (meter().tokens! / meter().limit! * 100).toFixed(1)
-                      }%`
-                  }`}
-                data-tokens={meter().tokens}
-                data-cost={shownCost()}
-                data-limit={meter().limit}
-                data-limit-phase={meter().phase}
-              >
-                <Show when={meter().tokens !== undefined}>
-                  <UsageTokenCount
-                    count={tokenCount(meter().tokens!)}
-                    reserveLabelSpace
-                  />
-                  <ScalarMeter
-                    variant="context"
-                    percent={meter().fraction === undefined
-                      ? undefined
-                      : meter().fraction! * 100}
-                    reading={meter().phase === "known"
-                      ? {
-                        label: "Context window used",
-                        description: contextRange(),
-                      }
-                      : undefined}
-                  />
-                  <Show when={meter().phase === "pending"}>
-                    <span>Limit pending</span>
+            <CrumbRow
+              items={crumbItems()}
+              actions={crumbActions}
+              task={taskNavigation().task?.name ?? "this project"}
+              feedbackID={crumbFeedbackID}
+            />
+          </nav>
+          <Show
+            when={meter().tokens !== undefined || shownCost() !== undefined}
+          >
+            <MetaRow whole intrinsic class="otk-context-fit">
+              <MetaItem rank={1}>
+                <output
+                  class="otk-context-meter"
+                  aria-label={meter().tokens === undefined
+                    ? "Session cost"
+                    : props.showCost === false
+                    ? "Session context"
+                    : "Session context and cost"}
+                  title={meter().tokens === undefined
+                    ? "Session cost"
+                    : `Session context; ${tokenCount(meter().tokens!).label}; ${
+                      meter().phase === "pending"
+                        ? "limit pending"
+                        : meter().limit === undefined
+                        ? "context window unavailable"
+                        : `${contextRange()}, ${
+                          (meter().tokens! / meter().limit! * 100).toFixed(1)
+                        }%`
+                    }`}
+                  data-tokens={meter().tokens}
+                  data-cost={shownCost()}
+                  data-limit={meter().limit}
+                  data-limit-phase={meter().phase}
+                >
+                  <Show when={meter().tokens !== undefined}>
+                    <UsageTokenCount
+                      count={tokenCount(meter().tokens!)}
+                      reserveLabelSpace
+                    />
+                    <ScalarMeter
+                      variant="context"
+                      percent={meter().fraction === undefined
+                        ? undefined
+                        : meter().fraction! * 100}
+                      reading={meter().phase === "known"
+                        ? {
+                          label: "Context window used",
+                          description: contextRange(),
+                        }
+                        : undefined}
+                    />
+                    <Show when={meter().phase === "pending"}>
+                      <span>Limit pending</span>
+                    </Show>
                   </Show>
-                </Show>
-                <Show when={shownCost() !== undefined}>
-                  <UsageCost value={shownCost()!} />
-                </Show>
-              </output>
-            </MetaItem>
-          </MetaRow>
-        </Show>
-      </div>
+                  <Show when={shownCost() !== undefined}>
+                    <UsageCost value={shownCost()!} />
+                  </Show>
+                </output>
+              </MetaItem>
+            </MetaRow>
+          </Show>
+        </div>
+      </Show>
       <TaskPicker
         project={props.projectTitle ?? folderName(props.project.directory)}
         tasks={taskTabs()}
