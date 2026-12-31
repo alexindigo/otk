@@ -92,12 +92,14 @@ function sameHistoryPart(part: HistoryPart, other: HistoryPart): boolean {
     part.range?.end === other.range?.end;
 }
 
-/** Adjacent entries collapse only when they recall the same native input. */
+/** Keep distinct identities until the host excludes attributed automation.
+ * The host owns adjacent composer deduplication after that exclusion. */
 export function sameHistory(
   a: HistoryEntry | undefined,
   b: HistoryEntry,
 ): boolean {
-  return !!a && a.input === b.input && a.mode === b.mode &&
+  return !!a && a.messageID === b.messageID &&
+    a.input === b.input && a.mode === b.mode &&
     a.parts.length === b.parts.length &&
     a.parts.every((part, index) => sameHistoryPart(part, b.parts[index]));
 }

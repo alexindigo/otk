@@ -107,6 +107,8 @@ Deno.test("15 changed leaves do not scan 5,000 already observed siblings for anc
   assertEquals(descendantReads, []);
   assertEquals([...published].sort(), ["root", ...ids].sort());
   assertEquals(get("root")?.descendants, {
+    activeWork: 1,
+    pendingInputs: 0,
     blocked: 0,
     working: 1,
     finished: 15,

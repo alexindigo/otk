@@ -578,7 +578,10 @@ Deno.test("V2 every inbox payload uses the same classification for queued snapsh
         op.message,
         presentedMessage(inboxMessage(id, item, 1, sid, { order: index + 1 })),
       );
-      assertEquals(isRealPrompt(op.message), item.type === "user");
+      assertEquals(
+        isRealPrompt(inboxMessage(id, item, 1, sid, { order: index + 1 })),
+        item.type === "user",
+      );
     }
   } finally {
     await transcript.stop();

@@ -30,7 +30,7 @@ export type UnknownEvidence =
   | "handoff-interrupted"
   | "no-receipt"
   | "not-in-history";
-export type WithdrawnBy = "recall" | "discard" | "native-cancel";
+export type WithdrawnBy = "recall" | "discard" | "native-cancel" | "expired";
 
 export type LedgerState =
   | { phase: "admitted" }

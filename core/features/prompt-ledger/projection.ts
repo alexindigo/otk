@@ -77,6 +77,7 @@ export function ledgerItem(
     messageID: row.messageID,
     createdAt: row.createdAt,
     intent: row.intent,
+    ...(row.origin ? { origin: row.origin } : {}),
     ...(row.kind === "prompt" ? {} : { kind: row.kind }),
     state: row.state,
     parts: parts.map((part) =>
@@ -89,11 +90,13 @@ export function ledgerItem(
         }
         : part
     ),
-    ...(ledgerRecallable(row.state, facts) ? { recallable: true } : {}),
+    ...(!row.automation && ledgerRecallable(row.state, facts)
+      ? { recallable: true }
+      : {}),
     ...(row.state.phase === "unknown" && facts.checkable
       ? { checkable: true }
       : {}),
-    ...(ledgerResendable(row.state, facts, resentAs)
+    ...(!row.automation && ledgerResendable(row.state, facts, resentAs)
       ? { resendable: true }
       : {}),
     ...(row.blockedBoundary ? { consentBoundary: row.blockedBoundary } : {}),

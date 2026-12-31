@@ -12,7 +12,7 @@ const file = fromFileUrl(
     import.meta.url,
   ),
 );
-test("history reads captured 1.18.34 DB, restores shell/file/agent, drops adjacent duplicates and never writes it", async () => {
+test("history reads captured 1.18.34 DB, preserves identities for host deduplication and never writes it", async () => {
   const before = await Deno.readFile(file),
     reader = new History(file, cfg().attachments),
     entries = await reader.listHistory();
@@ -22,7 +22,9 @@ test("history reads captured 1.18.34 DB, restores shell/file/agent, drops adjace
     ["echo history-shell", "shell"],
     ["inspect @explore [Image 1]", "normal"],
     ["history first", "normal"],
+    ["history first", "normal"],
   ]);
+  assert(entries.at(-1)!.messageID !== entries.at(-2)!.messageID);
   assertEquals(entries[2].parts.map((part) => part.kind), [
     "text",
     "agent",

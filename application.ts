@@ -22,6 +22,7 @@ import {
   Projects,
   ProjectStatusStore,
   ProjectTemplates,
+  PromptLedgerStore,
   ProviderSignIns,
   readRetiredPreference,
   Requests,
@@ -605,6 +606,7 @@ export async function startApplication(
       registerFrecency(rpc, backend, frecency),
     );
     const collapsedParts = new CollapsedPartCache();
+    const promptOrigins = new PromptLedgerStore(store);
     registerSessions(
       rpc,
       backend,
@@ -616,6 +618,7 @@ export async function startApplication(
       heldTranscripts,
       helperStartLabels,
       collapsedParts,
+      (ids) => promptOrigins.originsByMessageIDs(ids),
     );
     registerSessionActions(
       rpc,
@@ -657,7 +660,7 @@ export async function startApplication(
     registerProjectEdit(rpc, backend);
     registerShell(rpc);
     registerCommands(rpc);
-    registerHistory(rpc);
+    registerHistory(rpc, undefined, promptOrigins);
     registerTaskImages(rpc);
     registerFiles(rpc);
     registerAgents(rpc);

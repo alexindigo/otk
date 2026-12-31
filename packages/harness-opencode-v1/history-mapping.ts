@@ -45,6 +45,7 @@ export function historyEntry(
 ): HistoryEntry | undefined {
   if (command !== undefined) {
     return {
+      messageID,
       input: command,
       mode: "shell",
       parts: [{ kind: "text", text: command }],
@@ -110,5 +111,5 @@ export function historyEntry(
     part.text
   ).join("\n");
   if (!input.trim() && !mapped.length) return;
-  return { input, mode: "normal", parts: mapped, time };
+  return { messageID, input, mode: "normal", parts: mapped, time };
 }

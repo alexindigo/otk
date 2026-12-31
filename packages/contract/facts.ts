@@ -519,6 +519,8 @@ export interface RevertFact {
 
 /** Design section 3. @implementedBy adapter */
 export interface PromptHistoryFact {
+  /** Exact native prompt identity for host attribution/exclusion. */
+  messageID?: string;
   input: string;
   mode: OpenValue<"normal" | "shell">;
   parts: PromptPartFact[];

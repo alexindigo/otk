@@ -279,7 +279,7 @@ function historyPart(part: Contract.PromptPartFact): Legacy.PromptPart {
 }
 
 export function historyEntry(
-  { input, mode, parts, time }: Contract.PromptHistoryFact,
+  { input, mode, parts, time, messageID }: Contract.PromptHistoryFact,
 ): Legacy.HistoryEntry {
   if (mode !== "normal" && mode !== "shell") {
     throw new HarnessError(
@@ -290,6 +290,7 @@ export function historyEntry(
   return {
     input,
     time,
+    ...(messageID === undefined ? {} : { messageID }),
     mode: mode as Legacy.HistoryEntry["mode"],
     parts: parts.map(historyPart),
   };
