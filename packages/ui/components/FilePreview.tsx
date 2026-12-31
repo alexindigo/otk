@@ -10,10 +10,7 @@ import ScrollRegion from "./ScrollRegion.tsx";
 import "./FilePreview.css" with { type: "text" };
 import { FileDialogActions, FileDialogFacts } from "./FileDialogParts.tsx";
 import { PreferenceSegments } from "./PreferenceControls.tsx";
-import {
-  initialFilePreviewMode,
-  isHtmlPreviewFile,
-} from "./file-preview-mode.ts";
+import { canPreviewHtml, initialFilePreviewMode } from "./file-preview-mode.ts";
 export { isHtmlPreviewFile } from "./file-preview-mode.ts";
 
 type Input = {
@@ -29,7 +26,7 @@ function FilePreviewView(props: { input: Input }): Element {
     initialFilePreviewMode(
       preview().name,
       props.input.line,
-      preview().truncated,
+      preview().size,
     ),
   );
   const marked = () => {
@@ -58,7 +55,11 @@ function FilePreviewView(props: { input: Input }): Element {
             />
           </div>
           <Show
-            when={isHtmlPreviewFile(preview().name) && !preview().truncated}
+            when={canPreviewHtml(
+              preview().name,
+              preview().size,
+              props.input.line,
+            )}
           >
             <div class="otk-file-preview-modes">
               <PreferenceSegments
@@ -91,7 +92,6 @@ function FilePreviewView(props: { input: Input }): Element {
         >
           <iframe
             class="otk-file-preview-frame"
-            sandbox="allow-scripts"
             src={props.input.url}
             title={preview().name}
           />

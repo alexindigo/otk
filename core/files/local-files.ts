@@ -17,6 +17,7 @@ import {
   type FilePreview,
   type InlineImageFact,
   type InlineImageReason,
+  MAX_LOCAL_FILE_BYTES,
   MAX_PATH_CHARS,
   MAX_PREVIEW_IMAGE_BYTES,
   MAX_PREVIEW_TEXT_BYTES,
@@ -40,7 +41,6 @@ const SNIFF_BYTES = 1024;
 const STAT_MS = 1000;
 const HEADER_BYTES = 256 * 1024;
 export type ImageLimits = { maxbytes: number; maxpixels: number };
-const MAX_PDF_BYTES = 25 * 1024 * 1024;
 export type LocalFileBytes =
   | {
     bytes: Uint8Array<ArrayBuffer>;
@@ -681,9 +681,9 @@ export class LocalFiles {
   async fileBytes(
     directory: string,
     path: string,
-    limits: ImageLimits,
+    _limits: ImageLimits,
     signal?: AbortSignal,
-    renderWebAssets = false,
+    raw = false,
   ): Promise<LocalFileBytes> {
     validateLocalPath(path);
     signal?.throwIfAborted();
@@ -698,11 +698,7 @@ export class LocalFiles {
       if (typeof allowed === "string") return { reason: allowed };
       const { target, scope } = allowed;
       if (!target.info.isFile) return { reason: "missing" };
-      const cap = Math.max(
-        MAX_PDF_BYTES,
-        MAX_PREVIEW_TEXT_BYTES,
-        limits.maxbytes,
-      );
+      const cap = MAX_LOCAL_FILE_BYTES;
       if (target.info.size > cap) return { reason: "too-large" };
       const opened = await read(
         target,
@@ -716,22 +712,12 @@ export class LocalFiles {
       if (size !== target.info.size || bytes.length !== size) {
         return { reason: "missing" };
       }
-      const image = inspectImage(bytes, limits);
       const extension = extname(target.real).toLowerCase();
-      const webMime = renderWebAssets
-        ? webAssetMime(extension, bytes)
-        : undefined;
+      const image = imageMime(bytes, target.real);
+      const webMime = webAssetMime(extension, bytes);
       let mime: string;
-      if (/^\.(?:html?)$/.test(extension) && asText(bytes) !== undefined) {
-        if (size > MAX_PREVIEW_TEXT_BYTES) return { reason: "too-large" };
-        mime = renderWebAssets
-          ? "text/html; charset=utf-8"
-          : "text/plain; charset=utf-8";
-      } else if (image.reason === "too-many-pixels") {
-        return { reason: "too-large" };
-      } else if (!image.reason) {
-        if (size > limits.maxbytes) return { reason: "too-large" };
-        mime = image.mime;
+      if (image) {
+        mime = image;
       } else if (
         extname(target.real).toLowerCase() === ".pdf" &&
         bytes.subarray(0, 5).every((byte, i) =>
@@ -739,14 +725,11 @@ export class LocalFiles {
         ) &&
         bytes.length >= 5
       ) {
-        if (size > MAX_PDF_BYTES) return { reason: "too-large" };
         mime = "application/pdf";
       } else if (webMime) {
-        if (size > MAX_PREVIEW_TEXT_BYTES) return { reason: "too-large" };
         mime = webMime;
       } else {
         if (asText(bytes) === undefined) return { reason: "binary" };
-        if (size > MAX_PREVIEW_TEXT_BYTES) return { reason: "too-large" };
         // Unrecognized text remains data, never application-origin code.
         mime = "text/plain; charset=utf-8";
       }
@@ -757,7 +740,7 @@ export class LocalFiles {
       }"`;
       return {
         bytes,
-        mime,
+        mime: raw ? "text/plain; charset=utf-8" : mime,
         name: basename(target.lexical),
         resolved: target.real,
         etag,

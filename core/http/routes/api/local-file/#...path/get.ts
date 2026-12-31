@@ -3,6 +3,6 @@ import type { Handler } from "@pathfinder/pathfinder";
 import "../../../../app.ts";
 
 const handler: Handler = (request, { app }) =>
-  app.localFiles?.viewResponse(request._raw) ??
+  app.localFiles?.pathResponse(request._raw) ??
     new Response("Not found", { status: 404 });
 export default handler;

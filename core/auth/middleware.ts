@@ -21,12 +21,6 @@ const publicPaths = new Set([
 const middleware: Middleware = async (request, { app }) => {
   // Peer protocol admission is separate. It cannot reach browser RPCs.
   if (request.path === peerWebSocketPath && request.method === "GET") return;
-  // This route independently admits only scoped read-only view capabilities.
-  if (
-    request.method === "GET" &&
-    request.path.startsWith("/api/local-file-view/") &&
-    !request.headers.has("upgrade")
-  ) return;
   // Discovery is public metadata, never a credential-bearing bootstrap call.
   // Keep its CORS separate so even a refused Origin can read the diagnosis.
   if (

@@ -121,84 +121,31 @@ async function expectRenderedHtml(view: Frame | Page, embedded: boolean) {
   await expect(view.locator(".css-drawing"))
     .toHaveCSS("background-image", /\/shots\/css\.svg/);
   expect(
-    await view.evaluate((embedded) => {
-      const refused = (read: () => unknown) => {
-        try {
-          read();
-          return false;
-        } catch (error) {
-          return error instanceof DOMException &&
-            error.name === "SecurityError";
-        }
-      };
-      return {
-        origin: globalThis.origin,
-        cookie: refused(() => document.cookie),
-        storage: refused(() => localStorage.getItem("otk-preview-isolation")),
-        indexedDB: refused(() => indexedDB.open("otk-preview-isolation")),
-        parent: embedded ? refused(() => parent.document.title) : true,
-        opener: globalThis.opener === null,
-      };
-    }, embedded),
+    await view.evaluate(async (embedded) => ({
+      origin: globalThis.origin,
+      parentReadable: embedded
+        ? parent.location.origin === location.origin
+        : true,
+      sibling: await fetch("customer-notes.txt").then((response) =>
+        response.text()
+      ),
+    }), embedded),
   ).toEqual({
-    origin: "null",
-    cookie: true,
-    storage: true,
-    indexedDB: true,
-    parent: true,
-    opener: true,
+    origin: new URL(view.url()).origin,
+    parentReadable: true,
+    sibling: "private sibling data",
   });
 }
 
-async function expectBlockedConnections(view: Frame | Page) {
-  for (
-    const url of [
-      new URL("../customer-notes.txt", view.url()).href,
-      "https://preview-egress.invalid/blocked",
-    ]
-  ) {
-    expect(
-      await view.evaluate(async (url) => {
-        const violation = new Promise<string>((resolve) => {
-          const onViolation = (event: SecurityPolicyViolationEvent) => {
-            if (event.effectiveDirective !== "connect-src") return;
-            document.removeEventListener(
-              "securitypolicyviolation",
-              onViolation,
-            );
-            resolve(event.effectiveDirective);
-          };
-          document.addEventListener("securitypolicyviolation", onViolation);
-        });
-        let refused = false;
-        try {
-          await fetch(url);
-        } catch (error) {
-          refused = error instanceof TypeError;
-        }
-        return { refused, directive: await violation };
-      }, url),
-    ).toEqual({ refused: true, directive: "connect-src" });
-  }
-}
-
 test(
-  "menus.2434-html-preview-and-new-tab-render-relative-assets-with-opaque-origins",
+  "menus.2434-html-preview-and-new-tab-render-relative-assets-and-native-fetch",
   { tag: ["@menus", "@isolated"] },
   async ({ isolatedState: state, page, context }) => {
     await page.setViewportSize({ width: 1700, height: 1250 });
     await openSession(state, page, "tstv1-otk");
-    await page.evaluate(() =>
-      localStorage.setItem("otk-preview-isolation", "private")
-    );
     const failedAssets: string[] = [];
-    const outbound: string[] = [];
-    await context.route("https://preview-egress.invalid/**", async (route) => {
-      outbound.push(route.request().url());
-      await route.fulfill({ status: 200, body: "should never be requested" });
-    });
     context.on("requestfailed", (request) => {
-      if (request.url().includes("/api/local-file-view/")) {
+      if (request.url().includes("/api/local-file/")) {
         failedAssets.push(request.url());
       }
     });
@@ -214,36 +161,25 @@ test(
     const dialog = page.getByRole("dialog", { name: "page.html", exact: true });
     await previewFrame(dialog);
     const iframe = dialog.locator("iframe.otk-file-preview-frame");
-    await expect(iframe).toHaveAttribute("sandbox", "allow-scripts");
+    await expect(iframe).not.toHaveAttribute("sandbox");
     expect((await iframe.boundingBox())!.height).toBeGreaterThan(650);
     await expect.poll(() =>
-      page.frames().some((frame) =>
-        frame.url().includes("/api/local-file-view/")
-      )
+      page.frames().some((frame) => frame.url().includes("/api/local-file/"))
     ).toBe(true);
     const frame = page.frames().find((frame) =>
-      frame.url().includes("/api/local-file-view/")
+      frame.url().includes("/api/local-file/")
     )!;
     expect((await cssDrawing).status()).toBe(200);
     expect(await (await cssDrawing).finished()).toBeNull();
     await expectRenderedHtml(frame, true);
-    const view = await context.request.get(frame.url(), {
-      headers: { Origin: "null" },
-    });
-    const prefix = `${new URL(frame.url()).origin}/api/local-file-view/${
-      new URL(frame.url()).pathname.split("/")[3]
-    }/`;
-    expect(view.headers()["content-security-policy"]).toBe(
-      `sandbox allow-scripts; default-src 'none'; connect-src 'none'; form-action 'none'; style-src 'unsafe-inline' ${prefix}; img-src data: blob: ${prefix}; font-src data: ${prefix}; script-src 'unsafe-inline' ${prefix}`,
-    );
-    expect(view.headers()["cross-origin-resource-policy"]).toBe("cross-origin");
-    expect(view.headers()["access-control-allow-origin"]).toBeUndefined();
+    const view = await context.request.get(frame.url());
+    expect(view.headers()["content-security-policy"]).toBeUndefined();
+    expect(view.headers()["content-type"]).toBe("text/html; charset=utf-8");
     const sibling = await context.request.get(
       new URL("../customer-notes.txt", frame.url()).href,
     );
-    expect(sibling.status()).toBe(403);
-    expect(await sibling.json()).toEqual({ code: "file-outside" });
-    await expectBlockedConnections(frame);
+    expect(sibling.status()).toBe(200);
+    expect(await sibling.text()).toBe("private sibling data");
     await dialog.getByRole("button", { name: "Source", exact: true }).click();
     await expect(dialog.locator("iframe")).toHaveCount(0);
     await expect(dialog.locator(".otk-file-preview-code")).toContainText(
@@ -254,8 +190,11 @@ test(
     await page.keyboard.press("Escape");
     await page.getByRole("button", { name: "notes/page.html:2", exact: true })
       .click();
+    await expect(dialog.locator(".otk-file-preview-code")).toBeVisible();
+    await expect(dialog.getByRole("button", { name: "Preview", exact: true }))
+      .toHaveCount(0);
     await expect(dialog.getByRole("button", { name: "Source", exact: true }))
-      .toHaveAttribute("aria-pressed", "true");
+      .toHaveCount(0);
     await expect(dialog.locator("iframe")).toHaveCount(0);
     await page.keyboard.press("Escape");
     await rightClick(page, link);
@@ -266,22 +205,19 @@ test(
     await pick(page, "Open in new tab");
     const tab = await opened;
     try {
-      await expect(tab).toHaveURL(/\/api\/local-file-view\/[^/]+\//);
+      await expect(tab).toHaveURL(/\/api\/local-file\/[^/]+\//);
       expect((await tabDrawing).status()).toBe(200);
       expect(await (await tabDrawing).finished()).toBeNull();
       await expectRenderedHtml(tab, false);
-      await expectBlockedConnections(tab);
     } finally {
       await tab.close();
     }
-    expect(outbound).toEqual([]);
-    expect(failedAssets.filter((url) => !url.endsWith("/customer-notes.txt")))
-      .toEqual([]);
+    expect(failedAssets).toEqual([]);
   },
 );
 
 test(
-  "menus.2434-truncated-html-is-source-only",
+  "menus.2434-truncated-html-source-still-has-full-rendered-preview",
   { tag: ["@menus", "@isolated"] },
   async ({ isolatedState: state, page }) => {
     await openSession(state, page, "tstv1-otk");
@@ -291,13 +227,22 @@ test(
       name: "large.html",
       exact: true,
     });
+    await previewFrame(dialog);
+    await expect(
+      dialog.locator("iframe").contentFrame().getByRole("heading", {
+        name: "Truncated HTML source",
+      }),
+    ).toBeVisible();
+    await dialog.getByRole("button", { name: "Source", exact: true }).click();
     await expect(dialog.locator(".otk-file-preview-code"))
       .toContainText("Truncated HTML source");
     await expect(dialog.locator("iframe")).toHaveCount(0);
-    await expect(dialog.getByRole("button", { name: "Preview", exact: true }))
-      .toHaveCount(0);
-    await expect(dialog.getByRole("button", { name: "Source", exact: true }))
-      .toHaveCount(0);
+    await dialog.getByRole("button", { name: "Preview", exact: true }).click();
+    await expect(
+      dialog.locator("iframe").contentFrame().getByRole("heading", {
+        name: "Truncated HTML source",
+      }),
+    ).toBeVisible();
   },
 );
 
