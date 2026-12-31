@@ -762,15 +762,21 @@ export class PromptLedger implements FrameSource {
   ) {
     const row = rows[position];
     const blocker = this.#blockers.get(blockKey(id, row.messageID));
+    function schedulingRecord(value: Row) {
+      return { ...value, automation: !!value.automation };
+    }
     return decideDelivery(
-      blocker ? { ...row, blocker } : row,
-      rows.slice(0, position),
+      { ...schedulingRecord(row), ...(blocker ? { blocker } : {}) },
+      rows.slice(0, position).map(schedulingRecord),
       this.#delivery(id),
       {
         connected: this.rpc.harnessConnected(this.index.projectInstance(id)),
         available,
         metadata: this.index.getMetadata(id),
         activityRevision: this.#activity.get(id) ?? 0,
+        ...(row.automation
+          ? { automationEligible: this.#validAutomation(row, true) }
+          : {}),
       },
     );
   }

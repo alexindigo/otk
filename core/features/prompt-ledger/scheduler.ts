@@ -16,6 +16,8 @@ export interface SessionFacts {
   /** How many times the session's native activity evidence changed in this
    * process. Missing counts as none. */
   activityRevision?: number;
+  /** Current entity settlement proves this automation is deliverable. */
+  automationEligible?: boolean;
 }
 
 /** A native condition that kept a handed record from native admission
@@ -33,6 +35,7 @@ export interface SchedulingRecord {
   /** Commands and shell are handed over at once (addendum 1). */
   kind?: "prompt" | "command" | "shell";
   state: LedgerState;
+  automation?: boolean;
   /** The native blocker this record is held behind, if any. */
   blocker?: HandoffBlock;
 }
@@ -235,6 +238,9 @@ export function decideDelivery(
   }
   if (steer) return { kind: "hand", mode: "steer" };
   if (capability.queue === "native") return { kind: "hand", mode: "queue" };
+  if (record.automation && facts.automationEligible) {
+    return { kind: "hand", mode: "idle" };
+  }
   if (!activityKnown(facts.metadata)) {
     return { kind: "hold", reason: "activity-unknown" };
   }

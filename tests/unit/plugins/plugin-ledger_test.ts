@@ -17,6 +17,7 @@ import {
   type PromptInput,
   type PromptReceipt,
   requestFingerprint,
+  type WaitReason,
 } from "@otk/protocol";
 import {
   OtkDb,
@@ -48,6 +49,11 @@ import {
   pluginPromptPayload,
 } from "../../../core/features/prompt-ledger/automation.ts";
 import { PromptLedger } from "../../../core/features/prompt-ledger/ledger.ts";
+import {
+  decideDelivery,
+  type SchedulingRecord,
+  type SessionFacts,
+} from "../../../core/features/prompt-ledger/scheduler.ts";
 import { ledgerItem } from "../../../core/features/prompt-ledger/projection.ts";
 import { register as registerPrompt } from "../../../core/features/prompt.ts";
 import {
@@ -440,6 +446,118 @@ test("automation evidence distinguishes initial settlement from exact-self-only 
   facts.entity.evidence!.workIDs = [];
   assertEquals(automationEvidenceValid(facts, entry, 10, own), false);
   assertEquals(automationEvidenceValid(undefined, entry, 10), false);
+});
+
+test("unknown authority accepts proven live settlement while stale authority remains fenced", () => {
+  const facts = snapshot();
+  const unknown = metadata({ activityAuthority: "unknown" });
+  assert(automationEvidenceValid(facts, unknown, 10));
+  assertEquals(
+    automationEvidenceValid(
+      facts,
+      metadata({ activityAuthority: "stale" }),
+      10,
+    ),
+    false,
+  );
+  facts.entity.evidence!.settlement = undefined;
+  assertEquals(automationEvidenceValid(facts, unknown, 10), false);
+});
+
+test("proven live automation reaches the after-idle native port with unknown metadata authority", async () => {
+  await using app = await composed(v1);
+  app.index.upsertMetadata(metadata({ activityAuthority: "unknown" }));
+  const input = pluginPrompt();
+  assert(app.admit(input).ok);
+  app.start();
+  await until(() =>
+    ["accepted", "withdrawn"].includes(app.row(input.messageID).state.phase)
+  );
+  assertEquals(app.row(input.messageID).state.phase, "accepted");
+  assertEquals(app.posted.map((prompt) => prompt.messageID), [input.messageID]);
+  assertEquals(app.errors, []);
+});
+
+test("automation scheduling consumes eligible settlement without bypassing upstream guards or changing human scheduling", () => {
+  const record: SchedulingRecord = {
+    messageID: "automation",
+    intent: "queue",
+    automation: true,
+    state: { phase: "admitted" },
+  };
+  const facts: SessionFacts = {
+    connected: true,
+    available: true,
+    metadata: metadata({ activityAuthority: "unknown" }),
+    automationEligible: true,
+  };
+  assertEquals(decideDelivery(record, [], v1, facts), {
+    kind: "hand",
+    mode: "idle",
+  });
+  assertEquals(
+    decideDelivery({ ...record, automation: false }, [], v1, facts),
+    {
+      kind: "hold",
+      reason: "activity-unknown",
+    },
+  );
+  assertEquals(
+    decideDelivery(record, [], v1, { ...facts, automationEligible: false }),
+    {
+      kind: "hold",
+      reason: "activity-unknown",
+    },
+  );
+  const guards: [
+    Partial<SessionFacts>,
+    SchedulingRecord[],
+    SchedulingRecord["blocker"],
+    WaitReason,
+  ][] = [
+    [{ connected: false }, [], undefined, "disconnected"],
+    [{ available: false }, [], undefined, "session-unavailable"],
+    [
+      { metadata: metadata({ deleted: { at: 1, how: "otk" } }) },
+      [],
+      undefined,
+      "session-unavailable",
+    ],
+    [
+      {},
+      [{
+        ...record,
+        messageID: "earlier",
+        state: { phase: "handed", evidence: "in-flight" },
+      }],
+      undefined,
+      "earlier-prompt",
+    ],
+    [{}, [{ ...record, messageID: "earlier" }], undefined, "earlier-prompt"],
+    [
+      {
+        metadata: metadata({
+          attention: { ...metadata().attention, questions: 1 },
+        }),
+      },
+      [],
+      undefined,
+      "waiting-for-user",
+    ],
+    [{}, [], { reason: "selection-change", since: 0 }, "selection-change"],
+  ];
+  for (const [changes, earlier, blocker, reason] of guards) {
+    assertEquals(
+      decideDelivery({ ...record, blocker }, earlier, v1, {
+        ...facts,
+        ...changes,
+      }),
+      {
+        kind: "hold",
+        reason,
+      },
+    );
+  }
 });
 
 test("active competitors exclude old failed, stopped and unknown human rows", async () => {
