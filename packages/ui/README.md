@@ -1374,30 +1374,37 @@ still finish in their original project. The shared client tabs model is not
 stopped by a view.
 
 Consumers bundle IBM Plex Sans 400/500/600 and IBM Plex Mono 400/600; all
-selection uses `--font-ui` / `--font-mono`. Interface text is 13/20, prose
-14/24, headings 16/24 600 and metadata 12px sans; mono is for code, paths,
-commands and IDs. Matching size treatments consume the shared `--text-*` roles;
-`--line-ui`, `--line-prose`, `--line-heading` and `--line-meta` own their line
-metrics, including the root and mono code/path treatments. Base buttons are
-ghost controls. The shared base keeps button, button-role, tab, menu,
-disclosure, pill and chip labels on one line and prevents actions shrinking.
-Rows wrap whole controls when appropriate; variable content uses
-`otk-control-grow` to yield space and `otk-control-label` to ellipsize,
-retaining full text in a title and the accessible name. `otk-control-row` wraps
-whole actions when their intrinsic minima cannot fit. The label slot owns
-single-line text itself, including section/group headings that are not buttons;
-their decorative rules yield before the title ellipsizes, with its full text
-retained. Elastic labels combine both slots to contribute no intrinsic width, so
-long text yields before a row wraps its controls. Component styles do not supply
-their own control-label whitespace policy. Separate picker subtitles remain
-separate lines. The code/small text floor remains independently owned by
-`--text-minimum` (12px). Program group labels in `.otk-section-toggle` use
-`--text-label` (10px, weight 400), intentionally below the 12px floor at the
-user's request; nothing else uses it. In the expanded left sidebar, program
-headings stick to the top of `.otk-inbox-scroll` with the sidebar's background
-and `scroll-padding-block-start` while empty programs (including Other) stay
-hidden without mutating server state; a newly created empty program stays
-visible in the tab until it gets its first visible project or the page reloads.
+selection uses `--font-ui` / `--font-mono`. OTK also bundles
+`@fontsource/ibm-plex-sans-jp` 400/500/600 (SIL OFL 1.1) in its web entry. Its
+`unicode-range` slices load only when matching characters need that fallback.
+Both stacks prefer the bundled IBM Plex Sans JP after their Latin font, then
+system CJK fonts: Noto Sans CJK JP/SC/KR and Hiragino Sans. The mono stack also
+tries Noto Sans Mono CJK JP before the other system fallbacks. Standalone
+consumers can import the same JP weight stylesheets for Japanese coverage
+without installed CJK fonts. Interface text is 13/20, prose 14/24, headings
+16/24 600 and metadata 12px sans; mono is for code, paths, commands and IDs.
+Matching size treatments consume the shared `--text-*` roles; `--line-ui`,
+`--line-prose`, `--line-heading` and `--line-meta` own their line metrics,
+including the root and mono code/path treatments. Base buttons are ghost
+controls. The shared base keeps button, button-role, tab, menu, disclosure, pill
+and chip labels on one line and prevents actions shrinking. Rows wrap whole
+controls when appropriate; variable content uses `otk-control-grow` to yield
+space and `otk-control-label` to ellipsize, retaining full text in a title and
+the accessible name. `otk-control-row` wraps whole actions when their intrinsic
+minima cannot fit. The label slot owns single-line text itself, including
+section/group headings that are not buttons; their decorative rules yield before
+the title ellipsizes, with its full text retained. Elastic labels combine both
+slots to contribute no intrinsic width, so long text yields before a row wraps
+its controls. Component styles do not supply their own control-label whitespace
+policy. Separate picker subtitles remain separate lines. The code/small text
+floor remains independently owned by `--text-minimum` (12px). Program group
+labels in `.otk-section-toggle` use `--text-label` (10px, weight 400),
+intentionally below the 12px floor at the user's request; nothing else uses it.
+In the expanded left sidebar, program headings stick to the top of
+`.otk-inbox-scroll` with the sidebar's background and
+`scroll-padding-block-start` while empty programs (including Other) stay hidden
+without mutating server state; a newly created empty program stays visible in
+the tab until it gets its first visible project or the page reloads.
 `.otk-pill`, `.otk-icon-button` and `.otk-send-button` provide action pills,
 28px icons and 32px circular Send. Radii use shared role tokens: controls/rows
 8px, inline code 5px, cards 10px, bubbles 18px and composer 20px. Accent

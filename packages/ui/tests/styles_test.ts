@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
 
 Deno.test("component-owned CSS is imported by its owner and retains structural terminal geometry", async () => {
   const base = new URL("../", import.meta.url);
@@ -64,5 +64,32 @@ Deno.test("component-owned CSS is imported by its owner and retains structural t
     })
   ) {
     assert(dark.colors[slot] === value);
+  }
+});
+
+Deno.test("shared font stacks preserve Latin fonts before bundled JP and system CJK fallbacks", async () => {
+  const theme = await Deno.readTextFile(
+    new URL("../theme.css", import.meta.url),
+  );
+  for (
+    const [token, stack] of [
+      [
+        "--font-ui",
+        '"IBM Plex Sans", "IBM Plex Sans JP", "Noto Sans CJK JP", "Noto Sans CJK SC", "Noto Sans CJK KR", "Hiragino Sans", sans-serif',
+      ],
+      [
+        "--font-mono",
+        '"IBM Plex Mono", "IBM Plex Sans JP", "Noto Sans Mono CJK JP", "Noto Sans CJK JP", "Noto Sans CJK SC", "Noto Sans CJK KR", "Hiragino Sans", monospace',
+      ],
+    ]
+  ) {
+    assertEquals(
+      theme.match(new RegExp(`${token}:\\s*([^;]+);`))?.[1].replace(
+        /\s+/g,
+        " ",
+      ),
+      stack,
+      token,
+    );
   }
 });

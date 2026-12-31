@@ -20,6 +20,9 @@ export const permissionMigrations: FeatureMigrations = {
   }, {
     version: 5,
     sql: new URL("./migrations/permissions/005.sql", import.meta.url),
+  }, {
+    version: 6,
+    sql: new URL("./migrations/permissions/006.sql", import.meta.url),
   }],
 };
 /** Scalars/JSON are injected by the application; storage knows no wire schema. */
@@ -353,7 +356,7 @@ export class PermissionStore extends MetadataChanges<PermissionChange> {
     }
     for (const session of sessions) key(session);
     return this.db.connection.prepare(
-      "SELECT a.* FROM permission_activity a WHERE a.id IN (SELECT activity FROM permission_activity_family WHERE session IN (SELECT value FROM json_each(?))) AND a.id<? ORDER BY a.id DESC LIMIT ?",
+      "SELECT a.* FROM permission_activity a JOIN (SELECT DISTINCT activity FROM permission_activity_family WHERE session IN (SELECT value FROM json_each(?)) AND activity < ? ORDER BY activity DESC LIMIT ?) f ON a.id = f.activity ORDER BY a.id DESC",
     ).all(JSON.stringify(sessions), before ?? Number.MAX_SAFE_INTEGER, limit)
       .map((r) => ({
         id: Number(r.id),

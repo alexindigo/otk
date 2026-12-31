@@ -8,7 +8,7 @@ import type {
   UsageSummary,
 } from "@otk/protocol";
 import { usageCost } from "./usage.ts";
-import { exactCount } from "./format.ts";
+import { exactCount, formatAssistantModelLabel } from "./format.ts";
 import { derivedValue } from "@otk/protocol";
 import type { CatalogState } from "./catalog-resource.ts";
 export function reportedTokens(
@@ -98,6 +98,7 @@ export function deletedFacts(
 ): { label: string; value: string; description?: string }[] {
   const total = derivedValue(entry.digest.total),
     last = derivedValue(entry.digest.last);
+  const modelLabel = formatAssistantModelLabel(last?.model);
   return [
     { label: "Project", value: entry.directory },
     { label: "Created", value: date(entry.timeCreated) },
@@ -109,10 +110,10 @@ export function deletedFacts(
         : exactCount(entry.digest.messageCount),
     },
     ...(last?.agent ? [{ label: "Last agent", value: last.agent }] : []),
-    ...(last?.model
+    ...(modelLabel
       ? [{
         label: "Last model",
-        value: `${last.model.provider}/${last.model.model}`,
+        value: modelLabel,
       }]
       : []),
     ...(total

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type {
+  TargetDiscoverOptions,
   TargetExecEvent,
   TargetExecInput,
+  TargetPreset,
   TargetProvider,
   TargetPullEvent,
   TargetPullInput,
@@ -26,12 +28,18 @@ import {
   type SshTargetConfig,
   validateSshTargetConfig,
 } from "./config.ts";
+import {
+  createSshQmRunner,
+  discoverProxmoxQemuVms,
+  type QmRunner,
+} from "./discover.ts";
 
 /** Default bounded timeout for `SshTargetProvider.status()` SSH reachability probes. */
 export const DEFAULT_SSH_STATUS_TIMEOUT_MS = 5_000;
 
 export interface SshTargetProviderPorts {
   readonly ssh?: SshSpawner;
+  readonly qm?: QmRunner;
   readonly knownHostsStore?: KnownHostsStore;
   readonly stateDir?: string;
   readonly statusTimeoutMs?: number;
@@ -47,21 +55,32 @@ function classifyProbeError(message: string, timedOut: boolean): TargetState {
   return "error";
 }
 
-/** Static SSH host / LAN VM provider (Linux and macOS) backed by `@otk/target-ssh-core`. */
+/** Static SSH host / LAN VM provider (Linux, macOS, and Windows) backed by `@otk/target-ssh-core`. */
 export class SshTargetProvider implements TargetProvider {
   readonly kind = "ssh-target";
   readonly descriptor = SSH_TARGET_DESCRIPTOR;
   readonly #ssh: SshSpawner;
+  readonly #qmOverride?: QmRunner;
   readonly #knownHostsStore?: KnownHostsStore;
   readonly #stateDir?: string;
   readonly #statusTimeoutMs: number;
 
   constructor(ports: SshTargetProviderPorts = {}) {
     this.#ssh = ports.ssh ?? defaultSshSpawner;
+    this.#qmOverride = ports.qm;
     this.#knownHostsStore = ports.knownHostsStore;
     this.#stateDir = ports.stateDir;
     this.#statusTimeoutMs = ports.statusTimeoutMs ??
       DEFAULT_SSH_STATUS_TIMEOUT_MS;
+  }
+
+  discover(options?: TargetDiscoverOptions): Promise<readonly TargetPreset[]> {
+    const qm = this.#qmOverride ??
+      createSshQmRunner(this.#ssh, {
+        knownHostsStore: this.#knownHostsStore,
+        stateDir: this.#stateDir,
+      });
+    return discoverProxmoxQemuVms(qm, options);
   }
 
   validateConfig(
@@ -92,6 +111,7 @@ export class SshTargetProvider implements TargetProvider {
       ...(cfg.port !== undefined ? { port: cfg.port } : {}),
       ...(cfg.sshKeyPath ? { sshKeyPath: cfg.sshKeyPath } : {}),
       ...(cfg.knownHosts ? { knownHosts: cfg.knownHosts } : {}),
+      ...(cfg.hostKeyAlias ? { hostKeyAlias: cfg.hostKeyAlias } : {}),
       ...(this.#stateDir ? { stateDir: this.#stateDir } : {}),
       targetKey: target.id,
     };
@@ -118,11 +138,14 @@ export class SshTargetProvider implements TargetProvider {
     try {
       let exitCode: number | undefined;
       let errorDetail: string | undefined;
+      const probeArgv = cfg.platform === "windows"
+        ? ["cmd.exe", "/c", "exit", "0"]
+        : ["true"];
       for await (
         const ev of sshExec(
           this.#ssh,
           this.#sshConnection(target, cfg),
-          { argv: ["true"], signal: probeAbort.signal },
+          { argv: probeArgv, signal: probeAbort.signal },
           {
             knownHostsStore: this.#knownHostsStore,
             abortGraceMs: Math.min(500, this.#statusTimeoutMs),

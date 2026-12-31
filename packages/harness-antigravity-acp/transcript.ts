@@ -304,7 +304,7 @@ export class Transcript {
       ...(turn.user ? { replyTo: turn.user.id } : {}),
       time: { created: at },
       agent: selection.agent ?? "",
-      model: selection.model ?? { provider: "antigravity", model: "" },
+      ...(selection.model?.model.trim() ? { model: selection.model } : {}),
       ...(!turn.continuation && {
         tokens: {
           input: null,

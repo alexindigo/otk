@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { PublicFailureFact } from "@otk/contract";
+import type { PublicFailureFact, SessionFact } from "@otk/contract";
 import { publicFailureReason, V2OperationFailure } from "./native-failures.ts";
 
 export type RequestOrigin = Exclude<
@@ -12,6 +12,12 @@ export interface ActionOperation {
   readonly signal: AbortSignal;
   readonly key?: { key: string; origin?: RequestOrigin };
   progress(value: { phase: "running"; code: "prompt-attempted" }): void;
+  handoffTiming?(
+    stage: "preflightMs" | "selectionMs" | "provenanceMs" | "postMs",
+    ms: number,
+  ): void;
+  /** Lend a freshly acquired scalar to the next host effect fence only. */
+  promptSnapshot?(session: SessionFact): Promise<void>;
   beforeEffect(): Promise<void>;
   beforePrompt?(): Promise<void>;
   checkpoint(

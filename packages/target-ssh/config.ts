@@ -15,6 +15,7 @@ export const SSH_TARGET_PUBLIC_CONFIG_KEYS = [
   "workspace",
   "sshKeyPath",
   "knownHosts",
+  "hostKeyAlias",
   "platform",
 ] as const;
 
@@ -22,7 +23,7 @@ export const SSH_TARGET_DESCRIPTOR: TargetProviderDescriptor = {
   kind: "ssh-target",
   label: "SSH Host / LAN VM",
   description:
-    "Static LAN VM, physical Linux host, or macOS build machine accessed over hardened SSH.",
+    "Static LAN VM, physical Linux host, macOS build machine, or Windows host accessed over hardened SSH.",
   modes: ["static"],
   fields: [
     {
@@ -52,7 +53,7 @@ export const SSH_TARGET_DESCRIPTOR: TargetProviderDescriptor = {
       title: "Workspace",
       type: "string",
       required: true,
-      placeholder: "/home/tester/work",
+      placeholder: "/home/tester/work or C:/Users/tester/work",
     },
     {
       key: "sshKeyPath",
@@ -67,16 +68,25 @@ export const SSH_TARGET_DESCRIPTOR: TargetProviderDescriptor = {
       placeholder: "/home/user/.ssh/known_hosts",
     },
     {
+      key: "hostKeyAlias",
+      title: "Host key alias (optional)",
+      description:
+        "Pin SSH host-key verification under a logical alias instead of the raw IP or hostname.",
+      type: "string",
+      placeholder: "windows-test-815",
+    },
+    {
       key: "platform",
       title: "Platform",
       description:
-        "Select Linux (GNU base64 -d) or macOS (BSD base64 -D) remote command encoding.",
+        "Select Linux (GNU base64 -d), macOS (BSD base64 -D), or Windows (PowerShell UTF-16LE -EncodedCommand) remote command encoding.",
       type: "string",
       required: true,
       default: "linux",
       options: [
         { value: "linux", label: "Linux" },
         { value: "macos", label: "macOS" },
+        { value: "windows", label: "Windows" },
       ],
     },
   ],
@@ -90,6 +100,7 @@ export interface SshTargetConfig extends Record<string, unknown> {
   readonly workspace: string;
   readonly sshKeyPath?: string;
   readonly knownHosts?: string;
+  readonly hostKeyAlias?: string;
   readonly platform: SshPlatform;
 }
 
@@ -150,11 +161,23 @@ export function validateSshTargetConfig(
   const sshUserRaw = optionalNonEmptyString(raw, "sshUser") ?? "tester";
   const sshUser = validateSshUser(sshUserRaw);
 
+  const platformRaw = optionalNonEmptyString(raw, "platform") ?? "linux";
+  if (
+    platformRaw !== "linux" &&
+    platformRaw !== "macos" &&
+    platformRaw !== "windows"
+  ) {
+    throw new Error(
+      `Invalid platform "${platformRaw}"; expected "linux", "macos", or "windows"`,
+    );
+  }
+  const platform: SshPlatform = platformRaw;
+
   const workspaceRaw = optionalNonEmptyString(raw, "workspace");
   if (!workspaceRaw) {
     throw new Error("workspace must be an absolute path inside the target");
   }
-  const workspace = validateWorkspacePath(workspaceRaw);
+  const workspace = validateWorkspacePath(workspaceRaw, platform);
 
   const sshKeyPath = optionalNonEmptyString(raw, "sshKeyPath");
   if (
@@ -172,13 +195,10 @@ export function validateSshTargetConfig(
     throw new Error("knownHosts must be a valid absolute path");
   }
 
-  const platformRaw = optionalNonEmptyString(raw, "platform") ?? "linux";
-  if (platformRaw !== "linux" && platformRaw !== "macos") {
-    throw new Error(
-      `Invalid platform "${platformRaw}"; expected "linux" or "macos"`,
-    );
-  }
-  const platform: SshPlatform = platformRaw;
+  const hostKeyAliasRaw = optionalNonEmptyString(raw, "hostKeyAlias");
+  const hostKeyAlias = hostKeyAliasRaw
+    ? validateSshHost(hostKeyAliasRaw)
+    : undefined;
 
   return {
     host,
@@ -187,6 +207,7 @@ export function validateSshTargetConfig(
     workspace,
     ...(sshKeyPath ? { sshKeyPath } : {}),
     ...(knownHosts ? { knownHosts } : {}),
+    ...(hostKeyAlias ? { hostKeyAlias } : {}),
     platform,
   };
 }

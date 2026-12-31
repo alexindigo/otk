@@ -7,6 +7,16 @@ import {
   type SessionHierarchyNode,
   type TaskRecord,
 } from "@otk/protocol";
+import type { CatalogState } from "./catalog-resource.ts";
+import type { ReadState } from "./collection-state.ts";
+import {
+  DEFAULT_SESSION_MAP_FILTERS,
+  projectSessionMap,
+  sessionMapClosed,
+  type SessionMapFilters,
+  sessionMapRows,
+  type SessionMapSession,
+} from "./tabs.ts";
 import {
   type EntityStateStore,
   entityWorking,
@@ -253,6 +263,148 @@ export const emptyTaskNavigation: TaskNavigationView = {
   crumbs: [],
   visibleCrumbs: () => [],
 };
+
+export type TaskHomeOutcome =
+  | { kind: "unselected" }
+  | { kind: "member"; sessionID: string }
+  | {
+    kind: "map";
+    task: TaskRecord;
+    sessions: ReadState<SessionMapSession[]>;
+    empty: boolean;
+  };
+
+/** A selected all-closed task is a task home, never an unselected project.
+ * Retain helpers as branch context; the shared projection owns visibility.
+ * Counts and rows borrow last-known attention even while the link is stale. */
+export function taskHomeOutcome(
+  task: TaskRecord | undefined,
+  openedMembers: readonly Pick<TaskMember, "id">[],
+  allMembers: CatalogState<readonly SessionMapSession[]>,
+  opened?: Pick<ReadonlyMap<string, unknown>, "has">,
+  entities?: Pick<EntityStateStore, "get">,
+): TaskHomeOutcome {
+  if (!task) return { kind: "unselected" };
+  if (openedMembers.length) {
+    return { kind: "member", sessionID: openedMembers[0].id };
+  }
+  const value = allMembers.value?.filter((session) =>
+    !session.deleted &&
+    (session.hierarchy?.membership?.kind === "assigned"
+      ? session.hierarchy.membership.taskID === task.id
+      : task.sessions.includes(session.id))
+  ).map((session) => ({
+    ...session,
+    opened: opened ? opened.has(session.id) : session.opened ?? false,
+    active: entities
+      ? entityRequiresVisibility(entities.get(entityKey("session", session.id)))
+      : session.active,
+  }));
+  const sessions: ReadState<SessionMapSession[]> = allMembers.tag === "failed"
+    ? { tag: "failed", cause: allMembers.cause, value }
+    : allMembers.tag === "unsupported"
+    ? { tag: "unsupported" }
+    : allMembers.tag !== "ready"
+    ? { tag: "loading", value, ...(value ? { refreshing: true } : {}) }
+    : { tag: value?.length ? "ready" : "empty", value: value ?? [] };
+  return {
+    kind: "map",
+    task,
+    sessions,
+    empty: value !== undefined &&
+      !value.some((session) => !session.parentID && session.opened),
+  };
+}
+
+/** One explicit Map Open owns both admission and optional unarchive. A refused
+ * navigation must never mutate a session's archive state. */
+export async function openSessionMapSession(
+  session: Pick<SessionMapSession, "id" | "archived">,
+  actions: {
+    open(id: string): Promise<unknown>;
+    unarchive(id: string): Promise<unknown>;
+  },
+): Promise<boolean> {
+  const opened = await actions.open(session.id);
+  if (opened === true && session.archived) await actions.unarchive(session.id);
+  return opened === true;
+}
+
+/** Task Map rows are root offers, not a second task/member store. */
+export function taskMapRows(
+  task: TaskRecord,
+  sessions: readonly SessionMapSession[],
+  query = "",
+  filters: SessionMapFilters = DEFAULT_SESSION_MAP_FILTERS,
+): import("@otk/protocol").SessionListRow[] {
+  const project = { directory: task.directory };
+  const rows = sessionMapRows(
+    project,
+    projectSessionMap(project, [task], sessions, filters),
+    query,
+  );
+  return rows
+    .filter((row) => row.role !== "task")
+    .map((row) =>
+      row.kind === "heading"
+        ? {
+          ...row,
+          title: row.group === "map-history"
+            ? "Session history"
+            : "Open sessions",
+          count: rows
+            .filter((item) =>
+              item.kind === "session" && item.depth === 0 &&
+              (row.group === "map-history"
+                ? item.group === "map-history"
+                : item.group === task.id)
+            ).length,
+        }
+        : { ...row, taskTitle: undefined }
+    );
+}
+
+export function taskMapReadout(
+  outcome: TaskHomeOutcome,
+  query = "",
+  retry?: () => Promise<void>,
+  filters: SessionMapFilters = { showClosed: true, showSubsessions: false },
+): ReadState<import("@otk/protocol").SessionListRow[]> {
+  if (outcome.kind !== "map") return { tag: "loading" };
+  const read = outcome.sessions;
+  const value = read.value &&
+    taskMapRows(outcome.task, read.value, query, filters);
+  if (read.tag === "unsupported") return read;
+  if (read.tag === "failed") {
+    return {
+      ...read,
+      value,
+      cause: {
+        ...read.cause,
+        ...(retry ? { action: { label: "Retry", run: retry } } : {}),
+      },
+    };
+  }
+  if (read.tag === "loading") return { ...read, value };
+  return { tag: value?.length ? "ready" : "empty", value: value ?? [] };
+}
+
+/** One face for a session offer, shared by both Map modes. */
+export function sessionMapFace(
+  session?: Pick<SessionMapSession, "opened" | "archived" | "active">,
+): {
+  status: string;
+  action: string;
+} {
+  return {
+    status: session?.archived
+      ? "Archived"
+      : session && sessionMapClosed(session)
+      ? "Closed"
+      : "",
+    action: session && sessionMapClosed(session) ? "Reopen" : "Open",
+  };
+}
 export interface TaskNavigation {
   /** Task chrome supplies the D67 path owned by its tabs model. */
   current(activePath?: TrailModel["path"]): TaskNavigationView;

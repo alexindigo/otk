@@ -3,6 +3,7 @@ import { assertEquals } from "@std/assert";
 import type { ActivityGroup, TranscriptReply } from "@otk/client";
 import type { Message, Part, ToolCall } from "@otk/protocol";
 import type { WorkRun } from "../components/work-log.ts";
+import { projectContextRecordStop } from "@otk/client";
 import {
   coalesceTurnPathStops,
   equalTurnPathConnections,
@@ -24,6 +25,55 @@ import {
   turnPathRunStops,
   turnPathStopAction,
 } from "../components/turn-path.ts";
+
+Deno.test("2.439: a running subagent event preserves its agent, detail and source", () => {
+  const part: Part = {
+    id: "report:part",
+    kind: "external",
+    name: "fixture/subagent",
+    source: { kind: "fixture", payload: "Interim report" },
+    activity: {
+      kindLabel: "Subagent result",
+      summary: { kind: "subagent", noun: "helper", plural: "helpers" },
+      entity: { label: "Junior", sessionID: "child" },
+      title: "update",
+      detail: "Menu, then join for the package",
+      category: "delegation",
+      layout: "row",
+      tone: "normal",
+      state: {
+        key: "running",
+        label: "running",
+        facts: { active: true, terminal: false },
+      },
+    },
+  };
+  const reply: TranscriptReply = {
+    key: "report",
+    firstID: "report",
+    lastID: "report",
+    messageIDs: ["report"],
+    revision: 1,
+    segments: [{ messageID: "report", parts: [part] }],
+    message: {
+      id: "report",
+      role: "context",
+      sessionID: "s",
+      time: { created: 1000 },
+      parts: [part],
+    },
+  };
+  const stop = projectContextRecordStop("report", reply, "activity:report");
+  assertEquals(stop.kind, "event");
+  assertEquals(
+    stop.label,
+    "Junior update \u00b7 Menu, then join for the package",
+  );
+  assertEquals(stop.preview, stop.label);
+  assertEquals(stop.executionState, "live");
+  assertEquals(stop.childSessionID, "child");
+  assertEquals(stop.records?.[0].part, part);
+});
 
 Deno.test("2.431: finish and event chips share quiet resting, hover and open paint", async () => {
   const css = await Deno.readTextFile(

@@ -53,6 +53,17 @@ const step = (
   interrupted: false,
   parts: [],
 });
+
+Deno.test("unknown reply models retain reported tokens and never invent a price", () => {
+  const unknown = { ...step("unknown"), model: undefined };
+  const total = new UsageLedger("s", [usageHeader(unknown)]).snapshot().total;
+  assertEquals(total.tokens, unknown.tokens);
+  assertEquals(
+    priceUsage(total).categories.every((category) => category.cost === null),
+    true,
+  );
+});
+
 const catalog: ModelCatalog = {
   defaultState: "unknown",
   providers: ["one", "two"].map((id, i) => ({

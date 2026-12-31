@@ -5,13 +5,14 @@ import { openSession } from "../../fixtures/wire.ts";
 import { previewFrame } from "../../pages/file-paths.ts";
 import { contextMenu, pick, rightClick } from "../../pages/menus.ts";
 import { filePreviewFiles } from "../../../fixtures/file-previews.ts";
+import type { Frame, Page } from "@playwright/test";
 
 // The full Chromium headless mode includes the built-in PDF viewer; the
 // headless-shell executable intentionally downloads PDFs instead.
 test.use({ profile: "contract-menus-files", channel: "chromium" });
 
 test(
-  "menus.2425-file-tabs-serve-images-text-html-and-pdf-without-session-actions",
+  "menus.2425-file-tabs-serve-images-text-and-pdf-without-session-actions",
   {
     tag: ["@menus", "@isolated"],
   },
@@ -21,7 +22,6 @@ test(
       const [path, mime] of [
         ["notes/plan.md", "text/plain; charset=utf-8"],
         ["shots/a.svg", "image/svg+xml"],
-        ["notes/page.html", "text/plain; charset=utf-8"],
         ["notes/file.pdf", "application/pdf"],
       ] as const
     ) {
@@ -105,6 +105,144 @@ test(
         await tab.close();
       }
     }
+  },
+);
+
+async function expectRenderedHtml(view: Frame | Page, embedded: boolean) {
+  await expect(view.getByRole("heading", { name: "Local HTML" })).toBeVisible();
+  await expect(view.getByRole("heading", { name: "Local HTML" }))
+    .toHaveCSS("color", "rgb(17, 83, 149)");
+  await expect(view.locator("html")).toHaveAttribute(
+    "data-script-loaded",
+    "true",
+  );
+  await expect(view.getByRole("img", { name: "Relative drawing" }))
+    .toHaveJSProperty("naturalWidth", 800);
+  await expect(view.locator(".css-drawing"))
+    .toHaveCSS("background-image", /\/shots\/css\.svg/);
+  expect(
+    await view.evaluate(async (embedded) => ({
+      origin: globalThis.origin,
+      parentReadable: embedded
+        ? parent.location.origin === location.origin
+        : true,
+      sibling: await fetch("customer-notes.txt").then((response) =>
+        response.text()
+      ),
+    }), embedded),
+  ).toEqual({
+    origin: new URL(view.url()).origin,
+    parentReadable: true,
+    sibling: "private sibling data",
+  });
+}
+
+test(
+  "menus.2434-html-preview-and-new-tab-render-relative-assets-and-native-fetch",
+  { tag: ["@menus", "@isolated"] },
+  async ({ isolatedState: state, page, context }) => {
+    await page.setViewportSize({ width: 1700, height: 1250 });
+    await openSession(state, page, "tstv1-otk");
+    const failedAssets: string[] = [];
+    context.on("requestfailed", (request) => {
+      if (request.url().includes("/api/local-file/")) {
+        failedAssets.push(request.url());
+      }
+    });
+    const link = page.getByRole("button", {
+      name: "notes/page.html",
+      exact: true,
+    });
+    const cssDrawing = context.waitForEvent("response", {
+      predicate: (response) => response.url().endsWith("/shots/css.svg"),
+    });
+    await rightClick(page, link);
+    await pick(page, "Open preview");
+    const dialog = page.getByRole("dialog", { name: "page.html", exact: true });
+    await previewFrame(dialog);
+    const iframe = dialog.locator("iframe.otk-file-preview-frame");
+    await expect(iframe).not.toHaveAttribute("sandbox");
+    expect((await iframe.boundingBox())!.height).toBeGreaterThan(650);
+    await expect.poll(() =>
+      page.frames().some((frame) => frame.url().includes("/api/local-file/"))
+    ).toBe(true);
+    const frame = page.frames().find((frame) =>
+      frame.url().includes("/api/local-file/")
+    )!;
+    expect((await cssDrawing).status()).toBe(200);
+    expect(await (await cssDrawing).finished()).toBeNull();
+    await expectRenderedHtml(frame, true);
+    const view = await context.request.get(frame.url());
+    expect(view.headers()["content-security-policy"]).toBeUndefined();
+    expect(view.headers()["content-type"]).toBe("text/html; charset=utf-8");
+    const sibling = await context.request.get(
+      new URL("../customer-notes.txt", frame.url()).href,
+    );
+    expect(sibling.status()).toBe(200);
+    expect(await sibling.text()).toBe("private sibling data");
+    await dialog.getByRole("button", { name: "Source", exact: true }).click();
+    await expect(dialog.locator("iframe")).toHaveCount(0);
+    await expect(dialog.locator(".otk-file-preview-code")).toContainText(
+      "<!doctype html>",
+    );
+    await dialog.getByRole("button", { name: "Preview", exact: true }).click();
+    await expect(iframe).toBeVisible();
+    await page.keyboard.press("Escape");
+    await page.getByRole("button", { name: "notes/page.html:2", exact: true })
+      .click();
+    await expect(dialog.locator(".otk-file-preview-code")).toBeVisible();
+    await expect(dialog.getByRole("button", { name: "Preview", exact: true }))
+      .toHaveCount(0);
+    await expect(dialog.getByRole("button", { name: "Source", exact: true }))
+      .toHaveCount(0);
+    await expect(dialog.locator("iframe")).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    await rightClick(page, link);
+    const opened = context.waitForEvent("page");
+    const tabDrawing = context.waitForEvent("response", {
+      predicate: (response) => response.url().endsWith("/shots/css.svg"),
+    });
+    await pick(page, "Open in new tab");
+    const tab = await opened;
+    try {
+      await expect(tab).toHaveURL(/\/api\/local-file\/[^/]+\//);
+      expect((await tabDrawing).status()).toBe(200);
+      expect(await (await tabDrawing).finished()).toBeNull();
+      await expectRenderedHtml(tab, false);
+    } finally {
+      await tab.close();
+    }
+    expect(failedAssets).toEqual([]);
+  },
+);
+
+test(
+  "menus.2434-truncated-html-source-still-has-full-rendered-preview",
+  { tag: ["@menus", "@isolated"] },
+  async ({ isolatedState: state, page }) => {
+    await openSession(state, page, "tstv1-otk");
+    await page.getByRole("button", { name: "notes/large.html", exact: true })
+      .click();
+    const dialog = page.getByRole("dialog", {
+      name: "large.html",
+      exact: true,
+    });
+    await previewFrame(dialog);
+    await expect(
+      dialog.locator("iframe").contentFrame().getByRole("heading", {
+        name: "Truncated HTML source",
+      }),
+    ).toBeVisible();
+    await dialog.getByRole("button", { name: "Source", exact: true }).click();
+    await expect(dialog.locator(".otk-file-preview-code"))
+      .toContainText("Truncated HTML source");
+    await expect(dialog.locator("iframe")).toHaveCount(0);
+    await dialog.getByRole("button", { name: "Preview", exact: true }).click();
+    await expect(
+      dialog.locator("iframe").contentFrame().getByRole("heading", {
+        name: "Truncated HTML source",
+      }),
+    ).toBeVisible();
   },
 );
 

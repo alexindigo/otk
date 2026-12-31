@@ -111,6 +111,16 @@ export async function callAction<T>(
       progress(value) {
         operation?.progress({ text: value.code });
       },
+      handoffTiming(stage, ms) {
+        operation?.progress({ text: `prompt-handoff:${stage}:${ms}` });
+      },
+      async promptSnapshot(session) {
+        if (operation) {
+          await awaitOperation(
+            operation.checkpoint({ kind: "prompt-preflight", data: session }),
+          );
+        }
+      },
     });
   } catch (error) {
     if (!dispatched) signal.throwIfAborted();

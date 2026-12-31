@@ -478,7 +478,8 @@ export interface AssistantMessage {
   agent: string;
   agentColor?: AgentColor;
   replyTo?: string;
-  model: ModelRef;
+  /** Absent when the native reply did not report model attribution. */
+  model?: ModelRef;
   tokens: import("./digest.ts").ReportedTokens;
   cost: number | null;
   error?: { kind: string; message: string };

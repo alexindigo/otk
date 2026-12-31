@@ -80,7 +80,8 @@
     "@solidjs/web": "npm:@solidjs/web@2.0.0-rc.13",
     "@solidjs/signals": "npm:@solidjs/signals@2.0.0-rc.13",
     "@fontsource/ibm-plex-mono": "npm:@fontsource/ibm-plex-mono@5.3.0",
-    "@fontsource/ibm-plex-sans": "npm:@fontsource/ibm-plex-sans@5.3.0"
+    "@fontsource/ibm-plex-sans": "npm:@fontsource/ibm-plex-sans@5.3.0",
+    "@fontsource/ibm-plex-sans-jp": "npm:@fontsource/ibm-plex-sans-jp@^5.2.0"
   },
   "test": { "exclude": ["tests/browser/"] },
   "fmt": {

@@ -4,6 +4,7 @@ import type {
   IndexEntry,
   IndexMetadata,
   SessionListRow,
+  SessionStructure,
   TaskRecord,
 } from "@otk/protocol";
 import {
@@ -39,11 +40,24 @@ import {
   type TaskLocation,
   type TaskNavigationView,
 } from "./task-navigation.ts";
+import { createSessionTree } from "./session-tree.ts";
+import type { DisclosureState } from "./disclosure.ts";
+import {
+  DISCOVERED_TAB,
+  readRememberedTaskSessions,
+  REMEMBERED_TASK_LIMIT,
+  type RememberedTaskSession,
+  writeRememberedTaskSessions,
+} from "./remembered-sessions.ts";
+export {
+  DISCOVERED_TAB,
+  readRememberedTaskSessions,
+  writeRememberedTaskSessions,
+} from "./remembered-sessions.ts";
 export type TabSelection = { kind: "task"; id: TaskRecord["id"] } | {
   kind: "discovered";
   sessionID?: string;
 };
-export const DISCOVERED_TAB = "discovered";
 interface TabRow {
   dependencies?: number;
   id: string;
@@ -61,7 +75,7 @@ export type InboxTab =
 type TaskTab = Extract<InboxTab, { kind: "task" }>;
 type DiscoveredTab = Extract<InboxTab, { kind: "discovered" }>;
 type PendingTaskTab = TaskTab & { unsettled?: boolean; placeholder?: boolean };
-export type ProjectStripTab = PendingTaskTab | DiscoveredTab;
+export type ProjectStripTab = PendingTaskTab;
 
 /** Show known project tabs immediately rather than hiding them behind a loading spinner. */
 export function shouldShowProjectTabs(
@@ -71,18 +85,289 @@ export function shouldShowProjectTabs(
   return !membershipPending || tabCount > 0;
 }
 
-/** Apply the existing task preview without letting it reorder Discovered. */
+/** The scrollable strip contains tasks only; the Session Map has a fixed home. */
 export function projectTabStrip(
   items: readonly InboxTab[],
   preview?: (rows: readonly TaskTab[]) => readonly PendingTaskTab[],
 ): { tasks: readonly PendingTaskTab[]; tabs: readonly ProjectStripTab[] } {
   const rows = items.filter((item) => item.kind === "task");
   const tasks: readonly PendingTaskTab[] = preview?.(rows) ?? rows;
-  const tabs: readonly ProjectStripTab[] = [
-    ...tasks,
-    ...items.filter((item) => item.kind === "discovered"),
+  return { tasks, tabs: tasks };
+}
+
+export type SessionMapSession = SessionStructure & {
+  opened?: boolean;
+  /** Owner-published attention keeps unopened discoveries active. */
+  active?: boolean;
+  archived?: boolean;
+  deleted?: unknown;
+};
+export interface SessionMapFilters {
+  showClosed: boolean;
+  showSubsessions: boolean;
+}
+export const DEFAULT_SESSION_MAP_FILTERS: SessionMapFilters = {
+  showClosed: false,
+  showSubsessions: false,
+};
+export interface SessionMapFilterCounts {
+  closedCount: number;
+  subsessionCount: number;
+  hiddenSubCounts: Map<string, number>;
+}
+/** Archived roots and idle roots explicitly lacking an open mark (opened: false)
+ * live under Closed (N); active attention keeps unarchived roots visible. */
+export function sessionMapClosed(
+  session: Pick<SessionMapSession, "archived" | "opened" | "active">,
+): boolean {
+  return !!session.archived || session.opened === false && !session.active;
+}
+type MapBranch = {
+  root: SessionMapSession;
+  task?: TaskRecord;
+  sessions: SessionMapSession[];
+};
+/** Borrow published ownership once and keep descendants with their root. */
+function sessionMapBranches(
+  project: { directory: string; directories?: readonly string[] },
+  tasks: readonly TaskRecord[],
+  sessions: readonly SessionMapSession[],
+): MapBranch[] {
+  const scopes = new Set([project.directory, ...project.directories ?? []]);
+  const owners = publishedTaskGroups(sessions, tasks).owners;
+  const byTask = new Map(tasks.map((task) => [task.id, task]));
+  const roots = new Map<string, MapBranch>();
+  for (const root of sessions) {
+    if (root.parentID || root.deleted) continue;
+    const owner = owners.get(root.id);
+    const task = owner?.kind === "task" ? byTask.get(owner.id) : undefined;
+    if (
+      task ? !scopes.has(task.directory) : (
+        root.hierarchy?.membership?.kind !== "unassigned" ||
+        !scopes.has(root.hierarchy.rootDirectory ?? root.directory)
+      )
+    ) continue;
+    roots.set(root.id, { root, task, sessions: [] });
+  }
+  for (const session of sessions) {
+    if (session.deleted) continue;
+    const root = session.hierarchy?.rootID ?? session.id;
+    roots.get(root)?.sessions.push(session);
+  }
+  return [...roots.values()];
+}
+function branchFilterCounts(
+  branches: readonly MapBranch[],
+  filters: SessionMapFilters,
+): SessionMapFilterCounts {
+  const hiddenSubCounts = new Map<string, number>();
+  let closedCount = 0, subsessionCount = 0;
+  for (const branch of branches) {
+    const closed = sessionMapClosed(branch.root);
+    if (closed) closedCount++;
+    if (closed && !filters.showClosed) continue;
+    const count = branch.sessions.length - 1;
+    subsessionCount += count;
+    if (!filters.showSubsessions && count) {
+      hiddenSubCounts.set(branch.root.id, count);
+    }
+  }
+  return { closedCount, subsessionCount, hiddenSubCounts };
+}
+/** Toolbar totals precede search, excluding branches hidden by Closed. */
+export function sessionMapFilterCounts(
+  project: { directory: string; directories?: readonly string[] },
+  tasks: readonly TaskRecord[],
+  sessions: readonly SessionMapSession[],
+  filters: SessionMapFilters = DEFAULT_SESSION_MAP_FILTERS,
+): SessionMapFilterCounts {
+  return branchFilterCounts(
+    sessionMapBranches(project, tasks, sessions),
+    filters,
+  );
+}
+/** Local choices persist independently for each project/task map scope. */
+export function createSessionMapPreferences(
+  factory: StateFactory = createState,
+) {
+  const store = factory<
+    { choices: Record<string, Partial<SessionMapFilters>> }
+  >({ choices: {} });
+  return {
+    filters(
+      scope: string,
+      emptyTask = false,
+      closedCount = 0,
+    ): SessionMapFilters {
+      const choice = store.state.choices[scope];
+      return {
+        showClosed: choice?.showClosed ?? (emptyTask && closedCount > 0),
+        showSubsessions: choice?.showSubsessions ?? false,
+      };
+    },
+    toggle(
+      scope: string,
+      name: keyof SessionMapFilters,
+      current: SessionMapFilters,
+    ) {
+      store.update((draft) => {
+        draft.choices[scope] = {
+          ...draft.choices[scope],
+          [name]: !current[name],
+        };
+      });
+    },
+  };
+}
+/** Searching reveals branches without overwriting the user's durable fold. */
+export function sessionMapDisclosure(
+  binding: DisclosureState,
+  searching: () => boolean,
+): DisclosureState {
+  return {
+    ...binding,
+    open: () => searching() || binding.open(),
+    set: (open) => searching() ? Promise.resolve() : binding.set(open),
+  };
+}
+export interface ProjectSessionMap {
+  openedTasks: { task: TaskRecord; sessions: SessionMapSession[] }[];
+  tasklessOpened: SessionMapSession[];
+  discovered: SessionMapSession[];
+  taskHistory: { task: TaskRecord; sessions: SessionMapSession[] }[];
+  filterCounts: SessionMapFilterCounts;
+}
+
+/** Partition owner-current metadata and opened marks, never infer activity from
+ * a title, archive flag or the presence of a session in a native list. */
+export function projectSessionMap(
+  project: { directory: string; directories?: readonly string[] },
+  tasks: readonly TaskRecord[],
+  sessions: readonly SessionMapSession[],
+  filters: SessionMapFilters = DEFAULT_SESSION_MAP_FILTERS,
+): ProjectSessionMap {
+  const branches = sessionMapBranches(project, tasks, sessions);
+  const filterCounts = branchFilterCounts(branches, filters);
+  const opened = new Map<string, ProjectSessionMap["openedTasks"][number]>();
+  const history = new Map<string, ProjectSessionMap["taskHistory"][number]>();
+  const tasklessOpened: SessionMapSession[] = [],
+    discovered: SessionMapSession[] = [];
+  for (const branch of branches) {
+    const closed = sessionMapClosed(branch.root);
+    if (closed && !filters.showClosed) continue;
+    const members = filters.showSubsessions ? branch.sessions : [branch.root];
+    if (branch.task) {
+      const bucket = closed || branch.task.closed ? history : opened;
+      let group = bucket.get(branch.task.id);
+      if (!group) {
+        bucket.set(branch.task.id, group = { task: branch.task, sessions: [] });
+      }
+      group.sessions.push(...members);
+    } else {
+      (branch.root.opened && !closed ? tasklessOpened : discovered).push(
+        ...members,
+      );
+    }
+  }
+  const order = (a: { task: TaskRecord }, b: { task: TaskRecord }) =>
+    a.task.order - b.task.order;
+  return {
+    openedTasks: [...opened.values()].sort(order),
+    tasklessOpened,
+    discovered,
+    taskHistory: [...history.values()].sort(order),
+    filterCounts,
+  };
+}
+
+/** Reuse the canonical tree projection for each partition. Only headings and
+ * group identities differ; session rows keep the shared row template. */
+export function sessionMapRows(
+  project: { directory: string; directories?: readonly string[] },
+  map: ProjectSessionMap,
+  query = "",
+): SessionListRow[] {
+  const tree = createSessionTree();
+  const needle = query.trim().toLocaleLowerCase();
+  const heading = (
+    group: string,
+    title: string,
+    count: number,
+  ): SessionListRow => ({
+    key: `heading:${group}`,
+    kind: "heading",
+    role: "section",
+    group,
+    title,
+    count,
+  });
+  function rows(
+    sessions: readonly SessionMapSession[],
+    tasks: readonly TaskRecord[],
+    group?: string,
+  ): SessionListRow[] {
+    const titles = new Map(
+      sessions.map((session) => [session.id, session.title]),
+    );
+    const projected = tree.rows(
+      sessions,
+      tasks,
+      project.directory,
+      tasks.some((task) =>
+          needle && task.name.toLocaleLowerCase().includes(needle)
+        )
+        ? ""
+        : query,
+      [project.directory, ...project.directories ?? []],
+    );
+    return projected.map((row) =>
+      row.kind === "session"
+        ? {
+          ...row,
+          role: "session" as const,
+          title: titles.get(row.id) ?? row.title,
+          hiddenSubs: map.filterCounts.hiddenSubCounts.get(row.id),
+          taskTitle: tasks[0]?.name,
+        }
+        : {
+          ...row,
+          role: "task" as const,
+          count: projected.filter((item) =>
+            item.kind === "session" && item.depth === 0 &&
+            item.group === row.group
+          ).length,
+        }
+    ).flatMap((row) =>
+      group ? row.kind === "session" ? [{ ...row, group }] : [] : [row]
+    );
+  }
+  const opened = map.openedTasks.flatMap(({ task, sessions }) =>
+    rows(sessions, [task])
+  );
+  const taskless = rows(map.tasklessOpened, [], "map-taskless");
+  const discovered = rows(map.discovered, [], "discovered");
+  const history = map.taskHistory.flatMap(({ task, sessions }) =>
+    rows(sessions, [task], "map-history")
+  );
+  const section = (
+    group: string,
+    title: string,
+    content: SessionListRow[],
+    count: number,
+  ) => content.length ? [heading(group, title, count), ...content] : [];
+  const roots = (content: SessionListRow[]) =>
+    content.filter((row) => row.kind === "session" && row.depth === 0).length;
+  return [
+    ...section(
+      "map-opened-tasks",
+      "Opened tasks",
+      opened,
+      opened.filter((row) => row.role === "task").length,
+    ),
+    ...section("map-taskless", "Opened sessions", taskless, roots(taskless)),
+    ...section("discovered", "Discovered", discovered, roots(discovered)),
+    ...section("map-history", "Task history", history, roots(history)),
   ];
-  return { tasks, tabs };
 }
 
 export function tabFace(
@@ -141,6 +426,7 @@ export interface TabSources {
   title?(sessionID: string): string | undefined;
   opened?(): ReadonlyMap<string, OpenedMark>;
   taskNavigation?(path: TrailModel["path"]): TaskNavigationView | undefined;
+  rememberedStorage?: { storage: Storage | null; key: string };
 }
 export interface TabState {
   selected?: TabSelection;
@@ -258,7 +544,22 @@ export function createTabs(
     },
   };
   const promotions = new Map<string, Promise<TaskRecord>>();
-  const remembered = new Map<string, { id: string; closeRevision?: number }>();
+  const rememberedStorage = sources?.rememberedStorage;
+  const remembered = rememberedStorage
+    ? readRememberedTaskSessions(
+      rememberedStorage.storage,
+      rememberedStorage.key,
+    )
+    : new Map<string, RememberedTaskSession>();
+  function persistRemembered() {
+    if (rememberedStorage) {
+      writeRememberedTaskSessions(
+        rememberedStorage.storage,
+        rememberedStorage.key,
+        remembered,
+      );
+    }
+  }
   let awaitingTask = false;
   const taskWaiters = new Map<string, Set<(ready: boolean) => void>>();
   let selectionRevision = 0, stopped = false;
@@ -501,7 +802,23 @@ export function createTabs(
   };
   const remember = (task: TaskRecord, id: string) => {
     if (!task.closed) {
+      const saved = remembered.get(task.id);
+      if (
+        saved?.id === id && saved.closeRevision === task.closeRevision &&
+        [...remembered.keys()].filter((key) => key !== DISCOVERED_TAB).at(
+            -1,
+          ) ===
+          task.id
+      ) {
+        return;
+      }
+      remembered.delete(task.id);
       remembered.set(task.id, { id, closeRevision: task.closeRevision });
+      const keys = [...remembered.keys()].filter((key) =>
+        key !== DISCOVERED_TAB
+      );
+      if (keys.length > REMEMBERED_TASK_LIMIT) remembered.delete(keys[0]);
+      persistRemembered();
     }
   };
   const rememberedFor = (taskID: string): string | undefined => {
@@ -687,9 +1004,12 @@ export function createTabs(
       for (const task of input.inbox.tasks) {
         for (const id of task.sessions) promotions.delete(id);
       }
+      let cleared = false;
       store.update((draft) => {
         draft.revision++;
-        for (const task of tasks) if (task.closed) remembered.delete(task.id);
+        for (const task of tasks) {
+          if (task.closed && remembered.delete(task.id)) cleared = true;
+        }
         if (changedProject) {
           awaitingTask = false;
           standaloneRoute?.accept();
@@ -716,6 +1036,7 @@ export function createTabs(
           else if (inDiscovered(id)) remembered.set(DISCOVERED_TAB, { id });
         }
       });
+      if (cleared) persistRemembered();
       for (const [id, waiters] of taskWaiters) {
         if (!changedProject && !taskByID.has(id)) continue;
         taskWaiters.delete(id);
@@ -828,9 +1149,14 @@ export function createTabs(
     close(sessionID) {
       refresh();
       selectionRevision++;
+      let cleared = false;
       for (const [task, saved] of remembered) {
-        if (saved.id === sessionID) remembered.delete(task);
+        if (saved.id === sessionID) {
+          remembered.delete(task);
+          cleared = true;
+        }
       }
+      if (cleared) persistRemembered();
       if (state.sessionID === sessionID) {
         awaitingTask = false;
         standaloneRoute?.accept();

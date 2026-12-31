@@ -18,6 +18,12 @@ export const requestsMigrations: FeatureMigrations = {
   }, {
     version: 4,
     sql: new URL("./migrations/requests/004.sql", import.meta.url),
+  }, {
+    version: 5,
+    sql: new URL("./migrations/requests/005.sql", import.meta.url),
+  }, {
+    version: 6,
+    sql: new URL("./migrations/requests/006.sql", import.meta.url),
   }],
 };
 export interface ReceiptKey {

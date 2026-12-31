@@ -62,7 +62,10 @@ import {
   type ReportBridgeOptions,
   sessionFactToMetadata,
 } from "./bridge.ts";
-import { encodeContractCheckpoint } from "./checkpoint.ts";
+import {
+  decodeContractCheckpoint,
+  encodeContractCheckpoint,
+} from "./checkpoint.ts";
 import {
   activePagePrompt,
   buildMessagePage,
@@ -192,6 +195,81 @@ function hostedCall(
         return operationResult(operation.wait?.(until) ?? until);
       },
     },
+  };
+}
+
+/** A prompt scalar is lent to exactly the next effect fence, never cached
+ * across preparation, selection effects, calls, or endpoint generations. */
+export function hostedPromptCall(
+  call: Call,
+  operation?: OperationContext,
+): Call {
+  if (!call.operation || !operation) return call;
+  const original = call.operation;
+  let snapshot: ContentSession | undefined;
+  return {
+    ...call,
+    operation: {
+      ...original,
+      async checkpoint(input) {
+        if (input.kind === "prompt-preflight") {
+          snapshot = undefined;
+          const { data } = decodeContractCheckpoint(input);
+          const fact = data as SessionFact;
+          if (
+            !fact || typeof fact.id !== "string" ||
+            fact.workspace?.kind !== "directory" ||
+            typeof fact.workspace.path !== "string" ||
+            typeof fact.title !== "string" ||
+            !Number.isFinite(fact.created) || !Number.isFinite(fact.updated) ||
+            fact.revert !== undefined && (
+                !fact.revert || typeof fact.revert.boundaryID !== "string" ||
+                !Array.isArray(fact.revert.messageIDs) ||
+                !fact.revert.messageIDs.every((id) => typeof id === "string") ||
+                !Array.isArray(fact.revert.files)
+              )
+          ) throw new TypeError("Invalid prompt preflight snapshot");
+          snapshot = sessionWithRevert(fact);
+          return;
+        }
+        await original.checkpoint(input);
+      },
+      async beforeEffect() {
+        const current = snapshot;
+        snapshot = undefined;
+        await original.beforeEffect();
+        await operationResult(
+          operation.beforePrompt?.(current) ?? Promise.resolve(),
+        );
+      },
+      progress(input) {
+        const timing = parseHandoffTiming(input.text);
+        if (timing) operation.handoffTiming?.(timing.stage, timing.ms);
+        else original.progress(input);
+      },
+    },
+  };
+}
+
+/** Only bounded, content-free adapter timing fields become diagnostics. */
+export function parseHandoffTiming(text: string): {
+  stage: "preflightMs" | "selectionMs" | "provenanceMs" | "postMs";
+  ms: number;
+} | undefined {
+  if (!text.startsWith("prompt-handoff:")) return;
+  const match =
+    /^prompt-handoff:(preflightMs|selectionMs|provenanceMs|postMs):(\d+(?:\.\d+)?)$/
+      .exec(text);
+  if (!match) return;
+  const ms = Number(match[2]);
+  if (!Number.isFinite(ms)) return;
+  return {
+    stage: match[1] as
+      | "preflightMs"
+      | "selectionMs"
+      | "provenanceMs"
+      | "postMs",
+    ms,
   };
 }
 
@@ -1942,15 +2020,21 @@ export function hostContractAdapter(
           { promptDelivery: true as const }),
         prompt: {
           ...(deliveryPolicy && { delivery: deliveryPolicy }),
+          ...(deliveryPolicy?.queue === "native" &&
+            { fencedPreflight: true as const }),
           async prompt(input, operation) {
             return promptResult(
               await contractResult(
                 prompt.send!(
                   promptInput(input),
-                  call(
-                    undefined,
-                    operation?.beforePrompt ? promptPost(operation) : operation,
-                  ),
+                  deliveryPolicy?.queue === "native"
+                    ? hostedPromptCall(call(undefined, operation), operation)
+                    : call(
+                      undefined,
+                      operation?.beforePrompt
+                        ? promptPost(operation)
+                        : operation,
+                    ),
                 ),
               ),
             );

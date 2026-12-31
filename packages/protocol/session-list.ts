@@ -72,14 +72,18 @@ export interface LoadChunk {
   };
 }
 /** Current-project row discovery has no status, marks, digests or history. */
-export type SessionStructure = Pick<
-  IndexMetadata,
-  "id" | "directory" | "parentID" | "title" | "hierarchy" | "timeCreated"
->;
+export type SessionStructure =
+  & Pick<
+    IndexMetadata,
+    "id" | "directory" | "parentID" | "title" | "hierarchy" | "timeCreated"
+  >
+  & { archived?: boolean };
 export type SessionListRow =
   | {
     key: string;
     kind: "heading";
+    /** Map semantics are explicit; ordinary sidebar headings stay unchanged. */
+    role?: "section" | "task";
     group: string;
     title: string;
     count?: number;
@@ -87,12 +91,15 @@ export type SessionListRow =
   | {
     key: string;
     kind: "session";
+    role?: "session";
     group: string;
     title: string;
     id: string;
     unsettled?: true;
     depth: number;
     parentID?: string;
+    hiddenSubs?: number;
+    taskTitle?: string;
     position: number;
     size: number;
   };

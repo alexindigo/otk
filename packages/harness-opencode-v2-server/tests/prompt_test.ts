@@ -1032,7 +1032,9 @@ Deno.test("a real selection change into a busy session is returned as blocked, b
     });
     assertEquals(f.calls.filter(({ body }) => body), []);
     assertEquals(f.receipts, []);
-    assertEquals(f.submissions, []);
+    // Exact origin is captured before the final scalar, independently of
+    // whether this attempt is later deferred. It is not native admission.
+    assertEquals(f.submissions, [{ sessionID: "opcv2-ses_root", messageID }]);
   }
 });
 

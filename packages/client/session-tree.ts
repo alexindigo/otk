@@ -68,10 +68,16 @@ export function sessionTreeView(
 ): SessionTreeItem[] {
   const visible: SessionTreeBranch[] = [];
   let hiddenBelow: number | undefined;
+  let taskGroup: string | undefined;
   for (let index = 0; index < rows.length; index++) {
     const row = rows[index];
     const next = rows[index + 1];
-    const depth = row.kind === "heading" ? 0 : row.depth + 1;
+    if (row.kind === "heading") {
+      taskGroup = row.role === "task" ? row.group : undefined;
+    }
+    const depth = row.kind === "heading"
+      ? row.role === "task" ? 1 : 0
+      : row.depth + (taskGroup === row.group ? 2 : 1);
     const hasChildren = next?.kind === "session" &&
       (row.kind === "heading"
         ? next.group === row.group
@@ -95,14 +101,20 @@ export function sessionTreeView(
           : row.group || scope.directory,
       },
     };
-    const expanded = (row.kind === "heading" || hasChildren)
+    const expanded = row.role === "section"
+      ? true
+      : (row.kind === "heading" || hasChildren)
       ? open(item)
       : true;
     if (hiddenBelow !== undefined && depth > hiddenBelow) continue;
     hiddenBelow = expanded ? undefined : depth;
     visible.push(item);
   }
-  const paths = treePaths(visible, (item) => item.depth);
+  // Map collections are separators, not ancestors in the connector topology.
+  const paths = treePaths(
+    visible,
+    (item) => item.row.role ? Math.max(0, item.depth - 1) : item.depth,
+  );
   return visible.map((item, index) => ({ ...item, path: paths[index] }));
 }
 

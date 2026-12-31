@@ -4,7 +4,9 @@ import { useOptionalSessionPorts } from "../registries/session.tsx";
 import { scopedEntityFacts } from "../entity-facts.ts";
 import "./Message.css" with { type: "text" };
 import {
+  formatAssistantModelLabel,
   isReplyTurnSettled,
+  isUncommittedPromptView,
   messageOutcomeAt,
   messageTimeValue,
   partitionProgressiveTurnSteps,
@@ -119,6 +121,7 @@ function ReplyStart(props: {
 export function MessageBodyFrame(props: {
   transcript?: boolean;
   user?: boolean;
+  uncommitted?: boolean;
   created?: boolean;
   focusable?: boolean;
   ref?(element: HTMLDivElement): void;
@@ -132,11 +135,18 @@ export function MessageBodyFrame(props: {
           : props.user
           ? "otk-user-bubble"
           : "otk-message-content",
-        { "otk-created-trigger": props.created },
+        {
+          "otk-created-trigger": props.created,
+          "is-uncommitted": props.user && !props.transcript &&
+            props.uncommitted,
+        },
       ]}
       ref={(element) => props.ref?.(element)}
       tabindex={props.focusable ? "0" : undefined}
       data-otk-focus={props.focusable ? "content" : undefined}
+      data-uncommitted={props.user && !props.transcript && props.uncommitted
+        ? "true"
+        : undefined}
     >
       {props.children}
     </div>
@@ -665,6 +675,7 @@ export default function Message(
             <MessageBodyFrame
               transcript={frame().transcript}
               user={userBubble()}
+              uncommitted={isUncommittedPromptView(promptBubble())}
               created={!frame().transcript && userBubble()}
               ref={(element) => {
                 // Parts may arrive after this frame mounts. Keep its reference
@@ -1028,9 +1039,11 @@ export default function Message(
                             </Show>
                           }
                         >
-                          <span>
-                            {message().model.provider}/{message().model.model}
-                          </span>
+                          <Show
+                            when={formatAssistantModelLabel(message().model)}
+                          >
+                            {(label) => <span>{label()}</span>}
+                          </Show>
                           <Show when={presentation().usage}>
                             {(usage) => (
                               <MetaItem

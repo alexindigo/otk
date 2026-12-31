@@ -3286,11 +3286,7 @@ export class Transcript {
     messageID: string,
     origin: RequestOrigin = "composer",
   ): Promise<void> {
-    await this.requests.observe({
-      sessionID,
-      id: `submission:${messageID}`,
-      request: { origin },
-    });
+    await this.requests.submission(sessionID, messageID, origin);
   }
   /** Execution errors can precede any assistant. Their native idle boundary
    * supplies the exact preceding prompt through the existing scalar facts owner. */
@@ -3445,13 +3441,10 @@ export class Transcript {
     const parent =
       previous?.outcome?.role === "context" && previous.outcome.replyTo ||
       context?.replyTo;
-    const submission = parent
-      ? await this.requests.get(id, `submission:${parent}`)
+    const origin = parent
+      ? await this.requests.submittedOrigin(id, parent)
       : undefined;
     signal.throwIfAborted();
-    const origin = submission?.request?.origin as
-      | RequestOrigin
-      | undefined;
     if (previous?.outcome) {
       const known = previous.outcome;
       const missingOrigin = origin &&

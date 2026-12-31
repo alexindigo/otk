@@ -702,10 +702,8 @@ async function start(
   policy = message.policy;
   diagnostics = !!message.diagnostics;
   progress = new DigestProgress(`${message.run}:0`);
-  // No session catalog is enrolled at startup. Progress describes acquired
-  // keyed work; explicit catalog compatibility requests establish their own
-  // enumeration generation below.
-  progress.complete();
+  // Initial discovery is finite. Summary refresh scans keep this generation's
+  // known total instead of reopening its enumeration lifetime.
   progressTimer = setInterval(() => {
     post({
       t: "progress",
@@ -1135,6 +1133,7 @@ async function start(
         if (!signal.aborted && !failed && !startup) readerDrained = wake;
         if (settlement.kind === "complete") {
           initialScan = false;
+          progress?.complete();
           initialRetryAttempt = 0;
           post({
             t: "reader.initial.complete",

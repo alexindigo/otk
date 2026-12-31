@@ -6,6 +6,8 @@ export interface ProgressFacts {
   generation: string;
   directory?: string;
   phase: "enumerating" | "summaries" | "ready" | "reading" | "queued";
+  /** Finite initial acquisition, independent of continuing summary work. */
+  discovery?: "enumerating" | "summaries" | "complete";
   eligible: number | null;
   completed: number;
   queued: number;

@@ -21,6 +21,13 @@ const actionKey: Record<PromptActionKey, string> = {
   sendAnyway: "send-anyway",
 };
 
+/** Both active handoff and queued delivery keep the status label in flight. */
+export function showPromptDeliverySpinner(
+  view: Pick<PromptView, "unsettled" | "waiting">,
+): boolean {
+  return !!(view.unsettled || view.waiting);
+}
+
 /** One template for every prompt bubble's footer and notice: the label and
  * every action come from the prompt's single view. */
 export default function PromptBubble(props: {
@@ -51,7 +58,7 @@ export default function PromptBubble(props: {
               ? "otk-send-meta otk-queued"
               : "otk-send-meta"}
           >
-            <Show when={props.view.unsettled}>
+            <Show when={showPromptDeliverySpinner(props.view)}>
               <ActivityIndicator small decorative />
             </Show>
             {props.view.label}

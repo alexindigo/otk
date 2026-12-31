@@ -5,6 +5,7 @@ import {
   ascendingID,
   canonicalRequest,
   type ContentOp,
+  type ContentSession,
   type LedgerFact,
   ledgerFinal,
   ledgerInputParts,
@@ -103,6 +104,35 @@ import {
 
 type Row = LedgerRow<LedgerState>;
 type LedgerChanges = Pick<OutboxFrame, "settled" | "rejection">;
+
+export interface HandoffTimings {
+  hydrateMs: number;
+  effectWaitMs: number;
+  preflightMs: number;
+  selectionMs: number;
+  provenanceMs: number;
+  postMs: number;
+  totalMs: number;
+}
+
+/** One content-free, bounded record per slow handoff, including failed attempts. */
+export function formatSlowHandoffDiagnostic(
+  identity: {
+    sessionID: string;
+    messageID: string;
+    instance: string;
+    generation?: string;
+  },
+  timings: HandoffTimings,
+  threshold = 1000,
+): string | undefined {
+  if (timings.totalMs <= threshold) return;
+  return JSON.stringify({
+    report: "slow-prompt-handoff",
+    ...identity,
+    ...timings,
+  });
+}
 
 export function retainedOutboxRejection(
   failure: OperationFailure,
@@ -1609,9 +1639,10 @@ export class PromptLedger implements FrameSource {
     target: SessionTarget,
     wait: <T>(result: Promise<T>) => Promise<T>,
     signal: AbortSignal,
+    snapshot?: ContentSession,
   ): Promise<{ boundary: string | null } | undefined> {
     const reads = this.rpc.context.sessionReads.for(target);
-    const session = await wait(
+    const session = snapshot && !snapshot.revert ? snapshot : await wait(
       reads.getSession(row.sessionID, signal, "send"),
     );
     const owner = row.branchScope
@@ -1713,11 +1744,13 @@ export class PromptLedger implements FrameSource {
     } catch {
       target = undefined;
     }
+    const hydrateStart = performance.now();
     if (connected && target && target.available !== false) {
       await this.#hydrateForGeneration(id, instance, target, signal);
       signal.throwIfAborted();
       for (const row of this.#store.live(id)) this.#observe(row, target);
     }
+    const hydrateMs = performance.now() - hydrateStart;
     const delivery = this.#delivery(id);
     const rows = this.#store.live(id);
     this.#forgetBlockers(id, rows);
@@ -1761,21 +1794,23 @@ export class PromptLedger implements FrameSource {
           continue;
         }
         this.#handing.add(id);
-        void this.#handoff(row, decision.mode, target, delivery).catch(
-          (cause) => {
-            const latest = row.automation && this.#store.get(id, row.messageID);
-            if (latest && ledgerLocal(latest.state)) {
-              this.#expireAutomation(latest);
+        void this.#handoff(row, decision.mode, target, delivery, hydrateMs)
+          .catch(
+            (cause) => {
+              const latest = row.automation &&
+                this.#store.get(id, row.messageID);
+              if (latest && ledgerLocal(latest.state)) {
+                this.#expireAutomation(latest);
+              }
+              if (!this.#stop.signal.aborted) this.diagnostic(cause);
+            },
+          ).finally(() => {
+            this.#handing.delete(id);
+            if (!this.hasPending(id)) {
+              for (const listener of this.#settlementListeners) listener(id);
             }
-            if (!this.#stop.signal.aborted) this.diagnostic(cause);
-          },
-        ).finally(() => {
-          this.#handing.delete(id);
-          if (!this.hasPending(id)) {
-            for (const listener of this.#settlementListeners) listener(id);
-          }
-          this.#pulse(id);
-        });
+            this.#pulse(id);
+          });
         return;
       }
     }
@@ -1786,8 +1821,19 @@ export class PromptLedger implements FrameSource {
     mode: "queue" | "steer" | "idle",
     _initialTarget: SessionTarget,
     _initialDelivery: PromptDeliveryCapability,
+    hydrateMs = 0,
   ): Promise<void> {
     const signal = this.#stop.signal, id = row.sessionID;
+    const started = performance.now();
+    const timings: HandoffTimings = {
+      hydrateMs,
+      effectWaitMs: 0,
+      preflightMs: 0,
+      selectionMs: 0,
+      provenanceMs: 0,
+      postMs: 0,
+      totalMs: 0,
+    };
     const decide = (target: SessionTarget) => {
       const rows = this.#store.live(id);
       const position = rows.findIndex((r) => r.messageID === row.messageID);
@@ -1819,157 +1865,245 @@ export class PromptLedger implements FrameSource {
         return undefined;
       }
     };
-    await this.#lane!.sessionEffect(
-      this.#principal,
-      id,
-      signal,
-      async (wait) => {
-        if (holdForMigration()) return;
-        let resolved = resolveTarget();
-        if (
-          !resolved || decide(resolved.target).kind !== "hand" ||
-          row.automation && !this.#validAutomation(row, true)
-        ) {
-          if (row.automation) this.#expireAutomation(row);
-          return;
-        }
-        const before = this.#store.get(id, row.messageID);
-        if (!before || !sameBranchAdmission(row, before)) return;
-        // Only a prompt continues a staged conversation; commands and shell
-        // never had a branch hold (addendum 1 keeps their behavior).
-        const checked = before.automation
-          ? await wait(readAutomationBranch(resolved.reads))
-          : before.kind === "prompt"
-          ? await this.#checkBranch(before, resolved.target, wait, signal)
-          : { boundary: null };
-        async function readAutomationBranch(
-          reads: ReturnType<RpcRegistry["context"]["sessionReads"]["for"]>,
-        ) {
-          const session = await reads.getSession(id, signal, "send");
-          return session.revert !== undefined || session.archived ||
-              session.parentID
-            ? undefined
-            : { boundary: null };
-        }
-        if (holdForMigration()) return;
-        resolved = resolveTarget();
-        if (
-          !checked || !resolved || decide(resolved.target).kind !== "hand" ||
-          row.automation && !this.#validAutomation(row, true)
-        ) {
-          if (row.automation) this.#expireAutomation(row);
-          return;
-        }
-        const { target, delivery, reads } = resolved;
-        const current = this.#store.get(id, row.messageID)!;
-        if (!sameBranchAdmission(before, current)) return;
-        if (!this.#apply(current, { type: "handoff" })) return;
-        this.rpc.notifySessionActivity(
-          "session.outbox.enqueue",
-          id,
-          row.messageID,
-        );
-        // Cleared by fresh evidence: a new deferral records a new blocker.
-        const key = blockKey(id, row.messageID);
-        this.#blockers.delete(key);
-        this.#cancelRecheck(key);
-        const handed = this.#store.get(id, row.messageID)!;
-        let attempted = false;
-        function observePrompt(progress: { code?: string }): void {
-          if (progress.code === "prompt-attempted") attempted = true;
-        }
-        const checkAutomation = () => {
-          if (row.automation && !this.#validAutomation(row, false)) {
-            throw new OperationFailure(
-              "unavailable",
-              "automation.expired",
-              undefined,
-              {
-                reason: "The settled occurrence expired before delivery.",
-              },
-            );
+    try {
+      await this.#lane!.sessionEffect(
+        this.#principal,
+        id,
+        signal,
+        async (wait) => {
+          timings.effectWaitMs = performance.now() - started;
+          if (holdForMigration()) return;
+          let resolved = resolveTarget();
+          if (
+            !resolved || decide(resolved.target).kind !== "hand" ||
+            row.automation && !this.#validAutomation(row, true)
+          ) {
+            if (row.automation) this.#expireAutomation(row);
+            return;
           }
-        };
-        const checkAtPost = async (): Promise<void> => {
-          if (row.automation) {
-            checkAutomation();
-            if (!await readAutomationBranch(reads)) {
+          const before = this.#store.get(id, row.messageID);
+          if (!before || !sameBranchAdmission(row, before)) return;
+          const readAutomationBranch = async (
+            reads: ReturnType<RpcRegistry["context"]["sessionReads"]["for"]>,
+            snapshot?: ContentSession,
+          ) => {
+            const session = snapshot ??
+              await reads.getSession(id, signal, "send");
+            return session.revert !== undefined || session.archived ||
+                session.parentID
+              ? undefined
+              : { boundary: null };
+          };
+          const deferredPreflight = !before.automation &&
+            before.kind === "prompt" &&
+            capability(resolved.target, "prompt").fencedPreflight === true;
+          let checked = before.automation
+            ? await wait(readAutomationBranch(resolved.reads))
+            : before.kind === "prompt" && !deferredPreflight
+            ? await this.#checkBranch(before, resolved.target, wait, signal)
+            : undefined;
+          if (
+            (before.automation ||
+              (before.kind === "prompt" && !deferredPreflight)) &&
+            !checked
+          ) {
+            if (before.automation) this.#expireAutomation(before);
+            return;
+          }
+          if (holdForMigration()) return;
+          resolved = resolveTarget();
+          if (
+            !resolved || decide(resolved.target).kind !== "hand" ||
+            row.automation && !this.#validAutomation(row, true)
+          ) {
+            if (row.automation) this.#expireAutomation(row);
+            return;
+          }
+          const { target, delivery, reads } = resolved;
+          const current = this.#store.get(id, row.messageID)!;
+          if (!sameBranchAdmission(before, current)) return;
+          let handed: Row | undefined;
+          const markHanded = () => {
+            if (handed) return;
+            const latest = this.#store.get(id, row.messageID);
+            if (
+              !sameBranchAdmission(before, latest) ||
+              !this.#apply(latest!, { type: "handoff" })
+            ) {
+              throw new OperationFailure(
+                "rejected",
+                "prompt.branch-held",
+                undefined,
+              );
+            }
+            this.rpc.notifySessionActivity(
+              "session.outbox.enqueue",
+              id,
+              row.messageID,
+            );
+            // Cleared by fresh evidence: a new deferral records a new blocker.
+            const key = blockKey(id, row.messageID);
+            this.#blockers.delete(key);
+            this.#cancelRecheck(key);
+            handed = this.#store.get(id, row.messageID)!;
+          };
+          if (!deferredPreflight) markHanded();
+          let attempted = false;
+          function observePrompt(progress: { code?: string }): void {
+            if (progress.code === "prompt-attempted") attempted = true;
+          }
+          const checkAutomation = () => {
+            if (row.automation && !this.#validAutomation(row, false)) {
               throw new OperationFailure(
                 "unavailable",
                 "automation.expired",
                 undefined,
+                {
+                  reason: "The settled occurrence expired before delivery.",
+                },
               );
             }
-            // The async native read is itself a race window.
-            checkAutomation();
-          } else {
-            await assertPromptBranchCurrent(
-              checked!.boundary,
-              () => reads.getSession(id, signal, "send"),
-              signal,
-            );
-          }
-        };
-        const activityBeforeHandoff = this.#activity.get(id) ?? 0;
-        let fact: LedgerFact;
-        let rejection: PublicFailure | undefined;
-        try {
-          const receipt = await wait(
-            handOver(target, this.#unpack(handed), mode, {
-              signal,
-              key: {
-                key: row.messageID,
-                clientID: "outbox",
-                window: "outbox",
-                origin: "composer",
-              },
-              progress: observePrompt,
-              beforeEffect: () => {
-                signal.throwIfAborted();
+          };
+          const checkAtPost = async (
+            snapshot?: ContentSession,
+          ): Promise<void> => {
+            if (snapshot && snapshot.id !== id) {
+              throw new OperationFailure(
+                "rejected",
+                "revert.boundary-changed",
+                undefined,
+              );
+            }
+            const start = performance.now();
+            try {
+              if (row.automation) {
                 checkAutomation();
-                if (this.rpc.migrating.isMigrating(id)) {
+                if (!await readAutomationBranch(reads, snapshot)) {
                   throw new OperationFailure(
                     "unavailable",
-                    "session.migrating",
+                    "automation.expired",
                     undefined,
-                    {
-                      reason:
-                        "Waiting for this session's current operation to finish.",
-                    },
                   );
                 }
-                return row.automation ? checkAtPost() : Promise.resolve();
-              },
-              beforePrompt: checkAtPost,
-              checkpoint: () => Promise.resolve(),
-            }),
-          );
-          signal.throwIfAborted();
-          fact = receiptFact(row.messageID, receipt);
-        } catch (cause) {
-          if (signal.aborted) return;
-          fact = row.automation && cause instanceof OperationFailure &&
-              cause.code === "automation.expired"
-            ? { type: "deferred", reason: "session-operation" }
-            : failureFact(cause, attempted, delivery);
-          if (fact.type === "refused" && cause instanceof OperationFailure) {
-            rejection = retainedOutboxRejection(cause);
+                // The async native read is itself a race window.
+                checkAutomation();
+                markHanded();
+                return;
+              }
+              if (!checked) {
+                checked = await this.#checkBranch(
+                  before,
+                  target,
+                  (read) => read,
+                  signal,
+                  snapshot,
+                );
+                if (!checked) {
+                  throw new OperationFailure(
+                    "rejected",
+                    "prompt.branch-held",
+                    undefined,
+                  );
+                }
+                // Staged preservation can yield for history/consent work. Fence
+                // again afterwards; the ordinary scalar needs no such second read.
+                if (snapshot && !snapshot.revert) {
+                  markHanded();
+                  return;
+                }
+              }
+              await assertPromptBranchCurrent(
+                checked.boundary,
+                () =>
+                  snapshot && !snapshot.revert
+                    ? Promise.resolve(snapshot)
+                    : reads.getSession(id, signal, "send"),
+                signal,
+              );
+              markHanded();
+            } finally {
+              timings.preflightMs += performance.now() - start;
+            }
+          };
+          const activityBeforeHandoff = this.#activity.get(id) ?? 0;
+          let fact: LedgerFact;
+          let rejection: PublicFailure | undefined;
+          try {
+            const receipt = await wait(
+              handOver(target, this.#unpack(handed ?? before), mode, {
+                signal,
+                key: {
+                  key: row.messageID,
+                  clientID: "outbox",
+                  window: "outbox",
+                  origin: "composer",
+                },
+                progress: observePrompt,
+                handoffTiming(stage, ms) {
+                  timings[stage] += ms;
+                },
+                beforeEffect: () => {
+                  signal.throwIfAborted();
+                  checkAutomation();
+                  if (this.rpc.migrating.isMigrating(id)) {
+                    throw new OperationFailure(
+                      "unavailable",
+                      "session.migrating",
+                      undefined,
+                      {
+                        reason:
+                          "Waiting for this session's current operation to finish.",
+                      },
+                    );
+                  }
+                  return row.automation ? checkAtPost() : Promise.resolve();
+                },
+                beforePrompt: checkAtPost,
+                checkpoint: () => Promise.resolve(),
+              }),
+            );
+            signal.throwIfAborted();
+            if (!handed) markHanded();
+            fact = receiptFact(row.messageID, receipt);
+          } catch (cause) {
+            if (signal.aborted) return;
+            if (
+              cause instanceof OperationFailure &&
+              cause.code === "prompt.branch-held"
+            ) return;
+            if (!handed) markHanded();
+            fact = row.automation && cause instanceof OperationFailure &&
+                cause.code === "automation.expired"
+              ? { type: "deferred", reason: "session-operation" }
+              : failureFact(cause, attempted, delivery);
+            if (fact.type === "refused" && cause instanceof OperationFailure) {
+              rejection = retainedOutboxRejection(cause);
+            }
           }
-        }
-        const latest = this.#store.get(id, row.messageID);
-        if (latest?.automation && fact.type === "deferred") {
-          this.#expireAutomation(latest, true);
+          const latest = this.#store.get(id, row.messageID);
+          if (latest?.automation && fact.type === "deferred") {
+            this.#expireAutomation(latest, true);
+            this.#invalidAutomation.delete(blockKey(id, row.messageID));
+            return;
+          }
+          const blocker = handoffBlocker(fact, activityBeforeHandoff);
+          if (blocker) {
+            this.#blockers.set(blockKey(id, row.messageID), blocker);
+          }
+          if (latest) this.#apply(latest, fact, rejection);
           this.#invalidAutomation.delete(blockKey(id, row.messageID));
-          return;
-        }
-        const blocker = handoffBlocker(fact, activityBeforeHandoff);
-        if (blocker) {
-          this.#blockers.set(blockKey(id, row.messageID), blocker);
-        }
-        if (latest) this.#apply(latest, fact, rejection);
-        this.#invalidAutomation.delete(blockKey(id, row.messageID));
-        if (fact.type === "lost" || fact.type === "deferred") this.#pulse(id);
-      },
-    );
+          if (fact.type === "lost" || fact.type === "deferred") this.#pulse(id);
+        },
+      );
+    } finally {
+      timings.totalMs = hydrateMs + performance.now() - started;
+      const diagnostic = formatSlowHandoffDiagnostic({
+        sessionID: id,
+        messageID: row.messageID,
+        instance: this.index.projectInstance(id),
+        generation: this.#generations.get(this.index.projectInstance(id)),
+      }, timings);
+      if (diagnostic) this.diagnostic(diagnostic);
+    }
   }
 }

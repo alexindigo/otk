@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
-import type { Harness } from "@otk/harness";
+import { type Harness, markSessionNotFound } from "@otk/harness";
 import {
   encodeTaskCursor,
   type IndexMetadata,
@@ -113,11 +113,18 @@ test("Inbox exposes per-directory taskVersion, paged tasks.list, tasks.sessionsL
     templates: new ProjectTemplates(db),
   };
   const remoteRows = new Map<string, IndexMetadata>([
-    ["tstv1-lazy", meta("tstv1-lazy", "/p", { title: "Lazy session" })],
+    [
+      "tstv1-lazy",
+      meta("tstv1-lazy", "/p", { title: "Lazy session", archived: true }),
+    ],
+    ["tstv1-retired", meta("tstv1-retired", "/p")],
   ]);
   const harness = {
     core: {
       getSession: (id: string) => {
+        if (id === "tstv1-retired") {
+          throw markSessionNotFound(new Error("Retired session"));
+        }
         const row = remoteRows.get(id);
         return Promise.resolve(
           row && {
@@ -183,7 +190,10 @@ test("Inbox exposes per-directory taskVersion, paged tasks.list, tasks.sessionsL
 
     // Create 3 tasks and verify taskVersion bumps and publishes via summaries.
     const t1 = stores.tasks.create("/p", "One", ["tstv1-open"]);
-    const t2 = stores.tasks.create("/p", "Two", ["tstv1-lazy"]);
+    const t2 = stores.tasks.create("/p", "Two", [
+      "tstv1-lazy",
+      "tstv1-retired",
+    ]);
     const t3 = stores.tasks.create("/p", "Three", ["tstv1-closed"]);
     stores.tasks.close(t3.id);
     await new Promise((r) => queueMicrotask(() => r(undefined)));
@@ -227,6 +237,7 @@ test("Inbox exposes per-directory taskVersion, paged tasks.list, tasks.sessionsL
       id: "tstv1-lazy",
       directory: "/p",
       title: "Lazy session",
+      archived: true,
       hierarchy: index.hierarchy.node("tstv1-lazy"),
       timeCreated: 10,
     }]);

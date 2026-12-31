@@ -17,7 +17,7 @@ import {
   nativeFailure,
   object,
 } from "./acp.ts";
-import { type ConfigCatalog, selection } from "./catalogs.ts";
+import type { ConfigCatalog } from "./catalogs.ts";
 import { antigravitySessionID as ids } from "./ids.ts";
 import { AcpError, type AcpHandler, AcpPeer } from "./rpc.ts";
 import { Transcript } from "./transcript.ts";
@@ -186,7 +186,9 @@ export class SessionHistory {
       notification(method, params) {
         const row = object(params);
         if (method === "session/update" && row?.sessionId === native) {
-          replay.update(row.update, selection(record.config), 0);
+          // ACP replay chunks do not identify the model that generated them.
+          // The session catalog describes the next turn, not historical replies.
+          replay.update(row.update, {}, 0);
         }
       },
       request() {

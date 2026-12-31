@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals, assertStrictEquals } from "@std/assert";
+import { assertEquals, assertRejects, assertStrictEquals } from "@std/assert";
 import type { InboxBaseline, InboxSnapshot } from "@otk/protocol";
 import {
   entityKey,
@@ -7,7 +7,12 @@ import {
   projectSessionHierarchy,
   type ProjectSummary,
 } from "@otk/protocol";
-import { createInbox, type InboxChanges, type InboxRpc } from "../inbox.ts";
+import {
+  createInbox,
+  type InboxChanges,
+  type InboxRpc,
+  sameOpenedProjection,
+} from "../inbox.ts";
 import { createState, type StateFactory } from "../state.ts";
 import { createSessionTree } from "../session-tree.ts";
 
@@ -132,6 +137,368 @@ Deno.test("a non-applied Open receipt retires only that choice without a publica
     model.stop();
   }
 });
+
+Deno.test("sameOpenedProjection compares opened facts rather than entity identity", () => {
+  const value: EntityState = {
+    id: "s",
+    kind: "session",
+    state: "working",
+    previous: "none",
+    opened: true,
+    openedAt: 100,
+    counts: { blocked: 0, working: 1, finished: 0, unseen: 0 },
+  };
+  const unrelated: EntityState = { ...value, state: "finished" };
+  assertEquals(sameOpenedProjection(value, unrelated), true);
+  assertEquals(sameOpenedProjection(value, { ...value, openedAt: 200 }), false);
+  assertEquals(
+    sameOpenedProjection(value, { ...value, opened: undefined }),
+    false,
+  );
+  assertEquals(sameOpenedProjection(undefined, undefined), true);
+  assertEquals(
+    sameOpenedProjection(undefined, { opened: undefined, openedAt: undefined }),
+    true,
+  );
+  assertEquals(
+    sameOpenedProjection(undefined, { opened: undefined, openedAt: 100 }),
+    false,
+  );
+});
+
+for (const savedFirst of [false, true]) {
+  Deno.test(`unrelated entity updates keep Close projected (${savedFirst ? "saved" : "in flight"})`, async () => {
+    const result = Promise.withResolvers<boolean>();
+    const model = createInbox({
+      call: (() => result.promise) as InboxRpc["call"],
+      intent: () => ({ clientID: "ui", key: "close" }),
+    });
+    const value: EntityState = {
+      id: "s",
+      kind: "session",
+      state: "working",
+      previous: "none",
+      opened: true,
+      openedAt: 100,
+      counts: { blocked: 0, working: 1, finished: 0, unseen: 0 },
+    };
+    const key = entityKey("session", value.id);
+    try {
+      model.receive({
+        t: "inbox.snapshot",
+        generation: "a",
+        revision: 0,
+        inbox: { ...snapshot(), entities: { [key]: value } },
+      });
+      const close = model.setOpened(value.id, false);
+      assertEquals(model.openedMarks().has(value.id), false);
+      if (savedFirst) {
+        result.resolve(false);
+        await close;
+      }
+      const updated: EntityState = {
+        ...value,
+        state: "finished",
+        previous: "working",
+        counts: { blocked: 0, working: 0, finished: 1, unseen: 1 },
+      };
+      model.receive({
+        t: "inbox.patch",
+        generation: "a",
+        from: 0,
+        revision: 1,
+        ops: [{ op: "entity.upsert", value: updated }],
+      });
+      assertEquals(model.openedMarks().has(value.id), false);
+      result.resolve(false);
+      await close;
+      assertEquals(model.openedMarks().has(value.id), false);
+      model.receive({
+        t: "inbox.patch",
+        generation: "a",
+        from: 1,
+        revision: 2,
+        ops: [{
+          op: "entity.upsert",
+          value: { ...updated, opened: undefined },
+        }],
+      });
+      assertEquals(model.openedMarks().has(value.id), false);
+    } finally {
+      result.resolve(false);
+      model.stop();
+    }
+  });
+}
+
+for (const initial of ["opened", "closed", "absent"] as const) {
+  for (const savedFirst of [false, true]) {
+    Deno.test(`rapid Open then Close stays closed (${initial}, Open receipt ${savedFirst ? "before" : "after"} patch)`, async () => {
+      const openResult = Promise.withResolvers<boolean>();
+      const closeResult = Promise.withResolvers<boolean>();
+      const keys = ["open", "close"];
+      const model = createInbox({
+        call: ((_: unknown, params: { opened: boolean }) =>
+          (params.opened ? openResult : closeResult).promise) as InboxRpc[
+            "call"
+          ],
+        intent: () => ({ clientID: "ui", key: keys.shift()! }),
+      });
+      const value: EntityState = {
+        id: "s",
+        kind: "session",
+        state: "none",
+        previous: "none",
+        opened: initial === "opened" ? true : undefined,
+        openedAt: 100,
+        counts: { blocked: 0, working: 0, finished: 0, unseen: 0 },
+      };
+      const key = entityKey("session", value.id);
+      try {
+        model.receive({
+          t: "inbox.snapshot",
+          generation: "a",
+          revision: 0,
+          inbox: {
+            ...snapshot(),
+            entities: initial === "absent" ? {} : { [key]: value },
+          },
+        });
+        const open = model.setOpened(value.id, true);
+        const close = model.setOpened(value.id, false);
+        assertEquals(model.openedMarks().has(value.id), false);
+        if (savedFirst) {
+          openResult.resolve(true);
+          await open;
+        }
+        const opened: EntityState = { ...value, opened: true, openedAt: 200 };
+        model.receive({
+          t: "inbox.patch",
+          generation: "a",
+          from: 0,
+          revision: 1,
+          ops: [{ op: "entity.upsert", value: opened }],
+        });
+        assertEquals(model.openedMarks().has(value.id), false);
+        model.receive({
+          t: "inbox.opened",
+          generation: "a",
+          echoes: [{
+            sessionID: value.id,
+            request: { clientID: "ui", key: "open" },
+          }],
+        });
+        assertEquals(model.openedMarks().has(value.id), false);
+        openResult.resolve(true);
+        await open;
+        assertEquals(model.openedMarks().has(value.id), false);
+        closeResult.resolve(false);
+        await close;
+        assertEquals(model.openedMarks().has(value.id), false);
+        model.receive({
+          t: "inbox.patch",
+          generation: "a",
+          from: 1,
+          revision: 2,
+          ops: [{
+            op: "entity.upsert",
+            value: { ...opened, opened: undefined },
+          }],
+        });
+        model.receive({
+          t: "inbox.opened",
+          generation: "a",
+          echoes: [{
+            sessionID: value.id,
+            request: { clientID: "ui", key: "close" },
+          }],
+        });
+        assertEquals(model.openedMarks().has(value.id), false);
+      } finally {
+        openResult.resolve(true);
+        closeResult.resolve(false);
+        model.stop();
+      }
+    });
+  }
+}
+
+for (const reconnect of [false, true]) {
+  Deno.test(`queued Opens then Close ${reconnect ? "permit an external reopen after reconnect" : "wait for the exact preceding Open echo"}`, async () => {
+    const results = [
+      Promise.withResolvers<boolean>(),
+      Promise.withResolvers<boolean>(),
+      Promise.withResolvers<boolean>(),
+    ];
+    const keys = ["first", "second", "close"];
+    let call = 0;
+    const model = createInbox({
+      call: (() => results[call++].promise) as InboxRpc["call"],
+      intent: () => ({ clientID: "ui", key: keys.shift()! }),
+    });
+    const value: EntityState = {
+      id: "s",
+      kind: "session",
+      state: "none",
+      previous: "none",
+      opened: true,
+      openedAt: 100,
+      counts: { blocked: 0, working: 0, finished: 0, unseen: 0 },
+    };
+    const key = entityKey("session", value.id);
+    try {
+      model.receive({
+        t: "inbox.snapshot",
+        generation: "a",
+        revision: 0,
+        inbox: { ...snapshot(), entities: { [key]: value } },
+      });
+      const first = model.setOpened(value.id, true);
+      const second = model.setOpened(value.id, true);
+      const close = model.setOpened(value.id, false);
+      results[0].resolve(true);
+      await first;
+      results[1].resolve(true);
+      await second;
+      model.receive({
+        t: "inbox.patch",
+        generation: "a",
+        from: 0,
+        revision: 1,
+        ops: [{ op: "entity.upsert", value: { ...value, openedAt: 200 } }],
+      });
+      assertEquals(model.openedMarks().has(value.id), false);
+      if (reconnect) {
+        model.receive({ t: "welcome" } as Parameters<typeof model.receive>[0]);
+        model.receive({
+          t: "inbox.snapshot",
+          generation: "b",
+          revision: 0,
+          inbox: {
+            ...snapshot(),
+            entities: { [key]: { ...value, openedAt: 400 } },
+          },
+        });
+        assertEquals(model.openedMarks().get(value.id), { openedAt: 400 });
+      } else {
+        model.receive({
+          t: "inbox.opened",
+          generation: "a",
+          echoes: [{
+            sessionID: value.id,
+            request: { clientID: "ui", key: "first" },
+          }],
+        });
+        assertEquals(model.openedMarks().has(value.id), false);
+        model.receive({
+          t: "inbox.patch",
+          generation: "a",
+          from: 1,
+          revision: 2,
+          ops: [{ op: "entity.upsert", value: { ...value, openedAt: 300 } }],
+        });
+        assertEquals(model.openedMarks().has(value.id), false);
+        model.receive({
+          t: "inbox.opened",
+          generation: "a",
+          echoes: [{
+            sessionID: value.id,
+            request: { clientID: "ui", key: "second" },
+          }],
+        });
+        assertEquals(model.openedMarks().has(value.id), false);
+      }
+      results[2].resolve(false);
+      await close;
+      assertEquals(
+        model.openedMarks().get(value.id),
+        reconnect ? { openedAt: 400 } : undefined,
+      );
+    } finally {
+      results.forEach((result) => result.resolve(false));
+      model.stop();
+    }
+  });
+}
+
+for (const failed of [false, true]) {
+  Deno.test(`a ${failed ? "failed" : "non-applied"} preceding Open releases the Close dependency`, async () => {
+    const firstResult = Promise.withResolvers<boolean>();
+    const openResult = Promise.withResolvers<boolean>();
+    const closeResult = Promise.withResolvers<boolean>();
+    const keys = ["first", "open", "close"];
+    const results = [firstResult, openResult, closeResult];
+    let call = 0;
+    const model = createInbox({
+      call: (() => results[call++].promise) as InboxRpc["call"],
+      intent: () => ({ clientID: "ui", key: keys.shift()! }),
+    });
+    const value: EntityState = {
+      id: "s",
+      kind: "session",
+      state: "none",
+      previous: "none",
+      opened: true,
+      openedAt: 100,
+      counts: { blocked: 0, working: 0, finished: 0, unseen: 0 },
+    };
+    const key = entityKey("session", value.id);
+    try {
+      model.receive({
+        t: "inbox.snapshot",
+        generation: "a",
+        revision: 0,
+        inbox: { ...snapshot(), entities: { [key]: value } },
+      });
+      const first = model.setOpened(value.id, true);
+      const open = model.setOpened(value.id, true);
+      const close = model.setOpened(value.id, false);
+      firstResult.resolve(true);
+      await first;
+      if (failed) {
+        openResult.reject(new Error("Open failed"));
+        await assertRejects(() => open, Error, "Open failed");
+      } else {
+        openResult.resolve(false);
+        await open;
+      }
+      assertEquals(model.openedMarks().has(value.id), false);
+      closeResult.resolve(false);
+      await close;
+      assertEquals(model.openedMarks().has(value.id), false);
+      model.receive({
+        t: "inbox.patch",
+        generation: "a",
+        from: 0,
+        revision: 1,
+        ops: [{ op: "entity.upsert", value: { ...value, openedAt: 150 } }],
+      });
+      assertEquals(model.openedMarks().has(value.id), false);
+      model.receive({
+        t: "inbox.opened",
+        generation: "a",
+        echoes: [{
+          sessionID: value.id,
+          request: { clientID: "ui", key: "first" },
+        }],
+      });
+      assertEquals(model.openedMarks().has(value.id), false);
+      model.receive({
+        t: "inbox.patch",
+        generation: "a",
+        from: 1,
+        revision: 2,
+        ops: [{ op: "entity.upsert", value: { ...value, openedAt: 200 } }],
+      });
+      assertEquals(model.openedMarks().get(value.id), { openedAt: 200 });
+    } finally {
+      firstResult.resolve(false);
+      openResult.resolve(false);
+      closeResult.resolve(false);
+      model.stop();
+    }
+  });
+}
 
 for (const recoveredFirst of [true, false]) {
   Deno.test(`a lost Close echo cannot mask a server reopen (receipt ${recoveredFirst ? "before" : "after"} baseline)`, async () => {

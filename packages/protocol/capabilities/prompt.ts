@@ -45,6 +45,8 @@ export const localPromptDelivery: PromptDeliveryCapability = {
 
 export interface PromptCapability {
   readonly delivery?: PromptDeliveryCapability;
+  /** The hosted native-inbox port invokes beforePrompt at every effect fence. */
+  readonly fencedPreflight?: true;
   prompt(
     input: PromptInput,
     operation?: OperationContext,
