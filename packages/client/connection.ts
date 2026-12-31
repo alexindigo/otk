@@ -46,6 +46,7 @@ import {
   browserEnvironment,
   type ClientEnvironment,
   type EnvironmentTimer,
+  observeNetworkReturn,
 } from "./environment.ts";
 import {
   autoUpgradeKey,
@@ -101,11 +102,21 @@ interface SocketAttachment {
   acknowledgedEpoch?: number;
   confirmsViews?: true;
   resumesTranscripts?: boolean;
+  clientPing?: boolean;
+  probe?: { id: number; timer?: EnvironmentTimer };
   resuming?: Set<string>;
   recovered: boolean;
   welcome?: {
     identity: ServerIdentity & { instance: string };
   };
+}
+
+/** A transition probe borrows the silence policy, bounded to 1-5 seconds. */
+export function probeTimeoutMs(policy?: ClientRequestPolicy): number {
+  return Math.min(
+    5_000,
+    Math.max(1_000, Math.floor((policy?.silencems ?? 60_000) / 4)),
+  );
 }
 
 export type ConnectionInput = Pick<
@@ -351,12 +362,13 @@ export class SidecarConnection {
   #controller?: AbortController;
   readonly #environment: ClientEnvironment;
   #retry?: EnvironmentTimer;
+  #retryNotBefore = 0;
   #silence?: EnvironmentTimer;
   #cancelAttachment?: () => void;
   #grace?: () => void;
   #cancelCheck?: () => void;
   #checking?: AbortController;
-  #stopCheckEvents?: () => void;
+  readonly #stopNetworkEvents: () => void;
   #continuity: ServerContinuity;
   #memory: ContinuityMemory;
   /** The automatic upgrade target this page already attempted. */
@@ -471,6 +483,7 @@ export class SidecarConnection {
   #selectionGeneration = 0;
   #page: "waiting" | "accepted" | "settled" = "waiting";
   #attachment?: SocketAttachment;
+  #nextProbeID = 1;
   #recoveredListeners = new Set<(connection: RecoveredConnection) => void>();
   onRecovered(listener: (connection: RecoveredConnection) => void): () => void {
     this.#recoveredListeners.add(listener);
@@ -638,6 +651,10 @@ export class SidecarConnection {
       fetcher: options.fetcher,
       policy: this.#policy,
     });
+    this.#stopNetworkEvents = observeNetworkReturn(
+      environment.lifecycle,
+      () => this.#onNetworkReturn(),
+    );
     this.sink.continuity?.(this.#continuity);
     this.#startGrace();
   }
@@ -784,7 +801,11 @@ export class SidecarConnection {
       };
       // A renderer clock expiring after suspension cannot prove wire silence.
       // On return give incoming frames a full opportunity to be delivered.
-      environment.lifecycle.onVisibilityChange(watchSilence, {
+      const watchVisibility = () => {
+        watchSilence();
+        if (hidden() && this.#attachment) this.#clearProbe(this.#attachment);
+      };
+      environment.lifecycle.onVisibilityChange(watchVisibility, {
         signal: controller.signal,
       });
       socket.onopen = () => {
@@ -803,6 +824,7 @@ export class SidecarConnection {
               socketHeartbeat: true,
               inboxFlow: true,
               contentHead: true,
+              clientPing: true,
               ...(supportsGzipFrames() ? { compress: "gzip" as const } : {}),
             }),
           );
@@ -816,6 +838,14 @@ export class SidecarConnection {
         try {
           const frame: ServerFrame = parseJson(data);
           if (!frame || typeof frame.t !== "string") throw new TypeError();
+          if (frame.t === "pong") {
+            watchSilence();
+            if (attachment.probe?.id === frame.id) this.#clearProbe(attachment);
+            return;
+          }
+          // Count wire activity even before a fragmented Inbox is assembled or
+          // a stale view epoch is discarded. Only its matching pong ends a probe.
+          this.#watchProbe(attachment);
           delivery = inboxDelivery.receive(frame);
         } catch {
           this.#retire();
@@ -918,6 +948,7 @@ export class SidecarConnection {
             this.contentHead = frame.contentHead === true;
             this.transcriptBodyDigests = frame.transcriptBodyDigests === true;
             attachment.resumesTranscripts = frame.transcriptResume === true;
+            attachment.clientPing = frame.clientPing === true;
             this.#attachments = frame.attachments;
             this.#policy = clientRequestPolicyFrom(frame.requests.policy);
           } catch {
@@ -933,6 +964,7 @@ export class SidecarConnection {
           attachment.confirmsViews = frame.viewAcknowledgements;
           if (!current()) return;
           this.#welcomed = true;
+          this.#retryNotBefore = 0;
           this.#cancelAttachment?.();
           this.#cancelAttachment = undefined;
           if (
@@ -1067,6 +1099,11 @@ export class SidecarConnection {
   }
   #schedule(retryAfter = 0, feedback?: Feedback): void {
     if (this.#stopped) return;
+    const now = this.#environment.now();
+    this.#retryNotBefore = Math.max(
+      this.#retryNotBefore,
+      retryAfter > 0 ? now + retryAfter : 0,
+    );
     this.#publish(lost(this.#continuity, this.#environment.now()));
     this.#startGrace();
     const attempt = this.#attempt++;
@@ -1074,7 +1111,7 @@ export class SidecarConnection {
       this.#retry = this.#environment.setTimeout(
         () => void this.connect(),
         Math.max(
-          retryAfter,
+          this.#retryNotBefore - now,
           Math.min(
             this.#policy.retrybase * 2 ** Math.min(attempt, 30),
             this.#policy.retrymax,
@@ -1105,21 +1142,79 @@ export class SidecarConnection {
         this.#grace = undefined;
         const next = graceElapsed(this.#continuity);
         if (next.kind !== "unreachable") return;
-        const { lifecycle } = this.#environment;
-        const online = () => void this.#checkNow();
-        const visible = () => {
-          if (lifecycle.visibility() === "visible") online();
-        };
-        const stopOnline = lifecycle.onOnline(online);
-        const stopVisible = lifecycle.onVisibilityChange(visible);
-        this.#stopCheckEvents = () => {
-          stopOnline();
-          stopVisible();
-        };
         this.#scheduleCheck(next, next.since);
       },
       this.#environment,
     );
+  }
+  #onNetworkReturn(): void {
+    if (this.#stopped || this.#reloading) return;
+    const attachment = this.#attachment;
+    if (
+      this.connected && attachment?.clientPing &&
+      this.#environment.lifecycle.visibility() !== "hidden" && !attachment.probe
+    ) {
+      const id = this.#nextProbeID++;
+      attachment.probe = { id };
+      try {
+        this.send({ t: "ping", id });
+      } catch {
+        this.#probeFailed(attachment);
+        return;
+      }
+      this.#watchProbe(attachment);
+    }
+    const { outage } = this.#continuity;
+    if (outage && outage.check.kind !== "back") void this.#checkNow();
+    if (
+      !shouldWakePendingRetry({
+        stopped: this.#stopped,
+        reloading: this.#reloading,
+        welcomed: this.#welcomed,
+        connecting: this.#controller !== undefined,
+        retryPending: this.#retry !== undefined,
+        now: this.#environment.now(),
+        retryNotBefore: this.#retryNotBefore,
+      })
+    ) return;
+    this.#environment.clearTimeout(this.#retry);
+    this.#retry = undefined;
+    void this.connect();
+  }
+  /** A proven probe failure starts one outage, even while bootstrap is pending. */
+  #probeFailed(attachment: SocketAttachment): void {
+    if (this.#attachment !== attachment) return;
+    this.#retire();
+    this.#publish(lost(this.#continuity, this.#environment.now()));
+    this.#startGrace();
+    if (this.#attempt === 0) this.#attempt = 1;
+    void this.connect();
+  }
+  #clearProbe(attachment: SocketAttachment): void {
+    this.#environment.clearTimeout(attachment.probe?.timer);
+    attachment.probe = undefined;
+  }
+  #watchProbe(attachment: SocketAttachment): void {
+    const probe = attachment.probe;
+    if (!probe) return;
+    const environment = this.#environment;
+    environment.clearTimeout(probe.timer);
+    if (environment.lifecycle.visibility() === "hidden") {
+      this.#clearProbe(attachment);
+      return;
+    }
+    const timer = environment.setTimeout(() => {
+      if (
+        this.#attachment !== attachment || attachment.probe !== probe ||
+        probe.timer !== timer
+      ) return;
+      if (environment.lifecycle.visibility() === "hidden") {
+        this.#clearProbe(attachment);
+        return;
+      }
+      this.#probeFailed(attachment);
+    }, probeTimeoutMs(this.#policy));
+    probe.timer = timer;
   }
   #scheduleCheck(state: ServerContinuity, since: number, attempts = 0): void {
     const delay = Math.min(
@@ -1175,6 +1270,7 @@ export class SidecarConnection {
   }
   #wakeReconnect(): void {
     if (
+      this.#environment.now() < this.#retryNotBefore ||
       !shouldWakeReconnect({
         reloading: this.#reloading,
         stopped: this.#stopped,
@@ -1194,8 +1290,6 @@ export class SidecarConnection {
     this.#cancelCheck = undefined;
     this.#checking?.abort();
     this.#checking = undefined;
-    this.#stopCheckEvents?.();
-    this.#stopCheckEvents = undefined;
   }
   #publishReached(next: ServerContinuity): void {
     this.#stopChecks();
@@ -1218,6 +1312,7 @@ export class SidecarConnection {
   #retire(): void {
     this.#selectionGeneration++;
     this.#page = "waiting";
+    if (this.#attachment) this.#clearProbe(this.#attachment);
     this.#attachment = undefined;
     this.#cancelAttachment?.();
     this.#cancelAttachment = undefined;
@@ -1226,6 +1321,9 @@ export class SidecarConnection {
     this.#environment.clearTimeout(this.#retry);
     this.#environment.clearTimeout(this.#silence);
     this.#retry = undefined;
+    if (this.#stopped || this.#environment.now() >= this.#retryNotBefore) {
+      this.#retryNotBefore = 0;
+    }
     this.#welcomed = false;
     this.attention.resetPermissionScopes();
     this.requests.disconnect();
@@ -1303,6 +1401,7 @@ export class SidecarConnection {
   }
   stop(): void {
     this.#stopped = true;
+    this.#stopNetworkEvents();
     this.#stopChecks();
     this.#clearGrace();
     this.#retire();
@@ -1313,6 +1412,21 @@ export class SidecarConnection {
     this.requests.stop();
     void this.http.stop();
   }
+}
+
+/** A network hint may bypass local backoff, never the server's retry floor. */
+export function shouldWakePendingRetry(input: {
+  stopped: boolean;
+  reloading: boolean;
+  welcomed: boolean;
+  connecting: boolean;
+  retryPending: boolean;
+  now: number;
+  retryNotBefore: number;
+}): boolean {
+  return !input.stopped && !input.reloading && !input.welcomed &&
+    !input.connecting && input.retryPending &&
+    input.now >= input.retryNotBefore;
 }
 
 /** Decide whether a reachable health probe should cancel backoff and wake WS connect immediately. */

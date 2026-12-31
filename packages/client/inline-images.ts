@@ -23,28 +23,79 @@ export type ImageReadSource = {
 export type ImageReadAttempt = ImageReadSource & { revision: number };
 export type ImageRead = {
   state: ReadState<ImageReadAttempt>;
+  retain(): () => void;
   start(): void;
   loaded(attempt: ImageReadAttempt): void;
   failed(attempt: ImageReadAttempt): void;
 };
 
+export const DEFAULT_IMAGE_CACHE_MAX_BYTES = 64 * 1024 * 1024;
+
+export function estimateImageSourceBytes(src: string | undefined): number {
+  return src ? src.length * 2 : 0;
+}
+
+type ImageReadCell = ImageRead & {
+  leases: number;
+  bytes: number;
+  readonly src: string;
+  offerStored(src: string): void;
+};
+
+function evictUnleasedImageCells(
+  cells: Map<string, ImageReadCell>,
+  cache: { bytes: number },
+  maxBytes: number,
+  touched?: string,
+  onEvict?: (src: string) => void,
+): void {
+  for (const [key, cell] of cells) {
+    if (cache.bytes <= maxBytes) break;
+    if (key === touched || cell.leases > 0) continue;
+    cells.delete(key);
+    cache.bytes -= cell.bytes;
+    cell.bytes = 0;
+    onEvict?.(cell.src);
+  }
+}
+
+function restoreLeasedImageCell(
+  cells: Map<string, ImageReadCell>,
+  key: string,
+  read: ImageReadCell,
+  updateBytes: () => void,
+): void {
+  if (read.leases !== 1 || cells.has(key)) return;
+  cells.set(key, read);
+  updateBytes();
+}
+
 /** Track browser image results without fetching the URL through a different policy. */
 export function createImageReads(
   acquire: (source: ImageReadSource) => Promise<string | null>,
   factory: StateFactory = createState,
+  options: { maxBytes?: number; onEvict?: (src: string) => void } = {},
 ): (source: ImageReadSource) => ImageRead {
-  const cells = new Map<
-    string,
-    ImageRead & { offerStored(src: string): void }
-  >();
+  const cells = new Map<string, ImageReadCell>();
+  const cache = { bytes: 0 };
+  const maxBytes = options.maxBytes ?? DEFAULT_IMAGE_CACHE_MAX_BYTES;
+  function evict(touched?: string) {
+    evictUnleasedImageCells(
+      cells,
+      cache,
+      maxBytes,
+      touched,
+      options.onEvict,
+    );
+  }
   return (source: ImageReadSource): ImageRead => {
     const key = source.key ??
       JSON.stringify([source.src, !!source.credentialed]);
     const found = cells.get(key);
     if (found) {
-      if (source.stored) found.offerStored(source.stored);
       cells.delete(key);
       cells.set(key, found);
+      if (source.stored) found.offerStored(source.stored);
       return found;
     }
     let attempt: ImageReadAttempt = { ...source, revision: 0 };
@@ -54,29 +105,50 @@ export function createImageReads(
     let usedStored = false;
     let usedEquivalent = false;
     const binding = factory({ revision: 0 });
-    const publish = (next: ImageRead["state"]) => {
+    function isCurrent() {
+      return cells.get(key) === read;
+    }
+    function isActive() {
+      return isCurrent() || read.leases > 0;
+    }
+    function updateBytes() {
+      if (!isCurrent()) return;
+      // These strings can alias each other, but stored fallback and acquired
+      // bytes can also differ and remain retained together by the cell.
+      let bytes = 0;
+      for (const src of new Set([source.src, stored, attempt.src])) {
+        bytes += estimateImageSourceBytes(src);
+      }
+      cache.bytes += bytes - read.bytes;
+      read.bytes = bytes;
+      evict(key);
+    }
+    function publish(next: ImageRead["state"]) {
+      if (!isActive()) return;
       current = next;
+      updateBytes();
       binding.update((s) => s.revision++);
-    };
+    }
     function presentStored(src: string) {
       usedStored = true;
       attempt = { src, revision: attempt.revision + 1 };
       publish({ tag: "loading", value: attempt });
     }
     function acquireEquivalent() {
+      if (!isActive()) return;
       usedEquivalent = true;
       attempt = { ...source, revision: attempt.revision + 1 };
       const captured = attempt;
       publish({ tag: "loading" });
       void acquire(source).then((src) => {
-        if (captured !== attempt) return;
+        if (!isActive() || captured !== attempt) return;
         if (src === null) return fail(captured, !stored);
         attempt = { src, revision: captured.revision };
         publish({ tag: "ready", value: attempt });
       }, () => fail(captured));
     }
     function fail(value: ImageReadAttempt, missing = false) {
-      if (attempt !== value || current.tag === "failed") return;
+      if (!isActive() || attempt !== value || current.tag === "failed") return;
       publish({
         tag: "failed",
         cause: source.attachment
@@ -100,18 +172,34 @@ export function createImageReads(
           },
       });
     }
-    const read: ImageRead & { offerStored(src: string): void } = {
+    const read: ImageReadCell = {
+      leases: 0,
+      bytes: 0,
+      get src() {
+        return current.value?.src ?? stored ?? attempt.src;
+      },
       get state() {
         void binding.state.revision;
         return current;
+      },
+      retain() {
+        read.leases++;
+        restoreLeasedImageCell(cells, key, read, updateBytes);
+        let released = false;
+        return function release() {
+          if (released) return;
+          released = true;
+          if (--read.leases === 0) evict();
+        };
       },
       offerStored(src) {
         if (stored) return;
         stored = src;
         if (started && current.tag !== "ready") presentStored(src);
+        else updateBytes();
       },
       start() {
-        if (started || current.tag !== "loading") return;
+        if (!isActive() || started || current.tag !== "loading") return;
         started = true;
         if (stored) presentStored(stored);
         else if (source.key) acquireEquivalent();
@@ -125,7 +213,9 @@ export function createImageReads(
         }
       },
       failed(value) {
-        if (attempt !== value || current.tag === "failed") return;
+        if (!isActive() || attempt !== value || current.tag === "failed") {
+          return;
+        }
         if (stored && value.src !== stored && !usedStored) {
           presentStored(stored);
         } else if (
@@ -136,6 +226,7 @@ export function createImageReads(
       },
     };
     cells.set(key, read);
+    updateBytes();
     return read;
   };
 }

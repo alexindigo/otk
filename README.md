@@ -274,10 +274,10 @@ resource bounds.
 
 The catalog includes sessions of every age. `index.days` is a background
 digestion priority horizon, never a history filter. `otk.db` holds user state
-and metadata-only action receipts; `digest.db` holds rebuildable derived
-metadata. Neither is an archive of messages, prompt recall or attachment bytes.
-Rebuilding a removed digest file preserves user state; deleting provider history
-leaves no recoverable transcript, recall text or attachment data in OTK storage.
+and action receipts, plus a bounded preview window of up to 128 sessions with
+the 50 newest messages per session, cleared on provider deletion. `digest.db`
+holds rebuildable derived metadata. Rebuilding a removed digest file preserves
+user state.
 
 Agents, connected models, commands, skills, resources and files share complete
 directory catalogs across session visits. Completion and agent cycling filter
@@ -295,8 +295,9 @@ provider cursors, ten at a time. Each page includes session metadata and the
 latest visible prompt's agent/model/variant even when that prompt is outside the
 page, preserving composer context and Undo. Content clocks align page snapshots
 with live changes. Replay is bounded by `[messages]` configuration; a lost or
-overflowed baseline shows “Refreshing messages…” and reacquires a provider page.
-No transcript content is persisted in OTK's databases.
+overflowed baseline shows "Refreshing messages..." and reacquires a provider
+page. The bounded per-session preview window described above can restore recent
+messages; older history is read from the provider.
 
 Actions and reads now use accepted, pending and correlated result events. A
 disconnected browser resumes the same intent rather than repeating its effect;

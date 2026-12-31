@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import "./TaskImages.css" with { type: "text" };
 import {
+  createEffect,
   createSignal,
   createUniqueId,
   type Element,
@@ -59,6 +60,7 @@ function ImageTile(
   const [visible, setVisible] = createSignal(false);
   const id = `task-image-${createUniqueId()}`;
   let tile!: HTMLElement;
+  createEffect(() => props.read(), (read) => read.retain());
   onSettled(() => {
     const release = props.visibility.observe(
       tile,

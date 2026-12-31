@@ -345,6 +345,21 @@ export default function Shell(
     fail: reportModelRecencyFailure,
   });
   const settings = () => navigation.state.settings;
+  createEffect(
+    () =>
+      settings()
+        ? sidecars.state.list.map((server) => ({
+          id: server.id,
+          version: server.connectionVersion,
+          ready: resources.connected(server.id),
+        }))
+        : [],
+    function loadSettingsStorage(servers) {
+      for (const server of servers) {
+        if (server.ready) void resources.storageUsage(server.id).load();
+      }
+    },
+  );
   function adaptersOff() {
     return noAppliedAdapters(resources.adapterSettings(LOCAL_SIDECAR));
   }
@@ -2517,6 +2532,9 @@ export default function Shell(
                         <SigningSettingsPort owner={localSigning} fail={fail} />
                       }
                       sidecars={sidecars.state.list}
+                      storageUsage={(id) => resources.storageUsage(id).state}
+                      onRefreshStorage={(id) =>
+                        void resources.storageUsage(id).refresh()}
                       discovery={sidecars.state.discovery}
                       addition={sidecars.state.addition}
                       onEditAdd={sidecars.editAdd}

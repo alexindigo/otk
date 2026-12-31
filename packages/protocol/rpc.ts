@@ -13,6 +13,7 @@ import type { InboxRpcMethods } from "./inbox.ts";
 import type { LayoutRpcMethods } from "./preferences/layout.ts";
 import type { ModelsRpcMethods } from "./models.ts";
 import type { UsageRpcMethods } from "./usage.ts";
+import type { StorageUsageRpcMethods } from "./storage-usage.ts";
 import type { SourceRpcMethods } from "./native-source.ts";
 import type { ApprovalRpcMethods } from "./approvals.ts";
 import type { SessionActionsRpcMethods } from "./capabilities/session-actions.ts";
@@ -389,6 +390,7 @@ export interface RpcMethods
     LayoutRpcMethods,
     ModelsRpcMethods,
     UsageRpcMethods,
+    StorageUsageRpcMethods,
     SourceRpcMethods,
     SessionActionsRpcMethods,
     ProjectEditRpcMethods,

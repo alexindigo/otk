@@ -48,6 +48,8 @@ const turn = {
 };
 const fold: SilentTurnFold = {
   key: "fold",
+  rowKeys: [],
+  stops: [],
   startedAt: start,
   durationMs: 6000,
   turns: [turn, { ...turn, key: "turn2" }],

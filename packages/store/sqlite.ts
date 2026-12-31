@@ -38,6 +38,62 @@ export interface SqliteOptions {
 
 export const FALLBACK_WAL_AUTOCHECKPOINT = 1000;
 
+export type SqliteFileSizes =
+  | { state: "available"; databaseBytes: number; walBytes: number }
+  | { state: "unavailable" };
+export type SqliteStorageStats =
+  | {
+    state: "available";
+    databaseBytes: number;
+    walBytes: number;
+    reusableBytes: number;
+  }
+  | { state: "unavailable" };
+
+/** Filesystem-only accounting never opens a second connection or exposes paths. */
+export function measureSqliteFileSizes(dbPath: string): SqliteFileSizes {
+  try {
+    const database = Deno.statSync(dbPath);
+    if (!database.isFile) return { state: "unavailable" };
+    let walBytes = 0;
+    try {
+      const wal = Deno.statSync(`${dbPath}-wal`);
+      if (!wal.isFile) return { state: "unavailable" };
+      walBytes = wal.size;
+    } catch (error) {
+      if (!(error instanceof Deno.errors.NotFound)) throw error;
+    }
+    return { state: "available", databaseBytes: database.size, walBytes };
+  } catch {
+    return { state: "unavailable" };
+  }
+}
+
+/** Read-only owner-local pragmas: measurement never checkpoints or compacts. */
+export function measureSqliteFiles(
+  db: DatabaseSync,
+  dbPath: string,
+): SqliteStorageStats {
+  try {
+    const sizes = measureSqliteFileSizes(dbPath);
+    if (sizes.state !== "available") return sizes;
+    const pages = Number(db.prepare("PRAGMA page_count").get()!.page_count);
+    const free = Number(
+      db.prepare("PRAGMA freelist_count").get()!.freelist_count,
+    );
+    const size = Number(db.prepare("PRAGMA page_size").get()!.page_size);
+    if (
+      ![pages, free, size].every(Number.isSafeInteger) ||
+      pages < 0 || free < 0 || free > pages || size <= 0
+    ) {
+      return { state: "unavailable" };
+    }
+    return { ...sizes, reusableBytes: free * size };
+  } catch {
+    return { state: "unavailable" };
+  }
+}
+
 /** One transaction on an existing, externally managed SQLite database.
  * The caller supplies the schema-specific work; OTK applies no migrations. */
 export function writeExistingDatabase(
@@ -178,6 +234,7 @@ export class SqliteDb {
   readonly #probeWrite: () => void;
   readonly #storage: StorageConnection;
   readonly #checkpointer?: WalCheckpointController;
+  readonly #path: string;
   #closed = false;
   #closing?: Promise<void>;
   constructor(
@@ -197,6 +254,7 @@ export class SqliteDb {
     this.observerError = options.observerError ??
       ((error) => console.error("Store observer failed after commit", error));
     const path = join(statePath, filename);
+    this.#path = path;
     this.availability = options.availability ?? processStorage;
     const owner = this.availability;
     const guard = <T>(operation: string, run: () => T): T => {
@@ -340,6 +398,11 @@ export class SqliteDb {
   }
   get checkpointer(): WalCheckpointController | undefined {
     return this.#checkpointer;
+  }
+  measure(): SqliteStorageStats {
+    return this.#closed
+      ? { state: "unavailable" }
+      : measureSqliteFiles(this.connection, this.#path);
   }
   transaction<T>(run: () => T): T {
     const failure = this.#storage.failure();

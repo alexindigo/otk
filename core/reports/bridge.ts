@@ -82,6 +82,7 @@ import type {
   RunStatus,
   SessionMetadata,
   SupervisionEvidence,
+  TaskImageRef,
   ToolCall,
   ToolResult,
   TranscriptVersion,
@@ -570,6 +571,17 @@ function runStatusFor(
   }
 }
 
+export function shouldShowToolFileUri(uri: string): boolean {
+  return !uri.startsWith("data:");
+}
+
+export function toolImageInlineSrc(
+  uri: string,
+  picture?: TaskImageRef,
+): string {
+  return picture && uri.startsWith("data:") ? "" : uri;
+}
+
 /** The adapter supplies raw items; OTK owns their presentation. */
 function toolResultItemBlocks(
   { kind, text, format, uri, name = "File", mime = "unknown", picture }:
@@ -581,17 +593,16 @@ function toolResultItemBlocks(
   if (kind !== "file" || uri === undefined) return [];
   const blocks: Block[] = [{
     b: "paragraph",
-    inline: [{ i: "text", text: `${name} (${mime}) ` }, {
-      i: "code",
-      text: uri,
-    }],
+    inline: shouldShowToolFileUri(uri)
+      ? [{ i: "text", text: `${name} (${mime}) ` }, { i: "code", text: uri }]
+      : [{ i: "text", text: `${name} (${mime})` }],
   }];
   if (mime.startsWith("image/")) {
     blocks.push({
       b: "paragraph",
       inline: [{
         i: "image",
-        src: uri,
+        src: toolImageInlineSrc(uri, picture),
         alt: name,
         ...(picture && { picture }),
       }],
