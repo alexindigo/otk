@@ -1,9 +1,331 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals, assertRejects, assertStrictEquals } from "@std/assert";
-import { createDirectoryCatalogs } from "../directory-catalogs.ts";
+import {
+  assertEquals,
+  assertRejects,
+  assertStrictEquals,
+  assertThrows,
+} from "@std/assert";
+import {
+  createDirectoryCatalogs,
+  heldCatalogKinds,
+  staleCatalogValuesForRefresh,
+} from "../directory-catalogs.ts";
 import { createCatalogCodecs, OperationFailure } from "@otk/protocol";
 import { catalogPending, catalogReadFeedback } from "../catalog-resource.ts";
-import type { CatalogChunk, CatalogPublication } from "@otk/protocol";
+import type {
+  CatalogChunk,
+  CatalogPublication,
+  DirectoryCatalog,
+  ServerFrame,
+} from "@otk/protocol";
+import { fixtureRequests } from "../../../tests/support/request-wire.ts";
+import { fixtureMessagePolicy } from "../../../tests/support/message-pages.ts";
+
+function retainedChoices(name: string, directory = "/p"): DirectoryCatalog {
+  return {
+    directory,
+    generation: "g",
+    revision: 99,
+    paths: { style: "posix", separator: "/" },
+    values: {
+      models: {
+        state: "ready",
+        revision: 99,
+        value: {
+          providers: [{
+            id: "provider",
+            name: "Provider",
+            models: [{
+              id: name,
+              name,
+              variants: [],
+              status: "active",
+              free: false,
+            }],
+          }],
+          defaultState: "unknown",
+        },
+      },
+      agents: {
+        state: "ready",
+        revision: 99,
+        value: [{ name, primary: true, mention: true }],
+      },
+      commands: { state: "ready", revision: 99, value: [] },
+      files: { state: "ready", revision: 99, value: [] },
+    },
+  };
+}
+
+function retainedChoicesFixture() {
+  const watches: {
+    directory: string;
+    result: ReturnType<typeof Promise.withResolvers<DirectoryCatalog>>;
+    released: boolean;
+  }[] = [];
+  const codecs = createCatalogCodecs();
+  const owner = createDirectoryCatalogs({
+    watch(directory) {
+      const watch = {
+        directory,
+        result: Promise.withResolvers<DirectoryCatalog>(),
+        released: false,
+      };
+      watches.push(watch);
+      return {
+        result: watch.result.promise,
+        release: () => watch.released = true,
+      };
+    },
+    demand: () => Promise.resolve(),
+    refresh: () => Promise.resolve(),
+    codecs,
+    supportsChoice: (kind) => kind === "models" || kind === "agents",
+  });
+  const welcome: ServerFrame = {
+    t: "welcome",
+    protocol: 17,
+    requests: fixtureRequests(),
+    messages: fixtureMessagePolicy,
+    sidecar: {
+      version: "test",
+      build: "test",
+      instance: "test",
+      harness: { kind: "test", version: "1", url: "http://127.0.0.1" },
+    },
+  };
+  return { owner, watches, codecs, welcome };
+}
+
+Deno.test("staleCatalogValuesForRefresh keeps only last-known non-file data without mutating the source", () => {
+  const initial = retainedChoices("Last known");
+  initial.values.agents = {
+    ...initial.values.agents!,
+    state: "unavailable",
+    failure: {
+      code: "action.rejected",
+      diagnosticID: "old",
+      retry: "same-intent",
+    },
+  };
+  Object.assign(initial.values.models!, {
+    confirmed: true,
+    transferred: true,
+    transferState: "refreshing",
+  });
+  initial.values.skills = { state: "unavailable", revision: 99 };
+  const before = structuredClone(initial);
+  const retained = staleCatalogValuesForRefresh(initial)!;
+  assertEquals(initial, before);
+  assertEquals(retained.generation, "");
+  assertEquals(retained.revision, 0);
+  assertEquals(retained.values.files, undefined);
+  for (const kind of ["models", "agents", "commands"] as const) {
+    assertEquals<unknown>(retained.values[kind], {
+      state: "digesting",
+      revision: 0,
+      value: initial.values[kind]!.value,
+    });
+    assertStrictEquals(
+      retained.values[kind]!.value,
+      initial.values[kind]!.value,
+    );
+  }
+  assertEquals(retained.values.skills, { state: "digesting", revision: 0 });
+  assertEquals(heldCatalogKinds(retained, ["models", "agents"]), undefined);
+  assertEquals(staleCatalogValuesForRefresh(retained), retained);
+  assertEquals(staleCatalogValuesForRefresh(undefined), undefined);
+  assertEquals(
+    staleCatalogValuesForRefresh({
+      ...initial,
+      values: { files: initial.values.files },
+    }),
+    undefined,
+  );
+});
+
+for (const transition of ["welcome", "reacquire"] as const) {
+  for (const generation of ["g", "replacement"]) {
+    Deno.test(`${transition} retains models and agents until ${generation} replaces their values`, async () => {
+      const { owner, watches, codecs, welcome } = retainedChoicesFixture();
+      let lease = owner.acquire("/p");
+      const initial = retainedChoices("Last known");
+      watches[0].result.resolve(initial);
+      await lease.ready();
+      try {
+        if (transition === "welcome") {
+          owner.receive(welcome);
+        } else {
+          lease.release();
+          assertEquals(lease.state.catalog, undefined);
+          lease = owner.acquire("/p");
+        }
+        assertEquals(watches.length, 2, "Fresh data is watched immediately");
+        assertEquals(watches[0].released, true);
+        for (const kind of ["models", "agents", "commands"] as const) {
+          assertEquals(lease.view(kind).state, {
+            tag: "refreshing",
+            value: initial.values[kind]!.value!,
+          });
+          assertStrictEquals(
+            lease.view(kind).state.value,
+            initial.values[kind]!.value,
+          );
+        }
+        assertEquals(lease.state.catalog?.values.files, undefined);
+        const next = { ...retainedChoices("Fresh"), generation, revision: 1 };
+        const header: DirectoryCatalog = {
+          ...next,
+          values: {
+            models: { state: "ready", revision: 1 },
+            agents: { state: "ready", revision: 1 },
+          },
+        };
+        watches[1].result.resolve(header);
+        await lease.ready();
+        assertEquals(lease.state.catalog?.generation, generation);
+        assertEquals(lease.state.catalog?.revision, 1);
+        for (const kind of ["models", "agents"] as const) {
+          assertEquals(lease.view(kind).state, {
+            tag: "refreshing",
+            value: initial.values[kind]!.value!,
+          });
+          const items = kind === "models"
+            ? [...codecs.models!.chunks(next.values.models!.value!, 100)][0]
+            : next.values.agents!.value!;
+          owner.receive({
+            t: "catalog.chunk",
+            instance: "host",
+            directory: "/p",
+            generation,
+            revision: 1,
+            transfer: kind,
+            kind,
+            part: 0,
+            last: true,
+            items,
+          } as CatalogChunk);
+          assertEquals(lease.view(kind).state, {
+            tag: "ready",
+            value: next.values[kind]!.value!,
+          });
+        }
+      } finally {
+        lease.release();
+        owner.stop();
+      }
+    });
+  }
+
+  Deno.test(`${transition} clears published and watch failures without losing last-known values`, async () => {
+    const { owner, watches, welcome } = retainedChoicesFixture();
+    let lease = owner.acquire("/p");
+    const initial = retainedChoices("Last known");
+    owner.receive({
+      t: "catalog.snapshot",
+      catalog: { ...initial, instance: "host" },
+    });
+    owner.receive({
+      t: "catalog.snapshot",
+      catalog: {
+        ...initial,
+        instance: "host",
+        revision: 100,
+        values: {
+          ...initial.values,
+          agents: {
+            state: "unavailable",
+            revision: 100,
+            failure: {
+              code: "action.rejected",
+              diagnosticID: "stale",
+              retry: "same-intent",
+            },
+          },
+        },
+      },
+    });
+    assertEquals(lease.view("agents").state.tag, "failed");
+    // Neither the published failure nor a failed watch belongs to the next read.
+    watches[0].result.reject(new Error("Watch failed"));
+    await lease.ready();
+    assertEquals(lease.view("models").state.tag, "failed");
+    if (transition === "welcome") {
+      owner.receive(welcome);
+    } else {
+      lease.release();
+      lease = owner.acquire("/p");
+    }
+    try {
+      assertEquals(lease.state.watchFailure, undefined);
+      for (const kind of ["models", "agents"] as const) {
+        assertEquals(lease.view(kind).state, {
+          tag: "refreshing",
+          value: initial.values[kind]!.value!,
+        });
+        assertEquals(lease.state.catalog?.values[kind]?.failure, undefined);
+      }
+    } finally {
+      lease.release();
+      owner.stop();
+    }
+  });
+}
+
+Deno.test("retained directory choices are bounded and recently reused entries survive eviction", () => {
+  const { owner } = retainedChoicesFixture();
+  const remember = (directory: string) => {
+    const lease = owner.acquire(directory);
+    owner.receive({
+      t: "catalog.snapshot",
+      catalog: { ...retainedChoices(directory, directory), instance: "host" },
+    });
+    lease.release();
+  };
+  try {
+    for (let i = 0; i < 64; i++) remember(`/p${i}`);
+    const reused = owner.acquire("/p0");
+    assertEquals(reused.view("models").state.tag, "refreshing");
+    reused.release();
+    remember("/new");
+    const recent = owner.acquire("/p0");
+    const evicted = owner.acquire("/p1");
+    const other = owner.acquire("/other");
+    assertEquals(recent.view("models").state.tag, "refreshing");
+    assertEquals(evicted.view("models").state.tag, "first-loading");
+    assertEquals(other.view("models").state.tag, "first-loading");
+    recent.release();
+    evicted.release();
+    other.release();
+  } finally {
+    owner.stop();
+  }
+});
+
+Deno.test("stop clears active choices, releases watches and prevents retained choices from being reacquired", () => {
+  const { owner, watches, welcome } = retainedChoicesFixture();
+  const retired = owner.acquire("/retired");
+  owner.receive({
+    t: "catalog.snapshot",
+    catalog: { ...retainedChoices("Retired", "/retired"), instance: "host" },
+  });
+  retired.release();
+  const active = owner.acquire("/p");
+  owner.receive({
+    t: "catalog.snapshot",
+    catalog: { ...retainedChoices("Active"), instance: "host" },
+  });
+  owner.stop();
+  assertEquals(active.state.catalog, undefined);
+  assertEquals(active.state.watchFailure, undefined);
+  assertEquals(watches.every((watch) => watch.released), true);
+  assertThrows(() => owner.acquire("/retired"), Error, "stopped");
+  assertThrows(() => owner.acquire("/p"), Error, "stopped");
+  owner.receive(welcome);
+  assertEquals(watches.length, 2);
+  active.release();
+  owner.stop();
+});
 
 Deno.test("an inline catalog lease shares readiness without starting or keeping a global notice", async () => {
   const notices: (string | undefined)[] = [];
