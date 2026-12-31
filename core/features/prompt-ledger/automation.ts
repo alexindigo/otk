@@ -88,7 +88,7 @@ export function automationEvidenceValid(
   if (
     !snapshot || !metadata || metadata.deleted || metadata.archived ||
     metadata.parentID || metadata.activityAuthority === "stale" ||
-    metadata.activityAuthority === "unknown" || metadata.status !== "idle" ||
+    metadata.status !== "idle" ||
     metadata.activity?.terminal !== undefined &&
       metadata.activity.terminal !== terminal ||
     metadata.attention.permissions > 0 || metadata.attention.questions > 0 ||

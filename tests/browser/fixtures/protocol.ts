@@ -120,6 +120,7 @@ export class Controller {
     const controller = [
       "deno",
       "run",
+      "--unstable-worker-options",
       "-A",
       "tests/support/fixture-controller.ts",
     ];

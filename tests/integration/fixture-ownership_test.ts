@@ -11,7 +11,12 @@ test("controller records ownership even when profile admission fails before acqu
   const root = await tempDir("controller-admission-"),
     record = join(root, "owned.json");
   const child = new Deno.Command(Deno.execPath(), {
-    args: ["run", "-A", "tests/support/fixture-controller.ts"],
+    args: [
+      "run",
+      "--unstable-worker-options",
+      "-A",
+      "tests/support/fixture-controller.ts",
+    ],
     env: { OTK_TEST_CONTROLLER_RECORD: record },
     stdin: "piped",
     stdout: "piped",
@@ -41,7 +46,12 @@ test("controller records ownership even when profile admission fails before acqu
 
 test("private sidecar HOME accepts binary fixtures but refuses escapes", async () => {
   const child = new Deno.Command(Deno.execPath(), {
-    args: ["run", "-A", "tests/support/fixture-controller.ts"],
+    args: [
+      "run",
+      "--unstable-worker-options",
+      "-A",
+      "tests/support/fixture-controller.ts",
+    ],
     stdin: "piped",
     stdout: "piped",
     stderr: "inherit",

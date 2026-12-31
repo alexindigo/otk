@@ -27,6 +27,7 @@ async function startPeers(info: TestInfo) {
   const prepared = process.env.OTK_TEST_VERSION === version;
   const child = spawn("deno", [
     "run",
+    "--unstable-worker-options",
     "-A",
     "tests/support/server-discovery-fixture.ts",
   ], {

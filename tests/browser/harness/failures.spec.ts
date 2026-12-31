@@ -47,6 +47,7 @@ for (
         `--setenv=OTK_TEST_FORCED=${scenario}`,
         "deno",
         "run",
+        "--unstable-worker-options",
         "-A",
         "scripts/tests/browser.ts",
         `--project=${info.project.name}`,

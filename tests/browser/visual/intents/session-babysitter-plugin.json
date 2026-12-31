@@ -1,0 +1,55 @@
+{
+  "schema": 2,
+  "issue": "session-babysitter-plugin",
+  "reason": "The per-server Plugins section increases Settings content height; Settings CTA captures now join the scroll owner's settled idle state.",
+  "changes": [
+    {
+      "scene": "cta-activate-account",
+      "width": 1280,
+      "region": "scrollbar-thumb",
+      "expect": "Capture the Settings scrollbar after scrolling has settled, with content height including the Plugins section."
+    },
+    {
+      "scene": "cta-add-server",
+      "width": 1280,
+      "region": "scrollbar-thumb",
+      "expect": "Capture the Settings scrollbar after scrolling has settled, with content height including the Plugins section."
+    },
+    {
+      "scene": "cta-add-server",
+      "width": 1280,
+      "region": "settings-scroll-content",
+      "expect": "The Plugins section below Targets changes content at the bottom of the scrolled Settings viewport."
+    },
+    {
+      "scene": "cta-complete-sign-in",
+      "width": 1280,
+      "region": "scrollbar-thumb",
+      "expect": "Capture the Settings scrollbar after scrolling has settled, with content height including the Plugins section."
+    },
+    {
+      "scene": "cta-connect-provider",
+      "width": 1280,
+      "region": "scrollbar-thumb",
+      "expect": "Capture the Settings scrollbar after scrolling has settled, with content height including the Plugins section."
+    },
+    {
+      "scene": "cta-remove-account",
+      "width": 1280,
+      "region": "scrollbar-thumb",
+      "expect": "Capture the Settings scrollbar after scrolling has settled, with content height including the Plugins section."
+    },
+    {
+      "scene": "cta-rename-account",
+      "width": 1280,
+      "region": "scrollbar-thumb",
+      "expect": "Capture the Settings scrollbar after scrolling has settled, with content height including the Plugins section."
+    },
+    {
+      "scene": "cta-start-sign-in",
+      "width": 1280,
+      "region": "scrollbar-thumb",
+      "expect": "Capture the Settings scrollbar after scrolling has settled, with content height including the Plugins section."
+    }
+  ]
+}

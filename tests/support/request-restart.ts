@@ -106,6 +106,7 @@ export async function qualifyRequestRestart(compiled: boolean): Promise<void> {
       compiled ? binary : Deno.execPath(),
       compiled ? [] : [
         "run",
+        "--unstable-worker-options",
         "--allow-net",
         "--allow-read",
         "--allow-write",

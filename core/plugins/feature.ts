@@ -246,6 +246,9 @@ export class PluginFeature implements FrameSource {
     this.controlSource.publish();
   }
   async start(): Promise<void> {
+    await this.#discoverCatalog();
+    if (this.#closed) return;
+    this.#publish();
     const result = await this.#probeSandbox();
     this.#allowed = result.allowed;
     this.#notice = result.allowed ? undefined : sandboxNotice;
@@ -256,11 +259,14 @@ export class PluginFeature implements FrameSource {
       this.options.statePath,
     );
   }
-  async #refresh(): Promise<void> {
-    if (this.#closed) return;
+  async #discoverCatalog(): Promise<void> {
     this.#entries = await this.catalog.discover((source, id) =>
       this.policy.policy(source, id)
     );
+  }
+  async #refresh(): Promise<void> {
+    if (this.#closed) return;
+    await this.#discoverCatalog();
     if (this.#closed) return;
     for (const status of this.host.statuses()) {
       const entry = this.#entry(status.source, status.pluginId);
@@ -537,6 +543,7 @@ export class PluginFeature implements FrameSource {
     return () => {};
   }
   content(id: string, event: ContentOp): void {
+    if (event.op === "session.selection") this.actions.selectionChanged(id);
     const session = this.#sessions.get(id);
     if (!session) return;
     if (event.op === "session.selection") session.selection = event.selection;

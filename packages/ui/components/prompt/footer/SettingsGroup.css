@@ -12,3 +12,8 @@
   display: inline-flex;
   flex-shrink: 0;
 }
+.otk-prompt-context:has(.otk-composer-plugin-slot ~ .otk-composer-plugin-slot) {
+  flex-wrap: wrap;
+  --composer-model-min: min(4.5rem, 100%);
+  --composer-model-basis: var(--composer-model-min);
+}
