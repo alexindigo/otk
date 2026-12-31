@@ -24,6 +24,7 @@ type DeepPartial<T> = {
 export function sourceSidecarArgs(container?: boolean): string[] {
   return [
     "run",
+    "--unstable-worker-options",
     "--allow-net",
     "--allow-read",
     "--allow-write",

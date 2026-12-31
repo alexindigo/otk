@@ -696,7 +696,9 @@ async function eventMatrix(
   }[] = [];
   const add = (
     kind: string,
-    next: (i: number) => Exclude<ServerFrame, { t: "session.outbox" }>,
+    next: (i: number) => Exclude<ServerFrame, { t: "session.outbox" }> & {
+      sessionID?: string;
+    },
     owned?: string[],
     shown?: (i: number) => Promise<void>,
     notices?: boolean,
@@ -821,7 +823,9 @@ async function eventMatrix(
     if (!frame) throw new Error(`Missing ${kind} specimen`);
     return frame;
   };
-  const replay = <K extends Exclude<ServerFrame["t"], "session.outbox">>(
+  const replay = <
+    K extends Exclude<ServerFrame["t"], "session.outbox" | "plugins.controls">,
+  >(
     kind: K,
   ) => add(kind, () => latest(kind));
   // Warm duplicates and receipts whose lease has already retired are
@@ -1012,15 +1016,15 @@ async function eventMatrix(
       userPluginsAllowed: false,
       plugins: [],
     };
-  });
+  }, [".otk-composer-plugin-slot"]);
   add("plugins.controls", function pluginControls(i) {
     return {
       t: "plugins.controls",
-      sessionID: null,
+      sessionID: id,
       catalogRevision: i + 1,
       controls: [],
     };
-  });
+  }, [".otk-composer-plugin-slot"]);
   add(
     "execution.conflict",
     (i) => ({

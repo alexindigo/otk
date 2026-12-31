@@ -7,6 +7,7 @@ import {
   type WebSocketRoute,
 } from "@playwright/test";
 import { checksAnsweredQuestionInWorkLog } from "../../support/visual-answered-driver.ts";
+import { settleSettingsScroll } from "../../support/visual-settings-scroll.ts";
 import { parseWsTestFrame } from "../../support/ws-frame.ts";
 import type { TestState } from "../fixtures/test-state.ts";
 import { wire } from "../fixtures/wire.ts";
@@ -229,6 +230,13 @@ async function captureCanonical(
       try {
         await ready();
         await settle(page);
+        await settleSettingsScroll(
+          scene,
+          width,
+          async function waitForSettingsIdle(selector) {
+            await expect(page.locator(selector)).toHaveCount(0);
+          },
+        );
         const mapping = registry.frames[`${scene}@${width}`];
         const measured: Region[] = mapping?.["compaction-token-count"]
           ? [...ids, "compaction-token-count"]

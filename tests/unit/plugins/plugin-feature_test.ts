@@ -53,7 +53,7 @@ import type { SessionEntityListener } from "../../../core/features/inbox.ts";
 import { RpcRegistry } from "../../../core/ws/registry.ts";
 import type { RequestExecution } from "../../../core/requests/types.ts";
 import { stub } from "../core/rpc_test.ts";
-import { tempDir, test } from "../../support/resources.ts";
+import { bounded, tempDir, test } from "../../support/resources.ts";
 import { writePlugin } from "./fixtures.ts";
 import { fixturePage } from "../../support/message-pages.ts";
 
@@ -137,7 +137,7 @@ function input(on: boolean) {
     on,
   };
 }
-async function fixture(user = false) {
+async function fixture(user = false, autoStart = true) {
   const root = await tempDir("plugin-feature-");
   const builtin = join(root, "builtin"), state = join(root, "state");
   await writePlugin(builtin);
@@ -223,8 +223,10 @@ async function fixture(user = false) {
     authority = current;
     return reconcile(current);
   };
-  await feature.start();
-  await feature.bridge.idle();
+  if (autoStart) {
+    await feature.start();
+    await feature.bridge.idle();
+  }
   async function toggle(
     on: boolean,
     expectedRevision?: number,
@@ -291,6 +293,50 @@ async function fixture(user = false) {
     },
   };
 }
+
+test("startup publishes discovered catalog before the sandbox probe completes", async () => {
+  await using f = await fixture(false, false);
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<{
+    allowed: boolean;
+    positive: boolean;
+    denied: boolean;
+  }>();
+  f.feature.options.host!.probe = function heldProbe() {
+    entered.resolve();
+    return release.promise;
+  };
+  const frames: ServerFrame[] = [];
+  const detach = f.feature.catalogSource.listen((frame) => frames.push(frame));
+  const starting = f.feature.start();
+  try {
+    await bounded("sandbox probe entered", entered.promise);
+    const snapshot = f.feature.snapshotCatalog();
+    assertEquals(
+      snapshot.plugins.map((
+        plugin,
+      ) => [plugin.pluginId, plugin.name, plugin.status]),
+      [
+        ["example", "Example", "starting"],
+      ],
+    );
+    assertEquals(snapshot.userPluginsAllowed, false);
+    assert(
+      frames.some((frame) =>
+        frame.t === "plugins.snapshot" &&
+        frame.plugins[0]?.pluginId === "example"
+      ),
+    );
+    assertEquals(f.workers.length, 0);
+    const list = await f.rpc.dispatch("plugins.list", {}) as typeof snapshot;
+    assertEquals(list.plugins[0].name, "Example");
+  } finally {
+    release.resolve({ allowed: true, positive: true, denied: true });
+    await starting;
+    detach();
+  }
+  assertEquals(f.feature.snapshotCatalog().plugins[0].status, "ready");
+});
 
 test("PluginFeature owns global catalog and per-socket synchronous exact-view controls", async () => {
   await using f = await fixture();

@@ -27,7 +27,8 @@
       "picker-scale_test.ts",
       "v2-boundaries-native_test.ts",
       "v2-catalogs_test.ts",
-      "send-delivery_test.ts"
+      "send-delivery_test.ts",
+      "plugin-babysitter_test.ts"
     ],
     "messages": [
       "bounded_history_test.ts",
@@ -88,7 +89,8 @@
       "v2-actions_test.ts",
       "v2-notices-native_test.ts",
       "v2-shell-activity_test.ts",
-      "helper-delivery_test.ts"
+      "helper-delivery_test.ts",
+      "plugin-babysitter_test.ts"
     ],
     "menus": [
       "commands_test.ts",
@@ -176,6 +178,18 @@
     "terminal"
   ],
   "browserOwners": [
+    {
+      "area": "composer",
+      "owners": [
+        "core/plugins/feature.ts",
+        "core/plugins/supervision-bridge.ts",
+        "packages/protocol/plugins.ts",
+        "packages/client/plugins.ts",
+        "packages/ui/components/PluginControlButton.tsx",
+        "packages/ui/features/settings/PluginsSettings.tsx"
+      ],
+      "specs": ["tests/browser/behavior/composer/plugin-babysitter.spec.ts"]
+    },
     {
       "area": "rag",
       "owners": [
@@ -444,6 +458,12 @@
     }
   ],
   "rules": [
+    {
+      "id": 29,
+      "pattern": "^core/plugins/|^plugins/|^packages/(protocol|client)/plugins\\.ts$|^packages/ui/(components/PluginControlButton\\.tsx|features/settings/PluginsSettings\\.tsx)$",
+      "areas": ["composer", "attention", "menus"],
+      "themes": "style"
+    },
     {
       "id": 13,
       "pattern": "^packages/(ui|client)/.*[Tt]erminal|^packages/ui/terminal/|^tests/browser/behavior/terminal/",
