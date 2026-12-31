@@ -30,6 +30,7 @@ import {
 import { Portal } from "@solidjs/web";
 import {
   DEFAULT_PREFS,
+  entityRequiresVisibility,
   instanceLabel,
   type Preferences,
   randomID,
@@ -41,6 +42,7 @@ import {
   CommandHub,
   type ConfirmActionOptions,
   conversationPane,
+  createSessionMapPreferences,
   type Draft,
   type DraftChange,
   drainCancelInstance,
@@ -62,6 +64,7 @@ import {
   type Selection,
   type ServerResources,
   sessionKey,
+  sessionMapFilterCounts,
   shellTitle,
   taskHomeOutcome,
   taskMapReadout,
@@ -230,6 +233,7 @@ import ContextMenu from "../components/ContextMenu.tsx";
 import type { SessionContextTarget } from "../features/session-context.ts";
 import DeletedSession from "../components/DeletedSession.tsx";
 import DiscoveredPage from "../components/DiscoveredPage.tsx";
+import { sessionMapSummary } from "../components/session-map-presentation.ts";
 import {
   deletedFacts,
   placeInstanceStatuses,
@@ -270,6 +274,7 @@ export default function Shell(
     legacyTextSize?: unknown;
   },
 ): import("solid-js").Element {
+  const mapPreferences = createSessionMapPreferences(solidState);
   const { parts, panels, tools } = useUiRegistries();
   const confirmCommand = (message: string, options?: ConfirmActionOptions) =>
     confirmAction(commands, message, options);
@@ -1443,6 +1448,8 @@ export default function Shell(
                                     navigation.selectDiscovered(owner, page)}
                                   mapOpen={navigation.state.discoveredPage ===
                                     true}
+                                  mapHome={!conversationScope() &&
+                                    !!navigation.taskNavigation.current().task}
                                   onFollow={navigation.followMembership}
                                   taskEdit={actions.taskEdit}
                                   createOffer={navigation.createOffer}
@@ -1576,6 +1583,10 @@ export default function Shell(
                                           task()!.id,
                                         ).state
                                         : { tag: "unsupported" },
+                                      inbox(owner.sidecarId).openedMarks(
+                                        owner.directory,
+                                      ),
+                                      resources.entities(owner.sidecarId),
                                     );
                                   const mapSession = (id: string) => {
                                     const outcome = home();
@@ -1596,8 +1607,61 @@ export default function Shell(
                                       ),
                                       opened: inbox(owner.sidecarId)
                                         .openedMarks(owner.directory).has(id),
+                                      active: entityRequiresVisibility(
+                                        resources.entities(owner.sidecarId)
+                                          .get(entityKey("session", id)),
+                                      ),
                                     };
                                   };
+                                  const mapScope = () =>
+                                    JSON.stringify([
+                                      owner.sidecarId,
+                                      owner.directory,
+                                      task()?.id ?? null,
+                                    ]);
+                                  const taskSessions = () => {
+                                    const outcome = home();
+                                    return outcome.kind === "map"
+                                      ? outcome.sessions.value ?? []
+                                      : [];
+                                  };
+                                  const emptyTask = () => {
+                                    const outcome = home();
+                                    return outcome.kind === "map" &&
+                                      outcome.empty;
+                                  };
+                                  const taskCounts = () =>
+                                    task()
+                                      ? sessionMapFilterCounts(
+                                        task()!,
+                                        [task()!],
+                                        taskSessions(),
+                                      )
+                                      : undefined;
+                                  const mapFilters = () =>
+                                    mapPreferences.filters(
+                                      mapScope(),
+                                      emptyTask(),
+                                      taskCounts()?.closedCount ?? 0,
+                                    );
+                                  const projectMap = createMemo(() =>
+                                    task()
+                                      ? undefined
+                                      : resources.projectSessionMapCollection(
+                                        owner,
+                                        "",
+                                        mapFilters(),
+                                      )
+                                  );
+                                  const filterCounts = () =>
+                                    task()
+                                      ? sessionMapFilterCounts(
+                                        task()!,
+                                        [task()!],
+                                        taskSessions(),
+                                        mapFilters(),
+                                      )
+                                      : projectMap()!.filterCounts;
                                   return (
                                     <Show
                                       when={navigation.state.discoveredPage ||
@@ -1638,23 +1702,56 @@ export default function Shell(
                                                 owner,
                                                 task()!.id,
                                               ).refresh,
+                                              mapFilters(),
                                             )
                                             : resources
                                               .projectSessionMapCollection(
                                                 owner,
                                                 query,
+                                                mapFilters(),
                                               )}
                                         map={{
                                           get title() {
                                             return task()
-                                              ? `${task()!.name} - Session map`
+                                              ? task()!.name
                                               : "Session map";
                                           },
                                           get description() {
-                                            return task()
-                                              ? "Sessions in this task, including closed and archived sessions. Open or reopen one, or start a new session here."
-                                              : "Opened tasks and sessions, followed by discovered sessions that have not been assigned to a task.";
+                                            return sessionMapSummary(
+                                              task()?.name,
+                                              emptyTask(),
+                                              filterCounts().closedCount,
+                                              mapFilters().showClosed,
+                                            );
                                           },
+                                          get filters() {
+                                            return mapFilters();
+                                          },
+                                          get back() {
+                                            return task()
+                                              ? commands.control(
+                                                "project.session-map",
+                                                undefined,
+                                                {
+                                                  target: owner,
+                                                  shown: () => true,
+                                                  unshown:
+                                                    "The project Session map did not open.",
+                                                  recovery:
+                                                    "Try opening the Session map again.",
+                                                },
+                                              )
+                                              : undefined;
+                                          },
+                                          get counts() {
+                                            return filterCounts();
+                                          },
+                                          onToggle: (name) =>
+                                            mapPreferences.toggle(
+                                              mapScope(),
+                                              name,
+                                              mapFilters(),
+                                            ),
                                           get newLabel() {
                                             return task()
                                               ? "New session in this task"

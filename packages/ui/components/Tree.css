@@ -10,6 +10,9 @@
 .otk-tree-node {
   min-inline-size: 0;
 }
+.otk-tree-node.is-map {
+  --tree-height: calc(40 * var(--otk-unit));
+}
 :where(.otk-tree-node) {
   --tree-row-gap: 0px;
 }
