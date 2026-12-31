@@ -25,6 +25,10 @@ import {
   taskEntityID,
   type TaskRecord,
 } from "@otk/protocol";
+import {
+  readRememberedTaskSessions,
+  writeRememberedTaskSessions,
+} from "../tabs.ts";
 
 Deno.test("tab faces expose the same title with an accessible count when supplied", () => {
   assertEquals(tabFace({ kind: "task", title: "Release" }), {
@@ -83,6 +87,304 @@ const model = () =>
   createTabs(() => {
     throw Error("No promotion");
   });
+
+function rememberedStorage(): Storage {
+  const values = new Map<string, string>();
+  return {
+    get length() {
+      return values.size;
+    },
+    clear: () => values.clear(),
+    key: (index) => [...values.keys()][index] ?? null,
+    getItem: (key) => values.get(key) ?? null,
+    setItem: (key, value) => void values.set(key, value),
+    removeItem: (key) => void values.delete(key),
+  };
+}
+
+Deno.test("task last-selected session survives a fresh tabs owner after reload", () => {
+  const storage = rememberedStorage();
+  const input = {
+    directory: "/p",
+    entries: [entry("first"), entry("last")],
+    inbox: inbox([task("task", ["first", "last"])]),
+  };
+  const sources = {
+    input: () => input,
+    session: (id: string) => Promise.resolve(entry(id)),
+    opened: () => new Map([["first", {}], ["last", {}]]),
+    rememberedStorage: { storage, key: "project" },
+  };
+  const before = createTabs(
+    () => Promise.reject(Error("No promotion")),
+    undefined,
+    sources,
+  );
+  before.update(input);
+  before.observeSelection("last");
+  before.stop();
+  const after = createTabs(
+    () => Promise.reject(Error("No promotion")),
+    undefined,
+    sources,
+  );
+  try {
+    after.update(input);
+    assertEquals(after.rememberedFor("task"), "last");
+    assertEquals(after.sessionFor("task"), "last");
+    after.select({ kind: "task", id: "task" });
+    assertEquals(after.state.sessionID, "last");
+  } finally {
+    after.stop();
+  }
+});
+
+Deno.test("remembered task helpers round-trip validated bounded entries without Discovered", () => {
+  const storage = rememberedStorage();
+  const entries = new Map<string, { id: string; closeRevision?: number }>(
+    Array.from({ length: 205 }, (_, index) =>
+      [
+        `task-${index}`,
+        { id: `session-${index}`, closeRevision: index },
+      ] as const),
+  );
+  entries.set("discovered", { id: "external", closeRevision: 0 });
+  writeRememberedTaskSessions(storage, "project", entries);
+  assertEquals(
+    [...readRememberedTaskSessions(storage, "project")],
+    [...entries].slice(5, -1),
+  );
+  assertEquals(readRememberedTaskSessions(storage, "other"), new Map());
+  // Reading independently-written input has the same bound.
+  storage.setItem("project", JSON.stringify([...entries]));
+  assertEquals(readRememberedTaskSessions(storage, "project").size, 200);
+  storage.setItem(
+    "project",
+    JSON.stringify([
+      ["valid", { id: "session" }],
+      ["discovered", { id: "external" }],
+      ["", { id: "empty-task" }],
+      ["empty-session", { id: "" }],
+      ["bad-revision", { id: "session", closeRevision: "1" }],
+      ["negative", { id: "session", closeRevision: -1 }],
+      ["fractional", { id: "session", closeRevision: 1.5 }],
+      ["null", null],
+      ["array", []],
+      ["extra", { id: "session" }, "ignored"],
+      ["missing"],
+      null,
+      ["valid", { id: "latest", closeRevision: 2, extra: true }],
+    ]),
+  );
+  assertEquals([...readRememberedTaskSessions(storage, "project")], [
+    ["valid", { id: "latest", closeRevision: 2 }],
+  ]);
+});
+
+Deno.test("remembered task helpers tolerate absent, blocked and corrupt storage", () => {
+  const entries = new Map([["task", { id: "last" }]]);
+  assertEquals(readRememberedTaskSessions(null, "project"), new Map());
+  writeRememberedTaskSessions(null, "project", entries);
+  const blocked = {
+    ...rememberedStorage(),
+    getItem() {
+      throw new DOMException("Blocked", "SecurityError");
+    },
+    setItem() {
+      throw new DOMException("Full", "QuotaExceededError");
+    },
+  };
+  assertEquals(readRememberedTaskSessions(blocked, "project"), new Map());
+  writeRememberedTaskSessions(blocked, "project", entries);
+  const storage = rememberedStorage();
+  for (const corrupt of ["{", "null", "{}", "42", '"string"']) {
+    storage.setItem("project", corrupt);
+    assertEquals(readRememberedTaskSessions(storage, "project"), new Map());
+  }
+});
+
+Deno.test("tabs keep live selection usable without readable or writable remembered storage", () => {
+  const corrupt = rememberedStorage();
+  corrupt.setItem("project", "{");
+  const blocked = {
+    ...rememberedStorage(),
+    getItem() {
+      throw new DOMException("Blocked", "SecurityError");
+    },
+    setItem() {
+      throw new DOMException("Full", "QuotaExceededError");
+    },
+  };
+  for (const storage of [null, corrupt, blocked]) {
+    const input = {
+      directory: "/p",
+      entries: [entry("first"), entry("last")],
+      inbox: inbox([task("task", ["first", "last"])]),
+    };
+    const tabs = createTabs(
+      () => Promise.reject(Error("No promotion")),
+      undefined,
+      {
+        input: () => input,
+        session: (id) => Promise.resolve(entry(id)),
+        opened: () => new Map([["first", {}], ["last", {}]]),
+        rememberedStorage: { storage, key: "project" },
+      },
+    );
+    try {
+      tabs.update(input);
+      assertEquals(tabs.sessionFor("task"), "first");
+      tabs.observeSelection("last");
+      assertEquals(tabs.sessionFor("task"), "last");
+    } finally {
+      tabs.stop();
+    }
+  }
+});
+
+for (const invalid of ["closed", "deleted", "detached", "revision"] as const) {
+  Deno.test(`reloaded task falls back when remembered member is ${invalid}`, () => {
+    const storage = rememberedStorage();
+    writeRememberedTaskSessions(
+      storage,
+      "project",
+      new Map([
+        ["task", { id: "last", closeRevision: 1 }],
+      ]),
+    );
+    const record = {
+      ...task(
+        "task",
+        invalid === "detached" ? ["first"] : ["first", "last", "reopen"],
+      ),
+      closeRevision: invalid === "revision" ? 2 : 1,
+      reopenSession: invalid === "revision" ? "reopen" : undefined,
+    };
+    const input = {
+      directory: "/p",
+      entries: [
+        entry("first"),
+        {
+          ...entry("last"),
+          ...(invalid === "deleted" && {
+            deleted: { at: 1, how: "provider" as const },
+          }),
+        },
+        entry("reopen"),
+      ],
+      inbox: inbox([record]),
+    };
+    const tabs = createTabs(
+      () => Promise.reject(Error("No promotion")),
+      undefined,
+      {
+        input: () => input,
+        session: (id) => Promise.resolve(entry(id)),
+        opened: () =>
+          new Map(
+            (invalid === "closed"
+              ? ["first", "reopen"]
+              : ["first", "last", "reopen"])
+              .map((id) => [id, {}]),
+          ),
+        rememberedStorage: { storage, key: "project" },
+      },
+    );
+    try {
+      tabs.update(input);
+      const expected = invalid === "revision" ? "reopen" : "first";
+      assertEquals(tabs.sessionFor("task"), expected);
+      tabs.select({ kind: "task", id: "task" });
+      assertEquals(tabs.state.sessionID, expected);
+    } finally {
+      tabs.stop();
+    }
+  });
+}
+
+Deno.test("closing a session or task clears its persisted remembered choice", () => {
+  for (const closeTask of [false, true]) {
+    const storage = rememberedStorage();
+    const input = {
+      directory: "/p",
+      entries: [entry("first"), entry("last")],
+      inbox: inbox([task("task", ["first", "last"])]),
+    };
+    const sources = {
+      input: () => input,
+      session: (id: string) => Promise.resolve(entry(id)),
+      opened: () => new Map([["first", {}], ["last", {}]]),
+      rememberedStorage: { storage, key: "project" },
+    };
+    const before = createTabs(
+      () => Promise.reject(Error("No promotion")),
+      undefined,
+      sources,
+    );
+    before.update(input);
+    before.observeSelection("last");
+    if (closeTask) {
+      input.inbox.tasks = [{
+        ...input.inbox.tasks[0],
+        closed: true,
+        closeRevision: 1,
+      }];
+      before.update(input);
+    } else before.close("last");
+    assertEquals(readRememberedTaskSessions(storage, "project"), new Map());
+    before.stop();
+    const after = createTabs(
+      () => Promise.reject(Error("No promotion")),
+      undefined,
+      sources,
+    );
+    try {
+      after.update(input);
+      assertEquals(after.rememberedFor("task"), undefined);
+      assertEquals(after.sessionFor("task"), closeTask ? undefined : "first");
+    } finally {
+      after.stop();
+    }
+  }
+});
+
+Deno.test("live remembered choices retain the latest 200 task interactions", () => {
+  const storage = rememberedStorage();
+  const records = Array.from(
+    { length: 201 },
+    (_, index) => task(`task-${index}`, [`session-${index}`]),
+  );
+  const input = {
+    directory: "/p",
+    entries: records.map((record) => entry(record.sessions[0])),
+    inbox: inbox(records),
+  };
+  const tabs = createTabs(
+    () => Promise.reject(Error("No promotion")),
+    undefined,
+    {
+      input: () => input,
+      session: (id) => Promise.resolve(entry(id)),
+      rememberedStorage: { storage, key: "project" },
+    },
+  );
+  try {
+    for (let index = 0; index < 200; index++) {
+      tabs.observeSelection(`session-${index}`);
+    }
+    tabs.observeSelection("session-0");
+    tabs.observeSelection("session-200");
+    assertEquals(tabs.rememberedFor("task-1"), undefined);
+    assertEquals(tabs.rememberedFor("task-0"), "session-0");
+    assertEquals(readRememberedTaskSessions(storage, "project").size, 200);
+    assertEquals(
+      readRememberedTaskSessions(storage, "project").has("task-1"),
+      false,
+    );
+  } finally {
+    tabs.stop();
+  }
+});
 
 Deno.test("the task preview contains only tasks while Discovered keeps its independent rollup", () => {
   const tabs = model();

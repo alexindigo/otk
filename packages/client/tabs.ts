@@ -42,11 +42,22 @@ import {
 } from "./task-navigation.ts";
 import { createSessionTree } from "./session-tree.ts";
 import type { DisclosureState } from "./disclosure.ts";
+import {
+  DISCOVERED_TAB,
+  readRememberedTaskSessions,
+  REMEMBERED_TASK_LIMIT,
+  type RememberedTaskSession,
+  writeRememberedTaskSessions,
+} from "./remembered-sessions.ts";
+export {
+  DISCOVERED_TAB,
+  readRememberedTaskSessions,
+  writeRememberedTaskSessions,
+} from "./remembered-sessions.ts";
 export type TabSelection = { kind: "task"; id: TaskRecord["id"] } | {
   kind: "discovered";
   sessionID?: string;
 };
-export const DISCOVERED_TAB = "discovered";
 interface TabRow {
   dependencies?: number;
   id: string;
@@ -415,6 +426,7 @@ export interface TabSources {
   title?(sessionID: string): string | undefined;
   opened?(): ReadonlyMap<string, OpenedMark>;
   taskNavigation?(path: TrailModel["path"]): TaskNavigationView | undefined;
+  rememberedStorage?: { storage: Storage | null; key: string };
 }
 export interface TabState {
   selected?: TabSelection;
@@ -532,7 +544,22 @@ export function createTabs(
     },
   };
   const promotions = new Map<string, Promise<TaskRecord>>();
-  const remembered = new Map<string, { id: string; closeRevision?: number }>();
+  const rememberedStorage = sources?.rememberedStorage;
+  const remembered = rememberedStorage
+    ? readRememberedTaskSessions(
+      rememberedStorage.storage,
+      rememberedStorage.key,
+    )
+    : new Map<string, RememberedTaskSession>();
+  function persistRemembered() {
+    if (rememberedStorage) {
+      writeRememberedTaskSessions(
+        rememberedStorage.storage,
+        rememberedStorage.key,
+        remembered,
+      );
+    }
+  }
   let awaitingTask = false;
   const taskWaiters = new Map<string, Set<(ready: boolean) => void>>();
   let selectionRevision = 0, stopped = false;
@@ -775,7 +802,23 @@ export function createTabs(
   };
   const remember = (task: TaskRecord, id: string) => {
     if (!task.closed) {
+      const saved = remembered.get(task.id);
+      if (
+        saved?.id === id && saved.closeRevision === task.closeRevision &&
+        [...remembered.keys()].filter((key) => key !== DISCOVERED_TAB).at(
+            -1,
+          ) ===
+          task.id
+      ) {
+        return;
+      }
+      remembered.delete(task.id);
       remembered.set(task.id, { id, closeRevision: task.closeRevision });
+      const keys = [...remembered.keys()].filter((key) =>
+        key !== DISCOVERED_TAB
+      );
+      if (keys.length > REMEMBERED_TASK_LIMIT) remembered.delete(keys[0]);
+      persistRemembered();
     }
   };
   const rememberedFor = (taskID: string): string | undefined => {
@@ -961,9 +1004,12 @@ export function createTabs(
       for (const task of input.inbox.tasks) {
         for (const id of task.sessions) promotions.delete(id);
       }
+      let cleared = false;
       store.update((draft) => {
         draft.revision++;
-        for (const task of tasks) if (task.closed) remembered.delete(task.id);
+        for (const task of tasks) {
+          if (task.closed && remembered.delete(task.id)) cleared = true;
+        }
         if (changedProject) {
           awaitingTask = false;
           standaloneRoute?.accept();
@@ -990,6 +1036,7 @@ export function createTabs(
           else if (inDiscovered(id)) remembered.set(DISCOVERED_TAB, { id });
         }
       });
+      if (cleared) persistRemembered();
       for (const [id, waiters] of taskWaiters) {
         if (!changedProject && !taskByID.has(id)) continue;
         taskWaiters.delete(id);
@@ -1102,9 +1149,14 @@ export function createTabs(
     close(sessionID) {
       refresh();
       selectionRevision++;
+      let cleared = false;
       for (const [task, saved] of remembered) {
-        if (saved.id === sessionID) remembered.delete(task);
+        if (saved.id === sessionID) {
+          remembered.delete(task);
+          cleared = true;
+        }
       }
+      if (cleared) persistRemembered();
       if (state.sessionID === sessionID) {
         awaitingTask = false;
         standaloneRoute?.accept();
