@@ -657,7 +657,7 @@ export async function startApplication(
         ),
       preservePromptBranch,
     );
-    registerPrompt(rpc, undefined, (id) => promptLedger.stopPending(id));
+    registerPrompt(rpc, undefined, promptLedger);
     registerStorageReconciliation(rpc, promptLedger.storageEvidence);
     sources.push(promptLedger);
     const plugins = new PluginFeature({

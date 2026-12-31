@@ -465,7 +465,8 @@ export class V2Client {
       }
       const sdkError = taggedFailure(cause);
       const tag = sdkError?._tag;
-      if (tag && settled.includes(tag)) return undefined;
+      const settledTag = settledEffectTag(sdkError, context.failure);
+      if (settledTag && settled.includes(settledTag)) return undefined;
       const known = nativeFailure(cause);
       if (known instanceof OperationFailure) throw known;
       if (
@@ -616,6 +617,13 @@ export class V2Client {
     }
   }
 }
+export function settledEffectTag(
+  sdkError: { _tag?: string } | undefined,
+  failure: { _tag?: string } | undefined,
+): string | undefined {
+  return sdkError?._tag ?? failure?._tag;
+}
+
 export function errorTag(cause: unknown): string | undefined {
   return taggedFailure(cause)?._tag;
 }

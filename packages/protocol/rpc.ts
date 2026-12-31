@@ -547,7 +547,11 @@ export interface RpcMethods
     result: null;
   };
   "session.abort": {
-    params: { sessionID: string; recoverOutbox?: true };
+    params: {
+      sessionID: string;
+      recoverOutbox?: true;
+      pendingMessageIDs?: string[];
+    };
     result: null;
   };
   "session.withdraw": {

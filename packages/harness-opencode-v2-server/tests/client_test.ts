@@ -7,12 +7,59 @@ import {
 } from "../native-failures.ts";
 import { assertEquals, assertRejects } from "@std/assert";
 import type { ActionOperation } from "../native-operation.ts";
-import { V2Client, V2HttpFailure, V2MissingSession } from "../client.ts";
+import {
+  settledEffectTag,
+  V2Client,
+  V2HttpFailure,
+  V2MissingSession,
+} from "../client.ts";
 const service = {
   endpoint: { url: "http://127.0.0.1:42" },
   version: "2.2.6",
   pid: 42,
 };
+
+Deno.test("settled effect tag prefers the SDK and falls back only to captured HTTP evidence", () => {
+  assertEquals(settledEffectTag(undefined, undefined), undefined);
+  assertEquals(
+    settledEffectTag({}, { _tag: "InboxConflictError" }),
+    "InboxConflictError",
+  );
+  assertEquals(settledEffectTag({ _tag: "SDK" }, { _tag: "HTTP" }), "SDK");
+});
+
+for (const tag of ["InboxConflictError", "UnlistedConflictError"]) {
+  Deno.test(`captured HTTP conflict ${tag} respects the exact settled allow-list`, async () => {
+    const client = new V2Client(
+      service,
+      1000,
+      new AbortController().signal,
+      () =>
+        Promise.resolve(
+          Response.json({ _tag: tag, message: "conflict" }, { status: 409 }),
+        ),
+    );
+    try {
+      const effect = () =>
+        client.effect(
+          (api) =>
+            api.session.inbox.cancel({
+              sessionID: "ses_root",
+              inboxID: "msg_target",
+            }),
+          undefined,
+          ["InboxConflictError"],
+        );
+      if (tag === "InboxConflictError") assertEquals(await effect(), undefined);
+      else {
+        const error = await assertRejects(effect, OperationFailure);
+        assertEquals(error.outcome, "rejected");
+      }
+    } finally {
+      await client.join();
+    }
+  });
+}
 
 for (
   const [label, message, reason] of [
