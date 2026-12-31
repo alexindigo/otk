@@ -18,9 +18,10 @@ export function contextMeter(
     reportedTokens(m.tokens) !== undefined
   );
   const tokens = latest && reportedTokens(latest.tokens);
-  const limit = latest &&
-    catalog?.providers.find((p) => p.id === latest.model.provider)
-      ?.models.find((m) => m.id === latest.model.model)?.contextLimit;
+  const model = latest?.model;
+  const limit = model &&
+    catalog?.providers.find((p) => p.id === model.provider)
+      ?.models.find((m) => m.id === model.model)?.contextLimit;
   return {
     ...(latest
       ? {

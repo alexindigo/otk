@@ -105,8 +105,10 @@ export function priceUsage(
     category.tokens = counts(total.tokens)[i]
   );
   for (const step of total.models) {
-    const prices = catalog?.providers.find((p) => p.id === step.model.provider)
-      ?.models.find((m) => m.id === step.model.model)?.cost;
+    const model = step.model;
+    const prices = model &&
+      catalog?.providers.find((p) => p.id === model.provider)
+        ?.models.find((m) => m.id === model.model)?.cost;
     const tokens = counts(step.tokens);
     const rates = [
       prices?.input,

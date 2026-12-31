@@ -29,7 +29,7 @@ export interface UsageMessage {
   id: string;
   sourceOrder?: number;
   turnID: string;
-  model: ModelRef;
+  model?: ModelRef;
   tokens: ReportedTokens;
   cost: number | null;
   completed: boolean;
@@ -37,7 +37,7 @@ export interface UsageMessage {
   tools?: UsageTool[];
 }
 export interface ModelUsage {
-  model: ModelRef;
+  model?: ModelRef;
   tokens: ReportedTokens;
   cost: number | null;
 }
@@ -213,10 +213,10 @@ export class UsageLedger {
   #messages = new Map<string, UsageMessage>();
   #total: Aggregate;
   #turns = new Map<string, Aggregate>();
-  #models = new Map<string, { model: ModelRef; aggregate: Aggregate }>();
+  #models = new Map<string, { model?: ModelRef; aggregate: Aggregate }>();
   #turnModels = new Map<
     string,
-    Map<string, { model: ModelRef; aggregate: Aggregate }>
+    Map<string, { model?: ModelRef; aggregate: Aggregate }>
   >();
   constructor(
     readonly sessionID: string,
@@ -250,8 +250,8 @@ export class UsageLedger {
       previous.sourceOrder === message.sourceOrder &&
       previous.completed === message.completed &&
       JSON.stringify(previous.timing) === JSON.stringify(timing) &&
-      previous.model.provider === message.model.provider &&
-      previous.model.model === message.model.model &&
+      previous.model?.provider === message.model?.provider &&
+      previous.model?.model === message.model?.model &&
       values(previous).every((value, i) => value === nextValues[i]) &&
       previous.time?.start === time?.start &&
       previous.time?.end === time?.end &&
@@ -268,7 +268,14 @@ export class UsageLedger {
         ? {}
         : { sourceOrder: message.sourceOrder }),
       turnID: message.turnID,
-      model: { provider: message.model.provider, model: message.model.model },
+      ...(message.model
+        ? {
+          model: {
+            provider: message.model.provider,
+            model: message.model.model,
+          },
+        }
+        : {}),
       cost: message.cost,
       completed: message.completed,
       time: time ? { ...time } : undefined,
@@ -314,7 +321,7 @@ export class UsageLedger {
     let models = this.#turnModels.get(message.turnID);
     if (!models) this.#turnModels.set(message.turnID, models = new Map());
     for (const map of [this.#models, models]) {
-      const key = JSON.stringify(message.model);
+      const key = JSON.stringify(message.model ?? null);
       let model = map.get(key);
       if (!model) {
         map.set(
@@ -387,7 +394,7 @@ export class UsageLedger {
       };
   }
   #modelTotals(
-    models: Map<string, { model: ModelRef; aggregate: Aggregate }>,
+    models: Map<string, { model?: ModelRef; aggregate: Aggregate }>,
   ): ModelUsage[] {
     return [...models].sort(([a], [b]) => a.localeCompare(b)).map(
       ([, item]) => {

@@ -464,8 +464,9 @@ export function messageFactToMessage(
       return projectPart(part, fact.role, fact.time.created);
     }),
   };
-  const model = fact.model &&
-    { model: fact.model.model, provider: fact.model.provider ?? "" };
+  const model = fact.model?.model.trim()
+    ? { model: fact.model.model, provider: fact.model.provider ?? "" }
+    : undefined;
   const outcome = fact.outcomeTime === undefined
     ? {}
     : { outcomeTime: fact.outcomeTime };
@@ -476,7 +477,7 @@ export function messageFactToMessage(
       ...base,
       role: "assistant",
       agent: fact.agent ?? "",
-      model: model ?? { provider: "", model: "" },
+      ...(model ? { model } : {}),
       time: {
         ...base.time,
         completed: fact.time.completed,

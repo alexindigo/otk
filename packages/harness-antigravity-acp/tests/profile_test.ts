@@ -2,7 +2,72 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import type { Call, Process } from "@otk/contract";
 import { parseJson } from "@otk/json";
-import { acpArgv, agyArgv, checkDependencies, modelsArgv } from "../profile.ts";
+import {
+  acpArgv,
+  agyArgv,
+  checkDependencies,
+  modelsArgv,
+  modelsProbeFailure,
+} from "../profile.ts";
+
+Deno.test("model probe diagnostics accept only safe helper summaries", () => {
+  const safe =
+    "Antigravity models probe failed (exit 1): authentication required.";
+  assertEquals(modelsProbeFailure(`private token\n${safe}\nsecret`), safe);
+  for (
+    const stderr of [
+      "",
+      "Bearer private-token",
+      "/private/home/.gemini/token",
+      "Antigravity models probe failed (exit 1): secret.",
+    ]
+  ) {
+    assertEquals(
+      modelsProbeFailure(stderr),
+      "Antigravity models probe returned no usable model choices.",
+    );
+  }
+});
+
+Deno.test("model probe failures summarize native stderr without exposing private output", async () => {
+  const home = await Deno.makeTempDir({
+    dir: Deno.env.get("TMPDIR"),
+    prefix: "agy-model-failure-",
+  });
+  try {
+    for (
+      const [native, reason] of [
+        ["Sign in required: private-token", "authentication required"],
+        ["Connection timeout: private-token", "network request failed"],
+        ["Unexpected: private-token", "native command failed"],
+      ]
+    ) {
+      await Deno.writeTextFile(
+        `${home}/agy`,
+        `#!/usr/bin/python3
+import sys
+print('partial\\tPrivate model output')
+sys.exit(${JSON.stringify(native)})
+`,
+        { mode: 0o700 },
+      );
+      const [command, ...args] = modelsArgv(home);
+      const output = await new Deno.Command(command, {
+        args,
+        clearEnv: true,
+        env: { PATH: `${home}:/usr/bin:/bin` },
+      }).output();
+      assertEquals(output.code, 1);
+      assertEquals(output.stdout.byteLength, 0);
+      assertEquals(
+        new TextDecoder().decode(output.stderr).trim(),
+        `Antigravity models probe failed (exit 1): ${reason}.`,
+      );
+    }
+  } finally {
+    await Deno.remove(home, { recursive: true });
+  }
+});
 
 const network = {
   SSL_CERT_FILE: "/test/network/ca.pem",
@@ -218,7 +283,10 @@ else:
       const signedOut = await execute(modelsArgv(home));
       assertEquals(signedOut.code, 1);
       assertEquals(signedOut.stdout.byteLength, 0);
-      assertEquals(signedOut.stderr.byteLength, 0);
+      assertEquals(
+        decoder.decode(signedOut.stderr).trim(),
+        "Antigravity models probe failed (exit 1): authentication required.",
+      );
       await assertRejects(
         () => Deno.stat(`${home}/.otk-antigravity/profile`),
         Deno.errors.NotFound,

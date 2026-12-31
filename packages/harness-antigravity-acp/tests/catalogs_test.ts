@@ -3,6 +3,7 @@ import { assertEquals, assertThrows } from "@std/assert";
 import { AdapterFailure } from "../acp.ts";
 import {
   configCatalog,
+  directoryChoices,
   mergeCliModels,
   mergeConfigCatalog,
   mergeVariantsByModel,
@@ -16,6 +17,70 @@ import {
   serializeConfigCatalog,
   splitCliModelEntry,
 } from "../catalogs.ts";
+
+Deno.test("ACP retains a retired selection while refreshing supported replacement choices", () => {
+  const stale = configCatalog({
+    configOptions: [{
+      id: "model",
+      category: "model",
+      type: "select",
+      currentValue: "retired-model",
+      options: [],
+    }],
+  });
+  const expected = { provider, model: "retired-model" };
+  assertEquals(selection(stale).model, expected);
+  assertEquals(
+    selection(parseConfigCatalog(serializeConfigCatalog(stale))).model,
+    expected,
+  );
+  const cli = parseCliModels("replacement\tReplacement\n")!;
+  const refreshed = mergeCliModels(stale, cli);
+  assertEquals(selection(refreshed).model, expected);
+  assertEquals(modelCatalog(refreshed).items.map((item) => item.ref.model), [
+    "replacement",
+  ]);
+  assertEquals(
+    resolveAcpSelection(refreshed, {
+      model: { provider, model: "replacement" },
+    }).model,
+    "replacement",
+  );
+  assertThrows(
+    () => resolveAcpSelection(refreshed, { model: expected }),
+    AdapterFailure,
+  );
+  assertEquals(
+    selection(
+      parseCliModels("replacement\tReplacement", "model", "retired-model"),
+    ).model,
+    expected,
+  );
+  assertEquals(
+    selection(normalizeLegacyFlatCatalog({
+      model: {
+        configId: "model",
+        selected: "retired-model",
+        values: [{ id: "replacement-high", name: "Replacement (High)" }],
+      },
+    })).model,
+    expected,
+  );
+});
+
+Deno.test("directory choices strip all session selections without mutating their source", () => {
+  const select = {
+    configId: "x",
+    selected: "session-a",
+    values: [{ id: "session-a", name: "A" }],
+  };
+  const catalog = { model: select, mode: select, thoughtLevel: select };
+  const choices = directoryChoices(catalog);
+  assertEquals(selection(choices), {});
+  assertEquals(choices.model?.values, select.values);
+  assertEquals(choices.thoughtLevel?.selected, undefined);
+  assertEquals(selection(catalog).model?.model, "session-a");
+});
 
 Deno.test("splitCliModelEntry splits effort suffixes and strips parenthetical labels", () => {
   assertEquals(

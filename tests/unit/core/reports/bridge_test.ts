@@ -27,9 +27,84 @@ import {
 import { buildMessagePage } from "../../../../core/reports/message-page.ts";
 import { TranscriptPublication } from "../../../../core/transcript-publication.ts";
 import { heldOperation } from "../../../../core/held-transcript-input.ts";
+import {
+  usageReadFacts,
+  usageSnapshot,
+} from "../../../../core/reports/hosted-reads.ts";
+import { UsageLedger } from "@otk/protocol";
 
 const session = "tstv1-a" as SessionID;
 const other = "tstv1-b" as SessionID;
+
+Deno.test("hosted usage preserves totals while normalizing missing and legacy empty models", () => {
+  const call = {
+    id: "reply",
+    turnID: "prompt",
+    tokens: { input: 2, output: 3, reasoning: 1, cache: { read: 4, write: 5 } },
+    cost: 0.5,
+    completed: true,
+  };
+  const model = { provider: "provider", model: "reported" };
+  const detail = new UsageLedger(session, [
+    call,
+    { ...call, id: "empty", model: { provider: "backend", model: " " } },
+    { ...call, id: "known", model },
+  ]).detail("prompt");
+  const facts = usageReadFacts(detail);
+  assertEquals(facts.calls.map(({ id }) => id), ["empty", "known", "reply"]);
+  assertEquals(facts.calls[0].model, { model: "" });
+  assertEquals(facts.calls[1].model, model);
+  assertEquals(facts.calls[2].model, { model: "" });
+  const restored = usageSnapshot(session, "prompt", facts, 1);
+  assertEquals(restored.calls.map(({ model }) => model), [
+    undefined,
+    model,
+    undefined,
+  ]);
+  assertEquals(restored.summary.calls, 3);
+  assertEquals(restored.summary.tokens, {
+    input: 6,
+    output: 9,
+    reasoning: 3,
+    cache: { read: 12, write: 15 },
+  });
+  assertEquals(restored.summary.cost, 1.5);
+  assertEquals(restored.summary, detail.summary);
+  const legacy = usageSnapshot(session, "prompt", {
+    calls: [{ ...facts.calls[0], model: { provider: "backend", model: "" } }],
+  }, 2);
+  assertEquals(legacy.calls[0].model, undefined);
+  assertEquals(legacy.summary.tokens, call.tokens);
+  assertEquals(legacy.summary.cost, 0.5);
+});
+
+Deno.test("assistant projection omits missing and legacy empty models", () => {
+  for (
+    const model of [undefined, { provider: "provider", model: "" }, {
+      provider: "provider",
+      model: " ",
+    }]
+  ) {
+    const message = messageFactToMessage(session, {
+      id: "reply",
+      role: "assistant",
+      model,
+      time: { created: 1 },
+      parts: [],
+    });
+    assertEquals("model" in message, false);
+  }
+  const model = { provider: "provider", model: "reported" };
+  const message = messageFactToMessage(session, {
+    id: "reported",
+    role: "assistant",
+    model,
+    time: { created: 1 },
+    parts: [],
+  });
+  assert(message.role === "assistant");
+  assertEquals(message.model, model);
+});
 
 Deno.test("message facts preserve native inbox delivery mode but not unknown modes", function () {
   const fact: MessageFact = {
