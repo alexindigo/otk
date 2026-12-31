@@ -47,14 +47,67 @@ export function matchesIfNoneMatch(
 
 /** Auth is supplied by the API middleware, before session or file lookup. */
 export class LocalFileHttp {
+  #views = new Map<string, { sessionID: string; expires: number }>();
+  static readonly viewTTL = 30 * 60 * 1000;
+  static readonly maxViews = 256;
+
   constructor(
     private readonly options: {
       files: Pick<LocalFiles, "fileBytes">;
       limits: ImageLimits;
       reads: ReadAdmission;
       directory(sessionID: string, signal: AbortSignal): Promise<string>;
+      now?: () => number;
     },
   ) {}
+
+  private mintViewToken(sessionID: string): string {
+    const now = (this.options.now ?? Date.now)();
+    for (const [token, view] of this.#views) {
+      if (view.expires <= now) this.#views.delete(token);
+    }
+    while (this.#views.size >= LocalFileHttp.maxViews) {
+      this.#views.delete(this.#views.keys().next().value!);
+    }
+    const token = Array.from(
+      crypto.getRandomValues(new Uint8Array(32)),
+      (byte) => byte.toString(16).padStart(2, "0"),
+    ).join("");
+    this.#views.set(token, { sessionID, expires: now + LocalFileHttp.viewTTL });
+    return token;
+  }
+
+  private resolveViewToken(token: string): string | undefined {
+    const view = this.#views.get(token);
+    if (!view) return;
+    if (view.expires <= (this.options.now ?? Date.now)()) {
+      this.#views.delete(token);
+      return;
+    }
+    return view.sessionID;
+  }
+
+  /** Only this GET endpoint accepts the scoped read-only bearer capability. */
+  async viewResponse(
+    request: Request,
+    signal = request.signal,
+  ): Promise<Response> {
+    if (request.method !== "GET") return rejection(405, "method");
+    const match = /\/api\/local-file-view\/([^/]+)\/(.+)$/.exec(
+      new URL(request.url).pathname,
+    );
+    if (!match) return rejection(404, "view");
+    const id = this.resolveViewToken(match[1]);
+    if (!id) return rejection(404, "view");
+    let path: string;
+    try {
+      path = "/" + decodeURIComponent(match[2]);
+      validateLocalPath(path);
+    } catch {
+      return rejection(400, "params");
+    }
+    return await this.serve(request, id, path, signal, "view");
+  }
 
   async response(
     request: Request,
@@ -71,8 +124,15 @@ export class LocalFileHttp {
     let id: string, path: string;
     try {
       if (
-        query.size !== 2 || query.getAll("session").length !== 1 ||
-        query.getAll("path").length !== 1
+        query.getAll("session").length !== 1 ||
+        query.getAll("path").length !== 1 ||
+        [...query.keys()].some((key) =>
+          !["session", "path", "raw", "download"].includes(key)
+        ) ||
+        ["raw", "download"].some((key) =>
+          query.has(key) &&
+          (query.getAll(key).length !== 1 || query.get(key) !== "1")
+        )
       ) return rejection(400, "params");
       id = sessionID({ session: query.get("session") }, "session")!;
       path = query.get("path")!;
@@ -80,6 +140,22 @@ export class LocalFileHttp {
     } catch {
       return rejection(400, "params");
     }
+    return await this.serve(
+      request,
+      id,
+      path,
+      signal,
+      query.has("raw") || query.has("download") ? "raw" : "file",
+    );
+  }
+
+  private async serve(
+    request: Request,
+    id: string,
+    path: string,
+    signal: AbortSignal,
+    mode: "file" | "raw" | "view",
+  ): Promise<Response> {
     let directory: string;
     try {
       directory = await this.options.directory(id, signal);
@@ -101,6 +177,7 @@ export class LocalFileHttp {
         path,
         this.options.limits,
         signal,
+        mode === "view",
       );
       if ("reason" in file) {
         const status = {
@@ -111,6 +188,22 @@ export class LocalFileHttp {
           binary: 415,
         };
         return rejection(status[file.reason], "file-" + file.reason);
+      }
+      if (mode === "file" && /\.(?:html?)$/i.test(file.name)) {
+        const token = this.mintViewToken(id);
+        const view = new URL(
+          "local-file-view/" + token + "/" +
+            file.resolved.split("/").slice(1).map(encodeURIComponent).join("/"),
+          request.url,
+        );
+        return new Response(null, {
+          status: 302,
+          headers: {
+            ...ERROR_HEADERS,
+            Location: view.href,
+            "Referrer-Policy": "no-referrer",
+          },
+        });
       }
       const filename = encodeURIComponent(file.name).replace(
         /[!'()*]/g,
@@ -127,6 +220,16 @@ export class LocalFileHttp {
         "Content-Disposition": "inline; filename*=UTF-8''" + filename,
         "Cache-Control": "private, no-cache",
         ETag: file.etag,
+        ...(mode === "view"
+          ? {
+            "Content-Security-Policy": file.mime === "application/pdf"
+              ? "default-src 'none'"
+              : "sandbox allow-scripts",
+            "Cross-Origin-Resource-Policy": "cross-origin",
+            "Access-Control-Allow-Origin": "*",
+            "Referrer-Policy": "no-referrer",
+          }
+          : {}),
       };
       if (matchesIfNoneMatch(request.headers.get("if-none-match"), file.etag)) {
         return new Response(null, { status: 304, headers });

@@ -42,7 +42,13 @@ const HEADER_BYTES = 256 * 1024;
 export type ImageLimits = { maxbytes: number; maxpixels: number };
 const MAX_PDF_BYTES = 25 * 1024 * 1024;
 export type LocalFileBytes =
-  | { bytes: Uint8Array<ArrayBuffer>; mime: string; name: string; etag: string }
+  | {
+    bytes: Uint8Array<ArrayBuffer>;
+    mime: string;
+    name: string;
+    resolved: string;
+    etag: string;
+  }
   | { reason: "outside" | "denied" | "missing" | "too-large" | "binary" };
 
 function inspectImage(bytes: Uint8Array, limits: ImageLimits) {
@@ -288,6 +294,35 @@ function asText(bytes: Uint8Array, partial = false) {
   } catch {
     return;
   }
+}
+
+/** Web MIME selection never changes the shared read or filesystem boundary. */
+function webAssetMime(
+  extension: string,
+  bytes: Uint8Array,
+): string | undefined {
+  const fonts: Record<string, [string, readonly number[]]> = {
+    ".woff2": ["font/woff2", [0x77, 0x4f, 0x46, 0x32]],
+    ".woff": ["font/woff", [0x77, 0x4f, 0x46, 0x46]],
+    ".ttf": ["font/ttf", [0, 1, 0, 0]],
+    ".otf": ["font/otf", [0x4f, 0x54, 0x54, 0x4f]],
+  };
+  const font = fonts[extension];
+  if (font) {
+    return font[1].every((byte, index) => bytes[index] === byte)
+      ? font[0]
+      : undefined;
+  }
+  if (asText(bytes) === undefined) return;
+  const types: Record<string, string> = {
+    ".html": "text/html",
+    ".htm": "text/html",
+    ".css": "text/css",
+    ".js": "text/javascript",
+    ".mjs": "text/javascript",
+    ".json": "application/json",
+  };
+  return types[extension] && types[extension] + "; charset=utf-8";
 }
 
 function imageMime(bytes: Uint8Array, real: string): string | undefined {
@@ -648,6 +683,7 @@ export class LocalFiles {
     path: string,
     limits: ImageLimits,
     signal?: AbortSignal,
+    renderWebAssets = false,
   ): Promise<LocalFileBytes> {
     validateLocalPath(path);
     signal?.throwIfAborted();
@@ -681,9 +717,19 @@ export class LocalFiles {
         return { reason: "missing" };
       }
       const image = inspectImage(bytes, limits);
+      const extension = extname(target.real).toLowerCase();
+      const webMime = renderWebAssets
+        ? webAssetMime(extension, bytes)
+        : undefined;
       let mime: string;
-      if (image.reason === "too-many-pixels") return { reason: "too-large" };
-      if (!image.reason) {
+      if (/^\.(?:html?)$/.test(extension) && asText(bytes) !== undefined) {
+        if (size > MAX_PREVIEW_TEXT_BYTES) return { reason: "too-large" };
+        mime = renderWebAssets
+          ? "text/html; charset=utf-8"
+          : "text/plain; charset=utf-8";
+      } else if (image.reason === "too-many-pixels") {
+        return { reason: "too-large" };
+      } else if (!image.reason) {
         if (size > limits.maxbytes) return { reason: "too-large" };
         mime = image.mime;
       } else if (
@@ -695,10 +741,13 @@ export class LocalFiles {
       ) {
         if (size > MAX_PDF_BYTES) return { reason: "too-large" };
         mime = "application/pdf";
+      } else if (webMime) {
+        if (size > MAX_PREVIEW_TEXT_BYTES) return { reason: "too-large" };
+        mime = webMime;
       } else {
         if (asText(bytes) === undefined) return { reason: "binary" };
         if (size > MAX_PREVIEW_TEXT_BYTES) return { reason: "too-large" };
-        // HTML, scripts and markdown are data, never application-origin code.
+        // Unrecognized text remains data, never application-origin code.
         mime = "text/plain; charset=utf-8";
       }
       const hash = await crypto.subtle.digest("SHA-256", bytes);
@@ -706,7 +755,13 @@ export class LocalFiles {
         Array.from(new Uint8Array(hash), (b) => b.toString(16).padStart(2, "0"))
           .join("")
       }"`;
-      return { bytes, mime, name: basename(target.lexical), etag };
+      return {
+        bytes,
+        mime,
+        name: basename(target.lexical),
+        resolved: target.real,
+        etag,
+      };
     } catch {
       signal?.throwIfAborted();
       return { reason: "missing" };

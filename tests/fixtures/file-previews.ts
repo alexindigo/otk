@@ -6,7 +6,11 @@ export const filePreviewText = Array.from(
 export const filePreviewSvg =
   '<svg xmlns="http://www.w3.org/2000/svg" width="800" height="2400"><rect width="800" height="2400" fill="orange"/></svg>';
 export const filePreviewHtml =
-  "<script>document.title='unsafe'</script><h1>Local HTML</h1>";
+  '<!doctype html><html><head><base href="../"><link rel="stylesheet" href="web/tokens.css"><script src="web/preview.js" defer></script></head><body><h1>Local HTML</h1><img src="shots/a.svg" alt="Relative drawing"></body></html>';
+export const filePreviewAssets = {
+  "web/tokens.css": "h1 { color: rgb(17, 83, 149); }",
+  "web/preview.js": 'document.documentElement.dataset.scriptLoaded = "true";',
+};
 export const filePreviewLink =
   "https://example.test/status?next=%2Fsettings&flow=fixture";
 

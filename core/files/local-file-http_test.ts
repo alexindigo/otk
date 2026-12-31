@@ -60,24 +60,35 @@ async function fixture(
       path: string,
       headers?: HeadersInit,
       session?: string,
+      raw?: boolean,
     ): Promise<Response>;
     service: LocalFileHttp;
+    advanceTime(ms: number): void;
+    removeSession(): void;
   }) => Promise<void>,
 ) {
   const root = await Deno.makeTempDir();
   const work = join(root, "work");
   await Deno.mkdir(work);
+  await Deno.mkdir(join(root, "Documents"));
+  await Deno.mkdir(join(root, "Projects"));
   const files = new LocalFiles({
     home: root,
     deny: [],
-    roots: { roots: () => [work] },
+    roots: {
+      roots: () => [work, join(root, "Documents"), join(root, "Projects")],
+    },
   });
+  let now = 0, removed = false;
   const service = new LocalFileHttp({
     files,
     limits,
     reads: new ReadAdmission(undefined, 1),
+    now: () => now,
     directory(id) {
-      if (id !== "tstv1-fixture") throw new HarnessError("session", "Missing");
+      if (id !== "tstv1-fixture" || removed) {
+        throw new HarnessError("session", "Missing");
+      }
       return Promise.resolve(work);
     },
   });
@@ -86,11 +97,17 @@ async function fixture(
       root,
       work,
       service,
-      get: (path, headers, session = "tstv1-fixture") =>
+      advanceTime: (ms) => now += ms,
+      removeSession: () => removed = true,
+      get: (path, headers, session = "tstv1-fixture", raw = false) =>
         service.response(
           new Request(
             "http://localhost/api/local-file?" +
-              new URLSearchParams({ session, path }),
+              new URLSearchParams({
+                session,
+                path,
+                ...(raw ? { raw: "1" } : {}),
+              }),
             { headers },
           ),
           cfg(),
@@ -129,7 +146,7 @@ Deno.test("local file HTTP serves images, PDF and UTF-8 data with safe headers a
     ];
     for (const [path, bytes, mime] of examples) {
       await Deno.writeFile(join(work, path), bytes);
-      const response = await get(path);
+      const response = await get(path, undefined, undefined, true);
       assertEquals(response.status, 200, path);
       assertEquals(response.headers.get("Content-Type"), mime);
       assertEquals(response.headers.get("X-Content-Type-Options"), "nosniff");
@@ -150,13 +167,23 @@ Deno.test("local file HTTP serves images, PDF and UTF-8 data with safe headers a
       for (
         const validator of [etag, "*", `"unrelated", ${etag}`, `W/${etag}`]
       ) {
-        const cached = await get(path, { "If-None-Match": validator });
+        const cached = await get(
+          path,
+          { "If-None-Match": validator },
+          undefined,
+          true,
+        );
         assertEquals(cached.status, 304, validator);
         assertEquals(cached.headers.get("ETag"), etag);
         assertEquals(await cached.text(), "");
       }
       await Deno.writeTextFile(join(work, path), "new bytes");
-      const changed = await get(path, { "If-None-Match": etag });
+      const changed = await get(
+        path,
+        { "If-None-Match": etag },
+        undefined,
+        true,
+      );
       assertEquals(changed.status, 200);
       assert(changed.headers.get("ETag") !== etag);
       await changed.body?.cancel();
@@ -213,6 +240,9 @@ Deno.test("local file HTTP rejects traversal, symlink escapes, credentials, abse
         "session=invalid&path=file.txt",
         "session=tstv1-fixture&path=a&path=b",
         "session=tstv1-fixture&path=%00",
+        "session=tstv1-fixture&path=file.txt&raw=0",
+        "session=tstv1-fixture&path=file.txt&raw=1&raw=1",
+        "session=tstv1-fixture&path=file.txt&extra=1",
       ]
     ) {
       assertEquals(
@@ -227,6 +257,159 @@ Deno.test("local file HTTP rejects traversal, symlink escapes, credentials, abse
       (await get("file.txt", { Origin: "https://other.invalid" })).status,
       403,
     );
+  }));
+
+Deno.test("HTML view redirects use encoded resolved paths and serve sandboxed HTML and web assets", () =>
+  fixture(async ({ root, work, get, service }) => {
+    const html =
+      '<base href="./"><svg width="1" height="1"></svg><h1>Preview</h1>';
+    await Deno.writeTextFile(join(work, "mock #%.HTML"), html);
+    const redirect = await get("mock #%.HTML");
+    assertEquals(redirect.status, 302);
+    const location = redirect.headers.get("Location")!;
+    const url = new URL(location);
+    assert(url.pathname.endsWith("/mock%20%23%25.HTML"));
+    assert(!url.search);
+    const htmlResponse = await service.viewResponse(new Request(location));
+    assertEquals(htmlResponse.status, 200);
+    assertEquals(
+      htmlResponse.headers.get("Content-Type"),
+      "text/html; charset=utf-8",
+    );
+    assertEquals(
+      htmlResponse.headers.get("Content-Security-Policy"),
+      "sandbox allow-scripts",
+    );
+    assertEquals(
+      htmlResponse.headers.get("Cross-Origin-Resource-Policy"),
+      "cross-origin",
+    );
+    assertEquals(htmlResponse.headers.get("Referrer-Policy"), "no-referrer");
+    assertEquals(await htmlResponse.text(), html);
+    const raw = await get("mock #%.HTML", undefined, undefined, true);
+    assertEquals(raw.headers.get("Content-Type"), "text/plain; charset=utf-8");
+    assertEquals(await raw.text(), html);
+    const examples: [string, string | Uint8Array, string][] = [
+      ["page.htm", "<h1>HTM</h1>", "text/html; charset=utf-8"],
+      ["style.css", "h1 { color: red; }", "text/css; charset=utf-8"],
+      ["app.js", "window.loaded=true;", "text/javascript; charset=utf-8"],
+      ["app.mjs", "export const ready=true;", "text/javascript; charset=utf-8"],
+      ["data.json", '{"ready":true}', "application/json; charset=utf-8"],
+      ["font.woff2", new Uint8Array([0x77, 0x4f, 0x46, 0x32, 0]), "font/woff2"],
+      ["font.woff", new Uint8Array([0x77, 0x4f, 0x46, 0x46, 0]), "font/woff"],
+      ["font.ttf", new Uint8Array([0, 1, 0, 0, 0]), "font/ttf"],
+      ["font.otf", new Uint8Array([0x4f, 0x54, 0x54, 0x4f, 0]), "font/otf"],
+      ["pixel.png", png, "image/png"],
+      ["file.pdf", "%PDF-1.7\n\0binary", "application/pdf"],
+      ["notes.txt", "plain text", "text/plain; charset=utf-8"],
+    ];
+    for (const [name, contents, mime] of examples) {
+      const bytes = typeof contents === "string"
+        ? new TextEncoder().encode(contents)
+        : contents;
+      await Deno.writeFile(join(work, name), bytes);
+      const request = new Request(new URL(name, location), {
+        headers: { Origin: "null", "Sec-Fetch-Site": "cross-site" },
+      });
+      const response = await service.viewResponse(request);
+      assertEquals(response.status, 200, name);
+      assertEquals(response.headers.get("Content-Type"), mime, name);
+      assertEquals(
+        response.headers.get("Cross-Origin-Resource-Policy"),
+        "cross-origin",
+      );
+      assertEquals(response.headers.get("Access-Control-Allow-Origin"), "*");
+      assertEquals(response.headers.get("X-Content-Type-Options"), "nosniff");
+      assertEquals(response.headers.get("Cache-Control"), "private, no-cache");
+      assertEquals(await response.bytes(), bytes);
+      const cached = await service.viewResponse(
+        new Request(request, {
+          headers: { "If-None-Match": response.headers.get("ETag")! },
+        }),
+      );
+      assertEquals(cached.status, 304);
+      assertEquals(
+        cached.headers.get("Cross-Origin-Resource-Policy"),
+        "cross-origin",
+      );
+    }
+    const documents = join(root, "Documents/communico/notes/admin-wave1");
+    const project = join(root, "Projects/communico/web");
+    await Deno.mkdir(documents, { recursive: true });
+    await Deno.mkdir(project, { recursive: true });
+    await Deno.writeTextFile(
+      join(documents, "index.html"),
+      '<base href="../../../../Projects/communico/"><link rel="stylesheet" href="web/tokens.css">',
+    );
+    await Deno.writeTextFile(join(project, "tokens.css"), "h1 { color: red }");
+    const documentView = (await get(join(documents, "index.html"))).headers.get(
+      "Location",
+    )!;
+    const base = new URL("../../../../Projects/communico/", documentView);
+    const stylesheet = await service.viewResponse(
+      new Request(new URL("web/tokens.css", base)),
+    );
+    assertEquals(stylesheet.status, 200);
+    assertEquals(
+      stylesheet.headers.get("Content-Type"),
+      "text/css; charset=utf-8",
+    );
+    assertEquals(await stylesheet.text(), "h1 { color: red }");
+  }));
+
+Deno.test("HTML view capabilities expire, are bounded, revalidate sessions and share all file deny boundaries", () =>
+  fixture(async ({ root, work, get, service, advanceTime, removeSession }) => {
+    await Deno.writeTextFile(join(work, "page.html"), "<h1>Preview</h1>");
+    await Deno.writeTextFile(join(work, ".envrc"), "private");
+    await Deno.writeTextFile(join(root, "outside.css"), "private");
+    await Deno.symlink(join(root, "outside.css"), join(work, "escape.css"));
+    await Deno.writeFile(join(work, "fake.png"), new Uint8Array([0, 0xff]));
+    const location = (await get("page.html")).headers.get("Location")!;
+    const view = (path: string) =>
+      service.viewResponse(new Request(new URL(path, location)));
+    for (
+      const [path, status] of [
+        [".envrc", 403],
+        ["escape.css", 403],
+        ["../outside.css", 403],
+        ["fake.png", 415],
+        ["missing", 404],
+        ["bad%00.css", 400],
+      ] as const
+    ) {
+      const response = await view(path);
+      assertEquals(response.status, status, path);
+      assert(!(await response.text()).includes(root));
+    }
+    assertEquals(
+      (await service.viewResponse(
+        new Request(
+          location.replace(/local-file-view\/[^/]+/, "local-file-view/invalid"),
+        ),
+      )).status,
+      404,
+    );
+    assertEquals(
+      (await service.viewResponse(new Request(location, { method: "POST" })))
+        .status,
+      405,
+    );
+    advanceTime(LocalFileHttp.viewTTL);
+    assertEquals(
+      (await service.viewResponse(new Request(location))).status,
+      404,
+    );
+    const first = (await get("page.html")).headers.get("Location")!;
+    let last = first;
+    for (let i = 0; i < LocalFileHttp.maxViews; i++) {
+      last = (await get("page.html")).headers.get("Location")!;
+    }
+    assertEquals((await service.viewResponse(new Request(first))).status, 404);
+    const active = await service.viewResponse(new Request(last));
+    assertEquals(active.status, 200);
+    await active.body?.cancel();
+    removeSession();
+    assertEquals((await service.viewResponse(new Request(last))).status, 404);
   }));
 
 Deno.test("local-file and inline-image reads share bounded FIFO admission and abort queued reads", async () => {

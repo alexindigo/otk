@@ -5,13 +5,14 @@ import { openSession } from "../../fixtures/wire.ts";
 import { previewFrame } from "../../pages/file-paths.ts";
 import { contextMenu, pick, rightClick } from "../../pages/menus.ts";
 import { filePreviewFiles } from "../../../fixtures/file-previews.ts";
+import type { Frame, Page } from "@playwright/test";
 
 // The full Chromium headless mode includes the built-in PDF viewer; the
 // headless-shell executable intentionally downloads PDFs instead.
 test.use({ profile: "contract-menus-files", channel: "chromium" });
 
 test(
-  "menus.2425-file-tabs-serve-images-text-html-and-pdf-without-session-actions",
+  "menus.2425-file-tabs-serve-images-text-and-pdf-without-session-actions",
   {
     tag: ["@menus", "@isolated"],
   },
@@ -21,7 +22,6 @@ test(
       const [path, mime] of [
         ["notes/plan.md", "text/plain; charset=utf-8"],
         ["shots/a.svg", "image/svg+xml"],
-        ["notes/page.html", "text/plain; charset=utf-8"],
         ["notes/file.pdf", "application/pdf"],
       ] as const
     ) {
@@ -105,6 +105,116 @@ test(
         await tab.close();
       }
     }
+  },
+);
+
+async function expectRenderedHtml(view: Frame | Page, embedded: boolean) {
+  await expect(view.getByRole("heading", { name: "Local HTML" })).toBeVisible();
+  await expect(view.getByRole("heading", { name: "Local HTML" }))
+    .toHaveCSS("color", "rgb(17, 83, 149)");
+  await expect(view.locator("html")).toHaveAttribute(
+    "data-script-loaded",
+    "true",
+  );
+  await expect(view.getByRole("img", { name: "Relative drawing" }))
+    .toHaveJSProperty("naturalWidth", 800);
+  expect(
+    await view.evaluate((embedded) => {
+      const refused = (read: () => unknown) => {
+        try {
+          read();
+          return false;
+        } catch (error) {
+          return error instanceof DOMException &&
+            error.name === "SecurityError";
+        }
+      };
+      return {
+        origin: globalThis.origin,
+        cookie: refused(() => document.cookie),
+        storage: refused(() => localStorage.getItem("otk-preview-isolation")),
+        indexedDB: refused(() => indexedDB.open("otk-preview-isolation")),
+        parent: embedded ? refused(() => parent.document.title) : true,
+        opener: globalThis.opener === null,
+      };
+    }, embedded),
+  ).toEqual({
+    origin: "null",
+    cookie: true,
+    storage: true,
+    indexedDB: true,
+    parent: true,
+    opener: true,
+  });
+}
+
+test(
+  "menus.2434-html-preview-and-new-tab-render-relative-assets-with-opaque-origins",
+  { tag: ["@menus", "@isolated"] },
+  async ({ isolatedState: state, page, context }) => {
+    await page.setViewportSize({ width: 1700, height: 1250 });
+    await openSession(state, page, "tstv1-otk");
+    await page.evaluate(() =>
+      localStorage.setItem("otk-preview-isolation", "private")
+    );
+    const failedAssets: string[] = [];
+    context.on("requestfailed", (request) => {
+      if (request.url().includes("/api/local-file-view/")) {
+        failedAssets.push(request.url());
+      }
+    });
+    const link = page.getByRole("button", {
+      name: "notes/page.html",
+      exact: true,
+    });
+    await rightClick(page, link);
+    await pick(page, "Open preview");
+    const dialog = page.getByRole("dialog", { name: "page.html", exact: true });
+    await previewFrame(dialog);
+    const iframe = dialog.locator("iframe.otk-file-preview-frame");
+    await expect(iframe).toHaveAttribute("sandbox", "allow-scripts");
+    expect((await iframe.boundingBox())!.height).toBeGreaterThan(650);
+    await expect.poll(() =>
+      page.frames().some((frame) =>
+        frame.url().includes("/api/local-file-view/")
+      )
+    ).toBe(true);
+    const frame = page.frames().find((frame) =>
+      frame.url().includes("/api/local-file-view/")
+    )!;
+    await expectRenderedHtml(frame, true);
+    const view = await context.request.get(frame.url(), {
+      headers: { Origin: "null" },
+    });
+    expect(view.headers()["content-security-policy"]).toBe(
+      "sandbox allow-scripts",
+    );
+    expect(view.headers()["cross-origin-resource-policy"]).toBe("cross-origin");
+    await dialog.getByRole("button", { name: "Source", exact: true }).click();
+    await expect(dialog.locator("iframe")).toHaveCount(0);
+    await expect(dialog.locator(".otk-file-preview-code")).toContainText(
+      "<!doctype html>",
+    );
+    await dialog.getByRole("button", { name: "Preview", exact: true }).click();
+    await expect(iframe).toBeVisible();
+    await page.keyboard.press("Escape");
+    await page.getByRole("button", { name: "notes/page.html:2", exact: true })
+      .click();
+    await expect(dialog.getByRole("button", { name: "Source", exact: true }))
+      .toHaveAttribute("aria-pressed", "true");
+    await expect(dialog.locator("iframe")).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    await rightClick(page, link);
+    const opened = context.waitForEvent("page");
+    await pick(page, "Open in new tab");
+    const tab = await opened;
+    try {
+      await expect(tab).toHaveURL(/\/api\/local-file-view\/[^/]+\//);
+      await expectRenderedHtml(tab, false);
+    } finally {
+      await tab.close();
+    }
+    expect(failedAssets).toEqual([]);
   },
 );
 
