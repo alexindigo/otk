@@ -19,6 +19,9 @@ export const sessionOwnersMigrations: FeatureMigrations = {
   }, {
     version: 2,
     sql: new URL("./migrations/session-owners/002.sql", import.meta.url),
+  }, {
+    version: 3,
+    sql: new URL("./migrations/session-owners/003.sql", import.meta.url),
   }],
 };
 
