@@ -104,7 +104,8 @@ export interface SessionMapFilterCounts {
   subsessionCount: number;
   hiddenSubCounts: Map<string, number>;
 }
-/** Unopened native discoveries differ from explicitly closed views. */
+/** Archived roots and idle roots explicitly lacking an open mark (opened: false)
+ * live under Closed (N); active attention keeps unarchived roots visible. */
 export function sessionMapClosed(
   session: Pick<SessionMapSession, "archived" | "opened" | "active">,
 ): boolean {

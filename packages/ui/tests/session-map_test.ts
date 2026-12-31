@@ -182,6 +182,45 @@ Deno.test("the page owns its only Session map title while session views keep the
   assertEquals(showSessionMapCrumb(false), false);
 });
 
+Deno.test("Add to task anchors to the always-mounted task strip even on a fresh map home", async () => {
+  const tabs = await Deno.readTextFile(
+    new URL("../components/ProjectTabs.tsx", import.meta.url),
+  );
+  const strip = tabs.slice(
+    tabs.indexOf('class="otk-task-strip"'),
+    tabs.indexOf('aria-label="Tasks"'),
+  );
+  assertStringIncludes(strip, "ref={(node) => pickerAnchor = node}");
+  const breadcrumb = tabs.slice(
+    tabs.indexOf("<Show when={!props.mapOpen && !props.mapHome}>"),
+  );
+  assertEquals(breadcrumb.includes("pickerAnchor ="), false);
+  assertStringIncludes(tabs, "const origin = trigger ?? pickerAnchor;");
+  assertStringIncludes(tabs, "if (captured) startPicker(captured);");
+});
+
+Deno.test("task home owns attention for both map counts and rendered rows, without a freshness gate", async () => {
+  const shell = await Deno.readTextFile(
+    new URL("../shell/Shell.tsx", import.meta.url),
+  );
+  const compact = shell.replace(/\s+/g, "");
+  assertMatch(
+    compact,
+    /openedMarks\(owner\.directory,?\),resources\.entities\(owner\.sidecarId\),?\)/,
+  );
+  assertStringIncludes(
+    compact,
+    'outcome.kind==="map"?outcome.sessions.value??[]:[]',
+  );
+  assertStringIncludes(compact, "taskMapReadout(home(),query,");
+  const metadata = shell.slice(
+    shell.indexOf("const mapSession ="),
+    shell.indexOf("const mapScope ="),
+  );
+  assertStringIncludes(metadata, "entityRequiresVisibility(");
+  assertEquals(metadata.includes(".isStale"), false);
+});
+
 Deno.test("map sections and task bands have no lamps; toolbar and page title share one heading", async () => {
   const rows = await Deno.readTextFile(
     new URL("../components/ProjectSessions.tsx", import.meta.url),

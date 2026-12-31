@@ -2,6 +2,7 @@
 import { assertEquals } from "@std/assert";
 import {
   createDisclosures,
+  createEntityStateStore,
   createSessionMapPreferences,
   openSessionMapSession,
   projectSessionMap,
@@ -16,6 +17,7 @@ import {
   taskMapRows,
 } from "@otk/client";
 import { projectSessionHierarchy, type TaskRecord } from "@otk/protocol";
+import { presentedEntity } from "../entity-state.ts";
 
 const task: TaskRecord = {
   id: "feats",
@@ -420,6 +422,89 @@ Deno.test("task map borrows current opened marks so automatic history stops afte
     ["closed"],
   );
 });
+
+for (const attention of ["working", "blocked", "finished"] as const) {
+  Deno.test(`task map counts and rendered rows retain ${attention} roots across stale attention`, () => {
+    const currentTask = { ...task, sessions: ["active", "idle"] };
+    const listed = ["active", "idle"].map((id) => ({
+      id,
+      title: id,
+      directory: task.directory,
+      timeCreated: 1,
+      active: false,
+    }));
+    const hierarchy = projectSessionHierarchy(listed, [currentTask]);
+    const members = listed.map((row) => ({
+      ...row,
+      hierarchy: hierarchy.get(row.id),
+    }));
+    let state = attention as typeof attention | "none";
+    const entities = createEntityStateStore({
+      read: () => ({
+        "session:active": presentedEntity("session", "active", state),
+      }),
+    });
+    try {
+      for (const stale of [false, true]) {
+        entities.stale(stale);
+        assertEquals(entities.isStale, stale);
+        const home = taskHomeOutcome(
+          currentTask,
+          [],
+          { tag: "ready", value: members },
+          new Map(),
+          entities,
+        );
+        if (home.kind !== "map") throw new Error("Expected task map");
+        assertEquals(home.sessions.value?.map((row) => [row.id, row.active]), [
+          ["active", true],
+          ["idle", false],
+        ]);
+        assertEquals(
+          sessionMapFilterCounts(
+            currentTask,
+            [currentTask],
+            home.sessions.value ?? [],
+          ).closedCount,
+          1,
+        );
+        assertEquals(
+          taskMapReadout(home, "", undefined, {
+            showClosed: false,
+            showSubsessions: false,
+          })
+            .value?.filter((row) => row.kind === "session").map((row) =>
+              row.id
+            ),
+          ["active"],
+        );
+        assertEquals(sessionMapFace(home.sessions.value?.[0]), {
+          status: "",
+          action: "Open",
+        });
+      }
+      state = "none";
+      entities.stale(false);
+      const settled = taskHomeOutcome(
+        currentTask,
+        [],
+        { tag: "ready", value: members },
+        new Map(),
+        entities,
+      );
+      assertEquals(
+        taskMapReadout(settled, "", undefined, {
+          showClosed: false,
+          showSubsessions: false,
+        })
+          .value?.filter((row) => row.kind === "session"),
+        [],
+      );
+    } finally {
+      entities.stop();
+    }
+  });
+}
 
 Deno.test("explicit Map Reopen unarchives only after accepted Open; closed Open and refusal never unarchive", async () => {
   const calls: string[] = [];

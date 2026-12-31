@@ -1586,6 +1586,7 @@ export default function Shell(
                                       inbox(owner.sidecarId).openedMarks(
                                         owner.directory,
                                       ),
+                                      resources.entities(owner.sidecarId),
                                     );
                                   const mapSession = (id: string) => {
                                     const outcome = home();
@@ -1606,13 +1607,10 @@ export default function Shell(
                                       ),
                                       opened: inbox(owner.sidecarId)
                                         .openedMarks(owner.directory).has(id),
-                                      active:
-                                        !resources.entities(owner.sidecarId)
-                                          .isStale &&
-                                        entityRequiresVisibility(
-                                          resources.entities(owner.sidecarId)
-                                            .get(entityKey("session", id)),
-                                        ),
+                                      active: entityRequiresVisibility(
+                                        resources.entities(owner.sidecarId)
+                                          .get(entityKey("session", id)),
+                                      ),
                                     };
                                   };
                                   const mapScope = () =>
@@ -2791,11 +2789,12 @@ export default function Shell(
                     sidecars.state.list.find((entry) => entry.id === id)}
                   entities={resources.entities}
                   detail={permissionNotificationDetail}
-                  onMore={() => void saveLayout({
-                    rightCollapsed: false,
-                    rightView: "sessions",
-                  })
-                    .catch(fail)}
+                  onMore={() =>
+                    void saveLayout({
+                      rightCollapsed: false,
+                      rightView: "sessions",
+                    })
+                      .catch(fail)}
                 />
               </Portal>
             </Show>

@@ -3263,10 +3263,9 @@ export function createServerResources(o: {
       const sessions = [...known.values()].map((session) => ({
         ...session,
         opened: opened.has(session.id),
-        active: !entities.isStale &&
-          entityRequiresVisibility(
-            entities.get(entityKey("session", session.id)),
-          ),
+        active: entityRequiresVisibility(
+          entities.get(entityKey("session", session.id)),
+        ),
       }));
       const map = projectSessionMap(
         input,

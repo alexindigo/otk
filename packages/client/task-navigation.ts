@@ -275,12 +275,14 @@ export type TaskHomeOutcome =
   };
 
 /** A selected all-closed task is a task home, never an unselected project.
- * Retain helpers as branch context; the shared projection owns visibility. */
+ * Retain helpers as branch context; the shared projection owns visibility.
+ * Counts and rows borrow last-known attention even while the link is stale. */
 export function taskHomeOutcome(
   task: TaskRecord | undefined,
   openedMembers: readonly Pick<TaskMember, "id">[],
   allMembers: CatalogState<readonly SessionMapSession[]>,
   opened?: Pick<ReadonlyMap<string, unknown>, "has">,
+  entities?: Pick<EntityStateStore, "get">,
 ): TaskHomeOutcome {
   if (!task) return { kind: "unselected" };
   if (openedMembers.length) {
@@ -294,6 +296,9 @@ export function taskHomeOutcome(
   ).map((session) => ({
     ...session,
     opened: opened ? opened.has(session.id) : session.opened ?? false,
+    active: entities
+      ? entityRequiresVisibility(entities.get(entityKey("session", session.id)))
+      : session.active,
   }));
   const sessions: ReadState<SessionMapSession[]> = allMembers.tag === "failed"
     ? { tag: "failed", cause: allMembers.cause, value }

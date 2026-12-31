@@ -1992,6 +1992,78 @@ for (const source of ["task", "project"] as const) {
   });
 }
 
+for (const attention of ["working", "blocked", "finished"] as const) {
+  Deno.test(`Project Map keeps last-known ${attention} roots visible through a disconnect`, () => {
+    const f = fixture(), project = { sidecarId: "local", directory: "/p" };
+    try {
+      f.resources.scope(project);
+      const epoch = f.connections.get("local")!.viewEpoch;
+      const root = entry("session");
+      f.receive("local", {
+        t: "index.snapshot",
+        rev: 0,
+        epoch,
+        entries: [{
+          ...root,
+          hierarchy: projectSessionHierarchy([root], metadata().tasks).get(
+            root.id,
+          ),
+        }],
+      });
+      f.receive("local", {
+        t: "inbox.snapshot",
+        epoch,
+        generation: "attention",
+        revision: 0,
+        inbox: {
+          ...metadata(),
+          entities: {
+            "session:session": {
+              ...presentedEntity("session", "session", attention),
+            },
+          },
+        },
+      });
+      for (const disconnected of [false, true]) {
+        f.store.update((draft) => {
+          draft.list[0].status = disconnected ? "reconnecting" : "connected";
+        });
+        assertEquals(f.resources.entities("local").isStale, disconnected);
+        const map = f.resources.projectSessionMapCollection(project);
+        assertEquals(
+          map.value?.filter((row) => row.kind === "session").map((row) =>
+            row.id
+          ),
+          ["session"],
+        );
+        assertEquals(map.filterCounts.closedCount, 0);
+      }
+      f.store.update((draft) => {
+        draft.list[0].status = "connected";
+      });
+      f.receive("local", {
+        t: "inbox.snapshot",
+        epoch,
+        generation: "attention",
+        revision: 1,
+        inbox: {
+          ...metadata(),
+          entities: {
+            "session:session": {
+              ...presentedEntity("session", "session", "none"),
+            },
+          },
+        },
+      });
+      const map = f.resources.projectSessionMapCollection(project);
+      assertEquals(map.value?.filter((row) => row.kind === "session"), []);
+      assertEquals(map.filterCounts.closedCount, 1);
+    } finally {
+      f.resources.stop();
+    }
+  });
+}
+
 Deno.test("Task Map resource shares acquisition, learns archive metadata and exposes failed reads for exact retry", async () => {
   const f = fixture(), project = { sidecarId: "local", directory: "/p" };
   const task = metadata().tasks[0];

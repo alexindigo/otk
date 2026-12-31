@@ -618,6 +618,7 @@ export default function ProjectTabs(props: {
     >
       <div
         class="otk-task-strip"
+        ref={(node) => pickerAnchor = node}
         role="tablist"
         aria-label="Tasks"
       >
@@ -769,7 +770,6 @@ export default function ProjectTabs(props: {
         <div
           class="otk-breadcrumb-row"
           data-trail-kind={discoveredSelected() ? "discovered" : "task"}
-          ref={(node) => pickerAnchor = node}
         >
           <div class="otk-crumb-primary">
             <Show when={!discoveredSelected() && props.openAdapterSettings}>
