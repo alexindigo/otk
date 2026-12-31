@@ -220,6 +220,7 @@ export {
   type DraftChange,
   draftEditorDirty,
   draftHasInput,
+  draftHasUnsentContent,
   type DraftRecovery,
   type Drafts,
   type DraftSendCapture,
@@ -227,6 +228,7 @@ export {
   recalledPromptDraft,
   replaceDraftContent,
 } from "./drafts.ts";
+export * from "./draft-attention.ts";
 export { sendDiagnostic } from "./diagnostics.ts";
 export * from "./branch-history.ts";
 export * from "./branch-draft-labels.ts";

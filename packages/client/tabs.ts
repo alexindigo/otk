@@ -60,6 +60,7 @@ export type TabSelection = { kind: "task"; id: TaskRecord["id"] } | {
 };
 interface TabRow {
   dependencies?: number;
+  unsentDrafts?: number;
   id: string;
   title: string;
   sessions: string[];
@@ -93,6 +94,36 @@ export function projectTabStrip(
   const rows = items.filter((item) => item.kind === "task");
   const tasks: readonly PendingTaskTab[] = preview?.(rows) ?? rows;
   return { tasks, tabs: tasks };
+}
+
+/** Build a strip tab for a client-side pending draft task using the shared
+ * entity store so its amber lamp and tooltip track unsent composer content. */
+export function projectDraftStripTab(
+  draft: import("./task-navigation.ts").PendingTaskMember,
+  entities: EntityStateStore,
+  order: number,
+): ProjectStripTab {
+  const entity = entities.isStale
+    ? undefined
+    : entities.get(entityKey("session", draft.id));
+  const status = entity?.state ?? "none";
+  return {
+    kind: "task",
+    id: draft.id,
+    title: draft.name ?? draft.label,
+    sessions: [],
+    status,
+    lamp: { state: status },
+    dependencies: entity?.dependencies,
+    unsentDrafts: entity?.unsentDrafts,
+    task: {
+      id: draft.id,
+      directory: draft.target.directory,
+      name: draft.name ?? draft.label,
+      order,
+      sessions: [],
+    },
+  };
 }
 
 export type SessionMapSession = SessionStructure & {
@@ -444,7 +475,7 @@ export interface ClientTabs {
   discovered(): DiscoveredTab | undefined;
   taskMembers(id: string): readonly Pick<
     import("./task-navigation.ts").TaskMember,
-    "id" | "title" | "lamp" | "dependencies"
+    "id" | "title" | "lamp" | "dependencies" | "unsentDrafts"
   >[];
   subscribe(listener: (state: TabState) => void): () => void;
   tabs(): InboxTab[];
@@ -675,12 +706,14 @@ export function createTabs(
       const entity = stale ? undefined : replica.get(key);
       const status = entity?.state ?? "none",
         dependencies = entity?.dependencies,
+        unsentDrafts = entity?.unsentDrafts,
         working = entityWorking(entity);
       const previous = taskRows.get(task.id);
       if (
         previous && sameTask(previous.task, task) &&
         previous.title === task.name &&
         previous.status === status && previous.dependencies === dependencies &&
+        previous.unsentDrafts === unsentDrafts &&
         !!previous.lamp.working === working &&
         sameItems(previous.sessions, roots)
       ) return previous;
@@ -694,6 +727,7 @@ export function createTabs(
         status,
         lamp: working ? { state: status, working: true } : { state: status },
         dependencies,
+        unsentDrafts,
       };
     });
     if (changed) {
@@ -722,7 +756,11 @@ export function createTabs(
     const roots = discoveredMembership(replica, keys);
     const sessions = [...roots.keys()];
     const count = sessions.length;
-    if (!count) return aggregate = undefined;
+    const unsentDrafts = replica.isStale ? undefined : keys.reduce(
+      (sum, key) => sum + (replica.get(key)?.unsentDrafts ?? 0),
+      0,
+    ) || undefined;
+    if (!count && !unsentDrafts) return aggregate = undefined;
     const publication = combinedLamp(replica, keys);
     const dependencies = replica.isStale ? undefined : keys.reduce(
       (sum, key) => sum + (replica.get(key)?.dependencies ?? 0),
@@ -732,6 +770,7 @@ export function createTabs(
       aggregate?.count === count && aggregate.status === publication.state &&
       !!aggregate.lamp.working === !!publication.working &&
       aggregate.dependencies === dependencies &&
+      aggregate.unsentDrafts === unsentDrafts &&
       aggregate.sessions.every((id) => roots.has(id))
     ) return aggregate;
     return aggregate = {
@@ -743,6 +782,7 @@ export function createTabs(
       status: publication.state,
       lamp: publication,
       dependencies,
+      unsentDrafts,
     };
   }
   const ancestry = () => {
@@ -923,6 +963,7 @@ export function createTabs(
             ? { state: value?.state ?? "none", working: true }
             : { state: value?.state ?? "none" },
           dependencies: value?.dependencies,
+          unsentDrafts: value?.unsentDrafts,
         };
       }) ?? [];
     },

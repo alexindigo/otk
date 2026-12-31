@@ -251,6 +251,20 @@ export function createServerSessionRows(o: {
       get discoveredLamp() {
         return combinedLamp(entities, scopes);
       },
+      get discoveredDependencies() {
+        if (entities.isStale) return undefined;
+        return scopes.reduce(
+          (sum, key) => sum + (entities.get(key)?.dependencies ?? 0),
+          0,
+        ) || undefined;
+      },
+      get discoveredUnsentDrafts() {
+        if (entities.isStale) return undefined;
+        return scopes.reduce(
+          (sum, key) => sum + (entities.get(key)?.unsentDrafts ?? 0),
+          0,
+        ) || undefined;
+      },
       get discovered() {
         let indexed = discoveredTrees.get(tree!);
         if (!indexed) discoveredTrees.set(tree!, indexed = createSessionTree());

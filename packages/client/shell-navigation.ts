@@ -1864,7 +1864,10 @@ export function createShellNavigation(o: {
       (resources.server(target.sidecarId)?.connectionVersion ?? 0) ===
         connection;
     let previewed = !!attempt.previewed;
-    const preferred = lastLocation(target)?.sessionID;
+    const preferred = explicitAttention
+      ? resources.draftSessionForProject?.(target) ??
+        lastLocation(target)?.sessionID
+      : lastLocation(target)?.sessionID;
     if (preferred && !explicitAttention) {
       const remembered = attempt.remembered = {
         sidecarId: target.sidecarId,

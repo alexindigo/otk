@@ -126,6 +126,8 @@ export interface EntityState {
   openedAt?: number;
   /** Running PTYs; separate from the session's own native activity. */
   dependencies?: number;
+  /** Sessions with unsent composer drafts contributing to this entity's amber lamp. */
+  unsentDrafts?: number;
   /** Live terminals owned by this session, independent of dock visibility. */
   terminals?: { count: number; running: number };
   /** Aggregate work evidence, even when another state wins the lamp (D78). */
@@ -165,11 +167,33 @@ export const discoveredRoot = (
 export const entityKey = (kind: EntityKind, id: string): string =>
   `${kind}:${id}`;
 
+const ENTITY_KINDS: ReadonlySet<string> = new Set<EntityKind>([
+  "session",
+  "task",
+  "checkout",
+  "project",
+  "program",
+  "archive",
+  "global",
+]);
+
+/** Inverse of `entityKey`; returns undefined for unrecognized keys. */
+export function parseEntityKey(
+  key: string,
+): readonly [EntityKind, string] | undefined {
+  const separator = key.indexOf(":");
+  if (separator <= 0) return undefined;
+  const kind = key.slice(0, separator);
+  if (!ENTITY_KINDS.has(kind)) return undefined;
+  return [kind as EntityKind, key.slice(separator + 1)];
+}
+
 /** Whether an entity carries a non-idle lamp, dependency, or count. */
 export function entityHasActiveLamp(value: EntityState | undefined): boolean {
   return !!value && (
     value.state !== "none" ||
     (value.dependencies ?? 0) > 0 ||
+    (value.unsentDrafts ?? 0) > 0 ||
     value.liveWork === true ||
     value.counts.blocked > 0 ||
     value.counts.working > 0 ||
@@ -193,6 +217,7 @@ export function entityRequiresVisibility(
 ): boolean {
   return !!value && (value.state !== "none" ||
     (value.dependencies ?? 0) > 0 ||
+    (value.unsentDrafts ?? 0) > 0 ||
     (value.evidence?.helper !== undefined &&
       value.evidence.helper !== "opened"));
 }

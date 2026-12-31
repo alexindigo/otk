@@ -4,9 +4,11 @@ import {
   entityHasActiveLamp,
   entityKey,
   type EntityKind,
+  entityRequiresVisibility,
   type EntityState,
   type InboxOp,
   type InboxSnapshot,
+  parseEntityKey,
 } from "../mod.ts";
 
 const counts = { blocked: 1, working: 0, finished: 0, unseen: 0 };
@@ -25,6 +27,7 @@ Deno.test("active lamp evidence includes counts, dependencies and concurrent wor
   const evidence: Partial<EntityState>[] = [
     { state: "working" },
     { dependencies: 1 },
+    { unsentDrafts: 1 },
     { liveWork: true },
     ...(["blocked", "working", "finished", "unseen"] as const).map((key) => ({
       counts: { ...idle.counts, [key]: 1 },
@@ -37,6 +40,27 @@ Deno.test("active lamp evidence includes counts, dependencies and concurrent wor
       JSON.stringify(facts),
     );
   }
+  assertEquals(entityRequiresVisibility(idle), false);
+  assertEquals(entityRequiresVisibility({ ...idle, unsentDrafts: 1 }), true);
+});
+
+Deno.test("parseEntityKey reverses entityKey and rejects invalid keys", () => {
+  const kinds: EntityKind[] = [
+    "session",
+    "task",
+    "checkout",
+    "project",
+    "program",
+    "archive",
+    "global",
+  ];
+  for (const kind of kinds) {
+    const id = "with:colon/path";
+    assertEquals(parseEntityKey(entityKey(kind, id)), [kind, id]);
+  }
+  assertEquals(parseEntityKey("unknown:id"), undefined);
+  assertEquals(parseEntityKey("nocolon"), undefined);
+  assertEquals(parseEntityKey(":leading"), undefined);
 });
 
 Deno.test("entity keys preserve kind and opaque identity without path normalization", () => {
