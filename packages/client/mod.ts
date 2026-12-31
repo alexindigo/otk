@@ -46,6 +46,7 @@ export {
   entityFacts,
   type EntityFactSources,
   type EntityIdentity,
+  entityPillLabel,
   helperOpenLabel,
   helperPreview,
   OPEN_HELPER,

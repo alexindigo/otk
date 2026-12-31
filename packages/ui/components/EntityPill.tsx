@@ -5,7 +5,9 @@ import { createEffect, createMemo, Show } from "solid-js";
 import {
   type ActionControl,
   type EntityFacts,
+  entityPillLabel,
   entityTimeValue,
+  formatAssistantModelLabel,
   hashFor,
   helperPreview,
   label,
@@ -104,158 +106,165 @@ export default function EntityPill(
       sidecarId: commands.context().sidecar ?? "local",
       sessionID: id,
     });
+  const pillLabel = () => entityPillLabel(title());
   return (
-    <Popover
-      tooltip={props.helper
-        ? "Opens the helper's session."
-        : props.reference
-        ? target()
-          ? "Session reference - open the referenced conversation."
-          : "Session reference - no conversation context to open it from."
-        : `${title()} details - pin this preview open.`}
-      label={props.reference ? title() : `${title()} details`}
-      triggerLabel={helper()?.label}
-      class={props.reference ? "otk-entity otk-entity-reference" : "otk-entity"}
-      triggerClass="otk-entity-pill otk-pill-surface"
-      trigger={
-        <>
-          <Show when={props.reference?.known && target()}>
-            {(selection) => (
-              <span class="otk-entity-lamp">
-                <StatusLight
-                  state={lamp(
-                    props.reference?.entities,
-                    entityKey("session", selection().sessionID),
-                  )}
-                  running={lampRunning(
-                    props.reference?.entities,
-                    entityKey("session", selection().sessionID),
-                  )}
-                  small
-                />
+    <Show when={pillLabel()}>
+      {(visibleLabel) => (
+        <Popover
+          tooltip={props.helper
+            ? "Opens the helper's session."
+            : props.reference
+            ? target()
+              ? "Session reference - open the referenced conversation."
+              : "Session reference - no conversation context to open it from."
+            : `${visibleLabel()} details - pin this preview open.`}
+          label={props.reference ? visibleLabel() : `${visibleLabel()} details`}
+          triggerLabel={helper()?.label}
+          class={props.reference
+            ? "otk-entity otk-entity-reference"
+            : "otk-entity"}
+          triggerClass="otk-entity-pill otk-pill-surface"
+          trigger={
+            <>
+              <Show when={props.reference?.known && target()}>
+                {(selection) => (
+                  <span class="otk-entity-lamp">
+                    <StatusLight
+                      state={lamp(
+                        props.reference?.entities,
+                        entityKey("session", selection().sessionID),
+                      )}
+                      running={lampRunning(
+                        props.reference?.entities,
+                        entityKey("session", selection().sessionID),
+                      )}
+                      small
+                    />
+                  </span>
+                )}
+              </Show>
+              <span class="otk-control-label">{visibleLabel()}</span>
+            </>
+          }
+          title={props.helper ? "Helper session" : visibleLabel()}
+          size={props.helper ? undefined : "content"}
+          place={props.helper ? "row" : undefined}
+          preview
+          pinOnClick={!target()}
+          href={href()}
+          onActivate={target() && activate}
+          panelRole={props.reference ? "tooltip" : undefined}
+          copySource={props.reference?.sourceID}
+        >
+          <Show when={props.reference}>
+            {(reference) => (
+              <span>
+                {reference().known
+                  ? reference().sourceID
+                  : "Session details are not available yet."}
               </span>
             )}
           </Show>
-          <span class="otk-control-label">{title()}</span>
-        </>
-      }
-      title={props.helper ? "Helper session" : title()}
-      size={props.helper ? undefined : "content"}
-      place={props.helper ? "row" : undefined}
-      preview
-      pinOnClick={!target()}
-      href={href()}
-      onActivate={target() && activate}
-      panelRole={props.reference ? "tooltip" : undefined}
-      copySource={props.reference?.sourceID}
-    >
-      <Show when={props.reference}>
-        {(reference) => (
-          <span>
-            {reference().known
-              ? reference().sourceID
-              : "Session details are not available yet."}
-          </span>
-        )}
-      </Show>
-      <Show when={props.facts}>
-        {(facts) => (
-          <>
-            <dl class="otk-entity-facts">
-              <dt>Agent</dt>
-              <dd>{helper()?.agent ?? title()}</dd>
-              <Show when={facts().model}>
-                {(model) => (
-                  <>
-                    <dt>Model</dt>
-                    <dd>{model().provider} / {model().model}</dd>
-                  </>
-                )}
-              </Show>
-              <Show when={work()}>
-                {(value) => (
-                  <>
-                    <dt>{facts().reply ? "This reply" : "This tool"}</dt>
-                    <dd>
-                      <TimeValue
-                        value={entityTimeValue(
-                          value().working,
-                          facts().reply?.explanation,
-                        )}
-                      />
-                    </dd>
-                    <Show when={value().completed.known}>
-                      {
-                        <>
-                          <dt>Completed</dt>
-                          <dd>
-                            <Clock at={value().completed.value!} />
-                          </dd>
-                        </>
-                      }
-                    </Show>
-                  </>
-                )}
-              </Show>
-              <Show when={facts().session.id}>
-                {(id) => (
-                  <>
-                    <dt>Session</dt>
-                    <dd>
-                      <Show
-                        when={helper()}
-                        fallback={facts().session.title ?? id()}
-                      >
-                        {(value) => (
+          <Show when={props.facts}>
+            {(facts) => (
+              <>
+                <dl class="otk-entity-facts">
+                  <dt>Agent</dt>
+                  <dd>{helper()?.agent ?? visibleLabel()}</dd>
+                  <Show when={formatAssistantModelLabel(facts().model)}>
+                    {(modelLabel) => (
+                      <>
+                        <dt>Model</dt>
+                        <dd>{modelLabel()}</dd>
+                      </>
+                    )}
+                  </Show>
+                  <Show when={work()}>
+                    {(value) => (
+                      <>
+                        <dt>{facts().reply ? "This reply" : "This tool"}</dt>
+                        <dd>
+                          <TimeValue
+                            value={entityTimeValue(
+                              value().working,
+                              facts().reply?.explanation,
+                            )}
+                          />
+                        </dd>
+                        <Show when={value().completed.known}>
+                          {
+                            <>
+                              <dt>Completed</dt>
+                              <dd>
+                                <Clock at={value().completed.value!} />
+                              </dd>
+                            </>
+                          }
+                        </Show>
+                      </>
+                    )}
+                  </Show>
+                  <Show when={facts().session.id}>
+                    {(id) => (
+                      <>
+                        <dt>Session</dt>
+                        <dd>
                           <Show
-                            when={value().title ? open() : undefined}
-                            fallback="Not loaded yet"
+                            when={helper()}
+                            fallback={facts().session.title ?? id()}
                           >
-                            {(action) => (
-                              <ActionButton
-                                action={action()}
-                                href={helperHref(id())}
-                                class="otk-control-label"
-                                title={value().title}
+                            {(value) => (
+                              <Show
+                                when={value().title ? open() : undefined}
+                                fallback="Not loaded yet"
                               >
-                                {value().title}
-                              </ActionButton>
+                                {(action) => (
+                                  <ActionButton
+                                    action={action()}
+                                    href={helperHref(id())}
+                                    class="otk-control-label"
+                                    title={value().title}
+                                  >
+                                    {value().title}
+                                  </ActionButton>
+                                )}
+                              </Show>
                             )}
                           </Show>
-                        )}
-                      </Show>
-                    </dd>
-                  </>
-                )}
-              </Show>
-              <Show when={facts().session.id}>
-                {(_id) => (
-                  <>
-                    <dt>Session now</dt>
-                    <dd class="otk-entity-status">
-                      <Show when={!props.helper}>
-                        <StatusLight
-                          state={state()}
-                          running={running()}
-                          small
-                        />
-                      </Show>
-                      {helper()?.status ?? label(state())}
-                    </dd>
-                  </>
-                )}
-              </Show>
-            </dl>
-            <Show when={open()}>
-              {(action) => (
-                <ActionButton action={action()} class="otk-pill">
-                  Open
-                </ActionButton>
-              )}
-            </Show>
-          </>
-        )}
-      </Show>
-    </Popover>
+                        </dd>
+                      </>
+                    )}
+                  </Show>
+                  <Show when={facts().session.id}>
+                    {(_id) => (
+                      <>
+                        <dt>Session now</dt>
+                        <dd class="otk-entity-status">
+                          <Show when={!props.helper}>
+                            <StatusLight
+                              state={state()}
+                              running={running()}
+                              small
+                            />
+                          </Show>
+                          {helper()?.status ?? label(state())}
+                        </dd>
+                      </>
+                    )}
+                  </Show>
+                </dl>
+                <Show when={open()}>
+                  {(action) => (
+                    <ActionButton action={action()} class="otk-pill">
+                      Open
+                    </ActionButton>
+                  )}
+                </Show>
+              </>
+            )}
+          </Show>
+        </Popover>
+      )}
+    </Show>
   );
 }

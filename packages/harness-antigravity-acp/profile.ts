@@ -128,6 +128,7 @@ def models(executable, root, fd, relative_path):
         # Never expose native output: it can include credentials or private paths.
         detail = stderr.decode('utf-8', errors='replace').lower()
         reason = ('authentication required' if any(word in detail for word in ('sign in', 'sign-in', 'unauthenticated', 'unauthorized'))
+                  else 'no available models returned before timeout' if 'available models' in detail and any(word in detail for word in ('timeout', 'timed out'))
                   else 'network request failed' if any(word in detail for word in ('network', 'connect', 'timeout', 'timed out'))
                   else 'native command failed')
         print('Antigravity models probe failed (exit ' + str(code) + '): ' + reason + '.', file=sys.stderr)
@@ -190,7 +191,7 @@ export function modelsArgv(home: string): readonly [string, ...string[]] {
 /** Accept only the profile helper's allowlisted diagnostic, never raw stderr. */
 export function modelsProbeFailure(stderr: string): string {
   const safe =
-    /^Antigravity models probe failed \(exit -?\d+\): (?:authentication required|network request failed|native command failed)\.$/m
+    /^Antigravity models probe failed \(exit -?\d+\): (?:authentication required|no available models returned before timeout|network request failed|native command failed)\.$/m
       .exec(stderr)?.[0];
   return safe ?? "Antigravity models probe returned no usable model choices.";
 }

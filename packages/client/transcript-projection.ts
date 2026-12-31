@@ -30,6 +30,7 @@ import {
   projectTurnPathCollapse,
   type TurnPathCollapseState,
 } from "./turn-path-collapse.ts";
+import { normalizedReplyAgent } from "./message-presentation.ts";
 
 export interface TranscriptReply {
   key: string;
@@ -1257,7 +1258,9 @@ export function createTranscriptProjection(): TranscriptProjection {
       indexParts(message);
     }
     const segment = segmentByID.get(message.id);
-    const agent = message.role === "assistant" ? message.agent : undefined;
+    const agent = message.role === "assistant"
+      ? normalizedReplyAgent(message.agent)
+      : undefined;
     const model = message.role === "assistant" ? message.model : undefined;
     const time = message.role === "assistant" ? message.time : undefined;
     const created = message.time.created;

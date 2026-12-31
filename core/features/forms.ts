@@ -1,27 +1,193 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { withHarnessFailure } from "../requests/harness-failure.ts";
+import {
+  NativeReadinessPending,
+  RoutedHarnessFailure,
+  withHarnessFailure,
+} from "../requests/harness-failure.ts";
 import type { Harness } from "@otk/harness";
 import {
   formAnswer,
   type FormRequest,
   type FormsCapability,
   type HarnessState,
+  isCancellation,
+  type OperationContext,
+  OperationFailure,
   type ServerFrame,
 } from "@otk/protocol";
 import type { InstanceRuntime } from "../instances.ts";
 import type { FrameSource } from "../ws/connections.ts";
-import type { RpcRegistry } from "../ws/registry.ts";
+import type { RpcContext, RpcRegistry } from "../ws/registry.ts";
 import { sessionID, text } from "../ws/params.ts";
+import { ExecutionFailure } from "../requests/failures.ts";
 import {
+  type MetadataReceipt,
   nativeEffect,
   nativeExecution,
   readExecution,
 } from "../requests/policies.ts";
+import type { RpcExecutionPolicy } from "../requests/types.ts";
+import { receiptTarget } from "./placed-target.ts";
 import { completionReceipt } from "./session-receipts.ts";
 import { capability as requirePort } from "./session-capability.ts";
-import type { RequestHandles } from "./request-handles.ts";
+import {
+  admittedHandleTarget,
+  type RequestHandles,
+} from "./request-handles.ts";
 import { hostsReportedReads, reportedReads } from "../reports/reads.ts";
 import type { SessionAdmission } from "../index/ownership.ts";
+
+/** Classify a dispatched form against its owner's pending form inventory. */
+export function reconcileFormInventory(
+  rows: readonly FormRequest[],
+  nativeID: string,
+): "absent" | "still-pending" | "stale" {
+  const match = rows.find((row) => row.id === nativeID);
+  if (!match) return "absent";
+  return match.fresh === false ? "stale" : "still-pending";
+}
+
+/** Route unexpected post-dispatch form errors into outcome reconciliation. */
+export function normalizeFormEffectError(
+  ctx: RpcContext,
+  cause: unknown,
+): never {
+  if (
+    !ctx.execution || isCancellation(cause) ||
+    cause instanceof ExecutionFailure ||
+    cause instanceof OperationFailure && (
+        cause.outcome === "rejected" ||
+        cause.outcome === "unknown" ||
+        cause.outcome === "unavailable" && !!ctx.sessionReads.instances
+      )
+  ) throw cause;
+  throw new OperationFailure("unknown", "native.unknown", cause);
+}
+
+/** Decide whether a failed or handoff-interrupted form recovery read should
+ * park on the owner's readiness edge or terminate as an unknown outcome. */
+export type FormRecoveryOwner = Pick<
+  InstanceRuntime,
+  "nativeReady" | "providerGeneration" | "nativeUnavailable"
+>;
+
+export function classifyFormRecoveryRead(
+  owner: FormRecoveryOwner | undefined,
+  beforeGeneration: string | undefined,
+  cause?: unknown,
+): "ok" | "park" | "unknown" {
+  if (!owner) return cause === undefined ? "ok" : "unknown";
+  if (owner.nativeUnavailable()) return "unknown";
+  if (!owner.nativeReady || owner.providerGeneration !== beforeGeneration) {
+    return "park";
+  }
+  return cause === undefined ? "ok" : "unknown";
+}
+
+function unknownFormOutcome(): never {
+  throw new ExecutionFailure({
+    code: "native.unknown",
+    retry: "none",
+    facts: {
+      outcome: "unknown",
+      reason:
+        "Could not confirm whether the form response finished. It was not resent.",
+    },
+  });
+}
+
+function stillPendingFormFailure(): never {
+  throw new ExecutionFailure({
+    code: "form.still-pending",
+    retry: "new-intent",
+    facts: {
+      reason:
+        "The form is still pending after the interrupted response. Send your response again.",
+    },
+  });
+}
+
+function formExecution<P extends { requestID: string }>(
+  receipt: MetadataReceipt<null>,
+): RpcExecutionPolicy<P, null> {
+  const base = nativeExecution(
+    (p: P) => ({ resource: p.requestID }),
+    receipt,
+  );
+  return {
+    ...base,
+    reconcileUnknown: true,
+    async recover(ctx, record, execution) {
+      if (record.receipt_kind === receipt.kind) {
+        return { state: "complete", result: receipt.restore(record) };
+      }
+      const parsed = record.scope_resource
+        ? admittedHandleTarget("form", record.scope_resource)
+        : undefined;
+      if (!parsed) unknownFormOutcome();
+      const instances = ctx.sessionReads.instances;
+      const pinned = record.scope_instance ?? undefined;
+      if (parsed.instance && pinned && parsed.instance !== pinned) {
+        unknownFormOutcome();
+      }
+      if (
+        parsed.instance && !pinned && instances &&
+        parsed.instance !== instances.default.descriptor.id
+      ) {
+        unknownFormOutcome();
+      }
+      const runtime = instances
+        ? (pinned ? instances.get(pinned) : instances.default)
+        : undefined;
+      if (instances && !runtime) unknownFormOutcome();
+      if (runtime) {
+        execution.signal.throwIfAborted();
+        if (runtime.nativeUnavailable()) unknownFormOutcome();
+        if (!runtime.nativeReady) {
+          throw new NativeReadinessPending(runtime.descriptor.id);
+        }
+      }
+      const target = receiptTarget(ctx, record);
+      const port = target.harness.capabilities.forms;
+      if (!port) unknownFormOutcome();
+      const generation = runtime?.providerGeneration;
+      let rows: FormRequest[];
+      try {
+        rows = await withHarnessFailure(
+          runtime?.descriptor.id,
+          () => port.list({}, execution.signal),
+        );
+      } catch (cause) {
+        execution.signal.throwIfAborted();
+        if (classifyFormRecoveryRead(runtime, generation, cause) === "park") {
+          throw cause instanceof RoutedHarnessFailure &&
+              cause.outcome === "unavailable"
+            ? cause
+            : new RoutedHarnessFailure(
+              runtime!.descriptor.id,
+              new OperationFailure("unavailable", "native.unavailable", cause),
+            );
+        }
+        unknownFormOutcome();
+      }
+      execution.signal.throwIfAborted();
+      const readState = classifyFormRecoveryRead(runtime, generation);
+      if (readState === "park") {
+        throw new RoutedHarnessFailure(
+          runtime!.descriptor.id,
+          new OperationFailure("unavailable", "native.unavailable", undefined),
+        );
+      }
+      if (readState === "unknown") unknownFormOutcome();
+      const state = reconcileFormInventory(rows, parsed.id);
+      if (state === "absent") {
+        return { state: "complete", result: null };
+      }
+      if (state === "still-pending") stillPendingFormFailure();
+      unknownFormOutcome();
+    },
+  };
+}
 
 function reportedFormRows(
   operations: ReturnType<
@@ -328,46 +494,59 @@ export function register(
       return lists.flat();
     },
   });
+  const execute = async (
+    ctx: RpcContext,
+    requestID: string,
+    receipt: MetadataReceipt<null>,
+    send: (
+      port: FormsCapability,
+      id: string,
+      operation?: OperationContext,
+    ) => Promise<void>,
+  ) => {
+    const target = handles?.route(ctx, "form", requestID) ??
+      { harness, id: requestID };
+    const port = requirePort(target, "forms");
+    await ctx.execution?.requireNativeReady?.(target);
+    return await nativeEffect(ctx, async (operation) => {
+      try {
+        await send(port, target.id, operation);
+        return null;
+      } catch (cause) {
+        normalizeFormEffectError(ctx, cause);
+      }
+    }, receipt);
+  };
   rpc.register("form.reply", {
     legacyCapability: "forms",
-    execution: nativeExecution(
-      (p: { requestID: string }) => ({ resource: p.requestID }),
-      replied,
-    ),
+    execution: formExecution(replied),
     params: (p) => ({
       requestID: text(p, "requestID")!,
       answer: formAnswer(p.answer),
     }),
-    handler: (ctx, p) => {
-      const target = handles?.route(ctx, "form", p.requestID) ??
-        { harness, id: p.requestID };
-      const port = requirePort(target, "forms");
-      return nativeEffect(ctx, async (operation) => {
-        await port.reply(target.id, p.answer, operation);
-        return null;
-      }, replied);
-    },
+    handler: (ctx, p) =>
+      execute(
+        ctx,
+        p.requestID,
+        replied,
+        (port, id, operation) => port.reply(id, p.answer, operation),
+      ),
   });
   rpc.register("form.cancel", {
     legacyCapability: "forms",
-    execution: nativeExecution(
-      (p: { requestID: string }) => ({ resource: p.requestID }),
-      cancelled,
-    ),
+    execution: formExecution(cancelled),
     params: (p) => ({
       requestID: text(p, "requestID")!,
       ...(p.message === undefined
         ? {}
         : { message: text(p, "message", false) }),
     }),
-    handler: (ctx, p) => {
-      const target = handles?.route(ctx, "form", p.requestID) ??
-        { harness, id: p.requestID };
-      const port = requirePort(target, "forms");
-      return nativeEffect(ctx, async (operation) => {
-        await port.cancel(target.id, p.message, operation);
-        return null;
-      }, cancelled);
-    },
+    handler: (ctx, p) =>
+      execute(
+        ctx,
+        p.requestID,
+        cancelled,
+        (port, id, operation) => port.cancel(id, p.message, operation),
+      ),
   });
 }

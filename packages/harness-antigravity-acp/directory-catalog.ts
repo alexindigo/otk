@@ -20,10 +20,41 @@ import {
   parseConfigCatalog,
   serializeConfigCatalog,
 } from "./catalogs.ts";
+import { decodeStorageRecord, encodeStorageRecord } from "./acp.ts";
 import { modelsArgv, modelsProbeFailure } from "./profile.ts";
 import { joined } from "./work.ts";
 
 const CATALOG_STORAGE_KEY = "catalogs.directory.config";
+
+/** Directory models reflect an active probe ahead of prior failure, keeping cached choices. */
+export function directoryModelsEntry(
+  config: ConfigCatalog | undefined,
+  failure: PublicFailureFact | undefined,
+  refreshing: boolean,
+): NonNullable<DirectoryCatalogWatchResult["values"]["models"]> {
+  const hasModels = !!config?.model?.values.length;
+  const value = hasModels ? modelCatalog(config) : undefined;
+  if (refreshing) {
+    return {
+      state: "refreshing",
+      ...(value ? { value } : {}),
+    };
+  }
+  if (failure) {
+    return {
+      state: "unavailable",
+      ...(value ? { value } : {}),
+      failure,
+    };
+  }
+  if (value) {
+    return {
+      state: "ready",
+      value,
+    };
+  }
+  return { state: "unavailable" };
+}
 
 export class DirectoryCatalog {
   models = false;
@@ -74,7 +105,7 @@ export class DirectoryCatalog {
         { signal: this.signal(signal) },
       ).then((result) => {
         if (this.life() !== life) return;
-        const parsed = parseConfigCatalog(result.value);
+        const parsed = parseConfigCatalog(decodeStorageRecord(result.value));
         if (parsed) {
           this.#cachedConfig = directoryChoices(
             mergeConfigCatalog(parsed, this.#cachedConfig),
@@ -96,20 +127,25 @@ export class DirectoryCatalog {
     signal?.throwIfAborted();
   }
 
-  observe(catalog: ConfigCatalog) {
+  observe(catalog: ConfigCatalog): boolean {
     this.#catalogs(catalog);
-    if (!catalog.model && !catalog.mode && !catalog.thoughtLevel) return;
+    if (!catalog.model && !catalog.mode && !catalog.thoughtLevel) return false;
     const merged = directoryChoices(
       mergeConfigCatalog(this.#cachedConfig, directoryChoices(catalog)),
     );
     const recovered = !!catalog.model?.values.length && !!this.#modelFailure;
     if (catalog.model?.values.length) this.#modelFailure = undefined;
-    if (!recovered && configCatalogEqual(this.#cachedConfig, merged)) return;
+    if (!recovered && configCatalogEqual(this.#cachedConfig, merged)) {
+      return false;
+    }
     this.#cachedConfig = merged;
     const storage = this.context.storage;
     if (storage) {
       void storage.put(
-        { key: CATALOG_STORAGE_KEY, value: serializeConfigCatalog(merged) },
+        {
+          key: CATALOG_STORAGE_KEY,
+          value: encodeStorageRecord(serializeConfigCatalog(merged)),
+        },
         { signal: this.signal(undefined) },
       ).catch((error) => {
         this.context.log({
@@ -118,6 +154,7 @@ export class DirectoryCatalog {
       });
     }
     this.context.report.status({ changed: ["catalogs.directory"] });
+    return true;
   }
 
   async fetchCliModels(signal?: AbortSignal): Promise<void> {
@@ -129,6 +166,16 @@ export class DirectoryCatalog {
     if (!run) {
       const controller = new AbortController();
       const call = { signal: this.signal(controller.signal) };
+      const shouldNotifyStart = !!this.#modelFailure ||
+        !!this.#cachedConfig?.model?.values.length;
+      this.#modelFailure = undefined;
+      let settled = false;
+      const finishRun = () => {
+        if (!settled && this.#cliModelsRun?.done === done) {
+          settled = true;
+          this.#cliModelsRun = undefined;
+        }
+      };
       const done = Promise.resolve().then(async () => {
         const { handle } = await process.run(
           { argv: modelsArgv(home.path) },
@@ -142,17 +189,27 @@ export class DirectoryCatalog {
         call.signal.throwIfAborted();
         // The process facet has no exit code. The helper writes only on success.
         const catalog = parseCliModels(output);
+        finishRun();
         if (catalog) {
-          this.observe(mergeCliModels(this.#cachedConfig, catalog));
+          const notified = this.observe(
+            mergeCliModels(this.#cachedConfig, catalog),
+          );
+          if (!notified) {
+            this.context.report.status({ changed: ["catalogs.directory"] });
+          }
         } else this.#unavailable(modelsProbeFailure(diagnostic));
       }).catch(() => {
+        finishRun();
         if (!call.signal.aborted) {
           this.#unavailable("Could not read Antigravity CLI models.");
         }
       }).finally(() => {
-        if (this.#cliModelsRun?.done === done) this.#cliModelsRun = undefined;
+        finishRun();
       });
       run = this.#cliModelsRun = { controller, done };
+      if (shouldNotifyStart) {
+        this.context.report.status({ changed: ["catalogs.directory"] });
+      }
     }
 
     await joined(run.done, signal);
@@ -178,19 +235,11 @@ export class DirectoryCatalog {
     return {
       paths: { style: "posix" },
       values: {
-        models: {
-          state: this.#modelFailure
-            ? "unavailable"
-            : this.#cachedConfig?.model?.values.length
-            ? "ready"
-            : this.#cliModelsRun
-            ? "refreshing"
-            : "unavailable",
-          ...(this.#cachedConfig?.model?.values.length
-            ? { value: modelCatalog(this.#cachedConfig) }
-            : {}),
-          ...(this.#modelFailure ? { failure: this.#modelFailure } : {}),
-        },
+        models: directoryModelsEntry(
+          this.#cachedConfig,
+          this.#modelFailure,
+          !!this.#cliModelsRun,
+        ),
         agents: {
           state: "ready",
           value: directoryAgentCatalog(this.#cachedConfig),
