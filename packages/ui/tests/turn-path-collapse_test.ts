@@ -357,7 +357,7 @@ Deno.test("2.420: altay.handover overlapping shells fold 1 + live + 3, then 5 un
   }
 });
 
-Deno.test("2.427: a standalone singleton milestone uses the shared one-step fold", () => {
+Deno.test("2.431: a standalone singleton milestone stays directly on the spine", () => {
   const milestone = contextRecord("subagent");
   const group = { ...interval, members: ["subagent"] };
   const projection = projectTurnPathCollapse({
@@ -366,7 +366,7 @@ Deno.test("2.427: a standalone singleton milestone uses the shared one-step fold
     replies: { subagent: milestone },
   });
   assertEquals(projection.keys, ["interval"]);
-  assertEquals(projection.compactedIntervals.size, 1);
+  assertEquals(projection.compactedIntervals.size, 0);
   assertEquals(projection.folds.size, 0);
 });
 
