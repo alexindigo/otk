@@ -494,6 +494,107 @@ test("mergeSessionMetadataUpdate preserves observed activity authority and clone
   assertEquals(mergeSessionMetadataUpdate(fresh, undefined), fresh);
 });
 
+test("live session.created without a cached row publishes current activityAuthority", async () => {
+  const settings = cfg();
+  settings.harness.db = join(await fixture(), "missing.db");
+  const session = {
+    id: "ses_live_created_authority",
+    projectID: "global",
+    directory: "/project",
+    title: "Created after bootstrap",
+    time: { created: 1, updated: 1 },
+  };
+  let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
+  const send = (type: string, properties: Record<string, unknown>) =>
+    streamController?.enqueue(
+      new TextEncoder().encode(
+        `data: ${
+          JSON.stringify({
+            directory: "/project",
+            payload: { type, properties },
+          })
+        }\n\n`,
+      ),
+    );
+  const fetcher: typeof fetch = (input, options) => {
+    const path = new URL(String(input)).pathname;
+    if (path === "/global/health") {
+      return Promise.resolve(Response.json({ version: "1.18.34" }));
+    }
+    if (path === "/session/status") {
+      return Promise.resolve(Response.json({}));
+    }
+    if (
+      path === "/experimental/session" || path === "/agent" ||
+      path === "/permission" || path === "/question"
+    ) {
+      return Promise.resolve(Response.json([]));
+    }
+    assertEquals(path, "/global/event");
+    return Promise.resolve(
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            streamController = controller;
+            send("server.connected", {});
+            options?.signal?.addEventListener(
+              "abort",
+              () => controller.close(),
+              { once: true },
+            );
+          },
+        }),
+        { headers: { "content-type": "text/event-stream" } },
+      ),
+    );
+  };
+  const adapter = hostedRegistration(
+    registration(settings, fetcher),
+    settings.messages,
+    testPublication(settings.messages),
+  );
+  const index = new IndexStore();
+  const observed: IndexEntry[] = [];
+  const stopObserving = index.observe((entry) => {
+    observed.push(structuredClone(entry));
+  });
+  let bootstrapped = false;
+  try {
+    await adapter.core.start({
+      index,
+      connection: () => {},
+      indexReset: index.resetMetadata.bind(index),
+      indexUpsert: index.upsertMetadata.bind(index),
+      indexRemove: index.remove.bind(index),
+      content: () => {},
+      bootstrapComplete() {
+        bootstrapped = true;
+      },
+      invalidate() {},
+    });
+    const bootstrapDeadline = Date.now() + 2000;
+    while (!bootstrapped && Date.now() < bootstrapDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert(bootstrapped, "Expected empty bootstrap completion");
+    assertEquals(observed, []);
+    send("session.created", { info: session });
+    const deadline = Date.now() + 2000;
+    while (!observed.length && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    const created = observed.find((entry) =>
+      entry.id === opencodeV1SessionID.encode(session.id)
+    );
+    assert(created, "Expected live session.created publication");
+    assertEquals(created.status, "idle");
+    assertEquals(created.activityAuthority, "current");
+  } finally {
+    stopObserving();
+    await adapter.core.stop();
+  }
+});
+
 test("session.updated after session.idle preserves current activityAuthority", async () => {
   const settings = cfg();
   settings.harness.db = join(await fixture(), "missing.db");

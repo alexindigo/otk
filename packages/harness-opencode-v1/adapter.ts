@@ -3043,6 +3043,9 @@ export class OpencodeV1Adapter implements Adapter {
       const session = p.info as Session,
         old = this.#cache.row(ids.encode(session.id)),
         mapped = mergeSessionMetadataUpdate(mapIndex(session), old);
+      if (type === "session.created" && !old) {
+        mapped.activityAuthority = "current";
+      }
       this.#retired.delete(mapped.id);
       const previousCutoff = this.#reverts.get(mapped.id);
       if (session.revert && previousCutoff !== session.revert.messageID) {
