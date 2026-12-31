@@ -18,7 +18,8 @@ test("local HTML requires authenticated minting and serves isolated token-author
     },
   });
   const session = browserSessionID((await f.oc.createSession("Local file")).id);
-  const source = "<script>document.title='not executed'</script>";
+  const source =
+    '<link rel="stylesheet" href="style.css"><script>document.title="not executed"</script>';
   await Deno.writeTextFile(join(f.oc.directory, "page.html"), source);
   await Deno.writeTextFile(
     join(f.oc.directory, "style.css"),
@@ -69,10 +70,15 @@ test("local HTML requires authenticated minting and serves isolated token-author
       response.headers.get("Content-Type"),
       "text/html; charset=utf-8",
     );
-    assertEquals(
-      response.headers.get("Content-Security-Policy"),
-      "sandbox allow-scripts",
+    const policy = response.headers.get("Content-Security-Policy")!;
+    assert(policy.startsWith("sandbox allow-scripts; default-src 'none';"));
+    assert(policy.includes("connect-src 'none'; form-action 'none';"));
+    assert(
+      policy.includes(
+        `${view.origin}/api/local-file-view/${view.pathname.split("/")[3]}/`,
+      ),
     );
+    assertEquals(response.headers.get("Access-Control-Allow-Origin"), null);
     assertEquals(await response.text(), source);
     const css = await fetch(new URL("style.css", view), {
       headers: { Origin: "null" },
@@ -87,6 +93,13 @@ test("local HTML requires authenticated minting and serves isolated token-author
     const denied = await fetch(new URL(".envrc", view));
     assertEquals(denied.status, 403);
     await denied.body?.cancel();
+    await Deno.writeTextFile(
+      join(f.oc.directory, "customer-notes.txt"),
+      "private",
+    );
+    const sibling = await fetch(new URL("customer-notes.txt", view));
+    assertEquals(sibling.status, 403);
+    assertEquals(await sibling.json(), { code: "file-outside" });
     const invalid = await fetch(
       view.href.replace(/local-file-view\/[^/]+/, "local-file-view/invalid"),
     );

@@ -26,7 +26,11 @@ type Input = {
 function FilePreviewView(props: { input: Input }): Element {
   const preview = () => props.input.preview;
   const [mode, setMode] = createSignal(
-    initialFilePreviewMode(preview().name, props.input.line),
+    initialFilePreviewMode(
+      preview().name,
+      props.input.line,
+      preview().truncated,
+    ),
   );
   const marked = () => {
     const line = props.input.line;
@@ -53,7 +57,9 @@ function FilePreviewView(props: { input: Input }): Element {
               ])}
             />
           </div>
-          <Show when={isHtmlPreviewFile(preview().name)}>
+          <Show
+            when={isHtmlPreviewFile(preview().name) && !preview().truncated}
+          >
             <div class="otk-file-preview-modes">
               <PreferenceSegments
                 label="HTML view"

@@ -7,6 +7,9 @@ export function isHtmlPreviewFile(nameOrPath: string): boolean {
 export function initialFilePreviewMode(
   nameOrPath: string,
   line?: { start: number; end: number },
+  truncated = false,
 ): "preview" | "source" {
-  return isHtmlPreviewFile(nameOrPath) && !line ? "preview" : "source";
+  return isHtmlPreviewFile(nameOrPath) && !line && !truncated
+    ? "preview"
+    : "source";
 }

@@ -10,6 +10,12 @@ Deno.test("HTML preview classification accepts only complete HTML and HTM extens
     assertEquals(isHtmlPreviewFile(path), true, path);
     assertEquals(initialFilePreviewMode(path), "preview");
     assertEquals(initialFilePreviewMode(path, { start: 3, end: 5 }), "source");
+    assertEquals(initialFilePreviewMode(path, undefined, false), "preview");
+    assertEquals(initialFilePreviewMode(path, undefined, true), "source");
+    assertEquals(
+      initialFilePreviewMode(path, { start: 3, end: 5 }, true),
+      "source",
+    );
   }
   for (const path of ["html", "page.html.txt", "page.xhtml", "code.ts", ""]) {
     assertEquals(isHtmlPreviewFile(path), false, path);

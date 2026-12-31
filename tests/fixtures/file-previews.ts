@@ -6,9 +6,14 @@ export const filePreviewText = Array.from(
 export const filePreviewSvg =
   '<svg xmlns="http://www.w3.org/2000/svg" width="800" height="2400"><rect width="800" height="2400" fill="orange"/></svg>';
 export const filePreviewHtml =
-  '<!doctype html><html><head><base href="../"><link rel="stylesheet" href="web/tokens.css"><script src="web/preview.js" defer></script></head><body><h1>Local HTML</h1><img src="shots/a.svg" alt="Relative drawing"></body></html>';
+  '<!doctype html><html><head><base href="../"><link rel="stylesheet" href="web/tokens.css"><script src="web/preview.js" defer></script></head><body><h1>Local HTML</h1><img src="shots/a.svg" alt="Relative drawing"><div class="css-drawing">CSS drawing</div></body></html>';
 export const filePreviewAssets = {
-  "web/tokens.css": "h1 { color: rgb(17, 83, 149); }",
+  "web/tokens.css":
+    '@import "./theme.css"; .css-drawing { background-image: url("../shots/css.svg"); width: 80px; height: 80px; }',
+  "web/theme.css": "h1 { color: rgb(17, 83, 149); }",
+  "shots/css.svg":
+    '<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80"><rect width="80" height="80" fill="blue"/></svg>',
+  "customer-notes.txt": "private sibling data",
   "web/preview.js": 'document.documentElement.dataset.scriptLoaded = "true";',
 };
 export const filePreviewLink =
@@ -40,5 +45,7 @@ export const filePreviewFiles = {
   "notes/plan.md": filePreviewText,
   "shots/a.svg": filePreviewSvg,
   "notes/page.html": filePreviewHtml,
+  "notes/large.html": "<!doctype html><h1>Truncated HTML source</h1>" +
+    " ".repeat(300_000),
   "notes/file.pdf": samplePdf(),
 };

@@ -5,7 +5,11 @@ import { HarnessError, ReadAdmission } from "@otk/harness";
 import { MAX_PREVIEW_TEXT_BYTES } from "@otk/protocol";
 import { cfg } from "../../tests/unit/core/support.ts";
 import { LocalFiles } from "./local-files.ts";
-import { LocalFileHttp, matchesIfNoneMatch } from "./local-file-http.ts";
+import {
+  htmlViewPolicy,
+  LocalFileHttp,
+  matchesIfNoneMatch,
+} from "./local-file-http.ts";
 import { InlineImages } from "./inline-images.ts";
 
 const limits = { maxbytes: 1024, maxpixels: 1000 };
@@ -262,7 +266,21 @@ Deno.test("local file HTTP rejects traversal, symlink escapes, credentials, abse
 Deno.test("HTML view redirects use encoded resolved paths and serve sandboxed HTML and web assets", () =>
   fixture(async ({ root, work, get, service }) => {
     const html =
-      '<base href="./"><svg width="1" height="1"></svg><h1>Preview</h1>';
+      '<base href="./"><svg width="1" height="1"></svg><h1>Preview</h1>' +
+      [
+        "page.htm",
+        "style.css",
+        "app.js",
+        "app.mjs",
+        "data.json",
+        "font.woff2",
+        "font.woff",
+        "font.ttf",
+        "font.otf",
+        "pixel.png",
+        "file.pdf",
+        "notes.txt",
+      ].map((href) => `<link rel="preload" href="${href}">`).join("");
     await Deno.writeTextFile(join(work, "mock #%.HTML"), html);
     const redirect = await get("mock #%.HTML");
     assertEquals(redirect.status, 302);
@@ -278,7 +296,7 @@ Deno.test("HTML view redirects use encoded resolved paths and serve sandboxed HT
     );
     assertEquals(
       htmlResponse.headers.get("Content-Security-Policy"),
-      "sandbox allow-scripts",
+      htmlViewPolicy(location),
     );
     assertEquals(
       htmlResponse.headers.get("Cross-Origin-Resource-Policy"),
@@ -318,7 +336,7 @@ Deno.test("HTML view redirects use encoded resolved paths and serve sandboxed HT
         response.headers.get("Cross-Origin-Resource-Policy"),
         "cross-origin",
       );
-      assertEquals(response.headers.get("Access-Control-Allow-Origin"), "*");
+      assertEquals(response.headers.get("Access-Control-Allow-Origin"), null);
       assertEquals(response.headers.get("X-Content-Type-Options"), "nosniff");
       assertEquals(response.headers.get("Cache-Control"), "private, no-cache");
       assertEquals(await response.bytes(), bytes);
@@ -341,7 +359,18 @@ Deno.test("HTML view redirects use encoded resolved paths and serve sandboxed HT
       join(documents, "index.html"),
       '<base href="../../../../Projects/communico/"><link rel="stylesheet" href="web/tokens.css">',
     );
-    await Deno.writeTextFile(join(project, "tokens.css"), "h1 { color: red }");
+    const cssText =
+      '@import "theme.css"; h1 { color: red; background: url("./pixel.png") }';
+    await Deno.writeTextFile(join(project, "tokens.css"), cssText);
+    await Deno.writeTextFile(
+      join(project, "theme.css"),
+      '@import url("tokens.css"); @font-face { src: url("./font.woff2") }',
+    );
+    await Deno.writeFile(join(project, "pixel.png"), png);
+    await Deno.writeFile(
+      join(project, "font.woff2"),
+      new Uint8Array([0x77, 0x4f, 0x46, 0x32, 0]),
+    );
     const documentView = (await get(join(documents, "index.html"))).headers.get(
       "Location",
     )!;
@@ -354,12 +383,29 @@ Deno.test("HTML view redirects use encoded resolved paths and serve sandboxed HT
       stylesheet.headers.get("Content-Type"),
       "text/css; charset=utf-8",
     );
-    assertEquals(await stylesheet.text(), "h1 { color: red }");
+    assertEquals(await stylesheet.text(), cssText);
+    for (const path of ["theme.css", "pixel.png", "font.woff2"]) {
+      const asset = await service.viewResponse(
+        new Request(new URL("web/" + path, base)),
+      );
+      assertEquals(asset.status, 200, path);
+      await asset.body?.cancel();
+    }
+    const normalized = await service.viewResponse(
+      new Request(
+        new URL("web/%2e%2e%2fweb%2ftokens.css", base),
+      ),
+    );
+    assertEquals(normalized.status, 200);
+    await normalized.body?.cancel();
   }));
 
 Deno.test("HTML view capabilities expire, are bounded, revalidate sessions and share all file deny boundaries", () =>
   fixture(async ({ root, work, get, service, advanceTime, removeSession }) => {
-    await Deno.writeTextFile(join(work, "page.html"), "<h1>Preview</h1>");
+    await Deno.writeTextFile(
+      join(work, "page.html"),
+      '<link href=".envrc"><link href="escape.css"><link href="../outside.css"><img src="fake.png"><script src="missing"></script>',
+    );
     await Deno.writeTextFile(join(work, ".envrc"), "private");
     await Deno.writeTextFile(join(root, "outside.css"), "private");
     await Deno.symlink(join(root, "outside.css"), join(work, "escape.css"));
@@ -374,6 +420,7 @@ Deno.test("HTML view capabilities expire, are bounded, revalidate sessions and s
         ["../outside.css", 403],
         ["fake.png", 415],
         ["missing", 404],
+        ["customer-notes.txt", 403],
         ["bad%00.css", 400],
       ] as const
     ) {
@@ -461,4 +508,47 @@ Deno.test("local-file and inline-image reads share bounded FIFO admission and ab
   await first;
   await third;
   assertEquals(issued, ["image", "last"]);
+});
+
+Deno.test("HTML view refuses undeclared readable siblings before any file read", async () => {
+  const issued: string[] = [];
+  const service = new LocalFileHttp({
+    limits,
+    reads: new ReadAdmission(undefined, 1),
+    directory: () => Promise.resolve("/work"),
+    files: {
+      fileBytes(_directory, path) {
+        issued.push(path);
+        return Promise.resolve({
+          name: "page.html",
+          resolved: "/work/page.html",
+          mime: "text/plain; charset=utf-8",
+          bytes: new TextEncoder().encode("<h1>Preview</h1>"),
+          etag: '"fixture"',
+        });
+      },
+    },
+  });
+  const redirect = await service.response(
+    new Request(
+      "http://localhost/api/local-file?session=tstv1-fixture&path=page.html",
+    ),
+    cfg(),
+  );
+  const response = await service.viewResponse(
+    new Request(
+      new URL("customer-notes.txt", redirect.headers.get("Location")!),
+    ),
+  );
+  assertEquals(response.status, 403);
+  assertEquals(await response.json(), { code: "file-outside" });
+  assertEquals(issued, ["page.html"]);
+});
+
+Deno.test("HTML view policy limits resources to the token prefix and blocks connections and forms", () => {
+  const prefix = "https://localhost:8443/api/local-file-view/test-token/";
+  assertEquals(
+    htmlViewPolicy(prefix + "work/page.html"),
+    `sandbox allow-scripts; default-src 'none'; connect-src 'none'; form-action 'none'; style-src 'unsafe-inline' ${prefix}; img-src data: blob: ${prefix}; font-src data: ${prefix}; script-src 'unsafe-inline' ${prefix}`,
+  );
 });

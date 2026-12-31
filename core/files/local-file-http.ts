@@ -3,11 +3,31 @@ import { HarnessError, type ReadAdmission } from "@otk/harness";
 import { allowedOrigin } from "../auth/middleware.ts";
 import type { ServiceConfig } from "../config/schema.ts";
 import { sessionID } from "../ws/params.ts";
+import { normalize } from "@std/path/posix";
+import {
+  collectCssViewPaths,
+  collectHtmlViewPaths,
+} from "./html-view-paths.ts";
 import {
   type ImageLimits,
   type LocalFiles,
   validateLocalPath,
 } from "./local-files.ts";
+
+type HtmlView = {
+  sessionID: string;
+  expires: number;
+  allowedPaths: ReadonlySet<string>;
+};
+
+export function htmlViewPolicy(viewURL: string): string {
+  const url = new URL(viewURL);
+  const prefix = url.origin +
+    url.pathname.slice(0, url.pathname.indexOf("/api/local-file-view/")) +
+    "/api/local-file-view/" +
+    /\/api\/local-file-view\/([^/]+)\//.exec(url.pathname)![1] + "/";
+  return `sandbox allow-scripts; default-src 'none'; connect-src 'none'; form-action 'none'; style-src 'unsafe-inline' ${prefix}; img-src data: blob: ${prefix}; font-src data: ${prefix}; script-src 'unsafe-inline' ${prefix}`;
+}
 
 const ERROR_HEADERS = {
   "X-Content-Type-Options": "nosniff",
@@ -47,7 +67,7 @@ export function matchesIfNoneMatch(
 
 /** Auth is supplied by the API middleware, before session or file lookup. */
 export class LocalFileHttp {
-  #views = new Map<string, { sessionID: string; expires: number }>();
+  #views = new Map<string, HtmlView>();
   static readonly viewTTL = 30 * 60 * 1000;
   static readonly maxViews = 256;
 
@@ -61,7 +81,10 @@ export class LocalFileHttp {
     },
   ) {}
 
-  private mintViewToken(sessionID: string): string {
+  private mintViewToken(
+    sessionID: string,
+    allowedPaths: ReadonlySet<string>,
+  ): string {
     const now = (this.options.now ?? Date.now)();
     for (const [token, view] of this.#views) {
       if (view.expires <= now) this.#views.delete(token);
@@ -73,18 +96,22 @@ export class LocalFileHttp {
       crypto.getRandomValues(new Uint8Array(32)),
       (byte) => byte.toString(16).padStart(2, "0"),
     ).join("");
-    this.#views.set(token, { sessionID, expires: now + LocalFileHttp.viewTTL });
+    this.#views.set(token, {
+      sessionID,
+      expires: now + LocalFileHttp.viewTTL,
+      allowedPaths,
+    });
     return token;
   }
 
-  private resolveViewToken(token: string): string | undefined {
+  private resolveViewToken(token: string): HtmlView | undefined {
     const view = this.#views.get(token);
     if (!view) return;
     if (view.expires <= (this.options.now ?? Date.now)()) {
       this.#views.delete(token);
       return;
     }
-    return view.sessionID;
+    return view;
   }
 
   /** Only this GET endpoint accepts the scoped read-only bearer capability. */
@@ -97,16 +124,47 @@ export class LocalFileHttp {
       new URL(request.url).pathname,
     );
     if (!match) return rejection(404, "view");
-    const id = this.resolveViewToken(match[1]);
-    if (!id) return rejection(404, "view");
+    const view = this.resolveViewToken(match[1]);
+    if (!view) return rejection(404, "view");
     let path: string;
     try {
       path = "/" + decodeURIComponent(match[2]);
       validateLocalPath(path);
+      path = normalize(path);
     } catch {
       return rejection(400, "params");
     }
-    return await this.serve(request, id, path, signal, "view");
+    if (!view.allowedPaths.has(path)) return rejection(403, "file-outside");
+    return await this.serve(request, view.sessionID, path, signal, "view");
+  }
+
+  /** Freeze the dependency graph at minting; serving a file cannot expand it. */
+  private async htmlViewPaths(
+    htmlText: string,
+    resolvedHtmlPath: string,
+    directory: string,
+    signal: AbortSignal,
+  ): Promise<ReadonlySet<string>> {
+    const paths = new Set(collectHtmlViewPaths(htmlText, resolvedHtmlPath));
+    // Set iteration visits newly discovered imports once, including cyclic CSS.
+    for (const path of paths) {
+      if (!/\.css$/i.test(path)) continue;
+      const file = await this.options.files.fileBytes(
+        directory,
+        path,
+        this.options.limits,
+        signal,
+        true,
+      );
+      if ("reason" in file || file.mime !== "text/css; charset=utf-8") continue;
+      for (
+        const dependency of collectCssViewPaths(
+          new TextDecoder().decode(file.bytes),
+          path,
+        )
+      ) paths.add(dependency);
+    }
+    return paths;
   }
 
   async response(
@@ -190,7 +248,13 @@ export class LocalFileHttp {
         return rejection(status[file.reason], "file-" + file.reason);
       }
       if (mode === "file" && /\.(?:html?)$/i.test(file.name)) {
-        const token = this.mintViewToken(id);
+        const paths = await this.htmlViewPaths(
+          new TextDecoder().decode(file.bytes),
+          file.resolved,
+          directory,
+          signal,
+        );
+        const token = this.mintViewToken(id, paths);
         const view = new URL(
           "local-file-view/" + token + "/" +
             file.resolved.split("/").slice(1).map(encodeURIComponent).join("/"),
@@ -224,9 +288,8 @@ export class LocalFileHttp {
           ? {
             "Content-Security-Policy": file.mime === "application/pdf"
               ? "default-src 'none'"
-              : "sandbox allow-scripts",
+              : htmlViewPolicy(request.url),
             "Cross-Origin-Resource-Policy": "cross-origin",
-            "Access-Control-Allow-Origin": "*",
             "Referrer-Policy": "no-referrer",
           }
           : {}),
