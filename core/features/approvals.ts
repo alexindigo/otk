@@ -27,7 +27,11 @@ import {
   type ServerFrame,
   type ViewLease,
 } from "@otk/protocol";
-import type { PermissionStore, StoreWrite } from "@otk/store";
+import type {
+  PermissionJournalState,
+  PermissionStore,
+  StoreWrite,
+} from "@otk/store";
 import type { IndexStore } from "../index/store.ts";
 import type { FrameSource } from "../ws/connections.ts";
 import type { RpcContext, RpcRegistry, SessionTarget } from "../ws/registry.ts";
@@ -149,22 +153,103 @@ function writeProjectChoice(
   return { enabled: input.enabled };
 }
 
-function beginApprovalActivity(
+function autoRecoveryFailure(
+  code: "permission.interrupted" | "permission.superseded-manual",
+  targetLabel: string | undefined,
+): { error: string; failure: string } {
+  const reason = code === "permission.interrupted"
+    ? "The previous OTK process stopped before confirming this automatic reply."
+    : "The previous automatic reply was not confirmed and was superseded by a manual reply.";
+  const recovery = code === "permission.interrupted"
+    ? "OTK re-checked the pending permission after restart."
+    : "The manual reply was sent instead.";
+  return {
+    error: reason,
+    failure: JSON.stringify(
+      {
+        code,
+        retry: "new-intent",
+        diagnosticID: crypto.randomUUID(),
+        facts: {
+          action: "permission.reply",
+          actionLabel: "Automatic permission reply",
+          target: { label: targetLabel },
+          reason,
+          recovery,
+        },
+      } satisfies PublicFailure,
+    ),
+  };
+}
+
+export type AutoScanAction = "skip" | "fallback" | "dispatch";
+
+/** Unanswerable non-in-flight asks return to manual attention, never disappear. */
+export function decideAutoScanAction(input: {
+  ruleEnabled: boolean;
+  hasAllowOnce: boolean;
+  journal: PermissionJournalState;
+  inFlight: boolean;
+  attempted: boolean;
+}): AutoScanAction {
+  if (!input.ruleEnabled) return "skip";
+  if (input.journal === "confirmed" || input.inFlight) return "skip";
+  if (input.journal === "started" || !input.hasAllowOnce) return "fallback";
+  if (input.attempted) return "skip";
+  return "dispatch";
+}
+
+export function beginApprovalActivity(
   store: PermissionStore,
-  { activity, ancestors, recovering }: {
+  { activity, ancestors, recovering, bootWatermark = 0, targetLabel }: {
     activity: Parameters<PermissionStore["start"]>[0];
     ancestors: string[];
     recovering?: true;
+    bootWatermark?: number;
+    targetLabel?: string;
   },
 ): { state: "started"; id: number } | { state: "confirmed" | "unconfirmed" } {
   const { session, requestID, source, owner, reply } = activity;
-  if (store.confirmed(session, requestID)) return { state: "confirmed" };
-  if (recovering && source === "manual" && owner !== undefined) {
-    const id = store.manualStart(session, requestID, owner, reply);
-    if (id !== undefined) return { state: "started", id };
-  }
-  if (store.unconfirmed(session, requestID)) return { state: "unconfirmed" };
-  return { state: "started", id: store.start(activity, ancestors) };
+  return store.db.write((tx) => {
+    if (store.confirmed(session, requestID)) {
+      return { state: "confirmed" as const };
+    }
+    if (recovering && source === "manual" && owner !== undefined) {
+      const id = store.manualStart(session, requestID, owner, reply);
+      if (id !== undefined) return { state: "started" as const, id };
+    }
+    if (store.unconfirmedManual(session, requestID)) {
+      return { state: "unconfirmed" as const };
+    }
+    if (store.unconfirmed(session, requestID)) {
+      if (source === "manual") {
+        store.retireAutoStarts(
+          session,
+          requestID,
+          autoRecoveryFailure("permission.superseded-manual", targetLabel),
+          tx,
+        );
+      } else if (bootWatermark > 0) {
+        const state = store.states(
+          [{ session, requestID }],
+          bootWatermark,
+        )[JSON.stringify([session, requestID])];
+        if (state === "orphaned-auto") {
+          store.retireAutoStarts(session, requestID, {
+            ...autoRecoveryFailure("permission.interrupted", targetLabel),
+            maxID: bootWatermark,
+          }, tx);
+        }
+      }
+      if (store.unconfirmed(session, requestID)) {
+        return { state: "unconfirmed" as const };
+      }
+    }
+    return {
+      state: "started" as const,
+      id: store.start(activity, ancestors, tx),
+    };
+  });
 }
 
 const defaultDecision: ApprovalDecision = { scope: "default", enabled: false };
@@ -241,6 +326,7 @@ export class PermissionFeature implements FrameSource {
     attempts: number;
     retryAt: number;
     sessionID: string;
+    requestID: string;
     timer?: ReturnType<typeof setTimeout>;
   }>();
   connection(state: HarnessState): void {
@@ -409,7 +495,8 @@ export class PermissionFeature implements FrameSource {
   #policies: ReturnType<PermissionStore["policies"]>;
   #asking = new Set<string>();
   #dirty = new Set<string>();
-  #journal = new Map<string, "started" | "confirmed" | undefined>();
+  #bootActivityWatermark: number;
+  #journal = new Map<string, PermissionJournalState>();
   #pending = new Map<string, Set<string>>();
   #manualFallback = new Map<string, Set<string>>();
   #closed = false;
@@ -426,6 +513,7 @@ export class PermissionFeature implements FrameSource {
     capability: PermissionsCapability | undefined,
     readonly instances?: InstanceRegistry,
   ) {
+    this.#bootActivityWatermark = store.latestActivityID();
     this.#default = instances?.default.descriptor.id ?? "host";
     let stopAdding: (() => void) | undefined;
     let stopRemoving: (() => void) | undefined;
@@ -770,7 +858,7 @@ export class PermissionFeature implements FrameSource {
       this.#queueSession(retry.sessionID);
     }
   }
-  #retryUnavailable(key: string, sessionID: string): void {
+  #retryUnavailable(key: string, sessionID: string, requestID: string): void {
     if (this.#closed) return;
     const previous = this.#unavailable.get(key);
     clearTimeout(previous?.timer);
@@ -779,13 +867,14 @@ export class PermissionFeature implements FrameSource {
     const retry = {
       attempts,
       sessionID,
+      requestID,
       retryAt: attempts < 3 ? Date.now() + delay : Infinity,
       timer: undefined as ReturnType<typeof setTimeout> | undefined,
     };
     this.#unavailable.set(key, retry);
     if (attempts < 3) {
       retry.timer = setTimeout(() => this.#resumeRetries(), delay);
-    }
+    } else this.#markFallback(sessionID, requestID);
   }
   #scan(root: string): void {
     const running = this.#scans.get(root);
@@ -856,7 +945,10 @@ export class PermissionFeature implements FrameSource {
             session: request.sessionID,
             requestID: request.id,
           }));
-          const states = this.store.states(unknown);
+          const states = this.store.states(
+            unknown,
+            this.#bootActivityWatermark,
+          );
           for (const request of unknown) {
             this.#journal.set(
               this.#key(request.session, request.requestID),
@@ -865,21 +957,25 @@ export class PermissionFeature implements FrameSource {
           }
           for (const request of requests) {
             if (this.#closed) return;
-            const rule = this.decision(request.sessionID);
-            const option = allowOnceOption(request.options);
-            if (
-              !rule.enabled || !option ||
-              this.#journal.get(this.#key(request.sessionID, request.id))
-            ) {
-              continue;
-            }
-            const key = this.#key(request.sessionID, request.id);
             if (generation !== this.#generation || epoch !== native.epoch) {
               state.again = true;
               break;
             }
-            if (this.#attempted.has(key)) continue;
-            if (this.#flights.has(key)) continue;
+            const key = this.#key(request.sessionID, request.id);
+            const rule = this.decision(request.sessionID);
+            const option = allowOnceOption(request.options);
+            const action = decideAutoScanAction({
+              ruleEnabled: rule.enabled,
+              hasAllowOnce: !!option,
+              journal: this.#journal.get(key),
+              inFlight: this.#flights.has(key),
+              attempted: this.#attempted.has(key),
+            });
+            if (action === "fallback") {
+              this.#markFallback(request.sessionID, request.id);
+              continue;
+            }
+            if (action !== "dispatch" || !option) continue;
             if (!this.#observed(native.capability, request)) continue;
             this.#attempted.add(key);
             try {
@@ -912,10 +1008,18 @@ export class PermissionFeature implements FrameSource {
               const unavailable = error instanceof OperationFailure &&
                 error.outcome === "unavailable";
               if (unavailable) {
-                this.#retryUnavailable(key, request.sessionID);
+                this.#retryUnavailable(key, request.sessionID, request.id);
               } else {
                 clearTimeout(this.#unavailable.get(key)?.timer);
                 this.#unavailable.delete(key);
+                if (
+                  error instanceof OperationFailure &&
+                  error.outcome === "unknown" &&
+                  generation === this.#generation &&
+                  epoch === native.epoch
+                ) {
+                  this.#markFallback(request.sessionID, request.id);
+                }
               }
               if (!this.#closed) console.error("permission auto reply:", error);
             }
@@ -1064,6 +1168,8 @@ export class PermissionFeature implements FrameSource {
     const admission = {
       activity,
       ancestors: this.index.hierarchy.ancestors(request.sessionID),
+      bootWatermark: this.#bootActivityWatermark,
+      targetLabel: this.index.getMetadata(request.sessionID)?.title,
       ...(custody?.resending && { recovering: true as const }),
     };
     const finish = (

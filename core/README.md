@@ -716,9 +716,13 @@ globally unique session IDs and stores native request IDs unchanged.
 The reply owner reports its own pre-dispatch refusals (missing, already answered
 or stopping) as definite rejection to the request coordinator, even after the
 generic native fence. They produce terminal failures without a native call or
-new journal entry. An unconfirmed previous dispatch remains uncertain and cannot
-be retried. Native inventory observation, not native-server connectivity alone,
-establishes that a request can be answered through OTK.
+new journal entry. A boot-time activity ID watermark distinguishes orphaned
+automatic starts from this process's dispatches. When native still reports the
+ask pending, solely pre-boot automatic starts are atomically retired to failed
+(`permission.interrupted`) and replaced by one fresh automatic attempt. Absent
+historical starts remain untouched. Native inventory observation, not
+native-server connectivity alone, establishes that a request can be answered
+through OTK.
 
 The reply journal captures family membership at dispatch; historical activity
 does not depend on the current live index window. Pending helpers also schedule
@@ -743,9 +747,14 @@ its mutable details, an index snapshot or a location's temporary absence.
 Proven-not-dispatched unavailable replies alone may retry, after 250 ms then
 1000 ms backoff, at most three attempts total and only while connected.
 Readiness and snapshot changes cannot bypass the delay or reset the bound.
-Actual refusals stay suppressed across all publications; uncertain dispatched
-replies stay unconfirmed and cannot be resent. Policy revisions and
-affected-family activity invalidations are separate feature-owned frames.
+Actual refusals stay suppressed across all publications. In-process uncertain
+automatic replies and unconfirmed manual starts are never automatically resent.
+They return to manual attention, as do asks without an unambiguous Allow once
+option and exhausted unavailable retries. Explicit manual replies may supersede
+non-in-flight unconfirmed automatic starts (`permission.superseded-manual`), but
+never another manual start. Manual restart custody remains separately owned.
+Policy revisions and affected-family activity invalidations are separate
+feature-owned frames.
 
 Permission activity stores application-selected `PublicFailure` facts separately
 from legacy diagnostic error text. The existing activity row shows its safe
