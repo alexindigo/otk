@@ -33,6 +33,7 @@ const allowed: Record<string, readonly string[]> = {
   content: ["protocol"],
   harness: ["protocol"],
   "harness-antigravity-acp": ["contract"],
+  "harness-codex": ["contract"],
   "harness-opencode-v1": ["protocol", "content", "harness", "contract"],
   "harness-opencode-v2-server": ["protocol", "content", "harness", "contract"],
   containers: ["harness", "protocol", "contract"],
