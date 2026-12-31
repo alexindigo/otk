@@ -12,3 +12,27 @@
   background: var(--otk-bg-code);
   border-radius: var(--radius-card);
 }
+.otk-file-preview-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+.otk-file-preview-modes {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+.otk-file-preview-details {
+  flex: 1;
+  min-inline-size: 0;
+}
+.otk-file-preview-frame {
+  flex: 1;
+  min-block-size: 0;
+  inline-size: 100%;
+  border: 0;
+  border-radius: var(--radius-card);
+  background: white;
+}

@@ -2,7 +2,7 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { HarnessError, ReadAdmission } from "@otk/harness";
-import { MAX_PREVIEW_TEXT_BYTES } from "@otk/protocol";
+import { MAX_LOCAL_FILE_BYTES, MAX_PREVIEW_TEXT_BYTES } from "@otk/protocol";
 import { cfg } from "../../tests/unit/core/support.ts";
 import { LocalFiles } from "./local-files.ts";
 import { LocalFileHttp, matchesIfNoneMatch } from "./local-file-http.ts";
@@ -56,28 +56,33 @@ async function fixture(
   run: (f: {
     work: string;
     root: string;
-    get(
-      path: string,
-      headers?: HeadersInit,
-      session?: string,
-    ): Promise<Response>;
+    files: LocalFiles;
+    get(path: string, raw?: boolean): Promise<Response>;
     service: LocalFileHttp;
+    removeSession(): void;
   }) => Promise<void>,
 ) {
   const root = await Deno.makeTempDir();
   const work = join(root, "work");
-  await Deno.mkdir(work);
+  for (const path of [work, join(root, "Documents"), join(root, "Projects")]) {
+    await Deno.mkdir(path);
+  }
   const files = new LocalFiles({
     home: root,
     deny: [],
-    roots: { roots: () => [work] },
+    roots: {
+      roots: () => [work, join(root, "Documents"), join(root, "Projects")],
+    },
   });
+  let removed = false;
   const service = new LocalFileHttp({
     files,
     limits,
     reads: new ReadAdmission(undefined, 1),
     directory(id) {
-      if (id !== "tstv1-fixture") throw new HarnessError("session", "Missing");
+      if (id !== "tstv1-fixture" || removed) {
+        throw new HarnessError("session", "Missing");
+      }
       return Promise.resolve(work);
     },
   });
@@ -85,15 +90,18 @@ async function fixture(
     await run({
       root,
       work,
+      files,
       service,
-      get: (path, headers, session = "tstv1-fixture") =>
+      removeSession: () => removed = true,
+      get: (path, raw = false) =>
         service.response(
           new Request(
-            "http://localhost/api/local-file?" +
-              new URLSearchParams({ session, path }),
-            { headers },
+            "http://localhost/api/local-file?" + new URLSearchParams({
+              session: "tstv1-fixture",
+              path,
+              ...(raw ? { raw: "1" } : {}),
+            }),
           ),
-          cfg(),
         ),
     });
   } finally {
@@ -101,69 +109,219 @@ async function fixture(
   }
 }
 
-Deno.test("local file HTTP serves images, PDF and UTF-8 data with safe headers and conditional reads", () =>
-  fixture(async ({ work, get }) => {
-    const examples: [string, Uint8Array, string][] = [
-      ["pixel", png, "image/png"],
+Deno.test("local file HTTP serves exact bytes and MIME types without CSP, with conditional reads", () =>
+  fixture(async ({ work, get, service }) => {
+    const examples: [string, string | Uint8Array, string][] = [
+      ["pixel.png", png, "image/png"],
       [
         "drawing.svg",
-        new TextEncoder().encode(
-          '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>',
-        ),
+        '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>',
         "image/svg+xml",
       ],
+      ["file.pdf", "%PDF-1.7\n\0binary\n%%EOF", "application/pdf"],
       [
-        "file.pdf",
-        new TextEncoder().encode("%PDF-1.7\n\0binary\n%%EOF"),
-        "application/pdf",
+        "page.html",
+        "<script>window.loaded=true</script>",
+        "text/html; charset=utf-8",
       ],
-      ...["notes.txt", "plan.md", "code.ts", "page.html"].map((
-        path,
-      ): [string, Uint8Array, string] => [
-        path,
-        new TextEncoder().encode(
-          "<script>alert('data only')</script>\nHello UTF-8: caf\u00e9",
-        ),
+      ["page.htm", "<h1>HTM</h1>", "text/html; charset=utf-8"],
+      ["style.css", "h1 { color: red; }", "text/css; charset=utf-8"],
+      ["app.js", "window.loaded=true;", "text/javascript; charset=utf-8"],
+      ["app.mjs", "export const ready=true;", "text/javascript; charset=utf-8"],
+      ["data.json", '{"ready":true}', "application/json; charset=utf-8"],
+      ["font.woff2", new Uint8Array([0x77, 0x4f, 0x46, 0x32, 0]), "font/woff2"],
+      ["font.woff", new Uint8Array([0x77, 0x4f, 0x46, 0x46, 0]), "font/woff"],
+      ["font.ttf", new Uint8Array([0, 1, 0, 0, 0]), "font/ttf"],
+      ["font.otf", new Uint8Array([0x4f, 0x54, 0x54, 0x4f, 0]), "font/otf"],
+      ...["notes.txt", "plan.md", "code.ts"].map((
+        name,
+      ): [string, string, string] => [
+        name,
+        "<script>text only</script>\nHello UTF-8: caf\u00e9",
         "text/plain; charset=utf-8",
       ]),
     ];
-    for (const [path, bytes, mime] of examples) {
-      await Deno.writeFile(join(work, path), bytes);
-      const response = await get(path);
-      assertEquals(response.status, 200, path);
-      assertEquals(response.headers.get("Content-Type"), mime);
+    for (const [name, content, mime] of examples) {
+      const bytes = typeof content === "string"
+        ? new TextEncoder().encode(content)
+        : content;
+      await Deno.writeFile(join(work, name), bytes);
+      const query = await get(name);
+      const response = query.status === 302
+        ? await service.pathResponse(
+          new Request(query.headers.get("Location")!),
+        )
+        : query;
+      assertEquals(response.status, 200, name);
+      assertEquals(response.headers.get("Content-Type"), mime, name);
+      assertEquals(response.headers.get("Content-Security-Policy"), null);
+      assertEquals(response.headers.get("Access-Control-Allow-Origin"), null);
       assertEquals(response.headers.get("X-Content-Type-Options"), "nosniff");
       assertEquals(response.headers.get("Cache-Control"), "private, no-cache");
       assertEquals(
         response.headers.get("Content-Disposition"),
-        "inline; filename*=UTF-8''" + path,
+        "inline; filename*=UTF-8''" + name,
       );
-      assertEquals(
-        response.headers.get("Content-Security-Policy"),
-        mime === "application/pdf"
-          ? "default-src 'none'"
-          : "default-src 'none'; style-src 'unsafe-inline'; sandbox",
-      );
-      assertEquals(await response.bytes(), bytes);
+      assertEquals(await response.bytes(), bytes, name);
       const etag = response.headers.get("ETag")!;
       assert(etag);
       for (
         const validator of [etag, "*", `"unrelated", ${etag}`, `W/${etag}`]
       ) {
-        const cached = await get(path, { "If-None-Match": validator });
-        assertEquals(cached.status, 304, validator);
+        const cached = await service.pathResponse(
+          new Request(
+            `http://localhost/api/local-file/tstv1-fixture${join(work, name)}`,
+            { headers: { "If-None-Match": validator } },
+          ),
+        );
+        assertEquals(cached.status, 304);
         assertEquals(cached.headers.get("ETag"), etag);
         assertEquals(await cached.text(), "");
       }
-      await Deno.writeTextFile(join(work, path), "new bytes");
-      const changed = await get(path, { "If-None-Match": etag });
+      const raw = await get(name, true);
+      assertEquals(raw.status, 200);
+      assertEquals(
+        raw.headers.get("Content-Type"),
+        "text/plain; charset=utf-8",
+      );
+      assertEquals(await raw.bytes(), bytes);
+      await Deno.writeTextFile(join(work, name), "new bytes");
+      const changed = await service.pathResponse(
+        new Request(
+          `http://localhost/api/local-file/tstv1-fixture${join(work, name)}`,
+          { headers: { "If-None-Match": etag } },
+        ),
+      );
       assertEquals(changed.status, 200);
       assert(changed.headers.get("ETag") !== etag);
       await changed.body?.cancel();
     }
   }));
 
-Deno.test("local file HTTP rejects traversal, symlink escapes, credentials, absent sessions, binary and oversize files", () =>
+Deno.test("path-based HTML redirects preserve encoded resolved paths, base URLs and arbitrary sibling reads", () =>
+  fixture(async ({ root, work, get, service, removeSession }) => {
+    const documents = join(root, "Documents/communico/notes/admin-wave1");
+    const project = join(root, "Projects/communico/web");
+    await Deno.mkdir(documents, { recursive: true });
+    await Deno.mkdir(project, { recursive: true });
+    const html =
+      '<base href="../../../../Projects/communico/"><link rel="stylesheet" href="web/tokens.css">';
+    await Deno.writeTextFile(join(documents, "mock #%.HTML"), html);
+    await Deno.writeTextFile(join(project, "tokens.css"), "h1 { color: red }");
+    await Deno.writeTextFile(join(project, "data.json"), '{"ready":true}');
+    const redirect = await get(join(documents, "mock #%.HTML"));
+    assertEquals(redirect.status, 302);
+    const location = redirect.headers.get("Location")!;
+    assert(new URL(location).pathname.endsWith("/mock%20%23%25.HTML"));
+    assert(location.includes("/api/local-file/tstv1-fixture/"));
+    const response = await service.pathResponse(new Request(location));
+    assertEquals(response.status, 200);
+    assertEquals(await response.text(), html);
+    const base = new URL("../../../../Projects/communico/", location);
+    for (const path of ["tokens.css", "data.json"]) {
+      const asset = await service.pathResponse(
+        new Request(new URL("web/" + path + "?v=2", base)),
+      );
+      assertEquals(asset.status, 200);
+      await asset.body?.cancel();
+    }
+    await Deno.writeTextFile(join(work, ".envrc"), "private");
+    await Deno.writeTextFile(join(root, "outside.css"), "private");
+    await Deno.symlink(join(root, "outside.css"), join(project, "escape.css"));
+    for (
+      const path of [
+        new URL("web/escape.css", base),
+        new URL(
+          `http://localhost/api/local-file/tstv1-fixture${root}/outside.css`,
+        ),
+        new URL(`http://localhost/api/local-file/tstv1-fixture${work}/.envrc`),
+      ]
+    ) {
+      assertEquals((await service.pathResponse(new Request(path))).status, 403);
+    }
+    assertEquals(
+      (await service.pathResponse(new Request(location, { method: "POST" })))
+        .status,
+      405,
+    );
+    assertEquals(
+      (await service.pathResponse(
+        new Request(location.replace("tstv1-fixture", "bad")),
+      )).status,
+      400,
+    );
+    assertEquals(
+      (await service.pathResponse(
+        new Request(location.replace("tstv1-fixture", "tstv1-missing")),
+      )).status,
+      404,
+    );
+    assertEquals(
+      (await service.pathResponse(
+        new Request(location.replace(/[^/]+$/, "bad%00.css")),
+      )).status,
+      400,
+    );
+    removeSession();
+    assertEquals(
+      (await service.pathResponse(new Request(location))).status,
+      404,
+    );
+  }));
+
+Deno.test("HTTP serves 300 KB HTML and assets while RPC text stays truncated and files above 50 MB fail", () =>
+  fixture(async ({ work, files, get, service }) => {
+    const text = "a".repeat(300 * 1024);
+    const html = "<!doctype html><h1>Large HTML</h1>" + text;
+    await Deno.writeTextFile(join(work, "large.html"), html);
+    const preview = await files.preview(work, "large.html");
+    assert(preview.kind === "text" && preview.truncated);
+    assert(preview.text.length <= MAX_PREVIEW_TEXT_BYTES);
+    const redirect = await get("large.html");
+    assertEquals(redirect.status, 302);
+    const location = redirect.headers.get("Location")!;
+    const response = await service.pathResponse(new Request(location));
+    assertEquals(response.status, 200);
+    assertEquals(await response.text(), html);
+    for (
+      const [name, content] of [
+        ["large.txt", text],
+        ["style.css", "/*" + text + "*/"],
+        ["app.js", "/*" + text + "*/"],
+        ["data.json", JSON.stringify(text)],
+        [
+          "font.woff2",
+          new Uint8Array([
+            0x77,
+            0x4f,
+            0x46,
+            0x32,
+            ...new Uint8Array(300 * 1024),
+          ]),
+        ],
+      ] as const
+    ) {
+      const bytes = typeof content === "string"
+        ? new TextEncoder().encode(content)
+        : content;
+      await Deno.writeFile(join(work, name), bytes);
+      const asset = await get(name);
+      assertEquals(asset.status, 200, name);
+      assertEquals(await asset.bytes(), bytes);
+    }
+    const oversized = await Deno.open(join(work, "large.html"), {
+      write: true,
+    });
+    await oversized.truncate(MAX_LOCAL_FILE_BYTES + 1);
+    oversized.close();
+    assertEquals((await get("large.html")).status, 413);
+    assertEquals(
+      (await service.pathResponse(new Request(location))).status,
+      413,
+    );
+  }));
+
+Deno.test("local file HTTP rejects traversal, symlink escapes, credentials, binary and oversize files", () =>
   fixture(async ({ root, work, get, service }) => {
     await Deno.writeTextFile(join(root, "outside"), "outside");
     await Deno.symlink(join(root, "outside"), join(work, "escape"));
@@ -175,17 +333,12 @@ Deno.test("local file HTTP rejects traversal, symlink escapes, credentials, abse
       join(work, "invalid-utf8"),
       new Uint8Array([0xff, 0xfe]),
     );
-    await Deno.writeFile(
-      join(work, "large.txt"),
-      new Uint8Array(MAX_PREVIEW_TEXT_BYTES + 1).fill(65),
-    );
-    await Deno.writeFile(
-      join(work, "large.png"),
-      new Uint8Array(1025).map((_, i) => png[i] ?? 0),
-    );
-    const pdf = new Uint8Array(25 * 1024 * 1024 + 1);
-    pdf.set(new TextEncoder().encode("%PDF-"));
-    await Deno.writeFile(join(work, "large.pdf"), pdf);
+    const large = await Deno.open(join(work, "large.txt"), {
+      create: true,
+      write: true,
+    });
+    await large.truncate(MAX_LOCAL_FILE_BYTES + 1);
+    large.close();
     for (
       const [path, status] of [
         ["../outside", 403],
@@ -197,15 +350,12 @@ Deno.test("local file HTTP rejects traversal, symlink escapes, credentials, abse
         ["binary.pdf", 415],
         ["invalid-utf8", 415],
         ["large.txt", 413],
-        ["large.png", 413],
-        ["large.pdf", 413],
       ] as const
     ) {
       const response = await get(path);
       assertEquals(response.status, status, path);
       assert(!(await response.text()).includes(root));
     }
-    assertEquals((await get("file.txt", {}, "tstv1-missing")).status, 404);
     for (
       const query of [
         "",
@@ -213,20 +363,20 @@ Deno.test("local file HTTP rejects traversal, symlink escapes, credentials, abse
         "session=invalid&path=file.txt",
         "session=tstv1-fixture&path=a&path=b",
         "session=tstv1-fixture&path=%00",
+        "session=tstv1-fixture&path=file.txt&raw=0",
+        "session=tstv1-fixture&path=file.txt&raw=1&raw=1",
+        "session=tstv1-fixture&path=file.txt&extra=1",
       ]
     ) {
       assertEquals(
         (await service.response(
-          new Request("http://localhost/api/local-file?" + query),
-          cfg(),
+          new Request(
+            "http://localhost/api/local-file?" + query,
+          ),
         )).status,
         400,
       );
     }
-    assertEquals(
-      (await get("file.txt", { Origin: "https://other.invalid" })).status,
-      403,
-    );
   }));
 
 Deno.test("local-file and inline-image reads share bounded FIFO admission and abort queued reads", async () => {
@@ -267,9 +417,9 @@ Deno.test("local-file and inline-image reads share bounded FIFO admission and ab
     );
   const first = image.response(request("first"), cfg());
   const cancel = new AbortController();
-  const second = local.response(request("cancelled", cancel.signal), cfg());
+  const second = local.response(request("cancelled", cancel.signal));
   const dismissed = assertRejects(() => second, DOMException, "aborted");
-  const third = local.response(request("last"), cfg());
+  const third = local.response(request("last"));
   for (let i = 0; i < 10; i++) await Promise.resolve();
   assertEquals(issued, ["image"]);
   cancel.abort();
