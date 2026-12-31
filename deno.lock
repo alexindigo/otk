@@ -14,6 +14,7 @@
     "npm:@babel/parser@7.29.9": "7.29.9",
     "npm:@babel/types@7.29.8": "7.29.8",
     "npm:@fontsource/ibm-plex-mono@5.3.0": "5.3.0",
+    "npm:@fontsource/ibm-plex-sans-jp@^5.2.0": "5.3.2",
     "npm:@fontsource/ibm-plex-sans@5.3.0": "5.3.0",
     "npm:@opencode/client@2.5.1": "2.5.1_solid-js@2.0.0-rc.13",
     "npm:@shikijs/stream@4.5.0": "4.5.0_solid-js@2.0.0-rc.13",
@@ -238,6 +239,9 @@
     },
     "@fontsource/ibm-plex-mono@5.3.0": {
       "integrity": "sha512-eTgnZjZEGk1QtD3ZstF+Vclo2HLAni8YMy34/DxllwZvyz1lR/1RF/xTiAquOBO7MvqBx8D2Ig2WCPMVfdZu7Q=="
+    },
+    "@fontsource/ibm-plex-sans-jp@5.3.2": {
+      "integrity": "sha512-ddUbEhQwY1Bnve3eOKWnHxYciVPytD2SWlO37PahSdm7kcgdA/PGnBeXOWyLRNpTEOHuBthDOfNAyO/nDqUEhw=="
     },
     "@fontsource/ibm-plex-sans@5.3.0": {
       "integrity": "sha512-CbE4CbbEEZJX860XyUiRpsksXIQR8Rp2XDva2VO53NJox9tVNtusrysd2x5YkUEY3ErQ66W1IiiQL8/wihhw5w=="
@@ -1169,6 +1173,7 @@
       "npm:@babel/parser@7.29.9",
       "npm:@babel/types@7.29.8",
       "npm:@fontsource/ibm-plex-mono@5.3.0",
+      "npm:@fontsource/ibm-plex-sans-jp@^5.2.0",
       "npm:@fontsource/ibm-plex-sans@5.3.0",
       "npm:@opencode/client@2.5.1",
       "npm:@shikijs/stream@4.5.0",
