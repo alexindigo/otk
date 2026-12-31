@@ -21,6 +21,10 @@ export function TargetSettingsPort(props: { owner: Targets; fail: Failure }) {
     "Customize compute target",
     owner.customize,
   );
+  const refreshDiscovery = ownedAction(
+    "Refresh available targets",
+    owner.refreshDiscovery,
+  );
   const remove = ownedAction("Remove compute target", owner.remove, {
     arguments: { type: "string" },
   });
@@ -65,6 +69,17 @@ export function TargetSettingsPort(props: { owner: Targets; fail: Failure }) {
         unshown: "Could not show manual target fields.",
         recovery: "Try again.",
       })}
+      refreshDiscoveryAction={commands.control(
+        refreshDiscovery.commandId,
+        undefined,
+        {
+          target: {
+            label: owner.settings?.activeProvider?.label || "targets",
+          },
+          unshown: "Could not refresh available targets.",
+          recovery: "Check the OTK connection and try again.",
+        },
+      )}
       onSave={() => owner.save()}
       removeAction={(id) =>
         commands.control(remove.commandId, id, {

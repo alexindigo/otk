@@ -37,6 +37,7 @@ export default function TargetSettings(props: {
   editAction(id: string): ActionControl;
   cancelEditAction: ActionControl;
   customizeAction: ActionControl;
+  refreshDiscoveryAction: ActionControl;
   onSave(): Promise<boolean>;
   removeAction(id: string): ActionControl;
   destroyForkAction(id: string): ActionControl;
@@ -272,16 +273,36 @@ export default function TargetSettings(props: {
                         onValue={props.onSelectPreset}
                       />
                     </label>
-                    <Show when={!settings().showFields}>
-                      <div class="otk-control-row">
+                    <Show
+                      when={!settings().showFields &&
+                        settings().selectedPresetDetail}
+                    >
+                      {(detail) => <p class="otk-muted">{detail()}</p>}
+                    </Show>
+                  </Show>
+                  <Show when={!settings().draft.editingID}>
+                    <div class="otk-control-row">
+                      <Show
+                        when={!settings().showFields &&
+                          (settings().discovering ||
+                            settings().presetOptions.length > 0)}
+                      >
                         <ActionButton
                           action={props.customizeAction}
                           tooltip="Show all manual target configuration fields."
                         >
                           Custom
                         </ActionButton>
-                      </div>
-                    </Show>
+                      </Show>
+                      <ActionButton
+                        action={props.refreshDiscoveryAction}
+                        tooltip="Refresh available targets from this provider."
+                        busy={!settings().connected || settings().discovering}
+                        pendingLabel="Refreshing..."
+                      >
+                        Refresh
+                      </ActionButton>
+                    </div>
                   </Show>
                   <FeedbackStatus
                     error={!settings().draft.editingID &&

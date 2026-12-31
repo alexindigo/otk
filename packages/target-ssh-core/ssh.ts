@@ -14,9 +14,14 @@ import {
   buildRemoteExecCommand,
   buildRemotePullCommand,
   buildRemoteSyncScript,
+  buildRemoteWindowsExecScript,
+  buildRemoteWindowsStdinBootstrapCommand,
+  buildRemoteWindowsSyncScript,
   buildSshEnv,
   encodeRemotePosixScript,
+  encodeRemotePowerShellScript,
   resolveGuestSubdir,
+  SSH_MAX_COMMAND_BYTES,
   type SshPlatform,
 } from "./args.ts";
 import {
@@ -25,7 +30,11 @@ import {
   sharedKnownHostsStore,
 } from "./known-hosts.ts";
 import { BoundedAsyncQueue } from "./queue.ts";
-import { type ExitTrailerResult, StderrTrailerFilter } from "./trailer.ts";
+import {
+  createJobNonce,
+  type ExitTrailerResult,
+  StderrTrailerFilter,
+} from "./trailer.ts";
 
 /** Default maximum tar stream size accepted by `sshSync` (256 MiB). */
 export const DEFAULT_SYNC_MAX_BYTES = 256 * 1024 * 1024;
@@ -60,6 +69,7 @@ export interface SshTargetConnection {
   readonly port?: number;
   readonly sshKeyPath?: string;
   readonly knownHosts?: string;
+  readonly hostKeyAlias?: string;
   readonly platform?: SshPlatform;
   readonly stateDir?: string;
   readonly targetKey?: string;
@@ -228,11 +238,35 @@ export async function* sshExec(
   }
 
   const platform = conn.platform ?? "linux";
-  const { command: remoteCommand, nonce } = buildRemoteExecCommand(
-    conn.workspace,
-    input,
-    { platform, prepareWorkspaceTmp: options.prepareWorkspaceTmp },
-  );
+  let remoteCommand: string;
+  let nonce: string;
+  let windowsStdinPayload: Uint8Array | undefined;
+  if (platform === "windows") {
+    nonce = createJobNonce();
+    const script = buildRemoteWindowsExecScript(
+      conn.workspace,
+      input,
+      nonce,
+      options.prepareWorkspaceTmp,
+    );
+    const enc = new TextEncoder();
+    const scriptBytes = enc.encode(script);
+    if (scriptBytes.byteLength >= SSH_MAX_COMMAND_BYTES) {
+      throw new Error(
+        `Encoded Windows remote script size (${scriptBytes.byteLength} bytes) exceeds ${SSH_MAX_COMMAND_BYTES} byte limit`,
+      );
+    }
+    remoteCommand = buildRemoteWindowsStdinBootstrapCommand();
+    windowsStdinPayload = enc.encode(`${encodeBase64(scriptBytes)}\n`);
+  } else {
+    const built = buildRemoteExecCommand(
+      conn.workspace,
+      input,
+      { platform, prepareWorkspaceTmp: options.prepareWorkspaceTmp },
+    );
+    remoteCommand = built.command;
+    nonce = built.nonce;
+  }
   const lease = await resolveHostKeyLease(conn, options);
 
   let abortTimer: ReturnType<typeof setTimeout> | undefined;
@@ -252,7 +286,7 @@ export async function* sshExec(
 
   const onAbort = () => {
     if (!proc) return;
-    if (!proc.stdin) {
+    if (!proc.stdin || stdinClosed) {
       proc.kill("SIGTERM");
       return;
     }
@@ -269,6 +303,7 @@ export async function* sshExec(
   let stdoutReader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   let stderrReader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   let pumpsDone: Promise<void> | undefined;
+  let stdinWriteDone: Promise<void> | undefined;
 
   try {
     const args = buildHardenedSshArgs({
@@ -277,6 +312,7 @@ export async function* sshExec(
       port: conn.port,
       sshKeyPath: conn.sshKeyPath,
       knownHostsFile: lease.knownHostsFile,
+      hostKeyAlias: conn.hostKeyAlias,
       hostKeyPolicy: lease.hostKeyPolicy,
       remoteCommand,
     });
@@ -286,6 +322,24 @@ export async function* sshExec(
     });
 
     proc = spawner(args, { stdin: "piped", env });
+
+    if (windowsStdinPayload && proc.stdin) {
+      stdinClosed = true;
+      const payload = windowsStdinPayload;
+      const stdinStream = proc.stdin;
+      stdinWriteDone = (async () => {
+        const writer = stdinStream.getWriter();
+        try {
+          await writer.write(payload);
+          await writer.close();
+        } catch {
+          // Remote ssh may exit before reading stdin (e.g. auth/connect error);
+          // stderr pump surfaces the transport failure cleanly.
+        } finally {
+          writer.releaseLock();
+        }
+      })();
+    }
 
     if (input.signal?.aborted) {
       onAbort();
@@ -386,6 +440,7 @@ export async function* sshExec(
     }
 
     await pumpsDone;
+    await stdinWriteDone;
     const trailerResult = await stderrDone;
     const status = await proc.status;
     finishedNaturally = true;
@@ -423,6 +478,7 @@ export async function* sshExec(
         stdoutReader?.cancel(),
         stderrReader?.cancel(),
         pumpsDone,
+        stdinWriteDone,
         proc.status,
       ]);
     }
@@ -444,18 +500,26 @@ export async function sshSync(
   if (!Number.isInteger(maxBytes) || maxBytes <= 0) {
     throw new Error("sync maxBytes must be a positive integer");
   }
-  const destination = resolveGuestSubdir(conn.workspace, input.subdir);
+  const platform = conn.platform ?? "linux";
+  const destination = resolveGuestSubdir(
+    conn.workspace,
+    input.subdir,
+    platform,
+  );
   if (input.signal?.aborted) {
     await input.stream.cancel().catch(() => {});
     throw new Error("Sync aborted");
   }
 
-  const platform = conn.platform ?? "linux";
   const jobID = randomHex(8);
-  const remoteCommand = encodeRemotePosixScript(
-    buildRemoteSyncScript(conn.workspace, destination, jobID),
-    platform,
-  );
+  const remoteCommand = platform === "windows"
+    ? encodeRemotePowerShellScript(
+      buildRemoteWindowsSyncScript(conn.workspace, destination, jobID),
+    )
+    : encodeRemotePosixScript(
+      buildRemoteSyncScript(conn.workspace, destination, jobID),
+      platform,
+    );
 
   const lease = await resolveHostKeyLease(conn, options);
   let proc: SshProcess | undefined;
@@ -468,6 +532,7 @@ export async function sshSync(
       port: conn.port,
       sshKeyPath: conn.sshKeyPath,
       knownHostsFile: lease.knownHostsFile,
+      hostKeyAlias: conn.hostKeyAlias,
       hostKeyPolicy: lease.hostKeyPolicy,
       remoteCommand,
     });
@@ -563,6 +628,7 @@ export async function* sshPull(
       port: conn.port,
       sshKeyPath: conn.sshKeyPath,
       knownHostsFile: lease.knownHostsFile,
+      hostKeyAlias: conn.hostKeyAlias,
       hostKeyPolicy: lease.hostKeyPolicy,
       remoteCommand,
     });

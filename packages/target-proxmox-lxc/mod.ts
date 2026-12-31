@@ -85,6 +85,15 @@ export {
   pctSyncOverSsh,
 } from "./pve-ssh.ts";
 export {
+  discoverProxmoxLxcPresets,
+  extractProxmoxLxcEndpoints,
+  extractRootfsStorage,
+  isEphemeralOtkContainer,
+  isProxmoxTemplateConfig,
+  type ProxmoxLxcDiscoveryEndpoint,
+  resolveDiscoveredLxcWorkspace,
+} from "./discover.ts";
+export {
   createProxmoxLxcProvider,
   ProxmoxLxcProvider,
   type ProxmoxLxcProviderPorts,

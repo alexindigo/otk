@@ -360,6 +360,7 @@ export function parsePctConfigOutput(
   for (const line of stdout.split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed) continue;
+    if (trimmed.startsWith("[")) break;
     if (trimmed.startsWith("#")) {
       commentLines.push(decodePctCommentLine(trimmed.slice(1)).trim());
       continue;
