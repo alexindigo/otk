@@ -20,6 +20,9 @@ export const permissionMigrations: FeatureMigrations = {
   }, {
     version: 5,
     sql: new URL("./migrations/permissions/005.sql", import.meta.url),
+  }, {
+    version: 6,
+    sql: new URL("./migrations/permissions/006.sql", import.meta.url),
   }],
 };
 /** Scalars/JSON are injected by the application; storage knows no wire schema. */
