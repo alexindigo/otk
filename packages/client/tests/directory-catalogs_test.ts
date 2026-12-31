@@ -8,6 +8,7 @@ import {
 import {
   createDirectoryCatalogs,
   heldCatalogKinds,
+  isRetainedStaleCatalog,
   staleCatalogValuesForRefresh,
 } from "../directory-catalogs.ts";
 import { createCatalogCodecs, OperationFailure } from "@otk/protocol";
@@ -16,6 +17,7 @@ import type {
   CatalogChunk,
   CatalogPublication,
   DirectoryCatalog,
+  DirectoryCatalogKinds,
   ServerFrame,
 } from "@otk/protocol";
 import { fixtureRequests } from "../../../tests/support/request-wire.ts";
@@ -57,12 +59,15 @@ function retainedChoices(name: string, directory = "/p"): DirectoryCatalog {
   };
 }
 
-function retainedChoicesFixture() {
+function retainedChoicesFixture(
+  supported: readonly (keyof DirectoryCatalogKinds)[] = ["models", "agents"],
+) {
   const watches: {
     directory: string;
     result: ReturnType<typeof Promise.withResolvers<DirectoryCatalog>>;
     released: boolean;
   }[] = [];
+  const demands: (keyof DirectoryCatalogKinds)[][] = [];
   const codecs = createCatalogCodecs();
   const owner = createDirectoryCatalogs({
     watch(directory) {
@@ -77,10 +82,13 @@ function retainedChoicesFixture() {
         release: () => watch.released = true,
       };
     },
-    demand: () => Promise.resolve(),
+    demand: (_directory, kinds) => {
+      demands.push(kinds);
+      return Promise.resolve();
+    },
     refresh: () => Promise.resolve(),
     codecs,
-    supportsChoice: (kind) => kind === "models" || kind === "agents",
+    supportsChoice: (kind) => supported.includes(kind),
   });
   const welcome: ServerFrame = {
     t: "welcome",
@@ -94,8 +102,19 @@ function retainedChoicesFixture() {
       harness: { kind: "test", version: "1", url: "http://127.0.0.1" },
     },
   };
-  return { owner, watches, codecs, welcome };
+  return { owner, watches, codecs, welcome, demands };
 }
+
+Deno.test("isRetainedStaleCatalog distinguishes display-only data from a live capability header", () => {
+  const live = retainedChoices("Live");
+  assertEquals(isRetainedStaleCatalog(undefined), false);
+  assertEquals(isRetainedStaleCatalog(live), false);
+  assertEquals(isRetainedStaleCatalog({ ...live, generation: "" }), true);
+  assertEquals(
+    isRetainedStaleCatalog(staleCatalogValuesForRefresh(live)),
+    true,
+  );
+});
 
 Deno.test("staleCatalogValuesForRefresh keeps only last-known non-file data without mutating the source", () => {
   const initial = retainedChoices("Last known");
@@ -145,6 +164,58 @@ Deno.test("staleCatalogValuesForRefresh keeps only last-known non-file data with
 });
 
 for (const transition of ["welcome", "reacquire"] as const) {
+  for (const consumer of ["view", "demand"] as const) {
+    Deno.test(`${transition} admits omitted supported kinds through ${consumer} while retained choices await a live header`, async () => {
+      const { owner, watches, welcome, demands } = retainedChoicesFixture([
+        "models",
+        "agents",
+        "files",
+        "skills",
+      ]);
+      let lease = owner.acquire("/p");
+      const initial = retainedChoices("Last known");
+      watches[0].result.resolve(initial);
+      await lease.ready();
+      try {
+        if (transition === "welcome") {
+          owner.receive(welcome);
+        } else {
+          lease.release();
+          lease = owner.acquire("/p");
+        }
+        assertEquals(lease.state.catalog?.generation, "");
+        assertEquals(lease.view("models").state, {
+          tag: "refreshing",
+          value: initial.values.models!.value!,
+        });
+        assertEquals(lease.view("agents").state, {
+          tag: "refreshing",
+          value: initial.values.agents!.value!,
+        });
+        assertEquals(lease.view("questions").state.tag, "unsupported");
+        if (consumer === "view") {
+          assertEquals(lease.view("files").state.tag, "first-loading");
+          assertEquals(lease.view("skills").state.tag, "first-loading");
+        }
+        const pending = lease.warm(["files", "skills"]);
+        for (let i = 0; i < 10; i++) await Promise.resolve();
+        assertEquals(demands, [["files", "skills"]]);
+        const next = { ...retainedChoices("Fresh"), generation: "replacement" };
+        watches[1].result.resolve(next);
+        await lease.ready();
+        await pending;
+        assertEquals(lease.view("files").state.tag, "ready");
+        // A live header, unlike stale retained data, owns capability omission.
+        assertEquals(lease.view("skills").state.tag, "unsupported");
+        await lease.warm(["skills", "questions"]);
+        assertEquals(demands, [["files", "skills"]]);
+      } finally {
+        lease.release();
+        owner.stop();
+      }
+    });
+  }
+
   for (const generation of ["g", "replacement"]) {
     Deno.test(`${transition} retains models and agents until ${generation} replaces their values`, async () => {
       const { owner, watches, codecs, welcome } = retainedChoicesFixture();

@@ -52,6 +52,13 @@ type Kind = keyof DirectoryCatalogKinds & keyof CatalogChunkKinds;
 
 const MAX_RETAINED_CATALOGS = 64;
 
+/** Retained values are display data, not an authoritative capability list. */
+export function isRetainedStaleCatalog(
+  catalog: DirectoryCatalog | undefined,
+): boolean {
+  return !!catalog && catalog.generation === "";
+}
+
 /** Last-known choices may paint while a new watch loads, but cannot certify
  * its generation or retain failures, transfers or independently leased files. */
 export function staleCatalogValuesForRefresh(
@@ -590,9 +597,13 @@ export function createDirectoryCatalogs(o: {
       joined: Promise<void>[] = [];
     const reservations = new Map<keyof DirectoryCatalogKinds, DemandRecord>();
     for (const kind of kinds) {
-      const value = r.current.catalog?.values[kind];
+      const catalog = r.current.catalog;
+      const value = catalog?.values[kind];
       // Only harness-advertised kinds can be requested.
-      if (!value && (r.current.catalog || !o.supportsChoice)) continue;
+      if (
+        !value && !((!catalog || isRetainedStaleCatalog(catalog)) &&
+          o.supportsChoice?.(kind))
+      ) continue;
       if (r.readFailures.has(kind)) continue; // Only explicit Retry re-admits it.
       const previous = r.demands.get(kind);
       // Until this watch or an answer speaks, a kept value is the last watch's.
@@ -1095,8 +1106,9 @@ export function createDirectoryCatalogs(o: {
                 ? undefined
                 : lease.state.watchFailure;
             const rejected = resource.readFailures.get(kind)?.failure;
-            const supported = current !== undefined || (!catalog &&
-              o.supportsChoice?.(kind));
+            const supported = current !== undefined ||
+              ((!catalog || isRetainedStaleCatalog(catalog)) &&
+                o.supportsChoice?.(kind));
             if (!supported) return { tag: "unsupported" };
             if (!current && !watchFailure && !rejected) {
               return { tag: "first-loading" };
