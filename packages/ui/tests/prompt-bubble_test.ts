@@ -6,6 +6,34 @@ import type { LedgerState } from "@otk/protocol";
 import ts from "typescript";
 import type { showPromptDeliverySpinner } from "../components/PromptBubble.tsx";
 
+interface CapturedNode {
+  tag: string;
+  props: Record<string, unknown> | null;
+  children: unknown[];
+}
+
+function isCapturedNode(value: unknown): value is CapturedNode {
+  return value !== null && typeof value === "object" && "tag" in value;
+}
+
+/** Find the delivery-label <Show> inside <MessageFooter> regardless of sibling order. */
+function deliveryLabelShow(bubble: CapturedNode): CapturedNode {
+  const footer = bubble.children.find(
+    (child): child is CapturedNode =>
+      isCapturedNode(child) && child.tag === "MessageFooter",
+  );
+  assertExists(footer, "MessageFooter");
+  const label = footer.children.find((child): child is CapturedNode => {
+    if (!isCapturedNode(child) || child.tag !== "Show") return false;
+    const content = child.children[0];
+    return isCapturedNode(content) && content.tag === "ChromeMeta" &&
+      typeof content.props?.class === "string" &&
+      content.props.class.includes("otk-send-meta");
+  });
+  assertExists(label, "delivery label <Show>");
+  return label;
+}
+
 /** Evaluate the real helper and footer JSX without importing a DOM runtime. */
 async function promptBubbleTemplate() {
   const source = await Deno.readTextFile(
@@ -57,22 +85,7 @@ async function promptBubbleTemplate() {
     ...tags,
   ) as {
     showPromptDeliverySpinner: typeof showPromptDeliverySpinner;
-    PromptBubble(props: { at: number; view: PromptView }): {
-      children: [{
-        children: [unknown, {
-          props: { when?: string };
-          children: [{
-            children: [{
-              props: { when: boolean };
-              children: [{
-                tag: string;
-                props: { small: boolean; decorative: boolean };
-              }];
-            }, string];
-          }];
-        }];
-      }];
-    };
+    PromptBubble(props: { at: number; view: PromptView }): CapturedNode;
   };
 }
 
@@ -127,12 +140,17 @@ Deno.test("uncommitted delivery labels render beside a small decorative spinner,
       JSON.stringify(source),
     );
     const bubble = template.PromptBubble({ at: 1, view });
-    const label = bubble.children[0].children[1];
-    assertEquals(label.props.when, view.label);
-    const [spinner, text] = label.children[0].children;
+    const label = deliveryLabelShow(bubble);
+    assertEquals(label.props?.when, view.label);
+    const meta = label.children[0];
+    assert(isCapturedNode(meta), JSON.stringify(source));
+    const [spinner, text] = meta.children;
+    assert(isCapturedNode(spinner), JSON.stringify(source));
     assertEquals(text, view.label);
-    assertEquals(spinner.props.when, !view.notice, JSON.stringify(source));
-    assertEquals(spinner.children[0].tag, "ActivityIndicator");
-    assertEquals(spinner.children[0].props, { small: true, decorative: true });
+    assertEquals(spinner.props?.when, !view.notice, JSON.stringify(source));
+    const indicator = spinner.children[0];
+    assert(isCapturedNode(indicator), JSON.stringify(source));
+    assertEquals(indicator.tag, "ActivityIndicator");
+    assertEquals(indicator.props, { small: true, decorative: true });
   }
 });
