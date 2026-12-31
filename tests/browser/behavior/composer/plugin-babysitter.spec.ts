@@ -17,6 +17,48 @@ const baby = (page: Page) =>
     exact: true,
   });
 
+function composerIconGeometry(group: HTMLElement): string[] {
+  const slots = Array.from(
+    group.querySelectorAll<HTMLElement>(".otk-composer-icon-slot"),
+  );
+  const shield = group.querySelector<HTMLElement>(".otk-auto-approve-toggle")!
+    .getBoundingClientRect();
+  const icons = slots.flatMap((slot) =>
+    Array.from(slot.querySelectorAll<SVGElement>("svg.otk-chrome-icon"))
+  );
+  const center = icons[0].getBoundingClientRect();
+  const errors: string[] = [];
+  for (const slot of slots) {
+    const box = slot.getBoundingClientRect();
+    if (
+      Math.abs(box.width - shield.width) > 0.5 ||
+      Math.abs(box.height - shield.height) > 0.5 ||
+      Math.abs(box.width - box.height) > 0.5
+    ) errors.push("icon slot does not match the shared square control size");
+    if (slot.querySelectorAll("svg.otk-chrome-icon").length !== 1) {
+      errors.push("icon slot must contain exactly one chrome icon");
+    }
+  }
+  for (const icon of icons) {
+    const box = icon.getBoundingClientRect();
+    if (
+      Math.abs(box.width - 16) > 0.5 ||
+      Math.abs(box.height - 16) > 0.5 ||
+      Math.abs(box.width - center.width) > 0.5 ||
+      Math.abs(box.height - center.height) > 0.5
+    ) errors.push("chrome icon dimensions differ from the shared 16x16 size");
+    if (
+      Math.abs(
+        box.top + box.height / 2 - (center.top + center.height / 2),
+      ) > 0.5
+    ) errors.push("chrome icon vertical centerlines differ");
+  }
+  if (group.querySelector("button.otk-plugin-control span svg")) {
+    errors.push("plugin icon has an intermediate span wrapper");
+  }
+  return errors;
+}
+
 /**
  * Replay production wire shapes for the optional container indicator and
  * additional declarative controls. No DOM injection or Docker daemon is involved;
@@ -113,6 +155,18 @@ for (
       owner ? 1 : 0,
     );
     await expect(context.locator(".otk-plugin-control")).toHaveCount(controls);
+    if (controls <= 1) {
+      await expect(context.locator(".otk-composer-icon-slot")).toHaveCount(
+        1 + Number(owner) + controls,
+      );
+      await expect(
+        context.locator("button.otk-plugin-control > svg.otk-chrome-icon"),
+      )
+        .toHaveCount(controls);
+      await expect.poll(() => context.evaluate(composerIconGeometry)).toEqual(
+        [],
+      );
+    }
     await expect(context.getByRole("button", { name: /More/ })).toHaveCount(0);
     await expect.poll(() =>
       context.evaluate((group, controlCount) => {
@@ -127,7 +181,10 @@ for (
         )!;
         const errors: string[] = [];
         if (owner) {
-          if (owner.nextElementSibling !== baby) errors.push("DOM adjacency");
+          if (
+            owner.closest(".otk-composer-icon-slot")!.nextElementSibling !==
+              baby
+          ) errors.push("DOM adjacency");
           if (
             baby.getBoundingClientRect().top <
               owner.getBoundingClientRect().bottom &&
@@ -228,17 +285,19 @@ test("composer.babysitter-toggle-is-instant-durable-and-settings-owned", {
   try {
     await baby(page).click();
     await expect(baby(page)).toHaveAttribute("aria-pressed", "true");
-    await expect(baby(page).locator(".is-unsettled")).toBeVisible();
+    await expect(baby(page)).toHaveClass(/\bis-unsettled\b/);
+    await expect(baby(page)).toHaveAttribute("aria-busy", "true");
     await expect.poll(() => frames.held.length).toBeGreaterThan(0);
   } finally {
     frames.release();
   }
-  await expect(baby(page).locator(".is-unsettled")).toHaveCount(0);
+  await expect(baby(page)).not.toHaveClass(/\bis-unsettled\b/);
+  await expect(baby(page)).toHaveAttribute("aria-busy", "false");
   await page.reload();
   await expect(baby(page)).toHaveAttribute("aria-pressed", "true");
   await baby(page).click();
   await expect(baby(page)).toHaveAttribute("aria-pressed", "false");
-  await expect(baby(page).locator(".is-unsettled")).toHaveCount(0);
+  await expect(baby(page)).not.toHaveClass(/\bis-unsettled\b/);
   await page.reload();
   await expect(baby(page)).toHaveAttribute("aria-pressed", "false");
 
@@ -296,7 +355,7 @@ test(
     await openSession(state, page, id);
     await baby(page).click();
     await expect(baby(page)).toHaveAttribute("aria-pressed", "true");
-    await expect(baby(page).locator(".is-unsettled")).toHaveCount(0);
+    await expect(baby(page)).not.toHaveClass(/\bis-unsettled\b/);
     const current = frames.received.filter((frame) =>
       frame.t === "plugins.controls" && frame.sessionID === id
     ).at(-1) as Extract<ServerFrame, { t: "plugins.controls" }>;
@@ -333,7 +392,7 @@ test("composer.babysitter-same-session-choice-is-isolated-between-sidecars", {
   await openSession(state, page, id);
   await baby(page).click();
   await expect(baby(page)).toHaveAttribute("aria-pressed", "true");
-  await expect(baby(page).locator(".is-unsettled")).toHaveCount(0);
+  await expect(baby(page)).not.toHaveClass(/\bis-unsettled\b/);
   await page.locator(".otk-settings-entry").click();
   await page.locator("input[name=url]").fill(sibling.url);
   await page.locator("input[name=label]").fill("Sibling server");
@@ -419,7 +478,7 @@ test(
     await expect(baby(page)).toHaveAttribute("data-plugin-status", "ready");
     await baby(page).click();
     await expect(baby(page)).toHaveAttribute("aria-pressed", "true");
-    await expect(baby(page).locator(".is-unsettled")).toHaveCount(0);
+    await expect(baby(page)).not.toHaveClass(/\bis-unsettled\b/);
     const ping = page.locator('[data-message][data-role="user"]').filter({
       hasText: "Why did you stop?",
     });

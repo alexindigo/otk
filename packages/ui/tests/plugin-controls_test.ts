@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals } from "@std/assert";
+import { assert, assertEquals, assertMatch } from "@std/assert";
 import {
   pluginControlPresentation,
   type SessionPluginControl,
   visiblePluginControls,
 } from "../components/plugin-control.ts";
 import { toggle } from "../components/selection.ts";
+import { composerIconSlotClass } from "../components/prompt/footer/icon-slot.ts";
 
 function control(on = false): SessionPluginControl {
   return {
@@ -105,6 +106,15 @@ Deno.test("composer binding uses the exact session and shared action, toggle and
   assert(control.includes("toggle({"));
   assert(!control.includes('kind: "pressed"'));
   assert(control.includes("approvalPaint"));
+  assert(control.includes("unsettled={paint()}"));
+  assert(control.includes('class: "otk-icon-button otk-plugin-control"'));
+  assertMatch(control, /return \(\s*<ActionButton/);
+  assertMatch(
+    control,
+    /<Show when=\{pluginIcons\[props\.control\.declaration\.icon\]\}>[\s\S]+?<\/Show>\s*<Show when=\{face\(\)\.degraded\}>/,
+  );
+  assertEquals((control.match(/<span\b/g) ?? []).length, 1);
+  assert(!control.includes("<span class={paint()"));
   assert(
     control.includes("when={pluginIcons[props.control.declaration.icon]}"),
   );
@@ -112,6 +122,9 @@ Deno.test("composer binding uses the exact session and shared action, toggle and
   assert(!control.includes('=== "baby"'));
   assert(!control.includes("<pluginIcons.baby"));
   assert(!styles.includes("is-selected"));
+  assert(!styles.includes(".otk-plugin-control {"));
+  assert(styles.includes("position: absolute"));
+  assert(!styles.includes("pointer-events"));
   const ownerIndex = footer.indexOf("<OwnerIndicator");
   const controlIndex = footer.indexOf("<PluginControlButton");
   assert(ownerIndex >= 0);
@@ -122,4 +135,67 @@ Deno.test("composer binding uses the exact session and shared action, toggle and
   );
   assert(!footer.includes("<Menu"));
   assert(!footer.includes("<MoreIcon"));
+});
+
+Deno.test("composer owns one shared square slot for every footer icon", async () => {
+  assertEquals(composerIconSlotClass(), "otk-composer-icon-slot");
+  assertEquals(composerIconSlotClass("internal"), "otk-composer-icon-slot");
+  assertEquals(
+    composerIconSlotClass("plugin"),
+    "otk-composer-icon-slot otk-composer-plugin-slot",
+  );
+  const footer = await Deno.readTextFile(
+    new URL("../components/prompt/footer/SettingsGroup.tsx", import.meta.url),
+  );
+  for (const component of ["PermissionsToggle", "OwnerIndicator"]) {
+    assertMatch(
+      footer,
+      new RegExp(
+        `<span class=\\{composerIconSlotClass\\(\\)\\}>\\s*<${component}\\b[^]*?\\/>\\s*</span>`,
+      ),
+    );
+  }
+  assertMatch(
+    footer,
+    /<span class=\{composerIconSlotClass\("plugin"\)\}>\s*<PluginControlButton[^]+?\/>\s*<\/span>/,
+  );
+  assert(!footer.includes("ComposerIconSlot"));
+  const styles = await Deno.readTextFile(
+    new URL("../components/prompt/footer/SettingsGroup.css", import.meta.url),
+  );
+  assertMatch(
+    styles,
+    /\.otk-composer-icon-slot \{[^}]*inline-size: var\(--control-size\);[^}]*block-size: var\(--control-size\);[^}]*display: inline-grid;[^}]*place-items: center;/,
+  );
+  assert(
+    styles.includes(
+      ":has(.otk-composer-plugin-slot ~ .otk-composer-plugin-slot)",
+    ),
+  );
+});
+
+Deno.test("baby artwork uses the attributed Tabler baby-carriage paths", async () => {
+  const icons = await Deno.readTextFile(
+    new URL("../components/ChromeIcons.tsx", import.meta.url),
+  );
+  assert(
+    icons.includes(
+      "// Tabler Icons, outline/baby-carriage.svg (MIT): https://tabler.io/icons/icon/baby-carriage",
+    ),
+  );
+  const baby = icons.slice(
+    icons.indexOf("export function BabyIcon()"),
+    icons.indexOf("export const pluginIcons"),
+  );
+  assertEquals(
+    [...baby.matchAll(/<path d="([^"]+)" \/>/g)].map((match) => match[1]),
+    [
+      "M6 19a2 2 0 1 0 4 0a2 2 0 1 0 -4 0",
+      "M16 19a2 2 0 1 0 4 0a2 2 0 1 0 -4 0",
+      "M2 5h2.5l1.632 4.897a6 6 0 0 0 5.693 4.103h2.675a5.5 5.5 0 0 0 0 -11h-.5v6",
+      "M6 9h14",
+      "M9 17l1 -3",
+      "M16 14l1 3",
+    ],
+  );
 });

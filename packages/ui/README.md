@@ -1128,6 +1128,9 @@ selects and opens that panel through `onLayout`. Its selected content unmounts
 when collapsed; retained interaction belongs to the feature's framework-free
 scope owner.
 
+New chrome icons use Tabler Icons (`outline/*.svg`, MIT) with a source comment
+beside the paths in `ChromeIcons.tsx`, rather than hand-drawn paths.
+
 `Shell({ theme, api, policy? })` binds `createShellState({api, policy?})` and
 composes the reusable three-region shell with selected UI registrations. The
 thin Solid binding builds `browserEnvironment()` and calls `createClientRuntime`

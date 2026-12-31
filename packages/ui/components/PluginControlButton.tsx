@@ -9,7 +9,7 @@ import {
   type SessionPluginControl,
 } from "./plugin-control.ts";
 import { toggle } from "./selection.ts";
-import { approvalPaint, unsettled } from "./Unsettled.tsx";
+import { approvalPaint } from "./Unsettled.tsx";
 import "./PluginControlButton.css" with { type: "text" };
 
 export default function PluginControlButton(
@@ -17,34 +17,32 @@ export default function PluginControlButton(
 ) {
   const face = () => pluginControlPresentation(props.control, clockTitle);
   const paint = () =>
-    unsettled(
-      props.control.requested === undefined
-        ? undefined
-        : approvalPaint(props.control.on, props.control.requested),
-    );
+    props.control.requested === undefined
+      ? undefined
+      : approvalPaint(props.control.on, props.control.requested);
   return (
-    <span class="otk-plugin-control">
-      <ActionButton
-        action={fittedActionControl(() => ({
-          disabled: !props.control.available,
-          run: () => props.control.onChoose(!face().selected),
-        }))}
-        label={props.control.declaration.label}
-        tooltip={face().tooltip}
-        selection={toggle({ on: face().selected, class: "otk-icon-button" })}
-        busy={props.control.requested !== undefined}
-        status="owner-tooltip"
-        attributes={{ "data-plugin-status": props.control.status }}
-      >
-        <span class={paint()?.class} style={paint()?.style}>
-          <Show when={pluginIcons[props.control.declaration.icon]}>
-            {(icon) => icon()()}
-          </Show>
-        </span>
-        <Show when={face().degraded}>
-          <span class="otk-plugin-control-status" aria-hidden="true">!</span>
-        </Show>
-      </ActionButton>
-    </span>
+    <ActionButton
+      action={fittedActionControl(() => ({
+        disabled: !props.control.available,
+        run: () => props.control.onChoose(!face().selected),
+      }))}
+      label={props.control.declaration.label}
+      tooltip={face().tooltip}
+      selection={toggle({
+        on: face().selected,
+        class: "otk-icon-button otk-plugin-control",
+      })}
+      unsettled={paint()}
+      busy={props.control.requested !== undefined}
+      status="owner-tooltip"
+      attributes={{ "data-plugin-status": props.control.status }}
+    >
+      <Show when={pluginIcons[props.control.declaration.icon]}>
+        {(icon) => icon()()}
+      </Show>
+      <Show when={face().degraded}>
+        <span class="otk-plugin-control-status" aria-hidden="true">!</span>
+      </Show>
+    </ActionButton>
   );
 }
