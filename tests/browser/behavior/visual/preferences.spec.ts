@@ -134,7 +134,9 @@ test("visual.appearance-real-working-lights-preferences-and-reload", {
       await document.fonts.ready;
       return getComputedStyle(el).fontFamily;
     }),
-  ).toBe('"IBM Plex Sans", sans-serif');
+  ).toBe(
+    '"IBM Plex Sans", "IBM Plex Sans JP", "Noto Sans CJK JP", "Noto Sans CJK SC", "Noto Sans CJK KR", "Hiragino Sans", sans-serif',
+  );
   const gate = await state.queue([
     "Working with the visual system.",
     " Finished.",
