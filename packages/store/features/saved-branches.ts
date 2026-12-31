@@ -78,6 +78,38 @@ export function sameBranchWitness(
     );
 }
 
+/** Remove unpublished partial draft-edit staging (chunks first for FK safety)
+ * at or above a published branch's committed record count. */
+export function clearUnpublishedDraftEdits(
+  db: OtkDb,
+  scope: BranchScope,
+  id: string,
+  tx?: StoreWrite,
+): { records: number; chunks: number } {
+  return db.write(() => {
+    const scopeArgs = args(scope, id);
+    const row = db.connection.prepare(
+      `SELECT kind, records FROM saved_branches WHERE ${key}`,
+    ).get(...scopeArgs) as { kind: number; records: number } | undefined;
+    if (row?.kind !== 1) return { records: 0, chunks: 0 };
+    const chunks = db.connection.prepare(
+      `DELETE FROM saved_branch_chunks
+      WHERE ${key} AND ordinal IN (
+        SELECT ordinal FROM saved_branch_records
+        WHERE ${key} AND ordinal>=? AND type='draft' AND complete=0 AND edit IS NOT NULL
+      )`,
+    ).run(...scopeArgs, ...scopeArgs, row.records);
+    const records = db.connection.prepare(
+      `DELETE FROM saved_branch_records
+      WHERE ${key} AND ordinal>=? AND type='draft' AND complete=0 AND edit IS NOT NULL`,
+    ).run(...scopeArgs, row.records);
+    return {
+      records: Number(records.changes),
+      chunks: Number(chunks.changes),
+    };
+  }, tx);
+}
+
 /** Owns durable manifests and bounded, unreachable-until-published record chunks. */
 export class SavedBranches {
   readonly #listeners = new Set<(scope: BranchScope, id: string) => void>();
@@ -214,9 +246,10 @@ export class SavedBranches {
         .get(...owned, drafts)!;
       if (totals.n !== drafts) throw new Error("Incomplete saved branch draft");
       if (drafts) {
+        clearUnpublishedDraftEdits(this.db, scope, winner.id, tx);
         if (
           this.db.connection.prepare(
-            `SELECT 1 FROM saved_branch_records WHERE ${key} AND ordinal=?`,
+            `SELECT 1 FROM saved_branch_records WHERE ${key} AND ordinal>=?`,
           )
             .get(...canonical, winner.records)
         ) throw new Error("A saved draft edit is still pending");
@@ -304,7 +337,7 @@ export class SavedBranches {
     tx?: StoreWrite,
     edit?: string,
   ): void {
-    this.db.write(() => {
+    this.db.write((tx) => {
       const row = this.#row(scope, id);
       if (
         !row || (edit ? row.kind !== 1 || type !== "draft" : row.kind !== 0)
@@ -314,6 +347,7 @@ export class SavedBranches {
       }
       const bind = [...args(scope, id), ordinal];
       if (!offset) {
+        if (edit) clearUnpublishedDraftEdits(this.db, scope, id, tx);
         this.db.connection.prepare(
           `INSERT INTO saved_branch_records VALUES(?,?,?,?,?,0,0,?)`,
         ).run(...bind, type, edit ?? null);
