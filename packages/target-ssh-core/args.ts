@@ -154,6 +154,52 @@ export function quoteWindowsCommandLineArg(arg: string): string {
   return out;
 }
 
+const WINDOWS_BATCH_UNSAFE_PATTERN = /[\0\r\n%"]/;
+const WINDOWS_BATCH_QUOTE_PATTERN = /[ \t\v&|<>^();,=!']/;
+
+/** Escape a single argument for Windows `.cmd`/`.bat` batch-file execution
+ *  (mitigating CVE-2024-24576 / BatBadBut). Rejects characters that cannot be
+ *  safely represented across `cmd.exe` parsing (`\0`, `\r`, `\n`, `%`, `"`),
+ *  and wraps empty, whitespace, or `cmd.exe`-metacharacter arguments in `"..."`
+ *  so `&|<>^();,=!` remain strictly literal. */
+export function quoteWindowsBatchArg(arg: string): string {
+  if (WINDOWS_BATCH_UNSAFE_PATTERN.test(arg)) {
+    throw new Error(
+      "Windows batch (.cmd/.bat) target cannot safely receive arguments containing NUL, CR/LF, '%', or '\"'",
+    );
+  }
+  if (arg.length === 0) return '""';
+  if (WINDOWS_BATCH_QUOTE_PATTERN.test(arg)) {
+    return `"${arg}"`;
+  }
+  return arg;
+}
+
+export type WindowsBatchArgsResult =
+  | { readonly ok: true; readonly line: string }
+  | { readonly ok: false; readonly error: string };
+
+/** Format an argument vector for a Windows `.cmd`/`.bat` target, failing closed
+ *  if any argument contains `cmd.exe` breakout characters (`\0`, `\r`, `\n`, `%`, `"`). */
+export function formatWindowsBatchArgs(
+  args: readonly string[],
+): WindowsBatchArgsResult {
+  const quoted: string[] = [];
+  for (const arg of args) {
+    try {
+      quoted.push(quoteWindowsBatchArg(arg));
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error
+          ? error.message
+          : "Unsafe argument for Windows batch (.cmd/.bat) target",
+      };
+    }
+  }
+  return { ok: true, line: quoted.join(" ") };
+}
+
 /** Resolve a sync subdirectory bounded strictly inside `workspace`. */
 export function resolveGuestSubdir(
   workspace: string,
@@ -571,6 +617,13 @@ export function buildRemoteWindowsExecScript(
   const [cmd, ...restArgs] = input.argv;
   const quotedArgs = restArgs.map(psQuote).join(", ");
   const nativeArgsLine = restArgs.map(quoteWindowsCommandLineArg).join(" ");
+  const batchArgs = formatWindowsBatchArgs(restArgs);
+  const batchBranchLines = batchArgs.ok
+    ? [`      $otk_native_args = ${psQuote(batchArgs.line)}`]
+    : [
+      `      [Console]::Error.WriteLine(${psQuote(batchArgs.error)})`,
+      "      $otk_rc = 126",
+    ];
 
   return [
     "$ErrorActionPreference = 'Stop'",
@@ -583,14 +636,22 @@ export function buildRemoteWindowsExecScript(
     `  $otk_cmd = ${psQuote(cmd)}`,
     "  $otk_ci = Get-Command -Name $otk_cmd -ErrorAction SilentlyContinue | Select-Object -First 1",
     "  if ($otk_ci -and $otk_ci.CommandType -eq 'Application') {",
-    "    $psi = New-Object System.Diagnostics.ProcessStartInfo",
-    "    $psi.FileName = $otk_ci.Source",
-    `    $psi.Arguments = ${psQuote(nativeArgsLine)}`,
-    "    $psi.WorkingDirectory = (Get-Location).ProviderPath",
-    "    $psi.UseShellExecute = $false",
-    "    $p = [System.Diagnostics.Process]::Start($psi)",
-    "    $p.WaitForExit()",
-    "    $otk_rc = $p.ExitCode",
+    "    $otk_native_args = $null",
+    "    if ($otk_ci.Source -match '\\.(cmd|bat)$') {",
+    ...batchBranchLines,
+    "    } else {",
+    `      $otk_native_args = ${psQuote(nativeArgsLine)}`,
+    "    }",
+    "    if ($null -ne $otk_native_args) {",
+    "      $psi = New-Object System.Diagnostics.ProcessStartInfo",
+    "      $psi.FileName = $otk_ci.Source",
+    "      $psi.Arguments = $otk_native_args",
+    "      $psi.WorkingDirectory = (Get-Location).ProviderPath",
+    "      $psi.UseShellExecute = $false",
+    "      $p = [System.Diagnostics.Process]::Start($psi)",
+    "      $p.WaitForExit()",
+    "      $otk_rc = $p.ExitCode",
+    "    }",
     "  } else {",
     `    $otk_args = @(${quotedArgs})`,
     "    $ErrorActionPreference = 'Continue'",

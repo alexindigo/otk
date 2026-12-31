@@ -12,9 +12,11 @@ export {
   decodeRemotePowerShellScript,
   encodeRemotePosixScript,
   encodeRemotePowerShellScript,
+  formatWindowsBatchArgs,
   type HardenedSshArgsOptions,
   type HostKeyPolicy,
   psQuote,
+  quoteWindowsBatchArg,
   quoteWindowsCommandLineArg,
   resolveGuestSubdir,
   shellQuote,
@@ -25,6 +27,7 @@ export {
   validateSshUser,
   validateWorkspacePath,
   WINDOWS_SSH_MAX_COMMAND_CHARS,
+  type WindowsBatchArgsResult,
 } from "./args.ts";
 export {
   type KnownHostsLease,

@@ -17,9 +17,11 @@ import {
   decodeRemotePowerShellScript,
   encodeRemotePosixScript,
   encodeRemotePowerShellScript,
+  formatWindowsBatchArgs,
   KnownHostsStore,
   parseExitTrailer,
   psQuote,
+  quoteWindowsBatchArg,
   quoteWindowsCommandLineArg,
   readBoundedStderr,
   resolveGuestSubdir,
@@ -807,6 +809,26 @@ Deno.test("Windows workspace path validation, subdir containment, HostKeyAlias, 
     quoteWindowsCommandLineArg("C:\\Program Files\\App\\"),
     '"C:\\Program Files\\App\\\\"',
   );
+
+  // quoteWindowsBatchArg / formatWindowsBatchArgs mitigate CVE-2024-24576 (BatBadBut) for .cmd/.bat targets.
+  assertEquals(quoteWindowsBatchArg(""), '""');
+  assertEquals(quoteWindowsBatchArg("plain"), "plain");
+  assertEquals(quoteWindowsBatchArg("a&ver"), '"a&ver"');
+  assertEquals(
+    quoteWindowsBatchArg("https://host/x?a=1&b=2"),
+    '"https://host/x?a=1&b=2"',
+  );
+  assertEquals(quoteWindowsBatchArg("a|b<c>d^e"), '"a|b<c>d^e"');
+  assertThrows(() => quoteWindowsBatchArg('a"&ver'));
+  assertThrows(() => quoteWindowsBatchArg("%PATH%"));
+  assertThrows(() => quoteWindowsBatchArg("line1\nline2"));
+  assertThrows(() => quoteWindowsBatchArg("line1\rline2"));
+  assertEquals(
+    formatWindowsBatchArgs(["a&ver", "https://host/x?a=1&b=2"]),
+    { ok: true, line: '"a&ver" "https://host/x?a=1&b=2"' },
+  );
+  const unsafeBatch = formatWindowsBatchArgs(["ok", 'a"&ver']);
+  assertEquals(unsafeBatch.ok, false);
 });
 
 Deno.test("sshExec, sshSync, and sshPull support platform: 'windows' with PowerShell UTF-16LE and HostKeyAlias", async () => {
@@ -840,14 +862,45 @@ Deno.test("sshExec, sshSync, and sshPull support platform: 'windows' with PowerS
     ),
   );
   assert(execScript.includes("$otk_ci.CommandType -eq 'Application'"));
+  assert(execScript.includes("$otk_ci.Source -match '\\.(cmd|bat)$'"));
   assert(
     execScript.includes(
-      `$psi.Arguments = 'test "" "{\\"a\\":\\"b\\"}" "C:\\a b\\\\"'`,
+      `$otk_native_args = 'test "" "{\\"a\\":\\"b\\"}" "C:\\a b\\\\"'`,
     ),
   );
+  // Unsafe cmd.exe breakout chars (embedded quotes in JSON) fail closed with rc=126 ONLY in the .cmd/.bat branch.
+  assert(execScript.includes("$otk_rc = 126"));
   assert(!execScript.includes("RedirectStandardOutput"));
   assert(!execScript.includes("RedirectStandardError"));
   assert(execScript.includes("OTK-EXIT:${otk_nonce}:${otk_emit_rc}:"));
+
+  // Safe batch-target arguments containing cmd.exe metacharacters (&, =) get quoted in the .cmd/.bat branch
+  // while leaving .exe quoting untouched (no spurious carets).
+  const batchSafeScript = buildRemoteWindowsExecScript(
+    conn.workspace,
+    { argv: ["npm", "a&ver", "https://host/x?a=1&b=2"] },
+    "0123456789abcdef",
+  );
+  assert(
+    batchSafeScript.includes(
+      `$otk_native_args = '"a&ver" "https://host/x?a=1&b=2"'`,
+    ),
+  );
+  assert(
+    batchSafeScript.includes(
+      `$otk_native_args = 'a&ver https://host/x?a=1&b=2'`,
+    ),
+  );
+  assert(!batchSafeScript.includes("$otk_rc = 126"));
+
+  // Unsafe %VAR% and newline arguments fail closed in the .cmd/.bat branch while staying intact for .exe.
+  const batchUnsafePctScript = buildRemoteWindowsExecScript(
+    conn.workspace,
+    { argv: ["tool", "%PATH%", "a\nb"] },
+    "0123456789abcdef",
+  );
+  assert(batchUnsafePctScript.includes("$otk_rc = 126"));
+  assert(batchUnsafePctScript.includes(`$otk_native_args = '%PATH% "a\nb"'`));
 
   // Cmdlet failure path clears $global:LASTEXITCODE = $null and checks $? so Write-Error produces rc=1.
   const cmdletScript = buildRemoteWindowsExecScript(
