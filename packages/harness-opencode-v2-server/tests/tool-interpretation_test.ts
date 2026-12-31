@@ -7,6 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import {
   interpretTool,
   mapTool,
+  resolveExternalToolOutput,
   toolProgress,
   toolScalarSQL,
 } from "../tool-interpretation.ts";
@@ -33,6 +34,49 @@ const tool = (
     metadata,
     content: [{ type: "text", text: output }],
   },
+});
+Deno.test("external full text is not marked as a truncated preview", () => {
+  const output = "x".repeat(16385);
+  const outputContent = { kind: "text" as const, text: output };
+  assertEquals(resolveExternalToolOutput(output, outputContent), {
+    output,
+    outputTruncated: false,
+    outputContent,
+  });
+  const call = mapTool(tool("custom", {}, {}, output));
+  assertEquals(call.output, output);
+  assertEquals(call.outputContent, outputContent);
+  assertEquals(call.outputTruncated, false);
+});
+Deno.test("external output preserves preview bounds without a full text replacement", () => {
+  for (const length of [0, 16384, 16385]) {
+    const output = "x".repeat(length);
+    for (
+      const outputContent of [undefined, {
+        kind: "blocks" as const,
+        items: [],
+      }, { kind: "text" as const }]
+    ) {
+      assertEquals(resolveExternalToolOutput(output, outputContent), {
+        output: output.slice(0, 16384),
+        outputTruncated: length > 16384,
+        outputContent,
+      });
+    }
+  }
+  assertEquals(resolveExternalToolOutput(undefined, undefined), {
+    output: undefined,
+    outputTruncated: false,
+    outputContent: undefined,
+  });
+  assertEquals(
+    resolveExternalToolOutput("preview", { kind: "text", text: "" }),
+    {
+      output: "",
+      outputTruncated: false,
+      outputContent: { kind: "text", text: "" },
+    },
+  );
 });
 for (
   const [legacy, current, oldInput, newInput] of [

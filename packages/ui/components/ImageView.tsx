@@ -31,6 +31,7 @@ export default function ImageView(
   });
   createEffect(() => props.src, zoom.source);
   useImagePreviewObservation(() => viewport, image);
+  createEffect(() => props.read, (read) => read.retain());
   return (
     <div class="otk-image-view">
       <Show when={props.metadata}>

@@ -14,6 +14,7 @@ const interactiveReads: ReadonlySet<string> = new Set<RpcMethod>([
   "inbox.get",
   "sessions.list",
   "storage.reconcile",
+  "storage.usage",
   "navigation.default",
   "tasks.list",
   "tasks.destination",

@@ -5,14 +5,14 @@ import {
   createCssVariablesTheme,
   createHighlighterCore,
   resolveColorReplacements,
-  type ThemedToken,
 } from "shiki/core";
 import { createOnigurumaEngine } from "shiki/engine/oniguruma";
 import { bundledLanguages } from "shiki/langs";
 import { ShikiStreamTokenizer } from "@shikijs/stream";
 import { EncodedTokenMetadata } from "shiki/textmate";
 import { sourceLine } from "./lines.ts";
-import { HIGHLIGHT_GROUP_ROWS } from "./policy.ts";
+import { HIGHLIGHT_GROUP_ROWS, isOverlongHighlightLine } from "./policy.ts";
+import { tokenizeLinesWithLengthGuard } from "./overlong.ts";
 import { sharedNativeScanners } from "./scanners.ts";
 import { instantiateOniguruma } from "./engine.ts";
 import type {
@@ -47,54 +47,55 @@ interface Stream {
   closed: boolean;
 }
 const streams = new Map<number, Stream>();
-const tokens = (items: ThemedToken[]): HighlightToken[] =>
+const tokens = (items: HighlightToken[]): HighlightToken[] =>
   items.map(({ content, color, fontStyle }) => ({ content, color, fontStyle }));
-async function appendCompleted(
+function appendCompleted(
   tokenizer: ShikiStreamTokenizer,
   delta: string,
   core: Awaited<ReturnType<typeof createHighlighterCore>>,
   lang: string,
 ) {
   const source = tokenizer.lastUnstableCodeChunk + delta;
-  const endings: string[] = [];
   const hasCarriageReturns = source.includes("\r");
-  let boundary = 0, contentEnd = 0;
+  let boundary = 0;
   while (boundary < source.length) {
     const line = sourceLine(source, boundary, hasCarriageReturns);
     if (!line.ending) break;
-    endings.push(line.ending);
-    contentEnd = line.contentEnd;
     boundary = line.end;
   }
-  if (!endings.length) return tokenizer.enqueue(delta);
   const recall = tokenizer.tokensUnstable.length;
-  const prefix = core.codeToTokens(
-    hasCarriageReturns
-      ? source.slice(0, contentEnd).replace(/\r\n|\r/g, "\n")
-      : source.slice(0, contentEnd),
-    {
-      lang,
-      theme: "otk-dark",
-      grammarState: tokenizer.lastStableGrammarState,
+  const stable = tokenizeLinesWithLengthGuard(
+    source.slice(0, boundary),
+    hasCarriageReturns,
+    (text) => {
+      const result = core.codeToTokens(text, {
+        lang,
+        theme: "otk-dark",
+        grammarState: tokenizer.lastStableGrammarState,
+      });
+      tokenizer.lastStableGrammarState = result.grammarState;
+      return result.tokens;
     },
-  );
-  const stable = prefix.tokens.flatMap((line, index) => [
-    ...line,
-    { content: endings[index], offset: 0 },
-  ]);
+  ).map((token) => ({ ...token, offset: 0 }));
   // The client owns the published token ledger/cache. This tokenizer needs
   // grammar/unfinished state and only the last ending for a split CRLF recall,
   // not a second growing copy of every already-published stable token.
-  tokenizer.tokensStable = stable.slice(-1);
-  tokenizer.lastStableGrammarState = prefix.grammarState;
-  tokenizer.tokensUnstable = [];
-  tokenizer.lastUnstableCodeChunk = "";
+  if (stable.length) tokenizer.tokensStable = stable.slice(-1);
   const remainder = source.slice(boundary);
-  // No source remains: avoid a second highlighter dispatch for a zero-byte
-  // provisional tail. Grammar state already belongs to the completed prefix.
-  const unstable = remainder
-    ? (await tokenizer.enqueue(remainder)).unstable
-    : [];
+  // Provisional tails use the same guard, but cannot commit grammar state until
+  // their ending arrives. Keep the raw tail for exact recall on the next append.
+  const unstable = tokenizeLinesWithLengthGuard(
+    remainder,
+    false,
+    (text) =>
+      core.codeToTokens(text, {
+        lang,
+        theme: "otk-dark",
+        grammarState: tokenizer.lastStableGrammarState,
+      }).tokens,
+  ).map((token) => ({ ...token, offset: 0 }));
+  tokenizer.tokensUnstable = unstable;
+  tokenizer.lastUnstableCodeChunk = remainder;
   return { recall, stable, unstable };
 }
 type Capture = Extract<HighlightRequest, { type: "capture" }>;
@@ -399,7 +400,9 @@ function advanceViewport(job: Job, stream: Stream): boolean {
       priority.target = target;
       priority.tokens = [];
     }
-    if (text) {
+    if (isOverlongHighlightLine(text.length)) {
+      if (priority.target) priority.tokens.push({ content: text });
+    } else if (text) {
       // The same native grammar, initial/context state and 500 ms line limit as
       // Shiki's _tokenizeWithTheme; cold metadata stays within this one turn.
       const result = priority.grammar.tokenizeLine2(text, priority.state, 500);
@@ -436,7 +439,7 @@ function advanceViewport(job: Job, stream: Stream): boolean {
         block: request.block,
         generation: request.generation,
         start: priority.target.start,
-        tokens: priority.tokens,
+        tokens: tokens(priority.tokens),
       });
       priority.target = undefined;
       priority.tokens = [];

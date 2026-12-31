@@ -92,13 +92,19 @@ export function registerImagesPanel(
                 mime: item.mime,
                 read: async () => {
                   const source = thumbnail(position);
-                  const { state } = imageRead(commands, source);
-                  const { src, credentialed } = state.tag === "ready"
-                    ? state.value
-                    : source;
-                  return await upload(
-                    await readInlineImage(src, item.name, !!credentialed),
-                  );
+                  const read = imageRead(commands, source);
+                  const release = read.retain();
+                  try {
+                    const { state } = read;
+                    const { src, credentialed } = state.tag === "ready"
+                      ? state.value
+                      : source;
+                    return await upload(
+                      await readInlineImage(src, item.name, !!credentialed),
+                    );
+                  } finally {
+                    release();
+                  }
                 },
               };
             };

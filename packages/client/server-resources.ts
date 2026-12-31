@@ -15,6 +15,7 @@ import {
   type Signing,
 } from "./signing.ts";
 import { createTargets, type Targets, targetScopeChoices } from "./targets.ts";
+import { createStorageUsage, type StorageUsageOwner } from "./storage-usage.ts";
 import type {
   AdapterSetting,
   CapabilityName,
@@ -215,6 +216,7 @@ export interface DraftCatalogBorrower {
 }
 
 export interface ServerResources {
+  storageUsage(id: string): StorageUsageOwner;
   knowledgeSearch(sidecarId: string): KnowledgeSearch;
   adapterSettings(id: string): readonly AdapterSetting[] | undefined;
   pendingAdapter(kind: string): boolean | undefined;
@@ -1440,6 +1442,36 @@ export function createServerResources(o: {
     return replica;
   }
   const targetReplicas = new Map<string, Targets>();
+  const storageUsageOwners = new Map<string, StorageUsageOwner>();
+  function storageUsage(id: string): StorageUsageOwner {
+    const existing = storageUsageOwners.get(id);
+    if (existing) return existing;
+    const connection = sidecars.connection(id);
+    const owner = createStorageUsage(
+      {
+        get generation() {
+          const value = server(id);
+          return JSON.stringify([
+            value && connectionGeneration(value),
+            connection.principal,
+          ]);
+        },
+        get connected() {
+          return connection.connected;
+        },
+        read: (signal) =>
+          connection.rpc.call("storage.usage", {}, {
+            signal,
+            presentation: "feature-owned",
+          }),
+        subscribe: (listener) => sidecars.subscribe(listener),
+      },
+      connection.options.environment?.now ?? Date.now,
+      factory,
+    );
+    storageUsageOwners.set(id, owner);
+    return owner;
+  }
   function targets(id: string): Targets {
     const existing = targetReplicas.get(id);
     if (existing) return existing;
@@ -2665,6 +2697,7 @@ export function createServerResources(o: {
     },
     signing,
     targets,
+    storageUsage,
     projectSigning({ sidecarId, directory, projectID: expected }) {
       const order = projectOrder(sidecarId);
       const liveID = () => order.slot(directory)?.id;
@@ -3486,6 +3519,8 @@ export function createServerResources(o: {
       signingReplicas.delete(id);
       targetReplicas.get(id)?.stop();
       targetReplicas.delete(id);
+      storageUsageOwners.get(id)?.stop();
+      storageUsageOwners.delete(id);
       programReplicas.get(id)?.stop();
       programReplicas.delete(id);
       orders.get(id)?.stop();
@@ -3682,6 +3717,8 @@ export function createServerResources(o: {
       signingReplicas.clear();
       for (const replica of targetReplicas.values()) replica.stop();
       targetReplicas.clear();
+      for (const owner of storageUsageOwners.values()) owner.stop();
+      storageUsageOwners.clear();
       for (const order of orders.values()) order.stop();
       orders.clear();
       for (const release of requestSubscriptions.values()) release();

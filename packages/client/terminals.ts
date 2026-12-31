@@ -10,6 +10,11 @@ import {
 } from "@otk/protocol";
 import type { SidecarConnection } from "./connection.ts";
 import {
+  browserEnvironment,
+  type ClientLifecycle,
+  observeNetworkReturn,
+} from "./environment.ts";
+import {
   type FailureValue,
   failureValue,
   operationFailure,
@@ -71,6 +76,21 @@ export interface TerminalClock {
   now(): number;
   schedule(run: () => void, ms: number): () => void;
 }
+
+export const TERMINAL_PROBE_MS = 5_000;
+
+/** Network hints only probe an interested, visible, open mux once at a time. */
+export function shouldProbeTerminalMux(input: {
+  stopped: boolean;
+  socketOpen: boolean;
+  hasActiveChannel: boolean;
+  probePending: boolean;
+  hidden: boolean;
+}): boolean {
+  return !input.stopped && input.socketOpen && input.hasActiveChannel &&
+    !input.probePending && !input.hidden;
+}
+
 interface Channel {
   owner: string | SignInTerminal;
   terminal: string;
@@ -108,10 +128,14 @@ export class TerminalSocket {
   #idle?: () => void;
   #liveness?: () => void;
   #handshake?: () => void;
+  #probe?: () => void;
   #lastFrame = 0;
   #stopped = false;
   #clock: TerminalClock;
+  #lifecycle: ClientLifecycle;
   #releaseRecovery?: () => void;
+  #releaseNetworkReturn: () => void;
+  #releaseVisibility: () => void;
   constructor(
     private conn:
       & Pick<SidecarConnection, "base" | "options">
@@ -125,18 +149,17 @@ export class TerminalSocket {
         return () => globalThis.clearTimeout(timer);
       },
     };
-    this.#releaseRecovery = conn.onRecovered?.(() => {
-      // Control and mux sockets can recover in either order. Join any mux
-      // already open/opening; retiring it here could drop live terminal input.
-      if (
-        this.#stopped || this.#socket ||
-        ![...this.#channels].some((c) => !c.blocked)
-      ) return;
-      this.#retry?.();
-      this.#retry = undefined;
-      // Reuse the currently retained attachments (same PTY IDs and sizes).
-      this.#connect();
-    });
+    this.#lifecycle = conn.options.environment?.lifecycle ??
+      browserEnvironment().lifecycle;
+    this.#releaseNetworkReturn = observeNetworkReturn(
+      this.#lifecycle,
+      () => this.#onNetworkReturn(),
+    );
+    const suspendProbe = () => {
+      if (this.#lifecycle.visibility() === "hidden") this.#clearProbe();
+    };
+    this.#releaseVisibility = this.#lifecycle.onVisibilityChange(suspendProbe);
+    this.#releaseRecovery = conn.onRecovered?.(() => this.#onNetworkReturn());
   }
   subscribe(listener: (event: TerminalSocketEvent) => void): () => void {
     this.#listeners.add(listener);
@@ -224,6 +247,45 @@ export class TerminalSocket {
       this.#socket.send(JSON.stringify(message));
     }
   }
+  #onNetworkReturn(): void {
+    const hasActiveChannel = [...this.#channels].some((c) => !c.blocked);
+    if (this.#stopped || !hasActiveChannel) return;
+    if (!this.#socket) {
+      this.#retry?.();
+      this.#retry = undefined;
+      // Reuse retained attachments, including recovery before a retry is due.
+      this.#connect();
+      return;
+    }
+    const socket = this.#socket;
+    if (
+      !shouldProbeTerminalMux({
+        stopped: this.#stopped,
+        socketOpen: socket.readyState === WebSocket.OPEN,
+        hasActiveChannel,
+        probePending: this.#probe !== undefined,
+        hidden: this.#lifecycle.visibility() === "hidden",
+      })
+    ) return;
+    const current = () => this.#socket === socket && !this.#stopped;
+    // Own the deadline before sending, so even a synchronous reply can clear it.
+    // Control recovery joins an open mux; only a failed probe may retire it.
+    const probe = this.#clock.schedule(() => {
+      if (this.#probe !== probe) return;
+      this.#probe = undefined;
+      if (current() && this.#lifecycle.visibility() !== "hidden") this.#lost();
+    }, TERMINAL_PROBE_MS);
+    this.#probe = probe;
+    try {
+      this.#send({ t: "ping" });
+    } catch {
+      if (current()) this.#lost();
+    }
+  }
+  #clearProbe(): void {
+    this.#probe?.();
+    this.#probe = undefined;
+  }
   #wake(): void {
     // An idle transport has no liveness lease. Reacquisition starts its own
     // deadline; time spent with no interested channels is not a missed frame.
@@ -283,6 +345,7 @@ export class TerminalSocket {
   }
   #idleIfEmpty(): void {
     if ([...this.#channels].some((c) => !c.blocked)) return;
+    this.#clearProbe();
     this.#liveness?.();
     this.#liveness = undefined;
     this.#retry?.();
@@ -295,6 +358,7 @@ export class TerminalSocket {
     }
   }
   #retire(): void {
+    this.#clearProbe();
     this.#handshake?.();
     this.#handshake = undefined;
     this.#liveness?.();
@@ -381,6 +445,7 @@ export class TerminalSocket {
     };
     socket.onmessage = ({ data }) => {
       if (!current()) return;
+      this.#clearProbe();
       this.#lastFrame = this.#clock.now();
       this.#watch();
       this.#message(data);
@@ -477,6 +542,8 @@ export class TerminalSocket {
   stop(): void {
     this.#stopped = true;
     this.#releaseRecovery?.();
+    this.#releaseNetworkReturn();
+    this.#releaseVisibility();
     this.#retry?.();
     this.#idle?.();
     this.#retire();

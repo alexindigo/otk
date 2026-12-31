@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { tooltip } from "../tooltip.ts";
 import "./FilePart.css" with { type: "text" };
-import { Show, useContext } from "solid-js";
+import { createEffect, Show, useContext } from "solid-js";
 import type { PartRegistry } from "../../registries/renderers.ts";
 import type { DialogRegistry } from "../../registries/shell.ts";
 import { ownedAction, useCommandPorts } from "../../keyboard/context.tsx";
@@ -208,6 +208,7 @@ export function registerFilePart(parts: PartRegistry): void {
             : undefined,
         );
       const read = () => imageRead(commands, source()!);
+      createEffect(() => source() && read(), (read) => read?.retain());
       const open = ownedAction("image.open", () =>
         commands.run("dialog.open", {
           id: "image",

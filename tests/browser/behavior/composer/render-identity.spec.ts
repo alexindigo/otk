@@ -1088,6 +1088,7 @@ async function eventMatrix(
     })),
   }));
   add("ping", () => ({ t: "ping" }));
+  add("pong", (i) => ({ t: "pong", id: i + 1 }));
 
   const content = captured("content").filter((frame) => frame.sessionID === id)
     .reverse();
@@ -1322,6 +1323,7 @@ async function eventMatrix(
     "catalog.chunk": true,
     "sessions.changed": true,
     "ping": true,
+    "pong": true,
   } satisfies Record<ServerFrame["t"], true>;
   expect(
     [
