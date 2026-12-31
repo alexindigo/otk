@@ -59,6 +59,7 @@ import { sessionState } from "./selection.ts";
 import { digestLabel, digestProgress } from "@otk/client";
 import { orderInteraction } from "./order-interaction.ts";
 import { ADD_TO_TASK, AddToTaskIcon } from "./TaskPicker.tsx";
+import { sessionMapOpenOutcome } from "./session-open.ts";
 
 /** Reusable presentation of the client-owned task/session hierarchy. */
 export interface ProjectSessionsProps {
@@ -404,12 +405,14 @@ export default function ProjectSessions(
                                   },
                               subscribe: () => () => {},
                               async run() {
-                                if (destination()) {
-                                  await openSession(
-                                    destination()!,
-                                  );
-                                }
-                                return { kind: "shown" };
+                                const session = destination();
+                                const opened = session &&
+                                  await openSession(session);
+                                return sessionMapOpenOutcome(
+                                  opened,
+                                  target(),
+                                  title(),
+                                );
                               },
                             }}
                           >

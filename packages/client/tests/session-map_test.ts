@@ -188,11 +188,22 @@ Deno.test("explicit Map Reopen unarchives only after accepted Open; closed Open 
       return Promise.resolve();
     },
   };
-  await openSessionMapSession({ id: "archived", archived: true }, actions);
-  await openSessionMapSession({ id: "closed" }, actions);
-  await openSessionMapSession({ id: "refused", archived: true }, {
-    ...actions,
-    open: () => Promise.resolve(false),
-  });
+  assertEquals<unknown>(
+    await openSessionMapSession({ id: "archived", archived: true }, actions),
+    true,
+  );
+  assertEquals<unknown>(
+    await openSessionMapSession({ id: "closed" }, actions),
+    true,
+  );
+  for (const result of [false, undefined]) {
+    assertEquals<unknown>(
+      await openSessionMapSession({ id: "refused", archived: true }, {
+        ...actions,
+        open: () => Promise.resolve(result),
+      }),
+      false,
+    );
+  }
   assertEquals(calls, ["open:archived", "unarchive:archived", "open:closed"]);
 });

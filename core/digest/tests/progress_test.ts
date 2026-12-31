@@ -47,6 +47,25 @@ Deno.test("initial enumeration is finite across background scans, summary refres
   );
 });
 
+Deno.test("initial discovery settles once each row was ready even across overlapping refreshes", () => {
+  const progress = new DigestProgress("owner");
+  progress.row("a", "/work", false);
+  progress.row("b", "/work", false);
+  progress.complete();
+  progress.update("a", true, 1);
+  progress.update("a", false, 1);
+  progress.row("later", "/work", false);
+  assertEquals(progress.values().map((scope) => scope.discovery), [
+    "summaries",
+    "summaries",
+  ]);
+  progress.update("b", true, 2);
+  assertEquals(
+    progress.values().map((scope) => [scope.queued, scope.discovery]),
+    [[2, "complete"], [2, "complete"]],
+  );
+});
+
 Deno.test("digest discovery completion is per scope and combined per live owner", () => {
   const one = new DigestProgress("one"), two = new DigestProgress("two");
   one.row("a", "/a", true);

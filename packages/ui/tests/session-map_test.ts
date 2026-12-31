@@ -1,6 +1,50 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertMatch, assertStringIncludes } from "@std/assert";
 import { sessionMapControl } from "../components/session-map-control.ts";
+import { sessionMapOpenOutcome } from "../components/session-open.ts";
+import { openSessionMapSession } from "@otk/client";
+
+Deno.test("Map Open reports refused admission with recovery feedback and preserves archive state", async () => {
+  const target = { sidecarId: "local", sessionID: "archived" };
+  for (const accepted of [false, true]) {
+    const calls: string[] = [];
+    const opened = await openSessionMapSession({
+      id: target.sessionID,
+      archived: true,
+    }, {
+      open() {
+        calls.push("open");
+        return Promise.resolve(accepted);
+      },
+      unarchive() {
+        calls.push("unarchive");
+        return Promise.resolve();
+      },
+    });
+    const outcome = sessionMapOpenOutcome(opened, target, "Archived session");
+    assertEquals(outcome.kind, accepted ? "shown" : "refused");
+    assertEquals(calls, accepted ? ["open", "unarchive"] : ["open"]);
+    if (outcome.kind === "refused") {
+      assertStringIncludes(outcome.feedback.text, "did not open");
+      assertEquals(
+        outcome.feedback.failure?.value.facts?.recovery,
+        "Open Sessions and choose the session after resolving any unsaved input",
+      );
+      assertEquals(outcome.feedback.failure?.value.facts?.target, {
+        ...target,
+        label: "Archived session",
+      });
+    }
+  }
+  const rows = await Deno.readTextFile(
+    new URL("../components/ProjectSessions.tsx", import.meta.url),
+  );
+  assertMatch(
+    rows,
+    /const opened = session &&\s+await openSession\(session\);/,
+  );
+  assertStringIncludes(rows, "return sessionMapOpenOutcome(");
+});
 
 Deno.test("fixed Session Map control borrows attention, active state and the explicit page-open callback", () => {
   let opened = 0;

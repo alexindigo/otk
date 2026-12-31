@@ -298,9 +298,10 @@ export async function openSessionMapSession(
     open(id: string): Promise<unknown>;
     unarchive(id: string): Promise<unknown>;
   },
-): Promise<void> {
+): Promise<boolean> {
   const opened = await actions.open(session.id);
   if (opened === true && session.archived) await actions.unarchive(session.id);
+  return opened === true;
 }
 
 /** Task Map rows are root offers, not a second task/member store. */

@@ -26,6 +26,8 @@ export class DigestProgress {
   >();
   #scopes = new Map<string | undefined, ProgressFacts>();
   #complete = false;
+  // Initial readiness is monotone; the live queue can requeue ready rows.
+  #initialPending = new Map<string, string>();
   #settled = new Set<string | undefined>();
   constructor(readonly generation: string, readonly now = Date.now) {
     this.#scope(undefined);
@@ -59,6 +61,10 @@ export class DigestProgress {
       previous.messages === messages
     ) return;
     if (previous) this.#contribute(previous, -1);
+    if (ready) this.#initialPending.delete(id);
+    else if (
+      !previous && !this.#complete || this.#initialPending.has(id)
+    ) this.#initialPending.set(id, directory);
     const next = { directory, ready, messages };
     this.#rows.set(id, next);
     this.#contribute(next, 1);
@@ -76,6 +82,7 @@ export class DigestProgress {
     const row = this.#rows.get(id);
     if (row) {
       this.#rows.delete(id);
+      this.#initialPending.delete(id);
       this.#contribute(row, -1);
       this.#settle();
     }
@@ -99,8 +106,11 @@ export class DigestProgress {
   }
   #settle(): void {
     if (!this.#complete) return;
-    for (const [key, scope] of this.#scopes) {
-      if (!scope.queued) this.#settled.add(key);
+    const pending = new Set(this.#initialPending.values());
+    for (const key of this.#scopes.keys()) {
+      if (key === undefined ? !pending.size : !pending.has(key)) {
+        this.#settled.add(key);
+      }
     }
   }
   enumerate(): void {

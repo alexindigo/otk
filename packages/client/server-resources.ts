@@ -153,7 +153,10 @@ import {
   type CatalogOwner,
   createCatalogResource,
 } from "./catalog-resource.ts";
-import { createSessionLists } from "./session-lists.ts";
+import {
+  cachedProjectSessionRows,
+  createSessionLists,
+} from "./session-lists.ts";
 import type { CollectionState, ReadState } from "./collection-state.ts";
 import { createProjectOrder, orderProjectRows } from "./project-order.ts";
 import {
@@ -3215,12 +3218,30 @@ export function createServerResources(o: {
       const input = tabInput(project);
       const base = sessionCollection(project, query);
       const entities = input.entities ?? tabs(project).entities();
+      const directories = [
+        ...new Set([input.directory, ...input.directories ?? []]),
+      ];
       const roots = discoveredMembership(
         entities,
         discoveredScopes(input.directory, input.directories),
       );
+      // List rows are usable before index admission. Keep their published
+      // hierarchy; the index enriches and overrides them when it arrives.
+      const listed = [
+        ...directories.flatMap((directory) =>
+          cachedProjectSessionRows(
+            localCaches.get(project.sidecarId)?.project(directory),
+            directory,
+          )
+        ),
+        ...listOwner(project.sidecarId).peek(directories),
+        ...input.inbox.tasks.flatMap((task) =>
+          taskMapOwners.get(JSON.stringify([project.sidecarId, task.id]))
+            ?.resource.state.value ?? []
+        ),
+      ];
       const known = new Map<string, import("./tabs.ts").SessionMapSession>(
-        (input.context ?? input.entries).map((
+        [...listed, ...(input.context ?? input.entries)].map((
           session,
         ) => [session.id, session]),
       );
