@@ -18,6 +18,7 @@ import { terminalRequestMetadata } from "./terminals.ts";
 import { localFileRequestMetadata } from "./local-files.ts";
 import { ragRequestMetadata } from "./rag.ts";
 import { targetsRequestMetadata } from "./targets.ts";
+import { pluginsRequestMetadata } from "./plugins.ts";
 /** Shipped composition; the registry itself imports no features. */
 export function createRequestMetadata(): RequestMetadataRegistry {
   const registry = new RequestMetadataRegistry();
@@ -41,6 +42,7 @@ export function createRequestMetadata(): RequestMetadataRegistry {
       localFileRequestMetadata,
       ragRequestMetadata,
       targetsRequestMetadata,
+      pluginsRequestMetadata,
     ]
   ) {
     for (const [method, metadata] of Object.entries(feature)) {

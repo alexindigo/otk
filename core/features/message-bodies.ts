@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { createHash } from "node:crypto";
 import {
+  type ClockedContent,
   collapseMessagesTools,
   type Message,
   type MessageBodyDigest,
   omitKnownBodies,
   type Part,
+  type PromptOrigin,
 } from "@otk/protocol";
 
 const encoder = new TextEncoder();
@@ -19,10 +21,52 @@ export function messageBodyDigest(message: Message): string {
 }
 
 export interface DeliverBodiesOptions {
+  originsByMessageIDs?(
+    ids: readonly string[],
+  ): ReadonlyMap<string, PromptOrigin>;
   /** Collapse bulky completed tool calls before hashing and delivering. */
   collapseTools?: boolean;
   /** Called with each original uncollapsed part that was collapsed on delivery. */
   onCollapsed?: (messageID: string, part: Part) => void;
+}
+
+/** Attribute messages and catchup before hashing the exact delivered body. */
+export function withPromptOrigins<
+  T extends { items: Message[]; catchup?: ClockedContent[] },
+>(
+  value: T,
+  lookup: NonNullable<DeliverBodiesOptions["originsByMessageIDs"]>,
+): T {
+  const messages = [
+    ...value.items,
+    ...value.catchup?.flatMap(({ event }) =>
+      event.op === "message.upsert" ? [event.message] : []
+    ) ?? [],
+  ];
+  const origins = lookup(
+    messages.filter((message) => message.role === "user").map(({ id }) => id),
+  );
+  function attribute(message: Message): Message {
+    const origin = message.role === "user" && !message.origin &&
+      origins.get(message.id);
+    return origin ? { ...message, origin } as Message : message;
+  }
+  return {
+    ...value,
+    items: value.items.map(attribute),
+    ...(value.catchup
+      ? {
+        catchup: value.catchup.map((item) =>
+          item.event.op === "message.upsert"
+            ? {
+              ...item,
+              event: { ...item.event, message: attribute(item.event.message) },
+            }
+            : item
+        ),
+      }
+      : {}),
+  };
 }
 
 /** Collapse eligible tool calls (when enabled) and leave out bodies the reader
@@ -34,6 +78,9 @@ export function deliverBodies<T extends { items: Message[] }>(
   known: readonly MessageBodyDigest[] | undefined,
   options?: DeliverBodiesOptions,
 ): T {
+  if (options?.originsByMessageIDs) {
+    value = withPromptOrigins(value, options.originsByMessageIDs);
+  }
   const items = options?.collapseTools
     ? collapseMessagesTools(value.items, { onCollapsed: options.onCollapsed })
     : value.items;

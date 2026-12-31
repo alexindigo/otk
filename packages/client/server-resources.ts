@@ -15,6 +15,7 @@ import {
   type Signing,
 } from "./signing.ts";
 import { createTargets, type Targets, targetScopeChoices } from "./targets.ts";
+import { createPlugins, type Plugins } from "./plugins.ts";
 import { createStorageUsage, type StorageUsageOwner } from "./storage-usage.ts";
 import type {
   AdapterSetting,
@@ -340,6 +341,7 @@ export interface ServerResources {
   ): ExecutionEditor | undefined;
   signing(id: string): Signing;
   targets(id: string): Targets;
+  plugins(id: string): Plugins;
   projectSigning(
     target: ProjectSelection & { projectID?: string },
   ): ProjectSigning | undefined;
@@ -1468,6 +1470,26 @@ export function createServerResources(o: {
     return replica;
   }
   const targetReplicas = new Map<string, Targets>();
+  const pluginReplicas = new Map<string, Plugins>();
+  function plugins(id: string): Plugins {
+    let owner = pluginReplicas.get(id);
+    if (!owner) {
+      owner = createPlugins({
+        connection: sidecars.connection(id),
+        factory,
+        storage: o.approvalStorage,
+        failed: (cause) =>
+          o.reportOperation?.(operationFailure(cause, {
+            facts: {
+              actionLabel: "Saving plugin setting",
+              target: { sidecarId: id },
+            },
+          })),
+      });
+      pluginReplicas.set(id, owner);
+    }
+    return owner;
+  }
   const storageUsageOwners = new Map<string, StorageUsageOwner>();
   function storageUsage(id: string): StorageUsageOwner {
     const existing = storageUsageOwners.get(id);
@@ -2461,6 +2483,12 @@ export function createServerResources(o: {
     if (frame.t === "targets" || frame.t === "welcome") {
       targets(id).receive(frame);
     }
+    if (
+      frame.t === "plugins.snapshot" || frame.t === "plugins.controls" ||
+      frame.t === "welcome"
+    ) {
+      plugins(id).receive(frame);
+    }
     if (id === LOCAL_SIDECAR && frame.t === "prefs") {
       shellLayout.receive(frame);
       persistRoster(id);
@@ -2732,6 +2760,7 @@ export function createServerResources(o: {
     },
     signing,
     targets,
+    plugins,
     storageUsage,
     projectSigning({ sidecarId, directory, projectID: expected }) {
       const order = projectOrder(sidecarId);
@@ -3661,6 +3690,8 @@ export function createServerResources(o: {
       signingReplicas.delete(id);
       targetReplicas.get(id)?.stop();
       targetReplicas.delete(id);
+      pluginReplicas.get(id)?.stop();
+      pluginReplicas.delete(id);
       storageUsageOwners.get(id)?.stop();
       storageUsageOwners.delete(id);
       programReplicas.get(id)?.stop();
@@ -3864,6 +3895,8 @@ export function createServerResources(o: {
       signingReplicas.clear();
       for (const replica of targetReplicas.values()) replica.stop();
       targetReplicas.clear();
+      for (const owner of pluginReplicas.values()) owner.stop();
+      pluginReplicas.clear();
       for (const owner of storageUsageOwners.values()) owner.stop();
       storageUsageOwners.clear();
       for (const order of orders.values()) order.stop();

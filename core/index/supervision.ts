@@ -14,6 +14,7 @@ type TerminalProjection = Pick<
   | "runID"
   | "outcome"
   | "terminalOrigin"
+  | "terminalObservedLive"
   | "terminalFailure"
   | "delivered"
 >;
@@ -199,8 +200,16 @@ export interface SessionInputs extends ReturnType<typeof sessionWork> {
   continuation?: boolean;
   /** Own pending permissions left after the approval policy. */
   permissions: readonly string[];
+  nativePendingPermissions: number;
   /** Own pending questions and forms. */
   questions: number;
+}
+
+/** Borrow the adapter/instance declaration, never infer capabilities from names. */
+export function supportsSettlement(
+  adapter: { readonly supportsSettlement?: boolean } | undefined,
+): boolean {
+  return adapter?.supportsSettlement === true;
 }
 
 /** The sole server-side interpreter of adapter evidence and OTK acknowledgements.
@@ -227,6 +236,7 @@ export class SessionSupervision {
         runID,
         outcome,
         terminalOrigin,
+        terminalObservedLive,
         terminalFailure,
         delivered,
       } = activity;
@@ -235,6 +245,7 @@ export class SessionSupervision {
         runID,
         outcome,
         terminalOrigin,
+        terminalObservedLive,
         terminalFailure,
         delivered,
       };
@@ -288,8 +299,13 @@ export class SessionSupervision {
   /** Fresh, human-owned native input evidence, independent of work details. */
   pendingInputs(
     entry: IndexMetadata,
-  ): Pick<SessionInputs, "permissions" | "questions"> {
-    if (!this.#fresh(entry)) return { permissions: [], questions: 0 };
+  ): Pick<
+    SessionInputs,
+    "permissions" | "nativePendingPermissions" | "questions"
+  > {
+    if (!this.#fresh(entry)) {
+      return { permissions: [], nativePendingPermissions: 0, questions: 0 };
+    }
     const evidence = entry.activity;
     const keys = evidence?.permissions?.fresh ? evidence.permissions.keys : [];
     const selected = keys.length && this.#permissions
@@ -297,6 +313,7 @@ export class SessionSupervision {
       : undefined;
     return {
       permissions: selected ? keys.filter((id) => selected.has(id)) : keys,
+      nativePendingPermissions: keys.length,
       questions: evidence?.inputs?.fresh ? evidence.inputs.keys.length : 0,
     };
   }
@@ -360,6 +377,9 @@ export class SessionSupervision {
         ...(evidence.terminalOrigin
           ? { terminalOrigin: evidence.terminalOrigin }
           : {}),
+        ...(evidence.terminalObservedLive === undefined
+          ? {}
+          : { terminalObservedLive: evidence.terminalObservedLive }),
         ...(evidence.terminalFailure
           ? { terminalFailure: evidence.terminalFailure }
           : {}),
@@ -405,7 +425,12 @@ export class SessionSupervision {
       state: "active",
     }));
     if (!this.#fresh(entry)) {
-      return { ...sessionWork(ptys), permissions: [], questions: 0 };
+      return {
+        ...sessionWork(ptys),
+        permissions: [],
+        nativePendingPermissions: 0,
+        questions: 0,
+      };
     }
     const projection = sessionWork([...activityRecords(entry), ...ptys]);
     const continuation = projection.items.some(({ kind }) =>

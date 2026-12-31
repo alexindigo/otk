@@ -15,6 +15,7 @@ export function registration(
     core: 1,
     kind: "opencode-v1",
     displayName: "OpenCode",
+    supportsSettlement: true,
     sessionCodes: { mint: "opcv1", accept: ["opcv1"] },
     reader: "opencode-v1",
     create(context: Context): Adapter {

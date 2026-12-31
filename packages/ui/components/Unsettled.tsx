@@ -2,6 +2,14 @@
 import "./Unsettled.css" with { type: "text" };
 
 export type UnsettledPaint = { settled: string; requested: string };
+export function approvalPaint(
+  settled: boolean,
+  requested: boolean,
+): UnsettledPaint {
+  const color = (on: boolean) =>
+    on ? "var(--otk-action-text)" : "var(--otk-fg-3)";
+  return { settled: color(settled), requested: color(requested) };
+}
 
 /** Text and switches that borrow the standard action accent while saving. */
 export function choicePaint(pending: boolean): UnsettledPaint | undefined {

@@ -373,6 +373,7 @@ export default function Message(
     if (owned) return owned;
     return historyPromptView({
       text: text(),
+      origin: props.message.role === "user" ? props.message.origin : undefined,
       nativePending: props.message.role === "user" &&
         (!!props.message.inbox || props.queued),
     });

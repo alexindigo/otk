@@ -5,6 +5,8 @@ import SelectionContent from "../../components/SelectionContent.tsx";
 import { selection } from "../../components/selection.ts";
 import Menu from "../../components/surface/Menu.tsx";
 import { tooltip } from "../../components/tooltip.ts";
+import { approvalPaint } from "../../components/Unsettled.tsx";
+export { approvalPaint } from "../../components/Unsettled.tsx";
 import "./approvals.css" with { type: "text" };
 
 const choices = [
@@ -81,10 +83,4 @@ export default function PermissionsToggle(props: {
       </For>
     </Menu>
   );
-}
-
-export function approvalPaint(settled: boolean, requested: boolean) {
-  const color = (on: boolean) =>
-    on ? "var(--otk-action-text)" : "var(--otk-fg-3)";
-  return { settled: color(settled), requested: color(requested) };
 }

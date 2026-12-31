@@ -121,6 +121,7 @@ export type ServerFrame = ServerMessage & {
 };
 type ServerMessage =
   | RequestEvent
+  | import("./plugins.ts").PluginsFrame
   | import("./prompt-outbox.ts").OutboxFrame
   | import("./project-order.ts").ProjectOrderFrame
   | import("./programs.ts").ProgramsFrame

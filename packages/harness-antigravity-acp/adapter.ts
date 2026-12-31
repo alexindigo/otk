@@ -1194,6 +1194,7 @@ export const registration = {
   core: 1,
   kind: "antigravity-acp",
   displayName: "Antigravity",
+  supportsSettlement: false,
   description:
     "Starts an Antigravity agent in containers where it is installed.",
   sessionCodes: { mint: "agyv1", accept: ["agyv1"] },

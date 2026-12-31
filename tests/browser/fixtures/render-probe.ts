@@ -114,6 +114,7 @@ async function renderProbeBuild(): Promise<{ output: string; binary: string }> {
       "core",
       "defaults",
       "packages",
+      "plugins",
       "packaging",
       "build",
       "deno.json",

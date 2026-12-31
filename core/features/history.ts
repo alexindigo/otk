@@ -4,9 +4,11 @@ import { withHarnessFailure } from "../requests/harness-failure.ts";
 import { type Harness, HarnessError } from "@otk/harness";
 import {
   type HistoryAttachmentRef,
+  type HistoryEntry,
   mergeHistory,
   OperationFailure,
 } from "@otk/protocol";
+import type { PromptLedgerStore } from "@otk/store";
 import type { RpcRegistry, SessionTarget } from "../ws/registry.ts";
 import { sessionID, text } from "../ws/params.ts";
 import { readExecution } from "../requests/policies.ts";
@@ -50,7 +52,25 @@ function attachmentRoute(targets: SessionTarget[], ref: HistoryAttachmentRef) {
   );
 }
 
-export function register(rpc: RpcRegistry, standalone?: Harness): void {
+/** Filter exact plugin identities, never identical human text. */
+export function humanPromptHistory(
+  entries: HistoryEntry[],
+  origins?: Pick<PromptLedgerStore, "originsByMessageIDs">,
+): HistoryEntry[] {
+  if (!origins) return entries;
+  const byID = origins.originsByMessageIDs(
+    entries.flatMap(({ messageID }) => messageID ? [messageID] : []),
+  );
+  return mergeHistory([
+    entries.filter(({ messageID }) => !messageID || !byID.has(messageID)),
+  ]);
+}
+
+export function register(
+  rpc: RpcRegistry,
+  standalone?: Harness,
+  origins?: Pick<PromptLedgerStore, "originsByMessageIDs">,
+): void {
   if (standalone && !standalone.capabilities.history) return;
   rpc.register("history.prompt", {
     legacyCapability: "history",
@@ -91,11 +111,14 @@ export function register(rpc: RpcRegistry, standalone?: Harness): void {
       const signal = ctx.execution?.signal;
       if (targets.length === 1) {
         const target = targets[0];
-        return (await capability(target, "history").listHistory(
-          signal,
-          directory,
-        )).map((entry) =>
-          qualifyHistory(target.sessionAdmission?.instanceID, entry)
+        return humanPromptHistory(
+          (await capability(target, "history").listHistory(
+            signal,
+            directory,
+          )).map((entry) =>
+            qualifyHistory(target.sessionAdmission?.instanceID, entry)
+          ),
+          origins,
         );
       }
       const readers = targets.flatMap((target) => {
@@ -114,7 +137,13 @@ export function register(rpc: RpcRegistry, standalone?: Harness): void {
           : [];
       });
       if (!readers.length) unsupported("history.list");
-      return mergeHistory(await Promise.all(readers.map((read) => read())));
+      return mergeHistory(
+        await Promise.all(
+          readers.map(async (read) =>
+            humanPromptHistory(await read(), origins)
+          ),
+        ),
+      );
     },
   });
   rpc.register("history.attachments", {

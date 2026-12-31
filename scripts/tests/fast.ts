@@ -83,7 +83,14 @@ export function laneArgs(
   files: readonly string[],
   extra: readonly string[] = [],
 ): string[] {
-  return ["test", ...lanePermissions, "--parallel", ...extra, ...files];
+  return [
+    "test",
+    "--unstable-worker-options",
+    ...lanePermissions,
+    "--parallel",
+    ...extra,
+    ...files,
+  ];
 }
 
 async function walk(repo: string, directory: string, out: string[]) {

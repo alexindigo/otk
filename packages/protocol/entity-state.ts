@@ -78,8 +78,15 @@ export interface SessionEvidence {
   /** Fresh own native execution, separate from shells and OTK operations. */
   nativeRun?: true;
   permissions: number;
+  /** Native requests before approval policy hiding. Absent on older peers. */
+  nativePendingPermissions?: number;
   questions: number;
-  descendants: EntityCounts;
+  descendants: EntityCounts & {
+    /** Positive work, independent of the winning lamp. Absent on older peers. */
+    activeWork?: number;
+    /** Descendants with native permissions or questions, not unseen failures. */
+    pendingInputs?: number;
+  };
   /** Reserve the dock without retaining an actionable permission. */
   permissionSlotHeld?: true;
   requests?: {
@@ -132,6 +139,8 @@ export interface EntityState {
   runID?: string;
   outcome?: TerminalOutcome;
   terminalOrigin?: "live" | "historical";
+  /** A live observation of this exact terminal survives historical enrichment. */
+  terminalObservedLive?: boolean;
   evidence?: SessionEvidence;
   /** Published only for the socket's selected session; independent of its lamp. */
   composerLink?: ComposerLinkState;

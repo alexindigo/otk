@@ -493,6 +493,7 @@ export async function sourceInventory(
     const directory of directories ?? [
       "packages/",
       "core/",
+      "plugins/",
       "web/src/",
       ...(tests ? ["tests/"] : []),
     ]

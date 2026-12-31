@@ -8,7 +8,7 @@ import type { BranchScope } from "./saved-branches.ts";
 /** The feature key predates the ledger; installed databases record it. */
 export const promptLedgerMigrations: FeatureMigrations = {
   feature: "prompt-outbox",
-  migrations: [1, 2, 3, 4].map((version) => ({
+  migrations: [1, 2, 3, 4, 5].map((version) => ({
     version,
     sql: new URL(
       `./migrations/prompt-outbox/00${version}.sql`,
@@ -23,6 +23,23 @@ export interface StoredLedgerState {
   readonly phase: string;
 }
 
+export interface PluginPromptOrigin {
+  kind: "plugin";
+  source: "builtin" | "user";
+  pluginId: string;
+  label: string;
+}
+export interface PluginPromptAutomation {
+  expires: "if-not-deliverable";
+  source: "builtin" | "user";
+  pluginId: string;
+  controlId: string;
+  occurrenceKey: string;
+  settledTerminal: number;
+  policyRevision: number;
+  controlRevision: number;
+}
+
 export interface LedgerInput {
   sessionID: string;
   messageID: string;
@@ -35,6 +52,9 @@ export interface LedgerInput {
   consentBoundary?: string | null;
   afterRecall?: string;
   linkedTo?: string;
+  /** Attribution and expiry are not part of the native payload/fingerprint. */
+  origin?: PluginPromptOrigin;
+  automation?: PluginPromptAutomation;
 }
 export interface LedgerRow<S extends StoredLedgerState = StoredLedgerState> {
   sessionID: string;
@@ -43,26 +63,40 @@ export interface LedgerRow<S extends StoredLedgerState = StoredLedgerState> {
   kind: "prompt" | "command" | "shell";
   createdAt: number;
   fingerprint: string;
-  /** Present while the ledger keeps the prompt's input. */
+  /** Present while the ledger keeps the prompt's input. Automation accepted
+   * after an uncertain handoff can already have released it. */
   payloadRef: string | null;
   state: S;
   branchScope: string | null;
   blockedBoundary: string | null;
   consentBoundary: string | null;
   linkedTo: string | null;
+  origin?: PluginPromptOrigin;
+  automation?: PluginPromptAutomation;
 }
 
 const columns = `
   session_id AS sessionID, message_id AS messageID, intent, kind,
   created_at AS createdAt, fingerprint, payload AS payloadRef, state,
   branch_scope AS branchScope, blocked_boundary AS blockedBoundary,
-  consent_boundary AS consentBoundary, linked_to AS linkedTo`;
+  consent_boundary AS consentBoundary, linked_to AS linkedTo,
+  origin_json AS originJson, automation_json AS automationJson`;
+const live =
+  "(payload IS NOT NULL OR (automation_json IS NOT NULL AND phase = 'accepted'))";
 
 function decode<S extends StoredLedgerState>(
   row: Record<string, unknown> | undefined,
 ): LedgerRow<S> | undefined {
   if (!row) return;
-  return { ...row, state: parseJson(String(row.state)) } as LedgerRow<S>;
+  const { originJson, automationJson, ...body } = row;
+  return {
+    ...body,
+    state: parseJson(String(row.state)),
+    ...(originJson ? { origin: parseJson(String(originJson)) } : {}),
+    ...(automationJson
+      ? { automation: parseJson(String(automationJson)) }
+      : {}),
+  } as LedgerRow<S>;
 }
 
 /** Owns ledger records and their payload files. The caller owns transitions
@@ -76,11 +110,11 @@ export class PromptLedgerStore<
     this.#files = new PromptLedgerFiles(db.statePath);
   }
 
-  /** Records that still hold input, in admission order. */
+  /** Input custody and native-accepted automation awaiting promotion, in order. */
   live(sessionID: string): LedgerRow<S>[] {
     return this.db.connection.prepare(`
       SELECT ${columns} FROM prompt_ledger
-      WHERE session_id=? AND payload IS NOT NULL ORDER BY position
+      WHERE session_id=? AND ${live} ORDER BY position
     `).all(sessionID).map((row) => decode<S>(row)!);
   }
 
@@ -90,6 +124,44 @@ export class PromptLedgerStore<
         `SELECT ${columns} FROM prompt_ledger WHERE session_id=? AND message_id=?`,
       ).get(sessionID, messageID),
     );
+  }
+
+  /** Lightweight attribution survives native promotion and payload release. */
+  originsByMessageIDs(ids: readonly string[]): Map<string, PluginPromptOrigin> {
+    if (!ids.length) return new Map();
+    return new Map(
+      this.db.connection.prepare(`
+      SELECT message_id,origin_json FROM prompt_ledger
+      WHERE message_id IN (SELECT value FROM json_each(?)) AND origin_json IS NOT NULL
+    `).all(JSON.stringify(ids)).map((row) => [
+        String(row.message_id),
+        parseJson(String(row.origin_json)) as PluginPromptOrigin,
+      ]),
+    );
+  }
+
+  automationRows(): LedgerRow<S>[] {
+    return this.db.connection.prepare(`
+      SELECT ${columns} FROM prompt_ledger WHERE automation_json IS NOT NULL ORDER BY position
+    `).all().map((row) => decode<S>(row)!);
+  }
+
+  /** Restart never replays a now-or-never intent. Native custody is untouched. */
+  withdrawExpiredAutomationOnStartup(tx: StoreWrite): LedgerRow<S>[] {
+    return this.db.write(() => {
+      const rows = this.automationRows().filter(({ state }) =>
+        state.phase === "admitted" || state.phase === "waiting"
+      );
+      for (const row of rows) {
+        this.apply(
+          row,
+          { phase: "withdrawn", by: "expired" } as unknown as S,
+          { release: true },
+          tx,
+        );
+      }
+      return rows.map((row) => this.get(row.sessionID, row.messageID)!);
+    }, tx);
   }
 
   /** The intent an explicit Send again created from this one, if any. */
@@ -102,7 +174,7 @@ export class PromptLedgerStore<
 
   sessions(): string[] {
     return this.db.connection.prepare(
-      "SELECT DISTINCT session_id FROM prompt_ledger WHERE payload IS NOT NULL",
+      `SELECT DISTINCT session_id FROM prompt_ledger WHERE ${live}`,
     ).all().map((row) => String(row.session_id));
   }
 
@@ -129,7 +201,8 @@ export class PromptLedgerStore<
           this.db.connection.prepare(`
             UPDATE prompt_ledger SET position=(SELECT COALESCE(MAX(position),0)+1 FROM prompt_ledger),
               intent=?, kind=?, created_at=?, fingerprint=?, payload=?, phase='admitted', state=?,
-              branch_scope=?, blocked_boundary=NULL, consent_boundary=?, linked_to=NULL
+              branch_scope=?, blocked_boundary=NULL, consent_boundary=?, linked_to=NULL,
+              origin_json=?, automation_json=?
             WHERE session_id=? AND message_id=?
           `).run(
             input.intent,
@@ -140,6 +213,8 @@ export class PromptLedgerStore<
             JSON.stringify(admitted),
             input.branchScope ? JSON.stringify(input.branchScope) : null,
             input.consentBoundary ?? null,
+            input.origin ? JSON.stringify(input.origin) : null,
+            input.automation ? JSON.stringify(input.automation) : null,
             input.sessionID,
             input.messageID,
           );
@@ -151,8 +226,8 @@ export class PromptLedgerStore<
       }
       if (input.afterRecall !== undefined) return;
       this.db.connection.prepare(`
-        INSERT INTO prompt_ledger(session_id,message_id,intent,kind,created_at,fingerprint,payload,phase,state,branch_scope,consent_boundary,linked_to)
-        VALUES(?,?,?,?,?,?,?,'admitted',?,?,?,?)
+        INSERT INTO prompt_ledger(session_id,message_id,intent,kind,created_at,fingerprint,payload,phase,state,branch_scope,consent_boundary,linked_to,origin_json,automation_json)
+        VALUES(?,?,?,?,?,?,?,'admitted',?,?,?,?,?,?)
       `).run(
         input.sessionID,
         input.messageID,
@@ -165,6 +240,8 @@ export class PromptLedgerStore<
         input.branchScope ? JSON.stringify(input.branchScope) : null,
         input.consentBoundary ?? null,
         input.linkedTo ?? null,
+        input.origin ? JSON.stringify(input.origin) : null,
+        input.automation ? JSON.stringify(input.automation) : null,
       );
       return admitted;
     }, tx);
@@ -214,19 +291,26 @@ export class PromptLedgerStore<
   }
 
   /** A restart cannot know whether an in-flight handoff reached native. */
-  recoverInterrupted(): void {
-    this.db.write(() => {
+  recoverInterrupted(tx?: StoreWrite): LedgerRow<S>[] {
+    return this.db.write((tx) => {
       this.db.connection.prepare(`
         UPDATE prompt_ledger SET phase='unknown',
           state=json_object('phase','unknown','evidence','handoff-interrupted')
         WHERE phase='handed' AND json_extract(state,'$.evidence')='in-flight'
       `).run();
+      const uncertain = this.automationRows().filter(({ state, payloadRef }) =>
+        state.phase === "unknown" && payloadRef
+      );
+      for (const row of uncertain) {
+        this.apply(row, row.state, { release: true }, tx);
+      }
       // Files written before a rolled-back commit, or left after a final
       // commit, are not custody. The same write lock fences admission and GC.
       const live = this.db.connection.prepare(
         "SELECT payload FROM prompt_ledger WHERE payload IS NOT NULL",
       ).all();
       this.#files.collect(new Set(live.map((row) => String(row.payload))));
-    });
+      return uncertain;
+    }, tx);
   }
 }

@@ -51,6 +51,8 @@ export interface Registration {
   kind: string;
   displayName: string;
   description?: string;
+  /** Emits positive completion.confirmed evidence for an exact live terminal. */
+  readonly supportsSettlement?: boolean;
   sessionCodes: SessionCodes;
   /** When absent, no adapter-specific fields or validation. */
   settings?: {

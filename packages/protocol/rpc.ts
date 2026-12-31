@@ -29,6 +29,7 @@ import type { TerminalRpcMethods } from "./terminals.ts";
 import type { LocalFileRpcMethods } from "./local-files.ts";
 import type { RagRpcMethods } from "./rag.ts";
 import type { TargetsRpcMethods } from "./targets.ts";
+import type { PluginsRpcMethods } from "./plugins.ts";
 import type {
   HistoryAttachment,
   HistoryAttachmentRef,
@@ -404,6 +405,7 @@ export interface RpcMethods
     FormsRpcMethods,
     SavedBranchesRpcMethods,
     TargetsRpcMethods,
+    PluginsRpcMethods,
     RagRpcMethods {
   "storage.reconcile": {
     params: { probes: import("./storage-reconciliation.ts").StorageProbe[] };

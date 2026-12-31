@@ -69,6 +69,43 @@ function boundImageResponse(response: Response, limit: number): Response {
   });
 }
 
+/** Only trusted operation callbacks may supply an already classified failure. */
+async function awaitOperation<T>(work: Promise<T>): Promise<T> {
+  try {
+    return await work;
+  } catch (error) {
+    if (
+      !error || typeof error !== "object" || !("outcome" in error) ||
+      !("code" in error) || typeof error.code !== "string" ||
+      !("text" in error) || typeof error.text !== "string" ||
+      error instanceof NativeOperationFailure
+    ) throw error;
+    const { outcome, code, text } = error;
+    const facts = "facts" in error && error.facts &&
+        typeof error.facts === "object"
+      ? error.facts
+      : undefined;
+    throw new NativeOperationFailure(
+      outcome === "rejected" || outcome === "unavailable" ? outcome : "unknown",
+      code,
+      undefined,
+      {
+        reason: publicFailureReason(text),
+        ...(facts && "status" in facts && typeof facts.status === "number"
+          ? { status: facts.status }
+          : {}),
+        ...(facts && "recovery" in facts && typeof facts.recovery === "string"
+          ? { recovery: publicFailureReason(facts.recovery) }
+          : {}),
+        ...(outcome === "rejected" && code === "session" && facts &&
+            "sessionAbsent" in facts && facts.sessionAbsent === true
+          ? { sessionAbsent: true }
+          : {}),
+      },
+    );
+  }
+}
+
 export function promptEffect(
   operation?: NativeOperation,
 ): NativeOperation | undefined {
@@ -76,8 +113,8 @@ export function promptEffect(
   return {
     ...operation,
     async beforeEffect() {
-      await operation.beforeEffect();
-      await operation.beforePrompt?.();
+      await awaitOperation(operation.beforeEffect());
+      await awaitOperation(operation.beforePrompt?.() ?? Promise.resolve());
       operation.progress({ phase: "running", code: "prompt-attempted" });
     },
   };
@@ -125,7 +162,7 @@ export async function callAction<T>(
       signal,
       key: operation && { key: operation.intent, origin: operation.origin },
       async beforeEffect() {
-        await operation?.beforeEffect();
+        await awaitOperation(operation?.beforeEffect() ?? Promise.resolve());
         signal.throwIfAborted();
         dispatched = true;
       },
@@ -406,7 +443,9 @@ export class Client {
       }
       signal?.throwIfAborted();
       if (options.classification === "effect") {
-        await options.operation?.beforeEffect();
+        await awaitOperation(
+          options.operation?.beforeEffect() ?? Promise.resolve(),
+        );
       }
       const method = options.method || "GET";
       const json = options.body === undefined

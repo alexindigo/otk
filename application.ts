@@ -22,6 +22,7 @@ import {
   Projects,
   ProjectStatusStore,
   ProjectTemplates,
+  PromptLedgerStore,
   ProviderSignIns,
   readRetiredPreference,
   Requests,
@@ -73,6 +74,7 @@ import {
   startCore,
 } from "./core/mod.ts";
 import { InboxFeature } from "./core/features/inbox.ts";
+import { PluginFeature } from "./core/plugins/feature.ts";
 import {
   defaultSigningSources,
   SigningHolder,
@@ -605,6 +607,7 @@ export async function startApplication(
       registerFrecency(rpc, backend, frecency),
     );
     const collapsedParts = new CollapsedPartCache();
+    const promptOrigins = new PromptLedgerStore(store);
     registerSessions(
       rpc,
       backend,
@@ -616,6 +619,7 @@ export async function startApplication(
       heldTranscripts,
       helperStartLabels,
       collapsedParts,
+      (ids) => promptOrigins.originsByMessageIDs(ids),
     );
     registerSessionActions(
       rpc,
@@ -654,10 +658,20 @@ export async function startApplication(
     registerPrompt(rpc, undefined, (id) => promptLedger.stopPending(id));
     registerStorageReconciliation(rpc, promptLedger.storageEvidence);
     sources.push(promptLedger);
+    const plugins = new PluginFeature({
+      statePath: cfg.state.path,
+      rpc,
+      index,
+      inbox,
+      ledger: promptLedger,
+      diagnostic: (cause) => diagnostic("warn", "plugins", cause),
+    });
+    sources.push(plugins, plugins.catalogSource, plugins.controlSource);
+    await plugins.start();
     registerProjectEdit(rpc, backend);
     registerShell(rpc);
     registerCommands(rpc);
-    registerHistory(rpc);
+    registerHistory(rpc, undefined, promptOrigins);
     registerTaskImages(rpc);
     registerFiles(rpc);
     registerAgents(rpc);

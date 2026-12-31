@@ -61,6 +61,7 @@ export interface SessionPorts {
   frecencyCatalog?: FrecencyCatalogLease;
   bumpFrecency?(path: string): Promise<unknown>;
   permissionPolicy?(): SessionPermissionPolicy | undefined;
+  pluginControls?(): readonly import("../components/plugin-control.ts").SessionPluginControl[];
   feedback?: FeedbackOwner;
   sessionID(): string;
   /** Name of the captured send destination, supplied by the selection owner. */

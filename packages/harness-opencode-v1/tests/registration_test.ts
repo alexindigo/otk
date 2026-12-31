@@ -93,6 +93,8 @@ test("registered V1 answers native session and message reads through the host", 
       recoveryPolicy: settings.messages,
     },
   });
+  assertEquals(backend.supportsSettlement, true);
+  assertEquals(host.core.supportsSettlement, true);
   const index = new IndexStore();
   await host.core.start({
     index,

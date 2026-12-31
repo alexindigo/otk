@@ -48,6 +48,7 @@
   max-inline-size: max-content;
 }
 .otk-composer-agent-slot {
-  flex: 1 1000 max-content;
+  flex: 1 1000 var(--composer-model-basis, max-content);
+  min-inline-size: var(--composer-model-min, var(--control-size));
   max-inline-size: max-content;
 }

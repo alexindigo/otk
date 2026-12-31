@@ -109,7 +109,7 @@ Deno.test("V2 history fallback reads scoped native records with separate foregro
     await Deno.remove(root, { recursive: true });
   }
 });
-Deno.test("V2 recall is on-intent, excludes synthetic kinds, scopes by directory and deduplicates adjacent prompts", async () => {
+Deno.test("V2 recall is on-intent, excludes synthetic kinds and preserves identities for host deduplication", async () => {
   const f = fixture();
   try {
     assertEquals(f.queries, []);
@@ -124,10 +124,17 @@ Deno.test("V2 recall is on-intent, excludes synthetic kinds, scopes by directory
     const result = await f.reader.list(undefined, "/one");
     assertEquals(result.map((entry) => [entry.input, entry.mode]), [
       ["repeat", "normal"],
+      ["repeat", "normal"],
       ["echo hi", "shell"],
       ["with attachments", "normal"],
     ]);
-    assertEquals(result[2].parts, [{
+    assertEquals(result.map(({ messageID }) => messageID), [
+      "same1",
+      "same2",
+      "shell",
+      "upload",
+    ]);
+    assertEquals(result[3].parts, [{
       kind: "file",
       source: "history",
       messageID: "upload",
@@ -155,7 +162,7 @@ Deno.test("V2 recall is on-intent, excludes synthetic kinds, scopes by directory
         sessionID: ids.encode("one"),
         messageID: "upload",
       }])[0],
-      result[2],
+      result[3],
     );
     const signal = AbortSignal.abort();
     await assertRejects(() => f.reader.list(signal));
