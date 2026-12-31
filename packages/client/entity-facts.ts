@@ -8,7 +8,10 @@ import type {
 } from "@otk/protocol";
 import { derivedValue, entityKey, TurnTimingAccumulator } from "@otk/protocol";
 import type { EntityStateStore } from "./entity-state.ts";
-import { timingExplanation } from "./message-presentation.ts";
+import {
+  normalizedReplyAgent,
+  timingExplanation,
+} from "./message-presentation.ts";
 
 export interface EntityIdentity {
   sessionID?: string;
@@ -44,6 +47,12 @@ export interface EntityFactSources {
   entities?: EntityStateStore;
 }
 
+/** Blank or whitespace labels never render an empty entity pill. */
+export function entityPillLabel(label?: string): string | undefined {
+  const value = label?.trim();
+  return value ? value : undefined;
+}
+
 /** The metadata owner supplies identity; older native sessions can have an
  * agent on their latest reply even when the session predates that field. */
 export function sessionFactMetadata(
@@ -51,7 +60,8 @@ export function sessionFactMetadata(
 ): Pick<EntityFacts["session"], "title" | "agent"> {
   return {
     title: entry?.title,
-    agent: entry?.agent ?? derivedValue(entry?.digest.last)?.agent,
+    agent: normalizedReplyAgent(entry?.agent) ??
+      normalizedReplyAgent(derivedValue(entry?.digest.last)?.agent),
   };
 }
 

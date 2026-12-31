@@ -11,9 +11,16 @@ import {
 } from "../profile.ts";
 
 Deno.test("model probe diagnostics accept only safe helper summaries", () => {
-  const safe =
-    "Antigravity models probe failed (exit 1): authentication required.";
-  assertEquals(modelsProbeFailure(`private token\n${safe}\nsecret`), safe);
+  for (
+    const safe of [
+      "Antigravity models probe failed (exit 1): authentication required.",
+      "Antigravity models probe failed (exit 1): no available models returned before timeout.",
+      "Antigravity models probe failed (exit 1): network request failed.",
+      "Antigravity models probe failed (exit 1): native command failed.",
+    ]
+  ) {
+    assertEquals(modelsProbeFailure(`private token\n${safe}\nsecret`), safe);
+  }
   for (
     const stderr of [
       "",
@@ -38,6 +45,10 @@ Deno.test("model probe failures summarize native stderr without exposing private
     for (
       const [native, reason] of [
         ["Sign in required: private-token", "authentication required"],
+        [
+          "Fetching available models...\nError: timed out waiting for available models",
+          "no available models returned before timeout",
+        ],
         ["Connection timeout: private-token", "network request failed"],
         ["Unexpected: private-token", "native command failed"],
       ]

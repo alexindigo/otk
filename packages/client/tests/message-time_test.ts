@@ -3,10 +3,13 @@ import { assertEquals } from "@std/assert";
 import {
   messagePresentation,
   messageTimeValue,
+  normalizedReplyAgent,
   replyAgents,
   replyAgentSummary,
   turnUsageLabel,
 } from "../message-presentation.ts";
+import { entityPillLabel, sessionFactMetadata } from "../entity-facts.ts";
+import { createTranscriptProjection } from "../transcript-projection.ts";
 import {
   type AssistantMessage,
   knownDerived,
@@ -146,5 +149,80 @@ Deno.test("live usage and a saved footer share reported facts, not placeholders"
   assertEquals(
     turnUsageLabel(messagePresentation(reply).usage!, false).summary,
     "Digesting...",
+  );
+});
+
+Deno.test("empty and whitespace assistant agents produce no reply agent pill or segment agent", () => {
+  assertEquals(normalizedReplyAgent(undefined), undefined);
+  assertEquals(normalizedReplyAgent(""), undefined);
+  assertEquals(normalizedReplyAgent(" \t\n "), undefined);
+  assertEquals(normalizedReplyAgent("  build  "), "build");
+  assertEquals(entityPillLabel(""), undefined);
+  assertEquals(entityPillLabel("   "), undefined);
+  assertEquals(entityPillLabel("  plan "), "plan");
+
+  const calls = [
+    {
+      messageID: "empty",
+      agent: "",
+      time: { created: 0 },
+      parts: [{ kind: "meta" as const, id: "p0" }],
+    },
+    {
+      messageID: "spaces",
+      agent: "  \t ",
+      time: { created: 1 },
+      parts: [{ kind: "meta" as const, id: "p1" }],
+    },
+  ];
+  assertEquals(replyAgents(calls), []);
+  assertEquals(replyAgentSummary({ ...reply, agent: "" }, calls), {
+    leading: undefined,
+    additional: [],
+  });
+
+  const mixed = [
+    ...calls,
+    {
+      messageID: "named",
+      agent: "  plan ",
+      time: { created: 2 },
+      parts: [{ kind: "meta" as const, id: "p2" }],
+    },
+  ];
+  assertEquals(
+    replyAgents(mixed).map(({ agent, messageID }) => [agent, messageID]),
+    [["plan", "named"]],
+  );
+
+  const projection = createTranscriptProjection();
+  projection.reset([{
+    ...reply,
+    id: "acp:20:user:assistant",
+    agent: "",
+    model: undefined,
+    time: { created: 0 },
+  }]);
+  const projected = Object.values(projection.state.repliesByID)[0];
+  assertEquals(projected?.segments[0]?.agent, undefined);
+  assertEquals(
+    replyAgentSummary(
+      { ...reply, id: "acp:20:user:assistant", agent: "" },
+      projected?.segments ?? [],
+    ),
+    { leading: undefined, additional: [] },
+  );
+
+  assertEquals(
+    sessionFactMetadata(
+      {
+        title: "Amnesia",
+        agent: "  ",
+        digest: {
+          last: knownDerived({ agent: "", messageID: "a", at: 1 }, "f", 1),
+        },
+      } as Parameters<typeof sessionFactMetadata>[0],
+    ),
+    { title: "Amnesia", agent: undefined },
   );
 });
