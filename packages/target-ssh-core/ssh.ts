@@ -14,8 +14,10 @@ import {
   buildRemoteExecCommand,
   buildRemotePullCommand,
   buildRemoteSyncScript,
+  buildRemoteWindowsSyncScript,
   buildSshEnv,
   encodeRemotePosixScript,
+  encodeRemotePowerShellScript,
   resolveGuestSubdir,
   type SshPlatform,
 } from "./args.ts";
@@ -60,6 +62,7 @@ export interface SshTargetConnection {
   readonly port?: number;
   readonly sshKeyPath?: string;
   readonly knownHosts?: string;
+  readonly hostKeyAlias?: string;
   readonly platform?: SshPlatform;
   readonly stateDir?: string;
   readonly targetKey?: string;
@@ -277,6 +280,7 @@ export async function* sshExec(
       port: conn.port,
       sshKeyPath: conn.sshKeyPath,
       knownHostsFile: lease.knownHostsFile,
+      hostKeyAlias: conn.hostKeyAlias,
       hostKeyPolicy: lease.hostKeyPolicy,
       remoteCommand,
     });
@@ -444,18 +448,26 @@ export async function sshSync(
   if (!Number.isInteger(maxBytes) || maxBytes <= 0) {
     throw new Error("sync maxBytes must be a positive integer");
   }
-  const destination = resolveGuestSubdir(conn.workspace, input.subdir);
+  const platform = conn.platform ?? "linux";
+  const destination = resolveGuestSubdir(
+    conn.workspace,
+    input.subdir,
+    platform,
+  );
   if (input.signal?.aborted) {
     await input.stream.cancel().catch(() => {});
     throw new Error("Sync aborted");
   }
 
-  const platform = conn.platform ?? "linux";
   const jobID = randomHex(8);
-  const remoteCommand = encodeRemotePosixScript(
-    buildRemoteSyncScript(conn.workspace, destination, jobID),
-    platform,
-  );
+  const remoteCommand = platform === "windows"
+    ? encodeRemotePowerShellScript(
+      buildRemoteWindowsSyncScript(conn.workspace, destination, jobID),
+    )
+    : encodeRemotePosixScript(
+      buildRemoteSyncScript(conn.workspace, destination, jobID),
+      platform,
+    );
 
   const lease = await resolveHostKeyLease(conn, options);
   let proc: SshProcess | undefined;
@@ -468,6 +480,7 @@ export async function sshSync(
       port: conn.port,
       sshKeyPath: conn.sshKeyPath,
       knownHostsFile: lease.knownHostsFile,
+      hostKeyAlias: conn.hostKeyAlias,
       hostKeyPolicy: lease.hostKeyPolicy,
       remoteCommand,
     });
@@ -563,6 +576,7 @@ export async function* sshPull(
       port: conn.port,
       sshKeyPath: conn.sshKeyPath,
       knownHostsFile: lease.knownHostsFile,
+      hostKeyAlias: conn.hostKeyAlias,
       hostKeyPolicy: lease.hostKeyPolicy,
       remoteCommand,
     });

@@ -420,6 +420,7 @@ export {
   type TargetFormDraft,
   type TargetGrantView,
   type TargetOptionView,
+  targetPresetResourceKey,
   type TargetRowView,
   type Targets,
   type TargetScopeChoice,

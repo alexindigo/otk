@@ -15,6 +15,7 @@ import {
   effectiveTargetFieldDrafts,
   effectiveTargetFields,
   emptyTargetDraft,
+  targetPresetResourceKey,
   targetScopeChoices,
 } from "../targets.ts";
 
@@ -833,6 +834,157 @@ Deno.test("editing a digitalocean pool with redacted apiTokenRef bumps maxInstan
   assertEquals(upserts.length, 2);
   assertEquals(upserts[1].config.apiTokenRef, "file:do-prod");
   assertEquals(upserts[1].config.maxInstances, 16);
+
+  owner.stop();
+});
+
+Deno.test("targetPresetResourceKey derives canonical resource identities and deduplicates presets while exposing selectedPresetDetail", async () => {
+  assertEquals(
+    targetPresetResourceKey("proxmox-lxc", "static", {
+      node: "Agora",
+      ctid: 201,
+    }),
+    "proxmox-lxc:static:node=agora:ctid=201",
+  );
+  assertEquals(
+    targetPresetResourceKey("proxmox-lxc", "pool", {
+      node: "agora",
+      templateCtid: 9000,
+    }),
+    "proxmox-lxc:pool:node=agora:templateCtid=9000",
+  );
+  assertEquals(
+    targetPresetResourceKey("ssh-target", "static", {
+      host: "10.4.10.165",
+    }),
+    "ssh-target:static:host=10.4.10.165:port=22",
+  );
+  assertEquals(
+    targetPresetResourceKey("ssh-target", "static", {
+      host: "10.4.10.165",
+      port: 22,
+    }),
+    "ssh-target:static:host=10.4.10.165:port=22",
+  );
+  assertEquals(
+    targetPresetResourceKey("libvirt-local", "static", {
+      uri: "qemu:///session",
+      domain: "arch-niri",
+    }),
+    "libvirt-local:static:uri=qemu:///session:domain=arch-niri",
+  );
+  assertEquals(
+    targetPresetResourceKey("libvirt-local", "pool", {
+      uri: "qemu:///session",
+      baseDomain: "/home/user/vms/base",
+    }),
+    "libvirt-local:pool:uri=qemu:///session:baseDomain=/home/user/vms/base",
+  );
+  assertEquals(
+    targetPresetResourceKey("fake-alpha", "static", { name: "box" }),
+    undefined,
+  );
+
+  const sshDescriptor: TargetProviderDescriptor = {
+    kind: "ssh-target",
+    label: "SSH Host / LAN VM",
+    modes: ["static"],
+    fields: [
+      { key: "host", title: "Host", type: "string", required: true },
+      { key: "workspace", title: "Workspace", type: "string", required: true },
+    ],
+    supportedCapabilities: {},
+  };
+
+  let discoverCount = 0;
+  let currentPresets: TargetPresetView[] = [
+    {
+      id: "already-host-by-new-id",
+      label: "existing-vm (VM 810)",
+      detail: "running - l26 - 10.4.10.160 - agora",
+      mode: "static",
+      config: { host: "10.4.10.160", workspace: "/home/tester/work" },
+      capabilities: {},
+    },
+    {
+      id: "windows-test-815",
+      label: "windows-test (VM 815)",
+      detail: "running - win11 - 10.4.10.165 - agora",
+      mode: "static",
+      config: { host: "10.4.10.165", workspace: "C:/Users/tester/work" },
+      capabilities: {},
+    },
+  ];
+
+  const owner = createTargets({
+    connected: () => true,
+    scopes: () => [],
+    discover(provider) {
+      discoverCount++;
+      return Promise.resolve({ provider, presets: currentPresets });
+    },
+  });
+
+  owner.receive({
+    t: "targets",
+    revision: 1,
+    providers: [sshDescriptor],
+    targets: [
+      {
+        id: "my-custom-id-for-810",
+        label: "Existing VM 810",
+        provider: "ssh-target",
+        mode: "static",
+        config: {
+          host: "10.4.10.160",
+          port: 22,
+          workspace: "/home/tester/work",
+        },
+        capabilities: {},
+        revision: 1,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ],
+    grants: [],
+  });
+
+  owner.refreshDiscovery();
+  await Promise.resolve();
+  await Promise.resolve();
+
+  // Deduplicated by host:port even though IDs differ!
+  assertEquals(discoverCount, 1);
+  assertEquals(owner.settings?.presetOptions.map((o) => o.value), [
+    "windows-test-815",
+  ]);
+  assertEquals(owner.settings?.selectedPresetID, "windows-test-815");
+  assertEquals(
+    owner.settings?.selectedPresetDetail,
+    "running - win11 - 10.4.10.165 - agora",
+  );
+  assertEquals(owner.settings?.showFields, false);
+
+  // Refresh re-queries provider and switches selection cleanly if previous preset disappears.
+  currentPresets = [
+    {
+      id: "linux-build-820",
+      label: "linux-build (VM 820)",
+      detail: "running - l26 - 10.4.10.166 - agora",
+      mode: "static",
+      config: { host: "10.4.10.166", workspace: "/home/tester/work" },
+      capabilities: {},
+    },
+  ];
+  owner.refreshDiscovery();
+  await Promise.resolve();
+  await Promise.resolve();
+  assertEquals(discoverCount, 2);
+  assertEquals(owner.settings?.selectedPresetID, "linux-build-820");
+  assertEquals(
+    owner.settings?.selectedPresetDetail,
+    "running - l26 - 10.4.10.166 - agora",
+  );
 
   owner.stop();
 });

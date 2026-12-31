@@ -3,7 +3,10 @@ import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
 import { decodeBase64 } from "@std/encoding/base64";
 import { createHash } from "node:crypto";
 import type { TargetRecord } from "@otk/target-contract";
-import { decodeRemotePosixScript } from "@otk/target-ssh-core";
+import {
+  decodeRemotePosixScript,
+  decodeRemotePowerShellScript,
+} from "@otk/target-ssh-core";
 import {
   createSshTargetProvider,
   type SshProcess,
@@ -62,6 +65,25 @@ Deno.test("validateSshTargetConfig validates Linux/macOS configs, normalizes por
     platform: "macos",
   });
 
+  const windows = validateSshTargetConfig({
+    host: "10.4.10.165",
+    sshUser: "tester",
+    workspace: "C:\\Users\\tester\\work\\",
+    sshKeyPath: "/home/user/.ssh/id_vm-agent",
+    knownHosts: "/home/user/.ssh/known_hosts",
+    hostKeyAlias: "windows-test-815",
+    platform: "windows",
+  });
+  assertEquals(windows, {
+    host: "10.4.10.165",
+    sshUser: "tester",
+    workspace: "C:/Users/tester/work",
+    sshKeyPath: "/home/user/.ssh/id_vm-agent",
+    knownHosts: "/home/user/.ssh/known_hosts",
+    hostKeyAlias: "windows-test-815",
+    platform: "windows",
+  });
+
   assertThrows(() => validateSshTargetConfig({ workspace: "/srv/work" }));
   assertThrows(() =>
     validateSshTargetConfig({ host: "root@evil.home", workspace: "/srv/work" })
@@ -83,6 +105,21 @@ Deno.test("validateSshTargetConfig validates Linux/macOS configs, normalizes por
       host: "build.home",
       workspace: "/srv/work",
       platform: "windows",
+    })
+  );
+  assertThrows(() =>
+    validateSshTargetConfig({
+      host: "build.home",
+      workspace: "/srv/work",
+      platform: "plan9",
+    })
+  );
+  assertThrows(() =>
+    validateSshTargetConfig({
+      host: "10.4.10.165",
+      workspace: "C:/Users/tester/work",
+      platform: "windows",
+      hostKeyAlias: "-oProxyCommand=x",
     })
   );
   assertThrows(() =>
@@ -123,6 +160,7 @@ Deno.test("SshTargetProvider exposes declarative descriptor and allowlist-only p
       "workspace",
       "sshKeyPath",
       "knownHosts",
+      "hostKeyAlias",
       "platform",
     ],
   );
@@ -136,6 +174,7 @@ Deno.test("SshTargetProvider exposes declarative descriptor and allowlist-only p
       workspace: "/Users/builder/work",
       sshKeyPath: "/home/user/.ssh/id_ed25519",
       knownHosts: "/home/user/.ssh/known_hosts",
+      hostKeyAlias: "antonych-alias",
       platform: "macos",
       apiToken: "do-not-expose",
       password: "secret",
@@ -148,6 +187,7 @@ Deno.test("SshTargetProvider exposes declarative descriptor and allowlist-only p
       workspace: "/Users/builder/work",
       sshKeyPath: "/home/user/.ssh/id_ed25519",
       knownHosts: "/home/user/.ssh/known_hosts",
+      hostKeyAlias: "antonych-alias",
       platform: "macos",
     },
   );
@@ -524,4 +564,59 @@ Deno.test("SshTargetProvider.status distinguishes unreachable/timeout (stopped) 
   const timedOut = await slowProvider.status(target);
   assertEquals(timedOut.state, "stopped");
   assert(timedOut.detail?.toLowerCase().includes("timed out"));
+});
+
+Deno.test("SshTargetProvider supports Windows platform status probe (cmd.exe /c exit 0) and HostKeyAlias", async () => {
+  const seenArgs: string[][] = [];
+  const provider = createSshTargetProvider({
+    ssh(args): SshProcess {
+      seenArgs.push([...args]);
+      const decoded = decodeRemotePowerShellScript(args.at(-1) ?? "") ?? "";
+      const match = /\$otk_nonce = '([a-f0-9]+)'/.exec(decoded);
+      assert(match, "expected Windows exec nonce");
+      assert(decoded.includes("$otk_cmd = 'cmd.exe'"));
+      assert(decoded.includes("'/c', 'exit', '0'"));
+      return {
+        stdin: new WritableStream(),
+        stdout: new ReadableStream({ start: (c) => c.close() }),
+        stderr: new ReadableStream({
+          start(c) {
+            c.enqueue(enc.encode(`\nOTK-EXIT:${match[1]}:0:\n`));
+            c.close();
+          },
+        }),
+        status: Promise.resolve({ code: 0 }),
+        kill() {},
+      };
+    },
+  });
+
+  const target: TargetRecord = {
+    id: "windows-test-815",
+    label: "windows-test (VM 815)",
+    provider: "ssh-target",
+    mode: "static",
+    config: {
+      host: "10.4.10.165",
+      sshUser: "tester",
+      workspace: "C:/Users/tester/work",
+      sshKeyPath: "/home/user/.ssh/id_vm-agent",
+      knownHosts: "/home/user/.ssh/known_hosts",
+      hostKeyAlias: "windows-test-815",
+      platform: "windows",
+    },
+    capabilities: {},
+    revision: 1,
+    createdAt: 1,
+    updatedAt: 1,
+  };
+
+  const st = await provider.status(target);
+  assertEquals(st, {
+    id: "windows-test-815",
+    state: "running",
+    workspace: "C:/Users/tester/work",
+    address: "10.4.10.165",
+  });
+  assert(pairPresent(seenArgs[0], "-o", "HostKeyAlias=windows-test-815"));
 });

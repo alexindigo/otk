@@ -7,6 +7,22 @@ export {
   validateSshTargetConfig,
 } from "./config.ts";
 export {
+  createSshQmRunner,
+  discoverProxmoxQemuVms,
+  extractProxmoxSshEndpoints,
+  type GuestSshCredentials,
+  inferDefaultGuestSshCredentials,
+  isWindowsOsType,
+  parseQgaNetworkInterfacesIpv4,
+  parseQmConfigOutput,
+  parseQmListOutput,
+  type ProxmoxQemuConfig,
+  type ProxmoxQemuSummary,
+  type ProxmoxSshEndpoint,
+  type QmOutput,
+  type QmRunner,
+} from "./discover.ts";
+export {
   createSshTargetProvider,
   DEFAULT_SSH_STATUS_TIMEOUT_MS,
   SshTargetProvider,

@@ -7,13 +7,19 @@ import {
   BoundedAsyncQueue,
   buildHardenedSshArgs,
   buildRemoteExecCommand,
+  buildRemotePullCommand,
   buildRemoteSyncScript,
+  buildRemoteWindowsExecScript,
+  buildRemoteWindowsSyncScript,
   buildSshEnv,
   createJobNonce,
   decodeRemotePosixScript,
+  decodeRemotePowerShellScript,
   encodeRemotePosixScript,
+  encodeRemotePowerShellScript,
   KnownHostsStore,
   parseExitTrailer,
+  psQuote,
   readBoundedStderr,
   resolveGuestSubdir,
   shellQuote,
@@ -28,6 +34,7 @@ import {
   validateSshEnvKey,
   validateSshHost,
   validateSshUser,
+  validateWorkspacePath,
 } from "../mod.ts";
 
 const enc = new TextEncoder();
@@ -715,4 +722,245 @@ Deno.test("sshSync escalates to SIGKILL on upstream stream abort error and bound
     "payload_too_large",
   );
   assertEquals(signals, ["SIGTERM", "SIGKILL"]);
+});
+
+Deno.test("Windows workspace path validation, subdir containment, HostKeyAlias, and PowerShell UTF-16LE encoding", () => {
+  assertEquals(
+    validateWorkspacePath("C:\\Users\\tester\\work\\", "windows"),
+    "C:/Users/tester/work",
+  );
+  assertEquals(validateWorkspacePath("D:\\", "windows"), "D:/");
+  assertThrows(() => validateWorkspacePath("/home/tester/work", "windows"));
+  assertThrows(() => validateWorkspacePath("/tmp/work", "windows"));
+  assertThrows(() =>
+    validateWorkspacePath("C:/Users/tester/../Admin", "windows")
+  );
+  assertThrows(() => validateWorkspacePath("\\\\server\\share", "windows"));
+  // POSIX validation stays strict.
+  assertThrows(() => validateWorkspacePath("/tmp/work", "linux"));
+  assertThrows(() => validateWorkspacePath("C:/Users/tester/work", "linux"));
+
+  assertEquals(
+    resolveGuestSubdir("C:\\Users\\tester\\work", "sub\\dir", "windows"),
+    "C:/Users/tester/work/sub/dir",
+  );
+  assertEquals(
+    resolveGuestSubdir("C:/Users/tester/work", "a/b/../c", "windows"),
+    "C:/Users/tester/work/a/c",
+  );
+  assertThrows(() =>
+    resolveGuestSubdir("C:/Users/tester/work", "../escape", "windows")
+  );
+  assertThrows(() =>
+    resolveGuestSubdir("C:/Users/tester/work", "D:/other", "windows")
+  );
+  assertThrows(() =>
+    resolveGuestSubdir("C:/Users/tester/work", "\\absolute", "windows")
+  );
+
+  // HostKeyAlias support and validation.
+  const args = buildHardenedSshArgs({
+    host: "10.4.10.165",
+    sshUser: "tester",
+    knownHostsFile: "/home/user/.ssh/known_hosts",
+    hostKeyAlias: "windows-test-815",
+    remoteCommand: "cmd.exe /c exit 0",
+  });
+  assert(args.includes("HostKeyAlias=windows-test-815"));
+  assertThrows(() =>
+    buildHardenedSshArgs({
+      host: "10.4.10.165",
+      sshUser: "tester",
+      hostKeyAlias: "-oProxyCommand=evil",
+      remoteCommand: "cmd.exe /c exit 0",
+    })
+  );
+
+  // psQuote + UTF-16LE roundtrip + ceiling.
+  assertEquals(
+    psQuote("it's \u2019quoted\u2019"),
+    "'it''s \u2019\u2019quoted\u2019\u2019'",
+  );
+  const encoded = encodeRemotePowerShellScript("Write-Output 'hello'");
+  assert(
+    encoded.startsWith(
+      "powershell.exe -NoProfile -NonInteractive -EncodedCommand ",
+    ),
+  );
+  assertEquals(decodeRemotePowerShellScript(encoded), "Write-Output 'hello'");
+  assertThrows(() => encodeRemotePowerShellScript("x".repeat(20_000)));
+});
+
+Deno.test("sshExec, sshSync, and sshPull support platform: 'windows' with PowerShell UTF-16LE and HostKeyAlias", async () => {
+  const conn = {
+    host: "10.4.10.165",
+    sshUser: "tester",
+    workspace: "C:/Users/tester/work",
+    sshKeyPath: "/home/user/.ssh/id_vm-agent",
+    knownHosts: "/home/user/.ssh/known_hosts",
+    hostKeyAlias: "windows-test-815",
+    platform: "windows" as const,
+  };
+
+  // Direct script builders sanity checks.
+  const execScript = buildRemoteWindowsExecScript(
+    conn.workspace,
+    {
+      argv: ["cargo", "test", "--lib"],
+      cwd: "C:/Users/tester/work/airgraph",
+      env: { RUST_LOG: "info" },
+    },
+    "0123456789abcdef",
+  );
+  assert(execScript.includes("$env:TMP = $otk_tmp"));
+  assert(execScript.includes("$env:TEMP = $otk_tmp"));
+  assert(execScript.includes("$env:TMPDIR = $otk_tmp"));
+  assert(execScript.includes("$env:RUST_LOG = 'info'"));
+  assert(
+    execScript.includes(
+      "Set-Location -LiteralPath 'C:/Users/tester/work/airgraph'",
+    ),
+  );
+  assert(execScript.includes("OTK-EXIT:${otk_nonce}:${otk_emit_rc}:"));
+
+  const syncScript = buildRemoteWindowsSyncScript(
+    conn.workspace,
+    "C:/Users/tester/work/repo",
+    "deadbeef12345678",
+  );
+  assert(syncScript.includes("$psi.FileName = 'tar.exe'"));
+  assert(syncScript.includes("[Console]::OpenStandardInput()"));
+  assert(syncScript.includes("$p.StandardInput.BaseStream"));
+
+  const pullCmd = buildRemotePullCommand(
+    "C:/Users/tester/work/out.bin",
+    "windows",
+  );
+  const decodedPull = decodeRemotePowerShellScript(pullCmd);
+  assert(decodedPull?.includes("[System.IO.File]::OpenRead($otk_path)"));
+  assert(decodedPull?.includes("[Console]::OpenStandardOutput()"));
+
+  // End-to-end sshExec, sshSync, sshPull over fake SshSpawner.
+  const seenArgs: string[][] = [];
+  let capturedSyncBytes = new Uint8Array();
+  const pullBytes = new Uint8Array([0x00, 0x4d, 0x5a, 0xff, 0x10, 0x20]);
+
+  const spawner = (args: readonly string[]): SshProcess => {
+    seenArgs.push([...args]);
+    const cmd = args.at(-1) ?? "";
+    const decoded = decodeRemotePowerShellScript(cmd) ?? "";
+
+    if (decoded.includes("OTK-EXIT:")) {
+      const m = /\$otk_nonce = '([a-f0-9]+)'/.exec(decoded);
+      assert(m, "expected nonce in Windows exec script");
+      return {
+        stdin: new WritableStream(),
+        stdout: new ReadableStream({
+          start(c) {
+            c.enqueue(enc.encode("win-ok\r\n"));
+            c.close();
+          },
+        }),
+        stderr: new ReadableStream({
+          start(c) {
+            c.enqueue(enc.encode(`warn\nOTK-EXIT:${m[1]}:0:\n`));
+            c.close();
+          },
+        }),
+        status: Promise.resolve({ code: 0 }),
+        kill() {},
+      };
+    }
+
+    if (decoded.includes("tar.exe")) {
+      const chunks: Uint8Array[] = [];
+      return {
+        stdin: new WritableStream<Uint8Array>({
+          write(chunk) {
+            chunks.push(new Uint8Array(chunk));
+          },
+          close() {
+            const total = chunks.reduce((s, c) => s + c.byteLength, 0);
+            const merged = new Uint8Array(total);
+            let off = 0;
+            for (const c of chunks) {
+              merged.set(c, off);
+              off += c.byteLength;
+            }
+            capturedSyncBytes = merged;
+          },
+        }),
+        stdout: new ReadableStream({ start: (c) => c.close() }),
+        stderr: new ReadableStream({ start: (c) => c.close() }),
+        status: Promise.resolve({ code: 0 }),
+        kill() {},
+      };
+    }
+
+    if (decoded.includes("OpenRead")) {
+      return {
+        stdout: new ReadableStream({
+          start(c) {
+            c.enqueue(pullBytes);
+            c.close();
+          },
+        }),
+        stderr: new ReadableStream({ start: (c) => c.close() }),
+        status: Promise.resolve({ code: 0 }),
+        kill() {},
+      };
+    }
+
+    throw new Error(`Unexpected command: ${cmd}`);
+  };
+
+  // 1. Exec
+  const execEvents = [];
+  for await (
+    const ev of sshExec(spawner, conn, {
+      argv: ["cmd.exe", "/c", "echo", "win-ok"],
+    })
+  ) {
+    execEvents.push(ev);
+  }
+  assert(seenArgs[0].includes("HostKeyAlias=windows-test-815"));
+  assertEquals(execEvents.at(-1), { t: "exit", code: 0 });
+  const stderrOut = execEvents
+    .filter((e) => e.t === "stderr")
+    .map((e) => dec.decode(decodeBase64(e.d)))
+    .join("");
+  assertEquals(stderrOut, "warn");
+
+  // 2. Sync
+  const tarPayload = new Uint8Array([0x1f, 0x8b, 0x08, 0x00, 0xaa, 0xbb]);
+  const syncRes = await sshSync(spawner, conn, {
+    subdir: "airgraph",
+    stream: new ReadableStream({
+      start(c) {
+        c.enqueue(tarPayload);
+        c.close();
+      },
+    }),
+  });
+  assertEquals(syncRes, {
+    bytes: tarPayload.byteLength,
+    destination: "C:/Users/tester/work/airgraph",
+  });
+  assertEquals(capturedSyncBytes, tarPayload);
+
+  // 3. Pull
+  const pullEvents = [];
+  for await (
+    const ev of sshPull(spawner, conn, {
+      path: "C:/Users/tester/work/out.bin",
+    })
+  ) {
+    pullEvents.push(ev);
+  }
+  const expectedHash = createHash("sha256").update(pullBytes).digest("hex");
+  assertEquals(pullEvents.at(-1), {
+    t: "end",
+    sha256: expectedHash,
+    size: pullBytes.byteLength,
+  });
 });

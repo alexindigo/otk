@@ -6,8 +6,10 @@ import { createJobNonce } from "./trailer.ts";
 
 /** Hard ceiling for encoded remote command payloads (128 KiB). */
 export const SSH_MAX_COMMAND_BYTES = 128 * 1024;
+/** Hard ceiling for Windows CreateProcess / PowerShell -EncodedCommand strings. */
+export const WINDOWS_MAX_COMMAND_CHARS = 30_000;
 
-export type SshPlatform = "linux" | "macos";
+export type SshPlatform = "linux" | "macos" | "windows";
 export type HostKeyPolicy = "strict" | "accept-new";
 
 export interface HardenedSshArgsOptions {
@@ -16,6 +18,7 @@ export interface HardenedSshArgsOptions {
   readonly port?: number;
   readonly sshKeyPath?: string;
   readonly knownHostsFile?: string;
+  readonly hostKeyAlias?: string;
   readonly hostKeyPolicy?: HostKeyPolicy;
   readonly remoteCommand: string;
 }
@@ -69,7 +72,33 @@ export function validateSshEnvKey(key: string): string {
 }
 
 /** Validate a disk-backed absolute workspace path inside a target. */
-export function validateWorkspacePath(workspace: string): string {
+export function validateWorkspacePath(
+  workspace: string,
+  platform: SshPlatform = "linux",
+): string {
+  if (platform === "windows") {
+    if (
+      !workspace || hasControlChars(workspace) ||
+      !/^[A-Za-z]:[\\/]/.test(workspace)
+    ) {
+      throw new Error(
+        "workspace must be a Windows drive-rooted absolute path (e.g. C:/Users/tester/work)",
+      );
+    }
+    const drive = workspace[0];
+    const rest = workspace.slice(2);
+    const segments: string[] = [];
+    for (const part of rest.split(/[\\/]+/)) {
+      if (!part || part === ".") continue;
+      if (part === "..") {
+        throw new Error("workspace must not contain '..' segments");
+      }
+      segments.push(part);
+    }
+    return segments.length > 0
+      ? `${drive}:/${segments.join("/")}`
+      : `${drive}:/`;
+  }
   if (
     !workspace || hasControlChars(workspace) || !isAbsolute(workspace)
   ) {
@@ -87,15 +116,41 @@ export function shellQuote(value: string): string {
   return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
+/** PowerShell single-quote escaping (doubles ASCII and Unicode single-quote delimiters). */
+export function psQuote(value: string): string {
+  return `'${value.replace(/['\u2018\u2019\u201a\u201b]/g, "$&$&")}'`;
+}
+
 /** Resolve a sync subdirectory bounded strictly inside `workspace`. */
 export function resolveGuestSubdir(
   workspace: string,
   subdir?: string,
+  platform: SshPlatform = "linux",
 ): string {
-  const base = validateWorkspacePath(workspace);
+  const base = validateWorkspacePath(workspace, platform);
   if (!subdir) return base;
   if (hasControlChars(subdir)) {
     throw new Error("sync subdir must not contain control characters");
+  }
+  if (platform === "windows") {
+    if (/^[A-Za-z]:/.test(subdir) || /^[\\/]/.test(subdir)) {
+      throw new Error("sync subdir must be relative to the target workspace");
+    }
+    const relParts: string[] = [];
+    for (const part of subdir.split(/[\\/]+/)) {
+      if (!part || part === ".") continue;
+      if (part === "..") {
+        if (relParts.length === 0) {
+          throw new Error("sync subdir escapes the target workspace");
+        }
+        relParts.pop();
+      } else {
+        relParts.push(part);
+      }
+    }
+    if (relParts.length === 0) return base;
+    const prefix = base.endsWith("/") ? base : `${base}/`;
+    return `${prefix}${relParts.join("/")}`;
   }
   if (isAbsolute(subdir)) {
     throw new Error("sync subdir must be relative to the target workspace");
@@ -225,6 +280,11 @@ export function buildHardenedSshArgs(
     args.push("-o", "StrictHostKeyChecking=accept-new");
   }
 
+  if (options.hostKeyAlias !== undefined) {
+    const alias = validateSshHost(options.hostKeyAlias);
+    args.push("-o", `HostKeyAlias=${alias}`);
+  }
+
   if (options.port !== undefined && options.port !== 22) {
     args.push("-p", String(options.port));
   }
@@ -258,6 +318,36 @@ export function decodeRemotePosixScript(wrapped: string): string | undefined {
       .exec(wrapped);
   if (!match) return undefined;
   return textDecoder.decode(decodeBase64(match[1]));
+}
+
+/** Encode a PowerShell 5.1 script as UTF-16LE `-EncodedCommand`, enforcing the Windows ceiling. */
+export function encodeRemotePowerShellScript(script: string): string {
+  const bytes = new Uint8Array(script.length * 2);
+  for (let i = 0; i < script.length; i++) {
+    const code = script.charCodeAt(i);
+    bytes[i * 2] = code & 0xff;
+    bytes[i * 2 + 1] = code >>> 8;
+  }
+  const b64 = encodeBase64(bytes);
+  const wrapped =
+    `powershell.exe -NoProfile -NonInteractive -EncodedCommand ${b64}`;
+  if (wrapped.length > WINDOWS_MAX_COMMAND_CHARS) {
+    throw new Error(
+      `Encoded PowerShell command length (${wrapped.length} chars) exceeds ${WINDOWS_MAX_COMMAND_CHARS} char limit`,
+    );
+  }
+  return wrapped;
+}
+
+/** Decode a script produced by `encodeRemotePowerShellScript` (for inspection/tests). */
+export function decodeRemotePowerShellScript(
+  wrapped: string,
+): string | undefined {
+  const match =
+    /^powershell\.exe -NoProfile -NonInteractive -EncodedCommand ([A-Za-z0-9+/=]+)$/
+      .exec(wrapped);
+  if (!match) return undefined;
+  return new TextDecoder("utf-16le").decode(decodeBase64(match[1]));
 }
 
 /** Build the portable POSIX `set -m` remote supervisor script with stdin-EOF
@@ -392,7 +482,101 @@ export function buildRemoteExecScript(
   return lines.join("\n");
 }
 
-/** Build the base64-wrapped remote exec command and its per-job nonce. */
+/** Build a PowerShell 5.1 remote exec script with workspace tmp dir, env vars,
+ *  and the exact `\nOTK-EXIT:<nonce>:<rc>:\n` stderr trailer. */
+export function buildRemoteWindowsExecScript(
+  workspace: string,
+  input: Pick<TargetExecInput, "argv" | "cwd" | "env">,
+  nonce: string,
+  prepareWorkspaceTmp = true,
+): string {
+  const base = validateWorkspacePath(workspace, "windows");
+  if (!NONCE_PATTERN.test(nonce)) {
+    throw new Error("Invalid job nonce");
+  }
+  if (!input.argv || input.argv.length === 0) {
+    throw new Error("exec requires a non-empty argv");
+  }
+  if (input.cwd !== undefined && hasControlChars(input.cwd)) {
+    throw new Error("cwd must not contain control characters");
+  }
+
+  let payloadBytes = 0;
+  for (const arg of input.argv) {
+    payloadBytes += textEncoder.encode(arg).byteLength;
+  }
+  const envLines: string[] = [];
+  if (input.env) {
+    for (const [key, value] of Object.entries(input.env)) {
+      validateSshEnvKey(key);
+      payloadBytes += textEncoder.encode(key).byteLength +
+        textEncoder.encode(value).byteLength;
+      envLines.push(`  $env:${key} = ${psQuote(value)}`);
+    }
+  }
+  if (payloadBytes >= SSH_MAX_COMMAND_BYTES) {
+    throw new Error(
+      `Command argv/env payload (${payloadBytes} bytes) exceeds ${SSH_MAX_COMMAND_BYTES} byte limit`,
+    );
+  }
+
+  const tmpDir = base.endsWith("/") ? `${base}tmp` : `${base}/tmp`;
+  const workspaceTmpLines = prepareWorkspaceTmp
+    ? [
+      `  $otk_tmp = ${psQuote(tmpDir)}`,
+      "  New-Item -ItemType Directory -Force -Path $otk_tmp | Out-Null",
+      "  $env:TMP = $otk_tmp",
+      "  $env:TEMP = $otk_tmp",
+      "  $env:TMPDIR = $otk_tmp",
+    ]
+    : [];
+  const cwdLines = input.cwd
+    ? [`  Set-Location -LiteralPath ${psQuote(input.cwd)}`]
+    : [];
+  const [cmd, ...restArgs] = input.argv;
+  const quotedArgs = restArgs.map(psQuote).join(", ");
+
+  return [
+    "$ErrorActionPreference = 'Stop'",
+    `$otk_nonce = ${psQuote(nonce)}`,
+    "$otk_rc = 0",
+    "try {",
+    ...workspaceTmpLines,
+    ...envLines,
+    ...cwdLines,
+    `  $otk_cmd = ${psQuote(cmd)}`,
+    `  $otk_args = @(${quotedArgs})`,
+    "  $ErrorActionPreference = 'Continue'",
+    "  $global:LASTEXITCODE = 0",
+    "  & $otk_cmd @otk_args",
+    "  if ($null -ne $global:LASTEXITCODE) {",
+    "    $otk_rc = [int]$global:LASTEXITCODE",
+    "  } elseif (-not $?) {",
+    "    $otk_rc = 1",
+    "  } else {",
+    "    $otk_rc = 0",
+    "  }",
+    "} catch {",
+    "  [Console]::Error.WriteLine($_.Exception.Message)",
+    "  if ($null -ne $global:LASTEXITCODE -and [int]$global:LASTEXITCODE -ne 0) {",
+    "    $otk_rc = [int]$global:LASTEXITCODE",
+    "  } else {",
+    "    $otk_rc = 1",
+    "  }",
+    "} finally {",
+    "  $otk_emit_rc = $otk_rc",
+    "  if ($otk_emit_rc -lt 0 -or $otk_emit_rc -gt 255) {",
+    "    $otk_emit_rc = ($otk_rc -band 255)",
+    "    if ($otk_rc -ne 0 -and $otk_emit_rc -eq 0) { $otk_emit_rc = 1 }",
+    "  }",
+    '  [Console]::Error.Write("`nOTK-EXIT:${otk_nonce}:${otk_emit_rc}:`n")',
+    "  [Console]::Error.Flush()",
+    "}",
+    "exit $otk_rc",
+  ].join("\n");
+}
+
+/** Build the encoded remote exec command and its per-job nonce. */
 export function buildRemoteExecCommand(
   workspace: string,
   input: Pick<TargetExecInput, "argv" | "cwd" | "env">,
@@ -403,13 +587,23 @@ export function buildRemoteExecCommand(
   } = {},
 ): { readonly command: string; readonly nonce: string } {
   const nonce = options.nonce ?? createJobNonce();
+  const platform = options.platform ?? "linux";
+  if (platform === "windows") {
+    const script = buildRemoteWindowsExecScript(
+      workspace,
+      input,
+      nonce,
+      options.prepareWorkspaceTmp,
+    );
+    return { command: encodeRemotePowerShellScript(script), nonce };
+  }
   const script = buildRemoteExecScript(
     workspace,
     input,
     nonce,
     options.prepareWorkspaceTmp,
   );
-  const command = encodeRemotePosixScript(script, options.platform ?? "linux");
+  const command = encodeRemotePosixScript(script, platform);
   return { command, nonce };
 }
 
@@ -447,7 +641,72 @@ export function buildRemoteSyncScript(
   ].join("\n");
 }
 
-/** Build the base64-wrapped remote pull command for streaming a file over stdout. */
+/** Build the binary-safe Windows PowerShell staged tar.exe sync script. */
+export function buildRemoteWindowsSyncScript(
+  workspace: string,
+  destination: string,
+  jobID: string,
+): string {
+  const base = validateWorkspacePath(workspace, "windows");
+  if (!JOB_ID_PATTERN.test(jobID)) {
+    throw new Error("Invalid sync job ID");
+  }
+  const prefix = base.endsWith("/") ? base : `${base}/`;
+  const tmpDir = `${prefix}tmp`;
+  const stageDir = `${prefix}.otk-sync-${jobID}`;
+  return [
+    "$ErrorActionPreference = 'Stop'",
+    `$otk_ws = ${psQuote(base)}`,
+    `$otk_dest = ${psQuote(destination)}`,
+    `$otk_tmp = ${psQuote(tmpDir)}`,
+    `$otk_stage = ${psQuote(stageDir)}`,
+    "New-Item -ItemType Directory -Force -Path $otk_tmp, $otk_stage | Out-Null",
+    "$env:TMP = $otk_tmp",
+    "$env:TEMP = $otk_tmp",
+    "$env:TMPDIR = $otk_tmp",
+    "try {",
+    "  $psi = New-Object System.Diagnostics.ProcessStartInfo",
+    "  $psi.FileName = 'tar.exe'",
+    `  $psi.Arguments = ('-x --no-same-owner --no-same-permissions -f - -C "' + $otk_stage.Replace('"', '\\"') + '"')`,
+    "  $psi.UseShellExecute = $false",
+    "  $psi.RedirectStandardInput = $true",
+    "  $p = [System.Diagnostics.Process]::Start($psi)",
+    "  $inStream = [Console]::OpenStandardInput()",
+    "  try {",
+    "    $inStream.CopyTo($p.StandardInput.BaseStream)",
+    "  } finally {",
+    "    $p.StandardInput.BaseStream.Close()",
+    "  }",
+    "  $p.WaitForExit()",
+    "  if ($p.ExitCode -ne 0) { exit $p.ExitCode }",
+    "  if (($otk_dest -ne $otk_ws) -and (-not (Test-Path -LiteralPath $otk_dest))) {",
+    "    $parent = Split-Path -Parent $otk_dest",
+    "    if ($parent) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }",
+    "    Move-Item -LiteralPath $otk_stage -Destination $otk_dest",
+    "  } else {",
+    "    [System.IO.Directory]::CreateDirectory($otk_dest) | Out-Null",
+    "    $stageRoot = [System.IO.Path]::GetFullPath($otk_stage)",
+    "    foreach ($dir in [System.IO.Directory]::EnumerateDirectories($stageRoot, '*', [System.IO.SearchOption]::AllDirectories)) {",
+    "      $rel = $dir.Substring($stageRoot.Length).TrimStart('\\', '/')",
+    "      [System.IO.Directory]::CreateDirectory([System.IO.Path]::Combine($otk_dest, $rel)) | Out-Null",
+    "    }",
+    "    foreach ($file in [System.IO.Directory]::EnumerateFiles($stageRoot, '*', [System.IO.SearchOption]::AllDirectories)) {",
+    "      $rel = $file.Substring($stageRoot.Length).TrimStart('\\', '/')",
+    "      $target = [System.IO.Path]::Combine($otk_dest, $rel)",
+    "      $targetParent = [System.IO.Path]::GetDirectoryName($target)",
+    "      if ($targetParent) { [System.IO.Directory]::CreateDirectory($targetParent) | Out-Null }",
+    "      [System.IO.File]::Copy($file, $target, $true)",
+    "    }",
+    "  }",
+    "} finally {",
+    "  if (Test-Path -LiteralPath $otk_stage) {",
+    "    Remove-Item -LiteralPath $otk_stage -Recurse -Force -ErrorAction SilentlyContinue",
+    "  }",
+    "}",
+  ].join("\n");
+}
+
+/** Build the encoded remote pull command for streaming a file over stdout. */
 export function buildRemotePullCommand(
   remotePath: string,
   platform: SshPlatform = "linux",
@@ -456,6 +715,21 @@ export function buildRemotePullCommand(
     throw new Error(
       "pull path must be a non-empty path without control characters",
     );
+  }
+  if (platform === "windows") {
+    const script = [
+      "$ErrorActionPreference = 'Stop'",
+      `$otk_path = ${psQuote(remotePath)}`,
+      "$fs = [System.IO.File]::OpenRead($otk_path)",
+      "try {",
+      "  $out = [Console]::OpenStandardOutput()",
+      "  $fs.CopyTo($out)",
+      "  $out.Flush()",
+      "} finally {",
+      "  $fs.Dispose()",
+      "}",
+    ].join("\n");
+    return encodeRemotePowerShellScript(script);
   }
   return encodeRemotePosixScript(
     `exec cat -- ${shellQuote(remotePath)}`,

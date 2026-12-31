@@ -1468,7 +1468,10 @@ export class TargetsFeature implements FrameSource {
         if (!provider.discover) return { provider: kind, presets: [] };
         const signal = ctx.execution?.signal ?? ctx.request?.signal;
         signal?.throwIfAborted();
-        const work = provider.discover({ signal });
+        const existingTargets = this.store.list().map((row) =>
+          this.#record(row)
+        );
+        const work = provider.discover({ signal, existingTargets });
         const presets = await (ctx.execution?.wait?.(work) ?? work);
         signal?.throwIfAborted();
         return { provider: kind, presets: publicPresets(provider, presets) };

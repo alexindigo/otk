@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
+  type TargetDiscoverOptions,
   TargetError,
   type TargetExecEvent,
   type TargetExecInput,
@@ -8,6 +9,7 @@ import {
   type TargetPoolCapability,
   type TargetPoolForkInput,
   type TargetPoolForkResult,
+  type TargetPreset,
   type TargetProvider,
   type TargetPullEvent,
   type TargetPullInput,
@@ -61,6 +63,7 @@ import {
   defaultResolveProxmoxSecret,
   type ProxmoxSecretResolver,
 } from "./secret.ts";
+import { discoverProxmoxLxcPresets } from "./discover.ts";
 
 export interface ProxmoxLxcProviderPorts {
   readonly pct?: PctRunner;
@@ -252,6 +255,13 @@ export class ProxmoxLxcProvider implements TargetProvider {
       );
     }
     return ip;
+  }
+
+  discover(options?: TargetDiscoverOptions): Promise<readonly TargetPreset[]> {
+    return discoverProxmoxLxcPresets(
+      (node, mgmt) => this.#managerFor(node, mgmt),
+      options,
+    );
   }
 
   validateConfig(
