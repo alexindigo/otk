@@ -149,11 +149,20 @@ for (const source of ["subagent", "shell"] as const) {
       "msg_u1",
       "reply:msg_u1",
       "activity:msg_i1",
+      `activity:${syn.id}`,
       `reply:${syn.id}`,
     ]);
     assertEquals(
+      projection.state.records.groups["activity:msg_i1"].completionOf,
+      "reply:msg_u1",
+    );
+    assertEquals(
       projection.state.records.groups["activity:msg_i1"].members,
-      ["msg_i1", syn.id],
+      ["msg_i1"],
+    );
+    assertEquals(
+      projection.state.records.groups[`activity:${syn.id}`].members,
+      [syn.id],
     );
     assertEquals(
       projection.state.repliesByID["reply:msg_u1"].runStatus?.state,
@@ -165,7 +174,7 @@ for (const source of ["subagent", "shell"] as const) {
     );
     if (source === "subagent") {
       assertEquals(
-        projection.state.records.groups["activity:msg_i1"].title,
+        projection.state.records.groups[`activity:${syn.id}`].title,
         "1 helper finished",
       );
     }
