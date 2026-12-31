@@ -165,6 +165,7 @@ if (import.meta.main) {
     const consumer = await new Deno.Command(Deno.execPath(), {
       args: [
         "compile",
+        "--unstable-worker-options",
         "--allow-read",
         "--allow-run=git",
         "--allow-write",

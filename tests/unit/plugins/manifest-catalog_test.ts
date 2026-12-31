@@ -1,0 +1,191 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
+import { join } from "@std/path";
+import { parseJson } from "@otk/json";
+import {
+  approveUserPlugin,
+  PluginCatalog,
+  pluginDigest,
+  prepareUserPlugin,
+} from "../../../core/plugins/catalog.ts";
+import {
+  pluginNamespace,
+  validateManifest,
+} from "../../../core/plugins/manifest.ts";
+import { tempDir, test } from "../../support/resources.ts";
+import { fixtureManifest, writePlugin } from "./fixtures.ts";
+
+Deno.test("manifest validates identity, paths, capabilities, hooks and bounded declarations", () => {
+  const valid = validateManifest(fixtureManifest(), "example");
+  assertEquals(valid.id, "example");
+  assertEquals(valid.capabilities.sendPrompt, true);
+  assertEquals(
+    pluginNamespace("builtin", "example"),
+    "otk-plugin:builtin:example",
+  );
+  assertEquals(pluginNamespace("user", "example"), "otk-plugin:user:example");
+  assertThrows(() => pluginNamespace("user", "../escape"), TypeError);
+  const edits: Record<string, unknown>[] = [
+    { manifestVersion: 2 },
+    { id: "claimed" },
+    { id: "../example" },
+    { name: "\n" },
+    { name: "x".repeat(101) },
+    { surprise: true },
+    { hooks: ["unknown"] },
+    { hooks: ["session.settled", "session.settled"] },
+    { capabilities: { network: true } },
+    { capabilities: { network: false, sendPrompt: "yes" } },
+    ...[
+      "../bad.js",
+      "/bad.js",
+      "a/../bad.js",
+      "a\\bad.js",
+      "file:a.js",
+      "a.ts",
+      "a.js?x",
+      "%2e/a.js",
+    ].map((server) => ({ runtime: { server } })),
+    { ui: { composerControls: Array(5).fill(valid.ui.composerControls[0]) } },
+    { ui: { composerControls: Array(2).fill(valid.ui.composerControls[0]) } },
+    ...[
+      { icon: "unknown" },
+      { kind: "button" },
+      { slot: "other" },
+      { after: "send" },
+      { label: "\n" },
+      { rootOnly: 1 },
+    ].map((edit) => ({
+      ui: { composerControls: [{ ...valid.ui.composerControls[0], ...edit }] },
+    })),
+  ];
+  for (const edit of edits) {
+    assertThrows(
+      () => validateManifest({ ...fixtureManifest(), ...edit }, "example"),
+      TypeError,
+    );
+  }
+  const minimal = fixtureManifest();
+  delete minimal.ui;
+  minimal.capabilities = { network: false };
+  assertEquals(validateManifest(minimal, "example").ui.composerControls, []);
+  assertEquals(
+    validateManifest(minimal, "example").capabilities.sendPrompt,
+    false,
+  );
+});
+
+test("catalog hashes every regular file and stages approved bytes independently of live mutations", async () => {
+  const state = await tempDir("plugin-catalog-");
+  const directory = await writePlugin(join(state, "plugins"));
+  const before = await pluginDigest(directory);
+  await Deno.mkdir(join(directory, "assets"));
+  await Deno.writeTextFile(
+    join(directory, "assets", "unused.txt"),
+    "not imported",
+  );
+  const after = await pluginDigest(directory);
+  assert(before !== after);
+  const approved = await approveUserPlugin(directory, state);
+  assertEquals(approved.digest, after);
+  assertEquals(await pluginDigest(approved.installation.readRoot), after);
+  assert(
+    approved.installation.readRoot.includes(`/plugin-staging/example/${after}`),
+  );
+  assert(approved.installation.entry.href.startsWith("file://"));
+  const again = await prepareUserPlugin(directory, state, after);
+  assertEquals(again.readRoot, approved.installation.readRoot);
+  await Deno.writeTextFile(
+    join(directory, "service.js"),
+    "throw new Error('substituted')",
+  );
+  await assertRejects(
+    () => prepareUserPlugin(directory, state, after),
+    TypeError,
+    "approval expired",
+  );
+  assertEquals(
+    await Deno.readTextFile(join(again.readRoot, "service.js")),
+    "export function activate() {}",
+  );
+});
+
+test("user trees reject root, nested and unused symlinks, and invalid manifests use directory identity", async () => {
+  const state = await tempDir("plugin-links-");
+  const directory = await writePlugin(join(state, "plugins"));
+  const outside = join(state, "outside.txt");
+  await Deno.writeTextFile(outside, "secret");
+  await Deno.mkdir(join(directory, "nested"));
+  await Deno.symlink(outside, join(directory, "nested", "unused"));
+  await assertRejects(() => pluginDigest(directory), TypeError, "symlinks");
+  const catalog = new PluginCatalog(state, join(state, "missing-builtins"));
+  assertEquals((await catalog.discover())[0].id, "example");
+  assert((await catalog.discover())[0].error);
+  await Deno.remove(join(directory, "nested", "unused"));
+  await Deno.symlink(directory, join(state, "plugins", "alias"));
+  const manifest = fixtureManifest("claimed");
+  await Deno.writeTextFile(
+    join(directory, "manifest.json"),
+    JSON.stringify(manifest),
+  );
+  const entries = await catalog.discover();
+  assertEquals(entries.map((entry) => [entry.id, !!entry.error]), [[
+    "alias",
+    true,
+  ], ["example", true]]);
+  await assertRejects(
+    () => pluginDigest(join(state, "plugins", "alias")),
+    TypeError,
+  );
+});
+
+test("override consent and private KV identities never inherit from built-ins", async () => {
+  const state = await tempDir("plugin-trust-");
+  const builtins = join(state, "builtins");
+  await writePlugin(builtins);
+  const directory = await writePlugin(join(state, "plugins"));
+  const catalog = new PluginCatalog(state, builtins);
+  let entries = await catalog.discover();
+  assertEquals(
+    entries.map((entry) => [entry.source, entry.enabled, entry.paused]),
+    [
+      ["builtin", true, false],
+      ["user", false, false],
+    ],
+  );
+  assert(entries[1].overridesBuiltin);
+  await assertRejects(() => catalog.prepare(entries[1]), TypeError);
+  assertEquals((await catalog.prepare(entries[0])).source, "builtin");
+  const { digest } = await approveUserPlugin(directory, state);
+  entries = await catalog.discover((source) =>
+    source === "user" ? { enabled: true, approvedDigest: digest } : undefined
+  );
+  assert(entries[0].paused);
+  assertEquals((await catalog.prepare(entries[1])).source, "user");
+  await assertRejects(() => catalog.prepare(entries[0]), TypeError);
+  await Deno.writeTextFile(join(directory, "extra.json"), "{}");
+  entries = await catalog.discover((source) =>
+    source === "user" ? { enabled: true, approvedDigest: digest } : undefined
+  );
+  assert(entries[1].approvalExpired);
+  assert(!entries[0].paused);
+  entries = await catalog.discover(() => ({ enabled: false }));
+  assertEquals(entries.map((entry) => entry.enabled), [false, false]);
+  // Verify staging cannot silently accept a modified content-addressed directory.
+  await Deno.writeTextFile(join(directory, "extra.json"), '{"changed":true}');
+  const approved = await approveUserPlugin(directory, state);
+  await Deno.chmod(join(approved.installation.readRoot, "extra.json"), 0o644);
+  await Deno.writeTextFile(
+    join(approved.installation.readRoot, "extra.json"),
+    "{}",
+  );
+  await assertRejects(
+    () => prepareUserPlugin(directory, state, approved.digest),
+    TypeError,
+    "Staging digest",
+  );
+  assertEquals(
+    parseJson(await Deno.readTextFile(join(directory, "extra.json"))),
+    { changed: true },
+  );
+});

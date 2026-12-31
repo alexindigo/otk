@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { OtkDb, StoreWrite } from "../db.ts";
 import type { FeatureMigrations } from "../migrations.ts";
+import { parseJson } from "@otk/json";
 
 export const pluginStorageMigrations: FeatureMigrations = {
   feature: "plugin-storage",
@@ -36,7 +37,75 @@ export class PluginStore {
   scopeInstance(
     instance: { id: string; pluginNamespace?: string },
   ): ReturnType<PluginStore["scope"]> {
-    return this.scope(instance.pluginNamespace ?? `instance:${instance.id}`);
+    const namespace = instance.pluginNamespace ?? `instance:${instance.id}`;
+    if (namespace.startsWith("otk-plugin:")) {
+      throw new TypeError("Reserved OTK plugin namespace");
+    }
+    return this.scope(namespace);
+  }
+  getInTx(namespace: string, key: string, tx: StoreWrite): string | undefined {
+    return this.db.write(() => this.scope(namespace).get(key), tx);
+  }
+  setInTx(namespace: string, key: string, value: string, tx: StoreWrite): void {
+    this.db.write(() => {
+      this.db.connection.prepare(
+        "INSERT INTO plugin_storage(namespace,key,value) VALUES(?,?,?) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
+      ).run(namespace, key, value);
+    }, tx);
+  }
+  deleteInTx(namespace: string, key: string, tx: StoreWrite): void {
+    this.db.write(() => {
+      this.db.connection.prepare(
+        "DELETE FROM plugin_storage WHERE namespace=? AND key=?",
+      ).run(namespace, key);
+    }, tx);
+  }
+  deletePrefixInTx(namespace: string, prefix: string, tx: StoreWrite): void {
+    this.db.write(() => {
+      const upper = prefixUpper(prefix);
+      this.db.connection.prepare(
+        `DELETE FROM plugin_storage WHERE namespace=? AND key>=?${
+          upper === undefined ? "" : " AND key<?"
+        }`,
+      ).run(
+        ...(upper === undefined
+          ? [namespace, prefix]
+          : [namespace, prefix, upper]),
+      );
+    }, tx);
+  }
+  /** One envelope per session. Revision zero means the record does not exist. */
+  setSessionRecordInTx(
+    namespace: string,
+    sessionID: string,
+    valueJson: string,
+    expectedRev: number | undefined,
+    tx: StoreWrite,
+  ): { ok: true; revision: number } | { ok: false; code: "conflict" } {
+    return this.db.write(() => {
+      if (new TextEncoder().encode(valueJson).length > 16 * 1024) {
+        throw new TypeError("Plugin session value exceeds 16 KiB");
+      }
+      const value = parseJson(valueJson);
+      const key = `session:${sessionID}:record`;
+      const raw = this.getInTx(namespace, key, tx);
+      const revision = raw === undefined
+        ? 0
+        : parseJson<{ revision: number }>(raw).revision;
+      if (!Number.isSafeInteger(revision) || revision < 0) {
+        throw new TypeError("Malformed plugin session revision");
+      }
+      if (expectedRev !== undefined && expectedRev !== revision) {
+        return { ok: false, code: "conflict" };
+      }
+      this.setInTx(
+        namespace,
+        key,
+        JSON.stringify({ value, revision: revision + 1 }),
+        tx,
+      );
+      return { ok: true, revision: revision + 1 };
+    }, tx);
   }
   scope(namespace: string): {
     get(key: string): string | undefined;

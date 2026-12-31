@@ -6,7 +6,14 @@ export interface LegacyCase {
 }
 export async function collectLegacy(files: string[]): Promise<LegacyCase[]> {
   const child = await new Deno.Command(Deno.execPath(), {
-    args: ["run", "-A", import.meta.filename!, "--collect", ...files],
+    args: [
+      "run",
+      "--unstable-worker-options",
+      "-A",
+      import.meta.filename!,
+      "--collect",
+      ...files,
+    ],
     signal: AbortSignal.timeout(120_000),
     stdout: "piped",
     stderr: "inherit",

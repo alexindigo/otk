@@ -96,6 +96,7 @@ export async function runCommit() {
     ["arch", ["task", "test:arch"]],
     ["no-product-hooks", [
       "run",
+      "--unstable-worker-options",
       "--allow-read",
       "scripts/tests/product-hooks.ts",
     ]],
@@ -118,6 +119,7 @@ export async function runCommit() {
   }
   tiers.push(["collection", [
     "run",
+    "--unstable-worker-options",
     "-A",
     "scripts/tests/collect.ts",
     version,
