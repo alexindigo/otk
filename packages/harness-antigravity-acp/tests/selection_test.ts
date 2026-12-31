@@ -6,7 +6,7 @@ import {
   assertStrictEquals,
 } from "@std/assert";
 import type { PromptSendInput, Storage } from "@otk/contract";
-import { object } from "../acp.ts";
+import { decodeStorageRecord, object } from "../acp.ts";
 import { AntigravityAdapter } from "../adapter.ts";
 import { AcpError } from "../rpc.ts";
 import { ModeSelection, restoreSelection, sessionMode } from "../selection.ts";
@@ -153,7 +153,7 @@ Deno.test("ACP previews saved choices and confirms mode, model and thought on co
   try {
     await first.prompt.send!({ ...input, selection: fact }, call);
     assertEquals(firstAgent.prompted, [chosen]);
-    assertEquals(store.entries.get(key), chosen);
+    assertEquals(decodeStorageRecord(store.entries.get(key)), chosen);
   } finally {
     await first.native.stop();
   }
@@ -199,7 +199,7 @@ Deno.test("ACP drops a stale saved model and its thought level on resume", async
       model: "fixture-base",
       variant: "low",
     }]);
-    assertEquals(store.entries.get(key), { mode: "plan" });
+    assertEquals(decodeStorageRecord(store.entries.get(key)), { mode: "plan" });
   } finally {
     await f.native.stop();
   }
@@ -227,7 +227,7 @@ for (
       const current = { mode: "plan", model, variant: "low" };
       assertEquals(prompted, [current, current]);
       assertEquals(
-        store.entries.get(key),
+        decodeStorageRecord(store.entries.get(key)),
         refused === "alternate" ? { mode: "plan" } : { mode: "plan", model },
       );
       assertEquals(
@@ -300,7 +300,7 @@ Deno.test("ACP exposes the snapshot catalog and offered saved choices before res
     );
     assert(!agent.methods().includes("session/resume"));
     assert(!agent.methods().includes("session/set_config_option"));
-    assertEquals(store.entries.get(key), chosen);
+    assertEquals(decodeStorageRecord(store.entries.get(key)), chosen);
   } finally {
     await f.native.stop();
   }
@@ -394,7 +394,7 @@ Deno.test("ACP persists the confirmed fallback mode across cold resumes", async 
       await f.prompt.send!({ ...input, selectionEdits: [] }, call);
       const fallback = { ...chosen, mode: "default" };
       assertEquals(prompted, [fallback]);
-      assertEquals(store.entries.get(key), fallback);
+      assertEquals(decodeStorageRecord(store.entries.get(key)), fallback);
       assertEquals(
         agent.frames.filter(({ method, params }) =>
           method === "session/set_config_option" &&

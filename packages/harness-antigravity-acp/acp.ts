@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Context, ContractFailure } from "@otk/contract";
+import { parseJson } from "@otk/json";
 import { AcpError } from "./rpc.ts";
 
 export class AdapterFailure extends Error implements ContractFailure {
@@ -14,6 +15,20 @@ export class AdapterFailure extends Error implements ContractFailure {
 }
 
 export type ObjectValue = Record<string, unknown>;
+
+/** Host record storage persists UTF-8 text; decode both JSON text and in-memory objects. */
+export function encodeStorageRecord(value: unknown): string {
+  return JSON.stringify(value);
+}
+
+export function decodeStorageRecord(raw: unknown): unknown {
+  if (typeof raw !== "string") return raw;
+  try {
+    return parseJson(raw);
+  } catch {
+    return undefined;
+  }
+}
 export const initialize = {
   protocolVersion: 1,
   clientInfo: { name: "otk", version: "0.1.0" },

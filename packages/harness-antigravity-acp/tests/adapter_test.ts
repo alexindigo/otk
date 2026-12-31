@@ -3,7 +3,7 @@ import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
 import type { Process, Storage } from "@otk/contract";
 import { SessionSupervision } from "../../../core/index/supervision.ts";
 import { OperationFailure } from "../../../tests/support/contract-host.ts";
-import { AdapterFailure } from "../acp.ts";
+import { AdapterFailure, decodeStorageRecord } from "../acp.ts";
 import {
   configCatalog,
   configCatalogEqual,
@@ -1225,15 +1225,18 @@ Deno.test("ACP discovers draft models before the first native session and shares
       "fixture-base",
       "fixture-new",
     ]);
-    assertEquals(store.entries.get("catalogs.directory.config"), {
-      model: {
-        configId: "model",
-        values: [
-          { id: "fixture-base", name: "Fixture model" },
-          { id: "fixture-new", name: "New model" },
-        ],
+    assertEquals(
+      decodeStorageRecord(store.entries.get("catalogs.directory.config")),
+      {
+        model: {
+          configId: "model",
+          values: [
+            { id: "fixture-base", name: "Fixture model" },
+            { id: "fixture-new", name: "New model" },
+          ],
+        },
       },
-    });
+    );
     assertEquals(peer.methods, ["initialize", "session/list"]);
   } finally {
     stdout.resolve("");
@@ -1253,12 +1256,15 @@ Deno.test("ACP consumer demand discovers models without a watch", async () => {
       intent: "consumer",
     });
     assertEquals(cli.calls, [["python3", "-c", "models", home]]);
-    assertEquals(store.entries.get("catalogs.directory.config"), {
-      model: {
-        configId: "model",
-        values: [{ id: "fixture-base", name: "Fixture model" }],
+    assertEquals(
+      decodeStorageRecord(store.entries.get("catalogs.directory.config")),
+      {
+        model: {
+          configId: "model",
+          values: [{ id: "fixture-base", name: "Fixture model" }],
+        },
       },
-    });
+    );
     assertEquals(peer.methods, ["initialize", "session/list"]);
   } finally {
     await f.adapter.core.stop();
@@ -1319,7 +1325,7 @@ Deno.test("ACP refresh replaces cached free-tier models and publishes all 14 Tea
         name: `Team fixture ${i + 1}`,
       })),
     ];
-    assertEquals(store.entries.get(key), {
+    assertEquals(decodeStorageRecord(store.entries.get(key)), {
       model: {
         configId: "selected-model",
         values: expectedFolded,

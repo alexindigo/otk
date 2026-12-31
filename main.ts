@@ -31,8 +31,10 @@ import {
 } from "@otk/harness-antigravity-acp";
 import type {
   BackgroundIndexCapability,
+  Context,
   EnvironmentView,
   InstanceID,
+  ReportPort,
   SessionCodes,
 } from "@otk/contract";
 import { hostEnvironmentFiles } from "./core/files/environment.ts";
@@ -199,6 +201,28 @@ async function startHostSigning(
 }
 let memo: ServiceConfig | undefined;
 export { standaloneSignInCommand };
+
+/** Secondary container adapters receive the same late-bound host storage ports. */
+export function containerAdapterContext(
+  id: string,
+  report: ReportPort,
+  ports: Pick<Context, "storage" | "catalogSnapshots">,
+  log: (text: string) => void,
+): Context {
+  return {
+    instanceID: id as InstanceID,
+    report,
+    get storage() {
+      return ports.storage;
+    },
+    get catalogSnapshots() {
+      return ports.catalogSnapshots;
+    },
+    log({ text }) {
+      log(text);
+    },
+  };
+}
 
 export function config(): ServiceConfig {
   return memo ??= loadConfig({
@@ -559,14 +583,15 @@ async function compose(
         },
         settings: {},
         publication,
-        adapter(report) {
-          return containerAdapter.create({
-            instanceID: id as InstanceID,
-            report,
-            log({ text }) {
-              diagnostic("info", text);
-            },
-          });
+        adapter(report, ports) {
+          return containerAdapter.create(
+            containerAdapterContext(
+              id,
+              report,
+              ports,
+              (text) => diagnostic("info", text),
+            ),
+          );
         },
         bridgeDeps: {
           recoveryPolicy: cfg.messages,

@@ -115,14 +115,21 @@ export function replyAgentSummary(
   return { leading, additional };
 }
 
+/** Unknown or legacy empty attribution has no agent label. */
+export function normalizedReplyAgent(agent?: string): string | undefined {
+  const value = agent?.trim();
+  return value ? value : undefined;
+}
+
 /** Model call identity is independent of whether the call has visible prose. */
 export function replyAgents(
   segments: TranscriptReply["segments"],
 ): ReplyAgentSource[] {
   const first = new Map<string, ReplyAgentSource>();
   for (const { agent, messageID, turnID, model, time } of segments) {
-    if (agent === undefined || !time || first.has(agent)) continue;
-    first.set(agent, { agent, messageID, turnID, model });
+    const name = normalizedReplyAgent(agent);
+    if (!name || !time || first.has(name)) continue;
+    first.set(name, { agent: name, messageID, turnID, model });
   }
   return [...first.values()];
 }
