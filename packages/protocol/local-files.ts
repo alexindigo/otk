@@ -65,10 +65,42 @@ export type FilePreview =
       | { kind: "none"; reason: "directory" | "binary" | "too-large" }
     );
 
+export const IMAGE_ROOT_GRANT_SCOPES = [
+  "session",
+  "project",
+  "program",
+  "all",
+] as const;
+export type ImageRootGrantScope = typeof IMAGE_ROOT_GRANT_SCOPES[number];
+
+export interface FileRootsGrantParams {
+  sessionID: string;
+  path: string;
+  scope: ImageRootGrantScope;
+}
+
+export interface FileRootsGrantResult {
+  folder: string;
+  scope: ImageRootGrantScope;
+  scopeID: string;
+}
+
+export interface FileRootsChangedFrame {
+  t: "file.roots.changed";
+  scope: ImageRootGrantScope;
+  scopeID: string;
+  path: string;
+}
+
+export interface LocalFileRequestReceipts {
+  "file-root-granted": FileRootsGrantResult;
+}
+
 export const localFileRequestMetadata = {
   "file.stat": { kind: "read", pending: "Checking files" },
   "file.preview": { kind: "read", pending: "Opening file" },
   "file.images": { kind: "read", pending: "Checking images" },
+  "file.roots.grant": { kind: "mutation", pending: "Allowing image folder" },
 } satisfies Record<string, RequestMetadata>;
 
 export interface LocalFileRpcMethods {
@@ -83,5 +115,9 @@ export interface LocalFileRpcMethods {
   "file.preview": {
     params: { sessionID: string; path: string };
     result: FilePreview;
+  };
+  "file.roots.grant": {
+    params: FileRootsGrantParams;
+    result: FileRootsGrantResult;
   };
 }

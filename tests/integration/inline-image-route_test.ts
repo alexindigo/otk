@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals, assertStringIncludes } from "@std/assert";
-import { join } from "@std/path";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+} from "@std/assert";
+import { dirname, join } from "@std/path";
 import { nativeFixture } from "../support/native-fixture.ts";
 import { test } from "../support/resources.ts";
 import { HttpRequests } from "@otk/client";
@@ -208,4 +213,186 @@ test("inline image HTTP and RPC admit only authenticated, same-policy image read
     );
     await client.close();
   });
+});
+
+test("file.roots.grant unlocks scoped inline images, previews, and local files and broadcasts file.roots.changed", async () => {
+  const f = await nativeFixture();
+  const server = await f.sidecar({
+    images: { maxbytes: 1024 * 1024 },
+  });
+  const secondDir = join(f.oc.root, "other-project");
+  await Deno.mkdir(secondDir, { recursive: true });
+
+  const sessionA = browserSessionID((await f.oc.createSession("A")).id);
+  const sessionB = browserSessionID((await f.oc.createSession("B")).id);
+
+  const png = Uint8Array.from(
+    atob(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jc1sAAAAASUVORK5CYII=",
+    ),
+    (c) => c.charCodeAt(0),
+  );
+  const folderSession = join(f.oc.root, "outside-session");
+  const folderProject = join(f.oc.root, "outside-project");
+  const folderAll = join(f.oc.root, "outside-all");
+  for (const dir of [folderSession, folderProject, folderAll]) {
+    await Deno.mkdir(dir, { recursive: true });
+    await Deno.writeFile(join(dir, "shot.png"), png);
+  }
+  const imgSession = join(folderSession, "shot.png");
+  const imgProject = join(folderProject, "shot.png");
+  const imgAll = join(folderAll, "shot.png");
+
+  const client = new WsClient(server.url);
+  await client.connect(f.oc.directory, sessionA);
+  await client.wait((frame) =>
+    frame.t === "harness" && frame.state === "connected"
+  );
+
+  try {
+    const otherCreated = await client.rpc<{ id: string }>("session.create", {
+      directory: secondDir,
+      title: "Other",
+    });
+    const sessionOther = otherCreated.id;
+
+    const inlineGet = (id: string, path: string) =>
+      fetch(
+        new URL(
+          `/api/inline-image?${new URLSearchParams({ session: id, path })}`,
+          server.url,
+        ),
+      );
+    const localGet = (id: string, path: string) =>
+      fetch(
+        new URL(
+          `/api/local-file?${new URLSearchParams({ session: id, path })}`,
+          server.url,
+        ),
+      );
+
+    // Initially blocked
+    assertEquals((await inlineGet(sessionA, imgSession)).status, 403);
+    assertEquals((await localGet(sessionA, imgSession)).status, 403);
+
+    // Reject invalid/root/credential folders
+    await assertRejects(() =>
+      client.rpc("file.roots.grant", {
+        sessionID: sessionA,
+        path: "/root.png",
+        scope: "session",
+      })
+    );
+    await assertRejects(() =>
+      client.rpc("file.roots.grant", {
+        sessionID: sessionA,
+        path: "~/.ssh/id.png",
+        scope: "session",
+      })
+    );
+
+    // 1. Session scope: unlocks sessionA only, broadcasts file.roots.changed
+    const sessionChanged = client.wait((frame) =>
+      frame.t === "file.roots.changed" && frame.scope === "session" &&
+      frame.scopeID === sessionA && frame.path === dirname(imgSession)
+    );
+    const sessionGrant = await client.rpc<{
+      folder: string;
+      scope: string;
+      scopeID: string;
+    }>("file.roots.grant", {
+      sessionID: sessionA,
+      path: imgSession,
+      scope: "session",
+    });
+    assertEquals(sessionGrant, {
+      folder: folderSession,
+      scope: "session",
+      scopeID: sessionA,
+    });
+    await sessionChanged;
+
+    const [factA] = await client.rpc<{ status: string }[]>("file.images", {
+      sessionID: sessionA,
+      paths: [imgSession],
+    });
+    assertEquals(factA.status, "image");
+    assertEquals((await inlineGet(sessionA, imgSession)).status, 200);
+    assertEquals((await localGet(sessionA, imgSession)).status, 200);
+    const previewA = await client.rpc<{ kind: string }>("file.preview", {
+      sessionID: sessionA,
+      path: imgSession,
+    });
+    assertEquals(previewA.kind, "image");
+
+    // Sibling session in same project remains blocked for session-scoped grant
+    const [factBBlocked] = await client.rpc<
+      { path: string; status: string; reason?: string }[]
+    >("file.images", {
+      sessionID: sessionB,
+      paths: [imgSession],
+    });
+    assertEquals(factBBlocked, {
+      path: imgSession,
+      status: "unavailable",
+      reason: "outside",
+    });
+    assertEquals((await inlineGet(sessionB, imgSession)).status, 403);
+
+    // 2. Project scope: unlocks sibling sessionB in same project, keeps other project blocked
+    const projectChanged = client.wait((frame) =>
+      frame.t === "file.roots.changed" && frame.scope === "project" &&
+      frame.path === folderProject
+    );
+    await client.rpc("file.roots.grant", {
+      sessionID: sessionA,
+      path: imgProject,
+      scope: "project",
+    });
+    await projectChanged;
+
+    assertEquals((await inlineGet(sessionB, imgProject)).status, 200);
+    assertEquals((await inlineGet(sessionOther, imgProject)).status, 403);
+
+    // 3. All scope: unlocks unrelated project too
+    const allChanged = client.wait((frame) =>
+      frame.t === "file.roots.changed" && frame.scope === "all" &&
+      frame.scopeID === "*" && frame.path === folderAll
+    );
+    await client.rpc("file.roots.grant", {
+      sessionID: sessionA,
+      path: imgAll,
+      scope: "all",
+    });
+    await allChanged;
+
+    assertEquals((await inlineGet(sessionOther, imgAll)).status, 200);
+    assertEquals((await localGet(sessionOther, imgAll)).status, 200);
+  } finally {
+    await client.close();
+  }
+});
+
+test("file.roots.grant rejects when local images are disabled via empty images.roots", async () => {
+  const f = await nativeFixture();
+  const server = await f.sidecar({
+    images: { roots: [] },
+  });
+  const session = browserSessionID((await f.oc.createSession("Disabled")).id);
+  const client = new WsClient(server.url);
+  await client.connect(f.oc.directory, session);
+  await client.wait((frame) =>
+    frame.t === "harness" && frame.state === "connected"
+  );
+  try {
+    await assertRejects(() =>
+      client.rpc("file.roots.grant", {
+        sessionID: session,
+        path: join(f.oc.root, "outside.png"),
+        scope: "session",
+      })
+    );
+  } finally {
+    await client.close();
+  }
 });

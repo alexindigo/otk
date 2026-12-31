@@ -140,6 +140,7 @@ export class LocalFileHttp {
         this.options.limits,
         signal,
         mode === "raw",
+        id,
       );
       if ("reason" in file) {
         const status = {

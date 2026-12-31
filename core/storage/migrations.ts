@@ -8,6 +8,7 @@ import {
   finishesMigrations,
   frecencyMigrations,
   heldTranscriptsMigrations,
+  imageRootGrantsMigrations,
   permissionMigrations,
   placeEpochsMigrations,
   pluginPolicyMigrations,
@@ -58,4 +59,5 @@ export const applicationMigrations = [
   heldTranscriptsMigrations,
   containerDrainsMigrations,
   computeTargetsMigrations,
+  imageRootGrantsMigrations,
 ] as const;

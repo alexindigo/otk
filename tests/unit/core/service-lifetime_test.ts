@@ -253,6 +253,7 @@ test("single harness application RPC methods and welcome wire", async () => {
       "execution.set",
       "file.images",
       "file.preview",
+      "file.roots.grant",
       "file.stat",
       "frecency.bump",
       "frecency.list",
@@ -265,6 +266,9 @@ test("single harness application RPC methods and welcome wire", async () => {
       "layout.tree",
       "models.list",
       "navigation.default",
+      "plugins.control.set",
+      "plugins.list",
+      "plugins.setEnabled",
       "prefs.get",
       "prefs.set",
       "programs.assign",
@@ -361,7 +365,7 @@ test("single harness application RPC methods and welcome wire", async () => {
           kind: "test",
           version: "1",
           url: "http://127.0.0.1:4097",
-          capabilities: ["models"],
+          capabilities: ["models", "plugins"],
         },
       },
     });
@@ -371,7 +375,7 @@ test("single harness application RPC methods and welcome wire", async () => {
       version: "1",
       label: "Agent service",
       status: "connecting",
-      capabilities: ["models"],
+      capabilities: ["models", "plugins"],
     } as const;
     assertEquals(roster, {
       default: standalone.id,

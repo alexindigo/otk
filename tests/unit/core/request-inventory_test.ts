@@ -8,6 +8,8 @@ import {
   finishesMigrations,
   Frecency,
   frecencyMigrations,
+  imageRootGrantsMigrations,
+  ImageRootGrantsStore,
   OtkDb,
   pluginPolicyMigrations,
   pluginStorageMigrations,
@@ -52,6 +54,7 @@ import { InboxFeature } from "../../../core/features/inbox.ts";
 import { SigningHolder } from "../../../core/features/signing-holder.ts";
 import { NavigationDefault } from "../../../core/features/navigation-default.ts";
 import { InlineImages } from "../../../core/files/inline-images.ts";
+import { ImageRoots } from "../../../core/files/image-roots.ts";
 import { test } from "../../support/resources.ts";
 import { registerCatalogs } from "../../../core/features/catalogs.ts";
 import { createCatalogCodecs } from "@otk/protocol";
@@ -125,6 +128,7 @@ async function composition(withContainerLifecycle = false) {
     pluginPolicyMigrations,
     pluginStorageMigrations,
     computeTargetsMigrations,
+    imageRootGrantsMigrations,
   ], { busyms: 5000 });
   let now = 100;
   const signing = new SigningStore(db);
@@ -458,13 +462,22 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     signal: new AbortController().signal,
   });
   registerTerminals(rpc, terminals);
+  const imageRoots = new ImageRoots({
+    templates: ["{checkouts}"],
+    home: terminalRoot,
+    identity: {
+      topology: () => undefined,
+      topologies: () => [],
+      availability: () => undefined,
+    },
+  });
   const localFiles = new Core.LocalFiles({
     home: terminalRoot,
     deny: [],
-    roots: { roots: () => [terminalRoot] },
+    roots: imageRoots,
   });
   const images = cfg().images;
-  Core.registerLocalFiles(
+  const localFilesSource = Core.registerLocalFiles(
     rpc,
     localFiles,
     new InlineImages({
@@ -474,6 +487,10 @@ test("the shipped registry inventory matches all feature conformance rows and ev
       directory: async (id, signal) =>
         (await rpc.context.sessionDirectories([id], signal))[id],
     }),
+    {
+      roots: imageRoots,
+      grants: new ImageRootGrantsStore(f.db),
+    },
   );
   registerTaskImages(rpc);
   registerRag(rpc, undefined);
@@ -627,6 +644,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     "file.stat",
     "file.preview",
     "file.images",
+    "file.roots.grant",
     "targets.list",
     "targets.discover",
     "targets.upsert",
@@ -709,11 +727,12 @@ test("the shipped registry inventory matches all feature conformance rows and ev
       read: 66,
       native: 34,
       local: 51,
-      "prepared-local": 13,
+      "prepared-local": 14,
       lease: 3,
     });
   } finally {
     await plugins.close();
+    localFilesSource.close?.();
     targets.close();
     await terminals.stop();
     approvals.close();
