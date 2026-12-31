@@ -5,13 +5,13 @@ export interface SessionPluginControl extends PluginControlView {
   available: boolean;
   onChoose(on: boolean): void;
 }
-export function inlinePluginControls(
+export function visiblePluginControls(
   controls: readonly SessionPluginControl[],
 ): readonly SessionPluginControl[] {
   return controls.filter((item) =>
     item.visible && item.declaration.slot === "composer.settings" &&
     item.declaration.after === "owner"
-  ).slice(0, 2);
+  );
 }
 export function pluginControlPresentation(
   control: PluginControlView,

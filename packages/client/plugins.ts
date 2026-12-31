@@ -94,6 +94,7 @@ export function createPlugins(o: {
     revision: 0,
   });
   let epoch = 0, supported = false, stopped = false;
+  let refreshing: { epoch: number; work: Promise<void> } | undefined;
   const publish = () => state.update((draft) => draft.revision++);
   const choices = durableChoices<Choice>({
     storage: o.storage,
@@ -191,9 +192,22 @@ export function createPlugins(o: {
     });
     choices.pump();
   }
-  async function refresh(): Promise<void> {
-    if (!supported || stopped) return;
+  function refresh(): Promise<void> {
+    if (!supported || stopped) return Promise.resolve();
+    if (refreshing?.epoch === epoch) return refreshing.work;
     const current = epoch;
+    if (state.state.catalog.tag !== "ready") {
+      state.update((draft) => {
+        draft.catalog = { tag: "loading" };
+      });
+    }
+    const work = loadCatalog(current).finally(() => {
+      if (refreshing?.work === work) refreshing = undefined;
+    });
+    refreshing = { epoch: current, work };
+    return work;
+  }
+  async function loadCatalog(current: number): Promise<void> {
     try {
       const snapshot = await connection.rpc.call("plugins.list", {}, {
         presentation: "feature-owned",

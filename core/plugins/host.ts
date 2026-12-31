@@ -62,7 +62,13 @@ export interface PluginHostOptions {
   workerFactory?(url: URL, options: SandboxedWorkerOptions): PluginWorker;
   probe?(statePath: string): Promise<SandboxProbeResult>;
 }
-interface PendingCall {
+interface SilenceDeadline {
+  remaining: number;
+  since: number;
+  waiting: number;
+  timer?: number;
+}
+interface PendingCall extends SilenceDeadline {
   resolve(): void;
   reject(error: Error): void;
 }
@@ -74,12 +80,11 @@ interface Generation {
   abort: AbortController;
   calls: Map<number, PendingCall>;
   rpcIDs: Set<number>;
-  waiting: number;
+  activation: SilenceDeadline;
   ready: boolean;
   heartbeat?: number;
   pongDeadline?: number;
   heartbeatID?: number;
-  silence?: number;
   healthy?: number;
   deactivate?: () => void;
   started: number;
@@ -197,7 +202,7 @@ export class PluginHost {
         abort,
         calls: new Map(),
         rpcIDs: new Set(),
-        waiting: 0,
+        activation: { remaining: 10_000, since: this.#clock.now(), waiting: 0 },
         ready: false,
         started: this.#clock.now(),
         authority: undefined!,
@@ -232,7 +237,7 @@ export class PluginHost {
         }
         this.#receive(slot, generation, data);
       };
-      this.#armSilence(slot, generation);
+      this.#armSilence(slot, generation, generation.activation);
       this.#post(generation, {
         type: "init",
         manifest: installation.manifest,
@@ -253,22 +258,35 @@ export class PluginHost {
   #post(generation: Generation, message: HostMessage): void {
     generation.worker.postMessage(message);
   }
-  #armSilence(slot: Slot, generation: Generation): void {
-    this.#clock.clearTimeout(generation.silence!);
-    generation.silence = undefined;
+  #armSilence(
+    slot: Slot,
+    generation: Generation,
+    deadline: SilenceDeadline,
+  ): void {
+    this.#clock.clearTimeout(deadline.timer!);
+    deadline.timer = undefined;
     if (
-      !generation.authority.current() || generation.waiting > 0 ||
-      generation.ready && !generation.calls.size
+      !generation.authority.current() || deadline.waiting > 0 ||
+      generation.ready && deadline === generation.activation
     ) return;
-    generation.silence = this.#clock.setTimeout(
+    deadline.since = this.#clock.now();
+    deadline.timer = this.#clock.setTimeout(
       () =>
         this.#fail(
           slot,
           generation,
           "Plugin Worker callback stopped responding",
         ),
-      10_000,
+      Math.max(0, deadline.remaining),
     );
+  }
+  #pauseSilence(deadline: SilenceDeadline): void {
+    if (deadline.waiting++ > 0) return;
+    if (deadline.timer !== undefined) {
+      deadline.remaining -= this.#clock.now() - deadline.since;
+      this.#clock.clearTimeout(deadline.timer);
+      deadline.timer = undefined;
+    }
   }
   #heartbeat(slot: Slot, generation: Generation): void {
     generation.heartbeat = this.#clock.setTimeout(() => {
@@ -288,7 +306,6 @@ export class PluginHost {
     }, 30_000);
   }
   #receive(slot: Slot, generation: Generation, message: WorkerMessage): void {
-    this.#armSilence(slot, generation);
     switch (message.type) {
       case "ready":
         if (generation.ready) {
@@ -296,7 +313,8 @@ export class PluginHost {
           return;
         }
         generation.ready = true;
-        this.#armSilence(slot, generation);
+        this.#clock.clearTimeout(generation.activation.timer!);
+        generation.activation.timer = undefined;
         generation.healthy = this.#clock.setTimeout(() => {
           slot.failures = 0;
         }, 60_000);
@@ -323,9 +341,9 @@ export class PluginHost {
       case "done": {
         const call = generation.calls.get(message.id);
         generation.calls.delete(message.id);
+        if (call) this.#clock.clearTimeout(call.timer!);
         if (message.ok) call?.resolve();
         else call?.reject(new Error("Plugin callback failed"));
-        this.#armSilence(slot, generation);
         break;
       }
       case "rpc": {
@@ -334,9 +352,11 @@ export class PluginHost {
           return;
         }
         generation.rpcIDs.add(message.id);
-        generation.waiting++;
-        this.#armSilence(slot, generation);
-        this.#track(this.#rpc(slot, generation, message)).catch(() =>
+        const deadline = message.callbackID === undefined
+          ? generation.activation
+          : generation.calls.get(message.callbackID);
+        if (deadline) this.#pauseSilence(deadline);
+        this.#track(this.#rpc(slot, generation, message, deadline)).catch(() =>
           this.#fail(slot, generation, "Plugin RPC transport failed")
         );
         break;
@@ -350,6 +370,7 @@ export class PluginHost {
     slot: Slot,
     generation: Generation,
     message: Extract<WorkerMessage, { type: "rpc" }>,
+    deadline?: SilenceDeadline,
   ): Promise<void> {
     let value: unknown, ok = false;
     try {
@@ -368,10 +389,13 @@ export class PluginHost {
       /* Never send host errors, file paths or data back into a sandbox. */
     } finally {
       generation.rpcIDs.delete(message.id);
-      generation.waiting--;
+      if (deadline) deadline.waiting--;
       if (generation.authority.current()) {
         this.#post(generation, { type: "reply", id: message.id, ok, value });
-        this.#armSilence(slot, generation);
+        if (
+          deadline && (deadline === generation.activation ||
+            generation.calls.get(message.callbackID!) === deadline)
+        ) this.#armSilence(slot, generation, deadline);
       }
     }
   }
@@ -395,8 +419,15 @@ export class PluginHost {
       }
       return new Promise<void>((resolve, reject) => {
         const id = ++this.#sequence;
-        generation.calls.set(id, { resolve, reject });
-        this.#armSilence(slot, generation);
+        const call: PendingCall = {
+          resolve,
+          reject,
+          remaining: 10_000,
+          since: this.#clock.now(),
+          waiting: 0,
+        };
+        generation.calls.set(id, call);
+        this.#armSilence(slot, generation, call);
         this.#post(generation, { type: "event", id, hook, payload });
       });
     });
@@ -413,13 +444,14 @@ export class PluginHost {
       const timer of [
         generation.heartbeat,
         generation.pongDeadline,
-        generation.silence,
+        generation.activation.timer,
         generation.healthy,
       ]
     ) {
       if (timer !== undefined) this.#clock.clearTimeout(timer);
     }
     for (const call of generation.calls.values()) {
+      this.#clock.clearTimeout(call.timer!);
       call.reject(new Error("Plugin generation retired"));
     }
     generation.calls.clear();

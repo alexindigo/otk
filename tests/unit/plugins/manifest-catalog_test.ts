@@ -55,6 +55,8 @@ Deno.test("manifest validates identity, paths, capabilities, hooks and bounded d
       { after: "send" },
       { label: "\n" },
       { rootOnly: 1 },
+      { rootOnly: false },
+      { rootOnly: undefined },
     ].map((edit) => ({
       ui: { composerControls: [{ ...valid.ui.composerControls[0], ...edit }] },
     })),

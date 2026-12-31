@@ -187,6 +187,29 @@ Deno.test("plugin catalog distinguishes loading, failed, ready and ignores stale
   assertEquals(f.model.catalog.value.revision, 4);
   f.model.stop();
 });
+Deno.test("catalog retry stays loading and coalesces duplicate refreshes until the request settles", async () => {
+  const f = fixture();
+  f.model.receive(welcome());
+  f.calls.shift()!.reject(new Error("offline"));
+  await tick();
+  assertEquals(f.model.catalog.tag, "failed");
+  const retry = f.model.refresh();
+  assertEquals(f.model.catalog.tag, "loading");
+  assertEquals(f.model.refresh(), retry);
+  await tick();
+  assertEquals(f.model.catalog.tag, "loading");
+  assertEquals(f.calls.length, 1);
+  f.calls.shift()!.reject(new Error("still offline"));
+  await retry;
+  assertEquals(f.model.catalog.tag, "failed");
+  const next = f.model.refresh();
+  assertEquals(f.model.catalog.tag, "loading");
+  assertEquals(f.calls.length, 1);
+  f.calls.shift()!.resolve(catalog);
+  await next;
+  assertEquals(f.model.catalog.tag, "ready");
+  f.model.stop();
+});
 Deno.test("instant plugin intent survives stale frame and out-of-order reply", async () => {
   const f = fixture();
   f.ready();

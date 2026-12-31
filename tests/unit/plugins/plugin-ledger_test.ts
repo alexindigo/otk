@@ -946,6 +946,48 @@ test("startup expiry touches only local automation; interrupted handed reconcile
   assert(app.row(human.messageID).payloadRef);
 });
 
+test("payload-free unknown automation accepts a queued native receipt without reacquiring input", async () => {
+  await using app = await composed(
+    v2,
+    () => Promise.reject(new Error("lost receipt")),
+  );
+  const input = pluginPrompt();
+  assert(app.admit(input).ok);
+  app.start();
+  await until(() => app.row(input.messageID).state.phase === "unknown");
+  assertEquals(app.row(input.messageID).payloadRef, null);
+  const evidence = {
+    state: "present" as const,
+    receipt: { messageID: input.messageID, state: "queued" as const },
+  };
+  app.native.capabilities.prompt!.checkSubmission = () =>
+    Promise.resolve(evidence);
+  assertEquals(
+    await app.rpc.dispatch("session.outbox.check", {
+      sessionID,
+      messageID: input.messageID,
+    }),
+    evidence,
+  );
+  assertEquals(app.row(input.messageID).state, {
+    phase: "accepted",
+    evidence: "native-inbox",
+  });
+  assertEquals(app.row(input.messageID).payloadRef, null);
+  assertEquals(app.row(input.messageID).origin, input.origin);
+  assertEquals(app.settled.map(({ state }) => state), ["unknown", "delivered"]);
+  assertEquals(
+    app.policy.effect(
+      "builtin",
+      "example",
+      sessionID,
+      input.automation.occurrenceKey,
+    )?.state,
+    "delivered",
+  );
+  assertEquals(app.errors, []);
+});
+
 test("failed and unknown automation release payload immediately, settle effects, never offer Recover draft or block drains", async () => {
   for (
     const failure of [
@@ -1054,7 +1096,7 @@ test("origin survives payload release and reload, joins transcript and catchup b
   assertEquals(page.items[0].role === "user" && page.items[0].origin, origin);
 });
 
-test("prompt-history excludes exact plugin IDs while identical human text and legacy rows remain recallable", async () => {
+test("prompt-history excludes plugin recall but exact branch capture retains plugin prompts", async () => {
   await using app = await composed();
   const input = seed(app.store);
   app.store.apply(app.row(input.messageID), {
@@ -1088,7 +1130,7 @@ test("prompt-history excludes exact plugin IDs while identical human text and le
       sessionID,
       messageID: input.messageID,
     }),
-    null,
+    rows[0],
   );
   // Do not collapse a human from another owner into the excluded plugin row.
   app.native.capabilities.history!.listHistory = () =>

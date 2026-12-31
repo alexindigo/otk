@@ -55,6 +55,7 @@ import type { RequestExecution } from "../../../core/requests/types.ts";
 import { stub } from "../core/rpc_test.ts";
 import { tempDir, test } from "../../support/resources.ts";
 import { writePlugin } from "./fixtures.ts";
+import { fixturePage } from "../../support/message-pages.ts";
 
 const sessionID = "tstv1-parent";
 const counts = { blocked: 0, working: 0, finished: 0, unseen: 0 };
@@ -434,6 +435,53 @@ test("commitStopDecision joins record CAS, host-minted effect and preserved-sele
     "withdrawn",
   );
 });
+test("partial native selections fill only missing fields and keep variants with their model", async () => {
+  const latest = {
+    agent: "previous",
+    model: { provider: "old", model: "old" },
+    variant: "old-variant",
+  };
+  for (
+    const selection of [
+      { agent: "current" },
+      { model: { provider: "new", model: "new" }, variant: "current-variant" },
+      { model: { provider: "new", model: "new" } },
+      {},
+    ]
+  ) {
+    await using f = await fixture();
+    f.session({ ...f.getSession(), selection });
+    f.native.core.listMessages = () =>
+      Promise.resolve(fixturePage(sessionID, [{
+        id: "human",
+        sessionID,
+        role: "user",
+        parts: [],
+        time: { created: 1 },
+        ...latest,
+      }]));
+    await f.toggle(true);
+    const occurrenceToken = await f.settle();
+    const result = await f.feature.actions.commit({
+      sessionID,
+      occurrenceToken,
+      statePatch: {},
+      expectedRevision: 0,
+      prompt: { text: "Continue" },
+    }, f.authority());
+    assert(result.ok && result.messageID);
+    const row = f.store.get(sessionID, result.messageID)!;
+    const payload = parseJson<Record<string, unknown>>(
+      f.store.readPayload(row),
+    );
+    assertEquals(payload.agent, selection.agent ?? latest.agent);
+    assertEquals(payload.model, selection.model ?? latest.model);
+    assertEquals(
+      payload.variant,
+      selection.model ? selection.variant : latest.variant,
+    );
+  }
+});
 test("failed admission rolls back state CAS and effect; control Off fences tokens", async () => {
   await using f = await fixture();
   await f.toggle(true);
@@ -640,8 +688,15 @@ test("saved controls seed retention synchronously on feature restart without an 
       replacement.policy.controls(sessionID)[0].baselineTerminal,
       10,
     );
+    const before = f.workers.flatMap((worker) => worker.messages).length;
     await replacement.start();
     await replacement.bridge.idle();
+    assertEquals(
+      f.workers.flatMap((worker) => worker.messages).slice(before).filter((
+        message,
+      ) => message.type === "event" && message.hook === "session.settled"),
+      [],
+    );
     assertEquals(
       f.feature.policy.latestEffect("builtin", "example", sessionID),
       undefined,

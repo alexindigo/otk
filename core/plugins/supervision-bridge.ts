@@ -31,7 +31,7 @@ interface Lane {
   sessionID: string;
   dirty: boolean;
   reconcile: boolean;
-  control?: PluginControl;
+  controls: Map<string, PluginControl>;
   resolved: Map<string, PromptResolution>;
   through: number;
   settled: Map<string, string>;
@@ -170,6 +170,7 @@ export class SupervisionBridge {
         ...control,
         dirty: false,
         reconcile: true,
+        controls: new Map(),
         resolved: new Map(),
         through: control.baselineTerminal,
         settled: new Map(),
@@ -221,7 +222,7 @@ export class SupervisionBridge {
     this.invalidate(control.sessionID, "control");
     // Queue the Off notification even though it no longer retains the session.
     const lane = this.#lane(control);
-    lane.control = control;
+    lane.controls.set(control.controlId, control);
     lane.settled.delete(control.controlId);
     this.refreshControls();
     this.#lanes.set(laneKey(lane.source, lane.pluginId, lane.sessionID), lane);
@@ -401,11 +402,11 @@ export class SupervisionBridge {
       this.#work.delete(work);
       lane.running = undefined;
       const owner = this.#owners.get(pluginKey(lane.source, lane.pluginId));
-      if (lane.dirty && owner?.current() && owner !== authority) {
+      if (lane.dirty && owner?.current()) {
         this.#schedule(lane);
       }
       if (
-        !this.#watches.has(lane.sessionID) && !lane.control &&
+        !this.#watches.has(lane.sessionID) && !lane.controls.size &&
         !lane.resolved.size
       ) {
         const key = laneKey(lane.source, lane.pluginId, lane.sessionID);
@@ -435,8 +436,7 @@ export class SupervisionBridge {
   async #drain(lane: Lane, authority: PluginAuthority): Promise<void> {
     while (lane.dirty && this.#active(authority)) {
       lane.dirty = false;
-      if (lane.control) {
-        const control = lane.control;
+      for (const [id, control] of lane.controls) {
         await this.#send(lane, authority, "control.changed", {
           controlID: control.controlId,
           sessionID: lane.sessionID,
@@ -445,7 +445,7 @@ export class SupervisionBridge {
           baselineTerminal: control.baselineTerminal,
           at: this.#now(),
         });
-        if (lane.control === control) lane.control = undefined;
+        if (lane.controls.get(id) === control) lane.controls.delete(id);
       }
       for (const [key, event] of lane.resolved) {
         await this.#send(lane, authority, "prompt.resolved", event);
@@ -488,7 +488,8 @@ export class SupervisionBridge {
         // A terminal can arrive while a runEnded callback is in flight. Its
         // ordered runEnded must reach this Worker before its settled callback.
         if (
-          value.terminal! > lane.through || lane.control || lane.resolved.size
+          value.terminal! > lane.through || lane.controls.size ||
+          lane.resolved.size
         ) continue;
         if (value.terminal! <= control.baselineTerminal) continue;
         const policyRevision = this.#policy(lane.source, lane.pluginId);

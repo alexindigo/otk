@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 // Trusted, deliberately tiny bootstrap: no application, store or npm dependencies.
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { PluginHook } from "./manifest.ts";
 import {
   type HostMessage,
@@ -24,6 +25,7 @@ const replies = new Map<
 >();
 const disposers: (() => void | Promise<void>)[] = [];
 const timers = new Set<ReturnType<typeof setTimeout>>();
+const callback = new AsyncLocalStorage<number>();
 let sequence = 0, active = false, initialized = false;
 
 function send(message: WorkerMessage): void {
@@ -34,7 +36,7 @@ function call<T>(operation: WorkerOperation, args: unknown[]): Promise<T> {
   const id = ++sequence;
   return new Promise<T>((resolve, reject) => {
     replies.set(id, { resolve: (value) => resolve(value as T), reject });
-    send({ type: "rpc", id, operation, args });
+    send({ type: "rpc", id, callbackID: callback.getStore(), operation, args });
   });
 }
 function managedTimer(
@@ -192,7 +194,7 @@ async function dispatch(
   if (!active) return;
   try {
     for (const handler of handlers.get(message.hook) ?? []) {
-      await handler(message.payload);
+      await callback.run(message.id, () => handler(message.payload));
     }
     if (active) send({ type: "done", id: message.id, ok: true });
   } catch {

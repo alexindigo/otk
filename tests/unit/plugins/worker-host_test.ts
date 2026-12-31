@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
 import { join, toFileUrl } from "@std/path";
-import { PluginCatalog } from "../../../core/plugins/catalog.ts";
+import {
+  approveUserPlugin,
+  PluginCatalog,
+} from "../../../core/plugins/catalog.ts";
 import {
   type PluginAuthority,
   type PluginClock,
@@ -265,6 +268,7 @@ test("real Worker cannot read env, network, outside files, write, run, sys, ffi 
       };
       await ctx.sessionData.set("result", result);
       ctx.hooks.on("session.settled", async event => {
+        await Promise.resolve();
         await ctx.sessionData.set(event.sessionID, event.order);
       });
       ctx.register(() => {});
@@ -280,9 +284,17 @@ test("real Worker cannot read env, network, outside files, write, run, sys, ffi 
   const catalog = new PluginCatalog(state, builtins),
     observer = statusObserver();
   const seen: unknown[][] = [];
+  const callbackIDs: (number | undefined)[] = [];
   const host = new PluginHost({
     catalog,
     ...observer,
+    workerFactory(url, options) {
+      const worker = new Worker(url, options);
+      worker.addEventListener("message", ({ data }) => {
+        if (data.type === "rpc") callbackIDs.push(data.callbackID);
+      });
+      return worker;
+    },
     rpc(method, args, authority) {
       assert(authority.current());
       assertEquals(authority.pluginId, "example");
@@ -307,6 +319,10 @@ test("real Worker cannot read env, network, outside files, write, run, sys, ffi 
       }, "s"),
     ]);
     assertEquals(seen.slice(1).map((args) => args[2]), [1, 2]);
+    assertEquals(callbackIDs[0], undefined); // Activation is a separate scope.
+    assert(callbackIDs[1] !== undefined);
+    assert(callbackIDs[2] !== undefined);
+    assert(callbackIDs[1] !== callbackIDs[2]);
     const probe = await sandboxProbe(state);
     assertEquals(probe, { allowed: true, positive: true, denied: true });
     assertEquals(
@@ -408,6 +424,122 @@ test("heartbeat and callback silence revoke authority, restart with backoff, fen
   assert(workers.every((worker) => worker.terminated));
 });
 
+for (const peerWaits of [false, true]) {
+  test(`callback A times out independently of session B's ${peerWaits ? "host RPC wait" : "completed hooks"}`, async () => {
+    const state = await tempDir("plugin-independent-deadlines-");
+    const builtins = join(state, "builtins");
+    await writePlugin(builtins);
+    const catalog = new PluginCatalog(state, builtins);
+    const clock = new Clock(),
+      worker = new FakeWorker(),
+      observer = statusObserver();
+    const gate = Promise.withResolvers<void>();
+    const host = new PluginHost({
+      catalog,
+      clock,
+      ...observer,
+      workerFactory: () => worker,
+      rpc: () => gate.promise,
+    });
+    try {
+      await host.start((await catalog.discover())[0]);
+      await observer.next("ready");
+      worker.complete = false;
+      const a = host.dispatch("builtin", "example", "session.settled", {}, "A");
+      const rejectedA = assertRejects(() => a, Error, "retired");
+      await Promise.resolve();
+      await Promise.resolve();
+      worker.complete = true;
+      await host.dispatch("builtin", "example", "session.settled", {}, "B");
+      clock.advance(5000);
+      worker.complete = !peerWaits;
+      const b = host.dispatch("builtin", "example", "session.settled", {}, "B");
+      const joinedB = peerWaits ? assertRejects(() => b, Error, "retired") : b;
+      await Promise.resolve();
+      await Promise.resolve();
+      if (peerWaits) {
+        const event = worker.messages.findLast((message) =>
+          message.type === "event"
+        )!;
+        worker.send({
+          type: "rpc",
+          id: 100,
+          callbackID: event.id,
+          operation: "sessionData.get",
+          args: ["B"],
+        });
+      } else await joinedB;
+      clock.advance(5000);
+      await rejectedA;
+      await joinedB;
+      assertEquals(host.statuses()[0].status, "degraded");
+      assert(worker.terminated);
+    } finally {
+      gate.resolve();
+      await host.close();
+    }
+    assertEquals(clock.timers.size, 0);
+  });
+}
+
+test("a callback resumes only its remaining silence budget after its own host RPC", async () => {
+  const state = await tempDir("plugin-remaining-deadline-");
+  const builtins = join(state, "builtins");
+  await writePlugin(builtins);
+  const catalog = new PluginCatalog(state, builtins);
+  const clock = new Clock(),
+    worker = new FakeWorker(),
+    observer = statusObserver();
+  const gate = Promise.withResolvers<void>();
+  const host = new PluginHost({
+    catalog,
+    clock,
+    ...observer,
+    workerFactory: () => worker,
+    rpc: () => gate.promise,
+  });
+  try {
+    await host.start((await catalog.discover())[0]);
+    await observer.next("ready");
+    worker.complete = false;
+    const event = host.dispatch(
+      "builtin",
+      "example",
+      "session.settled",
+      {},
+      "s",
+    );
+    const rejected = assertRejects(() => event, Error, "retired");
+    await Promise.resolve();
+    await Promise.resolve();
+    clock.advance(4000);
+    const message = worker.messages.findLast((message) =>
+      message.type === "event"
+    )!;
+    worker.send({
+      type: "rpc",
+      id: 100,
+      callbackID: message.id,
+      operation: "sessionData.get",
+      args: ["s"],
+    });
+    clock.advance(20_000);
+    assertEquals(host.statuses()[0].status, "ready");
+    gate.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    clock.advance(5999);
+    assertEquals(host.statuses()[0].status, "ready");
+    clock.advance(1);
+    await rejected;
+    assert(worker.terminated);
+  } finally {
+    gate.resolve();
+    await host.close();
+  }
+  assertEquals(clock.timers.size, 0);
+});
+
 test("callback deadline excludes host RPC wait and close immediately revokes then joins host work", async () => {
   const state = await tempDir("plugin-rpc-wait-"),
     builtins = join(state, "builtins");
@@ -447,6 +579,9 @@ test("callback deadline excludes host RPC wait and close immediately revokes the
     worker.send({
       type: "rpc",
       id: 5,
+      callbackID: worker.messages.findLast((message) =>
+        message.type === "event"
+      )!.id,
       operation: "sessionData.get",
       args: ["s"],
     });
@@ -457,8 +592,15 @@ test("callback deadline excludes host RPC wait and close immediately revokes the
     assert(!authority.current());
     assert(authority.signal.aborted);
     assertEquals(host.close(), closing);
+    let closed = false;
+    void closing.then(() => {
+      closed = true;
+    });
+    await Promise.resolve();
+    assertEquals(closed, false);
     release();
     await closing;
+    assertEquals(closed, true);
     await rejected;
     assert(worker.terminated);
     assertEquals(
@@ -476,7 +618,8 @@ test("user Worker fails closed on inconclusive probe without affecting embedded 
   const state = await tempDir("plugin-probe-denied-"),
     builtins = join(state, "builtins");
   await writePlugin(builtins);
-  await writePlugin(join(state, "plugins"));
+  const directory = await writePlugin(join(state, "plugins"), "user-example");
+  const { digest } = await approveUserPlugin(directory, state);
   const catalog = new PluginCatalog(state, builtins),
     workers: FakeWorker[] = [];
   let probes = 0;
@@ -498,14 +641,17 @@ test("user Worker fails closed on inconclusive probe without affecting embedded 
     },
   });
   try {
-    const entries = await catalog.discover();
+    const entries = await catalog.discover((source) =>
+      source === "user" ? { enabled: true, approvedDigest: digest } : undefined
+    );
+    assertEquals((await catalog.prepare(entries[1])).source, "user");
     await host.start(entries[1]);
     assertEquals(host.statuses()[0].status, "failed");
     assertEquals(workers.length, 0);
     await host.start(entries[0]);
     assertEquals(workers.length, 1);
     assertEquals(probes, 1);
-    await host.stop("user", "example");
+    await host.stop("user", "user-example");
     await host.start(entries[1]);
     assertEquals(probes, 1);
     await assertRejects(() => host.start(entries[1]), Error, "already started");

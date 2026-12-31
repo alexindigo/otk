@@ -22,9 +22,7 @@ export default function PluginsSettings(
         <p>Plugins could not be loaded.</p>
         <ActionButton
           action={fittedActionControl(() => ({
-            run: () => {
-              void props.owner.refresh();
-            },
+            run: () => props.owner.refresh(),
           }))}
           tooltip="Plugins - retry loading this server's plugin catalog."
         >

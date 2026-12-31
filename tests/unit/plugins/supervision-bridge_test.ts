@@ -663,6 +663,80 @@ test("a slow plugin/session is serialized without blocking another session or pl
   }
 });
 
+test("overlapping control changes preserve each control's final state while a callback is in flight", async () => {
+  const f = await fixture();
+  const gate = Promise.withResolvers<void>(),
+    entered = Promise.withResolvers<void>();
+  try {
+    f.control("s", { controlId: "second" });
+    f.bridge.refreshControls();
+    f.dispatch((event) => {
+      if (event.hook === "session.reconcile") {
+        entered.resolve();
+        return gate.promise;
+      }
+      return Promise.resolve();
+    });
+    f.start();
+    await entered.promise;
+    f.bridge.controlChanged(f.control("s", { enabled: false }));
+    f.bridge.controlChanged(
+      f.control("s", { controlId: "second", enabled: false }),
+    );
+    assertEquals(f.events("control.changed"), []);
+    gate.resolve();
+    await f.bridge.idle();
+    assertEquals(
+      f.events("control.changed").map(({ payload }) => [
+        payload.controlID,
+        payload.on,
+      ]),
+      [["watch", false], ["second", false]],
+    );
+    assertEquals(f.bridge.retained(), []);
+  } finally {
+    gate.resolve();
+    await f.close();
+  }
+});
+
+test("same-owner notifications arriving in the drain completion gap are rescheduled", async () => {
+  const f = await fixture();
+  try {
+    f.start();
+    await f.bridge.idle();
+    f.dispatch((event) => {
+      if (event.hook === "control.changed") {
+        // Resume #send and #drain before delivering this independent receipt,
+        // but before the scheduled work's catch/finally clears lane.running.
+        queueMicrotask(() =>
+          queueMicrotask(() =>
+            queueMicrotask(() =>
+              f.bridge.promptResolved("builtin", "example", {
+                sessionID: "s",
+                terminal: 10,
+                occurrenceKey: "late",
+                state: "withdrawn",
+                at: 124,
+              })
+            )
+          )
+        );
+      }
+      return Promise.resolve();
+    });
+    f.bridge.controlChanged(f.control("s", { enabled: false }));
+    await f.bridge.idle();
+    assertEquals(
+      f.events("prompt.resolved").map(({ payload }) => payload.occurrenceKey),
+      ["late"],
+    );
+    assertEquals(f.diagnostics, []);
+  } finally {
+    await f.close();
+  }
+});
+
 test("a terminal arriving during a slow runEnded is dispatched before its own settled event", async () => {
   const f = await fixture(),
     gate = Promise.withResolvers<void>(),

@@ -154,12 +154,13 @@ export class PluginWorkerActions {
           message.role === "user"
         );
         if (latest?.role === "user") {
+          const current = session.selection;
           session = {
             ...session,
             selection: {
-              agent: latest.agent,
-              model: latest.model,
-              variant: latest.variant,
+              agent: current?.agent ?? latest.agent,
+              model: current?.model ?? latest.model,
+              variant: current?.model ? current.variant : latest.variant,
             },
           };
         }

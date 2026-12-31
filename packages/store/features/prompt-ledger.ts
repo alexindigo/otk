@@ -63,7 +63,8 @@ export interface LedgerRow<S extends StoredLedgerState = StoredLedgerState> {
   kind: "prompt" | "command" | "shell";
   createdAt: number;
   fingerprint: string;
-  /** Present while the ledger keeps the prompt's input. */
+  /** Present while the ledger keeps the prompt's input. Automation accepted
+   * after an uncertain handoff can already have released it. */
   payloadRef: string | null;
   state: S;
   branchScope: string | null;

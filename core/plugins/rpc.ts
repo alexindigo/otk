@@ -135,7 +135,14 @@ export type WorkerMessage =
   | { type: "ready" }
   | { type: "pong"; id: number }
   | { type: "done"; id: number; ok: boolean }
-  | { type: "rpc"; id: number; operation: WorkerOperation; args: unknown[] }
+  | {
+    type: "rpc";
+    id: number;
+    /** Set by the trusted bootstrap's async callback scope, not session args. */
+    callbackID?: number;
+    operation: WorkerOperation;
+    args: unknown[];
+  }
   | { type: "probe-result"; positive: boolean; denied: boolean }
   | { type: "deactivated" }
   | { type: "failure" };
@@ -177,6 +184,8 @@ export function validWorkerMessage(value: unknown): value is WorkerMessage {
       return Number.isSafeInteger(value.id) && typeof value.ok === "boolean";
     case "rpc":
       return Number.isSafeInteger(value.id) &&
+        (value.callbackID === undefined ||
+          Number.isSafeInteger(value.callbackID)) &&
         methods.has(String(value.operation)) && Array.isArray(value.args);
     case "probe-result":
       return typeof value.positive === "boolean" &&

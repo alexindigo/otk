@@ -1382,7 +1382,9 @@ export class PromptLedger implements FrameSource {
     if (same(next, row.state) && !boundary?.bind) return false;
     return this.#store.db.write((scope) => {
       const changed = this.#store.apply(row, next, {
-        release: ledgerFinal(next) ||
+        // Native acceptance never reacquires an automation payload released
+        // during uncertainty; its attribution and receipt remain durable.
+        release: row.payloadRef === null || ledgerFinal(next) ||
           !!row.automation && automationReleasesPayload(next),
         ...boundary,
       }, scope);

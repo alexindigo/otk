@@ -71,7 +71,7 @@ function control(value: unknown): ComposerControl {
   if (
     typeof item.id !== "string" || !pluginIDPattern.test(item.id) ||
     item.kind !== "toggle" || item.slot !== "composer.settings" ||
-    item.after !== "owner" || item.icon !== "baby"
+    item.after !== "owner" || item.icon !== "baby" || item.rootOnly !== true
   ) {
     throw new TypeError("Invalid composer control");
   }
@@ -82,7 +82,7 @@ function control(value: unknown): ComposerControl {
     after: item.after,
     icon: item.icon,
     label: text(item.label, 80),
-    rootOnly: flag(item.rootOnly, false),
+    rootOnly: true,
     requiresSettlement: flag(item.requiresSettlement, false),
   };
 }

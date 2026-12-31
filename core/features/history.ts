@@ -83,9 +83,6 @@ export function register(
       messageID: text(p, "messageID")!,
     }),
     handler: async (ctx, p) => {
-      if (origins?.originsByMessageIDs([p.messageID]).has(p.messageID)) {
-        return null;
-      }
       const target = ctx.sessionTarget(p.sessionID);
       const entry = await capability(target, "history").entry(
         p.sessionID,

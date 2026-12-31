@@ -2,8 +2,8 @@
 import { type ComponentProps, For, Show } from "solid-js";
 import PluginControlButton from "../../PluginControlButton.tsx";
 import {
-  inlinePluginControls,
   type SessionPluginControl,
+  visiblePluginControls,
 } from "../../plugin-control.ts";
 import PermissionsToggle from "../../../features/prompt/approvals.tsx";
 import OwnerIndicator from "../../OwnerIndicator.tsx";
@@ -46,7 +46,7 @@ export default function SettingsGroup(props: {
         )}
       </Show>
       <For
-        each={inlinePluginControls(props.pluginControls ?? [])}
+        each={visiblePluginControls(props.pluginControls ?? [])}
         keyed={(item) => `${item.source}:${item.pluginId}:${item.controlId}`}
       >
         {(control) => (
