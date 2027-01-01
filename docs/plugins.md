@@ -195,7 +195,10 @@ can invalidate a decision.
 
 State compare-and-swap, durable effect identity and prompt ledger admission
 share one transaction. Refused admission rolls back state. Duplicate prompt
-decisions for the same control/terminal reuse the existing message identity; an
+decisions for the same control/terminal reuse the existing message identity; if
+`expectedRevision` is stale on a duplicate decision, the host returns
+`{ ok: true, revision, messageID }` with the current revision and existing
+message identity without writing `statePatch` or returning `conflict`. An
 expired or failed effect is not re-sent. Accepted admission is not proof of
 native delivery: observe `prompt.resolved` or reconciliation. Automation is
 attributed to the plugin, uses the session's native selection, and expires when
