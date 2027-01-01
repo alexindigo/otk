@@ -570,6 +570,18 @@ export function shouldConcludeObservedAbsence(state: LedgerState): boolean {
   return state.phase === "accepted" && state.evidence === "native-inbox";
 }
 
+/** A reported native promotion always takes precedence over a stale absent
+ * check read, preventing terminal failure on a prompt that already started. */
+export function reconcileCheckedEvidence(
+  evidence: PromptEvidence,
+  messageID: string,
+  promoted: boolean,
+): PromptEvidence {
+  return promoted && evidence.state === "absent"
+    ? { state: "present", receipt: { messageID, state: "started" } }
+    : evidence;
+}
+
 /** Human Stop keeps human drafts for durable Recall; automation retires as
  * natively cancelled and is never reclassified as a user draft. */
 export function stopCancelledFact(
@@ -1728,6 +1740,25 @@ export class PromptLedger implements FrameSource {
       current.createdAt === row.createdAt;
   }
 
+  #reportedPromotion(id: OutboxID, target?: SessionTarget): boolean {
+    let resolved = target;
+    if (!resolved) {
+      try {
+        resolved = this.rpc.context.sessionTarget(id.sessionID);
+      } catch {
+        return false;
+      }
+    }
+    if (resolved.available === false) return false;
+    return reportedPromotion(
+      reportedReads(resolved.harness.core)?.deliveryFor({
+        session: id.sessionID as SessionID,
+        correlation: id.messageID,
+      }),
+      id.messageID,
+    );
+  }
+
   async #checkSubmission(
     id: OutboxID,
     signal: AbortSignal,
@@ -1737,15 +1768,34 @@ export class PromptLedger implements FrameSource {
     const eligibility = checkSubmissionEligibility(row?.state);
     if (eligibility !== "check") return { state: eligibility };
     const current = AbortSignal.any([signal, this.#stop.signal]);
+    if (this.#reportedPromotion(id)) {
+      current.throwIfAborted();
+      const promotedEvidence: PromptEvidence = {
+        state: "present",
+        receipt: { messageID: id.messageID, state: "started" },
+      };
+      if (row) {
+        if (!this.#sameObservation(row)) return { state: "unavailable" };
+        this.#observed(row, promotedEvidence);
+      } else if (this.#store.get(id.sessionID, id.messageID)) {
+        return { state: "unavailable" };
+      }
+      return promotedEvidence;
+    }
     const evidence = await wait(this.#exactEvidence(id, current));
     current.throwIfAborted();
+    const resolved = reconcileCheckedEvidence(
+      evidence,
+      id.messageID,
+      this.#reportedPromotion(id),
+    );
     if (row) {
       if (!this.#sameObservation(row)) return { state: "unavailable" };
-      this.#observed(row, evidence);
+      this.#observed(row, resolved);
     } else if (this.#store.get(id.sessionID, id.messageID)) {
       return { state: "unavailable" };
     }
-    return evidence;
+    return resolved;
   }
 
   /** Exact native evidence for one record. Unsupported or unavailable reads
@@ -1828,15 +1878,7 @@ export class PromptLedger implements FrameSource {
 
   async #observeExact(row: Row, target: SessionTarget) {
     const signal = this.#stop.signal;
-    const deliveryReported = () =>
-      reportedPromotion(
-        reportedReads(target.harness.core)?.deliveryFor({
-          session: row.sessionID as SessionID,
-          correlation: row.messageID,
-        }),
-        row.messageID,
-      );
-    if (deliveryReported()) {
+    if (this.#reportedPromotion(row, target)) {
       signal.throwIfAborted();
       if (this.#sameObservation(row)) {
         this.#apply(row, { type: "started", evidence: "native-promotion" });
@@ -1847,7 +1889,7 @@ export class PromptLedger implements FrameSource {
     signal.throwIfAborted();
     if (!this.#sameObservation(row)) return;
     if (evidence.state === "absent") {
-      if (deliveryReported()) {
+      if (this.#reportedPromotion(row, target)) {
         this.#apply(row, { type: "started", evidence: "native-promotion" });
         return;
       }

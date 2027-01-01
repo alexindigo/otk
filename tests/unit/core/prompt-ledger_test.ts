@@ -38,6 +38,7 @@ import {
   observedAbsenceFact,
   PromptLedger,
   receiptFact,
+  reconcileCheckedEvidence,
   remembersBlocker,
   reportedPromotion,
   retainedOutboxRejection,
@@ -2315,4 +2316,136 @@ test("2.461: Stop cancels mixed human and automation accepted rows while keeping
     await app.rpc.prepare("session.outbox.stopped", { sessionID }).run(),
     [humanAccepted, humanLocal],
   );
+});
+
+test("2.461: reconcileCheckedEvidence gives reported promotion precedence over stale absent reads", () => {
+  const messageID = "msg_2461r100000000000000";
+  const started: PromptEvidence = {
+    state: "present",
+    receipt: { messageID, state: "started" },
+  };
+  const queued: PromptEvidence = {
+    state: "present",
+    receipt: { messageID, state: "queued" },
+  };
+  assertEquals(
+    reconcileCheckedEvidence({ state: "absent" }, messageID, true),
+    started,
+  );
+  assertEquals(
+    reconcileCheckedEvidence({ state: "absent" }, messageID, false),
+    { state: "absent" },
+  );
+  for (const promoted of [false, true]) {
+    assertEquals(
+      reconcileCheckedEvidence(queued, messageID, promoted),
+      queued,
+    );
+    assertEquals(
+      reconcileCheckedEvidence(started, messageID, promoted),
+      started,
+    );
+    assertEquals(
+      reconcileCheckedEvidence({ state: "unavailable" }, messageID, promoted),
+      { state: "unavailable" },
+    );
+    assertEquals(
+      reconcileCheckedEvidence({ state: "unsupported" }, messageID, promoted),
+      { state: "unsupported" },
+    );
+  }
+});
+
+test("2.461: explicit session.outbox.check honors reported promotion before and during exact reads", async () => {
+  const sessionID = "tstv1-check-promotion";
+  const preReportedID = "msg_2461cp10000000000000";
+  const midFlightID = "msg_2461cp20000000000000";
+  const midFlightUnknownID = "msg_2461cp30000000000000";
+  const reported = new Set<string>([preReportedID]);
+  const reads: string[] = [];
+  const gates = new Map<string, PromiseWithResolvers<PromptEvidence>>();
+  const startedReads = new Map<string, PromiseWithResolvers<void>>();
+  for (const id of [midFlightID, midFlightUnknownID]) {
+    gates.set(id, Promise.withResolvers<PromptEvidence>());
+    startedReads.set(id, Promise.withResolvers<void>());
+  }
+
+  await using app = await composed(v2, () => {
+    throw Error("unused");
+  }, {
+    prompt: {
+      delivery: v2,
+      prompt: () => Promise.reject(Error("unused")),
+      abort: () => Promise.resolve(),
+      checkSubmission: (_sid, mid) => {
+        reads.push(mid);
+        startedReads.get(mid)?.resolve();
+        return gates.get(mid)?.promise ?? Promise.resolve({ state: "absent" });
+      },
+    },
+  });
+  bindReportedReads(app.native.core, () =>
+    ({
+      deliveryFor: (
+        { correlation }: { session: string; correlation: string },
+      ) =>
+        reported.has(correlation)
+          ? { message: correlation, state: "started" }
+          : undefined,
+    }) as unknown as ReportedReads);
+
+  for (
+    const [messageID, state] of [
+      [preReportedID, { phase: "accepted", evidence: "native-inbox" }],
+      [midFlightID, { phase: "accepted", evidence: "native-inbox" }],
+      [midFlightUnknownID, { phase: "unknown", evidence: "no-receipt" }],
+    ] as const
+  ) {
+    await app.rpc.prepare("session.outbox.enqueue", {
+      sessionID,
+      messageID,
+      mode: "normal",
+      parts: [{ kind: "text", text: messageID }],
+    }).run();
+    app.store.apply(app.store.get(sessionID, messageID)!, state, {
+      release: false,
+    });
+  }
+
+  // Reported promotion already present before #exactEvidence beats absence without native read.
+  assertEquals(
+    await app.rpc.prepare("session.outbox.check", {
+      sessionID,
+      messageID: preReportedID,
+    }).run(),
+    {
+      state: "present",
+      receipt: { messageID: preReportedID, state: "started" },
+    },
+  );
+  assertEquals(reads, []);
+  assertEquals(app.store.get(sessionID, preReportedID)?.state, {
+    phase: "started",
+    evidence: "native-promotion",
+  });
+
+  // Promotion reported while #exactEvidence is in flight beats stale absent for accepted and unknown rows.
+  for (const messageID of [midFlightID, midFlightUnknownID]) {
+    const checking = app.rpc.prepare("session.outbox.check", {
+      sessionID,
+      messageID,
+    }).run();
+    await startedReads.get(messageID)!.promise;
+    reported.add(messageID);
+    gates.get(messageID)!.resolve({ state: "absent" });
+    assertEquals(await checking, {
+      state: "present",
+      receipt: { messageID, state: "started" },
+    });
+    assertEquals(app.store.get(sessionID, messageID)?.state, {
+      phase: "started",
+      evidence: "native-promotion",
+    });
+  }
+  assertEquals(reads, [midFlightID, midFlightUnknownID]);
 });
