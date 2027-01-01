@@ -13,6 +13,7 @@ import {
   mergeRehomedSelection,
   type PromptSelectionContext,
   resolveSessionSelectionContext,
+  shouldUseCatalogDefault,
 } from "../mod.ts";
 
 const first: ModelRef = { provider: "one", model: "shared" };
@@ -161,6 +162,9 @@ Deno.test("a pending session selection keeps catalog defaults out of the compose
     context: resolveSessionSelectionContext(undefined, undefined, true),
   };
   const unresolved = effectiveSelection(emptyDraft(), waiting);
+  assertEquals(unresolved.agent.value, undefined);
+  assertEquals(unresolved.agent.source, "absent");
+  assertEquals(unresolved.input.agent, undefined);
   assertEquals(unresolved.model.name, "Loading session model");
   assertEquals(unresolved.input.model, undefined);
   assertEquals(
@@ -168,9 +172,12 @@ Deno.test("a pending session selection keeps catalog defaults out of the compose
     undefined,
   );
   const explicit = effectiveSelection(
-    { ...emptyDraft(), model: second, variant: "high" },
+    { ...emptyDraft(), agent: "plan", model: second, variant: "high" },
     waiting,
   );
+  assertEquals(explicit.agent.value, "plan");
+  assertEquals(explicit.agent.source, "explicit");
+  assertEquals(explicit.input.agent, "plan");
   assertEquals(explicit.model.name, "Second model");
   assertEquals(explicit.input.model, second);
   assertEquals(explicit.input.variant, "high");
@@ -181,6 +188,26 @@ Deno.test("a pending session selection keeps catalog defaults out of the compose
     context: resolveSessionSelectionContext(undefined, {}),
   });
   assertEquals(settled.input.model, plain);
+});
+
+Deno.test("2.453b: shouldUseCatalogDefault gates catalog/agent defaults while pending", () => {
+  assertEquals(shouldUseCatalogDefault(true), false);
+  assertEquals(shouldUseCatalogDefault(false), true);
+  assertEquals(shouldUseCatalogDefault(undefined), true);
+  const waiting = {
+    ...context,
+    context: resolveSessionSelectionContext(undefined, undefined, true),
+  };
+  const pendingSelection = effectiveSelection(emptyDraft(), waiting);
+  assertEquals(pendingSelection.agent.value, undefined);
+  assertEquals(pendingSelection.agent.name, undefined);
+  assertEquals(pendingSelection.agent.source, "absent");
+  const settledSelection = effectiveSelection(emptyDraft(), {
+    ...context,
+    context: resolveSessionSelectionContext(undefined, {}),
+  });
+  assertEquals(settledSelection.agent.value, "build");
+  assertEquals(settledSelection.agent.source, "configured");
 });
 
 Deno.test("provider display identity comes from one catalog projection across every selection source", () => {

@@ -137,6 +137,7 @@ import {
   bridgeGapRun,
   projectRenderableTranscriptRows,
   stagedRevertRevealKey,
+  transcriptRowMeasurementKey,
 } from "./transcript-rows.ts";
 import { transcriptOpeningReady } from "./transcript-opening.ts";
 import {
@@ -1455,6 +1456,11 @@ export default function SessionView(props: {
                                     <VirtualList
                                       keys={displayKeys()}
                                       anchorable={(key) => !gapKey(key)}
+                                      remapAnchor={(key) =>
+                                        turnPathRevealOwner(
+                                          turnPathCollapse(),
+                                          key,
+                                        )}
                                       openingReady={transcriptOpeningReady({
                                         loading: props.loading,
                                         continuity: props.continuity,
@@ -1478,13 +1484,16 @@ export default function SessionView(props: {
                                           isRealPrompt(message);
                                       }}
                                       measurementKey={(key) =>
-                                        gapKey(key)
-                                          ? key
-                                          : `${key}:${
-                                            recordGroups().revisions[key] ?? 0
-                                          }:${
-                                            footerCompletion(key)?.revision ?? 0
-                                          }`}
+                                        transcriptRowMeasurementKey({
+                                          key,
+                                          isGap: gapKey(key),
+                                          recordRevision:
+                                            recordGroups().revisions[key] ?? 0,
+                                          completionRevision:
+                                            footerCompletion(key)?.revision ??
+                                              0,
+                                          collapse: turnPathCollapse(),
+                                        })}
                                       label={transcriptWindow}
                                       viewport={() => list}
                                       samples={[{

@@ -10,6 +10,7 @@ import {
   createPlugins,
   joinPluginControls,
   pluginChoiceKey,
+  shouldClearPluginControlsOnWelcome,
 } from "../plugins.ts";
 import type { SidecarConnection } from "../connection.ts";
 import { promptView } from "../prompt-view.ts";
@@ -297,4 +298,77 @@ Deno.test("plugin source labels are projected by promptView for ledger and histo
     undefined,
   );
   assertEquals(promptView({ text: "ordinary" }).origin, undefined);
+});
+
+Deno.test("2.453b: shouldClearPluginControlsOnWelcome clears only on unsupported or principal switch", () => {
+  assertEquals(
+    shouldClearPluginControlsOnWelcome({
+      supported: false,
+      previousPrincipal: "alice",
+      nextPrincipal: "alice",
+    }),
+    true,
+  );
+  assertEquals(
+    shouldClearPluginControlsOnWelcome({
+      supported: true,
+      previousPrincipal: undefined,
+      nextPrincipal: "alice",
+    }),
+    false,
+  );
+  assertEquals(
+    shouldClearPluginControlsOnWelcome({
+      supported: true,
+      previousPrincipal: "alice",
+      nextPrincipal: "alice",
+    }),
+    false,
+  );
+  assertEquals(
+    shouldClearPluginControlsOnWelcome({
+      supported: true,
+      previousPrincipal: "alice",
+      nextPrincipal: "bob",
+    }),
+    true,
+  );
+});
+
+Deno.test("2.453b: same-principal welcome reconnect retains controls and accepts post-restart lower revisions", async () => {
+  const f = fixture();
+  f.model.receive(welcome(true, "local"));
+  f.model.receive({ t: "plugins.snapshot", ...catalog, revision: 5 });
+  f.model.receive({ ...controls(3, true), catalogRevision: 5 });
+  f.calls.shift()!.resolve({ ...catalog, revision: 5 });
+  await tick();
+  assertEquals(f.model.controls(sessionID).length, 1);
+  assertEquals(f.model.controls(sessionID)[0].on, true);
+
+  // Reconnect with same principal: Babysitter button stays mounted while refreshing.
+  f.model.receive(welcome(true, "local"));
+  assertEquals(f.model.catalog.tag, "ready");
+  assertEquals(f.model.controls(sessionID).length, 1);
+  assertEquals(f.model.controls(sessionID)[0].on, true);
+
+  // Server restarted with lower catalog revision (1 < 5) and lower control revision (0 < 3).
+  const refreshCall = f.calls.shift()!;
+  assertEquals(refreshCall.method, "plugins.list");
+  refreshCall.resolve({ ...catalog, revision: 1 });
+  await tick();
+  assert(f.model.catalog.tag === "ready");
+  assertEquals(f.model.catalog.value.revision, 1);
+  // Previous controls remain visible until the new epoch's controls frame arrives.
+  assertEquals(f.model.controls(sessionID).length, 1);
+
+  f.model.receive({ ...controls(0, false), catalogRevision: 1 });
+  assertEquals(f.model.controls(sessionID).length, 1);
+  assertEquals(f.model.controls(sessionID)[0].on, false);
+  assertEquals(f.model.controls(sessionID)[0].revision, 0);
+
+  // Unsupported welcome clears immediately.
+  f.model.receive(welcome(false, "local"));
+  assertEquals(f.model.catalog.tag, "unsupported");
+  assertEquals(f.model.controls(sessionID), []);
+  f.model.stop();
 });
