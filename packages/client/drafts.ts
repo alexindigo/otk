@@ -284,6 +284,17 @@ export function consumeSentDraftSelection(
 
 export const draftHasInput = (draft: Readonly<Draft>) =>
   !!draft.input || draft.chips.length > 0 || !!draft.editor;
+
+/** Whether a draft has meaningful unsent content (non-whitespace text or
+ * attached chips/files), excluding whitespace-only text and selection-only state. */
+export function draftHasUnsentContent(draft: Readonly<Draft>): boolean {
+  if (draft.input.trim().length > 0 || draft.chips.length > 0) return true;
+  if (draft.editor) {
+    if (draft.editor.text.trim().length > 0) return true;
+    if ((draft.editor.chips?.length ?? 0) > 0) return true;
+  }
+  return false;
+}
 const isReading = (draft: Draft) => draft.chips.some((chip) => chip.pending);
 
 /** Recall adds the captured content before the current draft. Inline chip
@@ -391,6 +402,7 @@ export interface Drafts {
   adoptLegacySends(): void;
   orphanRecoveries(): readonly DraftRecovery[];
   serverKeys(sidecarId: string): string[];
+  unsentKeys(sidecarId?: string): string[];
   /** Move draft state and prompt custody in place, preserving messageID and retainedFrom. */
   rehome?(fromKey: string, toKey: string): boolean;
   /** Destructive consent can release only this version of the key's custody. */
@@ -406,6 +418,7 @@ export function createDrafts(
     savePrompts?(records: readonly PromptRecord[]): void;
     /** Sends sealed for the wire, kept across tabs (addendum 6). */
     durablePrompts?: import("./prompt-record.ts").DurableSends;
+    onDrop?(key: string): void;
   },
 ): Drafts {
   const values = new Map<string, DraftOwner>();
@@ -754,6 +767,7 @@ export function createDrafts(
   const drop = (key: string) => {
     reverts.drop(key);
     prompts?.updateDraft(key, emptyDraft(), false);
+    attachments?.onDrop?.(key);
     if (values.delete(key)) changed();
   };
   function orphanPromptRecovery(row: LocalPromptRecord): DraftRecovery {
@@ -1060,6 +1074,25 @@ export function createDrafts(
     serverKeys(sidecarId) {
       const prefix = sessionKey(sidecarId, "");
       return [...values.keys()].filter((key) => key.startsWith(prefix));
+    },
+    unsentKeys(sidecarId) {
+      void store.state.revision;
+      const prefix = sidecarId === undefined
+        ? undefined
+        : sessionKey(sidecarId, "");
+      const result = new Set<string>();
+      for (const row of prompts?.snapshot() ?? []) {
+        if (row.phase !== "draft" || row.orphanSource) continue;
+        if (prefix !== undefined && !row.session.startsWith(prefix)) continue;
+        if (draftHasUnsentContent(row.content)) result.add(row.session);
+      }
+      for (const [key, owner] of values) {
+        if (result.has(key)) continue;
+        if (prefix !== undefined && !key.startsWith(prefix)) continue;
+        if (prompts?.draft(key)) continue;
+        if (draftHasUnsentContent(owner.draft)) result.add(key);
+      }
+      return [...result];
     },
     rehome(fromKey, toKey) {
       if (!fromKey || !toKey || fromKey === toKey) return false;

@@ -9,7 +9,12 @@ import type {
   SessionEvidence,
   TaskHelpers,
 } from "@otk/protocol";
-import { entityKey, ROLLUP_PRIORITY, rollupStatus } from "@otk/protocol";
+import {
+  entityKey,
+  parseEntityKey,
+  ROLLUP_PRIORITY,
+  rollupStatus,
+} from "@otk/protocol";
 import { createState, type StateFactory } from "./state.ts";
 import { type CollectionState, collectionState } from "./collection-state.ts";
 import { equalRecordContent } from "./reconcile-keyed.ts";
@@ -52,8 +57,33 @@ export interface EntityStateStore {
   stop(): void;
 }
 
+/** Merge client-owned unsent draft counts into a published entity state using
+ * the canonical rollup order without mutating server terminal counts. */
+export function applyUnsentDraftOverlay(
+  base: EntityState | undefined,
+  kind: EntityState["kind"],
+  id: string,
+  unsentDrafts: number,
+): EntityState | undefined {
+  if (unsentDrafts <= 0) return base;
+  const state = rollupStatus(base?.state, "dependencies");
+  if (!base) {
+    return {
+      ...presentedEntity(kind, id, state),
+      previous: "none",
+      unsentDrafts,
+    };
+  }
+  return {
+    ...base,
+    state,
+    unsentDrafts,
+  };
+}
+
 export function createEntityStateStore(o: {
   read: () => Readonly<Record<string, EntityState>> | undefined;
+  overlay?: () => ReadonlyMap<string, number> | undefined;
   factory?: StateFactory;
   /** The connection's reactive state; a lost link makes every state stale. */
   connected?: () => boolean;
@@ -71,7 +101,14 @@ export function createEntityStateStore(o: {
     Set<(keys: readonly string[] | "all") => void>
   >();
   let stale = false, stopped = false;
-  const read = (k: string) => o.read()?.[k];
+  const read = (k: string): EntityState | undefined => {
+    const base = o.read()?.[k];
+    const unsent = o.overlay?.()?.get(k) ?? 0;
+    if (unsent <= 0) return base;
+    const parsed = parseEntityKey(k);
+    if (!parsed) return base;
+    return applyUnsentDraftOverlay(base, parsed[0], parsed[1], unsent);
+  };
   const publish = (keys: readonly string[] | "all") => {
     for (const observer of observers) observer(keys);
     const groups = keys === "all"
@@ -87,7 +124,11 @@ export function createEntityStateStore(o: {
       const transitions: EntityTransition[] = [];
       const changed: string[] = [];
       const names = keys === "all"
-        ? new Set([...known.keys(), ...Object.keys(o.read() ?? {})])
+        ? new Set([
+          ...known.keys(),
+          ...Object.keys(o.read() ?? {}),
+          ...(o.overlay?.()?.keys() ?? []),
+        ])
         : keys;
       for (const k of names) {
         const value = read(k),
@@ -145,7 +186,21 @@ export function createEntityStateStore(o: {
       return read(k);
     },
     *values() {
-      yield* Object.values(o.read() ?? {});
+      const base = o.read() ?? {};
+      const overlay = o.overlay?.();
+      const seen = new Set<string>();
+      for (const k of Object.keys(base)) {
+        seen.add(k);
+        const value = read(k);
+        if (value) yield value;
+      }
+      if (overlay) {
+        for (const k of overlay.keys()) {
+          if (seen.has(k)) continue;
+          const value = read(k);
+          if (value) yield value;
+        }
+      }
     },
     get isStale() {
       // Imperative observers can run inside an outer reactive transaction.
@@ -343,6 +398,51 @@ export const ENTITY_LABELS: Readonly<Record<ProjectStatus, string>> = {
   dependencies: "Running in terminal",
   none: "No known activity",
 };
+
+/** Describe an amber ("dependencies") state honestly from terminal and draft counts. */
+export function dependencyLabel(
+  dependencies = 0,
+  unsentDrafts = 0,
+  includeCount = true,
+): string {
+  const parts: string[] = [];
+  if (dependencies > 0) {
+    parts.push(
+      includeCount
+        ? `${ENTITY_LABELS.dependencies} (${dependencies})`
+        : ENTITY_LABELS.dependencies,
+    );
+  }
+  if (unsentDrafts > 0) {
+    parts.push(
+      includeCount && unsentDrafts > 1
+        ? `Unsent drafts (${unsentDrafts})`
+        : "Unsent draft",
+    );
+  }
+  return parts.length
+    ? parts.join(", ")
+    : includeCount
+    ? `${ENTITY_LABELS.dependencies} (0)`
+    : ENTITY_LABELS.dependencies;
+}
+
+/** Describe an entity's published lamp state honestly using its counts. */
+export function entityLabel(
+  store: EntityStateStore | undefined,
+  key: string | undefined,
+  includeCount = false,
+): string {
+  const state = lamp(store, key);
+  if (state !== "dependencies") return ENTITY_LABELS[state];
+  const entry = store && !store.isStale && key ? store.get(key) : undefined;
+  return dependencyLabel(
+    entry?.dependencies ?? 0,
+    entry?.unsentDrafts ?? 0,
+    includeCount,
+  );
+}
+
 export function label(state: ProjectStatus, _cause?: BlockedCause): string {
   return ENTITY_LABELS[state];
 }

@@ -29,6 +29,7 @@ import {
   type Disclosures,
   permissionActivityDisclosureScope,
 } from "./disclosure.ts";
+import { createDraftLocationStore } from "./draft-attention.ts";
 import { createDrafts, type DraftRecovery, type Drafts } from "./drafts.ts";
 import {
   operationFailure,
@@ -206,12 +207,33 @@ export function createClientRuntime(
       ),
     environment,
   ));
+  const refs: { drafts?: Drafts; navigation?: ShellNavigation } = {};
+  const draftLocations = createDraftLocationStore({
+    activeKeys: () => refs.drafts?.unsentKeys() ?? [],
+    onRestore: () => resources.syncDraftAttention?.("historical"),
+  });
   const resources = createServerResources({
     index,
     factory,
     error: (error) => navigation.fail(error),
     reportOperation: o.reportOperation,
     approvalStorage: storage,
+    draftAttention: {
+      unsentKeys: (id) => refs.drafts?.unsentKeys(id) ?? [],
+      location: (key) => draftLocations.get(key),
+      rememberLocation: (key, location) => draftLocations.set(key, location),
+      pruneLocations: (sidecarId, activeKeys) =>
+        draftLocations.prune(new Set(activeKeys), sessionKey(sidecarId, "")),
+      pendingDrafts: () =>
+        refs.navigation?.taskNavigation.allWaiting?.().map((item) => ({
+          id: item.id,
+          sidecarId: item.target.sidecarId,
+          directory: item.target.directory,
+          kind: item.target.kind,
+          taskID: item.target.kind === "task" ? item.target.taskID : undefined,
+          phase: item.phase,
+        })) ?? [],
+    },
     // Each server's cache keeps its principal in this environment's local
     // area and dates entries by its clock (the page database stays the
     // cache's own; without one it caches nothing).
@@ -343,6 +365,7 @@ export function createClientRuntime(
       area("localStorage"),
       `otk.held-sends.v1:${o.api.href}:`,
     ),
+    onDrop: (key) => draftLocations.delete(key),
     unavailable(file) {
       navigation.fail(
         new RequestFailure({
@@ -360,6 +383,8 @@ export function createClientRuntime(
       );
     },
   });
+  refs.drafts = drafts;
+  scope.add(drafts.subscribe(() => resources.syncDraftAttention?.("live")));
   const reload = createReload({
     factory,
     key: `otk.reload.v1:${o.api.href}`,
@@ -369,6 +394,7 @@ export function createClientRuntime(
     owners: {
       drafts,
       ...(drafts.promptReload ? { prompts: drafts.promptReload } : {}),
+      "draft-locations": draftLocations,
       connections: keyedReload({
         ids: () => sidecars.state.list.map(({ id }) => id),
         snapshot(id) {
@@ -569,6 +595,7 @@ export function createClientRuntime(
     environment: o.history,
     clientEnvironment: environment,
   });
+  refs.navigation = navigation;
   reload.register("helper-composer", navigation.composerReload);
   reload.register("draft-sessions", navigation.draftReload);
   const reconciliation = connectStorageReconciliation(sidecars);
@@ -622,6 +649,7 @@ export function createClientRuntime(
   void reload.ready.then(() => {
     upgradeLegacySends();
     reloadPrompts.read();
+    resources.syncDraftAttention?.("historical");
   });
   void reload.ready.then(reconcileRemovedServers).catch(navigation.fail);
   function upgradeLegacySends() {
@@ -702,6 +730,22 @@ export function createClientRuntime(
     selection: () => session.state.selection,
     sync: (p, input, selected) => resources.syncTabs(p, input, selected),
   }));
+  reactions.add({
+    read: () =>
+      JSON.stringify(
+        navigation.taskNavigation.allWaiting?.().map((item) => [
+          item.id,
+          item.phase,
+          item.target.sidecarId,
+          item.target.directory,
+          item.target.kind,
+          item.target.kind === "task" ? item.target.taskID : undefined,
+        ]) ?? [],
+      ),
+    apply: () => {
+      resources.syncDraftAttention?.("live");
+    },
+  });
   const desktop = o.desktop && createDesktopBridge({
     port: o.desktop,
     resources,

@@ -7,7 +7,7 @@ import type {
   TurnTiming,
 } from "@otk/protocol";
 import { derivedValue, entityKey, TurnTimingAccumulator } from "@otk/protocol";
-import type { EntityStateStore } from "./entity-state.ts";
+import { dependencyLabel, type EntityStateStore } from "./entity-state.ts";
 import {
   normalizedReplyAgent,
   timingExplanation,
@@ -93,7 +93,7 @@ export function helperPreview(session: EntityFacts["session"]): {
     : current.outcome === "failed"
     ? "Failed"
     : current.state === "dependencies"
-    ? "Running in terminal"
+    ? dependencyLabel(current.dependencies, current.unsentDrafts, false)
     : "Idle";
   return {
     title,

@@ -132,10 +132,12 @@ export function createProjectProjection(o: {
       p.input = undefined;
       const addedLive = !!p.record?.added &&
         (o.inboxReady ? o.inboxReady() : true);
+      const entity = o.entities?.()?.get(entityKey("project", directory));
       const present = !!(p.members.size || p.tasks.length || addedLive ||
         p.record?.inactive || p.discovered ||
         p.summary?.hasSessions || p.summary?.locationForms ||
         p.summary?.dependencies ||
+        (entity?.unsentDrafts ?? 0) > 0 ||
         (p.summary?.sessionCount ?? 0) > 0 ||
         p.summary && p.summary.hasSessions === undefined);
       if (!present && !p.tasks.length) {
@@ -454,12 +456,18 @@ export function createProjectProjection(o: {
       const stale = !!store?.isStale;
       const status = store ? entityState(store, key) : "none";
       const entity = store && !stale ? store.get(key) : undefined;
+      const dependencies = entity?.dependencies;
+      const unsentDrafts = entity?.unsentDrafts;
+      const timerStatus: ProjectStatus =
+        status === "dependencies" && !(dependencies ?? 0) &&
+          (unsentDrafts ?? 0) > 0
+          ? "none"
+          : status;
       if (!stale) {
         p.lastTimer = entity?.stateSince === undefined
           ? undefined
-          : { status, since: entity.stateSince };
+          : { status: timerStatus, since: entity.stateSince };
       }
-      const dependencies = entity?.dependencies;
       const unread = store ? emphasis(store, key) : false;
       const record = p.record;
       const archived = summary?.archived === true;
@@ -488,6 +496,7 @@ export function createProjectProjection(o: {
         p.row.status !== status ||
         p.row.section !== placement.section ||
         p.row.unread !== unread || p.row.dependencies !== dependencies ||
+        p.row.unsentDrafts !== unsentDrafts ||
         p.row.parentLabel !== parentLabel || p.row.displayName !== displayName
       ) {
         p.ids ??= [...p.members.keys()].join(" ");
@@ -507,6 +516,7 @@ export function createProjectProjection(o: {
           archived,
           status,
           dependencies,
+          unsentDrafts,
           unread,
           unseenCount: store && !store.isStale
             ? store.get(key)?.counts.unseen ?? 0

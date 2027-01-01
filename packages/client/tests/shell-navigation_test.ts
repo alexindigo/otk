@@ -4846,3 +4846,81 @@ Deno.test("a session known to be deleted is placed without reading it", async ()
     f.stop();
   }
 });
+
+Deno.test("amber-lamp openAttention falls back to drafted real session when server returns no urgent destination", async () => {
+  const f = fixture();
+  await settled();
+  const drafted = shellEntry("tstv1-drafted", "/p");
+  f.entries("local", [drafted]);
+  f.resources.draftSessionForProject = () => drafted.id;
+  f.resources.draftSessionsForProject = () => [drafted.id];
+  const calls: Array<[string | undefined, boolean | undefined]> = [];
+  f.resources.projectSession = (_project, preferred, attention) => {
+    calls.push([preferred, attention]);
+    return Promise.resolve({ destination: null });
+  };
+  try {
+    f.navigation.openAttention({ sidecarId: "local", directory: "/p" });
+    await settled();
+    assertEquals(calls, [[drafted.id, true]]);
+    assertEquals(f.session.state.selection?.sessionID, drafted.id);
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("amber-lamp openAttention focuses pending client-side draft tab without invalid native session navigation", async () => {
+  const f = fixture();
+  await settled();
+  const other = shellEntry("tstv1-other", "/other");
+  f.entries("local", [other]);
+  const pending = f.navigation.openDraft({
+    kind: "project",
+    sidecarId: "local",
+    directory: "/p",
+  });
+  const draftKey = client.sessionKey("local", pending.id);
+  f.drafts.writer(draftKey)({ ...client.emptyDraft(), input: "unsent draft" });
+  f.navigation.navigate({ sidecarId: "local", sessionID: other.id });
+  await settled();
+  assertEquals(f.session.state.selection?.sessionID, other.id);
+
+  // Even if a caller/mock returned the pending draft ID from draftSessionForProject,
+  // shell navigation must never pass it as preferred or navigate to it as a native session.
+  f.resources.draftSessionForProject = () => pending.id;
+  f.resources.draftSessionsForProject = () => [pending.id];
+  const preferredSeen: Array<string | undefined> = [];
+  f.resources.projectSession = (_project, preferred) => {
+    preferredSeen.push(preferred);
+    return Promise.resolve({ destination: null });
+  };
+  try {
+    f.navigation.openAttention({ sidecarId: "local", directory: "/p" });
+    await settled();
+    assertEquals(preferredSeen.includes(pending.id), false);
+    assertEquals(f.session.state.selection, undefined);
+    assertEquals(f.navigation.pane().waiting?.id, pending.id);
+    assertEquals(f.navigation.state.project?.directory, "/p");
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("amber-lamp openAttention lets server-side urgent destination win over unsent draft fallback", async () => {
+  const f = fixture();
+  await settled();
+  const drafted = shellEntry("tstv1-drafted", "/p");
+  const urgent = shellEntry("tstv1-urgent", "/p");
+  f.entries("local", [drafted, urgent]);
+  f.resources.draftSessionForProject = () => drafted.id;
+  f.resources.draftSessionsForProject = () => [drafted.id];
+  f.resources.projectSession = () =>
+    Promise.resolve({ destination: urgent.id });
+  try {
+    f.navigation.openAttention({ sidecarId: "local", directory: "/p" });
+    await settled();
+    assertEquals(f.session.state.selection?.sessionID, urgent.id);
+  } finally {
+    f.stop();
+  }
+});

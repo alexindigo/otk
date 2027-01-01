@@ -104,6 +104,10 @@ export function SessionList(
       onPosition={(position) => props.interaction?.position(position)}
       loadingText={collection()?.progress.text}
       discoveredLamp={props.discoveredLamp ?? collection()?.discoveredLamp}
+      discoveredDependencies={props.discoveredDependencies ??
+        collection()?.discoveredDependencies}
+      discoveredUnsentDrafts={props.discoveredUnsentDrafts ??
+        collection()?.discoveredUnsentDrafts}
       entities={(id) => props.entities?.(id) ?? standalone!}
     />
   );

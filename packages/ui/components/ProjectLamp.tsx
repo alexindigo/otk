@@ -14,11 +14,16 @@ export default function ProjectLamp(props: {
     props.entities && !props.entities.isStale
       ? props.entities.get(key())?.dependencies
       : undefined;
+  const unsentDrafts = () =>
+    props.entities && !props.entities.isStale
+      ? props.entities.get(key())?.unsentDrafts
+      : undefined;
   return (
     <StatusLight
       state={lamp(props.entities, key())}
       running={lampRunning(props.entities, key())}
       dependencies={dependencies()}
+      unsentDrafts={unsentDrafts()}
       small={props.small}
     />
   );

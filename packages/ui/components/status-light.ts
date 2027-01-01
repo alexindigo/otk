@@ -3,6 +3,7 @@ import type { IndexEntry } from "@otk/protocol";
 import { entityKey } from "@otk/protocol";
 import {
   createEntityStateStore,
+  dependencyLabel,
   ENTITY_LABELS,
   type EntityStateStore,
   lamp,
@@ -44,9 +45,10 @@ export function lightDescription(
   state: LightState,
   dependencies = 0,
   running = false,
+  unsentDrafts = 0,
 ): string {
   const base = state === "dependencies"
-    ? `${LIGHT_STATES.dependencies.label} (${dependencies})`
+    ? dependencyLabel(dependencies, unsentDrafts, true)
     : LIGHT_STATES[state].label;
   return showRunningRing(state, running) ? `${base}, work running` : base;
 }

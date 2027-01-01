@@ -80,6 +80,8 @@ export default function TaskPicker(props: {
                     small
                     state={lamp(tab.lamp)}
                     running={lampRunning(tab.lamp)}
+                    dependencies={tab.dependencies}
+                    unsentDrafts={tab.unsentDrafts}
                   />
                 </span>
               ),
@@ -107,6 +109,8 @@ export default function TaskPicker(props: {
                     small
                     state={lamp(props.discovered?.lamp)}
                     running={lampRunning(props.discovered?.lamp)}
+                    dependencies={props.discovered?.dependencies}
+                    unsentDrafts={props.discovered?.unsentDrafts}
                   />
                 </span>
               }

@@ -150,6 +150,7 @@ export function unread(
 }
 export interface InboxProject extends ProjectRecord, Partial<ProjectPlacement> {
   dependencies?: number;
+  unsentDrafts?: number;
   topology?: ProjectTopology;
   availability?: ProjectSummary["availability"];
   archived?: boolean;
@@ -392,26 +393,32 @@ export function inboxProjects(
         sessions.some((entry) => !entry.deleted));
   const stateFor = (directory: string) =>
     inbox.entities?.[entityKey("project", directory)];
-  const statusFor = (directory: string) => stateFor(directory)?.state ?? "none";
   const tracked = [...records.values()].filter((project) =>
     project.added || project.inactive ||
     inbox.discovered?.includes(project.directory) ||
     (stateFor(project.directory)?.dependencies ?? 0) > 0 ||
+    (stateFor(project.directory)?.unsentDrafts ?? 0) > 0 ||
     hasSessions(
       project.directory,
       entries.filter((entry) => entry.directory === project.directory),
     )
   ).map(
     (project) => {
-      const status = statusFor(project.directory);
+      const entity = stateFor(project.directory);
+      const status = entity?.state ?? "none";
+      const timerStatus: ProjectStatus =
+        status === "dependencies" && !(entity?.dependencies ?? 0) &&
+          (entity?.unsentDrafts ?? 0) > 0
+          ? "none"
+          : status;
       return {
         ...project,
         source: "tracked" as const,
         status,
-        unread: (stateFor(project.directory)?.counts.unseen ?? 0) > 0,
+        unread: (entity?.counts.unseen ?? 0) > 0,
         timer: sidebarTimer(
-          status,
-          stateFor(project.directory)?.stateSince,
+          timerStatus,
+          entity?.stateSince,
           now,
           "project",
         ),
@@ -429,7 +436,8 @@ export function inboxProjects(
   for (const summary of Object.values(inbox.summaries ?? {})) {
     if (
       !known.has(summary.directory) &&
-      (summary.hasSessions || stateFor(summary.directory)?.dependencies) &&
+      (summary.hasSessions || stateFor(summary.directory)?.dependencies ||
+        stateFor(summary.directory)?.unsentDrafts) &&
       !indexed.has(summary.directory) &&
       resolve(summary.directory) === summary.directory
     ) {
@@ -438,20 +446,27 @@ export function inboxProjects(
   }
   const discovered = [...indexed.keys()].map((directory): InboxProject => {
     known.add(directory);
+    const entity = stateFor(directory);
+    const status = entity?.state ?? "none";
+    const timerStatus: ProjectStatus =
+      status === "dependencies" && !(entity?.dependencies ?? 0) &&
+        (entity?.unsentDrafts ?? 0) > 0
+        ? "none"
+        : status;
     return {
       directory,
       source: "index",
       added: false,
       inactive: false,
       lastVisit: 0,
-      status: statusFor(directory),
+      status,
       timer: sidebarTimer(
-        statusFor(directory),
-        stateFor(directory)?.stateSince,
+        timerStatus,
+        entity?.stateSince,
         now,
         "project",
       ),
-      unread: (stateFor(directory)?.counts.unseen ?? 0) > 0,
+      unread: (entity?.counts.unseen ?? 0) > 0,
     };
   });
   const templates = [
@@ -487,6 +502,7 @@ export function inboxProjects(
         ...row,
         ...placement,
         dependencies: entity?.dependencies,
+        unsentDrafts: entity?.unsentDrafts,
         unseenCount: entity?.counts.unseen ?? null,
         archived,
         topology: summary?.topology,
@@ -535,6 +551,8 @@ export interface InboxModel {
   admitProject?(project: ProjectRecord): void;
   /** Last accepted or retained task answer for this project. */
   projectTasks(directory: string): TaskRecord[] | undefined;
+  /** Deduplicated union of live inbox tasks and retained per-project tasks. */
+  allTasks?(): readonly TaskRecord[];
   /** True when `projectTasks(directory)` is serving cached or retained tasks
    * while waiting for a fresh live `inbox.snapshot` on this connection. */
   tasksRevalidating?(directory: string): boolean;
@@ -727,6 +745,7 @@ export function createInbox(
   connected?: () => boolean,
   currentScope?: () => string | undefined,
   currentViewEpoch?: () => number,
+  entityOverlay?: () => ReadonlyMap<string, number> | undefined,
 ): InboxModel {
   // Accepted metadata is invocation-current, like ClientIndex. Framework state
   // publishes a dependency clock; deferred binding cannot govern reduced facts.
@@ -793,6 +812,7 @@ export function createInbox(
   };
   const entityStates = createEntityStateStore({
     read: () => current.inbox.entities,
+    overlay: entityOverlay,
     factory,
     connected,
   });
@@ -1404,6 +1424,15 @@ export function createInbox(
     projectTasks(directory) {
       void clock.state.revision;
       return projectTasks.get(directory);
+    },
+    allTasks() {
+      void clock.state.revision;
+      const byID = new Map<string, TaskRecord>();
+      for (const list of projectTasks.values()) {
+        for (const task of list) byID.set(task.id, task);
+      }
+      for (const task of current.inbox.tasks) byID.set(task.id, task);
+      return [...byID.values()];
     },
     tasksRevalidating(directory) {
       void clock.state.revision;

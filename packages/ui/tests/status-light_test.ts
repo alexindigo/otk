@@ -11,8 +11,27 @@ import {
 Deno.test("shared dependency descriptions show the projected count without replacing higher states", () => {
   assertEquals(lightDescription("dependencies", 1), "Running in terminal (1)");
   assertEquals(lightDescription("dependencies", 3), "Running in terminal (3)");
-  assertEquals(lightDescription("working", 3), "Working");
-  assertEquals(lightDescription("none", 0), "No known activity");
+  assertEquals(lightDescription("dependencies", 0, false, 1), "Unsent draft");
+  assertEquals(
+    lightDescription("dependencies", 0, false, 3),
+    "Unsent drafts (3)",
+  );
+  assertEquals(
+    lightDescription("dependencies", 1, false, 1),
+    "Running in terminal (1), Unsent draft",
+  );
+  assertEquals(
+    lightDescription("dependencies", 2, false, 3),
+    "Running in terminal (2), Unsent drafts (3)",
+  );
+  assertEquals(
+    lightDescription("dependencies", 0, true, 1),
+    "Unsent draft, work running",
+  );
+  assertEquals(lightDescription("working", 3, false, 2), "Working");
+  assertEquals(lightDescription("finished", 1, false, 1), "Finished, not seen");
+  assertEquals(lightDescription("blocked", 1, false, 1), "Needs you");
+  assertEquals(lightDescription("none", 0, false, 0), "No known activity");
 });
 Deno.test("session lights render entity states and default to No known activity", () => {
   const entry: IndexEntry = {

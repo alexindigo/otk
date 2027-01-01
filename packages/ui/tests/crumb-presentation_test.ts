@@ -21,6 +21,7 @@ const child: CrumbItem = {
   lamp: { state: "blocked" },
   light: "blocked",
   dependencies: 2,
+  unsentDrafts: 1,
   retryLabel: "Retry in 5s",
   current: true,
   required: false,
@@ -57,17 +58,30 @@ Deno.test("crumb presentation uses the published marker, ancestry, title and liv
     "data-crumb-kind": "helper",
     "data-crumb-path": "true",
   });
-  assertEquals([face.light, face.dependencies, face.retryLabel], [
-    "blocked",
-    2,
-    "Retry in 5s",
-  ]);
+  assertEquals(
+    [face.light, face.dependencies, face.unsentDrafts, face.retryLabel],
+    [
+      "blocked",
+      2,
+      1,
+      "Retry in 5s",
+    ],
+  );
   const measure = crumbPresentation(child, false, true);
-  assertEquals([measure.light, measure.dependencies, measure.retryLabel], [
-    "none",
-    undefined,
-    undefined,
-  ]);
+  assertEquals(
+    [
+      measure.light,
+      measure.dependencies,
+      measure.unsentDrafts,
+      measure.retryLabel,
+    ],
+    [
+      "none",
+      undefined,
+      undefined,
+      undefined,
+    ],
+  );
   const menu = crumbPresentation(child, true);
   assertEquals(menu.attributes["data-crumb"], undefined);
   assertEquals(menu.place["aria-current"], undefined);

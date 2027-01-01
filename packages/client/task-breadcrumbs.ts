@@ -23,6 +23,7 @@ export interface TaskCrumb {
 export interface TrailCrumb extends TaskCrumb {
   status: InboxStatus;
   dependencies?: number;
+  unsentDrafts?: number;
   run?: { startedAt: number; endedAt?: number };
 }
 export interface TrailModel {
@@ -99,11 +100,13 @@ export function createTrail() {
         : entities.get(entityKey("session", id));
       const status = verdict?.state ?? "none";
       const dependencies = verdict?.dependencies;
+      const unsentDrafts = verdict?.unsentDrafts;
       const previous = before[depth];
       if (
         previous?.id === id && previous.helper === helper &&
         !!previous.external === external && previous.status === status &&
-        previous.dependencies === dependencies
+        previous.dependencies === dependencies &&
+        previous.unsentDrafts === unsentDrafts
       ) return previous;
       changed = true;
       return {
@@ -113,6 +116,7 @@ export function createTrail() {
         depth,
         status,
         ...(dependencies === undefined ? {} : { dependencies }),
+        ...(unsentDrafts === undefined ? {} : { unsentDrafts }),
         ...(external ? { external: true } : {}),
       };
     });

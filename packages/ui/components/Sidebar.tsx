@@ -10,8 +10,8 @@ import { sidebarTime } from "../state/sidebar-time.ts";
 import {
   age,
   createEntityStateStore,
+  entityLabel,
   type EntityStateStore,
-  label as stateLabel,
   lamp,
   lampRunning,
   type MergedEntry,
@@ -176,12 +176,22 @@ export default function Sidebar(
                                   entities(entry().sidecarId),
                                   entityKey("session", entry().id),
                                 )}
+                                dependencies={entities(entry().sidecarId)
+                                    .isStale
+                                  ? undefined
+                                  : entities(entry().sidecarId).get(
+                                    entityKey("session", entry().id),
+                                  )?.dependencies}
+                                unsentDrafts={entities(entry().sidecarId)
+                                    .isStale
+                                  ? undefined
+                                  : entities(entry().sidecarId).get(
+                                    entityKey("session", entry().id),
+                                  )?.unsentDrafts}
                               />
-                              {stateLabel(
-                                lamp(
-                                  entities(entry().sidecarId),
-                                  entityKey("session", entry().id),
-                                ),
+                              {entityLabel(
+                                entities(entry().sidecarId),
+                                entityKey("session", entry().id),
                               )}
                             </ChromeMeta>
                             <span class="otk-attention">

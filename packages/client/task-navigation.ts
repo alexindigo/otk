@@ -169,6 +169,7 @@ export interface TaskMember {
   title: string;
   lamp: EntityLamp;
   dependencies?: number;
+  unsentDrafts?: number;
   required: boolean;
   waiting?: {
     kind: "pending";
@@ -204,6 +205,7 @@ interface CrumbFace {
   readonly title: string;
   readonly lamp: EntityLamp;
   readonly dependencies?: number;
+  readonly unsentDrafts?: number;
   readonly current: boolean;
   readonly required: boolean;
   readonly childOfPrevious: boolean;
@@ -417,6 +419,7 @@ export interface TaskNavigation {
   ): void;
   selectWaiting(id?: string): void;
   selectedWaiting(): PendingTaskMember | undefined;
+  allWaiting?(): readonly PendingTaskMember[];
   draftTabs?(project: ProjectSelection): readonly PendingTaskMember[];
   creation(project?: ProjectSelection): CreateSessionIntent | undefined;
 }
@@ -568,11 +571,18 @@ export function createTaskNavigation(
     const task = taskAt(location);
     const pending = waitingAt(location, task);
     const selected = selectedWaiting(pending);
+    const entities = location ? sources?.entities(location) : undefined;
+    const stale = entities?.isStale;
+    const pendingEntity = pending && pending.phase === "draft" && !stale
+      ? entities?.get(entityKey("session", pending.id))
+      : undefined;
     const pendingRow: TaskMember[] = pending
       ? [{
         id: pending.id,
         title: "New session",
-        lamp: { state: "none" },
+        lamp: { state: pendingEntity?.state ?? "none" },
+        dependencies: pendingEntity?.dependencies,
+        unsentDrafts: pendingEntity?.unsentDrafts,
         required: true,
         waiting: {
           kind: "pending",
@@ -599,8 +609,6 @@ export function createTaskNavigation(
     }
     const entry = (id: string) => sources?.entry(location, id);
     const record = (id: string) => sources?.record?.(location, id);
-    const entities = sources?.entities(location);
-    const stale = entities?.isStale;
     const routeID = location.member;
     const parentOfMetadata = (id: string) =>
       entry(id)?.parentID ?? record(id)?.parentID;
@@ -669,6 +677,7 @@ export function createTaskNavigation(
         ),
         lamp: working ? { state, working: true } : { state },
         dependencies: stale ? undefined : entity?.dependencies,
+        unsentDrafts: stale ? undefined : entity?.unsentDrafts,
         required: entityRequiresVisibility(entity),
       };
     };
@@ -678,7 +687,7 @@ export function createTaskNavigation(
       const fallback = record(id);
       const parentID = metadata?.parentID ?? fallback?.parentID;
       const key = entityKey("session", id);
-      const { title, lamp, dependencies, required } = member(id);
+      const { title, lamp, dependencies, unsentDrafts, required } = member(id);
       parents.set(id, parentID);
       return {
         key: id,
@@ -686,6 +695,7 @@ export function createTaskNavigation(
         title,
         lamp,
         dependencies,
+        unsentDrafts,
         required: !!pathItem || required,
         current: id === routeID && !selected,
         depth: pathItem?.depth ??
@@ -719,10 +729,14 @@ export function createTaskNavigation(
     }) ?? path.map((item) => session(item.id, item));
     const rows = [
       ...sessions,
-      ...pendingRow.map(({ id, waiting, title, lamp }): WaitingCrumb => ({
+      ...pendingRow.map((
+        { id, waiting, title, lamp, dependencies, unsentDrafts },
+      ): WaitingCrumb => ({
         key: id,
         title,
         lamp,
+        dependencies,
+        unsentDrafts,
         required: true,
         current: id === selected?.id,
         childOfPrevious: false,
@@ -743,12 +757,13 @@ export function createTaskNavigation(
         ) {
           return [];
         }
-        const { sessionID: id, title, lamp, dependencies } = row;
+        const { sessionID: id, title, lamp, dependencies, unsentDrafts } = row;
         return [{
           id,
           title,
           lamp,
           dependencies,
+          unsentDrafts,
           required: member(id).required,
         }];
       })
@@ -800,6 +815,11 @@ export function createTaskNavigation(
     selectedWaiting() {
       const location = follow();
       return selectedWaiting(waitingAt(location, taskAt(location)));
+    },
+    allWaiting() {
+      return Object.values(route.state.waiting).filter(
+        (entry): entry is PendingTaskMember => !!entry,
+      );
     },
     draftTabs(project: ProjectSelection) {
       return Object.values(route.state.waiting).filter(

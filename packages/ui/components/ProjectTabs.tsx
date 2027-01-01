@@ -42,6 +42,7 @@ import {
   type InboxTab,
   type MergedEntry,
   type PendingTaskMember,
+  projectDraftStripTab,
   type ProjectSelection,
   type ProjectStripTab,
   projectTabStrip,
@@ -159,6 +160,7 @@ function Tab(props: {
               <StatusLight
                 small
                 dependencies={item().dependencies}
+                unsentDrafts={item().unsentDrafts}
                 state={lamp(item().lamp)}
                 running={lampRunning(item().lamp)}
               />
@@ -473,21 +475,9 @@ export default function ProjectTabs(props: {
     const base = strip().tabs;
     const drafts = props.draftTabs ?? [];
     if (!drafts.length) return base;
-    const draftItems: ProjectStripTab[] = drafts.map((draft, index) => ({
-      kind: "task" as const,
-      id: draft.id,
-      title: draft.name ?? draft.label,
-      sessions: [],
-      status: "none" as const,
-      lamp: { state: "none" as const },
-      task: {
-        id: draft.id,
-        directory: draft.target.directory,
-        name: draft.name ?? draft.label,
-        order: base.length + index,
-        sessions: [],
-      },
-    }));
+    const draftItems: ProjectStripTab[] = drafts.map((draft, index) =>
+      projectDraftStripTab(draft, props.model.entities(), base.length + index)
+    );
     return [...base, ...draftItems];
   });
   const discoveredSelected = () =>
@@ -745,6 +735,7 @@ export default function ProjectTabs(props: {
                   state={lamp(row().lamp)}
                   running={lampRunning(row().lamp)}
                   dependencies={row().dependencies}
+                  unsentDrafts={row().unsentDrafts}
                 />
               </Show>
             )}
