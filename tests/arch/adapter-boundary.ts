@@ -151,7 +151,8 @@ function isSharedPackageImport(path: string, target: string): boolean {
     ? /^packages\/([^/]+)(?:\/|$)/.exec(join(dirname(path), target))?.[1]
     : /^(?:jsr:)?@otk\/([\w-]+)(?:[\/@]|$)/.exec(target)?.[1];
   return name !== undefined && !/^harness-.+/.test(name) &&
-    name !== "contract" && name !== "json" && name !== "opencode-family";
+    name !== "contract" && name !== "adapter" &&
+    name !== "json" && name !== "opencode-family";
 }
 
 export function scanSource(
@@ -267,7 +268,7 @@ export function formatBoundaryFailures(
   const messages: string[] = [];
   for (const { path, rule, count, baselineCount, examples } of newLeaks) {
     const correction = rule === "adapter-import"
-      ? "adapters may only import the contract, JSON parser and their family library from shared packages"
+      ? "adapters may only import the contracts, JSON parser and their family library from shared packages"
       : "adapter-specific code outside adapter packages; move it behind the adapter contract";
     messages.push(
       `${path} (${rule}): found ${count}, baseline ${baselineCount}; ${correction}`,

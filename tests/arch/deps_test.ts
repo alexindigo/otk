@@ -18,6 +18,10 @@ dependencyBypasses((source) =>
 
 // Public library dependencies; each native adapter owns its protocol boundary.
 const allowed: Record<string, readonly string[]> = {
+  adapter: [],
+  "harness-local": [],
+  "harness-proto-v2": ["adapter", "harness-local"],
+  "harness-proto-acp": ["adapter", "harness-local"],
   contract: [],
   json: [],
   "target-contract": [],
@@ -64,6 +68,10 @@ export function dependencyError(
     const to = match[1];
     if (!present.has(to)) return `package ${to} is not in this workspace`;
     if (to === "json") return;
+    // The local process kit is shared "how" code for any harness adapter.
+    if (to === "harness-local" && from !== to && /^harness-/.test(from ?? "")) {
+      return;
+    }
     if (production && from !== to && !allowed[from]?.includes(to)) {
       return `${from} must not depend on ${to}`;
     }
@@ -515,6 +523,9 @@ Deno.test("dependency checks reject private paths, upward edges and legacy escap
       ["packages/ui/mod.ts", "../../web/src/ui/App.tsx"],
       ["packages/ui/mod.ts", "@otk/harness-opencode-v1"],
       ["web/src/ui/App.tsx", "../state/session.ts"],
+      ["packages/adapter/mod.ts", "@otk/harness-local"],
+      ["packages/adapter/scope.ts", "@otk/contract"],
+      ["packages/harness-local/mod.ts", "@otk/adapter"],
     ]
   ) assert(dependencyError(path, specifier, present), `${path}: ${specifier}`);
   assert(dependencyError("packages/protocol/mod.ts", undefined, present));
@@ -534,6 +545,8 @@ Deno.test("dependency checks reject private paths, upward edges and legacy escap
       ["packages/store/features/prefs.ts", "../db.ts"],
       ["main.ts", "@otk/harness-opencode-v1"],
       ["core/service.ts", "@otk/store"],
+      ["packages/harness-proto-v2/http.ts", "@otk/harness-local"],
+      ["packages/harness-fixture/adapter.ts", "@otk/harness-local"],
     ]
   ) assertEquals(dependencyError(path, specifier, present), undefined);
 });

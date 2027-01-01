@@ -141,6 +141,8 @@ Deno.test("adapter boundary unit: adapters only count imports of shared workspac
       `
     import "@otk/contract";
     import "../../contract/mod.ts";
+    import "@otk/adapter";
+    import "../../adapter/mod.ts";
     import "@otk/json";
     import "@otk/opencode-family";
     import "../../opencode-family/mod.ts";
