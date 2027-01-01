@@ -83,7 +83,8 @@ export interface ActionControl {
   subscribe(listener: () => void): () => void;
   run(): Promise<ActionOutcome>;
 }
-export interface Command<A = unknown, R = unknown> extends CommandMetadata {
+export interface Command<A = unknown, R = unknown, T = A>
+  extends CommandMetadata {
   /** Feature-owned context contribution; args are the target's captured data. */
   context?:
     & {
@@ -100,15 +101,17 @@ export interface Command<A = unknown, R = unknown> extends CommandMetadata {
     & ({ items?: undefined; arguments?: never } | {
       /** Override only when a source target differs from generated arguments. */
       arguments?: CommandArguments;
-      items(args: A): { key?: string; title: string; args: A }[];
+      items(
+        target: T,
+      ): { key?: string; title: string; tooltip?: string; args: A }[];
     });
   enabled?(context: CommandContext, args?: A): boolean;
   availability?(context: CommandContext, args?: A): CommandAvailability;
   run(context: CommandContext, args: A): R | Promise<R>;
 }
 /** A typed input cannot be registered without its runtime contract. */
-export type CommandDefinition<A = void, R = unknown> =
-  & Command<A, R>
+export type CommandDefinition<A = void, R = unknown, T = A> =
+  & Command<A, R, T>
   & ([A] extends [void] ? unknown : { arguments: CommandArguments });
 export interface ListedCommand {
   cmd: CommandMetadata;
@@ -153,8 +156,8 @@ export class CommandHub {
     readonly confirm?: (message: string) => boolean | Promise<boolean>,
     readonly reportOperation?: OperationReportPort,
   ) {}
-  register<A = void, R = unknown>(
-    command: CommandDefinition<A, R>,
+  register<A = void, R = unknown, T = A>(
+    command: CommandDefinition<A, R, T>,
   ): () => void {
     if (!command.id || this.#commands.has(command.id)) {
       throw new Error(`Duplicate or empty command: ${command.id}`);
@@ -479,14 +482,18 @@ export class CommandHub {
             target.data,
           ) !== undefined
       ) return [];
-      const items: { key?: string; title?: string; args: unknown }[] =
-        command.context?.items?.(target.data) ??
-          (command.context?.items ? [] : [{
-            key: "",
-            args: command.arguments?.type === "none" || !command.arguments
-              ? undefined
-              : target.data,
-          }]);
+      const items: {
+        key?: string;
+        title?: string;
+        tooltip?: string;
+        args: unknown;
+      }[] = command.context?.items?.(target.data) ??
+        (command.context?.items ? [] : [{
+          key: "",
+          args: command.arguments?.type === "none" || !command.arguments
+            ? undefined
+            : target.data,
+        }]);
       return items.flatMap((item) => {
         const availability = this.availability(command.id, context, item.args);
         if (
@@ -507,6 +514,7 @@ export class CommandHub {
           args: item.args,
           destructive: command.context?.destructive ?? false,
           group: contribution?.group,
+          ...(item.tooltip === undefined ? {} : { tooltip: item.tooltip }),
           ...(contribution?.optionActivation ? { optionActivation: true } : {}),
           ...(contribution?.unsettled?.(item.args)
             ? { unsettled: true as const }
@@ -627,6 +635,7 @@ export interface ContextAction {
   id: string;
   key: string;
   title: string;
+  tooltip?: string;
   args: unknown;
   destructive: boolean;
   group?: string;

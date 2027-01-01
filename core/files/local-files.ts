@@ -526,6 +526,7 @@ export class LocalFiles {
           resolved,
           size: info.size,
           preview: "none",
+          outside: true,
         };
       }
       if (IMAGE_EXTENSION.test(extname(real))) {

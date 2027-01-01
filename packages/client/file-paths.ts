@@ -261,3 +261,41 @@ export function folderCommand(fact: FileFactFound): string {
     : fact.resolved.slice(0, fact.resolved.lastIndexOf("/")) || "/";
   return `cd -- '${folder.replaceAll("'", "'\\''")}'`;
 }
+
+/** Parent folder label for an outside-root grant, rejecting filesystem root. */
+export function folderGrantDisplayPath(path: string): string | undefined {
+  let clean = path.trim();
+  if (!clean) return undefined;
+  if (/^file:/i.test(clean)) {
+    const mention = hrefPath(clean);
+    if (!mention) return undefined;
+    clean = mention.path;
+  }
+  while (clean.length > 1 && clean.endsWith("/")) {
+    clean = clean.slice(0, -1);
+  }
+  if (clean === "/") return undefined;
+  if (clean === "~") return "~";
+  const lastSlash = clean.lastIndexOf("/");
+  if (clean.startsWith("~/")) {
+    return lastSlash <= 1 ? "~" : clean.slice(0, lastSlash);
+  }
+  if (clean.startsWith("/")) {
+    return lastSlash <= 0 ? undefined : clean.slice(0, lastSlash);
+  }
+  return lastSlash < 0 ? "." : clean.slice(0, lastSlash) || ".";
+}
+
+/** Tooltip text for an inline PathLink, naming the outside-roots block explicitly. */
+export function pathLinkTooltip(fact: FileFactFound): string {
+  if (fact.outside) {
+    return `File - outside allowed folders; show actions to allow its folder for ${
+      pathTooltip(fact)
+    }.`;
+  }
+  return fact.preview === "none"
+    ? `File - show actions for ${pathTooltip(fact)}.`
+    : `File - open its preview at the referenced line when available. ${
+      pathTooltip(fact)
+    }`;
+}

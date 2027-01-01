@@ -2,7 +2,9 @@
 import { assertEquals } from "@std/assert";
 import {
   folderCommand,
+  folderGrantDisplayPath,
   hrefPath,
+  pathLinkTooltip,
   pathSegments,
   sessionMentionID,
   textRuns,
@@ -215,4 +217,78 @@ Deno.test("path actions quote folders and use consistent byte units", () => {
     "6.1 KB",
     "1.4 MB",
   ]);
+});
+
+Deno.test("folderGrantDisplayPath resolves parent folders and rejects root or empty paths", () => {
+  assertEquals(folderGrantDisplayPath("~/Downloads/shot.png"), "~/Downloads");
+  assertEquals(folderGrantDisplayPath("~/note.txt"), "~");
+  assertEquals(folderGrantDisplayPath("~"), "~");
+  assertEquals(
+    folderGrantDisplayPath("/home/u/Downloads/a.md"),
+    "/home/u/Downloads",
+  );
+  assertEquals(
+    folderGrantDisplayPath("file:///home/u/Downloads/a%20b.md"),
+    "/home/u/Downloads",
+  );
+  assertEquals(folderGrantDisplayPath("sub/a.txt"), "sub");
+  assertEquals(folderGrantDisplayPath("a.txt"), ".");
+  assertEquals(folderGrantDisplayPath("/"), undefined);
+  assertEquals(folderGrantDisplayPath("/root.txt"), undefined);
+  assertEquals(folderGrantDisplayPath("   "), undefined);
+  assertEquals(folderGrantDisplayPath("file://remote/a.txt"), undefined);
+});
+
+Deno.test("pathLinkTooltip names outside-root status explicitly and preserves inside tooltips", () => {
+  assertEquals(
+    pathLinkTooltip({
+      path: "~/Downloads/notes.md",
+      status: "file",
+      resolved: "/home/u/Downloads/notes.md",
+      size: 12,
+      preview: "none",
+      outside: true,
+    }),
+    "File - outside allowed folders; show actions to allow its folder for /home/u/Downloads/notes.md - File, 12 B.",
+  );
+  assertEquals(
+    pathLinkTooltip({
+      path: "doc.pdf",
+      status: "file",
+      resolved: "/work/doc.pdf",
+      size: 1024,
+      preview: "none",
+    }),
+    "File - show actions for /work/doc.pdf - File, 1 KB.",
+  );
+  assertEquals(
+    pathLinkTooltip({
+      path: "docs",
+      status: "directory",
+      resolved: "/work/docs",
+      size: 0,
+      preview: "none",
+    }),
+    "File - show actions for /work/docs - Folder.",
+  );
+  assertEquals(
+    pathLinkTooltip({
+      path: "notes.md",
+      status: "file",
+      resolved: "/work/notes.md",
+      size: 5,
+      preview: "text",
+    }),
+    "File - open its preview at the referenced line when available. /work/notes.md - Text, 5 B",
+  );
+  assertEquals(
+    pathLinkTooltip({
+      path: "pic.png",
+      status: "file",
+      resolved: "/work/pic.png",
+      size: 2048,
+      preview: "image",
+    }),
+    "File - open its preview at the referenced line when available. /work/pic.png - PNG image, 2 KB",
+  );
 });

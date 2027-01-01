@@ -360,3 +360,45 @@ Deno.test("context item factories admit source targets separately from generated
   assertEquals(projections, 1);
   assertEquals(action.args, { sidecarId: "native", taskID: "selected" });
 });
+
+Deno.test("context item factories forward optional tooltips and support distinct target and argument types", async () => {
+  const commands = new CommandHub();
+  type SourceTarget = { file: string };
+  type GrantArgs = { folder: string; scope: string };
+  const ran: GrantArgs[] = [];
+  commands.register<GrantArgs, void, SourceTarget>({
+    id: "folder.allow",
+    title: "Allow folder",
+    category: "File",
+    arguments: { type: "object" },
+    context: {
+      kind: "file",
+      arguments: { type: "object" },
+      items: (target) => [
+        {
+          key: "session",
+          title: "This session",
+          tooltip: `Allow ${target.file} in this session.`,
+          args: { folder: target.file, scope: "session" },
+        },
+        {
+          key: "plain",
+          title: "Plain choice",
+          args: { folder: target.file, scope: "plain" },
+        },
+      ],
+    },
+    run: (_ctx, args) => {
+      ran.push(args);
+    },
+  });
+  const actions = commands.contextActions({
+    kind: "file",
+    data: { file: "~/Downloads" },
+  });
+  assertEquals(actions.length, 2);
+  assertEquals(actions[0].tooltip, "Allow ~/Downloads in this session.");
+  assertEquals("tooltip" in actions[1], false);
+  await commands.runContext(actions[0]);
+  assertEquals(ran, [{ folder: "~/Downloads", scope: "session" }]);
+});

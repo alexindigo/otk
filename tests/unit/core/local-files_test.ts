@@ -119,6 +119,7 @@ Deno.test("local file facts check roots, symlinks, credentials and regular files
       resolved: join(home, "a.txt"),
       size: 5,
       preview: "none",
+      outside: true,
     });
     assert(facts[1].status === "file");
     assertEquals(facts[1].preview, "text");
@@ -132,6 +133,7 @@ Deno.test("local file facts check roots, symlinks, credentials and regular files
       path: paths[4],
       resolved: join(root, "into.txt"),
       preview: "none",
+      outside: true,
     });
     assertEquals(facts[5], {
       path: ".",
@@ -252,6 +254,7 @@ Deno.test("file facts keep actions for images outside either preview boundary", 
         resolved: path,
         size: png.length,
         preview: path === inside ? "image" : "none",
+        ...(path === inside ? {} : { outside: true as const }),
       })),
     );
   }));
@@ -699,6 +702,7 @@ Deno.test("scoped grants and container privateHome enforce identical roots acros
     const cacheDir = ".cache/agent/tmp/agent/images/ses_c1";
     await Deno.mkdir(join(privateHome, cacheDir), { recursive: true });
     await Deno.writeFile(join(privateHome, cacheDir, "shot.png"), testPng());
+    await Deno.writeTextFile(join(privateHome, cacheDir, "note.txt"), "notes");
     await Deno.writeFile(join(privateHome, cacheDir, ".hidden.png"), testPng());
     await Deno.mkdir(join(privateHome, ".ssh"), { recursive: true });
     await Deno.writeFile(join(privateHome, ".ssh/key.png"), testPng());
@@ -726,9 +730,31 @@ Deno.test("scoped grants and container privateHome enforce identical roots acros
     });
 
     const logicalImage = join(home, cacheDir, "shot.png");
+    const logicalNote = join(home, cacheDir, "note.txt");
     const logicalHidden = join(home, cacheDir, ".hidden.png");
 
     // Blocked before grant
+    assertEquals(
+      await files.stat(work, [logicalImage, logicalNote], undefined, "ses_c1"),
+      [
+        {
+          path: logicalImage,
+          status: "file",
+          resolved: logicalImage,
+          size: testPng().length,
+          preview: "none",
+          outside: true,
+        },
+        {
+          path: logicalNote,
+          status: "file",
+          resolved: logicalNote,
+          size: 5,
+          preview: "none",
+          outside: true,
+        },
+      ],
+    );
     assertEquals(
       (await files.imageFacts(
         work,
@@ -793,14 +819,18 @@ Deno.test("scoped grants and container privateHome enforce identical roots acros
       "ses_c1",
     );
     assertEquals(previewRes.kind, "image");
-    const [statFact] = await files.stat(
+    const [statFact, noteStatFact] = await files.stat(
       work,
-      [logicalImage],
+      [logicalImage, logicalNote],
       undefined,
       "ses_c1",
     );
     assert(statFact.status === "file");
     assertEquals(statFact.preview, "image");
+    assertEquals(statFact.outside, undefined);
+    assert(noteStatFact.status === "file");
+    assertEquals(noteStatFact.preview, "text");
+    assertEquals(noteStatFact.outside, undefined);
 
     // Dotfile inside granted dot-segment folder is still denied
     assertEquals(

@@ -50,6 +50,7 @@ export type FileFactFound = {
   resolved: string;
   size: number;
   preview: FilePreviewClass;
+  outside?: true;
 };
 export type FileFact = FileFactFound | {
   path: string;
@@ -100,7 +101,7 @@ export const localFileRequestMetadata = {
   "file.stat": { kind: "read", pending: "Checking files" },
   "file.preview": { kind: "read", pending: "Opening file" },
   "file.images": { kind: "read", pending: "Checking images" },
-  "file.roots.grant": { kind: "mutation", pending: "Allowing image folder" },
+  "file.roots.grant": { kind: "mutation", pending: "Allowing folder" },
 } satisfies Record<string, RequestMetadata>;
 
 export interface LocalFileRpcMethods {
