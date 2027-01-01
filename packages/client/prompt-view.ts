@@ -87,7 +87,9 @@ export function recallLimit(
     case "waiting":
       return;
     case "handed":
-      return nativeRecall
+      return state.evidence === "in-flight"
+        ? undefined
+        : nativeRecall
         ? "Handing to opencode; Recall is available once it is queued"
         : "opencode 1.x can't take back a prompt once it is handed over";
     case "accepted":
@@ -223,8 +225,10 @@ function promptDeliveryView(source: PromptViewSource): PromptView {
   const local = source.local;
   // This tab's own unacknowledged Send or Recall is in flight: its record
   // speaks until the ledger's answer arrives.
-  const inFlight = local?.phase === "sending" || local?.phase === "recalling";
-  if (source.ledger && !inFlight) return ledgerView(source, source.ledger);
+  if (
+    source.ledger && local?.phase !== "recalling" &&
+    (local?.phase !== "sending" || source.ledger.recallable === true)
+  ) return ledgerView(source, source.ledger);
   const idle = off("Check send", "Only an unconfirmed delivery can be checked");
   const none = {
     checkSend: idle,
@@ -270,7 +274,9 @@ function promptDeliveryView(source: PromptViewSource): PromptView {
       sendState: "pending",
       actions: {
         copy: copy(source.text),
-        recall: off("Recall", "Wait until OTK has the prompt"),
+        recall: source.acting
+          ? off("Recall", "Already in progress")
+          : on("Recall"),
         revert: off("Revert", "This prompt is not in the conversation yet"),
         sendAgain: off("Send again", "The prompt is still being sent"),
         ...none,

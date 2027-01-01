@@ -41,10 +41,33 @@ import {
   sentPromptReceipt,
 } from "./session-receipts.ts";
 
+export interface StopOutboxHooks {
+  beginStop(sessionID: string, pendingMessageIDs?: readonly string[]): void;
+  stopPending(
+    sessionID: string,
+    pendingMessageIDs?: readonly string[],
+  ): Promise<void>;
+  sweepPendingAfterAbort(sessionID: string): Promise<void>;
+  finishStop(sessionID: string): void;
+}
+
+export function parsePendingMessageIDs(value: unknown): string[] | undefined {
+  if (value === undefined) return;
+  if (
+    !Array.isArray(value) ||
+    value.some((id) =>
+      typeof id !== "string" || !/^msg_[a-zA-Z0-9]{20,40}$/.test(id)
+    )
+  ) {
+    throw new HarnessError("params", "Invalid pending prompt identities");
+  }
+  return [...new Set(value)];
+}
+
 export function register(
   rpc: RpcRegistry,
   standalone?: Harness,
-  stopOutbox?: (sessionID: string) => void | Promise<void>,
+  stopOutbox?: ((sessionID: string) => void | Promise<void>) | StopOutboxHooks,
 ): void {
   if (standalone && !standalone.capabilities.prompt) return;
   const sent = sentPromptReceipt,
@@ -132,17 +155,37 @@ export function register(
       ),
       priority: "interrupt",
     },
-    params: (p) => ({
-      sessionID: sessionID(p)!,
-      recoverOutbox: p.recoverOutbox === true,
-    }),
-    handler: (ctx, { sessionID: id, recoverOutbox }) => {
+    params: (p) => {
+      const pendingMessageIDs = parsePendingMessageIDs(p.pendingMessageIDs);
+      return {
+        sessionID: sessionID(p)!,
+        recoverOutbox: p.recoverOutbox === true,
+        ...(pendingMessageIDs?.length ? { pendingMessageIDs } : {}),
+      };
+    },
+    handler: (ctx, { sessionID: id, recoverOutbox, pendingMessageIDs }) => {
       rpc.notifySessionActivity("session.abort", id);
       const target = ctx.sessionTarget(id);
       const port = capability(target, "prompt");
       return sessionEffect(ctx, target, id, async (operation) => {
-        if (recoverOutbox) await stopOutbox?.(id);
-        await port.abort(id, operation);
+        const wait = <T>(work: Promise<T>) => operation?.wait?.(work) ?? work;
+        if (recoverOutbox && stopOutbox) {
+          if (typeof stopOutbox === "function") {
+            await wait(Promise.resolve(stopOutbox(id)));
+            await port.abort(id, operation);
+          } else {
+            stopOutbox.beginStop(id, pendingMessageIDs);
+            try {
+              await wait(stopOutbox.stopPending(id, pendingMessageIDs));
+              await port.abort(id, operation);
+              await wait(stopOutbox.sweepPendingAfterAbort(id));
+            } finally {
+              stopOutbox.finishStop(id);
+            }
+          }
+        } else {
+          await port.abort(id, operation);
+        }
         return null;
       }, interrupted);
     },

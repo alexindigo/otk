@@ -15,6 +15,54 @@ import {
   selectionChanges,
 } from "../selection.ts";
 import type { NativeSession } from "../messages.ts";
+import { INBOX_CANCEL_SETTLED_TAGS } from "../prompt.ts";
+
+for (const tag of INBOX_CANCEL_SETTLED_TAGS) {
+  for (const promoted of [false, true]) {
+    Deno.test(`withdraw verifies exact evidence after ${tag}, promoted=${promoted}`, async () => {
+      let queued = true;
+      const order: string[] = [];
+      const client = new V2Client(
+        {
+          endpoint: { url: "http://localhost:4000" },
+          pid: 1,
+          version: "2.5.1",
+        },
+        1000,
+        new AbortController().signal,
+        (input, init) => {
+          const path = new URL(String(input)).pathname;
+          if (init?.method === "DELETE") {
+            queued = false;
+            order.push("cancel");
+            return Promise.resolve(
+              Response.json({ _tag: tag, message: "already promoted" }, {
+                status: 409,
+              }),
+            );
+          }
+          if (path.endsWith("/inbox")) {
+            order.push("inbox");
+            return Promise.resolve(
+              Response.json({ data: queued ? [{ id: messageID }] : [] }),
+            );
+          }
+          order.push("history");
+          return Promise.resolve(
+            promoted
+              ? Response.json({ data: { id: messageID, type: "user" } })
+              : missingMessage(),
+          );
+        },
+      );
+      assertEquals(
+        await new V2Prompt(() => client).withdraw(sessionID, messageID),
+        { state: promoted ? "started" : "withdrawn" },
+      );
+      assertEquals(order, ["inbox", "cancel", "inbox", "history"]);
+    });
+  }
+}
 
 type ReceiptData = Parameters<ActionOperation["checkpoint"]>[1];
 

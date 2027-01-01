@@ -33,6 +33,7 @@ import {
 import { listsQueue } from "./acquired-range.ts";
 
 export interface PromptLedgerPorts {
+  cancelLocal?(messageID: string): Promise<unknown> | void;
   recall(messageID: string): Promise<unknown>;
   check(messageID: string): Promise<unknown>;
   consent(messageID: string, boundary: string): Promise<unknown>;
@@ -41,6 +42,15 @@ export interface PromptLedgerPorts {
   edit(messageID: string): void;
   sendLocalAgain(messageID: string): Promise<unknown> | undefined;
   failed?(cause: unknown): void;
+}
+
+export function isUnstartedOutboxItem(
+  item: Pick<OutboxItem, "state" | "recallable">,
+): boolean {
+  const { state } = item;
+  return state.phase === "admitted" || state.phase === "waiting" ||
+    state.phase === "handed" && state.evidence === "in-flight" ||
+    state.phase === "accepted" && item.recallable === true;
 }
 
 export interface PromptLedgerView {
@@ -215,9 +225,9 @@ export function createPromptLedgerView(input: {
 
   function unstartedIDs(): string[] {
     const ids = new Set(
-      [...rows.values()].filter(({ state }) =>
-        state.phase === "admitted" || state.phase === "waiting"
-      ).map(({ messageID }) => messageID),
+      [...rows.values()].filter(isUnstartedOutboxItem).map(({ messageID }) =>
+        messageID
+      ),
     );
     // This tab's Send the ledger has not acknowledged yet.
     for (const id of locals) {
@@ -616,7 +626,15 @@ export function createPromptLedgerView(input: {
         case "recall":
         case "recoverDraft":
           if (row) action(messageID, () => ports.recall(messageID));
-          else ports.edit(messageID);
+          else if (
+            input.localRecord(messageID)?.phase === "sending" &&
+            ports.cancelLocal
+          ) {
+            action(
+              messageID,
+              () => Promise.resolve(ports.cancelLocal!(messageID)),
+            );
+          } else ports.edit(messageID);
           return;
         case "checkSend":
           action(messageID, () => ports.check(messageID));

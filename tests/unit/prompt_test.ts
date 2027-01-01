@@ -2,6 +2,18 @@
 import { assertEquals, assertThrows } from "@std/assert";
 import { promptParts } from "../../core/mod.ts";
 import { mapPromptParts } from "@otk/harness-opencode-v1";
+import { parsePendingMessageIDs } from "../../core/features/prompt.ts";
+import { HarnessError } from "@otk/harness";
+
+Deno.test("pending prompt identities are optional, validated and deduplicated", () => {
+  const id = "msg_12345678901234567890";
+  assertEquals(parsePendingMessageIDs(undefined), undefined);
+  assertEquals(parsePendingMessageIDs([]), []);
+  assertEquals(parsePendingMessageIDs([id, id]), [id]);
+  for (const value of [null, id, [12], ["msg_short"]]) {
+    assertThrows(() => parsePendingMessageIDs(value), HarnessError);
+  }
+});
 Deno.test("prompt mapping preserves upload bytes and validates sizes and ranges", async () => {
   const parts = promptParts([{ kind: "text", text: "inspect" }, {
     kind: "file",

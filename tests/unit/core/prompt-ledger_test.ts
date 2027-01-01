@@ -28,6 +28,7 @@ import {
   failureFact,
   handoffBlocker,
   inboxCleared,
+  isFencedPendingActive,
   jsonValue,
   ledgerInput,
   PromptLedger,
@@ -38,7 +39,11 @@ import {
 } from "../../../core/features/prompt-ledger/ledger.ts";
 import type { RequestCoordinator } from "../../../core/requests/coordinator.ts";
 import { stub } from "./rpc_test.ts";
-import { nativeBubble } from "../../../core/features/prompt-ledger/projection.ts";
+import {
+  ledgerRecallable,
+  nativeBubble,
+} from "../../../core/features/prompt-ledger/projection.ts";
+import { register as registerPrompt } from "../../../core/features/prompt.ts";
 import type { Harness } from "@otk/harness";
 import { fixture } from "./support.ts";
 import { test } from "../../support/resources.ts";
@@ -59,6 +64,298 @@ const v2: PromptDeliveryCapability = {
   commandIdentity: false,
   shellPrompt: false,
 };
+
+test("pending fences expire at a bounded deadline and only in-flight handoffs are recallable", () => {
+  assertEquals(isFencedPendingActive(undefined, 10), false);
+  assertEquals(isFencedPendingActive(10, 10), true);
+  assertEquals(isFencedPendingActive(10, 11), false);
+  for (const evidence of ["in-flight", "acknowledged"] as const) {
+    assertEquals(
+      ledgerRecallable({ phase: "handed", evidence }, {
+        idle: false,
+        delivery: v1,
+      }),
+      evidence === "in-flight",
+    );
+  }
+});
+
+test("Stop fences late admission, suppresses dispatch during abort and interrupts only its parent", async () => {
+  const aborted: string[] = [];
+  await using f = await composed(v2, () => {
+    throw Error("must not POST");
+  }, {
+    prompt: {
+      delivery: v2,
+      prompt: () => {
+        throw Error("must not POST");
+      },
+      abort: async (id) => {
+        aborted.push(id);
+        await f.rpc.prepare("session.outbox.enqueue", {
+          sessionID: id,
+          messageID: "msg_12345678901234567891",
+          mode: "normal",
+          parts: [{ kind: "text", text: "raced during abort" }],
+        }).run();
+      },
+    },
+  });
+  const sessionID = "tstv1-parent";
+  registerPrompt(f.rpc, undefined, f.ledger);
+  f.index.upsertMetadata(metadata(sessionID, "idle"));
+  f.index.upsertMetadata({
+    ...metadata("tstv1-child", "busy"),
+    parentID: sessionID,
+  });
+  f.start();
+  const messageID = "msg_12345678901234567890";
+  await f.rpc.prepare("session.abort", {
+    sessionID,
+    recoverOutbox: true,
+    pendingMessageIDs: [messageID],
+  }).run();
+  await f.rpc.prepare("session.outbox.enqueue", {
+    sessionID,
+    messageID,
+    mode: "normal",
+    parts: [{ kind: "text", text: "late" }],
+  }).run();
+  const stopped = await f.rpc.prepare("session.outbox.stopped", { sessionID })
+    .run();
+  assertEquals(stopped, ["msg_12345678901234567891", messageID]);
+  assertEquals(aborted, [sessionID]);
+});
+
+for (const previous of [0, 2]) {
+  for (const failure of ["get", "live", "withdraw"] as const) {
+    test(`beginStop restores ${previous} barriers after ${failure} setup failure`, async () => {
+      const delivered = Promise.withResolvers<string>();
+      await using f = await composed(v2, (input) => {
+        delivered.resolve(input.messageID!);
+        return Promise.resolve({
+          messageID: input.messageID!,
+          state: "started",
+        });
+      });
+      const sessionID = "tstv1-parent";
+      f.index.upsertMetadata(metadata(sessionID, "idle"));
+      for (let i = 0; i < previous; i++) f.ledger.beginStop(sessionID);
+      const originalGet = PromptLedgerStore.prototype.get;
+      const originalLive = PromptLedgerStore.prototype.live;
+      const originalWithdraw = f.ledger.withdrawAutomation;
+      function failSetup(): never {
+        throw Error("stop setup unavailable");
+      }
+      try {
+        if (failure === "get") PromptLedgerStore.prototype.get = failSetup;
+        if (failure === "live") PromptLedgerStore.prototype.live = failSetup;
+        if (failure === "withdraw") f.ledger.withdrawAutomation = failSetup;
+        assertThrows(
+          () => f.ledger.beginStop(sessionID, ["msg_12345678901234567890"]),
+          Error,
+          "stop setup unavailable",
+        );
+      } finally {
+        PromptLedgerStore.prototype.get = originalGet;
+        PromptLedgerStore.prototype.live = originalLive;
+        f.ledger.withdrawAutomation = originalWithdraw;
+      }
+      f.start();
+      if (previous) {
+        f.ledger.finishStop(sessionID);
+        const heldID = "msg_12345678901234567891";
+        await f.rpc.prepare("session.outbox.enqueue", {
+          sessionID,
+          messageID: heldID,
+          mode: "normal",
+          parts: [{ kind: "text", text: "still stopped" }],
+        }).run();
+        assertEquals(f.store.get(sessionID, heldID)?.state.phase, "settled");
+        f.ledger.finishStop(sessionID);
+      }
+      const messageID = "msg_12345678901234567892";
+      await f.rpc.prepare("session.outbox.enqueue", {
+        sessionID,
+        messageID,
+        mode: "normal",
+        parts: [{ kind: "text", text: "recovered" }],
+      }).run();
+      assert(f.store.get(sessionID, messageID)?.state.phase !== "settled");
+      assertEquals(await delivered.promise, messageID);
+    });
+  }
+}
+
+for (const action of ["stop", "recall"] as const) {
+  for (const attempted of [false, true]) {
+    test(`${action} joins ${attempted ? "post" : "pre"}-POST handoff without losing custody`, async () => {
+      const entered = Promise.withResolvers<void>();
+      const withdrawn: string[] = [];
+      let posts = 0;
+      await using f = await composed(v2, () => {
+        throw Error("unused");
+      }, {
+        prompt: {
+          delivery: v2,
+          prompt: async (input, operation) => {
+            await operation?.beforeEffect();
+            if (attempted) {
+              posts++;
+              operation?.progress({
+                phase: "running",
+                code: "prompt-attempted",
+              });
+            }
+            entered.resolve();
+            await new Promise<void>((_resolve, reject) => {
+              operation!.signal.addEventListener(
+                "abort",
+                () => reject(operation!.signal.reason),
+                { once: true },
+              );
+            });
+            return { messageID: input.messageID!, state: "queued" };
+          },
+          abort: () => Promise.resolve(),
+          withdraw: (_id, message) => {
+            withdrawn.push(message);
+            return Promise.resolve({ state: "withdrawn" });
+          },
+        },
+      });
+      const sessionID = "tstv1-parent", messageID = "msg_12345678901234567890";
+      f.index.upsertMetadata(metadata(sessionID, "idle"));
+      await f.rpc.prepare("session.outbox.enqueue", {
+        sessionID,
+        messageID,
+        mode: "normal",
+        parts: [{ kind: "text", text: "held" }],
+      }).run();
+      f.start();
+      await entered.promise;
+      if (action === "stop") await f.ledger.stopPending(sessionID);
+      else {assertEquals(
+          await f.rpc.prepare("session.outbox.recall", { sessionID, messageID })
+            .run(),
+          { recalled: true },
+        );}
+      assertEquals(posts, attempted ? 1 : 0);
+      assertEquals(withdrawn, attempted ? [messageID] : []);
+      assertEquals(
+        f.store.get(sessionID, messageID)?.state.phase,
+        action === "stop" ? "settled" : "withdrawn",
+      );
+    });
+  }
+}
+
+for (const action of ["stop", "recall"] as const) {
+  for (const result of ["queued", "started"] as const) {
+    test(`${action} honors a late ${result} receipt after handoff cancellation`, async () => {
+      const entered = Promise.withResolvers<void>();
+      const withdrawn: string[] = [];
+      await using f = await composed(v2, () => {
+        throw Error("unused");
+      }, {
+        prompt: {
+          delivery: v2,
+          prompt: async (input, operation) => {
+            await operation?.beforeEffect();
+            operation?.progress({ phase: "running", code: "prompt-attempted" });
+            entered.resolve();
+            await new Promise<void>((resolve) =>
+              operation!.signal.addEventListener("abort", () => resolve(), {
+                once: true,
+              })
+            );
+            return { messageID: input.messageID!, state: result };
+          },
+          abort: () => Promise.resolve(),
+          withdraw: (_id, message) => {
+            withdrawn.push(message);
+            return Promise.resolve({ state: "withdrawn" });
+          },
+        },
+      });
+      const sessionID = "tstv1-parent", messageID = "msg_12345678901234567890";
+      f.index.upsertMetadata(metadata(sessionID, "idle"));
+      await f.rpc.prepare("session.outbox.enqueue", {
+        sessionID,
+        messageID,
+        mode: "normal",
+        parts: [{ kind: "text", text: "held" }],
+      }).run();
+      f.start();
+      await entered.promise;
+      if (action === "stop") await f.ledger.stopPending(sessionID);
+      else {assertEquals(
+          await f.rpc.prepare("session.outbox.recall", { sessionID, messageID })
+            .run(),
+          { recalled: result !== "started" },
+        );}
+      assertEquals(withdrawn, result === "queued" ? [messageID] : []);
+      assertEquals(
+        f.store.get(sessionID, messageID)?.state.phase,
+        result === "started"
+          ? "started"
+          : action === "stop"
+          ? "settled"
+          : "withdrawn",
+      );
+    });
+  }
+}
+
+test("multi-item native recall withdraws every accepted item and local remainder", async () => {
+  const withdrawn: string[] = [];
+  await using f = await composed(v2, () => {
+    throw Error("unused");
+  }, {
+    prompt: {
+      delivery: v2,
+      prompt: () => {
+        throw Error("unused");
+      },
+      abort: () => Promise.resolve(),
+      withdraw: (_id, message) => {
+        withdrawn.push(message);
+        return Promise.resolve({ state: "withdrawn" });
+      },
+    },
+  });
+  const sessionID = "tstv1-parent";
+  const ids = [0, 1, 2].map((n) => `msg_1234567890123456789${n}`);
+  f.index.upsertMetadata(metadata(sessionID, "busy"));
+  for (const [position, messageID] of ids.entries()) {
+    await f.rpc.prepare("session.outbox.enqueue", {
+      sessionID,
+      messageID,
+      mode: "normal",
+      parts: [{ kind: "text", text: messageID }],
+    }).run();
+    if (position < 2) {
+      f.store.apply(f.store.get(sessionID, messageID)!, {
+        phase: "accepted",
+        evidence: "native-inbox",
+      }, { release: false });
+    }
+  }
+  assertEquals(
+    await f.rpc.prepare("session.outbox.recall", {
+      sessionID,
+      messageID: ids[0],
+      additional: ids.slice(1),
+    }).run(),
+    { recalled: true },
+  );
+  assertEquals(withdrawn, ids.slice(0, 2));
+  assertEquals(ids.map((id) => f.store.get(sessionID, id)?.state.phase), [
+    "withdrawn",
+    "withdrawn",
+    "withdrawn",
+  ]);
+});
 
 test("V2 report evidence confirms only the exact promoted reservation", function () {
   assertEquals(

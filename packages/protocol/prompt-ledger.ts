@@ -155,7 +155,7 @@ export function ledgerTransition(
         ? { phase: "admitted" }
         : state;
     case "stopped":
-      return local || state.phase === "accepted"
+      return local || state.phase === "accepted" || state.phase === "unknown"
         ? { phase: "settled", result: "failed", reason: fact.reason }
         : state;
   }

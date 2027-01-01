@@ -244,6 +244,19 @@ for (const newer of [false, true]) {
       await expect.poll(async () =>
         JSON.stringify(await state.native(`/session/${session.id}/message`))
       ).not.toContain("Keep this draft after Stop");
+      if (newer) {
+        expect(
+          frames.sent.filter(({ frame }) => frame.method === "session.abort"),
+        ).toHaveLength(0);
+        await expect(page.locator(`[data-session="${session.id}"]`))
+          .toHaveAttribute("data-status", "busy");
+        await input.press("Escape");
+        await input.press("Escape");
+        await expect.poll(() =>
+          frames.sent.filter(({ frame }) => frame.method === "session.abort")
+            .length
+        ).toBe(1);
+      }
       await expect.poll(async () =>
         JSON.stringify(await messages(state, session.id))
       )
