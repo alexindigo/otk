@@ -31,6 +31,11 @@ import {
   createFrecencyCatalogs,
   type FrecencyCatalogLease,
 } from "./frecency-catalogs.ts";
+import {
+  buildCachedDisplayCatalog,
+  type LocalCache,
+  toRetainedDisplayCatalog,
+} from "./local-cache.ts";
 
 /** A directory catalog's notices go through the Notice Center (addendum 2):
  * raised from the kind's published failure, whose identity the sidecar keeps
@@ -108,6 +113,7 @@ export function createServerCatalogs(o: {
   connection(id: string): SidecarConnection;
   catalogTarget(id: string, sessionID?: string): string | undefined;
   declares(id: string, capability: CapabilityName, sessionID?: string): boolean;
+  localCache?(id: string): LocalCache | undefined;
   visibleProject(): ProjectSelection | undefined;
   selection(): Selection | undefined;
 }) {
@@ -152,6 +158,21 @@ export function createServerCatalogs(o: {
             : value?.capabilities;
           return capabilities?.some((capability) => capability === kind) ??
             false;
+        },
+        initialCatalog: (directory) =>
+          toRetainedDisplayCatalog(
+            o.localCache?.(id)?.catalog(key, directory),
+          ),
+        onCatalogReady: (directory, catalog) => {
+          const cache = o.localCache?.(id);
+          if (!cache) return;
+          const entry = buildCachedDisplayCatalog(
+            key,
+            directory,
+            catalog,
+            Date.now(),
+          );
+          if (entry) void cache.saveCatalog(entry);
         },
         watch: (directory) =>
           o.connection(id).rpc.start("catalogs.watch", {
@@ -243,6 +264,11 @@ export function createServerCatalogs(o: {
     directoryOwner,
     frecencyOwner,
     bindVisibleCatalog,
+    hydrateCached(id: string) {
+      for (const owner of catalogs.get(id)?.values() ?? []) {
+        owner.seedFromInitial?.();
+      }
+    },
     visibleCommands() {
       void visibleRevision.state.value;
       return visibleCatalog?.commands;

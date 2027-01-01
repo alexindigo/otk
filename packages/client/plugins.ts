@@ -74,6 +74,17 @@ export function joinPluginControls(
   });
 }
 
+/** Retain last-known plugin controls across same-principal reconnects. */
+export function shouldClearPluginControlsOnWelcome(input: {
+  supported: boolean;
+  previousPrincipal?: string;
+  nextPrincipal?: string;
+}): boolean {
+  return !input.supported ||
+    (input.previousPrincipal !== undefined &&
+      input.previousPrincipal !== input.nextPrincipal);
+}
+
 /** One sidecar/account owner. Controls borrow catalog declarations at its revision. */
 export function createPlugins(o: {
   connection: SidecarConnection;
@@ -93,7 +104,9 @@ export function createPlugins(o: {
       | undefined,
     revision: 0,
   });
-  let epoch = 0, supported = false, stopped = false;
+  let epoch = 0, catalogEpoch = 0, controlsEpoch = 0;
+  let supported = false, stopped = false;
+  let attachedPrincipal: string | undefined;
   let refreshing: { epoch: number; work: Promise<void> } | undefined;
   const publish = () => state.update((draft) => draft.revision++);
   const choices = durableChoices<Choice>({
@@ -177,16 +190,24 @@ export function createPlugins(o: {
   }
   function catalog(snapshot: PluginCatalogSnapshot): void {
     const before = state.state.catalog;
-    if (before.tag === "ready" && before.value.revision > snapshot.revision) {
+    if (
+      catalogEpoch === epoch && before.tag === "ready" &&
+      before.value.revision > snapshot.revision
+    ) {
       return;
     }
+    catalogEpoch = epoch;
     state.update((draft) => {
       draft.catalog = { tag: "ready", value: snapshot };
       if (draft.pendingControls?.catalogRevision === snapshot.revision) {
         draft.controls = draft.pendingControls;
         draft.controlCatalog = snapshot;
         draft.pendingControls = undefined;
-      } else if (draft.controls?.catalogRevision === snapshot.revision) {
+        controlsEpoch = epoch;
+      } else if (
+        controlsEpoch === epoch &&
+        draft.controls?.catalogRevision === snapshot.revision
+      ) {
         draft.controlCatalog = snapshot;
       }
     });
@@ -286,23 +307,41 @@ export function createPlugins(o: {
         epoch++;
         supported =
           frame.sidecar?.harness?.capabilities?.includes("plugins") === true;
-        state.update((draft) => {
-          draft.catalog = { tag: supported ? "loading" : "unsupported" };
-          draft.controls = undefined;
-          draft.controlCatalog = undefined;
-          draft.pendingControls = undefined;
+        const nextPrincipal = frame.requests?.principal;
+        const clear = shouldClearPluginControlsOnWelcome({
+          supported,
+          previousPrincipal: attachedPrincipal,
+          nextPrincipal,
         });
-        if (supported) {
+        attachedPrincipal = supported ? nextPrincipal : undefined;
+        state.update((draft) => {
+          if (clear) {
+            catalogEpoch = 0;
+            controlsEpoch = 0;
+            draft.catalog = { tag: supported ? "loading" : "unsupported" };
+            draft.controls = undefined;
+            draft.controlCatalog = undefined;
+            draft.pendingControls = undefined;
+          } else {
+            if (draft.catalog.tag === "unsupported") {
+              draft.catalog = { tag: "loading" };
+            }
+            draft.pendingControls = undefined;
+          }
+        });
+        if (supported && nextPrincipal !== undefined) {
           choices.attach(
             connection.requests.clientID,
-            frame.requests.principal,
+            nextPrincipal,
           );
         }
         void refresh();
       } else if (frame.t === "plugins.snapshot") catalog(frame);
       else if (frame.t === "plugins.controls") {
         state.update((draft) => {
-          const previous = draft.pendingControls ?? draft.controls;
+          const previous = controlsEpoch === epoch
+            ? (draft.pendingControls ?? draft.controls)
+            : draft.pendingControls;
           if (
             previous?.sessionID === frame.sessionID &&
             previous.catalogRevision > frame.catalogRevision
@@ -322,12 +361,14 @@ export function createPlugins(o: {
             }),
           };
           if (
+            catalogEpoch === epoch &&
             draft.catalog.tag === "ready" &&
             draft.catalog.value.revision === frame.catalogRevision
           ) {
             draft.controls = next;
             draft.controlCatalog = draft.catalog.value;
             draft.pendingControls = undefined;
+            controlsEpoch = epoch;
           } else draft.pendingControls = next;
         });
       }

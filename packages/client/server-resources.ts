@@ -1140,6 +1140,11 @@ export function createServerResources(o: {
             }
           });
         }
+        void cache.loadCatalogs().then((loaded) => {
+          if (!stopped && loaded.length && cache!.principal === expected) {
+            catalogs.hydrateCached(id);
+          }
+        });
         void cache.loadRoster().then((roster) => {
           if (!stopped) void loadSessions(id, cache!);
           if (stopped || !roster || cache!.principal !== expected) return;
@@ -2448,6 +2453,7 @@ export function createServerResources(o: {
     connection: (id) => sidecars.connection(id),
     catalogTarget,
     declares,
+    localCache,
     visibleProject: () => visible?.project,
     selection: () => selected,
   });
@@ -2559,6 +2565,14 @@ export function createServerResources(o: {
         listOwners.get(id)?.clearSeed?.();
         hydrators.get(id)?.reset();
         void loadSessions(id, cache);
+        const switchedPrincipal = frame.requests.principal;
+        void cache.loadCatalogs().then((loaded) => {
+          if (
+            !stopped && loaded.length && cache.principal === switchedPrincipal
+          ) {
+            catalogs.hydrateCached(id);
+          }
+        });
       }
       updateHistoryPending(id, frame);
       hydrators.get(id)?.setSettings(
