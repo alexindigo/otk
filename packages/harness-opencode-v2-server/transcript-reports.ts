@@ -321,6 +321,7 @@ export function nativeMessageFact(message: MappedMessage): MessageFact {
     ...base,
     ...outcome,
     replyTo: message.replyTo,
+    ...(message.inbox ? { deliveryMode: message.inbox.delivery } : {}),
     runStatus,
     runFailure,
     revert: message.revert,

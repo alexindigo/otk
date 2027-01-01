@@ -14,6 +14,7 @@ import {
   type WaitReason,
 } from "../prompt-ledger.ts";
 import { ledgerSelection } from "../prompt-outbox.ts";
+import { isPendingInboxMessage } from "../content.ts";
 
 const reasons: WaitReason[] = [
   "disconnected",
@@ -236,6 +237,62 @@ Deno.test("the bubble names the native queue position and the V1 limit", () => {
       "steer",
     ),
     "Steering at the next step behind other opencode work",
+  );
+  assertEquals(
+    ledgerLabel(
+      { phase: "accepted", evidence: "native-inbox" },
+      "steer",
+      { idle: true },
+    ),
+    "Queued while session is idle",
+  );
+  assertEquals(
+    ledgerLabel(
+      { phase: "accepted", evidence: "native-inbox", ahead: ["prompt"] },
+      "queue",
+      { idle: true },
+    ),
+    "Queued while session is idle behind earlier prompts",
+  );
+  assertEquals(
+    ledgerLabel(
+      { phase: "accepted", evidence: "native-history" },
+      "steer",
+      { idle: true },
+    ),
+    ledgerLabel({ phase: "accepted", evidence: "native-history" }, "steer"),
+  );
+  assertEquals(
+    isPendingInboxMessage({
+      id: "m1",
+      sessionID: "s1",
+      role: "user",
+      inbox: { delivery: "steer" },
+      time: { created: 1 },
+      parts: [],
+    }),
+    true,
+  );
+  assertEquals(
+    isPendingInboxMessage({
+      id: "m2",
+      sessionID: "s1",
+      role: "context",
+      inbox: { delivery: "queue" },
+      time: { created: 1 },
+      parts: [],
+    }),
+    true,
+  );
+  assertEquals(
+    isPendingInboxMessage({
+      id: "m3",
+      sessionID: "s1",
+      role: "context",
+      time: { created: 1 },
+      parts: [],
+    }),
+    false,
   );
   assertEquals(
     ledgerLabel({ phase: "started", evidence: "native-reply" }),

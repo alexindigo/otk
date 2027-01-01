@@ -21,11 +21,11 @@ const actionKey: Record<PromptActionKey, string> = {
   sendAnyway: "send-anyway",
 };
 
-/** Both active handoff and queued delivery keep the status label in flight. */
+/** Active handoff and busy-session queued delivery spin; an idle paused queue does not. */
 export function showPromptDeliverySpinner(
-  view: Pick<PromptView, "unsettled" | "waiting">,
+  view: Pick<PromptView, "unsettled" | "waiting" | "paused">,
 ): boolean {
-  return !!(view.unsettled || view.waiting);
+  return !!(view.unsettled || view.waiting && !view.paused);
 }
 
 /** One template for every prompt bubble's footer and notice: the label and

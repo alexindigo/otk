@@ -11,6 +11,7 @@ import type {
 import {
   compareMessages,
   isAssistantTerminal,
+  isPendingInboxMessage,
   isRealPrompt,
   reduceMessage,
   retainStreamMessage,
@@ -71,6 +72,7 @@ export interface TranscriptProjectionState {
   replyIDs: string[];
   repliesByID: Record<string, TranscriptReply>;
   queuedIDs: Set<string>;
+  queuedInboxIDs: Set<string>;
   records: RecordProjection;
   turnPathCollapse: TurnPathCollapseState;
 }
@@ -279,7 +281,7 @@ const compare = compareMessages;
  * conversation yet, in native order. OTK's own unsent rows rank by their
  * provisional order after both (see localOrder). */
 function inboxRank(message: Message): number {
-  return message.role === "user" && message.inbox ? 1 : 0;
+  return isPendingInboxMessage(message) ? 1 : 0;
 }
 /** A send proven by native message or part evidence, or already marked
  * committed, leaves the provisional tail so newer history cannot sort above it. */
@@ -527,6 +529,7 @@ export function createTranscriptProjection(): TranscriptProjection {
     replyIDs: [],
     repliesByID: dictionary<TranscriptReply>(),
     queuedIDs: new Set(),
+    queuedInboxIDs: new Set(),
     records: recordValue,
     turnPathCollapse: projectTurnPathCollapse({
       keys: recordValue.keys,
@@ -731,16 +734,25 @@ export function createTranscriptProjection(): TranscriptProjection {
       !isAssistantTerminal(previous)) || hasActiveRecord(previous));
     const newUnfinished = next && ((next.role === "assistant" &&
       !isAssistantTerminal(next)) || hasActiveRecord(next));
+    const prevInbox = isPendingInboxMessage(previous);
+    const nextInbox = isPendingInboxMessage(next);
+    const prevDelivery = prevInbox ? previous.inbox.delivery : undefined;
+    const nextDelivery = nextInbox ? next.inbox.delivery : undefined;
     if (
       !promoted && previous?.role === next?.role &&
       previous?.time.created === next?.time.created &&
       previous?.sourceOrder === next?.sourceOrder &&
       (previous?.role !== "user" || next?.role !== "user" ||
-        samePromptOrigin(previous.origin, next.origin) &&
-          !!previous.inbox === !!next.inbox) &&
+        samePromptOrigin(previous.origin, next.origin)) &&
+      prevInbox === nextInbox &&
+      prevDelivery === nextDelivery &&
       oldTurn === newTurn &&
       oldUnfinished === newUnfinished
     ) return;
+    if (prevInbox !== nextInbox) {
+      if (previous) touched.add(previous.id);
+      if (next) touched.add(next.id);
+    }
     const before = boundary(), current = userOrder.at(-1);
     if (oldTurn !== newTurn) {
       if (oldTurn !== undefined) {
@@ -984,10 +996,19 @@ export function createTranscriptProjection(): TranscriptProjection {
   const queues = () => {
     const current = userOrder.at(-1), cutoff = boundary();
     let queued = state.queuedIDs;
+    let queuedInbox = state.queuedInboxIDs;
     for (const id of touched) {
       const created = userClocks.get(id);
       const message = read(id);
-      const inQueue = message?.role === "user" && (!!message.inbox ||
+      const inInbox = !parked.has(id) && isPendingInboxMessage(message);
+      if (queuedInbox.has(id) !== inInbox) {
+        if (queuedInbox === state.queuedInboxIDs) {
+          queuedInbox = new Set(queuedInbox);
+        }
+        if (inInbox) queuedInbox.add(id);
+        else queuedInbox.delete(id);
+      }
+      const inQueue = message?.role === "user" && (inInbox ||
         !sends.has(id) && busy && created !== undefined && created > cutoff &&
           !answers.has(id));
       if (queued.has(id) !== inQueue) {
@@ -1006,6 +1027,7 @@ export function createTranscriptProjection(): TranscriptProjection {
       }
     }
     state.queuedIDs = queued;
+    state.queuedInboxIDs = queuedInbox;
     touched.clear();
     if (recordsDirty || recordOrder !== state.replyIDs) {
       const breaks = new Set<string>();
@@ -1590,6 +1612,7 @@ export function createTranscriptProjection(): TranscriptProjection {
       state.replyIDs = [];
       state.repliesByID = dictionary<TranscriptReply>();
       state.queuedIDs = new Set();
+      state.queuedInboxIDs = new Set();
       gaps = [];
       recordOrder = undefined;
       recordsDirty = true;

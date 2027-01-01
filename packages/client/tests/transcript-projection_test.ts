@@ -1682,3 +1682,92 @@ Deno.test("2.408: isInTurnActivityRecord, replyRunFactsForSlice, and projection 
     );
   }
 });
+
+Deno.test("queuedInboxIDs tracks durable user and context inbox rows separately from busy heuristics and park()", () => {
+  const p = createTranscriptProjection();
+  const prompt: UserMessage = {
+    id: "u1",
+    sessionID: "tstv1-s",
+    role: "user",
+    time: { created: 1 },
+    parts: [{ id: "pt1", kind: "text", synthetic: false, blocks: [] }],
+  };
+  const queuedUser: UserMessage = {
+    id: "in_u",
+    sessionID: "tstv1-s",
+    role: "user",
+    inbox: { delivery: "queue" },
+    time: { created: 2 },
+    parts: [{ id: "pt2", kind: "text", synthetic: false, blocks: [] }],
+  };
+  const queuedCompaction: ContextMessage = {
+    id: "in_c",
+    sessionID: "tstv1-s",
+    role: "context",
+    inbox: { delivery: "steer" },
+    time: { created: 3 },
+    parts: [],
+  };
+  const queuedMove: ContextMessage = {
+    id: "in_m",
+    sessionID: "tstv1-s",
+    role: "context",
+    inbox: { delivery: "queue" },
+    time: { created: 4 },
+    parts: [],
+  };
+
+  // Idle session: queuedInboxIDs contains all durable inbox rows (user + context),
+  // while reply.pending remains strictly false when idle.
+  p.reset([prompt, queuedUser, queuedCompaction, queuedMove]);
+  assertEquals([...p.state.queuedInboxIDs].sort(), ["in_c", "in_m", "in_u"]);
+  assertEquals([...p.state.queuedIDs], ["in_u"]);
+  assertEquals(p.state.repliesByID["in_u"]?.pending, false);
+
+  // Delivery mode change updates the stored message without dropping queuedInboxIDs.
+  p.apply({
+    op: "message.upsert",
+    message: { ...queuedUser, inbox: { delivery: "steer" } },
+  });
+  assertEquals(
+    (p.state.messagesByID["in_u"] as UserMessage).inbox?.delivery,
+    "steer",
+  );
+  assertEquals([...p.state.queuedInboxIDs].sort(), ["in_c", "in_m", "in_u"]);
+
+  // park() removes parked inbox items from queuedInboxIDs.
+  p.park(["in_c"]);
+  assertEquals([...p.state.queuedInboxIDs].sort(), ["in_m", "in_u"]);
+
+  // Promotion (inbox cleared) and removal clear queuedInboxIDs.
+  p.apply({
+    op: "message.upsert",
+    message: { ...queuedUser, inbox: undefined },
+  });
+  p.apply({ op: "message.remove", messageID: "in_m" });
+  assertEquals([...p.state.queuedInboxIDs], []);
+  assertEquals([...p.state.queuedIDs], []);
+
+  // Busy-time optimistic prompt (no inbox, after an unfinished reply) enters queuedIDs but NOT queuedInboxIDs.
+  p.apply({
+    op: "message.upsert",
+    message: {
+      ...step("a_busy", "u1", 5),
+      time: { created: 5 },
+    },
+  });
+  p.busy(true);
+  p.apply({
+    op: "message.upsert",
+    message: {
+      id: "u_busy",
+      sessionID: "tstv1-s",
+      role: "user",
+      time: { created: 10 },
+      parts: [{ id: "pt3", kind: "text", synthetic: false, blocks: [] }],
+    },
+  });
+  assertEquals(p.state.queuedIDs.has("u_busy"), true);
+  assertEquals(p.state.queuedInboxIDs.has("u_busy"), false);
+  assertEquals(p.state.repliesByID["u_busy"]?.pending, true);
+});

@@ -807,6 +807,17 @@ function activityPart(
 }
 /** Inbox admission is not a prompt anchor for contextual payloads. Classification
  * is still mapMessage; queue presentation adds only the native admission facts. */
+export function isActionableInboxType(type: string): boolean {
+  return type === "user" || type === "compaction" || type === "move";
+}
+
+export function applyInboxDeliveryChange(
+  item: Record<string, unknown>,
+  delivery: "queue" | "steer",
+): Record<string, unknown> {
+  return { ...item, delivery };
+}
+
 export function inboxMessage(
   id: string,
   item: Record<string, unknown>,
@@ -838,7 +849,8 @@ export function deriveInboxMessage(
   } as NativeMessage;
   const message = mapMessage(raw, sessionID, context);
   if (
-    message.role === "user" &&
+    isActionableInboxType(type) &&
+    (message.role === "user" || message.role === "context") &&
     (item.delivery === "queue" || item.delivery === "steer")
   ) {
     message.inbox = { delivery: item.delivery };

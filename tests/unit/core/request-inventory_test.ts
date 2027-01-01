@@ -382,6 +382,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
       "prompt",
       "sessionActions",
       "sessionArchive",
+      "sessionQueue",
       "shell",
       "shell.terminate",
       "commands",
@@ -434,6 +435,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     const register of [
       Core.registerSessions,
       Core.registerSessionActions,
+      Core.registerSessionQueue,
       Core.registerPrompt,
       Core.registerShell,
       Core.registerCommands,
@@ -527,6 +529,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     "session.delete",
     "session.fork",
     "session.compact",
+    "session.resumeQueue",
     "session.revert",
     "session.revertCode",
     "session.restore",
@@ -609,6 +612,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     "providers.tools",
     "providers.tool.refresh",
     "providers.tool.signOut",
+    "providers.usage",
     "providers.watch",
     "providers.start",
     "providers.status",
@@ -666,6 +670,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     "sessions.identities",
     "prefs.get",
     "projects.list",
+    "providers.usage",
     "providers.watch",
     "sessions.finishes",
     "digests.scope",
@@ -724,8 +729,8 @@ test("the shipped registry inventory matches all feature conformance rows and ev
       }
     }
     assertEquals(counts, {
-      read: 66,
-      native: 34,
+      read: 67,
+      native: 35,
       local: 51,
       "prepared-local": 14,
       lease: 3,

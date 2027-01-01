@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertExists } from "@std/assert";
-import { isUncommittedPromptView, promptView } from "@otk/client";
+import { countLabel, isUncommittedPromptView, promptView } from "@otk/client";
 import type { PromptView, PromptViewSource } from "@otk/client";
 import type { LedgerState } from "@otk/protocol";
 import ts from "typescript";
 import type { showPromptDeliverySpinner } from "../components/PromptBubble.tsx";
+import type { queuedPromptNoticeText } from "../components/QueuedPromptNotice.tsx";
+import { isResumeQueueAvailable } from "../shell/commands/session-actions.ts";
 
 interface CapturedNode {
   tag: string;
@@ -93,12 +95,79 @@ Deno.test("prompt delivery spinner follows unsettled or waiting signals", async 
   const { showPromptDeliverySpinner } = await promptBubbleTemplate();
   for (const unsettled of [true, false]) {
     for (const waiting of [true, undefined] as const) {
-      assertEquals(
-        showPromptDeliverySpinner({ unsettled, waiting }),
-        !!(unsettled || waiting),
-      );
+      for (const paused of [true, undefined] as const) {
+        assertEquals(
+          showPromptDeliverySpinner({ unsettled, waiting, paused }),
+          !!(unsettled || waiting && !paused),
+        );
+      }
     }
   }
+});
+
+Deno.test("queuedPromptNoticeText and isResumeQueueAvailable enforce every idle-queue gate", async () => {
+  const noticeSource = await Deno.readTextFile(
+    new URL("../components/QueuedPromptNotice.tsx", import.meta.url),
+  );
+  const noticeFile = ts.createSourceFile(
+    "QueuedPromptNotice.tsx",
+    noticeSource,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TSX,
+  );
+  const fnNode = noticeFile.statements.find((node) =>
+    ts.isFunctionDeclaration(node) &&
+    node.name?.text === "queuedPromptNoticeText"
+  );
+  assertExists(fnNode, "queuedPromptNoticeText");
+  const { outputText } = ts.transpileModule(
+    fnNode.getText(noticeFile).replace(/export /, ""),
+    { compilerOptions: { target: ts.ScriptTarget.ESNext } },
+  );
+  const noticeText = new Function(
+    "countLabel",
+    `${outputText}\nreturn queuedPromptNoticeText;`,
+  )(countLabel) as typeof queuedPromptNoticeText;
+  assertEquals(
+    noticeText(1),
+    "1 queued item waiting while this session is idle.",
+  );
+  assertEquals(
+    noticeText(3),
+    "3 queued items waiting while this session is idle.",
+  );
+
+  const base = {
+    live: true,
+    connected: true,
+    advertised: true,
+    catalogReady: true,
+    working: false,
+    resuming: false,
+    reverted: false,
+    child: false,
+    showingLive: true,
+    deleted: false,
+    matchesCurrent: true,
+    queuedInboxCount: 1,
+  };
+  assertEquals(isResumeQueueAvailable(base), true);
+  assertEquals(isResumeQueueAvailable({ ...base, live: false }), false);
+  assertEquals(isResumeQueueAvailable({ ...base, connected: false }), false);
+  assertEquals(isResumeQueueAvailable({ ...base, advertised: false }), false);
+  assertEquals(isResumeQueueAvailable({ ...base, catalogReady: false }), false);
+  assertEquals(isResumeQueueAvailable({ ...base, working: true }), false);
+  assertEquals(isResumeQueueAvailable({ ...base, resuming: true }), false);
+  assertEquals(isResumeQueueAvailable({ ...base, reverted: true }), false);
+  assertEquals(isResumeQueueAvailable({ ...base, child: true }), false);
+  assertEquals(isResumeQueueAvailable({ ...base, showingLive: false }), false);
+  assertEquals(isResumeQueueAvailable({ ...base, deleted: true }), false);
+  assertEquals(
+    isResumeQueueAvailable({ ...base, matchesCurrent: false }),
+    false,
+  );
+  assertEquals(isResumeQueueAvailable({ ...base, queuedInboxCount: 0 }), false);
 });
 
 Deno.test("uncommitted delivery labels render beside a small decorative spinner, not notices", async () => {

@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { isOpencodeV2Version } from "./native-compatibility.ts";
-import { sessionShellTerminal } from "./completion-provenance.ts";
+import {
+  clearStaleContinuationCompletion,
+  sessionShellTerminal,
+  settledCompletionState,
+} from "./completion-provenance.ts";
 import type { NativeMetadata } from "./native-metadata.ts";
 import type { PublicFailureFact as PublicFailure } from "@otk/contract";
 import type { NativeSessionView } from "./session-view.ts";
@@ -74,6 +78,7 @@ import { type V2Event, V2Stream } from "./stream.ts";
 import {
   type ActionOperation,
   callRead,
+  isUnsupportedWaitError,
   type V2Client,
   V2HttpFailure,
   V2MissingSession,
@@ -118,7 +123,7 @@ import {
 import { commands } from "./commands.ts";
 import { pendingReport, type PendingRoute, V2Pending } from "./pending.ts";
 import { V2Prompt } from "./prompt.ts";
-import { parkedShellResult, V2Shells } from "./shells.ts";
+import { isInertSyntheticInboxItem, V2Shells } from "./shells.ts";
 import { createSessionTransfer, type SessionTransferDeps } from "./transfer.ts";
 import { requestFailureRecord } from "./request-failure.ts";
 import { V2SessionCache } from "./session-cache.ts";
@@ -1601,7 +1606,10 @@ export class OpencodeV2ServerAdapter implements Adapter {
     string,
     NonNullable<NonNullable<NativeMetadata["activity"]>["completion"]>
   >();
-  #completionReads = new Map<string, { terminal: number }>();
+  #completionReads = new Map<
+    string,
+    { terminal?: number; admission: boolean }
+  >();
   #completionCandidates = new Map<string, number>();
   #admissions = new Map<string, Set<string>>();
 
@@ -1659,19 +1667,30 @@ export class OpencodeV2ServerAdapter implements Adapter {
     if (!this.#activityCurrent || signal.aborted) return;
     const entry = this.#cache.row(id), sid = ids.decode(id);
     const terminal = entry?.activity?.terminal;
+    const canConfirmTerminal = Boolean(
+      terminal &&
+        this.#completionCandidates.get(id) === terminal &&
+        entry?.activity?.outcome === "succeeded" &&
+        this.#completion.get(id)?.confirmed !== terminal,
+    );
+    const hasAdmission = this.#hasNativeAdmission(id);
     if (
-      !terminal || this.#completionCandidates.get(id) !== terminal ||
-      entry?.activity?.outcome !== "succeeded" ||
       this.#admissions.get(id)?.size ||
-      this.#hasNativeAdmission(id) ||
       this.#running.has(sid) || this.#shells.busy(sid) ||
-      this.#completion.get(id)?.confirmed === terminal ||
-      this.#completionReads.get(id)?.terminal === terminal
+      (!canConfirmTerminal && !hasAdmission)
     ) return;
-    this.#completionInput(id, ["native-confirmation"]);
+    const existing = this.#completionReads.get(id);
+    if (
+      existing &&
+      existing.terminal === terminal &&
+      existing.admission === hasAdmission
+    ) return;
+    if (canConfirmTerminal) {
+      this.#completionInput(id, ["native-confirmation"], hasAdmission);
+    }
     // A previous terminal's wait can span the successor execution. Its
     // completion must neither suppress nor retire this terminal's proof.
-    const read = { terminal };
+    const read = { terminal, admission: hasAdmission };
     this.#completionReads.set(id, read);
     const current = () =>
       this.#completionReads.get(id) === read && !signal.aborted;
@@ -1680,11 +1699,13 @@ export class OpencodeV2ServerAdapter implements Adapter {
       // remain on this roster through enqueue+wake, not just process exit.
       await client.settled(sid);
       if (!current()) return;
-      const jobs = await client.read(
-        (api) => api.experimental.job.list({ sessionID: sid }, { signal }),
-        signal,
-        "background",
-      );
+      const jobs = canConfirmTerminal
+        ? await client.read(
+          (api) => api.experimental.job.list({ sessionID: sid }, { signal }),
+          signal,
+          "background",
+        )
+        : [];
       if (!current()) return;
       const inbox = await this.transcript.reader.inbox(id, signal);
       if (!current()) return;
@@ -1700,39 +1721,44 @@ export class OpencodeV2ServerAdapter implements Adapter {
         "background",
       );
       const latest = this.#cache.row(id);
-      if (!current() || latest?.activity?.terminal !== terminal) return;
-      const continuation = [
-        ...(inbox.state === "available"
-          ? inbox.items.filter((item) => !parkedShellResult(item))
-            .map(({ id, delivery }) => `queued:${delivery}:${id}`)
-          : []),
-        ...(active[sid] ? ["native-start"] : []),
-      ];
+      if (
+        !current() ||
+        (canConfirmTerminal && latest?.activity?.terminal !== terminal)
+      ) return;
+      const hasActionableInbox = inbox.state === "available" &&
+        inbox.items.some((item) => !isInertSyntheticInboxItem(item));
       // A durable job record can survive the execution that wrote it. It can
       // leave a result unconfirmed, but is not proof that the parent is active.
-      const pending = [
-        ...continuation,
-        ...jobs.map((job) => {
-          const live = job.status === "running" &&
-            (job.kind === "subagent"
-              ? active[job.childSessionID] !== undefined
-              : job.kind === "shell" &&
-                this.#shells.keys(sid).includes(job.shellID));
-          return live ? `result:${job.id}` : `unconfirmed-result:${job.id}`;
-        }),
-        ...(millis(native.time.busy) > terminal ? ["native-start"] : []),
-      ];
-      this.#completion.set(id, {
-        pending,
-        continuation,
-        ...(inbox.state === "available" && !pending.length &&
-            metadata(native).activity?.terminal === terminal
-          ? { confirmed: terminal }
-          : {}),
+      const jobPending = jobs.map((job) => {
+        const live = job.status === "running" &&
+          (job.kind === "subagent"
+            ? active[job.childSessionID] !== undefined
+            : job.kind === "shell" &&
+              this.#shells.keys(sid).includes(job.shellID));
+        return live ? `result:${job.id}` : `unconfirmed-result:${job.id}`;
       });
-      this.#upsert(latest);
+      const next = settledCompletionState({
+        active: Boolean(active[sid]),
+        busyAfterTerminal: canConfirmTerminal && terminal !== undefined &&
+          millis(native.time.busy) > terminal,
+        terminal,
+        nativeTerminal: metadata(native).activity?.terminal,
+        outcome: latest?.activity?.outcome,
+        canConfirmTerminal,
+        inboxAvailable: inbox.state === "available",
+        hasActionableInbox,
+        jobPending,
+      });
+      if (next) this.#completion.set(id, next);
+      else this.#completion.delete(id);
+      if (latest) this.#upsert(latest);
     })().catch((error) => {
       if (!current()) return;
+      if (
+        hasAdmission && !canConfirmTerminal && isUnsupportedWaitError(error)
+      ) {
+        return;
+      }
       this.#completionInput(id);
       if (!(error instanceof V2MissingSession)) this.diagnostic(error);
     }).finally(() => {
@@ -2225,7 +2251,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
         ? Reflect.get(pendingForm, "sessionID")
         : undefined);
     const parked = event.type === "session.inbox.enqueued" &&
-      parkedShellResult(event.data.item);
+      isInertSyntheticInboxItem(event.data.item);
     if (
       changedID && generation === this.#generation && !parked &&
       /^session\.(inbox\.|execution\.started$|compaction\.started$|retry\.scheduled$)/
@@ -2517,6 +2543,12 @@ export class OpencodeV2ServerAdapter implements Adapter {
     try {
       const revision = this.#executionRevision;
       const running = [...this.#running];
+      const completionBefore = new Map(
+        running.map(([sid]) => {
+          const id = ids.encode(sid);
+          return [id, this.#completion.get(id)] as const;
+        }),
+      );
       const active = running.length
         ? await client.read(
           (api) => api.session.active({ signal }),
@@ -2567,11 +2599,23 @@ export class OpencodeV2ServerAdapter implements Adapter {
         const entry = raw && this.#metadata(raw, false);
         this.#running.delete(sid);
         const completion = this.#completion.get(id);
-        if (completion?.continuation?.length) {
-          this.#completion.set(id, { ...completion, continuation: [] });
+        if (
+          completion &&
+          completion === completionBefore.get(id) &&
+          (completion.continuation?.length ||
+            completion.pending.some((key) =>
+              key === "native-admission" || key === "native-start"
+            ))
+        ) {
+          const cleared = clearStaleContinuationCompletion(completion);
+          if (cleared) this.#completion.set(id, cleared);
+          else this.#completion.delete(id);
         }
         if (entry) this.#execution(entry);
         else shellOwners.add(sid);
+        if (!this.#shells.busy(sid)) {
+          this.#confirmCompletion(id, client, signal);
+        }
       }
       for (const sid of shellOwners) {
         const entry = this.#cache.row(ids.encode(sid));

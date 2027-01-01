@@ -66,6 +66,7 @@ import {
   SCAN_ROWS,
 } from "./messages.ts";
 import {
+  applyInboxDeliveryChange,
   assistantSettled,
   completeTokens,
   deriveInboxMessage,
@@ -676,8 +677,14 @@ export class Transcript {
     latest: (id: string): RevertCommit | undefined =>
       this.#revertCommits.get(id),
   };
-  /** Kinds of observed queued inbox items, by session and inbox ID. */
-  #queued = new Map<string, Map<string, string>>();
+  /** Observed queued inbox items (kind + cached payload/created), by session and inbox ID. */
+  #queued = new Map<
+    string,
+    Map<
+      string,
+      { kind: string; item?: Record<string, unknown>; created?: number }
+    >
+  >();
   #tasks = new Set<Promise<unknown>>();
   #checking = false;
   /** Scalar coverage only. Canonical bodies remain in native history. */
@@ -3044,13 +3051,21 @@ export class Transcript {
         for (
           const message of [
             ...queued.map((row, index) => {
-              this.#queue(id, row.id, row.type);
+              const context = { order: nextOrder + index + 1 };
+              this.#context(owner, row.id, context);
+              this.#queue(
+                id,
+                row.id,
+                row.type,
+                row as unknown as Record<string, unknown>,
+                millis(row.time.created),
+              );
               return inboxMessage(
                 row.id,
                 row as unknown as Record<string, unknown>,
                 millis(row.time.created),
                 id,
-                { order: nextOrder + index + 1 },
+                context,
               );
             }),
           ]
@@ -3988,7 +4003,9 @@ export class Transcript {
       ? text(data.messageID)
       : /^session\.(step|text|reasoning|tool)\./.test(type)
       ? text(data.assistantMessageID)
-      : type === "session.inbox.delivered" || type === "session.inbox.cancelled"
+      : type === "session.inbox.delivered" ||
+          type === "session.inbox.cancelled" ||
+          type === "session.inbox.delivery.changed"
       ? text(data.inboxID)
       : type.startsWith("session.compaction.")
       ? this.#compactionID(id, event, sourceID)
@@ -4001,7 +4018,7 @@ export class Transcript {
       else this.replay.observeWitness(id, messageID);
     } else if (
       this.#reports &&
-      /^session\.(step\.|tool\.(called|success|failed)$|usage\.updated|compaction\.|inbox\.delivered)/
+      /^session\.(step\.|tool\.(called|success|failed)$|usage\.updated|compaction\.|inbox\.(delivered|delivery\.changed))/
         .test(type)
     ) {
       this.#reports.transcript(id, { changed: [] });
@@ -4082,6 +4099,42 @@ export class Transcript {
       this.#queued.get(id)?.delete(d.inboxID);
       this.#publish(id, { op: "message.remove", messageID: d.inboxID });
       this.changed(id);
+      return;
+    }
+    if (
+      event.type === "session.inbox.delivery.changed" &&
+      typeof d.inboxID === "string" &&
+      (d.delivery === "queue" || d.delivery === "steer")
+    ) {
+      if (covered) this.#observeArchiveEvent(id, event);
+      const nativeID = d.inboxID;
+      const delivery = d.delivery;
+      const existing = this.#queued.get(id)?.get(nativeID);
+      if (existing?.item) {
+        existing.item = applyInboxDeliveryChange(existing.item, delivery);
+        if (this.#subscriptions.has(id)) {
+          this.#publish(id, {
+            op: "message.upsert",
+            message: inboxMessage(
+              nativeID,
+              existing.item,
+              existing.created ?? event.created ?? Date.now(),
+              id,
+              this.#liveContext(id, nativeID, sequence),
+            ),
+          });
+        }
+        this.changed(id);
+        return;
+      }
+      this.changed(id);
+      if (!this.#subscriptions.has(id)) return;
+      await this.#own(this.#withBoundary(
+        id,
+        this.#client?.signal ?? signal,
+        (refreshSignal) =>
+          this.#refreshInboxItem(id, nativeID, refreshSignal, sequence),
+      ));
       return;
     }
     if (covered) {
@@ -4279,32 +4332,20 @@ export class Transcript {
       return;
     }
     const sourceID = event.id?.replace(/^evt_/, "msg_");
-    const contextFor = (
-      messageID: string,
-      admitted = false,
-    ): MessageContext => {
-      const baseline = this.#baselines.get(id);
-      const existing = baseline?.contexts.get(messageID);
-      if (existing && !admitted) return existing;
-      const context = {
-        order: nextLiveSourceOrder(baseline, sequence, () => ++this.#revisions),
-        replyTo: baseline?.turnAnchor ?? baseline?.prompt?.id,
-      };
-      this.#context(baseline, messageID, context);
-      return context;
-    };
     if (
       event.type === "session.inbox.enqueued" && typeof d.inboxID === "string"
     ) {
-      this.#queue(id, d.inboxID, record(d.item).type);
+      const item = record(d.item);
+      const created = event.created ?? Date.now();
+      this.#queue(id, d.inboxID, item.type, item, created);
       this.#publish(id, {
         op: "message.upsert",
         message: inboxMessage(
           d.inboxID,
-          record(d.item),
-          event.created ?? Date.now(),
+          item,
+          created,
           id,
-          contextFor(d.inboxID),
+          this.#liveContext(id, d.inboxID, sequence),
         ),
       });
       return;
@@ -4331,7 +4372,7 @@ export class Transcript {
         baseline.turnAnchor = raw.id;
         this.#setLiveOpenTurn(baseline, raw.id);
       }
-      const baseContext = contextFor(raw.id);
+      const baseContext = this.#liveContext(id, raw.id, sequence);
       const context = raw.type === "system"
         ? {
           ...baseContext,
@@ -4361,7 +4402,12 @@ export class Transcript {
         this.#findShell(id, shell.id, event);
         return;
       }
-      this.#emitShell(id, nativeID, event, contextFor(nativeID));
+      this.#emitShell(
+        id,
+        nativeID,
+        event,
+        this.#liveContext(id, nativeID, sequence),
+      );
       return;
     }
     if (event.type.startsWith("session.compaction.") && sourceID) {
@@ -4382,7 +4428,11 @@ export class Transcript {
           // Live display only: start and end or failure are the durable writes.
           this.#publish(id, {
             op: "message.upsert",
-            message: this.#map(raw, id, contextFor(nativeID))!,
+            message: this.#map(
+              raw,
+              id,
+              this.#liveContext(id, nativeID, sequence),
+            )!,
           }, false);
         } else this.#repairHistory(id);
         return;
@@ -4417,7 +4467,12 @@ export class Transcript {
       const message = this.#map(
         raw,
         id,
-        contextFor(nativeID, status === "running" && known?.id !== nativeID),
+        this.#liveContext(
+          id,
+          nativeID,
+          sequence,
+          status === "running" && known?.id !== nativeID,
+        ),
       );
       if (message) this.#publish(id, { op: "message.upsert", message });
       this.changed(id);
@@ -4429,7 +4484,11 @@ export class Transcript {
       if (raw) {
         this.#publish(id, {
           op: "message.upsert",
-          message: this.#map(raw, id, contextFor(raw.id))!,
+          message: this.#map(
+            raw,
+            id,
+            this.#liveContext(id, raw.id, sequence),
+          )!,
         });
       }
       if (baseline) {
@@ -4482,7 +4541,11 @@ export class Transcript {
       if (raw) {
         this.#publish(id, {
           op: "message.upsert",
-          message: this.#map(raw, id, contextFor(raw.id))!,
+          message: this.#map(
+            raw,
+            id,
+            this.#liveContext(id, raw.id, sequence),
+          )!,
         });
       }
       if (baseline) {
@@ -4500,7 +4563,11 @@ export class Transcript {
     ) {
       const raw = eventMessage(event);
       if (raw) {
-        const message = this.#map(raw, id, contextFor(raw.id));
+        const message = this.#map(
+          raw,
+          id,
+          this.#liveContext(id, raw.id, sequence),
+        );
         if (message) this.#publish(id, { op: "message.upsert", message });
       }
       if (!this.#reports) this.#legacyRecovery?.terminal(id);
@@ -4920,7 +4987,9 @@ export class Transcript {
     if (event.type === "session.inbox.delivered") {
       this.changed(id);
       const nativeID = text(d.inboxID);
-      const kind = nativeID ? this.#queued.get(id)?.get(nativeID) : undefined;
+      const kind = nativeID
+        ? this.#queued.get(id)?.get(nativeID)?.kind
+        : undefined;
       if (nativeID) this.#queued.get(id)?.delete(nativeID);
       // Native materializes a message under the inbox ID only for prompt
       // items. A compaction start reuses the ID as its input; a move's record
@@ -4953,9 +5022,49 @@ export class Transcript {
         "session.usage.recorded",
         "session.usage.updated",
         "session.execution.started",
-        "session.inbox.delivery.changed",
       ]).has(event.type)
     ) this.#repairHistory(id, text(d.messageID) ?? text(d.assistantMessageID));
+  }
+  #liveContext(
+    id: string,
+    messageID: string,
+    sequence: number | undefined,
+    admitted = false,
+  ): MessageContext {
+    const baseline = this.#baselines.get(id);
+    const existing = baseline?.contexts.get(messageID);
+    if (existing && !admitted) return existing;
+    const context = {
+      order: nextLiveSourceOrder(baseline, sequence, () => ++this.#revisions),
+      replyTo: baseline?.turnAnchor ?? baseline?.prompt?.id,
+    };
+    this.#context(baseline, messageID, context);
+    return context;
+  }
+  async #refreshInboxItem(
+    id: string,
+    nativeID: string,
+    signal: AbortSignal,
+    sequence: number | undefined,
+  ): Promise<void> {
+    const inbox = await this.reader.inbox(id, signal);
+    signal.throwIfAborted();
+    if (inbox.state !== "available" || !this.#subscriptions.has(id)) return;
+    const row = inbox.items.find((item) => item.id === nativeID);
+    if (!row) return;
+    const item = row as unknown as Record<string, unknown>;
+    const created = millis(row.time.created);
+    this.#queue(id, row.id, row.type, item, created);
+    this.#publish(id, {
+      op: "message.upsert",
+      message: inboxMessage(
+        row.id,
+        item,
+        created,
+        id,
+        this.#liveContext(id, row.id, sequence),
+      ),
+    });
   }
   async #delivered(
     id: string,
@@ -5010,11 +5119,21 @@ export class Transcript {
       });
     }
   }
-  #queue(session: string, inboxID: string, kind: unknown): void {
+  #queue(
+    session: string,
+    inboxID: string,
+    kind: unknown,
+    item?: Record<string, unknown>,
+    created?: number,
+  ): void {
     if (typeof kind !== "string") return;
     let known = this.#queued.get(session);
     if (!known) this.#queued.set(session, known = new Map());
-    known.set(inboxID, kind);
+    known.set(inboxID, {
+      kind,
+      ...(item ? { item } : {}),
+      ...(created !== undefined ? { created } : {}),
+    });
   }
   #acquireShell(
     id: string,

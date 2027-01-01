@@ -235,6 +235,10 @@ export function contractActions(
             ),
         ),
     },
+    "sessions.queue": {
+      resume: ({ id }, call) =>
+        callAction(call, (op) => prompts.resumeQueue(id, op)),
+    },
     revert: {
       revert: ({ id, message }, call) =>
         callAction(
@@ -363,6 +367,7 @@ export function contractActions(
   } satisfies Pick<
     AdapterCapabilities,
     | "sessions.actions"
+    | "sessions.queue"
     | "revert"
     | "revert.code"
     | "restore"

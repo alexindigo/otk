@@ -28,6 +28,7 @@ import {
   registerQuestions,
   registerResources,
   registerRevert,
+  registerSessionQueue,
   registerSessions,
   registerShell,
   registerUsage,
@@ -59,6 +60,7 @@ const optional = [
   registerPermissions,
   registerQuestions,
   registerRevert,
+  registerSessionQueue,
   registerUsage,
 ];
 

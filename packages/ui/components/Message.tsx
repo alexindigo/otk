@@ -203,6 +203,7 @@ export default function Message(
     paneWidth?: number;
     onOpenChild(id: string): void;
     queued: boolean;
+    sessionIdle?: boolean;
     /** Saved presentation has no live-history mutation or usage actions. */
     readOnly?: boolean;
     /** Render captured work with the existing part renderers, not a live panel. */
@@ -390,6 +391,10 @@ export default function Message(
       origin: props.message.role === "user" ? props.message.origin : undefined,
       nativePending: props.message.role === "user" &&
         (!!props.message.inbox || props.queued),
+      sessionIdle: props.sessionIdle,
+      nativeInbox: props.message.role === "user"
+        ? props.message.inbox
+        : undefined,
     });
   };
   const runPrompt = (key: import("@otk/client").PromptActionKey) =>

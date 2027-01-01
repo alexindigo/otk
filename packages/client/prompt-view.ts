@@ -39,6 +39,10 @@ export interface PromptViewSource {
   nativeRecall?: boolean;
   /** A prompt OTK does not hold is still pending in native's inbox. */
   nativePending?: boolean;
+  /** True when the session is currently idle. */
+  sessionIdle?: boolean;
+  /** Live native inbox metadata observed on the transcript message. */
+  nativeInbox?: UserMessage["inbox"];
 }
 
 export interface PromptView {
@@ -51,6 +55,8 @@ export interface PromptView {
   unsettled: boolean;
   /** The prompt waits for its turn (held by OTK or in opencode's queue). */
   waiting?: true;
+  /** The prompt sits in native's inbox while the session is idle (no spinner). */
+  paused?: true;
   /** The bubble's notice line for a state that needs a choice. */
   notice?: string;
   sendState?: "pending" | "failed";
@@ -113,12 +119,13 @@ export function recallLimit(
 export function deliveryLabel(
   state: LedgerState,
   intent: "queue" | "steer" = "queue",
+  options?: { idle?: boolean },
 ): string | undefined {
   if (
     state.phase === "started" || state.phase === "withdrawn" ||
     state.phase === "settled" && state.result === "ok"
   ) return;
-  return ledgerLabel(state, intent);
+  return ledgerLabel(state, intent, options);
 }
 
 /** Delivery paint ends when the ledger says the prompt started or came back. */
@@ -171,15 +178,20 @@ function ledgerView(source: PromptViewSource, item: OutboxItem): PromptView {
       }. Sending again may create a duplicate if the first copy still arrives.`
       : ledgerLabel(state)
     : undefined;
+  const idle = source.sessionIdle ?? !!item.sessionIdle;
+  const effectiveIntent = source.nativeInbox?.delivery ?? item.intent;
+  const paused = idle && state.phase === "accepted" &&
+    state.evidence === "native-inbox";
   return {
     label: acting && !consent
       ? "Recalling"
       : notice
       ? undefined
-      : deliveryLabel(state, item.intent),
-    description: ledgerLabel(state, item.intent),
+      : deliveryLabel(state, effectiveIntent, { idle }),
+    description: ledgerLabel(state, effectiveIntent, { idle }),
     unsettled: acting || state.phase === "handed",
     ...(waitsForTurn(state) && !acting && !notice ? { waiting: true } : {}),
+    ...(paused && !acting && !notice ? { paused: true as const } : {}),
     ...(notice ? { notice } : {}),
     sendState: ledgerSendState(state),
     actions: {
@@ -284,10 +296,17 @@ function promptDeliveryView(source: PromptViewSource): PromptView {
     };
   }
   if (source.nativePending) {
+    const idle = !!source.sessionIdle;
+    const intent = source.nativeInbox?.delivery ?? "queue";
     return {
-      label: ledgerLabel({ phase: "accepted", evidence: "native-inbox" }),
+      label: ledgerLabel(
+        { phase: "accepted", evidence: "native-inbox" },
+        intent,
+        { idle },
+      ),
       unsettled: false,
       waiting: true,
+      ...(idle ? { paused: true as const } : {}),
       sendState: "pending",
       actions: {
         copy: copy(source.text),

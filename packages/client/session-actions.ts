@@ -10,6 +10,7 @@ import type {
   PromptDelivery,
   PromptPart,
   RequestOrigin,
+  SessionQueueResumeResult,
   StorageReconcileState,
 } from "@otk/protocol";
 import { ledgerInputParts, ledgerKind } from "@otk/protocol";
@@ -197,6 +198,8 @@ export interface SessionActions {
   remove(target: Selection): Promise<void>;
   fork(target: Selection, through?: string): Promise<ContentSession>;
   compact(target: Selection, model: ModelRef): Promise<void>;
+  resumingQueue(target: Selection): boolean;
+  resumeQueue(target: Selection): Promise<SessionQueueResumeResult>;
   revert(
     target: Selection,
     messageID: string,
@@ -236,11 +239,21 @@ export function shouldHoldOfflineSend(
   return !resuming && !attached && input.kind === undefined;
 }
 
+export function isSessionOperationActive(
+  operations: readonly { state: { method: string; phase: string } }[],
+  method: string,
+): boolean {
+  return operations.some(({ state }) =>
+    state.method === method &&
+    !["succeeded", "failed", "released"].includes(state.phase)
+  );
+}
+
 export function createSessionActions(o: {
   resources: ServerResources;
   session:
     & Pick<ClientSession, "state">
-    & Partial<Pick<ClientSession, "transcripts">>;
+    & Partial<Pick<ClientSession, "transcripts" | "subscribe">>;
   factory?: StateFactory;
   reportOperation?: import("./failure-features.ts").OperationReportPort;
   promptCommitted?(message: import("@otk/protocol").UserMessage): void;
@@ -511,6 +524,7 @@ export function createSessionActions(o: {
       target: { ...target },
       factory: o.factory,
       transcript: () => session.transcripts?.get(target),
+      sessionIdle: () => !working(target),
       committed: o.promptCommitted,
       localRecord(messageID) {
         const row = o.prompts?.get(messageID);
@@ -797,11 +811,11 @@ export function createSessionActions(o: {
       entityKey("session", target.sessionID),
     );
   const compacting = (target: Selection) =>
-    resources.sidecars.connection(target.sidecarId).requests.operations(
-      target.sessionID,
-    ).some(({ state }) =>
-      state.method === "session.compact" &&
-      !["succeeded", "failed", "released"].includes(state.phase)
+    isSessionOperationActive(
+      resources.sidecars.connection(target.sidecarId).requests.operations(
+        target.sessionID,
+      ),
+      "session.compact",
     );
   const deliveryFacts = (target: Selection) => {
     const evidence = sessionEvidence(
@@ -1353,6 +1367,44 @@ export function createSessionActions(o: {
   const stopping = new Map<string, Promise<void>>();
   const stopChanges = (o.factory ?? createState)({ revision: 0 });
   const publishStop = () => stopChanges.update((state) => state.revision++);
+  const resuming = new Map<string, Promise<SessionQueueResumeResult>>();
+  const resumeChanges = (o.factory ?? createState)({ revision: 0 });
+  const publishResume = () =>
+    resumeChanges.update((state) => {
+      state.revision++;
+    });
+  const resumeRequestReleases = new Map<
+    string,
+    {
+      requests: ReturnType<
+        ServerResources["sidecars"]["connection"]
+      >["requests"];
+      release: () => void;
+    }
+  >();
+  function watchResumeRequests(sidecarId: string): void {
+    const requests = resources.sidecars.connection(sidecarId).requests;
+    const current = resumeRequestReleases.get(sidecarId);
+    if (current?.requests === requests) return;
+    current?.release();
+    const release = requests.subscribe?.(publishResume) ?? (() => {});
+    resumeRequestReleases.set(sidecarId, { requests, release });
+  }
+  const resumingQueue = (target: Selection): boolean => {
+    void resumeChanges.state.revision;
+    watchResumeRequests(target.sidecarId);
+    const key = sessionKey(target.sidecarId, target.sessionID);
+    return resuming.has(key) ||
+      isSessionOperationActive(
+        resources.sidecars.connection(target.sidecarId).requests.operations(
+          target.sessionID,
+        ),
+        "session.resumeQueue",
+      );
+  };
+  const releaseSession = session.subscribe?.(() => {
+    for (const { view } of ledgers.values()) view.syncTranscript();
+  });
   const actions: SessionActions = {
     ledger,
     restorePrompt,
@@ -1398,8 +1450,40 @@ export function createSessionActions(o: {
       retries.clear();
       released.clear();
       releaseOutbox?.();
+      releaseSession?.();
+      for (const { release } of resumeRequestReleases.values()) release();
+      resumeRequestReleases.clear();
+      resuming.clear();
       for (const { view } of ledgers.values()) view.stop();
       ledgers.clear();
+    },
+    resumingQueue,
+    resumeQueue(target) {
+      const key = sessionKey(target.sidecarId, target.sessionID);
+      const existing = resuming.get(key);
+      if (existing) return existing;
+      watchResumeRequests(target.sidecarId);
+      if (
+        isSessionOperationActive(
+          resources.sidecars.connection(target.sidecarId).requests.operations(
+            target.sessionID,
+          ),
+          "session.resumeQueue",
+        )
+      ) {
+        return Promise.resolve({ outcome: "already-running" });
+      }
+      const rpc = resources.sidecars.connection(target.sidecarId).rpc;
+      const tracked = act(
+        target,
+        () => rpc.call("session.resumeQueue", { sessionID: target.sessionID }),
+      ).finally(() => {
+        if (resuming.get(key) === tracked) resuming.delete(key);
+        publishResume();
+      });
+      resuming.set(key, tracked);
+      publishResume();
+      return tracked;
     },
     activity(target = session.state.selection) {
       if (!target) return { running: false, unstarted: 0 };

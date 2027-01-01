@@ -76,6 +76,7 @@ export { object, text } from "./ws/params.ts";
 export { MAX_UPLOAD_BYTES, promptParts } from "./features/prompt-parts.ts";
 export { register as registerSessions } from "./features/sessions.ts";
 export { register as registerSessionActions } from "./features/session-actions.ts";
+export { register as registerSessionQueue } from "./features/session-queue.ts";
 export { register as registerPrompt } from "./features/prompt.ts";
 export { PromptLedger } from "./features/prompt-ledger/ledger.ts";
 export { registerStorageReconciliation } from "./features/storage-reconciliation.ts";

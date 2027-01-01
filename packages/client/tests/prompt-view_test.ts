@@ -144,3 +144,46 @@ Deno.test("native inbox paint clears once the prompt becomes committed history",
   );
   assertEquals(isUncommittedPromptView(promptView({ text: "Prompt" })), false);
 });
+
+Deno.test("idle ledger and non-OTK nativePending prompts show paused idle wording, never steering", () => {
+  for (const intent of ["queue", "steer"] as const) {
+    const idleLedger = promptView({
+      text: "Follow up",
+      sessionIdle: true,
+      nativeInbox: { delivery: intent },
+      ledger: {
+        messageID: "m_idle",
+        state: { phase: "accepted", evidence: "native-inbox" },
+        createdAt: 1,
+        intent,
+        sessionIdle: true,
+        parts: [{ kind: "text", text: "Follow up" }],
+      },
+    });
+    assertEquals(idleLedger.label, "Queued while session is idle");
+    assertEquals(idleLedger.paused, true);
+    assertEquals(idleLedger.waiting, true);
+    assertEquals(idleLedger.unsettled, false);
+    assert(!idleLedger.label?.includes("Steering"));
+  }
+
+  const idleExternal = promptView({
+    text: "External steer",
+    nativePending: true,
+    sessionIdle: true,
+    nativeInbox: { delivery: "steer" },
+  });
+  assertEquals(idleExternal.label, "Queued while session is idle");
+  assertEquals(idleExternal.paused, true);
+  assertEquals(idleExternal.waiting, true);
+  assertEquals(idleExternal.unsettled, false);
+
+  const busyExternal = promptView({
+    text: "External steer busy",
+    nativePending: true,
+    sessionIdle: false,
+    nativeInbox: { delivery: "steer" },
+  });
+  assertEquals(busyExternal.label, "Steering at the next step");
+  assertEquals(busyExternal.paused, undefined);
+});
