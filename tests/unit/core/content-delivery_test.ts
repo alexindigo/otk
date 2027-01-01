@@ -2949,6 +2949,7 @@ test("Connections delivers 750-op armed background turn contiguously as tier:ful
     [],
     undefined,
     undefined,
+    undefined,
     collapsedParts,
   );
   const smallConnections = new Connections(
@@ -3222,6 +3223,7 @@ test("Addendum 1: collapseBridgedContentEvents and #bridgeConnectionGap never re
     { ...fixtureMessagePolicy, replayops: 1, replaybytes: 4096 },
     { ...requests, server: { build: "test", instance: "test" } },
     [],
+    undefined,
     undefined,
     undefined,
     collapsedParts,
