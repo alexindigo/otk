@@ -126,13 +126,12 @@ Deno.test("request activity keeps the phantom visible, leaves projects to receiv
   });
   const taskID = taskEntityID("discovered", entry.directory);
   resources.receive("local", {
-    t: "inbox.patch",
+    t: "inbox.entities",
     generation: "fixture",
-    from: 0,
-    revision: 1,
-    ops: [{
-      op: "entity.upsert",
-      value: {
+    entityRevision: 1,
+    live: true,
+    entities: {
+      [entityKey("task", taskID)]: {
         kind: "task",
         id: taskID,
         state: "working",
@@ -140,7 +139,7 @@ Deno.test("request activity keeps the phantom visible, leaves projects to receiv
         discovered: { roots: 1, members: 1, roster: [entry] },
         counts: { working: 1, blocked: 0, finished: 0, unseen: 0 },
       },
-    }],
+    },
   });
   assertEquals(tabs.tabs().map((tab) => [tab.id, tab.status]), [[
     "discovered",
@@ -163,11 +162,11 @@ Deno.test("request activity keeps the phantom visible, leaves projects to receiv
   });
   assertEquals(resources.projects(2)[0].status, "none");
   resources.receive("local", {
-    t: "inbox.patch",
+    t: "inbox.entities",
     generation: "fixture",
-    from: 1,
-    revision: 2,
-    ops: [{ op: "entity.remove", key: entityKey("task", taskID) }],
+    entityRevision: 2,
+    live: true,
+    remove: [entityKey("task", taskID)],
   });
   tabs.update(resources.tabSnapshot(project));
   assertEquals(tabs.tabs(), []);

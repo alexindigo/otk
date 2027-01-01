@@ -965,14 +965,10 @@ test("Clear retires acknowledged inbox entities from a mandatory-only lease", as
       });
       assertEquals(f.helpers()?.ids, [failure]);
       assertEquals(
-        frames.flatMap((frame) => frame.t === "inbox.patch" ? frame.ops : [])
-          .filter((op) =>
-            op.op === "entity.remove" &&
-            op.key === entityKey("session", success)
-          ),
-        [
-          { op: "entity.remove", key: entityKey("session", success) },
-        ],
+        frames.flatMap((frame) =>
+          frame.t === "inbox.entities" ? (frame.remove ?? []) : []
+        ).filter((key) => key === entityKey("session", success)),
+        [entityKey("session", success)],
       );
     } finally {
       unwatch();

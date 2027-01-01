@@ -188,8 +188,8 @@ Deno.test("terminal dependency facts reach the scoped entity owner without chang
   projection.listen((frame) => {
     frames.push(frame);
     if (
-      frame.t === "inbox.patch" &&
-      frame.ops.some((op) => op.op === "entity.upsert" && op.value.id === id)
+      frame.t === "inbox.entities" &&
+      frame.entities?.[entityKey("session", id)]?.id === id
     ) published?.();
   });
   const publish = async (running: number, count = running) => {
@@ -221,12 +221,11 @@ Deno.test("terminal dependency facts reach the scoped entity owner without chang
     await publish(0);
     assertEquals(ownTerminals(), { count: 0, running: 0 });
     assertEquals(
-      frames.flatMap((frame) => frame.t === "inbox.patch" ? frame.ops : [])
-        .flatMap((op) =>
-          op.op === "entity.upsert" && op.value.id === id
-            ? [op.value.terminals]
-            : []
-        ).slice(-2),
+      frames.flatMap((frame) => {
+        if (frame.t !== "inbox.entities") return [];
+        const value = frame.entities?.[entityKey("session", id)];
+        return value ? [value.terminals] : [];
+      }).slice(-2),
       [{ count: 1, running: 0 }, { count: 0, running: 0 }],
     );
     await publish(2);
@@ -243,11 +242,8 @@ Deno.test("terminal dependency facts reach the scoped entity owner without chang
     );
     assertEquals(
       frames.some((frame) =>
-        frame.t === "inbox.patch" &&
-        frame.ops.some((op) =>
-          op.op === "entity.upsert" && op.value.id === id &&
-          op.value.dependencies === 2
-        )
+        frame.t === "inbox.entities" &&
+        frame.entities?.[entityKey("session", id)]?.dependencies === 2
       ),
       true,
     );

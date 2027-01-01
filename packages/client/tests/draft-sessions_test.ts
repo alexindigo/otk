@@ -801,7 +801,7 @@ Deno.test("cachedSessionDirectory resolves created receipt or warm transcript di
   );
 });
 
-Deno.test("createInbox projectsConfirmed stays false for unconfirmed seed, survives welcome and inbox.lamps, and resets on clearSeed and stop", () => {
+Deno.test("createInbox projectsConfirmed stays false for unconfirmed seed, survives welcome and inbox.entities, and resets on clearSeed and stop", () => {
   const dir = "/home/user/Projects/_distribution";
   const record = {
     directory: dir,
@@ -848,7 +848,7 @@ Deno.test("createInbox projectsConfirmed stays false for unconfirmed seed, survi
     assertEquals(inbox.state.ready, true);
     assertEquals(projection.directories(), [dir]);
 
-    // Reconnect: welcome resets ready=false, then inbox.lamps arrives before inbox.snapshot.
+    // Reconnect: welcome resets ready=false, then inbox.entities arrives before inbox.snapshot.
     inbox.receive({
       t: "welcome",
       protocol: 17,
@@ -874,10 +874,10 @@ Deno.test("createInbox projectsConfirmed stays false for unconfirmed seed, survi
     assertEquals(inbox.state.ready, false);
     assertEquals(inbox.projectsConfirmed, true);
     inbox.receive({
-      t: "inbox.lamps",
+      t: "inbox.entities",
       generation: "g2",
-      epoch: 0,
       entityRevision: 1,
+      baseline: true,
       entities: {
         [`project:${dir}`]: {
           kind: "project",

@@ -305,22 +305,19 @@ Deno.test("the inbox replica feeds the store: baselines are historical, admitted
     },
   });
   model.receive({
-    t: "inbox.patch",
+    t: "inbox.entities",
     generation: "g",
-    from: 0,
-    revision: 1,
-    ops: [{ op: "entity.upsert", value: session("finished") }],
+    entityRevision: 1,
+    live: true,
+    entities: { [S]: session("finished") },
   });
   model.receive({
-    t: "inbox.patch",
+    t: "inbox.entities",
     generation: "g",
-    from: 1,
-    revision: 2,
-    admitted: true,
-    ops: [{
-      op: "entity.upsert",
-      value: { ...session("working"), id: "other" },
-    }],
+    entityRevision: 1,
+    entities: {
+      [entityKey("session", "other")]: { ...session("working"), id: "other" },
+    },
   });
   assertEquals(
     transitions.map((t) => [t.key, t.to, t.origin]),
@@ -437,11 +434,11 @@ Deno.test("2.468a: EntityOverlaySource recomputes synchronously for one atomic t
     // MUST deliver ONE observeChanges call and ONE transition working -> dependencies
     // (never intermediate working -> none followed by none -> dependencies).
     model.receive({
-      t: "inbox.patch",
+      t: "inbox.entities",
       generation: "g1",
-      from: 0,
-      revision: 1,
-      ops: [{ op: "entity.upsert", value: session("none") }],
+      entityRevision: 1,
+      live: true,
+      entities: { [S]: session("none") },
     });
     assertEquals(observeCalls.length, 1);
     assertEquals(
@@ -459,8 +456,8 @@ Deno.test("2.468a: EntityOverlaySource recomputes synchronously for one atomic t
     model.receive({
       t: "inbox.patch",
       generation: "g1",
-      from: 1,
-      revision: 2,
+      from: 0,
+      revision: 1,
       ops: [{
         op: "task.upsert",
         task: {

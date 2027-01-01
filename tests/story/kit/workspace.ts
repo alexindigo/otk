@@ -250,14 +250,9 @@ export function workspace(host: FakeHost, o: WorkspaceOptions): Workspace {
           ops: sessions.map((entry) => ({ op: "upsert", entry })),
         });
       }
-      const ops = [
-        ...changed<TaskRecord>("task").map((item) =>
-          ({ op: "task.upsert", task: item }) as const
-        ),
-        ...changed<EntityState>("entity").map((value) =>
-          ({ op: "entity.upsert", value }) as const
-        ),
-      ];
+      const ops = changed<TaskRecord>("task").map((item) =>
+        ({ op: "task.upsert", task: item }) as const
+      );
       if (ops.length) {
         host.push({
           t: "inbox.patch",
@@ -265,8 +260,22 @@ export function workspace(host: FakeHost, o: WorkspaceOptions): Workspace {
           from: revision,
           revision: revision += ops.length,
           taskRevision,
-          entityRevision,
           ops,
+        });
+      }
+      const changedEntities = changed<EntityState>("entity");
+      if (changedEntities.length) {
+        host.push({
+          t: "inbox.entities",
+          generation: GENERATION,
+          entityRevision,
+          live: true,
+          entities: Object.fromEntries(
+            changedEntities.map((value) => [
+              `${value.kind}:${value.id}`,
+              value,
+            ]),
+          ),
         });
       }
       remember();

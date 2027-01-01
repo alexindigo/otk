@@ -127,12 +127,13 @@ function scriptServer(host: FakeHost) {
     catchUp() {
       evidence = pending.map(({ id }) => id);
       if (!host.connected) return;
+      const value = entity();
       host.push({
-        t: "inbox.patch",
+        t: "inbox.entities",
         generation: "story",
-        from: revision,
-        revision: ++revision,
-        ops: [{ op: "entity.upsert", value: entity() }],
+        entityRevision: ++revision,
+        live: true,
+        entities: { [`${value.kind}:${value.id}`]: value },
       });
     },
     /** What it publishes after every welcome. */

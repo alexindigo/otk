@@ -38,7 +38,7 @@ import {
   entityPublishesInSnapshot,
   InboxFeature,
 } from "../../../core/features/inbox.ts";
-import { selectStartupLampEntities } from "../../../core/features/inbox-view.ts";
+import { buildEntityFrame } from "../../../core/features/inbox-view.ts";
 import {
   createConnectionSnapshots,
   type FrameSource,
@@ -123,18 +123,22 @@ test("Inbox snapshot selection preserves non-aggregate leases and startup select
     "global:sample": { ...active, kind: "global" },
     "task:task/example": task,
   };
-  assertEquals(selectStartupLampEntities(undefined), {});
-  assertEquals(
-    selectStartupLampEntities({
-      ...lamps,
-      "session:sample": { ...active, kind: "session" },
-      "project:quiet": { ...idle, kind: "project", id: "quiet" },
-    }),
-    lamps,
-  );
+  const baselineFrame = buildEntityFrame({
+    generation: "g",
+    entityRevision: 1,
+    baseline: true,
+    entities: lamps,
+  });
+  assertEquals(baselineFrame, {
+    t: "inbox.entities",
+    generation: "g",
+    entityRevision: 1,
+    baseline: true,
+    entities: lamps,
+  });
 });
 
-test("2.323 R14: same-directory view skips duplicate inbox.snapshot while sending view.ready, inbox.selectedEntity, and non-inbox snapshots", async () => {
+test("2.323 R14: same-directory view skips duplicate inbox.snapshot while sending view.ready, inbox.entities selection, and non-inbox snapshots", async () => {
   const db = new OtkDb(await fixture(), [
     prefsMigrations,
     requestsMigrations,
@@ -258,15 +262,15 @@ test("2.323 R14: same-directory view skips duplicate inbox.snapshot while sendin
         rows: [],
       },
     });
-    const lamps = frames.find((f) => f.t === "inbox.lamps");
-    assert(lamps?.t === "inbox.lamps");
-    assertEquals(isInboxBulk(lamps), false);
-    assertEquals(lamps.entities[projectKey]?.state, "working");
-    assertEquals(lamps.entities[taskKey]?.state, "working");
-    assertEquals(
-      Object.values(lamps.entities).some((e) => e.kind === "session"),
-      false,
+    const entitiesFrame = frames.find((f) =>
+      f.t === "inbox.entities" && f.baseline
     );
+    assert(entitiesFrame?.t === "inbox.entities");
+    assertEquals(isInboxBulk(entitiesFrame), false);
+    assertEquals(entitiesFrame.entities?.[projectKey]?.state, "working");
+    assertEquals(entitiesFrame.entities?.[taskKey]?.state, "working");
+    assertEquals(entitiesFrame.entities?.["session:tstv1-a"]?.id, "tstv1-a");
+    assertEquals(entitiesFrame.selection?.sessionID, "tstv1-a");
     assertEquals(frames.some((f) => f.t === "inbox.snapshot"), false);
     socket.bufferedAmount = 0;
     const baseline = await waitFor(
@@ -274,9 +278,8 @@ test("2.323 R14: same-directory view skips duplicate inbox.snapshot while sendin
       Boolean,
     );
     assert(baseline?.t === "inbox.snapshot");
-    assertEquals(lamps.generation, baseline.generation);
-    assertEquals(lamps.epoch, baseline.epoch);
-    assertEquals(lamps.entityRevision, baseline.entityRevision);
+    assertEquals(entitiesFrame.generation, baseline.generation);
+    assertEquals(entitiesFrame.entityRevision, baseline.entityRevision);
     for (
       const key of [
         entityKey("checkout", idle),
@@ -299,17 +302,15 @@ test("2.323 R14: same-directory view skips duplicate inbox.snapshot while sendin
     await waitFor(
       () =>
         frames.slice(beforeIdle).some((f) =>
-          f.t === "inbox.patch" && f.ops.some((op) =>
-            op.op === "entity.upsert" && op.value.kind === "project" &&
-            op.value.id === "/p" && op.value.state === "none"
-          )
+          f.t === "inbox.entities" && f.live &&
+          f.entities?.[projectKey]?.state === "none"
         ),
       Boolean,
     );
 
     // Same-directory view changing selected/crumbs/rows/historyNeighbors must
     // NOT re-send inbox.snapshot, while still sending view.ready,
-    // inbox.selectedEntity, and session.outbox.
+    // inbox.entities selection, and session.outbox.
     const mark = frames.length;
     await send({
       t: "view",
@@ -332,9 +333,9 @@ test("2.323 R14: same-directory view skips duplicate inbox.snapshot while sendin
     );
     assert(
       sameDirFrames.some((f) =>
-        f.t === "inbox.selectedEntity" && f.sessionID === "tstv1-b"
+        f.t === "inbox.entities" && f.selection?.sessionID === "tstv1-b"
       ),
-      "same-directory selected change must emit inbox.selectedEntity",
+      "same-directory selected change must emit inbox.entities selection",
     );
     assert(
       sameDirFrames.some((f) =>

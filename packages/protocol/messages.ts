@@ -185,22 +185,22 @@ type ServerMessage =
   | { t: "prefs"; prefs: Preferences; layoutCommits?: ShellLayoutCommits }
   | ({ t: "inbox.snapshot" } & InboxBaseline)
   | { t: "inbox.fragment"; inboxCredit: number; data: string; last: boolean }
-  /** The selected entity's owner publication is independent of Inbox credit. */
+  /** Authoritative entity-state stream published immediately on one monotonic
+   * entityRevision fence, independent of Inbox bulk credit. */
   | {
-    t: "inbox.selectedEntity";
-    epoch: number;
+    t: "inbox.entities";
     generation: string;
     entityRevision: number;
-    sessionID: string;
-    value: import("./entity-state.ts").EntityState | null;
-  }
-  /** Active aggregate and task lamps published independently of Inbox credit. */
-  | {
-    t: "inbox.lamps";
-    epoch: number;
-    generation: string;
-    entityRevision: number;
-    entities: Record<string, import("./entity-state.ts").EntityState>;
+    /** Complete view cut replacing prior leased entities (initial/directory baseline). */
+    baseline?: true;
+    /** Pure EntityState records upserted in this cut (selection metadata travels in `selection`). */
+    entities?: Record<string, import("./entity-state.ts").EntityState>;
+    /** Entity keys retired from this socket's view in this cut. */
+    remove?: string[];
+    /** True for live transitions; omitted for baseline/startup/lease admission. */
+    live?: true;
+    /** Selection-scoped composerLink/taskKey for the view epoch that produced this frame. */
+    selection?: import("./inbox.ts").EntitySelectionFrame;
   }
   | {
     t: "inbox.opened";
@@ -225,7 +225,6 @@ type ServerMessage =
   | {
     t: "inbox.patch";
     taskRevision?: number;
-    entityRevision?: number;
     generation: string;
     from: number;
     revision: number;

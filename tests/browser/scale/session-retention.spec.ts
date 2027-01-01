@@ -4,7 +4,7 @@ import { isolatedTest as test } from "../fixtures/isolated.ts";
 import { captureHeap, heapPort } from "../fixtures/heap.ts";
 import { wire } from "../fixtures/wire.ts";
 import { messageHeapRetention } from "../../support/message-heap-analysis.ts";
-import type { EntityState, InboxOp, MessagePage } from "@otk/protocol";
+import type { EntityState, MessagePage } from "@otk/protocol";
 
 test.use({ profile: "messages-temperature" });
 
@@ -83,15 +83,15 @@ test("scale.retained-tail-is-released-on-acknowledgement", {
       expect(retained.messageRecords).toBeGreaterThanOrEqual(50);
       const bodyReads = pages().length;
       let finished: EntityState | undefined;
+      const sourceKey = `session:${source.id}`;
       await expect.poll(() => {
         for (const frame of socket.received.slice(rx)) {
-          if (frame.t !== "inbox.patch") continue;
-          for (const op of frame.ops as InboxOp[]) {
-            if (
-              op.op !== "entity.upsert" || op.value.kind !== "session" ||
-              op.value.id !== source.id
-            ) continue;
-            finished = op.value.state === "finished" ? op.value : undefined;
+          if (frame.t !== "inbox.entities") continue;
+          const entity = (frame.entities as
+            | Record<string, EntityState>
+            | undefined)?.[sourceKey];
+          if (entity && entity.kind === "session" && entity.id === source.id) {
+            finished = entity.state === "finished" ? entity : undefined;
           }
         }
         return finished?.terminal ?? 0;

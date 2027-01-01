@@ -150,10 +150,12 @@ test("2.323: inboxSnapshot publishes local project tasks immediately while hydra
     assertEquals(snap1.inbox.tasks.map((t) => t.id), [coldTask.id]);
     assert(
       frames.some((frame) =>
-        frame.t === "inbox.selectedEntity" && frame.epoch === 1 &&
-        frame.sessionID === "s-cold" && frame.value === null
+        frame.t === "inbox.entities" && frame.baseline &&
+        frame.selection?.epoch === 1 &&
+        frame.selection.sessionID === "s-cold" &&
+        frame.entities?.["session:s-cold"] === undefined
       ),
-      "emitSelected must run immediately on baseline",
+      "inbox.entities baseline must run immediately with selection metadata",
     );
 
     // 2. Switching to epoch 2 cancels epoch 1's superseded hydration immediately
@@ -182,7 +184,7 @@ test("2.323: inboxSnapshot publishes local project tasks immediately while hydra
     assertEquals(snap2.inbox.tasks.map((t) => t.id), [nextTask.id]);
 
     // 3. When epoch 2 hydration later populates IndexStore + lease, late
-    // session metadata streams via inbox.patch and inbox.selectedEntity.
+    // session metadata streams via inbox.entities with selection metadata.
     frames.length = 0;
     leased.add("s-next");
     index.upsertMetadata(meta("s-next", "/next"));
@@ -191,20 +193,11 @@ test("2.323: inboxSnapshot publishes local project tasks immediately while hydra
     await settleMicrotasks();
     assert(
       frames.some((frame) =>
-        frame.t === "inbox.selectedEntity" && frame.sessionID === "s-next" &&
-        frame.value?.id === "s-next"
+        frame.t === "inbox.entities" &&
+        frame.selection?.sessionID === "s-next" &&
+        frame.entities?.["session:s-next"]?.id === "s-next"
       ),
-      "late hydrated selected session must emit updated inbox.selectedEntity",
-    );
-    assert(
-      frames.some((frame) =>
-        frame.t === "inbox.patch" &&
-        frame.ops.some((op) =>
-          op.op === "entity.upsert" && op.value.kind === "session" &&
-          op.value.id === "s-next"
-        )
-      ),
-      "late hydrated session metadata must stream via inbox.patch",
+      "late hydrated selected session must emit updated inbox.entities",
     );
 
     // 4. snapshot() also publishes immediately while hydration is pending, and

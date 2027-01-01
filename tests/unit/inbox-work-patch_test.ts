@@ -15,28 +15,22 @@ const working: EntityState = {
   evidence: { ...work, nativeRun: true },
 };
 
-function selectedEntity(value: EntityState, sessionID = id): ServerFrame {
+function entityFrame(
+  value: EntityState,
+  baseline?: true,
+): ServerFrame {
   return {
-    t: "inbox.selectedEntity",
-    epoch: 1,
+    t: "inbox.entities",
     generation: "test",
     entityRevision: 2,
-    sessionID,
-    value,
+    ...(baseline ? { baseline } : { live: true as const }),
+    entities: { [`${value.kind}:${value.id}`]: value },
   };
 }
 
 const envelopes: Record<string, (value: EntityState) => ServerFrame> = {
-  "inbox.patch": (value) => ({
-    t: "inbox.patch",
-    generation: "test",
-    from: 0,
-    revision: 2,
-    ops: [
-      { op: "seen", sessionID: id, time: 1 },
-      { op: "entity.upsert", value },
-    ],
-  }),
+  "inbox.entities (live)": (value) => entityFrame(value),
+  "inbox.entities (baseline)": (value) => entityFrame(value, true),
   "inbox.snapshot": (value) => ({
     t: "inbox.snapshot",
     generation: "test",
@@ -50,7 +44,6 @@ const envelopes: Record<string, (value: EntityState) => ServerFrame> = {
       entities: { [`${value.kind}:${value.id}`]: value },
     },
   }),
-  "inbox.selectedEntity": selectedEntity,
 };
 
 for (const [envelope, wrap] of Object.entries(envelopes)) {
@@ -95,13 +88,21 @@ for (const [envelope, wrap] of Object.entries(envelopes)) {
   });
 }
 
-Deno.test("selected entity must be published for the target session", () => {
-  const frame = selectedEntity(working, "other");
-  assertEquals(hasSessionWork(frame, id, "work"), false);
-  assertEquals(hasSessionWork(frame, id, "native-run"), false);
-});
-
 Deno.test("unrelated frames do not publish session work", () => {
   assertEquals(hasSessionWork({ t: "ping" }, id, "work"), false);
   assertEquals(hasSessionWork({ t: "ping" }, id, "native-run"), false);
+  assertEquals(
+    hasSessionWork(
+      {
+        t: "inbox.patch",
+        generation: "test",
+        from: 0,
+        revision: 1,
+        ops: [{ op: "seen", sessionID: id, time: 1 }],
+      },
+      id,
+      "work",
+    ),
+    false,
+  );
 });

@@ -97,3 +97,44 @@ Deno.test("Inbox snapshots with the same facts have identical bytes in either in
     left.publisher.socketSnapshot({ ...a, inbox: b.inbox }).join(""),
   );
 });
+
+Deno.test("2.468a: InboxPublisher flushes entity changes on inbox.entities without putting entities on inbox.patch", () => {
+  const { publisher } = inboxFixture();
+  const frames: ServerFrame[] = [];
+  const batches: unknown[] = [];
+  publisher.listen((frame) => frames.push(frame));
+  publisher.publications.add((batch) => batches.push(batch));
+  const value: EntityState = {
+    kind: "session",
+    id: "s1",
+    state: "working",
+    previous: "none",
+    counts: { blocked: 0, working: 1, finished: 0, unseen: 0 },
+  };
+  publisher.entityRevision = 7;
+  publisher.entity({
+    kind: "upsert",
+    key: "session:s1",
+    value,
+    sessionID: "s1",
+  });
+  publisher.entity({ kind: "remove", key: "task:task/old" });
+  publisher.flush();
+  assertEquals(frames.length, 1);
+  assertEquals(frames[0], {
+    t: "inbox.entities",
+    generation: publisher.generation,
+    entityRevision: 7,
+    entities: { "session:s1": value },
+    remove: ["task:task/old"],
+    live: true,
+  });
+  assertEquals(batches, [{
+    publications: [],
+    entities: [
+      { kind: "upsert", key: "session:s1", value, sessionID: "s1" },
+      { kind: "remove", key: "task:task/old" },
+    ],
+    entityRevision: 7,
+  }]);
+});

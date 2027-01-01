@@ -55,21 +55,24 @@ function fixture(finishes: Record<string, number> = {}) {
         t: "inbox.patch",
         generation: "fixture",
         from: revision,
-        revision: revision += 2,
+        revision: ++revision,
+        ops: [{ op: "finish", sessionID: id, time }],
+      });
+      f.resources.receive("local", {
+        t: "inbox.entities",
+        generation: "fixture",
+        entityRevision: revision,
+        live: true,
         // A finish clock is not success evidence; borrow the paired supervision outcome.
-        ops: [
-          {
-            op: "entity.upsert",
-            value: sessionEntity(id, {
-              state: unseen ? "finishedUnseen" : "none",
-              unseen,
-              terminal: time,
-              outcome: outcome === "unknown" ? undefined : outcome,
-              terminalOrigin,
-            }),
-          },
-          { op: "finish", sessionID: id, time },
-        ],
+        entities: {
+          [`session:${id}`]: sessionEntity(id, {
+            state: unseen ? "finishedUnseen" : "none",
+            unseen,
+            terminal: time,
+            outcome: outcome === "unknown" ? undefined : outcome,
+            terminalOrigin,
+          }),
+        },
       });
     },
   };

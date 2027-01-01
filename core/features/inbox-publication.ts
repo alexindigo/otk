@@ -20,6 +20,16 @@ export interface InboxPublication {
   taskID?: string;
 }
 
+export type EntityChange =
+  | { kind: "upsert"; key: string; value: EntityState; sessionID?: string }
+  | { kind: "remove"; key: string; sessionID?: string };
+
+export interface InboxFlushBatch {
+  readonly publications: readonly InboxPublication[];
+  readonly entities: readonly EntityChange[];
+  readonly entityRevision: number;
+}
+
 export interface InboxMaps {
   entities: Map<string, EntityState>;
   summaries: Map<string, ProjectSummary>;
@@ -62,7 +72,7 @@ function awaitInbox<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
 export class InboxPublisher {
   #listeners = new Set<(frame: ServerFrame) => void>();
   readonly publications = new Set<
-    (changes: readonly InboxPublication[]) => void
+    (batch: InboxFlushBatch) => void
   >();
   #scheduled = false;
   #generation = crypto.randomUUID();
@@ -70,6 +80,7 @@ export class InboxPublisher {
   taskRevision = 0;
   entityRevision = 0;
   #pending = new Map<string, InboxPublication>();
+  #entityPending = new Map<string, EntityChange>();
   #openedEchoes: OpenedEcho[] = [];
   #summaryPending = new Map<string, ProjectSummary | null>();
   #summaryRevision = 0;
@@ -125,6 +136,7 @@ export class InboxPublisher {
     this.taskRevision = 0;
     this.entityRevision = 0;
     this.#pending.clear();
+    this.#entityPending.clear();
     this.#openedEchoes = [];
     this.#summaryPending.clear();
     this.#settlements.clear();
@@ -335,6 +347,11 @@ export class InboxPublisher {
     this.#pending.set(key, { value: op, ...scope });
     this.#schedule();
   }
+  entity(change: EntityChange): void {
+    this.#complete = undefined;
+    this.#entityPending.set(change.key, change);
+    this.#schedule();
+  }
   opened(echo: OpenedEcho): void {
     this.#openedEchoes.push(echo);
     this.#schedule();
@@ -369,27 +386,52 @@ export class InboxPublisher {
       this.#publish(frame);
     }
     if (this.o.closed()) return;
-    if (!this.#pending.size) {
+    if (!this.#pending.size && !this.#entityPending.size) {
       this.#flushSettlements();
       this.#flushOpened();
       return;
     }
     const changes = [...this.#pending.values()],
-      ops = changes.map((change) => change.value);
+      bulkOps = changes.map((change) => change.value);
     this.#pending.clear();
-    const from = this.#revision;
-    this.#revision += ops.length;
-    const frame: ServerFrame = {
-      t: "inbox.patch",
-      generation: this.#generation,
-      from,
-      revision: this.#revision,
-      taskRevision: this.taskRevision,
+    const entityChanges = [...this.#entityPending.values()];
+    this.#entityPending.clear();
+    if (bulkOps.length) {
+      const from = this.#revision;
+      this.#revision += bulkOps.length;
+      const frame: ServerFrame = {
+        t: "inbox.patch",
+        generation: this.#generation,
+        from,
+        revision: this.#revision,
+        taskRevision: this.taskRevision,
+        ops: bulkOps,
+      };
+      this.#publish(frame);
+    }
+    if (entityChanges.length) {
+      const entities: Record<string, EntityState> = {};
+      const remove: string[] = [];
+      for (const change of entityChanges) {
+        if (change.kind === "upsert") entities[change.key] = change.value;
+        else remove.push(change.key);
+      }
+      const frame: ServerFrame = {
+        t: "inbox.entities",
+        generation: this.#generation,
+        entityRevision: this.entityRevision,
+        ...(Object.keys(entities).length ? { entities } : {}),
+        ...(remove.length ? { remove } : {}),
+        live: true,
+      };
+      this.#publish(frame);
+    }
+    const batch: InboxFlushBatch = {
+      publications: changes,
+      entities: entityChanges,
       entityRevision: this.entityRevision,
-      ops,
     };
-    this.#publish(frame);
-    for (const listener of this.publications) listener(changes);
+    for (const listener of this.publications) listener(batch);
     this.#flushSettlements();
     this.#flushOpened();
   }

@@ -76,8 +76,8 @@ test("create-in-task exact pending root survives held native HTTP and restart", 
   const roots = (frame: ServerFrame): string[] => {
     const entities = frame.t === "inbox.snapshot"
       ? Object.values(frame.inbox.entities ?? {})
-      : frame.t === "inbox.patch"
-      ? frame.ops.flatMap((op) => op.op === "entity.upsert" ? [op.value] : [])
+      : frame.t === "inbox.entities"
+      ? Object.values(frame.entities ?? {})
       : [];
     return entities.flatMap((entity) =>
       entity.discovered?.roster?.map(({ id }) => id) ?? []

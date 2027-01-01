@@ -55,34 +55,35 @@ for (const kind of ["question", "permission", "form"] as const) {
       // Keep the actual request open; vary only its independent live-work
       // publication. This exercises the same client projection on both natives.
       const frames = socket.received as unknown as ServerFrame[];
-      const isPatch = (frame: ServerFrame) => frame.t === "inbox.patch";
       const snapshot = [...frames].reverse().find((frame) =>
         frame.t === "inbox.snapshot"
       )!;
-      const patches = frames.slice(frames.lastIndexOf(snapshot) + 1).filter(
-        isPatch,
+      const entityFrames = frames.filter((
+        frame,
+      ): frame is Extract<ServerFrame, { t: "inbox.entities" }> =>
+        frame.t === "inbox.entities" && frame.generation === snapshot.generation
       );
-      const session = patches.flatMap((patch) => patch.ops).reverse().find((
-        op,
-      ) =>
-        op.op === "entity.upsert" && op.value.kind === "session" &&
-        op.value.id === id
-      );
-      const entity = session?.op === "entity.upsert"
-        ? session.value
-        : snapshot.inbox.entities?.[`session:${id}`];
+      const sessionKey = `session:${id}`;
+      const latestSession = [...entityFrames].reverse().find((frame) =>
+        frame.entities?.[sessionKey] !== undefined
+      )?.entities?.[sessionKey];
+      const entity = latestSession ?? snapshot.inbox.entities?.[sessionKey];
       expect(entity).toBeDefined();
-      let revision = patches.at(-1)?.revision ?? snapshot.revision;
+      let entityRevision = Math.max(
+        snapshot.entityRevision ?? 0,
+        ...entityFrames.map((frame) => frame.entityRevision),
+      );
       socket.hold((frame) =>
-        frame.t === "inbox.patch" || frame.t === "inbox.snapshot"
+        frame.t === "inbox.patch" || frame.t === "inbox.snapshot" ||
+        frame.t === "inbox.entities"
       );
       const publish = (value: EntityState) =>
         socket.fault({
-          t: "inbox.patch",
+          t: "inbox.entities",
           generation: snapshot.generation,
-          from: revision,
-          revision: ++revision,
-          ops: [{ op: "entity.upsert", value }],
+          entityRevision: ++entityRevision,
+          live: true,
+          entities: { [`${value.kind}:${value.id}`]: value },
         });
 
       const measure = () =>

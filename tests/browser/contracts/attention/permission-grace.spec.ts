@@ -47,13 +47,19 @@ for (const motion of ["on", "system", "preference"] as const) {
             "scenario",
             { lease: state.lease.lease, sessionID: session.nativeID, action },
           );
-        const isBlocked = (frame: typeof frames.received[number]) =>
-          frame.t === "inbox.patch" && Array.isArray(frame.ops) &&
-          frame.ops.some((op) =>
-            op.op === "entity.upsert" && op.value.kind === "session" &&
-            op.value.id === session.id && op.value.cause === "permission" &&
-            op.value.state === "blocked"
-          );
+        const isBlocked = (frame: typeof frames.received[number]) => {
+          if (frame.t !== "inbox.entities") return false;
+          const entity = (frame.entities as
+            | Record<string, {
+              kind?: string;
+              id?: string;
+              cause?: string;
+              state?: string;
+            }>
+            | undefined)?.[`session:${session.id}`];
+          return entity?.kind === "session" && entity.id === session.id &&
+            entity.cause === "permission" && entity.state === "blocked";
+        };
         await tool(state, "bash", {
           command: "printf sv3-permission-grace",
           description: "Permission grace probe",

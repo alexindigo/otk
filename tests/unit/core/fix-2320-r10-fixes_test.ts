@@ -136,58 +136,48 @@ test("2.320-r10: attended task:* entities publish connection-wide on frame 0 and
     localFrames.length = 0;
 
     // Acknowledging s-main clears attendedKey back to "none":
-    // - /away receives entity.remove so its cached tab never sticks yellow.
-    // - /repo receives entity.upsert with state="none".
+    // - /away receives remove so its cached tab never sticks yellow.
+    // - /repo receives upsert with state="none".
     stores.seen.acknowledge("alice", "s-main", 100);
     await settle();
 
-    const awayOps = awayFrames.flatMap((f) =>
-      f.t === "inbox.patch" ? f.ops : []
-    );
-    const localOps = localFrames.flatMap((f) =>
-      f.t === "inbox.patch" ? f.ops : []
-    );
     assertEquals(
-      awayOps.some((op) => op.op === "entity.remove" && op.key === attendedKey),
+      awayFrames.some((f) =>
+        f.t === "inbox.entities" && (f.remove ?? []).includes(attendedKey)
+      ),
       true,
-      "cleared remote attended task must emit entity.remove to /away",
+      "cleared remote attended task must emit remove to /away",
     );
     assertEquals(
-      localOps.some((op) =>
-        op.op === "entity.upsert" && op.value.kind === "task" &&
-        op.value.id === taskEntityID("task", attended.id) &&
-        op.value.state === "none"
+      localFrames.some((f) =>
+        f.t === "inbox.entities" &&
+        f.entities?.[attendedKey]?.state === "none"
       ),
       true,
       "cleared local task must emit state=none upsert to /repo",
     );
 
-    // Live transition from "none" -> "finished" on /repo reaches /away via live patch.
+    // Live transition from "none" -> "finished" on /repo reaches /away via live inbox.entities.
     awayFrames.length = 0;
     index.upsert(row("s-quiet", "/repo", { activity: { terminal: 200 } }));
     await settle();
-    const liveOps = awayFrames.flatMap((f) =>
-      f.t === "inbox.patch" ? f.ops : []
-    );
     assertEquals(
-      liveOps.some((op) =>
-        op.op === "entity.upsert" && op.value.kind === "task" &&
-        op.value.id === taskEntityID("task", quiet.id) &&
-        op.value.state === "finished"
+      awayFrames.some((f) =>
+        f.t === "inbox.entities" && f.live &&
+        f.entities?.[quietKey]?.state === "finished"
       ),
       true,
-      "newly attended task on /repo must reach /away via live inbox.patch",
+      "newly attended task on /repo must reach /away via live inbox.entities",
     );
 
     // Closing the attended task removes it from /away connection-wide publication.
     awayFrames.length = 0;
     stores.tasks.close(quiet.id);
     await settle();
-    const closeOps = awayFrames.flatMap((f) =>
-      f.t === "inbox.patch" ? f.ops : []
-    );
     assertEquals(
-      closeOps.some((op) => op.op === "entity.remove" && op.key === quietKey),
+      awayFrames.some((f) =>
+        f.t === "inbox.entities" && (f.remove ?? []).includes(quietKey)
+      ),
       true,
       "closing an attended task must retire its connection-wide task entity",
     );

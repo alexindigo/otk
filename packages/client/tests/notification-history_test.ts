@@ -33,20 +33,28 @@ Deno.test("historical failure backfill and acknowledgement replay stay silent; a
       finishes: {},
     },
   });
-  let revision = 0;
-  const finish = (value: Supervision, admitted = false) =>
+  let revision = 0, entityRevision = 0;
+  const finish = (value: Supervision, admitted = false) => {
     f.resources.receive("local", {
       t: "inbox.patch",
       generation: "history",
       from: revision,
-      revision: revision += 2,
+      revision: ++revision,
       ...(admitted ? { admitted: true as const } : {}),
-      ops: [{ op: "entity.upsert", value: sessionEntity("root", value) }, {
+      ops: [{
         op: "finish",
         sessionID: "root",
         time: value.terminal,
       }],
     });
+    f.resources.receive("local", {
+      t: "inbox.entities",
+      generation: "history",
+      entityRevision: ++entityRevision,
+      ...(admitted ? {} : { live: true as const }),
+      entities: { "session:root": sessionEntity("root", value) },
+    });
+  };
   const failed = (terminal: number): Supervision => ({
     state: "finishedUnseen",
     terminal,
@@ -149,22 +157,27 @@ for (const outcome of ["succeeded", "failed"] as const) {
         t: "inbox.patch",
         generation: "late-event",
         from: 0,
-        revision: 2,
-        ops: [{ op: "finish", sessionID: "root", time: 10 }, {
-          op: "entity.upsert",
-          value: sessionEntity("root", value("historical")),
-        }],
+        revision: 1,
+        ops: [{ op: "finish", sessionID: "root", time: 10 }],
+      });
+      f.resources.receive("local", {
+        t: "inbox.entities",
+        generation: "late-event",
+        entityRevision: 1,
+        live: true,
+        entities: {
+          "session:root": sessionEntity("root", value("historical")),
+        },
       });
       assertEquals(notes, []);
       f.resources.receive("local", {
-        t: "inbox.patch",
+        t: "inbox.entities",
         generation: "late-event",
-        from: 2,
-        revision: 3,
-        ops: [{
-          op: "entity.upsert",
-          value: sessionEntity("root", value("live")),
-        }],
+        entityRevision: 2,
+        live: true,
+        entities: {
+          "session:root": sessionEntity("root", value("live")),
+        },
       });
       if (outcome === "succeeded") {
         assertEquals(notes, []);
@@ -188,14 +201,13 @@ for (const outcome of ["succeeded", "failed"] as const) {
         ops: [{ op: "upsert", entry: { ...entry, activity: value("live") } }],
       });
       f.resources.receive("local", {
-        t: "inbox.patch",
+        t: "inbox.entities",
         generation: "late-event",
-        from: 3,
-        revision: 4,
-        ops: [{
-          op: "entity.upsert",
-          value: sessionEntity("root", value("historical")),
-        }],
+        entityRevision: 3,
+        live: true,
+        entities: {
+          "session:root": sessionEntity("root", value("historical")),
+        },
       });
       assertEquals(notes.length, 1);
     } finally {

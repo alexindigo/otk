@@ -463,11 +463,11 @@ test(
     }
     const frames = await wire(page);
     async function settledEntity() {
+      const key = `session:${id}`;
       await expect.poll(() =>
         (frames.received as ServerFrame[]).flatMap((frame) =>
-          frame.t === "inbox.selectedEntity" && frame.sessionID === id &&
-            frame.value
-            ? [frame.value]
+          frame.t === "inbox.entities" && frame.entities?.[key]
+            ? [frame.entities[key]]
             : []
         ).at(-1)?.evidence?.settlement?.live
       ).toBe(true);

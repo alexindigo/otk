@@ -86,7 +86,26 @@ async function superviseStale(page: Page, stale: string[]) {
           ]);
         }
       }
-      const next = transform(frame);
+      const next = frame.t === "inbox.entities" && frame.baseline
+        ? {
+          ...frame,
+          entities: {
+            ...(frame.entities ?? {}),
+            ...Object.fromEntries(
+              stale.map((id) => [
+                `session:${id}`,
+                {
+                  kind: "session" as const,
+                  id,
+                  state: "finished" as const,
+                  previous: "working" as const,
+                  counts: { working: 0, finished: 1, unseen: 1, blocked: 0 },
+                },
+              ]),
+            ),
+          },
+        }
+        : transform(frame);
       browser.send(next === frame ? data : JSON.stringify(next));
     });
     browser.onClose(() => server.close());

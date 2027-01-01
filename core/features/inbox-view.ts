@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
-  entityHasActiveLamp,
   entityKey,
   entityRetainsTranscript,
+  type EntitySelectionFrame,
   type EntityState,
   type InboxBaseline,
   type InboxOp,
@@ -18,7 +18,7 @@ import type { ProjectSummaries } from "../index/project-summaries.ts";
 import type { IndexStore } from "../index/store.ts";
 import type { FrameSource } from "../ws/connections.ts";
 
-import type { InboxPublication } from "./inbox-publication.ts";
+import type { EntityChange, InboxFlushBatch } from "./inbox-publication.ts";
 
 type HydrateInboxKeys = (
   ids: readonly string[],
@@ -108,38 +108,39 @@ export function createInboxViewHydrator(
 /** Project live task:* entity changes for one view, delivering connection-wide
  * attended tasks, view-listed tasks, and removals when an attended task clears. */
 export function projectTaskEntityChanges(
-  changes: readonly InboxPublication[],
+  changes: readonly EntityChange[],
   deliveredTaskStates: Map<string, EntityState>,
   o: {
     isPublishedTask(key: string): boolean;
     isListedTask(id: string): boolean;
     hasState(key: string): boolean;
   },
-): InboxOp[] {
-  const ops: InboxOp[] = [];
+): { entities: Record<string, EntityState>; remove: string[] } {
+  const entities: Record<string, EntityState> = {};
+  const remove: string[] = [];
   const taskPrefix = entityKey("task", "");
-  for (const { value } of changes) {
-    if (value.op === "entity.upsert" && value.value.kind === "task") {
-      const key = entityKey("task", value.value.id);
-      if (o.isPublishedTask(key) || o.isListedTask(value.value.id)) {
-        deliveredTaskStates.set(key, value.value);
-        ops.push(value);
+  for (const change of changes) {
+    if (change.kind === "upsert" && change.value.kind === "task") {
+      const key = entityKey("task", change.value.id);
+      if (o.isPublishedTask(key) || o.isListedTask(change.value.id)) {
+        deliveredTaskStates.set(key, change.value);
+        entities[key] = change.value;
       } else if (deliveredTaskStates.delete(key)) {
-        ops.push({ op: "entity.remove", key });
+        remove.push(key);
       }
       continue;
     }
-    if (value.op === "entity.remove" && value.key.startsWith(taskPrefix)) {
-      const id = value.key.slice(taskPrefix.length);
+    if (change.kind === "remove" && change.key.startsWith(taskPrefix)) {
+      const id = change.key.slice(taskPrefix.length);
       if (
-        (!o.isListedTask(id) || !o.hasState(value.key)) &&
-        deliveredTaskStates.delete(value.key)
+        (!o.isListedTask(id) || !o.hasState(change.key)) &&
+        deliveredTaskStates.delete(change.key)
       ) {
-        ops.push(value);
+        remove.push(change.key);
       }
     }
   }
-  return ops;
+  return { entities, remove };
 }
 
 /** Decorate the socket's selected session with server-owned composer link and task key. */
@@ -155,15 +156,81 @@ export function selectedSessionEntity(
   };
 }
 
-/** Select active aggregate and task lamps from the same cut as the baseline. */
-export function selectStartupLampEntities(
+/** Build selection-scoped metadata without mutating EntityState records. */
+export function selectedSessionMeta(
+  states: Pick<EntityStates, "get" | "composerLink" | "taskOf">,
+  scope: Pick<ViewLease, "epoch" | "selected">,
+): EntitySelectionFrame {
+  if (!scope.selected) return { epoch: scope.epoch, sessionID: null };
+  if (!states.get(entityKey("session", scope.selected))) {
+    return { epoch: scope.epoch, sessionID: scope.selected };
+  }
+  const task = states.taskOf(scope.selected);
+  return {
+    epoch: scope.epoch,
+    sessionID: scope.selected,
+    composerLink: states.composerLink(scope.selected),
+    ...(task ? { taskKey: entityKey("task", task) } : {}),
+  };
+}
+
+/** Compare selection-scoped metadata independent of view epoch. */
+export function sameSelectionMeta(
+  a: EntitySelectionFrame | undefined,
+  b: EntitySelectionFrame,
+): boolean {
+  if (!a || a.sessionID !== b.sessionID) return false;
+  if (a.sessionID === null || b.sessionID === null) return true;
+  return a.composerLink === b.composerLink && a.taskKey === b.taskKey;
+}
+
+/** Strip selection-scoped composerLink/taskKey from a snapshot entity map so
+ * the wire `entities` record and `delivered` hold pure EntityStates. */
+export function stripSelectionDecoration(
   entities: Readonly<Record<string, EntityState>> | undefined,
 ): Record<string, EntityState> {
-  return Object.fromEntries(
-    Object.entries(entities ?? {}).filter(([, value]) =>
-      value.kind !== "session" && entityHasActiveLamp(value)
-    ),
-  );
+  const result: Record<string, EntityState> = {};
+  for (const [key, value] of Object.entries(entities ?? {})) {
+    if (
+      value.kind === "session" &&
+      (value.composerLink !== undefined || value.taskKey !== undefined)
+    ) {
+      const { composerLink: _c, taskKey: _t, ...pure } = value;
+      result[key] = pure;
+    } else {
+      result[key] = value;
+    }
+  }
+  return result;
+}
+
+/** Build one atomic `inbox.entities` frame on the single immediate stream. */
+export function buildEntityFrame(input: {
+  generation: string;
+  entityRevision: number;
+  baseline?: true;
+  entities?: Readonly<Record<string, EntityState>>;
+  remove?: readonly string[];
+  live?: true;
+  selection?: EntitySelectionFrame;
+}): Extract<ServerFrame, { t: "inbox.entities" }> | undefined {
+  const entities = input.entities && Object.keys(input.entities).length
+    ? { ...input.entities }
+    : undefined;
+  const remove = input.remove?.length ? [...input.remove] : undefined;
+  if (!input.baseline && !entities && !remove && !input.selection) {
+    return undefined;
+  }
+  return {
+    t: "inbox.entities",
+    generation: input.generation,
+    entityRevision: input.entityRevision,
+    ...(input.baseline ? { baseline: true as const } : {}),
+    ...(entities ? { entities } : {}),
+    ...(remove ? { remove } : {}),
+    ...(input.live ? { live: true as const } : {}),
+    ...(input.selection ? { selection: input.selection } : {}),
+  };
 }
 
 export function openInboxView(
@@ -177,7 +244,7 @@ export function openInboxView(
     tasks: Tasks;
     taskScopes: Map<string, () => ViewLease>;
     views: Map<string, () => InboxBaseline>;
-    publications: Set<(changes: readonly InboxPublication[]) => void>;
+    publications: Set<(batch: InboxFlushBatch) => void>;
     generation(): string;
     taskRevision(): number;
     entityRevision(): number;
@@ -201,15 +268,6 @@ export function openInboxView(
     onHydrationError?: (error: unknown) => void;
   },
 ): FrameSource {
-  function sessionForView(
-    id: string,
-    selected?: string,
-  ): EntityState | undefined {
-    const value = o.states.get(entityKey("session", id));
-    return value && id === selected
-      ? selectedSessionEntity(o.states, value)
-      : value;
-  }
   o.taskScopes.set(id, view);
   const listeners = new Set<(frame: ServerFrame) => void>();
   let revision = 0;
@@ -219,29 +277,36 @@ export function openInboxView(
   let deliveredSelectedTask: string | undefined;
   const selectedTaskOf = (scope: ViewLease): string | undefined =>
     scope.selected ? o.states.taskOf(scope.selected) : undefined;
-  const reconcileTaskStates = (): InboxOp[] => {
-    if (!delivered) return [];
-    const ops: InboxOp[] = [], next = new Map<string, EntityState>();
+  const reconcileTaskStates = (): {
+    entities: Record<string, EntityState>;
+    remove: string[];
+  } => {
+    if (!delivered) return { entities: {}, remove: [] };
+    const entities: Record<string, EntityState> = {};
+    const remove: string[] = [];
+    const next = new Map<string, EntityState>();
     const scope = view();
     const selectedTask = selectedTaskOf(scope);
     const keys = new Set<string>(o.publishedTaskKeys());
-    for (const id of o.listedTasks(scope)) keys.add(entityKey("task", id));
+    for (const taskID of o.listedTasks(scope)) {
+      keys.add(entityKey("task", taskID));
+    }
     if (selectedTask) keys.add(entityKey("task", selectedTask));
     for (const key of keys) {
       const value = o.states.get(key);
       if (!value || next.has(key)) continue;
       next.set(key, value);
       if (value !== deliveredTaskStates.get(key)) {
-        ops.push({ op: "entity.upsert", value });
+        entities[key] = value;
       }
     }
     for (const key of deliveredTaskStates.keys()) {
-      if (!next.has(key)) ops.push({ op: "entity.remove", key });
+      if (!next.has(key)) remove.push(key);
     }
     deliveredTaskStates = next;
     deliveredListing = o.states.listingRevision;
     deliveredSelectedTask = selectedTask;
-    return ops;
+    return { entities, remove };
   };
   type Facts = {
     seen?: number;
@@ -251,43 +316,52 @@ export function openInboxView(
   let delivered: Map<string, Facts> | undefined;
   const deliveredLease = new Set<string>();
   let deliveredSelection: string | undefined;
+  let deliveredSelectionMeta: EntitySelectionFrame | undefined;
   let deliveredDirectory: string | undefined;
   let deliveredEpoch = -1;
-  // Marks follow the index lease; entities follow its union with D82. Each
-  // pass compares only the named sessions, including explicit retirements.
+  // Marks follow the index lease; entities follow its union with selection & D82.
+  // `delivered` holds strictly stripped pure EntityStates without selection metadata.
   const reconcileSessions = (
     ids: Iterable<string>,
     leased: ReadonlySet<string>,
-  ): InboxOp[] => {
-    if (!delivered) return [];
-    const ops: InboxOp[] = [];
-    for (const id of ids) {
-      const inView = leased.has(id), before = delivered.get(id);
-      const entity = sessionForView(id, view().selected);
+    selected?: string,
+  ): {
+    markOps: InboxOp[];
+    entities: Record<string, EntityState>;
+    remove: string[];
+  } => {
+    if (!delivered) return { markOps: [], entities: {}, remove: [] };
+    const markOps: InboxOp[] = [];
+    const entities: Record<string, EntityState> = {};
+    const remove: string[] = [];
+    for (const sessionID of ids) {
+      const inView = leased.has(sessionID), before = delivered.get(sessionID);
+      const entity = o.states.get(entityKey("session", sessionID));
       const current: Facts = {
-        seen: inView ? o.seen(id) : undefined,
-        finish: inView ? o.finish(id) : undefined,
-        entity: inView || entityRetainsTranscript(entity) ? entity : undefined,
+        seen: inView ? o.seen(sessionID) : undefined,
+        finish: inView ? o.finish(sessionID) : undefined,
+        entity: inView || sessionID === selected ||
+            entityRetainsTranscript(entity)
+          ? entity
+          : undefined,
       };
       if (current.seen !== undefined && current.seen !== before?.seen) {
-        ops.push({ op: "seen", sessionID: id, time: current.seen });
+        markOps.push({ op: "seen", sessionID, time: current.seen });
       }
       if (current.finish !== undefined && current.finish !== before?.finish) {
-        ops.push({ op: "finish", sessionID: id, time: current.finish });
+        markOps.push({ op: "finish", sessionID, time: current.finish });
       }
       if (JSON.stringify(current.entity) !== JSON.stringify(before?.entity)) {
-        ops.push(
-          current.entity
-            ? { op: "entity.upsert", value: current.entity }
-            : { op: "entity.remove", key: entityKey("session", id) },
-        );
+        const key = entityKey("session", sessionID);
+        if (current.entity) entities[key] = current.entity;
+        else remove.push(key);
       }
-      if (inView) deliveredLease.add(id);
-      else deliveredLease.delete(id);
-      if (inView || current.entity) delivered.set(id, current);
-      else delivered.delete(id);
+      if (inView) deliveredLease.add(sessionID);
+      else deliveredLease.delete(sessionID);
+      if (inView || current.entity) delivered.set(sessionID, current);
+      else delivered.delete(sessionID);
     }
-    return ops;
+    return { markOps, entities, remove };
   };
   const reconcileTasks = (): InboxOp[] => {
     if (!delivered) return [];
@@ -298,43 +372,21 @@ export function openInboxView(
         task,
       ) => [task.id, task]),
     );
-    for (const id of deliveredTasks.keys()) {
-      if (!tasks.has(id)) ops.push({ op: "task.remove", id });
+    for (const taskID of deliveredTasks.keys()) {
+      if (!tasks.has(taskID)) ops.push({ op: "task.remove", id: taskID });
     }
-    for (const [id, task] of tasks) {
-      if (JSON.stringify(deliveredTasks.get(id)) !== JSON.stringify(task)) {
+    for (const [taskID, task] of tasks) {
+      if (JSON.stringify(deliveredTasks.get(taskID)) !== JSON.stringify(task)) {
         ops.push({ op: "task.upsert", task: structuredClone(task) });
       }
     }
     deliveredTasks = new Map(
-      [...tasks].map(([id, task]) => [id, structuredClone(task)]),
+      [...tasks].map(([taskID, task]) => [taskID, structuredClone(task)]),
     );
     return ops;
   };
   const emit = (frame: ServerFrame) => {
     for (const listener of listeners) listener(frame);
-  };
-  const emitSelected = (scope: ViewLease) => {
-    if (!scope.selected) return;
-    emit({
-      t: "inbox.selectedEntity",
-      epoch: scope.epoch,
-      generation: o.generation(),
-      entityRevision: o.entityRevision(),
-      sessionID: scope.selected,
-      value: sessionForView(scope.selected, scope.selected) ?? null,
-    });
-  };
-  const emitLamps = (scope: ViewLease, value: InboxBaseline) => {
-    const entities = selectStartupLampEntities(value.inbox.entities);
-    if (!Object.keys(entities).length) return;
-    emit({
-      t: "inbox.lamps",
-      epoch: scope.epoch,
-      generation: value.generation,
-      entityRevision: value.entityRevision ?? o.entityRevision(),
-      entities,
-    });
   };
   const emitOps = (ops: InboxOp[], admitted = false) => {
     if (!ops.length) return;
@@ -347,34 +399,50 @@ export function openInboxView(
       revision,
       ops,
       taskRevision: o.taskRevision(),
-      entityRevision: o.entityRevision(),
       ...(admitted ? { admitted: true as const } : {}),
     });
+  };
+  const emitEntities = (input: {
+    entityRevision: number;
+    baseline?: true;
+    entities?: Readonly<Record<string, EntityState>>;
+    remove?: readonly string[];
+    live?: true;
+    selection?: EntitySelectionFrame;
+  }) => {
+    const frame = buildEntityFrame({
+      generation: o.generation(),
+      ...input,
+    });
+    if (frame) emit(frame);
   };
   const baseline = (): InboxBaseline => {
     o.flush();
     const scope = view(), leased = entries(), inbox = o.get(scope, leased);
+    const pureEntities = stripSelectionDecoration(inbox.entities);
     deliveredTasks = new Map(
       inbox.tasks.map((task) => [task.id, structuredClone(task)]),
     );
     deliveredTaskStates = new Map(
-      Object.entries(inbox.entities ?? {}).filter(([, value]) =>
-        value.kind === "task"
-      ),
+      Object.entries(pureEntities).filter(([, value]) => value.kind === "task"),
     );
     deliveredListing = o.states.listingRevision;
     deliveredSelectedTask = selectedTaskOf(scope);
     deliveredLease.clear();
-    for (const id of leased) deliveredLease.add(id);
+    for (const leasedID of leased) deliveredLease.add(leasedID);
     deliveredSelection = scope.selected;
+    deliveredSelectionMeta = selectedSessionMeta(o.states, scope);
     deliveredDirectory = scope.directory;
     deliveredEpoch = scope.epoch;
-    delivered = new Map<string, Facts>([...leased].map((id) => [id, {
-      seen: inbox.seen[id],
-      finish: inbox.finishes[id],
-      entity: inbox.entities?.[entityKey("session", id)],
-    }]));
-    for (const entity of Object.values(inbox.entities ?? {})) {
+    delivered = new Map<string, Facts>([...leased].map((leasedID) => [
+      leasedID,
+      {
+        seen: inbox.seen[leasedID],
+        finish: inbox.finishes[leasedID],
+        entity: pureEntities[entityKey("session", leasedID)],
+      },
+    ]));
+    for (const entity of Object.values(pureEntities)) {
       if (entity.kind !== "session") continue;
       const facts = delivered.get(entity.id);
       if (facts) facts.entity = entity;
@@ -398,13 +466,13 @@ export function openInboxView(
         frame.t === "inbox.summaries") &&
       !delivered
     ) return;
-    if (frame.t !== "inbox.patch") emit(frame);
+    if (frame.t !== "inbox.patch" && frame.t !== "inbox.entities") emit(frame);
   });
-  const publish = (changes: readonly InboxPublication[]) => {
+  const publish = (batch: InboxFlushBatch) => {
     if (!delivered) return;
     const scope = view(),
       directory = o.directory(scope);
-    const ops = changes.filter((change) =>
+    const bulkOps = batch.publications.filter((change) =>
       change.sessionID === undefined && change.taskID === undefined
     )
       .filter((change) =>
@@ -413,18 +481,26 @@ export function openInboxView(
             (o.summaries.values.get(directory)?.scopes ?? [directory])
               .includes(change.directory)
           : true
-      ).map((change) => change.value).filter((op) =>
-        !(op.op === "entity.upsert" && op.value.kind === "task") &&
-        !(op.op === "entity.remove" &&
-          op.key.startsWith(entityKey("task", "")))
-      );
+      ).map((change) => change.value);
+    const taskPrefix = entityKey("task", "");
+    const entities: Record<string, EntityState> = {};
+    const remove: string[] = [];
+    for (const change of batch.entities) {
+      if (change.sessionID !== undefined || change.key.startsWith(taskPrefix)) {
+        continue;
+      }
+      if (change.kind === "upsert") entities[change.key] = change.value;
+      else remove.push(change.key);
+    }
     const selectedTask = selectedTaskOf(scope);
     const listingChanged = deliveredListing !== o.states.listingRevision;
     const selectedTaskChanged = selectedTask !== deliveredSelectedTask;
     if (!listingChanged && !selectedTaskChanged) {
       let listed: Set<string> | undefined;
-      ops.push(
-        ...projectTaskEntityChanges(changes, deliveredTaskStates, {
+      const taskChanges = projectTaskEntityChanges(
+        batch.entities,
+        deliveredTaskStates,
+        {
           isPublishedTask: o.isPublishedTask,
           isListedTask: (taskID) => {
             if (taskID === selectedTask) return true;
@@ -432,34 +508,57 @@ export function openInboxView(
             return listed.has(taskID);
           },
           hasState: (key) => o.states.get(key) !== undefined,
-        }),
+        },
       );
+      Object.assign(entities, taskChanges.entities);
+      remove.push(...taskChanges.remove);
+    } else {
+      const taskChanges = reconcileTaskStates();
+      Object.assign(entities, taskChanges.entities);
+      remove.push(...taskChanges.remove);
     }
-    const sessions = new Set(
-      changes.flatMap((change) =>
-        change.sessionID === undefined ? [] : [change.sessionID]
-      ),
-    );
+    const sessions = new Set<string>();
+    for (const change of batch.publications) {
+      if (change.sessionID !== undefined) sessions.add(change.sessionID);
+    }
+    for (const change of batch.entities) {
+      if (change.sessionID !== undefined) sessions.add(change.sessionID);
+    }
     if (
       scope.selected &&
       (listingChanged || selectedTaskChanged ||
-        changes.some(({ value }) =>
-          value.op === "entity.upsert" && value.value.kind === "task" ||
-          value.op === "entity.remove" && value.key.startsWith("task:")
-        ))
+        batch.entities.some((change) => change.key.startsWith(taskPrefix)))
     ) sessions.add(scope.selected);
-    if (scope.selected && sessions.has(scope.selected)) emitSelected(scope);
+    const sessionChanges = reconcileSessions(
+      sessions,
+      entries(),
+      scope.selected,
+    );
+    Object.assign(entities, sessionChanges.entities);
+    remove.push(...sessionChanges.remove);
+    const nextSelection = selectedSessionMeta(o.states, scope);
+    let selection: EntitySelectionFrame | undefined;
+    if (
+      !sameSelectionMeta(deliveredSelectionMeta, nextSelection) ||
+      (scope.selected !== undefined && sessions.has(scope.selected))
+    ) {
+      deliveredSelectionMeta = nextSelection;
+      selection = nextSelection;
+    }
     // Task projection can scan the scope's catalog, so it runs only when a
     // task itself changed, never for every publication.
-    emitOps([
-      ...ops,
-      ...reconcileSessions(sessions, entries()),
-      ...(listingChanged ||
-          changes.some((change) => change.taskID !== undefined)
-        ? reconcileTasks()
-        : []),
-      ...(listingChanged || selectedTaskChanged ? reconcileTaskStates() : []),
-    ]);
+    const taskOps = listingChanged ||
+        batch.publications.some((change) => change.taskID !== undefined)
+      ? reconcileTasks()
+      : [];
+    emitOps([...bulkOps, ...sessionChanges.markOps, ...taskOps]);
+    emitEntities({
+      entityRevision: batch.entityRevision,
+      entities,
+      remove,
+      live: true,
+      selection,
+    });
   };
   o.publications.add(publish);
   // One coalesced pass per microtask, sized to what changed: the index view
@@ -489,19 +588,42 @@ export function openInboxView(
         deliveredSelection = selected;
       }
       if (whole) {
-        for (const id of deliveredLease) ids.add(id);
-        for (const id of leased) ids.add(id);
+        for (const leasedID of deliveredLease) ids.add(leasedID);
+        for (const leasedID of leased) ids.add(leasedID);
       }
       const selectedTaskChanged =
         selectedTaskOf(scope) !== deliveredSelectedTask;
       if (selected && selectedTaskChanged) ids.add(selected);
-      emitOps(reconcileSessions(ids, leased), true);
-      if (whole || tasksOnly || selectionChanged || selectedTaskChanged) {
-        emitOps([
-          ...(whole || tasksOnly ? reconcileTasks() : []),
-          ...reconcileTaskStates(),
-        ]);
+      const sessionChanges = reconcileSessions(ids, leased, selected);
+      const taskStateChanges =
+        whole || tasksOnly || selectionChanged || selectedTaskChanged
+          ? reconcileTaskStates()
+          : undefined;
+      const entities: Record<string, EntityState> = {
+        ...sessionChanges.entities,
+        ...(taskStateChanges?.entities ?? {}),
+      };
+      const remove = [
+        ...sessionChanges.remove,
+        ...(taskStateChanges?.remove ?? []),
+      ];
+      const nextSelection = selectedSessionMeta(o.states, scope);
+      let selection: EntitySelectionFrame | undefined;
+      if (
+        selectionChanged ||
+        !sameSelectionMeta(deliveredSelectionMeta, nextSelection)
+      ) {
+        deliveredSelectionMeta = nextSelection;
+        selection = nextSelection;
       }
+      emitOps(sessionChanges.markOps, true);
+      if (whole || tasksOnly) emitOps(reconcileTasks());
+      emitEntities({
+        entityRevision: o.entityRevision(),
+        entities,
+        remove,
+        selection,
+      });
     });
   };
   const entriesChanged = (rows?: readonly string[]) => {
@@ -578,7 +700,8 @@ export function openInboxView(
     entriesChanged,
     // A view change re-projects tasks; rows it admits arrive as frames.
     // On same-directory view updates (where inboxSnapshot is skipped), emit
-    // the updated selected entity and schedule metadata hydration directly.
+    // the updated selection + session/task entities on inbox.entities and
+    // schedule metadata hydration directly.
     viewChanged: () => {
       if (delivered) {
         const scope = view();
@@ -587,7 +710,42 @@ export function openInboxView(
           scope.epoch !== deliveredEpoch
         ) {
           deliveredEpoch = scope.epoch;
-          emitSelected(scope);
+          const nextSelection = selectedSessionMeta(o.states, scope);
+          const selectedChanged = scope.selected !== deliveredSelection;
+          const selectedTaskChanged =
+            selectedTaskOf(scope) !== deliveredSelectedTask;
+          const metaChanged = !sameSelectionMeta(
+            deliveredSelectionMeta,
+            nextSelection,
+          );
+          if (selectedChanged || selectedTaskChanged || metaChanged) {
+            const ids = new Set<string>();
+            if (deliveredSelection) ids.add(deliveredSelection);
+            if (scope.selected) ids.add(scope.selected);
+            deliveredSelection = scope.selected;
+            deliveredSelectionMeta = nextSelection;
+            const sessionChanges = reconcileSessions(
+              ids,
+              entries(),
+              scope.selected,
+            );
+            const taskStateChanges = selectedTaskChanged
+              ? reconcileTaskStates()
+              : undefined;
+            emitOps(sessionChanges.markOps, true);
+            emitEntities({
+              entityRevision: o.entityRevision(),
+              entities: {
+                ...sessionChanges.entities,
+                ...(taskStateChanges?.entities ?? {}),
+              },
+              remove: [
+                ...sessionChanges.remove,
+                ...(taskStateChanges?.remove ?? []),
+              ],
+              selection: nextSelection,
+            });
+          }
           void hydrator.schedule(scope);
         }
       }
@@ -604,8 +762,12 @@ export function openInboxView(
       signal.throwIfAborted();
       const scope = view();
       const value = baseline();
-      emitSelected(scope);
-      emitLamps(scope, value);
+      emitEntities({
+        baseline: true,
+        entityRevision: value.entityRevision ?? o.entityRevision(),
+        entities: stripSelectionDecoration(value.inbox.entities),
+        selection: deliveredSelectionMeta,
+      });
       publish(o.socketSnapshot(value));
       void hydrator.schedule(scope, signal);
       return Promise.resolve();
@@ -619,7 +781,12 @@ export function openInboxView(
     close: () => {
       hydrator.abort();
       delivered = undefined;
+      deliveredSelection = undefined;
+      deliveredSelectionMeta = undefined;
       deliveredSelectedTask = undefined;
+      deliveredDirectory = undefined;
+      deliveredEpoch = -1;
+      deliveredLease.clear();
       deliveredTasks.clear();
       deliveredTaskStates.clear();
       stop();

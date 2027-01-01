@@ -50,7 +50,6 @@ const patch: Extract<InboxBulk, { t: "inbox.patch" }> = {
   revision: 6,
   admitted: true,
   taskRevision: 3,
-  entityRevision: 4,
   ops: [
     { op: "project.remove", directory: "/fixture" },
     { op: "seen", sessionID: "real", time: 1 },

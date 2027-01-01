@@ -328,9 +328,10 @@ export function shouldDropStaleEpochFrame(
     frame.t === "inbox.summaries" ||
     frame.t === "inbox.opened" ||
     frame.t === "inbox.settlement" ||
+    frame.t === "inbox.entities" ||
     frame.t === "sessions.changed"
   ) return false;
-  const minEpoch = frame.t === "inbox.snapshot" || frame.t === "inbox.lamps"
+  const minEpoch = frame.t === "inbox.snapshot"
     ? epochs.directoryEpoch
     : epochs.viewEpoch;
   return frame.epoch < minEpoch;

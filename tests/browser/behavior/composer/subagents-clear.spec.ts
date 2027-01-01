@@ -26,7 +26,9 @@ test("composer.subagents-clear-logs-a-browser-observation-failure", {
   });
   await page.getByRole("button", { name: /^Subagents:.*4 finished/ }).click();
   // Settle the RPC but hold its authoritative inbox publication.
-  capture.hold((frame) => frame.t === "inbox.patch");
+  capture.hold((frame) =>
+    frame.t === "inbox.patch" || frame.t === "inbox.entities"
+  );
   try {
     await page.evaluate(() => {
       const timeout = AbortSignal.timeout.bind(AbortSignal);
@@ -130,11 +132,8 @@ test("composer.subagents-clear-settles-when-helpers-leave-the-view", {
     await expect.poll(
       () =>
         transport.received.some((frame) =>
-          frame.t === "inbox.patch" &&
-          (frame.ops as { op: string; key?: string }[])
-            .some((op) =>
-              op.op === "entity.remove" && op.key === "session:tstv1-disp-8"
-            )
+          frame.t === "inbox.entities" &&
+          ((frame.remove ?? []) as string[]).includes("session:tstv1-disp-8")
         ),
       { timeout: 4_000 },
     ).toBe(true);
@@ -262,7 +261,7 @@ test("composer.subagents-clear-removes-only-finished", {
   }
 
   transport.hold((frame, request) =>
-    frame.t === "inbox.patch" ||
+    frame.t === "inbox.patch" || frame.t === "inbox.entities" ||
     (request?.method === "sessions.acknowledge" && frame.t === "request.result")
   );
   try {

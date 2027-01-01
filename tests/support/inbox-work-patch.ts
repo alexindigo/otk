@@ -13,14 +13,10 @@ export function hasSessionWork(
   }
 
   switch (frame.t) {
-    case "inbox.patch":
-      return frame.ops.some((op) =>
-        op.op === "entity.upsert" && matches(op.value)
-      );
+    case "inbox.entities":
+      return Object.values(frame.entities ?? {}).some(matches);
     case "inbox.snapshot":
       return Object.values(frame.inbox.entities ?? {}).some(matches);
-    case "inbox.selectedEntity":
-      return frame.sessionID === sessionID && matches(frame.value);
     default:
       return false;
   }

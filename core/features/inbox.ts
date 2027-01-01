@@ -1055,11 +1055,12 @@ export class InboxFeature implements FrameSource {
         this.#publication.settlement(value.id, value.evidence?.settlement);
       }
       this.#publication.capture("entities", key);
-      this.#publication.queue(
-        `entity:${key}`,
-        { op: "entity.upsert", value },
-        value.kind === "session" ? { sessionID: value.id } : {},
-      );
+      this.#publication.entity({
+        kind: "upsert",
+        key,
+        value,
+        ...(value.kind === "session" ? { sessionID: value.id } : {}),
+      });
     }
     const session = entityKey("session", "");
     for (const key of removals) {
@@ -1070,11 +1071,13 @@ export class InboxFeature implements FrameSource {
         this.#publication.settlement(id);
       }
       this.#publication.capture("entities", key);
-      this.#publication.queue(
-        `entity:${key}`,
-        { op: "entity.remove", key },
-        key.startsWith(session) ? { sessionID: key.slice(session.length) } : {},
-      );
+      this.#publication.entity({
+        kind: "remove",
+        key,
+        ...(key.startsWith(session)
+          ? { sessionID: key.slice(session.length) }
+          : {}),
+      });
     }
     this.#notifyEntities(
       upserts.filter((value) => value.kind === "session"),
@@ -1582,15 +1585,16 @@ export class InboxFeature implements FrameSource {
               this.#publication.entityRevision++;
               this.#entityPublication.add(taskKey);
               this.#publication.capture("entities", taskKey);
-              this.#publication.queue(`entity:${taskKey}`, {
-                op: "entity.upsert",
+              this.#publication.entity({
+                kind: "upsert",
+                key: taskKey,
                 value: taskState,
               });
             } else if (this.#entityPublication.delete(taskKey)) {
               this.#publication.entityRevision++;
               this.#publication.capture("entities", taskKey);
-              this.#publication.queue(`entity:${taskKey}`, {
-                op: "entity.remove",
+              this.#publication.entity({
+                kind: "remove",
                 key: taskKey,
               });
             }
@@ -1616,8 +1620,8 @@ export class InboxFeature implements FrameSource {
           if (this.#entityPublication.delete(taskKey)) {
             this.#publication.entityRevision++;
             this.#publication.capture("entities", taskKey);
-            this.#publication.queue(`entity:${taskKey}`, {
-              op: "entity.remove",
+            this.#publication.entity({
+              kind: "remove",
               key: taskKey,
             });
           }
@@ -2175,6 +2179,9 @@ export class InboxFeature implements FrameSource {
                 ...this.#entityPublication,
                 ...[...taskStates].map((id) => entityKey("task", id)),
                 ...[...leased].map((id) => entityKey("session", id)),
+                ...(view?.selected
+                  ? [entityKey("session", view.selected)]
+                  : []),
               ]),
             ].flatMap((key) => {
               const value = this.states.get(key);

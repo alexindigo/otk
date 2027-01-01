@@ -9,7 +9,11 @@ import {
 } from "./supervision-fixture.ts";
 import { age } from "../format.ts";
 import {
-  acceptsSelectedEntityEpoch,
+  acceptEntityKeyRevision,
+  acceptEntityStreamRevision,
+  acceptsSelectionEpoch,
+  applySelectionToEntity,
+  canRecordOpenedInScope,
   createInbox as createInboxReplica,
   evaluateInboxBaseline,
   unread,
@@ -58,14 +62,16 @@ function snapshot(): InboxSnapshot {
   };
 }
 
-Deno.test("selected entity epoch must match the current view exactly", () => {
-  assertEquals(acceptsSelectedEntityEpoch(3, 3), true);
-  assertEquals(acceptsSelectedEntityEpoch(2, 3), false);
-  assertEquals(acceptsSelectedEntityEpoch(4, 3), false);
-  assertEquals(acceptsSelectedEntityEpoch(3, undefined), false);
+Deno.test("selection epoch matches current view exactly or falls back monotonically", () => {
+  assertEquals(acceptsSelectionEpoch(3, 3, 2), true);
+  assertEquals(acceptsSelectionEpoch(2, 3, 2), false);
+  assertEquals(acceptsSelectionEpoch(4, 3, 2), false);
+  assertEquals(acceptsSelectionEpoch(3, undefined, 2), true);
+  assertEquals(acceptsSelectionEpoch(2, undefined, 2), true);
+  assertEquals(acceptsSelectionEpoch(1, undefined, 2), false);
 });
 
-Deno.test("selected entity uses the view epoch while baselines use the directory epoch", () => {
+Deno.test("inbox.entities selection uses the view epoch while baselines use the directory epoch", () => {
   const inbox = createInboxReplica(
     { call: () => Promise.reject(new Error("No request")) },
     undefined,
@@ -84,16 +90,18 @@ Deno.test("selected entity uses the view epoch while baselines use the directory
   };
   const key = entityKey("session", value.id);
   const frame = {
-    t: "inbox.selectedEntity",
-    epoch: 3,
+    t: "inbox.entities",
     generation: "fixture",
     entityRevision: 2,
-    sessionID: value.id,
-    value,
+    entities: { [key]: value },
+    selection: { epoch: 3, sessionID: value.id, composerLink: "running" },
   } as const;
   try {
     inbox.receive(frame);
-    assertEquals(inbox.entities.get(key), value);
+    assertEquals(inbox.entities.get(key), {
+      ...value,
+      composerLink: "running",
+    });
     inbox.receive({
       t: "inbox.snapshot",
       epoch: 2,
@@ -103,15 +111,28 @@ Deno.test("selected entity uses the view epoch while baselines use the directory
       inbox: snapshot(),
     });
     assertEquals(inbox.state.ready, true);
-    assertEquals(inbox.entities.get(key), value);
-    inbox.receive({ ...frame, epoch: 2, entityRevision: 3, value: null });
-    assertEquals(inbox.entities.get(key), value);
+    assertEquals(inbox.entities.get(key), {
+      ...value,
+      composerLink: "running",
+    });
+    // Stale selection epoch cannot overwrite active selection metadata,
+    // while connection-wide entity state still applies.
+    inbox.receive({
+      t: "inbox.entities",
+      generation: "fixture",
+      entityRevision: 3,
+      selection: { epoch: 2, sessionID: null },
+    });
+    assertEquals(inbox.entities.get(key), {
+      ...value,
+      composerLink: "running",
+    });
   } finally {
     inbox.stop();
   }
 });
 
-Deno.test("startup lamps paint before readiness and reconcile at the Inbox revision fence", () => {
+Deno.test("startup inbox.entities baseline paints before readiness and reconciles at the entityRevision fence", () => {
   const inbox = createInboxReplica(
     { call: () => Promise.reject(new Error("No request")) },
     undefined,
@@ -129,10 +150,10 @@ Deno.test("startup lamps paint before readiness and reconcile at the Inbox revis
       ]),
   );
   const startup = {
-    t: "inbox.lamps",
-    epoch: 2,
+    t: "inbox.entities",
     generation: "fixture",
     entityRevision: 2,
+    baseline: true,
     entities,
   } as const;
   const baseline = {
@@ -148,8 +169,6 @@ Deno.test("startup lamps paint before readiness and reconcile at the Inbox revis
   const project = entityKey("project", "fixture");
   const idle = presentedEntity("project", "fixture", "none");
   try {
-    inbox.receive({ ...startup, epoch: 1, generation: "old-directory" });
-    assertEquals(lamp(inbox.entities, project), "none");
     inbox.receive(startup);
     inbox.receive({
       ...startup,
@@ -172,6 +191,7 @@ Deno.test("startup lamps paint before readiness and reconcile at the Inbox revis
       entityRevision: 3,
       inbox: { ...snapshot(), entities: { [project]: idle } },
     });
+    // Older in-flight WS inbox.entities baseline (rev 2) cannot regress rev 3!
     inbox.receive(startup);
     assertEquals(lamp(inbox.entities, project), "none");
     assertEquals(lamp(inbox.entities, "task:fixture"), "none");
@@ -1117,5 +1137,231 @@ Deno.test("2.468a: baseline and recover preserve fresher summaries and clear obs
     assertEquals(abortedBySnapshot, true);
   } finally {
     inbox2.stop();
+  }
+});
+
+Deno.test("2.468a: acceptEntityStreamRevision, acceptEntityKeyRevision, applySelectionToEntity, and canRecordOpenedInScope enforce the unified entity fence", () => {
+  // Unified stream floor accepts >= and rejects <.
+  assertEquals(acceptEntityStreamRevision(5, 4), false);
+  assertEquals(acceptEntityStreamRevision(5, 5), true);
+  assertEquals(acceptEntityStreamRevision(5, 6), true);
+
+  // Key fence: stream allows >= (same-revision lease/selection), receipt requires >.
+  assertEquals(
+    acceptEntityKeyRevision({ floor: 5, incoming: 5, mode: "stream" }),
+    true,
+  );
+  assertEquals(
+    acceptEntityKeyRevision({ floor: 5, incoming: 4, mode: "stream" }),
+    false,
+  );
+  assertEquals(
+    acceptEntityKeyRevision({ floor: 5, incoming: 5, mode: "receipt" }),
+    false,
+  );
+  assertEquals(
+    acceptEntityKeyRevision({ floor: 5, incoming: 6, mode: "receipt" }),
+    true,
+  );
+
+  // applySelectionToEntity decorates only the selected session and strips non-selected sessions.
+  const sess: EntityState = {
+    kind: "session",
+    id: "s1",
+    state: "working",
+    previous: "none",
+    counts: { blocked: 0, working: 1, finished: 0, unseen: 0 },
+  };
+  const proj = presentedEntity("project", "/p", "working");
+  assertEquals(
+    applySelectionToEntity(
+      sess,
+      { sessionID: "s1", composerLink: "running", taskKey: "task:t1" },
+      true,
+    ),
+    { ...sess, composerLink: "running", taskKey: "task:t1" },
+  );
+  assertEquals(
+    applySelectionToEntity(
+      { ...sess, composerLink: "running", taskKey: "task:t1" },
+      { sessionID: "s2", composerLink: "running" },
+      true,
+    ),
+    sess,
+  );
+  assertEquals(
+    applySelectionToEntity(
+      { ...sess, composerLink: "running" },
+      undefined,
+      false,
+    ),
+    { ...sess, composerLink: "running" },
+  );
+  assertEquals(
+    applySelectionToEntity(
+      proj,
+      { sessionID: "/p", composerLink: "running" },
+      true,
+    ),
+    proj,
+  );
+
+  // canRecordOpenedInScope requires taskScope to match activeScope when activeScope is provided.
+  const id = (d: string) => d;
+  assertEquals(canRecordOpenedInScope(undefined, "/a", id), false);
+  assertEquals(canRecordOpenedInScope("/a", undefined, id), true);
+  assertEquals(canRecordOpenedInScope("/a", "/a", id), true);
+  assertEquals(canRecordOpenedInScope("/a", "/b", id), false);
+});
+
+Deno.test("2.468a: cross-directory inbox.entities arriving ahead of inbox.snapshot never corrupts prior project retainedOpenedMarks, and baseline preserves newer taskProjection removal tombstones", () => {
+  let activeScope: string | undefined = "/a";
+  let dirEpoch = 1;
+  let viewEpoch = 1;
+  const inbox = createInboxReplica(
+    { call: () => Promise.reject(new Error("unused")) },
+    undefined,
+    undefined,
+    () => dirEpoch,
+    undefined,
+    () => activeScope,
+    () => viewEpoch,
+  );
+  const sessA: EntityState = {
+    kind: "session",
+    id: "ses-a",
+    state: "none",
+    previous: "none",
+    opened: true,
+    openedAt: 10,
+    counts: { blocked: 0, working: 0, finished: 0, unseen: 0 },
+  };
+  const sessB: EntityState = {
+    kind: "session",
+    id: "ses-b",
+    state: "none",
+    previous: "none",
+    opened: true,
+    openedAt: 20,
+    counts: { blocked: 0, working: 0, finished: 0, unseen: 0 },
+  };
+  const taskK = entityKey("task", "task/removed");
+  const taskEntity: EntityState = presentedEntity(
+    "task",
+    "task/removed",
+    "working",
+  );
+  try {
+    // 1. Directory /a baseline establishes taskScope="/a" and opened ses-a.
+    inbox.receive({
+      t: "inbox.entities",
+      generation: "g1",
+      entityRevision: 1,
+      baseline: true,
+      entities: { "session:ses-a": sessA, [taskK]: taskEntity },
+      selection: { epoch: 1, sessionID: "ses-a", composerLink: "none" },
+    });
+    inbox.receive({
+      t: "inbox.snapshot",
+      epoch: 1,
+      generation: "g1",
+      revision: 0,
+      entityRevision: 1,
+      inbox: {
+        ...snapshot(),
+        entities: { "session:ses-a": sessA, [taskK]: taskEntity },
+      },
+    });
+    assertEquals([...inbox.openedMarks("/a").keys()], ["ses-a"]);
+
+    // 2. User switches to /b (activeScope="/b", epochs=2), and /b's
+    // inbox.entities arrives BEFORE /b's inbox.snapshot updates taskScope.
+    activeScope = "/b";
+    dirEpoch = 2;
+    viewEpoch = 2;
+    inbox.receive({
+      t: "inbox.entities",
+      generation: "g1",
+      entityRevision: 2,
+      baseline: true,
+      entities: { "session:ses-b": sessB },
+      selection: { epoch: 2, sessionID: "ses-b", composerLink: "none" },
+    });
+    // /b's inbox.snapshot lands, updating taskScope to "/b".
+    inbox.receive({
+      t: "inbox.snapshot",
+      epoch: 2,
+      generation: "g1",
+      revision: 1,
+      entityRevision: 2,
+      inbox: {
+        ...snapshot(),
+        entities: { "session:ses-b": sessB },
+      },
+    });
+    // Switch to /c so ses-b leaves current.inbox.entities, then inspect
+    // retainedOpenedMarks for /a and /b: /a must ONLY have ses-a (never ses-b!).
+    activeScope = "/c";
+    dirEpoch = 3;
+    viewEpoch = 3;
+    inbox.receive({
+      t: "inbox.entities",
+      generation: "g1",
+      entityRevision: 3,
+      baseline: true,
+      entities: {},
+      selection: { epoch: 3, sessionID: null },
+    });
+    inbox.receive({
+      t: "inbox.snapshot",
+      epoch: 3,
+      generation: "g1",
+      revision: 2,
+      entityRevision: 3,
+      inbox: {
+        ...snapshot(),
+        entities: {},
+      },
+    });
+    assertEquals([...inbox.openedMarks("/a").keys()], ["ses-a"]);
+    assertEquals([...inbox.openedMarks("/b").keys()], ["ses-b"]);
+
+    // 3. Reviewer #3 tombstone protection: taskProjection writes a removal
+    // tombstone for taskK at entityRevision 10, then an older baseline at
+    // entityRevision 8 (> current floor 3) carrying stale taskK arrives:
+    // baseline() MUST skip stale incoming taskK and preserve the tombstone!
+    inbox.taskProjection({
+      generation: "g1",
+      revision: 5,
+      entityRevision: 10,
+      tasks: [],
+      entities: [{ key: taskK, value: null }],
+    });
+    inbox.receive({
+      t: "inbox.snapshot",
+      epoch: 3,
+      generation: "g1",
+      revision: 3,
+      entityRevision: 8,
+      inbox: {
+        ...snapshot(),
+        entities: { "session:ses-b": sessB, [taskK]: taskEntity },
+      },
+    });
+    assertEquals(inbox.entities.get(taskK), undefined);
+
+    // 4. Older in-flight WS inbox.entities baseline (rev 7) arriving after
+    // baseline() advanced the floor to rev 8 MUST be rejected.
+    inbox.receive({
+      t: "inbox.entities",
+      generation: "g1",
+      entityRevision: 7,
+      baseline: true,
+      entities: { [taskK]: taskEntity },
+    });
+    assertEquals(inbox.entities.get(taskK), undefined);
+    assertEquals(inbox.entities.get("session:ses-b")?.id, "ses-b");
+  } finally {
+    inbox.stop();
   }
 });

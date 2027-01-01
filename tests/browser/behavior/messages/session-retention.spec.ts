@@ -2,7 +2,7 @@
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
-import type { EntityState, InboxOp } from "@otk/protocol";
+import type { EntityState } from "@otk/protocol";
 
 test.use({ profile: "messages-temperature" });
 
@@ -145,13 +145,15 @@ test("messages.retained-session-first-frame", {
       if (frame.t === "inbox.snapshot") {
         value = (frame.inbox as { entities?: Record<string, EntityState> })
           .entities?.[key];
-      } else if (frame.t === "inbox.patch") {
-        for (const op of frame.ops as InboxOp[]) {
-          if (op.op === "entity.remove" && op.key === key) value = undefined;
-          if (
-            op.op === "entity.upsert" && op.value.kind === "session" &&
-            op.value.id === id
-          ) value = op.value;
+      } else if (frame.t === "inbox.entities") {
+        const entities = frame.entities as
+          | Record<string, EntityState>
+          | undefined;
+        const remove = frame.remove as string[] | undefined;
+        if (frame.baseline) value = entities?.[key];
+        else {
+          if (remove?.includes(key)) value = undefined;
+          if (entities?.[key]) value = entities[key];
         }
       }
     }

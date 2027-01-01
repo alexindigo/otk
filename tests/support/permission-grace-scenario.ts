@@ -67,11 +67,11 @@ export async function permissionGraceScenario() {
   resources().defer(
     "permission grace publication observer",
     inbox.listen((f) => {
-      if (f.t === "inbox.patch") {
-        blocked ||= f.ops.some((op) =>
-          op.op === "entity.upsert" && op.value.kind === "session" &&
-          op.value.id === session?.id && op.value.cause === "permission" &&
-          op.value.state === "blocked"
+      if (f.t === "inbox.entities") {
+        blocked ||= Object.values(f.entities ?? {}).some((value) =>
+          value.kind === "session" &&
+          value.id === session?.id && value.cause === "permission" &&
+          value.state === "blocked"
         );
       }
     }),

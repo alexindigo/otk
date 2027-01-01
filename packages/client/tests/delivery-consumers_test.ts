@@ -110,17 +110,23 @@ Deno.test("equal-terminal acknowledgement retracts helper notification without a
     terminalOrigin: "live",
     completion: { pending: [], confirmed: 100 },
   };
-  let revision = 0, settlementRevision = 0;
+  let revision = 0, entityRevision = 0, settlementRevision = 0;
   const publish = () => {
     const supervision = owner.session(helper, 0);
     f.resources.receive("local", {
       t: "inbox.patch",
       generation: "delivery",
       from: revision,
-      revision: revision += 2,
-      ops: [{
-        op: "entity.upsert",
-        value: {
+      revision: ++revision,
+      ops: [{ op: "finish", sessionID: "helper", time: 100 }],
+    });
+    f.resources.receive("local", {
+      t: "inbox.entities",
+      generation: "delivery",
+      entityRevision: ++entityRevision,
+      live: true,
+      entities: {
+        "session:helper": {
           ...entitySnapshot({
             supervision: { helper: supervision },
           }, [helper])["session:helper"],
@@ -128,7 +134,7 @@ Deno.test("equal-terminal acknowledgement retracts helper notification without a
           outcome: "succeeded",
           terminalOrigin: "live",
         },
-      }, { op: "finish", sessionID: "helper", time: 100 }],
+      },
     });
     f.resources.receive("local", {
       t: "inbox.settlement",

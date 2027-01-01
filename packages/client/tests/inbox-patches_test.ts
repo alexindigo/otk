@@ -70,11 +70,11 @@ Deno.test("a combined Open update settles both Close and Open by exact request t
   assertEquals(model.openedMarks().get(sessionID), { pendingOrder: 2 });
 
   model.receive({
-    t: "inbox.patch",
+    t: "inbox.entities",
     generation: "a",
-    from: 0,
-    revision: 1,
-    ops: [{ op: "entity.upsert", value: { ...value, openedAt: 200 } }],
+    entityRevision: 1,
+    live: true,
+    entities: { [key]: { ...value, openedAt: 200 } },
   });
   assertEquals(model.openedMarks().get(sessionID), { openedAt: 200 });
   const echoes = [
@@ -203,25 +203,22 @@ for (const savedFirst of [false, true]) {
         counts: { blocked: 0, working: 0, finished: 1, unseen: 1 },
       };
       model.receive({
-        t: "inbox.patch",
+        t: "inbox.entities",
         generation: "a",
-        from: 0,
-        revision: 1,
-        ops: [{ op: "entity.upsert", value: updated }],
+        entityRevision: 1,
+        live: true,
+        entities: { [key]: updated },
       });
       assertEquals(model.openedMarks().has(value.id), false);
       result.resolve(false);
       await close;
       assertEquals(model.openedMarks().has(value.id), false);
       model.receive({
-        t: "inbox.patch",
+        t: "inbox.entities",
         generation: "a",
-        from: 1,
-        revision: 2,
-        ops: [{
-          op: "entity.upsert",
-          value: { ...updated, opened: undefined },
-        }],
+        entityRevision: 2,
+        live: true,
+        entities: { [key]: { ...updated, opened: undefined } },
       });
       assertEquals(model.openedMarks().has(value.id), false);
     } finally {
@@ -273,11 +270,11 @@ for (const initial of ["opened", "closed", "absent"] as const) {
         }
         const opened: EntityState = { ...value, opened: true, openedAt: 200 };
         model.receive({
-          t: "inbox.patch",
+          t: "inbox.entities",
           generation: "a",
-          from: 0,
-          revision: 1,
-          ops: [{ op: "entity.upsert", value: opened }],
+          entityRevision: 1,
+          live: true,
+          entities: { [key]: opened },
         });
         assertEquals(model.openedMarks().has(value.id), false);
         model.receive({
@@ -296,14 +293,11 @@ for (const initial of ["opened", "closed", "absent"] as const) {
         await close;
         assertEquals(model.openedMarks().has(value.id), false);
         model.receive({
-          t: "inbox.patch",
+          t: "inbox.entities",
           generation: "a",
-          from: 1,
-          revision: 2,
-          ops: [{
-            op: "entity.upsert",
-            value: { ...opened, opened: undefined },
-          }],
+          entityRevision: 2,
+          live: true,
+          entities: { [key]: { ...opened, opened: undefined } },
         });
         model.receive({
           t: "inbox.opened",
@@ -361,11 +355,11 @@ for (const reconnect of [false, true]) {
       results[1].resolve(true);
       await second;
       model.receive({
-        t: "inbox.patch",
+        t: "inbox.entities",
         generation: "a",
-        from: 0,
-        revision: 1,
-        ops: [{ op: "entity.upsert", value: { ...value, openedAt: 200 } }],
+        entityRevision: 1,
+        live: true,
+        entities: { [key]: { ...value, openedAt: 200 } },
       });
       assertEquals(model.openedMarks().has(value.id), false);
       if (reconnect) {
@@ -391,11 +385,11 @@ for (const reconnect of [false, true]) {
         });
         assertEquals(model.openedMarks().has(value.id), false);
         model.receive({
-          t: "inbox.patch",
+          t: "inbox.entities",
           generation: "a",
-          from: 1,
-          revision: 2,
-          ops: [{ op: "entity.upsert", value: { ...value, openedAt: 300 } }],
+          entityRevision: 2,
+          live: true,
+          entities: { [key]: { ...value, openedAt: 300 } },
         });
         assertEquals(model.openedMarks().has(value.id), false);
         model.receive({
@@ -467,11 +461,11 @@ for (const failed of [false, true]) {
       await close;
       assertEquals(model.openedMarks().has(value.id), false);
       model.receive({
-        t: "inbox.patch",
+        t: "inbox.entities",
         generation: "a",
-        from: 0,
-        revision: 1,
-        ops: [{ op: "entity.upsert", value: { ...value, openedAt: 150 } }],
+        entityRevision: 1,
+        live: true,
+        entities: { [key]: { ...value, openedAt: 150 } },
       });
       assertEquals(model.openedMarks().has(value.id), false);
       model.receive({
@@ -484,11 +478,11 @@ for (const failed of [false, true]) {
       });
       assertEquals(model.openedMarks().has(value.id), false);
       model.receive({
-        t: "inbox.patch",
+        t: "inbox.entities",
         generation: "a",
-        from: 1,
-        revision: 2,
-        ops: [{ op: "entity.upsert", value: { ...value, openedAt: 200 } }],
+        entityRevision: 2,
+        live: true,
+        entities: { [key]: { ...value, openedAt: 200 } },
       });
       assertEquals(model.openedMarks().get(value.id), { openedAt: 200 });
     } finally {
@@ -638,11 +632,11 @@ Deno.test("entity patches use the existing inbox revision fence and preserve unr
     cause: "permission" as const,
   };
   model.receive({
-    t: "inbox.patch",
+    t: "inbox.entities",
     generation: "a",
-    from: 0,
-    revision: 1,
-    ops: [{ op: "entity.upsert", value: updated }],
+    entityRevision: 2,
+    live: true,
+    entities: { [key]: updated },
   });
   assertEquals(model.state.inbox.entities?.[key], updated);
   assertStrictEquals(model.state.inbox.projects[0], project);
@@ -653,30 +647,30 @@ Deno.test("entity patches use the existing inbox revision fence and preserve unr
   );
   assertEquals(changes.at(-1)?.entities, [key]);
   model.receive({
-    t: "inbox.patch",
+    t: "inbox.entities",
     generation: "a",
-    from: 0,
-    revision: 1,
-    ops: [{ op: "entity.remove", key }],
+    entityRevision: 1,
+    live: true,
+    remove: [key],
   });
   assertEquals(
     model.state.inbox.entities?.[key],
     updated,
-    "replayed revisions cannot remove newer state",
+    "stale entityRevision cannot remove newer state",
   );
   model.receive({
-    t: "inbox.patch",
+    t: "inbox.entities",
     generation: "a",
-    from: 1,
-    revision: 2,
-    ops: [{ op: "entity.remove", key }],
+    entityRevision: 3,
+    live: true,
+    remove: [key],
   });
   assertEquals(model.state.inbox.entities, {});
   assertEquals(changes.at(-1)?.entities, [key]);
   model.stop();
 });
 
-Deno.test("Inbox serialization matches a baseline after keyed patch admissions", () => {
+Deno.test("Inbox serialization matches a baseline after keyed entity admissions", () => {
   const model = createInbox({
     call: () => Promise.reject(new Error("unused")),
   });
@@ -697,11 +691,11 @@ Deno.test("Inbox serialization matches a baseline after keyed patch admissions",
     inbox: base,
   });
   model.receive({
-    t: "inbox.patch",
+    t: "inbox.entities",
     generation: "a",
-    from: 0,
-    revision: 1,
-    ops: [{ op: "entity.upsert", value: first }],
+    entityRevision: 1,
+    live: true,
+    entities: { [a]: first },
   });
   assertEquals(
     JSON.stringify(model.state.inbox),
@@ -718,6 +712,9 @@ Deno.test("selected work can paint before the baseline without losing its revisi
     undefined,
     undefined,
     () => 2,
+    undefined,
+    undefined,
+    () => 2,
   );
   const state: EntityState = {
     kind: "session",
@@ -728,15 +725,14 @@ Deno.test("selected work can paint before the baseline without losing its revisi
   };
   const key = entityKey(state.kind, state.id);
   const frame = {
-    t: "inbox.selectedEntity",
-    epoch: 2,
+    t: "inbox.entities",
     generation: "a",
     entityRevision: 3,
-    sessionID: state.id,
-    value: state,
+    entities: { [key]: state },
+    selection: { epoch: 2, sessionID: state.id, composerLink: "running" },
   } as const;
   model.receive(frame);
-  assertEquals(model.entities.get(key), state);
+  assertEquals(model.entities.get(key), { ...state, composerLink: "running" });
   assertEquals(model.state.ready, false);
   model.receive({
     t: "inbox.snapshot",
@@ -746,21 +742,33 @@ Deno.test("selected work can paint before the baseline without losing its revisi
     entityRevision: 2,
     inbox: snapshot(),
   });
-  assertEquals(model.entities.get(key), state);
-  model.receive({ ...frame, epoch: 1, entityRevision: 4, value: null });
+  assertEquals(model.entities.get(key), { ...state, composerLink: "running" });
+  // Stale selection epoch does NOT clear composerLink, and foreign generation is dropped.
   model.receive({
-    ...frame,
+    t: "inbox.entities",
+    generation: "a",
+    entityRevision: 3,
+    selection: { epoch: 1, sessionID: null },
+  });
+  model.receive({
+    t: "inbox.entities",
     generation: "old",
     entityRevision: 4,
-    value: null,
+    remove: [key],
   });
-  assertEquals(model.entities.get(key), state);
-  model.receive({ ...frame, entityRevision: 4, value: null });
+  assertEquals(model.entities.get(key), { ...state, composerLink: "running" });
+  model.receive({
+    t: "inbox.entities",
+    generation: "a",
+    entityRevision: 4,
+    remove: [key],
+    selection: { epoch: 2, sessionID: null },
+  });
   assertEquals(model.entities.get(key), undefined);
   model.stop();
 });
 
-Deno.test("selected work never overwrites the credited work list in either delivery order", () => {
+Deno.test("single inbox.entities stream delivers liveWork and helper state atomically on one entityRevision fence", () => {
   const key = entityKey("session", "parent");
   const helper = {
     id: "helper",
@@ -786,70 +794,56 @@ Deno.test("selected work never overwrites the credited work list in either deliv
       ...(liveWork ? { liveWork } : {}),
     },
   });
-  for (const selectedFirst of [true, false]) {
-    const model = createInbox(
-      { call: () => Promise.reject(new Error("unused")) },
-      undefined,
-      undefined,
-      () => 2,
-    );
-    model.receive({
-      t: "inbox.snapshot",
-      epoch: 2,
-      generation: "a",
-      revision: 0,
-      entityRevision: 1,
-      inbox: { ...snapshot(), entities: { [key]: parent(false) } },
-    });
-    const selected = () =>
-      model.receive({
-        t: "inbox.selectedEntity",
-        epoch: 2,
-        generation: "a",
-        entityRevision: 3,
-        sessionID: "parent",
-        value: parent(true),
-      });
-    const credit = () =>
-      model.receive({
-        t: "inbox.patch",
-        generation: "a",
-        from: 0,
-        revision: 1,
-        entityRevision: 2,
-        ops: [{ op: "entity.upsert", value: parent(false, [helper]) }],
-      });
-    if (selectedFirst) {
-      selected();
-      assertEquals(model.entities.get(key)?.evidence?.work, true);
-      credit();
-    } else {
-      credit();
-      selected();
-    }
-    assertEquals(model.entities.get(key)?.evidence?.work, true);
-    assertEquals(model.entities.get(key)?.evidence?.liveWork, [helper]);
-    model.receive({
-      t: "inbox.snapshot",
-      epoch: 2,
-      generation: "a",
-      revision: 1,
-      entityRevision: 2,
-      inbox: { ...snapshot(), entities: { [key]: parent(false, [helper]) } },
-    });
-    assertEquals(model.entities.get(key)?.evidence?.work, true);
-    assertEquals(model.entities.get(key)?.evidence?.liveWork, [helper]);
-    model.receive({
-      t: "inbox.patch",
-      generation: "a",
-      from: 1,
-      revision: 2,
-      entityRevision: 3,
-      ops: [{ op: "entity.upsert", value: parent(true) }],
-    });
-    assertEquals(model.entities.get(key)?.evidence?.liveWork, undefined);
-    model.stop();
-  }
+  const model = createInbox(
+    { call: () => Promise.reject(new Error("unused")) },
+    undefined,
+    undefined,
+    () => 2,
+    undefined,
+    undefined,
+    () => 2,
+  );
+  model.receive({
+    t: "inbox.snapshot",
+    epoch: 2,
+    generation: "a",
+    revision: 0,
+    entityRevision: 1,
+    inbox: { ...snapshot(), entities: { [key]: parent(false) } },
+  });
+  model.receive({
+    t: "inbox.entities",
+    generation: "a",
+    entityRevision: 2,
+    live: true,
+    entities: { [key]: parent(true, [helper]) },
+    selection: { epoch: 2, sessionID: "parent", composerLink: "running" },
+  });
+  assertEquals(model.entities.get(key)?.evidence?.work, true);
+  assertEquals(model.entities.get(key)?.evidence?.liveWork, [helper]);
+  assertEquals(model.entities.get(key)?.composerLink, "running");
+  // Older baseline cannot regress newer entityRevision.
+  model.receive({
+    t: "inbox.snapshot",
+    epoch: 2,
+    generation: "a",
+    revision: 1,
+    entityRevision: 2,
+    inbox: { ...snapshot(), entities: { [key]: parent(false) } },
+  });
+  assertEquals(model.entities.get(key)?.evidence?.work, true);
+  assertEquals(model.entities.get(key)?.evidence?.liveWork, [helper]);
+  // Newer entityRevision clears liveWork atomically.
+  model.receive({
+    t: "inbox.entities",
+    generation: "a",
+    entityRevision: 3,
+    live: true,
+    entities: { [key]: parent(true) },
+  });
+  assertEquals(model.entities.get(key)?.evidence?.liveWork, undefined);
+  assertEquals(model.entities.get(key)?.composerLink, "running");
+  model.stop();
 });
 
 Deno.test("changed inbox baselines preserve unchanged entity records by key", () => {
