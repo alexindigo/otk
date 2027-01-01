@@ -3,6 +3,7 @@ import { projectTree } from "./project-tree.ts";
 import {
   createEntityStateStore,
   type EntityStateStore,
+  mergeObservedEntityKeys,
 } from "./entity-state.ts";
 import { entityKey, FailureCause, inboxSnapshotRecord } from "@otk/protocol";
 import type {
@@ -782,6 +783,15 @@ export function acceptsSelectedEntityEpoch(
   return frameEpoch === viewEpoch;
 }
 
+export interface EntityOverlayContext {
+  readonly inbox: InboxSnapshot;
+  readonly tasks: readonly TaskRecord[];
+}
+export interface EntityOverlaySource {
+  counts(): ReadonlyMap<string, number> | undefined;
+  recompute?(context: EntityOverlayContext): readonly string[];
+}
+
 /** Connection-local model; the caller owns routing, clock scheduling and errors. */
 export function createInbox(
   rpc: InboxRpc,
@@ -793,7 +803,9 @@ export function createInbox(
   connected?: () => boolean,
   currentScope?: () => string | undefined,
   currentViewEpoch?: () => number,
-  entityOverlay?: () => ReadonlyMap<string, number> | undefined,
+  entityOverlay?:
+    | (() => ReadonlyMap<string, number> | undefined)
+    | EntityOverlaySource,
 ): InboxModel {
   // Accepted metadata is invocation-current, like ClientIndex. Framework state
   // publishes a dependency clock; deferred binding cannot govern reduced facts.
@@ -858,9 +870,27 @@ export function createInbox(
     resolveTasks();
     advance();
   };
+  const readOverlay = typeof entityOverlay === "function"
+    ? entityOverlay
+    : () => entityOverlay?.counts();
+  const currentAllTasks = (): readonly TaskRecord[] => {
+    const byID = new Map<string, TaskRecord>();
+    for (const list of projectTasks.values()) {
+      for (const task of list) byID.set(task.id, task);
+    }
+    for (const task of current.inbox.tasks) byID.set(task.id, task);
+    return [...byID.values()];
+  };
+  const recomputeOverlay = (): readonly string[] =>
+    typeof entityOverlay === "object" && entityOverlay?.recompute
+      ? entityOverlay.recompute({
+        inbox: current.inbox,
+        tasks: currentAllTasks(),
+      })
+      : [];
   const entityStates = createEntityStateStore({
     read: () => current.inbox.entities,
-    overlay: entityOverlay,
+    overlay: readOverlay,
     factory,
     connected,
   });
@@ -1209,7 +1239,11 @@ export function createInbox(
     } else resolveTasks();
     current.ready = true;
     projectsConfirmed = true;
-    if (ready && equal && scope === taskScope && !entityStates.isStale) return;
+    const overlayChanged = recomputeOverlay();
+    if (
+      ready && equal && scope === taskScope && !entityStates.isStale &&
+      !overlayChanged.length
+    ) return;
     advance();
     entityStates.observe("all", "historical");
     publish({
@@ -1395,20 +1429,24 @@ export function createInbox(
     );
   };
   const publishEntityReceipts = (changed: string[], accepted: boolean) => {
-    if (changed.length) {
+    const overlayChanged = recomputeOverlay();
+    const observedKeys = mergeObservedEntityKeys(changed, overlayChanged);
+    if (observedKeys.length) {
       advance();
-      entityStates.observe(changed, "historical");
+      entityStates.observe(observedKeys, "historical");
     } else if (!accepted || !entityStates.isStale) {
       return;
     }
-    publish({
-      baseline: false,
-      entities: changed,
-      projects: [],
-      sessions: [],
-      tasks: false,
-      discovery: false,
-    });
+    if (changed.length || (accepted && entityStates.isStale)) {
+      publish({
+        baseline: false,
+        entities: changed,
+        projects: [],
+        sessions: [],
+        tasks: false,
+        discovery: false,
+      });
+    }
   };
   const selectedEntity = (
     frame: Extract<ServerFrame, { t: "inbox.selectedEntity" }>,
@@ -1474,14 +1512,18 @@ export function createInbox(
       if (changed || entities.length) {
         const scope = currentScope?.() ?? taskScope;
         if (changed && scope) answerTasks(scope);
+        const overlayChanged = recomputeOverlay();
+        const observedKeys = mergeObservedEntityKeys(entities, overlayChanged);
         advance();
-        if (entities.length) entityStates.observe(entities, "historical");
+        if (observedKeys.length) {
+          entityStates.observe(observedKeys, "historical");
+        }
         publish({
           baseline: false,
           projects: [],
           sessions: [],
           tasks: changed,
-          entities,
+          ...(entities.length ? { entities } : {}),
           discovery: false,
         });
       }
@@ -1493,12 +1535,7 @@ export function createInbox(
     },
     allTasks() {
       void clock.state.revision;
-      const byID = new Map<string, TaskRecord>();
-      for (const list of projectTasks.values()) {
-        for (const task of list) byID.set(task.id, task);
-      }
-      for (const task of current.inbox.tasks) byID.set(task.id, task);
-      return [...byID.values()];
+      return currentAllTasks();
     },
     tasksRevalidating(directory) {
       void clock.state.revision;
@@ -1546,7 +1583,11 @@ export function createInbox(
         }
       }
       resolveTasks();
+      const overlayChanged = recomputeOverlay();
       advance();
+      if (overlayChanged.length) {
+        entityStates.observe(overlayChanged, "historical");
+      }
       publish({
         baseline: false,
         projects: [
@@ -1593,7 +1634,11 @@ export function createInbox(
         retainedTaskAnswers.set(leaf, sorted);
       }
       resolveTasks();
+      const overlayChanged = recomputeOverlay();
       advance();
+      if (overlayChanged.length) {
+        entityStates.observe(overlayChanged, "historical");
+      }
       publish({
         baseline: false,
         projects: [...byLeaf.keys()],
@@ -1622,7 +1667,11 @@ export function createInbox(
         finishes: {},
         pathTemplates: [],
       });
+      const overlayChanged = recomputeOverlay();
       advance();
+      if (overlayChanged.length) {
+        entityStates.observe(overlayChanged, "historical");
+      }
       publish({
         baseline: true,
         projects: [],
@@ -1677,7 +1726,11 @@ export function createInbox(
         retainedTaskAnswers.set(leaf, leafTasks);
       }
       resolveTasks();
+      const overlayChanged = recomputeOverlay();
       advance();
+      if (overlayChanged.length) {
+        entityStates.observe(overlayChanged, "historical");
+      }
       publish({
         baseline: false,
         projects: [directory],
@@ -1911,9 +1964,13 @@ export function createInbox(
         if (!changed.size) return;
         directoryIndex = undefined;
         resolveTasks();
+        const overlayChanged = recomputeOverlay();
         clock.update((draft) => {
           draft.revision++;
         });
+        if (overlayChanged.length) {
+          entityStates.observe(overlayChanged, "historical");
+        }
         publish({
           baseline: false,
           projects: [...changed],
@@ -1991,6 +2048,7 @@ export function createInbox(
         ) {
           answerTasks(taskScope);
         }
+        const overlayChanged = recomputeOverlay();
         advance();
         const projects = new Set<string>(),
           sessions = new Set<string>(),
@@ -2032,11 +2090,16 @@ export function createInbox(
             }
           }
         }
-        if (entities.size) {
-          // Newly admitted facts are known state, never a live transition.
+        const observedKeys = mergeObservedEntityKeys(
+          [...entities],
+          overlayChanged,
+        );
+        if (observedKeys.length) {
+          // Newly admitted facts and client-only overlay updates are known
+          // state, never a live server transition.
           entityStates.observe(
-            [...entities],
-            frame.admitted ? "historical" : "live",
+            observedKeys,
+            frame.admitted || !entities.size ? "historical" : "live",
           );
         }
         publish({

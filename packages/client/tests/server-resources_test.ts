@@ -19,6 +19,7 @@ import {
   notificationBody,
   NotificationHub,
   NotificationTriggers,
+  sessionKey,
   SidecarConnection,
   type SidecarState,
   type StateFactory,
@@ -1113,6 +1114,9 @@ function metadata(): InboxSnapshot {
 function fixture(
   factory?: StateFactory,
   pageReady?: Parameters<typeof createServerResources>[0]["pageReady"],
+  draftAttention?: Parameters<
+    typeof createServerResources
+  >[0]["draftAttention"],
 ) {
   const calls: unknown[] = [], order: string[] = [];
   const listReads: {
@@ -1207,6 +1211,7 @@ function fixture(
     index,
     factory,
     pageReady,
+    draftAttention,
     sidecars: (listener) => {
       receive = listener;
       return sidecars;
@@ -3221,5 +3226,114 @@ Deno.test("admitted 0-session project appears immediately in its program, persis
     assertEquals(afterReconnect.section, "live");
   } finally {
     resources.stop();
+  }
+});
+
+Deno.test("2.468a: server resources apply server entity state and draft attention overlay in one atomic transaction without clearing isStale on client-only overlay updates", () => {
+  const f = fixture(undefined, undefined, {
+    unsentKeys: (
+      id,
+    ) => (id === "local" ? [sessionKey("local", "session")] : []),
+    location: () => ({ directory: "/p" }),
+    rememberLocation() {},
+  });
+  const sKey = entityKey("session", "session");
+  const pKey = entityKey("project", "/p");
+  try {
+    f.receive("local", {
+      t: "index.snapshot",
+      rev: 0,
+      entries: [entry("session", "/p")],
+    });
+    f.receive("local", {
+      t: "inbox.snapshot",
+      generation: "g-draft",
+      revision: 0,
+      summaryRevision: 0,
+      inbox: {
+        ...metadata(),
+        tasks: [],
+        entities: {
+          [sKey]: sessionEntity("session", { state: "working", terminal: 0 }),
+          [pKey]: presentedEntity("project", "/p", "working", false),
+        },
+      },
+    });
+    const entities = f.resources.entities("local");
+    assertEquals(entities.isStale, false);
+
+    // 1. Server transitions session/project working -> none while an unsent
+    // draft exists on local:session: MUST fire ONE observeChanges notification
+    // and transition directly working -> dependencies (zero working -> none flash).
+    const observeCalls: (readonly string[] | "all")[] = [];
+    const transitions: Array<[string, string, string]> = [];
+    entities.observeChanges((keys) => observeCalls.push(keys));
+    entities.subscribe((t) => transitions.push([t.key, t.from, t.to]));
+    f.receive("local", {
+      t: "inbox.patch",
+      generation: "g-draft",
+      from: 0,
+      revision: 2,
+      ops: [
+        {
+          op: "entity.upsert",
+          value: sessionEntity("session", { state: "none", terminal: 0 }),
+        },
+        projectEntity("/p", "none"),
+      ],
+    });
+    assertEquals(observeCalls.length, 1);
+    assertEquals(
+      transitions.filter(([key]) => key === sKey || key === pKey),
+      [
+        [sKey, "working", "dependencies"],
+        [pKey, "working", "dependencies"],
+      ],
+    );
+    assertEquals(entities.get(sKey)?.state, "dependencies");
+    assertEquals(entities.get(pKey)?.state, "dependencies");
+
+    // 2. While entities are stale, client-only draft overlay changes from
+    // inbox.summaries or task-only inbox.patch must NEVER clear isStale.
+    entities.stale(true);
+    assertEquals(entities.isStale, true);
+    f.receive("local", {
+      t: "inbox.summaries",
+      generation: "g-draft",
+      from: 0,
+      revision: 1,
+      summaries: [{
+        directory: "/p",
+        status: "none",
+        sessionCount: 1,
+        unseenCount: 0,
+        lastActivity: 10,
+        authority: "current",
+      }],
+    });
+    assertEquals(entities.isStale, true);
+    f.receive("local", {
+      t: "inbox.patch",
+      generation: "g-draft",
+      from: 2,
+      revision: 3,
+      ops: [{
+        op: "task.upsert",
+        task: {
+          id: "t-draft",
+          directory: "/p",
+          name: "Draft task",
+          order: 0,
+          sessions: ["session"],
+        },
+      }],
+    });
+    assertEquals(entities.isStale, true);
+    assertEquals(
+      entities.get(entityKey("task", taskEntityID("task", "t-draft")))?.state,
+      "dependencies",
+    );
+  } finally {
+    f.resources.stop();
   }
 });

@@ -57,6 +57,20 @@ export interface EntityStateStore {
   stop(): void;
 }
 
+/** Combine server-changed entity keys and draft-overlay-changed keys into one
+ * deduplicated key set for a single atomic `EntityStateStore.observe` pass. */
+export function mergeObservedEntityKeys(
+  primary: readonly string[] | "all",
+  overlayChanged: readonly string[],
+): readonly string[] | "all" {
+  if (primary === "all") return "all";
+  if (!overlayChanged.length) return primary;
+  if (!primary.length) return [...overlayChanged];
+  const merged = new Set(primary);
+  for (const key of overlayChanged) merged.add(key);
+  return [...merged];
+}
+
 /** Merge client-owned unsent draft counts into a published entity state using
  * the canonical rollup order without mutating server terminal counts. */
 export function applyUnsentDraftOverlay(

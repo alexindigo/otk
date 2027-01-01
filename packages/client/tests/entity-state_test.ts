@@ -9,6 +9,7 @@ import {
   label,
   lamp,
   liveWork,
+  mergeObservedEntityKeys,
   sessionEvidence,
   sessionRunning,
   sessionShells,
@@ -332,4 +333,174 @@ Deno.test("the inbox replica feeds the store: baselines are historical, admitted
   assertEquals(model.entities.get(S)?.state, "finished");
 
   model.stop();
+});
+
+Deno.test("2.468a: mergeObservedEntityKeys deduplicates primary and overlay keys", () => {
+  assertEquals(mergeObservedEntityKeys("all", ["session:a"]), "all");
+  assertEquals(mergeObservedEntityKeys(["session:a"], []), ["session:a"]);
+  assertEquals(mergeObservedEntityKeys([], ["project:/p"]), ["project:/p"]);
+  assertEquals(
+    mergeObservedEntityKeys(
+      ["session:a", "project:/p"],
+      ["project:/p", "task:t1"],
+    ),
+    ["session:a", "project:/p", "task:t1"],
+  );
+});
+
+Deno.test("2.468a: EntityOverlaySource recomputes synchronously for one atomic transition without leaking into InboxChanges.entities", () => {
+  let overlayCounts = new Map<string, number>();
+  const model = createInbox(
+    { call: () => Promise.reject(new Error("unused")) },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    {
+      counts: () => overlayCounts,
+      recompute(context) {
+        const next = new Map<string, number>();
+        if (context.inbox.entities?.[S]?.state === "none") {
+          next.set(S, 1);
+          next.set(entityKey("project", "/p"), 1);
+        }
+        if (context.inbox.tasks.some((t) => t.id === "t-draft")) {
+          next.set(entityKey("task", "t-draft"), 1);
+        }
+        if (context.inbox.summaries?.["/p"]) {
+          next.set(entityKey("checkout", "/p"), 1);
+        }
+        const changed: string[] = [];
+        const keys = new Set([...overlayCounts.keys(), ...next.keys()]);
+        for (const k of keys) {
+          if (overlayCounts.get(k) !== next.get(k)) changed.push(k);
+        }
+        overlayCounts = next;
+        return changed;
+      },
+    },
+  );
+  const observeCalls: (readonly string[] | "all")[] = [];
+  const transitions: EntityTransition[] = [];
+  const inboxChangesEntities: (readonly string[] | undefined)[] = [];
+  model.entities.observeChanges((keys) => observeCalls.push(keys));
+  model.entities.subscribe((transition) => transitions.push(transition));
+  model.observeChanges((changes) =>
+    inboxChangesEntities.push(changes.entities)
+  );
+  try {
+    // Client-only overlay change during seed() must update entityStates without
+    // setting InboxChanges.entities.
+    model.seed?.({
+      projects: [{
+        directory: "/p",
+        added: true,
+        inactive: false,
+        lastVisit: 0,
+      }],
+      tasks: [{
+        id: "t-draft",
+        directory: "/p",
+        name: "Draft",
+        order: 0,
+        sessions: ["s"],
+      }],
+    });
+    assertEquals(inboxChangesEntities.at(-1), undefined);
+    assertEquals(
+      model.entities.get(entityKey("task", "t-draft"))?.state,
+      "dependencies",
+    );
+
+    // Baseline establishes working session.
+    model.receive({
+      t: "inbox.snapshot",
+      generation: "g1",
+      revision: 0,
+      summaryRevision: 0,
+      inbox: {
+        projects: [],
+        tasks: [],
+        seen: {},
+        finishes: {},
+        pathTemplates: [],
+        entities: { [S]: session("working") },
+      },
+    });
+    observeCalls.length = 0;
+    transitions.length = 0;
+    inboxChangesEntities.length = 0;
+
+    // Server flips session working -> none while overlay supplies unsent draft:
+    // MUST deliver ONE observeChanges call and ONE transition working -> dependencies
+    // (never intermediate working -> none followed by none -> dependencies).
+    model.receive({
+      t: "inbox.patch",
+      generation: "g1",
+      from: 0,
+      revision: 1,
+      ops: [{ op: "entity.upsert", value: session("none") }],
+    });
+    assertEquals(observeCalls.length, 1);
+    assertEquals(
+      transitions.map((t) => [t.key, t.from, t.to]),
+      [
+        [S, "working", "dependencies"],
+        [entityKey("project", "/p"), "none", "dependencies"],
+      ],
+    );
+    assertEquals(inboxChangesEntities, [[S]]);
+
+    // Task-only inbox.patch triggers overlay recompute without leaking into
+    // InboxChanges.entities.
+    inboxChangesEntities.length = 0;
+    model.receive({
+      t: "inbox.patch",
+      generation: "g1",
+      from: 1,
+      revision: 2,
+      ops: [{
+        op: "task.upsert",
+        task: {
+          id: "t-draft",
+          directory: "/p",
+          name: "Draft",
+          order: 0,
+          sessions: ["s"],
+        },
+      }],
+    });
+    assertEquals(inboxChangesEntities, [undefined]);
+    assertEquals(
+      model.entities.get(entityKey("task", "t-draft"))?.state,
+      "dependencies",
+    );
+
+    // inbox.summaries triggers overlay recompute without leaking into
+    // InboxChanges.entities.
+    inboxChangesEntities.length = 0;
+    model.receive({
+      t: "inbox.summaries",
+      generation: "g1",
+      from: 0,
+      revision: 1,
+      summaries: [{
+        directory: "/p",
+        status: "none",
+        sessionCount: 1,
+        unseenCount: 0,
+        lastActivity: 1,
+        authority: "current",
+      }],
+    });
+    assertEquals(inboxChangesEntities, [undefined]);
+    assertEquals(
+      model.entities.get(entityKey("checkout", "/p"))?.state,
+      "dependencies",
+    );
+  } finally {
+    model.stop();
+  }
 });
