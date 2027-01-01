@@ -1021,3 +1021,254 @@ test("hydrating a restored finish binds the session before retiring it and never
     }
   }
 });
+
+test("projects.inactive uses family policy inheritance without fabricating rows or leaking across users", async () => {
+  let now = 500;
+  const db = new OtkDb(await fixture(), [
+    projectsMigrations,
+    tasksMigrations,
+    seenMigrations,
+    finishesMigrations,
+    projectTemplatesMigrations,
+  ], { busyms: 5000 });
+  const stores = {
+    projects: new Projects(db, () => now),
+    tasks: new Tasks(db),
+    seen: new Seen(db, () => now),
+    finishes: new Finishes(db),
+    templates: new ProjectTemplates(db),
+  };
+  const index = new IndexStore();
+  // Seed pre-existing child states before parent deactivation.
+  stores.projects.add("alice", "/repo");
+  stores.projects.add("alice", "/repo.neutral");
+  stores.projects.activate("alice", "/repo.override", undefined, {
+    explicitActive: true,
+  });
+  stores.projects.inactive("alice", "/repo.earlier", true);
+  now = 1000;
+
+  const feature = new InboxFeature(
+    stores,
+    index,
+    "alice",
+    () => Promise.resolve([]),
+  );
+  try {
+    index.projectSeeds([
+      {
+        directory: "/repo",
+        hasSessions: true,
+        sessionCount: 1,
+        lastActivity: 1,
+        authority: "current",
+        topology: {
+          repoID: "repo",
+          canonicalRoot: "/repo",
+          leafDirectory: "/repo",
+        },
+      },
+      ...[
+        "/repo.untracked",
+        "/repo.neutral",
+        "/repo.override",
+        "/repo.earlier",
+      ].map((directory) => ({
+        directory,
+        hasSessions: true,
+        sessionCount: 1,
+        lastActivity: 1,
+        authority: "current" as const,
+        topology: {
+          repoID: "repo",
+          canonicalRoot: "/repo",
+          leafDirectory: directory,
+          parentDirectory: "/repo",
+        },
+      })),
+    ]);
+
+    const rpc = new RpcRegistry({} as Harness, db);
+    feature.register(rpc);
+
+    await rpc.dispatch("projects.inactive", {
+      directory: "/repo",
+      inactive: true,
+    });
+    assertEquals(stores.projects.get("alice", "/repo").inactive, true);
+    assertEquals(stores.projects.get("alice", "/repo").policy, "inactive");
+    // Untracked child remains absent (no row fabrication).
+    assertEquals(stores.projects.find("alice", "/repo.untracked"), undefined);
+    // Neutral tracked child stays neutral (no redundant inactive write).
+    assertEquals(stores.projects.get("alice", "/repo.neutral").inactive, false);
+    assertEquals(
+      stores.projects.get("alice", "/repo.neutral").policy,
+      undefined,
+    );
+    // Explicit active child override is cleared back to inherit.
+    assertEquals(
+      stores.projects.get("alice", "/repo.override").inactive,
+      false,
+    );
+    assertEquals(
+      stores.projects.get("alice", "/repo.override").policy,
+      undefined,
+    );
+    // Earlier individually-inactive child keeps its own inactive=true and inactiveAt=500.
+    assertEquals(stores.projects.get("alice", "/repo.earlier").inactive, true);
+    assertEquals(
+      stores.projects.get("alice", "/repo.earlier").policy,
+      "inactive",
+    );
+    assertEquals(stores.projects.get("alice", "/repo.earlier").inactiveAt, 500);
+    // Bob receives zero fabricated rows.
+    assertEquals(stores.projects.list("bob"), []);
+
+    // Marking an untracked child active while parent is inactive sets policy="active" ONLY for alice.
+    now = 1500;
+    await rpc.dispatch("projects.inactive", {
+      directory: "/repo.untracked",
+      inactive: false,
+    });
+    assertEquals(
+      stores.projects.get("alice", "/repo.untracked").inactive,
+      false,
+    );
+    assertEquals(
+      stores.projects.get("alice", "/repo.untracked").policy,
+      "active",
+    );
+    assertEquals(stores.projects.list("bob"), []);
+
+    // Re-deactivating parent clears the untracked child's explicit active override.
+    now = 1600;
+    await rpc.dispatch("projects.inactive", {
+      directory: "/repo",
+      inactive: true,
+    });
+    assertEquals(
+      stores.projects.get("alice", "/repo.untracked").policy,
+      undefined,
+    );
+
+    // Visiting the inactive parent advances inactiveAt, yet reactivating parent restores the inheriting family while preserving /repo.earlier.
+    now = 2000;
+    await rpc.dispatch("projects.visit", { directory: "/repo" });
+    assertEquals(stores.projects.get("alice", "/repo").inactiveAt, 2000);
+    now = 2500;
+    await rpc.dispatch("projects.inactive", {
+      directory: "/repo",
+      inactive: false,
+    });
+    assertEquals(stores.projects.get("alice", "/repo").inactive, false);
+    assertEquals(stores.projects.get("alice", "/repo").policy, undefined);
+    assertEquals(stores.projects.get("alice", "/repo.neutral").inactive, false);
+    assertEquals(
+      stores.projects.get("alice", "/repo.override").inactive,
+      false,
+    );
+    assertEquals(stores.projects.get("alice", "/repo.earlier").inactive, true);
+    assertEquals(stores.projects.list("bob"), []);
+  } finally {
+    feature.close();
+    await db.close();
+  }
+});
+
+test("discoveryProject propagates parent policy transitions to child summaries on install and remove", async () => {
+  const db = new OtkDb(await fixture(), [
+    projectsMigrations,
+    tasksMigrations,
+    seenMigrations,
+    finishesMigrations,
+    projectTemplatesMigrations,
+  ], { busyms: 5000 });
+  const projects = new Projects(db, () => 1000);
+  const projectListeners = new Set<
+    (change: {
+      user: string;
+      upsert: ReturnType<Projects["list"]>;
+      remove: string[];
+    }) => void
+  >();
+  const origListen = projects.listen.bind(projects);
+  projects.listen = (listener) => {
+    projectListeners.add(listener);
+    const stop = origListen(listener);
+    return () => {
+      projectListeners.delete(listener);
+      stop();
+    };
+  };
+  const stores = {
+    projects,
+    tasks: new Tasks(db),
+    seen: new Seen(db, () => 1000),
+    finishes: new Finishes(db),
+    templates: new ProjectTemplates(db),
+  };
+  const index = new IndexStore();
+  const discovery = new Map<string, boolean>();
+  const feature = new InboxFeature(
+    stores,
+    index,
+    "local",
+    () => Promise.resolve([]),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    (directory, active) => {
+      discovery.set(directory, active);
+    },
+  );
+  try {
+    index.projectSeeds([
+      {
+        directory: "/repo",
+        hasSessions: true,
+        sessionCount: 1,
+        lastActivity: 1,
+        authority: "current",
+        topology: {
+          repoID: "repo",
+          canonicalRoot: "/repo",
+          leafDirectory: "/repo",
+        },
+      },
+      {
+        directory: "/repo.untracked",
+        hasSessions: true,
+        sessionCount: 1,
+        lastActivity: 1,
+        authority: "current",
+        topology: {
+          repoID: "repo",
+          canonicalRoot: "/repo",
+          leafDirectory: "/repo.untracked",
+          parentDirectory: "/repo",
+        },
+      },
+    ]);
+    const rpc = new RpcRegistry({} as Harness, db);
+    feature.register(rpc);
+
+    assertEquals(discovery.get("/repo.untracked"), true);
+    await rpc.dispatch("projects.inactive", {
+      directory: "/repo",
+      inactive: true,
+    });
+    assertEquals(discovery.get("/repo"), false);
+    assertEquals(discovery.get("/repo.untracked"), false);
+
+    // Removing the parent project record notifies child summary back to active.
+    for (const listener of projectListeners) {
+      listener({ user: "local", upsert: [], remove: ["/repo"] });
+    }
+    assertEquals(discovery.get("/repo"), true);
+    assertEquals(discovery.get("/repo.untracked"), true);
+  } finally {
+    feature.close();
+    await db.close();
+  }
+});

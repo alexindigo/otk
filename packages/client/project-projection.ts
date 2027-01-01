@@ -371,6 +371,7 @@ export function createProjectProjection(o: {
         const discovered = new Set(
           (next.discovered ?? []).map((d) => resolve(d)),
         );
+        const policyChanged = new Set<string>();
         for (
           const directory
             of changes && !changes.baseline && !changes.discovery && !reroute
@@ -383,11 +384,26 @@ export function createProjectProjection(o: {
         ) {
           const p = ensure(directory), record = records.get(directory);
           if (
+            p.record?.inactive !== record?.inactive ||
+            p.record?.policy !== record?.policy ||
+            (p.record !== undefined) !== (record !== undefined)
+          ) {
+            policyChanged.add(directory);
+          }
+          if (
             JSON.stringify(p.record) !== JSON.stringify(record) ||
             p.discovered !== discovered.has(directory)
           ) dirty.add(directory);
           p.record = record && { ...record };
           p.discovered = discovered.has(directory);
+        }
+        if (policyChanged.size > 0) {
+          for (const [childDir, child] of projects) {
+            const parentDir = child.summary?.topology?.parentDirectory;
+            if (parentDir && policyChanged.has(parentDir)) {
+              dirty.add(childDir);
+            }
+          }
         }
       }
       const ids = new Set<string>(changes?.sessions);
@@ -422,6 +438,7 @@ export function createProjectProjection(o: {
           }
         }}
       update(ids, dirty);
+      return [...dirty];
     },
     /** Rows re-read the entity states the inbox accepted for them. */
     entities(keys: readonly string[] | "all") {
@@ -448,6 +465,8 @@ export function createProjectProjection(o: {
         summary?.presentation?.name,
       );
       const parent = summary?.topology?.parentDirectory;
+      if (parent) void clock.state.keys[parent];
+      const parentRecord = parent ? projects.get(parent)?.record : undefined;
       const parentLabel = parent ? label(parent) : undefined;
       const summaryReady = summary !== undefined;
       // Decision 62: the project entity is the row's state; absent or stale
@@ -481,6 +500,8 @@ export function createProjectProjection(o: {
         dependencies,
         liveWork: entity?.liveWork,
         inactive: !!record?.inactive,
+        policy: record?.policy,
+        parentInactive: !!parentRecord?.inactive,
         added: !!record?.added,
         hasSessions,
       });
@@ -495,6 +516,9 @@ export function createProjectProjection(o: {
         p.row.timer?.time.spoken !== timer?.time.spoken ||
         p.row.status !== status ||
         p.row.section !== placement.section ||
+        p.row.inactive !== placement.inactive ||
+        p.row.inactivePolicy !== placement.inactivePolicy ||
+        p.row.policy !== record?.policy ||
         p.row.unread !== unread || p.row.dependencies !== dependencies ||
         p.row.unsentDrafts !== unsentDrafts ||
         p.row.parentLabel !== parentLabel || p.row.displayName !== displayName

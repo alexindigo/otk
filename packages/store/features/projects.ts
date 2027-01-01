@@ -16,14 +16,19 @@ export const projectsMigrations: FeatureMigrations = {
   }, {
     version: 4,
     sql: new URL("./migrations/projects/004.sql", import.meta.url),
+  }, {
+    version: 5,
+    sql: new URL("./migrations/projects/005.sql", import.meta.url),
   }],
 };
+export type ProjectInactivePolicy = "active" | "inactive";
 export interface ProjectRecord {
   directory: string;
   added: boolean;
   inactive: boolean;
   lastVisit: number;
   inactiveAt?: number;
+  policy?: ProjectInactivePolicy;
 }
 export interface ProjectChange {
   user: string;
@@ -51,13 +56,30 @@ export class Projects extends MetadataChanges<ProjectChange> {
     this.changed({ user, upsert: [project], remove: [] }, tx);
   }
   #record(r: Record<string, unknown>): ProjectRecord {
+    const policy = r.policy === "active" || r.policy === "inactive"
+      ? r.policy
+      : undefined;
     return {
       directory: String(r.directory),
       added: !!r.added,
       inactive: !!r.inactive,
       lastVisit: Number(r.last_visit),
       ...(r.inactive_at === null ? {} : { inactiveAt: Number(r.inactive_at) }),
+      ...(policy ? { policy } : {}),
     };
+  }
+  #ensureUserRow(
+    user: string,
+    directory: string,
+    scope: StoreWrite,
+  ): { record: ProjectRecord; created: boolean } {
+    this.materialize(user, scope);
+    const existing = this.find(user, directory);
+    if (existing) return { record: existing, created: false };
+    this.db.connection.prepare(
+      "INSERT INTO projects(user,directory,added,inactive,last_visit,inactive_at,policy) VALUES (?,?,0,0,?,NULL,NULL)",
+    ).run(key(user), key(directory), this.now());
+    return { record: this.get(user, directory), created: true };
   }
   discover(directory: string, tx?: StoreWrite): void {
     this.db.write((scope) => {
@@ -108,10 +130,30 @@ export class Projects extends MetadataChanges<ProjectChange> {
     ).get(key(user), key(directory));
     return record ? this.#record(record) : undefined;
   }
-  activate(user: string, directory: string, tx?: StoreWrite): void {
+  activate(
+    user: string,
+    directory: string,
+    tx?: StoreWrite,
+    options?: { explicitActive?: boolean },
+  ): void {
     const project = this.find(user, directory);
-    if (!project) this.add(user, directory, tx);
-    else if (project.inactive) this.inactive(user, directory, false, tx);
+    if (!project) {
+      if (options?.explicitActive) {
+        this.db.write((scope) => {
+          this.add(user, directory, scope);
+          this.inactive(user, directory, false, scope, {
+            explicitActive: true,
+          });
+        }, tx);
+      } else {
+        this.add(user, directory, tx);
+      }
+    } else if (
+      project.inactive ||
+      (options?.explicitActive && project.policy !== "active")
+    ) {
+      this.inactive(user, directory, false, tx, options);
+    }
   }
   add(user: string, directory: string, tx?: StoreWrite): ProjectRecord {
     return this.db.write((scope) => {
@@ -141,17 +183,53 @@ export class Projects extends MetadataChanges<ProjectChange> {
     directory: string,
     inactive: boolean,
     tx?: StoreWrite,
+    options?: { explicitActive?: boolean },
   ): ProjectRecord {
     return this.db.write((scope) => {
-      const previous = this.get(user, directory), now = this.now();
-      if (previous.inactive === inactive) return previous;
-      const visit = !inactive && previous.inactiveAt !== undefined
+      const { record: previous, created } = this.#ensureUserRow(
+        user,
+        directory,
+        scope,
+      );
+      const now = this.now();
+      const targetPolicy: ProjectInactivePolicy | null = inactive
+        ? "inactive"
+        : options?.explicitActive
+        ? "active"
+        : null;
+      if (
+        !created &&
+        previous.inactive === inactive &&
+        (previous.policy ?? null) === targetPolicy
+      ) return previous;
+      const visit = !inactive && previous.inactive &&
+          previous.inactiveAt !== undefined
         ? previous.lastVisit + Math.max(0, now - previous.inactiveAt)
         : previous.lastVisit;
+      const inactiveAt = inactive
+        ? (previous.inactive ? previous.inactiveAt ?? now : now)
+        : null;
       this.db.connection.prepare(
-        "UPDATE projects SET inactive=?, inactive_at=?, last_visit=? WHERE user=? AND directory=?",
-      ).run(inactive ? 1 : 0, inactive ? now : null, visit, user, directory);
+        "UPDATE projects SET inactive=?, inactive_at=?, last_visit=?, policy=? WHERE user=? AND directory=?",
+      ).run(inactive ? 1 : 0, inactiveAt, visit, targetPolicy, user, directory);
       const project = this.get(user, directory);
+      this.#upsert(user, project, scope);
+      return project;
+    }, tx);
+  }
+  /** Clear an explicit child active override back to inherit (`policy = NULL`)
+   * without altering rows that are already neutral or explicitly inactive. */
+  clearActiveOverride(
+    user: string,
+    directory: string,
+    tx?: StoreWrite,
+  ): ProjectRecord | undefined {
+    return this.db.write((scope) => {
+      const row = this.db.connection.prepare(
+        "UPDATE projects SET policy=NULL WHERE user=? AND directory=? AND inactive=0 AND policy='active' RETURNING *",
+      ).get(key(user), key(directory));
+      if (!row) return undefined;
+      const project = this.#record(row);
       this.#upsert(user, project, scope);
       return project;
     }, tx);
@@ -180,7 +258,7 @@ export class Projects extends MetadataChanges<ProjectChange> {
     this.db.write((scope) => {
       const now = this.now();
       const row = this.db.connection.prepare(
-        "UPDATE projects SET inactive=0,last_visit=last_visit+max(0,?-coalesce(inactive_at,?)),inactive_at=NULL WHERE user=? AND directory=? AND inactive=1 RETURNING *",
+        "UPDATE projects SET inactive=0,policy=NULL,last_visit=last_visit+max(0,?-coalesce(inactive_at,?)),inactive_at=NULL WHERE user=? AND directory=? AND inactive=1 RETURNING *",
       ).get(now, now, key(user), key(directory));
       if (row) this.#upsert(user, this.#record(row), scope);
     }, tx);

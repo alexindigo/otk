@@ -185,12 +185,14 @@ export interface AcknowledgedSessions {
   closed?: string[];
 }
 /** Inbox metadata is server-local; callers pair it with their connection ID. */
+export type ProjectInactivePolicy = "active" | "inactive";
 export interface ProjectRecord {
   directory: string;
   added: boolean;
   inactive: boolean;
   lastVisit: number;
   inactiveAt?: number;
+  policy?: ProjectInactivePolicy;
 }
 export interface AddedProject extends ProjectRecord {
   /** The saved project-order identity, absent from older add receipts. */
@@ -310,7 +312,7 @@ export const projectTopologyGroup = (
   topology && (remoteProjectGroup(topology) ?? topology.nativeGroup ??
     `repo:${topology.repoID}`);
 export const remoteProjectGroup = (
-  topology?: ProjectTopology,
+  topology?: Pick<ProjectTopology, "group" | "repoID">,
 ): string | undefined =>
   topology?.group !== `repo:${topology?.repoID}` ? topology?.group : undefined;
 export interface ProjectSummaryFacts {

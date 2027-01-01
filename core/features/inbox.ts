@@ -3,6 +3,7 @@ import {
   type AcknowledgeScope,
   type AddedProject,
   type AttentionEntry,
+  effectiveProjectInactive,
   entityHasActiveLamp,
   entityKey,
   entityRequiresVisibility,
@@ -1487,7 +1488,7 @@ export class InboxFeature implements FrameSource {
               op: "project.remove",
               directory,
             });
-            this.#discoveryProject(directory);
+            this.#discoveryProjectFamily(directory);
           }
         }
         if (pending.size) {
@@ -1649,17 +1650,45 @@ export class InboxFeature implements FrameSource {
     for (const entry of index.snapshotEntries()) this.#observe(entry);
     void this.#scan();
   }
+  #parentDirectory(directory: string): string | undefined {
+    const leaf = this.summaries.leaf(directory);
+    return this.summaries.context(leaf) ??
+      this.summaries.identity.topology(leaf)?.parentDirectory;
+  }
   #discoveryProject(
     directory: string,
     summary = this.summaries?.values.get(directory),
   ): void {
+    const record = this.#projects.get(directory);
+    const parent = summary?.topology?.parentDirectory;
+    const parentInactive = parent
+      ? !!this.#projects.get(parent)?.inactive
+      : false;
+    const inactive = effectiveProjectInactive({
+      topology: summary?.topology,
+      inactive: !!record?.inactive,
+      policy: record?.policy,
+      parentInactive,
+    });
     const active = !!(summary?.hasSessions || summary?.locationForms ||
       summary?.dependencies) &&
-      (!this.#projects.get(directory)?.inactive ||
+      (!inactive ||
         summary.status === "working" || summary.status === "blocked" ||
         summary.status === "dependencies" ||
         (summary.unseenCount ?? 0) > 0);
     this.discoveryProject?.(directory, active);
+  }
+  #discoveryProjectFamily(directory: string): void {
+    this.#discoveryProject(directory);
+    if (!this.summaries) return;
+    for (const [childDir, summary] of this.summaries.values) {
+      if (
+        childDir !== directory &&
+        summary.topology?.parentDirectory === directory
+      ) {
+        this.#discoveryProject(childDir, summary);
+      }
+    }
   }
   get user(): string {
     return typeof this.identity === "string" ? this.identity : this.identity();
@@ -1732,7 +1761,7 @@ export class InboxFeature implements FrameSource {
         op: "project.upsert",
         project,
       });
-      this.#discoveryProject(directory);
+      this.#discoveryProjectFamily(directory);
       this.summaries.ensure(directory);
     }
     return true;
@@ -1799,7 +1828,7 @@ export class InboxFeature implements FrameSource {
     this.#projectRankWaiters.set(key, waiters);
     execution?.signal.addEventListener("abort", abort, { once: true });
     try {
-      this.stores.projects.activate(principal, directory);
+      this.activate(directory, undefined, principal);
       execution?.signal.throwIfAborted();
       if (this.#projectRankWaiters.get(key) === waiters) {
         // Recovery can find an already-saved row. Its idempotent activation
@@ -2536,8 +2565,14 @@ export class InboxFeature implements FrameSource {
     }
   }
   /** Creation and successful action bookkeeping share the persisted project owner. */
-  activate(directory: string, tx?: StoreWrite): void {
-    this.stores.projects.activate(this.user, directory, tx);
+  activate(directory: string, tx?: StoreWrite, principal = this.user): void {
+    const parent = this.#parentDirectory(directory);
+    const parentInactive = parent
+      ? !!this.stores.projects.find(principal, parent)?.inactive
+      : false;
+    this.stores.projects.activate(principal, directory, tx, {
+      explicitActive: parentInactive,
+    });
   }
   async #scan(): Promise<void> {
     const version = ++this.#scanVersion;
@@ -2612,7 +2647,7 @@ export class InboxFeature implements FrameSource {
     }
     const { projects } = this.stores;
     const save = (tx: StoreWrite): AddedProject => {
-      if (!needsRank) projects.activate(principal, directory, tx);
+      if (!needsRank) this.activate(directory, tx, principal);
       const saved = projects.get(principal, directory);
       const id = this.projectOrder.store.alias(principal, saved.directory);
       return id === undefined ? saved : { ...saved, otkProjectID: id };
@@ -2641,10 +2676,12 @@ export class InboxFeature implements FrameSource {
       await (execution?.wait?.(ready) ?? ready);
     }
     const { projects, tasks, seen } = this.stores;
+    const activate = (tx: StoreWrite) =>
+      this.activate(directory, tx, principal);
     function place(tx: StoreWrite) {
       tasks.create(directory, session.title || "New task", [session.id], tx);
       seen.setOpened(principal, session.id, true, tx);
-      if (!needsRank) projects.activate(principal, directory, tx);
+      if (!needsRank) activate(tx);
       return { ...projects.get(principal, directory), sessionID: session.id };
     }
     return execution
@@ -2818,13 +2855,11 @@ export class InboxFeature implements FrameSource {
       handler: (ctx, p) =>
         localWrite(ctx, (tx) => {
           const principal = user();
-          if (!s.projects.find(principal, p.directory)) {
-            s.projects.discover(p.directory, tx);
-            s.projects.materialize(principal, tx);
-          }
           const matchesCheckout = (checkout: string) =>
             checkout === p.directory ||
-            this.summaries.context(checkout) === p.directory;
+            this.summaries.context(checkout) === p.directory ||
+            this.summaries.identity.topology(checkout)?.parentDirectory ===
+              p.directory;
           const members = [...this.index.values()].filter((entry) => {
             const leaf = this.summaries.sessionLeaf(entry);
             return entry.directory === p.directory || matchesCheckout(leaf);
@@ -2832,17 +2867,6 @@ export class InboxFeature implements FrameSource {
           let acknowledged:
             | { user: string; sessions: ReadonlySet<string> }
             | undefined;
-          const childCheckouts = new Set<string>();
-          for (const dir of this.summaries.values.keys()) {
-            if (dir !== p.directory && matchesCheckout(dir)) {
-              childCheckouts.add(dir);
-            }
-          }
-          for (const dir of this.#projects.keys()) {
-            if (dir !== p.directory && matchesCheckout(dir)) {
-              childCheckouts.add(dir);
-            }
-          }
           if (p.inactive) {
             const evaluated = new Set<string>();
             const candidates: Array<
@@ -2900,15 +2924,26 @@ export class InboxFeature implements FrameSource {
                 sessions: new Set(allAcks.map(({ session }) => session)),
               };
             }
-            for (const dir of childCheckouts) {
-              if (!s.projects.find(principal, dir)) {
-                s.projects.discover(dir, tx);
-                s.projects.materialize(principal, tx);
+            for (const row of s.projects.list(principal)) {
+              if (
+                row.directory !== p.directory &&
+                matchesCheckout(row.directory) &&
+                !row.inactive &&
+                row.policy === "active"
+              ) {
+                s.projects.clearActiveOverride(principal, row.directory, tx);
               }
-              s.projects.inactive(principal, dir, true, tx);
             }
+            s.projects.inactive(principal, p.directory, true, tx);
+          } else {
+            const parent = this.#parentDirectory(p.directory);
+            const parentInactive = parent
+              ? !!s.projects.find(principal, parent)?.inactive
+              : false;
+            s.projects.inactive(principal, p.directory, false, tx, {
+              explicitActive: parentInactive,
+            });
           }
-          s.projects.inactive(principal, p.directory, p.inactive, tx);
           for (const entry of members) {
             this.#observe(entry, undefined, tx, acknowledged);
           }

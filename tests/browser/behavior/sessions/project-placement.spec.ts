@@ -112,3 +112,172 @@ test("sessions.mark-project-with-quiet-archives-inactive-and-back", {
   await expect(inactive).toHaveCount(0);
   await expect(page.getByText(reason, { exact: true })).toBeVisible();
 });
+
+test(
+  "sessions.inactive-family-inherits-policy-nests-quiet-archives-and-restores",
+  {
+    tag: ["@sessions", "@contracts", "@isolated"],
+  },
+  async ({ isolatedState: state, page }) => {
+    const family = await state.controller.call<{
+      parent: string;
+      untracked: string;
+      neutral: string;
+      clone: string;
+      archived: string;
+    }>("scenario", {
+      lease: state.lease.lease,
+      target: "inactive-family",
+      action: "hold",
+    });
+    const row = (path: string) =>
+      page.locator(`.otk-project-row[data-project=${JSON.stringify(path)}]`);
+    const activeRow = (path: string) =>
+      page.locator(
+        `.otk-project-row[data-project=${
+          JSON.stringify(path)
+        }][data-group=active]`,
+      );
+    const inactiveSection = page.getByRole("region", {
+      name: "Inactive projects",
+    });
+    const inactiveRow = (path: string) =>
+      inactiveSection.locator(
+        `.otk-project-row[data-project=${JSON.stringify(path)}]`,
+      );
+    const disclosure = page.locator(".otk-inactive-toggle");
+
+    // Confirm initial topology on the backend: unknown worktree, neutral worktree, remote-grouped clone, and archived worktree.
+    await expect.poll(async () => {
+      const inbox = (await state.product("inbox.get", {})).inbox;
+      const s = inbox.summaries ?? {};
+      return {
+        unknownAvail: s[family.untracked]?.availability,
+        unknownParent: s[family.untracked]?.topology?.parentDirectory,
+        neutralParent: s[family.neutral]?.topology?.parentDirectory,
+        cloneParent: s[family.clone]?.topology?.parentDirectory,
+        cloneGroup: s[family.clone]?.topology?.group,
+        archivedFlag: s[family.archived]?.archived,
+        archivedParent: s[family.archived]?.topology?.parentDirectory,
+        untrackedHasRow: inbox.projects.some((p) =>
+          p.directory === family.untracked
+        ),
+        cloneHasRow: inbox.projects.some((p) => p.directory === family.clone),
+      };
+    }).toEqual({
+      unknownAvail: "unknown",
+      unknownParent: family.parent,
+      neutralParent: family.parent,
+      cloneParent: family.parent,
+      cloneGroup: "github.com/org/family",
+      archivedFlag: true,
+      archivedParent: family.parent,
+      untrackedHasRow: false,
+      cloneHasRow: false,
+    });
+
+    await page.goto(state.url);
+    await expect(activeRow(family.parent)).toBeVisible();
+
+    // Mark parent inactive from its menu: parent and ALL quiet children move to Inactive with zero Active rows and zero leaked orphan archives.
+    await activeRow(family.parent).locator(".otk-project-menu > button")
+      .click();
+    await page.getByRole("menuitem", { name: "Mark inactive", exact: true })
+      .click();
+    await expect(activeRow(family.parent)).toHaveCount(0);
+    for (const child of [family.untracked, family.neutral, family.clone]) {
+      await expect(activeRow(child)).toHaveCount(0);
+    }
+    // Zero leaked orphan archive for family in the active sidebar while Inactive is collapsed.
+    await expect(
+      page.locator(
+        `[data-project-section=Active] .otk-archived-toggle, [data-project-section=Archived] .otk-project-row[data-project=${
+          JSON.stringify(family.archived)
+        }]`,
+      ).filter({ hasText: "family" }),
+    ).toHaveCount(0);
+    await expect(row(family.archived)).toHaveCount(0);
+
+    // Expanding Inactive and the parent's [+] disclosure shows nested quiet children (without duplicate parentLabel qualifier) and nested Archived row.
+    await expect(disclosure).toHaveAttribute("aria-expanded", "false");
+    await disclosure.click();
+    await expect(inactiveRow(family.parent)).toBeVisible();
+    const inactiveBranch = inactiveRow(family.parent).locator(
+      "xpath=ancestor::section[contains(@class,'otk-tree-node')][1]",
+    );
+    const inactiveToggle = inactiveBranch.locator(
+      ":scope > .otk-tree-heading .otk-tree-toggle",
+    );
+    await expect(inactiveToggle).toBeVisible();
+    if ((await inactiveToggle.getAttribute("aria-expanded")) === "false") {
+      await inactiveToggle.click();
+    }
+    for (const child of [family.untracked, family.neutral, family.clone]) {
+      await expect(inactiveRow(child)).toBeVisible();
+      await expect(
+        inactiveRow(child).locator(".otk-sidebar-row-qualifier", {
+          hasText: /^family$/,
+        }),
+      ).toHaveCount(0);
+    }
+    const nestedArchiveToggle = inactiveBranch
+      .locator("xpath=parent::div[@data-project-root]")
+      .locator(".otk-archived-toggle");
+    await expect(nestedArchiveToggle).toBeVisible();
+    await nestedArchiveToggle.click();
+    await expect(inactiveRow(family.archived)).toBeVisible();
+
+    // Reloading keeps the parent in Inactive (collapsed) with zero Active rows.
+    await page.reload();
+    await expect(disclosure).toHaveAttribute("aria-expanded", "false");
+    await expect(activeRow(family.parent)).toHaveCount(0);
+    for (const child of [family.untracked, family.neutral, family.clone]) {
+      await expect(activeRow(child)).toHaveCount(0);
+    }
+
+    // Expand Inactive, expand parent, and click "Mark active" on one child: sets policy="active" and lifts parent into Active while keeping other quiet children in Inactive.
+    await disclosure.click();
+    await expect(inactiveRow(family.parent)).toBeVisible();
+    const reloadedToggle = inactiveRow(family.parent)
+      .locator("xpath=ancestor::section[contains(@class,'otk-tree-node')][1]")
+      .locator(":scope > .otk-tree-heading .otk-tree-toggle");
+    if ((await reloadedToggle.getAttribute("aria-expanded")) === "false") {
+      await reloadedToggle.click();
+    }
+    await expect(inactiveRow(family.untracked)).toBeVisible();
+    await inactiveRow(family.untracked).locator(".otk-project-menu > button")
+      .click();
+    await page.getByRole("menuitem", { name: "Mark active", exact: true })
+      .click();
+
+    await expect.poll(async () =>
+      (await state.product("inbox.get", {})).inbox.projects.find((p) =>
+        p.directory === family.untracked
+      )?.policy
+    ).toBe("active");
+    await expect(activeRow(family.parent)).toBeVisible();
+    await expect(activeRow(family.untracked)).toBeVisible();
+    await expect(inactiveRow(family.neutral)).toBeVisible();
+    await expect(inactiveRow(family.clone)).toBeVisible();
+
+    // Lifted parent's menu offers "Mark active"; clicking it restores the whole family to Active.
+    await activeRow(family.parent).locator(".otk-project-menu > button")
+      .click();
+    const markParentActive = page.getByRole("menuitem", {
+      name: "Mark active",
+      exact: true,
+    });
+    await expect(markParentActive).toBeVisible();
+    await markParentActive.click();
+
+    await expect.poll(async () =>
+      (await state.product("inbox.get", {})).inbox.projects.find((p) =>
+        p.directory === family.parent
+      )?.inactive
+    ).toBe(false);
+    await expect(activeRow(family.parent)).toBeVisible();
+    await expect(inactiveRow(family.parent)).toHaveCount(0);
+    await expect(inactiveRow(family.neutral)).toHaveCount(0);
+    await expect(inactiveRow(family.clone)).toHaveCount(0);
+  },
+);

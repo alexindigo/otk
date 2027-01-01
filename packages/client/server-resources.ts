@@ -2199,7 +2199,7 @@ export function createServerResources(o: {
         owner!.update(changes.changes.map((c) => c.id))
       ),
       inbox(id).observeChanges((changes) => {
-        owner!.inbox(inbox(id).state.inbox, changes);
+        const dirtied = owner!.inbox(inbox(id).state.inbox, changes);
         if (changes.baseline || changes.entities) {
           owner!.entities(changes.baseline ? "all" : changes.entities!);
         }
@@ -2207,12 +2207,17 @@ export function createServerResources(o: {
         scheduleProjectRetention(
           id,
           changes.baseline ? "all" : [
-            ...changes.projects,
-            ...(changes.entities ?? []).filter((key) => key.startsWith(prefix))
-              .map((key) => key.slice(prefix.length)),
+            ...new Set([
+              ...changes.projects,
+              ...dirtied,
+              ...(changes.entities ?? []).filter((key) =>
+                key.startsWith(prefix)
+              )
+                .map((key) => key.slice(prefix.length)),
+            ]),
           ],
-          changes.baseline || changes.projects.length > 0 || changes.tasks ||
-            changes.discovery,
+          changes.baseline || changes.projects.length > 0 ||
+            dirtied.length > 0 || changes.tasks || changes.discovery,
         );
       }),
       inbox(id).entities.observeChanges(function projectEntitiesChanged(keys) {

@@ -2,6 +2,7 @@
 import { assertEquals } from "@std/assert";
 import { createInbox, inboxProjects } from "../inbox.ts";
 import { createProjectProjection } from "../project-projection.ts";
+import { projectReleased } from "../project-retention.ts";
 import {
   entityKey,
   type EntityState,
@@ -665,4 +666,120 @@ Deno.test("known idle authority renders without session metadata or known popula
   assertEquals(rows.row("/idle", 0)?.unread, false);
   assertEquals(rows.row("/idle", 0)?.unseenCount, null);
   assertEquals(rows.row("/idle", 0)?.source, "index");
+});
+
+Deno.test("createProjectProjection dirties inherited quiet children on incremental parent inactive toggle", () => {
+  const model = createInbox({
+    call: () => Promise.reject(new Error("No reads expected")),
+  });
+  const rows = createProjectProjection({
+    entry: () => undefined,
+    entities: () => model.entities,
+  });
+  const dirtiedBatches: (readonly string[])[] = [];
+  model.observeChanges((changes) => {
+    dirtiedBatches.push(rows.inbox(model.state.inbox, changes));
+    if (changes.baseline || changes.entities) {
+      rows.entities(changes.baseline ? "all" : changes.entities!);
+    }
+  });
+  model.receive({
+    t: "inbox.snapshot",
+    generation: "g",
+    revision: 0,
+    summaryRevision: 0,
+    inbox: {
+      projects: [{
+        directory: "/repo",
+        added: true,
+        inactive: false,
+        lastVisit: 1,
+      }],
+      tasks: [],
+      seen: {},
+      finishes: {},
+      pathTemplates: [],
+      summaries: {
+        "/repo": {
+          directory: "/repo",
+          hasSessions: true,
+          status: "none",
+          sessionCount: 1,
+          unseenCount: 0,
+          lastActivity: 1,
+          authority: "current",
+          topology: {
+            repoID: "repo",
+            canonicalRoot: "/repo",
+            leafDirectory: "/repo",
+          },
+        },
+        "/repo.wt": {
+          directory: "/repo.wt",
+          hasSessions: true,
+          status: "none",
+          sessionCount: 1,
+          unseenCount: 0,
+          lastActivity: 1,
+          authority: "current",
+          topology: {
+            repoID: "repo",
+            canonicalRoot: "/repo",
+            leafDirectory: "/repo.wt",
+            parentDirectory: "/repo",
+          },
+        },
+      },
+    },
+  });
+  assertEquals(rows.row("/repo", 0)?.section, "live");
+  assertEquals(rows.row("/repo.wt", 0)?.section, "live");
+  assertEquals(projectReleased(rows.row("/repo.wt", 0)!), false);
+
+  dirtiedBatches.length = 0;
+  model.receive({
+    t: "inbox.patch",
+    generation: "g",
+    from: 0,
+    revision: 1,
+    ops: [{
+      op: "project.upsert",
+      project: {
+        directory: "/repo",
+        added: true,
+        inactive: true,
+        policy: "inactive",
+        lastVisit: 1,
+        inactiveAt: 10,
+      },
+    }],
+  });
+  assertEquals(dirtiedBatches.at(-1)?.includes("/repo"), true);
+  assertEquals(dirtiedBatches.at(-1)?.includes("/repo.wt"), true);
+  assertEquals(rows.row("/repo.wt", 0)?.section, "inactive");
+  assertEquals(rows.row("/repo.wt", 0)?.inactive, true);
+  assertEquals(projectReleased(rows.row("/repo.wt", 0)!), true);
+
+  dirtiedBatches.length = 0;
+  model.receive({
+    t: "inbox.patch",
+    generation: "g",
+    from: 1,
+    revision: 2,
+    ops: [{
+      op: "project.upsert",
+      project: {
+        directory: "/repo",
+        added: true,
+        inactive: false,
+        lastVisit: 15,
+      },
+    }],
+  });
+  assertEquals(dirtiedBatches.at(-1)?.includes("/repo"), true);
+  assertEquals(dirtiedBatches.at(-1)?.includes("/repo.wt"), true);
+  assertEquals(rows.row("/repo.wt", 0)?.section, "live");
+  assertEquals(rows.row("/repo.wt", 0)?.inactive, false);
+  assertEquals(projectReleased(rows.row("/repo.wt", 0)!), false);
+  model.stop();
 });

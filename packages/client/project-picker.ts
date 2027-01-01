@@ -43,7 +43,10 @@ export function addedProjectRecord(
   value:
     & Pick<RpcResult<"projects.add">, "directory">
     & Partial<
-      Pick<ProjectRecord, "added" | "inactive" | "lastVisit" | "inactiveAt">
+      Pick<
+        ProjectRecord,
+        "added" | "inactive" | "lastVisit" | "inactiveAt" | "policy"
+      >
     >,
 ): ProjectRecord | undefined {
   if (
@@ -57,6 +60,7 @@ export function addedProjectRecord(
     inactive: value.inactive,
     lastVisit: value.lastVisit,
     ...(value.inactiveAt === undefined ? {} : { inactiveAt: value.inactiveAt }),
+    ...(value.policy === undefined ? {} : { policy: value.policy }),
   };
 }
 
@@ -73,7 +77,10 @@ export function createProjectPicker(options: {
       "directory" | "otkProjectID" | "sessionID"
     >
     & Partial<
-      Pick<ProjectRecord, "added" | "inactive" | "lastVisit" | "inactiveAt">
+      Pick<
+        ProjectRecord,
+        "added" | "inactive" | "lastVisit" | "inactiveAt" | "policy"
+      >
     >
   >;
   assign(

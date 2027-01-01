@@ -26,6 +26,14 @@ interface ProjectSections<T> {
   orphanArchives: T[];
 }
 
+/** An archive group with any non-quiet row (e.g. unseen finish) must stay
+ * visible outside collapsed Inactive (Axiom 1). */
+export function archiveHasAttention<
+  T extends Pick<InboxProject, "status">,
+>(rows: readonly T[]): boolean {
+  return rows.some((row) => row.status !== "none");
+}
+
 /** Partition the published order once, using the same placement as row chrome. */
 export function projectSections<T extends InboxProject & { sidecarId: string }>(
   projects: readonly T[],
@@ -51,6 +59,7 @@ export function projectSections<T extends InboxProject & { sidecarId: string }>(
     archive.push(project);
   }
   const active = projectTree(groups.active);
+  const inactive = projectTree(groups.inactive);
   const archiveParents = new Map<string, ProjectBranch<T>>();
   for (const node of active) {
     const key = projectRepositoryKey(node.project);
@@ -61,11 +70,23 @@ export function projectSections<T extends InboxProject & { sidecarId: string }>(
       archiveParents.set(key, node);
     }
   }
-  const live = new Set(groups.active.map(projectRepositoryKey));
+  const liveKeys = new Set(archiveParents.keys());
+  for (const node of inactive) {
+    const key = projectRepositoryKey(node.project);
+    if (liveKeys.has(key)) continue;
+    const rows = archives.get(key);
+    if (rows && archiveHasAttention(rows)) continue;
+    if (
+      archiveParents.get(key)?.project.directory !==
+        projectRepository(node.project)
+    ) {
+      archiveParents.set(key, node);
+    }
+  }
   return {
     active,
-    inactive: projectTree(groups.inactive),
-    inactiveCount: groups.inactive.length,
+    inactive,
+    inactiveCount: inactive.length,
     discovered: projectTree(groups.discovered),
     discoveredAttention: projectTree(
       groups.discovered.filter((p) => p.status !== "none"),
@@ -75,7 +96,7 @@ export function projectSections<T extends InboxProject & { sidecarId: string }>(
     archiveParents,
     orphanArchives: Array.from(
       archives,
-      ([key, rows]) => live.has(key) ? [] : rows.slice(-1),
+      ([key, rows]) => archiveParents.has(key) ? [] : rows.slice(-1),
     ).flat(),
   };
 }

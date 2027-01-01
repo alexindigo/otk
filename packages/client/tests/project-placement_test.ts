@@ -2,6 +2,7 @@
 import { assertEquals } from "@std/assert";
 import { inboxRequestMetadata } from "@otk/protocol";
 import {
+  childLiftsInactiveParent,
   placeProjectRow,
   projectBranchPlacement,
   projectPlacement,
@@ -165,4 +166,172 @@ Deno.test("explicitly added projects stay live even with zero sessions until mar
   );
   assertEquals(inboxRequestMetadata["projects.add"].suppressLamp, true);
   assertEquals(inboxRequestMetadata["projects.inactive"].suppressLamp, true);
+});
+
+Deno.test("childLiftsInactiveParent and family placement inherit parent inactivity and lift only on attention or explicit active override", () => {
+  assertEquals(
+    childLiftsInactiveParent({
+      section: "inactive",
+      inactive: true,
+      status: "none",
+    }),
+    false,
+  );
+  assertEquals(
+    childLiftsInactiveParent({
+      section: "live",
+      inactive: false,
+      inactivePolicy: true,
+      status: "none",
+    }),
+    false,
+  );
+  assertEquals(
+    childLiftsInactiveParent({
+      section: "live",
+      inactive: false,
+      inactivePolicy: true,
+      status: "working",
+    }),
+    true,
+  );
+  assertEquals(
+    childLiftsInactiveParent({
+      section: "live",
+      inactive: false,
+      status: "none",
+    }),
+    true,
+  );
+
+  const parent = placeProjectRow({
+    status: "none",
+    inactive: true,
+    policy: "inactive",
+    hasSessions: true,
+  });
+  const worktreeTopology = {
+    repoID: "repo",
+    canonicalRoot: "/repo",
+    leafDirectory: "/repo.wt",
+    parentDirectory: "/repo",
+  };
+  const groupedTopology = {
+    repoID: "clone",
+    canonicalRoot: "/repo",
+    leafDirectory: "/repo-clone",
+    parentDirectory: "/repo",
+    group: "github.com/org/repo",
+  };
+
+  // Untracked/neutral worktree and remote-grouped clone under inactive parent land in inactive and never lift parent.
+  const quietWorktree = placeProjectRow({
+    lifecycle: {
+      archived: false,
+      availability: "unknown",
+      topology: worktreeTopology,
+    },
+    status: "none",
+    inactive: false,
+    parentInactive: true,
+    hasSessions: true,
+  });
+  const quietClone = placeProjectRow({
+    lifecycle: {
+      archived: false,
+      availability: "present",
+      topology: groupedTopology,
+    },
+    status: "none",
+    inactive: false,
+    parentInactive: true,
+    hasSessions: true,
+  });
+  assertEquals(
+    [quietWorktree.section, quietWorktree.group, quietWorktree.inactive],
+    ["inactive", "inactive", true],
+  );
+  assertEquals(
+    [quietClone.section, quietClone.group, quietClone.inactive],
+    ["inactive", "inactive", true],
+  );
+  assertEquals(
+    projectBranchPlacement(parent, [
+      { ...quietWorktree, status: "none" },
+      { ...quietClone, status: "none" },
+    ]),
+    undefined,
+  );
+
+  // Working remote-grouped clone with inactive=true places in live AND lifts parent.
+  const workingClone = placeProjectRow({
+    lifecycle: {
+      archived: false,
+      availability: "present",
+      topology: groupedTopology,
+    },
+    status: "working",
+    inactive: true,
+    policy: "inactive",
+    parentInactive: true,
+    hasSessions: true,
+  });
+  assertEquals(workingClone.section, "live");
+  assertEquals(workingClone.inactivePolicy, true);
+  assertEquals(
+    projectBranchPlacement(parent, [{ ...workingClone, status: "working" }]),
+    {
+      section: "live",
+      annotation: undefined,
+      group: "active",
+      inactive: false,
+      inactivePolicy: true,
+    },
+  );
+
+  // Explicitly active child places in live and lifts parent with inactivePolicy: true.
+  const explicitChild = placeProjectRow({
+    lifecycle: {
+      archived: false,
+      availability: "present",
+      topology: worktreeTopology,
+    },
+    status: "none",
+    inactive: false,
+    policy: "active",
+    parentInactive: true,
+    hasSessions: true,
+  });
+  assertEquals(explicitChild.section, "live");
+  assertEquals(explicitChild.inactivePolicy, undefined);
+  assertEquals(
+    projectBranchPlacement(parent, [{ ...explicitChild, status: "none" }]),
+    {
+      section: "live",
+      annotation: undefined,
+      group: "active",
+      inactive: false,
+      inactivePolicy: true,
+    },
+  );
+
+  // Zero-session template-discovered child under inactive parent stays in discovered without inactivePolicy.
+  const discoveredChild = placeProjectRow({
+    lifecycle: {
+      archived: false,
+      availability: "present",
+      topology: worktreeTopology,
+    },
+    status: "none",
+    inactive: false,
+    parentInactive: true,
+    added: false,
+    hasSessions: false,
+  });
+  assertEquals(discoveredChild, {
+    section: "discovered",
+    annotation: undefined,
+    group: "discovered",
+    inactive: false,
+  });
 });

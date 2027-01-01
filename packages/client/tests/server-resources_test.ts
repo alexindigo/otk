@@ -1090,6 +1090,126 @@ Deno.test("project retention releases removed projects despite retained session 
   }
 });
 
+Deno.test("project retention releases and un-releases an untracked child worktree on incremental parent inactive toggle", async () => {
+  const f = fixture();
+  try {
+    const parentEntry = entry("parent-session", "/repo");
+    const childEntry = entry("child-session", "/repo.wt");
+    f.receive("local", {
+      t: "index.snapshot",
+      rev: 0,
+      entries: [parentEntry, childEntry],
+    });
+    f.receive("local", {
+      t: "inbox.snapshot",
+      generation: "retention-family",
+      revision: 0,
+      inbox: {
+        projects: [{
+          directory: "/repo",
+          lastVisit: 1,
+          inactive: false,
+          added: true,
+        }],
+        tasks: [],
+        seen: {},
+        finishes: {},
+        pathTemplates: [],
+        entities: {
+          [entityKey("project", "/repo")]: presentedEntity(
+            "project",
+            "/repo",
+            "none",
+          ),
+          [entityKey("project", "/repo.wt")]: presentedEntity(
+            "project",
+            "/repo.wt",
+            "none",
+          ),
+        },
+        summaries: {
+          "/repo": {
+            directory: "/repo",
+            hasSessions: true,
+            status: "none",
+            sessionCount: 1,
+            unseenCount: 0,
+            lastActivity: 1,
+            authority: "current",
+            topology: {
+              repoID: "repo",
+              canonicalRoot: "/repo",
+              leafDirectory: "/repo",
+            },
+          },
+          "/repo.wt": {
+            directory: "/repo.wt",
+            hasSessions: true,
+            status: "none",
+            sessionCount: 1,
+            unseenCount: 0,
+            lastActivity: 1,
+            authority: "current",
+            topology: {
+              repoID: "repo",
+              canonicalRoot: "/repo",
+              leafDirectory: "/repo.wt",
+              parentDirectory: "/repo",
+            },
+          },
+        },
+      },
+    });
+    await retentionTurn();
+    assertEquals(retentionLookup(f.resources, "parent-session"), false);
+    assertEquals(retentionLookup(f.resources, "child-session"), false);
+
+    // Incremental project.upsert marks ONLY parent /repo inactive.
+    f.receive("local", {
+      t: "inbox.patch",
+      generation: "retention-family",
+      from: 0,
+      revision: 1,
+      ops: [{
+        op: "project.upsert",
+        project: {
+          directory: "/repo",
+          lastVisit: 1,
+          inactive: true,
+          policy: "inactive",
+          inactiveAt: 10,
+          added: true,
+        },
+      }],
+    });
+    await retentionTurn();
+    assertEquals(retentionLookup(f.resources, "parent-session"), true);
+    assertEquals(retentionLookup(f.resources, "child-session"), true);
+
+    // Incremental project.upsert marks parent /repo active again.
+    f.receive("local", {
+      t: "inbox.patch",
+      generation: "retention-family",
+      from: 1,
+      revision: 2,
+      ops: [{
+        op: "project.upsert",
+        project: {
+          directory: "/repo",
+          lastVisit: 15,
+          inactive: false,
+          added: true,
+        },
+      }],
+    });
+    await retentionTurn();
+    assertEquals(retentionLookup(f.resources, "parent-session"), false);
+    assertEquals(retentionLookup(f.resources, "child-session"), false);
+  } finally {
+    f.resources.stop();
+  }
+});
+
 function metadata(): InboxSnapshot {
   return {
     projects: [{

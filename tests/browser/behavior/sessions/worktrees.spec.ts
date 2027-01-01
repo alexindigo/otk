@@ -81,8 +81,12 @@ test("sessions.worktree-hierarchy-leaf-archive-auto-return-and-rail-geometry", {
   await expect(row(canonical)).toHaveAttribute("data-rollup", "working");
   await expect(row(two)).toHaveAttribute("data-rollup", "none");
   await expect(row(one)).toHaveAttribute("data-project-parent", canonical);
+  const sessionMap = page.getByRole("button", {
+    name: "Session map",
+    exact: true,
+  });
   await row(one).locator(".otk-project-open").click();
-  await visibleOnScreen(page.locator("[data-tab=discovered]"));
+  await visibleOnScreen(sessionMap);
   await expect(row(one + "/src")).toHaveCount(0);
   await expect(row(one)).toHaveClass(/is-selected/);
   await expect(page.locator(".otk-tab-open").filter({ hasText: "Nested task" }))
@@ -109,11 +113,11 @@ test("sessions.worktree-hierarchy-leaf-archive-auto-return-and-rail-geometry", {
     (await state.product("tasks.list", { directory: one + "/src" }))[0]
       .directory,
   ).toBe(one + "/src");
-  await page.locator("[data-tab=discovered]").click();
+  await sessionMap.click();
   await page.reload();
   await expect(row(one)).toHaveClass(/is-selected/);
   await expect(row(one + "/src")).toHaveCount(0);
-  await visibleOnScreen(page.locator("[data-tab=discovered]"));
+  await visibleOnScreen(sessionMap);
   await page.locator(".otk-inactive-toggle").click();
   await expect(row(archived)).toHaveAttribute("data-inactive", "true");
   // 6ca4d662: the checkout inherits the native project label, not its basename.
@@ -195,7 +199,7 @@ test("sessions.worktree-hierarchy-leaf-archive-auto-return-and-rail-geometry", {
     await visibleOnScreen(
       row(one).locator(".otk-status-light[data-state=working]"),
     );
-    await visibleOnScreen(page.locator("[data-tab=discovered]"));
+    await visibleOnScreen(sessionMap);
     expect(await centerInList()).toBe(centers);
     await page.screenshot({
       path: info.outputPath(`v6a-${name}-rail.png`),
@@ -253,6 +257,15 @@ test("sessions.worktree-hierarchy-leaf-archive-auto-return-and-rail-geometry", {
     inactive: true,
   });
   await state.product("layout.patch", { leftCollapsed: false });
+  await expect(row(canonical)).toHaveCount(0);
+  await page.locator(".otk-inactive-toggle").click();
+  await visibleOnScreen(row(canonical));
+  await expect(row(canonical)).toHaveAttribute("data-group", "inactive");
+  // Explicitly activating child `one` lifts inactive `canonical` into Active for context.
+  await state.product("projects.inactive", {
+    directory: one,
+    inactive: false,
+  });
   await visibleOnScreen(row(canonical));
   await expect(row(canonical)).toHaveAttribute("data-group", "active");
   expect(
@@ -263,9 +276,9 @@ test("sessions.worktree-hierarchy-leaf-archive-auto-return-and-rail-geometry", {
   await row(canonical).locator(".otk-project-menu > button").click();
   await page.getByRole("menuitem", { name: "Mark active", exact: true })
     .click();
-  expect(
+  await expect.poll(async () =>
     (await state.product("inbox.get", {})).inbox.projects.find((p) =>
       p.directory === canonical
-    )?.inactive,
+    )?.inactive
   ).toBe(false);
 });

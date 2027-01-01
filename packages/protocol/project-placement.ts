@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
+  type ProjectInactivePolicy,
   type ProjectStatus,
   type ProjectSummary,
   remoteProjectGroup,
@@ -11,6 +12,34 @@ export interface ProjectPlacement {
   annotation?: "removed";
 }
 
+/** Resolve one checkout's effective inactive intent from its own persisted
+ * policy and its canonical parent's policy.
+ *
+ * - Roots own their own `inactive` flag directly.
+ * - Children of an inactive parent inherit `inactive = true` unless they carry
+ *   an explicit persisted active override (`!inactive && policy === "active"`),
+ *   for both linked worktrees and remote-grouped clones.
+ * - Children of an active parent honor their own flag for linked worktrees and
+ *   keep D84 remote-grouped clones nested under the active group.
+ */
+export function effectiveProjectInactive(input: {
+  topology?: Pick<
+    NonNullable<ProjectSummary["topology"]>,
+    "parentDirectory" | "group" | "repoID"
+  >;
+  inactive: boolean;
+  policy?: ProjectInactivePolicy;
+  parentInactive?: boolean;
+}): boolean {
+  const isChild = !!input.topology?.parentDirectory;
+  if (!isChild) return input.inactive;
+  const groupedChild = !!remoteProjectGroup(input.topology);
+  if (input.parentInactive) {
+    return !input.inactive && input.policy === "active" ? false : true;
+  }
+  return groupedChild ? false : input.inactive;
+}
+
 /** Lifecycle and attention choose placement and wording at the same boundary. */
 export function projectPlacement(input: {
   lifecycle?: Pick<ProjectSummary, "archived" | "availability" | "topology">;
@@ -18,6 +47,8 @@ export function projectPlacement(input: {
   dependencies?: number;
   liveWork?: true;
   inactive: boolean;
+  policy?: ProjectInactivePolicy;
+  parentInactive?: boolean;
   added?: boolean;
   hasSessions: boolean;
 }): ProjectPlacement {
@@ -28,13 +59,23 @@ export function projectPlacement(input: {
   // Without a repository there is no live parent: it is never a project row.
   const unknown =
     input.lifecycle?.topology?.canonicalRoot === UNKNOWN_REPOSITORY;
-  const child = input.lifecycle?.topology;
-  const groupedChild = child?.parentDirectory && remoteProjectGroup(child);
+  const inactive = effectiveProjectInactive({
+    topology: input.lifecycle?.topology,
+    inactive: input.inactive,
+    policy: input.policy,
+    parentInactive: input.parentInactive,
+  });
+  // A zero-session template-discovered checkout never moves from Discovered to
+  // Inactive solely by inheriting parent inactivity.
+  const discoveredOnly = !input.hasSessions && !input.added &&
+    input.status === "none" && !input.inactive;
   const section = unknown || archived && !live
     ? "archived"
-    : input.inactive && !groupedChild && input.status === "none"
+    : discoveredOnly
+    ? "discovered"
+    : inactive && input.status === "none"
     ? "inactive"
-    : input.hasSessions || (input.added && !input.inactive) ||
+    : input.hasSessions || (input.added && !input.inactive && !inactive) ||
         input.status !== "none"
     ? "live"
     : "discovered";

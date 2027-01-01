@@ -728,6 +728,151 @@ export async function sessionsScenario(profile: Profile) {
           return null;
         case "scenario": {
           const { action, sessionID: id } = frame.params;
+          if (frame.params.target === "inactive-family") {
+            if (profile !== "contract-sessions-sidebar" || action !== "hold") {
+              throw new Error("Unsupported sessions scenario action");
+            }
+            const familyRoot = join(root, "sidebar", "family");
+            const untracked = join(root, "sidebar", "family-unknown");
+            const neutral = join(root, "sidebar", "family-neutral");
+            const clone = join(root, "sidebar", "family-clone");
+            const archived = join(root, "sidebar", "family-archived");
+            for (const dir of [familyRoot, untracked, neutral, clone]) {
+              await Deno.mkdir(dir, { recursive: true });
+            }
+            const remote = {
+              key: "github.com/org/family",
+              owner: "org",
+            };
+            const members = [
+              {
+                id: "tstv1-sidebar-family-0",
+                directory: familyRoot,
+                projectID: "sidebar-family",
+                name: "family",
+                identities: [{
+                  source: "sidebar-fixture",
+                  repoID: "sidebar-family",
+                  canonicalRoot: familyRoot,
+                  recordedRoot: familyRoot,
+                  repository: {
+                    checkout: familyRoot,
+                    root: familyRoot,
+                    present: true,
+                    evidence: "git" as const,
+                    remote,
+                  },
+                }],
+              },
+              {
+                id: "tstv1-sidebar-family-1",
+                directory: untracked,
+                projectID: "sidebar-family",
+                name: "family-unknown",
+                identities: [{
+                  source: "sidebar-fixture",
+                  repoID: "sidebar-family",
+                  canonicalRoot: familyRoot,
+                  recordedRoot: null,
+                }],
+              },
+              {
+                id: "tstv1-sidebar-family-2",
+                directory: neutral,
+                projectID: "sidebar-family",
+                name: "family-neutral",
+                identities: [{
+                  source: "sidebar-fixture",
+                  repoID: "sidebar-family",
+                  canonicalRoot: familyRoot,
+                  recordedRoot: neutral,
+                  repository: {
+                    checkout: neutral,
+                    root: familyRoot,
+                    present: true,
+                    evidence: "git" as const,
+                    remote,
+                  },
+                }],
+              },
+              {
+                id: "tstv1-sidebar-family-3",
+                directory: clone,
+                projectID: "sidebar-family-clone",
+                name: "family-clone",
+                identities: [{
+                  source: "sidebar-fixture",
+                  repoID: "sidebar-family-clone",
+                  canonicalRoot: clone,
+                  recordedRoot: clone,
+                  repository: {
+                    checkout: clone,
+                    root: clone,
+                    present: true,
+                    evidence: "git" as const,
+                    remote,
+                  },
+                }],
+              },
+              {
+                id: "tstv1-sidebar-family-4",
+                directory: archived,
+                projectID: "sidebar-family",
+                name: "family-archived",
+                identities: [{
+                  source: "sidebar-fixture",
+                  repoID: "sidebar-family",
+                  canonicalRoot: familyRoot,
+                  recordedRoot: null,
+                  repository: {
+                    checkout: archived,
+                    root: familyRoot,
+                    present: false,
+                    evidence: "worktree-metadata" as const,
+                    remote,
+                  },
+                }],
+              },
+            ];
+            for (const item of members) {
+              f.add({
+                ...base,
+                id: item.id,
+                projectID: item.projectID,
+                directory: item.directory,
+                status: "idle",
+                title: `${item.name} session`,
+              });
+            }
+            f.app.index.projectSeeds(members.map((item) => ({
+              directory: item.directory,
+              hasSessions: true,
+              sessionCount: 1,
+              lastActivity: 1,
+              authority: "current" as const,
+              presentation: {
+                id: item.projectID,
+                name: item.name,
+                color: "#628cba",
+              },
+              identities: item.identities,
+            })));
+            await c.rpc("projects.visit", {
+              directory: familyRoot,
+              active: true,
+            });
+            await c.rpc("projects.visit", {
+              directory: neutral,
+              active: true,
+            });
+            return {
+              parent: familyRoot,
+              untracked,
+              neutral,
+              clone,
+              archived,
+            };
+          }
           if (frame.params.target === "foreign-helper-project") {
             if (profile !== "contract-sessions-family" || action !== "hold") {
               throw new Error("Unsupported sessions scenario action");

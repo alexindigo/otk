@@ -2,6 +2,7 @@
 import { assertEquals } from "@std/assert";
 import { projectGroup } from "../project-placement.ts";
 import {
+  archiveHasAttention,
   type ProgramSectionEntry,
   projectRepositoryKey,
   projectSections,
@@ -181,4 +182,63 @@ Deno.test("visibleProgramSections hides empty programs including Other while kee
     ),
     undefined,
   );
+});
+
+Deno.test("archiveHasAttention and projectSections attach quiet inactive-parent archives and isolate attention-bearing ones", () => {
+  assertEquals(archiveHasAttention([{ status: "none" }]), false);
+  assertEquals(
+    archiveHasAttention([{ status: "none" }, { status: "finished" }]),
+    true,
+  );
+
+  const root = {
+    ...row("/repo"),
+    section: "inactive" as const,
+    inactive: true,
+    status: "none" as const,
+  };
+  const wt1 = {
+    ...row("/repo.wt1", "/repo"),
+    section: "inactive" as const,
+    inactive: true,
+    status: "none" as const,
+  };
+  const wt2 = {
+    ...row("/repo.wt2", "/repo"),
+    section: "inactive" as const,
+    inactive: true,
+    status: "none" as const,
+  };
+  const quietArchived = {
+    ...row("/repo.pr1", "/repo"),
+    section: "archived" as const,
+    status: "none" as const,
+  };
+  const repoKey = projectRepositoryKey(root);
+
+  const quietSections = projectSections([root, wt1, wt2, quietArchived]);
+  assertEquals(quietSections.active, []);
+  assertEquals(quietSections.inactive.length, 1);
+  assertEquals(quietSections.inactive[0].project, root);
+  assertEquals(
+    quietSections.inactive[0].children.map((c) => c.project.directory),
+    ["/repo.wt1", "/repo.wt2"],
+  );
+  assertEquals(quietSections.inactiveCount, 1);
+  assertEquals(quietSections.archiveParents.get(repoKey)?.project, root);
+  assertEquals(quietSections.orphanArchives, []);
+
+  // Attention-bearing archive of an inactive parent surfaces in orphanArchives only (zero duplication).
+  const finishedArchived = {
+    ...quietArchived,
+    status: "finished" as const,
+  };
+  const attentionSections = projectSections([
+    root,
+    wt1,
+    wt2,
+    finishedArchived,
+  ]);
+  assertEquals(attentionSections.archiveParents.has(repoKey), false);
+  assertEquals(attentionSections.orphanArchives, [finishedArchived]);
 });
