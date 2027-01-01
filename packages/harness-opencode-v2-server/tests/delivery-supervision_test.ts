@@ -561,3 +561,75 @@ test("readerDeliveryScan processes live witness promptly while 1-slot background
     await f.close();
   }
 });
+
+test("coalesced plain parent observation still runs tail scan and retires after a non-subagent witness on the same parent", async () => {
+  const f = await openDeliverySinkFixture(`
+    INSERT INTO session_v2 VALUES
+      ('ses_parent','p','/repo',NULL,1,200,200,'succeeded','Parent'),
+      ('ses_child_0','p','/repo','ses_parent',2,120,120,'succeeded','Child 0'),
+      ('ses_child_1','p','/repo','ses_parent',3,250,250,'succeeded','Child 1');
+    INSERT INTO session_message VALUES
+      ('msg_child0_idle','ses_child_0','idle',1,120,120,'{"outcome":"succeeded"}'),
+      ('msg_child1_idle','ses_child_1','idle',1,250,250,'{"outcome":"succeeded"}'),
+      ('msg_a1','ses_parent','assistant',1,100,100,'{}');
+  `);
+  const signal = new AbortController().signal;
+  try {
+    // Finish initial scan so opcv2_delivery_scan is complete=1 at seq=1, revision=200.
+    for (let i = 0; i < 20; i++) {
+      const page = await f.sink.readerInitialScan(10, signal, () => {});
+      if (page.done) break;
+    }
+
+    // Append both a non-subagent user message and a subagent receipt, advancing parent revision.
+    f.native.exec(`
+      INSERT INTO session_message VALUES
+        ('msg_user','ses_parent','user',2,260,260,'{"content":[{"type":"text","text":"hello"}]}'),
+        ('msg_child1_receipt','ses_parent','synthetic',3,270,270,
+          '{"metadata":{"source":"subagent","state":"completed","childID":"ses_child_1"}}');
+      UPDATE session_v2 SET time_updated=270 WHERE id='ses_parent';
+    `);
+
+    const parentID = "opcv2-ses_parent" as SessionID;
+    // Queue both a plain { parentID } observation and a non-subagent witness on the same parent.
+    await f.observations.remember({ parentID }, signal);
+    await f.observations.remember(
+      { parentID, witness: { id: "msg_user" } },
+      signal,
+    );
+
+    // Step 1 drains the O(1) witness first and retires only the witness key.
+    const step1 = await f.sink.readerDeliveryScan(10, signal, () => {});
+    assertEquals(step1.report?.sessions, []);
+    assertEquals(step1.done, false);
+    const afterWitness = await f.observations.pending(10, signal);
+    assertEquals(
+      afterWitness.map((item) => item.observation),
+      [{ parentID }],
+      "plain observation key must stay pending until its tail scan completes",
+    );
+
+    // Subsequent steps must still run the plain observation's tail scan, emit child 1, and retire the plain key.
+    const emitted: import("@otk/contract").SessionFact[] = [];
+    for (let i = 0; i < 10; i++) {
+      const page = await f.sink.readerDeliveryScan(10, signal, () => {});
+      if (page.report?.sessions) emitted.push(...page.report.sessions);
+      if (page.done) break;
+    }
+    const delivered = emitted.find((s) =>
+      s.id === "opcv2-ses_child_1" &&
+      s.activity?.delivered?.receipt === "msg_child1_receipt"
+    );
+    assert(
+      delivered,
+      "coalesced plain observation must still scan tail and deliver ses_child_1",
+    );
+    assertEquals(
+      await f.observations.pending(10, signal),
+      [],
+      "plain observation key must be retired from plugin_storage after tail scan finishes",
+    );
+  } finally {
+    await f.close();
+  }
+});

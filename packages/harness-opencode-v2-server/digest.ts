@@ -687,7 +687,7 @@ export class OpencodeV2DigestSink {
         retiredKeys = selected.entry.observations;
       }
       const pending = work.witnesses.size || work.after !== undefined ||
-        work.refresh || work.full;
+        work.refresh || work.full || work.observations?.length;
       if (pending) this.#deliveryWork.set(parentID, work);
     } else {
       const refresh = work.after === undefined && work.refresh;
