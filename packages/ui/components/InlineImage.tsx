@@ -12,11 +12,10 @@ import {
 } from "solid-js";
 import {
   type ActionControl,
+  allowFolderPlan,
   type ClientImageFailure,
   type ImageFactLease,
   imageFactsLine,
-  imageFolderDisplayPath,
-  imageFolderGrantChoices,
   imageReason,
   type ImageSource,
   imageSource,
@@ -253,43 +252,37 @@ export default function InlineImage(
     const sessionID = identity.sessionID;
     if (
       current?.status !== "unavailable" || current.reason !== "outside" ||
-      !mention || !sessionID || !services
+      !current.grantFolder || !mention || !sessionID || !services
     ) return undefined;
-    const folder = imageFolderDisplayPath(mention.path);
-    if (!folder) return undefined;
-    const scopeContext = services.imageScopeContext?.(
-      sidecarId(),
+    const plan = allowFolderPlan({
+      sidecarId: sidecarId(),
       sessionID,
-      identity.directory,
-    ) ?? {};
+      path: mention.path,
+      grantFolder: current.grantFolder,
+      subject: "images",
+      scopeInfo: services.imageScopeContext?.(
+        sidecarId(),
+        sessionID,
+        identity.directory,
+      ),
+    });
+    if (!plan) return undefined;
     return {
-      folder,
-      choices: imageFolderGrantChoices({ folder, ...scopeContext }).map((
-        choice,
-      ) => ({
+      folder: plan.folder,
+      choices: plan.choices.map((choice) => ({
         scope: choice.scope,
         label: choice.label,
         tooltip: choice.tooltip,
-        action: commands.control(
-          "file.allowFolder",
-          {
+        action: commands.control("file.allowFolder", choice.args, {
+          target: {
+            label: plan.folder,
             sidecarId: sidecarId(),
             sessionID,
-            path: mention.path,
-            scope: choice.scope,
-            programAvailable: choice.programAvailable,
           },
-          {
-            target: {
-              label: folder,
-              sidecarId: sidecarId(),
-              sessionID,
-            },
-            shown: () => true,
-            unshown: "The folder could not be allowed.",
-            recovery: "Try allowing the folder again.",
-          },
-        ),
+          shown: () => true,
+          unshown: "The folder could not be allowed.",
+          recovery: "Try allowing the folder again.",
+        }),
       })),
     };
   };

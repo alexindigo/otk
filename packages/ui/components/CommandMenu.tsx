@@ -243,7 +243,7 @@ export default function CommandMenu(props: {
                           ? optionControl
                           : control}
                       optionActivation={action().optionActivation}
-                      tooltip={action().unavailable}
+                      tooltip={action().unavailable ?? action().tooltip}
                       labelSuffix={
                         <Show
                           when={action().optionActivation &&

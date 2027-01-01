@@ -11,8 +11,6 @@ import {
   DEFAULT_IMAGE_CACHE_MAX_BYTES,
   estimateImageSourceBytes,
   imageFactsLine,
-  imageFolderDisplayPath,
-  imageFolderGrantChoices,
   imageReason,
   imageSource,
   inlineImageUrl,
@@ -518,64 +516,4 @@ Deno.test("one image presenter vocabulary covers every service and load failure"
     }),
     "PNG image · 320 x 200 · 1 KB",
   );
-});
-
-Deno.test("imageFolderDisplayPath derives parent folders and rejects filesystem root", () => {
-  assertEquals(
-    imageFolderDisplayPath("/home/user/.cache/agent/tmp/images/ses_1/img.webp"),
-    "/home/user/.cache/agent/tmp/images/ses_1",
-  );
-  assertEquals(
-    imageFolderDisplayPath("~/Downloads/outside.png"),
-    "~/Downloads",
-  );
-  assertEquals(imageFolderDisplayPath("~/pic.png"), "~");
-  assertEquals(imageFolderDisplayPath("/root.png"), undefined);
-  assertEquals(imageFolderDisplayPath("/"), undefined);
-  assertEquals(
-    imageFolderDisplayPath("file:///home/user/my%20shots/pic.png"),
-    "/home/user/my shots",
-  );
-  assertEquals(
-    imageFolderDisplayPath("file://localhost/var/shots/pic.png"),
-    "/var/shots",
-  );
-  assertEquals(imageFolderDisplayPath("file:///root.png"), undefined);
-  assertEquals(imageFolderDisplayPath("dir/pic.png"), "dir");
-  assertEquals(imageFolderDisplayPath("../other/pic.png"), "../other");
-  assertEquals(imageFolderDisplayPath("pic.png"), ".");
-  assertEquals(imageFolderDisplayPath("   "), undefined);
-});
-
-Deno.test("imageFolderGrantChoices lists all 4 scopes and gates program availability", () => {
-  const withoutProgram = imageFolderGrantChoices({
-    folder: "~/Downloads",
-    projectName: "otk",
-  });
-  assertEquals(
-    withoutProgram.map((c) => [c.scope, c.label, c.programAvailable]),
-    [
-      ["session", "This session", true],
-      ["project", "This project", true],
-      ["program", "This program", false],
-      ["all", "All sessions", true],
-    ],
-  );
-  assertEquals(
-    withoutProgram[1].tooltip,
-    "Allow images from ~/Downloads across otk.",
-  );
-  assertEquals(withoutProgram[2].tooltip, "This project is not in a program.");
-
-  const withProgram = imageFolderGrantChoices({
-    folder: "~/Downloads",
-    projectName: "otk",
-    programName: "Studio",
-  });
-  assertEquals(withProgram[2], {
-    scope: "program",
-    label: "This program",
-    tooltip: "Allow images from ~/Downloads across program Studio.",
-    programAvailable: true,
-  });
 });

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
   ATTACHMENT_IMAGE,
-  type ImageRootGrantScope,
   INLINE_IMAGE_ROUTE,
   type InlineImageFact,
   type Part,
@@ -382,72 +381,4 @@ export function imageFactsLine<
     fact.width && fact.height ? `${fact.width} x ${fact.height}` : undefined,
     fact.size === undefined ? undefined : formatBytes(fact.size),
   ]);
-}
-
-export function imageFolderDisplayPath(path: string): string | undefined {
-  let clean = path.trim();
-  if (!clean) return undefined;
-  if (/^file:/i.test(clean)) {
-    const mention = hrefPath(clean);
-    if (!mention) return undefined;
-    clean = mention.path;
-  }
-  while (clean.length > 1 && clean.endsWith("/")) {
-    clean = clean.slice(0, -1);
-  }
-  if (clean === "/") return undefined;
-  if (clean === "~") return "~";
-  const lastSlash = clean.lastIndexOf("/");
-  if (clean.startsWith("~/")) {
-    return lastSlash <= 1 ? "~" : clean.slice(0, lastSlash);
-  }
-  if (clean.startsWith("/")) {
-    return lastSlash <= 0 ? undefined : clean.slice(0, lastSlash);
-  }
-  return lastSlash < 0 ? "." : clean.slice(0, lastSlash) || ".";
-}
-
-export interface ImageFolderGrantChoice {
-  readonly scope: ImageRootGrantScope;
-  readonly label: string;
-  readonly tooltip: string;
-  readonly programAvailable: boolean;
-}
-
-export function imageFolderGrantChoices(options: {
-  folder: string;
-  projectName?: string;
-  programName?: string;
-}): readonly ImageFolderGrantChoice[] {
-  const { folder, projectName, programName } = options;
-  return [
-    {
-      scope: "session",
-      label: "This session",
-      tooltip: `Allow images from ${folder} in this session.`,
-      programAvailable: true,
-    },
-    {
-      scope: "project",
-      label: "This project",
-      tooltip: projectName
-        ? `Allow images from ${folder} across ${projectName}.`
-        : `Allow images from ${folder} across this project.`,
-      programAvailable: true,
-    },
-    {
-      scope: "program",
-      label: "This program",
-      tooltip: programName
-        ? `Allow images from ${folder} across program ${programName}.`
-        : "This project is not in a program.",
-      programAvailable: programName !== undefined,
-    },
-    {
-      scope: "all",
-      label: "All sessions",
-      tooltip: `Allow images from ${folder} across all projects and sessions.`,
-      programAvailable: true,
-    },
-  ];
 }
