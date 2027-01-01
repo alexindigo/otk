@@ -195,9 +195,10 @@ const hidden = (path: string, root: string) =>
   relative(root, path).split("/").some((segment) => segment.startsWith("."));
 const realPath = (path: string) => Deno.realPath(path).catch(() => undefined);
 async function resolveRoots(roots: readonly string[]): Promise<string[]> {
-  return (await Promise.all(roots.map(realPath))).filter((root) =>
-    root !== undefined
-  );
+  const explicitRoot = roots.includes("/");
+  return (await Promise.all(roots.map(realPath))).filter((
+    root,
+  ): root is string => root !== undefined && (root !== "/" || explicitRoot));
 }
 type Scope = { roots: readonly string[]; deny: readonly string[] };
 type Target = { lexical: string; real: string; info: Deno.FileInfo };
@@ -418,11 +419,11 @@ export class LocalFiles {
     ].filter(isAbsolute);
     const deny = this.#deny();
     const [realRoots, realDeny] = await Promise.all([
-      Promise.all(roots.map(realPath)),
+      resolveRoots(roots),
       Promise.all(deny.map(realPath)),
     ]);
     return {
-      roots: [...new Set(realRoots.filter(Boolean) as string[])],
+      roots: [...new Set(realRoots)],
       deny: [...deny, ...realDeny.filter(Boolean) as string[]],
     };
   }

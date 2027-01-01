@@ -838,3 +838,81 @@ Deno.test("scoped grants and container privateHome enforce identical roots acros
     await Deno.remove(root, { recursive: true });
   }
 });
+
+Deno.test("resolveRoots rejects symlink-to-root TOCTOU escalation for a granted nonexistent folder", async () => {
+  const root = await Deno.makeTempDir();
+  const home = join(root, "home");
+  const work = join(home, "Projects/app");
+  const outsideDir = join(root, "outside");
+  const outsidePng = join(outsideDir, "secret.png");
+  const deferredFolder = join(root, "deferred-folder");
+  try {
+    await Deno.mkdir(work, { recursive: true });
+    await Deno.mkdir(outsideDir, { recursive: true });
+    await Deno.writeFile(outsidePng, testPng());
+
+    const granted: string[] = [];
+    const roots = new ImageRoots({
+      home,
+      templates: ["{checkouts}"],
+      identity: {
+        topology: () => undefined,
+        topologies: () => [],
+        availability: () => undefined,
+      },
+      grants: {
+        rootsFor: () => granted,
+      },
+    });
+    const files = new LocalFiles({
+      home,
+      deny: [],
+      roots,
+    });
+
+    // Grant succeeds while deferredFolder does not exist yet
+    const folder = await files.resolveGrantFolder(
+      work,
+      join(deferredFolder, "placeholder.png"),
+      "ses_toctou",
+    );
+    assertEquals(folder, deferredFolder);
+    granted.push(folder);
+
+    // Later attacker replaces deferredFolder with a symlink pointing to "/"
+    await Deno.symlink("/", deferredFolder);
+    const escapedPath = join(deferredFolder, outsidePng.replace(/^\/+/, ""));
+
+    assertEquals(
+      (await files.imageFacts(
+        work,
+        [escapedPath],
+        imageLimits,
+        undefined,
+        "ses_toctou",
+      ))[0],
+      { path: escapedPath, status: "unavailable", reason: "outside" },
+    );
+    assertEquals(
+      await files.fileBytes(
+        work,
+        escapedPath,
+        imageLimits,
+        undefined,
+        false,
+        "ses_toctou",
+      ),
+      { reason: "outside" },
+    );
+    assertEquals(
+      await files.preview(work, escapedPath, undefined, "ses_toctou"),
+      { kind: "unavailable", reason: "outside" },
+    );
+    assertEquals(
+      (await files.stat(work, [escapedPath], undefined, "ses_toctou"))[0],
+      { path: escapedPath, status: "absent" },
+    );
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
