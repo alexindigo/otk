@@ -13,6 +13,7 @@ import {
   type PromptResolution,
   type RunOccurrence,
   settledOccurrence,
+  supersededLiveRunEnded,
 } from "./supervision-events.ts";
 
 const HISTORY_LIMIT = 16;
@@ -310,7 +311,10 @@ export class SupervisionBridge {
         this.invalidate(value.id, "archive");
         continue;
       }
-      if (liveRunEnded(value) && value.terminal > watch.through) {
+      if (
+        (liveRunEnded(value) || supersededLiveRunEnded(value)) &&
+        value.terminal > watch.through
+      ) {
         watch.through = value.terminal;
         remember(watch.emittedRunEnded, value.terminal);
         watch.recentOccurrences.push({

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
+  type OperationContext,
   OperationFailure,
   type PendingReplyCustody,
   type PendingReplyInput,
@@ -13,6 +14,7 @@ import {
 } from "@otk/protocol";
 import type { RequestRecord } from "@otk/store";
 import { foreignSession } from "../index/ownership.ts";
+import { ExecutionFailure } from "../requests/failures.ts";
 import type {
   RequestExecution,
   RpcExecutionPolicy,
@@ -144,6 +146,41 @@ function restore(record: Readonly<RequestRecord>): PendingReplyCustody {
   return witness;
 }
 
+export type PendingReplyRecoveryAction =
+  | "absent"
+  | "replay"
+  | "still-pending";
+
+/** Decide custody recovery after a fresh exact native inventory read.
+ * Bounded automatic replay (at most once across restart) never becomes a
+ * permanent veto when native proves the request is still offered. */
+export function classifyPendingReplyRecovery(input: {
+  offered: boolean;
+  restarted: boolean;
+  resent: boolean;
+}): PendingReplyRecoveryAction {
+  if (!input.offered) return "absent";
+  if (input.restarted && !input.resent) return "replay";
+  return "still-pending";
+}
+
+/** Terminal failure unlocking manual controls when fresh native evidence
+ * proves an interrupted reply did not settle the pending ask. */
+export function stillPendingReplyFailure(
+  method: PendingReplyInput["method"],
+): ExecutionFailure {
+  const permission = method === "permission.reply";
+  return new ExecutionFailure({
+    code: permission ? "permission.still-pending" : "question.still-pending",
+    retry: "new-intent",
+    facts: {
+      reason: permission
+        ? "The permission is still pending after the interrupted response. Choose your response again."
+        : "The question is still pending after the interrupted response. Send your response again.",
+    },
+  });
+}
+
 export function replyCustody<P>(options: {
   scope: Scope<P>;
   completion: Completion;
@@ -152,6 +189,10 @@ export function replyCustody<P>(options: {
   ): PendingReplyInput & { requestID: string; sessionID?: string };
   handles?: RequestHandles;
   journal?: PermissionReplyJournal;
+  unsettle?: (
+    input: { sessionID: string; requestID: string },
+    operation: OperationContext,
+  ) => void;
 }) {
   const completion = completionReceipt(options.completion);
   const normal = nativeExecution(options.scope, completion);
@@ -285,24 +326,32 @@ export function replyCustody<P>(options: {
             (signal) => port.current(witness.identity, signal),
             true,
           );
-          if (!offered) {
+          const action = classifyPendingReplyRecovery({
+            offered: !!offered,
+            restarted: !!execution.restarted,
+            resent: !!witness.resend,
+          });
+          if (action === "absent") {
             return {
               state: "complete" as const,
               result: await resolvedAbsent(bound, target, port, witness),
             };
           }
-          if (!execution.restarted || witness.resend) {
-            return {
-              state: "pending" as const,
-              progress: {
-                phase: "reconciling" as const,
-                code: "checking-outcome" as const,
-              },
-            };
+          if (action === "still-pending") {
+            if (witness.method === "permission.reply") {
+              options.unsettle?.(
+                {
+                  sessionID: witness.identity.sessionID,
+                  requestID: witness.identity.requestID,
+                },
+                recovery,
+              );
+            }
+            throw stillPendingReplyFailure(witness.method);
           }
           return {
             state: "complete" as const,
-            result: await send(bound, target, witness, offered, true),
+            result: await send(bound, target, witness, offered!, true),
           };
         });
       } finally {

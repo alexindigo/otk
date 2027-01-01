@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { type Harness, HarnessError } from "@otk/harness";
-import type { PermissionReply, PermissionReplyJournal } from "@otk/protocol";
+import type {
+  OperationContext,
+  PermissionReply,
+  PermissionReplyJournal,
+} from "@otk/protocol";
 import type { RpcRegistry } from "../ws/registry.ts";
 import { sessionID, text } from "../ws/params.ts";
 import { nativeEffect, readExecution } from "../requests/policies.ts";
@@ -19,6 +23,10 @@ export function register(
   harness: Harness,
   reply?: PermissionReplyJournal,
   handles?: RequestHandles,
+  unsettle?: (
+    input: { sessionID: string; requestID: string },
+    operation: OperationContext,
+  ) => void,
 ): void {
   const reports = hostsReportedReads(harness.core);
   if (
@@ -35,6 +43,7 @@ export function register(
     capture: (p) => ({ ...p, method: "permission.reply" }),
     handles,
     journal: reply,
+    unsettle,
   });
   rpc.register("permission.list", {
     legacyCapability: reports ? undefined : "permissions",

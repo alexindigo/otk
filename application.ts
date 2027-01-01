@@ -725,6 +725,14 @@ export async function startApplication(
         ((input, operation, request, custody) =>
           approvals.reply(input, operation, request, custody)),
       requestHandles,
+      approvals &&
+        ((input, operation) => {
+          approvals.unsettleManualStart(
+            input.sessionID,
+            input.requestID,
+            operation,
+          );
+        }),
     );
     registerQuestions(rpc, backend, requestHandles);
     registerForms(rpc, backend, requestHandles);
