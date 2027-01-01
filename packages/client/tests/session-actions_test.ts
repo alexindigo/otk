@@ -11,6 +11,7 @@ import { createTranscripts } from "../transcripts.ts";
 import { createDrafts, emptyDraft } from "../drafts.ts";
 import { createState } from "../state.ts";
 import {
+  canCancelLocalSending,
   cancellableAdmission,
   createAdmissions,
   recalledVersionOf,
@@ -33,6 +34,57 @@ function ledgerReceipt(params: unknown) {
     state: { phase: "admitted" },
   });
 }
+
+Deno.test("canCancelLocalSending requires positive local custody and no dispatch", () => {
+  const base: LocalPromptRecord = {
+    messageID: "held",
+    session: "local/selected",
+    phase: "sending",
+    content: emptyDraft(),
+  };
+  for (const localUnsent of [false, true]) {
+    for (const dispatched of [false, true]) {
+      for (
+        const phase of [
+          "draft",
+          "sending",
+          "not-sent",
+          "recalling",
+          "uncertain",
+          "rejected",
+        ] as const
+      ) {
+        assertEquals(
+          canCancelLocalSending({ ...base, phase }, localUnsent, dispatched),
+          localUnsent && !dispatched && phase === "sending",
+        );
+      }
+      assertEquals(
+        canCancelLocalSending(undefined, localUnsent, dispatched),
+        false,
+      );
+      assertEquals(
+        canCancelLocalSending(
+          { ...base, orphanSource: "old" },
+          localUnsent,
+          dispatched,
+        ),
+        false,
+      );
+    }
+  }
+  assertEquals(
+    canCancelLocalSending(
+      {
+        ...base,
+        envelope: { sessionID: "selected", messageID: "held", mode: "normal" },
+      },
+      true,
+      false,
+    ),
+    true,
+  );
+});
 
 Deno.test("recall-first interrupts only when nothing was recalled and work may have started", () => {
   for (const recalledCount of [0, 1]) {
@@ -320,6 +372,219 @@ for (const mode of ["interrupt", "recall-first"] as const) {
     }
   });
 }
+
+for (
+  const source of [
+    "retained retry",
+    "sealed foreign",
+    "legacy restored",
+  ] as const
+) {
+  Deno.test(`recall-first fences ${source} Sending without restoring a local draft`, async () => {
+    const f = shellFixture();
+    const drafts = createDrafts(createState, {
+      scope: "stop-custody",
+      savePrompts() {},
+      unavailable() {},
+    });
+    const actions = client.createSessionActions({
+      ...f,
+      prompts: drafts.prompts,
+      recallRecords: drafts.recallRecords,
+    });
+    const target = { sidecarId: "local", sessionID: "selected" };
+    f.entries("local", [shellEntry("selected")]);
+    publishStopRun(f);
+    f.reply((_server, method) => {
+      if (method === "session.outbox.enqueue") {
+        return Promise.reject(Error("lost receipt"));
+      }
+      return Promise.resolve(method === "session.outbox.stopped" ? [] : null);
+    });
+    try {
+      let messageID = "msg_12345678901234567890";
+      if (source === "retained retry") {
+        await actions.prompt(
+          [{ kind: "text", text: "held" }],
+          {},
+          undefined,
+          "queue",
+          target,
+        );
+        messageID = drafts.prompts!.pending()[0].messageID;
+      } else {
+        drafts.prompts!.restore([{
+          messageID,
+          session: "local/selected",
+          phase: "sending",
+          content: { ...emptyDraft(), input: "held" },
+          ...(source === "sealed foreign"
+            ? {
+              envelope: {
+                sessionID: "selected",
+                messageID,
+                mode: "normal" as const,
+              },
+            }
+            : { legacy: true as const }),
+        }]);
+        actions.projectRestoredPrompt(
+          target,
+          drafts.prompts!.get(messageID) as LocalPromptRecord,
+        );
+      }
+      await actions.stop(target, "recall-first");
+      assertEquals(drafts.prompts!.get(messageID)?.phase, "sending");
+      assertEquals(drafts.prompts!.draft("local/selected"), undefined);
+      assertEquals(
+        f.calls.filter(([, method]) => method === "session.abort").map((call) =>
+          call[2]
+        ),
+        [{
+          sessionID: "selected",
+          recoverOutbox: true,
+          pendingMessageIDs: [messageID],
+        }],
+      );
+    } finally {
+      actions.dispose();
+      f.resources.stop();
+    }
+  });
+}
+
+for (const failure of [false, true]) {
+  Deno.test(`offline-held local Sending ${failure ? "survives failed cancellation and reconnects" : "still cancels before dispatch"}`, async () => {
+    const f = shellFixture();
+    let failSave = false;
+    const prompts = createPromptRecords({
+      save() {
+        if (failSave) throw Error("browser quota");
+      },
+      publish() {},
+    });
+    f.servers.update((state) => state.list[0].status = "reconnecting");
+    const actions = client.createSessionActions({ ...f, prompts });
+    const target = { sidecarId: "local", sessionID: "selected" };
+    const delivered = Promise.withResolvers<void>();
+    f.entries("local", [shellEntry("selected")]);
+    f.reply((_server, method, params) => {
+      if (method === "session.outbox.enqueue") {
+        delivered.resolve();
+        return ledgerReceipt(params);
+      }
+      return Promise.resolve(null);
+    });
+    try {
+      await actions.prompt(
+        [{ kind: "text", text: "offline" }],
+        {},
+        undefined,
+        "queue",
+        target,
+      );
+      const row = prompts.pending()[0];
+      assertEquals(!!row.envelope, true);
+      failSave = failure;
+      if (failure) {
+        await assertRejects(
+          () => actions.stop(target, "recall-first"),
+          Error,
+          "browser quota",
+        );
+        assertEquals(prompts.get(row.messageID), row);
+        assertEquals(actions.ledger(target).unstarted(), [row.messageID]);
+        failSave = false;
+        f.servers.update((state) => {
+          state.list[0].status = "connected";
+          state.list[0].connectionVersion = 2;
+        });
+        await delivered.promise;
+      } else {
+        await actions.stop(target, "recall-first");
+        assertEquals(prompts.draft("local/selected")?.content.input, "offline");
+        assertEquals(
+          f.calls.filter(([, method]) => method === "session.outbox.enqueue"),
+          [],
+        );
+      }
+    } finally {
+      actions.dispose();
+      f.resources.stop();
+    }
+  });
+}
+
+Deno.test("failed cancelSending leaves the pre-dispatch admission live and recoverable", async () => {
+  const f = shellFixture();
+  let failSave = false;
+  const prompts = createPromptRecords({
+    save() {
+      if (failSave) throw Error("browser quota");
+    },
+    publish() {},
+  });
+  const actions = client.createSessionActions({ ...f, prompts });
+  const target = { sidecarId: "local", sessionID: "selected" };
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  f.entries("local", [shellEntry("selected")]);
+  f.reply(async (_server, method, params) => {
+    if (method === "history.attachments") {
+      entered.resolve();
+      await release.promise;
+      return {
+        items: [{
+          ref: { messageID: "m", partID: "p" },
+          part: {
+            kind: "file",
+            source: "upload",
+            name: "held",
+            mime: "text/plain",
+            dataBase64: "eA==",
+          },
+        }],
+      };
+    }
+    return method === "session.outbox.enqueue" ? ledgerReceipt(params) : null;
+  });
+  try {
+    const sent = actions.prompt(
+      [{
+        kind: "file",
+        source: "history",
+        name: "held",
+        mime: "text/plain",
+        size: 1,
+        messageID: "m",
+        partID: "p",
+      }, { kind: "text", text: "keep" }],
+      {},
+      undefined,
+      "queue",
+      target,
+    );
+    await entered.promise;
+    const row = prompts.pending()[0];
+    failSave = true;
+    await assertRejects(() => actions.stop(target), Error, "browser quota");
+    assertEquals(prompts.get(row.messageID), row);
+    assertEquals(actions.ledger(target).unstarted(), [row.messageID]);
+    failSave = false;
+    release.resolve();
+    assertEquals((await sent).kind, "accepted");
+    assertEquals(
+      f.calls.filter(([, method]) => method === "session.outbox.enqueue")
+        .length,
+      1,
+    );
+    assertEquals(prompts.get(row.messageID), undefined);
+  } finally {
+    release.resolve();
+    actions.dispose();
+    f.resources.stop();
+  }
+});
 
 Deno.test("explicit Stop fences already-dispatched admission by exact ID", async () => {
   const f = shellFixture();

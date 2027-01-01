@@ -98,6 +98,29 @@ Deno.test("cancelSending merges only local sending records into the open draft",
   assertEquals(owner.cancelSending("open"), undefined);
 });
 
+Deno.test("sealed Sending retains exact custody when cancellation persistence fails", () => {
+  let failSave = false;
+  const owner = createPromptRecords({
+    save() {
+      if (failSave) throw Error("browser quota");
+    },
+    publish() {},
+  });
+  const row: LocalPromptRecord = {
+    session: "server/sess-1",
+    messageID: "held",
+    phase: "sending",
+    content: { ...emptyDraft(), input: "held" },
+    envelope: { sessionID: "sess-1", messageID: "held", mode: "normal" },
+  };
+  owner.restore([row]);
+  failSave = true;
+  assertThrows(() => owner.cancelSending("held"), Error, "browser quota");
+  assertEquals(owner.get("held"), row);
+  assertEquals(owner.pending(), [row]);
+  assertEquals(owner.draft(row.session), undefined);
+});
+
 Deno.test("recall refuses draft and foreign-session collisions without invoking removal", async () => {
   const owner = createPromptRecords({ save() {}, publish() {} });
   const row: LocalPromptRecord = {

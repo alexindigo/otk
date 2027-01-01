@@ -55,6 +55,7 @@ import {
   type createPromptRecords,
   heldSendRequest,
   type LocalPromptRecord,
+  type PromptRecord,
   promptTargetFromKey,
   type RecallVerdict,
   sealedEnvelope,
@@ -90,6 +91,16 @@ export interface DeliveryVerdict {
 
 export type { ComposerInput } from "@otk/protocol";
 export type StopMode = "interrupt" | "recall-first";
+
+/** Local cancellation needs positive proof that this tab never dispatched it.
+ * A sealed envelope alone cannot distinguish an offline send from another tab. */
+export function canCancelLocalSending(
+  row: PromptRecord | undefined,
+  localUnsent: boolean,
+  dispatched: boolean,
+): boolean {
+  return localUnsent && !dispatched && cancelableSendingPrompt(row);
+}
 
 export function shouldInterruptAfterRecallFirst(input: {
   recalledCount: number;
@@ -513,13 +524,25 @@ export function createSessionActions(o: {
         ),
       ports: {
         async cancelLocal(messageID) {
-          if (!dispatchedIDs.has(messageID)) {
+          if (
+            canCancelLocalSending(
+              o.prompts?.get(messageID),
+              localUnsentIDs.has(messageID),
+              dispatchedIDs.has(messageID),
+            )
+          ) {
             cancelUndispatchedLocal(target, [messageID]);
             return;
           }
           await admissions.settled(key);
           const record = o.prompts?.get(messageID);
-          if (record?.phase === "sending" && !dispatchedIDs.has(messageID)) {
+          if (
+            canCancelLocalSending(
+              record,
+              localUnsentIDs.has(messageID),
+              dispatchedIDs.has(messageID),
+            )
+          ) {
             cancelUndispatchedLocal(target, [messageID]);
           } else if (record?.phase === "not-sent") {
             if (o.prompts?.edit(messageID)) {
@@ -824,6 +847,13 @@ export function createSessionActions(o: {
     if (!sending && !records.send(messageID, composerInput(input))) {
       throw new Error("This prompt is no longer available to send.");
     }
+    const existing = records.get(messageID);
+    if (
+      !resuming && existing?.phase === "sending" && !existing.envelope &&
+      !existing.legacy
+    ) {
+      localUnsentIDs.add(messageID);
+    }
     inFlight.add(messageID);
     const localAbort = new AbortController();
     localSendAborts.set(messageID, localAbort);
@@ -878,6 +908,7 @@ export function createSessionActions(o: {
             group,
             () => {
               dispatched = true;
+              localUnsentIDs.delete(messageID);
               dispatchedIDs.add(messageID);
             },
             origin,
@@ -931,14 +962,17 @@ export function createSessionActions(o: {
           );
         }
       });
+      localUnsentIDs.delete(messageID);
       view.acknowledged(messageID);
       return { kind: "accepted", messageID };
     } catch (cause) {
       if (localAbort.signal.aborted && !dispatched) return { kind: "canceled" };
       const outcome = refusedSend(cause);
       const refusal = sendFailure(cause, dispatched, connected(target));
-      if (refusal) records.failSend(messageID, refusal);
-      else retryLater(target, messageID);
+      if (refusal) {
+        records.failSend(messageID, refusal);
+        localUnsentIDs.delete(messageID);
+      } else retryLater(target, messageID);
       if (!records.get(messageID)) view.acknowledged(messageID);
       showLocal();
       const held = records.get(messageID);
@@ -972,6 +1006,8 @@ export function createSessionActions(o: {
   /** Sends this browser holds whose handoff is running now. */
   const inFlight = new Set<string>();
   const dispatchedIDs = new Set<string>();
+  /** Positive, tab-local proof: never inferred from an absent active RPC. */
+  const localUnsentIDs = new Set<string>();
   const localSendAborts = new Map<string, AbortController>();
 
   function cancelUndispatchedLocal(
@@ -980,9 +1016,14 @@ export function createSessionActions(o: {
   ): string[] {
     const key = sessionKey(target.sidecarId, target.sessionID);
     const ids = (o.prompts?.bubbles(key) ?? []).filter((row) =>
-      cancelableSendingPrompt(row) && !dispatchedIDs.has(row.messageID) &&
+      canCancelLocalSending(
+        row,
+        localUnsentIDs.has(row.messageID),
+        dispatchedIDs.has(row.messageID),
+      ) &&
       (!filter || filter.includes(row.messageID))
     ).map((row) => row.messageID);
+    if (ids.length) o.prompts?.cancelSending(ids);
     for (const id of ids) {
       localSendAborts.get(id)?.abort(
         new DOMException("Sending was cancelled.", "AbortError"),
@@ -990,18 +1031,19 @@ export function createSessionActions(o: {
       retries.get(id)?.cancel?.();
       retries.delete(id);
       released.delete(id);
+      localUnsentIDs.delete(id);
       ledger(target).clearLocal(id);
     }
-    if (ids.length) o.prompts?.cancelSending(ids);
     return ids;
   }
 
-  function dispatchedInFlightIDs(target: Selection): string[] {
+  function pendingSendingIDs(target: Selection): string[] {
     return (o.prompts?.bubbles(
       sessionKey(target.sidecarId, target.sessionID),
     ) ?? [])
       .filter((row) =>
-        row.phase === "sending" && dispatchedIDs.has(row.messageID)
+        row.phase === "sending" &&
+        (!localUnsentIDs.has(row.messageID) || dispatchedIDs.has(row.messageID))
       )
       .map((row) => row.messageID);
   }
@@ -1350,6 +1392,7 @@ export function createSessionActions(o: {
       for (const controller of localSendAborts.values()) controller.abort();
       localSendAborts.clear();
       dispatchedIDs.clear();
+      localUnsentIDs.clear();
       stopPump?.();
       for (const retry of retries.values()) retry.cancel?.();
       retries.clear();
@@ -1387,7 +1430,7 @@ export function createSessionActions(o: {
         const recoverShared = !!(o.recallRecords || o.takeRecalledPrompt);
         if (mode === "recall-first") {
           const cancelledLocal = cancelUndispatchedLocal(target);
-          const pendingDispatched = dispatchedInFlightIDs(target);
+          const pendingDispatched = pendingSendingIDs(target);
           if (pendingDispatched.length) {
             await admissions.settled(key);
             cancelledLocal.push(
@@ -1421,7 +1464,7 @@ export function createSessionActions(o: {
           ) return;
         }
         cancelUndispatchedLocal(target);
-        const pendingMessageIDs = dispatchedInFlightIDs(target);
+        const pendingMessageIDs = pendingSendingIDs(target);
         let initial: Promise<PromiseSettledResult<void>> | undefined;
         function interruptRunning() {
           if (!initial && (working(target) || recoverShared)) {

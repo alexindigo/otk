@@ -1384,25 +1384,32 @@ export class PromptLedger implements FrameSource {
    * input stays for the normal durable Recall handoff. Runs inside the
    * session's own native effect, so it does not take the ledger lane. */
   beginStop(id: string, pendingMessageIDs?: readonly string[]): void {
-    this.#stopping.set(id, (this.#stopping.get(id) ?? 0) + 1);
-    const now = Date.now();
-    for (const [session, pending] of this.#fencedPending) {
-      for (const [message, expiry] of pending) {
-        if (!isFencedPendingActive(expiry, now)) pending.delete(message);
+    const previous = this.#stopping.get(id) ?? 0;
+    this.#stopping.set(id, previous + 1);
+    try {
+      const now = Date.now();
+      for (const [session, pending] of this.#fencedPending) {
+        for (const [message, expiry] of pending) {
+          if (!isFencedPendingActive(expiry, now)) pending.delete(message);
+        }
+        if (!pending.size) this.#fencedPending.delete(session);
       }
-      if (!pending.size) this.#fencedPending.delete(session);
+      const pending = this.#fencedPending.get(id) ?? new Map<string, number>();
+      for (const message of pendingMessageIDs ?? []) {
+        const row = this.#store.get(id, message);
+        if (!row || !ledgerFinal(row.state)) pending.set(message, now + 30_000);
+      }
+      if (pending.size) this.#fencedPending.set(id, pending);
+      for (const row of this.#store.live(id)) {
+        this.#cancelRecheck(blockKey(id, row.messageID));
+      }
+      this.withdrawAutomation(id);
+      this.#abortHandoff(id, "stop");
+    } catch (error) {
+      if (previous > 0) this.#stopping.set(id, previous);
+      else this.#stopping.delete(id);
+      throw error;
     }
-    const pending = this.#fencedPending.get(id) ?? new Map<string, number>();
-    for (const message of pendingMessageIDs ?? []) {
-      const row = this.#store.get(id, message);
-      if (!row || !ledgerFinal(row.state)) pending.set(message, now + 30_000);
-    }
-    if (pending.size) this.#fencedPending.set(id, pending);
-    for (const row of this.#store.live(id)) {
-      this.#cancelRecheck(blockKey(id, row.messageID));
-    }
-    this.withdrawAutomation(id);
-    this.#abortHandoff(id, "stop");
   }
 
   #abortHandoff(id: string, reason: "stop" | "recall"): void {

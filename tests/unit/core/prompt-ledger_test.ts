@@ -127,6 +127,66 @@ test("Stop fences late admission, suppresses dispatch during abort and interrupt
   assertEquals(aborted, [sessionID]);
 });
 
+for (const previous of [0, 2]) {
+  for (const failure of ["get", "live", "withdraw"] as const) {
+    test(`beginStop restores ${previous} barriers after ${failure} setup failure`, async () => {
+      const delivered = Promise.withResolvers<string>();
+      await using f = await composed(v2, (input) => {
+        delivered.resolve(input.messageID!);
+        return Promise.resolve({
+          messageID: input.messageID!,
+          state: "started",
+        });
+      });
+      const sessionID = "tstv1-parent";
+      f.index.upsertMetadata(metadata(sessionID, "idle"));
+      for (let i = 0; i < previous; i++) f.ledger.beginStop(sessionID);
+      const originalGet = PromptLedgerStore.prototype.get;
+      const originalLive = PromptLedgerStore.prototype.live;
+      const originalWithdraw = f.ledger.withdrawAutomation;
+      function failSetup(): never {
+        throw Error("stop setup unavailable");
+      }
+      try {
+        if (failure === "get") PromptLedgerStore.prototype.get = failSetup;
+        if (failure === "live") PromptLedgerStore.prototype.live = failSetup;
+        if (failure === "withdraw") f.ledger.withdrawAutomation = failSetup;
+        assertThrows(
+          () => f.ledger.beginStop(sessionID, ["msg_12345678901234567890"]),
+          Error,
+          "stop setup unavailable",
+        );
+      } finally {
+        PromptLedgerStore.prototype.get = originalGet;
+        PromptLedgerStore.prototype.live = originalLive;
+        f.ledger.withdrawAutomation = originalWithdraw;
+      }
+      f.start();
+      if (previous) {
+        f.ledger.finishStop(sessionID);
+        const heldID = "msg_12345678901234567891";
+        await f.rpc.prepare("session.outbox.enqueue", {
+          sessionID,
+          messageID: heldID,
+          mode: "normal",
+          parts: [{ kind: "text", text: "still stopped" }],
+        }).run();
+        assertEquals(f.store.get(sessionID, heldID)?.state.phase, "settled");
+        f.ledger.finishStop(sessionID);
+      }
+      const messageID = "msg_12345678901234567892";
+      await f.rpc.prepare("session.outbox.enqueue", {
+        sessionID,
+        messageID,
+        mode: "normal",
+        parts: [{ kind: "text", text: "recovered" }],
+      }).run();
+      assert(f.store.get(sessionID, messageID)?.state.phase !== "settled");
+      assertEquals(await delivered.promise, messageID);
+    });
+  }
+}
+
 for (const action of ["stop", "recall"] as const) {
   for (const attempted of [false, true]) {
     test(`${action} joins ${attempted ? "post" : "pre"}-POST handoff without losing custody`, async () => {
