@@ -72,9 +72,12 @@ import {
   BLOCKER_RECHECK_DELAYS_MS,
   decideDelivery,
   type HandoffBlock,
+  heldBlocker,
   nativeIdle,
   nextBlockerRecheckDelay,
   promptSelectionIdle,
+  type SchedulingRecord,
+  type SessionFacts,
 } from "./scheduler.ts";
 import { commandInput } from "../commands.ts";
 import { shellInput } from "../shell.ts";
@@ -90,6 +93,30 @@ import {
 
 type Row = LedgerRow<LedgerState>;
 type LedgerChanges = Pick<OutboxFrame, "settled" | "rejection">;
+
+/** Refresh activity only when it can release a held decision. Native queue
+ * and steer, commands and shells do not need activity to hand off. */
+export function ledgerNeedsHydrateForAdvance(input: {
+  rows: readonly SchedulingRecord[];
+  delivery: PromptDeliveryCapability;
+  facts: SessionFacts;
+}): boolean {
+  const { rows, delivery, facts } = input;
+  const authority = facts.metadata?.activityAuthority;
+  if (facts.metadata && authority !== "stale" && authority !== "unknown") {
+    return false;
+  }
+  const decisions = rows.map((row, position) =>
+    decideDelivery(row, rows.slice(0, position), delivery, facts)
+  );
+  // Never delay a ready handoff to refresh another record's blocker.
+  if (decisions.some((decision) => decision.kind === "hand")) return false;
+  return decisions.some((decision, position) =>
+    decision.kind === "hold" &&
+    (decision.reason === "activity-unknown" ||
+      heldBlocker(rows[position])?.reason === decision.reason)
+  );
+}
 
 export interface HandoffTimings {
   hydrateMs: number;
@@ -1155,7 +1182,6 @@ export class PromptLedger implements FrameSource {
     if (this.#store.live(id).length) this.#sessions.add(id);
     else {
       this.#sessions.delete(id);
-      this.#hydrated.delete(id);
     }
     for (const listener of this.#listeners) listener(id, changes);
     if (!this.hasPending(id)) {
@@ -1460,19 +1486,26 @@ export class PromptLedger implements FrameSource {
     instance: string,
     target: SessionTarget,
     signal: AbortSignal,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const row = this.index.getMetadata(id);
     const generation = this.#generations.get(instance);
     const core = target.harness.core;
     if (
-      !generation || !core.hydrate || this.#hydrated.get(id) === generation ||
+      !generation || this.#hydrated.get(id) === generation ||
       row && row.activityAuthority !== "stale" &&
         row.activityAuthority !== "unknown"
-    ) return;
+    ) return false;
     // An idle session outside the reconnect inventory can still have an old
-    // activity snapshot. Request only the held session, once per generation.
-    this.#hydrated.set(id, generation);
-    await core.hydrate([id], signal);
+    // activity snapshot. Refresh only this held session on the control lane,
+    // never behind the digest worker's catalog/summary queue.
+    if (core.hydrateDirect) await core.hydrateDirect(id, signal);
+    else if (core.hydrate) await core.hydrate([id], signal);
+    else return false;
+    signal.throwIfAborted();
+    if (this.#generations.get(instance) === generation) {
+      this.#hydrated.set(id, generation);
+    }
+    return true;
   }
 
   /** Re-run the decision for every live record of one session. */
@@ -1488,14 +1521,36 @@ export class PromptLedger implements FrameSource {
     } catch {
       target = undefined;
     }
-    const hydrateStart = performance.now();
+    const delivery = this.#delivery(id);
+    let hydrateMs = 0;
     if (connected && target && target.available !== false) {
-      await this.#hydrateForGeneration(id, instance, target, signal);
-      signal.throwIfAborted();
+      if (
+        ledgerNeedsHydrateForAdvance({
+          rows: this.#store.live(id).map((row) => ({
+            ...row,
+            blocker: this.#blockers.get(blockKey(id, row.messageID)),
+          })),
+          delivery,
+          facts: {
+            connected,
+            available: true,
+            metadata: this.index.getMetadata(id),
+            activityRevision: this.#activity.get(id) ?? 0,
+          },
+        })
+      ) {
+        const hydrateStart = performance.now();
+        const hydrated = await this.#hydrateForGeneration(
+          id,
+          instance,
+          target,
+          signal,
+        );
+        if (hydrated) hydrateMs = performance.now() - hydrateStart;
+        signal.throwIfAborted();
+      }
       for (const row of this.#store.live(id)) this.#observe(row, target);
     }
-    const hydrateMs = performance.now() - hydrateStart;
-    const delivery = this.#delivery(id);
     const rows = this.#store.live(id);
     this.#forgetBlockers(id, rows);
     for (const [position, row] of rows.entries()) {

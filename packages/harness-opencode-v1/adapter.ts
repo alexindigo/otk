@@ -657,6 +657,7 @@ export class OpencodeV1Adapter implements Adapter {
       directory,
       this.#transcript,
       listSessions,
+      (id) => this.#cache.row(id),
     );
     this.creation = sessionCreation(this.client);
     const launch: Launch = (...args) => this.#launch(...args);

@@ -3381,6 +3381,64 @@ Deno.test("the host routes retained keys and hydrates ancestors through scalar r
   }
 });
 
+Deno.test("2.437 direct send hydration publishes scalar activity without entering the digest queue", async () => {
+  let digestCalls = 0;
+  const f = fixture(
+    undefined,
+    true,
+    environment,
+    undefined,
+    undefined,
+    undefined,
+    {
+      session({ id: key, purpose }) {
+        assertEquals(key, id);
+        assertEquals(purpose, "send");
+        return Promise.resolve({
+          session: {
+            ...session,
+            activityAuthority: "current",
+            activity: { session: id, state: "idle" },
+          },
+        });
+      },
+    },
+    undefined,
+    {
+      scope() {},
+      release() {},
+      hydrate() {
+        digestCalls++;
+        return new Promise<void>(() => {});
+      },
+    },
+  );
+  const index = new IndexStore();
+  const core = f.harness.core;
+  await core.start({
+    ...f.sink,
+    indexUpsert: (entry) => index.upsertMetadata(entry),
+  });
+  try {
+    // The digest worker is genuinely occupied, not merely slow.
+    void core.hydrate!([id]);
+    assertEquals(digestCalls, 1);
+    await core.hydrateDirect!(id);
+    assertEquals(index.getMetadata(id)?.activityAuthority, "current");
+    assertEquals(index.getMetadata(id)?.status, "idle");
+    assertEquals(f.calls.filter(([name]) => name === "get"), [
+      ["get", { id, purpose: "send" }],
+    ]);
+    assertEquals(digestCalls, 1);
+    const controller = new AbortController();
+    controller.abort();
+    await assertRejects(() => core.hydrateDirect!(id, controller.signal));
+    assertEquals(f.calls.filter(([name]) => name === "get").length, 1);
+  } finally {
+    await core.stop();
+  }
+});
+
 Deno.test("contract hosting: restore settlement is separately declared", async function testRestoreSettle() {
   const f = maximal(), op = operation();
   await f.harness.core.start(f.sink);

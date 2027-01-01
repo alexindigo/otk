@@ -657,6 +657,31 @@ Deno.test("only a prompt waiting for its turn is marked queued; sending, started
   assertEquals(!!promptView({ text: "t" }).waiting, false);
 });
 
+Deno.test("2.437 receipt keeps active feedback until handoff or an explicit wait", () => {
+  const admitted = promptView({
+    ledger: item("a", { phase: "admitted" }),
+    text: "t",
+  });
+  assertEquals(admitted.label, "Received by OTK");
+  assertEquals(admitted.unsettled, true);
+  const handed = promptView({
+    ledger: item("a", { phase: "handed", evidence: "in-flight" }),
+    text: "t",
+  });
+  assertEquals(handed.unsettled, true);
+  for (
+    const state of [
+      { phase: "waiting", reason: "earlier-prompt" },
+      { phase: "waiting", reason: "activity-unknown" },
+      { phase: "accepted", evidence: "native-inbox" },
+    ] as const
+  ) {
+    const waiting = promptView({ ledger: item("a", state), text: "t" });
+    assertEquals(waiting.unsettled, false);
+    assertEquals(waiting.waiting, true);
+  }
+});
+
 // Moved from the legacy delivery owner's ownsFailure (D113).
 Deno.test("a rejected record's bubble owns its failure; no other outlet repeats it", () => {
   const view = createPromptLedgerView({

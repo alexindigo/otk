@@ -1514,6 +1514,20 @@ export function hostContractAdapter(
       });
       return stopping;
     },
+    async hydrateDirect(id: string, signal = life.signal) {
+      if (!acceptsSession(id)) return;
+      const start = generation;
+      signal.throwIfAborted();
+      const { session } = await contractResult(adapter.sessions.get({
+        id: id as SessionID,
+        purpose: "send",
+      }, call(signal)));
+      signal.throwIfAborted();
+      if (start !== generation || session.id !== id) {
+        throw new DOMException("Hydration superseded", "AbortError");
+      }
+      sink?.indexUpsert(sessionFactToMetadata(session));
+    },
     async hydrate(ids: readonly string[], signal = life.signal) {
       const owned = ids.filter(acceptsSession);
       if (!owned.length) return;

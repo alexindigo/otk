@@ -30,6 +30,7 @@ import {
   inboxCleared,
   jsonValue,
   ledgerInput,
+  ledgerNeedsHydrateForAdvance,
   PromptLedger,
   receiptFact,
   remembersBlocker,
@@ -455,6 +456,7 @@ async function composed(
   delivery: PromptDeliveryCapability,
   port: (input: PromptInput) => Promise<PromptReceipt>,
   extra: Partial<Harness["capabilities"]> = {},
+  core: Partial<Harness["core"]> = {},
 ) {
   const db = new OtkDb(await fixture(), [
     sessionOwnersMigrations,
@@ -470,6 +472,7 @@ async function composed(
     },
     ...extra,
   });
+  Object.assign(native.core, core);
   const instances = new InstanceRegistry({ id: "host", kind: "stub" }, native);
   instances.default.connectionState = "connected";
   const ownership = new OwnershipMap(new SessionOwners(db), () => {});
@@ -524,6 +527,250 @@ function metadata(id: string, status: "idle" | "busy", pending: string[] = []) {
     },
   };
 }
+
+test("2.437 hydration follows activity-dependent scheduler decisions, never unrelated holds", () => {
+  const facts = {
+    connected: true,
+    available: true,
+    metadata: {
+      ...metadata("tstv1-s", "idle"),
+      activityAuthority: "unknown" as const,
+    },
+  };
+  const row = {
+    messageID: "msg_a",
+    intent: "queue" as const,
+    state: { phase: "admitted" as const },
+  };
+  const needs = (
+    rows: Parameters<typeof ledgerNeedsHydrateForAdvance>[0]["rows"],
+    delivery = v1,
+    current = facts as Parameters<
+      typeof ledgerNeedsHydrateForAdvance
+    >[0]["facts"],
+  ) => ledgerNeedsHydrateForAdvance({ rows, delivery, facts: current });
+  assertEquals(needs([row]), true);
+  assertEquals(needs([row], v2), false);
+  assertEquals(needs([{ ...row, intent: "steer" }], v2), false);
+  assertEquals(needs([{ ...row, kind: "shell" }]), false);
+  assertEquals(needs([{ ...row, kind: "command" }]), false);
+  assertEquals(
+    needs([{ ...row, state: { phase: "unknown", evidence: "no-receipt" } }]),
+    false,
+  );
+  assertEquals(
+    needs([{ ...row, state: { phase: "waiting", reason: "consent" } }]),
+    false,
+  );
+  assertEquals(needs([row], v1, { ...facts, connected: false }), false);
+  assertEquals(needs([row], v1, { ...facts, available: false }), false);
+  assertEquals(
+    needs([row], v1, {
+      ...facts,
+      metadata: { ...facts.metadata, activityAuthority: "current" },
+    }),
+    false,
+  );
+  assertEquals(needs([row], v1, { ...facts, metadata: undefined }), true);
+  assertEquals(
+    needs([row], v1, {
+      ...facts,
+      metadata: { ...facts.metadata, activityAuthority: "stale" },
+    }),
+    true,
+  );
+  assertEquals(
+    needs([row], v1, {
+      ...facts,
+      metadata: {
+        ...facts.metadata,
+        attention: { ...facts.metadata.attention, questions: 1 },
+      },
+    }),
+    false,
+  );
+  const blocked = {
+    ...row,
+    state: { phase: "waiting", reason: "selection-change" } as const,
+    blocker: { reason: "selection-change", since: 0 } as const,
+  };
+  assertEquals(needs([blocked], v2), true);
+  assertEquals(
+    needs([blocked, { ...row, messageID: "msg_b", intent: "steer" }], v2),
+    false,
+  );
+  assertEquals(
+    needs([
+      { ...row, state: { phase: "handed", evidence: "in-flight" } },
+      row,
+    ]),
+    false,
+  );
+});
+
+for (const delivery of ["queue", "steer"] as const) {
+  test(`2.437 V2 ${delivery} hands off with unknown activity without entering blocked hydration`, async () => {
+    let hydrates = 0;
+    const posts: string[] = [];
+    await using app = await composed(
+      v2,
+      (input) => {
+        posts.push(input.delivery!);
+        return Promise.resolve({
+          messageID: input.messageID!,
+          state: "started",
+        });
+      },
+      {},
+      {
+        hydrate() {
+          hydrates++;
+          return new Promise<void>(() => {});
+        },
+      },
+    );
+    const sessionID = "tstv1-unknown", messageID = "msg_aaaaaaaaaaaaaaaaaaaaaa";
+    app.index.upsertMetadata({
+      ...metadata(sessionID, "idle"),
+      activityAuthority: "unknown",
+    });
+    app.ledger.wake("host", "generation-one");
+    await app.rpc.prepare("session.outbox.enqueue", {
+      sessionID,
+      messageID,
+      mode: "normal",
+      delivery,
+      parts: [{ kind: "text", text: "now" }],
+    }).run();
+    app.start();
+    assertEquals(
+      await until(
+        () => app.store.get(sessionID, messageID)?.state.phase,
+        (phase) => phase === "started",
+      ),
+      "started",
+    );
+    assertEquals(posts, [delivery]);
+    assertEquals(hydrates, 0);
+  });
+}
+
+test("2.437 idle-only sends refresh activity directly while digest hydration is blocked", async () => {
+  const events: string[] = [];
+  await using app = await composed(
+    v1,
+    (input) => {
+      events.push(`post:${input.delivery}`);
+      return Promise.resolve({ messageID: input.messageID!, state: "started" });
+    },
+    {},
+    {
+      hydrate() {
+        events.push("digest");
+        return new Promise<void>(() => {});
+      },
+      hydrateDirect(id, signal) {
+        signal?.throwIfAborted();
+        events.push(`scalar:${id}`);
+        app.index.upsertMetadata(metadata(id, "idle"));
+        return Promise.resolve();
+      },
+    },
+  );
+  const sessionID = "tstv1-idle", messageID = "msg_aaaaaaaaaaaaaaaaaaaaaa";
+  app.index.upsertMetadata({
+    ...metadata(sessionID, "busy"),
+    activityAuthority: "stale",
+  });
+  app.ledger.wake("host", "generation-one");
+  await app.rpc.prepare("session.outbox.enqueue", {
+    sessionID,
+    messageID,
+    mode: "normal",
+    parts: [{ kind: "text", text: "now idle" }],
+  }).run();
+  app.start();
+  assertEquals(
+    await until(
+      () => app.store.get(sessionID, messageID)?.state.phase,
+      (phase) => phase === "started",
+    ),
+    "started",
+  );
+  assertEquals(events, [`scalar:${sessionID}`, "post:idle"]);
+  assertEquals(app.index.getMetadata(sessionID)?.activityAuthority, "current");
+});
+
+test("2.437 settled prompts retain the hydration mark until the next generation", async () => {
+  let hydrates = 0;
+  const posts: string[] = [];
+  await using app = await composed(
+    v1,
+    (input) => {
+      posts.push(input.messageID!);
+      return Promise.resolve({ messageID: input.messageID!, state: "started" });
+    },
+    {},
+    {
+      hydrate([id]) {
+        hydrates++;
+        app.index.upsertMetadata(metadata(id, "idle"));
+        return Promise.resolve();
+      },
+    },
+  );
+  const sessionID = "tstv1-generations";
+  const ids = ["msg_aaaaaaaaaaaaaaaaaaaaaa", "msg_bbbbbbbbbbbbbbbbbbbbbb"];
+  const unknown = () =>
+    app.index.upsertMetadata({
+      ...metadata(sessionID, "idle"),
+      activityAuthority: "unknown",
+    });
+  const enqueue = (messageID: string) =>
+    app.rpc.prepare("session.outbox.enqueue", {
+      sessionID,
+      messageID,
+      mode: "normal",
+      parts: [{ kind: "text", text: "send" }],
+    }).run();
+  unknown();
+  app.ledger.wake("host", "generation-one");
+  await enqueue(ids[0]);
+  app.start();
+  assertEquals(await until(() => posts.length, (n) => n === 1), 1);
+  assertEquals(
+    await until(() => app.ledger.hasPending(sessionID), (n) => !n),
+    false,
+  );
+  assertEquals(hydrates, 1);
+  unknown();
+  await enqueue(ids[1]);
+  assertEquals(
+    await until(
+      () => app.store.get(sessionID, ids[1])?.state.phase,
+      (phase) => phase === "waiting",
+    ),
+    "waiting",
+  );
+  assertEquals(app.store.get(sessionID, ids[1])?.state, {
+    phase: "waiting",
+    reason: "activity-unknown",
+  });
+  assertEquals(
+    hydrates,
+    1,
+    "Settling a prompt must not erase the generation mark",
+  );
+  assertEquals(posts, [ids[0]]);
+  app.ledger.wake("host", "generation-two");
+  assertEquals(await until(() => posts.length, (n) => n === 2), 2);
+  assertEquals(
+    hydrates,
+    2,
+    "Reconnect must refresh an idle-gated prompt again",
+  );
+  assertEquals(posts, ids);
+});
 
 async function until<T>(read: () => T, done: (value: T) => boolean) {
   for (let i = 0; i < 200; i++) {

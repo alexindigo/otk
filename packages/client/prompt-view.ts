@@ -145,7 +145,7 @@ function ledgerView(source: PromptViewSource, item: OutboxItem): PromptView {
       ? undefined
       : deliveryLabel(state, item.intent),
     description: ledgerLabel(state, item.intent),
-    unsettled: acting || state.phase === "handed",
+    unsettled: acting || state.phase === "admitted" || state.phase === "handed",
     ...(waitsForTurn(state) && !acting && !notice ? { waiting: true } : {}),
     ...(notice ? { notice } : {}),
     sendState: failed || state.phase === "unknown" ? "failed" : "pending",

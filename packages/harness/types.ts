@@ -212,6 +212,9 @@ export interface HarnessCore {
   start(sink: HarnessSink): Promise<void>;
   stop(): Promise<void>;
   hydrate?(ids: readonly string[], signal?: AbortSignal): Promise<void>;
+  /** Refresh one send-blocking activity snapshot with a scalar control read,
+   * publishing metadata directly instead of waiting for digest work. */
+  hydrateDirect?(id: string, signal?: AbortSignal): Promise<void>;
   subscriptions(sessionID: string, count: number, resumed?: boolean): void;
   /** A parent view holds this helper session's subscription without a viewer
    * page read; a reporting adapter delivers its facts itself. */
