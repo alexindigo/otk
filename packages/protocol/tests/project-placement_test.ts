@@ -229,7 +229,23 @@ Deno.test("projectPlacement enforces parent-inactive inheritance, discovered pre
       parentInactive: true,
       hasSessions: true,
     }).section,
-    "inactive",
+    "live",
+  );
+  assertEquals(
+    projectPlacement({
+      lifecycle: {
+        archived: false,
+        availability: "present",
+        topology: worktree,
+      },
+      status: "none",
+      dependencies: 1,
+      inactive: false,
+      parentInactive: true,
+      added: false,
+      hasSessions: false,
+    }).section,
+    "live",
   );
   assertEquals(
     projectPlacement({
@@ -244,7 +260,7 @@ Deno.test("projectPlacement enforces parent-inactive inheritance, discovered pre
       parentInactive: true,
       hasSessions: true,
     }).section,
-    "inactive",
+    "live",
   );
   assertEquals(
     projectPlacement({

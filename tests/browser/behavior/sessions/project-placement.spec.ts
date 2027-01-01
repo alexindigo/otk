@@ -190,11 +190,7 @@ test(
     }
     // Zero leaked orphan archive for family in the active sidebar while Inactive is collapsed.
     await expect(
-      page.locator(
-        `[data-project-section=Active] .otk-archived-toggle, [data-project-section=Archived] .otk-project-row[data-project=${
-          JSON.stringify(family.archived)
-        }]`,
-      ).filter({ hasText: "family" }),
+      page.getByRole("button", { name: /Archived checkouts in family/ }),
     ).toHaveCount(0);
     await expect(row(family.archived)).toHaveCount(0);
 
@@ -215,7 +211,7 @@ test(
     for (const child of [family.untracked, family.neutral, family.clone]) {
       await expect(inactiveRow(child)).toBeVisible();
       await expect(
-        inactiveRow(child).locator(".otk-sidebar-row-qualifier", {
+        inactiveRow(child).locator(".otk-sidebar-title-qualifier", {
           hasText: /^family$/,
         }),
       ).toHaveCount(0);

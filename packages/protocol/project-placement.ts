@@ -67,15 +67,16 @@ export function projectPlacement(input: {
   });
   // A zero-session template-discovered checkout never moves from Discovered to
   // Inactive solely by inheriting parent inactivity.
-  const discoveredOnly = !input.hasSessions && !input.added &&
+  const discoveredOnly = !live && !input.hasSessions && !input.added &&
     input.status === "none" && !input.inactive;
   const section = unknown || archived && !live
     ? "archived"
     : discoveredOnly
     ? "discovered"
-    : inactive && input.status === "none"
+    : inactive && !live && input.status === "none"
     ? "inactive"
-    : input.hasSessions || (input.added && !input.inactive && !inactive) ||
+    : live || input.hasSessions ||
+        (input.added && !input.inactive && !inactive) ||
         input.status !== "none"
     ? "live"
     : "discovered";
