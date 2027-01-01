@@ -5,7 +5,7 @@ import type { QuestionCall } from "@otk/protocol";
 import Clock from "./Clock.tsx";
 import { QuestionIcon } from "./ChromeIcons.tsx";
 import { MessageBodyFrame } from "./Message.tsx";
-import { TurnPathPin } from "./TurnPath.tsx";
+import { TurnPathBody, TurnPathPin } from "./TurnPath.tsx";
 import {
   type QuestionAnswer,
   questionCallAnswers,
@@ -60,15 +60,29 @@ export default function QuestionAnswers(
 }
 
 /** A recorded call owns one bead, even when it contains multiple exchanges. */
-export function QuestionCallRecord(props: { call: QuestionCall }): Element {
+export function QuestionCallRecord(props: {
+  call: QuestionCall;
+  first?: boolean;
+  last?: boolean;
+  tailGap?: "message";
+}): Element {
   return (
     <div
-      class="otk-question-path otk-turn-path-row is-last"
+      class={[
+        "otk-question-path otk-question-call-record otk-turn-path-row",
+        {
+          "is-first": props.first ?? true,
+          "is-last": props.last ?? true,
+          "is-tail-message": props.tailGap === "message",
+        },
+      ]}
       role="group"
       aria-label="Question record"
     >
       <QuestionSpine />
-      <QuestionAnswers items={questionCallAnswers(props.call)} />
+      <TurnPathBody>
+        <QuestionAnswers items={questionCallAnswers(props.call)} />
+      </TurnPathBody>
     </div>
   );
 }

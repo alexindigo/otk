@@ -533,9 +533,11 @@ export function shouldShowEmptyProsePlaceholder(input: {
   return input.hasActivity;
 }
 
-/** Gate the entire reply row (including its spine dot) so live tool-only turns,
- * intermediate split slices without prose, and folded settled silent turns
- * never render an empty blank reply row. */
+/** Gate the entire reply row (including its spine dot) purely by whether the
+ * reply row owns visible content (prose body, streaming progress, recovery
+ * notice, or an unfolded empty-prose placeholder with no question record).
+ * Prevents blank reply dots on zero-prose failed/interrupted replies, folded
+ * silent turns, question-only slices, and non-tail tool/thinking-only slices. */
 export function shouldShowReplyRow(input: {
   hasTurnPath: boolean;
   hasMessageBody: boolean;
@@ -544,22 +546,12 @@ export function shouldShowReplyRow(input: {
   hasRecovery: boolean;
   showEmptyProsePlaceholder: boolean;
   hasFoldedSteps: boolean;
-  hasAnySteps: boolean;
+  hasAnySteps?: boolean;
 }): boolean {
-  if (
-    input.hasEndContent && !input.hasMessageBody && !input.progress &&
-    !input.hasRecovery
-  ) {
-    return false;
-  }
   if (!input.hasTurnPath) return true;
-  if (
-    !input.hasMessageBody && !input.progress && !input.hasRecovery &&
-    !input.showEmptyProsePlaceholder && input.hasAnySteps
-  ) {
-    return false;
-  }
-  return !input.showEmptyProsePlaceholder || !input.hasFoldedSteps;
+  return input.hasMessageBody || input.progress || input.hasRecovery ||
+    (input.showEmptyProsePlaceholder && !input.hasFoldedSteps &&
+      !input.hasEndContent);
 }
 
 function summarizeToolCallLabel(call: ToolCall): string {

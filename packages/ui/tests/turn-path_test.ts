@@ -8,6 +8,7 @@ import {
   coalesceTurnPathStops,
   equalTurnPathConnections,
   formatTurnPathTiming,
+  hasVisibleRunStatus,
   isOutgoingActivityGroup,
   isTurnPathChainRow,
   permissionStopDetail,
@@ -15,7 +16,11 @@ import {
   permissionStopTargets,
   projectIntervalStops,
   projectMilestoneStop,
+  projectReplyEndStop,
   projectReplyTurnPath,
+  questionSliceSpine,
+  replyEndBeadClick,
+  replySpineTopology,
   skillEmptyMessage,
   skillStopPayload,
   turnPathErrorStop,
@@ -503,10 +508,41 @@ Deno.test("projectReplyTurnPath orders pre-prose and post-prose runs around repl
     ownerID: "reply:u2",
     segments: [{ messageID: "a2", parts: [textPart("txt-2")] }],
     showWorkStrip: false,
+    replyStartedAt: 1000,
+    replyDurationMs: 250,
   });
   assertEquals(plain.before, []);
   assertEquals(plain.after, []);
-  assertEquals(plain.end, undefined);
+  assertEquals(plain.end, {
+    id: "reply:u2:end",
+    kind: "end",
+    label: "End of reply",
+    preview: "End of reply",
+    startedAt: 1000,
+    durationMs: 250,
+  });
+
+  const nonTailPlain = projectReplyTurnPath({
+    ownerID: "reply:u3",
+    segments: [{ messageID: "a3", parts: [textPart("txt-3")] }],
+    isTailRun: false,
+    showWorkStrip: false,
+  });
+  assertEquals(nonTailPlain.end, undefined);
+
+  const nonTailWithWork = projectReplyTurnPath({
+    ownerID: "reply:u4",
+    segments: [{ messageID: "a4", parts: [textPart("txt-4")] }],
+    isTailRun: false,
+    showWorkStrip: true,
+    workSummary: "Work log - 1 action",
+  });
+  assertEquals(nonTailWithWork.end, {
+    id: "reply:u4:end",
+    kind: "end",
+    label: "Work log",
+    preview: "Turn path - Work log - 1 action",
+  });
 });
 
 Deno.test("projectMilestoneStop selects pure single subagent/shell completions and leaves mixed/error groups to ActivityGroup", () => {
@@ -2387,4 +2423,384 @@ Deno.test("2.408: projectReplyTurnPath and turnPathRunStops project in-turn syst
   assertEquals(stops[0].kind, "permission-allowed");
   assertEquals(stops[0].label, "Permission once · external_directory (2)");
   assertEquals(coalesceTurnPathStops(stops), stops);
+});
+
+Deno.test("2.464: projectReplyEndStop, replyEndBeadClick, and hasVisibleRunStatus govern tail anchors and run status", () => {
+  assertEquals(
+    projectReplyEndStop({
+      ownerID: "reply:1",
+      showWorkStrip: true,
+      workSummary: " 2 actions ",
+      startedAt: 1000,
+      durationMs: 400,
+    }),
+    {
+      id: "reply:1:end",
+      kind: "end",
+      label: "Work log",
+      preview: "Turn path - 2 actions",
+      startedAt: 1000,
+      durationMs: 400,
+    },
+  );
+  assertEquals(
+    projectReplyEndStop({
+      ownerID: "reply:2",
+      showWorkStrip: true,
+      workSummary: "   ",
+      workActionText: "1 tool",
+    }),
+    {
+      id: "reply:2:end",
+      kind: "end",
+      label: "Work log",
+      preview: "Turn path - Work log - 1 tool",
+    },
+  );
+  assertEquals(
+    projectReplyEndStop({
+      ownerID: "reply:3",
+      showWorkStrip: true,
+    }),
+    {
+      id: "reply:3:end",
+      kind: "end",
+      label: "Work log",
+      preview: "Turn path - Open turn work log",
+    },
+  );
+  for (const isTailRun of [undefined, true] as const) {
+    assertEquals(
+      projectReplyEndStop({
+        ownerID: "reply:tail",
+        isTailRun,
+        showWorkStrip: false,
+        startedAt: 2000,
+      }),
+      {
+        id: "reply:tail:end",
+        kind: "end",
+        label: "End of reply",
+        preview: "End of reply",
+        startedAt: 2000,
+      },
+    );
+  }
+  assertEquals(
+    projectReplyEndStop({
+      ownerID: "reply:mid",
+      isTailRun: false,
+      showWorkStrip: false,
+    }),
+    undefined,
+  );
+  assertEquals(
+    projectReplyEndStop({
+      ownerID: "reply:mid-work",
+      isTailRun: false,
+      showWorkStrip: true,
+      workSummary: "3 actions",
+    }),
+    {
+      id: "reply:mid-work:end",
+      kind: "end",
+      label: "Work log",
+      preview: "Turn path - 3 actions",
+    },
+  );
+
+  const openWork = () => {};
+  assertEquals(replyEndBeadClick(true, openWork), openWork);
+  assertEquals(replyEndBeadClick(true, undefined), undefined);
+  assertEquals(replyEndBeadClick(false, openWork), undefined);
+  assertEquals(replyEndBeadClick(false, undefined), undefined);
+  assertEquals(replyEndBeadClick(undefined, openWork), undefined);
+  assertEquals(replyEndBeadClick(undefined, undefined), undefined);
+
+  assertEquals(hasVisibleRunStatus({ state: "retrying" }), true);
+  assertEquals(hasVisibleRunStatus({ state: "failed" }), true);
+  assertEquals(hasVisibleRunStatus({ state: "running" }), false);
+  assertEquals(hasVisibleRunStatus({ state: "done" }), false);
+  assertEquals(hasVisibleRunStatus(undefined), false);
+});
+
+Deno.test("2.464: replySpineTopology owns vertical connectivity across all reply rows without dangling rails", () => {
+  // Plain 1-call tail reply (reply -> end).
+  const plain = replySpineTopology({
+    beforeCount: 0,
+    hasReplyRow: true,
+    afterCount: 0,
+    questionCount: 0,
+    endFailedCount: 0,
+    hasRunLine: false,
+    hasEndRow: true,
+  });
+  assertEquals(plain.reply, {
+    first: true,
+    last: false,
+    connectAbove: false,
+    connectBelow: true,
+    tailMessageGap: false,
+  });
+  assertEquals(plain.end, {
+    first: false,
+    last: true,
+    connectAbove: true,
+    connectBelow: false,
+    tailMessageGap: false,
+  });
+  assertEquals(plain.hasAnyRow, true);
+
+  // Plain 1-call tail reply with external connectBelow.
+  const plainBelow = replySpineTopology({
+    connectBelow: true,
+    beforeCount: 0,
+    hasReplyRow: true,
+    afterCount: 0,
+    questionCount: 0,
+    endFailedCount: 0,
+    hasRunLine: false,
+    hasEndRow: true,
+  });
+  assertEquals(plainBelow.reply.tailMessageGap, false);
+  assertEquals(plainBelow.end, {
+    first: false,
+    last: false,
+    connectAbove: true,
+    connectBelow: true,
+    tailMessageGap: true,
+  });
+
+  // Zero-prose failed/retrying 1-call tail reply: zero dangling upward rail.
+  const zeroProseFailed = replySpineTopology({
+    beforeCount: 0,
+    hasReplyRow: false,
+    afterCount: 0,
+    questionCount: 0,
+    endFailedCount: 0,
+    hasRunLine: true,
+    hasEndRow: true,
+  });
+  assertEquals(zeroProseFailed.runLine, {
+    first: true,
+    last: false,
+    connectAbove: false,
+    connectBelow: true,
+    tailMessageGap: false,
+    rail: false,
+  });
+  assertEquals(zeroProseFailed.end, {
+    first: true,
+    last: true,
+    connectAbove: false,
+    connectBelow: false,
+    tailMessageGap: false,
+  });
+
+  // Prose + failed/retrying tail reply: runLine bridges reply -> end with passthrough rail.
+  const proseFailed = replySpineTopology({
+    beforeCount: 0,
+    hasReplyRow: true,
+    afterCount: 0,
+    questionCount: 0,
+    endFailedCount: 0,
+    hasRunLine: true,
+    hasEndRow: true,
+  });
+  assertEquals(proseFailed.reply.first, true);
+  assertEquals(proseFailed.reply.last, false);
+  assertEquals(proseFailed.runLine, {
+    first: false,
+    last: false,
+    connectAbove: true,
+    connectBelow: true,
+    tailMessageGap: false,
+    rail: true,
+  });
+  assertEquals(proseFailed.end, {
+    first: false,
+    last: true,
+    connectAbove: true,
+    connectBelow: false,
+    tailMessageGap: false,
+  });
+
+  // Zero-prose single question slice (tail).
+  const singleQuestionTail = replySpineTopology({
+    beforeCount: 0,
+    hasReplyRow: false,
+    afterCount: 0,
+    questionCount: 1,
+    endFailedCount: 0,
+    hasRunLine: false,
+    hasEndRow: true,
+  });
+  assertEquals(singleQuestionTail.questions, [{
+    first: true,
+    last: false,
+    connectAbove: false,
+    connectBelow: true,
+    tailMessageGap: false,
+  }]);
+  assertEquals(singleQuestionTail.end, {
+    first: false,
+    last: true,
+    connectAbove: true,
+    connectBelow: false,
+    tailMessageGap: false,
+  });
+
+  // Zero-prose multi-question non-tail slice with connectBelow.
+  const multiQuestionNonTail = replySpineTopology({
+    connectBelow: true,
+    beforeCount: 0,
+    hasReplyRow: false,
+    afterCount: 0,
+    questionCount: 2,
+    endFailedCount: 0,
+    hasRunLine: false,
+    hasEndRow: false,
+  });
+  assertEquals(multiQuestionNonTail.questions, [
+    {
+      first: true,
+      last: false,
+      connectAbove: false,
+      connectBelow: true,
+      tailMessageGap: false,
+    },
+    {
+      first: false,
+      last: false,
+      connectAbove: true,
+      connectBelow: true,
+      tailMessageGap: true,
+    },
+  ]);
+
+  // Full chain: before + reply + after + question + endFailedRuns + runLine + end with connectBelow.
+  const fullChain = replySpineTopology({
+    connectBelow: true,
+    beforeCount: 1,
+    hasReplyRow: true,
+    afterCount: 1,
+    questionCount: 1,
+    endFailedCount: 2,
+    hasRunLine: true,
+    hasEndRow: true,
+  });
+  assertEquals(fullChain.before, {
+    first: true,
+    last: false,
+    connectAbove: false,
+    connectBelow: true,
+    tailMessageGap: false,
+  });
+  assertEquals(fullChain.reply, {
+    first: false,
+    last: false,
+    connectAbove: true,
+    connectBelow: true,
+    tailMessageGap: false,
+  });
+  assertEquals(fullChain.after, {
+    first: false,
+    last: false,
+    connectAbove: true,
+    connectBelow: true,
+    tailMessageGap: false,
+  });
+  assertEquals(fullChain.questions, [{
+    first: false,
+    last: false,
+    connectAbove: true,
+    connectBelow: true,
+    tailMessageGap: false,
+  }]);
+  assertEquals(fullChain.endFailedRuns, [
+    {
+      first: false,
+      last: false,
+      connectAbove: true,
+      connectBelow: true,
+      tailMessageGap: false,
+    },
+    {
+      first: false,
+      last: false,
+      connectAbove: true,
+      connectBelow: true,
+      tailMessageGap: false,
+    },
+  ]);
+  assertEquals(fullChain.runLine, {
+    first: false,
+    last: false,
+    connectAbove: true,
+    connectBelow: true,
+    tailMessageGap: false,
+    rail: true,
+  });
+  assertEquals(fullChain.end, {
+    first: false,
+    last: false,
+    connectAbove: true,
+    connectBelow: true,
+    tailMessageGap: true,
+  });
+});
+
+Deno.test("2.464: questionSliceSpine propagates tail ownership and inter-slice continuity", () => {
+  assertEquals(
+    questionSliceSpine({
+      index: 0,
+      count: 1,
+      parentIsTailRun: true,
+      connectAbove: true,
+      connectBelow: false,
+    }),
+    { isTailRun: true, connectAbove: true, connectBelow: false },
+  );
+  assertEquals(
+    questionSliceSpine({
+      index: 0,
+      count: 1,
+      parentIsTailRun: false,
+      connectAbove: false,
+      connectBelow: true,
+    }),
+    { isTailRun: false, connectAbove: false, connectBelow: true },
+  );
+  assertEquals(
+    [0, 1, 2].map((index) =>
+      questionSliceSpine({
+        index,
+        count: 3,
+        parentIsTailRun: true,
+        connectAbove: false,
+        connectBelow: false,
+      })
+    ),
+    [
+      { isTailRun: false, connectAbove: false, connectBelow: true },
+      { isTailRun: false, connectAbove: true, connectBelow: true },
+      { isTailRun: true, connectAbove: true, connectBelow: false },
+    ],
+  );
+  assertEquals(
+    [0, 1, 2].map((index) =>
+      questionSliceSpine({
+        index,
+        count: 3,
+        parentIsTailRun: false,
+        connectAbove: true,
+        connectBelow: true,
+      })
+    ),
+    [
+      { isTailRun: false, connectAbove: true, connectBelow: true },
+      { isTailRun: false, connectAbove: true, connectBelow: true },
+      { isTailRun: false, connectAbove: true, connectBelow: true },
+    ],
+  );
 });

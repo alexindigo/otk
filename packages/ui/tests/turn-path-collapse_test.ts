@@ -1656,3 +1656,51 @@ Deno.test("questionSliceIsTailRun and questionSliceFooterProps gate tail metadat
   assertEquals(nonTailFinal.openRunWork?.(), "open-2");
   assertEquals([workReads, openReads], [2, 2]);
 });
+
+Deno.test("2.464: shouldShowReplyRow is governed purely by reply-row content ownership", () => {
+  const empty = {
+    hasTurnPath: true,
+    hasMessageBody: false,
+    hasEndContent: false,
+    progress: false,
+    hasRecovery: false,
+    showEmptyProsePlaceholder: false,
+    hasFoldedSteps: false,
+  };
+  // Zero-prose failed/interrupted/empty tail reply: never renders a blank reply dot.
+  assertEquals(shouldShowReplyRow(empty), false);
+  // Non-tail thinking-only/tool-only slice with no prose: omits blank reply dot.
+  assertEquals(shouldShowReplyRow({ ...empty, hasAnySteps: true }), false);
+  assertEquals(shouldShowReplyRow({ ...empty, hasAnySteps: false }), false);
+  // Non-turn-path message keeps its body row.
+  assertEquals(shouldShowReplyRow({ ...empty, hasTurnPath: false }), true);
+  // Streaming progress owns the reply row.
+  assertEquals(shouldShowReplyRow({ ...empty, progress: true }), true);
+  // Recovery notice owns the reply row.
+  assertEquals(shouldShowReplyRow({ ...empty, hasRecovery: true }), true);
+  // Prose body owns the reply row.
+  assertEquals(shouldShowReplyRow({ ...empty, hasMessageBody: true }), true);
+  // Unfolded tool-only placeholder owns the reply row when no fold or question record exists.
+  assertEquals(
+    shouldShowReplyRow({ ...empty, showEmptyProsePlaceholder: true }),
+    true,
+  );
+  // Folded silent turn suppresses the empty-prose placeholder.
+  assertEquals(
+    shouldShowReplyRow({
+      ...empty,
+      showEmptyProsePlaceholder: true,
+      hasFoldedSteps: true,
+    }),
+    false,
+  );
+  // Question-only slice suppresses the empty-prose placeholder and blank reply dot.
+  assertEquals(
+    shouldShowReplyRow({
+      ...empty,
+      hasEndContent: true,
+      showEmptyProsePlaceholder: true,
+    }),
+    false,
+  );
+});

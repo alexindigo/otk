@@ -3,19 +3,23 @@ import { For } from "solid-js";
 import type { ComponentProps } from "solid-js";
 import type { QuestionTranscriptTurn, TranscriptReply } from "@otk/client";
 import Message from "./Message.tsx";
-import { QuestionCallRecord } from "./QuestionAnswers.tsx";
 import { isSettledQuestion } from "./question-answers.ts";
+import { questionSliceSpine } from "./turn-path.ts";
 import {
   questionSliceFooterProps,
   questionSliceIsTailRun,
   questionTurnLeadingWork,
 } from "./turn-path-collapse.ts";
 import type { WorkRuns } from "./work-log.ts";
-import "./QuestionTurnMessages.css" with { type: "text" };
 
 export default function QuestionTurnMessages(props: {
   turns: readonly QuestionTranscriptTurn[];
   isTailRun?: boolean;
+  connectAbove?: boolean;
+  connectBelow?: boolean;
+  settledSteps?: boolean;
+  inSilentFold?: boolean;
+  completion?: ComponentProps<typeof Message>["completion"];
   fullSegments?: readonly TranscriptReply["segments"][number][];
   sliceWork?: (turn: QuestionTranscriptTurn) => WorkRuns | undefined;
   leadingOwner?: string;
@@ -56,6 +60,14 @@ export default function QuestionTurnMessages(props: {
             index(),
             props.turns.length,
           );
+        const slice = () =>
+          questionSliceSpine({
+            index: index(),
+            count: props.turns.length,
+            parentIsTailRun: replyIsTailRun(),
+            connectAbove: props.connectAbove,
+            connectBelow: props.connectBelow,
+          });
         return (
           <Message
             {...props.messageProps}
@@ -76,6 +88,11 @@ export default function QuestionTurnMessages(props: {
             message={turn().message}
             segments={turn().segments}
             lastID={turn().boundary.lastID}
+            connectAbove={slice().connectAbove}
+            connectBelow={slice().connectBelow}
+            settledSteps={props.settledSteps}
+            inSilentFold={props.inSilentFold}
+            completion={sliceIsTailRun() ? props.completion : undefined}
             turnTiming={turn().boundary.timing}
             articleLabel={turn().questions.length ? "Question" : "Continuation"}
             queued={false}
@@ -84,20 +101,7 @@ export default function QuestionTurnMessages(props: {
                 turn().segments.map(({ messageID }) => messageID),
                 control,
               )}
-            endContent={settledCalls().length
-              ? (
-                <For
-                  each={settledCalls()}
-                  keyed={(call) => call.callID}
-                >
-                  {(call) => (
-                    <div class="otk-question-record">
-                      <QuestionCallRecord call={call()} />
-                    </div>
-                  )}
-                </For>
-              )
-              : undefined}
+            questionCalls={settledCalls()}
           />
         );
       }}
