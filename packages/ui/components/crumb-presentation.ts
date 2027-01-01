@@ -67,6 +67,7 @@ export function crumbPresentation(
     light: measure ? "none" as const : item.light,
     running: measure ? false : lampRunning(item.lamp),
     dependencies: measure ? undefined : item.dependencies,
+    unsentDrafts: measure ? undefined : item.unsentDrafts,
     retryLabel: measure ? undefined : item.retryLabel,
     waitingLight: waiting?.phase === "failed"
       ? "error" as const

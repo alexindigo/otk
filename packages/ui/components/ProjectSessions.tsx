@@ -103,6 +103,8 @@ export interface ProjectSessionsProps {
   state: ReadState<SessionListRow[]>;
   loadingText?: string;
   discoveredLamp?: import("@otk/protocol").EntityLamp;
+  discoveredDependencies?: number;
+  discoveredUnsentDrafts?: number;
   selected?: Selection;
   rename?: SessionRename;
   showCost?: boolean;
@@ -417,6 +419,12 @@ export default function ProjectSessions(
                   <StatusLight
                     state={lamp(entities(), stateKey)}
                     running={lampRunning(entities(), stateKey)}
+                    dependencies={entities().isStale
+                      ? undefined
+                      : entities().get(stateKey)?.dependencies}
+                    unsentDrafts={entities().isStale
+                      ? undefined
+                      : entities().get(stateKey)?.unsentDrafts}
                   />
                 </Show>
               )}
@@ -913,12 +921,20 @@ export default function ProjectSessions(
                                 <StatusLight
                                   state={status()}
                                   running={lampRunning(entities(), taskKey)}
+                                  dependencies={entities().isStale || !taskKey
+                                    ? undefined
+                                    : entities().get(taskKey)?.dependencies}
+                                  unsentDrafts={entities().isStale || !taskKey
+                                    ? undefined
+                                    : entities().get(taskKey)?.unsentDrafts}
                                 />
                               }
                             >
                               <StatusLight
                                 state={lamp(foundLamp())}
                                 running={lampRunning(foundLamp())}
+                                dependencies={props.discoveredDependencies}
+                                unsentDrafts={props.discoveredUnsentDrafts}
                               />
                             </Show>
                           </Show>

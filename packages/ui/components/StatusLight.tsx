@@ -18,6 +18,7 @@ export default function StatusLight(props: {
   running?: boolean;
   label?: string;
   dependencies?: number;
+  unsentDrafts?: number;
   /** Explicit animation input for standalone consumers. Application callers
    * use published verdict transitions and do not supply this input. */
   event?: string | number;
@@ -26,7 +27,13 @@ export default function StatusLight(props: {
   const ring = () => showRunningRing(state(), props.running);
   const [blink, setBlink] = createSignal(false);
   const description = () =>
-    props.label ?? lightDescription(state(), props.dependencies, props.running);
+    props.label ??
+      lightDescription(
+        state(),
+        props.dependencies,
+        props.running,
+        props.unsentDrafts,
+      );
   let timer: ReturnType<typeof setTimeout> | undefined;
   createEffect(() => [props.event, state()] as const, (next, previous) => {
     if (!shouldBlinkLightTransition(previous, next)) return;

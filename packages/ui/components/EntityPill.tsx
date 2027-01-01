@@ -5,12 +5,12 @@ import { createEffect, createMemo, Show } from "solid-js";
 import {
   type ActionControl,
   type EntityFacts,
+  entityLabel,
   entityPillLabel,
   entityTimeValue,
   formatAssistantModelLabel,
   hashFor,
   helperPreview,
-  label,
   lamp,
   lampRunning,
   OPEN_HELPER,
@@ -87,6 +87,13 @@ export default function EntityPill(
       );
     }
   };
+  const sessionEntity = () => {
+    const store = props.facts?.session.entities;
+    const id = props.facts?.session.id;
+    return store && !store.isStale && id
+      ? store.get(entityKey("session", id))
+      : undefined;
+  };
   const state = () =>
     lamp(
       props.facts?.session.entities,
@@ -127,21 +134,33 @@ export default function EntityPill(
           trigger={
             <>
               <Show when={props.reference?.known && target()}>
-                {(selection) => (
-                  <span class="otk-entity-lamp">
-                    <StatusLight
-                      state={lamp(
-                        props.reference?.entities,
-                        entityKey("session", selection().sessionID),
-                      )}
-                      running={lampRunning(
-                        props.reference?.entities,
-                        entityKey("session", selection().sessionID),
-                      )}
-                      small
-                    />
-                  </span>
-                )}
+                {(selection) => {
+                  const refKey = () =>
+                    entityKey("session", selection().sessionID);
+                  const refEntity = () => {
+                    const store = props.reference?.entities;
+                    return store && !store.isStale
+                      ? store.get(refKey())
+                      : undefined;
+                  };
+                  return (
+                    <span class="otk-entity-lamp">
+                      <StatusLight
+                        state={lamp(
+                          props.reference?.entities,
+                          refKey(),
+                        )}
+                        running={lampRunning(
+                          props.reference?.entities,
+                          refKey(),
+                        )}
+                        dependencies={refEntity()?.dependencies}
+                        unsentDrafts={refEntity()?.unsentDrafts}
+                        small
+                      />
+                    </span>
+                  );
+                }}
               </Show>
               <span class="otk-control-label">{visibleLabel()}</span>
             </>
@@ -236,7 +255,7 @@ export default function EntityPill(
                     )}
                   </Show>
                   <Show when={facts().session.id}>
-                    {(_id) => (
+                    {(id) => (
                       <>
                         <dt>Session now</dt>
                         <dd class="otk-entity-status">
@@ -244,10 +263,16 @@ export default function EntityPill(
                             <StatusLight
                               state={state()}
                               running={running()}
+                              dependencies={sessionEntity()?.dependencies}
+                              unsentDrafts={sessionEntity()?.unsentDrafts}
                               small
                             />
                           </Show>
-                          {helper()?.status ?? label(state())}
+                          {helper()?.status ??
+                            entityLabel(
+                              facts().session.entities,
+                              entityKey("session", id()),
+                            )}
                         </dd>
                       </>
                     )}

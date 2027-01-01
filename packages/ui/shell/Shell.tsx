@@ -1694,6 +1694,10 @@ export default function Shell(
                                         disclosure={disclosures}
                                         discoveredLamp={tabsFor(owner)
                                           .discovered()?.lamp}
+                                        discoveredDependencies={tabsFor(owner)
+                                          .discovered()?.dependencies}
+                                        discoveredUnsentDrafts={tabsFor(owner)
+                                          .discovered()?.unsentDrafts}
                                         readout={(query) =>
                                           task()
                                             ? taskMapReadout(

@@ -29,8 +29,8 @@ import {
   UNKNOWN_REPOSITORY,
 } from "@otk/protocol";
 import {
+  entityLabel,
   type EntityStateStore,
-  label as stateLabel,
   lamp,
   lampRunning,
 } from "@otk/client";
@@ -1123,10 +1123,14 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
       scope: sidecarId,
       id: program,
     });
-    const state = () =>
-      lamp(props.entities?.(sidecarId), entityKey("program", program));
+    const programEntityKey = entityKey("program", program);
+    const programEntity = () => {
+      const store = props.entities?.(sidecarId);
+      return store && !store.isStale ? store.get(programEntityKey) : undefined;
+    };
+    const state = () => lamp(props.entities?.(sidecarId), programEntityKey);
     const running = () =>
-      lampRunning(props.entities?.(sidecarId), entityKey("program", program));
+      lampRunning(props.entities?.(sidecarId), programEntityKey);
     const target = { sidecarId, id: program };
     const key = section.value.key;
     const context = () => ({ kind: "program", data: target });
@@ -1187,7 +1191,14 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
           sticky={!collapsed()}
           controls={id}
           status={state()}
-          light={() => <StatusLight state={state()} running={running()} />}
+          light={() => (
+            <StatusLight
+              state={state()}
+              running={running()}
+              dependencies={programEntity()?.dependencies}
+              unsentDrafts={programEntity()?.unsentDrafts}
+            />
+          )}
           unsettled={props.programs?.(sidecarId).unsettledProgram?.(program)
             ? {
               settled: "var(--otk-fg-2)",
@@ -1282,6 +1293,10 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
         }`;
     const archive = () => props.entities?.(section.repo.sidecarId);
     const key = () => entityKey("archive", archiveEntityID(section.repo));
+    const archiveEntity = () => {
+      const store = archive();
+      return store && !store.isStale ? store.get(key()) : undefined;
+    };
     const status = () => lamp(archive(), key());
     const unseenCount = () => {
       const store = archive();
@@ -1319,6 +1334,8 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
           <StatusLight
             state={status()}
             running={lampRunning(archive(), key())}
+            dependencies={archiveEntity()?.dependencies}
+            unsentDrafts={archiveEntity()?.unsentDrafts}
           />
         )}
       />
@@ -1401,7 +1418,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
     const key = () => entityKey("project", project().directory);
     const entities = () => props.entities?.(project().sidecarId);
     const status = () => lamp(entities(), key());
-    const lampLabel = () => stateLabel(status());
+    const lampLabel = () => entityLabel(entities(), key());
     return (
       <BoundDisclosure
         kind="projectBranch"

@@ -58,6 +58,7 @@ export default function Crumb(props: {
           state={face().light}
           running={face().running}
           dependencies={face().dependencies}
+          unsentDrafts={face().unsentDrafts}
           label={retryLabel()}
         />
       }
