@@ -15,6 +15,7 @@ import {
   createTranscriptProjection,
   insertOrderedKey,
   isInTurnActivityRecord,
+  isQueuedInboxMessage,
   isSameTurnContinuationContext,
   partitionReplyRuns,
   replyKey,
@@ -1681,4 +1682,83 @@ Deno.test("2.408: isInTurnActivityRecord, replyRunFactsForSlice, and projection 
       ["a2"],
     );
   }
+});
+
+Deno.test("2.466: isQueuedInboxMessage and idle projection keep stranded inbox prompts queued without pending dots", () => {
+  const steerInbox: UserMessage = {
+    id: "msg_stranded_steer",
+    sessionID: "tstv1-s",
+    role: "user",
+    time: { created: 20 },
+    inbox: { delivery: "steer" },
+    parts: [{ id: "p_s", kind: "text", synthetic: false, blocks: [] }],
+  };
+  const queueInbox: UserMessage = {
+    id: "msg_stranded_queue",
+    sessionID: "tstv1-s",
+    role: "user",
+    time: { created: 30 },
+    inbox: { delivery: "queue" },
+    parts: [{ id: "p_q", kind: "text", synthetic: false, blocks: [] }],
+  };
+  const committedUser: UserMessage = {
+    id: "msg_committed",
+    sessionID: "tstv1-s",
+    role: "user",
+    time: { created: 10 },
+    parts: [{ id: "p_c", kind: "text", synthetic: false, blocks: [] }],
+  };
+  const ctxMsg: ContextMessage = {
+    id: "msg_ctx",
+    sessionID: "tstv1-s",
+    role: "context",
+    time: { created: 15 },
+    parts: [],
+  };
+
+  assertEquals(isQueuedInboxMessage(steerInbox), true);
+  assertEquals(isQueuedInboxMessage(queueInbox), true);
+  assertEquals(isQueuedInboxMessage(committedUser), false);
+  assertEquals(isQueuedInboxMessage(step("a1", "msg_committed", 12)), false);
+  assertEquals(isQueuedInboxMessage(ctxMsg), false);
+  assertEquals(isQueuedInboxMessage(undefined), false);
+
+  // Idle session with stranded inbox prompts: queuedIDs includes them, reply.pending stays false.
+  const p = createTranscriptProjection();
+  p.reset([
+    committedUser,
+    step("a1", "msg_committed", 12),
+    steerInbox,
+    queueInbox,
+  ]);
+  assertEquals([...p.state.queuedIDs], [
+    "msg_stranded_steer",
+    "msg_stranded_queue",
+  ]);
+  assertEquals(p.state.repliesByID["msg_stranded_steer"]?.pending, false);
+  assertEquals(p.state.repliesByID["msg_stranded_queue"]?.pending, false);
+
+  // Transitioning busy -> idle clears reply.pending while preserving queuedIDs.
+  p.busy(true);
+  assertEquals(p.state.repliesByID["msg_stranded_steer"]?.pending, true);
+  assertEquals(p.state.repliesByID["msg_stranded_queue"]?.pending, true);
+  p.busy(false);
+  assertEquals([...p.state.queuedIDs], [
+    "msg_stranded_steer",
+    "msg_stranded_queue",
+  ]);
+  assertEquals(p.state.repliesByID["msg_stranded_steer"]?.pending, false);
+  assertEquals(p.state.repliesByID["msg_stranded_queue"]?.pending, false);
+
+  // Delivery (inbox cleared) removes the item from queuedIDs while idle.
+  p.apply({
+    op: "message.upsert",
+    message: { ...steerInbox, inbox: undefined },
+  });
+  assertEquals([...p.state.queuedIDs], ["msg_stranded_queue"]);
+  assertEquals(p.state.repliesByID["msg_stranded_steer"]?.pending, false);
+
+  // Removal clears the remaining stranded inbox item cleanly.
+  p.apply({ op: "message.remove", messageID: "msg_stranded_queue" });
+  assertEquals([...p.state.queuedIDs], []);
 });

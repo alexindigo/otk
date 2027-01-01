@@ -375,6 +375,12 @@ function retainParts(previous: Message, next: Message): Message {
   const parts = reconcileKeyed(previous.parts, next.parts, (part) => part.id);
   return parts === next.parts ? next : { ...next, parts };
 }
+/** True while a user prompt still carries durable backend inbox metadata. */
+export function isQueuedInboxMessage(
+  message: Message | undefined,
+): boolean {
+  return message?.role === "user" && message.inbox !== undefined;
+}
 /** Explicit neutral activity facts, shared by queue admission and presentation. */
 export function hasActiveRecord(message: Message): boolean {
   return message.role === "context" &&
@@ -737,7 +743,7 @@ export function createTranscriptProjection(): TranscriptProjection {
       previous?.sourceOrder === next?.sourceOrder &&
       (previous?.role !== "user" || next?.role !== "user" ||
         samePromptOrigin(previous.origin, next.origin) &&
-          !!previous.inbox === !!next.inbox) &&
+          isQueuedInboxMessage(previous) === isQueuedInboxMessage(next)) &&
       oldTurn === newTurn &&
       oldUnfinished === newUnfinished
     ) return;
@@ -767,6 +773,8 @@ export function createTranscriptProjection(): TranscriptProjection {
       userOrder = ordered(userOrder, next.id, userClocks);
       touched.add(next.id);
     }
+    if (isQueuedInboxMessage(previous)) touched.add(previous!.id);
+    if (isQueuedInboxMessage(next)) touched.add(next!.id);
     if (oldUnfinished) {
       unfinishedClocks.delete(previous!.id);
       unfinishedOrder = unfinishedOrder.filter((id) => id !== previous!.id);
@@ -987,9 +995,10 @@ export function createTranscriptProjection(): TranscriptProjection {
     for (const id of touched) {
       const created = userClocks.get(id);
       const message = read(id);
-      const inQueue = message?.role === "user" && (!!message.inbox ||
-        !sends.has(id) && busy && created !== undefined && created > cutoff &&
-          !answers.has(id));
+      const inInbox = isQueuedInboxMessage(message);
+      const inQueue = inInbox ||
+        (message?.role === "user" && !sends.has(id) && busy &&
+          created !== undefined && created > cutoff && !answers.has(id));
       if (queued.has(id) !== inQueue) {
         if (queued === state.queuedIDs) queued = new Set(queued);
         if (inQueue) queued.add(id);
@@ -1732,6 +1741,7 @@ export function createTranscriptProjection(): TranscriptProjection {
       if (busy !== value) {
         busy = value;
         for (const id of pendingUsers) touched.add(id);
+        for (const id of state.queuedIDs) touched.add(id);
         if (value) {
           const current = userOrder.at(-1);
           if (current !== undefined) touched.add(current);

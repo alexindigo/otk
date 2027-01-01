@@ -134,6 +134,11 @@ import { Messages, type NativeSession } from "./messages.ts";
 import { awaitSignal } from "./native-readiness.ts";
 import { localHistory } from "./history.ts";
 import { apiImageAttachment } from "./task-images.ts";
+import {
+  DEFAULT_AUTO_WAKE_GRACE_MS,
+  type NativeInboxItem,
+  V2InboxRecovery,
+} from "./inbox-recovery.ts";
 
 export interface OpencodeV2ServerConfig {
   serviceFile: string;
@@ -346,6 +351,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
   readonly transcript: Transcript;
   readonly pending: V2Pending;
   readonly prompts: V2Prompt;
+  readonly #inboxRecovery: V2InboxRecovery;
   readonly #shells = new V2Shells();
   #run?: { files?: Files; home?: string };
   #retainedSessions: readonly SessionID[] = [];
@@ -478,6 +484,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
           this.#completionReads.clear();
           this.#completionCandidates.clear();
           this.#admissions.clear();
+          this.#inboxRecovery.reset();
           this.pending.uncertain();
           this.transcript.disconnect();
           this.#generation = generation;
@@ -501,6 +508,13 @@ export class OpencodeV2ServerAdapter implements Adapter {
       { ...config.harness, ...config.messages, heartbeattimeout: 45 },
       fetcher,
     );
+    this.#inboxRecovery = new V2InboxRecovery({
+      client: () => this.stream.client,
+      isRunning: (sid) => this.#running.has(sid),
+      isShellBusy: (sid) => this.#shells.busy(sid),
+      hasPendingAttention: (sid) => this.pending.hasActiveForSession(sid),
+      diagnostic,
+    });
     const transcriptOptions = {
       storage: () => config.storage,
       reports: {
@@ -604,6 +618,8 @@ export class OpencodeV2ServerAdapter implements Adapter {
         id: string,
         failure: PublicFailure,
       ) => this.#errors.enrich(id, failure),
+      onInboxObserved: (sid: string, items: readonly NativeInboxItem[]) =>
+        this.#inboxRecovery.observe(sid, items),
       diagnostic,
     };
     this.transcript = new Transcript(transcriptOptions);
@@ -983,6 +999,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
     this.#retainedSessions = retainedSessions;
     const { config } = this;
     this.transcript.start();
+    this.#inboxRecovery.start();
     this.catalogs?.start();
     // The typed members declare themselves; these extra names are report feeds.
     config.report.status({
@@ -1035,6 +1052,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
     this.#errors.reset();
     await this.catalogs?.stop();
     await stream;
+    await this.#inboxRecovery.stop();
     this.#activityReviewGuard?.cancel();
     this.#activityReviewGuard = undefined;
     await this.#activityReview;
@@ -1751,6 +1769,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
     const native = ids.decode(id);
     this.#refresh?.forget(`session:${native}`);
     this.#metadataRefresh.delete(native);
+    this.#inboxRecovery.retire(native);
     this.pending.retireSession(native);
     await Promise.all([history, transcript]);
     if (generation !== this.#generation) return;
@@ -2127,6 +2146,15 @@ export class OpencodeV2ServerAdapter implements Adapter {
               });
             }
           }
+          for (const raw of sessions) {
+            if (
+              !active[raw.id] && !this.#shells.busy(raw.id) &&
+              !this.pending.hasActiveForSession(raw.id) &&
+              raw.outcome === "succeeded"
+            ) {
+              this.#inboxRecovery.inspect(raw.id, DEFAULT_AUTO_WAKE_GRACE_MS);
+            }
+          }
           // Request ownership still changes when its session metadata read is
           // unavailable or its native location disappears from the loaded inventory.
           for (const entry of this.#cache.entries()) {
@@ -2378,6 +2406,38 @@ export class OpencodeV2ServerAdapter implements Adapter {
       return;
     }
     if (typeof sid !== "string" || sid === "global") return;
+    if (
+      event.type === "session.inbox.enqueued" &&
+      typeof event.data.inboxID === "string"
+    ) {
+      const item = event.data.item && typeof event.data.item === "object" &&
+          !Array.isArray(event.data.item)
+        ? event.data.item as Record<string, unknown>
+        : undefined;
+      if (
+        item?.type === "user" && item?.delivery === "steer" &&
+        !this.#running.has(sid) && !this.#shells.busy(sid)
+      ) {
+        this.#inboxRecovery.schedule(
+          sid,
+          event.data.inboxID,
+          event.created ?? Date.now(),
+        );
+      }
+    } else if (
+      (event.type === "session.inbox.delivered" ||
+        event.type === "session.inbox.cancelled") &&
+      typeof event.data.inboxID === "string"
+    ) {
+      this.#inboxRecovery.settled(sid, event.data.inboxID);
+    } else if (
+      event.type === "session.revert.staged" ||
+      event.type === "session.execution.started" ||
+      event.type === "session.execution.interrupted" ||
+      event.type === "session.execution.failed"
+    ) {
+      this.#inboxRecovery.cancel(sid);
+    }
     if (
       event.type === "session.compaction.ended" &&
       this.#completionCandidates.has(ids.encode(sid))
@@ -2774,6 +2834,13 @@ export class OpencodeV2ServerAdapter implements Adapter {
     );
     if (!live()) return;
     this.#confirmCompletion(entry.id, client, signal);
+    if (
+      event.type === "session.execution.succeeded" &&
+      !this.#running.has(sid) && !this.#shells.busy(sid) &&
+      raw.outcome === "succeeded"
+    ) {
+      this.#inboxRecovery.inspect(sid, DEFAULT_AUTO_WAKE_GRACE_MS);
+    }
     if (value.projects) {
       this.#queueProjects(
         [raw.location.directory, ...(previous ? [previous.directory] : [])],

@@ -740,6 +740,22 @@ export class V2Pending {
       };
     }
   }
+  /** True while this native session has any non-stale pending permission or form. */
+  hasActiveForSession(nativeSessionID: string): boolean {
+    for (const [id, { request }] of this.#permissions) {
+      if (
+        !this.#stalePermissions.has(id) &&
+        ids.decode(request.sessionID) === nativeSessionID
+      ) return true;
+    }
+    for (const { native } of this.#forms.values()) {
+      if (native === nativeSessionID) return true;
+    }
+    for (const { raw } of this.#unlocated.values()) {
+      if (raw.sessionID === nativeSessionID) return true;
+    }
+    return false;
+  }
   #acceptLive(location: Location | undefined, input: Unlocated): void {
     const { kind, raw } = input;
     const key = `${kind}:${raw.id}`;

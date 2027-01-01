@@ -117,6 +117,7 @@ import { opencodeV2SessionID as ids } from "./ids.ts";
 import { sessionEventSequence, type V2Event } from "./stream.ts";
 import { revertSession } from "./session-actions.ts";
 import { AgentColors } from "./agent-colors.ts";
+import type { NativeInboxItem } from "./inbox-recovery.ts";
 import {
   alignedPageTurns,
   nativeMessageFact,
@@ -1056,6 +1057,10 @@ export class Transcript {
         recoveredFailure?(
           id: string,
           failure: PublicFailure,
+        ): void;
+        onInboxObserved?(
+          sessionID: string,
+          items: readonly NativeInboxItem[],
         ): void;
       }
       & ({
@@ -3040,6 +3045,9 @@ export class Transcript {
           }];
         }
         const queued = inbox.state === "available" ? inbox.items : [];
+        if (queued.length > 0) {
+          this.options.onInboxObserved?.(ids.decode(id), queued);
+        }
         const nextOrder = Math.max(0, ...items.map((m) => m.sourceOrder ?? 0));
         for (
           const message of [
