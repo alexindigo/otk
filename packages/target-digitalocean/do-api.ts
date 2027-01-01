@@ -635,7 +635,11 @@ export class DigitalOceanApiClient {
     return entries;
   }
 
-  async getSnapshot(token: string, id: string, signal?: AbortSignal) {
+  async getSnapshot(
+    token: string,
+    id: string,
+    signal?: AbortSignal,
+  ): Promise<DigitalOceanSnapshot | undefined> {
     const result = await this.#request(
       "GET",
       `/snapshots/${encodeURIComponent(id)}`,
@@ -656,7 +660,10 @@ export class DigitalOceanApiClient {
     return snapshot;
   }
 
-  listVolumeSnapshots(token: string, signal?: AbortSignal) {
+  listVolumeSnapshots(
+    token: string,
+    signal?: AbortSignal,
+  ): Promise<readonly DigitalOceanSnapshot[]> {
     const endpoint = this.#endpoint("/snapshots");
     endpoint.searchParams.set("resource_type", "volume");
     return this.#list(token, endpoint, "snapshots", isSnapshot, signal);
@@ -666,7 +673,7 @@ export class DigitalOceanApiClient {
     token: string,
     body: DigitalOceanCreateVolumeRequest,
     signal?: AbortSignal,
-  ) {
+  ): Promise<DigitalOceanVolume> {
     const result = await this.#request("POST", "/volumes", token, {
       body,
       signal,
@@ -674,7 +681,11 @@ export class DigitalOceanApiClient {
     return parseResource(result.data, "volume", isVolume);
   }
 
-  async getVolume(token: string, id: string, signal?: AbortSignal) {
+  async getVolume(
+    token: string,
+    id: string,
+    signal?: AbortSignal,
+  ): Promise<DigitalOceanVolume | undefined> {
     const result = await this.#request(
       "GET",
       `/volumes/${encodeURIComponent(id)}`,
@@ -707,7 +718,7 @@ export class DigitalOceanApiClient {
       readonly region: string;
     },
     signal?: AbortSignal,
-  ) {
+  ): Promise<DigitalOceanAction> {
     const result = await this.#request(
       "POST",
       `/volumes/${encodeURIComponent(id)}/actions`,
@@ -746,7 +757,7 @@ export class DigitalOceanApiClient {
     id: string,
     body: { readonly name: string; readonly tags: readonly string[] },
     signal?: AbortSignal,
-  ) {
+  ): Promise<DigitalOceanSnapshot> {
     const result = await this.#request(
       "POST",
       `/volumes/${encodeURIComponent(id)}/snapshots`,
@@ -768,7 +779,11 @@ export class DigitalOceanApiClient {
     );
   }
 
-  async listVolumesByTag(token: string, tag: string, signal?: AbortSignal) {
+  async listVolumesByTag(
+    token: string,
+    tag: string,
+    signal?: AbortSignal,
+  ): Promise<DigitalOceanVolume[]> {
     // The volumes endpoint documents name/region filters, not a tag filter.
     const volumes = await this.#list(
       token,

@@ -92,7 +92,13 @@ export class V2Shells {
   keys(sessionID: string): string[] {
     return [...(this.#bySession.get(sessionID)?.keys() ?? [])];
   }
-  items(sessionID: string) {
+  items(sessionID: string): {
+    id: string;
+    kind: "shell";
+    label: string;
+    title: string;
+    startedAt: number;
+  }[] {
     return [...(this.#bySession.get(sessionID)?.values() ?? [])]
       .map((shell) => ({
         id: shell.id,

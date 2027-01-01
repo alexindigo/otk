@@ -7,3 +7,4 @@ state_rootless
 state_podman volume exists "$state_cache" || state_die 'Cache missing; run scripts/install-hooks.sh.'
 state_stage "$(git write-tree)"
 state_run none task --node-modules-dir=none lint:state || state_die 'Check failed; see diagnostics above. Re-run scripts/install-hooks.sh if the image or parser cache is missing.'
+state_check_staged || state_die 'Staged formatting or lint failed; see diagnostics above.'
