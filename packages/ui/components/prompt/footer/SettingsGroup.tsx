@@ -47,7 +47,11 @@ export default function SettingsGroup(props: {
         <AgentPicker {...props.agent} />
       </PickerSlot>
       <Show when={props.effort}>
-        {(effort) => <EffortControl {...effort()} />}
+        {(effort) => (
+          <PickerSlot kind="effort">
+            <EffortControl {...effort()} />
+          </PickerSlot>
+        )}
       </Show>
       <Show when={props.owner}>
         {(owner) => (

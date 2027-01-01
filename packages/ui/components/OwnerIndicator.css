@@ -8,6 +8,12 @@
   color: var(--otk-fg-3);
   flex: none;
 }
+.otk-owner-indicator:not(.is-small) {
+  justify-content: center;
+  min-inline-size: var(--control-size);
+  block-size: var(--control-size);
+  padding: 0 var(--space-1);
+}
 .otk-owner-artwork:is([data-owner-kind="host-custom"], [data-owner-kind="container-custom"]) {
   color: var(--otk-accent-text);
 }
@@ -15,10 +21,6 @@
   display: inline-flex;
   align-items: center;
   gap: var(--space-1);
-}
-.otk-owner-artwork > svg {
-  inline-size: auto;
-  block-size: var(--text-heading);
 }
 .otk-owner-artwork[data-small] > svg {
   inline-size: auto;

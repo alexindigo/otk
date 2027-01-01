@@ -4,15 +4,11 @@ import "./pickers.css" with { type: "text" };
 
 /** The agent slot yields first when the settings group runs out of room. */
 export default function PickerSlot(props: {
-  kind: "mode" | "agent";
+  kind: "mode" | "agent" | "effort";
   children: Element;
 }) {
   return (
-    <div
-      class={props.kind === "mode"
-        ? "otk-composer-mode-slot"
-        : "otk-composer-agent-slot"}
-    >
+    <div class={`otk-composer-${props.kind}-slot`}>
       {props.children}
     </div>
   );

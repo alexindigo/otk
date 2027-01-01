@@ -26,32 +26,57 @@ function composerIconGeometry(group: HTMLElement): string[] {
   const icons = slots.flatMap((slot) =>
     Array.from(slot.querySelectorAll<SVGElement>("svg.otk-chrome-icon"))
   );
-  const center = icons[0].getBoundingClientRect();
   const errors: string[] = [];
-  for (const slot of slots) {
+  for (const [index, slot] of slots.entries()) {
     const box = slot.getBoundingClientRect();
     if (
-      Math.abs(box.width - shield.width) > 0.5 ||
-      Math.abs(box.height - shield.height) > 0.5 ||
-      Math.abs(box.width - box.height) > 0.5
-    ) errors.push("icon slot does not match the shared square control size");
+      box.width < shield.width || box.height !== shield.height
+    ) {
+      errors.push(
+        "icon slot must fit its content at the shared control height",
+      );
+    }
     if (slot.querySelectorAll("svg.otk-chrome-icon").length !== 1) {
       errors.push("icon slot must contain exactly one chrome icon");
     }
+    for (const child of Array.from(slot.querySelectorAll("*"))) {
+      if (
+        child.closest(".otk-popover-panel, [hidden]") ||
+        !child.getClientRects().length
+      ) continue;
+      const bounds = child.getBoundingClientRect();
+      if (
+        bounds.left < box.left || bounds.right > box.right ||
+        bounds.top < box.top || bounds.bottom > box.bottom
+      ) errors.push(`icon slot ${index} has overflowing ${child.tagName}`);
+    }
+    const adjacent = slots[index + 1]?.getBoundingClientRect();
+    if (
+      adjacent && box.left < adjacent.right && adjacent.left < box.right &&
+      box.top < adjacent.bottom && adjacent.top < box.bottom
+    ) errors.push("adjacent icon slots overlap");
   }
   for (const icon of icons) {
     const box = icon.getBoundingClientRect();
+    const slot = icon.closest(".otk-composer-icon-slot")!
+      .getBoundingClientRect();
     if (
       Math.abs(box.width - 16) > 0.5 ||
-      Math.abs(box.height - 16) > 0.5 ||
-      Math.abs(box.width - center.width) > 0.5 ||
-      Math.abs(box.height - center.height) > 0.5
+      Math.abs(box.height - 16) > 0.5
     ) errors.push("chrome icon dimensions differ from the shared 16x16 size");
     if (
       Math.abs(
-        box.top + box.height / 2 - (center.top + center.height / 2),
+        box.top + box.height / 2 - (slot.top + slot.height / 2),
       ) > 0.5
     ) errors.push("chrome icon vertical centerlines differ");
+    for (const other of icons) {
+      const peer = other.getBoundingClientRect();
+      if (
+        box.top < peer.bottom && peer.top < box.bottom &&
+        Math.abs(box.top + box.height / 2 - (peer.top + peer.height / 2)) >
+          0.5
+      ) errors.push("chrome icons on the same row have different centerlines");
+    }
   }
   if (group.querySelector("button.otk-plugin-control span svg")) {
     errors.push("plugin icon has an intermediate span wrapper");
@@ -155,18 +180,16 @@ for (
       owner ? 1 : 0,
     );
     await expect(context.locator(".otk-plugin-control")).toHaveCount(controls);
-    if (controls <= 1) {
-      await expect(context.locator(".otk-composer-icon-slot")).toHaveCount(
-        1 + Number(owner) + controls,
-      );
-      await expect(
-        context.locator("button.otk-plugin-control > svg.otk-chrome-icon"),
-      )
-        .toHaveCount(controls);
-      await expect.poll(() => context.evaluate(composerIconGeometry)).toEqual(
-        [],
-      );
-    }
+    await expect(context.locator(".otk-composer-icon-slot")).toHaveCount(
+      1 + Number(owner) + controls,
+    );
+    await expect(
+      context.locator("button.otk-plugin-control > svg.otk-chrome-icon"),
+    )
+      .toHaveCount(controls);
+    await expect.poll(() => context.evaluate(composerIconGeometry)).toEqual(
+      [],
+    );
     await expect(context.getByRole("button", { name: /More/ })).toHaveCount(0);
     await expect.poll(() =>
       context.evaluate((group, controlCount) => {
