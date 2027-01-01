@@ -89,6 +89,44 @@ class FakeWorker extends EventTarget implements PluginWorker {
     this.terminated = true;
   }
 }
+async function requestFixture(
+  rpc: NonNullable<ConstructorParameters<typeof PluginHost>[0]["rpc"]> = () =>
+    undefined,
+) {
+  const state = await tempDir("plugin-requests-"),
+    builtins = join(state, "builtins");
+  await writePlugin(builtins);
+  const catalog = new PluginCatalog(state, builtins), clock = new Clock();
+  const workers: FakeWorker[] = [], observer = statusObserver();
+  const host = new PluginHost({
+    catalog,
+    clock,
+    ...observer,
+    rpc,
+    workerFactory() {
+      const worker = new FakeWorker();
+      workers.push(worker);
+      return worker;
+    },
+  });
+  const entry = (await catalog.discover())[0];
+  await host.start(entry);
+  await observer.next("ready");
+  return {
+    host,
+    clock,
+    workers,
+    observer,
+    entry,
+    async [Symbol.asyncDispose]() {
+      await host.close();
+      assertEquals(clock.timers.size, 0);
+    },
+  };
+}
+function requestMessages(worker: FakeWorker) {
+  return worker.messages.filter((message) => message.type === "request");
+}
 function statusObserver(): {
   changed(status: PluginStatus): void;
   next(status: PluginStatus["status"]): Promise<void>;
@@ -129,6 +167,34 @@ Deno.test("RPC boundary rejects malformed envelopes and undeclared capabilities"
   );
   assert(!validWorkerMessage(null));
   assert(!validWorkerMessage({ type: "probe-result", positive: true }));
+  assert(validWorkerMessage({ type: "response", id: 1, ok: true, value: 1 }));
+  assert(
+    validWorkerMessage({
+      type: "response",
+      id: 1,
+      ok: false,
+      error: "real error",
+    }),
+  );
+  assert(!validWorkerMessage({ type: "response", id: 1, ok: false }));
+  assert(
+    !validWorkerMessage({
+      type: "response",
+      id: 1,
+      ok: false,
+      error: "x".repeat(1001),
+    }),
+  );
+  assert(
+    !validWorkerMessage({
+      type: "rpc",
+      id: 1,
+      callbackID: 2,
+      requestID: 3,
+      operation: "data.get",
+      args: [],
+    }),
+  );
   validateSessionValue({ a: true });
   assertThrows(() => validateSessionValue(undefined), TypeError);
   assertThrows(() => validateSessionValue("x".repeat(16 * 1024)), TypeError);
@@ -140,6 +206,36 @@ Deno.test("RPC boundary rejects malformed envelopes and undeclared capabilities"
     manifest,
   );
   validateRpc("diagnostics.warn", ["hello"], manifest);
+  validateRpc("data.get", [{ kind: "global" }, "k"], manifest);
+  validateRpc("data.set", [{ kind: "project", projectKey: "/p" }, "k", 1, {
+    expectedRevision: 0,
+  }], manifest);
+  validateRpc("data.delete", [{ kind: "global" }, "k", undefined], manifest);
+  validateRpc(
+    "data.list",
+    [{ kind: "global" }, undefined, undefined],
+    manifest,
+  );
+  validateRpc(
+    "data.batch",
+    [{ kind: "global" }, [{ op: "delete", key: "k" }]],
+    manifest,
+  );
+  for (
+    const [operation, args] of [
+      ["data.get", [{ kind: "project", projectKey: "" }, "k"]],
+      ["data.get", [{ kind: "global", projectKey: "spoof" }, "k"]],
+      ["data.get", [{ kind: "global" }, ""]],
+      ["data.get", [{ kind: "global" }, "nul\0"]],
+      ["data.set", [{ kind: "global" }, "k", undefined, undefined]],
+      ["data.set", [{ kind: "global" }, "k", 1, { expectedRevision: -1 }]],
+      ["data.delete", [{ kind: "global" }, "k", { unknown: true }]],
+      ["data.list", [{ kind: "global" }, "", 501]],
+      ["data.batch", [{ kind: "global" }, "not-array"]],
+    ] as const
+  ) {
+    assertThrows(() => validateRpc(operation, [...args], manifest), TypeError);
+  }
   validateRpc("actions.commitStopDecision", [{
     sessionID: "s",
     occurrenceToken: "t",
@@ -189,6 +285,379 @@ Deno.test("RPC boundary rejects malformed envelopes and undeclared capabilities"
     import: false,
     read: ["/entry", "/plugin"],
   });
+});
+
+test("requests serialize FIFO independently of supervision, starting each timeout only on dequeue", async () => {
+  await using f = await requestFixture();
+  const worker = f.workers[0];
+  const first = f.host.request("builtin", "example", "panel", "first", 1, {
+    timeoutMs: 100,
+  });
+  const second = f.host.request("builtin", "example", "render", "second", 2, {
+    timeoutMs: 10,
+  });
+  assertEquals(requestMessages(worker).map((message) => message.name), [
+    "first",
+  ]);
+  await f.host.dispatch("builtin", "example", "session.settled", {}, "s");
+  f.clock.advance(90);
+  worker.send({
+    type: "response",
+    id: requestMessages(worker)[0].id,
+    ok: true,
+    value: "one",
+  });
+  assertEquals(await first, "one");
+  assertEquals(requestMessages(worker).map((message) => message.name), [
+    "first",
+    "second",
+  ]);
+  f.clock.advance(9);
+  worker.send({
+    type: "response",
+    id: requestMessages(worker)[1].id,
+    ok: true,
+    value: "two",
+  });
+  assertEquals(await second, "two");
+  assertEquals(f.host.statuses()[0].status, "ready");
+});
+
+test("request kind defaults use independent deadlines and nested RPC never arms supervision silence", async () => {
+  const gate = Promise.withResolvers<void>();
+  await using f = await requestFixture(() => gate.promise);
+  const worker = f.workers[0];
+  for (
+    const [kind, timeoutMs] of [["render", 5_000], ["panel", 30_000], [
+      "tool",
+      600_000,
+    ]] as const
+  ) {
+    const work = f.host.request("builtin", "example", kind, "echo", null);
+    const request = requestMessages(worker).at(-1)!;
+    assert(
+      [...f.clock.timers.values()].some((timer) =>
+        timer.at === f.clock.now() + timeoutMs
+      ),
+    );
+    if (kind === "tool") {
+      worker.send({
+        type: "rpc",
+        id: 100,
+        requestID: request.id,
+        operation: "data.get",
+        args: [{ kind: "global" }, "k"],
+      });
+      f.clock.advance(20_000);
+      assertEquals(f.host.statuses()[0].status, "ready");
+      gate.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+    worker.send({ type: "response", id: request.id, ok: true, value: kind });
+    assertEquals(await work, kind);
+  }
+});
+
+test("queued and in-flight abort advance immediately and fence late and already-waiting request RPCs", async () => {
+  const entered = Promise.withResolvers<void>(),
+    gate = Promise.withResolvers<void>();
+  const effects: string[] = [];
+  await using f = await requestFixture(async (_method, _args, authority) => {
+    entered.resolve();
+    await gate.promise;
+    if (authority.current()) effects.push("effect");
+  });
+  const worker = f.workers[0],
+    inFlight = new AbortController(),
+    queued = new AbortController();
+  const first = f.host.request("builtin", "example", "panel", "first", null, {
+    signal: inFlight.signal,
+  });
+  const rejectedFirst = assertRejects(() => first, DOMException, "aborted");
+  const second = f.host.request("builtin", "example", "tool", "second", null, {
+    signal: queued.signal,
+  });
+  const rejectedSecond = assertRejects(() => second, DOMException, "aborted");
+  const third = f.host.request("builtin", "example", "render", "third", null);
+  queued.abort();
+  await rejectedSecond;
+  assertEquals(requestMessages(worker).length, 1);
+  const id = requestMessages(worker)[0].id;
+  worker.send({
+    type: "rpc",
+    id: 100,
+    requestID: id,
+    operation: "data.get",
+    args: [{ kind: "global" }, "k"],
+  });
+  await entered.promise;
+  inFlight.abort();
+  await rejectedFirst;
+  assertEquals(requestMessages(worker).map((message) => message.name), [
+    "first",
+    "third",
+  ]);
+  gate.resolve();
+  await Promise.resolve();
+  worker.send({
+    type: "rpc",
+    id: 101,
+    requestID: id,
+    operation: "data.set",
+    args: [{ kind: "global" }, "k", 1, undefined],
+  });
+  assertEquals(effects, []);
+  assertEquals(
+    worker.messages.find((message) =>
+      message.type === "reply" && message.id === 101
+    ),
+    {
+      type: "reply",
+      id: 101,
+      ok: false,
+      value: "Plugin request cancelled or timed out",
+    },
+  );
+  worker.send({ type: "response", id, ok: true, value: "discard" });
+  worker.send({
+    type: "rpc",
+    id: 102,
+    requestID: id,
+    operation: "data.get",
+    args: [{ kind: "global" }, "k"],
+  });
+  assertEquals(effects, []);
+  worker.send({
+    type: "response",
+    id: requestMessages(worker)[1].id,
+    ok: true,
+    value: "third",
+  });
+  assertEquals(await third, "third");
+  const aborted = AbortSignal.abort();
+  const error = await assertRejects(() =>
+    f.host.request("builtin", "example", "panel", "never", null, {
+      signal: aborted,
+    })
+  );
+  assert(error instanceof DOMException);
+  assertEquals(error.name, "AbortError");
+});
+
+test("non-restarting timeouts free the lane, reject late RPCs, and retirement rejects all pending requests", async () => {
+  let calls = 0;
+  await using f = await requestFixture(() => {
+    calls++;
+  });
+  const worker = f.workers[0];
+  const first = f.host.request("builtin", "example", "panel", "slow", null, {
+    timeoutMs: 5,
+  });
+  const timedOut = assertRejects(
+    () => first,
+    Error,
+    "Plugin request timed out",
+  );
+  const second = f.host.request("builtin", "example", "tool", "next", null);
+  const retired = assertRejects(() => second, Error, "retired");
+  f.clock.advance(5);
+  await timedOut;
+  assertEquals(requestMessages(worker).map((message) => message.name), [
+    "slow",
+    "next",
+  ]);
+  worker.send({
+    type: "rpc",
+    id: 9,
+    requestID: requestMessages(worker)[0].id,
+    operation: "data.get",
+    args: [{ kind: "global" }, "k"],
+  });
+  assertEquals(calls, 0);
+  const queued = Array.from(
+    { length: 32 },
+    (_, i) => f.host.request("builtin", "example", "panel", String(i), null),
+  );
+  const rejected = queued.map((work) =>
+    assertRejects(() => work, Error, "retired")
+  );
+  await assertRejects(
+    () => f.host.request("builtin", "example", "panel", "overflow", null),
+    Error,
+    "queue is full",
+  );
+  await f.host.stop("builtin", "example");
+  await retired;
+  await Promise.all(rejected);
+  assert(worker.terminated);
+});
+
+test("render timeout immediately restarts without crash backoff, memoizes only 64 failures and resets on digest/policy change", async () => {
+  await using f = await requestFixture();
+  for (let i = 0; i < 65; i++) {
+    const worker = f.workers.at(-1)!;
+    const work = f.host.request("builtin", "example", "render", "hang", i, {
+      timeoutMs: 1,
+      restartOnTimeout: true,
+      failureKey: String(i),
+    });
+    const rejected = assertRejects(() => work, Error, "timed out");
+    const queued = f.host.request(
+      "builtin",
+      "example",
+      "panel",
+      "queued",
+      null,
+    );
+    const retired = assertRejects(() => queued, Error, "retired");
+    f.clock.advance(1);
+    await rejected;
+    await retired;
+    assert(worker.terminated);
+    await f.observer.next("ready");
+    assertEquals(f.workers.length, i + 2);
+  }
+  await assertRejects(
+    () =>
+      f.host.request("builtin", "example", "render", "hang", null, {
+        failureKey: "64",
+      }),
+    Error,
+    "previously timed out",
+  );
+  const evicted = f.host.request("builtin", "example", "render", "ok", null, {
+    failureKey: "0",
+  });
+  const worker = f.workers.at(-1)!;
+  worker.send({
+    type: "response",
+    id: requestMessages(worker).at(-1)!.id,
+    ok: true,
+    value: "evicted",
+  });
+  assertEquals(await evicted, "evicted");
+  await Deno.writeTextFile(
+    join(f.entry.directory, "changed.txt"),
+    "new digest",
+  );
+  worker.onmessageerror?.(new MessageEvent("messageerror"));
+  assertEquals(f.host.statuses()[0].retryAt, f.clock.now() + 5000);
+  f.clock.advance(5000);
+  await f.observer.next("ready");
+  const fresh = f.host.request("builtin", "example", "render", "ok", null, {
+    failureKey: "64",
+  });
+  f.workers.at(-1)!.send({
+    type: "response",
+    id: requestMessages(f.workers.at(-1)!).at(-1)!.id,
+    ok: true,
+  });
+  await fresh;
+  await f.host.stop("builtin", "example");
+  await f.host.start(f.entry);
+  await f.observer.next("ready");
+  assertEquals(f.host.statuses()[0].status, "ready");
+});
+
+test("real Worker routes all request kinds, preserves bounded errors and duplicate/unsubscribe contracts without crashing", async () => {
+  const state = await tempDir("plugin-real-requests-"),
+    builtins = join(state, "builtins");
+  await writePlugin(
+    builtins,
+    "example",
+    `
+    export function activate(ctx) {
+      const echo = input => input;
+      const remove = ctx.renderers.register("removed", echo);
+      remove(); remove();
+      const release = ctx.renderers.register("retained", echo);
+      release();
+      ctx.renderers.register("retained", echo);
+      release();
+      ctx.renderers.register("echo", input => ({ kind: "render", input }));
+      ctx.panel.handle("echo", input => ({ kind: "panel", input }));
+      ctx.tools.register("echo", async input => {
+        await Promise.resolve();
+        await ctx.data.global.get("nested");
+        return { kind: "tool", input };
+      });
+      ctx.panel.handle("error", () => { throw new Error("specific " + "x".repeat(1100)); });
+      ctx.panel.handle("string-error", () => { throw "plain failure"; });
+      ctx.panel.handle("object-error", () => { throw { message: "object failure" }; });
+      let duplicates = 0;
+      for (const register of [ctx.renderers.register, ctx.panel.handle, ctx.tools.register]) {
+        try { register("echo", () => {}); } catch { duplicates++; }
+      }
+      if (duplicates !== 3) throw new Error("Duplicate handlers accepted");
+    }
+  `,
+  );
+  const catalog = new PluginCatalog(state, builtins),
+    observer = statusObserver();
+  const requestIDs: (number | undefined)[] = [];
+  const host = new PluginHost({
+    catalog,
+    ...observer,
+    rpc: () => null,
+    workerFactory(url, options) {
+      const worker = new Worker(url, options);
+      worker.addEventListener("message", ({ data }) => {
+        if (data.type === "rpc") requestIDs.push(data.requestID);
+      });
+      return worker;
+    },
+  });
+  try {
+    await host.start((await catalog.discover())[0]);
+    await observer.next("ready");
+    for (const kind of ["render", "panel", "tool"] as const) {
+      assertEquals(
+        await host.request("builtin", "example", kind, "echo", { n: 1 }),
+        { kind, input: { n: 1 } },
+      );
+    }
+    assertEquals(requestIDs.length, 1);
+    assert(requestIDs[0] !== undefined);
+    assertEquals(
+      await host.request(
+        "builtin",
+        "example",
+        "render",
+        "retained",
+        "registered",
+      ),
+      "registered",
+    );
+    const error = await assertRejects(
+      () => host.request("builtin", "example", "panel", "error", null),
+      Error,
+      "specific ",
+    );
+    assertEquals(error.message.length, 1000);
+    await assertRejects(
+      () => host.request("builtin", "example", "panel", "string-error", null),
+      Error,
+      "plain failure",
+    );
+    await assertRejects(
+      () => host.request("builtin", "example", "panel", "object-error", null),
+      Error,
+      "object failure",
+    );
+    await assertRejects(
+      () => host.request("builtin", "example", "render", "removed", null),
+      Error,
+      "Handler not registered",
+    );
+    assertEquals(
+      await host.request("builtin", "example", "panel", "echo", "alive"),
+      { kind: "panel", input: "alive" },
+    );
+    assertEquals(host.statuses()[0].status, "ready");
+  } finally {
+    await host.close();
+  }
 });
 
 test("real Worker cannot read env, network, outside files, write, run, sys, ffi or outside imports", async () => {

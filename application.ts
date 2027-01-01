@@ -670,7 +670,12 @@ export async function startApplication(
       ledger: promptLedger,
       diagnostic: (cause) => diagnostic("warn", "plugins", cause),
     });
-    sources.push(plugins, plugins.catalogSource, plugins.controlSource);
+    sources.push(
+      plugins,
+      plugins.catalogSource,
+      plugins.controlSource,
+      plugins.dataSource,
+    );
     await plugins.start();
     registerProjectEdit(rpc, backend);
     registerShell(rpc);

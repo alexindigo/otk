@@ -483,6 +483,9 @@ Deno.test("reconcile leaves admitted/unmatched effects pending and preserves que
 });
 
 function serviceFixture() {
+  function unusedPluginAPI(): never {
+    throw new Error("Babysitter must not use request handlers or shared data");
+  }
   const handlers = new Map<string, (event: never) => void | Promise<void>>();
   let record: { value: unknown; revision: number } | null = null;
   const decisions: StopDecision[] = [], warnings: string[] = [];
@@ -494,6 +497,19 @@ function serviceFixture() {
   const ctx: PluginContext = {
     pluginId: "session-babysitter",
     source: "builtin",
+    renderers: { register: unusedPluginAPI },
+    panel: { handle: unusedPluginAPI },
+    tools: { register: unusedPluginAPI },
+    data: {
+      global: {
+        get: unusedPluginAPI,
+        set: unusedPluginAPI,
+        delete: unusedPluginAPI,
+        list: unusedPluginAPI,
+        batch: unusedPluginAPI,
+      },
+      project: unusedPluginAPI,
+    },
     hooks: {
       on(name, handler) {
         handlers.set(name, handler as (event: never) => void | Promise<void>);

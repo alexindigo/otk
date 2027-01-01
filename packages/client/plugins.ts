@@ -24,6 +24,9 @@ export interface PluginControlView extends PluginControlState {
   requested?: boolean;
 }
 export type PluginSettingView = PluginSummary & { requested?: boolean };
+export type PluginDataChange = Extract<PluginsFrame, { t: "plugins.data" }> | {
+  t: "reconnect";
+};
 type Choice =
   | {
     method: "plugins.setEnabled";
@@ -39,6 +42,7 @@ export interface Plugins {
   controls(sessionID: string): readonly PluginControlView[];
   chooseControl(input: Omit<PluginControlReceipt, "revision">): void;
   setEnabled(source: PluginSource, pluginId: string, enabled: boolean): void;
+  onDataChanged(listener: (change: PluginDataChange) => void): () => void;
   receive(frame: ServerFrame): void;
   refresh(): Promise<void>;
   stop(): void;
@@ -108,6 +112,10 @@ export function createPlugins(o: {
   let supported = false, stopped = false;
   let attachedPrincipal: string | undefined;
   let refreshing: { epoch: number; work: Promise<void> } | undefined;
+  const dataListeners = new Set<(change: PluginDataChange) => void>();
+  function dataChanged(change: PluginDataChange): void {
+    for (const listener of dataListeners) listener(change);
+  }
   const publish = () => state.update((draft) => draft.revision++);
   const choices = durableChoices<Choice>({
     storage: o.storage,
@@ -335,8 +343,10 @@ export function createPlugins(o: {
             nextPrincipal,
           );
         }
+        if (supported) dataChanged({ t: "reconnect" });
         void refresh();
       } else if (frame.t === "plugins.snapshot") catalog(frame);
+      else if (frame.t === "plugins.data") dataChanged(frame);
       else if (frame.t === "plugins.controls") {
         state.update((draft) => {
           if (
@@ -379,10 +389,16 @@ export function createPlugins(o: {
       }
     },
     refresh,
+    onDataChanged(listener) {
+      if (stopped) return () => {};
+      dataListeners.add(listener);
+      return () => dataListeners.delete(listener);
+    },
     stop() {
       stopped = true;
       epoch++;
       choices.stop();
+      dataListeners.clear();
     },
   };
 }

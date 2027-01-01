@@ -3,6 +3,75 @@ import type { OtkDb, StoreWrite } from "../db.ts";
 import type { FeatureMigrations } from "../migrations.ts";
 import { parseJson } from "@otk/json";
 
+export type PluginDataScope =
+  | { kind: "global" }
+  | { kind: "project"; projectKey: string };
+export interface PluginDataRecord {
+  value: unknown;
+  revision: number;
+}
+export type PluginDataBatchOp =
+  | { op: "set"; key: string; value: unknown; expectedRevision?: number }
+  | { op: "delete"; key: string; expectedRevision?: number };
+export type PluginDataBatchResult =
+  | { ok: false; code: "conflict"; key: string }
+  | {
+    ok: true;
+    results: (
+      | { key: string; op: "set"; revision: number }
+      | { key: string; op: "delete"; deleted: boolean }
+    )[];
+  };
+function dataText(
+  value: unknown,
+  max: number,
+  empty = false,
+): asserts value is string {
+  if (
+    typeof value !== "string" || (!empty && !value.length) ||
+    value.length > max || value.includes("\0")
+  ) throw new TypeError("Invalid plugin data key");
+}
+function dataPrefix(scope: PluginDataScope): string {
+  if (scope?.kind === "global" && Object.keys(scope).length === 1) {
+    return "data:global:";
+  }
+  if (scope?.kind === "project" && Object.keys(scope).length === 2) {
+    dataText(scope.projectKey, 512);
+    return `data:project:${encodeURIComponent(scope.projectKey)}:`;
+  }
+  throw new TypeError("Invalid plugin data scope");
+}
+function dataKey(scope: PluginDataScope, key: string): string {
+  dataText(key, 200);
+  return dataPrefix(scope) + key;
+}
+function dataRevision(value: number | undefined): void {
+  if (value !== undefined && (!Number.isSafeInteger(value) || value < 0)) {
+    throw new TypeError("Invalid plugin data revision");
+  }
+}
+function dataValue(valueJson: string): unknown {
+  if (
+    typeof valueJson !== "string" ||
+    new TextEncoder().encode(valueJson).length > 64 * 1024
+  ) {
+    throw new TypeError("Plugin data value must be JSON within 64 KiB");
+  }
+  return parseJson(valueJson);
+}
+function dataRecord(raw: string | undefined): PluginDataRecord | null {
+  if (raw === undefined) return null;
+  const record = parseJson<PluginDataRecord>(raw);
+  if (
+    !record || !Object.hasOwn(record, "value") ||
+    !Number.isSafeInteger(record.revision) || record.revision < 1
+  ) {
+    throw new TypeError("Malformed plugin data record");
+  }
+  return record;
+}
+
 export const pluginStorageMigrations: FeatureMigrations = {
   feature: "plugin-storage",
   migrations: [{
@@ -114,6 +183,140 @@ export class PluginStore {
         tx,
       );
       return { ok: true, revision: revision + 1 };
+    }, tx);
+  }
+  getDataInTx(
+    namespace: string,
+    scope: PluginDataScope,
+    key: string,
+    tx: StoreWrite,
+  ): PluginDataRecord | null {
+    return dataRecord(this.getInTx(namespace, dataKey(scope, key), tx));
+  }
+  setDataInTx(
+    namespace: string,
+    scope: PluginDataScope,
+    key: string,
+    valueJson: string,
+    expectedRev: number | undefined,
+    tx: StoreWrite,
+  ): { ok: true; revision: number } | { ok: false; code: "conflict" } {
+    return this.db.write(() => {
+      dataRevision(expectedRev);
+      const value = dataValue(valueJson);
+      const revision = this.getDataInTx(namespace, scope, key, tx)?.revision ??
+        0;
+      if (expectedRev !== undefined && expectedRev !== revision) {
+        return { ok: false, code: "conflict" };
+      }
+      if (!Number.isSafeInteger(revision + 1)) {
+        throw new TypeError("Plugin data revision exhausted");
+      }
+      this.setInTx(
+        namespace,
+        dataKey(scope, key),
+        JSON.stringify({ value, revision: revision + 1 }),
+        tx,
+      );
+      return { ok: true, revision: revision + 1 };
+    }, tx);
+  }
+  deleteDataInTx(
+    namespace: string,
+    scope: PluginDataScope,
+    key: string,
+    expectedRev: number | undefined,
+    tx: StoreWrite,
+  ): { ok: true; deleted: boolean } | { ok: false; code: "conflict" } {
+    return this.db.write(() => {
+      dataRevision(expectedRev);
+      const record = this.getDataInTx(namespace, scope, key, tx);
+      if (
+        expectedRev !== undefined && expectedRev !== (record?.revision ?? 0)
+      ) return { ok: false, code: "conflict" };
+      if (record) this.deleteInTx(namespace, dataKey(scope, key), tx);
+      return { ok: true, deleted: record !== null };
+    }, tx);
+  }
+  listDataInTx(
+    namespace: string,
+    scope: PluginDataScope,
+    prefix = "",
+    limit = 100,
+    tx: StoreWrite,
+  ): Array<PluginDataRecord & { key: string }> {
+    return this.db.write(() => {
+      dataText(prefix, 200, true);
+      if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500) {
+        throw new TypeError("Invalid plugin data list limit");
+      }
+      const base = dataPrefix(scope);
+      return this.scope(namespace).scan({ prefix: base + prefix, limit }).map((
+        row,
+      ) => ({
+        key: row.key.slice(base.length),
+        ...dataRecord(row.value)!,
+      }));
+    }, tx);
+  }
+  batchDataInTx(
+    namespace: string,
+    scope: PluginDataScope,
+    ops: PluginDataBatchOp[],
+    tx: StoreWrite,
+  ): PluginDataBatchResult {
+    return this.db.write(() => {
+      dataPrefix(scope);
+      if (!Array.isArray(ops) || ops.length < 1 || ops.length > 64) {
+        throw new TypeError("Plugin data batch requires 1..64 operations");
+      }
+      const keys = new Set<string>();
+      const prepared = ops.map((op) => {
+        if (!op || (op.op !== "set" && op.op !== "delete")) {
+          throw new TypeError("Invalid plugin data batch operation");
+        }
+        dataKey(scope, op.key);
+        if (keys.has(op.key)) {
+          throw new TypeError("Duplicate key in plugin data batch");
+        }
+        keys.add(op.key);
+        dataRevision(op.expectedRevision);
+        const valueJson = op.op === "set"
+          ? JSON.stringify(op.value)
+          : undefined;
+        if (op.op === "set") dataValue(valueJson!);
+        const record = this.getDataInTx(namespace, scope, op.key, tx);
+        if (
+          op.op === "set" && !Number.isSafeInteger((record?.revision ?? 0) + 1)
+        ) throw new TypeError("Plugin data revision exhausted");
+        return { op, valueJson, record };
+      });
+      for (const { op, record } of prepared) {
+        if (
+          op.expectedRevision !== undefined &&
+          op.expectedRevision !== (record?.revision ?? 0)
+        ) {
+          return { ok: false, code: "conflict", key: op.key };
+        }
+      }
+      const results: Extract<PluginDataBatchResult, { ok: true }>["results"] =
+        [];
+      for (const { op, valueJson, record } of prepared) {
+        if (op.op === "set") {
+          const revision = (record?.revision ?? 0) + 1;
+          this.setInTx(
+            namespace,
+            dataKey(scope, op.key),
+            JSON.stringify({ value: dataValue(valueJson!), revision }),
+            tx,
+          );
+          results.push({ key: op.key, op: "set", revision });
+        } else {
+          if (record) this.deleteInTx(namespace, dataKey(scope, op.key), tx);
+          results.push({ key: op.key, op: "delete", deleted: record !== null });
+        }
+      }
+      return { ok: true, results };
     }, tx);
   }
   scope(namespace: string): {

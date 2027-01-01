@@ -4,6 +4,39 @@ import { dirname, fromFileUrl } from "@std/path";
 
 export const workerEntryURL = new URL("./worker-entry.ts", import.meta.url);
 export const workerEntryDir = dirname(fromFileUrl(workerEntryURL));
+export type {
+  PluginDataBatchOp,
+  PluginDataBatchResult,
+  PluginDataRecord,
+  PluginDataScope,
+} from "@otk/store";
+import type {
+  PluginDataBatchOp,
+  PluginDataBatchResult,
+  PluginDataRecord,
+} from "@otk/store";
+
+export type WorkerRequestKind = "render" | "panel" | "tool";
+export type PluginRequestHandler = (
+  input: unknown,
+) => unknown | Promise<unknown>;
+export interface PluginData {
+  get(key: string): Promise<PluginDataRecord | null>;
+  set(
+    key: string,
+    value: unknown,
+    options?: { expectedRevision?: number },
+  ): Promise<{ ok: true; revision: number } | { ok: false; code: "conflict" }>;
+  delete(
+    key: string,
+    options?: { expectedRevision?: number },
+  ): Promise<{ ok: true; deleted: boolean } | { ok: false; code: "conflict" }>;
+  list(
+    prefix?: string,
+    limit?: number,
+  ): Promise<Array<PluginDataRecord & { key: string }>>;
+  batch(ops: PluginDataBatchOp[]): Promise<PluginDataBatchResult>;
+}
 
 export interface SessionRecord {
   value: unknown;
@@ -84,6 +117,19 @@ export type DecisionResult =
 export interface PluginContext {
   readonly pluginId: string;
   readonly source: PluginSource;
+  readonly renderers: {
+    register(id: string, handler: PluginRequestHandler): () => void;
+  };
+  readonly panel: {
+    handle(method: string, handler: PluginRequestHandler): () => void;
+  };
+  readonly tools: {
+    register(name: string, handler: PluginRequestHandler): () => void;
+  };
+  readonly data: {
+    global: PluginData;
+    project(projectKey: string): PluginData;
+  };
   readonly hooks: {
     on<K extends PluginHook>(
       name: K,
@@ -118,6 +164,11 @@ export interface PluginContext {
   register(disposer: () => void | Promise<void>): void;
 }
 export type WorkerOperation =
+  | "data.get"
+  | "data.set"
+  | "data.delete"
+  | "data.list"
+  | "data.batch"
   | "controls.setTooltipMeta"
   | "sessionData.get"
   | "sessionData.set"
@@ -132,23 +183,38 @@ export type HostMessage =
   }
   | { type: "ping"; id: number }
   | { type: "event"; id: number; hook: PluginHook; payload: unknown }
+  | {
+    type: "request";
+    id: number;
+    kind: WorkerRequestKind;
+    name: string;
+    input: unknown;
+  }
   | { type: "reply"; id: number; ok: boolean; value?: unknown }
   | { type: "deactivate" };
 export type WorkerMessage =
   | { type: "ready" }
   | { type: "pong"; id: number }
   | { type: "done"; id: number; ok: boolean }
+  | { type: "response"; id: number; ok: true; value?: unknown }
+  | { type: "response"; id: number; ok: false; error: string }
   | {
     type: "rpc";
     id: number;
     /** Set by the trusted bootstrap's async callback scope, not session args. */
     callbackID?: number;
+    requestID?: number;
     operation: WorkerOperation;
     args: unknown[];
   }
   | { type: "deactivated" }
   | { type: "failure" };
 const methods = new Set<string>([
+  "data.get",
+  "data.set",
+  "data.delete",
+  "data.list",
+  "data.batch",
   "controls.setTooltipMeta",
   "sessionData.get",
   "sessionData.set",
@@ -172,10 +238,17 @@ export function validWorkerMessage(value: unknown): value is WorkerMessage {
       return Number.isSafeInteger(value.id);
     case "done":
       return Number.isSafeInteger(value.id) && typeof value.ok === "boolean";
+    case "response":
+      return Number.isSafeInteger(value.id) && (value.ok === true ||
+        value.ok === false && typeof value.error === "string" &&
+          value.error.length <= 1000);
     case "rpc":
       return Number.isSafeInteger(value.id) &&
         (value.callbackID === undefined ||
           Number.isSafeInteger(value.callbackID)) &&
+        (value.requestID === undefined ||
+          Number.isSafeInteger(value.requestID)) &&
+        !(value.callbackID !== undefined && value.requestID !== undefined) &&
         methods.has(String(value.operation)) && Array.isArray(value.args);
     default:
       return false;
@@ -188,7 +261,10 @@ export function validateRpc(
   manifest: PluginManifest,
 ): void {
   const [first, second, third] = args;
-  if (method === "diagnostics.warn") {
+  if (method.startsWith("data.")) {
+    validateDataRpc(method, args);
+    return;
+  } else if (method === "diagnostics.warn") {
     if (args.length === 1 && typeof first === "string") return;
   } else if (method === "sessionData.get") {
     if (args.length === 1 && identifier(first)) return;
@@ -229,6 +305,53 @@ export function validateRpc(
     }
   }
   throw new TypeError("Invalid or unauthorized plugin RPC");
+}
+function validateDataRpc(method: WorkerOperation, args: unknown[]): void {
+  const [scope, key, value, options] = args;
+  if (
+    !object(scope) ||
+    !(scope.kind === "global" && Object.keys(scope).length === 1 ||
+      scope.kind === "project" && Object.keys(scope).length === 2 &&
+        typeof scope.projectKey === "string" && !!scope.projectKey.length &&
+        scope.projectKey.length <= 512 && !scope.projectKey.includes("\0"))
+  ) throw new TypeError("Invalid plugin data scope");
+  if (method === "data.batch") {
+    if (args.length === 2 && Array.isArray(key)) return;
+  } else if (method === "data.list") {
+    if (
+      args.length === 3 && (key === undefined || typeof key === "string") &&
+      (value === undefined ||
+        Number.isSafeInteger(value) && Number(value) >= 1 &&
+          Number(value) <= 500)
+    ) return;
+  } else if (
+    typeof key === "string" && key.length > 0 && key.length <= 200 &&
+    !key.includes("\0")
+  ) {
+    if (method === "data.get" && args.length === 2) return;
+    const revisionOptions = method === "data.set" ? options : value;
+    if (
+      (method === "data.set" && args.length === 4 ||
+        method === "data.delete" && args.length === 3) &&
+      (revisionOptions === undefined || object(revisionOptions) &&
+          Object.keys(revisionOptions).every((key) =>
+            key === "expectedRevision"
+          ) &&
+          (revisionOptions.expectedRevision === undefined ||
+            Number.isSafeInteger(revisionOptions.expectedRevision) &&
+              Number(revisionOptions.expectedRevision) >= 0))
+    ) {
+      if (method === "data.set") {
+        const json = JSON.stringify(value);
+        if (
+          json === undefined ||
+          new TextEncoder().encode(json).length > 64 * 1024
+        ) throw new TypeError("Invalid plugin data value");
+      }
+      return;
+    }
+  }
+  throw new TypeError("Invalid plugin data RPC");
 }
 export function validateSessionValue(value: unknown): void {
   const text = JSON.stringify(value);

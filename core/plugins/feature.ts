@@ -32,7 +32,11 @@ import {
 } from "./catalog.ts";
 import { PluginHost, type PluginHostOptions } from "./host.ts";
 import { pluginIDPattern } from "./manifest.ts";
-import { PluginCatalogSource, PluginControlSource } from "./sources.ts";
+import {
+  PluginCatalogSource,
+  PluginControlSource,
+  PluginDataSource,
+} from "./sources.ts";
 import { SupervisionBridge } from "./supervision-bridge.ts";
 import { PluginWorkerActions } from "./worker-actions.ts";
 
@@ -99,6 +103,7 @@ export class PluginFeature implements FrameSource {
   readonly bridge: SupervisionBridge;
   readonly catalogSource: PluginCatalogSource;
   readonly controlSource: PluginControlSource;
+  readonly dataSource: PluginDataSource;
   readonly actions: PluginWorkerActions;
   readonly #sessions = new Map<string, ContentSession>();
   readonly #meta = new Map<string, { lastPingAt?: number }>();
@@ -114,6 +119,7 @@ export class PluginFeature implements FrameSource {
     this.catalog = options.catalog ?? new PluginCatalog(options.statePath);
     this.catalogSource = new PluginCatalogSource(() => this.snapshotCatalog());
     this.controlSource = new PluginControlSource((id) => this.controls(id));
+    this.dataSource = new PluginDataSource();
     this.bridge = new SupervisionBridge({
       policy: this.policy,
       storage: this.storage,
@@ -150,6 +156,17 @@ export class PluginFeature implements FrameSource {
       storage: this.storage,
       ledger,
       bridge: this.bridge,
+      dataChanged: (authority, scope, revision) => {
+        if (!this.#closed) {
+          this.dataSource.publish({
+            t: "plugins.data",
+            source: authority.source,
+            pluginId: authority.pluginId,
+            scope,
+            revision,
+          });
+        }
+      },
       entry: (authority) => this.#entry(authority.source, authority.pluginId),
       session: (id, session) => this.#sessions.set(id, session),
       tooltip: (authority, control, id, meta) => {

@@ -2587,6 +2587,7 @@ export function createServerResources(o: {
     }
     if (
       frame.t === "plugins.snapshot" || frame.t === "plugins.controls" ||
+      frame.t === "plugins.data" ||
       frame.t === "welcome"
     ) {
       plugins(id).receive(frame);

@@ -29,6 +29,7 @@ export interface PluginInstallation {
   manifest: PluginManifest;
   readRoot: string;
   entry?: URL;
+  digest: string;
 }
 interface FileSnapshot {
   path: string;
@@ -157,6 +158,7 @@ export async function prepareUserPlugin(
   const readRoot = await stageFiles(statePath, id, digest, files);
   return {
     source: "user",
+    digest,
     manifest,
     readRoot,
     entry: manifest.runtime?.server
@@ -176,6 +178,7 @@ export async function approveUserPlugin(
     digest,
     installation: {
       source: "user",
+      digest,
       manifest,
       readRoot,
       entry: manifest.runtime?.server
@@ -272,6 +275,7 @@ export class PluginCatalog {
     const manifest = snapshotManifest(files, entry.id);
     return {
       source: "builtin",
+      digest: await digestFiles(files),
       manifest,
       readRoot: entry.directory,
       entry: manifest.runtime?.server
