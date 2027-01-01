@@ -320,6 +320,18 @@ export function isExecutionStoppingRunFailure(
   return context.runStatus?.state === "failed" || !!run.failure;
 }
 
+/** Final source ordinal of a WorkRun in `ordinals`, or -1 when none of its
+ * parts appear in those segments. */
+export function runLastSegmentOrdinal(
+  run: Pick<WorkRun, "partIDs">,
+  ordinals: ReadonlyMap<string, number>,
+): number {
+  return run.partIDs.reduce(
+    (position, id) => Math.max(position, ordinals.get(id) ?? -1),
+    -1,
+  );
+}
+
 /** The shared owner of which failed runs belong outside the chronological steps.
  * Compare against the final part of a grouped run, not its first occurrence.
  * Native bookkeeping is not evidence that the model continued. */
@@ -345,10 +357,8 @@ export function selectExecutionStoppingFailures<T extends WorkRun>(
   }
   return runs.filter((run) => {
     if (!run.failed) return false;
-    const last = run.partIDs.reduce(
-      (position, id) => Math.max(position, ordinals.get(id) ?? -1),
-      -1,
-    );
+    const last = runLastSegmentOrdinal(run, ordinals);
+    if (run.partIDs.length > 0 && last < 0) return false;
     return isExecutionStoppingRunFailure(run, {
       runStatus: context.runStatus,
       hasProseAfter: last >= 0 && lastProse > last,
@@ -639,6 +649,7 @@ export function coalesceSkillStops(
 export function projectReplyTurnPath(input: {
   ownerID: string;
   segments: readonly TranscriptReply["segments"][number][];
+  replySegments?: readonly TranscriptReply["segments"][number][];
   runs?: readonly WorkRun[];
   runStatus?: RunStatus;
   showWorkStrip?: boolean;
@@ -655,9 +666,10 @@ export function projectReplyTurnPath(input: {
   const before: TurnPathStop[] = [];
   const after: TurnPathStop[] = [];
   const stopping = new Set(
-    selectExecutionStoppingFailures(input.runs ?? [], input).map((run) =>
-      run.key
-    ),
+    selectExecutionStoppingFailures(input.runs ?? [], {
+      runStatus: input.runStatus,
+      segments: input.replySegments ?? input.segments,
+    }).map((run) => run.key),
   );
   for (const run of input.runs ?? []) {
     if (run.lane === "thinking" || stopping.has(run.key)) continue;

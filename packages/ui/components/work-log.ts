@@ -161,12 +161,43 @@ export function workRuns(
   return deriveWorkRuns(input, () => now);
 }
 
+/** Project one question-turn slice's work inputs directly from its segments. */
+export function projectSliceWorkInput(
+  reply: Pick<TranscriptReply, "message" | "retryEvidence" | "runStatus">,
+  segments: TranscriptReply["segments"],
+): Pick<
+  RunInput,
+  "parts" | "segments" | "terminal" | "retryEvidence" | "runStatus"
+> {
+  const messageIDs = new Set(segments.map((segment) => segment.messageID));
+  return {
+    parts: segments.flatMap((segment) => segment.parts),
+    segments,
+    terminal: isAssistantTerminal(reply.message),
+    retryEvidence: reply.retryEvidence?.filter((item) =>
+      messageIDs.has(item.messageID)
+    ),
+    runStatus: reply.runStatus,
+  };
+}
+
 /** Share one projection per reply revision; only the live segment reads the clock. */
 export function createWorkModel(
   input: ModelInput,
-): { runs(key: string): WorkRuns | undefined; turns(): string[] } {
+): {
+  runs(key: string): WorkRuns | undefined;
+  sliceRuns(
+    key: string,
+    segments: TranscriptReply["segments"],
+  ): WorkRuns | undefined;
+  turns(): string[];
+} {
   const cache = new WeakMap<
     TranscriptReply,
+    { revision: number; presentation: unknown; value: WorkRuns }
+  >();
+  const sliceCache = new WeakMap<
+    TranscriptReply["segments"],
     { revision: number; presentation: unknown; value: WorkRuns }
   >();
   const runs = (key: string) => {
@@ -198,11 +229,41 @@ export function createWorkModel(
     cache.set(reply, { revision: reply.revision, presentation, value });
     return value;
   };
+  const sliceRuns = (key: string, segments: TranscriptReply["segments"]) => {
+    const reply = input.reply(key);
+    if (
+      !reply || (reply.message.role !== "assistant" &&
+        reply.runStatus?.state !== "failed")
+    ) return;
+    const presentation = input.presentationRevision?.();
+    const cached = sliceCache.get(segments);
+    if (
+      cached?.revision === reply.revision &&
+      Object.is(cached.presentation, presentation)
+    ) return cached.value;
+    const value = deriveWorkRuns(
+      {
+        ...projectSliceWorkInput(reply, segments),
+        presentation: input.presentation,
+        panelPresentation: input.panelPresentation,
+        prepareTool: input.prepareTool,
+      },
+      input.clock.now,
+      input.clock.retain,
+    );
+    sliceCache.set(segments, {
+      revision: reply.revision,
+      presentation,
+      value,
+    });
+    return value;
+  };
   let turnList:
     | { revision: number; presentation: unknown; keys: string[] }
     | undefined;
   return {
     runs,
+    sliceRuns,
     turns() {
       const revision = input.replyRevision?.();
       const presentation = input.presentationRevision?.();
