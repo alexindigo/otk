@@ -1,284 +1,322 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
 import {
+  type Bounds,
+  chooseHelpAlign,
   chooseHelpSide,
+  HELP_SIDES,
+  type HelpSide,
   placeHelp,
   placeHelpWithFallback,
+  POINTER_ANCHOR_HALF_X,
+  POINTER_ANCHOR_HALF_Y,
   popoverGutter,
+  resolveTooltipAnchorBox,
 } from "../components/surface/help-placement.ts";
 
-const viewport = { left: 0, right: 100, top: 0, bottom: 100 };
-const blocked = { left: 10, right: 20, top: 30, bottom: 40 };
-const clear = { left: 20, right: 40, top: 30, bottom: 40 };
+const viewport: Bounds = { left: 0, right: 100, top: 0, bottom: 100 };
+const anchorRect: Bounds = { left: 42, right: 58, top: 40, bottom: 60 };
 
-function measurement(face: typeof clear) {
+function measurement(face: Bounds) {
   return { panel: face, face };
 }
 
-Deno.test("help accepts a clear side and rejects fully blocked placements", () => {
+Deno.test("resolveTooltipAnchorBox uses origin rect for keyboard and cursor-centered box for pointer", () => {
+  const wideRow: Bounds = { left: 130, right: 866, top: 30, bottom: 72 };
+  // Keyboard mode (pointer omitted) preserves the full trigger rect.
+  assertEquals(resolveTooltipAnchorBox(wideRow), {
+    x: 130,
+    y: 30,
+    width: 736,
+    height: 42,
+  });
+
+  // Wide compact row (height 42 <= 56) anchors X at pointer +/- 8 and keeps row Y clear.
+  assertEquals(resolveTooltipAnchorBox(wideRow, { x: 365, y: 51 }), {
+    x: 365 - POINTER_ANCHOR_HALF_X,
+    y: 30,
+    width: POINTER_ANCHOR_HALF_X * 2,
+    height: 42,
+  });
+
+  // Tiny control (height 12) expands vertical span to at least 2 * POINTER_ANCHOR_HALF_Y.
+  const tiny: Bounds = { left: 100, right: 124, top: 50, bottom: 62 };
+  assertEquals(resolveTooltipAnchorBox(tiny, { x: 112, y: 56 }), {
+    x: 112 - POINTER_ANCHOR_HALF_X,
+    y: 56 - POINTER_ANCHOR_HALF_Y,
+    width: POINTER_ANCHOR_HALF_X * 2,
+    height: POINTER_ANCHOR_HALF_Y * 2,
+  });
+
+  // Tall control (height 300 > 56) stays local to the pointer in both X and Y.
+  const tall: Bounds = { left: 100, right: 600, top: 50, bottom: 350 };
+  assertEquals(resolveTooltipAnchorBox(tall, { x: 400, y: 200 }), {
+    x: 400 - POINTER_ANCHOR_HALF_X,
+    y: 200 - POINTER_ANCHOR_HALF_Y,
+    width: POINTER_ANCHOR_HALF_X * 2,
+    height: POINTER_ANCHOR_HALF_Y * 2,
+  });
+});
+
+Deno.test("chooseHelpAlign centers when it fits and clamps at crossed viewport edges", () => {
+  const guttered = { left: 8, right: 1272 };
   assertEquals(
-    chooseHelpSide(viewport, [blocked], (side) => {
-      if (side === "above") return measurement({ ...blocked, top: -1 });
-      return measurement(side === "after" ? clear : blocked);
+    chooseHelpAlign(guttered, { left: 600, right: 616 }, 200),
+    "center",
+  );
+  assertEquals(
+    chooseHelpAlign(guttered, { left: 10, right: 26 }, 200),
+    "start",
+  );
+  assertEquals(
+    chooseHelpAlign(guttered, { left: 1240, right: 1256 }, 200),
+    "end",
+  );
+  assertEquals(
+    chooseHelpAlign({ left: 8, right: 108 }, { left: 50, right: 66 }, 140),
+    "start",
+  );
+});
+
+Deno.test("chooseHelpSide prefers above, flips below, falls back to after/before, and respects anchor/viewport", () => {
+  assertEquals(HELP_SIDES, ["above", "below", "after", "before"]);
+  const sides: Record<HelpSide, Bounds> = {
+    above: { left: 30, right: 70, top: 10, bottom: 30 },
+    below: { left: 30, right: 70, top: 70, bottom: 90 },
+    after: { left: 65, right: 95, top: 40, bottom: 60 },
+    before: { left: 5, right: 35, top: 40, bottom: 60 },
+  };
+  assertEquals(
+    chooseHelpSide(viewport, anchorRect, (side) => measurement(sides[side])),
+    "above",
+  );
+
+  // Near top edge -> flips cleanly to below.
+  assertEquals(
+    chooseHelpSide(viewport, anchorRect, (side) =>
+      measurement(
+        side === "above" ? { ...sides.above, top: -5 } : sides[side],
+      )),
+    "below",
+  );
+
+  // Neither vertical side fits -> falls back to after, then before.
+  assertEquals(
+    chooseHelpSide(viewport, anchorRect, (side) => {
+      if (side === "above") return measurement({ ...sides.above, top: -5 });
+      if (side === "below") return measurement({ ...sides.below, bottom: 105 });
+      return measurement(sides[side]);
     }),
     "after",
   );
   assertEquals(
-    chooseHelpSide(viewport, [blocked], () => measurement(blocked)),
-    undefined,
-  );
-});
-
-Deno.test("2.424: dense controls retain the least-overlapping safe side and bind its geometry", () => {
-  const anchorRect = { left: 45, right: 55, top: 45, bottom: 55 };
-  const faces = {
-    after: { left: 60, right: 80, top: 40, bottom: 60 },
-    before: { left: 20, right: 40, top: 40, bottom: 60 },
-    above: { left: 40, right: 60, top: 20, bottom: 40 },
-    below: { left: 40, right: 60, top: 60, bottom: 80 },
-  };
-  const controls = [
-    faces.after,
-    faces.before,
-    { ...faces.above, right: 41 },
-    faces.below,
-  ].map((rect) => ({
-    checkVisibility: () => true,
-    contains: () => false,
-    getClientRects: () => [rect],
-  }));
-  const anchor = {
-    ownerDocument: {
-      documentElement: { clientWidth: 100, clientHeight: 100 },
-      querySelectorAll: () => controls,
-    },
-    getBoundingClientRect: () => anchorRect,
-    contains: () => false,
-  };
-  const panel = {
-    dataset: { helpSide: "" },
-    contains: () => false,
-    getBoundingClientRect: () =>
-      faces[panel.dataset.helpSide as keyof typeof faces],
-  };
-  const face = { getBoundingClientRect: panel.getBoundingClientRect };
-  assertEquals(
-    placeHelp(
-      panel as unknown as HTMLElement,
-      anchor as unknown as HTMLElement,
-      face as unknown as HTMLElement,
-    ),
-    true,
-  );
-  assertEquals(panel.dataset.helpSide, "above");
-});
-
-Deno.test("help prefers viable inline sides before trying block sides", () => {
-  const faces = {
-    after: { ...clear, left: 90, right: 110 },
-    before: blocked,
-    above: { ...clear, top: 10, bottom: 20 },
-    below: { ...clear, top: 50, bottom: 60 },
-  };
-  const beforeFits = { ...faces, before: clear };
-  const bothFit = { ...beforeFits, after: clear };
-  assertEquals(
-    chooseHelpSide(viewport, [blocked], (side) => measurement(bothFit[side])),
-    "after",
-  );
-  assertEquals(
-    chooseHelpSide(
-      viewport,
-      [blocked],
-      (side) => measurement(beforeFits[side]),
-    ),
+    chooseHelpSide(viewport, anchorRect, (side) => {
+      if (side === "above") return measurement({ ...sides.above, top: -5 });
+      if (side === "below") return measurement({ ...sides.below, bottom: 105 });
+      if (side === "after") return measurement({ ...sides.after, right: 105 });
+      return measurement(sides[side]);
+    }),
     "before",
   );
+
+  // Skips inline strip narrower than its readable face (> 0.5px squeeze).
   assertEquals(
-    chooseHelpSide(viewport, [blocked], (side) => measurement(faces[side])),
-    "above",
+    chooseHelpSide(viewport, anchorRect, (side) => {
+      if (side === "above") return measurement({ ...sides.above, top: -5 });
+      if (side === "below") return measurement({ ...sides.below, bottom: 105 });
+      if (side === "after") {
+        return { panel: { ...sides.after, right: 80 }, face: sides.after };
+      }
+      return measurement(sides[side]);
+    }),
+    "before",
   );
+
+  // Rejects any side overlapping anchorRect.
   assertEquals(
-    chooseHelpSide(
-      viewport,
-      [blocked, faces.above, faces.below],
-      (side) => measurement(faces[side]),
-    ),
-    undefined,
+    chooseHelpSide(viewport, anchorRect, (side) =>
+      measurement(
+        side === "above" ? { ...sides.above, bottom: 45 } : sides[side],
+      )),
+    "below",
+  );
+
+  // Accepts 0.5px subpixel tolerance at viewport edges.
+  assertEquals(
+    chooseHelpSide(viewport, anchorRect, (side) =>
+      measurement(
+        side === "above"
+          ? { left: -0.4, right: 100.4, top: -0.4, bottom: 30 }
+          : sides[side],
+      )),
+    "above",
   );
 });
 
-Deno.test("2.424: fallback preserves clear-side priority and rejects unsafe geometry", () => {
-  const anchor = { left: 45, right: 55, top: 45, bottom: 55 };
-  const above = { left: 30, right: 60, top: 10, bottom: 20 };
-  const below = { left: 30, right: 60, top: 70, bottom: 80 };
+Deno.test("placeHelpWithFallback chooses least-clipped non-overlapping side on tiny viewports and rejects anchor overlap", () => {
+  const tinyViewport: Bounds = { left: 0, right: 80, top: 0, bottom: 80 };
+  const centerAnchor: Bounds = { left: 32, right: 48, top: 32, bottom: 48 };
+  const calls: HelpSide[] = [];
+
+  // Every non-overlapping side overflows slightly; below overflows less than above.
+  const chosen = placeHelpWithFallback(tinyViewport, centerAnchor, (side) => {
+    calls.push(side);
+    if (side === "above") {
+      return measurement({ left: 10, right: 70, top: -15, bottom: 25 });
+    }
+    if (side === "below") {
+      return measurement({ left: 10, right: 70, top: 55, bottom: 85 });
+    }
+    if (side === "after") {
+      return measurement({ left: 55, right: 105, top: 30, bottom: 50 });
+    }
+    return measurement({ left: -25, right: 25, top: 30, bottom: 50 });
+  });
+  assertEquals(chosen, "below");
+  // Caching ensures each side is measured only once across primary + fallback passes.
+  assertEquals(calls, ["above", "below", "after", "before"]);
+
+  // Every side overlaps the anchor -> undefined.
   assertEquals(
     placeHelpWithFallback(
-      viewport,
-      anchor,
-      [anchor, clear],
-      (side) => measurement(side === "above" ? above : clear),
+      tinyViewport,
+      centerAnchor,
+      () => measurement({ left: 30, right: 50, top: 30, bottom: 50 }),
     ),
-    "above",
-  );
-  assertEquals(
-    placeHelpWithFallback(viewport, anchor, [anchor, above, below], (side) => {
-      if (side === "after") return measurement({ ...above, right: 101 });
-      if (side === "before") return measurement(anchor);
-      return measurement(side === "above" ? above : below);
-    }),
-    "above",
-  );
-  assertEquals(
-    placeHelpWithFallback(viewport, anchor, [anchor, above], (side) => {
-      if (side === "above") {
-        return { panel: { ...above, top: -1 }, face: above };
-      }
-      if (side === "after" || side === "before") {
-        return { panel: { ...above, right: 31 }, face: above };
-      }
-      return measurement(anchor);
-    }),
     undefined,
   );
 });
 
-Deno.test("help skips an inline strip narrower than its readable face", () => {
-  assertEquals(
-    chooseHelpSide(viewport, [blocked], (side) => {
-      const face = { ...clear, top: 45, bottom: 55 };
-      return side === "after" || side === "before"
-        ? { panel: { ...face, right: 25 }, face }
-        : measurement(face);
-    }),
-    "above",
-  );
-});
+Deno.test("placeHelp uses pointAnchor when given, measures natural width at start, clamps align, and applies gutter", () => {
+  const wideOrigin: Bounds = { left: 100, right: 900, top: 100, bottom: 140 };
+  const alignSequence: (string | undefined)[] = [];
+  let viewportWidth = 1000;
+  let viewportHeight = 600;
+  let tooltipWidth = 180;
+  let gutterValue = "8px";
+  let anchorBox = { x: 200, y: 100, width: 16, height: 40 };
 
-Deno.test("help binds the chosen side and ignores unpainted controls", () => {
-  const invisible = {
-    checkVisibility: () => false,
-    contains: () => false,
-    getClientRects: () => [clear],
-  };
-  const anchor = {
-    ownerDocument: {
-      documentElement: { clientWidth: 100, clientHeight: 100 },
-      querySelectorAll: () => [invisible],
-    },
-    getBoundingClientRect: () => blocked,
-    contains: () => false,
-  };
-  const panel = {
-    dataset: { helpSide: "" },
-    contains: () => false,
-    getBoundingClientRect: () =>
-      panel.dataset.helpSide === "below" ? clear : blocked,
-  };
-  const face = {
-    getBoundingClientRect: panel.getBoundingClientRect,
-  };
-  assertEquals(
-    placeHelp(
-      panel as unknown as HTMLElement,
-      anchor as unknown as HTMLElement,
-      face as unknown as HTMLElement,
-    ),
-    true,
-  );
-  assertEquals(panel.dataset.helpSide, "below");
-});
-
-Deno.test("help rejects a clear wrapper when its painted card covers the anchor", () => {
-  const above = { left: 10, right: 40, top: 29, bottom: 29 };
-  const coveredAnchor = { ...above, bottom: 35 };
-  const below = { ...clear, top: 50, bottom: 60 };
-  const anchor = {
-    ownerDocument: {
-      documentElement: { clientWidth: 100, clientHeight: 100 },
-      querySelectorAll: () => [],
-    },
-    getBoundingClientRect: () => blocked,
-  };
-  const panel = {
-    dataset: { helpSide: "" },
-    contains: () => false,
-    getBoundingClientRect: () =>
-      panel.dataset.helpSide === "above"
-        ? above
-        : panel.dataset.helpSide === "below"
-        ? below
-        : blocked,
-  };
-  const paintedCard = {
-    getBoundingClientRect: () =>
-      panel.dataset.helpSide === "above"
-        ? coveredAnchor
-        : panel.getBoundingClientRect(),
-  };
-  assertEquals(
-    placeHelp(
-      panel as unknown as HTMLElement,
-      anchor as unknown as HTMLElement,
-      paintedCard as unknown as HTMLElement,
-    ),
-    true,
-  );
-  assertEquals(panel.dataset.helpSide, "below");
-});
-
-Deno.test("help insets viewport bounds by --popover-gutter so edge-hugging inline placements fall through", () => {
-  const rightAnchor = { left: 76, right: 90, top: 30, bottom: 40 };
   const anchor = {
     ownerDocument: {
       defaultView: {
         getComputedStyle: () => ({
           getPropertyValue: (name: string) =>
-            name === "--popover-gutter" ? "8px" : "",
+            name === "--popover-gutter" ? gutterValue : "",
         }),
       },
-      documentElement: { clientWidth: 100, clientHeight: 100 },
-      querySelectorAll: () => [],
+      documentElement: {
+        get clientWidth() {
+          return viewportWidth;
+        },
+        get clientHeight() {
+          return viewportHeight;
+        },
+      },
     },
-    getBoundingClientRect: () => rightAnchor,
-    contains: () => false,
+    getBoundingClientRect: () => wideOrigin,
   };
-  const faces = {
-    // Fits within raw [0, 100], but encroaches into the 8px right gutter (> 92).
-    after: { left: 90, right: 98, top: 30, bottom: 40 },
-    // Fits cleanly within inset [8, 92].
-    before: { left: 20, right: 70, top: 30, bottom: 40 },
-    above: { left: 20, right: 80, top: 10, bottom: 20 },
-    below: { left: 20, right: 80, top: 50, bottom: 60 },
-  };
-  const panel = {
-    dataset: { helpSide: "" },
-    contains: () => false,
-    getBoundingClientRect: () => {
-      const side = panel.dataset.helpSide as keyof typeof faces;
-      return side === "before" && clipsLeft
-        ? { ...faces.before, left: -4 }
-        : faces[side];
+
+  const panel: {
+    dataset: { helpSide?: string; helpAlign?: string };
+    getBoundingClientRect(): Bounds;
+  } = {
+    dataset: {},
+    getBoundingClientRect() {
+      const side = panel.dataset.helpSide as HelpSide;
+      const align = panel.dataset.helpAlign;
+      alignSequence.push(align);
+      const ref = usePointAnchor
+        ? {
+          left: anchorBox.x,
+          right: anchorBox.x + anchorBox.width,
+          top: anchorBox.y,
+          bottom: anchorBox.y + anchorBox.height,
+        }
+        : wideOrigin;
+      const centerX = (ref.left + ref.right) / 2;
+      let left = centerX - tooltipWidth / 2;
+      if (align === "start") left = 8;
+      if (align === "end") left = viewportWidth - 8 - tooltipWidth;
+      if (side === "above") {
+        return {
+          left,
+          right: left + tooltipWidth,
+          top: ref.top - 36,
+          bottom: ref.top - 8,
+        };
+      }
+      if (side === "below") {
+        return {
+          left,
+          right: left + tooltipWidth,
+          top: ref.bottom + 8,
+          bottom: ref.bottom + 36,
+        };
+      }
+      if (side === "after") {
+        return {
+          left: ref.right + 8,
+          right: ref.right + 8 + tooltipWidth,
+          top: ref.top,
+          bottom: ref.top + 28,
+        };
+      }
+      return {
+        left: ref.left - 8 - tooltipWidth,
+        right: ref.left - 8,
+        top: ref.top,
+        bottom: ref.top + 28,
+      };
     },
   };
-  let clipsLeft = false;
-  const face = {
-    getBoundingClientRect: () =>
-      faces[panel.dataset.helpSide as keyof typeof faces],
-  };
+  const face = { getBoundingClientRect: () => panel.getBoundingClientRect() };
+
+  // 1. Centered pointer anchor clears above and removes data-help-align.
+  let usePointAnchor = true;
+  alignSequence.length = 0;
   assertEquals(
     placeHelp(
       panel as unknown as HTMLElement,
       anchor as unknown as HTMLElement,
       face as unknown as HTMLElement,
+      anchorBox,
     ),
     true,
   );
-  assertEquals(panel.dataset.helpSide, "before");
+  assertEquals(panel.dataset.helpSide, "above");
+  assertEquals(panel.dataset.helpAlign, undefined);
+  assertEquals(alignSequence[0], "start");
 
-  // The card fits, but a clipped wrapper disqualifies the whole placement.
-  clipsLeft = true;
-  panel.dataset.helpSide = "";
+  // 2. Near left edge + top edge -> flips below and sets data-help-align="start".
+  anchorBox = { x: 10, y: 12, width: 16, height: 24 };
+  assertEquals(
+    placeHelp(
+      panel as unknown as HTMLElement,
+      anchor as unknown as HTMLElement,
+      face as unknown as HTMLElement,
+      anchorBox,
+    ),
+    true,
+  );
+  assertEquals(panel.dataset.helpSide, "below");
+  assertEquals(panel.dataset.helpAlign, "start");
+
+  // 3. Near right edge -> stays above and sets data-help-align="end".
+  anchorBox = { x: 960, y: 200, width: 16, height: 24 };
+  assertEquals(
+    placeHelp(
+      panel as unknown as HTMLElement,
+      anchor as unknown as HTMLElement,
+      face as unknown as HTMLElement,
+      anchorBox,
+    ),
+    true,
+  );
+  assertEquals(panel.dataset.helpSide, "above");
+  assertEquals(panel.dataset.helpAlign, "end");
+
+  // 4. Omitting pointAnchor falls back to anchor.getBoundingClientRect() (centerX = 500 -> center).
+  usePointAnchor = false;
   assertEquals(
     placeHelp(
       panel as unknown as HTMLElement,
@@ -288,6 +326,56 @@ Deno.test("help insets viewport bounds by --popover-gutter so edge-hugging inlin
     true,
   );
   assertEquals(panel.dataset.helpSide, "above");
+  assertEquals(panel.dataset.helpAlign, undefined);
+
+  // 5. Gutter inset rejects an above placement encroaching on top gutter, flipping to below.
+  usePointAnchor = true;
+  gutterValue = "20px";
+  anchorBox = { x: 500, y: 48, width: 16, height: 24 };
+  assertEquals(
+    placeHelp(
+      panel as unknown as HTMLElement,
+      anchor as unknown as HTMLElement,
+      face as unknown as HTMLElement,
+      anchorBox,
+    ),
+    true,
+  );
+  assertEquals(panel.dataset.helpSide, "below");
+  assertEquals(panel.dataset.helpAlign, undefined);
+
+  // 6. When no safe side exists, clears both dataset attributes and returns false.
+  const blockedPanel = {
+    dataset: { helpSide: "above", helpAlign: "start" } as {
+      helpSide?: string;
+      helpAlign?: string;
+    },
+    getBoundingClientRect: () => ({
+      left: anchorBox.x,
+      right: anchorBox.x + anchorBox.width,
+      top: anchorBox.y,
+      bottom: anchorBox.y + anchorBox.height,
+    }),
+  };
+  const blockedFace = {
+    getBoundingClientRect: () => blockedPanel.getBoundingClientRect(),
+  };
+  assertEquals(
+    placeHelp(
+      blockedPanel as unknown as HTMLElement,
+      anchor as unknown as HTMLElement,
+      blockedFace as unknown as HTMLElement,
+      anchorBox,
+    ),
+    false,
+  );
+  assertEquals(blockedPanel.dataset.helpSide, undefined);
+  assertEquals(blockedPanel.dataset.helpAlign, undefined);
+
+  // 7. popoverGutter token, marginTop fallback, and missing view.
+  viewportWidth = 1000;
+  viewportHeight = 600;
+  tooltipWidth = 180;
   assertEquals(
     popoverGutter(
       panel as unknown as HTMLElement,

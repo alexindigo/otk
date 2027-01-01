@@ -60,6 +60,17 @@ export function anchorBounds(origin: HTMLElement): DOMRect {
   return origin.getBoundingClientRect();
 }
 
+function helpAnchorBox(anchor?: PointAnchor) {
+  return anchor
+    ? {
+      x: anchor.x,
+      y: anchor.y,
+      width: anchor.width ?? 0,
+      height: anchor.height ?? 0,
+    }
+    : undefined;
+}
+
 function resolvePopoverAnchor(anchor?: PopoverAnchor): PointAnchor | undefined {
   if (!anchor || "x" in anchor) return anchor;
   const rightAligned = "bottomRight" in anchor;
@@ -323,7 +334,8 @@ export default function Popover(props: {
       if (current !== invocation) return;
       if (
         !panel.isConnected || !origin.isConnected ||
-        (props.helpPlacement && !placeHelp(panel, origin, face))
+        (props.helpPlacement &&
+          !placeHelp(panel, origin, face, helpAnchorBox(at)))
       ) dismiss(false);
     });
     return true;
@@ -373,7 +385,10 @@ export default function Popover(props: {
         release();
         return;
       }
-      if (props.helpPlacement && (!origin || !placeHelp(panel, origin, face))) {
+      if (
+        props.helpPlacement &&
+        (!origin || !placeHelp(panel, origin, face, helpAnchorBox(at)))
+      ) {
         dismiss(false);
         return;
       }

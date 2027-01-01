@@ -183,6 +183,12 @@
   align-self: start;
   justify-self: anchor-center;
 }
+.otk-popover-tooltip[data-help-align="start"] {
+  justify-self: start;
+}
+.otk-popover-tooltip[data-help-align="end"] {
+  justify-self: end;
+}
 .otk-popover-tooltip[data-help-side="after"] {
   position-area: block-end inline-end;
 }

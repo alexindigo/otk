@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
+import type { TooltipPoint } from "../components/surface/help-placement.ts";
 import {
   createTooltipSession,
   isPassiveTooltipElement,
@@ -58,6 +59,7 @@ function fixture() {
     target?: HTMLElement;
     help?: TooltipHelp;
     reason?: string;
+    point?: TooltipPoint;
   }[] = [];
   const timers = new Map<() => void, number>();
   const watches = new Map<HTMLElement, () => void>();
@@ -83,10 +85,10 @@ function fixture() {
         watches.delete(target);
       };
     },
-    onOpen: (target, help, reason) =>
-      calls.push({ kind: "open", target, help, reason }),
-    onUpdate: (target, help, reason) =>
-      calls.push({ kind: "update", target, help, reason }),
+    onOpen: (target, help, reason, point) =>
+      calls.push({ kind: "open", target, help, reason, point }),
+    onUpdate: (target, help, reason, point) =>
+      calls.push({ kind: "update", target, help, reason, point }),
     onClose: () => calls.push({ kind: "close" }),
   });
   function move(
@@ -452,4 +454,76 @@ Deno.test("tooltip session native closure synchronizes without recursive close a
   f.settle();
   assertEquals(f.kinds(), ["open", "open", "close"]);
   assertEquals(f.timers.size, 0);
+});
+
+Deno.test("tooltip session forwards pointer coordinates for pointer opens/transfers and omits point for keyboard", () => {
+  const f = fixture(), a = new Target("first"), b = new Target("second");
+  f.move(a, false, { x: 140, y: 80 });
+  f.move(a, true, { x: 141, y: 81 });
+  f.settle();
+  assertEquals(f.calls.at(-1), {
+    kind: "open",
+    target: a.element,
+    help: { text: "first" },
+    reason: "pointer",
+    point: { x: 141, y: 81 },
+  });
+
+  f.move(b, false, { x: 320, y: 95 });
+  assertEquals(f.calls.at(-1), {
+    kind: "update",
+    target: b.element,
+    help: { text: "second" },
+    reason: "pointer",
+    point: { x: 320, y: 95 },
+  });
+
+  f.session.dismiss();
+  a.focusVisible = true;
+  f.session.focus(a);
+  assertEquals(f.calls.at(-1), {
+    kind: "open",
+    target: a.element,
+    help: { text: "first" },
+    reason: "keyboard",
+    point: undefined,
+  });
+  f.session.dispose();
+});
+
+Deno.test("tooltip session updates when pointer and keyboard modalities switch on the same target", () => {
+  const f = fixture(), target = new Target("same");
+  target.focusVisible = true;
+  f.session.focus(target);
+  assertEquals(f.calls.at(-1), {
+    kind: "open",
+    target: target.element,
+    help: { text: "same" },
+    reason: "keyboard",
+    point: undefined,
+  });
+
+  f.move(target, false, { x: 250, y: 120 });
+  assertEquals(f.calls.at(-1), {
+    kind: "update",
+    target: target.element,
+    help: { text: "same" },
+    reason: "pointer",
+    point: { x: 250, y: 120 },
+  });
+
+  // Moving on the same target while staying in pointer mode does not churn updates.
+  f.move(target, true, { x: 260, y: 122 });
+  assertEquals(f.kinds(), ["open", "update"]);
+
+  // Switching back from pointer to keyboard on the same target triggers an update with undefined point.
+  f.session.focus(target);
+  assertEquals(f.calls.at(-1), {
+    kind: "update",
+    target: target.element,
+    help: { text: "same" },
+    reason: "keyboard",
+    point: undefined,
+  });
+  f.session.dispose();
 });
