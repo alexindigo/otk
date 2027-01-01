@@ -20,6 +20,10 @@ export default function SettingsGroup(props: {
   effort?: ComponentProps<typeof EffortControl>;
   owner?: ComponentProps<typeof OwnerIndicator>["owner"];
   onOpenDrain?: ComponentProps<typeof OwnerIndicator>["onOpenDrain"];
+  ownerDetails?: ComponentProps<typeof OwnerIndicator>["details"];
+  onManageProviders?: ComponentProps<
+    typeof OwnerIndicator
+  >["onManageProviders"];
   pluginControls?: readonly SessionPluginControl[];
 }) {
   return (
@@ -42,7 +46,12 @@ export default function SettingsGroup(props: {
       </Show>
       <Show when={props.owner}>
         {(owner) => (
-          <OwnerIndicator owner={owner()} onOpenDrain={props.onOpenDrain} />
+          <OwnerIndicator
+            owner={owner()}
+            onOpenDrain={props.onOpenDrain}
+            details={props.ownerDetails}
+            onManageProviders={props.onManageProviders}
+          />
         )}
       </Show>
       <For

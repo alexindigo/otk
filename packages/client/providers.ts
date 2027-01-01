@@ -14,6 +14,7 @@ import {
   type ProviderIntegration,
   type ProviderLocation,
   type ProviderMethod,
+  type ProviderQuotaSnapshot,
   type ProviderStart,
   type ProviderStartResult,
   type RpcMethod,
@@ -29,6 +30,18 @@ import {
   operationFailure,
   type OperationReportPort,
 } from "./failure-features.ts";
+
+export {
+  createOwnerDetails,
+  ownerAuthLabel,
+  type OwnerDetails,
+  type OwnerDetailsView,
+  type OwnerProviderInventory,
+  type OwnerProviderView,
+  type OwnerQuotaWindowView,
+  projectOwnerDetails,
+  quotaResetLabel,
+} from "./owner-details.ts";
 
 interface ProviderSnapshot {
   readonly visible: readonly ProviderRow[];
@@ -784,6 +797,10 @@ function createProviderAccount(
 }
 
 export interface ProviderControls {
+  usage(
+    refresh?: boolean,
+    signal?: AbortSignal,
+  ): Promise<ProviderQuotaSnapshot>;
   list(target: ProviderLocation): ProviderList;
   tools(): ProviderTools;
   refreshTool(id: string): Promise<void>;
@@ -887,6 +904,8 @@ export function createProviderControls(
     toolActions.state.signingOut.includes(toolID);
   let activeWatchReady: (() => Promise<boolean>) | undefined;
   return {
+    usage: (refresh = false, signal) =>
+      rpc.call("providers.usage", { ...toolScope, refresh }, signal),
     tools: () =>
       createProviderTools(
         rpc,

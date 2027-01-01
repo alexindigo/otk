@@ -4,6 +4,28 @@
   flex: none;
   background: var(--otk-border);
 }
+.otk-quota-bar {
+  display: flex;
+  flex: 1;
+  min-inline-size: 0;
+  block-size: var(--space-2);
+  background: var(--otk-border);
+  border-radius: var(--space-1);
+  overflow: hidden;
+  --scalar-quota-color: var(--otk-accent);
+}
+.otk-quota-bar[data-tone="warning"] {
+  --scalar-quota-color: var(--otk-warning);
+}
+.otk-quota-bar[data-tone="danger"] {
+  --scalar-quota-color: var(--otk-danger);
+}
+.otk-quota-bar > .otk-scalar-fill {
+  background: var(--scalar-quota-color);
+}
+:root[data-otk-reduced-colors] .otk-quota-bar {
+  --scalar-quota-color: var(--otk-fg);
+}
 .otk-scalar-fill {
   /* A sole flex item with growth below one takes that fraction of the track. */
   flex: 0 0 0px;

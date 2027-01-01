@@ -7,6 +7,7 @@ import type {
   ProviderConnectionFact,
   ProviderIntegrationFact,
   ProviderMethodFact,
+  ProviderQuotaSnapshot,
   ProvidersCapability as ContractProviders,
   ProviderStartInput,
 } from "@otk/contract";
@@ -33,6 +34,7 @@ import {
   claudeExternalSource,
   isClaudeExternal,
 } from "./claude-external.ts";
+import { mergeProviderAccountIdentity } from "./credential-identity.ts";
 
 /** OTK owns sign-in terminals and probes; V2 uses their observed auth facts. */
 interface ClaudeSignInEvidence {
@@ -304,10 +306,19 @@ export class V2Providers {
     readonly readIdentities?: (
       signal?: AbortSignal,
     ) => Promise<ReadonlyMap<string, ProviderAccountIdentity> | undefined>,
+    readonly readUsage?: (
+      signal: AbortSignal,
+    ) => Promise<ProviderQuotaSnapshot>,
+    readonly readClaudeAccount?: (
+      signal: AbortSignal,
+    ) => Promise<ProviderAccountIdentity | undefined>,
   ) {}
   contract(): ContractProviders {
     const readAgentModels = this.readAgentModels;
     return {
+      ...(this.readUsage && {
+        usage: (_input, call) => callRead(call, this.readUsage!),
+      }),
       list: ({ workspace }, call) =>
         callRead(
           call,
@@ -426,7 +437,7 @@ export class V2Providers {
     safe(async () => {
       const client = this.client();
       const location = directory ? { directory } : undefined;
-      const [integrations, mcp, identities] = await Promise.all([
+      const [integrations, mcp, identities, claudeAccount] = await Promise.all([
         client.read(
           (api) => api.integration.list({ location }),
           signal,
@@ -434,7 +445,12 @@ export class V2Providers {
         ),
         client.read((api) => api.mcp.list({ location }), signal, "interactive"),
         this.#readAccountIdentities(client, signal),
+        this.readClaudeAccount?.(
+          signal ? AbortSignal.any([client.signal, signal]) : client.signal,
+        ).catch(() => undefined),
       ]);
+      signal?.throwIfAborted();
+      client.signal.throwIfAborted();
       const values = new Map(integrations.data.map((row) => [row.id, row]));
       const mcpIDs = new Set<string>();
       const mcpAuth = new Set<string>();
@@ -453,15 +469,43 @@ export class V2Providers {
           values.set(id, result.data);
         }
       }
-      return [...values.values()].map((value) =>
-        summary(
+      return [...values.values()].map((value) => {
+        const fact = summary(
           value,
           mcpIDs.has(value.id),
           mcpAuth.has(value.id),
           this.tools,
           identities,
-        )
-      );
+        );
+        if (value.id === "claude-agent" && claudeAccount) {
+          fact.connections = fact.connections.map((connection) =>
+            connection.method === "external"
+              ? {
+                ...connection,
+                account: mergeProviderAccountIdentity(
+                  connection.account,
+                  claudeAccount,
+                ),
+              }
+              : connection
+          );
+          fact.methods = fact.methods.map((method) =>
+            method.kind === "external" && method.source
+              ? {
+                ...method,
+                source: {
+                  ...method.source,
+                  account: mergeProviderAccountIdentity(
+                    method.source.account,
+                    claudeAccount,
+                  ),
+                },
+              }
+              : method
+          );
+        }
+        return fact;
+      });
     });
   start = (
     input: ProviderStart,

@@ -29,6 +29,11 @@ Deno.test("provider relay preserves every capability and binds the inner receive
     connectionID: "fixture-connection",
   };
   const inner: Required<ProvidersCapability> = {
+    usage(active) {
+      assertStrictEquals(this, inner);
+      assertStrictEquals(active, signal);
+      return Promise.resolve({ observedAt: 1, entries: [] });
+    },
     list(target, active) {
       assertStrictEquals(this, inner);
       assertEquals(target, { directory: "/work" });
@@ -76,6 +81,7 @@ Deno.test("provider relay preserves every capability and binds the inner receive
 
   assertEquals(Object.keys(relayed).sort(), Object.keys(inner).sort());
   assertEquals(await relayed.list({ directory: "/work" }, signal), []);
+  assertEquals(await relayed.usage!(signal), { observedAt: 1, entries: [] });
   assertStrictEquals(relayed.signIn!(input), launch);
   assertEquals(await relayed.signInToolID!(input), "fixture-tool");
   assertStrictEquals(relayed.observe(listen), unsubscribe);
