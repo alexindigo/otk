@@ -153,6 +153,17 @@ function writeProjectChoice(
   return { enabled: input.enabled };
 }
 
+/** Stable journal owner identity for one custody-backed manual permission reply. */
+export function manualReplyOwner(key: OperationContext["key"]): string {
+  return JSON.stringify([
+    "permission-reply",
+    key.clientID,
+    key.key,
+    key.window,
+    key.origin ?? null,
+  ]);
+}
+
 function autoRecoveryFailure(
   code: "permission.interrupted" | "permission.superseded-manual",
   targetLabel: string | undefined,
@@ -173,6 +184,32 @@ function autoRecoveryFailure(
         facts: {
           action: "permission.reply",
           actionLabel: "Automatic permission reply",
+          target: { label: targetLabel },
+          reason,
+          recovery,
+        },
+      } satisfies PublicFailure,
+    ),
+  };
+}
+
+/** Public failure persisted when custody recovery proves a manual permission reply remains pending. */
+export function manualUnsettledFailure(
+  targetLabel: string | undefined,
+): { error: string; failure: string } {
+  const reason =
+    "The permission is still pending after the interrupted response.";
+  const recovery = "Choose your response again.";
+  return {
+    error: reason,
+    failure: JSON.stringify(
+      {
+        code: "permission.still-pending",
+        retry: "new-intent",
+        diagnosticID: crypto.randomUUID(),
+        facts: {
+          action: "permission.reply",
+          actionLabel: "Permission reply",
           target: { label: targetLabel },
           reason,
           recovery,
@@ -1071,6 +1108,30 @@ export class PermissionFeature implements FrameSource {
     this.#checkNative(input.sessionID, epoch, native);
     await this.#answer(request, input, undefined, operation, custody);
   }
+  /** Retire the exact custody owner's unconfirmed manual start after fresh exact
+   * native proof that the permission is still pending, preserving manual fallback. */
+  unsettleManualStart(
+    sessionID: string,
+    requestID: string,
+    operation: OperationContext,
+  ): boolean {
+    if (this.#closed) return false;
+    const owner = manualReplyOwner(operation.key);
+    const retired = this.store.retireManualStart(
+      sessionID,
+      requestID,
+      owner,
+      manualUnsettledFailure(this.index.getMetadata(sessionID)?.title),
+    );
+    const key = this.#key(sessionID, requestID);
+    if (retired > 0 && this.#journal.has(key)) {
+      this.#journal.set(key, "started");
+    }
+    if (retired > 0 || !this.store.confirmed(sessionID, requestID)) {
+      this.#markFallback(sessionID, requestID);
+    }
+    return retired > 0;
+  }
   async #answer(
     request: PermissionRequest,
     input: PermissionReply,
@@ -1103,14 +1164,9 @@ export class PermissionFeature implements FrameSource {
         operation,
       );
     }
-    const manualOwner = custody && operation &&
-      JSON.stringify([
-        "permission-reply",
-        operation.key.clientID,
-        operation.key.key,
-        operation.key.window,
-        operation.key.origin ?? null,
-      ]);
+    const manualOwner = custody && operation
+      ? manualReplyOwner(operation.key)
+      : undefined;
     const stillAllowed = () => {
       const current = this.decision(request.sessionID);
       return current.enabled && current.scope === rule?.scope &&
@@ -1244,6 +1300,10 @@ export class PermissionFeature implements FrameSource {
               ? error
               : "Permission reply failed",
           });
+          if (!rule) {
+            if (this.#journal.has(key)) this.#journal.set(key, "started");
+            this.#markFallback(request.sessionID, request.id);
+          }
           if (!context?.signal.aborted && definitiveRejection(error)) {
             automatic?.rejected(error);
           }

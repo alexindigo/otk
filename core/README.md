@@ -753,8 +753,13 @@ They return to manual attention, as do asks without an unambiguous Allow once
 option and exhausted unavailable retries. Explicit manual replies may supersede
 non-in-flight unconfirmed automatic starts (`permission.superseded-manual`), but
 never another manual start. Manual restart custody remains separately owned.
-Policy revisions and affected-family activity invalidations are separate
-feature-owned frames.
+When manual reply recovery proves via a fresh exact native read that the ask is
+still offered after its one-shot automatic replay budget is exhausted (or after
+an in-process unknown outcome), custody retires only that exact owner's
+unconfirmed manual start (`permission.still-pending`, keeping the ask in manual
+fallback so automatic approval cannot steal it) and fails the receipt with
+`retry: "new-intent"` so a fresh human decision can take over. Policy revisions
+and affected-family activity invalidations are separate feature-owned frames.
 
 Permission activity stores application-selected `PublicFailure` facts separately
 from legacy diagnostic error text. The existing activity row shows its safe

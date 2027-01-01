@@ -52,7 +52,10 @@ import {
   TranscriptReceiptQueue,
   type TranscriptReceiptTicket,
 } from "./transcript-receipt-queue.ts";
-import { claimPendingReply } from "./pending-reply-fence.ts";
+import {
+  claimPendingReply,
+  shouldReconcileUnknownEffect,
+} from "./pending-reply-fence.ts";
 import {
   abandonedInputFailure,
   type AbandonedInputReason,
@@ -1303,6 +1306,7 @@ export class RequestCoordinator {
     entry: Entry,
     queue?: string,
     recovering = false,
+    onReplay?: () => void,
   ): RequestExecution {
     return {
       admission: admissionClass(entry.lane),
@@ -1385,6 +1389,7 @@ export class RequestCoordinator {
             if (terminal(record)) throw new ReceiptRace();
             return claimPendingReply(record, witness, this.#run, this.#now());
           });
+          onReplay?.();
           entry.controller.signal.throwIfAborted();
           return Promise.resolve();
         },
@@ -1665,6 +1670,7 @@ export class RequestCoordinator {
       else cancelSignal.addEventListener("abort", cancelled, { once: true });
     }
     let reconcile = false;
+    let replayed = false;
     const work = new Promise<void>((resolve) => setTimeout(resolve, 0)).then(
       async () => {
         await predecessor;
@@ -1678,7 +1684,9 @@ export class RequestCoordinator {
           this.#yield(entry);
           return;
         }
-        const execution = this.#execution(entry, queue, recover);
+        const execution = this.#execution(entry, queue, recover, () => {
+          replayed = true;
+        });
         const started = this.#edge;
         const startTimer = () =>
           entry.timer = setTimeout(() => {
@@ -1739,8 +1747,6 @@ export class RequestCoordinator {
             if (recovered.state === "pending") {
               if (
                 afterWake && entry.policy.kind === "native" &&
-                !(entry.policy.custody &&
-                  entry.policy.recoverOnStart?.(entry.record)) &&
                 recovered.progress.code === "checking-outcome"
               ) {
                 throw new ExecutionFailure({
@@ -1854,12 +1860,16 @@ export class RequestCoordinator {
             failure();
             await this.#waitUnavailable(entry, cause, started);
           } else if (
-            entry.record.dispatched_at !== null && !recover &&
-            entry.policy.reconcileUnknown &&
-            (!entry.policy.custody ||
-              entry.policy.recoverOnStart?.(entry.record)) &&
-            cause instanceof OperationFailure &&
-            cause.outcome === "unknown"
+            shouldReconcileUnknownEffect({
+              dispatched: entry.record.dispatched_at !== null,
+              recover,
+              replayed,
+              reconcileUnknown: !!entry.policy.reconcileUnknown,
+              hasCustody: !!entry.policy.custody,
+              recoversOnStart: !!entry.policy.recoverOnStart?.(entry.record),
+              isUnknownOutcome: cause instanceof OperationFailure &&
+                cause.outcome === "unknown",
+            })
           ) {
             failure();
             if (

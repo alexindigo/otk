@@ -5,6 +5,7 @@ import {
   requestDisclosureIdentity,
   RequestLifetimes,
   requestRefusal,
+  restoredReplyFailureResponse,
   surfaceRequest,
 } from "../request-lifetime.ts";
 import {
@@ -1005,4 +1006,166 @@ Deno.test("live attention beats an older inventory before absence retirement", (
     request: question,
   }]);
   assertEquals(owner.questions("parent", entry), [question]);
+});
+
+Deno.test("restoredReplyFailureResponse converts terminal restored failures into non-sending refusals", () => {
+  assertEquals(restoredReplyFailureResponse("once", undefined), undefined);
+  const permissionFailure = restoredReplyFailureResponse("once", {
+    code: "permission.still-pending",
+    retry: "new-intent",
+    diagnosticID: "diag-perm",
+    facts: {
+      action: "permission.reply",
+      reason:
+        "The permission is still pending after the interrupted response. Choose your response again.",
+    },
+  });
+  assertEquals(permissionFailure?.state, "refused");
+  assertEquals(permissionFailure?.action, "once");
+  if (permissionFailure?.state === "refused") {
+    assertEquals(permissionFailure.canResend, false);
+    assertEquals(permissionFailure.feedback.kind, "error");
+    assertEquals(
+      permissionFailure.feedback.text.includes("still pending"),
+      true,
+    );
+  }
+  const questionFailure = restoredReplyFailureResponse("answer", {
+    code: "question.still-pending",
+    retry: "new-intent",
+    diagnosticID: "diag-q",
+    facts: {
+      action: "question.reply",
+      reason:
+        "The question is still pending after the interrupted response. Send your response again.",
+    },
+  });
+  assertEquals(questionFailure?.state, "refused");
+  assertEquals(questionFailure?.action, "answer");
+  if (questionFailure?.state === "refused") {
+    assertEquals(questionFailure.canResend, false);
+    assertEquals(
+      questionFailure.feedback.text.includes("still pending"),
+      true,
+    );
+  }
+});
+
+Deno.test("receiveReplyResult unlocks reload-restored permission and question replies on failed and released", async () => {
+  for (
+    const scenario of [
+      {
+        kind: "permission" as const,
+        method: "permission.reply" as const,
+        action: "once",
+        code: "permission.still-pending",
+        reason:
+          "The permission is still pending after the interrupted response. Choose your response again.",
+        upsert: { op: "permission.upsert" as const, request: permission },
+        id: permission.id,
+      },
+      {
+        kind: "question" as const,
+        method: "question.reply" as const,
+        action: "answer",
+        code: "question.still-pending",
+        reason:
+          "The question is still pending after the interrupted response. Send your response again.",
+        upsert: { op: "question.upsert" as const, request: question },
+        id: question.id,
+      },
+    ]
+  ) {
+    // 1. Failed restored reply transitions from sending to refused with canResend: false and allows immediate takeover.
+    const beforeFailed = new RequestLifetimes();
+    beforeFailed.receive(scenario.upsert);
+    const heldFailed = Promise.withResolvers<null>();
+    const intentFailed = { key: `${scenario.kind}-k1`, clientID: "client" };
+    const p1 = beforeFailed.respond(
+      scenario.kind,
+      scenario.id,
+      scenario.action,
+      () => heldFailed.promise,
+      scenario.kind === "question" ? [["A"]] : undefined,
+      intentFailed,
+    );
+    const afterFailed = new RequestLifetimes();
+    afterFailed.restore(beforeFailed.snapshot());
+    afterFailed.receive(scenario.upsert);
+    assertEquals(
+      afterFailed.get(scenario.kind, scenario.id)?.response?.state,
+      "sending",
+    );
+    afterFailed.receiveReplyResult({
+      method: scenario.method,
+      phase: "failed",
+      connection: "connected",
+      seq: 2,
+      ref: { ...intentFailed, window: "w1", id: "attempt-1" },
+      error: {
+        code: scenario.code,
+        retry: "new-intent",
+        diagnosticID: "diag-1",
+        facts: { action: scenario.method, reason: scenario.reason },
+      },
+    });
+    const failedRow = afterFailed.get(scenario.kind, scenario.id);
+    assertEquals(failedRow?.replyIntent, undefined);
+    assertEquals(failedRow?.response?.state, "refused");
+    if (failedRow?.response?.state === "refused") {
+      assertEquals(failedRow.response.canResend, false);
+      assertEquals(
+        requestRefusal(failedRow.response)?.text.includes("still pending"),
+        true,
+      );
+    }
+    let freshDispatched = 0;
+    await afterFailed.respond(
+      scenario.kind,
+      scenario.id,
+      scenario.kind === "permission" ? "reject" : "answer",
+      () => {
+        freshDispatched++;
+        return Promise.resolve(null);
+      },
+      scenario.kind === "question" ? [["B"]] : undefined,
+      { key: `${scenario.kind}-k2`, clientID: "client" },
+    );
+    assertEquals(freshDispatched, 1);
+    heldFailed.resolve(null);
+    await p1;
+
+    // 2. Released restored reply clears replyIntent and response so sending never strands.
+    const beforeReleased = new RequestLifetimes();
+    beforeReleased.receive(scenario.upsert);
+    const heldReleased = Promise.withResolvers<null>();
+    const intentReleased = { key: `${scenario.kind}-rel`, clientID: "client" };
+    const p2 = beforeReleased.respond(
+      scenario.kind,
+      scenario.id,
+      scenario.action,
+      () => heldReleased.promise,
+      scenario.kind === "question" ? [["A"]] : undefined,
+      intentReleased,
+    );
+    const afterReleased = new RequestLifetimes();
+    afterReleased.restore(beforeReleased.snapshot());
+    afterReleased.receive(scenario.upsert);
+    assertEquals(
+      afterReleased.get(scenario.kind, scenario.id)?.response?.state,
+      "sending",
+    );
+    afterReleased.receiveReplyResult({
+      method: scenario.method,
+      phase: "released",
+      connection: "connected",
+      seq: 3,
+      ref: { ...intentReleased, window: "w1", id: "attempt-2" },
+    });
+    const releasedRow = afterReleased.get(scenario.kind, scenario.id);
+    assertEquals(releasedRow?.replyIntent, undefined);
+    assertEquals(releasedRow?.response, undefined);
+    heldReleased.resolve(null);
+    await p2;
+  }
 });
