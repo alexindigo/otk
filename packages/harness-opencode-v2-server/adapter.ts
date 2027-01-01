@@ -1406,6 +1406,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
     parentID: string,
     witness?: DeliveryObservation["witness"],
     refresh = false,
+    full = false,
   ): void {
     const signal = this.stream.readSignal;
     if (!signal || signal.aborted) return;
@@ -1413,6 +1414,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
       parentID: parentID as SessionID,
       ...(witness && { witness }),
       ...(refresh && { refresh: true as const }),
+      ...(full && { full: true as const }),
     }, signal).catch((error) => {
       if (!signal.aborted) this.stream.reconnect(error);
     }).finally(() => this.#deliveryWrites.delete(write));
@@ -2280,7 +2282,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
         }
       }
       if (event.type.startsWith("session.revert.")) {
-        this.#observeDelivery(changedID, undefined, true);
+        this.#observeDelivery(changedID, undefined, true, true);
       }
       if (
         /^session\.execution\.(succeeded|failed|interrupted)$/.test(event.type)
