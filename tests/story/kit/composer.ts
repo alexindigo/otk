@@ -18,6 +18,7 @@ import {
   serialize,
   type SessionActions,
   sessionKey,
+  type StopMode,
   submitComposerDraft,
 } from "@otk/client";
 import type { ClientPage } from "./client-page.ts";
@@ -92,7 +93,7 @@ export interface BoundComposerOptions {
   supported?(draft: Draft): boolean;
   stopSupported?(): boolean;
   prepare?(): Promise<void>;
-  stop?(): Promise<void>;
+  stop?(mode?: StopMode): Promise<void>;
   clock?: NonNullable<Parameters<typeof createComposerAction>[0]["clock"]>;
 }
 
@@ -104,7 +105,10 @@ export interface BoundComposer {
   text(): string;
   write(input: string): string;
   edit(change: DraftChange): Draft;
-  send(source?: ComposerSource): Promise<void>;
+  send(
+    source?: ComposerSource,
+    options?: { stopMode?: StopMode },
+  ): Promise<void>;
   sendable(): boolean;
   held(): HeldPrompt[];
 }
@@ -164,7 +168,7 @@ export function boundComposer(
         delivery,
       );
     },
-    stop: options.stop ?? (() => page().client.actions.stop(target)),
+    stop: options.stop ?? ((mode) => page().client.actions.stop(target, mode)),
     refuse: (reason, source) => void refusals.push({ reason, source }),
     begin: () => {},
   });
@@ -180,8 +184,10 @@ export function boundComposer(
       return drafts.prompts?.draft(key)?.messageID ?? "";
     },
     edit: (change) => page().client.drafts.writer(key)(change),
-    send: (source = "button") =>
-      action.activate(source).catch((cause) => void failures.push(cause)),
+    send: (source = "button", activationOptions) =>
+      action.activate(source, activationOptions).catch((cause) =>
+        void failures.push(cause)
+      ),
     sendable: () => action.state.available,
     held: () =>
       (page().client.drafts.prompts?.snapshot() ?? []).flatMap((record) =>

@@ -51,6 +51,7 @@ import {
 } from "./drafts.ts";
 import { serialize } from "./draft-content.ts";
 import {
+  cancelableSendingPrompt,
   type createPromptRecords,
   heldSendRequest,
   type LocalPromptRecord,
@@ -88,6 +89,46 @@ export interface DeliveryVerdict {
 }
 
 export type { ComposerInput } from "@otk/protocol";
+export type StopMode = "interrupt" | "recall-first";
+
+export function shouldInterruptAfterRecallFirst(input: {
+  recalledCount: number;
+  running: boolean;
+  hadServerUnstarted: boolean;
+}): boolean {
+  return input.recalledCount === 0 &&
+    (input.running || input.hadServerUnstarted);
+}
+
+/** Release browser admission custody on cancellation; its fenced continuation
+ * still owns and settles the underlying attachment/preparation work. */
+export function cancellableAdmission<T>(
+  admission: Promise<T>,
+  signal: AbortSignal,
+  canCancel: () => boolean = () => true,
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    function cleanup(): void {
+      signal.removeEventListener("abort", cancel);
+    }
+    function cancel(): void {
+      cleanup();
+      if (canCancel()) reject(signal.reason);
+    }
+    signal.addEventListener("abort", cancel, { once: true });
+    admission.then(
+      (value) => {
+        cleanup();
+        resolve(value);
+      },
+      (cause) => {
+        cleanup();
+        reject(cause);
+      },
+    );
+    if (signal.aborted) cancel();
+  });
+}
 
 export interface SessionActions {
   /** The session's Prompt Ledger projection: every composer send's bubble. */
@@ -99,7 +140,7 @@ export interface SessionActions {
     evidence?: StorageReconcileState,
   ): Promise<void>;
   dispose(): void;
-  stop(target?: Selection): Promise<void>;
+  stop(target?: Selection, mode?: StopMode): Promise<void>;
   activity(target?: Selection): SessionActivity;
   rpc(target: Selection): InboxRpc["call"];
   eligibility(
@@ -275,9 +316,39 @@ export function createSessionActions(o: {
     let recovery: import("./drafts.ts").DraftRecovery | undefined;
     if (o.recallRecords && o.prompts) {
       let confirmed = false;
+      const recoverPartialRecall = async function (): Promise<boolean> {
+        let recovered = false;
+        for (const { messageID } of prompts) {
+          let status = await promptStatus(target, messageID);
+          if (status?.item?.recallable) {
+            const result = await rpc.call("session.outbox.recall", {
+              sessionID: target.sessionID,
+              messageID,
+            });
+            if (result.recalled) status = await promptStatus(target, messageID);
+          }
+          if (status?.state.phase !== "withdrawn" || !status.afterRecall) {
+            continue;
+          }
+          const removed = new Map([[messageID, status.afterRecall]]);
+          // Preserve each successful withdrawal before the batch's promoted
+          // records release browser custody. Reuse the record owner's exact-ID
+          // settlement so the outer batch cannot drop an already-restored draft.
+          await o.prompts!.resumeRecall(
+            messageID,
+            () => Promise.resolve({ removed }),
+            () => Promise.resolve({ removed }),
+          );
+          recovered = true;
+        }
+        return recovered;
+      };
       const removeAndVerify = async function (): Promise<RecallVerdict> {
         confirmed = await remove();
-        if (!confirmed) return "forwarded";
+        if (!confirmed) {
+          confirmed = await recoverPartialRecall();
+          return "forwarded";
+        }
         const removed = new Map<string, string>();
         for (const { messageID } of prompts) {
           const status = await promptStatus(target, messageID);
@@ -441,6 +512,21 @@ export function createSessionActions(o: {
           target.sessionID,
         ),
       ports: {
+        async cancelLocal(messageID) {
+          if (!dispatchedIDs.has(messageID)) {
+            cancelUndispatchedLocal(target, [messageID]);
+            return;
+          }
+          await admissions.settled(key);
+          const record = o.prompts?.get(messageID);
+          if (record?.phase === "sending" && !dispatchedIDs.has(messageID)) {
+            cancelUndispatchedLocal(target, [messageID]);
+          } else if (record?.phase === "not-sent") {
+            if (o.prompts?.edit(messageID)) {
+              ledger(target).clearLocal(messageID);
+            }
+          } else await recoverOutbox(target, [messageID]);
+        },
         recall: (messageID) => recoverOutbox(target, [messageID]),
         check: (messageID) =>
           rpc().call("session.outbox.check", id(messageID), {
@@ -739,6 +825,8 @@ export function createSessionActions(o: {
       throw new Error("This prompt is no longer available to send.");
     }
     inFlight.add(messageID);
+    const localAbort = new AbortController();
+    localSendAborts.set(messageID, localAbort);
     const view = ledger(target);
     const intent = group.options("send", target.sessionID).intent;
     const showLocal = () => {
@@ -767,6 +855,7 @@ export function createSessionActions(o: {
         };
         let sealed: boolean;
         try {
+          localAbort.signal.throwIfAborted();
           sealed = records.seal(messageID, sealedEnvelope(request));
         } catch {
           throw new Error(
@@ -782,30 +871,36 @@ export function createSessionActions(o: {
       }
       const receipt = await admissions.track(
         sessionKey(target.sidecarId, target.sessionID),
-        enqueue(
-          target,
-          input,
-          group,
-          () => {
-            dispatched = true;
-          },
-          origin,
-          capture,
-          (request) => {
-            // The exact request is kept before it goes on the wire, so the
-            // pump can hand the same bytes over again (addendum 6).
-            let sealed: boolean;
-            try {
-              sealed = records.seal(messageID, sealedEnvelope(request));
-            } catch {
-              throw new Error(
-                "This message could not be kept in the browser, so it was not sent.",
-              );
-            }
-            if (!sealed) {
-              throw new Error("This prompt is no longer available to send.");
-            }
-          },
+        cancellableAdmission(
+          enqueue(
+            target,
+            input,
+            group,
+            () => {
+              dispatched = true;
+              dispatchedIDs.add(messageID);
+            },
+            origin,
+            capture,
+            (request) => {
+              // The exact request is kept before it goes on the wire, so the
+              // pump can hand the same bytes over again (addendum 6).
+              let sealed: boolean;
+              try {
+                sealed = records.seal(messageID, sealedEnvelope(request));
+              } catch {
+                throw new Error(
+                  "This message could not be kept in the browser, so it was not sent.",
+                );
+              }
+              if (!sealed) {
+                throw new Error("This prompt is no longer available to send.");
+              }
+            },
+            localAbort.signal,
+          ),
+          localAbort.signal,
+          () => !dispatched,
         ),
       );
       retries.get(messageID)?.cancel?.();
@@ -839,6 +934,7 @@ export function createSessionActions(o: {
       view.acknowledged(messageID);
       return { kind: "accepted", messageID };
     } catch (cause) {
+      if (localAbort.signal.aborted && !dispatched) return { kind: "canceled" };
       const outcome = refusedSend(cause);
       const refusal = sendFailure(cause, dispatched, connected(target));
       if (refusal) records.failSend(messageID, refusal);
@@ -851,7 +947,11 @@ export function createSessionActions(o: {
         ? outcome
         : { kind: "accepted", messageID };
     } finally {
-      inFlight.delete(messageID);
+      if (localSendAborts.get(messageID) === localAbort) {
+        inFlight.delete(messageID);
+        dispatchedIDs.delete(messageID);
+        localSendAborts.delete(messageID);
+      }
     }
   }
   /** Whether the Send's server is welcomed now: the state that drives the
@@ -871,6 +971,40 @@ export function createSessionActions(o: {
   }
   /** Sends this browser holds whose handoff is running now. */
   const inFlight = new Set<string>();
+  const dispatchedIDs = new Set<string>();
+  const localSendAborts = new Map<string, AbortController>();
+
+  function cancelUndispatchedLocal(
+    target: Selection,
+    filter?: readonly string[],
+  ): string[] {
+    const key = sessionKey(target.sidecarId, target.sessionID);
+    const ids = (o.prompts?.bubbles(key) ?? []).filter((row) =>
+      cancelableSendingPrompt(row) && !dispatchedIDs.has(row.messageID) &&
+      (!filter || filter.includes(row.messageID))
+    ).map((row) => row.messageID);
+    for (const id of ids) {
+      localSendAborts.get(id)?.abort(
+        new DOMException("Sending was cancelled.", "AbortError"),
+      );
+      retries.get(id)?.cancel?.();
+      retries.delete(id);
+      released.delete(id);
+      ledger(target).clearLocal(id);
+    }
+    if (ids.length) o.prompts?.cancelSending(ids);
+    return ids;
+  }
+
+  function dispatchedInFlightIDs(target: Selection): string[] {
+    return (o.prompts?.bubbles(
+      sessionKey(target.sidecarId, target.sessionID),
+    ) ?? [])
+      .filter((row) =>
+        row.phase === "sending" && dispatchedIDs.has(row.messageID)
+      )
+      .map((row) => row.messageID);
+  }
   /** Held Sends the pump owns: a live Send after a recoverable failure, or a
    * restored one its reload reconciliation found absent. A restored Send
    * waits for that verdict, so a recalled one is never handed over again. */
@@ -947,6 +1081,7 @@ export function createSessionActions(o: {
     origin: RequestOrigin = "composer",
     capture?: DraftSendCapture,
     seal?: (request: OutboxInput) => void,
+    localAbortSignal?: AbortSignal,
   ) {
     const messageID = input.messageID;
     let receipt: import("@otk/protocol").OutboxWriteReceipt | undefined;
@@ -980,6 +1115,7 @@ export function createSessionActions(o: {
               }
               : {}),
           } as OutboxInput;
+          localAbortSignal?.throwIfAborted();
           seal?.(request);
           dispatch();
           dispatched();
@@ -1211,6 +1347,9 @@ export function createSessionActions(o: {
       };
     },
     dispose() {
+      for (const controller of localSendAborts.values()) controller.abort();
+      localSendAborts.clear();
+      dispatchedIDs.clear();
       stopPump?.();
       for (const retry of retries.values()) retry.cancel?.();
       retries.clear();
@@ -1230,7 +1369,10 @@ export function createSessionActions(o: {
         stopping: stopping.has(sessionKey(target.sidecarId, target.sessionID)),
       };
     },
-    async stop(target = current.context().selection) {
+    async stop(
+      target = current.context().selection,
+      mode: StopMode = "interrupt",
+    ) {
       const key = sessionKey(target.sidecarId, target.sessionID);
       const currentStop = stopping.get(key);
       if (currentStop) return await currentStop;
@@ -1243,6 +1385,43 @@ export function createSessionActions(o: {
         // scheduler operation).
         const rpc = resources.sidecars.connection(target.sidecarId).rpc;
         const recoverShared = !!(o.recallRecords || o.takeRecalledPrompt);
+        if (mode === "recall-first") {
+          const cancelledLocal = cancelUndispatchedLocal(target);
+          const pendingDispatched = dispatchedInFlightIDs(target);
+          if (pendingDispatched.length) {
+            await admissions.settled(key);
+            cancelledLocal.push(
+              ...cancelUndispatchedLocal(target, pendingDispatched),
+            );
+          }
+          const serverUnstarted = ledger(target).unstarted().filter((id) =>
+            o.prompts?.get(id)?.phase !== "sending"
+          );
+          let recalledCount = cancelledLocal.length;
+          if (serverUnstarted.length && recoverShared) {
+            if (await recoverOutbox(target, serverUnstarted, false)) {
+              recalledCount += serverUnstarted.length;
+            } else if (serverUnstarted.length > 1) {
+              for (const id of serverUnstarted) {
+                if (
+                  ledger(target).unstarted().includes(id) &&
+                  await recoverOutbox(target, [id], false)
+                ) {
+                  recalledCount++;
+                }
+              }
+            }
+          }
+          if (
+            !shouldInterruptAfterRecallFirst({
+              recalledCount,
+              running: working(target) || ledger(target).running().length > 0,
+              hadServerUnstarted: serverUnstarted.length > 0,
+            })
+          ) return;
+        }
+        cancelUndispatchedLocal(target);
+        const pendingMessageIDs = dispatchedInFlightIDs(target);
         let initial: Promise<PromiseSettledResult<void>> | undefined;
         function interruptRunning() {
           if (!initial && (working(target) || recoverShared)) {
@@ -1250,6 +1429,7 @@ export function createSessionActions(o: {
               ? rpc.call("session.abort", {
                 sessionID: target.sessionID,
                 recoverOutbox: true,
+                ...(pendingMessageIDs.length ? { pendingMessageIDs } : {}),
               }, { owner: target.sessionID }).then(() => {
                 void resources.inbox(target.sidecarId)
                   .acknowledgeIfUnseen(target.sessionID)

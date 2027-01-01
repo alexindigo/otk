@@ -2473,9 +2473,9 @@ export default function Shell(
                                           },
                                         };
                                       }}
-                                      onStop={() => {
+                                      onStop={(mode) => {
                                         const t = liveTarget();
-                                        if (t) return actions.stop(t);
+                                        if (t) return actions.stop(t, mode);
                                         return Promise.resolve();
                                       }}
                                     />

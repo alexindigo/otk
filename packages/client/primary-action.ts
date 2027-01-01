@@ -6,6 +6,7 @@ import { retainedActionConnectionFeedback } from "./failures.ts";
 import type {
   DeliveryComposerInput,
   DeliveryVerdict,
+  StopMode,
 } from "./session-actions.ts";
 export interface PrimaryActionState<M = unknown> {
   readonly mode?: M;
@@ -207,7 +208,10 @@ export interface ComposerActionOwner {
   subscribe(listener: () => void): () => void;
   input(inserted: string | null): void;
   cancelEnter(): void;
-  activate(source: ComposerSource): Promise<void>;
+  activate(
+    source: ComposerSource,
+    options?: { stopMode?: StopMode },
+  ): Promise<void>;
 }
 
 const APOSTROPHE_GUARD_MS = 750;
@@ -230,7 +234,7 @@ export function createComposerAction<T>(options: {
     activation: string,
     delivery: "queue" | "steer",
   ): Promise<void>;
-  stop(): Promise<void>;
+  stop(mode?: StopMode): Promise<void>;
   refuse(
     reason: string,
     source: ComposerSource,
@@ -373,7 +377,10 @@ export function createComposerAction<T>(options: {
       cancelEnter();
     },
     cancelEnter,
-    async activate(source: ComposerSource): Promise<void> {
+    async activate(
+      source: ComposerSource,
+      activationOptions?: { stopMode?: StopMode },
+    ): Promise<void> {
       if (
         source === "enter" &&
         (pendingEnter || clock.now() - lastApostrophe < APOSTROPHE_GUARD_MS)
@@ -399,7 +406,7 @@ export function createComposerAction<T>(options: {
       if (initial.verdict.reason) return refuse(initial.verdict.reason);
       if (initial.verdict.kind === "stop") {
         options.begin();
-        return await options.stop();
+        return await options.stop(activationOptions?.stopMode);
       }
       if (initial.local) {
         options.begin();

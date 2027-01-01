@@ -13,6 +13,8 @@ import {
   shellTask,
 } from "./shell-fixture.ts";
 import {
+  canAdoptForRecall,
+  cancelableSendingPrompt,
   createPromptRecords,
   type LocalPromptRecord,
   type PromptRecord,
@@ -20,6 +22,107 @@ import {
   restoredPromptDisposition,
 } from "../prompt-record.ts";
 import { createPromptReloadReconciliation } from "../prompt-record.ts";
+
+Deno.test("recall adoption accepts only matching sending and not-sent records", async () => {
+  const session = "server/sess-1";
+  const base: LocalPromptRecord = {
+    messageID: "held",
+    session,
+    phase: "sending",
+    content: { ...emptyDraft(), input: "held" },
+  };
+  assertEquals(canAdoptForRecall(undefined, session), true);
+  for (
+    const phase of [
+      "draft",
+      "sending",
+      "not-sent",
+      "recalling",
+      "uncertain",
+      "rejected",
+    ] as const
+  ) {
+    const row = { ...base, phase };
+    assertEquals(
+      canAdoptForRecall(row, session),
+      phase === "sending" || phase === "not-sent",
+    );
+    assertEquals(canAdoptForRecall(row, "other/session"), false);
+    assertEquals(cancelableSendingPrompt(row), phase === "sending");
+  }
+  assertEquals(cancelableSendingPrompt(undefined), false);
+  assertEquals(
+    cancelableSendingPrompt({ ...base, orphanSource: "old" }),
+    false,
+  );
+  for (const phase of ["sending", "not-sent"] as const) {
+    const owner = createPromptRecords({ save() {}, publish() {} });
+    owner.restore([{
+      ...base,
+      phase,
+      retainedFrom: "retained",
+      legacy: true,
+      unattempted: true,
+      reason: "old",
+    }]);
+    const gate = Promise.withResolvers<"removed">();
+    const recalling = owner.recall([base], () => gate.promise);
+    const adopted = owner.get(base.messageID) as LocalPromptRecord;
+    assertEquals(adopted.phase, "recalling");
+    assertEquals(adopted.retainedFrom, "retained");
+    assertEquals(adopted.legacy, undefined);
+    gate.resolve("removed");
+    await recalling;
+    assertEquals(owner.draft(session)?.content.input, "held");
+  }
+});
+
+Deno.test("cancelSending merges only local sending records into the open draft", () => {
+  const session = "server/sess-1";
+  const owner = createPromptRecords({ save() {}, publish() {} });
+  const row: LocalPromptRecord = {
+    session,
+    messageID: "held",
+    phase: "sending",
+    content: { ...emptyDraft(), input: "held" },
+  };
+  owner.restore([{
+    ...row,
+    messageID: "open",
+    phase: "draft",
+    content: { ...emptyDraft(), input: "newer" },
+  }, row]);
+  assertEquals(owner.cancelSending("held"), "open");
+  assertEquals(owner.draft(session)?.content.input, "newer\n\nheld");
+  assertEquals(owner.get("held")?.phase, "merged");
+  assertEquals(owner.cancelSending("open"), undefined);
+});
+
+Deno.test("recall refuses draft and foreign-session collisions without invoking removal", async () => {
+  const owner = createPromptRecords({ save() {}, publish() {} });
+  const row: LocalPromptRecord = {
+    session: "server/sess-1",
+    messageID: "held",
+    phase: "draft",
+    content: emptyDraft(),
+  };
+  for (
+    const existing of [row, {
+      ...row,
+      session: "server/other",
+      phase: "sending" as const,
+    }]
+  ) {
+    owner.restore([existing]);
+    let removed = false;
+    await owner.recall([row], () => {
+      removed = true;
+      return Promise.resolve("removed");
+    });
+    assertEquals(removed, false);
+    assertEquals(owner.get(row.messageID), existing);
+  }
+});
 
 Deno.test("the first edit allocates the ID and later edits use it; Send cannot restore a separate draft", () => {
   const owner = createPromptRecords({ save() {}, publish() {} });

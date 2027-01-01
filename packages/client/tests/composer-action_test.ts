@@ -18,6 +18,25 @@ const ready = {
   sending: false,
 };
 
+Deno.test("composer forwards recall-first only for explicitly selected activations", async () => {
+  const modes: unknown[] = [];
+  const owner = primary.createComposerAction({
+    facts: () => ({ ...ready, running: true }),
+    draft: () => "draft",
+    prepare: () => Promise.resolve(),
+    send: () => Promise.resolve(),
+    stop: (mode) => {
+      modes.push(mode);
+      return Promise.resolve();
+    },
+    refuse: () => {},
+    begin: () => {},
+  });
+  await owner.activate("interrupt", { stopMode: "recall-first" });
+  await owner.activate("interrupt");
+  assertEquals(modes, ["recall-first", undefined]);
+});
+
 function timingFixture(clock: ManualClock) {
   const sent: string[] = [];
   const prepared: string[] = [];

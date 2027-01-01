@@ -44,7 +44,7 @@ export interface PromptProps {
     capture?: DraftSendCapture,
     delivery?: import("@otk/protocol").PromptDelivery,
   ): Promise<void>;
-  onStop(): Promise<void>;
+  onStop(mode?: import("@otk/client").StopMode): Promise<void>;
   /** Operation progress, read from the session feedback owner. */
   progress?(): string | undefined;
   /** Only retained composer submissions can drive the primary action. */
