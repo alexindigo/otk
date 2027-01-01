@@ -25,6 +25,19 @@ test("local HTML and relative assets use normal authenticated path serving with 
   );
   await Deno.writeTextFile(join(f.oc.directory, "data.json"), '{"ready":true}');
   await Deno.writeTextFile(join(f.oc.directory, ".envrc"), "private");
+  await Deno.mkdir(join(f.oc.directory, "sub"), { recursive: true });
+  await Deno.writeTextFile(
+    join(f.oc.directory, "sub", "target.html"),
+    '<link rel="stylesheet" href="sibling.css"><h1>Target</h1>',
+  );
+  await Deno.writeTextFile(
+    join(f.oc.directory, "sub", "sibling.css"),
+    "h1 { color: rgb(17, 83, 149); }",
+  );
+  await Deno.symlink(
+    join(f.oc.directory, "sub", "target.html"),
+    join(f.oc.directory, "symlink-page.html"),
+  );
   const server = await f.sidecar({
     auth: {
       type: "password",
@@ -116,6 +129,72 @@ test("local HTML and relative assets use normal authenticated path serving with 
     assertEquals(raw.status, 200);
     assertEquals(raw.headers.get("Content-Type"), "text/plain; charset=utf-8");
     assertEquals(await raw.text(), source);
+
+    // Symlinked HTML with document query redirects to canonical target + preserves sibling CSS.
+    const symlinkUrl = new URL("/api/local-file", server.url);
+    symlinkUrl.search = new URLSearchParams({
+      session,
+      path: "symlink-page.html",
+      query: "lang=ja",
+    }).toString();
+    const symlinkRedirect = await fetch(symlinkUrl, {
+      headers: { Cookie: cookie },
+      redirect: "manual",
+    });
+    assertEquals(symlinkRedirect.status, 302, await symlinkRedirect.text());
+    const symlinkView = new URL(
+      symlinkRedirect.headers.get("Location")!,
+      symlinkUrl,
+    );
+    assert(symlinkView.pathname.endsWith("/sub/target.html"));
+    assertEquals(symlinkView.search, "?lang=ja");
+    assertEquals(symlinkView.hash, "");
+    const symlinkHtml = await fetch(symlinkView, {
+      headers: { Cookie: cookie },
+    });
+    assertEquals(symlinkHtml.status, 200);
+    assertEquals(
+      symlinkHtml.headers.get("Content-Type"),
+      "text/html; charset=utf-8",
+    );
+    await symlinkHtml.body?.cancel();
+    const siblingCss = await fetch(new URL("sibling.css", symlinkView), {
+      headers: { Cookie: cookie },
+    });
+    assertEquals(siblingCss.status, 200);
+    assertEquals(
+      siblingCss.headers.get("Content-Type"),
+      "text/css; charset=utf-8",
+    );
+    await siblingCss.body?.cancel();
+
+    // Document query=raw=1 serves rendered HTML, distinct from OTK raw=1 text/plain.
+    const rawQueryUrl = new URL("/api/local-file", server.url);
+    rawQueryUrl.search = new URLSearchParams({
+      session,
+      path: "page.html",
+      query: "raw=1",
+    }).toString();
+    const rawQueryRedirect = await fetch(rawQueryUrl, {
+      headers: { Cookie: cookie },
+      redirect: "manual",
+    });
+    assertEquals(rawQueryRedirect.status, 302, await rawQueryRedirect.text());
+    const rawQueryView = new URL(
+      rawQueryRedirect.headers.get("Location")!,
+      rawQueryUrl,
+    );
+    assert(rawQueryView.pathname.endsWith("/page.html"));
+    assertEquals(rawQueryView.search, "?raw=1");
+    const rawQueryHtml = await fetch(rawQueryView, {
+      headers: { Cookie: cookie },
+    });
+    assertEquals(rawQueryHtml.status, 200);
+    assertEquals(
+      rawQueryHtml.headers.get("Content-Type"),
+      "text/html; charset=utf-8",
+    );
+    assertEquals(await rawQueryHtml.text(), source);
   } finally {
     await client.close();
   }

@@ -284,7 +284,15 @@ export function imageSource(
   }
   const mention = hrefPath(src, style);
   if (mention) {
-    return { kind: "local", mention: { raw: mention.raw, path: mention.path } };
+    return {
+      kind: "local",
+      mention: {
+        raw: mention.raw,
+        path: mention.path,
+        ...(mention.search ? { search: mention.search } : {}),
+        ...(mention.hash ? { hash: mention.hash } : {}),
+      },
+    };
   }
   const href = safeWebUrl(src);
   if (href) return { kind: "web", href };

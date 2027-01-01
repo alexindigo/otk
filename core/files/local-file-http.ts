@@ -1,5 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { HarnessError, type ReadAdmission } from "@otk/harness";
+import {
+  decodeLocalFilePathSegments,
+  encodeLocalFilePathSegments,
+  LOCAL_FILE_QUERY_PARAM,
+  LOCAL_FILE_ROUTE,
+  parseLocalFileQueryParam,
+} from "@otk/protocol";
 import { sessionID } from "../ws/params.ts";
 import {
   type ImageLimits,
@@ -63,18 +70,14 @@ export class LocalFileHttp {
     try {
       if (!match) return rejection(400, "params");
       id = sessionID({ session: decodeURIComponent(match[1]) }, "session")!;
-      path = "/" + decodeURIComponent(match[2]);
+      const decoded = decodeLocalFilePathSegments(match[2]);
+      if (!decoded) return rejection(400, "params");
+      path = decoded;
       validateLocalPath(path);
     } catch {
       return rejection(400, "params");
     }
-    return await this.serve(
-      request,
-      id,
-      path,
-      signal,
-      url.searchParams.get("raw") === "1" ? "raw" : "path",
-    );
+    return await this.serve(request, id, path, signal, "path");
   }
 
   async response(
@@ -83,19 +86,30 @@ export class LocalFileHttp {
   ): Promise<Response> {
     if (request.method !== "GET") return rejection(405, "method");
     const query = new URL(request.url).searchParams;
-    let id: string, path: string;
+    let id: string, path: string, documentQuery: string | undefined;
+    const rawMode = query.has("raw") || query.has("download");
     try {
       if (
         query.getAll("session").length !== 1 ||
         query.getAll("path").length !== 1 ||
         [...query.keys()].some((key) =>
-          !["session", "path", "raw", "download"].includes(key)
+          !["session", "path", "raw", "download", LOCAL_FILE_QUERY_PARAM]
+            .includes(key)
         ) ||
         ["raw", "download"].some((key) =>
           query.has(key) &&
           (query.getAll(key).length !== 1 || query.get(key) !== "1")
         )
       ) return rejection(400, "params");
+      if (query.has(LOCAL_FILE_QUERY_PARAM)) {
+        if (rawMode || query.getAll(LOCAL_FILE_QUERY_PARAM).length !== 1) {
+          return rejection(400, "params");
+        }
+        documentQuery = parseLocalFileQueryParam(
+          query.get(LOCAL_FILE_QUERY_PARAM)!,
+        );
+        if (documentQuery === undefined) return rejection(400, "params");
+      }
       id = sessionID({ session: query.get("session") }, "session")!;
       path = query.get("path")!;
       validateLocalPath(path);
@@ -107,7 +121,8 @@ export class LocalFileHttp {
       id,
       path,
       signal,
-      query.has("raw") || query.has("download") ? "raw" : "file",
+      rawMode ? "raw" : "file",
+      documentQuery,
     );
   }
 
@@ -117,6 +132,7 @@ export class LocalFileHttp {
     path: string,
     signal: AbortSignal,
     mode: "file" | "raw" | "path",
+    documentQuery?: string,
   ): Promise<Response> {
     let directory: string;
     try {
@@ -154,10 +170,12 @@ export class LocalFileHttp {
       }
       if (mode === "file" && /\.(?:html?)$/i.test(file.name)) {
         const location = new URL(
-          "local-file/" + encodeURIComponent(id) + "/" +
-            file.resolved.split("/").slice(1).map(encodeURIComponent).join("/"),
+          `${LOCAL_FILE_ROUTE}/${encodeURIComponent(id)}/${
+            encodeLocalFilePathSegments(file.resolved)
+          }`,
           request.url,
         );
+        if (documentQuery) location.search = `?${documentQuery}`;
         return new Response(null, {
           status: 302,
           headers: { ...ERROR_HEADERS, Location: location.href },

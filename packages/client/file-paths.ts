@@ -15,6 +15,8 @@ export type PathMention = {
   raw: string;
   path: string;
   line?: { start: number; end: number };
+  search?: string;
+  hash?: string;
 };
 export type SessionMention = { raw: string; sessionID: string };
 export type InlineMention = PathMention | SessionMention;
@@ -208,15 +210,64 @@ export function pathSegments(
   return segments;
 }
 
+const lineFragment = /^#L([0-9]+)(?:-L([0-9]+))?$/;
+
+/** Split a Markdown/file href into its path prefix plus optional line anchor, query, or fragment. */
+export function splitHrefSuffix(raw: string): {
+  path: string;
+  line?: { start: number; end: number };
+  search?: string;
+  hash?: string;
+} | undefined {
+  const hashIndex = raw.indexOf("#");
+  if (hashIndex >= 0) {
+    const beforeHash = raw.slice(0, hashIndex);
+    const rawHash = raw.slice(hashIndex);
+    if (!beforeHash.includes("?") && lineFragment.test(rawHash)) {
+      const positioned = splitPosition(raw);
+      return positioned
+        ? { path: positioned.path, line: positioned.line }
+        : undefined;
+    }
+    const queryIndex = beforeHash.indexOf("?");
+    const path = queryIndex >= 0 ? beforeHash.slice(0, queryIndex) : beforeHash;
+    const rawSearch = queryIndex >= 0 ? beforeHash.slice(queryIndex) : "";
+    const search = rawSearch.length > 1 ? rawSearch : undefined;
+    const hash = rawHash.length > 1 ? rawHash : undefined;
+    return {
+      path,
+      ...(search ? { search } : {}),
+      ...(hash ? { hash } : {}),
+    };
+  }
+  const queryIndex = raw.indexOf("?");
+  if (queryIndex >= 0) {
+    const path = raw.slice(0, queryIndex);
+    const rawSearch = raw.slice(queryIndex);
+    const search = rawSearch.length > 1 ? rawSearch : undefined;
+    return {
+      path,
+      ...(search ? { search } : {}),
+    };
+  }
+  const positioned = splitPosition(raw);
+  return positioned
+    ? {
+      path: positioned.path,
+      ...(positioned.line ? { line: positioned.line } : {}),
+    }
+    : undefined;
+}
+
 export function hrefPath(
   href: string,
   style: PathStyle = "posix",
 ): PathMention | undefined {
   if (
     style !== "posix" || !href || href.length > MAX_CANDIDATE ||
-    /^[#?]/.test(href) || href.startsWith("//")
+    /^[#?]/.test(href) || href.startsWith("//") || /\p{Cc}/u.test(href)
   ) return;
-  const parsed = splitPosition(href);
+  const parsed = splitHrefSuffix(href);
   if (!parsed) return;
   let path = parsed.path;
   try {
@@ -241,7 +292,13 @@ export function hrefPath(
     !rooted.test(path) && !path.includes("/") &&
     !leaf(path).slice(1).includes(".") && !/^\.[^.]/.test(path)
   ) return;
-  return { ...parsed, path };
+  return {
+    raw: href,
+    path,
+    ...(parsed.line ? { line: parsed.line } : {}),
+    ...(parsed.search ? { search: parsed.search } : {}),
+    ...(parsed.hash ? { hash: parsed.hash } : {}),
+  };
 }
 
 export function pathTooltip(fact: FileFactFound): string {
