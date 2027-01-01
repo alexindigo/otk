@@ -16,7 +16,11 @@ import { opencodeV2SessionID as ids } from "../ids.ts";
 import { Messages, nativeCursor, type NativeMessage } from "../messages.ts";
 import { MESSAGE_PAGE_SIZE } from "../native-page-order.ts";
 import type { MessagePolicy } from "../native-policies.ts";
-import { buildSettledTurnHeader } from "../transcript.ts";
+import {
+  buildSettledTurnHeader,
+  resolveNativePageLimit,
+  shouldReplaceLastTurnAssistant,
+} from "../transcript.ts";
 import {
   factsFrom,
   isTurnSettledByFollower,
@@ -722,6 +726,386 @@ Deno.test("V2 newest listMessages returns full 35-row prompted turn across synth
     assertEquals(older2.items[0].id, "msg_old_1");
     assertEquals(older2.items.at(-1)?.id, "msg_old_10");
     assertEquals(older2.older, null);
+  } finally {
+    await transcript.stop();
+  }
+});
+
+Deno.test("Addendum 1 pure helpers: resolveNativePageLimit and shouldReplaceLastTurnAssistant", () => {
+  assertEquals(resolveNativePageLimit(undefined), MESSAGE_PAGE_SIZE);
+  assertEquals(
+    resolveNativePageLimit({ reuse: false, nativeLimit: 95 }),
+    MESSAGE_PAGE_SIZE,
+  );
+  assertEquals(resolveNativePageLimit({ reuse: true }), MESSAGE_PAGE_SIZE);
+  assertEquals(
+    resolveNativePageLimit({ reuse: true, nativeLimit: 95 }),
+    95,
+  );
+  assertEquals(
+    resolveNativePageLimit({ reuse: true, nativeLimit: 250 }),
+    MAX_NEWEST_TURN_ROWS,
+  );
+
+  const olderMsg = mapMessage(assistantMsg("msg_a1", 10, 20), sid, {
+    order: 2,
+    replyTo: "msg_u1",
+  });
+  const newerMsg = mapMessage(assistantMsg("msg_a2", 30, 40), sid, {
+    order: 3,
+    replyTo: "msg_u1",
+  });
+  assert(olderMsg.role === "assistant" && newerMsg.role === "assistant");
+  assertEquals(shouldReplaceLastTurnAssistant(undefined, olderMsg), true);
+  assertEquals(shouldReplaceLastTurnAssistant(olderMsg, newerMsg), true);
+  assertEquals(shouldReplaceLastTurnAssistant(newerMsg, newerMsg), true);
+  assertEquals(shouldReplaceLastTurnAssistant(newerMsg, olderMsg), false);
+});
+
+for (const cursorMode of ["anchored", "opaque"] as const) {
+  Deno.test(`Addendum 1: expanded newest-turn overflow (95 native + 10 retained) drains every older cursor without gaps or duplicates (${cursorMode})`, async () => {
+    const olderRows: NativeMessage[] = [];
+    for (let i = 1; i <= 15; i++) {
+      olderRows.push(
+        i % 5 === 1
+          ? userMsg(`msg_old_${String(i).padStart(2, "0")}`, i * 10)
+          : assistantMsg(
+            `msg_old_${String(i).padStart(2, "0")}`,
+            i * 10,
+            i * 10 + 5,
+          ),
+      );
+    }
+    const newestTurn: NativeMessage[] = [
+      userMsg("msg_new_00", 1000),
+      ...Array.from(
+        { length: 94 },
+        (_, i) =>
+          assistantMsg(
+            `msg_new_${String(i + 1).padStart(2, "0")}`,
+            1010 + i * 10,
+            1015 + i * 10,
+          ),
+      ),
+    ];
+    assertEquals(newestTurn.length, 95);
+    const allRows = [...olderRows, ...newestTurn];
+    const rawSession = {
+      id: "ses_2453a",
+      projectID: "proj",
+      location: { directory: "/proj" },
+      time: { created: 1, updated: 3000 },
+    };
+    const api = {
+      session: {
+        inbox: { list: () => Promise.resolve([]) },
+        get: () => Promise.resolve(rawSession),
+      },
+      message: {
+        list: (input: { limit: number; cursor?: string }) => {
+          const desc = [...allRows].reverse();
+          let start = 0;
+          if (input.cursor) {
+            if (cursorMode === "anchored") {
+              const decoded = JSON.parse(
+                atob(input.cursor.replaceAll("-", "+").replaceAll("_", "/")),
+              ) as { id: string };
+              const idx = desc.findIndex((m) => m.id === decoded.id);
+              start = idx >= 0 ? idx + 1 : desc.length;
+            } else {
+              start = Number(input.cursor.replace(/^opaque:/, ""));
+            }
+          }
+          const slice = desc.slice(start, start + input.limit);
+          const hasMore = start + slice.length < desc.length;
+          return Promise.resolve({
+            data: slice,
+            cursor: hasMore && slice.length
+              ? {
+                next: cursorMode === "anchored"
+                  ? nativeCursor(slice.at(-1)!.id)
+                  : `opaque:${start + slice.length}`,
+              }
+              : {},
+          });
+        },
+      },
+    };
+    const client = {
+      service: {
+        endpoint: { url: "http://fixture" },
+        pid: 1,
+        version: "2.2.6",
+      },
+      signal: new AbortController().signal,
+      read: <T>(fn: (api: unknown) => Promise<T>) => fn(api),
+    } as unknown as V2Client;
+    const transcript = legacyTranscriptFixture({
+      publication: testPublication(),
+      client: () => client,
+      policy,
+      content() {},
+      diagnostic: (error) => {
+        throw error;
+      },
+      invalidated() {},
+      facts: (input) =>
+        Promise.resolve(
+          factsFrom(
+            allRows.map((r, i) => scalarMessage(r, i + 1)),
+            input.messages,
+          ),
+        ),
+    });
+    transcript.subscriptions(sid, 1);
+    try {
+      // Seed 10 retained records inside the 95-row newest turn -> 105 candidates > 100!
+      const retainedIDs: { id: string; created: number }[] = [];
+      for (let i = 1; i <= 10; i++) {
+        const created = 1505 + i * 10;
+        const reqID = `request:perm-${String(i).padStart(2, "0")}`;
+        retainedIDs.push({ id: reqID, created });
+        await transcript.requests.put({
+          sessionID: sid,
+          id: `perm-${String(i).padStart(2, "0")}`,
+          outcome: {
+            id: reqID,
+            sessionID: sid,
+            role: "context",
+            time: { created },
+            parts: [],
+          },
+          position: { after: null, rank: 0, basis: "clock" },
+        });
+      }
+
+      const pages: string[][] = [];
+      let before: string | undefined;
+      let guard = 0;
+      do {
+        const page = await transcript.page(sid, before);
+        pages.push(page.items.map((m) => m.id));
+        before = page.older ?? undefined;
+        guard++;
+        assert(guard <= 20, "pagination loop did not terminate");
+      } while (before);
+
+      // First page capped at MAX_NEWEST_TURN_ROWS (100); remaining pages <= MESSAGE_PAGE_SIZE (10).
+      assertEquals(pages[0].length, MAX_NEWEST_TURN_ROWS);
+      for (let i = 1; i < pages.length; i++) {
+        assert(
+          pages[i].length <= MESSAGE_PAGE_SIZE,
+          `older page ${i} exceeded MESSAGE_PAGE_SIZE: ${pages[i].length}`,
+        );
+      }
+
+      // Concatenate oldest -> newest across all pages and compare to exact expected timeline!
+      const actualOrdered = pages.slice().reverse().flat();
+      const expectedOrdered = [
+        ...allRows.map((m) => ({ id: m.id, created: m.time.created })),
+        ...retainedIDs,
+      ].sort((a, b) =>
+        (a.created - b.created) ||
+        (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+      ).map((x) => x.id);
+
+      assertEquals(actualOrdered.length, expectedOrdered.length);
+      assertEquals(new Set(actualOrdered).size, expectedOrdered.length);
+      assertEquals(actualOrdered, expectedOrdered);
+    } finally {
+      await transcript.stop();
+    }
+  });
+}
+
+Deno.test("Addendum 1: older-page read does not regress lastTurnAssistant, and in-flight #live assistant settles cleanly on step.ended after superseding anchor", async () => {
+  const events: ContentOp[] = [];
+  const rawSession = {
+    id: "ses_2453a",
+    projectID: "proj",
+    location: { directory: "/proj" },
+    time: { created: 1, updated: 500 },
+  };
+  const olderTurnRows = Array.from(
+    { length: 10 },
+    (_, i) =>
+      i === 0
+        ? userMsg("msg_old_u", 10)
+        : assistantMsg(`msg_old_a${i}`, 20 + i * 10, 25 + i * 10),
+  );
+  const currentTurnRows = [
+    userMsg("msg_u1", 200),
+    ...Array.from(
+      { length: 12 },
+      (_, i) => assistantMsg(`msg_a${i + 1}`, 210 + i * 10, 215 + i * 10),
+    ),
+  ];
+  const allRows = [...olderTurnRows, ...currentTurnRows];
+  const api = {
+    session: {
+      inbox: { list: () => Promise.resolve([]) },
+      get: () => Promise.resolve(rawSession),
+    },
+    message: {
+      list: (input: { limit: number; cursor?: string }) => {
+        const desc = [...allRows].reverse();
+        let start = 0;
+        if (input.cursor) {
+          const decoded = JSON.parse(
+            atob(input.cursor.replaceAll("-", "+").replaceAll("_", "/")),
+          ) as { id: string };
+          const idx = desc.findIndex((m) => m.id === decoded.id);
+          start = idx >= 0 ? idx + 1 : desc.length;
+        }
+        const slice = desc.slice(start, start + input.limit);
+        const hasMore = start + slice.length < desc.length;
+        return Promise.resolve({
+          data: slice,
+          cursor: hasMore && slice.length
+            ? { next: nativeCursor(slice.at(-1)!.id) }
+            : {},
+        });
+      },
+    },
+  };
+  const client = {
+    service: { endpoint: { url: "http://fixture" }, pid: 1, version: "2.2.6" },
+    signal: new AbortController().signal,
+    read: <T>(fn: (api: unknown) => Promise<T>) => fn(api),
+  } as unknown as V2Client;
+  const transcript = legacyTranscriptFixture({
+    publication: testPublication(),
+    client: () => client,
+    policy,
+    content: (_id, op) => events.push(op),
+    diagnostic: (error) => {
+      throw error;
+    },
+    invalidated() {},
+    facts: (input) =>
+      Promise.resolve(
+        factsFrom(
+          allRows.map((r, i) => scalarMessage(r, i + 1)),
+          input.messages,
+        ),
+      ),
+  });
+  transcript.subscriptions(sid, 1);
+  try {
+    // 1. Load newest page (seeds lastTurnAssistant = msg_a12), then load older page.
+    const newestPage = await transcript.page(sid);
+    assertEquals(newestPage.items.at(-1)?.id, "msg_a12");
+    assert(newestPage.older);
+    await transcript.page(sid, newestPage.older!);
+
+    // Superseding synthetic(shell) after older-page read must still settle msg_a12!
+    events.length = 0;
+    await transcript.event({
+      id: "evt_syn_after_older",
+      type: "session.synthetic",
+      created: 390,
+      durable: { aggregateID: "ses_2453a", seq: 23 },
+      data: {
+        sessionID: "ses_2453a",
+        text: "first shell finished",
+        description: "Run checks",
+        metadata: { source: "shell", shellID: "sh_1", state: "exited" },
+      },
+    });
+    const settledAfterOlder = events.find((op) =>
+      op.op === "message.upsert" && op.message.id === "msg_a12"
+    );
+    assert(
+      settledAfterOlder && settledAfterOlder.op === "message.upsert" &&
+        settledAfterOlder.message.role === "assistant",
+      "older-page read must not overwrite lastTurnAssistant for the open turn",
+    );
+    assertEquals(settledAfterOlder.message.runStatus?.state, "done");
+
+    // 2. Now start an in-flight live assistant step (msg_a13) for msg_syn_after_older,
+    //    and let a superseding synthetic(shell) anchor arrive BEFORE msg_a13 finishes!
+    events.length = 0;
+    await transcript.event({
+      id: "evt_step_13",
+      type: "session.step.started",
+      created: 400,
+      durable: { aggregateID: "ses_2453a", seq: 24 },
+      data: {
+        sessionID: "ses_2453a",
+        assistantMessageID: "msg_a13",
+        agent: "build",
+        model: { providerID: "fake", id: "model" },
+        started: 400,
+      },
+    });
+    const projection = replayTranscript([]);
+    projection.reset(newestPage.items);
+    for (const op of events) projection.apply(op);
+    assertEquals(
+      projection.state.repliesByID["reply:msg_syn_after_older"].runStatus
+        ?.state,
+      "running",
+    );
+
+    // Superseding synthetic(shell) arrives while msg_a13 is still in #live:
+    // must NOT publish premature "done" while msg_a13 is still streaming!
+    events.length = 0;
+    await transcript.event({
+      id: "evt_syn_mid_flight",
+      type: "session.synthetic",
+      created: 410,
+      durable: { aggregateID: "ses_2453a", seq: 25 },
+      data: {
+        sessionID: "ses_2453a",
+        text: "shell finished",
+        description: "Run checks",
+        metadata: { source: "shell", shellID: "sh_2", state: "exited" },
+      },
+    });
+    const prematureDone = events.find((op) =>
+      op.op === "message.upsert" &&
+      op.message.id === "msg_a13" &&
+      op.message.role === "assistant" &&
+      op.message.runStatus?.state === "done"
+    );
+    assertEquals(
+      prematureDone,
+      undefined,
+      "in-flight live assistant must not publish done before session.step.ended",
+    );
+    for (const op of events) projection.apply(op);
+
+    // When session.step.ended arrives for msg_a13, it must publish runStatus: done!
+    events.length = 0;
+    await transcript.event({
+      id: "evt_step_13_end",
+      type: "session.step.ended",
+      created: 420,
+      durable: { aggregateID: "ses_2453a", seq: 26 },
+      data: {
+        sessionID: "ses_2453a",
+        assistantMessageID: "msg_a13",
+        finish: "stop",
+      },
+    });
+    const settledEnd = events.find((op) =>
+      op.op === "message.upsert" && op.message.id === "msg_a13"
+    );
+    assert(
+      settledEnd && settledEnd.op === "message.upsert" &&
+        settledEnd.message.role === "assistant",
+    );
+    assertEquals(settledEnd.message.runStatus, {
+      turnID: "msg_syn_after_older",
+      at: 420,
+      state: "done",
+    });
+    for (const op of events) projection.apply(op);
+    assertEquals(
+      projection.state.repliesByID["reply:msg_syn_after_older"].runStatus
+        ?.state,
+      "done",
+    );
   } finally {
     await transcript.stop();
   }

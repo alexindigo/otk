@@ -163,6 +163,29 @@ interface CursorPrefetch {
   promise: Promise<PrefetchPage | undefined>;
 }
 
+/** Resolve the native page read size for a transcript page request, preserving
+ * an expanded newest-turn window across `reuse` continuations so overflowed
+ * native prefixes are never skipped. */
+export function resolveNativePageLimit(
+  token?: Pick<Cursor, "reuse" | "nativeLimit">,
+): number {
+  return token?.reuse && token.nativeLimit &&
+      token.nativeLimit > MESSAGE_PAGE_SIZE
+    ? Math.min(token.nativeLimit, MAX_NEWEST_TURN_ROWS)
+    : MESSAGE_PAGE_SIZE;
+}
+
+/** Whether `candidate` is at least as recent as `existing` for the same open
+ * turn, preventing older-page reads or stale snapshots from regressing
+ * `lastTurnAssistant` to an earlier step. */
+export function shouldReplaceLastTurnAssistant(
+  existing: Extract<Message, { role: "assistant" }> | undefined,
+  candidate: Extract<Message, { role: "assistant" }>,
+): boolean {
+  if (!existing || existing.id === candidate.id) return true;
+  return compareMessages(candidate, existing) >= 0;
+}
+
 /** Build a header-only settled assistant upsert when a live subsequent turn
  * anchor (`synthetic` `shell`/`subagent` or `user`) supersedes a completed
  * assistant turn without an intervening `idle` record. */
@@ -276,6 +299,8 @@ interface Cursor {
     exhausted: boolean;
   };
   reuse?: boolean;
+  /** Preserved expanded newest-turn native window size across `reuse` pages. */
+  nativeLimit?: number;
   snapshot?: true;
 }
 type ShellMessage = Extract<NativeMessage, { type: "shell" }>;
@@ -359,6 +384,7 @@ function decode(token: string): Cursor {
           "revision",
           "unanchored",
           "reuse",
+          "nativeLimit",
           "snapshot",
         ].includes(key)
       ) ||
@@ -368,6 +394,10 @@ function decode(token: string): Cursor {
       typeof v.source !== "string" || !v.source ||
       !Number.isSafeInteger(v.revision) || v.revision < 0 ||
       (v.reuse !== undefined && typeof v.reuse !== "boolean") ||
+      (v.nativeLimit !== undefined &&
+        (v.reuse !== true || !Number.isSafeInteger(v.nativeLimit) ||
+          v.nativeLimit <= MESSAGE_PAGE_SIZE ||
+          v.nativeLimit > MAX_NEWEST_TURN_ROWS)) ||
       (v.snapshot !== undefined && v.snapshot !== true) ||
       (v.retained !== undefined &&
         !cursorEdge(v.retained, true)) ||
@@ -1470,10 +1500,14 @@ export class Transcript {
       owner.lastTurnAssistant = undefined;
       return;
     }
+    const existing = owner.lastTurnAssistant?.turnID === turnID
+      ? owner.lastTurnAssistant.message
+      : undefined;
     for (let i = items.length - 1; i >= 0; i--) {
       const m = items[i];
       if (m.role !== "assistant") continue;
       if ((m.replyTo ?? m.id) !== turnID) continue;
+      if (!shouldReplaceLastTurnAssistant(existing, m)) return;
       owner.lastTurnAssistant = { turnID, message: { ...m, parts: [] } };
       return;
     }
@@ -1489,8 +1523,18 @@ export class Transcript {
     const last = baseline.lastTurnAssistant;
     baseline.lastTurnAssistant = undefined;
     if (!previousTurn || previousTurn === nextAnchorID) return;
-    if (!last || last.turnID !== previousTurn) return;
-    if (this.#live.has(last.message.id)) return;
+    let deferredLive = false;
+    for (const live of this.#live.values()) {
+      if (live.session !== id) continue;
+      if ((live.context.replyTo ?? live.raw.id) !== previousTurn) continue;
+      live.context = { ...live.context, turnSettled: true };
+      const liveCtx = baseline.contexts.get(live.raw.id);
+      if (liveCtx) {
+        baseline.contexts.set(live.raw.id, { ...liveCtx, turnSettled: true });
+      }
+      if (last && live.raw.id === last.message.id) deferredLive = true;
+    }
+    if (deferredLive || !last || last.turnID !== previousTurn) return;
     const settled = buildSettledTurnHeader(
       last.message,
       previousTurn,
@@ -2585,13 +2629,13 @@ export class Transcript {
           "Messages changed. Refresh messages before continuing.",
         );
       }
-      const key = !snapshot && native
+      let pageLimit = resolveNativePageLimit(token);
+      const key = !snapshot && native && pageLimit === MESSAGE_PAGE_SIZE
         ? this.#key(id, owner, native)
         : undefined;
       let cached = key ? this.#cache?.get(key) : undefined;
       const work = key && !cached ? this.#prefetch.get(key) : undefined;
       if (work) cached = await this.#joinPrefetch(work, signal);
-      let pageLimit = MESSAGE_PAGE_SIZE;
       const isNewestTurnRead = !token && !cutoff && !snapshot;
       let page = cached?.page ??
         (cutoff && !token && !compatible
@@ -2603,7 +2647,7 @@ export class Transcript {
           )
           : await this.reader.page(
             id,
-            MESSAGE_PAGE_SIZE,
+            pageLimit,
             native,
             signal,
             undefined,
@@ -2897,6 +2941,9 @@ export class Transcript {
           source: facts.source,
           revision,
           ...(reuse ? { reuse: true } : {}),
+          ...(reuse && pageLimit > MESSAGE_PAGE_SIZE
+            ? { nativeLimit: pageLimit }
+            : {}),
           ...(nextUpper ? { retained: nextUpper } : {}),
           ...(unanchored ? { unanchored } : {}),
           ...(snapshot ? { snapshot: true as const } : {}),
@@ -3082,7 +3129,7 @@ export class Transcript {
           )
         ) {
           owner.openTurn = facts.metadata.openTurn;
-          this.#seedLastTurnAssistant(owner, items);
+          if (!token) this.#seedLastTurnAssistant(owner, items);
         }
         if (contract && questionTurns?.length) {
           (owner.questionWatch ??= new QuestionTurnWatch()).seed(
@@ -3241,7 +3288,7 @@ export class Transcript {
       owner.prompt = result.prompt && { ...result.prompt };
       owner.turnAnchor = latestTurnAnchor ?? owner.prompt?.id;
       owner.openTurn = latestOpenTurn;
-      this.#seedLastTurnAssistant(owner, items);
+      if (!token) this.#seedLastTurnAssistant(owner, items);
       if (questionTurns?.length) {
         (owner.questionWatch ??= new QuestionTurnWatch()).seed(
           result.prompt?.id,
@@ -4817,9 +4864,13 @@ export class Transcript {
         header.parts = [];
         this.#publish(id, { op: "message.upsert", message: header });
         const baseline = this.#baselines.get(id);
-        if (baseline && header.role === "assistant") {
+        const stepTurnID = live.context.replyTo ?? messageID;
+        if (
+          baseline && header.role === "assistant" &&
+          baseline.openTurn === stepTurnID
+        ) {
           baseline.lastTurnAssistant = {
-            turnID: live.context.replyTo ?? messageID,
+            turnID: stepTurnID,
             message: header,
           };
         }

@@ -30,6 +30,7 @@ export {
   canCompactUnclockedOrdered,
   classifyContentDelivery,
   classifyResumeDelivery,
+  collapseBridgedContentEvents,
   type CollapsedPartSink,
   collapseLiveContentEvent,
   type ContentDeliveryTier,

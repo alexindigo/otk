@@ -518,6 +518,28 @@ export function collapseLiveContentEvent(
   return event;
 }
 
+/** Collapse bridged gap events in causal order while preserving
+ * `CollapsedPartCache` invalidation semantics: each bridged event invalidates
+ * stale cache entries before collapsing, and the triggering live event's
+ * invalidation (plus re-collapsing if bulky) is re-applied afterward so an
+ * older bridged upsert can never resurrect a part removed or replaced by the
+ * live event. */
+export function collapseBridgedContentEvents(
+  sessionID: string,
+  bridged: readonly ClockedContent[],
+  liveEvent: ContentOp,
+  cache?: CollapsedPartSink,
+): ClockedContent[] {
+  const collapsed = bridged.map((missed) => {
+    invalidateStaleCollapsedParts(sessionID, missed.event, cache);
+    const next = collapseLiveContentEvent(sessionID, missed.event, cache);
+    return next === missed.event ? missed : { ...missed, event: next };
+  });
+  invalidateStaleCollapsedParts(sessionID, liveEvent, cache);
+  collapseLiveContentEvent(sessionID, liveEvent, cache);
+  return collapsed;
+}
+
 /** Pure delivery classification enforcing strict clock contiguity:
  * whenever a session is selected OR armed for a prompted response, EVERY
  * clocked ContentOp returns `"full"` so the client never sees an interleaved

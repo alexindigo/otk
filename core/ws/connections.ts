@@ -65,6 +65,7 @@ import {
   canCompactUnclockedOrdered,
   classifyContentDelivery,
   classifyResumeDelivery,
+  collapseBridgedContentEvents,
   collapseLiveContentEvent,
   contentEventMessageID,
   invalidateStaleCollapsedParts,
@@ -718,28 +719,40 @@ export class Connections {
     sessionID: string,
     cursor: ConnectionSessionCursor,
     currentClock: ContentClock,
+    liveEvent: ContentOp,
   ): readonly import("@otk/protocol").ClockedContent[] | undefined {
     if (!cursor.lastFullClock) return undefined;
-    const journalSlice = this.#journal.sliceContiguous(
+    let bridged = this.#journal.sliceContiguous(
       sessionID,
       cursor.lastFullClock,
       currentClock,
     );
-    if (journalSlice !== undefined) return journalSlice;
-    if (!cursor.version) return undefined;
-    const delta = this.#bound.get(sessionID)?.resumeTranscript?.(sessionID, {
-      clock: cursor.lastFullClock,
-      version: cursor.version,
-    });
-    if (!delta) return undefined;
-    const labeled = this.helperStartLabels && delta.events.length
-      ? this.helperStartLabels.events(this.#labelScope(sessionID), delta.events)
-      : delta.events;
-    return selectGapBridgeEvents({
-      lastFullClock: cursor.lastFullClock,
-      currentClock,
-      candidates: labeled,
-    });
+    if (bridged === undefined) {
+      if (!cursor.version) return undefined;
+      const delta = this.#bound.get(sessionID)?.resumeTranscript?.(sessionID, {
+        clock: cursor.lastFullClock,
+        version: cursor.version,
+      });
+      if (!delta) return undefined;
+      const labeled = this.helperStartLabels && delta.events.length
+        ? this.helperStartLabels.events(
+          this.#labelScope(sessionID),
+          delta.events,
+        )
+        : delta.events;
+      bridged = selectGapBridgeEvents({
+        lastFullClock: cursor.lastFullClock,
+        currentClock,
+        candidates: labeled,
+      });
+    }
+    if (bridged === undefined) return undefined;
+    return collapseBridgedContentEvents(
+      sessionID,
+      bridged,
+      liveEvent,
+      this.collapsedParts,
+    );
   }
   notePromptActivity(
     method: string,
@@ -863,17 +876,18 @@ export class Connections {
             ? c.sessionCursors.get(sessionID)
             : undefined;
           if (prev?.omitted && selected && clock) {
-            const bridge = this.#bridgeConnectionGap(sessionID, prev, clock);
+            const bridge = this.#bridgeConnectionGap(
+              sessionID,
+              prev,
+              clock,
+              resolveLabeled(),
+            );
             if (bridge !== undefined) {
               for (const missed of bridge) {
                 const bridgeFrame: Extract<ServerFrame, { t: "content" }> = {
                   t: "content",
                   sessionID,
-                  event: collapseLiveContentEvent(
-                    sessionID,
-                    missed.event,
-                    this.collapsedParts,
-                  ),
+                  event: missed.event,
                   clock: missed.clock,
                 };
                 this.#beforeFrame(c, bridgeFrame);
@@ -917,7 +931,12 @@ export class Connections {
           const cursor = c.sessionCursors.get(sessionID);
           if (cursor?.omitted) {
             const bridge = clock
-              ? this.#bridgeConnectionGap(sessionID, cursor, clock)
+              ? this.#bridgeConnectionGap(
+                sessionID,
+                cursor,
+                clock,
+                resolveLabeled(),
+              )
               : undefined;
             if (bridge === undefined) {
               markHead(c);
@@ -929,11 +948,7 @@ export class Connections {
               const bridgeFrame: Extract<ServerFrame, { t: "content" }> = {
                 t: "content",
                 sessionID,
-                event: collapseLiveContentEvent(
-                  sessionID,
-                  missed.event,
-                  this.collapsedParts,
-                ),
+                event: missed.event,
                 clock: missed.clock,
               };
               this.#beforeFrame(c, bridgeFrame);

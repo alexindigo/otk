@@ -21,6 +21,7 @@ import {
   canCompactUnclockedOrdered,
   classifyContentDelivery,
   classifyResumeDelivery,
+  collapseBridgedContentEvents,
   CollapsedPartCache,
   collapseLiveContentEvent,
   Connections,
@@ -3116,6 +3117,179 @@ test("Connections delivers 750-op armed background turn contiguously as tier:ful
   } finally {
     prodConnections.close();
     smallConnections.close();
+    await requests.coordinator.stop();
+    await db.close();
+  }
+});
+
+test("Addendum 1: collapseBridgedContentEvents and #bridgeConnectionGap never resurrect parts removed or replaced by the live event", async () => {
+  // 1. Pure unit test for collapseBridgedContentEvents.
+  const cache = new CollapsedPartCache();
+  const bigV1 = "bridged bulky output v1\n".repeat(200);
+  const bigV2 = "live bulky output v2\n".repeat(200);
+  const toolV1 = bulkyBashToolPart("p-bridge", bigV1, "completed");
+  const toolV2 = bulkyBashToolPart("p-bridge", bigV2, "completed");
+
+  // Bridged uncollapsed upsert followed by live part.remove -> cache must remain empty!
+  const bridgedRemove = collapseBridgedContentEvents(
+    "s1",
+    [{
+      clock: { epoch: "e1", seq: 2 },
+      event: { op: "part.upsert", messageID: "m1", part: toolV1 },
+    }],
+    { op: "part.remove", messageID: "m1", partID: "p-bridge" },
+    cache,
+  );
+  assertEquals(bridgedRemove.length, 1);
+  assert(
+    bridgedRemove[0].event.op === "part.upsert" &&
+      bridgedRemove[0].event.part.kind === "tool" &&
+      bridgedRemove[0].event.part.call.collapsed === true,
+  );
+  assertEquals(
+    cache.get("s1", "m1", "p-bridge"),
+    undefined,
+    "bridged upsert must never resurrect a part removed by the triggering live event",
+  );
+
+  // Bridged upsert + bridged remove followed by unrelated live event -> cache stays empty!
+  collapseBridgedContentEvents(
+    "s1",
+    [
+      {
+        clock: { epoch: "e1", seq: 2 },
+        event: { op: "part.upsert", messageID: "m1", part: toolV1 },
+      },
+      {
+        clock: { epoch: "e1", seq: 3 },
+        event: { op: "part.remove", messageID: "m1", partID: "p-bridge" },
+      },
+    ],
+    partBlocks("m1", "unrelated text"),
+    cache,
+  );
+  assertEquals(cache.get("s1", "m1", "p-bridge"), undefined);
+
+  // Bridged upsert v1 followed by newer live bulky upsert v2 -> cache retains v2 (not stale v1)!
+  collapseBridgedContentEvents(
+    "s1",
+    [{
+      clock: { epoch: "e1", seq: 2 },
+      event: { op: "part.upsert", messageID: "m1", part: toolV1 },
+    }],
+    { op: "part.upsert", messageID: "m1", part: toolV2 },
+    cache,
+  );
+  const cachedV2 = cache.get("s1", "m1", "p-bridge");
+  assert(cachedV2 && cachedV2.kind === "tool" && cachedV2.call.tool === "bash");
+  assertEquals(cachedV2.call.output, bigV2);
+
+  // 2. End-to-end Connections #bridgeConnectionGap (resumeTranscript fallback) when
+  //    live event removes a part whose uncollapsed bulky upsert was in the missed gap.
+  const db = new OtkDb(await fixture(), [prefsMigrations, requestsMigrations], {
+    busyms: 5000,
+  });
+  let resumeDelta: import("@otk/protocol").TranscriptDelta | undefined;
+  const backend: Harness = {
+    core: {
+      kind: "test",
+      version: "1",
+      start: () => Promise.resolve(),
+      stop: () => Promise.resolve(),
+      subscriptions() {},
+      resumeTranscript: (id) => id === "tstv1-a" ? resumeDelta : undefined,
+      identities: () => Promise.resolve([]),
+      getSession: () => Promise.reject(new Error("not requested")),
+      createSession: () => Promise.reject(new Error("not requested")),
+      listChildren: () => Promise.resolve([]),
+      listSessions: () =>
+        Promise.resolve({ items: [], older: null, generation: "fixture" }),
+      listMessages: (id) => Promise.resolve(fixturePage(id)),
+    },
+    capabilities: {},
+  };
+  const rpc = new RpcRegistry(backend, db);
+  const collapsedParts = new CollapsedPartCache();
+  const requests = await requestServices(rpc, db);
+  const connections = new Connections(
+    backend,
+    new IndexStore(),
+    "test",
+    new Prefs(db, prefsOptions),
+    rpc,
+    { ...fixtureMessagePolicy, replayops: 1, replaybytes: 4096 },
+    { ...requests, server: { build: "test", instance: "test" } },
+    [],
+    undefined,
+    undefined,
+    collapsedParts,
+  );
+  try {
+    const frames: ServerFrame[] = [];
+    const socket = {
+      readyState: WebSocket.OPEN,
+      bufferedAmount: 0,
+      close() {},
+      send(data: string) {
+        frames.push(JSON.parse(data));
+      },
+      onmessage: null,
+      onclose: null,
+    } as unknown as WebSocket;
+    connections.accept(socket);
+    const sendClient = async (frame: unknown) => {
+      await socket.onmessage!.call(
+        socket,
+        new MessageEvent("message", { data: JSON.stringify(frame) }),
+      );
+    };
+    await sendClient({
+      t: "hello",
+      protocol: PROTOCOL_VERSION,
+      view: { epoch: 1, selected: "tstv1-b", crumbs: [], rows: [] },
+      transcriptResume: true,
+      contentHead: true,
+    });
+    // Establish cursor with version + omitted=true at seq 1 via subscribe with from -> head-miss.
+    resumeDelta = {
+      from: {
+        clock: { epoch: "eg", seq: 1 },
+        version: { generation: 1, revision: 0 },
+      },
+      clock: { epoch: "eg", seq: 2 },
+      events: [{
+        clock: { epoch: "eg", seq: 2 },
+        event: { op: "part.upsert", messageID: "a1", part: toolV1 },
+      }],
+    };
+    await sendClient({
+      t: "subscribe",
+      sessionID: "tstv1-a",
+      from: {
+        clock: { epoch: "eg", seq: 1 },
+        version: { generation: 1, revision: 0 },
+      },
+    });
+    // Switch to tstv1-a (selected) and receive live seq 3 part.remove for p-bridge.
+    await sendClient({
+      t: "view",
+      epoch: 2,
+      selected: "tstv1-a",
+      crumbs: [],
+      rows: [],
+    });
+    connections.content(
+      "tstv1-a",
+      { op: "part.remove", messageID: "a1", partID: "p-bridge" },
+      { epoch: "eg", seq: 3 },
+    );
+    assertEquals(
+      collapsedParts.get("tstv1-a", "a1", "p-bridge"),
+      undefined,
+      "#bridgeConnectionGap via resumeTranscript must not resurrect part removed by live seq 3",
+    );
+  } finally {
+    connections.close();
     await requests.coordinator.stop();
     await db.close();
   }
