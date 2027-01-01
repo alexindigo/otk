@@ -2,6 +2,7 @@
 import { assert, assertEquals, assertThrows } from "@std/assert";
 import {
   OtkDb,
+  pluginPolicyMigrations,
   promptLedgerMigrations,
   PromptLedgerStore,
   SessionOwners,
@@ -20,10 +21,12 @@ import {
   type PromptEvidence,
   type PromptInput,
   type PromptReceipt,
+  type WithdrawReceipt,
 } from "@otk/protocol";
 import {
   admitKnownLedgerSession,
   blockedReason,
+  checkSubmissionEligibility,
   contentFact,
   failureFact,
   handoffBlocker,
@@ -31,18 +34,31 @@ import {
   isFencedPendingActive,
   jsonValue,
   ledgerInput,
+  nativeWithdrawalFact,
+  observedAbsenceFact,
   PromptLedger,
   receiptFact,
+  reconcileCheckedEvidence,
   remembersBlocker,
   reportedPromotion,
   retainedOutboxRejection,
+  shouldConcludeObservedAbsence,
+  stopCancelledFact,
 } from "../../../core/features/prompt-ledger/ledger.ts";
 import type { RequestCoordinator } from "../../../core/requests/coordinator.ts";
 import { stub } from "./rpc_test.ts";
 import {
+  ledgerCheckable,
+  ledgerNativeCancellable,
   ledgerRecallable,
   nativeBubble,
+  nativePromptAbsent,
+  stoppedBeforeStart,
 } from "../../../core/features/prompt-ledger/projection.ts";
+import {
+  bindReportedReads,
+  type ReportedReads,
+} from "../../../core/reports/reads.ts";
 import { register as registerPrompt } from "../../../core/features/prompt.ts";
 import type { Harness } from "@otk/harness";
 import { fixture } from "./support.ts";
@@ -756,6 +772,7 @@ async function composed(
   const db = new OtkDb(await fixture(), [
     sessionOwnersMigrations,
     promptLedgerMigrations,
+    pluginPolicyMigrations,
   ], {
     busyms: 5000,
   });
@@ -789,6 +806,7 @@ async function composed(
   } as unknown as RequestCoordinator;
   return {
     db,
+    native,
     rpc,
     index,
     ledger,
@@ -1778,4 +1796,656 @@ test("2.407: external activity reset cancels pending recheck timer and grants 3 
     ledger.close();
     await db.close();
   }
+});
+
+test("2.461: accepted reconciliation and stop helpers preserve exact state boundaries", () => {
+  const acceptedInbox: LedgerState = {
+    phase: "accepted",
+    evidence: "native-inbox",
+  };
+  const acceptedHistory: LedgerState = {
+    phase: "accepted",
+    evidence: "native-history",
+  };
+  const unknown: LedgerState = { phase: "unknown", evidence: "no-receipt" };
+  const admitted: LedgerState = { phase: "admitted" };
+  const waiting: LedgerState = { phase: "waiting", reason: "current-reply" };
+  const handed: LedgerState = { phase: "handed", evidence: "in-flight" };
+  const started: LedgerState = {
+    phase: "started",
+    evidence: "native-promotion",
+  };
+  const withdrawnCancel: LedgerState = {
+    phase: "withdrawn",
+    by: "native-cancel",
+  };
+  const withdrawnRecall: LedgerState = { phase: "withdrawn", by: "recall" };
+  const settledAbsent: LedgerState = {
+    phase: "settled",
+    result: "failed",
+    reason: nativePromptAbsent,
+  };
+  const settledStopped: LedgerState = {
+    phase: "settled",
+    result: "failed",
+    reason: stoppedBeforeStart,
+  };
+  const automation = {
+    expires: "if-not-deliverable" as const,
+    source: "builtin" as const,
+    pluginId: "example",
+    controlId: "babysit",
+    occurrenceKey: "occ-1",
+    settledTerminal: 1,
+    policyRevision: 0,
+    controlRevision: 1,
+  };
+
+  assertEquals(ledgerNativeCancellable(acceptedInbox, v2), true);
+  assertEquals(ledgerNativeCancellable(acceptedInbox, v1), false);
+  assertEquals(ledgerNativeCancellable(acceptedHistory, v2), false);
+  assertEquals(ledgerNativeCancellable(unknown, v2), false);
+  assertEquals(ledgerNativeCancellable(admitted, v2), false);
+
+  assertEquals(ledgerCheckable(unknown, { checkable: true }), true);
+  assertEquals(ledgerCheckable(acceptedInbox, { checkable: true }), true);
+  assertEquals(ledgerCheckable(acceptedInbox, { checkable: false }), false);
+  assertEquals(ledgerCheckable(acceptedHistory, { checkable: true }), false);
+  assertEquals(ledgerCheckable(admitted, { checkable: true }), false);
+  assertEquals(ledgerCheckable(started, { checkable: true }), false);
+
+  assertEquals(
+    nativeWithdrawalFact(acceptedInbox, { state: "withdrawn" }),
+    { type: "withdrawn", by: "native-cancel" },
+  );
+  assertEquals(
+    nativeWithdrawalFact(acceptedInbox, { state: "absent" }),
+    { type: "withdrawn", by: "native-cancel" },
+  );
+  assertEquals(
+    nativeWithdrawalFact(unknown, { state: "absent" }, {
+      type: "stopped",
+      reason: stoppedBeforeStart,
+    }),
+    { type: "stopped", reason: stoppedBeforeStart },
+  );
+  assertEquals(
+    nativeWithdrawalFact(acceptedInbox, { state: "started" }),
+    { type: "started", evidence: "native-promotion" },
+  );
+  assertEquals(
+    nativeWithdrawalFact(acceptedInbox, { state: "unconfirmed" }),
+    undefined,
+  );
+  for (const local of [admitted, waiting, handed]) {
+    assertEquals(nativeWithdrawalFact(local, { state: "absent" }), undefined);
+    assertEquals(
+      nativeWithdrawalFact(local, { state: "withdrawn" }),
+      undefined,
+    );
+  }
+
+  assertEquals(
+    observedAbsenceFact({ state: acceptedInbox, automation: undefined }),
+    { type: "absent", reason: nativePromptAbsent },
+  );
+  assertEquals(
+    observedAbsenceFact({ state: acceptedInbox, automation }),
+    { type: "withdrawn", by: "native-cancel" },
+  );
+  assertEquals(
+    observedAbsenceFact({ state: unknown, automation: undefined }),
+    { type: "absent", reason: nativePromptAbsent },
+  );
+  assertEquals(
+    observedAbsenceFact({ state: unknown, automation }),
+    { type: "absent", reason: nativePromptAbsent },
+  );
+  assertEquals(
+    observedAbsenceFact({ state: admitted, automation: undefined }),
+    undefined,
+  );
+
+  assertEquals(checkSubmissionEligibility(undefined), "check");
+  assertEquals(checkSubmissionEligibility(unknown), "check");
+  assertEquals(checkSubmissionEligibility(acceptedInbox), "check");
+  assertEquals(checkSubmissionEligibility(settledAbsent), "absent");
+  assertEquals(checkSubmissionEligibility(withdrawnCancel), "absent");
+  assertEquals(checkSubmissionEligibility(acceptedHistory), "unavailable");
+  assertEquals(checkSubmissionEligibility(admitted), "unavailable");
+  assertEquals(checkSubmissionEligibility(started), "unavailable");
+  assertEquals(checkSubmissionEligibility(withdrawnRecall), "unavailable");
+  assertEquals(checkSubmissionEligibility(settledStopped), "unavailable");
+
+  assertEquals(shouldConcludeObservedAbsence(acceptedInbox), true);
+  assertEquals(shouldConcludeObservedAbsence(acceptedHistory), false);
+  assertEquals(shouldConcludeObservedAbsence(unknown), false);
+  assertEquals(shouldConcludeObservedAbsence(admitted), false);
+
+  assertEquals(
+    stopCancelledFact({ automation: undefined }),
+    { type: "stopped", reason: stoppedBeforeStart },
+  );
+  assertEquals(
+    stopCancelledFact({ automation }),
+    { type: "withdrawn", by: "native-cancel" },
+  );
+});
+
+test("2.461: session.withdraw reconciles accepted rows and never withdraws local rows on absent", async () => {
+  const receipts = new Map<string, WithdrawReceipt>();
+  await using app = await composed(v2, () => {
+    throw Error("unused");
+  }, {
+    prompt: {
+      delivery: v2,
+      prompt: () => Promise.reject(Error("unused")),
+      abort: () => Promise.resolve(),
+      withdraw: (_sid, mid) =>
+        Promise.resolve(receipts.get(mid) ?? { state: "absent" }),
+    },
+  });
+  const sessionID = "tstv1-withdraw-reconcile";
+  registerPrompt(app.rpc, undefined, app.ledger);
+
+  const cases: [string, LedgerState, WithdrawReceipt, LedgerState][] = [
+    [
+      "msg_2461w100000000000000",
+      { phase: "accepted", evidence: "native-inbox" },
+      { state: "withdrawn" },
+      { phase: "withdrawn", by: "native-cancel" },
+    ],
+    [
+      "msg_2461w200000000000000",
+      { phase: "accepted", evidence: "native-inbox" },
+      { state: "absent" },
+      { phase: "withdrawn", by: "native-cancel" },
+    ],
+    [
+      "msg_2461w300000000000000",
+      { phase: "accepted", evidence: "native-inbox" },
+      { state: "started" },
+      { phase: "started", evidence: "native-promotion" },
+    ],
+    [
+      "msg_2461w400000000000000",
+      { phase: "accepted", evidence: "native-inbox" },
+      { state: "unconfirmed" },
+      { phase: "accepted", evidence: "native-inbox" },
+    ],
+    [
+      "msg_2461w500000000000000",
+      { phase: "admitted" },
+      { state: "absent" },
+      { phase: "admitted" },
+    ],
+    [
+      "msg_2461w600000000000000",
+      { phase: "waiting", reason: "current-reply" },
+      { state: "absent" },
+      { phase: "waiting", reason: "current-reply" },
+    ],
+  ];
+
+  for (const [messageID, initial, receipt, expected] of cases) {
+    await app.rpc.prepare("session.outbox.enqueue", {
+      sessionID,
+      messageID,
+      mode: "normal",
+      parts: [{ kind: "text", text: messageID }],
+    }).run();
+    if (initial.phase !== "admitted") {
+      app.store.apply(app.store.get(sessionID, messageID)!, initial, {
+        release: false,
+      });
+    }
+    receipts.set(messageID, receipt);
+    assertEquals(
+      await app.rpc.dispatch("session.withdraw", { sessionID, messageID }),
+      receipt,
+    );
+    assertEquals(app.store.get(sessionID, messageID)?.state, expected);
+  }
+});
+
+test("2.461: explicit session.outbox.check reconciles accepted human rows and caches absence", async () => {
+  const reads: string[][] = [];
+  let evidence: PromptEvidence = { state: "unavailable" };
+  await using app = await composed(v2, () => {
+    throw Error("unused");
+  }, {
+    prompt: {
+      delivery: v2,
+      prompt: () => Promise.reject(Error("unused")),
+      abort: () => Promise.resolve(),
+      checkSubmission: (sid, mid) => {
+        reads.push([sid, mid]);
+        return Promise.resolve(evidence);
+      },
+    },
+  });
+  const sessionID = "tstv1-check-accepted";
+  const absentID = "msg_2461c100000000000000";
+  const startedID = "msg_2461c200000000000000";
+  const parts = [{ kind: "text" as const, text: "keep human draft" }];
+
+  for (const messageID of [absentID, startedID]) {
+    await app.rpc.prepare("session.outbox.enqueue", {
+      sessionID,
+      messageID,
+      mode: "normal",
+      parts,
+    }).run();
+    app.store.apply(app.store.get(sessionID, messageID)!, {
+      phase: "accepted",
+      evidence: "native-inbox",
+    }, { release: false });
+  }
+
+  const before = app.ledger.frame(sessionID).items;
+  assertEquals(before[0].checkable, true);
+  assertEquals(before[1].checkable, true);
+
+  assertEquals(
+    await app.rpc.prepare("session.outbox.check", {
+      sessionID,
+      messageID: absentID,
+    }).run(),
+    { state: "unavailable" },
+  );
+  assertEquals(app.store.get(sessionID, absentID)?.state, {
+    phase: "accepted",
+    evidence: "native-inbox",
+  });
+
+  evidence = { state: "unsupported" };
+  assertEquals(
+    await app.rpc.prepare("session.outbox.check", {
+      sessionID,
+      messageID: absentID,
+    }).run(),
+    { state: "unsupported" },
+  );
+  assertEquals(app.store.get(sessionID, absentID)?.state, {
+    phase: "accepted",
+    evidence: "native-inbox",
+  });
+
+  evidence = { state: "absent" };
+  assertEquals(
+    await app.rpc.prepare("session.outbox.check", {
+      sessionID,
+      messageID: absentID,
+    }).run(),
+    { state: "absent" },
+  );
+  const item = app.ledger.frame(sessionID).items.find((entry) =>
+    entry.messageID === absentID
+  )!;
+  assertEquals(item.state, {
+    phase: "settled",
+    result: "failed",
+    reason: nativePromptAbsent,
+  });
+  assertEquals(item.recallable, true);
+  assertEquals(item.parts, parts);
+
+  const countBeforeRepeat = reads.length;
+  assertEquals(
+    await app.rpc.prepare("session.outbox.check", {
+      sessionID,
+      messageID: absentID,
+    }).run(),
+    { state: "absent" },
+  );
+  assertEquals(reads.length, countBeforeRepeat);
+
+  evidence = {
+    state: "present",
+    receipt: { messageID: startedID, state: "started" },
+  };
+  assertEquals(
+    await app.rpc.prepare("session.outbox.check", {
+      sessionID,
+      messageID: startedID,
+    }).run(),
+    evidence,
+  );
+  assertEquals(app.store.get(sessionID, startedID)?.state, {
+    phase: "started",
+    evidence: "native-promotion",
+  });
+});
+
+test("2.461: passive exact observation retires absent accepted rows, spares unknown, and prefers promotion", async () => {
+  const sessionID = "tstv1-passive-observe";
+  const acceptedID = "msg_2461p100000000000000";
+  const unknownID = "msg_2461p200000000000000";
+  const promotedID = "msg_2461p300000000000000";
+  const evidenceByID = new Map<string, () => Promise<PromptEvidence>>();
+  const promotedGate = Promise.withResolvers<PromptEvidence>();
+  const promotedStarted = Promise.withResolvers<void>();
+  let promotedReported = false;
+
+  await using app = await composed(v2, () => {
+    throw Error("unused");
+  }, {
+    prompt: {
+      delivery: v2,
+      prompt: () => Promise.reject(Error("unused")),
+      abort: () => Promise.resolve(),
+      checkSubmission: (_sid, mid) =>
+        evidenceByID.get(mid)?.() ?? Promise.resolve({ state: "unavailable" }),
+    },
+  });
+  bindReportedReads(app.native.core, () =>
+    ({
+      deliveryFor: (
+        { correlation }: { session: string; correlation: string },
+      ) =>
+        promotedReported && correlation === promotedID
+          ? { message: promotedID, state: "started" }
+          : undefined,
+    }) as unknown as ReportedReads);
+  app.index.upsertMetadata(metadata(sessionID, "idle"));
+
+  for (
+    const [messageID, state] of [
+      [acceptedID, { phase: "accepted", evidence: "native-inbox" }],
+      [unknownID, { phase: "unknown", evidence: "no-receipt" }],
+      [promotedID, { phase: "accepted", evidence: "native-inbox" }],
+    ] as const
+  ) {
+    await app.rpc.prepare("session.outbox.enqueue", {
+      sessionID,
+      messageID,
+      mode: "normal",
+      parts: [{ kind: "text", text: messageID }],
+    }).run();
+    app.store.apply(app.store.get(sessionID, messageID)!, state, {
+      release: false,
+    });
+  }
+
+  let observedUnknown = 0;
+  evidenceByID.set(acceptedID, () =>
+    Promise.resolve({
+      state: "present",
+      receipt: { messageID: acceptedID, state: "queued" },
+    }));
+  evidenceByID.set(unknownID, () => {
+    observedUnknown++;
+    return Promise.resolve({ state: "absent" });
+  });
+  evidenceByID.set(promotedID, () => {
+    promotedStarted.resolve();
+    return promotedGate.promise;
+  });
+
+  app.start();
+  await promotedStarted.promise;
+  await until(() => observedUnknown, (count) => count >= 1);
+
+  // Promotion reported while exact read is in flight beats a stale absent read.
+  promotedReported = true;
+  promotedGate.resolve({ state: "absent" });
+  assertEquals(
+    await until(
+      () => app.store.get(sessionID, promotedID)?.state,
+      (state) => state?.phase === "started",
+    ),
+    { phase: "started", evidence: "native-promotion" },
+  );
+
+  // Unknown stays unconcluded on passive absent.
+  assertEquals(app.store.get(sessionID, unknownID)?.state, {
+    phase: "unknown",
+    evidence: "no-receipt",
+  });
+
+  // External native removal triggers passive observation and reconciles accepted -> absent.
+  evidenceByID.set(acceptedID, () => Promise.resolve({ state: "absent" }));
+  app.ledger.content(sessionID, {
+    op: "message.remove",
+    messageID: acceptedID,
+  });
+  assertEquals(
+    await until(
+      () => app.store.get(sessionID, acceptedID)?.state,
+      (state) => state?.phase === "settled",
+    ),
+    {
+      phase: "settled",
+      result: "failed",
+      reason: nativePromptAbsent,
+    },
+  );
+  assert(app.store.get(sessionID, acceptedID)?.payloadRef);
+});
+
+test("2.461: Stop cancels mixed human and automation accepted rows while keeping only human drafts in stopped", async () => {
+  const withdrawn: string[] = [];
+  await using app = await composed(v2, () => {
+    throw Error("unused");
+  }, {
+    prompt: {
+      delivery: v2,
+      prompt: () => Promise.reject(Error("unused")),
+      abort: () => Promise.resolve(),
+      withdraw: (_sid, mid) => {
+        withdrawn.push(mid);
+        return Promise.resolve({ state: "withdrawn" });
+      },
+    },
+  });
+  const sessionID = "tstv1-stop-mixed";
+  const humanAccepted = "msg_2461s100000000000000";
+  const humanLocal = "msg_2461s200000000000000";
+  const autoAccepted = "msg_2461s300000000000000";
+  app.index.upsertMetadata(metadata(sessionID, "idle"));
+
+  for (const messageID of [humanAccepted, humanLocal]) {
+    await app.rpc.prepare("session.outbox.enqueue", {
+      sessionID,
+      messageID,
+      mode: "normal",
+      parts: [{ kind: "text", text: messageID }],
+    }).run();
+  }
+  app.store.apply(app.store.get(sessionID, humanAccepted)!, {
+    phase: "accepted",
+    evidence: "native-inbox",
+  }, { release: false });
+
+  app.store.admit({
+    sessionID,
+    messageID: autoAccepted,
+    intent: "queue",
+    kind: "prompt",
+    createdAt: Date.now(),
+    payload: JSON.stringify({
+      sessionID,
+      messageID: autoAccepted,
+      mode: "normal",
+      delivery: "queue",
+      parts: [{ kind: "text", text: "auto follow-up" }],
+    }),
+    fingerprint: "fp-auto-accepted",
+    origin: {
+      kind: "plugin",
+      source: "builtin",
+      pluginId: "example",
+      label: "Babysitter",
+    },
+    automation: {
+      expires: "if-not-deliverable",
+      source: "builtin",
+      pluginId: "example",
+      controlId: "babysit",
+      occurrenceKey: "occ-stop-mixed",
+      settledTerminal: 1,
+      policyRevision: 0,
+      controlRevision: 1,
+    },
+  });
+  app.store.apply(app.store.get(sessionID, autoAccepted)!, {
+    phase: "accepted",
+    evidence: "native-inbox",
+  }, { release: false });
+
+  await app.ledger.stopPending(sessionID);
+  await app.ledger.sweepPendingAfterAbort(sessionID);
+
+  assertEquals(withdrawn.sort(), [autoAccepted, humanAccepted].sort());
+  assertEquals(app.store.get(sessionID, humanAccepted)?.state, {
+    phase: "settled",
+    result: "failed",
+    reason: stoppedBeforeStart,
+  });
+  assertEquals(app.store.get(sessionID, humanLocal)?.state, {
+    phase: "settled",
+    result: "failed",
+    reason: stoppedBeforeStart,
+  });
+  assertEquals(app.store.get(sessionID, autoAccepted)?.state, {
+    phase: "withdrawn",
+    by: "native-cancel",
+  });
+  assertEquals(app.store.get(sessionID, autoAccepted)?.payloadRef, null);
+  assertEquals(
+    await app.rpc.prepare("session.outbox.stopped", { sessionID }).run(),
+    [humanAccepted, humanLocal],
+  );
+});
+
+test("2.461: reconcileCheckedEvidence gives reported promotion precedence over stale absent reads", () => {
+  const messageID = "msg_2461r100000000000000";
+  const started: PromptEvidence = {
+    state: "present",
+    receipt: { messageID, state: "started" },
+  };
+  const queued: PromptEvidence = {
+    state: "present",
+    receipt: { messageID, state: "queued" },
+  };
+  assertEquals(
+    reconcileCheckedEvidence({ state: "absent" }, messageID, true),
+    started,
+  );
+  assertEquals(
+    reconcileCheckedEvidence({ state: "absent" }, messageID, false),
+    { state: "absent" },
+  );
+  for (const promoted of [false, true]) {
+    assertEquals(
+      reconcileCheckedEvidence(queued, messageID, promoted),
+      queued,
+    );
+    assertEquals(
+      reconcileCheckedEvidence(started, messageID, promoted),
+      started,
+    );
+    assertEquals(
+      reconcileCheckedEvidence({ state: "unavailable" }, messageID, promoted),
+      { state: "unavailable" },
+    );
+    assertEquals(
+      reconcileCheckedEvidence({ state: "unsupported" }, messageID, promoted),
+      { state: "unsupported" },
+    );
+  }
+});
+
+test("2.461: explicit session.outbox.check honors reported promotion before and during exact reads", async () => {
+  const sessionID = "tstv1-check-promotion";
+  const preReportedID = "msg_2461cp10000000000000";
+  const midFlightID = "msg_2461cp20000000000000";
+  const midFlightUnknownID = "msg_2461cp30000000000000";
+  const reported = new Set<string>([preReportedID]);
+  const reads: string[] = [];
+  const gates = new Map<string, PromiseWithResolvers<PromptEvidence>>();
+  const startedReads = new Map<string, PromiseWithResolvers<void>>();
+  for (const id of [midFlightID, midFlightUnknownID]) {
+    gates.set(id, Promise.withResolvers<PromptEvidence>());
+    startedReads.set(id, Promise.withResolvers<void>());
+  }
+
+  await using app = await composed(v2, () => {
+    throw Error("unused");
+  }, {
+    prompt: {
+      delivery: v2,
+      prompt: () => Promise.reject(Error("unused")),
+      abort: () => Promise.resolve(),
+      checkSubmission: (_sid, mid) => {
+        reads.push(mid);
+        startedReads.get(mid)?.resolve();
+        return gates.get(mid)?.promise ?? Promise.resolve({ state: "absent" });
+      },
+    },
+  });
+  bindReportedReads(app.native.core, () =>
+    ({
+      deliveryFor: (
+        { correlation }: { session: string; correlation: string },
+      ) =>
+        reported.has(correlation)
+          ? { message: correlation, state: "started" }
+          : undefined,
+    }) as unknown as ReportedReads);
+
+  for (
+    const [messageID, state] of [
+      [preReportedID, { phase: "accepted", evidence: "native-inbox" }],
+      [midFlightID, { phase: "accepted", evidence: "native-inbox" }],
+      [midFlightUnknownID, { phase: "unknown", evidence: "no-receipt" }],
+    ] as const
+  ) {
+    await app.rpc.prepare("session.outbox.enqueue", {
+      sessionID,
+      messageID,
+      mode: "normal",
+      parts: [{ kind: "text", text: messageID }],
+    }).run();
+    app.store.apply(app.store.get(sessionID, messageID)!, state, {
+      release: false,
+    });
+  }
+
+  // Reported promotion already present before #exactEvidence beats absence without native read.
+  assertEquals(
+    await app.rpc.prepare("session.outbox.check", {
+      sessionID,
+      messageID: preReportedID,
+    }).run(),
+    {
+      state: "present",
+      receipt: { messageID: preReportedID, state: "started" },
+    },
+  );
+  assertEquals(reads, []);
+  assertEquals(app.store.get(sessionID, preReportedID)?.state, {
+    phase: "started",
+    evidence: "native-promotion",
+  });
+
+  // Promotion reported while #exactEvidence is in flight beats stale absent for accepted and unknown rows.
+  for (const messageID of [midFlightID, midFlightUnknownID]) {
+    const checking = app.rpc.prepare("session.outbox.check", {
+      sessionID,
+      messageID,
+    }).run();
+    await startedReads.get(messageID)!.promise;
+    reported.add(messageID);
+    gates.get(messageID)!.resolve({ state: "absent" });
+    assertEquals(await checking, {
+      state: "present",
+      receipt: { messageID, state: "started" },
+    });
+    assertEquals(app.store.get(sessionID, messageID)?.state, {
+      phase: "started",
+      evidence: "native-promotion",
+    });
+  }
+  assertEquals(reads, [midFlightID, midFlightUnknownID]);
 });

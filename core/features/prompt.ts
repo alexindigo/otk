@@ -6,6 +6,7 @@ import {
   type PromptBlocked,
   type PromptInput,
   type PromptReceipt,
+  type WithdrawReceipt,
 } from "@otk/protocol";
 
 /** A direct prompt has no ledger to hold it: a no-admission blocker is its
@@ -49,6 +50,11 @@ export interface StopOutboxHooks {
   ): Promise<void>;
   sweepPendingAfterAbort(sessionID: string): Promise<void>;
   finishStop(sessionID: string): void;
+  recordNativeWithdrawal?(
+    sessionID: string,
+    messageID: string,
+    receipt: WithdrawReceipt,
+  ): void;
 }
 
 export function parsePendingMessageIDs(value: unknown): string[] | undefined {
@@ -213,18 +219,26 @@ export function register(
       sessionID: sessionID(p)!,
       messageID: text(p, "messageID")!,
     }),
-    handler: (ctx, input) => {
+    handler: async (ctx, input) => {
       const target = ctx.sessionTarget(input.sessionID);
       const port = capability(target, "prompt");
       const withdraw = port.withdraw?.bind(port) ??
         unsupported("session.withdraw");
-      return sessionEffect(
+      const receipt = await sessionEffect(
         ctx,
         target,
         input.sessionID,
         (operation) => withdraw(input.sessionID, input.messageID, operation),
         withdrawal,
       );
+      if (stopOutbox && typeof stopOutbox !== "function") {
+        stopOutbox.recordNativeWithdrawal?.(
+          input.sessionID,
+          input.messageID,
+          receipt,
+        );
+      }
+      return receipt;
     },
   });
 }

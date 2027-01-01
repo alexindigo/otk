@@ -24,6 +24,16 @@ export interface ProjectionFacts {
   delivery: PromptDeliveryCapability;
 }
 
+/** Whether native custody can be cancelled by exact message ID before promotion
+ * (applies to both human and automation prompts on native-pending adapters). */
+export function ledgerNativeCancellable(
+  state: LedgerState,
+  delivery: Pick<PromptDeliveryCapability, "recall">,
+): boolean {
+  return state.phase === "accepted" && state.evidence === "native-inbox" &&
+    delivery.recall === "native-pending";
+}
+
 /** Recall takes a record back: OTK's own copy before handoff, input after a
  * definite failure, a V1 handoff an idle history proved never landed, or a
  * native pending item where the adapter can cancel it. */
@@ -36,8 +46,19 @@ export function ledgerRecallable(
     state.phase === "settled" && state.result === "failed" ||
     state.phase === "unknown" && state.evidence === "not-in-history" &&
       facts.idle ||
-    state.phase === "accepted" && state.evidence === "native-inbox" &&
-      facts.delivery.recall === "native-pending";
+    ledgerNativeCancellable(state, facts.delivery);
+}
+
+/** Exact native verification can resolve an uncertain handoff or reconcile
+ * an accepted native-inbox record whose native entry may have been removed. */
+export function ledgerCheckable(
+  state: LedgerState,
+  facts: Pick<ProjectionFacts, "checkable">,
+): boolean {
+  return facts.checkable && (
+    state.phase === "unknown" ||
+    state.phase === "accepted" && state.evidence === "native-inbox"
+  );
 }
 
 /** Send again (decision 3) only where delivery stays unknown without an exact
@@ -94,9 +115,7 @@ export function ledgerItem(
     ...(!row.automation && ledgerRecallable(row.state, facts)
       ? { recallable: true }
       : {}),
-    ...(row.state.phase === "unknown" && facts.checkable
-      ? { checkable: true }
-      : {}),
+    ...(ledgerCheckable(row.state, facts) ? { checkable: true } : {}),
     ...(!row.automation && ledgerResendable(row.state, facts, resentAs)
       ? { resendable: true }
       : {}),

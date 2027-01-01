@@ -56,6 +56,7 @@ const facts: LedgerFact[] = [
   { type: "lost", evidence: "no-receipt" },
   { type: "lost", evidence: "not-in-history" },
   { type: "refused", reason: "Invalid model" },
+  { type: "absent", reason: "Not found in native." },
   { type: "withdrawn", by: "recall" },
   { type: "withdrawn", by: "native-cancel" },
   { type: "requeue" },
@@ -264,6 +265,54 @@ Deno.test("a prompt behind an earlier one names that wait, whatever holds the ea
     ledgerLabel({ phase: "waiting", reason: "earlier-prompt" }),
     "Waiting for an earlier prompt",
   );
+});
+
+Deno.test("absent reconciles only unknown and accepted rows while refused never overwrites accepted", () => {
+  const absent: LedgerFact = {
+    type: "absent",
+    reason: "Not found in native.",
+  };
+  const failed: LedgerState = {
+    phase: "settled",
+    result: "failed",
+    reason: "Not found in native.",
+  };
+  for (
+    const state of [
+      { phase: "unknown", evidence: "no-receipt" },
+      { phase: "unknown", evidence: "handoff-interrupted" },
+      { phase: "unknown", evidence: "not-in-history" },
+      { phase: "accepted", evidence: "native-inbox" },
+      { phase: "accepted", evidence: "native-inbox", ahead: ["prompt"] },
+      { phase: "accepted", evidence: "native-history" },
+    ] as const
+  ) {
+    assertEquals(ledgerTransition(state, absent), failed);
+  }
+  for (
+    const state of [
+      { phase: "admitted" },
+      { phase: "waiting", reason: "current-reply" },
+      { phase: "handed", evidence: "in-flight" },
+      { phase: "handed", evidence: "acknowledged" },
+      { phase: "started", evidence: "native-promotion" },
+      { phase: "started", evidence: "native-reply" },
+      { phase: "withdrawn", by: "recall" },
+      { phase: "withdrawn", by: "native-cancel" },
+      { phase: "settled", result: "ok", reason: "Done" },
+    ] as const
+  ) {
+    assertEquals(ledgerTransition(state, absent), state);
+  }
+  const refused: LedgerFact = { type: "refused", reason: "Invalid model" };
+  for (
+    const accepted of [
+      { phase: "accepted", evidence: "native-inbox" },
+      { phase: "accepted", evidence: "native-history" },
+    ] as const
+  ) {
+    assertEquals(ledgerTransition(accepted, refused), accepted);
+  }
 });
 
 Deno.test("2.345: a ledger record projects only a Send's edited selection", () => {
