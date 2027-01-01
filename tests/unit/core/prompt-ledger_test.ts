@@ -807,6 +807,7 @@ async function composed(
   return {
     db,
     native,
+    instances,
     rpc,
     index,
     ledger,
@@ -2448,4 +2449,355 @@ test("2.461: explicit session.outbox.check honors reported promotion before and 
     });
   }
   assertEquals(reads, [midFlightID, midFlightUnknownID]);
+});
+
+test("2.437: single-decision ledger skips hydrate for indexed native-queue sends and gates interactive hydrate for cold, stale idle-only, stale blockers, waiting-for-user, legacy recovery, disconnect, stop, and close", async () => {
+  const waitUntil = async (fn: () => boolean, limitMs = 2000) => {
+    const end = Date.now() + limitMs;
+    while (!fn()) {
+      if (Date.now() > end) throw new Error("Timed out waiting for condition");
+      await new Promise((r) => setTimeout(r, 5));
+    }
+  };
+
+  // 1. Native-queue session with existing stale metadata hands off immediately with ZERO core.hydrate calls.
+  {
+    const sessionID = "tstv1-native-queue-fast";
+    const messageID = "msg_2437nq10000000000000";
+    const hydrated: { ids: readonly string[]; priority?: string }[] = [];
+    const handed: string[] = [];
+    await using app = await composed(v2, (input) => {
+      handed.push(input.messageID!);
+      return Promise.resolve({
+        messageID: input.messageID!,
+        state: "accepted",
+        evidence: "native-inbox",
+      });
+    });
+    app.native.core.hydrate = (ids, _signal, options) => {
+      hydrated.push({ ids: [...ids], priority: options?.priority });
+      return new Promise(() => {}); // wedged if called!
+    };
+    app.index.upsertMetadata({
+      ...metadata(sessionID, "busy"),
+      activityAuthority: "stale",
+    });
+    app.start();
+    app.ledger.wake("host", "gen-1");
+    await app.rpc.prepare("session.outbox.enqueue", {
+      sessionID,
+      messageID,
+      mode: "normal",
+      parts: [{ kind: "text", text: "fast handoff" }],
+    }).run();
+    await waitUntil(() => handed.includes(messageID));
+    assertEquals(hydrated, []);
+  }
+
+  // 2. Cold unindexed native-queue session hydrates ONCE with { priority: "interactive" }.
+  {
+    const sessionID = "tstv1-cold-interactive";
+    const messageID = "msg_2437ci10000000000000";
+    const hydrated: { ids: readonly string[]; priority?: string }[] = [];
+    const handed: string[] = [];
+    await using app = await composed(v2, (input) => {
+      handed.push(input.messageID!);
+      return Promise.resolve({
+        messageID: input.messageID!,
+        state: "accepted",
+        evidence: "native-inbox",
+      });
+    });
+    app.native.core.hydrate = (ids, _signal, options) => {
+      hydrated.push({ ids: [...ids], priority: options?.priority });
+      app.index.upsertMetadata(metadata(sessionID, "idle"));
+      return Promise.resolve();
+    };
+    app.start();
+    app.ledger.wake("host", "gen-1");
+    await app.rpc.prepare("session.outbox.enqueue", {
+      sessionID,
+      messageID,
+      mode: "normal",
+      parts: [{ kind: "text", text: "cold hydrate" }],
+    }).run();
+    await waitUntil(() => handed.includes(messageID));
+    assertEquals(hydrated, [{ ids: [sessionID], priority: "interactive" }]);
+  }
+
+  // 3. Idle-only session with stale activity hydrates once with { priority: "interactive" } and hands off.
+  {
+    const sessionID = "tstv1-idle-stale";
+    const messageID = "msg_2437is10000000000000";
+    const hydrated: { ids: readonly string[]; priority?: string }[] = [];
+    const handed: string[] = [];
+    await using app = await composed(v1, (input) => {
+      handed.push(input.messageID!);
+      return Promise.resolve({
+        messageID: input.messageID!,
+        state: "started",
+        evidence: "native-accept",
+      });
+    });
+    app.native.core.hydrate = (ids, _signal, options) => {
+      hydrated.push({ ids: [...ids], priority: options?.priority });
+      app.index.upsertMetadata(metadata(sessionID, "idle"));
+      return Promise.resolve();
+    };
+    app.index.upsertMetadata({
+      ...metadata(sessionID, "idle"),
+      activityAuthority: "stale",
+    });
+    app.start();
+    app.ledger.wake("host", "gen-1");
+    await app.rpc.prepare("session.outbox.enqueue", {
+      sessionID,
+      messageID,
+      mode: "normal",
+      parts: [{ kind: "text", text: "stale idle" }],
+    }).run();
+    await waitUntil(() => handed.includes(messageID));
+    assertEquals(hydrated, [{ ids: [sessionID], priority: "interactive" }]);
+  }
+
+  // 4. Stale waiting-for-user hold hydrates once with { priority: "interactive" } to clear.
+  {
+    const sessionID = "tstv1-stale-wait-user";
+    const messageID = "msg_2437wu10000000000000";
+    const hydrated: { ids: readonly string[]; priority?: string }[] = [];
+    const handed: string[] = [];
+    await using app = await composed(v2, (input) => {
+      handed.push(input.messageID!);
+      return Promise.resolve({
+        messageID: input.messageID!,
+        state: "accepted",
+        evidence: "native-inbox",
+      });
+    });
+    app.native.core.hydrate = (ids, _signal, options) => {
+      hydrated.push({ ids: [...ids], priority: options?.priority });
+      app.index.upsertMetadata(metadata(sessionID, "idle"));
+      return Promise.resolve();
+    };
+    app.index.upsertMetadata({
+      ...metadata(sessionID, "idle"),
+      activityAuthority: "stale",
+      attention: {
+        permissions: 1,
+        questions: 0,
+        childPermissions: 0,
+        childQuestions: 0,
+      },
+    });
+    app.start();
+    app.ledger.wake("host", "gen-1");
+    await app.rpc.prepare("session.outbox.enqueue", {
+      sessionID,
+      messageID,
+      mode: "normal",
+      parts: [{ kind: "text", text: "clear stale ask" }],
+    }).run();
+    await waitUntil(() => handed.includes(messageID));
+    assertEquals(hydrated, [{ ids: [sessionID], priority: "interactive" }]);
+  }
+
+  // 5. Remembered selection-change blocker with stale activity hydrates once to clear.
+  {
+    const sessionID = "tstv1-stale-sel-block";
+    const messageID = "msg_2437sb10000000000000";
+    const hydrated: { ids: readonly string[]; priority?: string }[] = [];
+    const handed: string[] = [];
+    await using app = await composed(v2, (input) => {
+      handed.push(input.messageID!);
+      return Promise.resolve({
+        messageID: input.messageID!,
+        state: "accepted",
+        evidence: "native-inbox",
+      });
+    });
+    app.native.core.hydrate = (ids, _signal, options) => {
+      hydrated.push({ ids: [...ids], priority: options?.priority });
+      app.index.upsertMetadata(metadata(sessionID, "idle"));
+      return Promise.resolve();
+    };
+    app.index.upsertMetadata({
+      ...metadata(sessionID, "busy"),
+      activityAuthority: "stale",
+    });
+    await app.rpc.prepare("session.outbox.enqueue", {
+      sessionID,
+      messageID,
+      mode: "normal",
+      parts: [{ kind: "text", text: "restored selection wait" }],
+    }).run();
+    app.store.apply(
+      app.store.get(sessionID, messageID)!,
+      { phase: "waiting", reason: "selection-change" },
+      { release: false },
+    );
+    app.start();
+    app.ledger.wake("host", "gen-1");
+    await waitUntil(() => handed.includes(messageID));
+    assertEquals(hydrated, [{ ids: [sessionID], priority: "interactive" }]);
+  }
+
+  // 6. Legacy backend (!checkSubmission) with recovered phase === "unknown" and stale metadata
+  // hydrates BEFORE legacy history scan so wasIdle is true and settles to failed / not-in-history.
+  {
+    const sessionID = "tstv1-legacy-unknown";
+    const messageID = "msg_2437lu10000000000000";
+    const events: string[] = [];
+    await using app = await composed(v1, () => Promise.reject(Error("unused")));
+    app.native.core.hydrate = (ids, _signal, options) => {
+      events.push(`hydrate:${options?.priority}:${ids.join(",")}`);
+      app.index.upsertMetadata(metadata(sessionID, "idle"));
+      return Promise.resolve();
+    };
+    const origListMessages = app.native.core.listMessages.bind(app.native.core);
+    app.native.core.listMessages = (id, opts, signal) => {
+      events.push("listMessages");
+      return origListMessages(id, opts, signal);
+    };
+    app.index.upsertMetadata({
+      ...metadata(sessionID, "idle"),
+      activityAuthority: "stale",
+    });
+    await app.rpc.prepare("session.outbox.enqueue", {
+      sessionID,
+      messageID,
+      mode: "normal",
+      parts: [{ kind: "text", text: "legacy recover" }],
+    }).run();
+    app.store.apply(
+      app.store.get(sessionID, messageID)!,
+      { phase: "unknown", evidence: "no-receipt" },
+      { release: false },
+    );
+    app.start();
+    app.ledger.wake("host", "gen-1");
+    await waitUntil(() => {
+      const state = app.store.get(sessionID, messageID)?.state;
+      return state?.phase === "unknown" && state.evidence === "not-in-history";
+    });
+    assertEquals(events[0], `hydrate:interactive:${sessionID}`);
+    assertEquals(events[1], "listMessages");
+    assertEquals(app.store.get(sessionID, messageID)?.state, {
+      phase: "unknown",
+      evidence: "not-in-history",
+    });
+  }
+
+  // 7. Disconnect during await #hydrateForGeneration re-reads connected === false and skips #observe.
+  {
+    const sessionID = "tstv1-disconnect-hydrate";
+    const messageID = "msg_2437dh10000000000000";
+    const hydrateGate = Promise.withResolvers<void>();
+    const hydrateStarted = Promise.withResolvers<void>();
+    let listCalls = 0;
+    await using app = await composed(v1, () => Promise.reject(Error("unused")));
+    app.native.core.hydrate = async () => {
+      hydrateStarted.resolve();
+      await hydrateGate.promise;
+    };
+    const origListMessages = app.native.core.listMessages.bind(app.native.core);
+    app.native.core.listMessages = (id, opts, signal) => {
+      listCalls++;
+      return origListMessages(id, opts, signal);
+    };
+    app.index.upsertMetadata({
+      ...metadata(sessionID, "idle"),
+      activityAuthority: "stale",
+    });
+    await app.rpc.prepare("session.outbox.enqueue", {
+      sessionID,
+      messageID,
+      mode: "normal",
+      parts: [{ kind: "text", text: "disconnect mid hydrate" }],
+    }).run();
+    app.store.apply(
+      app.store.get(sessionID, messageID)!,
+      { phase: "unknown", evidence: "no-receipt" },
+      { release: false },
+    );
+    app.start();
+    app.ledger.wake("host", "gen-1");
+    await hydrateStarted.promise;
+    app.instances.default.connectionState = "reconnecting";
+    hydrateGate.resolve();
+    await new Promise((r) => setTimeout(r, 30));
+    assertEquals(listCalls, 0);
+  }
+
+  // 8. beginStop during in-flight #hydrateForGeneration stops cleanly without calling #observe or handing off.
+  {
+    const sessionID = "tstv1-stop-hydrate";
+    const messageID = "msg_2437sh10000000000000";
+    const hydrateGate = Promise.withResolvers<void>();
+    const hydrateStarted = Promise.withResolvers<void>();
+    let handCalls = 0;
+    await using app = await composed(v1, () => {
+      handCalls++;
+      return Promise.resolve({
+        messageID,
+        state: "started",
+        evidence: "native-accept",
+      });
+    });
+    app.native.core.hydrate = async () => {
+      hydrateStarted.resolve();
+      await hydrateGate.promise;
+      app.index.upsertMetadata(metadata(sessionID, "idle"));
+    };
+    app.index.upsertMetadata({
+      ...metadata(sessionID, "idle"),
+      activityAuthority: "stale",
+    });
+    app.start();
+    app.ledger.wake("host", "gen-1");
+    await app.rpc.prepare("session.outbox.enqueue", {
+      sessionID,
+      messageID,
+      mode: "normal",
+      parts: [{ kind: "text", text: "stop mid hydrate" }],
+    }).run();
+    await hydrateStarted.promise;
+    app.ledger.beginStop(sessionID);
+    hydrateGate.resolve();
+    await new Promise((r) => setTimeout(r, 30));
+    assertEquals(handCalls, 0);
+    app.ledger.finishStop(sessionID);
+  }
+
+  // 9. ledger.close() clears #hydrated cleanly (smoke verification of close path after hydrate).
+  {
+    const sessionID = "tstv1-close-hydrate";
+    const messageID = "msg_2437ch10000000000000";
+    let hydrateCount = 0;
+    await using app = await composed(v1, () =>
+      Promise.resolve({
+        messageID,
+        state: "started",
+        evidence: "native-accept",
+      }));
+    app.native.core.hydrate = () => {
+      hydrateCount++;
+      app.index.upsertMetadata(metadata(sessionID, "idle"));
+      return Promise.resolve();
+    };
+    app.index.upsertMetadata({
+      ...metadata(sessionID, "idle"),
+      activityAuthority: "stale",
+    });
+    app.start();
+    app.ledger.wake("host", "gen-1");
+    await app.rpc.prepare("session.outbox.enqueue", {
+      sessionID,
+      messageID,
+      mode: "normal",
+      parts: [{ kind: "text", text: "close clears hydrated" }],
+    }).run();
+    await waitUntil(() => hydrateCount === 1);
+    app.ledger.close();
+    assertEquals(hydrateCount, 1);
+  }
 });

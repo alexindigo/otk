@@ -72,9 +72,12 @@ import {
 } from "./branch.ts";
 import {
   activityEvidence,
+  activityKnown,
   BLOCKER_RECHECK_DELAYS_MS,
   decideDelivery,
+  decisionNeedsLiveHydrate,
   type HandoffBlock,
+  legacyObservationNeedsLiveHydrate,
   nativeIdle,
   nextBlockerRecheckDelay,
   promptSelectionIdle,
@@ -1046,6 +1049,7 @@ export class PromptLedger implements FrameSource {
     this.#automation = undefined;
     this.#pendingAutomationSettlements.length = 0;
     this.#invalidAutomation.clear();
+    this.#hydrated.clear();
   }
   listen(_listener: (frame: ServerFrame) => void): () => void {
     return () => {};
@@ -2024,13 +2028,12 @@ export class PromptLedger implements FrameSource {
     const core = target.harness.core;
     if (
       !generation || !core.hydrate || this.#hydrated.get(id) === generation ||
-      row && row.activityAuthority !== "stale" &&
-        row.activityAuthority !== "unknown"
+      activityKnown(row)
     ) return;
     // An idle session outside the reconnect inventory can still have an old
     // activity snapshot. Request only the held session, once per generation.
     this.#hydrated.set(id, generation);
-    await core.hydrate([id], signal);
+    await core.hydrate([id], signal, { priority: "interactive" });
   }
 
   /** Re-run the decision for every live record of one session. */
@@ -2039,32 +2042,53 @@ export class PromptLedger implements FrameSource {
     const signal = this.#stop.signal;
     signal.throwIfAborted();
     const instance = this.index.projectInstance(id);
-    const connected = this.rpc.harnessConnected(instance);
-    if (!this.#store.live(id).length) return;
-    let target: SessionTarget | undefined;
-    try {
-      target = this.rpc.context.sessionTarget(id);
-    } catch {
-      target = undefined;
-    }
-    const hydrateStart = performance.now();
-    if (connected && target && target.available !== false) {
-      await this.#hydrateForGeneration(id, instance, target, signal);
-      signal.throwIfAborted();
-      if (this.#stopping.has(id)) return;
-      for (const row of this.#store.live(id)) this.#observe(row, target);
-    }
-    const hydrateMs = performance.now() - hydrateStart;
-    const delivery = this.#delivery(id);
-    const rows = this.#store.live(id);
+    let connected = this.rpc.harnessConnected(instance);
+    let rows = this.#store.live(id);
+    if (!rows.length) return;
+    const resolveTarget = (): SessionTarget | undefined => {
+      try {
+        return this.rpc.context.sessionTarget(id);
+      } catch {
+        return undefined;
+      }
+    };
+    let target = resolveTarget();
+    let available = !!target && target.available !== false;
     this.#forgetBlockers(id, rows);
-    for (const [position, row] of rows.entries()) {
-      const decision = this.#decide(
-        id,
-        rows,
-        position,
-        !!target && target.available !== false,
+    let decisions = rows.map((_, position) =>
+      this.#decide(id, rows, position, available)
+    );
+    let hydrateMs = 0;
+    if (connected && target && available) {
+      const exactCheck = !!target.harness.capabilities.prompt?.checkSubmission;
+      const metadata = this.index.getMetadata(id);
+      const needsHydrate = rows.some((row, position) =>
+        decisionNeedsLiveHydrate(decisions[position], metadata) ||
+        legacyObservationNeedsLiveHydrate(row.state, exactCheck, metadata)
       );
+      if (needsHydrate) {
+        const hydrateStart = performance.now();
+        await this.#hydrateForGeneration(id, instance, target, signal);
+        hydrateMs = performance.now() - hydrateStart;
+        signal.throwIfAborted();
+        if (this.#stopping.has(id)) return;
+        connected = this.rpc.harnessConnected(instance);
+        rows = this.#store.live(id);
+        if (!rows.length) return;
+        target = resolveTarget();
+        available = !!target && target.available !== false;
+        this.#forgetBlockers(id, rows);
+        decisions = rows.map((_, position) =>
+          this.#decide(id, rows, position, available)
+        );
+      }
+      if (connected && target && available) {
+        for (const row of rows) this.#observe(row, target);
+      }
+    }
+    const delivery = this.#delivery(id);
+    for (const [position, row] of rows.entries()) {
+      const decision = decisions[position];
       if (
         row.automation && ledgerLocal(row.state) &&
         (decision.kind !== "hand" || !this.#validAutomation(row, true))

@@ -205,6 +205,7 @@ export interface ReportBridge extends ReportPort {
     signal?: AbortSignal,
   ): Promise<void> | undefined;
   mergeListed(items: readonly SessionMetadata[]): SessionMetadata[];
+  ingestHydrated(fact: SessionFact): SessionMetadata | undefined;
   observeDurableRemoval(session: SessionID): void;
   hasTranscriptSnapshot(id: SessionID): boolean;
   capturePageEdits(id: SessionID, epoch: string): PageEdits;
@@ -378,17 +379,23 @@ export function sessionFactToMetadata(fact: SessionFact): SessionMetadata {
   };
 }
 
-function mergeSessionMetadata(
+export type MetadataMergeMode = "report" | "scalar" | "hydrate";
+
+export function mergeSessionMetadata(
   current: SessionMetadata | undefined,
   next: SessionMetadata,
-  scalar = false,
+  mode: MetadataMergeMode = "report",
 ): SessionMetadata {
   if (!current) return next;
-  const metadata = current.timeUpdated > next.timeUpdated ? current : next;
-  if (metadata === current) return current;
-  const activity = scalar && next.activityAuthority === "unknown"
-    ? current
-    : next;
+  const newerScalar = current.timeUpdated > next.timeUpdated;
+  const liveHydrate = mode === "hydrate" &&
+    next.activityAuthority === "current";
+  if (newerScalar && !liveHydrate) return current;
+  const metadata = newerScalar ? current : next;
+  const preserveCurrentActivity =
+    (mode === "scalar" && next.activityAuthority === "unknown") ||
+    (mode === "hydrate" && next.activityAuthority !== "current");
+  const activity = preserveCurrentActivity ? current : next;
   return {
     ...metadata,
     status: activity.status,
@@ -396,11 +403,16 @@ function mergeSessionMetadata(
     activityAuthority: activity.activityAuthority,
     ...(current.activity || next.activity
       ? {
-        activity: {
-          ...withoutTerminal(current.activity),
-          ...withoutTerminal(next.activity),
-          ...latestTerminal(current.activity, next.activity),
-        },
+        activity: preserveCurrentActivity
+          ? {
+            ...withoutTerminal(current.activity),
+            ...latestTerminal(current.activity, next.activity),
+          }
+          : {
+            ...withoutTerminal(current.activity),
+            ...withoutTerminal(next.activity),
+            ...latestTerminal(current.activity, next.activity),
+          },
       }
       : {}),
     attention: {
@@ -411,6 +423,17 @@ function mergeSessionMetadata(
       childQuestions: current.attention.childQuestions,
     },
   };
+}
+
+function metadataProjectionEqual(
+  current: SessionMetadata,
+  next: SessionMetadata,
+): boolean {
+  return current === next || (
+    current.activityAuthority === next.activityAuthority &&
+    JSON.stringify(current.attention) === JSON.stringify(next.attention) &&
+    JSON.stringify(current.activity) === JSON.stringify(next.activity)
+  );
 }
 
 /** Ordered publication behind project seed installation. Synchronous seeds
@@ -1070,6 +1093,37 @@ function retireRequestStream(state: RequestState, stream: StreamID): boolean {
   return affected;
 }
 
+/** Retire streamless (pulled) and dead-stream request coverage on disconnect. */
+export function retireDetachedRequests(
+  state: Pick<
+    RequestState,
+    "present" | "live" | "livePermissions" | "coverage"
+  >,
+  activeStreams: Pick<ReadonlySet<StreamID>, "has">,
+): boolean {
+  let affected = false;
+  for (const key of state.present.keys()) {
+    const mark = state.live.get(key);
+    if (mark && !activeStreams.has(mark.stream)) {
+      state.live.delete(key);
+      affected = true;
+    }
+  }
+  for (const [key, owners] of [...state.livePermissions.entries()]) {
+    for (const owner of [...owners]) {
+      if (activeStreams.has(owner)) continue;
+      retireLivePermission(state as RequestState, key, owner);
+      affected = true;
+    }
+  }
+  for (const [kind, coverage] of state.coverage) {
+    if (coverage.stream && activeStreams.has(coverage.stream)) continue;
+    state.coverage.set(kind, { authority: "unknown" });
+    if (coverage.authority !== "unknown") affected = true;
+  }
+  return affected;
+}
+
 type MessageOrder = Pick<Message, "id" | "time" | "sourceOrder">;
 interface KnownMessage extends Omit<MessageOrder, "time"> {
   time?: MessageOrder["time"];
@@ -1206,7 +1260,7 @@ export function createReportBridge(
   const streams = new Map<StreamID, Stream>();
   const metadata = new Map<
     SessionID,
-    { stream: StreamID; value: SessionMetadata }
+    { stream?: StreamID; value: SessionMetadata; live: boolean }
   >();
   const transcripts = new Map<SessionID, Transcript>();
   const pageEdits = new Map<SessionID, Set<PageEditOwner>>();
@@ -1397,6 +1451,118 @@ export function createReportBridge(
     }
     return { stream };
   }
+  function retireDisconnected(
+    options?: {
+      stream?: StreamID;
+      ownerSessions?: ReadonlySet<SessionID>;
+    },
+  ): SessionID[] {
+    const stream = options?.stream;
+    const ownerSessions = options?.ownerSessions;
+    const retireDetached = !streams.size || !stream;
+    const requestRefresh: SessionID[] = [];
+    const run = () => {
+      const staledIDs = new Set<SessionID>();
+      // 1. Mark live closing/detached metadata rows inactive and notify
+      // requestRoutes.streamClosed before staging or projecting.
+      if (retireDetached) {
+        for (const [id, entry] of metadata) {
+          if (
+            !entry.stream || entry.stream === stream ||
+            !streams.has(entry.stream)
+          ) {
+            entry.stream = undefined;
+            if (entry.live) {
+              entry.live = false;
+              requestRoutes.streamClosed(id);
+              staledIDs.add(id);
+            }
+          }
+        }
+      } else if (stream && ownerSessions) {
+        for (const id of ownerSessions) {
+          const entry = metadata.get(id);
+          if (entry?.stream === stream) {
+            entry.stream = undefined;
+            if (entry.live) {
+              entry.live = false;
+              requestRoutes.streamClosed(id);
+              staledIDs.add(id);
+            }
+          }
+        }
+      }
+      // 2. Retire pending request coverage and stage without emitting.
+      // Track streamRetired separately from detachedRetired so requestRefresh
+      // NEVER schedules HTTP pulls for streamless pulled sessions.
+      const affectedIDs = new Set<SessionID>();
+      const retiredPending = new Set<SessionID>();
+      if (stream && ownerSessions) {
+        for (const id of ownerSessions) {
+          const request = pending.get(id);
+          if (!request) continue;
+          const streamRetired = retireRequestStream(request, stream);
+          const detachedRetired = retireDetached
+            ? retireDetachedRequests(request, streams)
+            : false;
+          if (streamRetired) requestRefresh.push(id);
+          if (streamRetired || detachedRetired) {
+            retiredPending.add(id);
+            for (
+              const affected of requestRoutes.stage(
+                id,
+                directRequestFacts(request),
+              )
+            ) affectedIDs.add(affected as SessionID);
+          }
+        }
+      }
+      if (retireDetached) {
+        for (const [id, request] of pending) {
+          if (retiredPending.has(id)) continue;
+          if (retireDetachedRequests(request, streams)) {
+            for (
+              const affected of requestRoutes.stage(
+                id,
+                directRequestFacts(request),
+              )
+            ) affectedIDs.add(affected as SessionID);
+          }
+        }
+      }
+      // 3. Single pass over all affected rows: project final state in memory
+      // and call sink.indexUpsert AT MOST ONCE (zero stale -> unknown bounce).
+      const index = sink.index;
+      for (const id of new Set([...staledIDs, ...affectedIDs])) {
+        const current = index?.getMetadata(id);
+        const tracked = metadata.get(id);
+        const source = current ?? tracked?.value;
+        if (!source) continue;
+        const base: SessionMetadata = staledIDs.has(id)
+          ? {
+            ...source,
+            activityAuthority: "stale",
+            ...(source.activity?.work
+              ? {
+                activity: {
+                  ...source.activity,
+                  work: { keys: source.activity.work.keys, fresh: false },
+                },
+              }
+              : {}),
+          }
+          : source;
+        const final = index ? requestRoutes.project(base) : base;
+        if (!current || !metadataProjectionEqual(current, final)) {
+          sink.indexUpsert(final);
+        }
+        if (tracked) tracked.value = index?.getMetadata(id) ?? final;
+      }
+    };
+    if (sink.index) sink.index.publicationPacket(run);
+    else run();
+    return requestRefresh;
+  }
   function close({ stream }: Parameters<ReportPort["close"]>[0]): void {
     try {
       const owner = accept(stream, "close");
@@ -1416,32 +1582,13 @@ export function createReportBridge(
         stopRequestRoutes?.();
         stopRequestRoutes = undefined;
       }
-      const requestRefresh: SessionID[] = [];
+      const requestRefresh = retireDisconnected({
+        stream,
+        ownerSessions: owner.sessions,
+      });
       for (const id of owner.sessions) {
         retirePageEdits(id, stream);
-        const indexed = metadata.get(id), view = transcripts.get(id);
-        if (indexed?.stream === stream) {
-          const row = sink.index?.getMetadata(id) ?? indexed.value;
-          indexed.value = {
-            ...row,
-            activityAuthority: "stale",
-            ...(row.activity?.work
-              ? {
-                activity: {
-                  ...row.activity,
-                  work: { keys: row.activity.work.keys, fresh: false },
-                },
-              }
-              : {}),
-          };
-          requestRoutes.streamClosed(id);
-          sink.indexUpsert(indexed.value);
-        }
-        const request = pending.get(id);
-        if (request && retireRequestStream(request, stream)) {
-          requestRefresh.push(id);
-          projectRequestAttention(id, request);
-        }
+        const view = transcripts.get(id);
         if (view?.stream === stream) {
           publication.sessionEnded(id, "idle");
           suspendTranscript(id, view);
@@ -1499,6 +1646,7 @@ export function createReportBridge(
         for (const [id, view] of transcripts) suspendTranscript(id, view);
       }
       if (input.state === "reconnecting") {
+        retireDisconnected();
         for (const id of helperActivityStreams.keys()) helpers.unavailable(id);
       }
       statusCapabilities(input);
@@ -1512,6 +1660,87 @@ export function createReportBridge(
       log({ report: "status", error });
     }
   }
+  function projectSessionFact(
+    fact: SessionFact,
+    current: SessionMetadata | undefined,
+    mode: MetadataMergeMode = "report",
+  ): SessionMetadata {
+    const row = sessionFactToMetadata({
+      ...fact,
+      ...(current && {
+        parentID: "parentID" in fact
+          ? fact.parentID
+          : current.parentID as SessionID | undefined,
+        workspace: fact.workspace ??
+          { kind: "directory", path: current.directory },
+        nativeProject: fact.nativeProject ?? current.projectID,
+        title: fact.title ?? current.title,
+        created: fact.created ?? current.timeCreated,
+        updated: fact.updated ?? current.timeUpdated,
+        archived: fact.archived ?? current.archived,
+      }),
+      failure: fact.failure ?? current?.attention.errorState,
+    });
+    const merged = mergeSessionMetadata(current, row, mode);
+    const preserveCurrentActivity = !!current && (
+      (mode === "scalar" && row.activityAuthority === "unknown") ||
+      (mode === "hydrate" && row.activityAuthority !== "current")
+    );
+    return fact.activity && merged !== current && merged.activity &&
+        !preserveCurrentActivity
+      ? {
+        ...merged,
+        activity: activityEvidence(fact.activity, merged.activity),
+      }
+      : merged;
+  }
+  function refreshSessionRequestProjection(value: SessionMetadata): void {
+    requestRoutes.refresh(value.id, value.activityAuthority);
+    if (!pending.has(value.id as SessionID)) {
+      projectRequestAttention(
+        value.id,
+        requestState(value.id as SessionID),
+        false,
+      );
+    }
+  }
+  function ingestHydrated(fact: SessionFact): SessionMetadata | undefined {
+    synchronizeStart();
+    if (deleted.has(fact.id)) return undefined;
+    const index = sink.index;
+    const previous = index
+      ? index.getMetadata(fact.id)
+      : metadata.get(fact.id)?.value;
+    const value = projectSessionFact(fact, previous, "hydrate");
+    const tracked = metadata.get(fact.id);
+    const stream = tracked?.stream && streams.has(tracked.stream)
+      ? tracked.stream
+      : undefined;
+    const live = Boolean(
+      stream ||
+        value.activityAuthority === "current" ||
+        value.activity?.work?.fresh === true ||
+        tracked?.live,
+    );
+    metadata.set(fact.id, { stream, value, live });
+    const apply = () => {
+      if (value !== previous) {
+        sink.indexUpsert(value);
+        refreshSessionRequestProjection(value);
+      }
+    };
+    if (index) index.publicationPacket(apply);
+    else apply();
+    const settled = index?.getMetadata(fact.id) ?? value;
+    metadata.set(fact.id, { stream, value: settled, live });
+    if (value !== previous) {
+      observeMetadata?.(settled, previous);
+      if (previous && !previous.directory && settled.directory) {
+        replayRequestRoutes(settled.id);
+      }
+    }
+    return settled;
+  }
   function sessionIndex(input: SessionsReport, stream: Stream): void {
     const upserts = new Map<SessionID, SessionMetadata>();
     for (const fact of input.upsert ?? []) {
@@ -1524,31 +1753,9 @@ export function createReportBridge(
         (sink.index
           ? sink.index.getMetadata(fact.id)
           : metadata.get(fact.id)?.value);
-      const row = sessionFactToMetadata({
-        ...fact,
-        ...(current && {
-          parentID: "parentID" in fact
-            ? fact.parentID
-            : current.parentID as SessionID | undefined,
-          workspace: fact.workspace ??
-            { kind: "directory", path: current.directory },
-          nativeProject: fact.nativeProject ?? current.projectID,
-          title: fact.title ?? current.title,
-          created: fact.created ?? current.timeCreated,
-          updated: fact.updated ?? current.timeUpdated,
-          archived: fact.archived ?? current.archived,
-        }),
-        failure: fact.failure ?? current?.attention.errorState,
-      });
-      const merged = mergeSessionMetadata(current, row);
-      const value = fact.activity && merged !== current && merged.activity
-        ? {
-          ...merged,
-          activity: activityEvidence(fact.activity, merged.activity),
-        }
-        : merged;
+      const value = projectSessionFact(fact, current, "report");
       stream.sessions.add(fact.id);
-      metadata.set(fact.id, { stream: input.stream, value });
+      metadata.set(fact.id, { stream: input.stream, value, live: true });
       upserts.set(fact.id, value);
     }
     for (const id of input.remove ?? []) {
@@ -1559,16 +1766,6 @@ export function createReportBridge(
       retireSessionRoutes(id);
       if (retainRemoval) retainRemoval(id, previous);
       else sink.indexRemove(id);
-    }
-    function refreshSessionRequestProjection(value: SessionMetadata): void {
-      requestRoutes.refresh(value.id, value.activityAuthority);
-      if (!pending.has(value.id as SessionID)) {
-        projectRequestAttention(
-          value.id,
-          requestState(value.id as SessionID),
-          false,
-        );
-      }
     }
     if (input.complete?.authority === "current") {
       const rows: SessionMetadata[] = [];
@@ -1656,7 +1853,7 @@ export function createReportBridge(
       for (const next of items) {
         if (deleted.has(next.id)) continue;
         const previous = index.getMetadata(next.id);
-        const row = mergeSessionMetadata(previous, next, true);
+        const row = mergeSessionMetadata(previous, next, "scalar");
         if (row !== previous) {
           sink.indexUpsert(row);
           if (next.activityAuthority !== "unknown") {
@@ -1902,7 +2099,10 @@ export function createReportBridge(
     sink.indexUpsert(value);
     requestRoutes.reproject(value.id);
   }
-  function reconcileCompleteActivity(input: SessionsReport): void {
+  function reconcileCompleteActivity(
+    input: SessionsReport,
+    stream: Stream,
+  ): void {
     if (input.activityComplete?.authority !== "current") return;
     const active = new Set(
       input.activity?.map(function session(fact) {
@@ -1931,7 +2131,12 @@ export function createReportBridge(
           ? { activity: { ...row.activity, work: { keys: [], fresh: false } } }
           : {}),
       };
-      metadata.set(entry.id as SessionID, { stream: input.stream, value });
+      stream.sessions.add(entry.id as SessionID);
+      metadata.set(entry.id as SessionID, {
+        stream: input.stream,
+        value,
+        live: true,
+      });
       sink.indexUpsert(value);
     }
   }
@@ -1988,7 +2193,7 @@ export function createReportBridge(
         }
         sessionIndex(input, stream);
         sessionActivity(input.activity ?? [], stream, input.stream);
-        reconcileCompleteActivity(input);
+        reconcileCompleteActivity(input, stream);
       };
       if (sink.index) sink.index.publicationPacket(publishSessions);
       else publishSessions();
@@ -3219,11 +3424,7 @@ export function createReportBridge(
     return { ...op, request: { ...op.request, directory } };
   }
 
-  function projectRequestAttention(
-    session: string,
-    state: RequestState,
-    evidence = true,
-  ): void {
+  function directRequestFacts(state: RequestState, evidence = true) {
     const permissions = new Set<string>(), inputs = new Set<string>();
     const inventoryPermissions = new Set<string>();
     const livePermissions = new Set<string>();
@@ -3249,7 +3450,7 @@ export function createReportBridge(
         }
       }
     }
-    requestRoutes.update(session, {
+    return {
       permissions: [...permissions],
       inputs: [...inputs],
       permissionsFresh,
@@ -3261,7 +3462,15 @@ export function createReportBridge(
         return !staleInputs.has(id);
       }),
       evidence,
-    });
+    };
+  }
+
+  function projectRequestAttention(
+    session: string,
+    state: RequestState,
+    evidence = true,
+  ): void {
+    requestRoutes.update(session, directRequestFacts(state, evidence));
   }
 
   function replayRequestRoutes(id: string): void {
@@ -4046,6 +4255,7 @@ export function createReportBridge(
     requestsCovered,
     refreshQuestions,
     mergeListed,
+    ingestHydrated,
     observeDurableRemoval,
     hasTranscriptSnapshot,
     capturePageEdits,

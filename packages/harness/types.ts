@@ -198,6 +198,7 @@ export interface SessionIdentity {
   delivered?: import("@otk/protocol").DeliveredEvidence;
 }
 export type SessionIdentityPriority = "user" | "background";
+export type HydratePriority = "interactive" | "background";
 export interface HarnessCore {
   readonly kind: string;
   /** Absent means the adapter has not declared live settlement support. */
@@ -213,7 +214,11 @@ export interface HarnessCore {
   ): Promise<string | undefined>;
   start(sink: HarnessSink): Promise<void>;
   stop(): Promise<void>;
-  hydrate?(ids: readonly string[], signal?: AbortSignal): Promise<void>;
+  hydrate?(
+    ids: readonly string[],
+    signal?: AbortSignal,
+    options?: { priority?: HydratePriority },
+  ): Promise<void>;
   subscriptions(sessionID: string, count: number, resumed?: boolean): void;
   /** A parent view holds this helper session's subscription without a viewer
    * page read; a reporting adapter delivers its facts itself. */

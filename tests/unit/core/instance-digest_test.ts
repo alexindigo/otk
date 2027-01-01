@@ -643,3 +643,98 @@ test("turn-residency recovers across disjoint hydration, transferOwner, late add
     releaseLate();
   }
 });
+
+test("digest runtime passes interactive priority for selected-view cache misses and default background priority for bulk replay", async () => {
+  const root = await tempDir("digest-priority-");
+  const db = new OtkDb(join(root, "state"), [sessionOwnersMigrations], {
+    busyms: 50,
+  });
+  resources().defer("priority db", () => db.close());
+
+  const hydrateCalls: {
+    ids: readonly string[];
+    priority?: "interactive" | "background";
+  }[] = [];
+  const selectedKey = "tstv1-selected-miss";
+  const backgroundKey = "tstv1-bg-miss";
+  const nonViewKey = "tstv1-non-view";
+
+  const hostDesc = {
+    id: "host",
+    kind: provider,
+    digestStatePath: join(root, "state"),
+  };
+  const h = harness((ids, _signal, options) => {
+    hydrateCalls.push({ ids: [...ids], priority: options?.priority });
+    return Promise.resolve();
+  });
+  const fakeDigest = {
+    descriptor: hostDesc,
+    bindIndex() {},
+    bridge: {
+      publishrows: 64,
+      hydrate: () => Promise.resolve(),
+      loadTurns: () => Promise.resolve(),
+      observeRecovery: () => () => {},
+      projectEvidence: () => undefined,
+      stop: () => Promise.resolve(),
+    },
+    start: () => Promise.resolve(),
+    stop: () => Promise.resolve(),
+  } as unknown as InstanceDigest;
+
+  const registry = new InstanceRegistry(hostDesc, h, fakeDigest);
+  await registry.default.start({
+    connection() {},
+    indexReset() {},
+    indexUpsert() {},
+    indexRemove() {},
+    bootstrapComplete() {},
+    content() {},
+    invalidate() {},
+  });
+  registry.default.connectionState = "connected";
+  registry.default.inventoryComplete();
+  resources().defer("priority default", () => registry.default.stop());
+  const index = new IndexStore();
+  const owners = new OwnershipMap(new SessionOwners(db), () => {});
+  index.bindProjectOwners(owners, hostDesc.id);
+  const scope = owners.scope(registry.default.publication());
+  scope.claim(selectedKey);
+  scope.claim(backgroundKey);
+  scope.claim(nonViewKey);
+
+  const routed = bindInstanceDigests(registry, index, owners, () => {});
+  resources().defer("priority routed", () => routed.close());
+  const { signal } = new AbortController();
+
+  // 1. Selected-view cache miss calls core.hydrate([selected], signal, { priority: "interactive" }),
+  // while the deferred replay() for remaining missing keys uses default ("background") priority.
+  await routed.hydrate([selectedKey, backgroundKey], signal, {
+    mode: "view",
+    selected: selectedKey,
+  });
+  await waitFor(
+    () =>
+      hydrateCalls.some((c) =>
+        c.ids.includes(backgroundKey) && c.priority === undefined
+      ),
+    Boolean,
+  );
+  const selectedCall = hydrateCalls.find((c) =>
+    c.ids.length === 1 && c.ids[0] === selectedKey
+  );
+  assert(selectedCall, "expected interactive hydrate for selected cache miss");
+  assertEquals(selectedCall.priority, "interactive");
+  const replayCall = hydrateCalls.find((c) => c.ids.includes(backgroundKey));
+  assert(
+    replayCall,
+    "expected background replay hydrate for non-selected miss",
+  );
+  assertEquals(replayCall.priority, undefined);
+
+  // 2. Non-view bulk hydrate uses default ("background") priority.
+  hydrateCalls.length = 0;
+  await routed.hydrate([nonViewKey], signal);
+  assertEquals(hydrateCalls, [{ ids: [nonViewKey], priority: undefined }]);
+});

@@ -429,7 +429,11 @@ export function bindInstanceDigests(
       if (
         selected && keys.includes(selected) && instance.nativeReady &&
         !index.getMetadata(selected)
-      ) await instance.harness.core.hydrate?.([selected], entry.signal);
+      ) {
+        await instance.harness.core.hydrate?.([selected], entry.signal, {
+          priority: "interactive",
+        });
+      }
       // Inventory is not exhaustive (e.g. V1 root scans omit children).
       // Defer only misses, never turn an unknown key into an empty row.
       entry.signal.throwIfAborted();
