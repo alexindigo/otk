@@ -6,6 +6,7 @@ import {
   pathLinkTooltip,
   pathSegments,
   sessionMentionID,
+  splitHrefSuffix,
   textRuns,
 } from "../file-paths.ts";
 import { formatBytes } from "../format.ts";
@@ -184,6 +185,78 @@ Deno.test("authored destinations allow local file URLs and decoded filenames", (
     ]
   ) assertEquals(hrefPath(raw), undefined, raw);
   assertEquals(hrefPath("./x", "win32"), undefined);
+});
+
+Deno.test("splitHrefSuffix and hrefPath preserve local query/fragment suffixes and line anchors", () => {
+  assertEquals(splitHrefSuffix("page.html#ja"), {
+    path: "page.html",
+    hash: "#ja",
+  });
+  assertEquals(splitHrefSuffix("page.html?lang=ja"), {
+    path: "page.html",
+    search: "?lang=ja",
+  });
+  assertEquals(splitHrefSuffix("page.html?lang=ja#ja"), {
+    path: "page.html",
+    search: "?lang=ja",
+    hash: "#ja",
+  });
+  assertEquals(splitHrefSuffix("page.html?#"), { path: "page.html" });
+  assertEquals(splitHrefSuffix("notes/plan.md#L10-L20"), {
+    path: "notes/plan.md",
+    line: { start: 10, end: 20 },
+  });
+
+  assertEquals(hrefPath("atmosphera-keyboard.html#ja"), {
+    raw: "atmosphera-keyboard.html#ja",
+    path: "atmosphera-keyboard.html",
+    hash: "#ja",
+  });
+  assertEquals(hrefPath("atmosphera-keyboard.html?lang=ja"), {
+    raw: "atmosphera-keyboard.html?lang=ja",
+    path: "atmosphera-keyboard.html",
+    search: "?lang=ja",
+  });
+  assertEquals(hrefPath("atmosphera-keyboard.html?raw=1#ja"), {
+    raw: "atmosphera-keyboard.html?raw=1#ja",
+    path: "atmosphera-keyboard.html",
+    search: "?raw=1",
+    hash: "#ja",
+  });
+  assertEquals(hrefPath("file:///docs/page.html?lang=ja#ja"), {
+    raw: "file:///docs/page.html?lang=ja#ja",
+    path: "/docs/page.html",
+    search: "?lang=ja",
+    hash: "#ja",
+  });
+  assertEquals(hrefPath("notes/a%20b.html?lang=ja#ja"), {
+    raw: "notes/a%20b.html?lang=ja#ja",
+    path: "notes/a b.html",
+    search: "?lang=ja",
+    hash: "#ja",
+  });
+  assertEquals(hrefPath("/weird-path#ja"), {
+    raw: "/weird-path#ja",
+    path: "/weird-path",
+    hash: "#ja",
+  });
+  assertEquals(hrefPath("notes/plan.md#L10-L20"), {
+    raw: "notes/plan.md#L10-L20",
+    path: "notes/plan.md",
+    line: { start: 10, end: 20 },
+  });
+
+  for (
+    const invalid of [
+      "not-a-file#ja",
+      "weird-dest",
+      "page.html?lang=ja\n#ja",
+      "page.html#ja\0",
+      "https://example.test/page.html?lang=ja#ja",
+    ]
+  ) {
+    assertEquals(hrefPath(invalid), undefined, invalid);
+  }
 });
 
 Deno.test("adjacent text merges without crossing inline boundaries", () => {

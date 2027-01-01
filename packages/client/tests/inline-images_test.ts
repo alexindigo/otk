@@ -431,10 +431,27 @@ Deno.test("image source classification reuses POSIX path semantics and keeps rem
     assertEquals(imageSource(raw, "win32"), undefined);
   }
   for (
-    const raw of ["file://host/a.png", "javascript:x", "//example.test/p.png"]
+    const raw of [
+      "file://host/a.png",
+      "javascript:x",
+      "//example.test/p.png",
+      "https:///foo.png",
+      "http://\\foo.png",
+      "http:foo.png",
+      "data:image/png;base64,AA\n",
+    ]
   ) {
-    assertEquals(imageSource(raw), undefined);
+    assertEquals(imageSource(raw), undefined, raw);
   }
+  assertEquals(imageSource("shots/a.svg?v=2#icon"), {
+    kind: "local",
+    mention: {
+      raw: "shots/a.svg?v=2#icon",
+      path: "shots/a.svg",
+      search: "?v=2",
+      hash: "#icon",
+    },
+  });
   assertEquals(imageSource("https://x/a.png"), {
     kind: "web",
     href: "https://x/a.png",

@@ -21,6 +21,7 @@ import {
   blockquoteCopyText,
   hrefPath,
   pathSegments,
+  safeExternalHref,
   textRuns,
 } from "@otk/client";
 import CodeBlock from "./CodeBlock.tsx";
@@ -71,17 +72,6 @@ const blockOf = <K extends Block["b"]>(block: Block, kind: K) =>
   block.b === kind ? block as Block & { b: K } : undefined;
 const inlineOf = <K extends Inline["i"]>(inline: Inline, kind: K) =>
   inline.i === kind ? inline as Inline & { i: K } : undefined;
-function safeHref(href: string): string | undefined {
-  try {
-    return ["http:", "https:", "mailto:"].includes(
-        new URL(href, location.href).protocol,
-      )
-      ? href
-      : undefined;
-  } catch {
-    return;
-  }
-}
 export function Inlines(props: { items: Inline[] }) {
   const context = useContext(PathContext);
   return (
@@ -195,19 +185,27 @@ function LinkInline(props: InlineProps<"link">) {
       <Inlines items={props.item.inline} />
     </PathContext>
   );
+  const path = () =>
+    context && !context.inLink
+      ? hrefPath(props.item.href, context.style)
+      : undefined;
+  const external = () => safeExternalHref(props.item.href);
   return (
     <Show
-      when={context && !context.inLink &&
-        hrefPath(props.item.href, context.style)}
+      when={path()}
       fallback={
-        <Link
-          description="Link - open this destination in a new tab."
-          class="otk-prose-link"
-          href={safeHref(props.item.href)}
-          newTab
-        >
-          {label()}
-        </Link>
+        <Show when={external()} fallback={label()}>
+          {(href) => (
+            <Link
+              description="Link - open this destination in a new tab."
+              class="otk-prose-link"
+              href={href()}
+              newTab
+            >
+              {label()}
+            </Link>
+          )}
+        </Show>
       }
     >
       {(mention) => <PathLink mention={mention()}>{label()}</PathLink>}

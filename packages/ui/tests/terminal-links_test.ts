@@ -3,6 +3,7 @@ import { assertEquals } from "@std/assert";
 import {
   collectWrappedTerminalLinkLine,
   extractTerminalLinks,
+  isTerminalUrl,
 } from "../terminal/ghostty/terminal-links.ts";
 import { ghosttyUnshiftedCodepoint } from "../terminal/ghostty/keyCodes.ts";
 
@@ -23,6 +24,16 @@ Deno.test("terminal links trim mixed closing delimiters while retaining balanced
     ) => link.text),
     ["https://example.test/a"],
   );
+  for (const invalid of ["https:///foo", "http://\\foo", "https://"]) {
+    assertEquals(isTerminalUrl(invalid), false, invalid);
+    assertEquals(
+      extractTerminalLinks(`see ${invalid} here`).filter((link) =>
+        link.kind === "url"
+      ),
+      [],
+      invalid,
+    );
+  }
 });
 
 Deno.test("offscreen wrapped continuation retains visible separators after a URL", () => {

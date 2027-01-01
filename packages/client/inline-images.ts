@@ -8,6 +8,7 @@ import {
   rasterType,
   type TaskImageRef,
 } from "@otk/protocol";
+import { safeWebUrl } from "./external-links.ts";
 import { hrefPath, type PathMention } from "./file-paths.ts";
 import { formatBytes, metaList } from "./format.ts";
 import type { ReadState } from "./collection-state.ts";
@@ -277,19 +278,23 @@ export function imageSource(
   src: string,
   style?: PathSemantics["style"],
 ): ImageSource | undefined {
-  if (/^data:image\//i.test(src)) return { kind: "data", href: src };
+  if (/^data:image\//i.test(src) && !/\p{Cc}/u.test(src)) {
+    return { kind: "data", href: src };
+  }
   const mention = hrefPath(src, style);
   if (mention) {
-    return { kind: "local", mention: { raw: mention.raw, path: mention.path } };
+    return {
+      kind: "local",
+      mention: {
+        raw: mention.raw,
+        path: mention.path,
+        ...(mention.search ? { search: mention.search } : {}),
+        ...(mention.hash ? { hash: mention.hash } : {}),
+      },
+    };
   }
-  try {
-    const url = new URL(src);
-    if (url.protocol === "http:" || url.protocol === "https:") {
-      return { kind: "web", href: src };
-    }
-  } catch {
-    // No implicit browser-relative URL for an unrecognized source.
-  }
+  const href = safeWebUrl(src);
+  if (href) return { kind: "web", href };
 }
 
 export function inlineImageUrl(

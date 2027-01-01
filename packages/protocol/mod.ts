@@ -77,6 +77,7 @@ export * from "./providers.ts";
 export * from "./callbacks.ts";
 export * from "./terminals.ts";
 export * from "./local-files.ts";
+export * from "./local-file-route.ts";
 export * from "./rag.ts";
 export * from "./image-signatures.ts";
 export * from "./task-images.ts";

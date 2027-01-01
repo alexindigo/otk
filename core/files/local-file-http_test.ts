@@ -367,6 +367,12 @@ Deno.test("local file HTTP rejects traversal, symlink escapes, credentials, bina
         "session=tstv1-fixture&path=file.txt&raw=0",
         "session=tstv1-fixture&path=file.txt&raw=1&raw=1",
         "session=tstv1-fixture&path=file.txt&extra=1",
+        "session=tstv1-fixture&path=file.txt&raw=1&query=lang%3Dja",
+        "session=tstv1-fixture&path=file.txt&download=1&query=lang%3Dja",
+        "session=tstv1-fixture&path=file.txt&query=",
+        "session=tstv1-fixture&path=file.txt&query=a%3D1&query=b%3D2",
+        "session=tstv1-fixture&path=file.txt&query=a%00b",
+        "session=tstv1-fixture&path=file.txt&query=a%23b",
       ]
     ) {
       assertEquals(
@@ -376,6 +382,115 @@ Deno.test("local file HTTP rejects traversal, symlink escapes, credentials, bina
           ),
         )).status,
         400,
+        query,
+      );
+    }
+  }));
+
+Deno.test("local HTML query forwarding preserves canonical symlink targets, relative assets, empty redirect hash, and ?raw=1 HTML", () =>
+  fixture(async ({ work, service }) => {
+    await Deno.mkdir(join(work, "real"), { recursive: true });
+    await Deno.mkdir(join(work, "linked"), { recursive: true });
+    const html =
+      '<!doctype html><link rel="stylesheet" href="style.css"><h1>Linked</h1>';
+    await Deno.writeTextFile(join(work, "real", "index.html"), html);
+    await Deno.writeTextFile(
+      join(work, "real", "style.css"),
+      "h1 { color: rgb(17, 83, 149); }",
+    );
+    await Deno.symlink(
+      join(work, "real", "index.html"),
+      join(work, "linked", "index.html"),
+    );
+    await Deno.writeTextFile(join(work, "page.html"), "<h1>Raw query</h1>");
+
+    const symlinkRedirect = await service.response(
+      new Request(
+        "http://localhost/api/local-file?" + new URLSearchParams({
+          session: "tstv1-fixture",
+          path: "linked/index.html",
+          query: "lang=ja",
+        }),
+      ),
+    );
+    assertEquals(symlinkRedirect.status, 302);
+    const location = symlinkRedirect.headers.get("Location")!;
+    const parsedLocation = new URL(location);
+    assertEquals(parsedLocation.hash, "");
+    assertEquals(parsedLocation.search, "?lang=ja");
+    assert(parsedLocation.pathname.endsWith("/real/index.html"));
+
+    const served = await service.pathResponse(new Request(location));
+    assertEquals(served.status, 200);
+    assertEquals(
+      served.headers.get("Content-Type"),
+      "text/html; charset=utf-8",
+    );
+    assertEquals(await served.text(), html);
+
+    const css = await service.pathResponse(
+      new Request(new URL("style.css", location)),
+    );
+    assertEquals(css.status, 200);
+    assertEquals(css.headers.get("Content-Type"), "text/css; charset=utf-8");
+    await css.body?.cancel();
+
+    // Document query ?raw=1 stays rendered HTML in path mode, while OTK raw=1 serves text/plain.
+    const rawDocRedirect = await service.response(
+      new Request(
+        "http://localhost/api/local-file?" + new URLSearchParams({
+          session: "tstv1-fixture",
+          path: "page.html",
+          query: "raw=1",
+        }),
+      ),
+    );
+    assertEquals(rawDocRedirect.status, 302);
+    const rawDocLocation = rawDocRedirect.headers.get("Location")!;
+    assertEquals(new URL(rawDocLocation).search, "?raw=1");
+    assertEquals(new URL(rawDocLocation).hash, "");
+
+    const rawDocServed = await service.pathResponse(
+      new Request(rawDocLocation),
+    );
+    assertEquals(rawDocServed.status, 200);
+    assertEquals(
+      rawDocServed.headers.get("Content-Type"),
+      "text/html; charset=utf-8",
+    );
+    assertEquals(await rawDocServed.text(), "<h1>Raw query</h1>");
+
+    const rawText = await service.response(
+      new Request(
+        "http://localhost/api/local-file?" + new URLSearchParams({
+          session: "tstv1-fixture",
+          path: "page.html",
+          raw: "1",
+        }),
+      ),
+    );
+    assertEquals(rawText.status, 200);
+    assertEquals(
+      rawText.headers.get("Content-Type"),
+      "text/plain; charset=utf-8",
+    );
+    assertEquals(await rawText.text(), "<h1>Raw query</h1>");
+
+    // Malformed segments that survive WHATWG Request URL normalization return 400.
+    for (
+      const badUrl of [
+        `http://localhost/api/local-file/tstv1-fixture${work}/a%2fb.html`,
+        `http://localhost/api/local-file/tstv1-fixture${work}//page.html`,
+        `http://localhost/api/local-file/tstv1-fixture/${work}/page.html`,
+        `http://localhost/api/local-file/tstv1-fixture${work}/page.html/`,
+        `http://localhost/api/local-file/tstv1-fixture${work}/bad%ZZ.css`,
+        `http://localhost/api/local-file/tstv1-fixture${work}/bad%00.css`,
+      ]
+    ) {
+      assertEquals(
+        (await service.pathResponse(new Request(badUrl))).status,
+        400,
+        badUrl,
       );
     }
   }));

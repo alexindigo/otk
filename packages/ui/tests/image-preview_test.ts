@@ -194,3 +194,38 @@ Deno.test("image preview owns fit, actual size, zoom, panning and source retirem
     undefined,
   ]);
 });
+
+Deno.test("image preview tabUrl admits canonical web and blob URLs and rejects malformed ones", () => {
+  const image = {
+    naturalWidth: 10,
+    naturalHeight: 10,
+    clientWidth: 10,
+  } as HTMLImageElement;
+  const viewport = {} as HTMLDivElement;
+  const owner = createImagePreview({
+    image: () => image,
+    viewport: () => viewport,
+    name: () => "shot.png",
+  });
+  owner.source("https://example.test/shot.png");
+  assertEquals(owner.state.tabUrl, "https://example.test/shot.png");
+  owner.source("blob:https://otk.test/id");
+  assertEquals(owner.state.tabUrl, "blob:https://otk.test/id");
+  owner.source("blob:HTTPS://OTK.TEST:443/id");
+  assertEquals(owner.state.tabUrl, "blob:https://otk.test/id");
+  for (
+    const invalid of [
+      "https:///foo",
+      "http://\\foo",
+      "http:foo",
+      "blob:invalid",
+      "blob:   https://otk.test/id",
+      "blob:https:///foo",
+      "blob:https://user:pass@otk.test/id",
+      "blob:https://otk.test/id?q=1",
+    ]
+  ) {
+    owner.source(invalid);
+    assertEquals(owner.state.tabUrl, undefined, invalid);
+  }
+});

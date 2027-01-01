@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { rm, symlink } from "node:fs/promises";
+import { join } from "node:path";
 import { expect, test } from "../../fixtures/evidence.ts";
 import { parseWsTestFrame } from "../../../support/ws-frame.ts";
 import {
@@ -13,6 +15,7 @@ import {
   status,
   textPreview,
 } from "../../pages/file-paths.ts";
+import { pick, rightClick } from "../../pages/menus.ts";
 import { cleanup, observe, tabs } from "../../pages/terminal.ts";
 import { prompt, settledNativeReply } from "../../pages/transcript.ts";
 
@@ -234,5 +237,196 @@ test(
     await expect(dialog).toHaveCount(0);
     await expect(page.getByText("Here it is.", { exact: true })).toBeVisible();
     await expect(status(page, id)).toHaveAttribute("data-status", "idle");
+  },
+);
+
+test(
+  "messages.2465-safe-external-and-local-fragment-links",
+  { tag: "@messages" },
+  async ({ state, page, context }) => {
+    const id = await startPaths(state, page);
+    const keyboardHtml =
+      '<!doctype html><h1>Keyboard</h1><div id="state"></div><script>document.getElementById("state").textContent = (location.search || "") + (location.hash || "");</script>';
+    const symlinkTargetHtml =
+      '<!doctype html><link rel="stylesheet" href="theme.css"><h1>Symlinked Demo</h1><div id="state"></div><script>document.getElementById("state").textContent = (location.search || "") + (location.hash || "");</script>';
+    await state.controller.call("writeProjectFiles", {
+      lease: state.lease.lease,
+      files: {
+        "atmosphera-keyboard.html": keyboardHtml,
+        "real-demo/page.html": symlinkTargetHtml,
+        "real-demo/theme.css": "h1 { color: rgb(17, 83, 149); }",
+      },
+    });
+    const symlinkPath = join(state.directory, "linked-demo.html");
+    await rm(symlinkPath, { force: true });
+    await symlink(join(state.directory, "real-demo/page.html"), symlinkPath);
+
+    const body = [
+      [
+        "[Try Japanese typing](atmosphera-keyboard.html#ja)",
+        "[Japanese query](atmosphera-keyboard.html?lang=ja#ja)",
+        "[Raw query html](atmosphera-keyboard.html?raw=1#ja)",
+        "[Symlinked demo](linked-demo.html?lang=ja#ja)",
+      ].join(", "),
+      [
+        "[Missing keyboard](missing-keyboard.html#ja)",
+        "[Weird relative](weird-dest)",
+        "[Slash relative](/weird-path#ja)",
+        "[Bare fragment](#ja)",
+        "[Bare query](?lang=ja)",
+        "[Protocol relative](//example.test/page)",
+        "[JS link](javascript:alert(1))",
+        "[Triple slash](https:///foo)",
+        "[Backslash host](http://\\foo)",
+        "[Missing slashes](http:foo)",
+        "[Empty mailto](mailto:?subject=hi)",
+        "[Hash mailto](mailto:alice@example.test#)",
+      ].join(", "),
+      "![Bad triple](https:///foo.png) ![Bad backslash](http://\\foo.png) ![Bad bare](http:foo.png)",
+      "[External docs](https://example.test/docs#ja), [Mail link](mailto:test@example.test)",
+    ].join("\n\n");
+
+    await state.queue([body]);
+    await prompt(page, "Show local fragment and external links");
+    await settledNativeReply(state, id, body);
+    await expect(status(page, id)).toHaveAttribute("data-status", "idle");
+
+    const reply = page.locator(
+      '.otk-messages [data-role="assistant"] .otk-text',
+    )
+      .last();
+
+    // Only the 4 valid local HTML files become .otk-path-link buttons.
+    await expect(reply.locator(".otk-path-link")).toHaveCount(4);
+    for (
+      const label of [
+        "Try Japanese typing",
+        "Japanese query",
+        "Raw query html",
+        "Symlinked demo",
+      ]
+    ) {
+      await expect(reply.getByRole("button", { name: label, exact: true }))
+        .toBeVisible();
+    }
+
+    // Only External docs and Mail link render as a.otk-prose-link.
+    const externalLinks = reply.locator(
+      'a.otk-prose-link[target="_blank"][rel="noopener noreferrer"]',
+    );
+    await expect(reply.locator("a")).toHaveCount(2);
+    await expect(externalLinks).toHaveCount(2);
+    await expect(externalLinks.nth(0)).toHaveText("External docs");
+    await expect(externalLinks.nth(0)).toHaveAttribute(
+      "href",
+      "https://example.test/docs#ja",
+    );
+    await expect(externalLinks.nth(1)).toHaveText("Mail link");
+    await expect(externalLinks.nth(1)).toHaveAttribute(
+      "href",
+      "mailto:test@example.test",
+    );
+
+    // Missing local HTML, non-existent /weird-path#ja, and all invalid links render as plain text.
+    for (
+      const plain of [
+        "Missing keyboard",
+        "Weird relative",
+        "Slash relative",
+        "Bare fragment",
+        "Bare query",
+        "Protocol relative",
+        "JS link",
+        "Triple slash",
+        "Backslash host",
+        "Missing slashes",
+        "Empty mailto",
+        "Hash mailto",
+      ]
+    ) {
+      await expect(reply).toContainText(plain);
+      await expect(reply.locator("a", { hasText: plain })).toHaveCount(0);
+      await expect(reply.locator(".otk-prose-link", { hasText: plain }))
+        .toHaveCount(0);
+      await expect(reply.locator(".otk-path-link", { hasText: plain }))
+        .toHaveCount(0);
+    }
+
+    // Malformed web inline images render as unavailable with zero <img> elements.
+    await expect(reply.locator(".otk-inline-image-unavailable")).toHaveCount(3);
+    await expect(reply.locator("img")).toHaveCount(0);
+
+    // Verify each local HTML link in both HTML preview iframe and Open in new tab.
+    const localCases = [
+      {
+        label: "Try Japanese typing",
+        dialogName: "atmosphera-keyboard.html",
+        expectedState: "#ja",
+        urlSuffix: /\/atmosphera-keyboard\.html#ja$/,
+        checkCss: false,
+      },
+      {
+        label: "Japanese query",
+        dialogName: "atmosphera-keyboard.html",
+        expectedState: "?lang=ja#ja",
+        urlSuffix: /\/atmosphera-keyboard\.html\?lang=ja#ja$/,
+        checkCss: false,
+      },
+      {
+        label: "Raw query html",
+        dialogName: "atmosphera-keyboard.html",
+        expectedState: "?raw=1#ja",
+        urlSuffix: /\/atmosphera-keyboard\.html\?raw=1#ja$/,
+        checkCss: false,
+      },
+      {
+        label: "Symlinked demo",
+        dialogName: "linked-demo.html",
+        expectedState: "?lang=ja#ja",
+        urlSuffix: /\/real-demo\/page\.html\?lang=ja#ja$/,
+        checkCss: true,
+      },
+    ] as const;
+
+    for (const item of localCases) {
+      const button = reply.getByRole("button", {
+        name: item.label,
+        exact: true,
+      });
+
+      // 1. HTML preview iframe
+      await button.click();
+      const dialog = page.getByRole("dialog", {
+        name: item.dialogName,
+        exact: true,
+      });
+      await expect(dialog).toBeVisible();
+      const iframe = dialog.locator("iframe.otk-file-preview-frame");
+      await expect(iframe).toBeVisible();
+      const frame = iframe.contentFrame();
+      await expect(frame.locator("#state")).toHaveText(item.expectedState);
+      if (item.checkCss) {
+        await expect(frame.getByRole("heading", { name: "Symlinked Demo" }))
+          .toHaveCSS("color", "rgb(17, 83, 149)");
+      }
+      await page.keyboard.press("Escape");
+      await expect(dialog).toHaveCount(0);
+
+      // 2. Open in new tab
+      await rightClick(page, button);
+      const opened = context.waitForEvent("page");
+      await pick(page, "Open in new tab");
+      const tab = await opened;
+      try {
+        await expect(tab).toHaveURL(item.urlSuffix);
+        await expect(tab.locator("#state")).toHaveText(item.expectedState);
+        if (item.checkCss) {
+          await expect(tab.getByRole("heading", { name: "Symlinked Demo" }))
+            .toHaveCSS("color", "rgb(17, 83, 149)");
+        }
+      } finally {
+        await tab.close();
+      }
+    }
   },
 );

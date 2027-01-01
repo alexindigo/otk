@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { type CommandHub, type ContextTarget, runnableText } from "@otk/client";
+import {
+  type CommandHub,
+  type ContextTarget,
+  runnableText,
+  safeNewTabHref,
+} from "@otk/client";
 import { copyText, selectionTextAt } from "../clipboard.ts";
 import { nativeTextField } from "../keyboard/ownership.ts";
 import { type ContentIdentity, TEXT_SNIPPET } from "./content-target.ts";
@@ -112,9 +117,12 @@ export function registerBrowserContextCommands(
     category: "Browser",
     arguments: { type: "object", properties: { text: { type: "string" } } },
     context: { kind: "link" },
+    enabled: (_ctx, target?: LinkTarget) => !!safeNewTabHref(target?.text),
     run: (_ctx, target: LinkTarget) => {
-      if (openLink?.(target.text, target.owner)) return;
-      globalThis.open(target.text, "_blank", "noopener,noreferrer");
+      const href = safeNewTabHref(target.text);
+      if (!href) return;
+      if (openLink?.(href, target.owner)) return;
+      globalThis.open(href, "_blank", "noopener,noreferrer");
     },
   }));
   releases.push(commands.register({

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { TerminalMeta, TerminalSink } from "@otk/client";
+import { safeWebUrl, type TerminalMeta, type TerminalSink } from "@otk/client";
 import {
   GhosttyTerminalSurface,
   type GhosttyTerminalSurfaceOptions,
@@ -77,7 +77,7 @@ export function openTerminalLinkMenu(
   text: string,
   point: { clientX: number; clientY: number },
 ): boolean {
-  if (!isTerminalUrl(text)) return false;
+  if (!safeWebUrl(text)) return false;
   contextMenuAtPoint(mount, point.clientX, point.clientY);
   return true;
 }
@@ -93,6 +93,7 @@ export function bindTerminalLinkTarget(
   lookup: (x: number, y: number) => string | undefined,
 ): TerminalLinkTargetBinding {
   let activated: { url: string; x: number; y: number } | undefined;
+  const safeLookup = (x: number, y: number) => safeWebUrl(lookup(x, y));
   const release = bindContextTarget(element, function terminalLink(point) {
     if (
       activated && point &&
@@ -102,15 +103,16 @@ export function bindTerminalLinkTarget(
       activated = undefined;
       return linkContext(url);
     }
-    return linkContextAt(lookup, point);
+    return linkContextAt(safeLookup, point);
   });
   return {
     activate(
       text: string,
       point: { clientX: number; clientY: number },
     ): boolean {
-      if (!isTerminalUrl(text)) return false;
-      activated = { url: text, x: point.clientX, y: point.clientY };
+      const url = safeWebUrl(text);
+      if (!url) return false;
+      activated = { url, x: point.clientX, y: point.clientY };
       contextMenuAtPoint(element, point.clientX, point.clientY);
       return true;
     },

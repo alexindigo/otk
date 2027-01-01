@@ -109,6 +109,8 @@ export function registerFileCommands(
               api: connection(sidecarId).base,
               sessionID,
               path: mention.path,
+              search: mention.search,
+              hash: mention.hash,
             }),
           },
         });
@@ -155,6 +157,8 @@ export function registerFileCommands(
         api: connection(target.sidecarId).base,
         sessionID: target.sessionID,
         path: target.mention.path,
+        search: target.mention.search,
+        hash: target.mention.hash,
       });
       globalThis.open(url, "_blank", "noopener,noreferrer");
     },
