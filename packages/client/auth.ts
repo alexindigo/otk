@@ -2,6 +2,7 @@
 import { HttpRequests } from "./http-requests.ts";
 import type { ClientRequestPolicy, RequestWindow } from "@otk/protocol";
 import { bootstrapRequestMetadata } from "./bootstrap-request-metadata.ts";
+import { safeWebUrl } from "./external-links.ts";
 export { bootstrapRequestMetadata } from "./bootstrap-request-metadata.ts";
 export interface AuthStatus {
   authenticated: boolean;
@@ -32,11 +33,14 @@ export async function request<T>(
   }
 }
 export function normalizeBase(value: string): string {
-  const url = new URL(value.trim());
-  if (
-    !["http:", "https:"].includes(url.protocol) || url.username ||
-    url.password || url.search || url.hash
-  ) {
+  const safe = safeWebUrl(value);
+  if (!safe) {
+    throw new Error(
+      "Use an HTTP(S) base URL without credentials, query or fragment.",
+    );
+  }
+  const url = new URL(safe);
+  if (url.username || url.password || url.search || url.hash) {
     throw new Error(
       "Use an HTTP(S) base URL without credentials, query or fragment.",
     );

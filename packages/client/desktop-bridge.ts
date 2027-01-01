@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { OTHER_PROGRAM_ID } from "@otk/protocol";
+import { safeWebUrl } from "./external-links.ts";
 import type { ProjectSelection } from "./project-navigation.ts";
 import type { ServerResources } from "./server-resources.ts";
 import { LOCAL_SIDECAR } from "./sidecars.ts";
@@ -56,8 +57,7 @@ export function desktopPort(
 
 /** The absolute address of an http or https link, otherwise nothing. */
 export function webUrl(text: string): string | undefined {
-  const url = URL.parse(text);
-  return url && /^https?:$/.test(url.protocol) ? url.href : undefined;
+  return safeWebUrl(text);
 }
 
 /** A Program the server has not created yet has no lasting identity to share. */

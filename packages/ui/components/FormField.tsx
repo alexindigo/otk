@@ -2,7 +2,7 @@
 import { tooltip } from "./tooltip.ts";
 import LinkActions from "./LinkActions.tsx";
 import { For, Show } from "solid-js";
-import type { FormDraft } from "@otk/client";
+import { type FormDraft, safeWebUrl } from "@otk/client";
 import type { FormField as Field, FormValue } from "@otk/protocol";
 import { ChoiceFrame } from "./ChoiceFrame.tsx";
 import ContentTextarea from "./ContentTextarea.tsx";
@@ -163,17 +163,7 @@ export default function FormField(
     field().type === "external"
       ? field() as Extract<Field, { type: "external" }>
       : undefined;
-  const safeUrl = () => {
-    const url = external()?.url;
-    try {
-      const parsed = new URL(url ?? "");
-      return ["https:", "http:"].includes(parsed.protocol)
-        ? parsed.href
-        : undefined;
-    } catch {
-      return;
-    }
-  };
+  const safeUrl = () => safeWebUrl(external()?.url);
   return (
     <div class="otk-form-control">
       <Show when={choices()}>

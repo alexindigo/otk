@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+import { safeWebUrl } from "@otk/client";
 import { isMacPlatform } from "./platform.ts";
 
 export type TerminalLinkKind = "url" | "path";
@@ -103,6 +104,7 @@ function collectMatches(
       ? trimClosingDelimiters(raw, kind)
       : raw;
     if (trimmed.length === 0) continue;
+    if (kind === "url" && !isTerminalUrl(trimmed)) continue;
     if (kind === "path" && isTerminalUrl(trimmed)) continue;
 
     const candidate: TerminalLinkMatch = {
@@ -156,7 +158,7 @@ export function extractTerminalLinks(line: string): TerminalLinkMatch[] {
 }
 
 export function isTerminalUrl(value: string): boolean {
-  return /^https?:\/\//iu.test(value);
+  return safeWebUrl(value) !== undefined;
 }
 
 export function collectWrappedTerminalLinkLine(

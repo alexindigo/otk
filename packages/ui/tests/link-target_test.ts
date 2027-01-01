@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertRejects } from "@std/assert";
 import { CommandHub } from "@otk/client";
 import {
   bindContextTarget,
@@ -58,14 +58,25 @@ Deno.test("terminal link activation dispatches the link context menu instead of 
       dispatched.push(event as FakeMouseEvent);
     });
     const url = "https://auth.example.test/authorize?client_id=otk";
-    assertEquals(
-      openTerminalLinkMenu(
-        mount as unknown as HTMLElement,
+    for (
+      const invalid of [
         "javascript:alert(1)",
-        { clientX: 20, clientY: 30 },
-      ),
-      false,
-    );
+        "https:///foo",
+        "http://\\foo",
+        "http:foo",
+        "/relative",
+      ]
+    ) {
+      assertEquals(
+        openTerminalLinkMenu(
+          mount as unknown as HTMLElement,
+          invalid,
+          { clientX: 20, clientY: 30 },
+        ),
+        false,
+        invalid,
+      );
+    }
     assertEquals(dispatched.length, 0);
     assertEquals(
       openTerminalLinkMenu(mount as unknown as HTMLElement, url, {
@@ -84,6 +95,24 @@ Deno.test("terminal link activation dispatches the link context menu instead of 
       mount as unknown as HTMLElement,
       () => liveLookup,
     );
+    for (
+      const invalid of [
+        "javascript:alert(1)",
+        "https:///foo",
+        "http://\\foo",
+        "http:foo",
+        "/relative",
+      ]
+    ) {
+      assertEquals(
+        binding.activate(invalid, { clientX: 40, clientY: 50 }),
+        false,
+        invalid,
+      );
+      liveLookup = invalid;
+      assertEquals(contextTargets([mount], { x: 10, y: 12 }), [], invalid);
+    }
+    liveLookup = undefined;
     assertEquals(binding.activate(url, { clientX: 40, clientY: 50 }), true);
     assertEquals(dispatched.length, 2);
     // Preserves the activated link even if terminal output scrolled before menu lookup.
@@ -150,6 +179,21 @@ Deno.test("only a plain click on a new-tab link has a new-tab destination", () =
   assertEquals(newTabDestination(click([{ ...link, target: "" }])), undefined);
   assertEquals(newTabDestination(click([{ ...link, href: "" }])), undefined);
   assertEquals(newTabDestination(click([{ tagName: "P" }])), undefined);
+  for (
+    const invalid of [
+      "https:///foo",
+      "http://\\foo",
+      "http:foo",
+      "javascript:alert(1)",
+      "/relative",
+    ]
+  ) {
+    assertEquals(
+      newTabDestination(click([{ ...link, href: invalid }])),
+      undefined,
+      invalid,
+    );
+  }
 });
 
 Deno.test("a link takes the nearest session or project around it", () => {
@@ -235,6 +279,38 @@ Deno.test("Open link in new tab asks the desktop app first, then the browser", a
     assertEquals(await run(() => false), native);
     assertEquals(await run((...args) => app.push(args) > 0), []);
     assertEquals(app, [[url, owner]]);
+    for (
+      const invalid of [
+        "https:///foo",
+        "http://\\foo",
+        "http:foo",
+        "javascript:alert(1)",
+        "/relative",
+      ]
+    ) {
+      const commands = new CommandHub(() => ({}));
+      const rejectedApp: unknown[] = [];
+      const release = registerBrowserContextCommands(
+        commands,
+        (...args) => rejectedApp.push(args) > 0,
+      );
+      assertEquals(
+        commands.enabled("context.link.open", undefined, {
+          text: invalid,
+          owner,
+        }),
+        false,
+        invalid,
+      );
+      await assertRejects(
+        () => commands.run("context.link.open", { text: invalid, owner }),
+        Error,
+        "Command unavailable",
+      );
+      release();
+      assertEquals(rejectedApp, [], invalid);
+      assertEquals(browser.splice(0), [], invalid);
+    }
   } finally {
     globalThis.open = previous;
   }

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { createState, type StateFactory } from "@otk/client";
+import { createState, safeWebOrBlobUrl, type StateFactory } from "@otk/client";
 import { createEffect, createRoot, onCleanup } from "solid-js";
 import { acquireViewport, type ViewportPosition } from "./viewport.ts";
 import type {
@@ -92,7 +92,7 @@ export function createImagePreview(options: {
         height: 0,
         scale: null,
         drag: undefined,
-        tabUrl: /^(https?:|blob:)/.test(url) ? url : undefined,
+        tabUrl: safeWebOrBlobUrl(url),
       });
     },
     loaded() {

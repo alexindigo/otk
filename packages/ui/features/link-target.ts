@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { ContextTarget, LinkOwner } from "@otk/client";
+import {
+  type ContextTarget,
+  type LinkOwner,
+  safeNewTabHref,
+} from "@otk/client";
 import {
   type ContextPoint,
   contextTargets,
@@ -71,7 +75,7 @@ export function newTabDestination(event: LinkClick): string | undefined {
   const link = event.composedPath().find((node) =>
     (node as Partial<HTMLAnchorElement>).tagName === "A"
   ) as HTMLAnchorElement | undefined;
-  return link?.target === "_blank" && link.href ? link.href : undefined;
+  return link?.target === "_blank" ? safeNewTabHref(link.href) : undefined;
 }
 
 /** One click handler decides for every new-tab link, whichever view renders it. */

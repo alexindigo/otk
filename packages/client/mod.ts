@@ -384,6 +384,7 @@ export * from "./file-paths.ts";
 export * from "./file-facts.ts";
 export * from "./inline-images.ts";
 export * from "./local-files.ts";
+export * from "./external-links.ts";
 export * from "./collection-state.ts";
 export {
   operationFailure,

@@ -92,6 +92,10 @@ Deno.test("only http and https links have a web address", () => {
       "mailto:a@example.test",
       "data:text/html,hi",
       "/relative",
+      "https:///foo",
+      "http://\\foo",
+      "http:foo",
+      "https://example.test/a\nb",
       "",
     ]
   ) assertEquals(webUrl(text), undefined, text);

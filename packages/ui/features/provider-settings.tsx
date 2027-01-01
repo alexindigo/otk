@@ -21,6 +21,7 @@ import {
   type ProviderList,
   type ProviderSignIn,
   type ProviderTools,
+  safeWebUrl,
 } from "@otk/client";
 import type {
   ExternalProviderSource,
@@ -760,11 +761,18 @@ function GuidedTerminalSignIn(props: {
       <Show when={ready()}>
         {(state) => (
           <>
-            <LinkActions
-              href={state().url}
-              targetLabel={props.targetLabel}
-              description="Open the sign-in page in a new tab."
-            />
+            <Show
+              when={safeWebUrl(state().url)}
+              fallback={<p>This sign-in address cannot be opened safely.</p>}
+            >
+              {(url) => (
+                <LinkActions
+                  href={url()}
+                  targetLabel={props.targetLabel}
+                  description="Open the sign-in page in a new tab."
+                />
+              )}
+            </Show>
             <FieldFeedback validation={state().error} />
             <Form
               title="Finish sign-in"
@@ -1168,11 +1176,18 @@ function ConnectProvider(props: DialogProps<ConnectInput>) {
                   </>
                 )}
               </Show>
-              <LinkActions
-                href={details().url}
-                targetLabel={input.integration.name}
-                description="Open the provider's sign-in page in a new tab."
-              />
+              <Show
+                when={safeWebUrl(details().url)}
+                fallback={<p>This sign-in address cannot be opened safely.</p>}
+              >
+                {(url) => (
+                  <LinkActions
+                    href={url()}
+                    targetLabel={input.integration.name}
+                    description="Open the provider's sign-in page in a new tab."
+                  />
+                )}
+              </Show>
             </div>
             <Show when={details().mode === "code" || details().paste}>
               <Form
