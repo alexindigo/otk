@@ -8,6 +8,18 @@ import {
 } from "@otk/protocol";
 import type { FrameSource } from "../ws/connections.ts";
 
+/** Event-only invalidation; reconnect reconciliation belongs to each client. */
+export class PluginDataSource implements FrameSource {
+  readonly #listeners = new Set<(frame: ServerFrame) => void>();
+  listen(listener: (frame: ServerFrame) => void): () => void {
+    this.#listeners.add(listener);
+    return () => this.#listeners.delete(listener);
+  }
+  publish(frame: Extract<PluginsFrame, { t: "plugins.data" }>): void {
+    for (const listener of this.#listeners) listener(frame);
+  }
+}
+
 /** Global memory-only catalog publication. Worker availability is just a fact. */
 export class PluginCatalogSource implements FrameSource {
   readonly #listeners = new Set<(frame: ServerFrame) => void>();

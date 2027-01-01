@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { parseJson } from "@otk/json";
 import { ascendingID, type ContentSession, isRealPrompt } from "@otk/protocol";
-import type { PluginPolicyStore, PluginStore } from "@otk/store";
+import type { PluginPolicyStore, PluginStore, StoreWrite } from "@otk/store";
 import type { PromptLedger } from "../features/prompt-ledger/ledger.ts";
 import type { RpcRegistry } from "../ws/registry.ts";
 import type { PluginEntry } from "./catalog.ts";
 import { type PluginAuthority, redactDiagnostic } from "./host.ts";
 import {
   type DecisionResult,
+  type PluginDataBatchOp,
+  type PluginDataScope,
   type SessionRecord,
   type StopDecision,
   validateRpc,
@@ -41,11 +43,17 @@ export interface WorkerActionsOptions {
   ): void;
   now(): number;
   diagnostic(error: unknown): void;
+  dataChanged?(
+    authority: PluginAuthority,
+    scope: PluginDataScope,
+    revision: number,
+  ): void;
 }
 
 /** All Worker effects use the host slot identity and re-fence after native reads. */
 export class PluginWorkerActions {
   readonly #selectionReads = new Map<string, Set<object>>();
+  readonly #dataRevisions = new Map<string, number>();
   constructor(readonly options: WorkerActionsOptions) {}
   /** Invalidate only reads in flight, including before a session is cached. */
   selectionChanged(sessionID: string): void {
@@ -79,6 +87,12 @@ export class PluginWorkerActions {
     ) throw new Error("Plugin retired");
     validateRpc(operation, args, entry.manifest);
     switch (operation) {
+      case "data.get":
+      case "data.set":
+      case "data.delete":
+      case "data.list":
+      case "data.batch":
+        return this.#data(operation, args, authority);
       case "sessionData.get":
         return this.record(authority, args[0] as string);
       case "sessionData.set": {
@@ -119,6 +133,91 @@ export class PluginWorkerActions {
         );
         return;
     }
+  }
+  #data(
+    operation: WorkerOperation,
+    args: unknown[],
+    authority: PluginAuthority,
+  ): unknown {
+    const [scope, key, value, options] = args as [
+      PluginDataScope,
+      string,
+      unknown,
+      { expectedRevision?: number } | undefined,
+    ];
+    const { policy, storage } = this.options,
+      namespace = pluginNamespace(authority);
+    return policy.db.write((tx) => {
+      if (!authority.current()) throw new Error("Plugin request retired");
+      switch (operation) {
+        case "data.get":
+          return storage.getDataInTx(namespace, scope, key, tx);
+        case "data.list":
+          return storage.listDataInTx(
+            namespace,
+            scope,
+            key,
+            value as number | undefined,
+            tx,
+          );
+        case "data.set": {
+          const result = storage.setDataInTx(
+            namespace,
+            scope,
+            key,
+            JSON.stringify(value),
+            options?.expectedRevision,
+            tx,
+          );
+          if (result.ok) this.#dataChanged(authority, scope, tx);
+          return result;
+        }
+        case "data.delete": {
+          const result = storage.deleteDataInTx(
+            namespace,
+            scope,
+            key,
+            (value as { expectedRevision?: number } | undefined)
+              ?.expectedRevision,
+            tx,
+          );
+          if (result.ok && result.deleted) {
+            this.#dataChanged(authority, scope, tx);
+          }
+          return result;
+        }
+        case "data.batch": {
+          const result = storage.batchDataInTx(
+            namespace,
+            scope,
+            args[1] as PluginDataBatchOp[],
+            tx,
+          );
+          if (
+            result.ok &&
+            result.results.some((item) => item.op === "set" || item.deleted)
+          ) this.#dataChanged(authority, scope, tx);
+          return result;
+        }
+      }
+    });
+  }
+  #dataChanged(
+    authority: PluginAuthority,
+    scope: PluginDataScope,
+    tx: StoreWrite,
+  ): void {
+    const key = JSON.stringify([
+      authority.source,
+      authority.pluginId,
+      scope.kind,
+      scope.kind === "project" ? scope.projectKey : null,
+    ]);
+    this.options.policy.db.afterCommit(tx, () => {
+      const revision = (this.#dataRevisions.get(key) ?? 0) + 1;
+      this.#dataRevisions.set(key, revision);
+      this.options.dataChanged?.(authority, scope, revision);
+    });
   }
   async #readSession(
     sessionID: string,

@@ -48,6 +48,7 @@ import { pluginNamespace } from "../../../core/plugins/worker-actions.ts";
 import {
   PluginCatalogSource,
   PluginControlSource,
+  PluginDataSource,
 } from "../../../core/plugins/sources.ts";
 import { IndexStore } from "../../../core/index/store.ts";
 import { PromptLedger } from "../../../core/features/prompt-ledger/ledger.ts";
@@ -218,8 +219,6 @@ async function fixture(user = false, autoStart = true) {
       },
     },
     host: {
-      probe: () =>
-        Promise.resolve({ allowed: true, positive: true, denied: true }),
       workerFactory: () => {
         const worker = new FakeWorker();
         workers.push(worker);
@@ -314,48 +313,227 @@ async function fixture(user = false, autoStart = true) {
   };
 }
 
-test("startup publishes discovered catalog before the sandbox probe completes", async () => {
+test("startup publishes discovered catalog and always permits digest-approved user plugins", async () => {
   await using f = await fixture(false, false);
-  const entered = Promise.withResolvers<void>();
-  const release = Promise.withResolvers<{
-    allowed: boolean;
-    positive: boolean;
-    denied: boolean;
-  }>();
-  f.feature.options.host!.probe = function heldProbe() {
-    entered.resolve();
-    return release.promise;
-  };
   const frames: ServerFrame[] = [];
   const detach = f.feature.catalogSource.listen((frame) => frames.push(frame));
-  const starting = f.feature.start();
   try {
-    await bounded("sandbox probe entered", entered.promise);
+    await f.feature.start();
     const snapshot = f.feature.snapshotCatalog();
     assertEquals(
       snapshot.plugins.map((
         plugin,
       ) => [plugin.pluginId, plugin.name, plugin.status]),
       [
-        ["example", "Example", "starting"],
+        ["example", "Example", "ready"],
       ],
     );
-    assertEquals(snapshot.userPluginsAllowed, false);
+    assertEquals(snapshot.userPluginsAllowed, true);
+    assertEquals(snapshot.userPluginsNotice, undefined);
     assert(
       frames.some((frame) =>
         frame.t === "plugins.snapshot" &&
         frame.plugins[0]?.pluginId === "example"
       ),
     );
-    assertEquals(f.workers.length, 0);
+    assertEquals(f.workers.length, 1);
     const list = await f.rpc.dispatch("plugins.list", {}) as typeof snapshot;
     assertEquals(list.plugins[0].name, "Example");
   } finally {
-    release.resolve({ allowed: true, positive: true, denied: true });
-    await starting;
     detach();
   }
   assertEquals(f.feature.snapshotCatalog().plugins[0].status, "ready");
+});
+
+test("Worker ctx.data global/project/CAS/batch publish committed scoped invalidations exactly once per mutation", async () => {
+  await using f = await fixture(false, false);
+  await Deno.writeTextFile(
+    join(f.feature.catalog.builtinRoot, "example", "service.js"),
+    `
+    export function activate(ctx) {
+      ctx.panel.handle("exercise", async () => {
+        const global = ctx.data.global, project = ctx.data.project("/project:a");
+        const absent = await global.get("same");
+        const set = await global.set("same", { global: true }, { expectedRevision: 0 });
+        const conflict = await global.set("same", "bad", { expectedRevision: 0 });
+        const batch = await project.batch([
+          { op: "set", key: "same", value: { project: true }, expectedRevision: 0 },
+          { op: "set", key: "other", value: 2 },
+        ]);
+        const failed = await project.batch([
+          { op: "set", key: "new", value: "bad" },
+          { op: "delete", key: "same", expectedRevision: 9 },
+        ]);
+        const values = await project.list();
+        const missingDelete = await global.delete("missing", { expectedRevision: 0 });
+        const deleted = await global.delete("same", { expectedRevision: 1 });
+        const recreated = await global.set("same", "recreated", { expectedRevision: 0 });
+        await project.batch([{ op: "delete", key: "missing" }]);
+        return { absent, set, conflict, batch, failed, values, missingDelete, deleted, recreated,
+          global: await global.get("same"), project: await project.get("same") };
+      });
+    }
+  `,
+  );
+  f.feature.host.options.workerFactory = (url, options) =>
+    new Worker(url, options);
+  const ready = Promise.withResolvers<void>(),
+    changed = f.feature.host.options.changed!;
+  f.feature.host.options.changed = (status) => {
+    changed(status);
+    if (status.status === "ready") ready.resolve();
+    if (status.status === "failed" || status.status === "degraded") {
+      ready.reject(new Error(status.lastError));
+    }
+  };
+  const frames: ServerFrame[] = [];
+  const detach = f.feature.dataSource.listen((frame) => {
+    assertEquals(f.db.inWrite, false);
+    frames.push(frame);
+  });
+  try {
+    await f.feature.start();
+    await bounded("data Worker ready", ready.promise);
+    const result = await bounded(
+      "data Worker exercise",
+      f.feature.host.request("builtin", "example", "panel", "exercise", null),
+    );
+    assertEquals(result, {
+      absent: null,
+      set: { ok: true, revision: 1 },
+      conflict: { ok: false, code: "conflict" },
+      batch: {
+        ok: true,
+        results: [{ key: "same", op: "set", revision: 1 }, {
+          key: "other",
+          op: "set",
+          revision: 1,
+        }],
+      },
+      failed: { ok: false, code: "conflict", key: "same" },
+      values: [{ key: "other", value: 2, revision: 1 }, {
+        key: "same",
+        value: { project: true },
+        revision: 1,
+      }],
+      missingDelete: { ok: true, deleted: false },
+      deleted: { ok: true, deleted: true },
+      recreated: { ok: true, revision: 1 },
+      global: { value: "recreated", revision: 1 },
+      project: { value: { project: true }, revision: 1 },
+    });
+    assertEquals(frames, [
+      {
+        t: "plugins.data",
+        source: "builtin",
+        pluginId: "example",
+        scope: { kind: "global" },
+        revision: 1,
+      },
+      {
+        t: "plugins.data",
+        source: "builtin",
+        pluginId: "example",
+        scope: { kind: "project", projectKey: "/project:a" },
+        revision: 1,
+      },
+      {
+        t: "plugins.data",
+        source: "builtin",
+        pluginId: "example",
+        scope: { kind: "global" },
+        revision: 2,
+      },
+      {
+        t: "plugins.data",
+        source: "builtin",
+        pluginId: "example",
+        scope: { kind: "global" },
+        revision: 3,
+      },
+    ]);
+  } finally {
+    detach();
+  }
+});
+
+test("data invalidation is discarded on rollback and sources are event-only with detachable listeners", async () => {
+  await using f = await fixture();
+  const frames: ServerFrame[] = [];
+  const detach = f.feature.dataSource.listen((frame) => frames.push(frame));
+  const afterCommit = f.db.afterCommit.bind(f.db);
+  f.db.afterCommit = (tx, publish) => {
+    afterCommit(tx, publish);
+    throw new Error("force rollback");
+  };
+  await assertRejects(
+    () =>
+      f.feature.actions.call("data.set", [
+        { kind: "global" },
+        "k",
+        1,
+        undefined,
+      ], f.authority()),
+    Error,
+    "force rollback",
+  );
+  f.db.afterCommit = afterCommit;
+  assertEquals(frames, []);
+  assertEquals(
+    await f.feature.actions.call(
+      "data.get",
+      [{ kind: "global" }, "k"],
+      f.authority(),
+    ),
+    null,
+  );
+  await f.feature.actions.call("data.set", [
+    { kind: "global" },
+    "k",
+    2,
+    undefined,
+  ], f.authority());
+  assertEquals(
+    frames.map((frame) => frame.t === "plugins.data" && frame.revision),
+    [1],
+  );
+  detach();
+  await f.feature.actions.call("data.set", [
+    { kind: "global" },
+    "k",
+    3,
+    undefined,
+  ], f.authority());
+  assertEquals(frames.length, 1);
+  const source = new PluginDataSource();
+  assertEquals("snapshot" in source, false);
+  const events: ServerFrame[] = [],
+    stop = source.listen((frame) => events.push(frame));
+  const frame = {
+    t: "plugins.data" as const,
+    source: "user" as const,
+    pluginId: "example",
+    scope: { kind: "global" as const },
+    revision: 1,
+  };
+  source.publish(frame);
+  stop();
+  source.publish(frame);
+  assertEquals(events, [frame]);
+});
+
+test("enabled installations without a server are ready without a Worker", async () => {
+  await using f = await fixture(false, false);
+  const path = join(f.feature.catalog.builtinRoot, "example", "manifest.json");
+  const manifest = parseJson<Record<string, unknown>>(
+    await Deno.readTextFile(path),
+  );
+  delete manifest.runtime;
+  await Deno.writeTextFile(path, JSON.stringify(manifest));
+  await f.feature.start();
+  assertEquals(f.feature.snapshotCatalog().plugins[0].status, "ready");
+  assertEquals(f.feature.host.statuses(), []);
+  assertEquals(f.workers.length, 0);
 });
 
 test("PluginFeature owns global catalog and per-socket synchronous exact-view controls", async () => {

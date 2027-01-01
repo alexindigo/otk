@@ -12,7 +12,9 @@ import {
   pluginChoiceKey,
   shouldClearPluginControlsOnWelcome,
 } from "../plugins.ts";
-import type { SidecarConnection } from "../connection.ts";
+import { SidecarConnection } from "../connection.ts";
+import { createIndex } from "../index.ts";
+import { createServerResources } from "../server-resources.ts";
 import { promptView } from "../prompt-view.ts";
 import { fixtureRequests } from "../../../tests/support/request-wire.ts";
 import { fixtureMessagePolicy as messagePolicy } from "../../../tests/support/message-pages.ts";
@@ -161,6 +163,89 @@ Deno.test("plugin declarations join only exact selected session and catalog revi
     pluginChoiceKey({ method: "plugins.control.set", params: choice(true) })
       .includes(sessionID),
   );
+});
+
+Deno.test("plugin data listeners receive scoped push and supported reconnect reconciliation, then detach and stop cleanly", () => {
+  const f = fixture();
+  const changes: unknown[] = [];
+  const detach = f.model.onDataChanged((change) => changes.push(change));
+  f.model.receive(welcome(false));
+  assertEquals(changes, []);
+  f.model.receive(welcome());
+  const global = {
+    t: "plugins.data" as const,
+    source: "builtin" as const,
+    pluginId: "example",
+    scope: { kind: "global" as const },
+    revision: 1,
+  };
+  const project = {
+    ...global,
+    source: "user" as const,
+    scope: { kind: "project" as const, projectKey: "/p" },
+    revision: 7,
+  };
+  f.model.receive(global);
+  f.model.receive(project);
+  f.model.receive(welcome());
+  assertEquals(changes, [{ t: "reconnect" }, global, project, {
+    t: "reconnect",
+  }]);
+  detach();
+  f.model.receive(global);
+  assertEquals(changes.length, 4);
+  f.model.onDataChanged((change) => changes.push(change));
+  f.model.stop();
+  f.model.receive(project);
+  f.model.receive(welcome());
+  f.model.onDataChanged((change) => changes.push(change))();
+  assertEquals(changes.length, 4);
+});
+
+Deno.test("server resources routes plugin data through the sidecar-owned plugin model", () => {
+  const connection = new SidecarConnection("http://127.0.0.1:1502", {
+    status() {},
+    frame() {},
+  });
+  connection.rpc.call = () =>
+    Promise.resolve(structuredClone(catalog)) as never;
+  connection.send = () => {};
+  let receive!: (id: string, frame: ServerFrame) => boolean | void;
+  const resources = createServerResources({
+    index: createIndex(),
+    sidecars(listener) {
+      receive = listener;
+      return {
+        state: { list: [] },
+        subscribe: () => () => {},
+        connection: () => connection,
+        start() {},
+        stop() {},
+        remove() {},
+        add: () => Promise.resolve("unused"),
+      };
+    },
+  });
+  const changes: unknown[] = [];
+  const stop = resources.plugins("local").onDataChanged((change) =>
+    changes.push(change)
+  );
+  const frame = {
+    t: "plugins.data" as const,
+    source: "user" as const,
+    pluginId: "example",
+    scope: { kind: "project" as const, projectKey: "/p" },
+    revision: 1,
+  };
+  try {
+    receive("local", frame);
+    assertEquals(changes, [frame]);
+    receive("local", welcome());
+    assertEquals(changes, [frame, { t: "reconnect" }]);
+  } finally {
+    stop();
+    resources.stop();
+  }
 });
 Deno.test("older sidecars are unsupported without requesting a plugin method", () => {
   const f = fixture();

@@ -94,7 +94,7 @@ test("catalog hashes every regular file and stages approved bytes independently 
   assert(
     approved.installation.readRoot.includes(`/plugin-staging/example/${after}`),
   );
-  assert(approved.installation.entry.href.startsWith("file://"));
+  assert(approved.installation.entry?.href.startsWith("file://"));
   const again = await prepareUserPlugin(directory, state, after);
   assertEquals(again.readRoot, approved.installation.readRoot);
   await Deno.writeTextFile(
@@ -110,6 +110,75 @@ test("catalog hashes every regular file and stages approved bytes independently 
     await Deno.readTextFile(join(again.readRoot, "service.js")),
     "export function activate() {}",
   );
+});
+
+Deno.test("optional runtime, hooks and capabilities normalize without relaxing strict paths", () => {
+  const minimal = {
+    manifestVersion: 1,
+    id: "example",
+    name: "Example",
+    version: "1",
+  };
+  const parsed = validateManifest(minimal, "example");
+  assertEquals(parsed.runtime, undefined);
+  assertEquals(parsed.hooks, []);
+  assertEquals(parsed.capabilities, { network: false, sendPrompt: false });
+  assertEquals(
+    validateManifest({ ...minimal, runtime: {} }, "example").runtime,
+    {},
+  );
+  assertEquals(
+    validateManifest(
+      { ...minimal, runtime: { client: "ui/index.mjs" } },
+      "example",
+    ).runtime,
+    { client: "ui/index.mjs" },
+  );
+  for (
+    const runtime of [
+      null,
+      { extra: "x.js" },
+      { client: "../x.js" },
+      { client: "/x.js" },
+      { client: "x.ts" },
+      { server: null },
+    ]
+  ) {
+    assertThrows(
+      () => validateManifest({ ...minimal, runtime }, "example"),
+      TypeError,
+    );
+  }
+});
+
+test("catalog digests built-ins deterministically and prepares worker-free installations", async () => {
+  const state = await tempDir("plugin-optional-"),
+    builtins = join(state, "builtins");
+  const directory = await writePlugin(builtins);
+  const manifest = fixtureManifest();
+  delete manifest.runtime;
+  delete manifest.hooks;
+  delete manifest.capabilities;
+  await Deno.writeTextFile(
+    join(directory, "manifest.json"),
+    JSON.stringify(manifest),
+  );
+  const catalog = new PluginCatalog(state, builtins);
+  let entry = (await catalog.discover())[0];
+  assertEquals(entry.digest, await pluginDigest(directory));
+  assertEquals((await catalog.discover())[0].digest, entry.digest);
+  assertEquals((await catalog.prepare(entry)).entry, undefined);
+  manifest.runtime = { client: "ui.mjs" };
+  await Deno.writeTextFile(
+    join(directory, "manifest.json"),
+    JSON.stringify(manifest),
+  );
+  assert((await catalog.discover())[0].error);
+  await Deno.writeTextFile(join(directory, "ui.mjs"), "export {};");
+  entry = (await catalog.discover())[0];
+  assert(!entry.error);
+  assertEquals((await catalog.prepare(entry)).entry, undefined);
+  assertEquals(entry.digest, await pluginDigest(directory));
 });
 
 test("user trees reject root, nested and unused symlinks, and invalid manifests use directory identity", async () => {

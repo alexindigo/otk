@@ -28,7 +28,8 @@ export interface PluginInstallation {
   source: PluginSource;
   manifest: PluginManifest;
   readRoot: string;
-  entry: URL;
+  entry?: URL;
+  digest: string;
 }
 interface FileSnapshot {
   path: string;
@@ -98,8 +99,11 @@ function snapshotManifest(files: FileSnapshot[], id: string): PluginManifest {
     parseJson(new TextDecoder().decode(file.bytes)),
     id,
   );
-  if (!files.some((file) => file.path === manifest.runtime.server)) {
-    throw new TypeError("Missing plugin server module");
+  for (const kind of ["server", "client"] as const) {
+    const path = manifest.runtime?.[kind];
+    if (path !== undefined && !files.some((file) => file.path === path)) {
+      throw new TypeError(`Missing plugin ${kind} module`);
+    }
   }
   return manifest;
 }
@@ -154,9 +158,12 @@ export async function prepareUserPlugin(
   const readRoot = await stageFiles(statePath, id, digest, files);
   return {
     source: "user",
+    digest,
     manifest,
     readRoot,
-    entry: toFileUrl(join(readRoot, manifest.runtime.server)),
+    entry: manifest.runtime?.server
+      ? toFileUrl(join(readRoot, manifest.runtime.server))
+      : undefined,
   };
 }
 export async function approveUserPlugin(
@@ -171,9 +178,12 @@ export async function approveUserPlugin(
     digest,
     installation: {
       source: "user",
+      digest,
       manifest,
       readRoot,
-      entry: toFileUrl(join(readRoot, manifest.runtime.server)),
+      entry: manifest.runtime?.server
+        ? toFileUrl(join(readRoot, manifest.runtime.server))
+        : undefined,
     },
   };
 }
@@ -220,8 +230,8 @@ export class PluginCatalog {
         try {
           const files = await snapshotTree(item.directory);
           item.manifest = snapshotManifest(files, entry.name);
+          item.digest = await digestFiles(files);
           if (source === "user") {
-            item.digest = await digestFiles(files);
             item.approvalExpired = !!saved?.enabled &&
               saved.approvedDigest !== item.digest;
           }
@@ -265,9 +275,12 @@ export class PluginCatalog {
     const manifest = snapshotManifest(files, entry.id);
     return {
       source: "builtin",
+      digest: await digestFiles(files),
       manifest,
       readRoot: entry.directory,
-      entry: toFileUrl(join(entry.directory, manifest.runtime.server)),
+      entry: manifest.runtime?.server
+        ? toFileUrl(join(entry.directory, manifest.runtime.server))
+        : undefined,
     };
   }
 }

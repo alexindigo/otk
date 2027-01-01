@@ -6,17 +6,13 @@ import {
   type SandboxedWorkerOptions,
   validateRpc,
   validWorkerMessage,
+  workerEntryDir,
+  workerEntryURL,
   type WorkerMessage,
   type WorkerOperation,
   workerPermissions,
+  type WorkerRequestKind,
 } from "./rpc.ts";
-import {
-  sandboxNotice,
-  sandboxProbe,
-  type SandboxProbeResult,
-  workerEntryDir,
-  workerEntryURL,
-} from "./sandbox-probe.ts";
 
 export interface PluginClock {
   now(): number;
@@ -61,7 +57,6 @@ export interface PluginHostOptions {
   reconcile?(authority: PluginAuthority): void | Promise<void>;
   clock?: PluginClock;
   workerFactory?(url: URL, options: SandboxedWorkerOptions): PluginWorker;
-  probe?(statePath: string): Promise<SandboxProbeResult>;
 }
 interface SilenceDeadline {
   remaining: number;
@@ -73,6 +68,25 @@ interface PendingCall extends SilenceDeadline {
   resolve(): void;
   reject(error: Error): void;
 }
+export interface PluginRequestOptions {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  restartOnTimeout?: boolean;
+  failureKey?: string;
+}
+interface PendingRequest {
+  id: number;
+  kind: WorkerRequestKind;
+  name: string;
+  input: unknown;
+  options: PluginRequestOptions;
+  abort: AbortController;
+  timer?: number;
+  settled: boolean;
+  unlisten(): void;
+  resolve(value: unknown): void;
+  reject(error: Error): void;
+}
 interface Generation {
   id: number;
   active: boolean;
@@ -80,6 +94,9 @@ interface Generation {
   authority: PluginAuthority;
   abort: AbortController;
   calls: Map<number, PendingCall>;
+  requests: PendingRequest[];
+  request?: PendingRequest;
+  abandonedRequests: Set<number>;
   rpcIDs: Set<number>;
   activation: SilenceDeadline;
   ready: boolean;
@@ -98,6 +115,8 @@ interface Slot {
   generation?: Generation;
   retry?: number;
   chains: Map<string, Promise<void>>;
+  timedOut: Set<string>;
+  digest?: string;
 }
 export function restartDelay(failures: number): number {
   return Math.min(5000 * 2 ** Math.min(Math.max(0, failures), 6), 300_000);
@@ -120,7 +139,6 @@ export class PluginHost {
   readonly #work = new Set<Promise<unknown>>();
   readonly #clock: PluginClock;
   readonly diagnostics: string[] = [];
-  #probe?: Promise<SandboxProbeResult>;
   #sequence = 0;
   #closed = false;
   #closing?: Promise<void>;
@@ -159,6 +177,8 @@ export class PluginHost {
       stopped: false,
       failures: 0,
       chains: new Map(),
+      timedOut: new Set(),
+      digest: entry.digest,
       status: { source: entry.source, pluginId: entry.id, status: "starting" },
     };
     this.#slots.set(key, slot);
@@ -168,20 +188,17 @@ export class PluginHost {
     if (this.#closed || slot.stopped) return;
     this.#publish(slot, "starting");
     try {
-      if (slot.entry.source === "user") {
-        this.#probe ??= (this.options.probe ?? sandboxProbe)(
-          this.options.catalog.statePath,
-        );
-        const probe = await this.#probe;
-        if (this.#closed || slot.stopped) return;
-        if (!probe.allowed) {
-          this.#publish(slot, "failed", sandboxNotice);
-          return;
-        }
-      }
       // Re-read and verify live bytes against consent on EVERY restart.
       const installation = await this.options.catalog.prepare(slot.entry);
       if (this.#closed || slot.stopped) return;
+      if (slot.digest !== installation.digest) {
+        slot.timedOut.clear();
+        slot.digest = installation.digest;
+      }
+      if (!installation.entry) {
+        this.#publish(slot, "ready");
+        return;
+      }
       const worker = (this.options.workerFactory ?? ((url, options) =>
         new Worker(url, options)))(
           workerEntryURL,
@@ -202,6 +219,8 @@ export class PluginHost {
         worker,
         abort,
         calls: new Map(),
+        requests: [],
+        abandonedRequests: new Set(),
         rpcIDs: new Set(),
         activation: { remaining: 10_000, since: this.#clock.now(), waiting: 0 },
         ready: false,
@@ -321,6 +340,7 @@ export class PluginHost {
         }, 60_000);
         this.#heartbeat(slot, generation);
         this.#publish(slot, "ready");
+        this.#dequeue(slot, generation);
         if (this.options.reconcile) {
           this.#track(
             Promise.resolve().then(() => {
@@ -347,13 +367,41 @@ export class PluginHost {
         else call?.reject(new Error("Plugin callback failed"));
         break;
       }
+      case "response": {
+        if (generation.abandonedRequests.delete(message.id)) return;
+        const request = generation.request;
+        if (!request || request.id !== message.id) return;
+        generation.request = undefined;
+        this.#finishRequest(
+          request,
+          message.ok ? undefined : new Error(message.error),
+          message.ok ? message.value : undefined,
+        );
+        this.#dequeue(slot, generation);
+        break;
+      }
       case "rpc": {
+        if (
+          message.requestID !== undefined &&
+          (generation.abandonedRequests.has(message.requestID) ||
+            generation.request?.id !== message.requestID)
+        ) {
+          this.#post(generation, {
+            type: "reply",
+            id: message.id,
+            ok: false,
+            value: "Plugin request cancelled or timed out",
+          });
+          return;
+        }
         if (generation.rpcIDs.has(message.id)) {
           this.#fail(slot, generation, "Duplicate plugin RPC");
           return;
         }
         generation.rpcIDs.add(message.id);
-        const deadline = message.callbackID === undefined
+        const deadline = message.requestID !== undefined
+          ? undefined
+          : message.callbackID === undefined
           ? generation.activation
           : generation.calls.get(message.callbackID);
         if (deadline) this.#pauseSilence(deadline);
@@ -384,11 +432,28 @@ export class PluginHost {
         this.options.diagnostic?.(
           `[${slot.entry.source}:${slot.entry.id}] ${text}`,
         );
-      } else {value = await this.options.rpc(
+      } else {
+        const request = message.requestID === undefined
+          ? undefined
+          : generation.request;
+        const authority: PluginAuthority = request
+          ? Object.freeze({
+            ...generation.authority,
+            signal: AbortSignal.any([
+              generation.authority.signal,
+              request.abort.signal,
+            ]),
+            current: () =>
+              generation.authority.current() &&
+              generation.request === request && !request.abort.signal.aborted,
+          })
+          : generation.authority;
+        value = await this.options.rpc(
           message.operation,
           message.args,
-          generation.authority,
-        );}
+          authority,
+        );
+      }
       ok = true;
     } catch {
       /* Never send host errors, file paths or data back into a sandbox. */
@@ -442,6 +507,138 @@ export class PluginHost {
     }).catch(() => {});
     return this.#track(work);
   }
+  request<T = unknown>(
+    source: PluginSource,
+    pluginId: string,
+    kind: WorkerRequestKind,
+    name: string,
+    input: unknown,
+    options: PluginRequestOptions = {},
+  ): Promise<T> {
+    const slot = this.#slots.get(slotKey(source, pluginId)),
+      generation = slot?.generation;
+    if (options.signal?.aborted) {
+      return Promise.reject(
+        new DOMException("Plugin request aborted", "AbortError"),
+      );
+    }
+    if (
+      options.failureKey !== undefined && slot?.timedOut.has(options.failureKey)
+    ) {
+      return Promise.reject(new Error("Plugin request previously timed out"));
+    }
+    if (!slot || !generation?.authority.current() || !generation.ready) {
+      return Promise.reject(new Error("Plugin is not ready"));
+    }
+    if (generation.requests.length >= 32) {
+      return Promise.reject(new Error("Plugin request queue is full"));
+    }
+    if (
+      !["render", "panel", "tool"].includes(kind) || !name ||
+      options.timeoutMs !== undefined &&
+        (!Number.isFinite(options.timeoutMs) || options.timeoutMs < 0)
+    ) {
+      return Promise.reject(new TypeError("Invalid plugin request"));
+    }
+    const work = new Promise<T>((resolve, reject) => {
+      const request: PendingRequest = {
+        id: ++this.#sequence,
+        kind,
+        name,
+        input,
+        options: { ...options },
+        abort: new AbortController(),
+        settled: false,
+        unlisten: () => options.signal?.removeEventListener("abort", cancel),
+        resolve: (value) => resolve(value as T),
+        reject,
+      };
+      const cancel = () =>
+        this.#abandon(
+          slot,
+          generation,
+          request,
+          new DOMException("Plugin request aborted", "AbortError"),
+        );
+      options.signal?.addEventListener("abort", cancel, { once: true });
+      generation.requests.push(request);
+      this.#dequeue(slot, generation);
+    });
+    return this.#track(work);
+  }
+  #finishRequest(
+    request: PendingRequest,
+    error?: Error,
+    value?: unknown,
+  ): void {
+    if (request.settled) return;
+    request.settled = true;
+    this.#clock.clearTimeout(request.timer!);
+    request.unlisten();
+    request.abort.abort();
+    if (error) request.reject(error);
+    else request.resolve(value);
+  }
+  #abandon(
+    slot: Slot,
+    generation: Generation,
+    request: PendingRequest,
+    error: Error,
+  ): void {
+    if (request.settled) return;
+    if (generation.request === request) {
+      generation.abandonedRequests.add(request.id);
+      generation.request = undefined;
+    } else {
+      const index = generation.requests.indexOf(request);
+      if (index >= 0) generation.requests.splice(index, 1);
+    }
+    this.#finishRequest(request, error);
+    this.#dequeue(slot, generation);
+  }
+  #dequeue(slot: Slot, generation: Generation): void {
+    if (
+      !generation.authority.current() || !generation.ready || generation.request
+    ) return;
+    const request = generation.requests.shift();
+    if (!request) return;
+    generation.request = request;
+    const timeoutMs = request.options.timeoutMs ??
+      { render: 5_000, panel: 30_000, tool: 600_000 }[request.kind];
+    request.timer = this.#clock.setTimeout(() => {
+      if (generation.request !== request) return;
+      const error = new Error("Plugin request timed out");
+      if (request.options.restartOnTimeout) {
+        if (request.options.failureKey !== undefined) {
+          slot.timedOut.add(request.options.failureKey);
+          if (slot.timedOut.size > 64) {
+            slot.timedOut.delete(slot.timedOut.values().next().value!);
+          }
+        }
+        this.#finishRequest(request, error);
+        this.#revoke(generation);
+        generation.worker.terminate();
+        slot.generation = undefined;
+        this.#track(this.#launch(slot)).catch(() => {});
+      } else this.#abandon(slot, generation, request, error);
+    }, timeoutMs);
+    try {
+      this.#post(generation, {
+        type: "request",
+        id: request.id,
+        kind: request.kind,
+        name: request.name,
+        input: request.input,
+      });
+    } catch (error) {
+      generation.request = undefined;
+      this.#finishRequest(
+        request,
+        error instanceof Error ? error : new Error(String(error)),
+      );
+      this.#dequeue(slot, generation);
+    }
+  }
   #revoke(generation: Generation): void {
     generation.active = false;
     generation.abort.abort();
@@ -460,6 +657,16 @@ export class PluginHost {
       call.reject(new Error("Plugin generation retired"));
     }
     generation.calls.clear();
+    for (
+      const request of [
+        ...(generation.request ? [generation.request] : []),
+        ...generation.requests.splice(0),
+      ]
+    ) {
+      this.#finishRequest(request, new Error("Plugin generation retired"));
+    }
+    generation.request = undefined;
+    generation.abandonedRequests.clear();
   }
   #fail(slot: Slot, generation: Generation, reason: string): void {
     if (!generation.authority.current()) return;

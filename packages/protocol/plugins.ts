@@ -2,6 +2,9 @@
 import type { RequestMetadata } from "./request-metadata.ts";
 
 export type PluginSource = "builtin" | "user";
+export type PluginDataScope =
+  | { kind: "global" }
+  | { kind: "project"; projectKey: string };
 export type PluginStatus =
   | "ready"
   | "starting"
@@ -56,6 +59,13 @@ export interface PluginControlState {
 }
 export type PluginsFrame =
   | ({ t: "plugins.snapshot" } & PluginCatalogSnapshot)
+  | {
+    t: "plugins.data";
+    source: PluginSource;
+    pluginId: string;
+    scope: PluginDataScope;
+    revision: number;
+  }
   | {
     t: "plugins.controls";
     sessionID: string | null;

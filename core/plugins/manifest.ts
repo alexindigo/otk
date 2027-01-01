@@ -25,7 +25,7 @@ export interface PluginManifest {
   version: string;
   description?: string;
   license?: string;
-  runtime: { server: string };
+  runtime?: { server?: string; client?: string };
   hooks: PluginHook[];
   capabilities: { network: false; sendPrompt: boolean };
   ui: { composerControls: ComposerControl[] };
@@ -56,6 +56,14 @@ function flag(value: unknown, fallback: boolean): boolean {
   if (value === undefined) return fallback;
   if (typeof value !== "boolean") throw new TypeError("Expected boolean");
   return value;
+}
+function runtimePath(value: unknown): string {
+  const path = text(value, 240);
+  if (
+    !/\.(?:m?js)$/.test(path) || /[\\:%?#]/.test(path) ||
+    path.split("/").some((part) => !part || part === "." || part === "..")
+  ) throw new TypeError("Runtime entry must be a contained relative JS module");
+  return path;
 }
 function control(value: unknown): ComposerControl {
   const item = record(value, [
@@ -108,22 +116,20 @@ export function validateManifest(
   ) {
     throw new TypeError("Invalid manifest identity");
   }
-  const runtime = record(item.runtime, ["server"]);
-  const server = text(runtime.server, 240);
+  const runtime = item.runtime === undefined
+    ? undefined
+    : record(item.runtime, ["server", "client"]);
+  const hooks = item.hooks === undefined ? [] : item.hooks;
   if (
-    !/\.(?:m?js)$/.test(server) || /[\\:%?#]/.test(server) ||
-    server.split("/").some((part) => !part || part === "." || part === "..")
-  ) {
-    throw new TypeError("Server entry must be a contained relative JS module");
-  }
-  if (
-    !Array.isArray(item.hooks) ||
-    item.hooks.some((hook) => !pluginHooks.includes(hook as PluginHook)) ||
-    new Set(item.hooks).size !== item.hooks.length
+    !Array.isArray(hooks) ||
+    hooks.some((hook) => !pluginHooks.includes(hook as PluginHook)) ||
+    new Set(hooks).size !== hooks.length
   ) {
     throw new TypeError("Invalid plugin hooks");
   }
-  const capabilities = record(item.capabilities, ["network", "sendPrompt"]);
+  const capabilities = item.capabilities === undefined
+    ? { network: false }
+    : record(item.capabilities, ["network", "sendPrompt"]);
   if (capabilities.network !== false) {
     throw new TypeError("Network is unsupported");
   }
@@ -148,8 +154,17 @@ export function validateManifest(
       ? {}
       : { description: text(item.description, 512) }),
     ...(item.license === undefined ? {} : { license: text(item.license, 100) }),
-    runtime: { server },
-    hooks: item.hooks as PluginHook[],
+    ...(runtime === undefined ? {} : {
+      runtime: {
+        ...(runtime.server === undefined
+          ? {}
+          : { server: runtimePath(runtime.server) }),
+        ...(runtime.client === undefined
+          ? {}
+          : { client: runtimePath(runtime.client) }),
+      },
+    }),
+    hooks: hooks as PluginHook[],
     capabilities: {
       network: false,
       sendPrompt: flag(capabilities.sendPrompt, false),

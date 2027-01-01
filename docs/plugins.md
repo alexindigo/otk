@@ -1,14 +1,15 @@
-# Plugin Foundation v1
+# Plugin Foundation v2 Core
 
-OTK plugins are server-side JavaScript modules with host-rendered, declarative
-composer controls. This describes the shipped `manifestVersion: 1` API, not
-OpenCode's native plugin API. Plugins cannot add arbitrary browser code, panels,
-file renderers, tools or skills through this API.
+OTK plugins are approved installations with an optional JavaScript server
+runtime and host-rendered declarative composer controls. This describes OTK's
+`manifestVersion: 1` API, not OpenCode's native plugin API. The core provides
+render, panel and tool request handlers and shared data. Browser mounting,
+file-renderer selection and agent tool/skill attachment are not implemented yet.
 
 ## Locations and approval
 
-Each plugin directory contains `manifest.json`, its server module, and any local
-JavaScript dependencies:
+Each plugin directory contains `manifest.json`, any declared runtime modules,
+and their local JavaScript dependencies:
 
 ```text
 plugins/
@@ -24,7 +25,8 @@ Built-ins live in the repository's `plugins/<id>/` directory and are embedded by
 directory, and are disabled until explicitly enabled in Settings > Plugins.
 Restart OTK after installing a new directory so it is discovered.
 
-Enabling a user plugin approves a SHA-256 digest of the entire tree, including
+Both built-in and user installations have deterministic SHA-256 tree digests.
+Enabling a user plugin approves a digest of the entire tree, including
 non-imported files. Symlinks and non-regular files are rejected. The host stages
 the captured, approved bytes under `<state-dir>/plugin-staging/<id>/<digest>/`;
 the worker loads that digest-addressed snapshot, not mutable installation files.
@@ -70,17 +72,17 @@ This complete manifest declares one of the currently supported composer toggles:
 
 Validation is strict, including nested objects: unknown fields are rejected.
 
-| # | Field                    | Contract                                                                                                                                                                                  |
-| - | ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1 | `manifestVersion`        | Exactly `1`.                                                                                                                                                                              |
-| 2 | `id`                     | Matches its directory name and `^[a-z0-9][a-z0-9-]{0,63}$`. Control IDs use the same pattern.                                                                                             |
-| 3 | `name`, `version`        | Required nonempty printable ASCII, at most 100 and 64 characters. Version is text, not semver-validated.                                                                                  |
-| 4 | `description`, `license` | Optional nonempty printable ASCII, at most 512 and 100 characters.                                                                                                                        |
-| 5 | `runtime.server`         | Required contained relative `.js` or `.mjs` path, at most 240 printable ASCII characters. No empty, `.` or `..` path segments, backslashes, `:`, `%`, `?` or `#`. The file must exist.    |
-| 6 | `hooks`                  | Required array of distinct names from the event table below; an empty array is allowed.                                                                                                   |
-| 7 | `capabilities`           | Required object: `network` must be `false`; `sendPrompt` is boolean, default `false`.                                                                                                     |
-| 8 | `ui.composerControls`    | Optional array, default empty, maximum four controls with distinct IDs. `ui` itself is optional.                                                                                          |
-| 9 | Control declaration      | Required `id`, `label` (1-80 printable ASCII characters), and the exact `kind`, `slot`, `after`, `icon`, `rootOnly` values shown above. `requiresSettlement` is boolean, default `false`. |
+| # | Field                    | Contract                                                                                                                                                                                                                                                                                                |
+| - | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1 | `manifestVersion`        | Exactly `1`.                                                                                                                                                                                                                                                                                            |
+| 2 | `id`                     | Matches its directory name and `^[a-z0-9][a-z0-9-]{0,63}$`. Control IDs use the same pattern.                                                                                                                                                                                                           |
+| 3 | `name`, `version`        | Required nonempty printable ASCII, at most 100 and 64 characters. Version is text, not semver-validated.                                                                                                                                                                                                |
+| 4 | `description`, `license` | Optional nonempty printable ASCII, at most 512 and 100 characters.                                                                                                                                                                                                                                      |
+| 5 | `runtime`                | Optional object with optional `server` and `client`. Each declared entry is a contained relative `.js` or `.mjs` path, at most 240 printable ASCII characters. No empty, `.` or `..` segments, backslashes, `:`, `%`, `?` or `#`. Declared files must exist. `client` is validated but not mounted yet. |
+| 6 | `hooks`                  | Optional array of distinct event names; defaults to `[]`.                                                                                                                                                                                                                                               |
+| 7 | `capabilities`           | Optional, default `{ "network": false, "sendPrompt": false }`. When present, `network` must be `false`; `sendPrompt` is boolean, default `false`.                                                                                                                                                       |
+| 8 | `ui.composerControls`    | Optional array, default empty, maximum four controls with distinct IDs. `ui` itself is optional.                                                                                                                                                                                                        |
+| 9 | Control declaration      | Required `id`, `label` (1-80 printable ASCII characters), and the exact `kind`, `slot`, `after`, `icon`, `rootOnly` values shown above. `requiresSettlement` is boolean, default `false`.                                                                                                               |
 
 Controls appear after the owner indicator in the settings row of saved,
 non-archived root sessions, not drafts or children. A control requiring
@@ -89,12 +91,13 @@ Enabling a plugin does not turn its per-session controls on.
 
 ## Worker runtime and lifecycle
 
-The server module must export `activate(ctx)`, which may be async. Use local ESM
-JavaScript imports. Workers have default-deny permissions: no network,
-environment, subprocess, FFI, system, write or external module-import
-permissions. Reads are limited to the trusted bootstrap directory and the plugin
-installation's read root. State changes use host RPC through `ctx`, not
-filesystem writes. Development server invocation needs Deno's
+An enabled installation without `runtime.server` is immediately ready and does
+not spawn a Worker. A declared server module must export `activate(ctx)`, which
+may be async. Use local ESM JavaScript imports. Workers have default-deny
+permissions: no network, environment, subprocess, FFI, system, write or external
+module-import permissions. Reads are limited to the trusted bootstrap directory
+and the plugin installation's read root. State changes use host RPC through
+`ctx`, not filesystem writes. Development server invocation needs Deno's
 `--unstable-worker-options`; OTK's start and compile tasks already include it.
 
 Activation and dispatched callbacks have a 10-second silence budget. Time spent
@@ -114,12 +117,10 @@ cancelled, pending RPC promises reject, and registered disposers run in reverse
 order. The host allows up to two seconds for cleanup before termination. Cleanup
 cannot make new host effects after authority is revoked.
 
-User plugins additionally require a successful runtime sandbox probe. It checks
-real on-disk dynamic imports: an allowed module must load and an outside module
-must produce a read-permission denial. This also runs in compiled binaries;
-embedded imports alone do not prove enforcement. Inconclusive results or probe
-cleanup failure disable user plugins and publish `userPluginsNotice`. Built-ins
-remain available. Do not bypass this check.
+Explicit digest approval and Deno Worker permission options are the execution
+boundary. Approved user plugins activate in both source and compiled builds;
+there is no additional availability gate. `userPluginsAllowed` remains `true`
+for wire compatibility, and `userPluginsNotice` is omitted.
 
 ## The `ctx` API
 
@@ -127,17 +128,21 @@ Types and event shapes are defined in
 [`core/plugins/rpc.ts`](../core/plugins/rpc.ts). These are the complete context
 members:
 
-| # | Member                                                    | Behavior                                                                                                                                                                                                    |
-| - | --------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1 | `pluginId`, `source`                                      | Read-only host-assigned identity.                                                                                                                                                                           |
-| 2 | `hooks.on(name, handler)`                                 | Register a sync or async handler for a declared hook; returns an unsubscribe function. Undeclared hooks throw.                                                                                              |
-| 3 | `controls.setTooltipMeta(controlID, sessionID, meta)`     | `Promise<void>`; `meta` is `{ lastPingAt?: number }` with a finite numeric timestamp, or `null` to clear. Only declared control IDs are accepted. Metadata is an in-memory projection, not durable storage. |
-| 4 | `sessionData.get(sessionID)`                              | Resolves to `{ value, revision }` or `null`.                                                                                                                                                                |
-| 5 | `sessionData.set(sessionID, value, options?)`             | Replaces the session's entire JSON value. `options` may contain `expectedRevision`. Resolves to `{ ok: true, revision }` or `{ ok: false, code: "conflict" }`.                                              |
-| 6 | `actions.commitStopDecision(input)`                       | Atomically commits session state and an optional prompt against a live settled occurrence; see below.                                                                                                       |
-| 7 | `diagnostics.warn(message)`                               | `Promise<void>`; host diagnostics redact paths and likely secrets, sanitize text and truncate it to 256 characters. Do not send sensitive data.                                                             |
-| 8 | `timers.setTimeout(fn, ms)`, `timers.setInterval(fn, ms)` | Managed sync or async callbacks; each returns a cancellation function. A rejected timer callback reports worker failure.                                                                                    |
-| 9 | `register(disposer)`                                      | Registers a sync or async cleanup function; returns nothing. Returning a function from `activate` is not a cleanup registration.                                                                            |
+| #  | Member                                                    | Behavior                                                                                                                                                                                                    |
+| -- | --------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1  | `pluginId`, `source`                                      | Read-only host-assigned identity.                                                                                                                                                                           |
+| 2  | `hooks.on(name, handler)`                                 | Register a sync or async handler for a declared hook; returns an unsubscribe function. Undeclared hooks throw.                                                                                              |
+| 3  | `controls.setTooltipMeta(controlID, sessionID, meta)`     | `Promise<void>`; `meta` is `{ lastPingAt?: number }` with a finite numeric timestamp, or `null` to clear. Only declared control IDs are accepted. Metadata is an in-memory projection, not durable storage. |
+| 4  | `sessionData.get(sessionID)`                              | Resolves to `{ value, revision }` or `null`.                                                                                                                                                                |
+| 5  | `sessionData.set(sessionID, value, options?)`             | Replaces the session's entire JSON value. `options` may contain `expectedRevision`. Resolves to `{ ok: true, revision }` or `{ ok: false, code: "conflict" }`.                                              |
+| 6  | `actions.commitStopDecision(input)`                       | Atomically commits session state and an optional prompt against a live settled occurrence; see below.                                                                                                       |
+| 7  | `diagnostics.warn(message)`                               | `Promise<void>`; host diagnostics redact paths and likely secrets, sanitize text and truncate it to 256 characters. Do not send sensitive data.                                                             |
+| 8  | `timers.setTimeout(fn, ms)`, `timers.setInterval(fn, ms)` | Managed sync or async callbacks; each returns a cancellation function. A rejected timer callback reports worker failure.                                                                                    |
+| 9  | `register(disposer)`                                      | Registers a sync or async cleanup function; returns nothing. Returning a function from `activate` is not a cleanup registration.                                                                            |
+| 10 | `renderers.register(id, handler)`                         | Register a render request handler; returns an unsubscribe function.                                                                                                                                         |
+| 11 | `panel.handle(method, handler)`                           | Register a panel request handler; returns an unsubscribe function.                                                                                                                                          |
+| 12 | `tools.register(name, handler)`                           | Register a tool request handler; returns an unsubscribe function.                                                                                                                                           |
+| 13 | `data.global`, `data.project(projectKey)`                 | Shared scoped JSON storage; see below.                                                                                                                                                                      |
 
 Session data is private to `otk-plugin:<source>:<id>`, with one record per
 session. JSON-serialized values are limited to 16 KiB. Revision zero means no
@@ -149,6 +154,86 @@ from recreating it.
 
 Invalid or unauthorized RPC arguments reject with a generic host-request error;
 they are not necessarily returned as structured decision refusals.
+
+## Request handlers
+
+Each handler receives one input value and may return a value or a promise. Names
+must be nonempty and unique within each kind; duplicate registration throws.
+Unsubscribing removes only that registration.
+
+```js
+export function activate(ctx) {
+  async function loadPanel(input) {
+    return await ctx.data.project(input.projectKey).get("settings");
+  }
+  ctx.panel.handle("load", loadPanel);
+}
+```
+
+OTK calls handlers through
+`host.request(source, pluginId, kind, name, input, options?)`, where `kind` is
+`"render"`, `"panel"` or `"tool"`. Requests share one per-plugin FIFO lane,
+separate from supervision hooks, with at most 32 queued requests in addition to
+the in-flight request. The timeout starts on dequeue, not enqueue. Defaults are
+5 seconds for render, 30 seconds for panel and 600 seconds for tool. Options are
+`signal`, `timeoutMs`, `restartOnTimeout` and `failureKey`.
+
+Handler failures return their actual error message, truncated to 1000
+characters; they do not crash the Worker. Missing handlers reject with
+`Handler not registered: <kind>:<name>`. Nested `ctx` host calls work from
+request handlers without arming the supervision silence deadline.
+
+Aborting a queued request removes it. Aborting an in-flight request rejects with
+`AbortError`; a non-restarting timeout rejects with `Plugin request timed out`.
+Both immediately start the next queued request. The old JavaScript handler can
+still wind down, but its later host RPCs are rejected and its eventual response
+is discarded. Already committed effects cannot be undone. Host operations
+already awaiting work receive request-scoped authority that becomes invalid on
+abandonment.
+
+With `restartOnTimeout: true`, the host terminates the Worker and restarts it
+immediately, without increasing crash backoff. Other queued requests reject with
+retirement errors. If supplied, `failureKey` memoizes the timed-out input for
+the current plugin digest/policy, rejecting repeats immediately. The memo holds
+at most 64 keys and clears on digest change or policy restart.
+
+## Shared scoped data
+
+`ctx.data.global` and `ctx.data.project(projectKey)` expose the same methods.
+They are private to `(source, pluginId)` but shared across the plugin's handlers
+and sessions. A project key is an explicit plugin-selected string, not an
+implicit selected session. Keys must be nonempty, at most 200 characters, with
+no NUL; project keys allow at most 512 characters with the same constraints.
+
+| # | Method                                   | Result                                                                                              |
+| - | ---------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| 1 | `get(key)`                               | `{ value, revision }` or `null`.                                                                    |
+| 2 | `set(key, value, { expectedRevision }?)` | `{ ok: true, revision }` or `{ ok: false, code: "conflict" }`. JSON value maximum: 64 KiB in UTF-8. |
+| 3 | `delete(key, { expectedRevision }?)`     | `{ ok: true, deleted }` or `{ ok: false, code: "conflict" }`. An absent-key delete is a no-op.      |
+| 4 | `list(prefix?, limit?)`                  | Sorted `{ key, value, revision }[]` with a literal prefix. Default limit 100; allowed range 1..500. |
+| 5 | `batch(ops)`                             | `{ ok: true, results }` or `{ ok: false, code: "conflict", key }`.                                  |
+
+An absent key has revision zero. A write increments its current revision;
+deleting removes its revision history. Recreating therefore accepts
+`expectedRevision: 0` and writes revision 1. Revisions identify the current
+record, not a persistent deletion epoch.
+
+A batch contains 1..64 distinct keys. Operations are
+`{ op: "set", key, value, expectedRevision? }` or
+`{ op: "delete", key, expectedRevision? }`. Duplicate keys throw
+`Duplicate key in plugin data batch`. All payloads and CAS checks are validated
+before any writes, in one synchronous transaction. Success results preserve
+operation order and contain `{ key, op: "set", revision }` or
+`{ key, op: "delete", deleted }`. Any invalid payload or conflict leaves the
+entire batch unchanged.
+
+Storage uses the existing `plugin_storage` table: `data:global:<key>` or
+`data:project:<encodeURIComponent(projectKey)>:<key>`. Permanent session
+deletion touches only `session:` keys, never this shared data.
+
+Successful sets, actual deletes and mutating batches publish invalidations only
+after commit. A batch emits one invalidation, not one per key. No-op deletes,
+no-op batches, conflicts and rollbacks emit none.
 
 ## Supervision events and decisions
 
@@ -229,6 +314,14 @@ are for OTK clients, not additional methods on worker `ctx`:
 | 3 | `plugins.control.set`    | `{ source, pluginId, controlId, sessionID, on, expectedRevision? }` -> same identity/choice plus `revision`, without `expectedRevision`. Conflicts are RPC errors.                                          |
 | 4 | `plugins.snapshot` frame | Catalog snapshot plus `t: "plugins.snapshot"`. Summaries contain identity, display metadata, enabled/policy revision, override/approval flags, capabilities, declarations, status and optional `lastError`. |
 | 5 | `plugins.controls` frame | `{ t: "plugins.controls", sessionID: string \| null, catalogRevision, controls }`; each state contains identity, `revision`, `on`, `visible`, `status`, optional `lastPingAt`.                              |
+| 6 | `plugins.data` frame     | `{ t: "plugins.data", source, pluginId, scope, revision }`; scope is `{ kind: "global" }` or `{ kind: "project", projectKey }`.                                                                             |
+
+The client plugin model exposes `onDataChanged(listener)`, returning an
+unsubscribe function. Listeners receive `plugins.data` frames and
+`{ t: "reconnect" }` on supported welcome/reconnect, so open views reread their
+data. Invalidation revisions increase in memory per `(source, pluginId, scope)`
+and reset on server restart. They are not record CAS revisions or durable
+cursors. There is no data snapshot frame.
 
 Wire identities use `pluginId` and `controlId`; worker hook payloads use
 `controlID`. Status is `"starting"`, `"ready"`, `"degraded"`, `"failed"` or

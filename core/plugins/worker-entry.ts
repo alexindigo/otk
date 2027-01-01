@@ -4,11 +4,15 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import type { PluginHook } from "./manifest.ts";
 import {
   type HostMessage,
-  isImportReadDenial,
   type PluginContext,
+  type PluginData,
+  type PluginDataBatchOp,
+  type PluginDataScope,
   type PluginEvents,
+  type PluginRequestHandler,
   type WorkerMessage,
   type WorkerOperation,
+  type WorkerRequestKind,
 } from "./rpc.ts";
 
 const port = globalThis as unknown as {
@@ -25,7 +29,17 @@ const replies = new Map<
 >();
 const disposers: (() => void | Promise<void>)[] = [];
 const timers = new Set<ReturnType<typeof setTimeout>>();
-const callback = new AsyncLocalStorage<number>();
+const callback = new AsyncLocalStorage<
+  { callbackID?: number; requestID?: number }
+>();
+const requestHandlers: Record<
+  WorkerRequestKind,
+  Map<string, PluginRequestHandler>
+> = {
+  render: new Map(),
+  panel: new Map(),
+  tool: new Map(),
+};
 let sequence = 0, active = false, initialized = false;
 
 function send(message: WorkerMessage): void {
@@ -36,7 +50,7 @@ function call<T>(operation: WorkerOperation, args: unknown[]): Promise<T> {
   const id = ++sequence;
   return new Promise<T>((resolve, reject) => {
     replies.set(id, { resolve: (value) => resolve(value as T), reject });
-    send({ type: "rpc", id, callbackID: callback.getStore(), operation, args });
+    send({ type: "rpc", id, ...callback.getStore(), operation, args });
   });
 }
 function managedTimer(
@@ -60,12 +74,84 @@ function managedTimer(
 function failure(): void {
   send({ type: "failure" });
 }
+function registerRequest(
+  kind: WorkerRequestKind,
+  name: string,
+  handler: PluginRequestHandler,
+): () => void {
+  if (
+    !active || typeof name !== "string" || !name.length ||
+    typeof handler !== "function"
+  ) throw new TypeError("Invalid request handler");
+  const handlers = requestHandlers[kind];
+  if (handlers.has(name)) {
+    throw new TypeError(`Handler already registered: ${kind}:${name}`);
+  }
+  function registered(input: unknown): unknown | Promise<unknown> {
+    return handler(input);
+  }
+  handlers.set(name, registered);
+  return function unregisterRequest(): void {
+    if (handlers.get(name) === registered) handlers.delete(name);
+  };
+}
+function dataContext(scope: PluginDataScope): PluginData {
+  return Object.freeze({
+    get: (key: string) =>
+      call<Awaited<ReturnType<PluginData["get"]>>>("data.get", [scope, key]),
+    set: (
+      key: string,
+      value: unknown,
+      options?: { expectedRevision?: number },
+    ) =>
+      call<Awaited<ReturnType<PluginData["set"]>>>("data.set", [
+        scope,
+        key,
+        value,
+        options,
+      ]),
+    delete: (key: string, options?: { expectedRevision?: number }) =>
+      call<Awaited<ReturnType<PluginData["delete"]>>>("data.delete", [
+        scope,
+        key,
+        options,
+      ]),
+    list: (prefix?: string, limit?: number) =>
+      call<Awaited<ReturnType<PluginData["list"]>>>("data.list", [
+        scope,
+        prefix,
+        limit,
+      ]),
+    batch: (ops: PluginDataBatchOp[]) =>
+      call<Awaited<ReturnType<PluginData["batch"]>>>("data.batch", [
+        scope,
+        ops,
+      ]),
+  });
+}
 function context(
   message: Extract<HostMessage, { type: "init" }>,
 ): PluginContext {
   return Object.freeze({
     pluginId: message.manifest.id,
     source: message.source,
+    renderers: Object.freeze({
+      register: (id: string, handler: PluginRequestHandler) =>
+        registerRequest("render", id, handler),
+    }),
+    panel: Object.freeze({
+      handle: (method: string, handler: PluginRequestHandler) =>
+        registerRequest("panel", method, handler),
+    }),
+    tools: Object.freeze({
+      register: (name: string, handler: PluginRequestHandler) =>
+        registerRequest("tool", name, handler),
+    }),
+    data: Object.freeze({
+      global: dataContext({ kind: "global" }),
+      project: (projectKey: string) =>
+        dataContext({ kind: "project", projectKey }),
+    }),
     hooks: Object.freeze({
       on<K extends PluginHook>(
         name: K,
@@ -155,20 +241,6 @@ async function initialize(
   await module.activate(context(message));
   if (active) send({ type: "ready" });
 }
-async function probe(
-  message: Extract<HostMessage, { type: "probe" }>,
-): Promise<void> {
-  let positive = false, denied = false;
-  try {
-    positive = (await import(message.allowed)).marker === "ok";
-  } catch { /* fail closed */ }
-  try {
-    await import(message.outside);
-  } catch (error) {
-    denied = isImportReadDenial(error, message.outsidePath);
-  }
-  send({ type: "probe-result", positive, denied });
-}
 async function deactivate(): Promise<void> {
   active = false;
   for (const timer of timers) {
@@ -186,6 +258,7 @@ async function deactivate(): Promise<void> {
     } catch { /* host deadline still joins teardown */ }
   }
   handlers.clear();
+  for (const handlers of Object.values(requestHandlers)) handlers.clear();
   send({ type: "deactivated" });
 }
 async function dispatch(
@@ -194,11 +267,49 @@ async function dispatch(
   if (!active) return;
   try {
     for (const handler of handlers.get(message.hook) ?? []) {
-      await callback.run(message.id, () => handler(message.payload));
+      await callback.run(
+        { callbackID: message.id },
+        () => handler(message.payload),
+      );
     }
     if (active) send({ type: "done", id: message.id, ok: true });
   } catch {
     send({ type: "done", id: message.id, ok: false });
+  }
+}
+function formatRequestError(error: unknown): string {
+  try {
+    return String((error as { message?: unknown } | null)?.message ?? error)
+      .slice(0, 1000);
+  } catch {
+    return "Plugin request failed";
+  }
+}
+async function request(
+  message: Extract<HostMessage, { type: "request" }>,
+): Promise<void> {
+  if (!active) return;
+  try {
+    const handler = requestHandlers[message.kind].get(message.name);
+    if (!handler) {
+      throw new Error(
+        `Handler not registered: ${message.kind}:${message.name}`,
+      );
+    }
+    const value = await callback.run(
+      { requestID: message.id },
+      () => handler(message.input),
+    );
+    if (active) send({ type: "response", id: message.id, ok: true, value });
+  } catch (error) {
+    if (active) {
+      send({
+        type: "response",
+        id: message.id,
+        ok: false,
+        error: formatRequestError(error),
+      });
+    }
   }
 }
 function receive({ data }: MessageEvent<HostMessage>): void {
@@ -206,14 +317,14 @@ function receive({ data }: MessageEvent<HostMessage>): void {
     case "init":
       void initialize(data).catch(failure);
       break;
-    case "probe":
-      void probe(data).catch(failure);
-      break;
     case "ping":
       send({ type: "pong", id: data.id });
       break;
     case "event":
       void dispatch(data);
+      break;
+    case "request":
+      void request(data);
       break;
     case "deactivate":
       void deactivate().catch(failure);

@@ -1007,6 +1007,15 @@ async function eventMatrix(
       controls: [],
     };
   }, [".otk-composer-plugin-slot"]);
+  add("plugins.data", function pluginData(i) {
+    return {
+      t: "plugins.data",
+      source: "builtin",
+      pluginId: "example",
+      scope: { kind: "global" },
+      revision: i + 1,
+    };
+  });
   add(
     "execution.conflict",
     (i) => ({
@@ -1336,6 +1345,7 @@ async function eventMatrix(
     "file.roots.changed": true,
     "plugins.snapshot": true,
     "plugins.controls": true,
+    "plugins.data": true,
     "storage": true,
     "catalog.snapshot": true,
     "catalog.chunk": true,

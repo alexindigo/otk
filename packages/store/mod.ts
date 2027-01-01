@@ -45,6 +45,10 @@ export {
 } from "./availability.ts";
 export type { StorageProblem, StorageStatus } from "./availability.ts";
 export {
+  type PluginDataBatchOp,
+  type PluginDataBatchResult,
+  type PluginDataRecord,
+  type PluginDataScope,
   pluginStorageMigrations,
   PluginStore,
 } from "./features/plugin-storage.ts";
