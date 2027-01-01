@@ -104,16 +104,31 @@ function ProjectLanding(props: {
   title: string;
   context: string;
   progress: string;
+  ready: boolean;
   tabsModel: Pick<ClientTabs, "tasks" | "discovered">;
+  onCreateTask(): Promise<unknown>;
   onOpenDiscovered(): Promise<boolean>;
 }) {
   const presentation = createMemo(() =>
     projectLandingPresentation({
       state: props.state,
       progress: props.progress,
-      taskCount: props.tabsModel.tasks().length,
+      taskCount: props.tabsModel.tasks().filter((task) => !task.closed).length,
       discoveredCount: props.tabsModel.discovered()?.count ?? 0,
     })
+  );
+  const createTask = ownedAction("New task", () => props.onCreateTask(), {
+    enabled: () => props.ready && presentation().showCreateTaskAction,
+  });
+  const openTask = useCommandPorts().commands.control(
+    createTask.commandId,
+    undefined,
+    {
+      target: { directory: props.context, label: props.title },
+      shown: () => true,
+      unshown: "New task dialog did not open.",
+      recovery: "Try creating a task again.",
+    },
   );
   const open = ownedAction("Open Discovered", () => props.onOpenDiscovered(), {
     enabled: () => presentation().showDiscoveredAction,
@@ -128,6 +143,10 @@ function ProjectLanding(props: {
       recovery: "Try opening Discovered sessions again.",
     },
   );
+  const showCreateTask = () =>
+    props.ready && presentation().showCreateTaskAction;
+  const hasAction = () =>
+    showCreateTask() || presentation().showDiscoveredAction;
   return (
     <Show when={presentation().show}>
       <div class="otk-welcome">
@@ -137,11 +156,23 @@ function ProjectLanding(props: {
             title={props.title}
             signal={presentation().signal}
             readout={presentation().readout}
-            action={presentation().showDiscoveredAction
+            action={hasAction()
               ? (
-                <ActionButton action={openDiscovered} appearance="cta-label">
-                  Open Discovered
-                </ActionButton>
+                <>
+                  <Show when={showCreateTask()}>
+                    <ActionButton action={openTask} appearance="cta-label">
+                      New task
+                    </ActionButton>
+                  </Show>
+                  <Show when={presentation().showDiscoveredAction}>
+                    <ActionButton
+                      action={openDiscovered}
+                      appearance={showCreateTask() ? undefined : "cta-label"}
+                    >
+                      Open Discovered
+                    </ActionButton>
+                  </Show>
+                </>
               )
               : undefined}
           />
@@ -236,7 +267,12 @@ import ContextMenu from "../components/ContextMenu.tsx";
 import type { SessionContextTarget } from "../features/session-context.ts";
 import DeletedSession from "../components/DeletedSession.tsx";
 import DiscoveredPage from "../components/DiscoveredPage.tsx";
-import { sessionMapSummary } from "../components/session-map-presentation.ts";
+import {
+  isProjectHomeChrome,
+  sessionMapCreateOffer,
+  sessionMapSummary,
+} from "../components/session-map-presentation.ts";
+import type { TaskNameInput } from "../features/tasks.tsx";
 import {
   deletedFacts,
   placeInstanceStatuses,
@@ -568,6 +604,24 @@ export default function Shell(
           : undefined,
       } satisfies ContainerDrainDialogInput,
     }).catch(fail);
+  }
+  function openNewTask(target: ProjectSelection) {
+    return commands.run("dialog.open", {
+      id: "task-name",
+      input: {
+        key: JSON.stringify([target, undefined]),
+        save: (name: string) => {
+          navigation.openDraft({
+            kind: "new-task",
+            sidecarId: target.sidecarId,
+            directory: target.directory,
+            draftID: randomID(),
+            name,
+          });
+          return Promise.resolve();
+        },
+      } satisfies TaskNameInput,
+    });
   }
   const leaveSheet = async () => {
     if (sheet()) await commands.run("layout.panel.toggle");
@@ -1247,8 +1301,6 @@ export default function Shell(
             revealMessage,
             observeIndex: resources.observeIndex,
             openProject,
-            openProjectDraft: (target) =>
-              navigation.openDraft({ kind: "project", ...target }),
             mutateProgram: resources.mutateProgram,
             draftImages,
             showDraft: leaveSheet,
@@ -1467,8 +1519,14 @@ export default function Shell(
                                     navigation.selectDiscovered(owner, page)}
                                   mapOpen={navigation.state.discoveredPage ===
                                     true}
-                                  mapHome={!conversationScope() &&
-                                    !!navigation.taskNavigation.current().task}
+                                  mapHome={isProjectHomeChrome({
+                                    hasConversation: !!conversationScope(),
+                                    hasProjectPane: !!pane().project,
+                                    loadingProject: !!destinationLoad()
+                                      ?.context,
+                                    hasTask: !!navigation.taskNavigation
+                                      .current().task,
+                                  })}
                                   onFollow={navigation.followMembership}
                                   taskEdit={actions.taskEdit}
                                   createOffer={navigation.createOffer}
@@ -1681,6 +1739,8 @@ export default function Shell(
                                         mapFilters(),
                                       )
                                       : projectMap()!.filterCounts;
+                                  const mapCreate = () =>
+                                    sessionMapCreateOffer(!!task());
                                   return (
                                     <Show
                                       when={navigation.state.discoveredPage ||
@@ -1689,7 +1749,12 @@ export default function Shell(
                                         <ProjectLanding
                                           state={navigation.projectLanding()}
                                           context={owner.directory}
+                                          ready={resources.connected(
+                                            owner.sidecarId,
+                                          )}
                                           tabsModel={tabsFor(owner)}
+                                          onCreateTask={() =>
+                                            openNewTask(owner)}
                                           onOpenDiscovered={() =>
                                             navigation.selectDiscovered(
                                               owner,
@@ -1772,9 +1837,16 @@ export default function Shell(
                                               mapFilters(),
                                             ),
                                           get newLabel() {
-                                            return task()
-                                              ? "New session in this task"
-                                              : "New session";
+                                            return mapCreate().label;
+                                          },
+                                          get newTooltip() {
+                                            return mapCreate().tooltip;
+                                          },
+                                          get newUnshown() {
+                                            return mapCreate().unshown;
+                                          },
+                                          get newRecovery() {
+                                            return mapCreate().recovery;
                                           },
                                           session: mapSession,
                                           onSelectTask: (id) =>
@@ -1824,15 +1896,16 @@ export default function Shell(
                                             },
                                           )}
                                         onCreate={() => {
-                                          navigation.openDraft(
-                                            task()
-                                              ? {
-                                                ...owner,
-                                                kind: "task",
-                                                taskID: task()!.id,
-                                              }
-                                              : { ...owner, kind: "project" },
-                                          );
+                                          const current = task();
+                                          if (current) {
+                                            navigation.openDraft({
+                                              ...owner,
+                                              kind: "task",
+                                              taskID: current.id,
+                                            });
+                                            return;
+                                          }
+                                          return openNewTask(owner);
                                         }}
                                       />
                                     </Show>
@@ -2829,12 +2902,11 @@ export default function Shell(
                     sidecars.state.list.find((entry) => entry.id === id)}
                   entities={resources.entities}
                   detail={permissionNotificationDetail}
-                  onMore={() =>
-                    void saveLayout({
-                      rightCollapsed: false,
-                      rightView: "sessions",
-                    })
-                      .catch(fail)}
+                  onMore={() => void saveLayout({
+                    rightCollapsed: false,
+                    rightView: "sessions",
+                  })
+                    .catch(fail)}
                 />
               </Portal>
             </Show>

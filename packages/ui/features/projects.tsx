@@ -129,7 +129,7 @@ function AddProject(props: DialogProps<AddProjectDialogInput | undefined>) {
       await shell.mutateProgram(id, "programs.assign", params);
     },
     admit: (id, project) => shell.inbox(id).admitProject?.(project),
-    open: shell.openProjectDraft ?? shell.openProject,
+    open: shell.openProject,
     openSession: (target) => {
       void commands.run("session.open", target);
     },

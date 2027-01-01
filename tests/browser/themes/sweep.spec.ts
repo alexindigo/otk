@@ -437,7 +437,7 @@ test(
         );
         const welcome = page.locator(".otk-welcome");
         await expect(welcome.getByRole("heading", { level: 1 })).toBeVisible();
-        await expect(welcome).toContainText("No sessions yet.");
+        await expect(welcome).toContainText("No tasks yet.");
         for (const theme of manifest.themes) {
           await test.step(theme.id, async () => {
             await paint(theme);

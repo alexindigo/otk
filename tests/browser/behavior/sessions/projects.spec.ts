@@ -113,6 +113,7 @@ test.describe("project catalog", () => {
       leftCollapsed: true,
       rightCollapsed: true,
     });
+    await expect(hero.getByRole("button")).toHaveCount(0);
     const boxes = [];
     for (const { theme, name, width, size } of settings) {
       await set(theme, size, width);
@@ -133,17 +134,21 @@ test.describe("project catalog", () => {
     }
     frames.release();
     await expect(start).toHaveText(
-      "No sessions yet. Start a new session.",
+      "No tasks yet. Create a task to start a session.",
     );
+    await expect(
+      hero.getByRole("button", { name: "New task", exact: true }),
+    ).toBeVisible();
     await expect(hero.locator(".otk-pane-hero-context")).toHaveText(empty);
     await expect.poll(plays).toEqual([]);
     await expect(field).not.toHaveCSS("background-color", tint);
     for (const [i, { theme, name, width, size }] of settings.entries()) {
       await set(theme, size, width);
       const box = (await hero.boundingBox())!;
-      for (const key of ["x", "y", "width", "height"] as const) {
+      for (const key of ["x", "width"] as const) {
         expect(Math.abs(box[key] - boxes[i][key])).toBeLessThanOrEqual(1);
       }
+      expect(box.height).toBeGreaterThanOrEqual(boxes[i].height);
       if (size === "100") await capture("rest", width, name);
     }
     await set("otk-dark", "100", 1280);
@@ -189,8 +194,11 @@ test.describe("project catalog", () => {
 
     const hero = page.locator('.otk-pane-hero[data-signal="rest"]');
     await expect(hero.getByRole("status")).toHaveText(
-      "No active tasks yet. Start a new session or open Discovered sessions.",
+      "No active tasks yet. Create a task or open Discovered sessions.",
     );
+    await expect(
+      hero.getByRole("button", { name: "New task", exact: true }),
+    ).toBeVisible();
     const openDiscovered = hero.getByRole("button", {
       name: "Open Discovered",
       exact: true,
@@ -494,8 +502,16 @@ test("sessions.project-scan-retires-disconnected-work-current-connection-add", {
   await page.locator(".otk-template-paths button").click();
   await page.locator("dialog[open] button[type=submit]").click();
   await expect(page.locator("dialog[open]")).toHaveCount(0);
-  await expect(page).toHaveURL(/#project\/.+\/new\/.+/);
-  await expect(page.locator(".otk-session-view")).toBeVisible();
+  await expect(page).toHaveURL(/#project\//);
+  await expect(page).not.toHaveURL(/\/new\//);
+  await expect(page.locator(".otk-session-view")).toHaveCount(0);
+  const hero = page.locator('.otk-pane-hero[data-signal="rest"]');
+  await expect(hero.getByRole("status")).toHaveText(
+    "No tasks yet. Create a task to start a session.",
+  );
+  await expect(
+    hero.getByRole("button", { name: "New task", exact: true }),
+  ).toBeVisible();
   await expect(
     page.locator(
       `[data-project=${JSON.stringify(directory)}][data-source=tracked]`,
