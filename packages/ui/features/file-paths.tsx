@@ -11,7 +11,12 @@ import {
   type SidecarConnection,
   terminalBoxFor,
 } from "@otk/client";
-import { type FileFactFound, OperationFailure, randomID } from "@otk/protocol";
+import {
+  type FileFactFound,
+  type ImageRootGrantScope,
+  OperationFailure,
+  randomID,
+} from "@otk/protocol";
 import { copyText } from "../clipboard.ts";
 import { solidState } from "../state/binding.ts";
 
@@ -21,6 +26,14 @@ export interface FileTarget {
   mention: PathMention;
   fact: FileFactFound;
   image?: { url: string; facts: string; name: string };
+}
+
+export interface AllowFolderTarget {
+  sidecarId: string;
+  sessionID: string;
+  path: string;
+  scope: ImageRootGrantScope;
+  programAvailable?: boolean;
 }
 
 export function registerFileCommands(
@@ -166,7 +179,36 @@ export function registerFileCommands(
     run: (_context, target: FileTarget) =>
       box(target).run(folderCommand(target.fact)),
   });
+  const allowFolder = commands.register({
+    id: "file.allowFolder",
+    title: "Allow image folder",
+    description:
+      "Image folder - allow loading images from this folder for the chosen scope.",
+    category: "Transcript",
+    arguments: { type: "object" },
+    availability: (_context, target?: AllowFolderTarget) => {
+      if (!target?.sessionID || !target.path) {
+        return { available: false, reason: "No blocked image selected" };
+      }
+      if (target.scope === "program" && target.programAvailable === false) {
+        return {
+          available: false,
+          reason: "This project is not in a program",
+        };
+      }
+      return { available: true };
+    },
+    async run(_context, target: AllowFolderTarget) {
+      await connection(target.sidecarId).rpc.call("file.roots.grant", {
+        sessionID: target.sessionID,
+        path: target.path,
+        scope: target.scope,
+      });
+      facts(target.sidecarId).invalidateRoots();
+    },
+  });
   return () => {
+    allowFolder();
     folder();
     copy();
     openTab();

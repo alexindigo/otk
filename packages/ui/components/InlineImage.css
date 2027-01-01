@@ -74,3 +74,13 @@
   color: var(--otk-fg-3);
   overflow-wrap: anywhere;
 }
+.otk-inline-image-actions {
+  grid-column: 2;
+  display: flex;
+  align-items: center;
+  margin-block-start: var(--space-1);
+}
+.otk-inline-image-allow {
+  font-size: var(--text-meta);
+  line-height: var(--line-meta);
+}

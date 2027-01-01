@@ -32,6 +32,7 @@ import {
   DEFAULT_PREFS,
   entityRequiresVisibility,
   instanceLabel,
+  OTHER_PROGRAM_ID,
   type Preferences,
   randomID,
   resolveHydrationSettings,
@@ -1213,6 +1214,22 @@ export default function Shell(
               entry: resources.entry,
               retainSessionReference: resources.retainSessionReference,
               entities: resources.entities,
+              imageScopeContext(sidecarId, sessionID, directory) {
+                const dir = directory ??
+                  resources.entry(sidecarId, sessionID)?.directory;
+                if (!dir) return {};
+                const projectName = resources.projectLabel(sidecarId, dir);
+                const programID = resources.projectProgram({
+                  sidecarId,
+                  directory: dir,
+                });
+                const programName = programID && programID !== OTHER_PROGRAM_ID
+                  ? resources.programs(sidecarId).programs.find((p) =>
+                    p.id === programID
+                  )?.name
+                  : undefined;
+                return { projectName, programName };
+              },
               openMenu: (element) => openFileMenu?.(element),
               fail,
             },

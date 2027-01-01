@@ -2508,6 +2508,9 @@ export function createServerResources(o: {
       formsRevisions.delete(id);
       fileFactOwners.get(id)?.reconnect();
     }
+    if (frame.t === "file.roots.changed") {
+      fileFactOwners.get(id)?.invalidateRoots();
+    }
     if (
       frame.t === "forms.pending" &&
       shouldApplyFormsPendingRevision(formsRevisions.get(id), frame.revision)
