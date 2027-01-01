@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { fromFileUrl } from "@std/path";
-import { PluginCatalog } from "../../../core/plugins/catalog.ts";
+import { fromFileUrl, join } from "@std/path";
+import {
+  approveUserPlugin,
+  PluginCatalog,
+} from "../../../core/plugins/catalog.ts";
 import { PluginHost } from "../../../core/plugins/host.ts";
-import { sandboxProbe } from "../../../core/plugins/sandbox-probe.ts";
 import manifest from "./fixtures/compiled-smoke/manifest.json" with {
   type: "json",
 };
@@ -100,6 +102,67 @@ async function builtinSmoke(state: string): Promise<void> {
   }
 }
 
+async function approvedUserSmoke(state: string): Promise<void> {
+  const directory = join(state, "plugins", "approved-user");
+  await Deno.mkdir(directory, { recursive: true });
+  await Deno.writeTextFile(
+    join(directory, "manifest.json"),
+    JSON.stringify({
+      manifestVersion: 1,
+      id: "approved-user",
+      name: "Approved user",
+      version: "1",
+      runtime: { server: "service.js" },
+    }),
+  );
+  await Deno.writeTextFile(
+    join(directory, "service.js"),
+    'export async function activate(ctx) { await ctx.sessionData.set("smoke", { approved: true }); }',
+  );
+  const { digest } = await approveUserPlugin(directory, state);
+  const catalog = new PluginCatalog(state, join(state, "no-builtins"));
+  const ready = Promise.withResolvers<void>();
+  const timer = setTimeout(
+    () => ready.reject(new Error("Approved user startup deadline")),
+    15_000,
+  );
+  let observed = false;
+  const host = new PluginHost({
+    catalog,
+    changed(status) {
+      if (status.status === "ready") ready.resolve();
+      if (status.status === "failed" || status.status === "degraded") {
+        ready.reject(new Error(status.lastError));
+      }
+    },
+    rpc(operation, args, authority) {
+      if (
+        operation !== "sessionData.set" || authority.source !== "user" ||
+        authority.pluginId !== "approved-user" || !authority.current() ||
+        (args[1] as { approved?: boolean })?.approved !== true
+      ) throw new Error("Unexpected user activation");
+      observed = true;
+      return { ok: true, revision: 1 };
+    },
+  });
+  try {
+    const entry = (await catalog.discover(() => ({
+      enabled: true,
+      approvedDigest: digest,
+    })))[0];
+    if (!entry || entry.error || entry.approvalExpired) {
+      throw new Error("Approved user unavailable");
+    }
+    await host.start(entry);
+    await ready.promise;
+    if (!observed) throw new Error("No approved user Worker result");
+    console.log(JSON.stringify({ approvedUserPlugin: "activated", digest }));
+  } finally {
+    clearTimeout(timer);
+    await host.close();
+  }
+}
+
 async function compiledSmoke(): Promise<void> {
   if (typeof activate !== "function" || manifest.id !== "compiled-smoke") {
     throw new Error("Missing embedded smoke fixture");
@@ -157,20 +220,12 @@ async function compiledSmoke(): Promise<void> {
     await ready;
     if (!observed) throw new Error("No embedded Worker result");
     await builtinSmoke(state);
-    const probe = await sandboxProbe(state);
-    if (probe.allowed !== (probe.positive && probe.denied)) {
-      throw new Error("Dishonest probe result");
-    }
-    if (Deno.version.deno === "2.9.6" && probe.allowed) {
-      throw new Error(
-        "Expected external-import probe to fail closed on compiled Deno 2.9.6",
-      );
-    }
-    if (!probe.allowed && !probe.reason) {
-      throw new Error("Missing refusal reason");
-    }
+    await approvedUserSmoke(state);
     console.log(
-      JSON.stringify({ embeddedWorker: "restricted", externalProbe: probe }),
+      JSON.stringify({
+        embeddedWorker: "restricted",
+        approvedUserPlugin: "activated",
+      }),
     );
   } finally {
     clearTimeout(timer);

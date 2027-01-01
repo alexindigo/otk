@@ -218,8 +218,6 @@ async function fixture(user = false, autoStart = true) {
       },
     },
     host: {
-      probe: () =>
-        Promise.resolve({ allowed: true, positive: true, denied: true }),
       workerFactory: () => {
         const worker = new FakeWorker();
         workers.push(worker);
@@ -314,48 +312,50 @@ async function fixture(user = false, autoStart = true) {
   };
 }
 
-test("startup publishes discovered catalog before the sandbox probe completes", async () => {
+test("startup publishes discovered catalog and always permits digest-approved user plugins", async () => {
   await using f = await fixture(false, false);
-  const entered = Promise.withResolvers<void>();
-  const release = Promise.withResolvers<{
-    allowed: boolean;
-    positive: boolean;
-    denied: boolean;
-  }>();
-  f.feature.options.host!.probe = function heldProbe() {
-    entered.resolve();
-    return release.promise;
-  };
   const frames: ServerFrame[] = [];
   const detach = f.feature.catalogSource.listen((frame) => frames.push(frame));
-  const starting = f.feature.start();
   try {
-    await bounded("sandbox probe entered", entered.promise);
+    await f.feature.start();
     const snapshot = f.feature.snapshotCatalog();
     assertEquals(
       snapshot.plugins.map((
         plugin,
       ) => [plugin.pluginId, plugin.name, plugin.status]),
       [
-        ["example", "Example", "starting"],
+        ["example", "Example", "ready"],
       ],
     );
-    assertEquals(snapshot.userPluginsAllowed, false);
+    assertEquals(snapshot.userPluginsAllowed, true);
+    assertEquals(snapshot.userPluginsNotice, undefined);
     assert(
       frames.some((frame) =>
         frame.t === "plugins.snapshot" &&
         frame.plugins[0]?.pluginId === "example"
       ),
     );
-    assertEquals(f.workers.length, 0);
+    assertEquals(f.workers.length, 1);
     const list = await f.rpc.dispatch("plugins.list", {}) as typeof snapshot;
     assertEquals(list.plugins[0].name, "Example");
   } finally {
-    release.resolve({ allowed: true, positive: true, denied: true });
-    await starting;
     detach();
   }
   assertEquals(f.feature.snapshotCatalog().plugins[0].status, "ready");
+});
+
+test("enabled installations without a server are ready without a Worker", async () => {
+  await using f = await fixture(false, false);
+  const path = join(f.feature.catalog.builtinRoot, "example", "manifest.json");
+  const manifest = parseJson<Record<string, unknown>>(
+    await Deno.readTextFile(path),
+  );
+  delete manifest.runtime;
+  await Deno.writeTextFile(path, JSON.stringify(manifest));
+  await f.feature.start();
+  assertEquals(f.feature.snapshotCatalog().plugins[0].status, "ready");
+  assertEquals(f.feature.host.statuses(), []);
+  assertEquals(f.workers.length, 0);
 });
 
 test("PluginFeature owns global catalog and per-socket synchronous exact-view controls", async () => {

@@ -4,7 +4,6 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import type { PluginHook } from "./manifest.ts";
 import {
   type HostMessage,
-  isImportReadDenial,
   type PluginContext,
   type PluginEvents,
   type WorkerMessage,
@@ -155,20 +154,6 @@ async function initialize(
   await module.activate(context(message));
   if (active) send({ type: "ready" });
 }
-async function probe(
-  message: Extract<HostMessage, { type: "probe" }>,
-): Promise<void> {
-  let positive = false, denied = false;
-  try {
-    positive = (await import(message.allowed)).marker === "ok";
-  } catch { /* fail closed */ }
-  try {
-    await import(message.outside);
-  } catch (error) {
-    denied = isImportReadDenial(error, message.outsidePath);
-  }
-  send({ type: "probe-result", positive, denied });
-}
 async function deactivate(): Promise<void> {
   active = false;
   for (const timer of timers) {
@@ -205,9 +190,6 @@ function receive({ data }: MessageEvent<HostMessage>): void {
   switch (data.type) {
     case "init":
       void initialize(data).catch(failure);
-      break;
-    case "probe":
-      void probe(data).catch(failure);
       break;
     case "ping":
       send({ type: "pong", id: data.id });

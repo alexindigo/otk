@@ -32,11 +32,6 @@ import {
 } from "./catalog.ts";
 import { PluginHost, type PluginHostOptions } from "./host.ts";
 import { pluginIDPattern } from "./manifest.ts";
-import {
-  sandboxNotice,
-  sandboxProbe,
-  type SandboxProbeResult,
-} from "./sandbox-probe.ts";
 import { PluginCatalogSource, PluginControlSource } from "./sources.ts";
 import { SupervisionBridge } from "./supervision-bridge.ts";
 import { PluginWorkerActions } from "./worker-actions.ts";
@@ -50,7 +45,7 @@ export interface PluginFeatureOptions {
   };
   ledger: PromptLedger;
   catalog?: PluginCatalog;
-  host?: Pick<PluginHostOptions, "workerFactory" | "clock" | "probe">;
+  host?: Pick<PluginHostOptions, "workerFactory" | "clock">;
   now?(): number;
   diagnostic?(error: unknown): void;
 }
@@ -110,11 +105,8 @@ export class PluginFeature implements FrameSource {
   readonly #stops: (() => void)[] = [];
   #entries: PluginEntry[] = [];
   #revision = 0;
-  #allowed = false;
-  #notice: string | undefined;
   #closed = false;
   #work: Promise<void> = Promise.resolve();
-  #probe?: Promise<SandboxProbeResult>;
   constructor(readonly options: PluginFeatureOptions) {
     const { rpc, index, inbox, ledger } = options;
     this.policy = new PluginPolicyStore(rpc.context.directStore());
@@ -177,7 +169,6 @@ export class PluginFeature implements FrameSource {
     this.host = new PluginHost({
       ...options.host,
       catalog: this.catalog,
-      probe: () => this.#probeSandbox(),
       rpc: (method, args, authority) =>
         this.actions.call(method, args, authority),
       changed: () => this.#publish(),
@@ -272,15 +263,7 @@ export class PluginFeature implements FrameSource {
     await this.#discoverCatalog();
     if (this.#closed) return;
     this.#publish();
-    const result = await this.#probeSandbox();
-    this.#allowed = result.allowed;
-    this.#notice = result.allowed ? undefined : sandboxNotice;
     await this.#refresh();
-  }
-  #probeSandbox(): Promise<SandboxProbeResult> {
-    return this.#probe ??= (this.options.host?.probe ?? sandboxProbe)(
-      this.options.statePath,
-    );
   }
   async #discoverCatalog(): Promise<void> {
     this.#entries = await this.catalog.discover((source, id) =>
@@ -300,7 +283,7 @@ export class PluginFeature implements FrameSource {
     for (const entry of this.#entries) {
       if (this.#closed) return;
       if (
-        enabled(entry) &&
+        enabled(entry) && !!entry.manifest?.runtime?.server &&
         !this.host.statuses().some((row) =>
           row.source === entry.source && row.pluginId === entry.id
         )
@@ -312,8 +295,7 @@ export class PluginFeature implements FrameSource {
   snapshotCatalog(): PluginCatalogSnapshot {
     return {
       revision: this.#revision,
-      userPluginsAllowed: this.#allowed,
-      userPluginsNotice: this.#notice,
+      userPluginsAllowed: true,
       plugins: this.#entries.map((entry) => {
         const status = this.host.statuses().find((row) =>
           row.source === entry.source && row.pluginId === entry.id
@@ -336,6 +318,8 @@ export class PluginFeature implements FrameSource {
             ? "failed"
             : !entry.enabled || entry.paused
             ? "stopped"
+            : !entry.manifest?.runtime?.server
+            ? "ready"
             : status?.status ?? "starting",
           lastError: entry.error ??
             (entry.approvalExpired
@@ -427,12 +411,6 @@ export class PluginFeature implements FrameSource {
         }
         let digest = entry.approvedDigest;
         if (input.source === "user" && input.enabled) {
-          if (!this.#allowed) {
-            throw new HarnessError(
-              "params",
-              this.#notice ?? "User plugins unavailable",
-            );
-          }
           digest = (await wait(
             approveUserPlugin(entry.directory, this.options.statePath),
           )).digest;

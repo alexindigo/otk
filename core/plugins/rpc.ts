@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { PluginHook, PluginManifest, PluginSource } from "./manifest.ts";
+import { dirname, fromFileUrl } from "@std/path";
+
+export const workerEntryURL = new URL("./worker-entry.ts", import.meta.url);
+export const workerEntryDir = dirname(fromFileUrl(workerEntryURL));
 
 export interface SessionRecord {
   value: unknown;
@@ -126,7 +130,6 @@ export type HostMessage =
     source: PluginSource;
     entry: string;
   }
-  | { type: "probe"; allowed: string; outside: string; outsidePath: string }
   | { type: "ping"; id: number }
   | { type: "event"; id: number; hook: PluginHook; payload: unknown }
   | { type: "reply"; id: number; ok: boolean; value?: unknown }
@@ -143,7 +146,6 @@ export type WorkerMessage =
     operation: WorkerOperation;
     args: unknown[];
   }
-  | { type: "probe-result"; positive: boolean; denied: boolean }
   | { type: "deactivated" }
   | { type: "failure" };
 const methods = new Set<string>([
@@ -158,18 +160,6 @@ function identifier(value: unknown): value is string {
 }
 function object(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-/** Deno wraps dynamic-import permission errors, but not every TypeError is one. */
-export function isImportReadDenial(
-  error: unknown,
-  outsidePath: string,
-): boolean {
-  return error instanceof Deno.errors.PermissionDenied ||
-    error instanceof Deno.errors.NotCapable ||
-    error instanceof TypeError &&
-      error.message.includes("Requires read access") &&
-      error.message.includes("--allow-read") &&
-      error.message.includes(outsidePath);
 }
 export function validWorkerMessage(value: unknown): value is WorkerMessage {
   if (!object(value)) return false;
@@ -187,9 +177,6 @@ export function validWorkerMessage(value: unknown): value is WorkerMessage {
         (value.callbackID === undefined ||
           Number.isSafeInteger(value.callbackID)) &&
         methods.has(String(value.operation)) && Array.isArray(value.args);
-    case "probe-result":
-      return typeof value.positive === "boolean" &&
-        typeof value.denied === "boolean";
     default:
       return false;
   }

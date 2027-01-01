@@ -6,17 +6,12 @@ import {
   type SandboxedWorkerOptions,
   validateRpc,
   validWorkerMessage,
+  workerEntryDir,
+  workerEntryURL,
   type WorkerMessage,
   type WorkerOperation,
   workerPermissions,
 } from "./rpc.ts";
-import {
-  sandboxNotice,
-  sandboxProbe,
-  type SandboxProbeResult,
-  workerEntryDir,
-  workerEntryURL,
-} from "./sandbox-probe.ts";
 
 export interface PluginClock {
   now(): number;
@@ -61,7 +56,6 @@ export interface PluginHostOptions {
   reconcile?(authority: PluginAuthority): void | Promise<void>;
   clock?: PluginClock;
   workerFactory?(url: URL, options: SandboxedWorkerOptions): PluginWorker;
-  probe?(statePath: string): Promise<SandboxProbeResult>;
 }
 interface SilenceDeadline {
   remaining: number;
@@ -120,7 +114,6 @@ export class PluginHost {
   readonly #work = new Set<Promise<unknown>>();
   readonly #clock: PluginClock;
   readonly diagnostics: string[] = [];
-  #probe?: Promise<SandboxProbeResult>;
   #sequence = 0;
   #closed = false;
   #closing?: Promise<void>;
@@ -168,20 +161,13 @@ export class PluginHost {
     if (this.#closed || slot.stopped) return;
     this.#publish(slot, "starting");
     try {
-      if (slot.entry.source === "user") {
-        this.#probe ??= (this.options.probe ?? sandboxProbe)(
-          this.options.catalog.statePath,
-        );
-        const probe = await this.#probe;
-        if (this.#closed || slot.stopped) return;
-        if (!probe.allowed) {
-          this.#publish(slot, "failed", sandboxNotice);
-          return;
-        }
-      }
       // Re-read and verify live bytes against consent on EVERY restart.
       const installation = await this.options.catalog.prepare(slot.entry);
       if (this.#closed || slot.stopped) return;
+      if (!installation.entry) {
+        this.#publish(slot, "ready");
+        return;
+      }
       const worker = (this.options.workerFactory ?? ((url, options) =>
         new Worker(url, options)))(
           workerEntryURL,

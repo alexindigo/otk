@@ -17,16 +17,11 @@ import {
 import { validateManifest } from "../../../core/plugins/manifest.ts";
 import {
   type HostMessage,
-  isImportReadDenial,
   validateRpc,
   validateSessionValue,
   validWorkerMessage,
   workerPermissions,
 } from "../../../core/plugins/rpc.ts";
-import {
-  sandboxNotice,
-  sandboxProbe,
-} from "../../../core/plugins/sandbox-probe.ts";
 import { bounded, tempDir, test } from "../../support/resources.ts";
 import { fixtureManifest, writePlugin } from "./fixtures.ts";
 
@@ -117,31 +112,6 @@ function statusObserver(): {
     },
   };
 }
-
-Deno.test("import read denial recognizes only permission errors for the exact outside path", () => {
-  const outside = "/state/plugin-probe/outside/secret.mjs";
-  assert(isImportReadDenial(new Deno.errors.PermissionDenied("read"), outside));
-  assert(isImportReadDenial(new Deno.errors.NotCapable("read"), outside));
-  assert(isImportReadDenial(
-    new TypeError(
-      `Requires read access to "${outside}", run again with the --allow-read flag`,
-    ),
-    outside,
-  ));
-  for (
-    const error of [
-      new Deno.errors.NotFound("Module not found"),
-      new SyntaxError("Broken fixture"),
-      new TypeError(`Module not found "${outside}"`),
-      new TypeError(`Requires read access to "${outside}"`),
-      new TypeError(
-        `Requires read access to "/different/path", run again with --allow-read`,
-      ),
-      new TypeError(`Unrelated failure "${outside}" --allow-read`),
-      null,
-    ]
-  ) assert(!isImportReadDenial(error, outside));
-});
 
 Deno.test("RPC boundary rejects malformed envelopes and undeclared capabilities", () => {
   const manifest = validateManifest(fixtureManifest(), "example");
@@ -323,12 +293,6 @@ test("real Worker cannot read env, network, outside files, write, run, sys, ffi 
     assert(callbackIDs[1] !== undefined);
     assert(callbackIDs[2] !== undefined);
     assert(callbackIDs[1] !== callbackIDs[2]);
-    const probe = await sandboxProbe(state);
-    assertEquals(probe, { allowed: true, positive: true, denied: true });
-    assertEquals(
-      await Array.fromAsync(Deno.readDir(join(state, "plugin-probe"))),
-      [],
-    );
   } finally {
     await host.close();
   }
@@ -659,26 +623,17 @@ test("callback deadline excludes host RPC wait and close immediately revokes the
   assertEquals(clock.timers.size, 0);
 });
 
-test("user Worker fails closed on inconclusive probe without affecting embedded plugins", async () => {
-  const state = await tempDir("plugin-probe-denied-"),
+test("approved user Workers activate alongside embedded plugins without runtime gating", async () => {
+  const state = await tempDir("plugin-approved-"),
     builtins = join(state, "builtins");
   await writePlugin(builtins);
   const directory = await writePlugin(join(state, "plugins"), "user-example");
   const { digest } = await approveUserPlugin(directory, state);
   const catalog = new PluginCatalog(state, builtins),
     workers: FakeWorker[] = [];
-  let probes = 0;
   const host = new PluginHost({
     catalog,
     rpc() {},
-    probe() {
-      probes++;
-      return Promise.resolve({
-        allowed: false,
-        positive: false,
-        denied: false,
-      });
-    },
     workerFactory() {
       const worker = new FakeWorker();
       workers.push(worker);
@@ -691,30 +646,17 @@ test("user Worker fails closed on inconclusive probe without affecting embedded 
     );
     assertEquals((await catalog.prepare(entries[1])).source, "user");
     await host.start(entries[1]);
-    assertEquals(host.statuses()[0].status, "failed");
-    assertEquals(workers.length, 0);
-    await host.start(entries[0]);
+    assertEquals(host.statuses()[0].status, "ready");
     assertEquals(workers.length, 1);
-    assertEquals(probes, 1);
+    await host.start(entries[0]);
+    assertEquals(workers.length, 2);
     await host.stop("user", "user-example");
     await host.start(entries[1]);
-    assertEquals(probes, 1);
+    assertEquals(workers.length, 3);
     await assertRejects(() => host.start(entries[1]), Error, "already started");
   } finally {
     await host.close();
   }
-});
-
-test("probe filesystem setup failure returns an explicit refusal", async () => {
-  const state = await tempDir("plugin-probe-setup-");
-  const file = join(state, "not-a-directory");
-  await Deno.writeTextFile(file, "fixture");
-  assertEquals(await sandboxProbe(file), {
-    allowed: false,
-    positive: false,
-    denied: false,
-    reason: sandboxNotice,
-  });
 });
 
 test("crash handler prevents default, healthy uptime resets backoff, and teardown bounds a silent disposer", async () => {
