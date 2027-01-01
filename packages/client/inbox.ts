@@ -37,6 +37,54 @@ import {
 } from "./project-placement.ts";
 import type { ClientIntent, IntentGroups, RequestOptions } from "./requests.ts";
 
+export type InboxBaselineDecision =
+  | { accept: false }
+  | { accept: true; applySummaries: boolean };
+
+/** Decide whether an InboxBaseline advances or matches the current generation
+ * and patch revision, and whether its summaries are at least as fresh as
+ * already-applied `inbox.summaries` frames. Used identically by `baseline()`
+ * and `recover()`. */
+export function evaluateInboxBaseline(input: {
+  currentGeneration?: string;
+  currentRevision: number;
+  currentSummaryRevision: number;
+  incomingGeneration: string;
+  incomingRevision: number;
+  incomingSummaryRevision?: number;
+  observed?: { generation: string; revision: number };
+  observedSummary?: { generation: string; revision: number };
+}): InboxBaselineDecision {
+  if (
+    input.currentGeneration !== undefined &&
+    input.incomingGeneration !== input.currentGeneration
+  ) {
+    return { accept: false };
+  }
+  if (
+    input.incomingGeneration === input.currentGeneration &&
+    input.incomingRevision < input.currentRevision
+  ) {
+    return { accept: false };
+  }
+  if (
+    input.observed?.generation === input.incomingGeneration &&
+    input.observed.revision > input.incomingRevision
+  ) {
+    return { accept: false };
+  }
+  const incomingSummary = input.incomingSummaryRevision ?? 0;
+  if (
+    input.observedSummary?.generation === input.incomingGeneration &&
+    input.observedSummary.revision > incomingSummary
+  ) {
+    return { accept: false };
+  }
+  const applySummaries = input.incomingGeneration !== input.currentGeneration ||
+    incomingSummary >= input.currentSummaryRevision;
+  return { accept: true, applySummaries };
+}
+
 /** Own a writable dictionary while retaining the unchanged received records. */
 function inboxRecords<T>(
   previous: Record<string, T> | undefined,
@@ -1051,11 +1099,15 @@ export function createInbox(
   }
   const baseline = (value: InboxBaseline) => {
     if ((value.epoch ?? 0) < (currentEpoch?.() ?? 0)) return;
-    if (generation !== undefined && value.generation !== generation) return;
-    if (
-      value.generation === generation && (value.revision < revision ||
-        (value.summaryRevision ?? 0) < summaryRevision)
-    ) return;
+    const decision = evaluateInboxBaseline({
+      currentGeneration: generation,
+      currentRevision: revision,
+      currentSummaryRevision: summaryRevision,
+      incomingGeneration: value.generation,
+      incomingRevision: value.revision,
+      incomingSummaryRevision: value.summaryRevision,
+    });
+    if (!decision.accept) return;
     const previous = current.inbox, ready = current.ready, scope = taskScope;
     if (
       entityReceiptGeneration && entityReceiptGeneration !== value.generation
@@ -1098,9 +1150,17 @@ export function createInbox(
     }
     baselineEntityVersion = value.entityRevision ?? -1;
     entityVersions.clear();
-    summaryRevision = value.summaryRevision ?? 0;
+    if (decision.applySummaries) {
+      summaryRevision = value.summaryRevision ?? 0;
+    }
+    const { summaries: incomingSummaries, ...incomingInbox } = value.inbox;
+    const nextSummaries = decision.applySummaries
+      ? (incomingSummaries
+        ? inboxRecords(previous.summaries, incomingSummaries)
+        : undefined)
+      : previous.summaries;
     const next: InboxSnapshot = {
-      ...value.inbox,
+      ...incomingInbox,
       projects: reconcileKeyed(current.inbox.projects, [
         ...value.inbox.projects,
       ], (project) => project.directory),
@@ -1111,9 +1171,7 @@ export function createInbox(
       ),
       seen: { ...value.inbox.seen },
       finishes: { ...value.inbox.finishes },
-      ...(value.inbox.summaries
-        ? { summaries: inboxRecords(previous.summaries, value.inbox.summaries) }
-        : {}),
+      ...(nextSummaries !== undefined ? { summaries: nextSummaries } : {}),
       ...(value.inbox.supervision
         ? {
           supervision: inboxRecords(
@@ -1172,26 +1230,34 @@ export function createInbox(
         const value = await rpc.call("inbox.get", {}, controller.signal);
         if (!alive || at !== epoch || controller.signal.aborted) return;
         if (
-          observed && !observedSummary && generation === observed.generation &&
+          observedSummary && generation === observedSummary.generation &&
+          summaryRevision >= observedSummary.revision
+        ) {
+          observedSummary = undefined;
+        }
+        if (
+          observed && generation === observed.generation &&
           revision >= observed.revision
         ) {
           observed = undefined;
-          return;
         }
-        // An asynchronous baseline cannot cover a later observed patch. Reacquire
-        // instead of retaining an unbounded replay log or dropping a mark.
-        if (
-          observed?.generation === value.generation &&
-          observed.revision > value.revision
-        ) continue;
-        if (
-          observedSummary?.generation === value.generation &&
-          observedSummary.revision > (value.summaryRevision ?? 0)
-        ) continue;
-        if (
-          value.generation === generation &&
-          (value.summaryRevision ?? 0) < summaryRevision
-        ) continue;
+        if (!observed && !observedSummary) return;
+        // An asynchronous baseline cannot cover a later observed patch or summary
+        // gap. Reacquire instead of retaining an unbounded replay log or dropping
+        // a mark, while preserving fresher already-applied summaries.
+        const decision = evaluateInboxBaseline({
+          currentGeneration: generation === value.generation
+            ? generation
+            : undefined,
+          currentRevision: revision,
+          currentSummaryRevision: summaryRevision,
+          incomingGeneration: value.generation,
+          incomingRevision: value.revision,
+          incomingSummaryRevision: value.summaryRevision,
+          observed,
+          observedSummary,
+        });
+        if (!decision.accept) continue;
         if (generation !== value.generation) generation = undefined;
         baseline(value);
         observed = undefined;
@@ -1763,8 +1829,14 @@ export function createInbox(
           revision >= observed.revision
         ) {
           observed = undefined;
-          recoveryController?.abort();
         }
+        if (
+          observedSummary && observedSummary.generation === generation &&
+          summaryRevision >= observedSummary.revision
+        ) {
+          observedSummary = undefined;
+        }
+        if (!observed && !observedSummary) recoveryController?.abort();
       } else if (frame.t === "inbox.opened") {
         if (generation !== undefined && frame.generation !== generation) return;
         let changed = false;
@@ -1813,6 +1885,13 @@ export function createInbox(
           return;
         }
         summaryRevision = frame.revision;
+        if (
+          observedSummary && observedSummary.generation === generation &&
+          summaryRevision >= observedSummary.revision
+        ) {
+          observedSummary = undefined;
+          if (!observed) recoveryController?.abort();
+        }
         const changed = new Set<string>();
         for (const summary of frame.summaries) {
           if (

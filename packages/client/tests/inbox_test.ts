@@ -11,6 +11,7 @@ import { age } from "../format.ts";
 import {
   acceptsSelectedEntityEpoch,
   createInbox as createInboxReplica,
+  evaluateInboxBaseline,
   unread,
   unseenSessionFinish,
 } from "../inbox.ts";
@@ -20,6 +21,7 @@ import type {
   EntityState,
   InboxSnapshot,
   IndexEntry,
+  ProjectSummary,
   TaskRecord,
 } from "@otk/protocol";
 function entry(id: string, status: IndexEntry["status"] = "idle"): IndexEntry {
@@ -790,4 +792,330 @@ Deno.test("2.314 unseenSessionFinish selects only sessions with authoritative co
     terminal: 300,
     runID: "run-300",
   });
+});
+
+Deno.test("2.468a: evaluateInboxBaseline unifies baseline and recovery acceptance while preserving fresher summaries", () => {
+  // Generation mismatch rejected when currentGeneration is pinned.
+  assertEquals(
+    evaluateInboxBaseline({
+      currentGeneration: "g1",
+      currentRevision: 5,
+      currentSummaryRevision: 10,
+      incomingGeneration: "g2",
+      incomingRevision: 0,
+      incomingSummaryRevision: 0,
+    }),
+    { accept: false },
+  );
+  // Older patch revision rejected.
+  assertEquals(
+    evaluateInboxBaseline({
+      currentGeneration: "g1",
+      currentRevision: 5,
+      currentSummaryRevision: 10,
+      incomingGeneration: "g1",
+      incomingRevision: 4,
+      incomingSummaryRevision: 12,
+    }),
+    { accept: false },
+  );
+  // Pending observed patch gap rejects baseline behind observed revision.
+  assertEquals(
+    evaluateInboxBaseline({
+      currentGeneration: "g1",
+      currentRevision: 5,
+      currentSummaryRevision: 10,
+      incomingGeneration: "g1",
+      incomingRevision: 6,
+      incomingSummaryRevision: 10,
+      observed: { generation: "g1", revision: 7 },
+    }),
+    { accept: false },
+  );
+  // Pending observedSummary gap rejects baseline behind observedSummary revision.
+  assertEquals(
+    evaluateInboxBaseline({
+      currentGeneration: "g1",
+      currentRevision: 5,
+      currentSummaryRevision: 10,
+      incomingGeneration: "g1",
+      incomingRevision: 7,
+      incomingSummaryRevision: 11,
+      observedSummary: { generation: "g1", revision: 12 },
+    }),
+    { accept: false },
+  );
+  // Newer patch revision with older summaryRevision and no summary gap accepts
+  // the baseline while preserving already-applied summaries.
+  assertEquals(
+    evaluateInboxBaseline({
+      currentGeneration: "g1",
+      currentRevision: 5,
+      currentSummaryRevision: 10,
+      incomingGeneration: "g1",
+      incomingRevision: 6,
+      incomingSummaryRevision: 8,
+    }),
+    { accept: true, applySummaries: false },
+  );
+  // Equal or newer summaryRevision applies summaries.
+  assertEquals(
+    evaluateInboxBaseline({
+      currentGeneration: "g1",
+      currentRevision: 5,
+      currentSummaryRevision: 10,
+      incomingGeneration: "g1",
+      incomingRevision: 6,
+      incomingSummaryRevision: 10,
+    }),
+    { accept: true, applySummaries: true },
+  );
+  // New generation (currentGeneration undefined during recover) applies summaries.
+  assertEquals(
+    evaluateInboxBaseline({
+      currentGeneration: undefined,
+      currentRevision: 5,
+      currentSummaryRevision: 10,
+      incomingGeneration: "g2",
+      incomingRevision: 0,
+      incomingSummaryRevision: 1,
+    }),
+    { accept: true, applySummaries: true },
+  );
+});
+
+Deno.test("2.468a: baseline and recover preserve fresher summaries and clear observedSummary symmetrically", async () => {
+  const summaryNew: ProjectSummary = {
+    directory: "/p",
+    status: "working",
+    sessionCount: 7,
+    unseenCount: 1,
+    lastActivity: 700,
+    authority: "current",
+  };
+  const summaryOld: ProjectSummary = {
+    directory: "/p",
+    status: "none",
+    sessionCount: 1,
+    unseenCount: 0,
+    lastActivity: 100,
+    authority: "current",
+  };
+  const abortOf = (opt: unknown): AbortSignal | undefined =>
+    opt instanceof AbortSignal
+      ? opt
+      : (opt as { signal?: AbortSignal } | undefined)?.signal;
+  let inboxGetCalls = 0;
+  let releaseSecondGet!: (value: unknown) => void;
+  const secondGetGate = new Promise((resolve) => {
+    releaseSecondGet = resolve;
+  });
+  let aborted = false;
+  const inbox = createInboxReplica({
+    call(method, _params, opt) {
+      assertEquals(method, "inbox.get");
+      inboxGetCalls++;
+      if (inboxGetCalls === 1) {
+        // Return stale revision 3 (behind observed 4) first, then release
+        // revision 4 with older summaryRevision (1 < 2).
+        return Promise.resolve({
+          generation: "g1",
+          revision: 3,
+          summaryRevision: 1,
+          inbox: {
+            ...snapshot(),
+            seen: { s1: 33 },
+            summaries: { "/p": summaryOld },
+          },
+        }) as never;
+      }
+      abortOf(opt)?.addEventListener("abort", () => {
+        aborted = true;
+      });
+      return secondGetGate as never;
+    },
+  });
+  try {
+    // 1. Initial baseline at revision 1, summaryRevision 1.
+    inbox.receive({
+      t: "inbox.snapshot",
+      generation: "g1",
+      revision: 1,
+      summaryRevision: 1,
+      inbox: {
+        ...snapshot(),
+        summaries: { "/p": summaryOld },
+      },
+    });
+    // 2. Advance summaryRevision to 2 via inbox.summaries.
+    inbox.receive({
+      t: "inbox.summaries",
+      generation: "g1",
+      from: 1,
+      revision: 2,
+      summaries: [summaryNew],
+    });
+    assertEquals(inbox.state.inbox.summaries?.["/p"], summaryNew);
+
+    // 3. baseline() with newer revision 2 but older summaryRevision 1 must
+    // accept the newer patch state while preserving summaryNew.
+    inbox.receive({
+      t: "inbox.snapshot",
+      generation: "g1",
+      revision: 2,
+      summaryRevision: 1,
+      inbox: {
+        ...snapshot(),
+        seen: { s0: 22 },
+        summaries: { "/p": summaryOld },
+      },
+    });
+    assertEquals(inbox.state.inbox.seen.s0, 22);
+    assertEquals(inbox.state.inbox.summaries?.["/p"], summaryNew);
+
+    // 4. Patch gap to revision 4 triggers recover(); first inbox.get returns
+    // stale revision 3 (rejected), second returns revision 4 with older
+    // summaryRevision 1 (< 2) which must be accepted while preserving summaryNew.
+    inbox.receive({
+      t: "inbox.patch",
+      generation: "g1",
+      from: 3,
+      revision: 4,
+      ops: [{ op: "seen", sessionID: "s1", time: 33 }],
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    releaseSecondGet({
+      generation: "g1",
+      revision: 4,
+      summaryRevision: 1,
+      inbox: {
+        ...snapshot(),
+        seen: { s1: 33 },
+        summaries: { "/p": summaryOld },
+      },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assertEquals(inbox.state.inbox.seen.s1, 33);
+    assertEquals(inbox.state.inbox.summaries?.["/p"], summaryNew);
+    assertEquals(aborted, false);
+  } finally {
+    inbox.stop();
+  }
+
+  // 5. Dedicated recover() test: 1 call (no spin) + symmetric observedSummary cleanup.
+  let calls = 0;
+  let abortedBySummaries = false;
+  let abortedBySnapshot = false;
+  const inbox2 = createInboxReplica({
+    call(_method, _params, opt) {
+      calls++;
+      if (calls === 1) {
+        return Promise.resolve({
+          generation: "g1",
+          revision: 5,
+          summaryRevision: 1,
+          inbox: {
+            ...snapshot(),
+            seen: { s5: 55 },
+            summaries: { "/p": summaryOld },
+          },
+        }) as never;
+      }
+      if (calls === 2) {
+        return new Promise((_resolve, reject) => {
+          abortOf(opt)?.addEventListener("abort", () => {
+            abortedBySummaries = true;
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+        }) as never;
+      }
+      return new Promise((_resolve, reject) => {
+        abortOf(opt)?.addEventListener("abort", () => {
+          abortedBySnapshot = true;
+          reject(new DOMException("Aborted", "AbortError"));
+        });
+      }) as never;
+    },
+  });
+  try {
+    inbox2.receive({
+      t: "inbox.snapshot",
+      generation: "g1",
+      revision: 1,
+      summaryRevision: 1,
+      inbox: { ...snapshot(), summaries: { "/p": summaryOld } },
+    });
+    inbox2.receive({
+      t: "inbox.summaries",
+      generation: "g1",
+      from: 1,
+      revision: 2,
+      summaries: [summaryNew],
+    });
+    // Patch gap to revision 5 -> recover() gets revision 5, summaryRevision 1.
+    inbox2.receive({
+      t: "inbox.patch",
+      generation: "g1",
+      from: 4,
+      revision: 5,
+      ops: [{ op: "seen", sessionID: "s5", time: 55 }],
+    });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    assertEquals(calls, 1);
+    assertEquals(inbox2.state.inbox.seen.s5, 55);
+    assertEquals(inbox2.state.inbox.summaries?.["/p"], summaryNew);
+
+    // Summary gap (from 3 -> 4 when at 2) starts recovery (call 2), then
+    // contiguous inbox.summaries closes the gap -> aborts recovery symmetrically.
+    inbox2.receive({
+      t: "inbox.summaries",
+      generation: "g1",
+      from: 3,
+      revision: 4,
+      summaries: [{ ...summaryNew, sessionCount: 9 }],
+    });
+    assertEquals(calls, 2);
+    inbox2.receive({
+      t: "inbox.summaries",
+      generation: "g1",
+      from: 2,
+      revision: 3,
+      summaries: [{ ...summaryNew, sessionCount: 8 }],
+    });
+    assertEquals(abortedBySummaries, false);
+    inbox2.receive({
+      t: "inbox.summaries",
+      generation: "g1",
+      from: 3,
+      revision: 4,
+      summaries: [{ ...summaryNew, sessionCount: 9 }],
+    });
+    assertEquals(abortedBySummaries, true);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    // Another summary gap (from 5 -> 6 when at 4) starts recovery (call 3),
+    // then inbox.snapshot with summaryRevision 6 clears observedSummary & aborts.
+    inbox2.receive({
+      t: "inbox.summaries",
+      generation: "g1",
+      from: 5,
+      revision: 6,
+      summaries: [{ ...summaryNew, sessionCount: 11 }],
+    });
+    assertEquals(calls, 3);
+    inbox2.receive({
+      t: "inbox.snapshot",
+      generation: "g1",
+      revision: 5,
+      summaryRevision: 6,
+      inbox: {
+        ...snapshot(),
+        seen: { s5: 55 },
+        summaries: { "/p": { ...summaryNew, sessionCount: 11 } },
+      },
+    });
+    assertEquals(abortedBySnapshot, true);
+  } finally {
+    inbox2.stop();
+  }
 });

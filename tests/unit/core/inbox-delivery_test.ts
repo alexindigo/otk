@@ -63,3 +63,25 @@ Deno.test("legacy replay preserves the baseline and replaces a bounded overflowi
   assertEquals(delivery.pull(), undefined);
   assertEquals(counts().watched, 0);
 });
+
+Deno.test("needsRebaseline tracks suffix overflow until a fresh baseline lands", () => {
+  const { delivery, counts } = fixture(false);
+  assertEquals(delivery.needsRebaseline, false);
+  delivery.offer(["baseline"], true);
+  assertEquals(delivery.needsRebaseline, false);
+  delivery.offer(["X".repeat(4 * INBOX_PACKET_BYTES + 1)], false);
+  assertEquals(delivery.needsRebaseline, true);
+  // Pulling drains the baseline and triggers rebaseline; needsRebaseline stays
+  // true until a fresh baseline is offered.
+  assertEquals(delivery.pull(), { packet: "baseline", more: true });
+  assertEquals(delivery.pull(), undefined);
+  assertEquals(counts().recovery, 1);
+  assertEquals(delivery.needsRebaseline, true);
+  // Non-baseline offers are dropped while needsRebaseline is true.
+  delivery.offer(["dropped-patch"], false);
+  assertEquals(delivery.needsRebaseline, true);
+  // Offering a fresh baseline clears needsRebaseline atomically.
+  delivery.offer(["fresh-baseline"], true);
+  assertEquals(delivery.needsRebaseline, false);
+  assertEquals(delivery.pull(), { packet: "fresh-baseline", more: false });
+});

@@ -34,6 +34,11 @@ export class InboxDelivery {
     },
   ) {}
 
+  /** True while the suffix queue has overflowed and waits for a fresh baseline offer. */
+  get needsRebaseline(): boolean {
+    return this.#recover;
+  }
+
   offer(segments: InboxWire, baseline: boolean, sent?: () => void): void {
     if (this.#closed) return;
     if (baseline) {
