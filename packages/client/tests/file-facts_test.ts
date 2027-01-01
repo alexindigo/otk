@@ -217,3 +217,79 @@ Deno.test("unknown and transport failures stay quiet and can be redemanded; meth
   await f.flush();
   assertEquals(f.calls.length, 3);
 });
+
+Deno.test("invalidateRoots re-fetches outside/missing images and none/absent stats without re-fetching loaded images", async () => {
+  const f = fixture();
+  let imageAllowed = false;
+  let statPreview: "none" | "image" = "none";
+  f.images((paths) =>
+    paths.map((path) =>
+      path === "good.png" || imageAllowed
+        ? picture(path)
+        : { path, status: "unavailable", reason: "outside" }
+    )
+  );
+  f.answer((paths) =>
+    paths.map((path) =>
+      path === "ready.txt" ? found(path) : {
+        path,
+        status: "file",
+        resolved: `/${path}`,
+        size: 10,
+        preview: statPreview,
+      }
+    )
+  );
+
+  const loadedImg = f.facts.image("s", "good.png");
+  const blockedImg = f.facts.image("s", "outside.png");
+  const readyStat = f.facts.fact("s", "ready.txt");
+  const blockedStat = f.facts.fact("s", "outside.png");
+  await f.flush();
+
+  assertEquals(loadedImg()?.status, "image");
+  assertEquals(blockedImg(), {
+    path: "outside.png",
+    status: "unavailable",
+    reason: "outside",
+  });
+  assertEquals(readyStat()?.status, "file");
+  assertEquals(
+    blockedStat()?.status === "file" ? blockedStat() : undefined,
+    {
+      path: "outside.png",
+      status: "file",
+      resolved: "/outside.png",
+      size: 10,
+      preview: "none",
+    },
+  );
+  assertEquals(f.imageCalls.length, 1);
+  assertEquals(f.calls.length, 1);
+
+  imageAllowed = true;
+  statPreview = "image";
+  f.facts.invalidateRoots();
+  await f.flush();
+
+  assertEquals(f.imageCalls, [
+    { sessionID: "s", paths: ["good.png", "outside.png"] },
+    { sessionID: "s", paths: ["outside.png"] },
+  ]);
+  assertEquals(f.calls, [
+    { sessionID: "s", paths: ["ready.txt", "outside.png"] },
+    { sessionID: "s", paths: ["outside.png"] },
+  ]);
+  assertEquals(loadedImg()?.status, "image");
+  assertEquals(blockedImg()?.status, "image");
+  const refreshedStat = blockedStat();
+  assertEquals(
+    refreshedStat?.status === "file" ? refreshedStat.preview : undefined,
+    "image",
+  );
+
+  loadedImg.release();
+  blockedImg.release();
+  readyStat.release();
+  blockedStat.release();
+});

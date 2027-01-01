@@ -374,6 +374,12 @@ export class ProjectPrograms {
         : undefined);
     return id ? { kind: "project", id } : other;
   }
+  programForDirectory(user: string, directory: string): string | undefined {
+    const scope = this.placementScope(user, { directory });
+    return scope.kind === "project"
+      ? this.frame(user).members[scope.id]?.program
+      : undefined;
+  }
   desiredExecution(user: string, input: PlacementScope): DesiredExecution {
     const scope = this.placementScope(user, input);
     return resolveExecution(

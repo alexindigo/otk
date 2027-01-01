@@ -10,7 +10,11 @@ import {
   OperationFailure,
 } from "@otk/protocol";
 import { ImageRoots } from "../../../core/files/image-roots.ts";
-import { LocalFiles } from "../../../core/files/local-files.ts";
+import {
+  LocalFiles,
+  mapContainerPath,
+  mapContainerRoots,
+} from "../../../core/files/local-files.ts";
 
 async function tree(
   test: (
@@ -589,3 +593,326 @@ Deno.test("inline dimensions use raster headers and oriented JPEG dimensions", (
       ],
     );
   }));
+
+Deno.test("mapContainerPath and mapContainerRoots map unmounted container HOME while keeping bind mounts on host", () => {
+  const home = "/home/user";
+  const mapping = {
+    privateHome: "/home/user/.local/share/otk/instances/p-abc/home",
+    mounts: ["/home/user/Projects/otk", "/home/user/Documents"],
+  };
+  assertEquals(
+    mapContainerPath(
+      "/home/user/.cache/agent/tmp/agent/images/ses_1/shot.webp",
+      home,
+      mapping,
+    ),
+    "/home/user/.local/share/otk/instances/p-abc/home/.cache/agent/tmp/agent/images/ses_1/shot.webp",
+  );
+  assertEquals(
+    mapContainerPath("/home/user/Projects/otk/docs/a.png", home, mapping),
+    "/home/user/Projects/otk/docs/a.png",
+  );
+  assertEquals(
+    mapContainerPath("/var/data/shared/a.png", home, mapping),
+    "/var/data/shared/a.png",
+  );
+  assertEquals(
+    mapContainerPath("/home/user", home, mapping),
+    "/home/user/.local/share/otk/instances/p-abc/home",
+  );
+  assertEquals(
+    mapContainerPath("/home/user/.cache/a.png", home, undefined),
+    "/home/user/.cache/a.png",
+  );
+  assertEquals(
+    mapContainerRoots(
+      [
+        "/home/user/Projects/otk",
+        "/home/user/.cache/agent/tmp/agent/images/ses_1",
+        "/home/user/.cache/agent/tmp/agent/images/ses_1",
+      ],
+      home,
+      mapping,
+    ),
+    [
+      "/home/user/Projects/otk",
+      "/home/user/.local/share/otk/instances/p-abc/home/.cache/agent/tmp/agent/images/ses_1",
+    ],
+  );
+});
+
+Deno.test("resolveGrantFolder normalizes parent folders and rejects root, credentials, and deny paths", () =>
+  tree(async ({ root, home, work, files }) => {
+    await Deno.mkdir(join(home, ".ssh"), { recursive: true });
+    await Deno.mkdir(join(home, "Downloads"), { recursive: true });
+    await Deno.symlink("/", join(root, "root-alias"));
+
+    assertEquals(
+      await files.resolveGrantFolder(work, "~/Downloads/shot.png"),
+      join(home, "Downloads"),
+    );
+    assertEquals(
+      await files.resolveGrantFolder(
+        work,
+        toFileUrl(join(home, "Downloads/shot.png")).href,
+      ),
+      join(home, "Downloads"),
+    );
+    assertEquals(
+      await files.resolveGrantFolder(work, "sub/shot.png"),
+      join(work, "sub"),
+    );
+    assertEquals(
+      await files.resolveGrantFolder(
+        work,
+        "~/.cache/agent/tmp/agent/images/ses_123/shot.png",
+      ),
+      join(home, ".cache/agent/tmp/agent/images/ses_123"),
+    );
+
+    for (
+      const blocked of [
+        "/root.png",
+        join(root, "root-alias/pic.png"),
+        "~/.ssh/key.png",
+        "~/state/secret.png",
+      ]
+    ) {
+      await assertRejects(
+        () => files.resolveGrantFolder(work, blocked),
+        OperationFailure,
+        undefined,
+        blocked,
+      );
+    }
+  }));
+
+Deno.test("scoped grants and container privateHome enforce identical roots across stat, imageFacts, imageBytes, fileBytes, and preview", async () => {
+  const root = await Deno.makeTempDir();
+  const home = join(root, "home");
+  const work = join(home, "Projects/app");
+  const privateHome = join(root, "container-data/p-1/home");
+  const deny = join(home, "state");
+  try {
+    await Deno.mkdir(work, { recursive: true });
+    await Deno.mkdir(deny, { recursive: true });
+    const cacheDir = ".cache/agent/tmp/agent/images/ses_c1";
+    await Deno.mkdir(join(privateHome, cacheDir), { recursive: true });
+    await Deno.writeFile(join(privateHome, cacheDir, "shot.png"), testPng());
+    await Deno.writeFile(join(privateHome, cacheDir, ".hidden.png"), testPng());
+    await Deno.mkdir(join(privateHome, ".ssh"), { recursive: true });
+    await Deno.writeFile(join(privateHome, ".ssh/key.png"), testPng());
+
+    const grantedBySession = new Map<string, string[]>();
+    const roots = new ImageRoots({
+      home,
+      templates: ["{checkouts}"],
+      identity: {
+        topology: () => undefined,
+        topologies: () => [],
+        availability: () => undefined,
+      },
+      grants: {
+        rootsFor: ({ sessionID }) =>
+          (sessionID && grantedBySession.get(sessionID)) || [],
+      },
+    });
+    const files = new LocalFiles({
+      home,
+      deny: [deny],
+      roots,
+      containerHome: (id) =>
+        id === "ses_c1" ? { privateHome, mounts: [work] } : undefined,
+    });
+
+    const logicalImage = join(home, cacheDir, "shot.png");
+    const logicalHidden = join(home, cacheDir, ".hidden.png");
+
+    // Blocked before grant
+    assertEquals(
+      (await files.imageFacts(
+        work,
+        [logicalImage],
+        imageLimits,
+        undefined,
+        "ses_c1",
+      ))[0],
+      { path: logicalImage, status: "unavailable", reason: "outside" },
+    );
+    assertEquals(
+      await files.preview(work, logicalImage, undefined, "ses_c1"),
+      { kind: "unavailable", reason: "outside" },
+    );
+    assertEquals(
+      await files.fileBytes(
+        work,
+        logicalImage,
+        imageLimits,
+        undefined,
+        false,
+        "ses_c1",
+      ),
+      { reason: "outside" },
+    );
+
+    // Grant parent folder for ses_c1
+    const folder = await files.resolveGrantFolder(work, logicalImage, "ses_c1");
+    assertEquals(folder, join(home, cacheDir));
+    grantedBySession.set("ses_c1", [folder]);
+
+    // Allowed for ses_c1 across all 5 surfaces
+    const [imgFact] = await files.imageFacts(
+      work,
+      [logicalImage],
+      imageLimits,
+      undefined,
+      "ses_c1",
+    );
+    assertEquals(imgFact.status, "image");
+    const imgBytes = await files.imageBytes(
+      work,
+      logicalImage,
+      imageLimits,
+      undefined,
+      "ses_c1",
+    );
+    assert("bytes" in imgBytes);
+    const fileRes = await files.fileBytes(
+      work,
+      logicalImage,
+      imageLimits,
+      undefined,
+      false,
+      "ses_c1",
+    );
+    assert("bytes" in fileRes);
+    const previewRes = await files.preview(
+      work,
+      logicalImage,
+      undefined,
+      "ses_c1",
+    );
+    assertEquals(previewRes.kind, "image");
+    const [statFact] = await files.stat(
+      work,
+      [logicalImage],
+      undefined,
+      "ses_c1",
+    );
+    assert(statFact.status === "file");
+    assertEquals(statFact.preview, "image");
+
+    // Dotfile inside granted dot-segment folder is still denied
+    assertEquals(
+      (await files.imageFacts(
+        work,
+        [logicalHidden],
+        imageLimits,
+        undefined,
+        "ses_c1",
+      ))[0],
+      { path: logicalHidden, status: "unavailable", reason: "denied" },
+    );
+    // Container privateHome credentials still rejected
+    await assertRejects(
+      () =>
+        files.resolveGrantFolder(
+          work,
+          join(home, ".ssh/key.png"),
+          "ses_c1",
+        ),
+      OperationFailure,
+    );
+    // Different session remains outside
+    assertEquals(
+      (await files.imageFacts(
+        work,
+        [logicalImage],
+        imageLimits,
+        undefined,
+        "ses_other",
+      ))[0],
+      { path: logicalImage, status: "unavailable", reason: "outside" },
+    );
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test("resolveRoots rejects symlink-to-root TOCTOU escalation for a granted nonexistent folder", async () => {
+  const root = await Deno.makeTempDir();
+  const home = join(root, "home");
+  const work = join(home, "Projects/app");
+  const outsideDir = join(root, "outside");
+  const outsidePng = join(outsideDir, "secret.png");
+  const deferredFolder = join(root, "deferred-folder");
+  try {
+    await Deno.mkdir(work, { recursive: true });
+    await Deno.mkdir(outsideDir, { recursive: true });
+    await Deno.writeFile(outsidePng, testPng());
+
+    const granted: string[] = [];
+    const roots = new ImageRoots({
+      home,
+      templates: ["{checkouts}"],
+      identity: {
+        topology: () => undefined,
+        topologies: () => [],
+        availability: () => undefined,
+      },
+      grants: {
+        rootsFor: () => granted,
+      },
+    });
+    const files = new LocalFiles({
+      home,
+      deny: [],
+      roots,
+    });
+
+    // Grant succeeds while deferredFolder does not exist yet
+    const folder = await files.resolveGrantFolder(
+      work,
+      join(deferredFolder, "placeholder.png"),
+      "ses_toctou",
+    );
+    assertEquals(folder, deferredFolder);
+    granted.push(folder);
+
+    // Later attacker replaces deferredFolder with a symlink pointing to "/"
+    await Deno.symlink("/", deferredFolder);
+    const escapedPath = join(deferredFolder, outsidePng.replace(/^\/+/, ""));
+
+    assertEquals(
+      (await files.imageFacts(
+        work,
+        [escapedPath],
+        imageLimits,
+        undefined,
+        "ses_toctou",
+      ))[0],
+      { path: escapedPath, status: "unavailable", reason: "outside" },
+    );
+    assertEquals(
+      await files.fileBytes(
+        work,
+        escapedPath,
+        imageLimits,
+        undefined,
+        false,
+        "ses_toctou",
+      ),
+      { reason: "outside" },
+    );
+    assertEquals(
+      await files.preview(work, escapedPath, undefined, "ses_toctou"),
+      { kind: "unavailable", reason: "outside" },
+    );
+    assertEquals(
+      (await files.stat(work, [escapedPath], undefined, "ses_toctou"))[0],
+      { path: escapedPath, status: "absent" },
+    );
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});

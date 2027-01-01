@@ -1090,6 +1090,15 @@ async function eventMatrix(
       directory: `${entry.directory}/not-in-view`,
     }),
   );
+  add(
+    "file.roots.changed",
+    (i) => ({
+      t: "file.roots.changed",
+      scope: "session",
+      scopeID: helper,
+      path: `${entry.directory}/not-in-view-${i}`,
+    }),
+  );
 
   add("digest.progress", (i) => ({
     t: "digest.progress",
@@ -1338,6 +1347,7 @@ async function eventMatrix(
     "signing": true,
     "signing.conflict": true,
     "targets": true,
+    "file.roots.changed": true,
     "plugins.snapshot": true,
     "plugins.controls": true,
     "storage": true,

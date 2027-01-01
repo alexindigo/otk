@@ -174,6 +174,7 @@ export {
 export * from "./features/catalog-snapshots.ts";
 export * from "./features/container-drains.ts";
 export * from "./features/held-transcripts.ts";
+export * from "./features/image-roots.ts";
 export * from "./features/session-directory.ts";
 export * from "./features/provider-signins.ts";
 export {

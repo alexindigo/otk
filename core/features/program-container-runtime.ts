@@ -1039,6 +1039,22 @@ export class ProgramContainerRuntime {
     return !!this.#profileForInstance(id);
   }
 
+  containerHomeMapping(
+    instanceID: string,
+  ): { privateHome: string; mounts: readonly string[] } | undefined {
+    const profile = this.#profileForInstance(instanceID);
+    if (!profile?.privateHome) return undefined;
+    const privateHome = normalizePathValue(profile.privateHome, this.pathPort);
+    if (!privateHome) return undefined;
+    return {
+      privateHome,
+      mounts: this.#effectiveMountPaths(
+        profile.instance.descriptor.id,
+        profile,
+      ),
+    };
+  }
+
   publishTemplateStatus(
     id: string,
     next: ContainerTemplateStatus,

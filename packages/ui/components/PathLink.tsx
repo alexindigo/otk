@@ -43,6 +43,11 @@ export interface FilePathPorts {
   entry?: ServerResources["entry"];
   retainSessionReference?: ServerResources["retainSessionReference"];
   entities?(id: string): EntityStateStore;
+  imageScopeContext?(
+    sidecarId: string,
+    sessionID: string,
+    directory?: string,
+  ): { projectName?: string; programName?: string };
   openMenu(element: HTMLElement): void;
   fail(cause: unknown): void;
 }
