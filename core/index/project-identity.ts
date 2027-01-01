@@ -7,7 +7,7 @@ import {
   type ProjectSeed,
   runServingTurn,
 } from "@otk/harness";
-import { basename, dirname } from "@std/path";
+import { basename, dirname, join } from "@std/path";
 import {
   type ProjectTopology,
   remoteProjectGroup,
@@ -25,6 +25,26 @@ const key = (r: Pick<CheckoutRecord, "source" | "repoID" | "scope">) =>
 const within = (directory: string, root: string) =>
   directory === root ||
   directory.startsWith(root.endsWith("/") ? root : root + "/");
+
+/** Find every roster directory in the same parent folder whose basename is a
+ * dot-separated prefix of `directory`'s basename in O(dots) time. */
+export function dotPrefixRosterCandidates(
+  directory: string,
+  rosterSet: ReadonlySet<string>,
+): string[] {
+  const dir = dirname(directory);
+  const base = basename(directory);
+  const matches: string[] = [];
+  for (
+    let i = base.indexOf(".", 1);
+    i !== -1;
+    i = base.indexOf(".", i + 1)
+  ) {
+    const candidate = join(dir, base.slice(0, i));
+    if (rosterSet.has(candidate)) matches.push(candidate);
+  }
+  return matches;
+}
 
 export interface IdentityChange {
   repos: ReadonlySet<string>;
@@ -1071,7 +1091,7 @@ export class ProjectIdentity {
   }
   evidenceRequest(
     directory: string,
-    roster: readonly string[],
+    roster: readonly string[] | ReadonlySet<string>,
   ): ProjectEvidenceRequest {
     const rows = this.#leaves.get(directory) ?? this.#scopes.get(directory) ??
       [];
@@ -1080,6 +1100,7 @@ export class ProjectIdentity {
         r.source !== gitSource && r.canonicalRoot ? [r.canonicalRoot] : []
       ),
     );
+    const rosterSet = roster instanceof Set ? roster : new Set(roster);
     const candidates = new Set([
       ...canonicals,
       ...rows.flatMap((r) =>
@@ -1087,10 +1108,7 @@ export class ProjectIdentity {
           ? [r.repository]
           : []
       ),
-      ...roster.filter((root) =>
-        dirname(root) === dirname(directory) &&
-        basename(directory).startsWith(basename(root) + ".")
-      ),
+      ...dotPrefixRosterCandidates(directory, rosterSet),
     ]);
     candidates.delete(directory);
     return {

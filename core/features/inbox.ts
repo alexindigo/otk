@@ -1366,7 +1366,9 @@ export class InboxFeature implements FrameSource {
       }));
       // Native affiliation can supply fresh recovery hints without changing
       // rank or aliases. Reconcile the changed inputs, not the route they took.
-      this.#stops.push(identityOwner.listen(() => roster(false)));
+      this.#stops.push(
+        identityOwner.listen((changed) => this.#evidence!.recheck(changed)),
+      );
       roster(true);
     }
     for (const project of this.#projects.values()) {
