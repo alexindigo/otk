@@ -4,7 +4,6 @@ import {
   classifyAdbHostRequest,
   createAdbBrokerProxy,
   encodeAdbFrame,
-  isAdbForwardRemote,
   readAdbBytes,
   readAdbFrame,
   writeAdbBytes,
@@ -15,42 +14,10 @@ import {
   fakeAdbTransportId,
 } from "../../../tests/support/fake-adb.ts";
 
-Deno.test("host forward policy allows only numeric TCP local endpoints", () => {
-  for (
-    const local of [
-      "local:/home/user/file",
-      "localfilesystem:/home/user/file",
-      "localabstract:secret",
-      "localreserved:secret",
-      "tcp:bad",
-      "tcp:-1",
-      "tcp:65536",
-    ]
-  ) {
-    for (
-      const subcommand of [
-        `forward:${local};tcp:1`,
-        `forward:norebind:${local};tcp:1`,
-        `killforward:${local}`,
-      ]
-    ) {
-      assertEquals(
-        classifyAdbHostRequest(`host-serial:A:${subcommand}`, new Set(["A"]))
-          .action,
-        "deny",
-        subcommand,
-      );
-    }
-  }
-  assertEquals(
-    classifyAdbHostRequest("host-serial:A:forward:tcp:1;tcp:2", new Set(["A"]))
-      .action,
-    "allow-forward",
-  );
-});
-
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();
+const forwardingDenied =
+  "ADB host port forwarding is not allowed by OTK broker";
 
 async function exchange(path: string, command: string): Promise<string> {
   const conn = await Deno.connect({ transport: "unix", path });
@@ -72,11 +39,19 @@ async function drain(conn: Deno.Conn): Promise<string> {
   }
 }
 
-function resolvedPort(response: string): number {
-  assert(response.startsWith("OKAYOKAY"), response);
-  const size = parseInt(response.slice(8, 12), 16);
-  assertEquals(response.length, 12 + size);
-  return Number(response.slice(12));
+async function select(
+  conn: Deno.Conn,
+  serial: string,
+  modern: boolean,
+): Promise<void> {
+  await writeAdbBytes(
+    conn,
+    encodeAdbFrame(
+      modern ? `host:tport:serial:${serial}` : `host:transport:${serial}`,
+    ),
+  );
+  assertEquals(decoder.decode(await readAdbBytes(conn, 4)), "OKAY");
+  if (modern) assertEquals(await readAdbBytes(conn, 8), fakeAdbTransportId);
 }
 
 async function selectedExchange(
@@ -87,14 +62,7 @@ async function selectedExchange(
 ): Promise<string> {
   const conn = await Deno.connect({ transport: "unix", path });
   try {
-    await writeAdbBytes(
-      conn,
-      encodeAdbFrame(
-        modern ? `host:tport:serial:${serial}` : `host:transport:${serial}`,
-      ),
-    );
-    assertEquals(decoder.decode(await readAdbBytes(conn, 4)), "OKAY");
-    if (modern) assertEquals(await readAdbBytes(conn, 8), fakeAdbTransportId);
+    await select(conn, serial, modern);
     await writeAdbBytes(conn, encodeAdbFrame(command));
     return await drain(conn);
   } finally {
@@ -102,402 +70,131 @@ async function selectedExchange(
   }
 }
 
-Deno.test("native-shaped post-select forward mutations share broker ownership in legacy and modern handshakes", async () => {
-  const root = await Deno.makeTempDir({ prefix: "adb-native-" });
-  const server = new FakeAdbServer();
-  const proxy = await createAdbBrokerProxy({
-    socketPath: root + "/a",
-    resolveAllowedDevices: () =>
-      ["A", "B"].map((serial) => ({ serial, adbPort: server.port })),
-  });
-  try {
-    for (const modern of [false, true]) {
-      const port = resolvedPort(
-        await selectedExchange(
-          root + "/a",
-          "A",
-          modern,
-          "host:forward:tcp:0;tcp:7",
-        ),
-      );
-      const client = await Deno.connect({ hostname: "127.0.0.1", port });
-      try {
-        await writeAdbBytes(client, encoder.encode("native payload"));
-        assertEquals(
-          decoder.decode(await readAdbBytes(client, 14)),
-          "native payload",
-        );
-        for (
-          const command of [
-            "host:forward:localfilesystem:/host;tcp:7",
-            "host:forward:tcp:0;host:kill",
-            "host:forward:tcp:0;reverse:tcp:1",
-            "host:killforward:tcp:65536",
-            "host:kill",
-            "host:transport:B",
-            "host-serial:B:forward:tcp:0;tcp:7",
-            "HOST:forward:tcp:0;tcp:7",
-            "host:killforward-all",
-          ]
-        ) {
-          const result = await selectedExchange(
-            root + "/a",
-            "A",
-            modern,
-            command,
-          );
-          assert(result.startsWith("FAIL"), command);
-          assertEquals(
-            result.length,
-            8 + parseInt(result.slice(4, 8), 16),
-            command,
-          );
-        }
-        for (
-          const command of [
-            `host:forward:tcp:${port};tcp:9`,
-            `host:killforward:tcp:${port}`,
-          ]
-        ) {
-          assert(
-            (await selectedExchange(root + "/a", "B", modern, command))
-              .startsWith("FAIL"),
-          );
-        }
-        assertEquals(
-          await selectedExchange(
-            root + "/a",
-            "A",
-            modern,
-            `host:killforward:tcp:${port}`,
-          ),
-          "OKAYOKAY",
-        );
-        assertEquals(await client.read(new Uint8Array(1)), null);
-        await assertRejects(() =>
-          Deno.connect({ hostname: "127.0.0.1", port })
-        );
-      } finally {
-        closeFake(client);
-      }
-    }
-    assert(
-      server.requests.every((command) =>
-        [
-          "host:transport:A",
-          "host:transport:B",
-          "host:tport:serial:A",
-          "host:tport:serial:B",
-          "tcp:7",
-        ].includes(command)
-      ),
-    );
-  } finally {
-    await proxy.close();
-    await server.close();
-    await Deno.remove(root, { recursive: true });
-  }
-});
-
-function interruptedReplyListener(
+async function openService(
   path: string,
-  writes: string[],
-): Deno.UnixListener {
-  const listener = Deno.listen({ transport: "unix", path });
-  return new Proxy(listener, {
-    get(target, key) {
-      if (key === Symbol.asyncIterator) {
-        return async function* () {
-          for await (const conn of target) {
-            let count = 0;
-            yield new Proxy(conn, {
-              get(socket, property) {
-                if (property === "write") {
-                  return (bytes: Uint8Array) => {
-                    if (++count === 2) {
-                      return Promise.reject(
-                        new Error("fixture response write failed"),
-                      );
-                    }
-                    const data = count === 1 ? bytes.subarray(0, 4) : bytes;
-                    writes.push(decoder.decode(data));
-                    return socket.write(data);
-                  };
-                }
-                const value = Reflect.get(socket, property, socket);
-                return typeof value === "function" ? value.bind(socket) : value;
-              },
-            });
-          }
-        };
-      }
-      const value = Reflect.get(target, key, target);
-      return typeof value === "function" ? value.bind(target) : value;
-    },
-  });
+  serial: string,
+  modern: boolean,
+  service: string,
+): Promise<Deno.Conn> {
+  const conn = await Deno.connect({ transport: "unix", path });
+  try {
+    await select(conn, serial, modern);
+    await writeAdbBytes(conn, encodeAdbFrame(service));
+    assertEquals(decoder.decode(await readAdbBytes(conn, 4)), "OKAY");
+    return conn;
+  } catch (error) {
+    closeFake(conn);
+    throw error;
+  }
 }
 
-Deno.test("owned-forward response write failure never appends FAIL after success begins", async () => {
-  const root = await Deno.makeTempDir({ prefix: "adb-reply-" });
-  const writes: string[] = [];
-  const proxy = await createAdbBrokerProxy({
-    socketPath: root + "/a",
-    resolveAllowedDevices: () => [{ serial: "A" }],
-    listen: (path) => interruptedReplyListener(path, writes),
-  });
-  try {
-    assertEquals(
-      await exchange(root + "/a", "host-serial:A:forward:tcp:0;tcp:7"),
-      "OKAY",
-    );
-    assertEquals(writes, ["OKAY"]);
-  } finally {
-    await proxy.close();
-    await Deno.remove(root, { recursive: true });
-  }
-});
+function assertDenied(
+  response: string,
+  command: string,
+  reason?: string,
+): void {
+  assert(response.startsWith("FAIL"), command);
+  assertEquals(
+    response.length,
+    8 + parseInt(response.slice(4, 8), 16),
+    command,
+  );
+  if (reason) assertEquals(response.slice(8), reason, command);
+}
 
-Deno.test("forward remote allowlist accepts device endpoints only", () => {
+function forwardingCommands(): string[] {
+  const commands = [
+    "forward",
+    "killforward",
+    "list-forward",
+    "killforward-all",
+  ];
   for (
-    const remote of [
+    const local of [
       "tcp:0",
       "tcp:65535",
-      "local:socket",
+      "tcp:65536",
+      "tcp:-1",
+      "tcp:bad",
+      "local:/host/file",
+      "localfilesystem:/host/file",
       "localabstract:name",
       "localreserved:name",
-      "localfilesystem:/data/local/tmp/socket",
+    ]
+  ) {
+    commands.push(
+      `forward:${local};tcp:7`,
+      `forward:norebind:${local};tcp:7`,
+      `killforward:${local}`,
+    );
+  }
+  for (
+    const remote of [
+      "localabstract:name",
       "jdwp:123",
       "dev:/dev/foo",
       "dev-raw:/dev/foo",
       "vsock:3:1234",
-    ]
-  ) assert(isAdbForwardRemote(remote), remote);
-  for (
-    const remote of [
-      "",
-      "tcp:-1",
-      "tcp:65536",
-      "tcp:localhost:22",
-      "dev-raw:",
-      "dev-raw:/dev/foo\n",
-      "local:",
-      "jdwp:1x",
-      "vsock:1:4294967296",
       "host:kill",
       "HOST:version",
-      "reverse:forward:tcp:1;tcp:2",
-      "ReVeRsE:list-forward",
-      "tcp:1\n",
-      "unknown:foo",
+      "reverse:forward:tcp:7;tcp:22",
+      "tcp:65536",
+      "",
     ]
-  ) {
-    assertEquals(isAdbForwardRemote(remote), false, remote);
-  }
-});
+  ) commands.push(`forward:tcp:0;${remote}`);
+  return commands;
+}
 
-Deno.test("owned forwards isolate proxies and serials, preserve external sockets and relay real TCP payloads", async () => {
-  const root = await Deno.makeTempDir({ prefix: "a-" });
-  const server = new FakeAdbServer();
-  const external = Deno.listen({ hostname: "127.0.0.1", port: 0 });
-  const devices = () =>
-    ["A", "B"].map((serial) => ({ serial, adbPort: server.port }));
-  const a = await createAdbBrokerProxy({
-    socketPath: root + "/a",
-    resolveAllowedDevices: devices,
-  });
-  const b = await createAdbBrokerProxy({
-    socketPath: root + "/b",
-    resolveAllowedDevices: devices,
-  });
-  const streams: Deno.Conn[] = [];
-  try {
-    const port = resolvedPort(
-      await exchange(root + "/a", "host-serial:A:forward:tcp:0;tcp:7"),
-    );
-    assert(port > 0);
-    const inventory = await exchange(root + "/a", "host:list-forward");
-    assert(inventory.endsWith(`A tcp:${port} tcp:7\n`));
-    assertEquals(await exchange(root + "/b", "host:list-forward"), "OKAY0000");
-    assertEquals(
-      await exchange(root + "/a", "host-serial:B:list-forward"),
-      "OKAY0000",
-    );
-    for (const [path, serial] of [[root + "/a", "B"], [root + "/b", "A"]]) {
-      for (
-        const command of [
-          `killforward:tcp:${port}`,
-          `forward:tcp:${port};tcp:8`,
-        ]
-      ) {
-        assert(
-          (await exchange(path, `host-serial:${serial}:${command}`)).startsWith(
-            "FAIL",
-          ),
-        );
-      }
-    }
-    const externalPort = external.addr.port;
-    for (
-      const command of [
-        `killforward:tcp:${externalPort}`,
-        `forward:tcp:${externalPort};tcp:9`,
-      ]
-    ) {
-      assert(
-        (await exchange(root + "/a", `host-serial:A:${command}`)).startsWith(
-          "FAIL",
-        ),
-      );
-    }
-    const externalClient = await Deno.connect({
-      hostname: "127.0.0.1",
-      port: externalPort,
-    });
-    streams.push(externalClient);
-    const externalPeer = await external.accept();
-    streams.push(externalPeer);
-    await writeAdbBytes(externalPeer, encoder.encode("external survives"));
-    assertEquals(
-      decoder.decode(await readAdbBytes(externalClient, 17)),
-      "external survives",
-    );
-    const first = await Deno.connect({ hostname: "127.0.0.1", port });
-    streams.push(first);
-    await writeAdbBytes(first, encoder.encode("first"));
-    assertEquals(decoder.decode(await readAdbBytes(first, 5)), "first");
-    assert(server.requests.includes("tcp:7"));
-    assert(
-      (await exchange(
-        root + "/a",
-        `host-serial:A:forward:norebind:tcp:${port};tcp:8`,
-      )).startsWith("FAIL"),
-    );
-    assertEquals(
-      resolvedPort(
-        await exchange(root + "/a", `host-serial:A:forward:tcp:${port};tcp:8`),
-      ),
-      port,
-    );
-    const second = await Deno.connect({ hostname: "127.0.0.1", port });
-    streams.push(second);
-    await writeAdbBytes(second, encoder.encode("second"));
-    assertEquals(decoder.decode(await readAdbBytes(second, 6)), "second");
-    assert(server.requests.includes("tcp:8"));
-    await writeAdbBytes(first, encoder.encode("old stream"));
-    assertEquals(decoder.decode(await readAdbBytes(first, 10)), "old stream");
-    assertEquals(
-      await exchange(root + "/a", `host-serial:A:killforward:tcp:${port}`),
-      "OKAYOKAY",
-    );
-    assertEquals(await first.read(new Uint8Array(1)), null);
-    assertEquals(await second.read(new Uint8Array(1)), null);
-    await assertRejects(() => Deno.connect({ hostname: "127.0.0.1", port }));
-    assertEquals(await exchange(root + "/a", "host:list-forward"), "OKAY0000");
-    assert(
-      !server.requests.some((command) =>
-        /(?:list-forward|:forward:|killforward)/.test(command)
-      ),
-    );
-  } finally {
-    streams.forEach(closeFake);
-    closeFake(external);
-    await a.close();
-    await b.close();
-    await server.close();
-    await Deno.remove(root, { recursive: true });
-  }
-});
+function forwardingRequests(): string[] {
+  return [
+    "",
+    "host:",
+    "host-any:",
+    "host-usb:",
+    "host:any:",
+    "host-serial:A:",
+    "host-serial:B:",
+    "host-serial:net:5555:",
+  ].flatMap((prefix) =>
+    forwardingCommands().flatMap((command) => [
+      prefix + command,
+      (prefix + command).toUpperCase(),
+    ])
+  );
+}
 
-Deno.test("forward revoke, endpoint change and close retire listeners and active sockets immediately", async () => {
-  for (const reason of ["revoke", "endpoint", "close"]) {
-    const root = await Deno.makeTempDir({ prefix: "a-" });
-    const server = new FakeAdbServer();
-    let devices = [{ serial: "A", adbPort: server.port }];
-    let changed = () => {};
-    const proxy = await createAdbBrokerProxy({
-      socketPath: root + "/a",
-      resolveAllowedDevices: () => devices,
-      subscribeGrants(listener) {
-        changed = listener;
-        return () => {};
-      },
-    });
-    let client: Deno.Conn | undefined;
-    try {
-      const port = resolvedPort(
-        await exchange(root + "/a", "host-serial:A:forward:tcp:0;tcp:9"),
-      );
-      client = await Deno.connect({ hostname: "127.0.0.1", port });
-      await writeAdbBytes(client, encoder.encode("ready"));
-      assertEquals(decoder.decode(await readAdbBytes(client, 5)), "ready");
-      const count = server.requests.length;
-      if (reason === "close") await proxy.close();
-      else {
-        devices = reason === "revoke"
-          ? []
-          : [{ serial: "A", adbPort: server.port + 1 }];
-        changed();
-      }
-      assertEquals(await client.read(new Uint8Array(1)), null);
-      await assertRejects(() => Deno.connect({ hostname: "127.0.0.1", port }));
-      assertEquals(server.requests.length, count);
-      if (reason !== "close") {
-        assertEquals(
-          await exchange(root + "/a", "host:list-forward"),
-          "OKAY0000",
-        );
-      }
-    } finally {
-      if (client) closeFake(client);
-      await proxy.close();
-      await server.close();
-      await Deno.remove(root, { recursive: true });
-    }
-  }
-});
-
-Deno.test("forward endpoint denials happen before any upstream I/O", async () => {
+Deno.test("all initial forward/list/remove forms deny before any upstream I/O", async () => {
   const root = await Deno.makeTempDir({ prefix: "a-" });
   let connects = 0;
   const proxy = await createAdbBrokerProxy({
     socketPath: root + "/a",
-    resolveAllowedDevices: () => [{ serial: "A" }],
+    resolveAllowedDevices: () => [{ serial: "A" }, { serial: "net:5555" }],
     connectUpstream() {
       connects++;
       return Promise.reject(new Error("must not connect"));
     },
   });
   try {
-    for (
-      const local of [
-        "local:/host/file",
-        "localfilesystem:/host/file",
-        "localabstract:name",
-        "localreserved:name",
-      ]
-    ) {
-      for (
-        const command of [`forward:${local};tcp:7`, `killforward:${local}`]
-      ) {
-        assert(
-          (await exchange(root + "/a", `host-serial:A:${command}`)).startsWith(
-            "FAIL",
-          ),
-        );
-      }
+    for (const command of forwardingRequests()) {
+      const verdict = classifyAdbHostRequest(
+        command,
+        new Set(["A", "net:5555"]),
+      );
+      assertEquals(verdict.action, "deny", command);
+      const reason = command.startsWith("host-serial:B:") ||
+          command.startsWith("HOST-SERIAL:")
+        ? undefined
+        : forwardingDenied;
+      assertDenied(await exchange(root + "/a", command), command, reason);
     }
     for (
-      const remote of [
-        "host:kill",
-        "HOST:version",
-        "reverse:forward:tcp:7;tcp:22",
-        "tcp:65536",
+      const command of [
+        "reverse:forward:tcp:1;tcp:2",
+        "reverse:list-forward",
+        "reverse:killforward:tcp:1",
       ]
     ) {
-      assert(
-        (await exchange(root + "/a", `host-serial:A:forward:tcp:0;${remote}`))
-          .startsWith("FAIL"),
-      );
+      assertDenied(await exchange(root + "/a", command), command);
     }
     assertEquals(connects, 0);
   } finally {
@@ -506,31 +203,238 @@ Deno.test("forward endpoint denials happen before any upstream I/O", async () =>
   }
 });
 
-Deno.test("owned-forward stdin EOF drains delayed device output before closing", async () => {
+Deno.test("legacy and modern selected sockets deny every forward form before upstream service I/O", async () => {
   const root = await Deno.makeTempDir({ prefix: "a-" });
   const server = new FakeAdbServer();
   const proxy = await createAdbBrokerProxy({
     socketPath: root + "/a",
     resolveAllowedDevices: () => [{ serial: "A", adbPort: server.port }],
   });
-  let client: Deno.Conn | undefined;
   try {
-    const port = resolvedPort(
-      await exchange(
-        root + "/a",
-        "host-serial:A:forward:tcp:0;localabstract:echo-delayed",
-      ),
-    );
-    client = await Deno.connect({ hostname: "127.0.0.1", port });
-    await client.closeWrite();
-    assertEquals(await drain(client), "after-stdin-eof");
-    assert(server.requests.includes("host:transport:A"));
-    assert(server.requests.includes("localabstract:echo-delayed"));
+    for (const modern of [false, true]) {
+      const selection = modern ? "host:tport:serial:A" : "host:transport:A";
+      for (
+        const command of [
+          ...forwardingRequests(),
+          "host:kill",
+          "host:transport:B",
+          "HOST:version",
+        ]
+      ) {
+        const before = server.requests.length;
+        const reason = /^host-serial:/i.test(command)
+          ? undefined
+          : /^(?:host:kill$|host:transport:|HOST:version$)/.test(command)
+          ? undefined
+          : forwardingDenied;
+        assertDenied(
+          await selectedExchange(root + "/a", "A", modern, command),
+          command,
+          reason,
+        );
+        assertEquals(server.requests.slice(before), [selection], command);
+      }
+    }
+    assertEquals(server.unexpectedRequests, []);
   } finally {
-    if (client) closeFake(client);
     await proxy.close();
     await server.close();
     await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test("fake daemon records and rejects unexpected host and selected mutations", async () => {
+  const server = new FakeAdbServer();
+  const command = "host-serial:A:forward:tcp:0;tcp:7";
+  try {
+    for (const modern of [undefined, false, true]) {
+      const conn = await Deno.connect({
+        hostname: "127.0.0.1",
+        port: server.port,
+      });
+      try {
+        if (modern !== undefined) await select(conn, "A", modern);
+        await writeAdbBytes(conn, encodeAdbFrame(command));
+        assertDenied(await drain(conn), command, "Unexpected fake ADB request");
+      } finally {
+        closeFake(conn);
+      }
+    }
+    assertEquals(server.unexpectedRequests, [command, command, command]);
+  } finally {
+    await server.close();
+  }
+});
+
+Deno.test("colon serial metadata/features remain valid while actual forwarding subcommands deny", async () => {
+  const root = await Deno.makeTempDir({ prefix: "a-" });
+  const server = new FakeAdbServer();
+  const serials = [
+    "net:forward:alias",
+    "net:killforward:alias",
+    "net:list-forward:alias",
+  ];
+  const proxy = await createAdbBrokerProxy({
+    socketPath: root + "/a",
+    resolveAllowedDevices: () =>
+      serials.map((serial) => ({ serial, adbPort: server.port })),
+  });
+  try {
+    const allowed = new Set([...serials, "net"]);
+    for (const serial of serials) {
+      for (
+        const service of [
+          "get-state",
+          "get-serialno",
+          "get-devpath",
+          "features",
+        ]
+      ) {
+        const command = `host-serial:${serial}:${service}`;
+        assertEquals(classifyAdbHostRequest(command, allowed), {
+          action: "allow-forward",
+          serial,
+          rewritten: command,
+        });
+        assertEquals(
+          await exchange(root + "/a", command),
+          service === "get-state"
+            ? "OKAY0006device"
+            : service === "features"
+            ? "OKAY000cshell_v2,cmd"
+            : "OKAY00040029",
+        );
+        assertEquals(server.requests.at(-1), command);
+      }
+      for (
+        const service of [
+          "forward:tcp:0;tcp:7",
+          "killforward:tcp:1",
+          "list-forward",
+          "killforward-all",
+        ]
+      ) {
+        const command = `host-serial:${serial}:${service}`;
+        const before = server.requests.length;
+        assertEquals(classifyAdbHostRequest(command, allowed), {
+          action: "deny",
+          reason: forwardingDenied,
+        });
+        assertDenied(
+          await exchange(root + "/a", command),
+          command,
+          forwardingDenied,
+        );
+        assertEquals(server.requests.length, before);
+      }
+    }
+    assertEquals(server.unexpectedRequests, []);
+  } finally {
+    await proxy.close();
+    await server.close();
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test("direct private-socket TCP and device services relay binary bytes in both handshakes", async () => {
+  const root = await Deno.makeTempDir({ prefix: "a-" });
+  const server = new FakeAdbServer();
+  const proxy = await createAdbBrokerProxy({
+    socketPath: root + "/a",
+    resolveAllowedDevices: () => [{ serial: "A", adbPort: server.port }],
+  });
+  const payload = Uint8Array.from({ length: 65539 }, (_, index) => index % 256);
+  try {
+    for (const modern of [false, true]) {
+      for (const service of ["tcp:7", "jdwp:123", "localabstract:echo"]) {
+        const client = await openService(root + "/a", "A", modern, service);
+        try {
+          await writeAdbBytes(client, payload);
+          assertEquals(await readAdbBytes(client, payload.length), payload);
+          await client.closeWrite();
+          assertEquals(await client.read(new Uint8Array(1)), null);
+        } finally {
+          closeFake(client);
+        }
+      }
+    }
+    assertEquals(server.unexpectedRequests, []);
+  } finally {
+    await proxy.close();
+    await server.close();
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test("direct TCP stdin EOF drains delayed device output before closing", async () => {
+  const root = await Deno.makeTempDir({ prefix: "a-" });
+  const server = new FakeAdbServer();
+  const proxy = await createAdbBrokerProxy({
+    socketPath: root + "/a",
+    resolveAllowedDevices: () => [{ serial: "A", adbPort: server.port }],
+  });
+  try {
+    for (const modern of [false, true]) {
+      const client = await openService(root + "/a", "A", modern, "tcp:8");
+      try {
+        await client.closeWrite();
+        assertEquals(await drain(client), "after-stdin-eof");
+      } finally {
+        closeFake(client);
+      }
+    }
+    assert(server.requests.includes("tcp:8"));
+  } finally {
+    await proxy.close();
+    await server.close();
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test("direct TCP revoke, endpoint change and close retire idle streams without upstream mutation", async () => {
+  for (const modern of [false, true]) {
+    for (const reason of ["revoke", "endpoint", "close"]) {
+      const root = await Deno.makeTempDir({ prefix: "a-" });
+      const server = new FakeAdbServer();
+      let devices = [{ serial: "A", adbPort: server.port }];
+      let changed = () => {};
+      const proxy = await createAdbBrokerProxy({
+        socketPath: root + "/a",
+        resolveAllowedDevices: () => devices,
+        subscribeGrants(listener) {
+          changed = listener;
+          return () => {};
+        },
+      });
+      let client: Deno.Conn | undefined;
+      try {
+        client = await openService(root + "/a", "A", modern, "tcp:7");
+        await writeAdbBytes(client, encoder.encode("ready"));
+        assertEquals(decoder.decode(await readAdbBytes(client, 5)), "ready");
+        const before = [...server.requests];
+        if (reason === "close") await proxy.close();
+        else {
+          devices = reason === "revoke"
+            ? []
+            : [{ serial: "A", adbPort: server.port + 1 }];
+          changed();
+        }
+        assertEquals(await client.read(new Uint8Array(1)), null);
+        assertEquals(server.requests, before);
+        if (reason === "revoke") {
+          assertDenied(
+            await exchange(root + "/a", "host:transport:A"),
+            "revoked selection",
+          );
+          assertEquals(server.requests, before);
+        }
+      } finally {
+        if (client) closeFake(client);
+        await proxy.close();
+        await server.close();
+        await Deno.remove(root, { recursive: true });
+      }
+    }
   }
 });
 
@@ -695,7 +599,7 @@ Deno.test("proxy enforces the default 64 client limit and joins every accepted c
   }
 });
 
-Deno.test("owned-forward clients share the Unix connection cap and recover admission after cleanup", async () => {
+Deno.test("direct service streams share the Unix connection cap and recover admission after cleanup", async () => {
   const root = await Deno.makeTempDir({ prefix: "a-" });
   const server = new FakeAdbServer();
   const proxy = await createAdbBrokerProxy({
@@ -705,24 +609,18 @@ Deno.test("owned-forward clients share the Unix connection cap and recover admis
   });
   const clients: Deno.Conn[] = [];
   try {
-    const port = resolvedPort(
-      await exchange(root + "/a", "host-serial:A:forward:tcp:0;tcp:7"),
-    );
-    const first = await Deno.connect({ hostname: "127.0.0.1", port });
+    const first = await openService(root + "/a", "A", false, "tcp:7");
     clients.push(first);
     await writeAdbBytes(first, encoder.encode("one"));
     assertEquals(decoder.decode(await readAdbBytes(first, 3)), "one");
     const before = server.requests.length;
-    const excess = await Deno.connect({ hostname: "127.0.0.1", port });
+    const excess = await Deno.connect({ transport: "unix", path: root + "/a" });
     clients.push(excess);
     assertEquals(await excess.read(new Uint8Array(1)), null);
-    const unix = await Deno.connect({ transport: "unix", path: root + "/a" });
-    clients.push(unix);
-    assertEquals(await unix.read(new Uint8Array(1)), null);
     assertEquals(server.requests.length, before);
     await first.closeWrite();
     assertEquals(await first.read(new Uint8Array(1)), null);
-    const recovered = await Deno.connect({ hostname: "127.0.0.1", port });
+    const recovered = await openService(root + "/a", "A", true, "tcp:7");
     clients.push(recovered);
     await writeAdbBytes(recovered, encoder.encode("two"));
     assertEquals(decoder.decode(await readAdbBytes(recovered, 3)), "two");
@@ -736,7 +634,7 @@ Deno.test("owned-forward clients share the Unix connection cap and recover admis
   }
 });
 
-Deno.test("revoke during a pending forward upstream connect closes its late result without selecting a device", async () => {
+Deno.test("revoke during a pending direct upstream connect closes its late result without selecting a device", async () => {
   const root = await Deno.makeTempDir({ prefix: "a-" });
   const server = new FakeAdbServer();
   const connecting = Promise.withResolvers<void>();
@@ -757,22 +655,19 @@ Deno.test("revoke during a pending forward upstream connect closes its late resu
       return await Deno.connect(endpoint);
     },
   });
-  let client: Deno.Conn | undefined;
+  const client = await Deno.connect({ transport: "unix", path: root + "/a" });
   try {
-    const port = resolvedPort(
-      await exchange(root + "/a", "host-serial:A:forward:tcp:0;tcp:7"),
-    );
-    client = await Deno.connect({ hostname: "127.0.0.1", port });
+    await writeAdbBytes(client, encodeAdbFrame("host:transport:A"));
     await connecting.promise;
     allowed = false;
     changed();
-    assertEquals(await client.read(new Uint8Array(1)), null);
     resume.resolve();
+    assertEquals(await client.read(new Uint8Array(1)), null);
     await proxy.close();
     assertEquals(server.requests, []);
   } finally {
     resume.resolve();
-    if (client) closeFake(client);
+    closeFake(client);
     await proxy.close();
     await server.close();
     await Deno.remove(root, { recursive: true });
@@ -844,27 +739,26 @@ Deno.test("reverse services cannot tunnel a selected device back into host loopb
       ) {
         const client = await Deno.connect({ transport: "unix", path });
         try {
+          const before = server.requests.length;
           await writeAdbBytes(client, encodeAdbFrame(selection));
-          assertEquals(
-            new TextDecoder().decode(await readAdbBytes(client, 4)),
-            "OKAY",
-          );
+          assertEquals(decoder.decode(await readAdbBytes(client, 4)), "OKAY");
           if (selection.startsWith("host:tport:")) {
             assertEquals(await readAdbBytes(client, 8), fakeAdbTransportId);
           }
           await writeAdbBytes(client, encodeAdbFrame(service));
           assertEquals(
-            new TextDecoder().decode(await readAdbBytes(client, 4)),
+            decoder.decode(await readAdbBytes(client, 4)),
             "FAIL",
             service,
           );
           await readAdbFrame(client);
-          assert(!server.requests.includes(service));
+          assertEquals(server.requests.slice(before), [selection]);
         } finally {
           closeFake(client);
         }
       }
     }
+    assertEquals(server.unexpectedRequests, []);
   } finally {
     await proxy.close();
     await server.close();

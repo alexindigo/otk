@@ -7,12 +7,8 @@ import {
   renderAdbCliWrapper,
   renderAdbLaunchShim,
 } from "../mod.ts";
-import {
-  createAdbBrokerProxy,
-  readAdbFrame,
-  writeAdbBytes,
-} from "@otk/target-adb";
-import { closeFake, FakeAdbServer } from "../../../tests/support/fake-adb.ts";
+import { createAdbBrokerProxy } from "@otk/target-adb";
+import { FakeAdbServer } from "../../../tests/support/fake-adb.ts";
 
 const decoder = new TextDecoder();
 
@@ -61,65 +57,81 @@ Deno.test("ADB shim delegates live, wrapper installs atomically, custom/symlink 
   }
 });
 
-Deno.test("Python forward optional port framing accepts EOF but rejects partial frames without trailing FAIL", async () => {
+Deno.test("Python forward/reverse deny before existence checks, native lookup/delegation or socket access", async () => {
   const home = await Deno.makeTempDir({ prefix: "a-" });
   const directory = await installTargets(home);
-  const listener = Deno.listen({
-    transport: "unix",
-    path: directory.adbSocketPath,
-  });
-  const python =
-    'import runpy,sys; d=runpy.run_path(sys.argv[1]); d["main"].__globals__["real_adb"]=lambda:None; sys.exit(d["main"](sys.argv[2:]))';
+  const python = `
+import runpy,sys
+d=runpy.run_path(sys.argv[1])
+g=d["main"].__globals__
+def forbidden(*args):
+    raise AssertionError("unexpected "+sys.argv[2]+" dependency access")
+g["real_adb"]=forbidden
+g["os"].path.exists=forbidden
+g["os"].execv=forbidden
+g["socket"].socket=forbidden
+g["connect"]=forbidden
+try:
+    d["main"](sys.argv[3:])
+except ValueError as error:
+    print(str(error), file=sys.stderr)
+    sys.exit(1)
+`;
   try {
-    for (const suffix of ["", "00041234", "00", "000412"]) {
-      const fixture = (async () => {
-        const conn = await listener.accept();
-        try {
-          assertEquals(
-            await readAdbFrame(conn),
-            "host-serial:A:forward:tcp:0;tcp:1",
-          );
-          await writeAdbBytes(
-            conn,
-            new TextEncoder().encode("OKAYOKAY" + suffix),
-          );
-        } finally {
-          closeFake(conn);
+    for (const route of ["native", "fallback"]) {
+      for (const selector of [[], ["-s", "A"], ["-d"]]) {
+        for (const command of ["forward", "reverse"]) {
+          for (
+            const args of [
+              [],
+              ["--list"],
+              ["tcp:0", "tcp:1"],
+              ["--no-rebind", "tcp:1", "localabstract:name"],
+              ["--remove", "tcp:1"],
+              ["--remove-all"],
+            ]
+          ) {
+            const result = await new Deno.Command("python3", {
+              args: [
+                "-c",
+                python,
+                directory.adbCliPath,
+                route,
+                ...selector,
+                command,
+                ...args,
+              ],
+              clearEnv: true,
+              env: { HOME: home, PATH: "/usr/bin:/bin", TMPDIR: home },
+              stdin: "null",
+            }).output();
+            assertEquals(result.code, 1, decoder.decode(result.stderr));
+            assertEquals(decoder.decode(result.stdout), "");
+            assertEquals(
+              decoder.decode(result.stderr),
+              `${command} is disabled by the OTK ADB broker\n`,
+            );
+          }
         }
-      })();
-      const result = await new Deno.Command("python3", {
-        args: [
-          "-c",
-          python,
-          directory.adbCliPath,
-          "-s",
-          "A",
-          "forward",
-          "tcp:0",
-          "tcp:1",
-        ],
-        env: { HOME: home, TMPDIR: home },
-        stdin: "null",
-      }).output();
-      await fixture;
-      assertEquals(
-        result.code === 0,
-        suffix === "" || suffix === "00041234",
-        decoder.decode(result.stderr),
-      );
-      assertEquals(
-        decoder.decode(result.stdout),
-        suffix === "00041234" ? "1234\n" : "",
-      );
-      assert(!decoder.decode(result.stderr).includes("FAIL"));
+      }
     }
+    const help = await new Deno.Command(directory.adbCliPath, {
+      args: ["--help"],
+      env: { HOME: home, TMPDIR: home },
+    }).output();
+    assertEquals(help.code, 0);
+    assert(!/forward|reverse/.test(decoder.decode(help.stdout)));
+    assert(
+      decoder.decode(help.stdout).includes(
+        "shell/exec-out/logcat/push/pull/install/uninstall/get-state/wait-for-device",
+      ),
+    );
   } finally {
-    closeFake(listener);
     await Deno.remove(home, { recursive: true });
   }
 });
 
-Deno.test("standalone Python ADB fallback runs devices, shell, exec, sync, install and forwarding over the scoped proxy", async () => {
+Deno.test("standalone Python ADB fallback runs devices, shell, exec, sync and install over the scoped proxy", async () => {
   const home = await Deno.makeTempDir({ prefix: "a-" });
   const directory = await installTargets(home);
   const server = new FakeAdbServer();
@@ -200,39 +212,24 @@ Deno.test("standalone Python ADB fallback runs devices, shell, exec, sync, insta
     );
     const uninstalled = await run(["uninstall", "-k", "org.example.test"]);
     assertEquals(uninstalled.code, 0, decoder.decode(uninstalled.stderr));
-    const forward = await run(["forward", "tcp:0", "tcp:2"]);
-    assertEquals(forward.code, 0, decoder.decode(forward.stderr));
-    const localPort = decoder.decode(forward.stdout).trim();
-    assert(/^\d+$/.test(localPort));
-    for (const name of ["forward"]) {
+    const beforeDenied = [...server.requests];
+    for (const name of ["forward", "reverse"]) {
       for (
-        const args of [["--list"], [`tcp:${localPort}`, "tcp:2"], [
-          "--remove",
-          `tcp:${localPort}`,
+        const args of [["--list"], ["tcp:0", "tcp:2"], ["--remove", "tcp:1"], [
+          "--remove-all",
         ]]
       ) {
         const result = await run([name, ...args]);
-        assertEquals(
-          result.code,
-          0,
-          `${name} ${args}: ${decoder.decode(result.stderr)}`,
+        assertEquals(result.code, 1);
+        assert(
+          decoder.decode(result.stderr).includes(
+            `${name} is disabled by the OTK ADB broker`,
+          ),
         );
-        if (name === "forward" && args[0] === "--list") {
-          assert(!decoder.decode(result.stdout).includes("B "));
-        }
+        assertEquals(server.requests, beforeDenied);
       }
     }
     assertEquals((await run(["uninstall"])).code, 1);
-    assertEquals((await run(["forward", "--remove-all"])).code, 1);
-    for (
-      const args of [["--list"], ["tcp:1", "tcp:2"], ["--remove", "tcp:1"]]
-    ) {
-      const result = await run(["reverse", ...args]);
-      assertEquals(result.code, 1);
-      assert(
-        decoder.decode(result.stderr).includes("Reverse forwarding is blocked"),
-      );
-    }
     const rejectedEmulator = await run(["-e", "install", local]);
     assertEquals(rejectedEmulator.code, 1);
     assert(decoder.decode(rejectedEmulator.stderr).includes("use -s SERIAL"));
@@ -257,6 +254,7 @@ Deno.test("standalone Python ADB fallback runs devices, shell, exec, sync, insta
       );
       assertEquals(server.fileModes.get("/sdcard/source"), 0o100751);
     }
+    assertEquals(server.unexpectedRequests, []);
   } finally {
     await proxy.close();
     await server.close();

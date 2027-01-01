@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
   encodeAdbFrame,
-  parseAdbForwardRequest,
   readAdbBytes,
   readAdbFrame,
   writeAdbBytes,
@@ -32,12 +31,7 @@ export class FakeAdbServer {
   readonly fileModes = new Map<string, number>();
   readonly directories = new Set(["/data/local/tmp", "/sdcard"]);
   readonly syncRequests: string[] = [];
-  readonly forwards = new Map([
-    ["tcp:1", { serial: "A", remote: "tcp:2" }],
-    ["tcp:3", { serial: "B", remote: "tcp:4" }],
-  ]);
-  forwardPortFrame: "port" | "none" | "partial" = "port";
-  beforeForward?: (command: string) => void;
+  readonly unexpectedRequests: string[] = [];
   blockWait = false;
   readonly waitEntered = Promise.withResolvers<void>();
   readonly waitReleased = Promise.withResolvers<void>();
@@ -135,6 +129,15 @@ export class FakeAdbServer {
   async #handle(conn: Deno.Conn): Promise<void> {
     const command = await readAdbFrame(conn);
     this.requests.push(command);
+    if (
+      !/^host:(?:track-devices(?:-l)?|devices(?:-l)?|transport:.+|tport:serial:.+|version|features|host-features)$/
+        .test(command) &&
+      !/^host-serial:.+:(?:get-state|get-serialno|get-devpath|features|wait-for-(?:any|usb|local)-(?:device|recovery|rescue|sideload|bootloader|disconnect))$/
+        .test(command)
+    ) {
+      await this.#unexpected(conn, command);
+      return;
+    }
     await fakeText(conn, "OKAY");
     if (/^host:track-devices/.test(command)) {
       this.trackers.add(conn);
@@ -151,6 +154,13 @@ export class FakeAdbServer {
       }
       const service = await readAdbFrame(conn);
       this.requests.push(service);
+      if (
+        /^(?:host|reverse:|forward(?::|$)|killforward(?::|$)|killforward-all$|list-forward$)/i
+          .test(service)
+      ) {
+        await this.#unexpected(conn, service);
+        return;
+      }
       await fakeText(conn, "OKAY");
       if (service === "sync:") await this.#sync(conn);
       else if (service.startsWith("shell,v2,raw:")) {
@@ -176,20 +186,12 @@ export class FakeAdbServer {
         }
       } else if (
         service === "exec:echo-delayed" ||
-        service === "localabstract:echo-delayed"
+        service === "localabstract:echo-delayed" ||
+        service === "tcp:8"
       ) {
         await this.#outputAfterStdinEof(conn);
       } else if (service.startsWith("exec:")) {
         await fakeText(conn, "raw output\n");
-      } else if (service.startsWith("reverse:")) {
-        if (service.endsWith("list-forward")) {
-          await writeAdbBytes(conn, encodeAdbFrame("tcp:1 tcp:2\n"));
-        } else {
-          await fakeText(conn, "OKAY");
-          if (service.includes(":forward:")) {
-            await writeAdbBytes(conn, encodeAdbFrame(""));
-          }
-        }
       } else {
         const buffer = new Uint8Array(65536);
         while (true) {
@@ -198,29 +200,15 @@ export class FakeAdbServer {
           await writeAdbBytes(conn, buffer.subarray(0, n));
         }
       }
-    } else if (command.includes(":list-forward")) {
-      await writeAdbBytes(
-        conn,
-        encodeAdbFrame(
-          [...this.forwards].map(([local, forward]) =>
-            `${forward.serial} ${local} ${forward.remote}\n`
-          ).join(""),
-        ),
-      );
-    } else if (
-      command.includes(":forward:") || command.includes(":killforward:") ||
-      command.includes(":wait-for-")
-    ) {
-      if (command.includes(":wait-for-")) {
-        if (this.blockWait) {
-          this.waitEntered.resolve();
-          try {
-            await conn.read(new Uint8Array(1));
-          } finally {
-            this.waitReleased.resolve();
-          }
-        } else await fakeText(conn, "OKAY");
-      } else await this.#forward(conn, command);
+    } else if (command.includes(":wait-for-")) {
+      if (this.blockWait) {
+        this.waitEntered.resolve();
+        try {
+          await conn.read(new Uint8Array(1));
+        } finally {
+          this.waitReleased.resolve();
+        }
+      } else await fakeText(conn, "OKAY");
     } else if (
       command.endsWith(":features") || command === "host:host-features"
     ) {
@@ -248,32 +236,9 @@ export class FakeAdbServer {
     await fakeText(conn, "after-stdin-eof");
   }
 
-  async #forward(conn: Deno.Conn, command: string): Promise<void> {
-    const match = /^host-serial:(.+):((?:forward|killforward):.+)$/.exec(
-      command,
-    );
-    const request = match && parseAdbForwardRequest(match[2]);
-    if (!match || !request) throw new Error("Invalid forward");
-    this.beforeForward?.(command);
-    const existing = this.forwards.get(request.local);
-    if (request.operation === "remove") {
-      // ADB's real listener table keys removal by local endpoint, not serial.
-      this.forwards.delete(request.local);
-      await fakeText(conn, "OKAY");
-    } else {
-      if (existing && request.noRebind) {
-        await fakeText(conn, "FAIL");
-        await writeAdbBytes(conn, encodeAdbFrame("listener exists"));
-        return;
-      }
-      const local = request.local === "tcp:0" ? "tcp:1234" : request.local;
-      this.forwards.set(local, { serial: match[1], remote: request.remote! });
-      await fakeText(conn, "OKAY");
-      if (this.forwardPortFrame === "port") {
-        await writeAdbBytes(conn, encodeAdbFrame("1234"));
-      } else if (this.forwardPortFrame === "partial") {
-        await fakeText(conn, "00");
-      }
-    }
+  async #unexpected(conn: Deno.Conn, command: string): Promise<void> {
+    this.unexpectedRequests.push(command);
+    await fakeText(conn, "FAIL");
+    await writeAdbBytes(conn, encodeAdbFrame("Unexpected fake ADB request"));
   }
 }

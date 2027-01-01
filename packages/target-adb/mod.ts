@@ -4,4 +4,3 @@ export * from "./command.ts";
 export * from "./discover.ts";
 export * from "./provider.ts";
 export * from "./proxy.ts";
-export * from "./forward.ts";

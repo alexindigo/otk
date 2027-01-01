@@ -50,12 +50,8 @@ def frame(conn, text):
     conn.sendall(("%04x" % len(data)).encode() + data)
 
 
-def payload(conn, optional=False):
-    header = conn.recv(4) if optional else exact(conn, 4)
-    if optional:
-        if not header:
-            return None
-        header += exact(conn, 4 - len(header))
+def payload(conn):
+    header = exact(conn, 4)
     return exact(conn, int(header, 16))
 
 
@@ -262,26 +258,6 @@ def install(path, serial, args):
         shell(path, serial, "rm -f " + shlex.quote(remote))
 
 
-def forwarding(path, serial, args):
-    if args == ["--list"]:
-        subcommand = "list-forward"
-    elif len(args) == 2 and args[0] == "--remove":
-        subcommand = "killforward:" + args[1]
-    elif len(args) == 2:
-        subcommand = "forward:" + args[0] + ";" + args[1]
-    else:
-        raise ValueError("forward [--list | --remove ENDPOINT | LOCAL REMOTE]")
-    conn = connect(path, host_request(serial, subcommand))
-    with conn:
-        if args != ["--list"]:
-            okay(conn)
-        if args == ["--list"] or subcommand.startswith("forward:"):
-            data = payload(conn, optional=subcommand.startswith("forward:"))
-            if data:
-                sys.stdout.buffer.write(data + (b"" if data.endswith(b"\\n") else b"\\n"))
-    return 0
-
-
 def real_adb():
     excluded = {os.path.realpath(__file__), os.path.realpath("/usr/local/bin/adb")}
     candidates = ["/usr/bin/adb", "/usr/local/android-sdk/platform-tools/adb"]
@@ -324,14 +300,14 @@ def parse_global_options(args):
 def main(args):
     path = os.path.expanduser("~/.local/share/otk-targets/adb.sock")
     if not args or args in (["--help"], ["help"]):
-        print("OTK scoped adb: devices [-l], [-s SERIAL] shell/exec-out/logcat/push/pull/install/uninstall/forward/get-state/wait-for-device (reverse is blocked)")
+        print("OTK scoped adb: devices [-l], [-s SERIAL] shell/exec-out/logcat/push/pull/install/uninstall/get-state/wait-for-device")
         return 0
     if args == ["version"]:
         print("Android Debug Bridge - OTK scoped client v1")
         return 0
     serial, command_args = parse_global_options(args)
-    if command_args[0] == "reverse":
-        raise ValueError("Reverse forwarding is blocked by the OTK broker")
+    if command_args[0] in ("forward", "reverse"):
+        raise ValueError(command_args[0] + " is disabled by the OTK ADB broker")
     if not os.path.exists(path):
         raise RuntimeError("OTK ADB broker is not attached")
     binary = real_adb()
@@ -372,8 +348,6 @@ def main(args):
         if len(args) not in (1, 2) or (len(args) == 2 and args[0] != "-k"):
             raise ValueError("uninstall [-k] PACKAGE")
         return shell(path, serial, "pm uninstall " + " ".join(shlex.quote(a) for a in args))
-    if command == "forward":
-        return forwarding(path, serial, args)
     raise ValueError("Unsupported ADB command: " + command)
 
 

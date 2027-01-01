@@ -81,14 +81,73 @@ Deno.test("tar directories cannot hide unvalidated headers inside a declared pay
 });
 
 function paxPath(path: string): Uint8Array {
+  return paxRecord("path", path);
+}
+
+function paxRecord(key: string, value: string): Uint8Array {
   const encoder = new TextEncoder();
-  const body = ` path=${path}\n`;
+  const body = ` ${key}=${value}\n`;
   let size = encoder.encode(body).length + 1;
   while (String(size).length + encoder.encode(body).length !== size) {
     size = String(size).length + encoder.encode(body).length;
   }
   return encoder.encode(`${size}${body}`);
 }
+
+function paxHeader(...records: Uint8Array[]): Uint8Array[] {
+  const size = records.reduce((total, record) => total + record.length, 0);
+  const padded = new Uint8Array(Math.ceil(size / 512) * 512);
+  let offset = 0;
+  for (const record of records) {
+    padded.set(record, offset);
+    offset += record.length;
+  }
+  return [header("metadata", 120, size), padded];
+}
+
+Deno.test("tar PAX without path cannot inherit an earlier header path and hide a directory payload", async () => {
+  await assertRejects(
+    () =>
+      validateBlocks(
+        ...paxHeader(paxPath("ordinary-file")),
+        ...paxHeader(paxRecord("mtime", "0")),
+        header("dir/", 48, 512),
+        header("hidden", 50, 0, "../escape"),
+      ),
+    Error,
+    "directories cannot have payload",
+  );
+});
+
+Deno.test("tar PAX duplicate paths cannot mask a directory payload", async () => {
+  await assertRejects(
+    () =>
+      validateBlocks(
+        ...paxHeader(paxPath("dir/"), paxPath("ordinary-file")),
+        header("dir/", 48, 512),
+        header("hidden", 50, 0, "../escape"),
+      ),
+    Error,
+    "Duplicate tar PAX path",
+  );
+});
+
+Deno.test("tar PAX accepts one path, no path and separate valid extended headers", async () => {
+  for (
+    const metadata of [
+      paxHeader(paxPath("file")),
+      paxHeader(paxRecord("mtime", "0")),
+      [...paxHeader(paxPath("old/")), ...paxHeader(paxPath("file"))],
+      [...paxHeader(paxPath("old/")), ...paxHeader(paxRecord("mtime", "0"))],
+    ]
+  ) {
+    const blocks = [...metadata, header("file", 48, 0), new Uint8Array(1024)];
+    assertEquals(
+      (await validateBlocks(...blocks)).length,
+      blocks.reduce((sum, b) => sum + b.length, 0),
+    );
+  }
+});
 
 Deno.test("tar PAX path overrides retain directory payload validation and reset after one entry", async () => {
   const payload = paxPath("dir/");

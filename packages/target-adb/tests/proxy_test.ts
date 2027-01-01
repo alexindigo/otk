@@ -6,7 +6,6 @@ import {
   createAdbBrokerProxy,
   encodeAdbFrame,
   filterAdbDevicesPayload,
-  filterAdbForwardPayload,
   readAdbBytes,
   readAdbFrame,
   writeAdbBytes,
@@ -88,11 +87,9 @@ Deno.test("ADB host policy is deny-by-default, serial-qualified and unambiguous"
       "host:devices-l",
       "host:track-devices",
       "host:track-devices-l",
-      "host:list-forward",
       "host:version",
       "host:features",
       "host:host-features",
-      "host-serial:A:forward:tcp:1;tcp:2",
     ]
   ) {
     assertEquals(classifyAdbHostRequest(command, sole).action, "allow-forward");
@@ -100,10 +97,6 @@ Deno.test("ADB host policy is deny-by-default, serial-qualified and unambiguous"
   assertEquals(
     filterAdbDevicesPayload("A\tdevice\nB\tdevice\n", sole),
     "A\tdevice\n",
-  );
-  assertEquals(
-    filterAdbForwardPayload("A tcp:1 tcp:2\nB tcp:3 tcp:4\n", sole),
-    "A tcp:1 tcp:2\n",
   );
   assertEquals(new TextDecoder().decode(encodeAdbFrame("hi")), "0002hi");
   assertEquals(
@@ -127,7 +120,7 @@ async function request(
   }
 }
 
-Deno.test("ADB proxy loopback TCP integration filters live grants, tracking and forwarding; pipes only granted transports", async () => {
+Deno.test("ADB proxy loopback TCP integration filters live grants and tracking; pipes only granted transports", async () => {
   const root = await Deno.makeTempDir({ prefix: "adb-" });
   const server = new FakeAdbServer();
   let serials = ["A"];
@@ -153,8 +146,8 @@ Deno.test("ADB proxy loopback TCP integration filters live grants, tracking and 
       payload: "A\tdevice model:Pixel_10a\n",
     });
     assertEquals(await request(path, "host:list-forward"), {
-      status: "OKAY",
-      payload: "",
+      status: "FAIL",
+      payload: "ADB host port forwarding is not allowed by OTK broker",
     });
     assertEquals((await request(path, "host:kill")).status, "FAIL");
     assertEquals((await request(path, "host:transport:B")).status, "FAIL");

@@ -44,7 +44,6 @@ import {
   createAdbBrokerProxy,
   encodeAdbFrame,
   readAdbBytes,
-  readAdbFrame,
   writeAdbBytes,
 } from "@otk/target-adb";
 import { closeFake, FakeAdbServer } from "../../support/fake-adb.ts";
@@ -148,7 +147,7 @@ function fakeProvider(
   };
 }
 
-test("authorization subscription closes idle ADB and owned forwards on uncoupled ProgramStore deactivation", async () => {
+test("authorization subscription closes idle ADB and direct TCP streams on uncoupled ProgramStore deactivation", async () => {
   const db = new OtkDb(await fixture(), [
     computeTargetsMigrations,
     programsMigrations,
@@ -225,19 +224,18 @@ test("authorization subscription closes idle ADB and owned forwards on uncoupled
         new TextDecoder().decode(await readAdbBytes(idle, 4)),
         "OKAY",
       );
-      const forward = await Deno.connect({ transport: "unix", path });
-      clients.push(forward);
-      await writeAdbBytes(
-        forward,
-        encodeAdbFrame("host-serial:A:forward:tcp:0;tcp:7"),
-      );
-      assertEquals(
-        new TextDecoder().decode(await readAdbBytes(forward, 8)),
-        "OKAYOKAY",
-      );
-      const port = Number(await readAdbFrame(forward));
-      const stream = await Deno.connect({ hostname: "127.0.0.1", port });
+      const stream = await Deno.connect({ transport: "unix", path });
       clients.push(stream);
+      await writeAdbBytes(stream, encodeAdbFrame("host:transport:A"));
+      assertEquals(
+        new TextDecoder().decode(await readAdbBytes(stream, 4)),
+        "OKAY",
+      );
+      await writeAdbBytes(stream, encodeAdbFrame("tcp:7"));
+      assertEquals(
+        new TextDecoder().decode(await readAdbBytes(stream, 4)),
+        "OKAY",
+      );
       await writeAdbBytes(stream, new Uint8Array([42]));
       assertEquals(await readAdbBytes(stream, 1), new Uint8Array([42]));
       programs[deactivate]("local", id);
@@ -245,7 +243,6 @@ test("authorization subscription closes idle ADB and owned forwards on uncoupled
       assertEquals(store.grants(), before);
       assertEquals(await idle.read(new Uint8Array(1)), null);
       assertEquals(await stream.read(new Uint8Array(1)), null);
-      await assertRejects(() => Deno.connect({ hostname: "127.0.0.1", port }));
       assertEquals(feature.snapshot(), snapshot);
       assertEquals(frames, 0);
       assertEquals(authorizationChanges, 1);

@@ -17,13 +17,13 @@ authorization boundary; the modern handshake relays its eight raw transport-ID
 bytes. Ambiguous any/USB selection, transport-ID selection, local selection and
 daemon controls fail closed.
 
-Forwarding is broker-owned: numeric local `tcp:` endpoints bind only to
-`127.0.0.1` (including ephemeral port zero), and accepted connections select the
-granted serial before opening the validated device service. Native post-select
-and serial-qualified requests use the same ownership checks. Inventory, rebind
-and remove affect only this proxy's listeners, never shared-daemon forwards.
-Scope deactivation, grant revocation, endpoint changes and proxy close retire
-owned listeners and active streams automatically. Reverse forwarding is denied.
+Host port forwarding, its inventory/removal commands and reverse forwarding are
+disabled. The broker creates no host TCP listeners and never mutates the shared
+daemon's forwarding table. Both native and fallback CLI routes reject `forward`
+and `reverse` before delegation or socket access. Granted direct device services
+(`shell`, `exec`, `sync`, `abb`, `tcp:<port>`, `jdwp:<pid>`, etc.) remain
+supported over the container's private `adb.sock`. A container can relay those
+streams inside its own network namespace when it needs a local port.
 
 Provider exec uses a nonce exit trailer and bounded pipe reads. Sync accepts
 regular files/directories and safe PAX metadata only, rejecting links and

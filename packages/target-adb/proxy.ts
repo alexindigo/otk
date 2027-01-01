@@ -1,17 +1,15 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { hasAdbControlCharacters, validateAdbDeviceConfig } from "./config.ts";
-import { type AdbForwardRequest, parseAdbForwardRequest } from "./forward.ts";
 
 export type AdbHostVerdict =
   | { readonly action: "deny"; readonly reason: string }
   | {
     readonly action: "allow-forward";
     readonly rewritten?: string;
-    readonly filter?: "devices" | "track-devices" | "forward";
+    readonly filter?: "devices" | "track-devices";
     readonly switchToPipe?: boolean;
     readonly transportId?: boolean;
     readonly serial?: string;
-    readonly forward?: AdbForwardRequest;
   };
 
 export function encodeAdbFrame(payload: string): Uint8Array {
@@ -35,11 +33,12 @@ export function filterAdbDevicesPayload(
   ).map((line) => line + "\n").join("");
 }
 
-export function filterAdbForwardPayload(
-  payload: string,
-  allowedSerials: ReadonlySet<string>,
-): string {
-  return filterAdbDevicesPayload(payload, allowedSerials);
+const forwardingDenied =
+  "ADB host port forwarding is not allowed by OTK broker";
+
+function isAdbHostForwardRequest(command: string): boolean {
+  return /^(?:(?:host|host-any|host-usb|host:any):)?(?:forward(?::|$)|killforward(?::|$)|killforward-all$|list-forward$)/i
+    .test(command);
 }
 
 /** Host protocol is an allowlist, never a blacklist of known dangerous requests. */
@@ -52,6 +51,9 @@ export function classifyAdbHostRequest(
     reason: "ADB request not granted",
   };
   if (hasAdbControlCharacters(command)) return deny;
+  if (isAdbHostForwardRequest(command)) {
+    return { action: "deny", reason: forwardingDenied };
+  }
   if (
     ["host:version", "host:features", "host:host-features"].includes(command)
   ) return { action: "allow-forward" };
@@ -60,9 +62,6 @@ export function classifyAdbHostRequest(
   }
   if (/^host:track-devices(?:-l)?$/.test(command)) {
     return { action: "allow-forward", filter: "track-devices" };
-  }
-  if (command === "host:list-forward") {
-    return { action: "allow-forward", filter: "forward" };
   }
   const modern = command.startsWith("host:tport:");
   if (
@@ -127,18 +126,17 @@ export function classifyAdbHostRequest(
     );
   }
   if (!serial || !subcommand) return deny;
-  const forward = parseAdbForwardRequest(subcommand);
+  if (isAdbHostForwardRequest(subcommand)) {
+    return { action: "deny", reason: forwardingDenied };
+  }
   if (
-    !forward &&
-    !/^(?:get-state|get-serialno|get-devpath|features|wait-for-(?:any|usb|local)-(?:device|recovery|rescue|sideload|bootloader|disconnect)|list-forward)$/
+    !/^(?:get-state|get-serialno|get-devpath|features|wait-for-(?:any|usb|local)-(?:device|recovery|rescue|sideload|bootloader|disconnect))$/
       .test(subcommand)
   ) return deny;
   return {
     action: "allow-forward",
     serial,
     rewritten: `host-serial:${serial}:${subcommand}`,
-    ...(subcommand === "list-forward" ? { filter: "forward" as const } : {}),
-    ...(forward ? { forward } : {}),
   };
 }
 
@@ -159,15 +157,6 @@ export interface AdbBrokerProxyOptions {
   readonly listen?: (path: string) => Deno.UnixListener;
 }
 type Device = { serial: string; adbHost: string; adbPort: number };
-interface OwnedForward {
-  readonly device: Device;
-  readonly listener: Deno.TcpListener;
-  readonly port: number;
-  remote: string;
-  readonly sockets: Set<Deno.Conn>;
-  readonly jobs: Set<Promise<void>>;
-  accept?: Promise<void>;
-}
 
 function endpointKey(device: Device): string {
   return `${device.adbHost}:${device.adbPort}`;
@@ -220,10 +209,8 @@ async function failAdb(conn: Deno.Conn, reason: string): Promise<void> {
   await writeAdbBytes(conn, new TextEncoder().encode("FAIL"));
   await writeAdbBytes(conn, encodeAdbFrame(reason));
 }
-function responseKind(command: string): "empty" | "double" | "frame" {
-  if (
-    /:(?:forward:|killforward:)/.test(command) || /:wait-for-/.test(command)
-  ) return "double";
+function responseKind(command: string): "double" | "frame" {
+  if (/:wait-for-/.test(command)) return "double";
   return "frame";
 }
 
@@ -232,7 +219,6 @@ export class AdbBrokerProxy {
   readonly #connections = new Set<Deno.Conn>();
   readonly #jobs = new Set<Promise<void>>();
   readonly #clients = new Set<Deno.Conn>();
-  readonly #ownedForwards = new Map<number, OwnedForward>();
   readonly #maxConnections: number;
   readonly #selected = new Map<Deno.Conn, Device>();
   readonly #trackRefresh = new Set<() => void>();
@@ -276,9 +262,6 @@ export class AdbBrokerProxy {
     return !!current && endpointKey(current) === endpointKey(device);
   }
   #grantsChanged(): void {
-    for (const entry of this.#ownedForwards.values()) {
-      if (!this.#live(entry.device)) this.#retireForward(entry);
-    }
     for (const [conn, device] of this.#selected) {
       if (!this.#live(device)) safeClose(conn);
     }
@@ -376,10 +359,7 @@ export class AdbBrokerProxy {
       ).map((d) => d.serial),
     );
   }
-  async #inventory(
-    command: string,
-    filter: "devices" | "forward",
-  ): Promise<string> {
+  async #inventory(command: string): Promise<string> {
     const endpoints = new Map(
       [...this.#devices().values()].map((d) => [endpointKey(d), d]),
     );
@@ -396,12 +376,7 @@ export class AdbBrokerProxy {
     // Filter after all endpoint I/O settles, not while a slower endpoint is
     // still pending: a revoke during that wait must not leak an old snapshot.
     return payloads.map(({ device, payload }) =>
-      (filter === "devices"
-        ? filterAdbDevicesPayload
-        : filterAdbForwardPayload)(
-          payload,
-          this.#allowedAt(device),
-        )
+      filterAdbDevicesPayload(payload, this.#allowedAt(device))
     ).join("");
   }
   async #track(client: Deno.Conn, command: string): Promise<void> {
@@ -511,12 +486,11 @@ export class AdbBrokerProxy {
     to: Deno.Conn,
     device: Device,
     halfCloseOnEof = false,
-    live: () => boolean = () => this.#live(device),
   ): Promise<void> {
     const buffer = new Uint8Array(65536);
     while (true) {
       const n = await from.read(buffer);
-      if (!live()) throw new Error("ADB grant revoked");
+      if (!this.#live(device)) throw new Error("ADB grant revoked");
       if (n === null) {
         if (halfCloseOnEof) {
           try {
@@ -542,19 +516,11 @@ export class AdbBrokerProxy {
       await this.#track(client, command);
       return;
     }
-    if (verdict.filter === "forward") {
-      await writeAdbBytes(client, new TextEncoder().encode("OKAY"));
-      await writeAdbBytes(
-        client,
-        encodeAdbFrame(this.#forwardInventory(verdict.serial)),
-      );
-      return;
-    }
     if (
       !verdict.serial &&
       verdict.filter === "devices"
     ) {
-      const payload = await this.#inventory(command, verdict.filter);
+      const payload = await this.#inventory(command);
       await writeAdbBytes(client, new TextEncoder().encode("OKAY"));
       await writeAdbBytes(client, encodeAdbFrame(payload));
       return;
@@ -568,11 +534,6 @@ export class AdbBrokerProxy {
     let upstream: Deno.Conn | undefined;
     let canFail = true;
     try {
-      if (verdict.forward && device) {
-        canFail = false; // #forward owns its one complete response sequence.
-        await this.#forward(client, device, verdict.forward);
-        return;
-      }
       upstream = await this.#upstream(device ?? granted.values().next().value);
       if (device) {
         this.#selected.set(client, device);
@@ -592,21 +553,9 @@ export class AdbBrokerProxy {
         // A selected smart socket still accepts host commands. Gate the service
         // frame before switching to opaque device bytes, or host:kill bypasses policy.
         const service = await readAdbFrame(client);
-        if (/^host:(?:forward:|killforward:)/.test(service)) {
-          const selected = classifyAdbHostRequest(
-            `host-serial:${device.serial}:${service.slice(5)}`,
-            new Set(this.#devices().keys()),
-          );
-          if (
-            selected.action === "allow-forward" && selected.forward &&
-            this.#live(device)
-          ) {
-            this.#release(upstream);
-            upstream = undefined;
-            canFail = false;
-            await this.#forward(client, device, selected.forward);
-            return;
-          }
+        if (isAdbHostForwardRequest(service)) {
+          await failAdb(client, forwardingDenied);
+          return;
         }
         if (/^(?:host|reverse:)/i.test(service) || !this.#live(device)) {
           await failAdb(client, "ADB device service not granted");
@@ -628,7 +577,7 @@ export class AdbBrokerProxy {
           await Promise.allSettled([a, b]);
         }
       } else {
-        // Forward responses are owned by #forward; waits own their disconnect lifetime.
+        // Waits own their disconnect lifetime.
         if (responseKind(request) === "double") {
           await this.#waitForDevice(client, upstream, device);
           return;
@@ -643,155 +592,6 @@ export class AdbBrokerProxy {
       if (canFail) await failAdb(client, "ADB request failed").catch(() => {});
     } finally {
       if (upstream) this.#release(upstream);
-    }
-  }
-
-  async #forward(
-    client: Deno.Conn,
-    device: Device,
-    request: AdbForwardRequest,
-  ): Promise<void> {
-    let response: Uint8Array;
-    try {
-      response = await this.#prepareForward(device, request);
-    } catch {
-      await failAdb(client, "ADB request failed");
-      return;
-    }
-    // Once success begins, a write failure must only close the stream, not append FAIL.
-    await writeAdbBytes(client, response);
-  }
-
-  async #prepareForward(
-    device: Device,
-    request: AdbForwardRequest,
-  ): Promise<Uint8Array> {
-    if (!this.#live(device)) throw new Error("ADB grant revoked");
-    const port = Number(request.local.slice(4));
-    let entry = this.#ownedForwards.get(port);
-    if (
-      entry &&
-      (entry.device.serial !== device.serial ||
-        endpointKey(entry.device) !== endpointKey(device))
-    ) {
-      throw new Error("ADB forward not owned by this device");
-    }
-    if (request.operation === "remove") {
-      if (!entry) throw new Error("ADB forward not owned by this proxy");
-      this.#retireForward(entry);
-      await Promise.allSettled([entry.accept, ...entry.jobs]);
-      return new TextEncoder().encode("OKAYOKAY");
-    }
-    if (entry) {
-      if (request.noRebind) throw new Error("ADB forward already exists");
-      entry.remote = request.remote!;
-    } else {
-      const listener = Deno.listen({
-        transport: "tcp",
-        hostname: "127.0.0.1",
-        port,
-      });
-      entry = {
-        device,
-        listener,
-        port: listener.addr.port,
-        remote: request.remote!,
-        sockets: new Set(),
-        jobs: new Set(),
-      };
-      this.#ownedForwards.set(entry.port, entry);
-      const owned = entry;
-      const accept = this.#acceptForward(owned).catch(() =>
-        this.#retireForward(owned)
-      ).finally(() => this.#jobs.delete(accept));
-      entry.accept = accept;
-      this.#jobs.add(accept);
-    }
-    const portFrame = encodeAdbFrame(String(entry.port));
-    const response = new Uint8Array(8 + portFrame.length);
-    response.set(new TextEncoder().encode("OKAYOKAY"));
-    response.set(portFrame, 8);
-    return response;
-  }
-
-  #forwardInventory(serial?: string): string {
-    return [...this.#ownedForwards.values()].filter((entry) =>
-      this.#forwardLive(entry) && (!serial || entry.device.serial === serial)
-    ).map((entry) =>
-      `${entry.device.serial} tcp:${entry.port} ${entry.remote}\n`
-    ).join("");
-  }
-  #forwardLive(entry: OwnedForward): boolean {
-    return this.#ownedForwards.get(entry.port) === entry &&
-      this.#live(entry.device);
-  }
-  #retireForward(entry: OwnedForward): void {
-    if (this.#ownedForwards.get(entry.port) === entry) {
-      this.#ownedForwards.delete(entry.port);
-    }
-    safeClose(entry.listener);
-    for (const socket of entry.sockets) safeClose(socket);
-  }
-  async #acceptForward(entry: OwnedForward): Promise<void> {
-    for await (const client of entry.listener) {
-      if (
-        !this.#forwardLive(entry) || this.#clients.size >= this.#maxConnections
-      ) {
-        safeClose(client);
-        continue;
-      }
-      this.#clients.add(client);
-      entry.sockets.add(client);
-      const remote = entry.remote;
-      const job = this.#relayForward(entry, client, remote).catch(() => {})
-        .finally(() => {
-          entry.sockets.delete(client);
-          this.#clients.delete(client);
-          safeClose(client);
-          entry.jobs.delete(job);
-          this.#jobs.delete(job);
-        });
-      entry.jobs.add(job);
-      this.#jobs.add(job);
-    }
-  }
-  async #relayForward(
-    entry: OwnedForward,
-    client: Deno.Conn,
-    remote: string,
-  ): Promise<void> {
-    let upstream: Deno.Conn | undefined;
-    const live = () => this.#forwardLive(entry);
-    try {
-      if (!live()) return;
-      upstream = await this.#upstream(entry.device);
-      entry.sockets.add(upstream);
-      if (!live()) return;
-      await writeAdbBytes(
-        upstream,
-        encodeAdbFrame(`host:transport:${entry.device.serial}`),
-      );
-      if (!live()) return;
-      await adbOkay(upstream);
-      if (!live()) return;
-      await writeAdbBytes(upstream, encodeAdbFrame(remote));
-      if (!live()) return;
-      await adbOkay(upstream);
-      if (!live()) return;
-      const input = this.#pipe(client, upstream, entry.device, true, live);
-      const output = this.#pipe(upstream, client, entry.device, false, live);
-      try {
-        await Promise.race([output, input.then(() => output)]);
-      } finally {
-        safeClose(client);
-        this.#release(upstream);
-        await Promise.allSettled([input, output]);
-      }
-    } finally {
-      if (upstream) {
-        entry.sockets.delete(upstream);
-        this.#release(upstream);
-      }
     }
   }
 
@@ -822,9 +622,6 @@ export class AdbBrokerProxy {
     this.#closed = true;
     this.#unsubscribe?.();
     if (this.#listener) safeClose(this.#listener);
-    for (const entry of this.#ownedForwards.values()) {
-      this.#retireForward(entry);
-    }
     for (const conn of this.#connections) safeClose(conn);
     await Promise.allSettled([this.#accept, ...this.#jobs]);
     await this.options.validateDirectory?.();

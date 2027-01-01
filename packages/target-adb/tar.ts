@@ -53,6 +53,9 @@ export function validateAdbTar(): TransformStream<Uint8Array, Uint8Array> {
                 const eq = record.indexOf("=");
                 const key = record.slice(0, eq), value = record.slice(eq + 1);
                 if (key === "path") {
+                  if (pendingPath !== undefined) {
+                    invalidAdb("Duplicate tar PAX path");
+                  }
                   tarPath(value);
                   pendingPath = value;
                 } else if (
@@ -79,6 +82,7 @@ export function validateAdbTar(): TransformStream<Uint8Array, Uint8Array> {
           invalidAdb("Tar link targets are not allowed");
         }
         const type = block[156];
+        if (type === 120) pendingPath = undefined;
         if (![0, 48, 53, 120].includes(type)) {
           invalidAdb("Tar links and special files are not allowed");
         }
