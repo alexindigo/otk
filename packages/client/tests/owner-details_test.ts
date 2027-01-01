@@ -89,6 +89,9 @@ function inventory(onRelease: () => void): OwnerProviderInventory {
     release: onRelease,
   };
 }
+async function settleOwnerDetails(): Promise<void> {
+  for (let i = 0; i < 12; i++) await Promise.resolve();
+}
 Deno.test("owner projection combines accounts, auth, tools, normalized quotas and compact available providers", () => {
   const view = projectOwnerDetails({
     owner,
@@ -245,12 +248,12 @@ Deno.test("owner details load only on demand, join refresh and ignore late insta
   await first;
   assertEquals(details.view()?.observedAt, undefined);
   requests[1].result.resolve(quota(2));
-  await details.refresh();
+  await settleOwnerDetails();
   assertEquals(details.view()?.observedAt, 2);
   details.update({ ...owner, instance: "other", generation: 3 }, "third-scope");
   await Promise.resolve();
   requests[2].result.resolve(quota(3));
-  await details.refresh();
+  await settleOwnerDetails();
   assertEquals(details.view()?.observedAt, 3);
   const refresh = details.refresh();
   await Promise.resolve();
@@ -264,6 +267,176 @@ Deno.test("owner details load only on demand, join refresh and ignore late insta
   details.update(owner, "scope");
   await details.refresh();
   assertEquals(requests.length, before);
+  details.dispose();
+});
+
+Deno.test("many refresh callers await one forced inventory and quota successor behind ordinary acquisition", async () => {
+  const ordinary = Promise.withResolvers<ProviderQuotaSnapshot>();
+  const fresh = Promise.withResolvers<ProviderQuotaSnapshot>();
+  const forcedStarted = Promise.withResolvers<void>();
+  let reads = 0, changed = 0;
+  const details = createOwnerDetails({
+    acquire() {
+      return {
+        ...inventory(() => {}),
+        changed() {
+          changed++;
+          return Promise.resolve();
+        },
+      };
+    },
+    usage(_owner, refresh) {
+      reads++;
+      if (!refresh) return ordinary.promise;
+      forcedStarted.resolve();
+      return fresh.promise;
+    },
+  });
+  details.update(owner);
+  details.open();
+  const pending = details.refresh();
+  for (let i = 0; i < 5; i++) assertStrictEquals(details.refresh(), pending);
+  let settled = false;
+  void pending.then(() => settled = true);
+  ordinary.resolve(quota(1));
+  await forcedStarted.promise;
+  assertEquals(reads, 2);
+  assertEquals(changed, 1);
+  assertEquals(settled, false);
+  assertEquals(details.view()?.loadingQuota, true);
+  assertEquals(details.view()?.observedAt, 1);
+  assertStrictEquals(details.refresh(), pending);
+  fresh.resolve(quota(2));
+  await pending;
+  assertEquals(details.view()?.observedAt, 2);
+  assertEquals(details.view()?.loadingQuota, false);
+  assertEquals(reads, 2);
+  assertEquals(changed, 1);
+  details.dispose();
+});
+
+Deno.test("requested forced successor survives ordinary failure but never scope retirement", async () => {
+  for (const retirement of ["none", "close", "switch", "dispose"] as const) {
+    const ordinary = Promise.withResolvers<ProviderQuotaSnapshot>();
+    const reads: boolean[] = [];
+    const signals: AbortSignal[] = [];
+    let changed = 0;
+    const details = createOwnerDetails({
+      acquire: () => ({
+        ...inventory(() => {}),
+        changed() {
+          changed++;
+          return Promise.resolve();
+        },
+      }),
+      usage(_owner, refresh, signal) {
+        reads.push(refresh);
+        signals.push(signal);
+        return reads.length === 1
+          ? ordinary.promise
+          : Promise.resolve(quota(2));
+      },
+    });
+    details.update(owner);
+    details.open();
+    await Promise.resolve();
+    const pending = details.refresh();
+    if (retirement === "close") details.close();
+    if (retirement === "dispose") details.dispose();
+    if (retirement === "switch") {
+      details.update({ ...owner, instance: "other" });
+    }
+    ordinary.reject(new Error("ordinary failed"));
+    await pending;
+    await settleOwnerDetails();
+    if (retirement === "none") {
+      assertEquals(reads, [false, true]);
+      assertEquals(changed, 1);
+      assertEquals(details.view()?.observedAt, 2);
+      assertEquals(details.view()?.error, undefined);
+    } else {
+      assert(signals[0].aborted);
+      assertEquals(reads, retirement === "switch" ? [false, false] : [false]);
+      assertEquals(changed, 0);
+    }
+    details.dispose();
+  }
+});
+
+Deno.test("retiring an active forced successor fences its publication and further reads", async () => {
+  for (const retirement of ["close", "switch", "dispose"] as const) {
+    const ordinary = Promise.withResolvers<ProviderQuotaSnapshot>();
+    const fresh = Promise.withResolvers<ProviderQuotaSnapshot>();
+    const started = Promise.withResolvers<AbortSignal>();
+    const reads: boolean[] = [];
+    const details = createOwnerDetails({
+      acquire: () => inventory(() => {}),
+      usage(_owner, refresh, signal) {
+        reads.push(refresh);
+        if (reads.length === 1) return ordinary.promise;
+        if (!refresh) return Promise.resolve(quota(3));
+        started.resolve(signal);
+        return fresh.promise;
+      },
+    });
+    details.update(owner);
+    details.open();
+    const pending = details.refresh();
+    ordinary.resolve(quota(1));
+    const signal = await started.promise;
+    assertStrictEquals(details.refresh(), pending);
+    if (retirement === "close") details.close();
+    if (retirement === "dispose") details.dispose();
+    if (retirement === "switch") {
+      details.update({ ...owner, instance: "other" });
+    }
+    fresh.resolve(quota(2));
+    await pending;
+    await settleOwnerDetails();
+    assert(signal.aborted);
+    assert(details.view()?.observedAt !== 2);
+    assertEquals(
+      reads,
+      retirement === "switch" ? [false, true, false] : [false, true],
+    );
+    details.dispose();
+  }
+});
+
+Deno.test("opened owner labels advance with the injected clock without further acquisition", async () => {
+  let now = 1000, reads = 0, acquired = 0, changed = 0;
+  const value = quota(now);
+  value.entries[0].windows[0].resetsAt = now + 60_000;
+  const details = createOwnerDetails({
+    now: () => now,
+    acquire() {
+      acquired++;
+      return {
+        ...inventory(() => {}),
+        changed() {
+          changed++;
+          return Promise.resolve();
+        },
+      };
+    },
+    usage() {
+      reads++;
+      return Promise.resolve(value);
+    },
+  });
+  details.update(owner);
+  await details.refresh();
+  assertEquals(reads, 0);
+  details.open();
+  await settleOwnerDetails();
+  const initial = details.view()!;
+  assertEquals(initial.providers[0].windows[0].reset, "Resets in 1m");
+  assertEquals(initial.updated, "Updated just now");
+  now += 120_000;
+  const advanced = details.view()!;
+  assertEquals(advanced.providers[0].windows[0].reset, "Reset due");
+  assertEquals(advanced.updated, "Updated 2 minutes ago");
+  assertEquals([reads, acquired, changed], [1, 1, 0]);
   details.dispose();
 });
 

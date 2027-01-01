@@ -673,6 +673,9 @@ export function registerProviders(
           },
         );
       }
+      quotas.invalidate(
+        target.sessionAdmission?.instanceID ?? selector.instance ?? "host",
+      );
       return null;
     },
   });
@@ -760,6 +763,7 @@ export function registerProviders(
       const instanceID = target.sessionAdmission?.instanceID ?? instance ??
         "host";
       const record = () => {
+        quotas.invalidate(instanceID);
         if (input.kind !== "tool") {
           history?.record(
             instanceID,
@@ -964,6 +968,7 @@ export function registerProviders(
         )
         : handle.complete(p.code, ctx.execution);
       await (ctx.execution?.wait ? ctx.execution.wait(complete) : complete);
+      quotas.invalidate(target.sessionAdmission?.instanceID ?? "host");
       return null;
     },
   });
@@ -1013,6 +1018,9 @@ export function registerProviders(
       check();
       const account = port.account(p, ctx.execution);
       await (ctx.execution?.wait ? ctx.execution.wait(account) : account);
+      quotas.invalidate(
+        target.sessionAdmission?.instanceID ?? instance ?? "host",
+      );
       return null;
     },
   });

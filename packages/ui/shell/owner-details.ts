@@ -7,6 +7,7 @@ import {
 } from "@otk/client";
 import { createEffect, onCleanup } from "solid-js";
 import { solidState } from "../state/binding.ts";
+import { sidebarTime } from "../state/sidebar-time.ts";
 
 /** Thin lifetime binding: inventory, projection and read admission stay in client. */
 export function bindOwnerDetails(
@@ -24,6 +25,7 @@ export function bindOwnerDetails(
   };
   const details = createOwnerDetails({
     factory: solidState,
+    now: sidebarTime(30_000),
     acquire(value) {
       const selected = target(value);
       if (!selected) return;

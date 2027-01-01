@@ -327,6 +327,7 @@ export function createOwnerDetails(o: {
   let inventory: OwnerProviderInventory | undefined;
   let controller: AbortController | undefined;
   let pending: Promise<void> | undefined;
+  let forced = false, queuedRefresh = false;
   function retire() {
     revision++;
     controller?.abort();
@@ -334,35 +335,54 @@ export function createOwnerDetails(o: {
     inventory?.release();
     inventory = undefined;
     pending = undefined;
+    forced = false;
+    queuedRefresh = false;
   }
   function read(refresh: boolean): Promise<void> {
     if (!demanded || !owner || disposed) return Promise.resolve();
-    if (pending) return pending;
+    if (pending) {
+      if (refresh && !forced) queuedRefresh = true;
+      return pending;
+    }
     inventory ??= o.acquire(owner);
     controller ??= new AbortController();
     const captured = revision, target = owner, signal = controller.signal;
+    const acquired = inventory;
+    forced = refresh;
     // Reserve before publishing pending state so reentrant refreshes join.
     pending = Promise.resolve().then(async () => {
-      store.update((s) => {
-        s.loadingQuota = true;
-        s.error = undefined;
-      });
-      const providers = refresh ? inventory?.changed() : undefined;
       try {
-        const quota = await o.usage(target, refresh, signal);
-        if (captured !== revision || signal.aborted) return;
-        store.update((s) => {
-          s.quota = quota;
-        });
-      } catch {
-        if (captured !== revision || signal.aborted) return;
-        store.update((s) => {
-          s.error = "Usage unavailable";
-        });
+        do {
+          if (captured !== revision || signal.aborted) return;
+          store.update((s) => {
+            s.loadingQuota = true;
+            s.error = undefined;
+          });
+          const providers = forced
+            ? Promise.resolve().then(() => acquired?.changed()).catch(() => {})
+            : undefined;
+          try {
+            const quota = await o.usage(target, forced, signal);
+            if (captured !== revision || signal.aborted) return;
+            store.update((s) => {
+              s.quota = quota;
+            });
+          } catch {
+            if (captured !== revision || signal.aborted) return;
+            store.update((s) => {
+              s.error = "Usage unavailable";
+            });
+          } finally {
+            await providers;
+          }
+          if (captured !== revision || signal.aborted || !queuedRefresh) break;
+          queuedRefresh = false;
+          forced = true;
+        } while (true);
       } finally {
-        await providers?.catch(() => {});
         if (captured === revision && !signal.aborted) {
           pending = undefined;
+          forced = false;
           store.update((s) => {
             s.loadingQuota = false;
           });

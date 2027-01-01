@@ -571,6 +571,7 @@ export default function Popover(props: {
               port={popupPort}
               label={triggerLabel()}
               hint={hint()}
+              attributes={triggerFacts.attributes}
               class={triggerClass(
                 `${props.triggerClass ?? ""} ${
                   unsettled(props.triggerUnsettled)?.class ?? ""
@@ -600,6 +601,7 @@ export default function Popover(props: {
           <a
             href={props.href}
             draggable={false}
+            {...tooltip(hint(), props.preview)}
             {...triggerNative.attributes}
             {...selection({
               kind: "candidate",
@@ -608,7 +610,6 @@ export default function Popover(props: {
               class: triggerClass(props.triggerClass),
             })}
             aria-label={triggerLabel()}
-            {...tooltip(hint(), props.preview)}
             aria-describedby={props.preview
               ? anchor
               : props.triggerAttributes?.["aria-describedby"]}

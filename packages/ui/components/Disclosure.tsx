@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { tooltip } from "./tooltip.ts";
+import { type NativeHelpAttributes, tooltip } from "./tooltip.ts";
+import { nativeAttributes } from "./native-attributes.ts";
 import {
   DISCLOSURE_KINDS,
   type DisclosureContextInput,
@@ -189,6 +190,8 @@ export function DisclosureButton(props: {
   highlighted?: boolean;
   popup?: PopupFace;
   ref?(element: HTMLButtonElement): void;
+  /** Native fact-help attributes only; this primitive still owns button semantics. */
+  attributes?: NativeHelpAttributes;
   recordKind?: string;
   noReorder?: boolean;
   data?: { "data-rollup"?: string; "data-unseen-count"?: number | null };
@@ -196,10 +199,16 @@ export function DisclosureButton(props: {
   onArrow?(event: KeyboardEvent): void;
   children: Element;
 }): Element {
+  const helpNative = nativeAttributes(() => props.attributes ?? {});
   return (
     <button
+      {...tooltip(props.hint, props.popup?.preview)}
+      {...helpNative.attributes}
       type="button"
-      ref={(element) => props.ref?.(element)}
+      ref={(element) => {
+        helpNative.ref(element);
+        props.ref?.(element);
+      }}
       {...toggle({
         on: props.popup?.on,
         attributesOnly: true,
@@ -235,7 +244,6 @@ export function DisclosureButton(props: {
       data-no-reorder={props.noReorder ? "" : undefined}
       data-rollup={props.data?.["data-rollup"]}
       data-unseen-count={props.data?.["data-unseen-count"] ?? undefined}
-      {...tooltip(props.hint, props.popup?.preview)}
       onMouseDown={(event) => {
         if (event.button === 0 && props.preservePointerFocus?.()) {
           event.preventDefault();
@@ -268,6 +276,7 @@ type SurfaceDisclosureProps =
     hint?: string;
     class: string;
     ref?(element: HTMLButtonElement): void;
+    attributes?: NativeHelpAttributes;
   }
   & (
     | {
@@ -332,6 +341,7 @@ export function SurfaceDisclosure(props: SurfaceDisclosureProps): Element {
   return (
     <DisclosureButton
       ref={props.ref}
+      attributes={props.attributes}
       class={props.class}
       highlighted={props.mode === "terminal" && props.face === "visibility"
         ? props.highlighted

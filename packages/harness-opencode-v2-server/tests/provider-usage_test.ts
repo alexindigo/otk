@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
+import { closeSync, openSync } from "node:fs";
 import {
   collectProviderUsage,
   normalizeClaudeOAuthUsage,
@@ -9,6 +10,7 @@ import {
   parseUsageCredential,
   quotaTokenExpired,
   readProviderHomeFile,
+  verifyProviderHomeDescriptor,
 } from "../provider-usage.ts";
 import {
   mergeProviderAccountIdentity,
@@ -156,6 +158,8 @@ Deno.test("quota normalizers use stock shapes, clamp percentages and discard raw
   );
   assertEquals(quotaTokenExpired(now, now), true);
   assertEquals(quotaTokenExpired(now + 1, now), false);
+  assertEquals(quotaTokenExpired(0, now), false);
+  assertEquals(quotaTokenExpired(undefined, now), false);
 });
 
 async function fixture(expires: number) {
@@ -224,6 +228,162 @@ async function fixture(expires: number) {
   };
   return { root, path, files, native: { path, files } };
 }
+
+test("mapped home reads admit only bounded regular files at the exact approved child", async () => {
+  const f = await fixture(0);
+  const signal = new AbortController().signal;
+  for (const name of [".claude.json", ".claude/.credentials.json"] as const) {
+    assertEquals(
+      await readProviderHomeFile(f.root, f.files, name, signal),
+      await Deno.readTextFile(`${f.root}/${name}`),
+    );
+  }
+  assertEquals(
+    await readProviderHomeFile(f.root, undefined, ".claude.json", signal),
+    undefined,
+  );
+  const outside = await tempDir("provider-outside-");
+  await Deno.writeTextFile(`${outside}/.claude.json`, "outside");
+  for (
+    const path of [
+      `${f.root}/native.db`,
+      `${outside}/.claude.json`,
+      `${f.root}/missing`,
+    ]
+  ) {
+    const files = {
+      ...f.files,
+      local: ({ path: input }: { path: string }) =>
+        Promise.resolve({ path: input === f.root ? f.root : path }),
+    };
+    assertEquals(
+      await readProviderHomeFile(f.root, files, ".claude.json", signal),
+      undefined,
+    );
+  }
+  await Deno.remove(`${f.root}/.claude.json`);
+  await Deno.symlink(`${outside}/.claude.json`, `${f.root}/.claude.json`);
+  assertEquals(
+    await readProviderHomeFile(f.root, f.files, ".claude.json", signal),
+    undefined,
+  );
+  await Deno.rename(`${f.root}/.claude`, `${f.root}/saved-claude`);
+  await Deno.symlink(`${f.root}/saved-claude`, `${f.root}/.claude`);
+  assertEquals(
+    await readProviderHomeFile(
+      f.root,
+      f.files,
+      ".claude/.credentials.json",
+      signal,
+    ),
+    undefined,
+  );
+  await Deno.remove(`${f.root}/.claude`);
+  await Deno.writeTextFile(`${f.root}/.claude`, "not a directory");
+  assertEquals(
+    await readProviderHomeFile(
+      f.root,
+      f.files,
+      ".claude/.credentials.json",
+      signal,
+    ),
+    undefined,
+  );
+  await Deno.remove(`${f.root}/.claude.json`);
+  await Deno.writeTextFile(`${f.root}/.claude.json`, "x".repeat(1024 * 1024));
+  assertEquals(
+    (await readProviderHomeFile(f.root, f.files, ".claude.json", signal))
+      ?.length,
+    1024 * 1024,
+  );
+  await Deno.writeTextFile(
+    `${f.root}/.claude.json`,
+    "x".repeat(1024 * 1024 + 1),
+  );
+  assertEquals(
+    await readProviderHomeFile(f.root, f.files, ".claude.json", signal),
+    undefined,
+  );
+  const descriptor = openSync(`${outside}/.claude.json`, "r");
+  try {
+    assertEquals(
+      verifyProviderHomeDescriptor(
+        descriptor,
+        `${outside}/.claude.json`,
+        signal,
+      ),
+      true,
+    );
+    assertEquals(
+      verifyProviderHomeDescriptor(
+        descriptor,
+        `${f.root}/.claude.json`,
+        signal,
+      ),
+      false,
+    );
+  } finally {
+    closeSync(descriptor);
+  }
+  const cancelled = AbortSignal.abort();
+  await assertRejects(() =>
+    readProviderHomeFile(f.root, f.files, ".claude.json", cancelled)
+  );
+});
+
+test("FIFO home entries are refused in an isolated child with a waiting timeout", async () => {
+  const root = await tempDir("provider-fifo-");
+  const made = await new Deno.Command("/usr/bin/mkfifo", {
+    args: [`${root}/.claude.json`],
+  }).output();
+  assert(made.success);
+  const module = new URL("../provider-usage.ts", import.meta.url).href;
+  const child = await new Deno.Command(Deno.execPath(), {
+    args: [
+      "eval",
+      `
+      import { readProviderHomeFile } from ${JSON.stringify(module)};
+      const files = { local: ({path}) => Promise.resolve({path}), shared: () => Promise.resolve({}) };
+      const result = await readProviderHomeFile(${
+        JSON.stringify(root)
+      }, files, ".claude.json", new AbortController().signal);
+      if (result !== undefined) throw new Error("FIFO was not refused");
+    `,
+    ],
+    signal: AbortSignal.timeout(10_000),
+    stdin: "null",
+    stdout: "piped",
+    stderr: "piped",
+  }).output();
+  assert(child.success, new TextDecoder().decode(child.stderr));
+});
+
+test("non-expiring Console OAuth reaches native usage without refresh or credential writes", async () => {
+  const f = await fixture(0);
+  const before = await Deno.readFile(f.path);
+  const credentials = await Deno.readFile(
+    `${f.root}/.claude/.credentials.json`,
+  );
+  let nativeReads = 0;
+  const result = await collectProviderUsage({
+    ...f,
+    home: f.root,
+    now: () => 1000,
+    nativeLimits: () => {
+      nativeReads++;
+      return Promise.resolve({ budgets: [], go: { rolling: { percent: 42 } } });
+    },
+    fetch: (() => Promise.resolve(Response.json({}))) as typeof fetch,
+  }, new AbortController().signal);
+  assertEquals(nativeReads, 1);
+  assertEquals(result.entries[0].state, "ready");
+  assertEquals(result.entries[0].windows[0].usedPercent, 42);
+  assertEquals(await Deno.readFile(f.path), before);
+  assertEquals(
+    await Deno.readFile(`${f.root}/.claude/.credentials.json`),
+    credentials,
+  );
+});
 
 test("expired tokens never fetch, refresh or mutate; near-expiry Console cannot induce native refresh", async () => {
   const f = await fixture(1000);

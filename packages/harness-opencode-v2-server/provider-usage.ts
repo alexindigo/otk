@@ -11,11 +11,14 @@ import {
   closeSync,
   constants,
   fstatSync,
+  lstatSync,
   openSync,
-  readFileSync,
+  readlinkSync,
+  readSync,
   realpathSync,
+  type Stats,
 } from "node:fs";
-import { isAbsolute, join, relative } from "node:path";
+import { join } from "node:path";
 import {
   type NativeTranscriptSource,
   withNativeTranscriptDb,
@@ -258,6 +261,89 @@ async function readCredential(
   }, () => undefined);
 }
 
+const MAX_PROVIDER_HOME_FILE_BYTES = 1024 * 1024;
+
+function sameHomeEntry(a: Stats, b: Stats): boolean {
+  return a.dev === b.dev && a.ino === b.ino;
+}
+
+interface ProviderHomePath {
+  root: string;
+  mappedRoot: string;
+  mappedFile: string;
+  expected: string;
+  rootInfo: Stats;
+  parent?: { path: string; info: Stats };
+}
+
+function providerHomePath(
+  mappedRoot: string,
+  mappedFile: string,
+  name: ".claude.json" | ".claude/.credentials.json",
+): ProviderHomePath | undefined {
+  const root = realpathSync(mappedRoot);
+  const expected = join(root, name);
+  if (realpathSync(mappedFile) !== expected) return;
+  const rootInfo = lstatSync(root);
+  if (!rootInfo.isDirectory()) return;
+  const parent = name === ".claude/.credentials.json"
+    ? { path: join(root, ".claude"), info: lstatSync(join(root, ".claude")) }
+    : undefined;
+  if (parent && !parent.info.isDirectory()) return;
+  if (!lstatSync(expected).isFile()) return;
+  return { root, mappedRoot, mappedFile, expected, rootInfo, parent };
+}
+
+/** Validate the held source itself, not a pathname checked before open. */
+export function verifyProviderHomeDescriptor(
+  fd: number,
+  expected: string,
+  signal: AbortSignal,
+): boolean {
+  signal.throwIfAborted();
+  const actual = readlinkSync(`/proc/${Deno.pid}/fd/${fd}`);
+  signal.throwIfAborted();
+  return actual === expected;
+}
+
+function verifyProviderHomePath(
+  path: ProviderHomePath,
+  fd: number,
+  signal: AbortSignal,
+): boolean {
+  if (!verifyProviderHomeDescriptor(fd, path.expected, signal)) {
+    return false;
+  }
+  const held = fstatSync(fd);
+  const entry = lstatSync(path.expected);
+  return held.isFile() && held.size <= MAX_PROVIDER_HOME_FILE_BYTES &&
+    entry.isFile() && sameHomeEntry(entry, held) &&
+    realpathSync(path.mappedRoot) === path.root &&
+    realpathSync(path.mappedFile) === path.expected &&
+    sameHomeEntry(lstatSync(path.root), path.rootInfo) &&
+    (!path.parent || (
+      lstatSync(path.parent.path).isDirectory() &&
+      sameHomeEntry(lstatSync(path.parent.path), path.parent.info)
+    ));
+}
+
+function readBoundedProviderHomeFile(
+  fd: number,
+  signal: AbortSignal,
+): string | undefined {
+  const bytes = new Uint8Array(MAX_PROVIDER_HOME_FILE_BYTES + 1);
+  let size = 0;
+  while (size < bytes.length) {
+    signal.throwIfAborted();
+    const count = readSync(fd, bytes, size, bytes.length - size, null);
+    if (!count) break;
+    size += count;
+  }
+  return size > MAX_PROVIDER_HOME_FILE_BYTES
+    ? undefined
+    : new TextDecoder().decode(bytes.subarray(0, size));
+}
+
 /** Only declared, mapped container-home files. Never fall back to host HOME. */
 export async function readProviderHomeFile(
   home: string | undefined,
@@ -265,6 +351,7 @@ export async function readProviderHomeFile(
   name: ".claude.json" | ".claude/.credentials.json",
   signal: AbortSignal,
 ): Promise<string | undefined> {
+  signal.throwIfAborted();
   if (!home || !files) return;
   try {
     const [root, mapped] = await Promise.all([
@@ -272,16 +359,19 @@ export async function readProviderHomeFile(
       files.local({ path: join(home, name) }, { signal }),
     ]);
     signal.throwIfAborted();
-    const inside = relative(realpathSync(root.path), realpathSync(mapped.path));
-    if (
-      !inside || inside === ".." || inside.startsWith("../") ||
-      isAbsolute(inside)
-    ) return;
-    const fd = openSync(mapped.path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const path = providerHomePath(root.path, mapped.path, name);
+    if (!path) return;
+    const fd = openSync(
+      path.expected,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
     try {
       const stat = fstatSync(fd);
-      if (!stat.isFile()) return;
-      return readFileSync(fd, "utf8");
+      if (!stat.isFile() || stat.size > MAX_PROVIDER_HOME_FILE_BYTES) return;
+      if (!verifyProviderHomePath(path, fd, signal)) return;
+      const result = readBoundedProviderHomeFile(fd, signal);
+      if (!verifyProviderHomePath(path, fd, signal)) return;
+      return result;
     } finally {
       closeSync(fd);
     }
@@ -334,7 +424,7 @@ export function quotaTokenExpired(
   expires: number | undefined,
   now: number,
 ): boolean {
-  return expires !== undefined && expires <= now;
+  return expires !== undefined && expires !== 0 && expires <= now;
 }
 async function readClaudeUsage(
   source: ProviderUsageSource,
